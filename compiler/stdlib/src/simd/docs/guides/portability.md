@@ -7,7 +7,7 @@ order: 40
 
 # Portability
 
-Vector code should produce the same values on every machine that runs the same target architecture. This page covers the instruction baseline, the release tiers, and the lane rules that hold across the interpreter, Cranelift, and LLVM.
+Vector code produces the same values on every machine of a target architecture, on the interpreter, Cranelift, and LLVM alike. The instruction baseline, release tiers, and lane rules below say where that sameness holds and where it does not.
 
 ## Instruction baseline
 

@@ -39,9 +39,10 @@ import {
 */
 class OS {
     /**
-    * OS platform: "linux", "macos", "windows", or the Rust target-OS name.
+    * Returns the OS platform name of the running program.
     *
-    * FreeBSD, Solaris, and other targets keep their Rust names
+    * The name is "linux", "macos", "windows", or the Rust target-OS
+    * name. FreeBSD, Solaris, and other targets keep their Rust names
     * ("freebsd", "solaris"), so compare against the exact string rather
     * than assuming one of the three common ones.
     *

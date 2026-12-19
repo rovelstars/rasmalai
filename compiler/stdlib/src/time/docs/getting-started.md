@@ -7,13 +7,11 @@ order: 10
 
 # Getting started with @std/time
 
-The module ships inside the compiler. Import the names you need:
+`@std/time` measures elapsed time with two clocks and no calendar. `Clock.mono()` reads hardware monotonic time for timeouts and profiling. `Clock.virtual(start)` is a clock you advance yourself, for tests that must reach a deadline without waiting. Both return a `Duration` of signed nanoseconds.
 
-```rnx
-import { Clock } from "@std/time";
-```
+## VirtualClock
 
-## Copy this
+A virtual clock never reads the OS. `tick(n)` adds nanoseconds; `reset(n)` replaces the count. The same calls give the same timestamps on every run.
 
 ```rnx
 import { Clock } from "@std/time";
@@ -24,16 +22,16 @@ println!(clock.now().toMillis());
 println!(clock.now().toSeconds());
 ```
 
-Run it with `rnx run`. The output is:
-
 ```text
 2
 0.0025
 ```
 
-`Clock.virtual(0)` starts at zero nanoseconds. `tick(2500000)` adds 2.5 milliseconds without waiting, and `now()` returns a `Duration`. `toMillis()` truncates to whole milliseconds, while `toSeconds()` keeps the fraction.
+`toMillis()` truncates toward zero. `toSeconds()` keeps the fraction.
 
-For real elapsed time, sample `Clock.mono()` before and after the work:
+## Clock.mono
+
+Only differences between two readings are meaningful. The absolute value is not a wall-clock time and cannot be converted to one.
 
 ```rnx
 import { Clock } from "@std/time";
@@ -49,4 +47,8 @@ let elapsed = Clock.mono().nanos - start.nanos;
 println!(elapsed >= 0, total);
 ```
 
-The difference is nanoseconds. Only differences between two readings are meaningful; the absolute value is not a wall-clock time.
+```text
+true 499500
+```
+
+`elapsed` is nanoseconds spent in the loop; its value varies by machine, which is why the check prints a comparison. [Clocks](guides/clocks) and [Durations](guides/durations) cover monotonicity, negative ticks, and precision past 2^53 nanoseconds.

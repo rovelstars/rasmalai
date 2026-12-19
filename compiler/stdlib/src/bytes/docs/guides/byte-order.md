@@ -7,7 +7,7 @@ order: 20
 
 # Byte order
 
-A 16-bit value needs two bytes, and the order of those bytes is not universal. The same pair can mean `0x1234` or `0x3412`. Every multi-byte accessor in `ByteBuffer` carries a `LE` or `BE` suffix so the choice is written at the call site instead of depending on the machine.
+Every multi-byte `ByteBuffer` accessor spells its byte order in the name: `LE` (least significant byte first) or `BE` (most significant byte first). The same two bytes can mean `0x1234` or `0x3412`, so the order is part of the format, not the machine.
 
 `BE` means big-endian: the most significant byte goes at the lowest offset. This is network byte order, and it is common in file headers.
 
@@ -35,7 +35,7 @@ println!(le.readUInt16LE(0));
 
 That prints `52 18` and `4660`. The bytes are reversed, and the matching reader still returns the original value.
 
-## The failure case
+## Mismatched readers
 
 A reader with the wrong suffix does not fail. It returns a different number, and that is the part that hides in production.
 

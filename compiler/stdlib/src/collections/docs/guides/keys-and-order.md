@@ -7,7 +7,7 @@ order: 40
 
 # Keys and ordering
 
-A map or set is only as predictable as its key rules. This page covers the types that can be keys, how two keys are compared, how insertion order survives updates, and what happens when threads share a table.
+Keys decide how entries match: scalar keys compare by value, heap objects by identity, and `Int` never collides with `Float`. Insertion order survives updates; deleting and resetting a key moves it to the end.
 
 ## Hashable keys
 
@@ -33,6 +33,8 @@ Float keys compare by bit pattern. That makes `0.0` and `-0.0` different keys, w
 Two class instances with equal fields are still different keys. Store an object and look it up with the same reference.
 
 ```rnx
+import { Map } from "@std/collections";
+
 class Tag {
     let name: String;
 

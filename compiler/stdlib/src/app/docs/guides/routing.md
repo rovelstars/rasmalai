@@ -13,6 +13,7 @@ exact segments, `:name` parameters, and a final `*` wildcard.
 
 ## A flat route table
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App, ViewRouter } from "@std/app"
 import { Page, Text } from "@std/ui"
@@ -32,6 +33,9 @@ fn Main(): Int {
 }
 ```
 
+This program opens the host window, so it needs a display. It is a host-only
+example.
+
 The builder receives the matched params as a `Map<String, String>`.
 `router.view()` builds the current path. `router.currentPath()` reads it,
 `navigate` pushes the previous path, `back` pops it, `replace` changes the path
@@ -48,8 +52,9 @@ history, which is useful for tests.
 A `Route` can own children. The parent builder receives a `RouteMatch`, reads
 `params()`, and places `outlet()` where the child belongs:
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
-import { Route, RouteMatch, ViewRouter } from "@std/app"
+import { App, Route, RouteMatch, ViewRouter } from "@std/app"
 import { Page, Text, View } from "@std/ui"
 
 fn Main(): Int {
@@ -73,6 +78,9 @@ fn Main(): Int {
     return app.show()
 }
 ```
+
+This program also opens the host window. It needs a display and is a
+host-only example.
 
 `RouteMatch.path()` is the full requested path, `params()` holds merged parent
 and child params plus the query string, and `outlet()` returns the child view for

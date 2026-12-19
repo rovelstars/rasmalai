@@ -1,15 +1,15 @@
 ---
 title: Getting started with @std/config
-description: Read a .config document, navigate it, change it, and write it back.
+description: Parse a .config document, read and change its fields, and write it back.
 section: Getting started
 order: 1
 ---
 
 # Getting started with @std/config
 
-A `.config` document starts with `export default` and an object. Constants
-may come before or between declarations, and their values are inlined when
-the document is evaluated.
+`@std/config` parses the sandboxed `.config` subset (`const` bindings plus one `export default` object) into plain values. Reach for it when configuration arrives as text that must not run as code.
+
+`Config.parse(text)` evaluates a document into a `ConfigObject`. The parser takes text only; read files with `@std/fs`.
 
 ```rnx
 import { Config } from "@std/config"
@@ -20,13 +20,11 @@ let project = doc.object("project")
 println!(project?.text("name"), project?.text("version"))
 ```
 
-That prints `colony 0.4.0`.
+Run with `rnx run src/main.rnx`; this prints `colony 0.4.0`. An invalid document makes `parse` throw `config parse error at line <line>, column <column>: <message>`; use `tryParse` when the caller should receive that as a `Result` instead (see `@throws` on `Config.parse`).
 
-## Read fields
+## Reading fields
 
-`ConfigObject` and `ConfigList` carry typed accessors that return `null`
-for a missing field or a type mismatch. Combine them with `?.` so an
-incomplete document does not abort the program:
+The typed accessors (`text`, `number`, `flag`, `object`, `list`) return `null` for a missing field or a type mismatch, so `?.` and `??` supply defaults without aborting.
 
 ```rnx
 import { Config } from "@std/config"
@@ -37,10 +35,9 @@ println!(server?.text("host") ?? "localhost")
 println!(server?.number("port") ?? 8080)
 ```
 
-## Change and write
+## Changing a document
 
-Parsed objects and lists are mutable. Change a value, add a field, then
-render the canonical document:
+Parsed objects and lists are mutable. `Config.stringify` renders the canonical document with resolved values.
 
 ```rnx
 import { Config, ConfigList } from "@std/config"
@@ -53,23 +50,4 @@ doc.set("targets", list)
 println!(Config.stringify(doc))
 ```
 
-The writer emits bare keys where the grammar allows them, quotes the rest,
-and escapes strings so the result parses back to the same values.
-
-## Files stay outside
-
-The module never opens a file. Read the text with `@std/fs`, pass it to
-`Config.parse`, and write the rendered document back:
-
-```rnx
-import { Config } from "@std/config"
-
-let text = "export default \{ name: \"demo\" }"
-let doc = Config.parse(text)
-let rendered = Config.stringify(doc)
-println!(rendered.contains("export default"))
-```
-
-That separation keeps the parser usable in tests, on targets without a
-filesystem, and in build steps that generate configuration from another
-source.
+The writer uses bare keys where the grammar allows them, quotes the rest, and escapes strings so the result parses back to the same values.

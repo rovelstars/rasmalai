@@ -7,12 +7,11 @@ order: 20
 
 # URLs
 
-A URL arrives as text and is used in pieces: the host to dial, the path to
-request, the query to read. Cutting that text by hand breaks on ports,
-fragments, and dot segments. `URL` parses it once and gives each part a
-typed accessor.
+`URL` parses a URL string once and returns each part through an accessor, so
+you do not cut ports, queries, and fragments out by hand. Pass a second
+argument to resolve a relative reference against a base.
 
-## Parse a URL
+## Parsing
 
 ```rnx
 import { URL } from "@std/web";
@@ -29,17 +28,16 @@ https: example.com:8080 /a/b
 https://example.com:8080
 ```
 
-The fields keep the URL as written. `port()` returns `8080`, and an empty
-string when the text had no port. `host()` adds a port only when it differs
-from the scheme default, so `https://example.com:443/x` serializes as
-`https://example.com/x`. `origin()` returns the string `"null"` for a
-relative URL or a URL with no host, not a null value.
+Parts keep the URL as written. `port()` returns `"8080"`, or an empty string
+when the text had no port. `host()` adds a port only when it differs from the
+scheme default, and `origin()` returns the string `"null"` (not a null
+value) for a relative URL or one with no host.
 
-## Resolve a relative reference
+## Resolving relatives
 
-Pass a base as the second argument. Resolution follows RFC 3986: the
-reference can replace the path, borrow the scheme and authority, or keep the
-base path and change only the query or fragment.
+A second argument is the base. Resolution follows RFC 3986: the reference
+can replace the path, borrow scheme and authority, or change only the query
+or fragment.
 
 ```rnx
 import { URL } from "@std/web";
@@ -61,10 +59,10 @@ https://example.com/docs/manual/index.html#top
 Resolution removes `.` and `..` segments. Parsing an absolute URL does not,
 so `new URL("https://a.com/a/../b").pathname()` stays `/a/../b`.
 
-## Change one part
+## Editing parts
 
-`setPathname()`, `setSearch()`, and `setHash()` update a parsed URL in place.
-The setters accept the value with or without its leading separator.
+`setPathname()`, `setSearch()`, and `setHash()` update a parsed URL in place
+and accept the value with or without its leading separator.
 
 ```rnx
 import { URL } from "@std/web";
@@ -80,17 +78,16 @@ println!(u.href());
 https://example.com/new?page=2#top
 ```
 
-A path set on a hosted URL gets a leading slash if it lacks one. An empty
-path becomes `/` on a hosted URL. Dot segments are not removed by the
-setters.
+A path set on a hosted URL gains a leading slash if it lacks one, and an
+empty path becomes `/`. The setters do not remove dot segments.
 
-## What URL does not do
+## Limits
 
-Percent escapes stay exactly as written. Use `decodeComponent()` when you
-need the decoded text. Hosts fold ASCII case only; there is no IDNA, no IPv6
-literal parsing, and no credentials support. `WebSocket` URLs parse as
-ordinary URLs but the package does not implement a WebSocket client.
+Percent escapes stay exactly as written; call `decodeComponent()` when you
+need decoded text. Hosts fold ASCII case only: no IDNA, no IPv6 literal
+parsing, no credentials. `WebSocket` URLs parse as ordinary URLs, but the
+package has no WebSocket client.
 
-The lower-level parser is available as `parseAbsolute()` plus `UrlParts` when
-you want the parts without constructing a `URL`. `defaultPort()` gives the
-default for a scheme, and `removeDotSegments()` normalizes a path on its own.
+For the parts without a `URL`, `parseAbsolute()` fills a `UrlParts`;
+`defaultPort()` gives a scheme default and `removeDotSegments()` normalizes
+a path on its own.

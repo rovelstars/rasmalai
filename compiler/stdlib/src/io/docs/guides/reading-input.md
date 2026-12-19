@@ -7,7 +7,7 @@ order: 30
 
 # Reading input
 
-Input is more awkward than output because the amount is not known in advance. A prompt is a line, a configuration blob is everything until end of input, and an interactive key press is one byte with no echo. `@std/io` has a call for each shape.
+Reading from stdin comes in three shapes: one line behind a prompt, everything to end of input, and single key presses in raw mode.
 
 ```rnx
 import io from "@std/io";
@@ -35,7 +35,16 @@ That prints the character count of the input. When stdin is a pipe, this waits f
 
 ## Terminal checks
 
-`io.isTTY()` reports whether stdin is a terminal. `io.width()` and `io.height()` report the console size and fall back to `80` and `24` when the size cannot be read. A pipe, a redirected file, and most CI environments are not terminals, so guard interactive behavior with `isTTY()`.
+`io.isTTY()` returns true when stdin is a terminal, and `width()`/`height()` report the console size with `80`/`24` fallbacks when it cannot be read. Guard interactive behavior with `isTTY()`: pipes, redirected files, and most CI environments are not terminals.
+
+```rnx
+import io from "@std/io";
+
+println!(io.isTTY() == true || io.isTTY() == false);
+println!(io.width() > 0, io.height() > 0);
+```
+
+The second line prints `true true` either way (the fallbacks are positive), so use it for layout, not as a terminal test.
 
 ## Raw mode
 

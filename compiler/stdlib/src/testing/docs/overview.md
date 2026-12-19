@@ -7,23 +7,7 @@ order: 0
 
 # Testing
 
-@std/testing supports two jobs that happen outside normal program runs. The
-first is benchmarking: an optimizing backend is free to delete a loop whose
-result nobody reads, which turns a benchmark into a measurement of nothing.
-`blackBox` hands a value to the runtime as an opaque value and hands it
-straight back, so the work stays in the timing.
-
-The second is leak checks. `liveCount` reads the runtime's live
-object-plus-array count, so a test can snapshot it before and after the code
-under test and assert that allocations balance.
-
-The package has two free functions:
-
-- `blackBox(val: Any): Any` returns the value unchanged through the
-  backend's black-box barrier.
-- `liveCount(): Int` returns the live allocation count at the call instant.
-
-A first call:
+@std/testing has two functions outside normal program runs. `blackBox(v)` returns its argument through the backend's black-box barrier, so an optimizing backend cannot delete the work that produced it; `liveCount()` returns the runtime's live object-plus-array count, for snapshot-and-compare leak checks.
 
 ```rnx
 import { blackBox } from "@std/testing";
@@ -40,9 +24,7 @@ runner are part of the language and toolchain. You do not import @std/testing
 to write a test. Import it when a test needs an allocation snapshot, or when
 a benchmark needs a black-box fence.
 
-`bench` blocks are timed by `rnx bench`. A bench block needs no `Main` and no
-test registration. Put it in the project source and run the benchmark
-command.
+`bench` blocks are timed by `rnx bench` and need no `Main` and no test registration.
 
 ## Guides
 

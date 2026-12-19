@@ -7,15 +7,11 @@ order: 10
 
 # Getting started with @std/webserver
 
-No install step: the module ships inside the compiler. A handler has the shape `fn(Request): Promise<Response>`, reads the core `Request` from `@std/web`, and returns a plain core `Response`:
+`@std/webserver` is the HTTP/1.1 layer for a server written in rnx: it parses wire bytes into a core `Request`, calls one handler, and frames the `Response` it returns. Reach for it when a program has to answer HTTP requests itself, on a socket or off one.
 
-```rnx
-import { Headers, Request, Response } from "@std/web";
-```
+## The handler shape
 
-## Copy this
-
-Save it as `main.rnx` in a project and run `rnx run main.rnx`:
+A handler has the shape `fn(Request): Promise<Response>`. It reads the core `Request` from `@std/web` and returns a plain core `Response` built as `(status, statusText, headers, body)`. Call one directly, with no socket open:
 
 ```rnx
 import { Headers, Request, Response } from "@std/web";
@@ -111,15 +107,16 @@ server.shutdown();
 await served;
 ```
 
-The response head and body print on separate lines because the wire text holds its own line endings. Programs that call `Server.listen` need the `net` capability in their project configuration, the same grant a `fetch` call needs.
+The response head and body print on separate lines because the wire text holds its own line endings. Programs that call `Server.listen` need the `net` capability in their project configuration, the same grant a `fetch` call needs. The example binds loopback (`127.0.0.1`) on port `0`, so the OS picks a free port and no other local service is touched. Binding a public interface is a deployment choice, not something to copy from an example.
 
 Timeouts and size bounds are fields on `ServerOptions`: `headTimeoutMs`, `bodyTimeoutMs`, `keepAliveTimeoutMs`, `maxHeadBytes`, `maxBodyBytes`, `maxConnections`, `keepAlive`, `chunkedResponses`, and `shutdownGraceMs`. Change a field on a fresh value and pass it as the third argument to `Server.listen` when the defaults are not the policy you want. `0` or less disables a timeout.
 
 ## Stream bodies in both directions
 
-A handler can answer with a streaming body. The listener drains it chunk by chunk: chunked on HTTP/1.1, raw until close on HTTP/1.0 without a known length, or under a `Content-Length` the handler set. Return the stream before filling it past its bound, or preload it:
+A handler can answer with a streaming body. The listener drains it chunk by chunk: chunked on HTTP/1.1, raw until close on HTTP/1.0 without a known length, or under a `Content-Length` the handler set. Return the stream before filling it past its bound, or preload it. Off-socket, `serializeResponseStream()` assembles the same wire bytes in memory:
 
 ```rnx
+import { serializeResponseStream } from "@std/webserver";
 import { ByteStream, Headers, Request, Response } from "@std/web";
 import { ByteBuffer } from "@std/bytes";
 
@@ -134,24 +131,19 @@ async fn app(req: Request): Promise<Response> {
     }
     return new Response(404, "Not Found", new Headers(), "");
 }
+
+let res: Response = await app(new Request("GET", "/events"));
+let wire: ByteBuffer = await serializeResponseStream(res, true);
+println!(wire.readString(0, wire.length()).contains("data: two"));
 ```
 
-For the request side, set `streamRequestBodies = true` on the options. The handler then starts at the head and reads the arriving body while the connection keeps feeding it:
+The program prints:
 
-```rnx
-let opts = new ServerOptions();
-opts.streamRequestBodies = true;
-let server = Server.listen("127.0.0.1", 0, opts);
+```text
+true
 ```
 
-```rnx
-async fn echo(req: Request): Promise<Response> {
-    let body: String = await req.text();
-    return new Response(200, "OK", new Headers(), body);
-}
-```
-
-In this mode read the body with `text()`, `bytes()`, `json()`, `formData()`, or `bodyStream()`; the `body` field only fills in after a reader drains the stream. A handler that answers without reading its body still gets its response written, and the connection closes instead of being reused.
+For the request side, set `streamRequestBodies = true` on a `ServerOptions` value and pass it to `Server.listen`. The handler then starts at the head and reads the arriving body while the connection keeps feeding it. In this mode read the body with `text()`, `bytes()`, `json()`, `formData()`, or `bodyStream()`; the `body` field only fills in after a reader drains the stream. A handler that answers without reading its body still gets its response written, and the connection closes instead of being reused.
 
 ## Keep going
 

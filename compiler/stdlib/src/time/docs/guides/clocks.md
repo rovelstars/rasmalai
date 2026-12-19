@@ -7,7 +7,7 @@ order: 30
 
 # Clocks
 
-A clock answers "what time is it" for a program. The answer has to be cheap, and in a test it also has to be repeatable. Those goals conflict, so the package provides two clocks and no default.
+`@std/time` has two clocks and no default: `Clock.mono()` for real elapsed time, `Clock.virtual()` for test time you advance yourself.
 
 ## Monotonic time
 

@@ -10,9 +10,8 @@ order: 0
 `@std/hardware` is the interrupt and instruction surface for freestanding
 targets. It declares the `hardware` capability, so importing it on a target
 whose descriptor does not provide that facility fails with `E108` naming
-`hardware`. The `x86_64-unknown-none` descriptor provides it. The
-`aarch64-unknown-none` descriptor does not yet, so the same import fails
-there until the AArch64 floor lands.
+`hardware`. The `x86_64-unknown-none` and `aarch64-unknown-none`
+descriptors both provide it.
 
 The package has three parts:
 
@@ -26,6 +25,7 @@ The package has three parts:
   the IRQ line enum and port input and output. AArch64 gets the system
   register enum and system register access.
 
+<!-- rnx-example: host-example freestanding target only; needs a none target with the hardware capability -->
 ```rnx
 import { Interrupts } from "@std/hardware";
 import { Irq } from "@std/hardware/asm/x86_64";
@@ -118,6 +118,18 @@ asm scope, so register state does not carry across scopes. `mem(base,
 index, scale, disp)` computes an effective address: pass `Reg.None`
 as the index when there is no index register, and `scale` must be
 1, 2, 4, or 8.
+
+Calls also come in a qualified shape: `X86Asm.mov(Reg.Rax, 41)` on
+x86_64 and `A64Asm.mov(Reg.X0, 41)` on AArch64 take the catalog class
+and `Reg` values directly, with no `#[InferFrom(...)]` scope.
+`sym(name)` passes the address of a named function declared in the
+program as an immediate operand, as in `X86Asm.call(sym(handler))`
+inside an `unsafe` block; on AArch64 `sym` goes with branch forms.
+Inside a `#[RootASM]` function, `label(name);` defines a landing
+position and a bare identifier branches to it, as in
+`X86Asm.jmp(done)`. Labels exist only in `#[RootASM]` bodies, and
+root-level assembly needs the LLVM backend like the other
+instruction calls.
 
 Instruction calls execute only on the LLVM backend. On the
 Cranelift backend and in the interpreter they fail with an `E108`

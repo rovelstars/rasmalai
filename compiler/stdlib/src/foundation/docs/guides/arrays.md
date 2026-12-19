@@ -9,7 +9,7 @@ order: 30
 
 An `Array<T>` is a dense sequence with `Int` indexes. Building one and calling `length`, `push`, `pop`, `map`, or `filter` needs no import: those are compiler builtins. The search and fold helpers are extension methods declared in `@std/foundation`, and the stock prelude also brings them into scope.
 
-## The built-in operations
+## `push`, `pop`, `map`, and `filter`
 
 ```rnx
 let xs = [1, 2, 3];
@@ -50,7 +50,7 @@ The lines print `9`, `1`, `true`, `true`, `29`, and `16 | 9 | 4`. `find` returns
 
 `join` takes an optional separator and defaults to an empty string. `reversed` returns a new array and leaves the original alone.
 
-## A real case
+## Finding a position
 
 ```rnx
 fn labelFor(scores: Array<Int>, target: Int): String {

@@ -7,10 +7,7 @@ order: 0
 
 # @std/wasi
 
-`@std/wasi` is the prelude and console surface for `wasm32-unknown-wasi`.
-A WASI command module starts with no host process to inherit. It reaches the
-outside world through `wasi_snapshot_preview1` imports, and the in-house
-linker supplies those imports when it links the module.
+`@std/wasi` is the prelude and console surface for `wasm32-unknown-wasi`. A command module starts with no host process to inherit: output leaves through `wasi_snapshot_preview1` `fd_write`, and `@std/io`, `@std/log`, `@std/fs`, `@std/process`, `@std/net`, and `@std/sync` are deliberately absent.
 
 ```rnx
 fn Main(): Int {
@@ -24,9 +21,9 @@ fn Main(): Int {
 The package re-exports the foundation catalog (`Int`, `String`, `Array`,
 `Map`, and the rest) and `Date` from `@std/time`.
 
-## What is inside
+## Console surface
 
-The console surface is three call macros and four plain functions:
+Three call macros and four plain functions:
 
 - `println!` writes one line to standard output.
 - `wasi_println!` is the same macro under a distinct name.

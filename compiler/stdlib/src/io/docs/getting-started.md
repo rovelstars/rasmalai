@@ -1,36 +1,34 @@
 ---
 title: Getting started with @std/io
-description: Import io, write a value, and read the current terminal size and color tier.
+description: Write values with io.write, and read terminal size and color tier.
 section: Getting started
 order: 10
 ---
 
 # Getting started with @std/io
 
-The module ships inside the compiler. Import the namespace, and the color enum if you need it:
+`@std/io` writes values to stdout and stderr, reads stdin, and reports terminal size and color. Use `io.write(value)` for one value; the `println!` macro joins its arguments with spaces.
+
+`io.write` pretty-prints one value and appends a newline, through the same renderer the print macros use.
 
 ```rnx
-import io, { ColorLevel } from "@std/io";
-```
-
-## Copy this
-
-```rnx
-import io, { ColorLevel } from "@std/io";
+import io from "@std/io";
 
 io.write("hello");
 io.write([1, 2, 3]);
+```
+
+Run with `rnx run src/main.rnx`; this prints `hello` and `[1, 2, 3]`.
+
+## Terminal size and color
+
+`width()`/`height()` report the terminal size in columns and rows, and `colorProfile()` returns the `ColorLevel` for stdout. Both depend on where the program runs: a pipe gives the `80` by `24` fallback, and the color tier follows `NO_COLOR`/`TERM`.
+
+```rnx
+import io, { ColorLevel } from "@std/io";
+
 println!("width", io.width(), "height", io.height());
 println!(io.colorProfile() == ColorLevel.Ascii);
 ```
 
-Run it with `rnx run`. The first two lines are always:
-
-```text
-hello
-[1, 2, 3]
-```
-
-The third line prints the terminal columns and rows, or `80` and `24` when the size cannot be read, which is what happens for a pipe. The last line is `true` when the environment resolves to plain output, for example with `NO_COLOR` set or `TERM=dumb`, and `false` otherwise.
-
-Even though `io.write` is a function and `println!` is a macro, they share the same renderer. `io.write` adds one newline; `println!` joins its arguments with spaces and adds one newline.
+The first line reports the size the current output device has. The second is `true` only when the environment resolves to plain output.

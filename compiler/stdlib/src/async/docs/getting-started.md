@@ -7,15 +7,42 @@ order: 10
 
 # Getting started with @std/async
 
-There is no install step. The package ships inside the compiler. Import it when you want the types by name, or rely on the stock prelude, which re-exports `Promise`, `PromiseResult`, and `PromiseWithResolvers`:
+A `Promise<T>` settles exactly once: fulfillment carries a payload, rejection a string reason. Reach for `@std/async` when a function cannot answer now, or when several later answers must combine.
+
+## Settlement
+
+`Promise.resolve` and `Promise.reject` build an already-settled promise. `wait()` reads the outcome as a `Result`:
 
 ```rnx
 import { Promise } from "@std/async";
+
+println!(Promise.resolve(41).wait().unwrapOr(0));
+println!(Promise.reject<Int>("boom").wait().unwrapOr(0));
 ```
 
-## Copy this
+This prints `41`, then `0`. The first settlement wins, so later `resolve` or `reject` calls on a pending promise change nothing.
 
-Save it as the entry file of a project and run `rnx run`, or start with `rnx init` and replace `src/main.rnx`:
+## Awaiting in an `async fn`
+
+Inside another `async fn`, `await` suspends until the promise settles and resumes with the payload:
+
+```rnx
+async fn compute(): Promise<Int> {
+    return 42;
+}
+
+async fn total(): Promise<Int> {
+    return await compute() + 1;
+}
+
+println!(await total());
+```
+
+This prints `43` at the top level of the entry file. Calling `wait()` instead inside an `async fn` is a compile error, because parking an event-loop task deadlocks.
+
+## Bridging with `wait()`
+
+Ordinary synchronous code bridges with `wait()`, which parks the calling thread until settlement:
 
 ```rnx
 import { Promise } from "@std/async";
@@ -25,14 +52,21 @@ async fn answer(): Promise<Int> {
 }
 
 fn Main(): Int {
-    let value: Int = answer().wait().unwrapOr(0);
-    println!(value);
+    println!(answer().wait().unwrapOr(0));
     return 0;
 }
 ```
 
-## What to expect
+This prints `42`. `wait()` sets no deadline of its own, so a promise that never settles keeps it parked forever.
 
-The program prints `42` and exits with status 0. `answer()` returns a `Promise<Int>`. `wait()` parks the calling thread until the promise settles and returns `Result<Int, String>`. `unwrapOr(0)` takes the payload, or `0` if the promise rejected.
+## Deadlines and cancellation
 
-`wait()` is the bridge from ordinary code. It waits as long as the promise needs, with no built-in cutoff. To check whether a promise has settled without waiting, call `settled()`, which returns a `Bool`. To bound a wait, race the work against `Promise.timeout(ms)`, which rejects after `ms` milliseconds. To reject a pending promise early, call `cancel(reason)` on it. Cancelling also releases a native future bound to the promise, and dropping a pending promise releases it through `deinit`. Inside another `async fn`, use `await` instead.
+Bound a wait by racing the work against `Promise.timeout(ms)`, which rejects after `ms` milliseconds. Race a pending promise against a 50 ms timeout to see the deadline fire:
+
+```rnx
+let pending = Promise.withResolvers<Int>();
+let ps: Array<Promise<Int>> = [pending.promise, Promise.timeout<Int>(50)];
+println!(Promise.race<Int>(ps).wait().unwrapOr(0));
+```
+
+This prints `0`. To reject a pending promise right away instead, call `cancel(reason)` on it; on a settled promise `cancel` does nothing.

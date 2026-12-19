@@ -92,9 +92,10 @@ import {
 * ```
 */
 class AtomicInt {
-    /** Registry id shared across threads. Handles built from the same id name the same cell. */
+    /** Registry id shared across threads; handles built from the same id name the same cell. */
     let id: Int;
 
+    /** Build a handle for a registry id; prefer the class `byId` constructor. */
     init(id: Int) {
         this.id = id;
     }
@@ -227,9 +228,10 @@ class AtomicInt {
 * ```
 */
 class Channel {
-    /** Registry id shared across threads. Handles built from the same id name the same queue. */
+    /** Registry id shared across threads; handles built from the same id name the same queue. */
     let id: Int;
 
+    /** Build a handle for a registry id; prefer the class `byId` constructor. */
     init(id: Int) {
         this.id = id;
     }
@@ -293,7 +295,7 @@ class Channel {
     * let inbox = Channel.byId(3);
     * let worker = Thread.spawn(produce);
     * println!("received:", inbox.recv());
-    * println!("worker done:", worker.join().unwrap());
+    * println!("worker done:", worker.join().unwrapOr(0));
     */
     recv(): Any {
         return __rnx_sync_channel_recv(this.id);
@@ -381,9 +383,10 @@ class Channel {
 * ```
 */
 class Mutex {
-    /** Registry id shared across threads. Handles built from the same id name the same lock. */
+    /** Registry id shared across threads; handles built from the same id name the same lock. */
     let id: Int;
 
+    /** Build a handle for a registry id; prefer the class `byId` constructor. */
     init(id: Int) {
         this.id = id;
     }
@@ -430,6 +433,8 @@ class Mutex {
     *
     * Aborts the program when the lock is not held, so pair every `lock`
     * with exactly one `unlock`.
+    * @throws aborts with `rnx_mutex_unlock of unheld mutex N` when the
+    * lock is not held.
     *  @example
     *  import { Mutex } from "@std/sync";
     *
@@ -495,9 +500,10 @@ class Mutex {
 * ```
 */
 class RwLock {
-    /** Registry id shared across threads. Handles built from the same id name the same lock. */
+    /** Registry id shared across threads; handles built from the same id name the same lock. */
     let id: Int;
 
+    /** Build a handle for a registry id; prefer the class `byId` constructor. */
     init(id: Int) {
         this.id = id;
     }
@@ -542,6 +548,8 @@ class RwLock {
     *
     * Wakes a waiting writer once the last reader is out. Aborts the program
     * when no read access is held.
+    * @throws aborts with `rnx_rwlock_read_unlock of unheld rwlock N` when
+    * no read access is held.
     *  @example
     *  import { RwLock } from "@std/sync";
     *
@@ -576,6 +584,8 @@ class RwLock {
     * Release exclusive write access and wake everyone waiting on the lock.
     *
     * Aborts the program when write access is not held.
+    * @throws aborts with `rnx_rwlock_write_unlock of unheld rwlock N` when
+    * write access is not held.
     *  @example
     *  import { RwLock } from "@std/sync";
     *
@@ -657,9 +667,10 @@ class RwLock {
 * ```
 */
 class Condvar {
-    /** Registry id shared across threads. Handles built from the same id name the same condvar. */
+    /** Registry id shared across threads; handles built from the same id name the same condvar. */
     let id: Int;
 
+    /** Build a handle for a registry id; prefer the class `byId` constructor. */
     init(id: Int) {
         this.id = id;
     }
@@ -691,6 +702,8 @@ class Condvar {
     *
     * @param m mutex held by the caller. The call aborts the program when it
     * is not held.
+    * @throws aborts with `rnx_condvar_wait on unheld mutex N` when `m` is
+    * not held by the calling thread.
     * @example
     * import { Condvar, Mutex } from "@std/sync";
     *
@@ -715,6 +728,8 @@ class Condvar {
     * @param m mutex held by the caller. The call aborts the program when it
     * is not held.
     * @param millis maximum park time. A negative value is treated as 0.
+    * @throws aborts with `rnx_condvar_wait on unheld mutex N` when `m` is
+    * not held by the calling thread.
     * @returns true when woken by a notify, false on timeout.
     * @example
     * import { Condvar, Mutex } from "@std/sync";
@@ -768,9 +783,12 @@ class Condvar {
 }
 
 /**
-* Rendezvous gate: all count parties block in `wait` until the count-th
-* party arrives, then all are released and the gate resets for the next
-* generation. `wait` returns true for exactly one leader per generation.
+* Rendezvous gate where every party blocks until the last party arrives.
+*
+* All parties are then released together and the gate resets for the next
+* generation.
+*
+* `wait` returns true for exactly one leader per generation.
 * Construct with `byId(id, count)` where count must be greater than 0.
 *
 * Use it when threads have to reach the same point before any of them can
@@ -794,11 +812,12 @@ class Condvar {
 * ```
 */
 class Barrier {
-    /** Registry id shared across threads. Handles built from the same id name the same gate. */
+    /** Registry id shared across threads; handles built from the same id name the same gate. */
     let id: Int;
     /** Parties required to trip the gate. */
     let count: Int;
 
+    /** Build a handle for a registry id and party count; prefer `byId(id, count)`. */
     init(id: Int, count: Int) {
         this.id = id;
         this.count = count;
@@ -817,10 +836,9 @@ class Barrier {
     * @param count parties required to trip the gate, greater than 0. Every
     * handle for this id should pass the same number.
     * @returns handle to the barrier.
-    * A zero or negative count is a programmer error and stops the program
-    * with a fatal assertion naming the bad value; it is not catchable.
-    * Validate the count before calling when it comes from outside the
-    * program.
+    * @throws aborts with `Barrier parties must be greater than 0, got N`
+    * when count is zero or negative; it is not catchable. Validate the
+    * count before calling when it comes from outside the program.
     * @example
     * import { Barrier } from "@std/sync";
     *
@@ -844,6 +862,8 @@ class Barrier {
     *
     * @returns true for the single party whose arrival tripped the gate,
     * false for the others. Every party sees the same generation release.
+    * @throws aborts with `Barrier threshold must be greater than 0, got N`
+    * when this handle was built with a zero or negative count.
     * @example
     * import { Barrier } from "@std/sync";
     *
@@ -856,7 +876,9 @@ class Barrier {
 }
 
 /**
-* Owned handle to a spawned thread. `Thread.spawn` returns this nominal
+* Owned handle to a spawned thread.
+*
+* `Thread.spawn` returns this nominal
 * type so handles can live in collections such as `Array<Thread>`.
 * Handles created before this type existed (bare `Thread.spawn` without
 * importing `@std/sync`) still work as raw ids with the same `join()`.
@@ -884,13 +906,14 @@ class Barrier {
 * }
 * let workers: Array<Thread> = [];
 * workers.push(Thread.spawn(worker));
-* println!(workers[0].join().unwrap());
+* println!(workers[0].join().unwrapOr(0));
 * ```
 */
 class Thread {
     /** Native thread slot id. */
     let id: Int;
 
+    /** Build a handle for a registry id; prefer the class `byId` constructor. */
     init(id: Int) {
         this.id = id;
     }
@@ -934,7 +957,7 @@ class Thread {
     * }
     * let workers: Array<Thread> = [];
     * workers.push(Thread.spawn(worker));
-    * println!(workers[0].join().unwrap());
+    * println!(workers[0].join().unwrapOr(0));
     */
     join(): Result<Any, String> {
         let v = __rnx_thread_join_val(this.id);

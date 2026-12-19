@@ -7,15 +7,9 @@ order: 0
 
 # Env
 
-@std/env reads and writes the environment of the process itself. It covers
-the argument list the program was started with, the environment variables it
-inherited or set, the directory it is running in, and the call that ends it.
+@std/env reads and writes this process's arguments, variables, working directory, and exit status. Nothing here reads a `.env` file or caches to disk: values are what the process inherited, plus what `Env.set` writes.
 
-Nothing here reads a `.env` file and nothing is cached to disk. What you see
-is what the process inherited at start, plus whatever you write with
-`Env.set` after that.
-
-The package has two faces:
+Two faces:
 
 - `Env` is a class with static members. Call `Env.get`, `Env.set`,
   `Env.args`, `Env.cwd`, and `Env.exit` directly.
@@ -23,8 +17,6 @@ The package has two faces:
   version, `rnx.args` holds CLI arguments after the script path, `rnx.cwd()`
   reads the working directory, and `rnx.exit(code)` terminates. The stock
   prelude re-exports `RnxHost`, so no import is needed for `rnx`.
-
-A first program:
 
 ```rnx
 import { Env } from "@std/env";

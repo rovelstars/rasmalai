@@ -7,11 +7,14 @@ order: 30
 
 # Query strings
 
-Query strings repeat keys, mix encoded characters, and change while a
-program builds a request. `URLSearchParams` keeps the pairs in order, lets a
-name repeat, and re-encodes the result with form rules.
+`URLSearchParams` holds query pairs in order, lets a name repeat, and stores
+names and values decoded. Use it when a query is faulty text to edit rather
+than a string to concatenate.
 
-## Read parameters
+## Reading parameters
+
+`get()` returns the first value for a name or null, and `getAll()` returns
+every value, which is how a repeated key stays visible.
 
 ```rnx
 import { URLSearchParams } from "@std/web";
@@ -19,34 +22,46 @@ import { URLSearchParams } from "@std/web";
 let p = new URLSearchParams("?tag=a&tag=b&q=x+y");
 println!(p.size(), p.getAll("tag").join(","));
 println!(p.get("q") ?? "");
+```
 
+```text
+3 a,b
+x y
+```
+
+`x+y` reads back as `x y` because values are stored decoded. `has()` tests
+membership, `delete()` removes every entry for a name, `size()` counts
+entries, and `keys()`, `values()`, and `entries()` return copies in
+insertion order.
+
+## Editing parameters
+
+`set()` drops earlier entries for a name and appends one value; `append()`
+keeps them. `toString()` re-encodes with form rules and has no leading `?`,
+so add that yourself when writing a URL.
+
+```rnx
+import { URLSearchParams } from "@std/web";
+
+let p = new URLSearchParams("?tag=a&tag=b&q=x+y");
 p.set("page", "2");
 p.append("tag", "c");
 println!(p.toString());
 ```
 
 ```text
-3 a,b
-x y
 tag=a&tag=b&q=x+y&page=2&tag=c
 ```
 
-`get()` returns the first value for a name, or null. `getAll()` returns every
-value, which is how a repeated key stays visible. `set()` drops the earlier
-entries for that name and appends one value; `append()` keeps them. Names and
-values are stored decoded, so `x+y` reads back as `x y`, and `toString()`
-encodes the space as `+` again. The output has no leading `?`; add that
-yourself when writing a URL.
+`sort()` orders by name and keeps duplicate names in the order they were
+added.
 
-`has()` tests membership, `delete()` removes every entry for a name,
-`size()` counts entries, and `keys()`, `values()`, and `entries()` return
-copies in insertion order. `sort()` orders by name and keeps duplicate names
-in the order they were added.
+## Building from a map
 
-## Build a query from a map
-
-`URLSearchParams.fromMap()` copies a `Map` in its own order. Values are taken
+`URLSearchParams.fromMap()` copies a `Map` in its own order, taking values
 as decoded text, so a value containing `%` is not decoded a second time.
+`URL.searchParams()` returns a snapshot of a URL's query, not a live view:
+change the snapshot, then write it back with `setSearch()`.
 
 ```rnx
 import { URL, URLSearchParams } from "@std/web";
@@ -66,14 +81,12 @@ println!(u.href());
 https://example.com/search?q=rasmalai&page=2
 ```
 
-`URL.searchParams()` returns a snapshot of a URL's query, not a live view.
-Change the snapshot, then write it back with `setSearch()`.
+## Encoding text
 
-## Encode and decode text
-
-`encodeComponent()` and `decodeComponent()` are the primitives underneath the
-parameter table. Pass `form: true` for query-string rules, where a space
-becomes `+`; pass `false` for URL rules, where it becomes `%20`.
+`encodeComponent()` and `decodeComponent()` are the primitives under the
+table. Pass `form: true` for query-string rules (space becomes `+`) and
+`false` for URL rules (space becomes `%20`). Decoding never throws: a
+malformed escape is copied through as a literal percent sign.
 
 ```rnx
 import { encodeComponent, decodeComponent } from "@std/web";
@@ -92,6 +105,3 @@ a+b%26c%3Dd
 a b
 a%2Gb
 ```
-
-Decoding never throws. A malformed escape is copied through as a literal
-percent sign and the rest of the text is decoded normally.

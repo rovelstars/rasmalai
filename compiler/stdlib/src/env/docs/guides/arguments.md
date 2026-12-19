@@ -27,13 +27,7 @@ while i < args.len() {
 }
 ```
 
-Run it with two values:
-
-```sh
-rnx run args.rnx -- alpha beta
-```
-
-The output is:
+Pass arguments after `--`:
 
 ```text
 argument 1 is alpha

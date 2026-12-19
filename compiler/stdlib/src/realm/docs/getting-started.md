@@ -7,15 +7,11 @@ order: 10
 
 # Getting started with @std/realm
 
-The module ships inside the compiler, so there is nothing to install. Import what you need:
+A `Realm` owns the registrations made while one instance of a plugin or driver is live. `unload` runs the registered teardown steps in reverse registration order, newest first, so each step can rely on everything registered before it still being in place.
 
-```rnx
-import { Emitter, Realm, Subscription } from "@std/realm";
-```
+## The unload sequence
 
-## Copy this
-
-Save it as `src/main.rnx` in a project, or paste it into the playground:
+Register teardown with `onUnload`, and emitters to clear at unload with `trackEmitter`. The realm is marked inactive before the first step runs:
 
 ```rnx
 import { Emitter, Realm } from "@std/realm";
@@ -33,17 +29,27 @@ fn Main(): Int {
 }
 ```
 
-That prints `click save`, then `realm closed`, then `0 false`. The click handler runs while the realm is live. At unload, steps run newest first: the closing message prints, then the tracked emitter is cleared, which disposes its listener subscriptions. After that the count is 0 and the realm reports inactive.
+This prints `click save`, then `realm closed`, then `0 false`. At unload the closing message runs first (newest step), then the tracked emitter is cleared, which disposes its listener subscriptions.
 
-## What to know first
+## `Subscription`
 
-`onUnload` returns a `Subscription`. Disposing it before unload cancels that one step and leaves the others in place. Disposing any subscription more than once is harmless: the cleanup runs on the first call only.
+`onUnload` returns a `Subscription`. Disposing it before unload cancels that one step and leaves the others in place; disposing twice does nothing, because the cleanup runs on the first call only:
 
-`once` removes its handler before the handler runs. A handler that emits on its own emitter does not call itself again. `emit` works from a snapshot, so handlers added or disposed during an emit take effect from the next emit.
+```rnx
+import { Realm } from "@std/realm";
 
-A throwing handler or unload step does not block the rest. The remaining handlers or steps still run, then the first error met is thrown. Errors here are the usual string messages: `throw` raises a string and a catch binds it.
+let realm = Realm.create();
+let sub = realm.onUnload((): Void => println!("step ran"));
+sub.dispose();
+realm.unload();
+println!(realm.isActive());
+```
 
-To swap an instance without a gap, build the new realm before unloading the old one:
+The step never prints (only `false`, the `isActive` result, appears): it was cancelled. A throwing step or handler does not block the rest either; every step runs, then the first error is thrown.
+
+## `Realm.replace`
+
+Swap an instance with no gap by building the new realm before unloading the old one. If `makeNew` throws, the old realm stays active and untouched:
 
 ```rnx
 import { Realm } from "@std/realm";
@@ -53,78 +59,23 @@ let fresh = Realm.replace(old, (): Realm => Realm.create());
 println!(old.isActive(), fresh.isActive());
 ```
 
-That prints `false true`: the replacement was created first, then the old realm unloaded.
+This prints `false true`.
 
----
-# Getting started with @std/realm
+## Containers
 
-The module ships inside the compiler, so there is nothing to install. Import what you need:
-
-```rnx
-import { ContainerWriter, ContainerReader, SeamRegistry, verifySha256 } from "@std/realm";
-import { ByteBuffer } from "@std/bytes";
-```
-
-## Copy this
-
-Save it as `src/main.rnx` in a project, or paste it into the playground:
+`ContainerWriter` builds a sectioned byte container and `ContainerReader` reads it back. The magic is your project's format name and must be exactly 4 ASCII characters; `create` throws `container magic must be exactly 4 ASCII characters` on anything else. Section kinds start at 1, and kind 0 is reserved for named sections:
 
 ```rnx
-import { ContainerWriter, ContainerReader, SeamRegistry, verifySha256 } from "@std/realm";
+import { ContainerWriter, ContainerReader } from "@std/realm";
 import { ByteBuffer } from "@std/bytes";
 
-fn Main(): Int {
-    let w = ContainerWriter.create("DMOD");
-    w.addSection(1, ByteBuffer.fromString("text payload"));
-    w.addNamedSection("meta", ByteBuffer.fromString("v1"));
-    let bytes = w.build();
-
-    let opened = ContainerReader.open(bytes);
-    if opened.isOk() {
-        let r = opened.unwrap();
-        println!(r.magic(), r.formatVersion(), r.sectionCount());
-        println!(r.section(1)?.length(), r.namedSection("meta")?.length());
-        println!(r.kinds().join(","), r.hasKind(1), r.hasKind(0));
-        println!(r.section(9) == null, r.namedSection("gone") == null);
-    }
-
-    let reg = new SeamRegistry();
-    reg.register("codec", "1.4.0", "codec-1.4");
-    reg.register("codec", "2.1.0", "codec-2.1");
-    reg.register("codec", "2.0.0", "codec-2.0");
-    println!(reg.resolve("codec", "^2.0.0") as String);
-    println!(reg.resolve("codec", "1") as String);
-    println!(reg.resolve("codec", "2.9.0"));
-    println!(reg.versions("codec").join(","));
-
-    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    println!(verifySha256(ByteBuffer.fromString("abc"), digest));
-    println!(verifySha256(ByteBuffer.fromString("abc"), "0000"));
-    return 0;
-}
+let w = ContainerWriter.create("DMOD");
+w.addSection(1, ByteBuffer.fromString("text payload"));
+w.addNamedSection("meta", ByteBuffer.fromString("v1"));
+let opened = ContainerReader.open(w.build()).unwrap();
+println!(opened.magic(), opened.sectionCount());
+println!(opened.section(1)?.length(), opened.namedSection("meta")?.length());
+println!(opened.section(9) == null, opened.kinds().join(","));
 ```
 
-That prints:
-
-```text
-DMOD 1 2
-12 2
-1,0 true true
-true true
-codec-2.1
-codec-1.4
-null
-1.4.0,2.0.0,2.1.0
-true
-false
-```
-
-## What to know first
-
-The magic is your project's choice and must be exactly 4 ASCII characters. `ContainerWriter.create` throws on anything else. Section kinds start at 1; kind 0 is written by `addNamedSection` and read back with `namedSection(name)`, never with `section(0)`.
-
-`ContainerReader.open` returns a `Result`, not a throwing function. Check `isOk()` before `unwrap()`, or print the `Err` message for truncated and corrupt buffers. Expected failures to look for are a header under 12 bytes, a section whose payload runs past the end of the buffer, a named section whose name length runs past its payload, and extra bytes after the last section. The reader reports the stored magic and format version without judging them, so compare `magic()` against your own format name in the loader.
-
-For the registry, resolution always takes the highest satisfying version, so registration order does not matter. A range with no match resolves to `null`. `parseVersion` returns -1 on malformed text such as `"a.b"` or `"1.1000.0"`; use `versionSatisfies` when malformed input should simply not match.
-
-`verifySha256` answers `true` or `false` and never throws, including for a digest of the wrong length or with non-hex characters. Upper-case hex is accepted.
+This prints `DMOD 2`, then `12 2`, then `true 1,0`. `open` returns a `Result` and never traps on corrupt input: a truncated buffer comes back as `Err` naming the entry and offset. Read named sections with `namedSection(name)`, never `section(0)`, which always returns `null`.

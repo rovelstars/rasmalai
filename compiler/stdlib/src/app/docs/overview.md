@@ -7,22 +7,23 @@ order: 0
 
 # @std/app
 
-`lib.rnx` keeps the public API of `@std/app`. All seven native text functions
-now use generated parley 0.12 wrappers, and `parley_cabi` is no longer a
-dependency. The package entry is `lib.rnx`; `src/main.rnx` is the release demo
-entry.
+`@std/app` is the native app framework for `@std/ui` views: `lib.rnx` keeps its public API, and `src/main.rnx` is the release demo entry. Reach for it when a view has to run as a window, be drawn to pixels, or be driven headless through the same handlers input uses.
 
+## Launch, frame, drive
+
+`App.launchView` builds the app, `frame()` encodes one display list, and `Driver` reads and presses the same tree with no compositor. `show()` opens the host window instead; it needs a display and a compiled backend, so treat it as the host-only entry point:
+
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
-import { App, measureText } from "@std/app"
+import { App, Driver } from "@std/app"
 import { Page, Text } from "@std/ui"
 
-fn Main(): Int {
-    println!("width:", measureText("Hello", 16.0))
-    let app = App.launchView("Hello", 320, 240, () => Page(title: "Hello") {
-        Text("Hello from @std/app")
-    })
-    return app.show()
-}
+let app = App.launchView("Hello", 320, 240, () => Page(title: "Hello") {
+    Text("Hello from @std/app")
+})
+let driver = Driver.on(app)
+driver.frame()
+println!(driver.exists("text", "Hello from @std/app"), app.frame().records() > 0)
 ```
 
 ## What uses generated wrappers

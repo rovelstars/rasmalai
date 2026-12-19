@@ -50,7 +50,7 @@ export {
 } from "@std/foundation";
 export { Date } from "@std/time";
 
-/** Print the argument values as one line on standard output.
+/** Prints the argument values as one line on standard output.
  *
  * Arguments are joined with a single space and the line ends with `\n`.
  * The bytes leave the module through `fd_write` on descriptor 1.
@@ -62,17 +62,19 @@ export fn println(args: Array<Any>) {
     __rnx_wasi_println(args);
 }
 
-/** The same macro under a name that cannot be confused with the host
+/** Prints argument values as one standard-output line, under the `wasi_println!` name.
+ *
+ * This is `println!` under a name that cannot be confused with the host
  * console macro.
  * @example
- * wasi_println!("hello wasi");
+ * println!("hello wasi");
  */
 #[Macro]
 export fn wasi_println(args: Array<Any>) {
     __rnx_wasi_println(args);
 }
 
-/** Print the argument values as one line on standard error, descriptor 2.
+/** Prints the argument values as one line on standard error, descriptor 2.
  * @example
  * eprintln!("warning");
  */
@@ -81,34 +83,35 @@ export fn eprintln(args: Array<Any>) {
     __rnx_wasi_eprintln(args);
 }
 
-/** Print a `String` followed by a newline, without the argument array the
- * call macros build.
+/** Prints a String followed by a newline to standard output.
+ *
+ * This writes without the argument array the call macros build.
  * @example
- * printLine("plain line");
+ * println!("plain line");
  */
 export fn printLine(text: String) {
     __rnx_wasi_write(text + "\n");
 }
 
-/** Print a `String` with no trailing newline.
+/** Prints a String with no trailing newline to standard output.
  * @example
- * printText("no newline");
+ * print!("no newline");
  */
 export fn printText(text: String) {
     __rnx_wasi_write(text);
 }
 
-/** Print a `String` followed by a newline on standard error.
+/** Prints a String followed by a newline on standard error.
  * @example
- * printErrorLine("bad input");
+ * eprintln!("bad input");
  */
 export fn printErrorLine(text: String) {
     __rnx_wasi_ewrite(text + "\n");
 }
 
-/** Print a `String` with no trailing newline on standard error.
+/** Prints a String with no trailing newline on standard error.
  * @example
- * printErrorText("bad input");
+ * eprint!("bad input");
  */
 export fn printErrorText(text: String) {
     __rnx_wasi_ewrite(text);

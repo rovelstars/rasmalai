@@ -49,7 +49,7 @@ The lines print `true`, `true`, `true`, `2`, `rasmalai-compiler`, `a+b+c`, `abab
 
 `toUpperCase` and `toLowerCase` change only ASCII `a` to `z` and `A` to `Z`. Accented letters pass through untouched, so `"héllo".toUpperCase()` gives `"HéLLO"`.
 
-## A real case
+## Normalizing a path
 
 ```rnx
 fn normalizePath(path: String): String {

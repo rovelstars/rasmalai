@@ -7,11 +7,7 @@ order: 0
 
 # @std/uefi
 
-`@std/uefi` is the prelude and console surface for `x86_64-unknown-uefi`.
-A firmware application starts with no operating system underneath it. There
-is no stdout file descriptor, no `@std/io`, and no `@std/fs`. The firmware
-hands the image a system table, and text reaches the user through that
-table's console protocol.
+`@std/uefi` is the prelude and console surface for `x86_64-unknown-uefi`. There is no stdout, no `@std/io`, and no `@std/fs`: text reaches the user through the firmware's console protocol and mirrors to the serial port.
 
 ```rnx
 fn Main(): Int {
@@ -25,9 +21,9 @@ fn Main(): Int {
 catalog (`Int`, `String`, `Array`, `Map`, and the rest) and `Date` from
 `@std/time`.
 
-## What is inside
+## Console surface
 
-The console surface is two call macros and two plain functions:
+Two call macros and two plain functions:
 
 - `println!` renders its arguments as one line on ConOut and on COM1.
 - `uefi_println!` is the same macro under a name that cannot be confused with

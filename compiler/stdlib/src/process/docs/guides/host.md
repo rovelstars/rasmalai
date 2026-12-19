@@ -7,15 +7,11 @@ order: 20
 
 # Host process
 
-`Process` also exposes the state of the program that is already running.
-These calls do not start a child. Use them to read configuration, report
-identity, move the working directory, or finish with a chosen status.
+`Process` exposes the state of the program already running: its arguments, environment, working directory, pid, and exit. None of these calls starts a child.
 
 ## Arguments and environment
 
-`Process.args()` returns the full argument list with the program path at
-index 0. `Process.env` reads one variable and reports `null` when the name
-is unset, which is the difference from `Env.get` in @std/env.
+`Process.args()` returns the full argument list with the program path at index 0. `Process.env(key)` reads one variable and returns `null` when unset (unlike `Env.get` in `@std/env`, which answers with an empty string):
 
 ```rnx
 import { Process } from "@std/process";
@@ -26,14 +22,9 @@ println!(Process.pid() > 0);
 println!(Process.cwd().length() > 0);
 ```
 
-This prints `on`, `true`, and `true`. `setEnv` changes this process
-immediately. A child started later does not inherit the value, because
-children start from a cleared environment.
+This prints `on`, `true`, and `true`. `setEnv` changes this process immediately, but a child started later does not inherit the value, because children start from a cleared environment.
 
-`Process.allEnv()` returns a fresh `Map<String, String>` snapshot. Editing
-the map does not touch the real environment; use `setEnv` for that. Entries
-whose names contain `=` are skipped, since they cannot be split
-unambiguously.
+`Process.allEnv()` returns a fresh `Map<String, String>` snapshot; editing the map does not touch the real environment, so use `setEnv` for that. Entries whose names contain `=` are skipped, since they cannot be split unambiguously:
 
 ```rnx
 import { Process } from "@std/process";
@@ -42,12 +33,11 @@ Process.setEnv("COUNTED", "1");
 println!(Process.allEnv().get("COUNTED"));
 ```
 
-`removeEnv` unsets a name. Removing a name that was never set does nothing.
+This prints `1`. `removeEnv` unsets a name, and removing a name that was never set does nothing.
 
 ## Working directory
 
-`Process.cwd()` returns the absolute working directory. `Process.chdir`
-changes it and returns a boolean instead of failing the run:
+`Process.cwd()` returns the absolute working directory. `Process.chdir` changes it and returns a boolean instead of failing the run:
 
 ```rnx
 import { Process } from "@std/process";
@@ -57,17 +47,11 @@ println!(Process.chdir("/tmp"));
 println!(Process.chdir(before));
 ```
 
-Both calls print `true` on a machine where `/tmp` exists and is readable.
-A missing or unreadable directory returns false and leaves the process
-where it was. Relative paths resolve against the current directory.
+Both calls print `true` on a machine where `/tmp` exists and is readable. A missing or unreadable directory returns false and leaves the process where it was; relative paths resolve against the current directory.
 
-## Identity and exit
+## `pid` and `exit`
 
-`Process.pid()` returns the host process id, always positive. It is the id
-of the running program, not of any child.
-
-`Process.exit(code)` terminates immediately. Deferred blocks do not run, and
-nothing after the call executes. The default code is 0.
+`Process.pid()` returns the running program's own id, always positive, never a child's. `Process.exit(code)` terminates immediately with the given status (default 0): deferred blocks do not run and nothing after the call executes:
 
 ```rnx
 import { Process } from "@std/process";
@@ -77,10 +61,4 @@ Process.exit(0);
 println!("never printed");
 ```
 
-This prints `closing down` and leaves the process with status 0.
-
-## Related API
-
-`Process.args`, `Process.env`, `Process.setEnv`, `Process.removeEnv`,
-`Process.allEnv`, `Process.cwd`, `Process.chdir`, `Process.pid`, and
-`Process.exit`. The [overview](../overview) lists the child-process side.
+This prints `closing down` and leaves with status 0.

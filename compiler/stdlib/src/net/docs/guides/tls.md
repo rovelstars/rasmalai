@@ -7,15 +7,17 @@ order: 30
 
 # TLS sessions
 
-A plain TCP socket carries bytes anyone on the path can read. A TLS session
-adds a handshake, certificate verification, and encryption. `TlsStream` owns
-that state over an already connected `TcpStream`.
+`TlsStream` upgrades a connected `TcpStream` to TLS: handshake, certificate
+verification, then encrypted reads and writes. The socket handle moves into
+the session, so the original stream is dead afterwards, whether the
+handshake succeeded or failed.
 
-## Upgrade a connected socket
+## Upgrading a stream
 
-`TlsStream.connect()` takes over the TCP socket. The handle moves into the
-session, so the original stream must not be used again, not even to close it.
-The domain argument is the name the certificate has to match.
+`TlsStream.connect(stream, domain)` takes over the TCP socket. `domain` is
+the name the certificate has to match, and it is also sent as SNI when it is
+a DNS name. An IP literal is not sent as SNI, so a server presenting a
+certificate for an IP address needs a matching IP subject alternative name.
 
 ```rnx
 import { TcpStream, TlsStream } from "@std/net";
@@ -30,24 +32,25 @@ tls.close();
 true
 ```
 
-A DNS name is sent as SNI as well as checked against the certificate. An IP
-literal is not sent as SNI, and a server presenting a certificate for an IP
-address needs a matching IP subject alternative name.
+This example needs a reachable TLS server for that name. The handshake parks
+the calling thread until it finishes, with no timeout.
 
-The handshake runs in the reactor and parks the calling thread until it
-finishes. Read and write then behave like they do on a plain stream: one
-reader and one writer, the same 1 to 65536 byte read cap, and the same
-byte-at-a-time write path. `read()` returns plaintext with record boundaries
-and padding removed.
+## Reading and writing
 
-## Test against a local certificate
+`read()` returns plaintext with record boundaries and padding removed, up to
+the same 1 to 65536 byte cap as a plain stream. `write()` encrypts each byte
+in turn. One reader and one writer per session, as on `TcpStream`.
+
+## A local test server
 
 Certificates are verified against the Mozilla root set that ships with the
-runtime. There is no way to skip verification or add a private authority from
-Rasmalai code. For a local server with a self-signed certificate, point
-`RNX_TEST_TLS_CA_DER` at a DER-encoded CA file. That replaces the root set
-with the single certificate.
+runtime, and there is no way to skip that check or add a private authority
+from Rasmalai code. Pointing `RNX_TEST_TLS_CA_DER` at a DER-encoded CA file
+replaces the root set with that one certificate, which is how a test reaches
+a local server with a self-signed certificate. This example needs such a
+server on `localhost:8443` presenting a certificate for `localhost`.
 
+<!-- rnx-example: host-example: needs a local TLS server on localhost:8443 -->
 ```rnx
 import { TcpStream, TlsStream } from "@std/net";
 
@@ -58,8 +61,8 @@ println!(reply.length() > 0);
 tls.close();
 ```
 
-Run it with the variable set before the process starts, because the root
-store is built once per process and the first TLS call fixes it:
+Set the variable before the process starts, because the root store is built
+once per process and the first TLS call fixes it:
 
 ```sh
 RNX_TEST_TLS_CA_DER=/path/to/ca.der rnx run main.rnx
@@ -68,10 +71,9 @@ RNX_TEST_TLS_CA_DER=/path/to/ca.der rnx run main.rnx
 Client certificates are not supported. A handshake that cannot verify the
 server rejects before the request is written.
 
-## Close behaviour
+## Closing
 
-`close()` queues a `close_notify` alert, closes the socket, and releases the
-handle. The socket is dropped without a final flush, so the peer may never
-receive the alert. Treat a clean shutdown as best effort. Parked operations
-on the session reject, later ones reject as well, and closing twice does
-nothing.
+`close()` queues a `close_notify` alert, then drops the socket without a
+final flush, so a peer may never receive the alert. Treat a clean shutdown
+as best effort. Parked operations reject, later ones reject as well, and
+closing twice does nothing.

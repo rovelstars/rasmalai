@@ -7,11 +7,11 @@ order: 40
 
 # Channels
 
-A shared counter is enough for a number. When one thread produces work and
-another consumes it, you need an order and a place to wait. `Channel` is an
-unbounded first-in-first-out queue shared through a registry id.
+`Channel` is an unbounded first-in-first-out queue shared through a registry id, for when one thread produces work and another consumes it in order.
 
-## Send and receive
+## `send`, `recv`, and `tryRecv`
+
+`send` never blocks, whatever the queue length. `recv` parks while the queue is empty. `tryRecv` is the polling form and returns `-1` when nothing is queued, so it suits integer messages; use `recv` for strings, objects, and arrays:
 
 ```rnx
 import { Channel } from "@std/sync";
@@ -25,19 +25,11 @@ println!("next:", jobs.recv());
 println!("empty:", jobs.tryRecv());
 ```
 
-This prints `queued: 2`, `took: 7`, `next: 8`, and `empty: -1`. Values come
-out in the order they went in.
+This prints `queued: 2`, `took: 7`, `next: 8`, and `empty: -1`. Values come out in the order they went in. The `len()` count is advisory: another thread may enqueue or dequeue right after the read.
 
-`send` never blocks, whatever the queue length. `recv` parks the calling
-thread while the queue is empty and returns the next value. `tryRecv` is the
-polling version: it returns `-1` when nothing is queued. Because `tryRecv`
-returns an `Int`, use it for integer messages and `recv` for strings,
-objects, and arrays.
+## Sending heap values across threads
 
-## Hand a value to a worker
-
-`send` takes an `Any`, and `recv` hands the value back as an `Any`. Narrow
-the result before you use it:
+`send` takes an `Any` and `recv` hands it back as an `Any`; narrow the result with an `is` check before using it. Heap payloads are retained for the receiver, so a string sent across threads stays valid:
 
 ```rnx
 import { Channel, Thread } from "@std/sync";
@@ -58,29 +50,8 @@ let result = worker.join();
 println!("worker:", result.unwrapOr(0));
 ```
 
-This prints `message: payload` and `worker: 1`. Heap values such as strings
-are retained for the receiver and released when the receiver drops them, so
-a value sent across threads stays valid.
+This prints `message: payload`, then `worker: 1`. Start the worker before receiving: a `recv` with nothing queued parks until a send arrives, and a worker that never sends leaves it parked.
 
-Start the worker before the receive. If the parent calls `recv` first and no
-value is queued, it parks until the worker sends one. That is usually what
-you want, but a worker that never sends leaves the parent blocked.
+## `close` and backpressure
 
-## Growth and close
-
-The queue grows to fit whatever is written to it. A fast producer can
-outrun a slow consumer and use memory until the queue is drained. Size the
-work or add backpressure when the producer can run far ahead.
-
-`close` releases whatever is queued and leaves the id registered. A later
-`send` on the same handle works again. It does not wake a thread parked in
-`recv`, so treat it as a way to free buffered values, not as a shutdown
-signal. A blocked consumer needs a `send` from somewhere else, or a
-`Condvar` with a timeout from [Locks and condition variables](locks).
-
-## Related API
-
-`Channel.byId` opens the queue, `send` enqueues, `recv` blocks for the next
-value, `tryRecv` polls, `len` reports the queued count, and `close` releases
-the buffer. The count is advisory: another thread may enqueue or dequeue
-right after the read.
+`close` releases whatever is queued and leaves the id registered, so a later `send` on the same handle works again. It does not wake a thread parked in `recv`, so treat it as freeing buffered values, not as a shutdown signal. The queue also grows without bound, so a fast producer can use memory until drained: size the work or add backpressure when the producer can run far ahead.

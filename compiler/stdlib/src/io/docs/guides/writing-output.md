@@ -7,7 +7,7 @@ order: 20
 
 # Writing output
 
-A program has three output paths, and they are not interchangeable. Normal results go to stdout, diagnostics go to stderr, and terminal control sequences need exact bytes with no newline added. `@std/io` gives each one a separate call.
+Normal results go to stdout, diagnostics to stderr, and terminal control sequences need exact bytes with no newline added. `@std/io` gives each path its own call.
 
 ```rnx
 import io from "@std/io";
@@ -52,7 +52,7 @@ That prints `Point{x: 1, y: 2}` and `[Point{x: 1, y: 2}, Point{x: 3, y: 4}]`. On
 
 `io.colorProfile()` returns a `ColorLevel`: `TrueColor`, `Ansi256`, `Ansi16`, or `Ascii`. The check order is: a non-empty `NO_COLOR` forces `Ascii`; `COLORTERM` of `truecolor` or `24bit` gives `TrueColor` on a terminal and `Ansi16` otherwise; `TERM` containing `256color` gives `Ansi256` on a terminal and `Ansi16` otherwise; `TERM` empty or `dumb` gives `Ascii`; any other terminal gives `Ansi16`; everything else gives `Ascii`.
 
-A non-terminal stdout caps the result at `Ansi16`. `io.write` and the print macros emit no escape sequences for `Ascii`. Set `NO_COLOR` to any non-empty value to force plain output; an empty value reads the same as unset because `Env.get` cannot tell the two apart.
+A non-terminal stdout caps the result at `Ansi16`, and `Ascii` emits no escapes at all. Pitfall: `NO_COLOR` set to an empty value reads the same as unset, because `Env.get` cannot tell the two apart.
 
 ```rnx
 import io, { ColorLevel } from "@std/io";

@@ -7,24 +7,39 @@ order: 10
 
 # Getting started with @std/net
 
-No install step: the module ships inside the compiler. Import the socket
-types you need:
+`@std/net` is the socket layer: `TcpListener` waits for a peer and
+`TcpStream` reads and writes bytes on the connection. Reach for it when you
+open a TCP connection yourself; for HTTP, use `@std/web`'s `fetch()`.
+
+## Listening
+
+`TcpListener.bind(host, port)` binds synchronously and throws on failure;
+the exact failure is in its documentation. Port `0` asks the OS for a free
+port, and `port()` reads it back.
 
 ```rnx
-import { TcpListener, TcpStream } from "@std/net";
+import { TcpListener } from "@std/net";
+
+let listener = TcpListener.bind("127.0.0.1", 0);
+println!(listener.port() > 0);
+listener.close();
 ```
 
-## Copy this
+```text
+true
+```
 
-The program opens a listener on an ephemeral port, connects a client to it,
-accepts the connection on the server side, and sends two bytes:
+## Connecting and accepting
+
+`TcpStream.connect(host, port)` opens the client end and `listener.accept()`
+returns the server end. `write()` resolves with the byte count sent, and
+`read(n)` resolves with whatever arrived, up to `n` bytes, as an array of
+byte values.
 
 ```rnx
 import { TcpListener, TcpStream } from "@std/net";
 
 let listener = TcpListener.bind("127.0.0.1", 0);
-println!(listener.port() > 0);
-
 let client: TcpStream = await TcpStream.connect("127.0.0.1", listener.port());
 let server: TcpStream = await listener.accept();
 
@@ -36,23 +51,14 @@ server.close();
 listener.close();
 ```
 
-Save it as `main.rnx` in a project and run `rnx run main.rnx`. It prints:
-
 ```text
-true
 2
 [104, 105]
 ```
 
-Port `0` asks the OS for a free port, and `port()` reads it back. `write()`
-returns the number of bytes sent. `read(2)` returns whatever is available, up
-to two bytes, so the result is an array. Close every socket when you are done
-with it.
+Run a snippet with `rnx run main.rnx`. Both ends run in one process here; a
+real client and server use the same calls across a network. Close every
+socket when you are done with it.
 
-The two ends run in one process here. A real client or server uses the same
-calls, with the peer on another machine or in another program.
-
-## Keep going
-
-Read [TCP sockets](guides/tcp) next for the read loop, framing, and the rules
-that apply when one thread waits on another.
+The [TCP sockets](guides/tcp) guide covers the read loop, framing, and what
+happens while a thread waits.

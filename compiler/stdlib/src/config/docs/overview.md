@@ -7,17 +7,11 @@ order: 0
 
 # The @std/config package
 
-`@std/config` reads and writes the same document format the toolchain uses
-for `Project.config` and `Project.deplock`. That format is the sandboxed
-subset of rnx: `const` bindings plus one `export default` object, over
-strings, integers, booleans, objects, and arrays. It is data, not code.
-Both files use one shape, so the parser handles either.
+`@std/config` reads and writes the `.config` document format used by `Project.config` and `Project.deplock`: `const` bindings plus one `export default` object over strings, integers, booleans, objects, and arrays. It is data, not code, and the parser never touches the filesystem; read text with `@std/fs` and hand it in.
 
-The package is pure. It takes text and returns values, or takes values and
-returns text. Reading the file belongs to `@std/fs`, and writing it back is
-the same call in reverse. Keep those two concerns apart and the parser
-works anywhere: a test with no files, a sandboxed target, or a build step
-that assembles configuration before a filesystem exists.
+## Parsing
+
+`Config.parse(text)` evaluates a document against the host target and returns the root object. Nothing in the document runs.
 
 ```rnx
 import { Config } from "@std/config"
@@ -29,13 +23,9 @@ println!(doc.object("app")?.text("name"), doc.object("app")?.number("port"))
 
 That prints `demo 8080`.
 
-## The value model
+## Values
 
-Objects decode to `ConfigObject`, arrays to `ConfigList`, and scalars stay
-`String`, `Int`, and `Bool`. Both containers keep document order, so
-`keys()` and iteration follow the order the file wrote, not a hash order.
-
-Read a field with the typed accessors instead of casting:
+Objects decode to `ConfigObject`, arrays to `ConfigList`, and scalars stay `String`, `Int`, and `Bool`. Both containers keep document order. The typed accessors return `null` for a missing field or a type mismatch; `get` returns the raw value, and `set`/`remove`/`push` mutate in place.
 
 ```rnx
 import { Config } from "@std/config"
@@ -45,16 +35,9 @@ let ports = doc.list("ports")
 println!(ports?.number(0), doc.flag("debug"))
 ```
 
-`text`, `number`, `flag`, `object`, and `list` return `null` when the field
-is missing or holds a different type. Plain `get` returns the raw value.
-`set`, `remove`, `push`, and `len` change the parsed value in place.
+## Branching on `target`
 
-## target
-
-Manifests may branch on the build target. `Config.parse` evaluates
-`target.os`, `target.arch`, and `target.env` against the host.
-`Config.parseWith` takes the three strings explicitly, which is what
-reproducible tooling should use:
+Documents may read `target.os`, `target.arch`, and `target.env`. `parse` fills them from the host; `parseWith(text, os, arch, env)` takes them explicitly, which is what reproducible tooling should use.
 
 ```rnx
 import { Config } from "@std/config"
@@ -66,27 +49,6 @@ println!(doc.text("native"))
 
 That prints `zlibstatic`.
 
-## Writing
+## Writing and errors
 
-`Config.stringify` renders a canonical document. Constants, spreads,
-ternaries, and `switch` are resolved, keys keep their order, and values use
-four-space indentation:
-
-```rnx
-import { Config } from "@std/config"
-
-let doc = Config.parse("export default \{ name: \"demo\", tags: [\"a\", \"b\"] }")
-println!(Config.stringify(doc))
-```
-
-The output parses back to an equal document, so a read-modify-write cycle
-does not drift.
-
-## Errors
-
-`Config.parse` is declared `throws` and raises the parse message when the
-document is invalid; unhandled at the entry it stops the program. Catch it at
-a boundary, or use `Config.tryParse`, which returns a
-`Result<ConfigObject, String>` with the line and column in the error. Both
-reject every construct outside the subset: function calls, closures, imports,
-`let`, loops, float literals, string interpolation, and indexing.
+`Config.stringify(root)` renders a canonical document (resolved values, four-space indent, keys in order) that parses back to an equal value. Invalid documents make `parse`/`parseWith` throw `config parse error at line <line>, column <column>: <message>` (see `@throws` on `Config`); `tryParse` returns that message as an `Err` value instead.

@@ -64,14 +64,20 @@ export {
     error
 } from "@std/log";
 
-/** Standard input, output, and error streams. Catalog stub: the frontend
- * lowers `IO.print` and friends to the runtime, so the class has no
- * members here. */
+/** Standard stream handle for input, output, and error.
+ *
+ * Catalog stub: the frontend lowers `IO.print` and friends to the
+ * runtime, so the class has no members here. */
 pub class IO {}
 
-/** OS thread handle. Catalog stub: `Thread.spawn` is compiler-lowered. */
+/** Handle for a spawned OS thread.
+ *
+ * Catalog stub: `Thread.spawn` is compiler-lowered, so the class has
+ * no members here. */
 pub class Thread {}
 
-/** Bounded worker pool. Catalog stub: `ThreadPool.new` and friends are
- * compiler-lowered. */
+/** Bounded pool of worker threads.
+ *
+ * Catalog stub: `ThreadPool.new` and friends are compiler-lowered, so
+ * the class has no members here. */
 pub class ThreadPool {}

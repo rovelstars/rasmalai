@@ -101,8 +101,10 @@ the parameter as `(c: Canvas)` so the method calls resolve in a native build.
 The value API does not cover every control. Tabs, menu bars, dialogs, popovers,
 and virtual lists live on the builder, and a tooltip is a node method.
 `App.launch` takes a `fn(Build): Node`, and builder nodes use the same layout
-and paint code:
+and paint code. Host-only: this block needs `@std/app` with the native wrapper
+libraries and a window, so it does not run headless:
 
+<!-- rnx-example: host-example: needs @std/app native hosting -->
 ```rnx
 import { App } from "@std/app"
 import { Build, Node } from "@std/ui"

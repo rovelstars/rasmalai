@@ -1,15 +1,15 @@
 ---
 title: "Getting started with @std/prelude"
-description: "Use the ambient names with no import and run a first program."
+description: "The ambient names in scope with no import: foundation catalog, macros, and catalog stubs."
 section: Getting started
 order: 10
 ---
 
 # Getting started with @std/prelude
 
-There is no install step and no import line. The prelude is already in scope in every file. `println!`, `Array`, `String`, `Result`, `Promise`, and the rest of the catalog are available as soon as a program starts.
+The prelude is the set of names already in scope in every file, with no import. It re-exports the foundation catalog (`Int`, `Float`, `String`, `Array`, `Map`, `Result`, `Error`, and the rest) from `@std/foundation`, plus `Date` from `@std/time`, the promise types from `@std/async`, `RnxHost` from `@std/env`, the print macros from `@std/io`, and the log macros from `@std/log`. `IO`, `Thread`, and `ThreadPool` are catalog stubs the compiler lowers.
 
-## Copy this
+## Ambient names
 
 ```rnx
 println!("no import needed");
@@ -18,14 +18,29 @@ println!(found ?? -1);
 assert("abc".contains("b"), "prelude");
 ```
 
-Save it as the entry file of a project and run `rnx run`, or start with `rnx init` and replace `src/main.rnx`.
+```text
+no import needed
+2
+```
 
-## What to expect
+`find` returns the first value above 1, so `?? -1` gives `2`. `assert` succeeds silently.
 
-The program prints two lines. The first is `no import needed`. The second is `2`, because `find` returns the first value above 1. The `assert` call succeeds and produces no output. The process exits with status 0.
+## Shadowing
 
-## When to import it
+An explicit declaration or an import always shadows a prelude name. That is how the real `Map` from `@std/collections` replaces the ambient catalog stub:
 
-Almost never. The compiler loads the prelude before your file, so adding `import ... from "@std/prelude"` is redundant. Reference the package directly only when you need to disambiguate a name that your own declaration or another import shadows.
+```rnx
+import { Map } from "@std/collections";
 
-`@std/prelude` is also the package a target can replace. The built-in UEFI target selects `@std/uefi`, and the WASI target selects `@std/wasi`. See [Custom preludes](guides/custom-prelude) for the selection rules.
+let ore = new Map<String, Int>();
+ore.set("iron", 12);
+println!(ore.get("iron") ?? 0);
+```
+
+```text
+12
+```
+
+## What a prelude does not provide
+
+`Pointer` and `Address` are compiler builtins, not prelude exports, and `Null`, `assert`, and `typeOf` need no declaration. A target can replace this package: the UEFI target selects `@std/uefi`, the WASI target selects `@std/wasi`, and none targets select `@std/freestanding`, each with a smaller set. [Custom preludes](guides/custom-prelude) covers the selection rules and the names a replacement must declare. [Ambient names](guides/ambient-names) lists the catalog in full.

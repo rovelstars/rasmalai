@@ -29,7 +29,7 @@
 //! ```rnx
 //! import { Config } from "@std/config";
 //!
-//! let doc = Config.parse("export default { app: { name: \"demo\", port: 8080 } }");
+//! let doc = Config.parse("export default \{ app: \{ name: \"demo\", port: 8080 } }");
 //! let app = doc.object("app");
 //! println!(app?.text("name"), app?.number("port"));
 //! println!(Config.stringify(doc));
@@ -45,16 +45,19 @@ import {
 } from "@std/os";
 
 /**
-* One parsed `.config` object. Fields keep the order the document wrote
+* One parsed `.config` object.
+*
+* Fields keep the order the document wrote
 * them in, and `set` on an existing key replaces the value without moving
 * the field.
 * @example
 * import { Config } from "@std/config";
 *
-* let doc = Config.parse("export default { name: \"demo\" }");
+* let doc = Config.parse("export default \{ name: \"demo\" }");
 * println!(doc.text("name"));
 */
 export class ConfigObject {
+    /** Fields by name, in document order. */
     let fields: Map<String, Any> = new Map<String, Any>();
 
     /** Field count. */
@@ -72,7 +75,7 @@ export class ConfigObject {
         return this.fields.get(key);
     }
 
-    /** Whether the object holds `key`. */
+    /** Returns true when the object holds `key`. */
     fn has(key: String): Bool {
         return this.fields.has(key);
     }
@@ -82,7 +85,10 @@ export class ConfigObject {
         this.fields.set(key, value);
     }
 
-    /** Remove a field and report whether it existed. */
+    /** Remove a field.
+     *
+     * @returns true when a field was removed, false when `key` was absent.
+     */
     fn remove(key: String): Bool {
         return this.fields.delete(key);
     }
@@ -114,15 +120,18 @@ export class ConfigObject {
 }
 
 /**
-* One parsed `.config` array. Items keep document order.
+* One parsed `.config` array.
+*
+* Items keep document order.
 * @example
 * import { Config } from "@std/config";
 *
-* let doc = Config.parse("export default { ports: [8080, 8081] }");
+* let doc = Config.parse("export default \{ ports: [8080, 8081] }");
 * let ports = doc.list("ports");
 * println!(ports?.number(0));
 */
 export class ConfigList {
+    /** Items in document order. */
     let items: Array<Any> = [];
 
     /** Item count. */
@@ -170,7 +179,9 @@ export class ConfigList {
 }
 
 /**
-* Parser and writer for the sandboxed `.config` format. All members are
+* Parser and writer for the sandboxed `.config` format.
+*
+* All members are
 * static.
 *
 * `parse` evaluates `target` against the host OS, architecture, and ABI
@@ -185,7 +196,7 @@ export class ConfigList {
 * @example
 * import { Config } from "@std/config";
 *
-* let text = "export default { project: { name: \"demo\" } }";
+* let text = "export default \{ project: \{ name: \"demo\" } }";
 * let doc = Config.parse(text);
 * println!(doc.object("project")?.text("name"));
 * println!(Config.stringify(doc));
@@ -193,8 +204,12 @@ export class ConfigList {
 export class Config {
     /**
     * Parse a document against the host target.
-    * @throws the line-and-column parse message when the document is invalid;
-    * catch it at a boundary or use `tryParse` to receive a `Result`.
+    *
+    * @param text document text; must hold `const` bindings and one
+    * `export default` object in the `.config` subset.
+    * @throws `config parse error at line <line>, column <column>: <message>`
+    * when the document is invalid. Catch it at a boundary, or use
+    * `tryParse` to receive a `Result` instead.
     */
     static parse(text: String): ConfigObject throws {
         let parser = new ConfigParser(text, OS.platform(), OS.arch(), Config.hostEnv());
@@ -203,8 +218,20 @@ export class Config {
 
     /**
     * Parse a document against explicit `target` values.
-    * @throws the line-and-column parse message when the document is invalid;
-    * catch it at a boundary or use `tryParseWith` to receive a `Result`.
+    *
+    * @param text document text; must hold `const` bindings and one
+    * `export default` object in the `.config` subset.
+    * @param os host operating system name the document sees as `target.os`.
+    * @param arch host architecture name the document sees as `target.arch`.
+    * @param env host ABI environment name the document sees as `target.env`.
+    * @throws `config parse error at line <line>, column <column>: <message>`
+    * when the document is invalid. Catch it at a boundary, or use
+    * `tryParseWith` to receive a `Result` instead.
+    * @example
+    * import { Config } from "@std/config";
+    *
+    * let doc = Config.parseWith("export default \{ native: target.os }", "windows", "x86_64", "msvc");
+    * println!(doc.text("native"));
     */
     static parseWith(text: String, os: String, arch: String, env: String): ConfigObject throws {
         let parser = new ConfigParser(text, os, arch, env);
@@ -213,8 +240,15 @@ export class Config {
 
     /**
     * Parse a document against the host target.
-    * @returns `Ok` with the root object, or `Err` with a message that
-    * names the line and column.
+    *
+    * @param text document text in the `.config` subset.
+    * @returns `Ok` with the root object, or `Err` with a
+    * `config parse error at line <line>, column <column>: <message>` text.
+    * @example
+    * import { Config } from "@std/config";
+    *
+    * let r = Config.tryParse("export default \{ name: \"demo\" }");
+    * println!(r.isOk());
     */
     static tryParse(text: String): Result<ConfigObject, String> {
         return Config.tryParseWith(text, OS.platform(), OS.arch(), Config.hostEnv());
@@ -222,8 +256,13 @@ export class Config {
 
     /**
     * Parse a document against explicit `target` values.
-    * @returns `Ok` with the root object, or `Err` with a message that
-    * names the line and column.
+    *
+    * @param text document text in the `.config` subset.
+    * @param os host operating system name the document sees as `target.os`.
+    * @param arch host architecture name the document sees as `target.arch`.
+    * @param env host ABI environment name the document sees as `target.env`.
+    * @returns `Ok` with the root object, or `Err` with a
+    * `config parse error at line <line>, column <column>: <message>` text.
     */
     static tryParseWith(text: String, os: String, arch: String, env: String): Result<ConfigObject, String> {
         try {
@@ -235,8 +274,12 @@ export class Config {
     }
 
     /**
-    * Render a canonical `export default` document with four-space
-    * indentation and resolved values.
+    * Render a canonical `export default` document.
+    *
+    * Values are resolved and indentation is four spaces, so a
+    * parse-then-write round trip is stable.
+    *
+    * @returns the rendered document, ending with a newline.
     */
     static stringify(root: ConfigObject): String {
         return "export default " + Config.render(root, 0) + "\n";
@@ -302,7 +345,11 @@ export class Config {
         return null;
     }
 
-    /** Structural equality over parsed values. */
+    /** Returns true when `a` and `b` are structurally equal.
+     *
+     * Objects compare field by field regardless of order; lists
+     * compare item by item in order.
+     */
     static equal(a: Any, b: Any): Bool {
         let ka = typeOf(a);
         let kb = typeOf(b);
@@ -547,6 +594,13 @@ export class Config {
         return false;
     }
 
+    /** Return `value` unchanged.
+     *
+     * Internal helper: boxing keeps a scalar as an `Any` for the
+     * parser without changing the value.
+     *
+     * @returns `value` itself.
+     */
     static fn box(value: Any): Any {
         return value;
     }
@@ -576,6 +630,18 @@ export class Config {
         return out;
     }
 
+    /** Return the string holding the one Unicode scalar `cp`.
+     *
+     * @param cp Unicode scalar value, 0 through 0x10FFFF excluding
+     * the surrogate range 0xD800 through 0xDFFF.
+     * @returns a one-character string holding `cp`.
+     * @throws `invalid unicode scalar` when `cp` is negative, above
+     * 0x10FFFF, or in the surrogate range.
+     * @example
+     * import { Config } from "@std/config";
+     *
+     * println!(Config.fromCodePoint(65));
+     */
     static fn fromCodePoint(cp: Int): String throws {
         if cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
             throw "invalid unicode scalar";

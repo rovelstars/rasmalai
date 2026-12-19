@@ -7,7 +7,7 @@ order: 20
 
 # Numbers and booleans
 
-`Int` is the everyday whole number. `Float` is the strict IEEE-754 double for measurements and fractions. `FastFloat` is the same storage with relaxed optimization rules for hot numeric code. `Bool` is `true` or `false`. The four types need no import, and the methods below come with the language.
+`Float` is the strict IEEE-754 double for measurements and fractions; `FastFloat` is the same storage with relaxed optimization rules for hot numeric code. The methods below are compiler builtins and need no import.
 
 ## Float round trips
 
@@ -41,7 +41,7 @@ let scaled = c.asFast() * 2.0.asFast();
 println!(scaled == 82.5.asFast(), scaled.asStrict());
 ```
 
-The first line of output is `true`, because both sides are `FastFloat`. The second is the same value as a strict `Float`, `82.5`. A comparison between a `Float` and a `FastFloat` needs one side converted first.
+That one line prints `true 82.5`: the comparison is `true` because both sides are `FastFloat`, and `asStrict()` reads the same value back as a strict `Float`. A comparison between a `Float` and a `FastFloat` needs one side converted first.
 
 ## Booleans render as words
 

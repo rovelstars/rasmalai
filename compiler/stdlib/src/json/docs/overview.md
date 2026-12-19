@@ -38,7 +38,7 @@ object document straight into `T` without a tape or a map. Keys are matched
 against declared fields in any order, unknown keys are skipped, and missing
 keys decode as null.
 
-## What is inside
+## The JSON class
 
 - `JSON`: `parse()`, `parse<T>()`, `decode<T>()`, `stringify()`,
   `stringifyInto()`, `parseObject()`, `asMap()`.

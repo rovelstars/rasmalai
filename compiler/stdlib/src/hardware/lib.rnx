@@ -43,5 +43,21 @@
  * it. Keep it short: record that something happened and return. Do not
  * allocate, take a lock, block, throw, or call code that can do any of
  * those things from inside a handler.
+ *
+ * Freestanding only: this example builds for a target whose descriptor
+ * provides the `hardware` capability, such as `x86_64-unknown-none`.
+ * @example
+ * host-example: freestanding target only
+ * import { Interrupts } from "@std/hardware";
+ * import { Irq } from "@std/hardware/asm/x86_64";
+ *
+ * fn onTimer(): Void {}
+ *
+ * fn Main(): Int {
+ *     if Interrupts.register(Irq.Timer0, onTimer) {
+ *         Interrupts.enable();
+ *     }
+ *     return 0;
+ * }
  */
 pub class Interrupts {}

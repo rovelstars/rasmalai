@@ -17,7 +17,8 @@
 //! ```rnx
 //! fn Main(): Int {
 //!     let xs = [1, 2, 3];
-//!     return xs.length();
+//!     assert(xs.length() == 3, "len");
+//!     return 0;
 //! }
 //! ```
 export {
@@ -49,6 +50,8 @@ export {
 } from "@std/foundation";
 export { RnxHost } from "@std/env";
 
-/** Calendar view over the wall clock. Catalog stub: a freestanding target
- * has no clock, and `@std/time` is not re-exported here. */
+/** Calendar view over the wall clock.
+ *
+ * Catalog stub: a freestanding target has no clock, and `@std/time` is
+ * not re-exported here. */
 pub class Date {}

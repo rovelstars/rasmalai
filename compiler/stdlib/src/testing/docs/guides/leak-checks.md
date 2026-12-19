@@ -52,11 +52,7 @@ test fn allocationBalance() {
 }
 ```
 
-Run it with:
-
-```sh
-rnx test
-```
+`rnx test` runs it.
 
 The runner prints one line for the test and a summary. `assert` takes a
 `Bool` condition and a `String` message. On false it prints the message and

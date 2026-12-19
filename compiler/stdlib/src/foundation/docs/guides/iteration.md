@@ -7,7 +7,7 @@ order: 60
 
 # Iteration
 
-A `for..in` loop needs a source of items. `Iterator<T>` models a pull source with one method, `next()`, which returns the next item or `null` at the end. `Iterable<T>` models a value that can open a fresh iterator through `iterator()`. `ArrayIter<T>` is the ready-made iterator over an array.
+`Iterator<T>` is a pull source: `next()` yields the next item or `null` at the end. `Iterable<T>` opens a fresh iterator through `iterator()`, and `ArrayIter<T>` is the ready-made iterator over an array.
 
 ## Pull one item at a time
 
@@ -42,7 +42,7 @@ for n in new Countdown(3) {
 
 The loop prints `3`, `2`, and `0`. Calling `iterator()` returns a new `ArrayIter` each time, so two loops over the same value do not share a cursor. A value with an `iterator()` method or a `next()` method is enough to drive `for..in`. A bare `Iterator` works when its static type keeps the method.
 
-## A real case
+## Chunking text
 
 ```rnx
 class Chunks with Iterable<String> {

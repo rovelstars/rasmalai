@@ -14,6 +14,7 @@ that description separate from the running window, then write it as the
 `AppConfig` holds the title, size, appearance, and entry. `AppConfig.defaults`
 fills in 760 by 560, `Appearance.system`, and `src/main.rnx`:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
 import { AppBundle, AppConfig } from "@std/app"
 
@@ -42,6 +43,7 @@ entry files or create an archive.
 `AppConfig.theme(systemDark)` resolves `Appearance.system` against a desktop
 preference. `Appearance.light` and `Appearance.dark` ignore the argument:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
 import { AppConfig, Appearance } from "@std/app"
 

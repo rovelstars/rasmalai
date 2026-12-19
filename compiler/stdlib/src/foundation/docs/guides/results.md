@@ -7,11 +7,9 @@ order: 50
 
 # Results
 
-`Result<T, E>` answers one question: did the operation produce a payload, or did it fail with an error value? `Ok` carries the payload. `Err` carries the error. The prelude merges the type into every program as `std.prelude.Result`, so ordinary code needs no import.
+`Result<T, E>` is `Ok(payload)` or `Err(error)`: the outcome as a value, for failures the caller should handle. Use `throw` only for failures the caller cannot handle. The prelude provides the type, so ordinary code needs no import.
 
-Use a result when a failure is part of the contract and the caller should decide what to do. `throw` is for failures the caller cannot handle.
-
-## Build and inspect
+## `Ok`, `Err`, and inspecting
 
 ```rnx
 fn parse(text: String): Result<Int, String> {
@@ -30,7 +28,7 @@ The lines print `true`, `true`, and `0`. `isOk` and `isErr` inspect the variant.
 
 `unwrap()` returns the payload too, but an `Err` makes it throw `unwrap of Err: <reason>`. Reach for `unwrapOr` when a default is reasonable and `unwrap` only when a failure means the program cannot continue.
 
-## Transform the payload
+## `map`
 
 ```rnx
 fn parse(text: String): Result<Int, String> {
@@ -46,7 +44,7 @@ println!(parse("x").map((v: Int): Int => v * 2).unwrapOr(0));
 
 The first line prints `14`. The second prints `0`, because `map` runs the closure only on the `Ok` payload and passes an `Err` through untouched.
 
-## A real case
+## Finding an even value
 
 ```rnx
 fn findEven(values: Array<Int>): Result<Int, String> {

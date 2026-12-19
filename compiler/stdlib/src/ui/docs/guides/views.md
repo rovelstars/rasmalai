@@ -124,13 +124,21 @@ view, so they can be chained.
 Headless code mounts a view into a `Tree`:
 
 ```rnx
-import { TextEngine, Tree, View } from "@std/ui"
+import { Button, Page, Text, TextEngine, Tree, View } from "@std/ui"
+
+fn Greeting(): View {
+    return Page(title: "Hello", padding: 24, gap: 12) {
+        Text("Welcome back.")
+        Button("Continue", () => {})
+    }
+}
 
 let tree = new Tree(TextEngine.fixed())
 tree.beginFrame()
 let root = View.mount(tree, Greeting())
 tree.endFrame()
 tree.layout(root, 480)
+println!(tree.snapshot())
 ```
 
 `beginFrame` and `endFrame` bracket a rebuild so the tree can reconcile. The

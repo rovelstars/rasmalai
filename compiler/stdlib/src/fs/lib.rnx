@@ -1,12 +1,22 @@
 //! Filesystem one-shots, file handles, and path helpers.
 //!
+//! The bare `fs` name is sync and blocking: a call runs on the calling
+//! thread and returns when the work is done. The `Async` twins
+//! (`readTextAsync`, `writeTextAsync`, `readBytesAsync`, `writeBytesAsync`,
+//! `statAsync`, `readDirAsync`, `globAsync`, `copyAsync`, `moveAsync`,
+//! `renameAsync`) return a `Promise` and run on a process-wide worker
+//! pool instead. Reach for the sync form for a short call, and for the
+//! async form when the wait belongs off the calling thread.
+//!
+//! Fallible operations return `Result<T, String>`, with the OS error
+//! message in the `Err`. The exception is `File.open` and `File.create`:
+//! a refused open returns a handle whose `isOpen` is `false`, so check
+//! that field before reading or writing, and `close()` what you open.
+//! `Path` holds the pure string helpers plus the read-only disk checks.
+//!
 //! ```rnx
 //! import fs, { File, Path } from "@std/fs";
 //! ```
-//!
-//! The bare `fs` name is sync and blocking; the `Async` suffix returns
-//! a `Promise`. Fallible operations return `Result<T, String>`; only
-//! `File.open` keeps the `isOpen` sentinel for a refused open.
 import { ByteBuffer } from "@std/bytes";
 import {
     Mutex,
@@ -72,7 +82,13 @@ import {
 } from runtime "os";
 
 /**
-* Open modes for File.open.
+* Open modes for `File.open`.
+* @example
+* import { File } from "@std/fs";
+*
+* let f = File.open("doc-demo-mode.txt", .Read);
+* println!(f.isOpen);
+* f.close();
 */
 enum OpenMode {
     /** Read-only; opening a missing file leaves isOpen false. */
@@ -86,7 +102,13 @@ enum OpenMode {
 }
 
 /**
-* Creation modes for File.create.
+* Creation modes for `File.create`.
+* @example
+* import { File } from "@std/fs";
+*
+* let f = File.create("doc-demo-wmode.txt", .Overwrite);
+* println!(f.isOpen);
+* f.close();
 */
 enum WriteMode {
     /** Create the file, fail when it exists. */
@@ -101,6 +123,11 @@ enum WriteMode {
 
 /**
 * Copy behavior when the destination exists.
+* @example
+* import fs from "@std/fs";
+*
+* fs.writeText("doc-demo-csrc.txt", "hi", .Overwrite);
+* println!(fs.copy("doc-demo-csrc.txt", "doc-demo-cdst.txt", .SkipExisting).isOk());
 */
 enum CopyMode {
     /** Replace the destination. */
@@ -194,8 +221,8 @@ fn removeAll(path: String): Result<Bool, String> {
 
 /**
 * Copy one file.
-* @param from source file.
-* @param to destination file.
+* @param src source file.
+* @param dst destination file.
 * @param mode `.Overwrite` replaces the destination, `.SkipExisting`
 * keeps it and reports success without copying.
 * @returns Ok(true) on success, Err(message) otherwise.
@@ -220,8 +247,8 @@ fn copy(src: String, dst: String, mode: CopyMode): Result<Bool, String> {
 
 /**
 * Move a file, falling back to copy plus remove across filesystems.
-* @param from source path.
-* @param to destination path.
+* @param src source path.
+* @param dst destination path.
 * @returns Ok(true) on success, Err(message) otherwise.
 * @example
 * import fs from "@std/fs";
@@ -240,8 +267,8 @@ fn move(src: String, dst: String): Result<Bool, String> {
 
 /**
 * Rename a file without cross-filesystem fallback.
-* @param from source path.
-* @param to destination path.
+* @param src source path.
+* @param dst destination path.
 * @returns Ok(true) on success, Err(message) otherwise.
 * @example
 * import fs from "@std/fs";
@@ -475,6 +502,7 @@ class Mmap {
     /** False after close(). */
     let isOpen: Bool;
 
+    /** Wrap a mapping handle and its fixed length; build one with `mmap` or `mmapAnon`. */
     init(handle: Int, length: Int) {
         this.handle = handle;
         this.length = length;
@@ -483,7 +511,9 @@ class Mmap {
 
     /**
     * Raw address of the first mapped byte, for `Pointer.fromAddress`
-    * inside `unsafe` blocks. The map must outlive every pointer made
+    * inside `unsafe` blocks.
+    *
+    * The map must outlive every pointer made
     * from it, and the address must be forgotten before `close()`.
     * @returns address of byte 0, or 0 when the map is closed.
     * @example
@@ -517,7 +547,9 @@ class Mmap {
     }
 
     /**
-    * Write dirty pages back to the file. No-op when closed, and a
+    * Write dirty pages back to the file.
+    *
+    * No-op when closed, and a
     * no-op for read-only and anonymous maps, which have nothing to
     * write back.
     * @example
@@ -535,7 +567,9 @@ class Mmap {
     }
 
     /**
-    * Unmap the region and mark isOpen false. Closing twice is safe.
+    * Unmap the region and mark isOpen false.
+    *
+    * Closing twice is safe.
     * Every address from `address()` must be forgotten first.
     * @example
     * import fs from "@std/fs";
@@ -616,8 +650,15 @@ fn mmapAnon(len: Int): Result<Mmap, String> {
 
 /**
 * Metadata snapshot for one path, as reported by `stat`.
+*
 * A symlink reports itself, not its target: `isLink` is true and
 * `size` is the length of the stored target path.
+* @example
+* import fs from "@std/fs";
+*
+* fs.writeText("doc-demo-fstat.txt", "hello", .Overwrite);
+* let st = fs.stat("doc-demo-fstat.txt").unwrap();
+* println!(st.size, st.isFile);
 */
 class FileStat {
     /** File length in bytes, or the target path length for a symlink. */
@@ -633,6 +674,7 @@ class FileStat {
     /** Unix permission bits, 0 on platforms without them. */
     let mode: Int;
 
+    /** Store one metadata snapshot; `stat` builds these for you. */
     init(size: Int, isFile: Bool, isDir: Bool, isLink: Bool, modified: Int, mode: Int) {
         this.size = size;
         this.isFile = isFile;
@@ -730,6 +772,7 @@ fn readDir(path: String): Result<Array<String>, String> {
 
 /**
 * Paths matching a pattern, sorted for deterministic builds.
+*
 * Supports `*` and `?` within a path component and `**` for any
 * depth of directories. A pattern with no match gives an empty array.
 * @param pattern glob such as `src/*.rnx`.
@@ -769,7 +812,9 @@ fn readLink(path: String): Result<String, String> {
 }
 
 /**
-* Registry slot for the advisory lock on one path. Every handle opened
+* Registry slot for the advisory lock on one path.
+*
+* Every handle opened
 * on the same path hashes to the same slot, so `lockSync` on one handle
 * excludes `tryLockSync` on another. Slots live in the high id range to
 * stay clear of hand-picked `@std/sync` ids.
@@ -792,7 +837,9 @@ fn fileLockId(path: String): Int {
 }
 
 /**
-* Buffered OS file handle with a cursor. Open with `open` or `create`
+* Buffered OS file handle with a cursor.
+*
+* Open with `open` or `create`
 * and always `close` what you open. A refused open gives `isOpen == false`
 * instead of throwing; every other fallible operation answers `Result`.
 */
@@ -806,6 +853,7 @@ class File {
     /** False when the OS refused the open, or after close(). */
     let isOpen: Bool;
 
+    /** Wrap an OS handle and its path; open one with `File.open` or `File.create`. */
     init(handle: Int, path: String) {
         this.handle = handle;
         this.path = path;
@@ -1082,7 +1130,9 @@ class File {
     }
 
     /**
-    * Flush buffered writes to the OS. No-op when closed.
+    * Flush buffered writes to the OS.
+    *
+    * No-op when closed.
     * @example
     * import { File } from "@std/fs";
     *
@@ -1146,6 +1196,7 @@ class File {
 
     /**
     * Take the advisory lock for this path, blocking until it is free.
+    *
     * The lock is shared by every handle on the same path across threads;
     * it is not reentrant, so the holding thread must not lock twice.
     * Ids hash the path into a shared range, so unrelated paths can
@@ -1195,7 +1246,9 @@ class File {
     }
 
     /**
-    * Release the handle and mark isOpen false. Closing twice is safe.
+    * Release the handle and mark isOpen false.
+    *
+    * Closing twice is safe.
     * @example
     * import { File } from "@std/fs";
     *
@@ -1212,7 +1265,9 @@ class File {
 }
 
 /**
-* Path strings plus read-only filesystem queries. The string helpers are
+* Path strings plus read-only filesystem queries.
+*
+* The string helpers are
 * pure; only exists(), isFile(), and isDir() touch the filesystem.
 */
 class Path {
@@ -1403,18 +1458,21 @@ class Path {
 }
 
 /**
-* Request bundle for one pooled text read. The pool worker receives the
+* Request bundle for one pooled text read.
+*
+* The pool worker receives the
 * whole bundle through the readText channel, so arguments and the settling
 * handle travel together and concurrent calls cannot interleave.
 * Fields stay Any because a concrete heap-typed field needs a native
 * field release the backends cannot build for generic payloads.
 */
-class FsTextReq {
+private class FsTextReq {
     /** File to read. */
     let path: Any;
     /** Settles with the read outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(path: String, wr: PromiseWithResolvers<Result<String, String>>) {
         this.path = path;
         this.wr = wr;
@@ -1424,12 +1482,13 @@ class FsTextReq {
 /**
 * Request bundle for one pooled byte read.
 */
-class FsBytesReq {
+private class FsBytesReq {
     /** File to read. */
     let path: Any;
     /** Settles with the read outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(path: String, wr: PromiseWithResolvers<Result<ByteBuffer, String>>) {
         this.path = path;
         this.wr = wr;
@@ -1439,7 +1498,7 @@ class FsBytesReq {
 /**
 * Request bundle for one pooled text write.
 */
-class FsWriteTextReq {
+private class FsWriteTextReq {
     /** File to write. */
     let path: Any;
     /** Content to store. */
@@ -1449,6 +1508,7 @@ class FsWriteTextReq {
     /** Settles with the byte count outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(path: String, text: String, mode: Int, wr: PromiseWithResolvers<Result<Int, String>>) {
         this.path = path;
         this.text = text;
@@ -1458,10 +1518,12 @@ class FsWriteTextReq {
 }
 
 /**
-* Request bundle for one pooled byte write. Bytes travel as an array
+* Request bundle for one pooled byte write.
+*
+* Bytes travel as an array
 * because a native buffer handle cannot cross threads by itself.
 */
-class FsWriteBytesReq {
+private class FsWriteBytesReq {
     /** File to write. */
     let path: Any;
     /** Content to store, one value per byte. */
@@ -1471,6 +1533,7 @@ class FsWriteBytesReq {
     /** Settles with the byte count outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(path: String, data: Array<Int>, mode: Int, wr: PromiseWithResolvers<Result<Int, String>>) {
         this.path = path;
         this.data = data;
@@ -1482,12 +1545,13 @@ class FsWriteBytesReq {
 /**
 * Request bundle for one pooled stat call.
 */
-class FsStatReq {
+private class FsStatReq {
     /** Path to inspect. */
     let path: Any;
     /** Settles with the metadata outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(path: String, wr: PromiseWithResolvers<Result<FileStat, String>>) {
         this.path = path;
         this.wr = wr;
@@ -1497,12 +1561,13 @@ class FsStatReq {
 /**
 * Request bundle for one pooled directory listing or glob.
 */
-class FsDirReq {
+private class FsDirReq {
     /** Directory to list, or pattern to match. */
     let path: Any;
     /** Settles with the sorted names outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(path: String, wr: PromiseWithResolvers<Result<Array<String>, String>>) {
         this.path = path;
         this.wr = wr;
@@ -1512,7 +1577,7 @@ class FsDirReq {
 /**
 * Request bundle for one pooled copy.
 */
-class FsCopyReq {
+private class FsCopyReq {
     /** Source file. */
     let src: Any;
     /** Destination file. */
@@ -1522,6 +1587,7 @@ class FsCopyReq {
     /** Settles with the copy outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(src: String, dst: String, mode: Int, wr: PromiseWithResolvers<Result<Bool, String>>) {
         this.src = src;
         this.dst = dst;
@@ -1533,7 +1599,7 @@ class FsCopyReq {
 /**
 * Request bundle for one pooled move or rename.
 */
-class FsMoveReq {
+private class FsMoveReq {
     /** Source path. */
     let src: Any;
     /** Destination path. */
@@ -1541,6 +1607,7 @@ class FsMoveReq {
     /** Settles with the outcome. */
     let wr: Any;
 
+    /** Store one pooled request; internal to this module. */
     init(src: String, dst: String, wr: PromiseWithResolvers<Result<Bool, String>>) {
         this.src = src;
         this.dst = dst;
@@ -1550,6 +1617,7 @@ class FsMoveReq {
 
 /**
 * Worker count the fs pool was sized with, 0 when never sized.
+*
 * Internal: `fsWorkers` fills it on first use, `setWorkers` sets it.
 * @returns live pool size, or 0 before the first async call.
 * @example
@@ -1562,7 +1630,9 @@ fn fsPoolSize(): Int {
 }
 
 /**
-* Worker count for the next pool ensure. The first call measures the
+* Worker count for the next pool ensure.
+*
+* The first call measures the
 * machine with the runtime CPU count and clamps into 1..8.
 * @returns worker count between 1 and 8.
 * @example
@@ -1589,6 +1659,7 @@ fn fsWorkers(): Int {
 
 /**
 * Resize the process-wide fs pool, clamped into 1..8.
+*
 * The default is the CPU count capped at 8. Call it only when no async
 * operation is in flight: resizing stops the old pool, so anything still
 * queued never runs and its promise never settles.
@@ -1674,8 +1745,8 @@ fn readTextAsync(path: String): Promise<Result<String, String>> {
 * import { ByteBuffer } from "@std/bytes";
 *
 * fs.writeText("doc-demo-async.bin", "abc", .Overwrite);
-* let got = fs.readBytesAsync("doc-demo-async.bin").wait().unwrap().unwrapOr(ByteBuffer.allocate(0));
-* println!(got.length());
+* let got: Result<ByteBuffer, String> = await fs.readBytesAsync("doc-demo-async.bin");
+* println!(got.unwrapOr(ByteBuffer.allocate(0)).length());
 */
 fn readBytesAsync(path: String): Promise<Result<ByteBuffer, String>> {
     let wr = Promise.withResolvers<Result<ByteBuffer, String>>();
@@ -1800,8 +1871,8 @@ fn writeBytesAsync(path: String, buf: ByteBuffer, mode: WriteMode): Promise<Resu
 * import fs, { FileStat } from "@std/fs";
 *
 * fs.writeText("doc-demo-astat.txt", "hello", .Overwrite);
-* let st: FileStat = fs.statAsync("doc-demo-astat.txt").wait().unwrap().unwrap();
-* println!(st.size);
+* let res: Result<FileStat, String> = await fs.statAsync("doc-demo-astat.txt");
+* println!(res.unwrap().size);
 */
 fn statAsync(path: String): Promise<Result<FileStat, String>> {
     let wr = Promise.withResolvers<Result<FileStat, String>>();
@@ -1831,8 +1902,9 @@ fn statAsync(path: String): Promise<Result<FileStat, String>> {
 * @example
 * import fs from "@std/fs";
 *
-* let names: Array<String> = fs.readDirAsync(".").wait().unwrap().unwrapOr([]);
-* println!(names.length() > 0);
+* fs.writeText("doc-demo-ach.txt", "hi", .Overwrite);
+* let res: Result<Array<String>, String> = await fs.readDirAsync(".");
+* println!(res.unwrapOr([]).length() > 0);
 */
 fn readDirAsync(path: String): Promise<Result<Array<String>, String>> {
     let wr = Promise.withResolvers<Result<Array<String>, String>>();
@@ -1856,7 +1928,9 @@ fn readDirAsync(path: String): Promise<Result<Array<String>, String>> {
 
 /**
 * Paths matching a pattern on the fs pool, sorted for deterministic
-* builds. Supports `*` and `?` within a path component and `**` for any
+* builds.
+*
+* Supports `*` and `?` within a path component and `**` for any
 * depth of directories.
 * @param pattern glob such as `src/*.rnx`.
 * @returns pending promise settling with Ok(paths) or Err(message).
@@ -1888,8 +1962,8 @@ fn globAsync(pattern: String): Promise<Result<Array<String>, String>> {
 
 /**
 * Copy one file on the fs pool.
-* @param from source file.
-* @param to destination file.
+* @param src source file.
+* @param dst destination file.
 * @param mode `.Overwrite` replaces the destination, `.SkipExisting`
 * keeps it and reports success without copying.
 * @returns pending promise settling with Ok(true) or Err(message).
@@ -1932,8 +2006,8 @@ fn copyAsync(src: String, dst: String, mode: CopyMode): Promise<Result<Bool, Str
 /**
 * Move a file on the fs pool, falling back to copy plus remove across
 * filesystems.
-* @param from source path.
-* @param to destination path.
+* @param src source path.
+* @param dst destination path.
 * @returns pending promise settling with Ok(true) or Err(message).
 * @example
 * import fs from "@std/fs";
@@ -1964,8 +2038,8 @@ fn moveAsync(src: String, dst: String): Promise<Result<Bool, String>> {
 
 /**
 * Rename a file on the fs pool without cross-filesystem fallback.
-* @param from source path.
-* @param to destination path.
+* @param src source path.
+* @param dst destination path.
 * @returns pending promise settling with Ok(true) or Err(message).
 * @example
 * import fs from "@std/fs";

@@ -62,6 +62,12 @@ import {
 /**
  * Stdio wiring for one child stream: inherit the host descriptor,
  * create a pipe, or connect to the null device.
+ * @example
+ * import { Process, Stdio, SpawnOptions } from "@std/process";
+ *
+ * let opts = new SpawnOptions(null, null, Stdio.Piped, Stdio.Null, Stdio.Piped);
+ * let out = Process.run("sh", ["-c", "echo hidden; echo shown 1>&2"], opts);
+ * println!(out.stdoutText().length(), out.stderrText());
  */
 enum Stdio {
     /** Share the host's own stdin, stdout, or stderr. */
@@ -74,20 +80,24 @@ enum Stdio {
 
 /**
  * Captured result of `Process.run()`: exit code plus buffered
- * stdout/stderr. Buffers are exact-size and owned by this object.
+ * stdout/stderr.
+ *
+ * Buffers are exact-size and owned by this object.
  * Only `Stdio.Piped` streams are captured; an inherited or null stream
  * contributes an empty buffer.
  */
 class ProcessOutput {
     /** Child exit code: 0-255 normally, 128+signal on Unix when a signal ended the child. */
     let exitCode: Int;
-    /** Every byte the child wrote to stdout. Empty unless stdout was piped. */
+    /** Every byte the child wrote to stdout; empty unless stdout was piped. */
     let stdout: ByteBuffer;
-    /** Every byte the child wrote to stderr. Empty unless stderr was piped. */
+    /** Every byte the child wrote to stderr; empty unless stderr was piped. */
     let stderr: ByteBuffer;
 
     /**
-    * Wrap already-collected output. `Process.run()` builds one of these
+    * Wrap already-collected output.
+    *
+    * `Process.run()` builds one of these
     * for you; the constructor exists for tests that fabricate a result.
     */
     init(exitCode: Int, stdout: ByteBuffer, stderr: ByteBuffer) {
@@ -124,11 +134,14 @@ class ProcessOutput {
 }
 
 /**
- * Spawn configuration: working directory, environment overrides merged
- * over the inherited environment, and per-stream stdio wiring.
+ * Spawn configuration: working directory, environment entries for the
+ * child, and per-stream stdio wiring.
  *
  * Defaults when no options are passed: all three streams piped, no
- * working directory change, and no environment entries beyond `PATH`.
+ * working directory change, and no environment entries beyond `PATH`
+ * (and `SYSTEMROOT` on Windows). The child starts from a cleared
+ * environment, so `env` entries are the whole addition, not a merge
+ * over a copied host environment.
  *
  * ```rnx
  * import { Process, Stdio, SpawnOptions } from "@std/process";
@@ -144,19 +157,33 @@ class ProcessOutput {
 class SpawnOptions {
     /** Child working directory, or null to keep the host's. */
     let cwd: String?;
-    /** Extra environment entries, or null for none. The table is read-only input. */
+    /** Extra environment entries, or null for none; the table is read-only input. */
     let env: Map<String, String>?;
-    /** Child stdin wiring. Default `Stdio.Piped`. */
+    /** Child stdin wiring; default `Stdio.Piped`. */
     let stdin: Stdio;
-    /** Child stdout wiring. Default `Stdio.Piped`. */
+    /** Child stdout wiring; default `Stdio.Piped`. */
     let stdout: Stdio;
-    /** Child stderr wiring. Default `Stdio.Piped`. */
+    /** Child stderr wiring; default `Stdio.Piped`. */
     let stderr: Stdio;
 
     /**
-    * Fill in only what differs from the defaults. Every argument after
-    * `cwd` needs its leading arguments too: to silence stderr, pass
+    * Fill in only what differs from the defaults.
+    *
+    * Every argument after `cwd` needs its leading arguments too: to
+    * silence stderr, pass
     * `new SpawnOptions(null, null, Stdio.Piped, Stdio.Piped, Stdio.Null)`.
+    * @param cwd child working directory, or null to keep the host's.
+    * @param env extra environment entries, or null for none; read-only input.
+    * @param stdin child stdin wiring; default `Stdio.Piped`.
+    * @param stdout child stdout wiring; default `Stdio.Piped`.
+    * @param stderr child stderr wiring; default `Stdio.Piped`.
+    * @example
+    * import { Process, Stdio, SpawnOptions } from "@std/process";
+    *
+    * let opts = new SpawnOptions(null, null, Stdio.Piped, Stdio.Null, Stdio.Piped);
+    * let out = Process.run("sh", ["-c", "echo hidden; echo shown 1>&2"], opts);
+    * println!(out.stdoutText().length());
+    * println!(out.stderrText());
     */
     init(
         cwd: String? = null,
@@ -173,7 +200,9 @@ class SpawnOptions {
 }
 
 /**
- * Live child process. Either `wait()` for the exit code or let the
+ * Live child process.
+ *
+ * Either `wait()` for the exit code or let the
  * handle drop: dropping detaches (pipes close, child keeps running).
  * Always `wait()` children you spawn; never leak running children.
  *
@@ -186,7 +215,7 @@ class ChildProcess {
     /** OS process id, 0 once reaped. */
     let pid: Int;
 
-    /** Wrap a child-table slot. `Process.spawn()` builds one for you. */
+    /** Wrap a child-table slot; `Process.spawn()` builds one for you. */
     init(handle: Int, pid: Int) {
         this.handle = handle;
         this.pid = pid;
@@ -426,7 +455,9 @@ class ChildProcess {
 
 /**
  * Host process surface: argv, environment, cwd, identity, exit,
- * plus child spawning. Thin wrappers over `@std/env` where it
+ * plus child spawning.
+ *
+ * Thin wrappers over `@std/env` where it
  * already covers the call; new intrinsics only for the gaps.
  */
 class Process {
@@ -571,7 +602,9 @@ class Process {
     }
 
     /**
-    * Terminate immediately with an exit code. Deferred blocks do not run.
+    * Terminate immediately with an exit code.
+    *
+    * Deferred blocks do not run.
     * @param code exit code passed to the host.
     *
     * Nothing after this line runs, and buffered handles are not flushed
@@ -585,7 +618,9 @@ class Process {
     }
 
     /**
-    * Spawn a child without waiting. Caller owns waiting via the handle.
+    * Spawn a child without waiting.
+    *
+    * Caller owns waiting via the handle.
     * @param command program to run, resolved through `PATH`.
     * @param args arguments after the program name.
     * @param options spawn configuration, or null for the defaults.
@@ -599,6 +634,9 @@ class Process {
     * A missing program aborts the process; so does a command outside
     * the `sys:exec` grant, which stops with `[S401]`. `args` is never
     * run through a shell, so quoting is your job.
+    * @throws aborts the process when the program cannot be started, and
+    * stops with `[S401]: Unapproved Child Process` in a locked project
+    * without a covering grant.
     * @example
     * import { Process } from "@std/process";
     *
@@ -651,19 +689,15 @@ class Process {
     * A missing program aborts the process; so does a command outside
     * the `sys:exec` grant, which stops with `[S401]`. `args` is never
     * run through a shell, so quoting is your job.
+    * @throws aborts the process when the program cannot be started, and
+    * stops with `[S401]: Unapproved Child Process` in a locked project
+    * without a covering grant.
     * @example
     * import { Process } from "@std/process";
     *
     * let out = Process.run("sh", ["-c", "echo hi; echo bad 1>&2; exit 3"]);
     * println!(out.exitCode);
     * println!(out.stdoutText());
-    * println!(out.stderrText());
-    * @example
-    * import { Process, Stdio, SpawnOptions } from "@std/process";
-    *
-    * let opts = new SpawnOptions(null, null, Stdio.Piped, Stdio.Null, Stdio.Piped);
-    * let out = Process.run("sh", ["-c", "echo hidden; echo shown 1>&2"], opts);
-    * println!(out.stdoutText().length());
     * println!(out.stderrText());
     */
     static run(

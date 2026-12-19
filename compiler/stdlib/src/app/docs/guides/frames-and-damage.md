@@ -17,6 +17,7 @@ and a grow row takes the space between fixed header and footer nodes.
 code. `App.lastStatus()` reads it. `App.tick()` is the same thing in one call:
 `draw(frame())`.
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App } from "@std/app"
 import { Page, Text } from "@std/ui"
@@ -95,7 +96,14 @@ wall time.
 For deterministic tests, `App.setFixedFrameNs(ns)` replaces the real clock with a
 fixed step, and `App.advance(ns)` builds one frame after advancing by `ns`:
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
+import { App } from "@std/app"
+import { Page, Text } from "@std/ui"
+
+let app = App.launchView("Frame", 320, 220, () => Page(title: "Frame") {
+    Text("One frame")
+})
 app.setFixedFrameNs(16000000)
 app.advance(16000000)
 let frame = app.advance(16000000)

@@ -7,13 +7,11 @@ order: 10
 
 # Getting started with @std/fs
 
-The module ships inside the compiler. Import the namespace for the free functions and the classes you need:
+One-shot calls take a path and do a whole operation: `writeText` stores a file, `readText` reads it back as a `Result`. Reach for one-shots for small files; reach for a `File` handle when you need a cursor.
 
-```rnx
-import fs, { Path } from "@std/fs";
-```
+## One-shot reads and writes
 
-## Copy this
+`mkdirAll` creates a directory and its missing parents, and `stat` reports metadata such as `size` in bytes. Paths are relative to the working directory, so run this from a scratch directory:
 
 ```rnx
 import fs, { Path } from "@std/fs";
@@ -23,18 +21,34 @@ fs.mkdirAll("demo");
 fs.writeText(path, "hello", .Overwrite);
 println!(fs.readText(path).unwrapOr("missing"));
 println!(fs.stat(path).unwrap().size);
-fs.removeAll("demo");
 ```
 
-Run it with `rnx run`. The output is:
+This prints `hello`, then `5`. `readText` returns a `Result`, so `unwrapOr` supplies the fallback for a missing file instead of trapping. Remove the tree with `fs.removeAll("demo")` when done; in a longer program, check that call's `Result` instead of ignoring it.
 
-```text
-hello
-5
+## Write modes
+
+`writeText` takes an explicit mode, with no default, because overwriting by accident is worse than typing one more word. `.CreateNew` fails when the file exists, `.Create` keeps existing content, `.Overwrite` truncates, and `.Append` writes at the end:
+
+```rnx
+import fs from "@std/fs";
+
+fs.writeText("notes.txt", "first", .Overwrite);
+println!(fs.writeText("notes.txt", "again", .CreateNew).isErr());
+println!(fs.readText("notes.txt").unwrapOr(""));
 ```
 
-`mkdirAll` creates `demo` and any missing parent. `writeText` needs a write mode; `.Overwrite` truncates an existing file and creates a missing one. `readText` returns a `Result`, and `unwrapOr` supplies a fallback. `stat` returns a `FileStat`, whose `size` is the byte count.
+This prints `true`, then `first`: the second write was refused and the file is unchanged.
 
-## Cleanup
+## Async twins
 
-The last line removes the directory tree. The call returns a `Result`; this example ignores it because the path is known and the program is about to exit. In longer programs, check `isOk()` or keep the value.
+`readTextAsync` and its siblings run on a process-wide worker pool and return a `Promise`. At the top level, `await` them directly:
+
+```rnx
+import fs from "@std/fs";
+
+fs.writeText("report.txt", "ok", .Overwrite);
+let text: Result<String, String> = await fs.readTextAsync("report.txt");
+println!(text.unwrapOr("missing"));
+```
+
+This prints `ok`. The sync form blocks the calling thread; reach for the async twin when the wait belongs off that thread.

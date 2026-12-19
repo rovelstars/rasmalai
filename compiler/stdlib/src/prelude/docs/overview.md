@@ -7,9 +7,7 @@ order: 0
 
 # @std/prelude
 
-The prelude is the set of names that every compilation unit sees without an import. It contains the foundation types, the date and promise types, the output and log macros, and a few catalog stubs that the compiler lowers to runtime calls.
-
-The foundation names come from `@std/foundation`: `Int`, `Float`, `FastFloat`, `Bool`, `String`, `Char`, `Array`, `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`, `Result`, `Iterator`, `Iterable`, and `ArrayIter`, with the array and string extension methods. The prelude re-exports them and adds `Date` from `@std/time`, `Promise`, `PromiseResult`, and `PromiseWithResolvers` from `@std/async`, `RnxHost` from `@std/env`, the output macros from `@std/io`, and the log macros from `@std/log`. `IO`, `Thread`, and `ThreadPool` are catalog stubs declared here, so the compiler can lower their operations without a separate import.
+The prelude is the set of names every compilation unit sees without an import: the foundation catalog, the date and promise types, the output and log macros, and catalog stubs the compiler lowers to runtime calls. The foundation names come from `@std/foundation`: `Int`, `Float`, `FastFloat`, `Bool`, `String`, `Char`, `Array`, `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`, `Result`, `Iterator`, `Iterable`, and `ArrayIter`, with the array and string extension methods. The prelude re-exports them and adds `Date` from `@std/time`, `Promise`, `PromiseResult`, and `PromiseWithResolvers` from `@std/async`, `RnxHost` from `@std/env`, the output macros from `@std/io`, and the log macros from `@std/log`. `IO`, `Thread`, and `ThreadPool` are catalog stubs declared here, so the compiler can lower their operations without a separate import.
 
 An explicit declaration or an import always shadows a prelude name. That is how a program can use `Map` from `@std/collections` instead of the ambient catalog stub.
 

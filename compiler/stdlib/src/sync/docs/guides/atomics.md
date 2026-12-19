@@ -7,15 +7,11 @@ order: 30
 
 # Atomic counters and CAS
 
-A shared value updated in separate read and write steps is not safe from two
-threads. Both threads can read the old value, add one, and write back, so
-one increment disappears. `AtomicInt` keeps the read and the write together,
-in one indivisible step.
+A value updated in separate read and write steps loses updates when two threads interleave: both read the old value, add one, and write back. `AtomicInt` does the read and the write in one indivisible step.
 
-## Count without losing updates
+## `fetchAdd`
 
-`fetchAdd` returns the value that was there before the add. The cell is
-updated before the call returns, so other threads see the new value.
+`fetchAdd(delta)` adds and returns the value that was there first; a negative delta subtracts. Two threads adding 100 each:
 
 ```rnx
 import { AtomicInt, Thread } from "@std/sync";
@@ -40,18 +36,11 @@ second.join();
 println!(counter.get());
 ```
 
-The two threads add 100 each, and the program prints `200`. If each increment
-were a separate read and write, the two sequences could interleave and lose
-one of the updates.
+This prints `200`. Returning the old value also makes `fetchAdd` a way to hand out unique numbers from a counter.
 
-`fetchAdd` accepts a negative delta to subtract. The return value is still
-the value before the operation, which makes it useful for handing out
-unique numbers from a counter.
+## `cas`
 
-## Swap only on a match
-
-`cas(expected, newVal)` compares the cell with `expected` and stores
-`newVal` only when they match. It returns `true` when the swap happened.
+`cas(expected, newVal)` stores `newVal` only when the cell holds `expected`, and reports whether the swap happened:
 
 ```rnx
 import { AtomicInt } from "@std/sync";
@@ -63,27 +52,8 @@ println!(slot.cas(1, 3));
 println!(slot.get());
 ```
 
-This prints `true`, `false`, and `2`. The first call finds 1 and stores 2.
-The second still expects 1, but the cell now holds 2, so it leaves the cell
-alone and reports false.
+This prints `true`, `false`, then `2`. The first call finds 1 and stores 2; the second still expects 1, so it leaves the cell alone. When `cas` returns false, read the cell again to see the current value.
 
-Use `cas` when a thread must only write if nobody else moved the value
-first. When it returns false, read the cell again and decide what to do with
-the current value.
+## Scope of atomicity
 
-## What is atomic
-
-Only the cell is atomic. An ordinary field of an object is not covered by
-`AtomicInt`, even when a thread holds a handle for the object. If two pieces
-of data must change together, put them behind a `Mutex` from
-[Locks and condition variables](locks).
-
-Every operation is sequentially consistent. A value stored with `set` is
-visible to the next `get` from any thread, and `fetchAdd` and `cas` do the
-read and the write without a lock in between.
-
-## Related API
-
-`AtomicInt.byId` opens the cell, `get` and `set` read and replace the value,
-`fetchAdd` adds, and `cas` swaps on a match. The [overview](../overview)
-lists the other shared types.
+Only the cell itself is atomic; an ordinary object field is not covered, even through a handle. If several fields must change together, put them behind a `Mutex` (see [Locks and condition variables](locks)). Every operation is sequentially consistent, so a value stored with `set` is visible to the next `get` from any thread.

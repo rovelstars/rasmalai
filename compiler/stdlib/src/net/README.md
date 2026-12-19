@@ -1,6 +1,8 @@
 # @std/net
 
-TCP sockets, TLS sessions, DNS lookups, and HTTP message shaping.
+`@std/net` provides TCP sockets, TLS client sessions, and DNS lookups.
+Use it when you speak a byte protocol yourself, instead of letting
+`@std/web`'s `fetch()` do HTTP for you.
 
 ```rnx
 import { TcpListener, TcpStream } from "@std/net";

@@ -7,15 +7,11 @@ order: 10
 
 # Getting started with Process
 
-The module ships inside the compiler:
+`Process.run(command, args)` starts a program found through `PATH`, closes its stdin, drains both output pipes, waits, and returns a `ProcessOutput`: `exitCode` plus the captured `stdout` and `stderr` buffers.
 
-```rnx
-import { Process } from "@std/process";
-```
+## `Process.run`
 
-## Copy this
-
-Save this as `run-echo.rnx`:
+Arguments go as an array and never through a shell, so pass each argument as its own element. `stdoutText()` decodes the captured bytes as UTF-8:
 
 ```rnx
 import { Process } from "@std/process";
@@ -26,41 +22,11 @@ println!(out.stdoutText());
 println!(out.stderrText().length());
 ```
 
-Run it:
+This prints `0`, then `hello` with a blank line after it, then `0`. The blank line is real: the child's stdout already ends in a newline, and `println!` adds another. The last `0` is stderr's length, because `echo` writes nothing there.
 
-```sh
-rnx run run-echo.rnx
-```
+## Exit codes and stderr
 
-The output is:
-
-```text
-0
-hello
-
-0
-```
-
-The first `0` is the child exit code. The next line is the child's stdout,
-which already ends in a newline, so `println!` adds a second one. The final
-`0` is the length of stderr, because `echo` writes nothing there.
-
-## What happened
-
-`Process.run` starts the command, waits for it, captures both output
-streams, and returns a `ProcessOutput`. It closes the child's stdin right
-away, so a command that reads until end of input finishes instead of
-waiting for a prompt.
-
-The command is resolved through `PATH`. Arguments are passed as an array
-and never go through a shell, so pass each argument as its own element. A
-shell feature such as a pipe needs an explicit shell (`sh -c` on Unix). A
-missing program aborts the process.
-
-## Run it with a failure
-
-Change the command to `sh` with a small script that writes to both streams
-and exits with 3:
+The exit code and the two buffers are independent, so a failing command still gives you whatever it wrote. A shell feature such as a pipe needs an explicit shell (`sh -c` on Unix):
 
 ```rnx
 import { Process } from "@std/process";
@@ -71,6 +37,4 @@ println!(out.stdoutText());
 println!(out.stderrText());
 ```
 
-The output is `3`, `hi`, and `bad`, each on its own line. The exit code and
-the two buffers are independent, so a failing command still gives you
-whatever it wrote.
+This prints `3`, then `hi` and `bad`, each followed by a blank line from the child's own trailing newline. A missing program aborts the process instead of returning an error, so check names that come from outside the program.

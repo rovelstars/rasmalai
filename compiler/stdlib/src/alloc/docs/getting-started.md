@@ -7,15 +7,11 @@ order: 10
 
 # Getting started with @std/alloc
 
-The module ships inside the compiler, so there is nothing to install. Import the class you need:
+`FrameArena` hands out raw blocks from preallocated chunks; there is no per-block free. `reset()` makes every block reusable at once, and `destroy()` (or scope exit) releases the chunks. Reach for it when a phase of work allocates many short-lived blocks that die together, such as parse trees or per-request scratch.
 
-```rnx
-import { FrameArena } from "@std/alloc";
-```
+## FrameArena
 
-## Copy this
-
-Save it as `src/main.rnx` in a project, or paste it into the playground:
+`alloc(bytes, align)` returns a block address as an `Int`, or 0 when the request is refused. Turn the address into a typed pointer with `Pointer.fromAddress` inside `unsafe`, and stay inside the byte count you asked for. Blocks are uninitialized: write before you read.
 
 ```rnx
 import { FrameArena } from "@std/alloc";
@@ -37,13 +33,17 @@ fn Main(): Int {
 }
 ```
 
-That prints `65 66`, then `true`, then `true`. The first two numbers are the bytes stored through the arena block. After `reset()` the same size and alignment give the same address back, because the first chunk starts over. After `destroy()` the arena refuses new blocks and `alloc` returns 0.
+```text
+65 66
+true
+true
+```
 
-## What to know first
+After `reset()`, the same size and alignment return the same address, because the first chunk starts over. After `destroy()`, `alloc` returns 0. Both calls invalidate every block handed out so far, so copy out anything still needed first. An instance arena is for one thread at a time.
 
-`alloc` returns a raw address as an `Int`. Turn it into a typed pointer with `Pointer.fromAddress` inside `unsafe`, and stay inside the byte count you asked for. `reset()` invalidates every block handed out so far, so copy out anything you still need before you call it. An instance arena is for one thread at a time.
+## The global arena
 
-For a whole program, `install_global_arena()` must be the first statement in `Main`, before anything allocates:
+`install_global_arena()` swaps the allocator behind every normal allocation for one shared arena. It is set-once and must run before the first allocation of any kind, so it goes first in `Main`. A late or repeated install stops the program. `global_reset()` rewinds that arena in bulk, only once nothing allocated through it is still reachable.
 
 ```rnx
 import { install_global_arena } from "@std/alloc";

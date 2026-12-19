@@ -1,15 +1,15 @@
 ---
 title: Getting started with @std/log
-description: Write your first leveled log lines and filter them with RNX_LOG.
+description: Write leveled log lines to stderr and filter them with RNX_LOG.
 section: Getting started
 order: 10
 ---
 
 # Getting started with @std/log
 
-The module ships inside the compiler, and the stock prelude re-exports its macros. This page calls them without an import.
+`@std/log` writes one leveled line per call to stderr, filtered by the `RNX_LOG` threshold. Use it for diagnostics so stdout stays clean for program output.
 
-## Copy this
+Each macro writes at its level (`debug!` lowest, then `info!`/`log!`, `warn!`, `error!`), and formatting follows `@std/io`. At the default `info` threshold the `debug!` line is hidden and never formatted.
 
 ```rnx
 info!("starting");
@@ -19,7 +19,7 @@ error!("failed: {}", "timeout");
 println!("still on stdout");
 ```
 
-Run it with `rnx run`. With no `RNX_LOG` set, stderr shows:
+Run with `rnx run src/main.rnx`. Stdout gets `still on stdout`. Stderr gets:
 
 ```text
 INFO starting
@@ -27,28 +27,14 @@ WARN retrying: 2
 ERROR failed: timeout
 ```
 
-`debug!` is hidden at the default info threshold. `println!` still writes `still on stdout` to stdout.
+## The `RNX_LOG` threshold
 
-## Change the filter
-
-Set `RNX_LOG` for the run:
+`RNX_LOG` (`off`, `error`, `warn`, `info`, `debug`; unset or unrecognized means `info`) decides which levels are visible for that run.
 
 ```sh
-RNX_LOG=debug rnx run
-RNX_LOG=warn rnx run
-RNX_LOG=off rnx run
+RNX_LOG=debug rnx run src/main.rnx
+RNX_LOG=warn rnx run src/main.rnx
+RNX_LOG=off rnx run src/main.rnx
 ```
 
-The first shows the debug line, the second hides `INFO` and `DEBUG`, and the third prints no log lines at all.
-
-## Import explicitly
-
-If you prefer an explicit dependency, import the macro by name:
-
-```rnx
-import { debug } from "@std/log";
-
-debug!("detail: {}", 42);
-```
-
-The ambient and imported names are the same macros.
+The first adds the `DEBUG` line, the second hides `INFO` and `DEBUG`, and the third prints no log lines. The macros also import by name, for example `import { debug } from "@std/log";`.

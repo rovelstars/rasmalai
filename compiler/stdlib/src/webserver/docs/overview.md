@@ -7,7 +7,7 @@ order: 0
 
 # @std/webserver
 
-`@std/webserver` is protocol plumbing built on the `@std/web` core. It parses wire bytes into a core `Request`, frames a core `Response` back into wire bytes, and, when a program asks for it, binds those pieces to a listener socket. It does not route requests and it does not build responses for you. A program writes one handler, branches on the request itself, and returns plain `Response` values.
+`@std/webserver` is the HTTP/1.1 layer built on the `@std/web` core: it parses wire bytes into a core `Request`, frames a core `Response` back into wire bytes, and binds those pieces to a listener socket when a program asks. Reach for it when a program writes one handler, branches on the request itself, and returns plain `Response` values; routing and response helpers are not in this package.
 
 ```rnx
 import { Headers, Request, Response } from "@std/web";

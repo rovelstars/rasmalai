@@ -7,13 +7,18 @@ order: 20
 
 # TCP sockets
 
-TCP gives you a stream of bytes, not a sequence of messages. A single
-`read()` can return half a request, three messages, or an empty array after
-the peer closes. Code that assumes one read equals one message works in a
-test and fails on a network. `TcpStream` exposes the stream as it is, so the
-protocol above it owns the framing.
+TCP delivers a byte stream, not messages, and `TcpStream` exposes it as it
+is: one `read()` can return half a request, three messages, or an empty
+array after the peer closes. Framing belongs to the protocol you speak, so
+code that assumes one read equals one message works in a test and fails on a
+network.
 
-## Open both ends
+## Binding and connecting
+
+`bind()` returns a listener directly because binding never waits, and it
+throws on failure. `connect()` and `accept()` wait inside the call, so by
+the time they return a promise it is already settled and `await` resolves or
+rejects at once.
 
 ```rnx
 import { TcpListener, TcpStream } from "@std/net";
@@ -35,17 +40,12 @@ listener.close();
 [104, 105]
 ```
 
-`bind()` returns a listener directly because binding never waits. `connect()`
-and `accept()` return promises that are already settled when the call
-returns, so `await` resolves or rejects immediately; the wait happened inside
-the call.
+## Reading to end of stream
 
-## Read until the peer closes
-
-A reader has to loop. `read()` parks until at least one byte arrives and
-returns whatever the socket had. The cap is clamped into 1 to 65536 bytes.
-An empty array means the peer closed its end, and later reads keep returning
-empty arrays until you close the stream.
+`read()` parks until at least one byte arrives and returns whatever the
+socket had, up to the cap clamped into 1 to 65536 bytes. An empty array
+means the peer closed its end, and later reads keep returning empty arrays
+until you close the stream.
 
 ```rnx
 import { TcpListener, TcpStream } from "@std/net";
@@ -73,40 +73,41 @@ listener.close();
 3
 ```
 
-This loop works when the peer closes after sending. A protocol that keeps the
-connection open needs its own boundary: a length prefix, a delimiter, or a
-fixed-size header followed by a body. Parse that boundary out of the byte
-array yourself, because the socket does not preserve write boundaries.
+That loop works when the peer closes after sending. A protocol that keeps
+the connection open needs its own boundary (a length prefix, a delimiter,
+or a fixed-size header), which you parse out of the byte array yourself,
+because the socket does not preserve write boundaries.
 
-## Rules that affect real programs
+## Writing
 
-`write()` sends one byte per reactor round trip. Backpressure is automatic
-and a full send buffer parks the caller, but bulk payloads are slow: 4 KiB
-costs 4096 wakeups. Each byte is truncated to its low 8 bits, so 300 travels
-as 44.
+`write()` sends a whole array through steps of at most 64 KiB and resolves
+with the byte count. Each value is truncated to its low 8 bits, so `300`
+travels as `44`. Backpressure is automatic: a full send buffer parks the
+caller until the peer drains it.
+
+## Limits
 
 There is one reader and one writer per stream. The reactor keeps a single
 read buffer per socket, so two readers race for the same bytes and two
-writers interleave theirs. Move a stream to one thread rather than sharing
+writers interleave theirs; move a stream to one thread rather than sharing
 it.
 
-There is no timeout anywhere in this package. A peer that connects and then
-goes quiet parks the calling thread for as long as it holds the socket open.
-Closing the stream from another thread makes the parked call reject. A
-listener works the same way: a parked `accept()` waits until a peer arrives,
-and closing the listener is the way to stop it.
+There is no timeout anywhere in this package. A peer that connects and goes
+quiet parks the calling thread for as long as it holds the socket open.
+Closing the stream, or the listener for a parked `accept()`, from another
+thread is the way out and makes the parked call reject.
 
-`bind()` follows the platform defaults. On Unix it sets address reuse, so a
-port a previous socket left behind can be rebound; a port another process is
-listening on still fails. The accept backlog is fixed.
+`bind()` follows platform defaults. On Unix it sets address reuse, so a
+port a previous socket left behind can be rebound, while a port another
+process is listening on still fails. The accept backlog is fixed.
 
 ## Addresses and DNS
 
-`TcpStream.connect()` and `TcpListener.bind()` resolve their host before the
-socket starts. An IP literal is used as written. A hostname goes through the
-system resolver on the calling thread and blocks until it returns; when a
-name has both IPv4 and IPv6 results, the IPv4 address wins. Use
-`Dns.lookup()` to run the lookup on a worker thread instead.
+`connect()` and `bind()` resolve their host before the socket starts. An IP
+literal is used as written. A hostname goes through the system resolver on
+the calling thread and blocks until it returns, with IPv4 preferred when a
+name has both families. Use `Dns.lookup()` to run that lookup on a worker
+thread instead.
 
 ```rnx
 import { Dns } from "@std/net";
@@ -116,7 +117,6 @@ println!(await Dns.lookup("::1"));
 println!(await Dns.lookup("localhost"));
 ```
 
-`Dns.lookup()` returns one address as text. It has no cache, no TTL, no way
-to ask for a particular address family, and no reverse, SRV, MX, or TXT
-lookup. A literal comes back in normalized form, so
-`"0:0:0:0:0:0:0:1"` resolves to `"::1"`.
+`Dns.lookup()` returns one address as text, with no cache, no TTL, no way to
+ask for a family, and no reverse, SRV, MX, or TXT lookup. A literal comes
+back normalized, so `"0:0:0:0:0:0:0:1"` resolves to `"::1"`.

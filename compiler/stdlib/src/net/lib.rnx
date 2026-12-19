@@ -106,6 +106,9 @@ import {
     fn __rnx_sched_signal(task: Int, value: Any, err: Int): Int,
 } from runtime "sync";
 
+/**
+* Largest number of bytes one reactor read or write step moves: 65536.
+*/
 const MAX_CHUNK: Int = 65536;
 
 /**
@@ -124,7 +127,13 @@ class TcpStream {
     * and the one the reactor matches readiness events against.
     */
     let handle: Int;
+    /**
+    * Byte count of the last settled status write, used to reuse its promise.
+    */
     let _lastWriteLen: Int;
+    /**
+    * Promise of the last settled status write, reused for a repeat write of the same length.
+    */
     let _lastWritePromise: Promise<Int>?;
 
     /**
@@ -223,12 +232,16 @@ class TcpStream {
     * at end of stream. It rejects with `recv failed: ...` on a socket
     * error, and with an empty detail after `close()`.
     *  @example
-    *  import { TlsStream } from "@std/net";
+    *  import { TcpStream, TcpListener } from "@std/net";
     *
-    *  async fn readOnce(tls: TlsStream): Promise<Array<Int>> {
-    *      return await tls.read(64);
-    *  }
-    *  println!("readOnce returns decrypted bytes, or an empty array at end of stream");
+    *  let listener = TcpListener.bind("127.0.0.1", 0);
+    *  let client: TcpStream = await TcpStream.connect("127.0.0.1", listener.port());
+    *  let server: TcpStream = await listener.accept();
+    *  await client.write([104, 105]);
+    *  println!(await server.read(2));
+    *  client.close();
+    *  server.close();
+    *  listener.close();
     */
     fn read(max_bytes: Int): Promise<Array<Int>> {
         let h = this.handle;
@@ -463,12 +476,15 @@ class TcpStream {
     * always `bytes.length()`. It rejects with `send failed: ...` on a
     * socket error, and with an empty detail after `close()`.
     *  @example
-    *  import { TlsStream } from "@std/net";
+    *  import { TcpStream, TcpListener } from "@std/net";
     *
-    *  async fn writeOnce(tls: TlsStream): Promise<Int> {
-    *      return await tls.write([104, 105]);
-    *  }
-    *  println!("writeOnce resolves to the number of plaintext bytes accepted");
+    *  let listener = TcpListener.bind("127.0.0.1", 0);
+    *  let client: TcpStream = await TcpStream.connect("127.0.0.1", listener.port());
+    *  let server: TcpStream = await listener.accept();
+    *  println!(await client.write([104, 105]));
+    *  client.close();
+    *  server.close();
+    *  listener.close();
     */
     fn write(bytes: Array<Int>): Promise<Int> {
         let buf = ByteBuffer.fromArray(bytes);
@@ -582,9 +598,10 @@ class TcpListener {
     }
 
     /**
-    * Bind a listening socket with SO_REUSEPORT set, so several
-    * listeners in this process can share one address and port and the
-    * kernel spreads new connections across them. Every listener on
+    * Bind a listening socket with SO_REUSEPORT set for sharing one address.
+    *
+    * The kernel spreads new connections across the listeners sharing
+    * the address. Every listener on
     * the address must use this entry; mixing it with `bind()` on the
     * same address fails. On targets without reuseport the bind fails
     * the same way `bind()` does.
@@ -986,14 +1003,53 @@ class Dns {
     }
 }
 
+/**
+* Internal state for one chunked ByteBuffer send.
+*
+* writeBuf() and writeBufStatus() create one of these per call and
+* sendBufChunks() mutates it as each reactor step settles. You do not
+* build one yourself; the constructor is here because the send loop
+* lives outside the stream classes.
+* @example
+* import { BufSendState } from "@std/net";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let wr = Promise.withResolvers<Int>();
+* let s = new BufSendState(0, ByteBuffer.fromArray([104, 105]), 0, 2, -1, 0, wr, false);
+* println!(s.remaining, s.off);
+*/
 class BufSendState {
+    /**
+    * Socket handle the send runs on.
+    */
     let h: Int;
+    /**
+    * Source buffer being sent.
+    */
     let buf: ByteBuffer;
+    /**
+    * First byte of buf to send.
+    */
     let off: Int;
+    /**
+    * Bytes not yet accepted by the socket.
+    */
     let remaining: Int;
+    /**
+    * Per-step deadline in milliseconds, or -1 for none.
+    */
     let timeoutMs: Int;
+    /**
+    * Bytes the socket has accepted so far.
+    */
     let written: Int;
+    /**
+    * Promise settled when every byte is sent or the send fails.
+    */
     let wr: PromiseWithResolvers<Int>;
+    /**
+    * True when failure resolves -1 instead of rejecting.
+    */
     let statusMode: Bool;
 
     init(h: Int, buf: ByteBuffer, off: Int, remaining: Int, timeoutMs: Int, written: Int, wr: PromiseWithResolvers<Int>, statusMode: Bool) {
@@ -1008,7 +1064,12 @@ class BufSendState {
     }
 }
 
-fn bufSendFail(state: BufSendState, msg: String): Void {
+/**
+* Settle a chunked send as failed: reject with msg, or resolve -1 in status mode.
+* @param state send state to fail.
+* @param msg rejection message for non-status sends.
+*/
+private fn bufSendFail(state: BufSendState, msg: String): Void {
     if state.statusMode {
         state.wr.resolve(-1);
         return;
@@ -1016,7 +1077,15 @@ fn bufSendFail(state: BufSendState, msg: String): Void {
     state.wr.reject(msg);
 }
 
-fn sendBufChunks(state: BufSendState): Void {
+/**
+* Send the next step of a chunked ByteBuffer send and settle wr at the end.
+*
+* Each step binds one reactor task; the completion callback sends the
+* next step, so a long buffer crosses many steps without parking a
+* thread between them.
+* @param state send state, mutated as steps settle.
+*/
+private fn sendBufChunks(state: BufSendState): Void {
     if state.remaining <= 0 {
         state.wr.resolve(state.written);
         return;
@@ -1058,6 +1127,26 @@ fn sendBufChunks(state: BufSendState): Void {
     }
 }
 
+/**
+* Send one byte on handle h, resolving 1 once the socket accepts it.
+*
+* This is the low-level send the module documentation keeps for raw
+* runtime clients. Stream code should call TcpStream.write() instead.
+* @param h reactor handle of a live socket, as returned by handleOf().
+* @param byte byte to send; truncated to its low 8 bits.
+* @returns promise for 1. It rejects with `send failed: ...` on a socket error.
+* @example
+* import { TcpStream, TcpListener, sendOne } from "@std/net";
+*
+* let listener = TcpListener.bind("127.0.0.1", 0);
+* let client: TcpStream = await TcpStream.connect("127.0.0.1", listener.port());
+* let server: TcpStream = await listener.accept();
+* println!(await sendOne(client.handleOf(), 104));
+* println!(await server.read(1));
+* client.close();
+* server.close();
+* listener.close();
+*/
 fn sendOne(h: Int, byte: Int): Promise<Int> {
     let wr = Promise.withResolvers<Int>();
     let done = (result: Any, flag: Int): Void => {
@@ -1079,7 +1168,15 @@ fn sendOne(h: Int, byte: Int): Promise<Int> {
     return wr.promise;
 }
 
-async fn sendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
+/**
+* Send bytes from index at to the end of the array, one byte at a time.
+* @param h reactor handle of a live socket, as returned by handleOf().
+* @param bytes payload bytes, each truncated to its low 8 bits.
+* @param at first index to send.
+* @returns promise for the total byte count sent. It rejects with
+* `send failed: ...` on a socket error.
+*/
+private async fn sendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
     if at >= bytes.length() {
         return at;
     }
@@ -1090,7 +1187,16 @@ async fn sendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
     return await sendAll(h, bytes, at + 1);
 }
 
-fn tlsSendOne(h: Int, byte: Int): Promise<Int> {
+/**
+* Send one byte through a TLS session, resolving 1 once it is accepted.
+*
+* This is the low-level send the module documentation keeps for raw
+* runtime clients. Session code should call TlsStream.write() instead.
+* @param h reactor handle of a live TLS session, as returned by handleOf().
+* @param byte byte to send; truncated to its low 8 bits.
+* @returns promise for 1. It rejects with `tls send failed: ...` on a session error.
+*/
+private fn tlsSendOne(h: Int, byte: Int): Promise<Int> {
     let wr = Promise.withResolvers<Int>();
     let done = (result: Any, flag: Int): Void => {
         let n = __rnx_any_unbox(result);
@@ -1111,7 +1217,15 @@ fn tlsSendOne(h: Int, byte: Int): Promise<Int> {
     return wr.promise;
 }
 
-async fn tlsSendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
+/**
+* Send bytes from index at to the end of the array through a TLS session.
+* @param h reactor handle of a live TLS session, as returned by handleOf().
+* @param bytes payload bytes, each truncated to its low 8 bits.
+* @param at first index to send.
+* @returns promise for the total byte count sent. It rejects with
+* `tls send failed: ...` on a session error.
+*/
+private async fn tlsSendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
     if at >= bytes.length() {
         return at;
     }

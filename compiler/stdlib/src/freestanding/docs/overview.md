@@ -7,12 +7,13 @@ order: 0
 
 # Freestanding prelude
 
-`@std/freestanding` is the prelude for `x86_64-unknown-none` and `aarch64-unknown-none`. Those targets declare only the `alloc` capability, so the prelude carries only what needs no operating system surface: the foundation catalog from `@std/foundation`, namely `Int`, `Float`, `FastFloat`, `Bool`, `String`, `Char`, `Array`, `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`, `Result`, `Iterator`, `Iterable`, and `ArrayIter`, plus `RnxHost` from `@std/env` and a local `Date` catalog stub with no members.
+`@std/freestanding` is the prelude for `x86_64-unknown-none` and `aarch64-unknown-none`, whose descriptors declare only the `alloc` capability. In scope: the foundation catalog from `@std/foundation` (`Int`, `Float`, `String`, `Array`, `Map`, `Result`, and the rest), `RnxHost` from `@std/env`, and a local `Date` stub with no members.
 
 ```rnx
 fn Main(): Int {
     let xs = [1, 2, 3];
-    return xs.length();
+    assert(xs.length() == 3, "len");
+    return 0;
 }
 ```
 

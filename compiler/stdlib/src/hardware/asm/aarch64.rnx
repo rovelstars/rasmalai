@@ -80,67 +80,67 @@ pub enum SysReg {
  * both modules aliases one on import, for example `Reg as XReg`.
  */
 pub enum Reg {
-    /** Register 0. */
+    /** Register 0: `X0`. */
     X0,
-    /** Register 1. */
+    /** Register 1: `X1`. */
     X1,
-    /** Register 2. */
+    /** Register 2: `X2`. */
     X2,
-    /** Register 3. */
+    /** Register 3: `X3`. */
     X3,
-    /** Register 4. */
+    /** Register 4: `X4`. */
     X4,
-    /** Register 5. */
+    /** Register 5: `X5`. */
     X5,
-    /** Register 6. */
+    /** Register 6: `X6`. */
     X6,
-    /** Register 7. */
+    /** Register 7: `X7`. */
     X7,
-    /** Register 8. */
+    /** Register 8: `X8`. */
     X8,
-    /** Register 9. */
+    /** Register 9: `X9`. */
     X9,
-    /** Register 10. */
+    /** Register 10: `X10`. */
     X10,
-    /** Register 11. */
+    /** Register 11: `X11`. */
     X11,
-    /** Register 12. */
+    /** Register 12: `X12`. */
     X12,
-    /** Register 13. */
+    /** Register 13: `X13`. */
     X13,
-    /** Register 14. */
+    /** Register 14: `X14`. */
     X14,
-    /** Register 15. */
+    /** Register 15: `X15`. */
     X15,
-    /** Register 16. */
+    /** Register 16: `X16`. */
     X16,
-    /** Register 17. */
+    /** Register 17: `X17`. */
     X17,
-    /** Register 18. */
+    /** Register 18: `X18`. */
     X18,
-    /** Register 19. */
+    /** Register 19: `X19`. */
     X19,
-    /** Register 20. */
+    /** Register 20: `X20`. */
     X20,
-    /** Register 21. */
+    /** Register 21: `X21`. */
     X21,
-    /** Register 22. */
+    /** Register 22: `X22`. */
     X22,
-    /** Register 23. */
+    /** Register 23: `X23`. */
     X23,
-    /** Register 24. */
+    /** Register 24: `X24`. */
     X24,
-    /** Register 25. */
+    /** Register 25: `X25`. */
     X25,
-    /** Register 26. */
+    /** Register 26: `X26`. */
     X26,
-    /** Register 27. */
+    /** Register 27: `X27`. */
     X27,
-    /** Register 28. */
+    /** Register 28: `X28`. */
     X28,
-    /** Register 29. */
+    /** Register 29: `X29`. */
     X29,
-    /** Register 30. */
+    /** Register 30: `X30`. */
     X30,
     /** Register 31: the stack pointer. */
     Sp,
@@ -181,13 +181,26 @@ pub enum Reg {
     None
 }
 
-/** AArch64 system register read and write. Catalog stub: `read` and
- * `write` are compiler builtins lowered to `mrs` and `msr`
- * instructions, so the class has no members here. AArch64 only.
+/** Reads and writes named AArch64 system registers.
+ *
+ * Catalog stub: `read` and `write` are compiler builtins lowered to
+ * `mrs` and `msr` instructions, so the class has no members here.
+ * AArch64 only.
  *
  * Statics: `read(reg: SysReg): Int` and `write(reg: SysReg, value:
  * Int): Void`. The register is named by the `SysReg` enum, never
  * by a raw encoding.
+ *
+ * Freestanding AArch64 only: builds for a target whose descriptor
+ * provides the `hardware` capability.
+ * @example
+ * import { SysRegs, SysReg } from "@std/hardware/asm/aarch64";
+ *
+ * fn savedStatus(): Int {
+ *     unsafe {
+ *         return SysRegs.read(SysReg.Daif);
+ *     }
+ * }
  */
 pub class SysRegs {}
 
@@ -203,6 +216,17 @@ pub class SysRegs {}
  * the calls sit inside an `unsafe` block. The intended use is
  * after loading code into memory and before executing it, so the
  * instruction fetch sees the new bytes.
+ *
+ * Freestanding AArch64 only, as for `SysRegs`.
+ * @example
+ * import { Cache } from "@std/hardware/asm/aarch64";
+ *
+ * fn makeExecutable(addr: Int): Void {
+ *     unsafe {
+ *         Cache.dcCvac(addr);
+ *         Cache.icIvau(addr);
+ *     }
+ * }
  */
 pub class Cache {}
 
@@ -227,5 +251,36 @@ pub class Cache {}
  * There are no 32-bit W registers in this version. `W0` to `W30`
  * are not variants of `Reg`, and 32-bit forms of an instruction
  * are not supported yet.
+ *
+ * Two call shapes name the same instructions. Qualified calls take
+ * the catalog class and `Reg` values, as in `A64Asm.mov(Reg.X0,
+ * 41)`. Leading-dot calls such as `.mov(.X0, 41)` resolve through
+ * an AArch64 `#[InferFrom(...)]` attribute on the enclosing scope, and
+ * `.read(.X0)` is the leading-dot form of `read`. An ambiguous
+ * leading-dot call is E108 rather than a guess.
+ *
+ * `sym(name)` passes the address of a named function declared in
+ * the program as an immediate operand, as in
+ * `A64Asm.bl(sym(handler))`; on AArch64 use `sym` with branch
+ * forms. An unknown name is E108. Inside a `#[RootASM]` function,
+ * `label(name);` defines a landing position and a bare identifier
+ * branches to it, as in `A64Asm.b(done)`. Labels exist only in
+ * `#[RootASM]` bodies.
+ *
+ * Instruction calls run on the LLVM backend only. Cranelift and
+ * the interpreter reject them with E108, and `#[RootASM]` bodies
+ * likewise need LLVM. The calls sit inside an `unsafe` block.
+ *
+ * Freestanding AArch64 only: builds for a target whose descriptor
+ * provides the `hardware` capability.
+ * @example
+ * import { A64Asm, Reg } from "@std/hardware/asm/aarch64";
+ *
+ * fn fortyOne(): Int {
+ *     unsafe {
+ *         A64Asm.mov(Reg.X0, 41);
+ *         return A64Asm.read(Reg.X0);
+ *     }
+ * }
  */
 pub class A64Asm {}

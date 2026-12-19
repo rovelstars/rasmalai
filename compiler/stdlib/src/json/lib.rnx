@@ -65,13 +65,14 @@ import {
 */
 class JSON {
     /**
-    * Parse a JSON document. Any value may sit at the top level: `null`,
-    * `true`, `false`, a number, a string, an array, or an object.
-    * Arrays become `Array<Any>`, objects become opaque handles, and a
-    * handle is read with `asMap` or by parsing with `parseObject`.
-    * String escapes decode to the characters they name, control bytes
-    * must be escaped in the document, and a repeated key keeps its
-    * last value.
+    * Parses a JSON document into plain values.
+    *
+    * Any value may sit at the top level: `null`, `true`, `false`, a
+    * number, a string, an array, or an object. Arrays become
+    * `Array<Any>`, objects become opaque handles, and a handle is read
+    * with `asMap` or by parsing with `parseObject`. String escapes
+    * decode to the characters they name, control bytes must be escaped
+    * in the document, and a repeated key keeps its last value.
     *
     * Given a type argument, `parse<T>` reads an object document
     * straight into a Record or Class `T` without building intermediate
@@ -109,12 +110,14 @@ class JSON {
     }
 
     /**
-    * Render a value as canonical JSON: no spaces, object keys in
-    * byte-sorted order, `"` and `\` escaped, and control characters
-    * written as `\n`, `\r`, `\t`, `\b`, `\f` or `\u00xx`. Floats that
-    * are not finite render as `null`, and so does any value that is not
-    * JSON: a `Map` or class instance is not a document, so stringify
-    * the values read out of it instead.
+    * Renders a value as canonical JSON text.
+    *
+    * The text has no spaces, object keys in byte-sorted order, `"` and
+    * `\` escaped, and control characters written as `\n`, `\r`, `\t`,
+    * `\b`, `\f` or `\u00xx`. Floats that are not finite render as
+    * `null`, and so does any value that is not JSON: a `Map` or class
+    * instance is not a document, so stringify the values read out of
+    * it instead.
     * @param value a scalar, a parsed array, a parsed object handle, or
     * a value read out of one.
     * @returns the JSON text.
@@ -177,13 +180,14 @@ class JSON {
     }
 
     /**
-    * View a parsed object handle as a `Map`. The wrapper takes the
-    * handle over, so the document is freed when the wrapper goes out of
-    * scope: wrap a handle once and stop reading the value it came
-    * from. Reads behave as on a map from `parseObject`, and a handle
-    * read out of a nested object keeps the shared document alive on
-    * its own.
-    * @param value an object handle from `parse` or `Map.get`.
+    * Views a parsed object handle as a `Map`.
+    *
+    * The wrapper takes the handle over, so the document is freed when
+    * the wrapper goes out of scope: wrap a handle once and stop
+    * reading the value it came from. Reads behave as on a map from
+    * `parseObject`. Pass a handle from `parse`; a handle read out of a
+    * nested object with `Map.get` is not accepted here.
+    * @param value an object handle from `parse`.
     * @returns a map over the same object.
     * @throws aborts with `json object expected` when value is not a
     * parsed object handle, `null` included.

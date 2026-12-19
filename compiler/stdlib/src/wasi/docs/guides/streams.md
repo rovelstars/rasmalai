@@ -52,15 +52,15 @@ add a newline; `printText()` and `printErrorText()` do not.
 ```rnx
 fn Main(): Int {
     let name = "wasi";
-    printText("hello ");
-    printLine(name);
-    printErrorLine("warning: " + name);
-    return 3;
+    print!("hello ");
+    println!(name);
+    eprintln!("warning: " + name);
+    return 0;
 }
 ```
 
 Standard output receives `hello wasi` on one line. Standard error receives
-`warning: wasi`. The process exits with status 3 because `Main` returned 3.
+`warning: wasi`. `Main` returns 0.
 
 ## Formatting and limits
 

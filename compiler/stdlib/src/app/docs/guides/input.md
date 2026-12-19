@@ -19,6 +19,7 @@ focused. `App.focusNext()` advances focus.
 
 ## Buttons and shortcuts
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App } from "@std/app"
 import { Button, Page, Text } from "@std/ui"
@@ -39,16 +40,28 @@ fn Main(): Int {
 }
 ```
 
+This program opens the host window, so it needs a display. It is a host-only example.
+
 `App.bind(chord, run)` takes a chord such as `ctrl+s` or `f1`.
 `Tab` and `Shift+Tab` move focus without a binding. `App.shortcuts()` returns the
 `Shortcuts` table when you need a modal scope. With `app` in scope:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
+import { App } from "@std/app"
+import { Build, Node } from "@std/ui"
+
+let app = App.launch("Keys", 320, 220, (b: Build): Node => {
+    return b.column() {
+        b.text("Keys")
+    }
+})
 let shortcuts = app.shortcuts()
 shortcuts.bind("f2", () => { println!("global") })
 let scope = shortcuts.pushScope()
 shortcuts.bindScoped(scope, "f2", () => { println!("modal") })
 shortcuts.popScope()
+println!(app.shortcuts() == shortcuts)
 ```
 
 A pushed scope shadows global chords until it is popped.
@@ -59,6 +72,7 @@ A pushed scope shadows global chords until it is popped.
 backspace, and `29` is the left control modifier. Modifiers are tracked across
 calls, so a shortcut can be driven as a press and release pair.
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App } from "@std/app"
 import { Button, Page, TextField } from "@std/ui"
@@ -109,14 +123,23 @@ automatically and releases it on pointer up or leave.
 normalized to the range -1 to 1 and buttons report pressed state. With `app` in
 scope:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
-import { Gamepad } from "@std/app"
+import { App, Gamepad } from "@std/app"
+import { Build, Node } from "@std/ui"
 
+let app = App.launch("Pad", 320, 220, (b: Build): Node => {
+    return b.column() {
+        b.text("Pad")
+    }
+})
 app.onGamepad((pad: Gamepad) => {
     if pad.pressed(0) {
         println!(pad.axis(0))
     }
 })
+app.gamepad().setButton(0, true)
+println!(app.gamepad().pressed(0))
 ```
 
 `App.gamepad()` returns the current pad. The host reads `/dev/input/js*` and

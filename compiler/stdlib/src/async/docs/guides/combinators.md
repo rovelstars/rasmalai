@@ -7,11 +7,11 @@ order: 40
 
 # Combinators
 
-A combinator takes an array of promises and returns one promise for the combined outcome. The inputs are left untouched, so the same promises can feed more than one combinator. The four combinators answer different questions: did every input succeed, what did each input do, which input settled first, and which input succeeded first.
+A combinator takes an array of promises and returns one promise for the combined outcome, leaving the inputs untouched. The four differ in the question they answer: did every input succeed, what did each input do, which settled first, and which succeeded first.
 
-## Wait for every payload
+## `Promise.all`
 
-`Promise.all<T>(promises)` fulfills with the payloads in input order, whatever order the inputs settle in. The first rejection rejects the result, and later settlements are ignored. An empty array fulfills with an empty array.
+Fulfills with the payloads in input order, whatever order the inputs settle in. The first rejection rejects the result, later settlements are ignored, and an empty array fulfills with an empty array:
 
 ```rnx
 let ps: Array<Promise<Int>> = [Promise.resolve(1), Promise.resolve(2)];
@@ -20,11 +20,11 @@ let got: Array<Int> = all.unwrap();
 println!(got.join(","));
 ```
 
-The program prints `1,2`. The order comes from the input array, not from settlement order.
+This prints `1,2`. The order comes from the input array, not from settlement order.
 
-## Inspect every outcome
+## `Promise.allSettled`
 
-`Promise.allSettled<T>(promises)` never rejects. It fulfills with one `PromiseResult<T>` per input, in input order. Each record has a `status` of `"fulfilled"` or `"rejected"`, a `value` payload, and a `reason` message. A fulfilled record uses an empty reason, and a rejected record uses `null` for its value.
+Never rejects. It fulfills with one `PromiseResult<T>` per input, in input order: `status` is `"fulfilled"` or `"rejected"`, `value` holds the payload (or `null` on rejection), and `reason` holds the message (or `""` on fulfillment):
 
 ```rnx
 let ps: Array<Promise<Int>> = [Promise.resolve(5), Promise.reject<Int>("bad")];
@@ -34,33 +34,35 @@ println!(got[0].status);
 println!(got[1].reason);
 ```
 
-The program prints `fulfilled` and then `bad`. An empty array fulfills with an empty array.
+This prints `fulfilled`, then `bad`. An empty array fulfills with an empty array.
 
-## Take the first settlement
+## `Promise.race`
 
-`Promise.race<T>(promises)` settles with whichever input settles first, fulfillment or rejection alike. Later settlements are ignored. The losing inputs keep running, so do not hand `race` work that must stop when it loses.
+Settles with whichever input settles first, fulfillment or rejection alike; later settlements are ignored. The losing inputs keep running, so do not hand `race` work that must stop when it loses:
 
 ```rnx
 let ps: Array<Promise<Int>> = [Promise.resolve(1), Promise.resolve(2)];
 println!(Promise.race<Int>(ps).wait().unwrap());
 ```
 
-The program prints `1`. An empty array never settles, so `wait()` on its result blocks forever. To bound a race, add a `Promise.timeout` as one of the inputs:
+This prints `1`. An empty array never settles, so `wait()` on its result blocks forever. Bound a race by adding a timeout as one input; the pending promise below never settles, so the 50 ms timeout wins:
 
 ```rnx
-let ps: Array<Promise<Int>> = [slowWork(), Promise.timeout<Int>(5000)];
+let pending = Promise.withResolvers<Int>();
+let ps: Array<Promise<Int>> = [pending.promise, Promise.timeout<Int>(50)];
 let r: Result<Int, String> = Promise.race<Int>(ps).wait();
+println!(r.unwrapOr(0));
 ```
 
-The race rejects with the timeout reason when `slowWork()` takes longer than five seconds.
+This prints `0`, rejected with `Promise timed out after 50ms`.
 
-## Take the first payload
+## `Promise.any`
 
-`Promise.any<T>(promises)` fulfills with the first payload to arrive. It rejects only after every input has rejected, and then with `"AggregateError: all promises rejected"`. An empty array rejects at once with `"AggregateError: no promises"`.
+Fulfills with the first payload to arrive. It rejects only once every input has rejected, with `"AggregateError: all promises rejected"`; an empty array rejects at once with `"AggregateError: no promises"`:
 
 ```rnx
 let mixed: Array<Promise<Int>> = [Promise.reject<Int>("no"), Promise.resolve(5)];
 println!(Promise.any<Int>(mixed).wait().unwrap());
 ```
 
-The program prints `5`, because the rejected input does not stop the fulfilled one from winning.
+This prints `5`, because one rejection does not stop a later fulfillment from winning.

@@ -7,16 +7,11 @@ order: 10
 
 # Getting started with Sync
 
-The module ships inside the compiler, so there is no install step. Import
-the types you need:
+`AtomicInt.byId(id)` opens the cell registered under `id`. Two handles with the same id, built in any threads, read and write the same 64-bit cell.
 
-```rnx
-import { AtomicInt } from "@std/sync";
-```
+## The counter
 
-## Your first counter
-
-Put this in a file named `counter.rnx`:
+`set` stores a value, `fetchAdd` adds and returns the old value, and `get` reads the cell:
 
 ```rnx
 import { AtomicInt } from "@std/sync";
@@ -27,25 +22,24 @@ counter.fetchAdd(2);
 println!(counter.get());
 ```
 
-Run it:
+This prints `42`: `set(40)` stores 40, `fetchAdd(2)` makes it 42, and `get()` reads it back.
 
-```sh
-rnx run counter.rnx
+## One id, one cell
+
+A second handle built from id 7 reaches that same cell, with no registration step in between:
+
+```rnx
+import { AtomicInt } from "@std/sync";
+
+let first = AtomicInt.byId(12);
+let second = AtomicInt.byId(12);
+first.set(41);
+second.fetchAdd(1);
+println!(first.get());
 ```
 
-The output is `42`.
+This prints `42`, because `second` updated the cell `first` reads.
 
-Several things happen in those four lines. `AtomicInt.byId(7)` opens the
-cell registered under id 7, creating it at 0 because this is the first use
-in the process. `set(40)` stores 40. `fetchAdd(2)` adds 2 and returns the
-old value, 40, which the program ignores. `get()` then reads 42.
+## Lifetime and ids
 
-The cell lives until the process exits. Another part of the same program
-that calls `AtomicInt.byId(7)` reaches the same value without any
-registration step, including from another thread.
-
-## Run it twice
-
-Registry state is per process, not per file. Running `rnx run counter.rnx`
-again starts a new process, so the id starts at 0 and the program prints 42
-again. There is no cache on disk and no cleanup step.
+The first handle for an id creates the object in its zero state (an `AtomicInt` cell starts at 0), and the entry then lives until the process exits; there is no unregister step. Registry state is per process, so a new run starts again at 0. Pick ids no other code in the program uses, because reusing an id for an unrelated counter silently shares the cell.

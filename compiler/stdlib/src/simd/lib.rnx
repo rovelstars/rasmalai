@@ -50,8 +50,8 @@ class Vec4f {
     }
 
     /**
-    * Lane 0.
-    * @returns the x lane, widened from 32-bit float to `Float`.
+    * Returns the x lane (lane 0).
+    * @returns lane 0, widened from 32-bit float to `Float`.
     * @example
     * import { Vec4f } from "@std/simd";
     *
@@ -62,8 +62,8 @@ class Vec4f {
     }
 
     /**
-    * Lane 1.
-    * @returns the y lane, widened from 32-bit float to `Float`.
+    * Returns the y lane (lane 1).
+    * @returns lane 1, widened from 32-bit float to `Float`.
     * @example
     * import { Vec4f } from "@std/simd";
     *
@@ -74,8 +74,8 @@ class Vec4f {
     }
 
     /**
-    * Lane 2.
-    * @returns the z lane, widened from 32-bit float to `Float`.
+    * Returns the z lane (lane 2).
+    * @returns lane 2, widened from 32-bit float to `Float`.
     * @example
     * import { Vec4f } from "@std/simd";
     *
@@ -86,8 +86,8 @@ class Vec4f {
     }
 
     /**
-    * Lane 3.
-    * @returns the w lane, widened from 32-bit float to `Float`.
+    * Returns the w lane (lane 3).
+    * @returns lane 3, widened from 32-bit float to `Float`.
     * @example
     * import { Vec4f } from "@std/simd";
     *
@@ -220,8 +220,8 @@ class Vec4i {
     }
 
     /**
-    * Lane 0.
-    * @returns the x lane as an `Int`, sign-extended from 32 bits.
+    * Returns the x lane (lane 0).
+    * @returns lane 0 as an `Int`, sign-extended from 32 bits.
     * @example
     * import { Vec4i } from "@std/simd";
     *
@@ -232,8 +232,8 @@ class Vec4i {
     }
 
     /**
-    * Lane 1.
-    * @returns the y lane as an `Int`, sign-extended from 32 bits.
+    * Returns the y lane (lane 1).
+    * @returns lane 1 as an `Int`, sign-extended from 32 bits.
     * @example
     * import { Vec4i } from "@std/simd";
     *
@@ -244,8 +244,8 @@ class Vec4i {
     }
 
     /**
-    * Lane 2.
-    * @returns the z lane as an `Int`, sign-extended from 32 bits.
+    * Returns the z lane (lane 2).
+    * @returns lane 2 as an `Int`, sign-extended from 32 bits.
     * @example
     * import { Vec4i } from "@std/simd";
     *
@@ -256,8 +256,8 @@ class Vec4i {
     }
 
     /**
-    * Lane 3.
-    * @returns the w lane as an `Int`, sign-extended from 32 bits.
+    * Returns the w lane (lane 3).
+    * @returns lane 3 as an `Int`, sign-extended from 32 bits.
     * @example
     * import { Vec4i } from "@std/simd";
     *

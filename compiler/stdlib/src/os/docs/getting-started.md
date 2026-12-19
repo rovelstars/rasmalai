@@ -7,47 +7,46 @@ order: 10
 
 # Getting started with OS
 
-The module ships inside the compiler:
+`OS` reads host facts about the running program: platform, architecture, hostname, home and temporary directories, CPU count, and uptime. Every call is a read-only snapshot. Reach for it to branch on platform, pick a scratch directory, or size a worker pool.
 
-```rnx
-import { OS } from "@std/os";
-```
+## Platform and architecture
 
-## Copy this
-
-Save this as `host.rnx`:
+`platform()` returns `"linux"`, `"macos"`, `"windows"`, or another target-OS name. `arch()` returns `"x86_64"`, `"aarch64"`, or another target-arch name. The values below are from one Linux x86_64 machine; yours will differ on other systems.
 
 ```rnx
 import { OS } from "@std/os";
 
 println!(OS.platform(), OS.arch());
-println!(OS.cpuCount());
-println!(OS.tmpdir());
 ```
-
-Run it:
-
-```sh
-rnx run host.rnx
-```
-
-On a Linux x86_64 machine the output is three lines:
 
 ```text
 linux x86_64
-16
-/tmp
 ```
 
-The CPU count and temporary directory differ by machine. `OS.cpuCount()`
-reports the threads this process can use, so a container with a CPU quota
-reports the quota, not the physical core count.
+## Directories and CPU count
 
-## What to expect
+`tmpdir()` honors `TMPDIR`, then `TEMP`, then `TMP`, and creates nothing. `cpuCount()` reports the threads this process may use, so a container quota shrinks it. Both values are machine-dependent.
 
-All three calls are read-only. They print values and change nothing. There
-is no handle, no close step, and nothing to clean up.
+```rnx
+import { OS } from "@std/os";
 
-`OS.platform()` and `OS.arch()` are never empty. The other calls have
-documented fallbacks: `hostname()` returns `"unknown"`, `homedir()` returns
-`""`, `cpuCount()` returns 1, and `uptime()` returns 0.0.
+println!(OS.cpuCount() >= 1);
+println!(OS.tmpdir().len() > 0);
+```
+
+## Fallbacks are values
+
+No call throws. `hostname()` returns `"unknown"`, `homedir()` returns `""`, `cpuCount()` returns 1, and `uptime()` returns 0.0 when the host cannot answer, so test the value when it matters:
+
+```rnx
+import { OS } from "@std/os";
+
+let home = OS.homedir();
+if (home == "") {
+    println!("no home directory in this environment");
+} else {
+    println!("home:", home);
+}
+```
+
+[Platform and identity](guides/platform) covers `hostname()` and `eol()`. [Host resources](guides/resources) covers uptime and pool sizing.

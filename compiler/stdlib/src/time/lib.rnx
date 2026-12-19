@@ -265,6 +265,8 @@ class Clock {
     }
 }
 
-/** Calendar view over the wall clock. Catalog stub: the clocks in this
- * package do not report calendar dates. */
+/** Calendar view over the wall clock.
+ *
+ * Catalog stub: the clocks in this package do not report calendar
+ * dates. */
 pub class Date {}

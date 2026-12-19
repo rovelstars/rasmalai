@@ -7,15 +7,11 @@ order: 10
 
 # Getting started with Testing
 
-The module ships inside the compiler:
+`@std/testing` has two functions. `blackBox(v)` passes a value through the backend's black-box barrier unchanged, so optimizing backends cannot delete the work that produced it. `liveCount()` returns the runtime's live object-plus-array count, for snapshot-and-compare leak checks. Tests themselves are language features (`test fn` blocks, `assert`, `rnx test`); this package only supports them.
 
-```rnx
-import { blackBox } from "@std/testing";
-```
+## blackBox
 
-## Copy this
-
-Save this as `box.rnx`:
+The result is typed `Any`: arithmetic works, assigning it to a narrower binding does not.
 
 ```rnx
 import { blackBox } from "@std/testing";
@@ -24,21 +20,27 @@ let total = blackBox(40) + blackBox(2);
 println!(total);
 ```
 
-Run it:
-
-```sh
-rnx run box.rnx
+```text
+42
 ```
 
-The output is `42`. Each call returns the value it was given, so the sum is
-the same as `40 + 2`. The point is not the number; it is that the optimizer
-cannot fold the calls away. In a benchmark, the work that produced the value
-stays in the measured block.
+In a benchmark the call goes on the result of the measured work, inside a `bench` block. [Benchmarking](guides/benchmarking) covers `bench` blocks and that return-type rule.
 
-## What to expect
+## liveCount
 
-`blackBox` is an ordinary call at run time. It takes one value, returns it,
-and does not print or change the value. The result is typed `Any`, so
-arithmetic works but assigning it to a narrower binding does not.
-[Benchmarking](guides/benchmarking) explains that rule and shows a bench
-block.
+Snapshot before and after the code under test, and assert the counts balance. The absolute count depends on the backend and surrounding code, so compare two snapshots, never a fixed number:
+
+```rnx
+import { liveCount } from "@std/testing";
+
+fn useArray(): Int {
+    let values = [1, 2, 3];
+    return values.len();
+}
+
+let before = liveCount();
+useArray();
+println!(liveCount() >= before);
+```
+
+[Leak checks](guides/leak-checks) shows the same shape inside a `test fn`.

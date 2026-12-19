@@ -1,21 +1,17 @@
 ---
 title: "Getting started with @std/json"
-description: A first program that parses JSON, reads an object field, and writes canonical text.
+description: Parse JSON, read object fields with parseObject, and write canonical text.
 section: Getting started
 order: 10
 ---
 
 # Getting started with @std/json
 
-No install step: the module ships inside the compiler. Import the codec:
+`JSON` parses documents into plain values and writes them back as canonical text: no spaces, object keys in byte-sorted order. Reach for it when data arrives as JSON text or has to leave as JSON text.
 
-```rnx
-import { JSON } from "@std/json";
-```
+## Parsing
 
-## Copy this
-
-Save it as `main.rnx` in a project and run `rnx run main.rnx`:
+`parse()` accepts any top-level value. Numbers with no fraction or exponent decode as `Int`; every other number decodes as `Float`.
 
 ```rnx
 import { JSON } from "@std/json";
@@ -27,23 +23,18 @@ println!(obj.get("count"));
 println!(obj.len(), obj.keys().join(","));
 ```
 
-The program prints:
-
 ```text
 12345
 41
 1 count
 ```
 
-`JSON.parse()` accepts any top level value. An object becomes a handle, and
-`parseObject()` turns that handle into a `Map<String, Any>` so `get()` can
-read a field. The map keeps keys in byte-sorted order, which is why `count`
-is the only key here.
+An object decodes to an opaque handle. `parseObject()` wraps that handle in a `Map<String, Any>` that owns the document, so fields read with `get`, and keys arrive in byte-sorted order.
 
-The `\{` and `\}` escapes keep JSON braces from being read as string
-interpolation. JSON text inside a Rasmalai string needs those escapes.
+## Writing JSON text in source
 
-## Keep going
+Braces inside a Rasmalai string need `\{` and `\}` so they are not read as interpolation.
 
-Read [Parsing](guides/parsing) next. It covers arrays, numbers, typed decoding
-into a struct, and the errors a malformed document produces.
+## Failures abort
+
+Malformed input aborts with `json parse error: <reason> at offset <n>`; more than 64 levels of nesting aborts with `json max depth exceeded`. There is no `Result` form, so parse trusted input. [Parsing](guides/parsing) covers arrays, typed decoding into a struct, and those errors. [Objects and maps](guides/objects) covers `asMap`. [Serialization](guides/serialization) covers writing into a byte buffer.

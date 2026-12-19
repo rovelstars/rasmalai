@@ -25,6 +25,8 @@ The lines print the absolute value 3.5, the smaller value 3, the larger value 7,
 ## Round
 
 ```rnx
+import { Math } from "@std/math";
+
 println!(Math.floor(0.0 - 2.5));
 println!(Math.ceil(2.1));
 println!(Math.round(2.5));
@@ -36,6 +38,8 @@ println!(Math.round(0.0 - 2.5));
 ## Powers, roots, and logarithms
 
 ```rnx
+import { Math } from "@std/math";
+
 println!(Math.pow(2.0, 10.0));
 println!(Math.sqrt(9.0));
 println!(Math.log(Math.E()));
@@ -48,6 +52,8 @@ The lines print `1024`, `3`, and `1`. `pow(0.0, 0.0)` is 1. A negative base with
 `min`, `max`, `abs`, and `clamp` are written with `<` and `>` comparisons. A NaN loses every such comparison, so it is dropped or passed through depending on the call.
 
 ```rnx
+import { Math } from "@std/math";
+
 let bad = Math.sqrt(0.0 - 1.0);
 println!(Math.min(bad, 5.0));
 println!(Math.max(bad, 5.0));

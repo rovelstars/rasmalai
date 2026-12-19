@@ -7,7 +7,7 @@ order: 0
 
 # @std/simd
 
-`@std/simd` provides two 128-bit value types. `Vec4f` holds four 32-bit floats. `Vec4i` holds four signed 32-bit integers. Both stay in vector registers, so building one, combining two, or reading a lane allocates nothing and emits no ARC retain or release.
+`@std/simd` provides two 128-bit value types: `Vec4f` with four 32-bit floats and `Vec4i` with four signed 32-bit ints. Both stay in vector registers, so building one, combining two, or reading a lane allocates nothing.
 
 Lane order is fixed: lane 0 is `x`, lane 1 is `y`, lane 2 is `z`, and lane 3 is `w`. `x()`, `y()`, `z()`, and `w()` read a fixed lane. `get(lane)` reads a lane chosen at run time, which is what a loop or an array index needs.
 

@@ -7,9 +7,11 @@ order: 50
 
 # Async functions
 
-An `async fn` declares cooperative work. Its body runs as a promise, and `await` suspends until the promise settles. This is the one place the language suspends rather than blocks. `Thread.spawn` plus `join()` blocks the calling thread; `await` lets the current task resume when the value is ready.
+An `async fn` runs its body as a promise, and `await` suspends the current task until that promise settles. Suspension resumes the task when the value is ready; `Thread.spawn` plus `join()` instead blocks a whole OS thread.
 
-## Declare and await
+## `async fn` and `await`
+
+`await` resumes with the payload. A rejection from the awaited promise rejects the awaiting `async fn` in turn:
 
 ```rnx
 async fn compute(): Promise<Int> {
@@ -21,17 +23,14 @@ async fn total(): Promise<Int> {
     return value + 1;
 }
 
-fn Main(): Int {
-    println!(total().wait().unwrapOr(0));
-    return 0;
-}
+println!(await total());
 ```
 
-The program prints `43`. `compute()` returns a `Promise<Int>`, and `await compute()` resumes with the `Int` payload. A rejection from `compute()` would reject `total()` in turn.
+This prints `43`.
 
-## Top-level await
+## Top-level `await`
 
-The entry file may hold loose statements with no `fn Main` wrapper. They run in lexical order inside a synthesized `async fn Main(): Promise<Int>`, so top-level `await` works:
+Loose statements in the entry file run inside a synthesized `async fn Main`, so top-level `await` works there and nowhere else outside an `async fn`:
 
 ```rnx
 async fn compute(): Promise<Int> {
@@ -41,14 +40,14 @@ async fn compute(): Promise<Int> {
 println!(await compute());
 ```
 
-The program prints `42`. A top-level `return <Int>` sets the process exit code, and falling through returns `0`. `Main` may itself be `async`, and the compiler uses its resolved value as the exit code. Files reached through `import` stay declarative, so an executable statement there is an error.
+This prints `42`. A top-level `return <Int>` sets the process exit code, and falling through returns `0`. Files reached through `import` stay declarative: an executable statement there is an error.
 
-## When to use wait
+## `wait` from synchronous code
 
-`wait()` is the bridge from synchronous code. It blocks the calling OS thread and returns `Result<T, String>`. It has no deadline, so a promise that never settles keeps it parked. Race work against `Promise.timeout(ms)` when you want a cutoff, and call `cancel(reason)` on a promise to reject it early. Cancelling a promise returned by a Rust `async fn` also releases the native future behind it. Dropping a pending promise releases that future through `deinit`. Inside an `async fn`, use `await` instead. Calling `wait()` there is a compile error, because parking an event-loop task would deadlock.
+`wait()` bridges from ordinary code: it blocks the calling OS thread and returns `Result<T, String>`, with no deadline of its own. Race against `Promise.timeout(ms)` for a cutoff, or `cancel(reason)` to reject early. Inside an `async fn`, calling `wait()` is a compile error, because parking an event-loop task would deadlock.
 
 `await` outside an `async fn` is `E109`, except at the top level of the entry file. Direct `.poll()` calls are `E111`; the polling model is retired.
 
-## Promise must come from the prelude
+## The prelude must declare `Promise`
 
 Async lowering needs the selected prelude to declare `Promise`. A prelude that omits it makes `async fn` and `await` fail with `E108`, naming the prelude and the missing name. The stock prelude provides it.

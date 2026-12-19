@@ -7,28 +7,11 @@ order: 0
 
 # Process
 
-@std/process covers two jobs that belong together: reading and changing the
-state of the running program, and starting child processes. Host state
-includes the argument list, environment, working directory, process id, and
-exit. Children come in two shapes.
+`@std/process` reads and changes the running program's own state (arguments, environment, working directory, pid, exit) and starts child processes. Reach for `Process.run` to run a command to completion; reach for `Process.spawn` when the parent drives the child.
 
-`Process.run` waits for the child, captures stdout and stderr, and returns
-the exit code with both buffers. `Process.spawn` returns immediately with a
-`ChildProcess` handle, and the caller owns waiting, reading, and killing.
+## Two ways to start a child
 
-The package has five public types:
-
-- `Stdio`: per-stream wiring, one of `Stdio.Inherit`, `Stdio.Piped`, or
-  `Stdio.Null`.
-- `ProcessOutput`: the exit code plus buffered stdout and stderr from
-  `Process.run`.
-- `SpawnOptions`: child working directory, environment table, and the three
-  stream modes.
-- `ChildProcess`: a live child with pipe reads, pipe writes, `wait`, and
-  `kill`.
-- `Process`: static host calls plus `run` and `spawn`.
-
-A first command:
+`Process.run` waits, captures stdout and stderr, and returns a `ProcessOutput` with the exit code. `Process.spawn` returns immediately with a `ChildProcess` handle, and the caller owns waiting, reading, and killing:
 
 ```rnx
 import { Process } from "@std/process";
@@ -38,37 +21,25 @@ println!(out.exitCode);
 println!(out.stdoutText());
 ```
 
-This prints `0` and then `hello`. `stdoutText()` decodes the captured bytes
-as UTF-8 and keeps the newline the command wrote.
+This prints `0`, then `hello` (with the child's own trailing newline, so `println!` adds a blank line). With `spawn`, drain the pipes before `wait()`: a child that fills a pipe blocks until the parent drains it, so `wait` alone can deadlock.
 
 ## Children start clean
 
-A child does not inherit the parent environment. Only `PATH` and, on
-Windows, `SYSTEMROOT` are forwarded. Everything else goes in the
-`SpawnOptions.env` table. The same options set the child working directory
-and wire each of stdin, stdout, and stderr separately.
+A child does not inherit the parent environment; only `PATH` (and `SYSTEMROOT` on Windows) is forwarded, and everything else goes in the `SpawnOptions.env` table. The same options set the child working directory and wire each stream separately as `Stdio.Inherit`, `Stdio.Piped`, or `Stdio.Null`. With no options all three streams are piped, which is what `Process.run` wants.
 
-With no options, all three streams are piped. That is convenient for
-`Process.run` and dangerous for `spawn`, because a child that fills a pipe
-blocks until the parent drains it. Read the output before `wait`, or let
-`Process.run` interleave the two streams.
+In a locked project, spawning needs a `sys:exec` grant; without it the runtime stops the program with `[S401]: Unapproved Child Process`. A command that cannot be started aborts the process.
 
-## Spawning needs approval
+## Types
 
-In a locked project, spawning is subject to the `sys:exec` grant. Without
-it the runtime stops the program with `[S401]: Unapproved Child Process`. A
-command that cannot be started aborts the process. Add a
-`sys:exec:<binary>` grant to the project when the program needs to run that
-binary.
+- `Stdio`: per-stream wiring, `Inherit`, `Piped`, or `Null`.
+- `ProcessOutput`: exit code plus buffered stdout and stderr from `Process.run`.
+- `SpawnOptions`: child working directory, environment table, and the three stream modes.
+- `ChildProcess`: a live child with pipe reads and writes, `wait`, `tryWait`, and `kill`.
+- `Process`: static host calls plus `run` and `spawn`.
 
 ## Guides
 
-- [Host process](guides/host) covers arguments, environment, directory,
-  process id, and exit.
-- [Running commands](guides/running-commands) covers `Process.run` and
-  captured output.
-- [Spawning a child](guides/spawning) covers `spawn`, `wait`, polling, and
-  signals.
-- [Child pipes](guides/child-io) covers `ByteBuffer` reads and writes.
-
-Start with [Getting started](getting-started) for a program to run.
+- [Host process](guides/host): arguments, environment, directory, process id, and exit.
+- [Running commands](guides/running-commands): `Process.run`, `SpawnOptions`, and captured output.
+- [Spawning a child](guides/spawning): `spawn`, `wait`, polling, and signals.
+- [Child pipes](guides/child-io): `ByteBuffer` reads and writes.

@@ -1,6 +1,6 @@
 # @std/async
 
-One-shot promises, settlement handles, chaining helpers, and combinators.
+`Promise<T>` is the value an `async fn` returns and `await` settles: fulfillment carries a payload, rejection a string reason. Reach for it when work finishes later than the call that started it.
 
 ```rnx
 import { Promise } from "@std/async";
@@ -10,8 +10,7 @@ async fn answer(): Promise<Int> {
 }
 
 fn Main(): Int {
-    let value: Int = answer().wait().unwrapOr(0);
-    println!(value);
+    println!(answer().wait().unwrapOr(0));
     return 0;
 }
 ```

@@ -7,11 +7,17 @@ order: 40
 
 # Headers and status codes
 
-HTTP header names are case-insensitive, and a status code is a number with a
-name attached. Treating either as a plain string leads to duplicate entries
-and string comparisons. `Headers` and `HttpStatus` give both a stable shape.
+Header names are case-insensitive, so `Headers` folds every name to
+lowercase on the way in and a lookup in any case finds the one entry.
+`HttpStatus` names the common codes, and `statusCode()`/`statusReason()`
+convert a variant to its wire form.
 
-## Store headers by name
+## Headers
+
+`set()` replaces every value for a name without moving it, and `delete()`
+reports whether anything was removed. `get()` returns null when the name is
+absent and `""` when it is present but empty, so a `??` fallback tells the
+two cases apart.
 
 ```rnx
 import { Headers } from "@std/web";
@@ -36,20 +42,13 @@ text/html
 true false
 ```
 
-Every name is folded to lowercase on the way in, so each lookup, update, and
-delete uses the same entry. `get()` returns null when the name is absent and
-`""` when the header exists with an empty value. `keys()` and `values()` keep
-insertion order and align by index. `set()` on an existing name replaces every
-value for it without moving the name; `delete()` reports whether anything was
-removed.
-
-A name can hold several values. `append()` adds one more at the end, `getAll()`
-reads them separately, and `get()` joins them with `", "` as the list form.
-`len()` counts entries, so two appended values count twice, while `keys()`
-still lists the name once. `entries()` gives every `[name, value]` pair in
-insertion order, and a `for` loop over a `Headers` value walks the same pairs.
-This is how repeated header lines survive parsing: a response can carry two
-`Set-Cookie` values and both stay readable with `getAll("set-cookie")`.
+A name can hold several values: `append()` adds one at the end, `getAll()`
+reads them separately, and `get()` joins them with `", "`. `len()` counts
+entries, so two appended values count twice, while `keys()` lists the name
+once. `entries()` gives every `[name, value]` pair in insertion order, and
+iterating a `Headers` value walks the same pairs. That is how repeated
+header lines survive parsing: a response can carry two `Set-Cookie` values
+and both stay readable with `getAll("set-cookie")`.
 
 ```rnx
 import { Headers } from "@std/web";
@@ -69,15 +68,16 @@ x-tag a
 x-tag b
 ```
 
-Build a table from an existing `Map` with `Headers.fromMap()`, or from an
-array of pairs with `Headers.fromPairs()`, which reads the first two elements
-of each pair and skips shorter ones.
+Build a table with `Headers.fromPairs()`, which reads the first two elements
+of each pair and skips shorter ones, or `Headers.fromMap()` from a `Map`.
 
-## Convert a status code
+## Status codes
 
-`HttpStatus` names 17 common codes. `statusCode()` gives the number,
-`statusReason()` gives the phrase, and `statusFromCode()` goes back the other
-way. That reverse lookup returns null for a code the enum does not name.
+`statusFromCode()` goes the other way and returns null for a code the enum
+does not name. `isSuccess()`, `isClientError()`, and `isServerError()` take
+a number instead of a variant, and work on codes the enum does not name, so
+use them when a response carries an uncommon code. Feed `response.status`
+to either form depending on whether you want the variant or just its class.
 
 ```rnx
 import {
@@ -102,11 +102,3 @@ true
 true
 true true true
 ```
-
-`isSuccess()`, `isClientError()`, and `isServerError()` take a number, not an
-`HttpStatus`, and work on codes the enum does not name. Use them when a
-response carries an uncommon code.
-
-A `Response` stores the status line as a number and a reason string. Feed
-`response.status` to `statusFromCode()` when you want the variant, or to the
-range helpers when you only need the class of result.

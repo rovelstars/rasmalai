@@ -63,7 +63,9 @@ import {
 } from runtime "core";
 
 /**
-* Insertion-ordered hash table from keys to values. Build one with
+* Insertion-ordered hash table from keys to values.
+*
+* Build one with
 * `new Map<K, V>()`, fill it with `set`, and read it back with `get` or
 * `has`. A missing key reads as `null` rather than aborting, so `??` and
 * `?.` supply defaults.
@@ -90,12 +92,15 @@ import {
 */
 class Map<K, V> with Iterable<K> {
     /**
-    * Opaque handle to the native hash table. Every method reads it, so
+    * Opaque handle to the native hash table.
+    *
+    * Every method reads it, so
     * treat it as read-only; `@std/json` is the one exception, swapping in
     * a parsed document handle.
     */
     let handle: Int;
 
+    /** Create an empty map. */
     init() {
         this.handle = __rnx_gmap_new();
     }
@@ -105,7 +110,9 @@ class Map<K, V> with Iterable<K> {
     }
 
     /**
-    * Store val under key. An existing entry for key is overwritten: the
+    * Store val under key.
+    *
+    * An existing entry for key is overwritten: the
     * key keeps its position in insertion order, the old value's reference
     * is dropped, and `len()` does not change. A key that was deleted
     * earlier is a new entry and lands at the end.
@@ -151,7 +158,9 @@ class Map<K, V> with Iterable<K> {
     }
 
     /**
-    * Test whether key currently has an entry. An entry holding `null`
+    * Returns true when key currently has an entry.
+    *
+    * An entry holding `null`
     * still counts as present, which is the one case `get` cannot report.
     * @param key entry key.
     * @returns true when key is present, false when it is absent.
@@ -168,7 +177,9 @@ class Map<K, V> with Iterable<K> {
 
     /**
     * Remove the entry for key and drop the map's reference to that key
-    * and value. The remaining keys keep their order, and a key set again
+    * and value.
+    *
+    * The remaining keys keep their order, and a key set again
     * later is appended at the end rather than returning to its old slot.
     * @param key entry key.
     * @returns true when an entry was removed, false when key had none.
@@ -187,7 +198,9 @@ class Map<K, V> with Iterable<K> {
     }
 
     /**
-    * Number of live entries. Overwriting a key does not change it, and a
+    * Number of live entries.
+    *
+    * Overwriting a key does not change it, and a
     * deleted key stops counting right away.
     * @returns entry count; 0 for an empty map.
     * @example
@@ -204,7 +217,9 @@ class Map<K, V> with Iterable<K> {
 
     /**
     * Drop every entry at once, releasing the map's reference to each key
-    * and value. The map stays usable, and later entries start a fresh
+    * and value.
+    *
+    * The map stays usable, and later entries start a fresh
     * insertion order.
     * @example
     * import { Map } from "@std/collections";
@@ -221,7 +236,9 @@ class Map<K, V> with Iterable<K> {
 
     /**
     * Snapshot of every key in insertion order, aligned index by index
-    * with `values()`. Mutating the returned array does not touch the map.
+    * with `values()`.
+    *
+    * Mutating the returned array does not touch the map.
     * @returns a new key array; empty when the map is empty.
     * @example
     * import { Map } from "@std/collections";
@@ -239,7 +256,9 @@ class Map<K, V> with Iterable<K> {
 
     /**
     * Snapshot of every value in key insertion order, aligned index by
-    * index with `keys()`. Mutating the returned array does not touch the
+    * index with `keys()`.
+    *
+    * Mutating the returned array does not touch the
     * map.
     * @returns a new value array; empty when the map is empty.
     * @example
@@ -255,7 +274,9 @@ class Map<K, V> with Iterable<K> {
     }
 
     /**
-    * Fresh iterator over the keys in insertion order. This is what
+    * Fresh iterator over the keys in insertion order.
+    *
+    * This is what
     * `for..in` calls, and every call restarts at the first key; `next()`
     * yields `null` once the keys run out. The iterator is a live view
     * over the map, not a snapshot: entries added after it starts are
@@ -280,7 +301,9 @@ class Map<K, V> with Iterable<K> {
 }
 
 /**
-* Cursor iterator over map keys. It holds the map and a raw entry
+* Cursor iterator over map keys.
+*
+* It holds the map and a raw entry
 * position, so each `next()` asks the table for the next live entry
 * at or after the position instead of copying the key list up front.
 * Holding the map keeps its table alive while the cursor walks it.
@@ -297,14 +320,32 @@ class Map<K, V> with Iterable<K> {
 * println!(it.next() ?? "", it.next() ?? "", it.next() == null);
 */
 pub class MapIter<K, V> with Iterator<K> {
+    /** Map being walked; holding it keeps its table alive. */
     let map: Map<K, V>;
+    /** Raw entry position of the next key to visit. */
     let pos: Int;
 
+    /** Start a cursor at the first entry of `map`.
+     *
+     * @param map map to walk.
+     */
     init(map: Map<K, V>) {
         this.map = map;
         this.pos = 0;
     }
 
+    /** Take the next key.
+     *
+     * @returns the next key in insertion order, or `null` at the end.
+     * @example
+     * import { Map } from "@std/collections";
+     *
+     * let m = new Map<String, Int>();
+     * m.set("iron", 12);
+     * let it = m.iterator();
+     * println!(it.next() ?? "");
+     * println!(it.next() == null);
+     */
     fn next(): K? {
         while true {
             let idx = __rnx_gmap_next_key(this.map.handle, this.pos);
@@ -321,9 +362,12 @@ pub class MapIter<K, V> with Iterator<K> {
 }
 
 /**
-* Distinct members backed by a `Map<T, Bool>`, so members follow the same
-* rules as `Map` keys: only hashable types, kept by reference count, handed
-* back in insertion order. Adding a member that is already there keeps one
+* Distinct members in insertion order, backed by a `Map<T, Bool>`.
+*
+* Members follow the same rules as `Map` keys: only hashable types,
+* kept by reference count, handed back in insertion order.
+*
+* Adding a member that is already there keeps one
 * copy and leaves its position alone. `values()` is the member list, since
 * the member is the key.
 *
@@ -342,17 +386,22 @@ pub class MapIter<K, V> with Iterator<K> {
 */
 class Set<T> with Iterable<T> {
     /**
-    * Backing table; a member is present when its value is `true`. Read
+    * Backing table; a member is present when its value is `true`.
+    *
+    * Read
     * it through `has` and friends rather than touching it directly.
     */
     let inner: Map<T, Bool>;
 
+    /** Create an empty set. */
     init() {
         this.inner = new Map<T, Bool>();
     }
 
     /**
-    * Add val as a member. A member that is already present is left
+    * Add val as a member.
+    *
+    * A member that is already present is left
     * untouched, so the length does not change and its position in
     * insertion order stays where it was. A member that was deleted
     * earlier is added again at the end.
@@ -375,7 +424,7 @@ class Set<T> with Iterable<T> {
     }
 
     /**
-    * Test whether val is currently a member.
+    * Returns true when val is currently a member.
     * @param val member value.
     * @returns true when val is present, false when it is not.
     * @example
@@ -390,7 +439,9 @@ class Set<T> with Iterable<T> {
     }
 
     /**
-    * Remove a member and drop the set's reference to it. The remaining
+    * Remove a member and drop the set's reference to it.
+    *
+    * The remaining
     * members keep their order, and a member added again later lands at
     * the end.
     * @param val member value.
@@ -425,7 +476,9 @@ class Set<T> with Iterable<T> {
 
     /**
     * Drop every member at once, releasing the set's reference to each
-    * one. The set stays usable and later members start a fresh insertion
+    * one.
+    *
+    * The set stays usable and later members start a fresh insertion
     * order.
     * @example
     * import { Set } from "@std/collections";
@@ -441,7 +494,9 @@ class Set<T> with Iterable<T> {
     }
 
     /**
-    * Snapshot of every member in insertion order. Mutating the returned
+    * Snapshot of every member in insertion order.
+    *
+    * Mutating the returned
     * array does not touch the set.
     * @returns a new member array; empty when the set is empty.
     * @example
@@ -457,7 +512,9 @@ class Set<T> with Iterable<T> {
     }
 
     /**
-    * Fresh iterator over the members in insertion order. This is what
+    * Fresh iterator over the members in insertion order.
+    *
+    * This is what
     * `for..in` calls, and every call restarts at the first member;
     * `next()` yields `null` once the members run out. Like `Map`, the
     * iterator is a live view over the backing map, not a snapshot:
@@ -483,7 +540,9 @@ class Set<T> with Iterable<T> {
 }
 
 /**
-* Cursor iterator over set members. A set is a `Map<T, Bool>` whose
+* Cursor iterator over set members.
+*
+* A set is a `Map<T, Bool>` whose
 * members are its keys, so this walks the backing map's entries by
 * raw position, exactly like `MapIter`: appends after the cursor are
 * visited, deletions ahead of the cursor are skipped, and a member
@@ -499,14 +558,32 @@ class Set<T> with Iterable<T> {
 * println!(it.next() ?? "", it.next() ?? "", it.next() == null);
 */
 pub class SetIter<T> with Iterator<T> {
+    /** Backing map whose keys are the members. */
     let inner: Map<T, Bool>;
+    /** Raw entry position of the next member to visit. */
     let pos: Int;
 
+    /** Start a cursor at the first entry of `inner`.
+     *
+     * @param inner backing map to walk.
+     */
     init(inner: Map<T, Bool>) {
         this.inner = inner;
         this.pos = 0;
     }
 
+    /** Take the next member.
+     *
+     * @returns the next member in insertion order, or `null` at the end.
+     * @example
+     * import { Set } from "@std/collections";
+     *
+     * let s = new Set<String>();
+     * s.add("iron");
+     * let it = s.iterator();
+     * println!(it.next() ?? "");
+     * println!(it.next() == null);
+     */
     fn next(): T? {
         while true {
             let idx = __rnx_gmap_next_key(this.inner.handle, this.pos);
@@ -567,6 +644,7 @@ private fn mergeSortRangeBy<T>(xs: Array<T>, lo: Int, hi: Int, cmp: fn(T, T): In
 
 /**
  * Sort a copy of `xs` with a stable merge sort and return the copy.
+ *
  * The input array is left exactly as it was, in the same order and
  * with the same elements, so `xs` and the result can both be kept.
  * Assign the result back when the variable itself should change:
@@ -600,7 +678,9 @@ pub fn sortBy<T>(xs: Array<T>, cmp: fn(T, T): Int): Array<T> {
 }
 
 /**
- * Sort `xs` itself with a stable merge sort and return it. The array
+ * Sort `xs` itself with a stable merge sort and return it.
+ *
+ * The array
  * the caller passed in holds the sorted order when this returns, so
  * no assign-back is needed:
  *

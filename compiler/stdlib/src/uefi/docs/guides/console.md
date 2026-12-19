@@ -44,9 +44,9 @@ given, so a following call continues the same line.
 ```rnx
 fn Main(): Int {
     let name = "uefi";
-    printText("booting ");
-    printLine("hello " + name);
-    uefi_println!("bye");
+    print!("booting ");
+    println!("hello " + name);
+    println!("bye");
     return 0;
 }
 ```

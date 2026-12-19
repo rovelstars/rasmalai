@@ -13,6 +13,7 @@ same handlers. A press from the driver and a click from a person cannot diverge.
 
 Create the app, build a frame, then wrap it:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
 import { App, Driver, Mcp } from "@std/app"
 import { Button, Page, TextField } from "@std/ui"
@@ -79,8 +80,24 @@ The verbs are `press`, `click`, `focus`, `set`, `inc`, `key`, `scroll`, `fling`,
 Each action and assertion step names a role and an accessible name, separated by
 colons. The last field carries the value, delta, key, or path:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
-let status = app.runScript("press:button:Save;wait:2;assertValue:textbox:Name:Ada")
+import { App } from "@std/app"
+import { Build, Node } from "@std/ui"
+
+class Form {
+    let name: String = ""
+}
+
+let state = new Form()
+let app = App.launch("Form", 320, 220, (b: Build): Node => {
+    b.animate(false)
+    let root = b.column()
+    root.addChild(b.textField(state.name, "Name", (v: String) => { state.name = v }))
+    root.addChild(b.button("Save", () => {}))
+    return root
+})
+let status = app.runScript("set:textbox:Name:Ada;press:button:Save;assertValue:textbox:Name:Ada")
 println!(status)
 ```
 

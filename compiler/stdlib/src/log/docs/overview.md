@@ -7,19 +7,19 @@ order: 0
 
 # Leveled logging
 
-`@std/log` writes diagnostic lines to stderr and filters them by severity. Normal program output stays on stdout, so a caller can pipe or capture it without the log text. Each line has the form `<LEVEL> <message>`, for example `WARN low disk: 3`.
+`@std/log` writes diagnostic lines to stderr, one per call, in the form `<LEVEL> <message>`. Program output stays on stdout, so callers can pipe it without the log text.
 
-The macros are `debug!`, `log!`, `info!`, `warn!`, and `error!`. `log!` and `info!` share the info threshold. `debug!` is below it, and `warn!` and `error!` are above it. The `RNX_LOG` environment variable selects the threshold:
+## Levels and `RNX_LOG`
 
-- `off` hides every level.
-- `error` shows only `error!`.
-- `warn` shows `warn!` and `error!`.
-- `info` shows `info!`, `log!`, `warn!`, and `error!`. This is the default.
-- `debug` shows every level.
+The macros are `debug!`, `info!`/`log!`, `warn!`, and `error!`. `RNX_LOG` selects the threshold; unset or unrecognized values mean `info`, and the values are lowercase.
 
-Any other value, including an unset variable, selects `info`. The values are lowercase.
-
-Formatting follows `@std/io`: `{}` placeholders, `{{` and `}}` for literal braces, and space-joined arguments when there is no placeholder.
+| `RNX_LOG` | Visible macros |
+| --- | --- |
+| `off` | none |
+| `error` | `error!` |
+| `warn` | `warn!`, `error!` |
+| `info` | `info!`, `log!`, `warn!`, `error!` (default) |
+| `debug` | `debug!`, `info!`, `log!`, `warn!`, `error!` |
 
 ```rnx
 info!("starting");
@@ -28,10 +28,8 @@ error!("failed: {}", "timeout");
 println!("program output");
 ```
 
-With the default threshold, stderr gets `INFO starting`, `WARN low disk: 3`, and `ERROR failed: timeout`, while stdout gets `program output`.
+At the default threshold stderr gets `INFO starting`, `WARN low disk: 3`, and `ERROR failed: timeout`, while stdout gets `program output`. A level above the threshold returns before its arguments are formatted, so hidden calls cost no formatting work.
 
-The stock prelude re-exports the macros, so most files can call them with no import. Import from `@std/log` when you want the dependency to be explicit.
+## Formatting
 
-## Guide
-
-[Levels and output](guides/levels-and-output) covers thresholds, formatting, and what a disabled level skips.
+Messages follow `@std/io`: `{}` placeholders, `{{`/`}}` for literal braces, and space-joined arguments when the first string has no placeholder. There is no timestamp or color prefix. See [Levels and output](guides/levels-and-output) for the details. The macros are re-exported by the prelude; import from `@std/log` when the dependency should be explicit.

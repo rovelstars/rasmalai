@@ -29,6 +29,8 @@ Lane reads sign-extend from 32 bits, so a lane of `-1` reads back as `-1` on eve
 ## Pick a lane at run time
 
 ```rnx
+import { Vec4i } from "@std/simd";
+
 let v = new Vec4i(1, 2, 3, 4);
 let sum = 0;
 let i = 0;
@@ -48,6 +50,8 @@ Integer lanes are signed 32-bit. A wider value keeps only its low 32 bits, and `
 A zero lane in the divisor is not portable. The interpreter stops with `division by zero`, Cranelift traps, and LLVM returns an unspecified value. Test divisors before dividing.
 
 ```rnx
+import { Vec4i } from "@std/simd";
+
 let a = new Vec4i(8, 9, 10, 11);
 let b = new Vec4i(2, 3, 3, 4);
 let q = a / b;

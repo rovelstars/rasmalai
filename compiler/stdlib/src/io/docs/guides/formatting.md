@@ -7,7 +7,7 @@ order: 40
 
 # Print formatting
 
-The print macros take a list of values. When the first value is a string that contains a placeholder or an escaped brace pair, it is a format string and the remaining arguments fill the placeholders in order. Otherwise every argument is rendered and joined with spaces. That one rule explains most of the surprising output.
+The print macros take a list of values. If the first is a string holding `{}` placeholders (or `{{`/`}}` escapes), it is a format string and the rest fill it in order; otherwise every argument is rendered and joined with spaces.
 
 ```rnx
 println!("name", "ore", 7);
@@ -48,4 +48,11 @@ That prints `row [1, 2, 3]`. A class instance with fields `x` and `y` renders as
 
 ## Streams
 
-`print!` and `println!` write to stdout. `eprint!` and `eprintln!` write to stderr. Use the `e` forms for diagnostics so a caller can redirect normal output without losing the message. All four use the same formatting rules.
+`print!` and `println!` write to stdout; the `e` forms write to stderr with identical formatting, so diagnostics survive a stdout redirect.
+
+```rnx
+eprintln!("warning: {}", 3);
+println!("done");
+```
+
+The warning goes to stderr and `done` to stdout.

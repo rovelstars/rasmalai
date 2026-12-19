@@ -776,82 +776,159 @@ class HttpRequestParser {
     let options: ServerOptions;
     /** Abort signal stamped on the next completed request. */
     let signal: AbortSignal?;
+    /** Internal buffered wire bytes not yet consumed. */
     let buf: Array<Int>;
+    /** Internal shared empty byte array. */
     let empty: Array<Int>;
+    /** Internal flag that the request head is complete. */
     let headDone: Bool;
+    /** Internal request method from the parsed request line. */
     let method: String;
+    /** Internal request target from the parsed request line. */
     let target: String;
+    /** Internal `Host` header value from the parsed head. */
     let hostVal: String;
+    /** Internal flag that the request line said HTTP/1.0. */
     let http10: Bool;
+    /** Internal headers accumulated for the current request. */
     let headers: Headers;
+    /** Internal flag that the current body framing is chunked. */
     let chunked: Bool;
+    /** Internal body bytes still expected under `Content-Length`. */
     let clRemaining: Int;
+    /** Internal accumulated materialized body bytes. */
     let bodyBytes: Array<Int>;
+    /** Internal flag that the head carried `Expect: 100-continue`. */
     let expectContinue: Bool;
+    /** Internal flag that a `100 Continue` answer was already used. */
     let continueSent: Bool;
+    /** Internal flag that the parser answers `100-continue` itself. */
     let autoContinue: Bool;
+    /** Internal flag that an interim `100` answer is pending. */
     let interimPending: Bool;
+    /** Internal keep-alive verdict for the current request. */
     let keepNow: Bool;
+    /** Internal `Upgrade` header value for the current request. */
     let upgradeVal: String;
+    /** Internal chunked-body parser phase. */
     let chunkPhase: Int;
+    /** Internal bytes still expected in the current chunk. */
     let chunkRemaining: Int;
+    /** Internal body bytes delivered to a streaming body. */
     let bodyDelivered: Int;
+    /** Internal streaming request body, set in streaming mode. */
     let bodyStream: ByteStream?;
+    /** Internal sink feeding the streaming request body. */
     let bodySink: ByteSink?;
+    /** Internal request held between head and body completion. */
     let pendingRequest: Request?;
+    /** Internal flag that the head result was already issued. */
     let headIssued: Bool;
+    /** Internal flag that a streaming body completed. */
     let bodyDoneFlag: Bool;
+    /** Internal flag that a streaming body failed. */
     let bodyFailedFlag: Bool;
+    /** Internal flag that streaming-body mode started. */
     let streamStarted: Bool;
+    /** Internal flag that the streaming body writer finished. */
     let streamWriterDone: Bool;
+    /** Internal keep-alive verdict used for a streaming body. */
     let streamEffectiveKeep: Bool;
+    /** Internal error status recorded for a streaming body, or 0. */
     let streamBodyError: Int;
+    /** Internal flag that the socket died during a streaming body. */
     let streamSocketDead: Bool;
+    /** Internal flag that a streaming body closed early. */
     let streamEarlyClose: Bool;
+    /** Internal flag that parser state is clean for a new request. */
     let stateClean: Bool;
+    /** Internal shared empty byte buffer. */
     let emptyBytes: ByteBuffer;
+    /** Internal cached request URL part. */
     let cachedUrlValid: Bool;
+    /** Internal cached request URL part. */
     let cachedUrlTarget: String;
+    /** Internal cached request URL part. */
     let cachedUrlHostKey: String;
+    /** Internal cached request URL part. */
     let cachedUrlHost: String;
+    /** Internal cached request URL part. */
     let cachedUrlPort: String;
+    /** Internal cached request URL part. */
     let cachedUrlPath: String;
+    /** Internal cached request URL part. */
     let cachedUrlQuery: String;
+    /** Internal cached request URL part. */
     let cachedUrlFragment: String;
+    /** Internal response wire cache entry. */
     let hasWireCache: Bool;
+    /** Internal response wire cache entry. */
     let wireCacheKey: Int;
+    /** Internal response wire cache entry. */
     let wireCacheStatus: Int;
+    /** Internal response wire cache entry. */
     let wireCacheText: String;
+    /** Internal response wire cache entry. */
     let wireCacheBody: String;
+    /** Internal response wire cache entry. */
     let wireCacheHeadersVersion: Int;
+    /** Internal response wire cache entry. */
     let wireCacheNames: Array<String>?;
+    /** Internal response wire cache entry. */
     let wireCacheValues: Array<String>?;
+    /** Internal response wire cache entry. */
     let wireCacheNameLen: Int;
+    /** Internal response wire cache entry. */
     let wireCacheValueLen: Int;
+    /** Internal response wire cache entry. */
     let wireCacheWire: ByteBuffer;
+    /** Internal cached wire bytes for the last head. */
     let cachedWireValid: Bool;
+    /** Internal cached wire bytes for the last head. */
     let cachedWireLen: Int;
+    /** Internal cached wire bytes for the last head. */
     let cachedWire: Array<Int>;
+    /** Internal cached wire bytes for the last head. */
     let cachedWireLongs: Array<Int>;
+    /** Internal cached wire bytes for the last head. */
     let cachedWireTail: Int;
+    /** Internal cached parsed head field. */
     let cachedMethod: String;
+    /** Internal cached parsed head field. */
     let cachedTarget: String;
+    /** Internal cached parsed head field. */
     let cachedHostVal: String;
+    /** Internal cached parsed head field. */
     let cachedHttp10: Bool;
+    /** Internal cached parsed head field. */
     let cachedConnClose: Bool;
+    /** Internal cached parsed head field. */
     let cachedConnKeep: Bool;
+    /** Internal cached parsed head field. */
     let cachedUpgradeVal: String;
+    /** Internal cached parsed head field. */
     let cachedHeaderNames: Array<String>;
+    /** Internal cached parsed head field. */
     let cachedHeaderValues: Array<String>;
+    /** Internal cached parsed head field. */
     let cachedHeaderCount: Int;
+    /** Internal cached parsed head field. */
     let cachedHeadUrlOk: Bool;
+    /** Internal cached parsed head field. */
     let cachedHeadOnly: Bool;
+    /** Internal cached parsed head field. */
     let lastHeadOnly: Bool;
+    /** Internal pending head bytes kept for pipelining. */
     let pendingHeadRaw: Array<Int>?;
+    /** Internal pending head bytes kept for pipelining. */
     let pendingHeadLongs: Array<Int>?;
+    /** Internal pending head bytes kept for pipelining. */
     let pendingHeadTail: Int;
+    /** Internal pending head bytes kept for pipelining. */
     let pendingHeadEnd: Int;
+    /** Internal temporary keep-alive verdict while parsing. */
     let tempConnClose: Bool;
+    /** Internal temporary keep-alive verdict while parsing. */
     let tempConnKeep: Bool;
 
     /**
@@ -2521,6 +2598,17 @@ private fn trimmedChunk(chunk: ByteBuffer, count: Int): ByteBuffer {
     return ByteBuffer.fromArray(out);
 }
 
+private async fn readStreamChunkOrEmpty(s: ByteStream): Promise<ByteBuffer> {
+    let wr = Promise.withResolvers<ByteBuffer>();
+    s.read().attach((c: ByteBuffer): Void => {
+        wr.resolve(c);
+    }, (e: String): Void => {
+        wr.resolve(ByteBuffer.allocate(0));
+    });
+    let out: ByteBuffer = await wr.promise;
+    return out;
+}
+
 /**
 * Write a response to a socket, streaming its body chunk by chunk
 * when it has one. The head goes out first, then each stream
@@ -2569,17 +2657,6 @@ private fn trimmedChunk(chunk: ByteBuffer, count: Int): ByteBuffer {
 * let n: Int = await client.readInto(buf, 0, 4096);
 * println!(reusable, buf.readString(0, n));
 */
-private async fn readStreamChunkOrEmpty(s: ByteStream): Promise<ByteBuffer> {
-    let wr = Promise.withResolvers<ByteBuffer>();
-    s.read().attach((c: ByteBuffer): Void => {
-        wr.resolve(c);
-    }, (e: String): Void => {
-        wr.resolve(ByteBuffer.allocate(0));
-    });
-    let out: ByteBuffer = await wr.promise;
-    return out;
-}
-
 async fn writeResponse(sock: TcpStream, res: Response, keepAlive: Bool, headOnly: Bool = false, chunked: Bool = false, http10: Bool = false, timeoutMs: Int = -1): Promise<Bool> {
     let isStream = res.streamBody != null;
     let framingMode = 1;
@@ -2666,9 +2743,20 @@ private async fn sleepMs(ms: Int): Promise<Int> {
     return out;
 }
 
+/** Position of one connection in a `Server` connection list, used only inside the serve loop.
+ * @example
+ * import { ConnSlot } from "@std/webserver";
+ *
+ * let slot = new ConnSlot(3);
+ * println!(slot.slot);
+ */
 class ConnSlot {
+    /** Index of this connection in the server connection lists. */
     let slot: Int;
 
+    /** Slot index assigned by the serve loop when a connection opens.
+     * @param slot zero-based position in the server connection lists.
+     */
     init(slot: Int) {
         this.slot = slot;
     }
@@ -3322,15 +3410,25 @@ class Server {
     let listener: TcpListener;
     /** Policy this server enforces. */
     let options: ServerOptions;
+    /** Internal live connection sockets. */
     let conns: Array<TcpStream>;
+    /** Internal per-connection abort controllers, parallel to `conns`. */
     let connSignals: Array<AbortController>;
+    /** Internal per-connection slot holders, parallel to `conns`. */
     let connHolders: Array<ConnSlot>;
+    /** Internal per-connection handler tasks, parallel to `conns`. */
     let connTasks: Array<Promise<Void>>;
+    /** Internal flag that shutdown started. */
     let stopping: Bool;
+    /** Internal flag that the serve loop is running. */
     let serving: Bool;
+    /** Internal host address bound by `listen`, for worker loops. */
     let bindHost: String;
+    /** Internal flag that this server bound with SO_REUSEPORT. */
     let reusePortBound: Bool;
+    /** Internal worker servers sharing this server port. */
     let workerServers: Array<Server>;
+    /** Internal worker threads running worker servers. */
     let workerThreads: Array<Thread>;
 
     /**

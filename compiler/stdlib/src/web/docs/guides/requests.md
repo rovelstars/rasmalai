@@ -7,16 +7,15 @@ order: 50
 
 # Requests and responses
 
-A response is more than a body. Code that reads one needs the status, the
-reason phrase, the headers, and a body that is already complete. `Response`
-holds all four. `RequestOptions` holds the parts of a request that vary:
-method, extra headers, body or body bytes, an abort signal, and a redirect
-policy. `fetch()` ties them to a socket.
+`Response` holds one reply: status, reason phrase, headers, and a body.
+`RequestOptions` plus `fetch()` send a request and return one, and `Request`
+is the incoming form a server handler receives.
 
-## Build a response without a server
+## Response
 
-Constructing a `Response` is the shortest way to test code that consumes one.
 Nothing is validated, so any status number and an empty body are allowed.
+That makes a hand-built `Response` the shortest way to test code that
+consumes one.
 
 ```rnx
 import { Response, Headers, isSuccess } from "@std/web";
@@ -39,38 +38,32 @@ text/plain
 no such page
 ```
 
-`text()` returns the stored body. `bytes()` returns the original socket bytes
-when the response came from `fetch()`, and otherwise encodes `body` as UTF-8.
-`json()` parses the body with `@std/json`; check the status and body first if
-the payload might not be JSON, because a parse failure aborts rather than
-returning an error value.
+`text()` returns the stored body. `bytes()` returns the original socket
+bytes for a `fetch()` result and UTF-8 of `body` otherwise. `json()` aborts
+the program on a parse failure, so check the status and body first, or use
+`jsonAsync()`, which rejects instead.
 
-The promise shaped `textAsync()`, `bytesAsync()`, and `jsonAsync()` readers
-work on every response. On a materialized body they resolve at once and can
-be called again; `jsonAsync()` rejects on a parse failure instead of
-aborting. They are the readers to use for a streaming body, built with
-`Response.stream(source)`: a stream is drained once, the drained bytes are
-cached into `body` and `raw` so the synchronous readers work afterwards,
-and a second promise read rejects with "Response body already used". The
-synchronous readers stop fatally on a streaming body, since reading one
-cannot wait and the call is misuse. The synchronous names stay for
-materialized bodies, which existing code and `@std/webserver` rely on; use
-the `*Async` names where a promise is needed. `bodyStream()` hands out the stream itself and marks the body
-used. `clone()` tees a streaming body so two readers each get every chunk.
+The promise readers `textAsync()`, `bytesAsync()`, and `jsonAsync()` are the
+ones to use on a streaming body from `Response.stream(source)`: the first
+promise read drains the stream once and caches the bytes, so the synchronous
+readers work afterwards, while a second promise read rejects with
+"Response body already used". The synchronous readers abort on a streaming
+body, since reading one cannot wait. `bodyStream()` hands out the stream
+itself, and `clone()` tees a streaming body so two readers each get every
+chunk.
 
-Hand built responses have constructors for the common shapes:
-`Response.textBody(text, status, headers)`, `Response.bytesBody(bytes)`,
-`Response.jsonBody(value, status)`, `Response.redirect(to, status)`, and
-`Response.stream(source, headers, status)`. Every response also carries
-`ok` (status 200 to 299), `redirected`, and `url` fields; `url` is the
-final URL for a fetch result and "" for a hand built value.
+Factories cover the common shapes: `Response.textBody(text, status,
+headers)`, `Response.bytesBody(bytes)`, `Response.jsonBody(value, status)`,
+`Response.redirect(to, status)`, and `Response.stream(source, headers,
+status)`. Every response also carries `ok` (status 200 to 299),
+`redirected`, and `url`; `url` is the final URL for a fetch result and ""
+for a hand-built value.
 
-## Incoming requests and form fields
+## Request
 
-`Request` holds an incoming request: method, URL, headers, an abort signal,
-and a body that is already read. Its readers are promise shaped, so you
-`await` them like a `fetch()` result. A body that is not JSON rejects the
-`json()` promise instead of aborting the program.
+`Request` readers are promise-shaped, so you `await` them like a `fetch()`
+result. A body that is not JSON rejects the `json()` promise instead of
+aborting the program.
 
 ```rnx
 import { Request, Headers, FormData } from "@std/web";
@@ -83,39 +76,35 @@ let form: FormData = await req.formData();
 println!(form.get("name") ?? "");
 ```
 
-A request can also carry its body as a `ByteStream` through the
-`streamBody` constructor argument; the first promise reader drains it
-into the materialized fields, and later readers serve from there.
-`bodyStream()` returns that stream, or a fresh closed stream over the
-materialized bytes on every call.
+A request can carry its body as a `ByteStream` through the `streamBody`
+constructor argument. The first promise reader drains it into the
+materialized fields and later readers serve from there. `bodyStream()`
+returns that stream, or a fresh closed stream over the materialized bytes
+on every call.
 
-`Request.textBody(url, body)` and `Request.jsonBody(url, value)` build a POST
-request with the matching content type set. `FormData` also parses a posted
-body on its own: `parseUrlEncodedBody()` for urlencoded text and
-`parseMultipartBody(body, boundary)` for multipart text. Both keep field
-order and repeated names, and malformed parts are skipped. Text fields only
-for now: a multipart part with a `filename` is a file part and is skipped, so
-read it as an absent field.
+`Request.textBody(url, body)` and `Request.jsonBody(url, value)` build a
+POST request with the matching content type. `FormData` also parses a body
+on its own with `parseUrlEncodedBody()` or `parseMultipartBody(body,
+boundary)`, keeping field order and repeated names and skipping malformed
+parts. Text fields only for now: a multipart part with a `filename` is a
+file part and reads as an absent field.
 
-An `AbortController` owns the signal a request carries. Calling `abort()`
-sets the signal state and its reason, and callbacks registered with
-`onAbort()` run in order. The signal is plain state you can poll with
-`aborted()` or check with `throwIfAborted()`. Passing it in
-`RequestOptions.signal` wires it into `fetch()` and into byte streams:
-fetch checks it before connecting and between socket reads, closes the
-socket from the abort callback so a parked read wakes, and rejects with
-the abort reason. A stream built with a signal cancels itself the
-moment the signal fires, so a read or write parked on it wakes and
-rejects with the abort reason right away.
+## Aborting
 
-## Cookies and path patterns
+An `AbortController` owns the signal a request carries. `abort()` sets its
+state and reason and runs `onAbort()` callbacks in order; poll with
+`aborted()` or stop at a checkpoint with `throwIfAborted()`. Passing the
+signal in `RequestOptions.signal` makes `fetch()` check it before connecting
+and between socket reads, close the socket so a parked read wakes, and
+reject with the reason. A byte stream built with a signal cancels itself the
+moment it fires, so parked reads and writes reject at once.
+
+## Cookies
 
 `parseCookieHeader()` reads a `Cookie` header into a name to value table.
-`serializeCookie()` writes one `Set-Cookie` value with optional `Path`,
-`Domain`, `Expires`, `Max-Age`, `HttpOnly`, `Secure`, and `SameSite`
-attributes. The `expires` text is written as given, so pass a ready HTTP
-date string, and `maxAge` is a count of seconds (`0` expires the cookie
-now, a negative value omits the attribute).
+`serializeCookie()` writes one `Set-Cookie` value. The `expires` text is
+written as given, so pass a ready HTTP date string, and `maxAge` is a count
+of seconds (`0` expires the cookie now, a negative value omits it).
 
 ```rnx
 import { parseCookieHeader, serializeCookie } from "@std/web";
@@ -125,21 +114,31 @@ println!(cookies.get("theme") ?? "");
 println!(serializeCookie("theme", "dark", "/", "", true, true, "Lax"));
 ```
 
-`URLPattern` compiles a path pattern and matches paths against it. A
-`:name` segment captures one segment, and a trailing `*name` segment
-captures the rest of the path. `match()` gives the captured names, or null
-when the path does not match, and `test()` answers the yes or no question.
-Matching only: route tables and method dispatch live in the higher packages
-that build on this.
+## URLPattern
 
-A pattern can also carry a query spec after `?` and an optional method.
-In the spec, `name=value` requires that decoded value (any of the
-parameter's values may match), `name=:capture` captures the first
-decoded value, and a bare `name` or `name=*` requires the parameter to
-be present. `matchRequest(req)` checks the method exactly as compiled
-and then matches path and query against the request URL. Patterns
-without a query spec ignore any query on the matched text, as before,
-and path captures keep their percent encoding either way.
+`URLPattern` compiles a path pattern for matching only; route tables and
+method dispatch live in the packages that build on it. A `:name` segment
+captures one segment, a trailing `*name` segment captures the rest of the
+path, and `match()` returns the captures or null while `test()` answers yes
+or no.
+
+```rnx
+import { URLPattern } from "@std/web";
+
+let route = new URLPattern("/users/:id/posts/:post");
+let found = route.match("/users/42/posts/7");
+if found != null {
+    println!(found.get("id") ?? "", found.get("post") ?? "");
+}
+```
+
+A pattern can also carry a query spec after `?` and an optional method. In
+the spec, `name=value` requires that decoded value (any of the parameter's
+values may match), `name=:capture` captures the first decoded value, and a
+bare `name` or `name=*` requires the parameter to be present.
+`matchRequest(req)` checks the method exactly as compiled, then matches path
+and query against the request URL. Patterns without a query spec ignore any
+query on the matched text, and path captures keep their percent encoding.
 
 ```rnx
 import { Request, URLPattern } from "@std/web";
@@ -157,36 +156,20 @@ println!(route.testRequest(new Request("POST", "https://a.com/users/42?tab=posts
 false
 ```
 
-```rnx
-import { URLPattern } from "@std/web";
-
-let route = new URLPattern("/users/:id/posts/:post");
-let found = route.match("/users/42/posts/7");
-if found != null {
-    println!(found.get("id") ?? "", found.get("post") ?? "");
-}
-```
-
 ## Content negotiation
 
-`parseAcceptHeader()` reads an `Accept` header into `MediaRange` values
-in preference order: the `type/subtype` pair lowercased, the `q`
-quality, the other parameters, and the entry order. Sorting is by
-quality descending, then specificity (exact type, then a type wildcard,
-then the any-any wildcard), then parameter count, then header order. A
-malformed piece or a bad `q` value is skipped instead of failing the
-whole header.
+`parseAcceptHeader()` reads an `Accept` header into `MediaRange` values in
+preference order. Sorting is by quality descending, then specificity (exact
+type, then a type wildcard, then the any-any wildcard), then parameter
+count, then header order. A malformed piece or a bad `q` value is skipped.
 
-`negotiateContentType(accept, available)` picks one entry from the
-types a handler can send. Each available type is governed by its most
-specific matching range, and a governing `q=0` rules the type out even
-when a broader wildcard would allow it. The winner is the acceptable
-type with the highest governing quality, then the most specific
-governing range, then the earliest governing range, then the earliest
-entry in `available`; it comes back exactly as written there. An absent
-or empty `Accept` header means any type is fine, so the first available
-entry wins. `mediaTypeAccepted(accept, type)` answers the yes or no
-form for a single type.
+`negotiateContentType(accept, available)` picks one entry from the types a
+handler can send. It comes back exactly as written in `available`. Each
+available type is governed by its most specific matching range, and a
+governing `q=0` rules it out. An absent or empty `Accept` header means any
+type is fine, so the first available entry wins.
+`mediaTypeAccepted(accept, type)` answers the yes or no form for a single
+type.
 
 ```rnx
 import { negotiateContentType, parseAcceptHeader } from "@std/web";
@@ -202,12 +185,13 @@ application/json text/html
 application/json
 ```
 
-## Send a request
+## fetch
 
-`fetch()` accepts an absolute `http://` or `https://` URL and an optional
-`RequestOptions`. Passing null or omitting the options sends a GET with no
-extra headers and no body.
+`fetch(url, options?)` sends an absolute `http://` or `https://` URL and
+resolves with the response. Omit the options for a GET with no extra headers
+and no body. The examples here talk to a server on `127.0.0.1:8080`.
 
+<!-- rnx-example: host-example: needs a local server on 127.0.0.1:8080 -->
 ```rnx
 import { fetch, RequestOptions, Response, isSuccess } from "@std/web";
 
@@ -215,7 +199,7 @@ let opts = new RequestOptions("POST");
 opts.headers.set("Content-Type", "application/json");
 opts.body = "\{\"name\":\"ada\"}";
 
-let r: Response = await fetch("https://example.com/api/people", opts);
+let r: Response = await fetch("http://127.0.0.1:8080/api/people", opts);
 if isSuccess(r.status) {
     println!(r.text());
 } else {
@@ -224,15 +208,14 @@ if isSuccess(r.status) {
 ```
 
 `fetch()` writes `Host`, `Connection: close`, `User-Agent: Rasmalai/1.0`,
-and `Accept: */*`, then the headers from the options. It adds
-`Content-Length` when the body is not empty and sends the body after a blank
-line. The method string is sent as written, so use uppercase.
+and `Accept: */*`, then your headers. It adds `Content-Length` when the body
+is not empty. The method string is sent as written, so use uppercase.
 
 For binary bodies, set `bodyBytes` to a `ByteBuffer` instead of the text
-`body` field. Fetch sends those exact bytes and writes their length, so
-payloads that are not valid text survive intact. An explicitly empty
+`body` field. Those exact bytes go out untouched, and an explicitly empty
 buffer sends `Content-Length: 0`.
 
+<!-- rnx-example: host-example: needs a local server on 127.0.0.1:8080 -->
 ```rnx
 import { fetch, RequestOptions, Response } from "@std/web";
 import { ByteBuffer } from "@std/bytes";
@@ -243,42 +226,39 @@ let r: Response = await fetch("http://127.0.0.1:8080/upload", opts);
 println!(r.status);
 ```
 
-A 4xx or 5xx status resolves normally. A request that cannot be formed
-rejects before it connects: an unsupported scheme, a URL with no host, or a
-bad port. Transport and framing failures reject too: DNS or connect failure,
-a short write, a closed connection before the headers, a malformed status
-line or content length, an unsupported transfer encoding, and a truncated
-body. There is no timeout, so a server that accepts and never answers leaves
-the call waiting.
+A 4xx or 5xx status resolves normally. Rejections before connecting (an
+unsupported scheme, a URL with no host, a bad port) and transport and
+framing failures are listed in `fetch()`'s documentation. There is no
+timeout, so a server that accepts and never answers leaves the call
+waiting.
 
-The client supports HTTP/1.1 over TCP and TLS. It disables keep-alive on every
-request, sends no cookies, does not decompress bodies, and has no HTTP/2
-support. Every call opens a fresh connection.
+The client speaks HTTP/1.1 over TCP and TLS, with keep-alive disabled, no
+cookies, no decompression, and no HTTP/2. Every call opens a fresh
+connection.
 
-Redirects follow the `redirect` option, which defaults to `"manual"` and
-so preserves the behaviour fetch() always had: a 3xx response comes back
-for you to handle. Set `"follow"` to chase 301, 302, 303, 307, and 308
-responses that carry a `Location` header, up to 20 hops; a 303, and a 301
-or 302 to a non-GET method, rewrite the request to GET without a body.
-The final response then has `redirected` true and `url` set to the last
-URL. Set `"error"` to reject when a redirect response arrives. Any other
-value rejects before connecting.
+Redirects follow the `redirect` option, which defaults to `"manual"`: a 3xx
+response comes back for you to handle. `"follow"` chases 301, 302, 303, 307,
+and 308 responses with a `Location` header, up to 20 hops, rewriting POST to
+GET after a 303 and after a 301 or 302 to a non-GET method. The final
+response then has `redirected` true and `url` set to the last URL. `"error"`
+rejects when a redirect response arrives, and any other value rejects
+before connecting.
 
-`fetchStream()` is the lazy form of the same call. Its promise settles
-as soon as the response headers arrive, and the response carries a
-streaming body instead of a read-to-the-end one: read it chunk by chunk
-with `bodyStream()`, or let `textAsync()`, `bytesAsync()`, or
-`jsonAsync()` drain it once and cache the result, as with
-`Response.stream()`. Nothing past the headers is read until the caller
-reads, and the background reader parks at the stream bound while nobody
-drains, so a slow consumer applies backpressure to the socket. Firing
-the request abort signal, or cancelling the body stream, stops the
-reader and closes the connection. A body that ends early fails the
-stream reads with "fetch: truncated body" or "fetch: bad chunked body"
-instead of failing the call. Redirect modes work as in `fetch()`, except
-that a followed or blocked redirect drains its body first so the hop
-connection closes cleanly.
+## fetchStream
 
+`fetchStream()` settles as soon as the response headers arrive. The response
+then carries a streaming body: read it with `bodyStream()`, or let
+`textAsync()`, `bytesAsync()`, or `jsonAsync()` drain it once and cache the
+result. Nothing past the headers is read until you read, and the background
+reader parks at the stream bound while nobody drains, so a slow consumer
+applies backpressure to the socket. Firing the abort signal or cancelling
+the body stream stops the reader and closes the connection. A body that
+ends early fails the stream reads with "fetch: truncated body" or "fetch:
+bad chunked body" instead of failing the call. Redirect modes work as in
+`fetch()`, except that a followed or blocked redirect drains its body first
+so the hop connection closes cleanly.
+
+<!-- rnx-example: host-example: needs a local server on 127.0.0.1:8080 -->
 ```rnx
 import { fetchStream, Response } from "@std/web";
 
@@ -287,10 +267,10 @@ println!(r.status, r.headers.get("content-type") ?? "");
 println!(await r.textAsync());
 ```
 
-## Lower-level pieces
+## Lower-level helpers
 
-`fetchInner()`, `fetchOverTcp()`, and `fetchOverTls()` are exported for code
-that already has a prepared request string. The byte helpers `strBytes()`,
-`sliceBytes()`, `bytesToString()`, `readMore()`, `readHeaders()`, and
-`readBodyInto()` are the same functions `fetch()` uses. Most programs should
-call `fetch()` and skip them.
+`fetchInner()`, `fetchOverTcp()`, and `fetchOverTls()` are for code that
+already has a prepared request string. `strBytes()`, `sliceBytes()`,
+`bytesToString()`, `readMore()`, `readHeaders()`, and `readBodyInto()` are
+the byte helpers `fetch()` uses internally. Most programs should call
+`fetch()` and skip them.

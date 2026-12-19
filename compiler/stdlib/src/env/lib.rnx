@@ -27,9 +27,11 @@ import {
 } from runtime "env";
 
 /**
-* The process's own environment: the argument list it was started with, the
-* environment variables it inherited or set, the directory it is running in,
-* and the call that ends it.
+* Static access to this process's arguments, variables, directory, and exit.
+ *
+ * The argument list is the one it was started with, the variables are
+ * the ones it inherited or set, and the directory is the one it is
+ * running in.
 *
 * All members are static. Nothing here throws, and a value is never `null`:
 * a lookup that finds nothing gives an empty string, so test the string, not
@@ -170,7 +172,8 @@ class Env {
 }
 
 /**
- * Host metadata: `rnx` is ambient in every module with no import.
+ * Host metadata for the ambient `rnx` object in every module.
+ *
  * `version` is the compiler version string, `args` holds the CLI
  * arguments after the script path, `cwd()` reads the working
  * directory, and `exit(code)` terminates immediately.

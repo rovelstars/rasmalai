@@ -7,16 +7,11 @@ order: 10
 
 # Getting started with @std/uefi
 
-`@std/uefi` is the prelude for `x86_64-unknown-uefi`, so there is no import
-line to write. The build loads the package as the target prelude, and
-`println!` is already in scope. An explicit
-`import { println } from "@std/uefi";` is not accepted, because the package is
-not an ordinary library import on this target.
+`@std/uefi` is the prelude for `x86_64-unknown-uefi`: the foundation catalog and `Date` are ambient, and `println!` is already in scope with no import. There is no `@std/io`, `@std/fs`, or `@std/process` underneath: text goes to the firmware console (ConOut) and mirrors to the serial port. An explicit `import { println } from "@std/uefi"` is not accepted on this target.
 
-## Copy this
+## Hello from firmware
 
-A UEFI application returns an integer from `Main`. The firmware returns to
-the boot manager when `Main` returns:
+A UEFI application returns an integer from `Main`. A zero return maps to `EFI_SUCCESS`; any non-zero return maps to `EFI_ABORTED`, and the firmware returns to the boot manager.
 
 ```rnx
 fn Main(): Int {
@@ -25,36 +20,43 @@ fn Main(): Int {
 }
 ```
 
-Save it as `src/main.rnx`, or use whichever file the project's `entries.main`
-names. Install the target pack if `rnx target list` reports it missing, then
-build:
+Build with the UEFI target (the pack supplies the runtime archive):
 
 ```sh
 rnx sysroot add x86_64-unknown-uefi
 rnx build --target x86_64-unknown-uefi --release
 ```
 
-The artifact is a PE32+ image with subsystem 10, the EFI application
-subsystem. Place it at `EFI/BOOT/BOOTX64.EFI` inside a FAT image directory
-named `esp`, then boot that directory under qemu with OVMF:
+The artifact is a PE32+ image with subsystem 10. Put it at `EFI/BOOT/BOOTX64.EFI` in a FAT image directory named `esp`, then boot it under qemu with OVMF:
 
 ```sh
 qemu-system-x86_64 -machine q35 -m 256 -bios /usr/share/edk2/x64/OVMF.4m.fd \
   -drive format=raw,file=fat:rw:esp -display none -serial stdio -no-reboot
 ```
 
-The serial capture prints:
+The serial capture prints one line; the same line appears on the firmware console:
 
 ```text
 hello from uefi
 ```
 
-The same line appears on the firmware console. The runtime maps a zero return
-to `EFI_SUCCESS` and any non-zero return to `EFI_ABORTED`, then returns to
-the boot manager.
+## printLine and printText
 
-## Keep going
+`println!` joins its arguments with one space and ends the line. For a string you already have, `printLine(s)` adds the newline and `printText(s)` does not:
 
-Read [Console output](guides/console) for formatting, `printLine`,
-`printText`, and the `uefi_println!` alias. The project and toolchain manual
-covers target packs and the boot loop in more detail.
+```rnx
+fn Main(): Int {
+    let name = "uefi";
+    print!("booting ");
+    println!("hello " + name);
+    println!("bye");
+    return 0;
+}
+```
+
+```text
+booting hello uefi
+bye
+```
+
+`uefi_println!` is `println!` under a distinct name for files shared with host code. `Int`, `Bool`, `Float`, and `String` render as on the host; other values render as a placeholder, so print scalar fields. [Console output](guides/console) covers all four calls.

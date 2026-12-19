@@ -7,31 +7,30 @@ order: 0
 
 # @std/async
 
-`@std/async` owns the `Promise<T>` type, the manual settlement handles from `Promise.withResolvers`, and the `PromiseResult` records returned by `Promise.allSettled`. A promise settles once. Fulfillment carries a payload. Rejection carries a string reason.
+A promise settles once, with a payload on fulfillment or a string reason on rejection. `@std/async` provides the `Promise<T>` type, the manual handles that settle one from outside, and the combinators that join several into one.
 
-`Promise` is the type an `async fn` returns and the value `await` settles. The stock prelude re-exports `Promise`, `PromiseResult`, and `PromiseWithResolvers`, so programs on the stock prelude need no import. A prelude that does not declare `Promise` disables async lowering, and the compiler reports `E108` naming the prelude and the missing name.
+## Creating promises
+
+`Promise.resolve` and `Promise.reject` make a settled promise. `Promise.withResolvers()` makes a pending one plus the `resolve`/`reject` calls that settle it, for values that arrive from a worker thread or an OS callback:
 
 ```rnx
-async fn answer(): Promise<Int> {
-    return 42;
-}
-
-fn Main(): Int {
-    println!(answer().wait().unwrapOr(0));
-    return 0;
-}
+let wr = Promise.withResolvers<Int>();
+wr.resolve(42);
+println!(wr.promise.wait().unwrapOr(0));
 ```
 
-The program prints `42`. `answer()` returns a fulfilled promise, `wait()` blocks for the settlement, and `unwrapOr(0)` supplies a default for a rejection.
+This prints `42`. The stock prelude re-exports `Promise`, `PromiseResult`, and `PromiseWithResolvers`, so programs on it need no import. A prelude that does not declare `Promise` disables async lowering (`E108`).
 
-The package has three jobs. It creates promises through `Promise.resolve`, `Promise.reject`, and `Promise.withResolvers`. It chains work with `then`, `catchReject`, and `finallyDo`. It runs several promises together with `all`, `allSettled`, `race`, and `any`. Every combinator returns a new promise and leaves its inputs untouched.
+## Chaining and combining
 
-`wait()` blocks until settlement and sets no deadline of its own. `settled()` reports whether that settlement has happened without blocking. `cancel(reason)` rejects a pending promise, and `Promise.timeout(ms)` builds a promise that rejects after `ms` milliseconds so you can race it against work. Deadlines are always explicit calls.
+`then`, `catchReject`, and `finallyDo` each return a new promise and leave the original alone. `all`, `allSettled`, `race`, and `any` take an array of promises and return one promise for the combined outcome. See [Chaining](guides/chaining) and [Combinators](guides/combinators).
 
-A promise may be bound to a native future from a Rust `async fn`. The generated wrapper calls `bindFuture(id)` with the runtime id. `cancel(reason)` releases that future before rejecting the promise. If the last reference to a pending promise goes away, `Promise.deinit` releases the future too. Settlement clears the id without cancelling, because a future that delivered the outcome has already been removed. The id is only an integer and adds no object edge.
+## Waiting, deadlines, and cancellation
 
-Settlement clears both the fulfillment and rejection handler arrays. A settled promise runs the matching handlers once and drops both arrays, so queued closures cannot keep their captures or suspended frames alive.
+`wait()` parks the calling thread until settlement and sets no deadline. `settled()` reports whether settlement happened without blocking. `cancel(reason)` rejects a pending promise, and racing against `Promise.timeout(ms)` is how a wait gets a deadline. Inside an `async fn`, use `await` instead of `wait()`. See [Settlement](guides/settlement) and [Async functions](guides/async-functions).
 
-## Guides
+## Native futures
 
-[Settlement](guides/settlement) covers the promise states, manual handles, `attach`, and `wait`. [Chaining](guides/chaining) covers `then`, `catchReject`, and `finallyDo`. [Combinators](guides/combinators) covers `all`, `allSettled`, `race`, and `any`. [Async functions](guides/async-functions) covers `async fn`, `await`, and the language rules around them.
+A promise returned by a Rust `async fn` can be bound to a native future with `bindFuture(id)`, which generated wrappers call. `cancel` releases that future before rejecting, and dropping a pending promise releases it through `deinit`. Settlement clears the id without cancelling, because a future that delivered its outcome is already gone. The id is a plain integer, so binding adds no object edge.
+
+Settlement also clears both handler lists, so a settled promise does not keep captured closures or suspended frames alive.

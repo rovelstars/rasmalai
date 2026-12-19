@@ -1,39 +1,37 @@
 ---
 title: Getting started with @std/bytes
-description: Import ByteBuffer and write your first binary header.
+description: Allocate a ByteBuffer and read and write typed lanes at explicit offsets.
 section: Getting started
 order: 10
 ---
 
 # Getting started with @std/bytes
 
-The module ships inside the compiler, so there is nothing to install. Import the class you need:
+`ByteBuffer` is a fixed-size block of bytes with typed reads and writes at explicit offsets. Reach for it when a file, a network frame, or a C call carries binary data and the byte order matters.
 
-```rnx
-import { ByteBuffer } from "@std/bytes";
-```
-
-## Copy this
-
-Save it as `src/main.rnx` in a project, or paste it into the playground:
+Create a buffer with `allocate` for raw space, `fromString` for text, or `fromArray` for a list of byte values. The size is fixed at creation, so `length()` and `capacity()` always report the same number.
 
 ```rnx
 import { ByteBuffer } from "@std/bytes";
 
 let header = ByteBuffer.allocate(16);
 header.writeUInt32BE(0, 0x89504e47);
-let n = header.writeString(4, "Rasmalai");
 println!(header.readUInt32BE(0));
+```
+
+Run with `rnx run src/main.rnx`; this prints `2303741511`. The `BE` suffix stores the most significant byte first, and reading with the same order returns the value.
+
+## Text in a buffer
+
+`writeString` writes UTF-8 bytes at an offset and returns the byte count, which is what `readString` takes back. The count is bytes, not characters.
+
+```rnx
+import { ByteBuffer } from "@std/bytes";
+
+let header = ByteBuffer.allocate(16);
+let n = header.writeString(4, "Rasmalai");
 println!(n);
 println!(header.readString(4, n));
 ```
 
-Run it with `rnx run`. The three lines are:
-
-```text
-2303741511
-8
-Rasmalai
-```
-
-`0x89504e47` is stored most significant byte first, and reading it with the same order returns the number. `writeString` returns the number of UTF-8 bytes it wrote, not the number of characters, and `readString` takes that byte count.
+That prints `8` and `Rasmalai`. An offset or lane that does not fit stops the program with `byte buffer out of bounds` (see the `@throws`-style notes on each accessor in the API reference).

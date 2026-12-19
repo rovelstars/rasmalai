@@ -7,7 +7,7 @@ order: 0
 
 # Random streams
 
-`@std/random` separates two jobs that are often mixed by mistake. A seeded `Rng` gives a repeatable sequence: the same seed and the same calls produce the same draws, which makes a failing test reproducible. `CryptoRng` draws from the operating system: there is no seed to replay, and the values are meant for keys, tokens, and salts.
+`@std/random` gives you a seeded `Rng` that replays the same draws for the same seed, and `CryptoRng` for OS entropy with no seed. Use `Rng` in tests and simulations where a failure must reproduce; use `CryptoRng` for keys, tokens, and salts.
 
 `Rng` is a Xoshiro256++ stream. `next()` returns one raw signed 64-bit word and advances the state. `int(min, max)` returns an integer in the inclusive range, and `bool()` returns a coin flip. `CryptoRng.int()` is a static call that returns one OS-provided word.
 

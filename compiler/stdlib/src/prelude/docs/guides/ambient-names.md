@@ -7,7 +7,7 @@ order: 20
 
 # Ambient names
 
-Every file starts with a set of names already resolved. The compiler needs those names to type common code without imports, and a target needs to be able to replace the set when the platform has no host console or file system. This page covers what is ambient and what happens when you redeclare one of the names.
+Every file starts with a set of names already resolved, so common code types without imports. A target replaces the set when the platform has no host console or file system. Redeclaring one of the names in your file shadows the ambient one.
 
 ## The catalog
 

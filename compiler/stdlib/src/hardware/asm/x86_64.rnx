@@ -60,37 +60,37 @@ pub enum Irq {
  * both modules aliases one on import, for example `Reg as XReg`.
  */
 pub enum Reg {
-    /** Register 0. */
+    /** Register 0: `Rax`. */
     Rax,
-    /** Register 1. */
+    /** Register 1: `Rcx`. */
     Rcx,
-    /** Register 2. */
+    /** Register 2: `Rdx`. */
     Rdx,
-    /** Register 3. */
+    /** Register 3: `Rbx`. */
     Rbx,
-    /** Register 4. */
+    /** Register 4: `Rsp`. */
     Rsp,
-    /** Register 5. */
+    /** Register 5: `Rbp`. */
     Rbp,
-    /** Register 6. */
+    /** Register 6: `Rsi`. */
     Rsi,
-    /** Register 7. */
+    /** Register 7: `Rdi`. */
     Rdi,
-    /** Register 8. */
+    /** Register 8: `R8`. */
     R8,
-    /** Register 9. */
+    /** Register 9: `R9`. */
     R9,
-    /** Register 10. */
+    /** Register 10: `R10`. */
     R10,
-    /** Register 11. */
+    /** Register 11: `R11`. */
     R11,
-    /** Register 12. */
+    /** Register 12: `R12`. */
     R12,
-    /** Register 13. */
+    /** Register 13: `R13`. */
     R13,
-    /** Register 14. */
+    /** Register 14: `R14`. */
     R14,
-    /** Register 15. */
+    /** Register 15: `R15`. */
     R15,
     /** Register 16: vector register Ymm0. */
     Ymm0,
@@ -129,15 +129,28 @@ pub enum Reg {
     None
 }
 
-/** x86 port input and output. Catalog stub: `in` and `out` are
- * compiler builtins that emit `in` and `out` instructions, so the
- * class has no members here. x86_64 only.
+/** Reads and writes raw x86 I/O ports, one byte at a time.
+ *
+ * Catalog stub: `in` and `out` are compiler builtins that emit `in`
+ * and `out` instructions, so the class has no members here. x86_64
+ * only.
  *
  * Statics: `in(port: Int): Int` reads one byte from `port`, and
  * `out(port: Int, value: Int): Void` writes one byte to `port`. Both
  * are `unsafe`: the call sits inside an `unsafe` block. The port
  * number is the raw I/O port, truncated to 16 bits by the
  * instruction, and only the low byte of `value` is written.
+ *
+ * Freestanding x86_64 only: builds for a target whose descriptor
+ * provides the `hardware` capability, such as `x86_64-unknown-none`.
+ * @example
+ * import { Ports } from "@std/hardware/asm/x86_64";
+ *
+ * fn status(): Int {
+ *     unsafe {
+ *         return Ports.in(0x64);
+ *     }
+ * }
  */
 pub class Ports {}
 
@@ -149,6 +162,18 @@ pub class Ports {}
  * Int): Void`. The index is the raw MSR number, so common indices
  * belong in named constants in caller code. `write` is `unsafe`:
  * the call sits inside an `unsafe` block.
+ *
+ * Freestanding x86_64 only, as for `Ports`.
+ * @example
+ * import { Msrs } from "@std/hardware/asm/x86_64";
+ *
+ * const IA32_EFER: Int = 0xC0000080;
+ *
+ * fn efer(): Int {
+ *     unsafe {
+ *         return Msrs.read(IA32_EFER);
+ *     }
+ * }
  */
 pub class Msrs {}
 
@@ -163,6 +188,14 @@ pub class Msrs {}
  * `Int`. Pass `subleaf` 0 for most leaves; leaves that use a subleaf
  * select it there. Executing `cpuid` with an unsupported leaf raises
  * a general protection fault, so check the maximum leaf first.
+ *
+ * Freestanding x86_64 only, as for `Ports`.
+ * @example
+ * import { Cpuid } from "@std/hardware/asm/x86_64";
+ *
+ * fn leaf7Ebx(): Int {
+ *     return Cpuid.ebx(7, 0);
+ * }
  */
 pub class Cpuid {}
 
@@ -181,6 +214,20 @@ pub class Cpuid {}
  * `unsafe` block. Writing a root that does not describe valid
  * tables faults on the next memory access, and the caller owns
  * that choice.
+ *
+ * Freestanding x86_64 only, as for `Ports`.
+ * @example
+ * import { Paging } from "@std/hardware/asm/x86_64";
+ *
+ * fn root(): Int {
+ *     return Paging.cr3Read();
+ * }
+ *
+ * fn flush(addr: Int): Void {
+ *     unsafe {
+ *         Paging.invlpg(addr);
+ *     }
+ * }
  */
 pub class Paging {}
 
@@ -202,5 +249,35 @@ pub class Paging {}
  * address. In `mem`, `index` may be `Reg.None` when there is no
  * index register, and `scale` must be 1, 2, 4, or 8. The value
  * `mem` returns is an `Int` address used as a memory operand.
+ *
+ * Two call shapes name the same instructions. Qualified calls take
+ * the catalog class and `Reg` values, as in `X86Asm.mov(Reg.Rax,
+ * 41)`. Leading-dot calls such as `.mov(.Rax, 41)` resolve through
+ * an `#[InferFrom(.X86_64)]` attribute on the enclosing scope, and
+ * `.read(.Rax)` is the leading-dot form of `read`. An ambiguous
+ * leading-dot call is E108 rather than a guess.
+ *
+ * `sym(name)` passes the address of a named function declared in
+ * the program as an immediate operand, as in
+ * `X86Asm.call(sym(handler))`. An unknown name is E108. Inside a
+ * `#[RootASM]` function, `label(name);` defines a landing position
+ * and a bare identifier such as `done` branches to it, as in
+ * `X86Asm.jmp(done)`. Labels exist only in `#[RootASM]` bodies.
+ *
+ * Instruction calls run on the LLVM backend only. Cranelift and
+ * the interpreter reject them with E108, and `#[RootASM]` bodies
+ * likewise need LLVM. The calls sit inside an `unsafe` block.
+ *
+ * Freestanding x86_64 only: builds for a target whose descriptor
+ * provides the `hardware` capability, such as `x86_64-unknown-none`.
+ * @example
+ * import { X86Asm, Reg } from "@std/hardware/asm/x86_64";
+ *
+ * fn fortyOne(): Int {
+ *     unsafe {
+ *         X86Asm.mov(Reg.Rax, 41);
+ *         return X86Asm.read(Reg.Rax);
+ *     }
+ * }
  */
 pub class X86Asm {}

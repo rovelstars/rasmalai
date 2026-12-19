@@ -6,7 +6,12 @@
 //! capabilities, same answer on every backend. Use them to build and
 //! inspect requests, responses, streams, events, and trees offline.
 //! `fetch()` opens a socket through `@std/net`, so a project that calls
-//! it must grant the `net` capability domain.
+//! it must grant the `net` capability domain. The main types are `URL`,
+//! `URLSearchParams`, and `Headers` for URL and header text, `HttpStatus`
+//! with `statusCode()` for status lines, `Response`, `Request`, and
+//! `RequestOptions` for one request, `ByteStream` and `ByteSink` for
+//! bodies, and the DOM core (`Event`, `EventTarget`, `Node`, `Element`,
+//! `Text`, `Document`) for trees.
 //! `WebSocket` is out of scope until the network RFC lands (see
 //! requirements 12_STDLIB).
 import {
@@ -797,6 +802,7 @@ class Headers with Iterable<Array<String>> {
     let names: Array<String>;
     /** Header values aligned with `names`. */
     let valuesList: Array<String>;
+    /** Mutation counter bumped by set, append, delete, and clear. */
     let _version: Int;
 
     /**
@@ -2487,12 +2493,33 @@ class Response {
     * read then rejects instead of returning empty data.
     */
     let bodyUsed: Bool;
+    /**
+    * Wire-read scratch buffer for a response read off a socket; null on a hand-built response.
+    */
     let _wireBuf: ByteBuffer?;
+    /**
+    * Reserved wire-read scratch field; unused by the current readers.
+    */
     let _wireKey: Int;
+    /**
+    * Reserved wire-read scratch field; unused by the current readers.
+    */
     let _wireStatus: Int;
+    /**
+    * Reserved wire-read scratch field; unused by the current readers.
+    */
     let _wireText: String;
+    /**
+    * Reserved wire-read scratch field; unused by the current readers.
+    */
     let _wireBody: String;
+    /**
+    * Reserved wire-read scratch field; unused by the current readers.
+    */
     let _wireNames: Array<String>?;
+    /**
+    * Reserved wire-read scratch field; unused by the current readers.
+    */
     let _wireValues: Array<String>?;
 
     /**
@@ -3129,6 +3156,8 @@ class AbortSignal {
     * Fail fast when the signal has fired. Call this at checkpoints in
     * long work so an abort stops the work instead of finishing it.
     * A signal that has not fired returns normally.
+    * @throws the abort reason given to abort(), or "aborted" when no
+    * reason was given, when the signal has fired.
     * @example
     * import { AbortController } from "@std/web";
     *
@@ -3520,10 +3549,25 @@ private async fn drainByteStream(s: ByteStream): Promise<ByteBuffer> {
 * println!((await src.read()).length());
 */
 class ByteStream {
+    /**
+    * Shared queue state behind this stream and its sink.
+    */
     let state: ByteStreamState;
+    /**
+    * Index of the next chunk this reader will take from the shared queue.
+    */
     let cursor: Int;
+    /**
+    * Promises parked in read() until a chunk, close, or cancel settles them.
+    */
     let readWaiters: Array<PromiseWithResolvers<ByteBuffer>>;
+    /**
+    * Abort signal given at construction, or null when none was given.
+    */
     let signal: AbortSignal?;
+    /**
+    * True after tee() split this stream, when its reads reject.
+    */
     let teed: Bool;
 
     /**
@@ -3663,6 +3707,10 @@ class ByteStream {
         return this.state.cancelledFlag;
     }
 
+    /**
+    * Reject every parked read with the given reason and clear the waiter list.
+    * @param reason rejection text handed to each waiter.
+    */
     fn rejectReadWaiters(reason: String): Void {
         let pending = this.readWaiters;
         this.readWaiters = [];
@@ -3674,6 +3722,10 @@ class ByteStream {
         }
     }
 
+    /**
+    * Remove and return the oldest parked read waiter.
+    * @returns the oldest waiter; callers check the list is not empty first.
+    */
     fn takeReadWaiter(): PromiseWithResolvers<ByteBuffer> {
         let w: PromiseWithResolvers<ByteBuffer> = this.readWaiters[0];
         let rest: Array<PromiseWithResolvers<ByteBuffer>> = [];
@@ -3687,6 +3739,9 @@ class ByteStream {
         return w;
     }
 
+    /**
+    * Settle parked reads from queued chunks, close, or cancel, in order.
+    */
     fn pumpReads(): Void {
         if this.teed {
             return;
@@ -3867,7 +3922,13 @@ class ByteStream {
 * println!(await src.text());
 */
 class ByteSink {
+    /**
+    * Shared queue state behind this sink and its stream.
+    */
     let state: ByteStreamState;
+    /**
+    * Abort signal given at construction, or null when none was given.
+    */
     let signal: AbortSignal?;
 
     /**
@@ -4097,6 +4158,23 @@ private fn wakePipeOnAbort(sig: AbortSignal, sourceState: ByteStreamState, destS
     });
 }
 
+/**
+* Copy every chunk from source to dest, close dest, and return the byte count.
+*
+* The optional abort signal is checked between chunks. On any failure
+* both ends are cancelled and the promise rejects with that reason.
+* @param source stream to read chunks from.
+* @param dest sink to write chunks to; closed when the copy ends.
+* @param signal abort signal checked between chunks, none when null.
+* @returns promise for the total bytes copied.
+* @example
+* import { ByteStream, pipe } from "@std/web";
+*
+* let src = ByteStream.fromString("copied bytes");
+* let dst = new ByteStream(1);
+* let n: Int = await pipe(src, dst.sink());
+* println!(n, await dst.text());
+*/
 async fn pipe(source: ByteStream, dest: ByteSink, signal: AbortSignal? = null): Promise<Int> {
     let sig: AbortSignal = signal ?? new AbortSignal();
     wakePipeOnAbort(sig, source.state, dest.state);
@@ -4130,7 +4208,9 @@ async fn pipe(source: ByteStream, dest: ByteSink, signal: AbortSignal? = null): 
 * println!(e.name, e.message, e.toString());
 */
 class DOMException {
+    /** Exception name such as "NotFoundError", as given at construction. */
     let name: String;
+    /** Human readable detail, "" when none was given. */
     let message: String;
 
     init(message: String = "", name: String = "Error") {
@@ -4176,18 +4256,57 @@ private fn throwDom(name: String, message: String) throws {
 * println!(e.type, e.bubbles, e.cancelable, e.defaultPrevented());
 */
 class Event {
+    /**
+    * Event type name given at construction, such as "click".
+    */
     let type: String;
+    /**
+    * True when the event propagates from the target up through its ancestors.
+    */
     let bubbles: Bool;
+    /**
+    * True when preventDefault() may mark the event.
+    */
     let cancelable: Bool;
+    /**
+    * True when the event crosses shadow boundaries; carried for alignment, unused here.
+    */
     let composed: Bool;
+    /**
+    * Object the event was dispatched on, null outside dispatch.
+    */
     let target: EventTarget?;
+    /**
+    * Object whose listeners are running now, null outside dispatch.
+    */
     let currentTarget: EventTarget?;
+    /**
+    * Dispatch phase: 0 outside dispatch, 1 capture, 2 target, 3 bubble.
+    */
     let eventPhase: Int;
+    /**
+    * Propagation path set by dispatchEvent(), target first; empty before dispatch.
+    */
     let pathNodes: Array<EventTarget>;
+    /**
+    * Internal flag set by preventDefault() on a cancelable event.
+    */
     let preventedFlag: Bool;
+    /**
+    * Internal flag set by stopPropagation().
+    */
     let stopFlag: Bool;
+    /**
+    * Internal flag set by stopImmediatePropagation().
+    */
     let immediateStopFlag: Bool;
+    /**
+    * Internal flag, true while dispatchEvent() is running this event.
+    */
     let dispatchFlag: Bool;
+    /**
+    * Internal flag, true while a passive listener runs.
+    */
     let passiveFlag: Bool;
 
     init(type: String, bubbles: Bool = false, cancelable: Bool = false, composed: Bool = false) {
@@ -4318,6 +4437,7 @@ class Event {
 * println!(e.type, e.detail());
 */
 class CustomEvent extends Event {
+    /** Payload given at construction, returned by detail(). */
     let detailValue: Any;
 
     init(type: String, detail: Any = null, bubbles: Bool = false, cancelable: Bool = false, composed: Bool = false) {
@@ -4388,6 +4508,7 @@ private class EventListenerEntry {
 * println!(seen.length(), seen[0]);
 */
 class EventTarget {
+    /** Listener entries in registration order; dispatch prunes removed and aborted ones. */
     let entries: Array<EventListenerEntry>;
 
     init() {
@@ -4473,6 +4594,9 @@ class EventTarget {
         this.entries = kept;
     }
 
+    /**
+    * Drop removed entries and entries whose abort signal has fired.
+    */
     fn pruneAborted(): Void {
         let kept: Array<EventListenerEntry> = [];
         let i = 0;
@@ -4494,6 +4618,13 @@ class EventTarget {
         this.entries = kept;
     }
 
+    /**
+    * Run this target's listeners for one dispatch phase.
+    * @param event event being dispatched; its phase and current target are set here.
+    * @param phase eventPhase value while listeners run: 1 capture, 2 target, 3 bubble.
+    * @param captureOnly true to run only capture listeners.
+    * @param atTarget true at the target, where the capture flag does not filter.
+    */
     fn invokeAt(event: Event, phase: Int, captureOnly: Bool, atTarget: Bool): Void {
         this.pruneAborted();
         event.currentTarget = this;
@@ -4528,6 +4659,10 @@ class EventTarget {
         }
     }
 
+    /**
+    * Mark a listener entry removed and drop it from the list.
+    * @param target entry to remove.
+    */
     fn removeEntry(target: EventListenerEntry): Void {
         target.removed = true;
         let kept: Array<EventListenerEntry> = [];
@@ -4569,6 +4704,8 @@ class EventTarget {
     * comes from the node's own `propagationPath()`.
     * @param event event to dispatch; its target becomes this object.
     * @returns false when the event ended default prevented, true otherwise.
+    * @throws "InvalidStateError: event is already being dispatched" when
+    * the same event object is already being dispatched.
     * @example
     * import { Event, EventTarget } from "@std/web";
     *
@@ -4665,13 +4802,37 @@ private fn isNodeAncestor(anc: Node, node: Node): Bool {
 * println!(div.textContent(), div.childNodes().length());
 */
 class Node extends EventTarget {
+    /**
+    * Node kind code: 1 element, 3 text, 9 document, 11 fragment.
+    */
     let nodeType: Int;
+    /**
+    * Child nodes in tree order.
+    */
     let childList: Array<Node>;
+    /**
+    * Generational back reference to the parent node, null when detached.
+    */
     let parentGen: GenRef<Node>?;
+    /**
+    * Document that created this node, null for a node built directly.
+    */
     let ownerDoc: Document?;
+    /**
+    * Character data for a text node; "" for every other kind.
+    */
     let textValue: String;
+    /**
+    * Lowercase tag name for an element; "" for every other kind.
+    */
     let tagText: String;
+    /**
+    * Attribute names in insertion order, aligned with attrValues.
+    */
     let attrNames: Array<String>;
+    /**
+    * Attribute values aligned by index with attrNames.
+    */
     let attrValues: Array<String>;
 
     init(nodeType: Int) {
@@ -4706,10 +4867,16 @@ class Node extends EventTarget {
         return g.get();
     }
 
+    /**
+    * Parent node as an event target, or null at the root.
+    */
     fn parentTarget(): EventTarget? {
         return this.parentNode();
     }
 
+    /**
+    * This node and its ancestors as event targets, target first.
+    */
     fn propagationPath(): Array<EventTarget> {
         let out: Array<EventTarget> = [];
         let cur: Node? = this;
@@ -4844,9 +5011,8 @@ class Node extends EventTarget {
     }
 
     /**
-    * A node's own text contribution to `textContent()`: text nodes
-    * answer their data, every other node answers "" and lets the
-    * recursion over children do the work.
+    * Return this node's own text for textContent().
+    * Text nodes answer their data; every other node answers "".
     * @returns own text, "" unless this is a text node.
     * @example
     * import { Document } from "@std/web";
@@ -4892,6 +5058,8 @@ class Node extends EventTarget {
     * with no children when the value is empty. Text nodes replace
     * their own data instead.
     * @param value new text content.
+    * @throws the HierarchyRequestError faults of appendChild() when the
+    * replacement text node cannot be inserted.
     * @example
     * import { Document } from "@std/web";
     *
@@ -4922,6 +5090,13 @@ class Node extends EventTarget {
         }
     }
 
+    /**
+    * Check that child may be inserted under this node.
+    * @param child node to insert.
+    * @throws "HierarchyRequestError: text nodes cannot have children" on a text node.
+    * @throws "HierarchyRequestError: a node cannot contain itself or its ancestor" for a cycle.
+    * @throws "HierarchyRequestError: a document cannot be a child" for a document child.
+    */
     fn checkInsert(child: Node): Void throws {
         if this.nodeType == 3 {
             throwDom("HierarchyRequestError", "text nodes cannot have children");
@@ -4934,6 +5109,10 @@ class Node extends EventTarget {
         }
     }
 
+    /**
+    * Remove child from its current parent, if it has one.
+    * @param child node to detach.
+    */
     fn detach(child: Node): Void {
         let p = child.parentNode();
         if p != null {
@@ -4954,6 +5133,11 @@ class Node extends EventTarget {
         }
     }
 
+    /**
+    * Insert child at idx in the child list and set its parent back reference.
+    * @param child node to insert; its previous parent link is replaced.
+    * @param idx index to insert at; at or past the end appends.
+    */
     fn insertAt(child: Node, idx: Int): Void {
         let kept: Array<Node> = [];
         let i = 0;
@@ -4978,6 +5162,9 @@ class Node extends EventTarget {
     * order and ends up empty, and is returned as the result.
     * @param child node to insert.
     * @returns the inserted node, or the emptied fragment.
+    * @throws "HierarchyRequestError: text nodes cannot have children" on a text node.
+    * @throws "HierarchyRequestError: a node cannot contain itself or its ancestor" for a cycle.
+    * @throws "HierarchyRequestError: a document cannot be a child" for a document child.
     * @example
     * import { Document } from "@std/web";
     *
@@ -5012,6 +5199,8 @@ class Node extends EventTarget {
     * @param child node to insert.
     * @param ref reference child, or null for the end.
     * @returns the inserted node, or the emptied fragment.
+    * @throws "NotFoundError: reference node is not a child" when ref is not a child.
+    * @throws the HierarchyRequestError faults listed on checkInsert().
     * @example
     * import { Document } from "@std/web";
     *
@@ -5056,6 +5245,7 @@ class Node extends EventTarget {
     * a child of this node.
     * @param child node to remove.
     * @returns the removed node, now detached.
+    * @throws "NotFoundError: node is not a child" when child is not a child.
     * @example
     * import { Document } from "@std/web";
     *
@@ -5079,6 +5269,8 @@ class Node extends EventTarget {
     * @param replacement node to insert.
     * @param old child to remove.
     * @returns the removed old child.
+    * @throws "NotFoundError: node is not a child" when old is not a child.
+    * @throws the HierarchyRequestError faults listed on checkInsert().
     * @example
     * import { Document } from "@std/web";
     *
@@ -5147,10 +5339,19 @@ class Node extends EventTarget {
     }
 
     /**
-    * Copy of this node without children, with the same node type
-    * and subclass state (tag and attributes for elements, character
-    * data for text). Deep copies clone children in order.
-    * @param deep true to clone the whole subtree.
+    * Adopt a cloned child: set its parent back reference and append it.
+    * @param child cloned node to adopt.
+    */
+    fn adoptClone(child: Node): Void {
+        child.parentGen = GenRef.of(this);
+        this.childList.push(child);
+    }
+
+    /**
+    * Copy of this node with the same node type and subclass state.
+    * Elements keep tag and attributes, text nodes keep their data,
+    * and listeners are not copied.
+    * @param deep true to clone the whole subtree, false for a shallow copy.
     * @returns the clone, detached.
     * @example
     * import { Document } from "@std/web";
@@ -5160,11 +5361,6 @@ class Node extends EventTarget {
     * p.appendChild(doc.createTextNode("x"));
     * println!(p.cloneNode(false).childNodes().length(), p.cloneNode(true).textContent());
     */
-    fn adoptClone(child: Node): Void {
-        child.parentGen = GenRef.of(this);
-        this.childList.push(child);
-    }
-
     fn cloneNode(deep: Bool = false): Node {
         if this.nodeType == 1 {
             let el = new Element(this.tagText);
@@ -5230,6 +5426,10 @@ class Node extends EventTarget {
         return copy;
     }
 
+    /**
+    * Append every descendant element to out, in tree order.
+    * @param out array appended to in place.
+    */
     fn collectElements(out: Array<Element>): Void {
         let i = 0;
         while i < this.childList.length() {
@@ -5553,6 +5753,10 @@ class Element extends Node {
         return upperAscii(this.tagText);
     }
 
+    /**
+    * Tag name in the lowercase form the tree stores it in.
+    * @returns lowercase tag text, "" on a node that is not an element.
+    */
     fn tagNameLower(): String {
         return this.tagText;
     }
@@ -5689,6 +5893,10 @@ class Element extends Node {
         return this.getAttribute("id") ?? "";
     }
 
+    /**
+    * Set the element id attribute.
+    * @param value new id value.
+    */
     fn setId(value: String): Void {
         this.setAttribute("id", value);
     }
@@ -5708,6 +5916,10 @@ class Element extends Node {
         return this.getAttribute("class") ?? "";
     }
 
+    /**
+    * Class attribute split on spaces, with empty pieces dropped.
+    * @returns class names in order.
+    */
     fn classParts(): Array<String> {
         let raw = this.className();
         let out: Array<String> = [];
@@ -5724,6 +5936,10 @@ class Element extends Node {
         return out;
     }
 
+    /**
+    * Replace the class attribute with parts joined by single spaces.
+    * @param parts class names; an empty list removes the attribute.
+    */
     fn writeClasses(parts: Array<String>): Void {
         if parts.length() == 0 {
             this.removeAttribute("class");
@@ -6059,6 +6275,8 @@ class Document extends Node {
     * characters outside letters, digits, `-`, `_`, `.`, and `:`.
     * @param tag tag name, folded to lowercase.
     * @returns new detached element.
+    * @throws "InvalidCharacterError: invalid tag name: " followed by the
+    * bad tag, when the tag is empty or holds a disallowed character.
     * @example
     * import { Document } from "@std/web";
     *
@@ -7779,11 +7997,11 @@ class URLPattern {
     }
 
     /**
-    * Match a whole request against the pattern: the method, when
-    * one was given at compile time, must equal `req.method`
-    * exactly, and the path and any query spec must match
-    * `req.url`. Query captures hold decoded values; path captures
-    * keep their percent encoding, as in `match()`.
+    * Match a whole request against the pattern and method.
+    * A compiled method must equal `req.method` exactly, and the
+    * path and any query spec must match `req.url`. Query captures
+    * hold decoded values; path captures keep their percent
+    * encoding, as in `match()`.
     * @param req request to test.
     * @returns captured parameters, or `null` when the method,
     * path, or query does not match.
@@ -8351,6 +8569,30 @@ private async fn writeTlsAbort(s: TlsStream, reqBytes: Array<Int>, sig: AbortSig
     return okCount(r);
 }
 
+/**
+* Read from s until the header block ends, returning the index just past it.
+*
+* Bytes are appended to buf in place, which may already hold bytes read
+* earlier. Returns -1 when the stream ends before the blank line.
+* @param s stream to read from.
+* @param buf received bytes so far; appended in place.
+* @param signal abort signal checked while waiting, none when null.
+* @returns index just past the CRLFCRLF, or -1 at end of stream.
+* @throws the abort reason text when signal fires while waiting.
+* @example
+* import { readHeaders } from "@std/web";
+* import { TcpStream, TcpListener } from "@std/net";
+*
+* let listener = TcpListener.bind("127.0.0.1", 0);
+* let client: TcpStream = await TcpStream.connect("127.0.0.1", listener.port());
+* let server: TcpStream = await listener.accept();
+* await client.write([72, 105]);
+* let buf: Array<Int> = [72, 105, 13, 10, 13, 10, 104, 105];
+* println!(await readHeaders(server, buf));
+* client.close();
+* server.close();
+* listener.close();
+*/
 async fn readHeaders(s: TcpStream, buf: Array<Int>, signal: AbortSignal? = null): Promise<Int> {
     let sig: AbortSignal = signal ?? new AbortSignal();
     let end = findHeadersEnd(buf);

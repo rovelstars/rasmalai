@@ -7,9 +7,11 @@ order: 30
 
 # Chaining
 
-A promise chain lets each step work on the value the previous step produced. `then` transforms a fulfillment. `catchReject` turns a rejection back into a value. `finallyDo` runs cleanup on either outcome. Each method returns a new promise and leaves the original alone, so a chain settles independently at every link.
+`then` transforms a fulfillment, `catchReject` turns a rejection back into a value, and `finallyDo` runs cleanup on either outcome. Each method returns a new promise and leaves the original alone, so a chain settles independently at every link.
 
-## Transform the payload
+## `then`
+
+The closure runs on a fulfillment and its result becomes the new payload. A rejection skips the closure and reaches the new promise unchanged:
 
 ```rnx
 let a: Result<Int, String> = Promise.resolve(20).then<Int>((v: Int): Int => v + 1).wait();
@@ -19,45 +21,28 @@ let b: Result<Int, String> = Promise.reject<Int>("bad").then<Int>((v: Int): Int 
 println!(b.isErr());
 ```
 
-The first line prints `21`. The second prints `true`. `then` runs its closure on a fulfillment and settles the new promise with the closure's result. A rejection skips the closure and reaches the new promise unchanged, which is why the second chain is still rejected.
+This prints `21`, then `true`: the second chain is still rejected, which is why `catchReject` exists.
 
-## Recover from a rejection
+## `catchReject`
 
-`catchReject` is the counterpart. A fulfillment passes through with its payload. A rejection runs the closure, and the new promise fulfills with the closure's result.
+A fulfillment passes through with its payload untouched. A rejection runs the closure, and the new promise fulfills with its result:
 
 ```rnx
 let r: Result<Int, String> = Promise.reject<Int>("x").catchReject<Int>((e: String): Int => 99).wait();
 println!(r.unwrap());
 ```
 
-The program prints `99`. The chain recovered instead of staying rejected. Use it at the point where a failure has a sensible fallback.
+This prints `99`. Put the recovery where a failure has a sensible fallback value.
 
-## Run cleanup
+## `finallyDo`
 
-`finallyDo` runs one closure on either outcome and carries the original settlement forward. The closure runs before the new promise settles, so its output lands before the value you read from `wait()`.
+The closure runs on either outcome, before the new promise settles, and the original settlement carries forward:
 
 ```rnx
 let r: Result<Int, String> = Promise.resolve(7).finallyDo(() => println!("done")).wait();
 println!(r.unwrap());
 ```
 
-The program prints `done` and then `7`.
+This prints `done`, then `7`. Because the closure runs first, its output lands before whatever `wait()` reads.
 
-## Put the three together
-
-```rnx
-async fn load(): Promise<Int> {
-    return 20;
-}
-
-fn Main(): Int {
-    let doubled: Promise<Int> = load().then<Int>((v: Int): Int => v * 2);
-    let recovered: Promise<Int> = doubled.catchReject<Int>((e: String): Int => 0);
-    let cleaned: Promise<Int> = recovered.finallyDo(() => println!("finished"));
-    let r: Result<Int, String> = cleaned.wait();
-    println!(r.unwrapOr(-1));
-    return 0;
-}
-```
-
-The chain doubles `20`, keeps a fallback for a rejection, prints `finished`, and then prints `40`. The original `Promise<Int>` from `load()` is untouched; each method builds a new promise for the next link.
+The three compose in order: `load().then(f).catchReject(g).finallyDo(h)` transforms, recovers, then cleans up, each step settling its own new promise.

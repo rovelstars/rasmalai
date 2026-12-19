@@ -7,27 +7,37 @@ order: 0
 
 # Files and paths
 
-`@std/fs` is the filesystem layer of the standard library. It reads and writes whole files, lists directories, matches globs, reports metadata, creates symlinks, changes permission bits, locks paths, and maps memory. Path string helpers live in the same package, so a program does not need a second import for `Path.join`.
-
-Most names are synchronous and blocking. The async versions that exist return a `Promise`: `readTextAsync`, `writeTextAsync`, `readBytesAsync`, `writeBytesAsync`, `statAsync`, `readDirAsync`, `globAsync`, `copyAsync`, `moveAsync`, and `renameAsync`. They run on a process-wide worker pool.
-
-Fallible operations return `Result<T, String>`. A missing file is an `Err` with a message, not a trap. The exception is `File.open` and `File.create`: a refused open returns a handle whose `isOpen` is `false`, so check that field before reading or writing.
-
-The main types are `File` for an open handle with a cursor, `FileStat` for metadata, `Path` for string helpers and read-only queries, and `Mmap` for mapped memory. The mode enums are `OpenMode`, `WriteMode`, and `CopyMode`.
+`@std/fs` covers whole files, open handles with a cursor, directory listing and globs, metadata, symlinks, permission bits, path locks, and memory maps. Reach for a one-shot (`readText`, `writeText`, `copy`, `remove`) for a small file; reach for `File` when position within the file matters.
 
 ```rnx
 import fs, { Path } from "@std/fs";
 
-let dir = Path.join("notes", "today.txt");
-fs.mkdirAll(Path.dir(dir));
-println!(fs.writeText(dir, "hello", .Overwrite).unwrapOr(0));
-println!(fs.readText(dir).unwrapOr("missing"));
-println!(fs.exists(dir));
-fs.removeAll("notes");
+let path = Path.join("demo", "hello.txt");
+fs.mkdirAll("demo");
+fs.writeText(path, "hello", .Overwrite);
+println!(fs.readText(path).unwrapOr("missing"));
+println!(fs.stat(path).unwrap().size);
 ```
 
-That prints `5`, `hello`, and `true`.
+## Sync and async
+
+Most names are synchronous and blocking on the calling thread. The async twins (`readTextAsync`, `writeTextAsync`, `readBytesAsync`, `writeBytesAsync`, `statAsync`, `readDirAsync`, `globAsync`, `copyAsync`, `moveAsync`, `renameAsync`) return a `Promise` and run on a process-wide worker pool. See [One-shot reads and writes](guides/reading-and-writing) for both forms.
+
+## Errors
+
+Fallible operations return `Result<T, String>`; a missing file is an `Err` with the OS message, not a trap. The exception is `File.open` and `File.create`: a refused open returns a handle whose `isOpen` is `false`, so check that field before reading or writing.
+
+## Types
+
+- `File`: an open handle with a cursor, for partial reads, appends, seeks, and advisory locks.
+- `FileStat`: the metadata snapshot `stat` returns (`size`, `isFile`, `isDir`, `isLink`, `modified`, `mode`).
+- `Path`: pure string helpers (`join`, `dir`, `base`, `ext`, `isAbs`) plus the read-only disk checks `exists`, `isFile`, and `isDir`.
+- `Mmap`: a live memory mapping, built by `mmap` or `mmapAnon`.
+- `OpenMode`, `WriteMode`, `CopyMode`: the mode enums for handles, one-shot writes, and copies.
 
 ## Guides
 
-[Getting started](getting-started) has the first runnable program. [One-shot reads and writes](guides/reading-and-writing) covers whole-file text and bytes, write modes, and the async twins. [File handles](guides/file-handles) covers cursors, seeking, appending, locks, and memory maps. [Paths and globs](guides/paths-and-globs) covers `Path` and pattern matching.
+- [Getting started](getting-started): a first write, read, and stat.
+- [One-shot reads and writes](guides/reading-and-writing): whole-file text and bytes, write modes, and the async twins.
+- [File handles](guides/file-handles): cursors, seeking, appending, locks, and memory maps.
+- [Paths and globs](guides/paths-and-globs): `Path` helpers, `readDir`, and pattern matching.

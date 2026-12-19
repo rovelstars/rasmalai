@@ -7,12 +7,16 @@ order: 0
 
 # @std/net
 
-`@std/net` is the socket layer. `TcpStream` reads and writes bytes on a
-connected TCP socket, `TcpListener` waits for incoming connections,
-`TcpStream.connect()` opens an outgoing one, `TlsStream` upgrades a connected
-socket to TLS, and `Dns.lookup()` resolves a name. A submodule,
-`@std/net/http`, shapes request lines and status lines without touching a
-socket.
+`@std/net` provides TCP sockets, TLS client sessions, and DNS lookups over
+a background reactor. Use it when you speak a byte protocol yourself;
+`@std/net/http` only shapes the HTTP lines.
+
+## TcpListener and TcpStream
+
+`TcpListener.bind()` waits for incoming connections and `accept()` hands out
+each one as a `TcpStream`, while `TcpStream.connect()` opens an outgoing
+connection. Bind port `0` and read `port()` back when the OS should pick the
+port.
 
 ```rnx
 import { TcpListener } from "@std/net";
@@ -22,41 +26,39 @@ println!(listener.port() > 0);
 listener.close();
 ```
 
-Bytes are `Int` values from 0 to 255, one per octet. The socket types do not
-decode text. Encode a request line or a JSON body before `write()`, and
-decode the reply after `read()`. Framing belongs to the protocol you speak:
-TCP delivers a byte stream, not messages.
+Bytes are `Int` values from 0 to 255, one per octet, and nothing here
+decodes text or frames messages: encode before `write()`, decode after
+`read()`, and let your protocol own the boundaries. The sockets are
+non-blocking but the calls wait: a call that has to wait parks the calling
+thread while the reactor thread tracks the sockets, and there is no timeout,
+so close the stream from another thread to unblock a parked call. Failures
+reject with a `String` message such as `connect failed: ...`; `bind()` is
+the exception and throws instead, since binding never waits. None of this
+exists on WebAssembly, where there is no reactor.
 
-The sockets are non-blocking, but the calls are not. A call that has to wait
-parks the calling thread; one reactor thread keeps the sockets in the kernel
-poll set and hands back a result. Nothing spins, and other threads keep
-running, but the thread that called `read()` executes nothing else until that
-read finishes. There is no timeout and no way to cancel a parked call. Close
-the stream from another thread to unblock it.
+## TlsStream
 
-Failures reject with a `String` message such as `connect failed: ...`.
-`TcpListener.bind()` is the exception: it never waits, so it is declared
-`throws` instead. Catch it in `try`/`catch` or declare `throws` on the caller.
-There is no exception type to match on.
+`TlsStream.connect()` upgrades a connected `TcpStream` to TLS and takes over
+its socket, so the original stream must not be used again. Certificates are
+verified against the runtime's root set with no way to skip verification
+from Rasmalai code.
 
-The package does not exist on WebAssembly. There is no reactor there, so DNS
-lookups reject, `bind()` throws, and the other calls report that networking is
-not supported.
+## Dns
 
-## What is inside
+`Dns.lookup()` resolves one name to one address on a worker thread, so the
+calling thread parks without blocking the reactor. An IP literal comes back
+normalized and costs no network use; a name with both IPv4 and IPv6 results
+returns the IPv4 address.
 
-- `TcpStream`: `connect()`, `read()`, `write()`, `handleOf()`, `close()`.
-- `TcpListener`: `bind()`, `accept()`, `port()`, `close()`.
-- `TlsStream`: `connect()`, `read()`, `write()`, `handleOf()`, `close()`.
-- `Dns`: `lookup()`.
-- `@std/net/http`: `HttpTarget`, `encodeRequestLine()`, `statusCode()`,
-  `isSuccess()`.
+## @std/net/http
+
+`encodeRequestLine()` builds a request line, `statusCode()` reads a response
+status line, and `isSuccess()` tests the 2xx range, all as pure string work
+with no sockets. For a complete client over TCP and TLS, use `@std/web`'s
+`fetch()`.
 
 ## Guides
 
-- [TCP sockets](guides/tcp) covers binding, accepting, reading, writing, and
-  framing.
-- [TLS sessions](guides/tls) covers certificate verification and the upgrade
-  from a plain stream.
-- [HTTP message shaping](guides/http) covers the `@std/net/http` helpers and
-  how they fit with a socket.
+- [TCP sockets](guides/tcp): binding, accepting, reading, writing, and framing.
+- [TLS sessions](guides/tls): the upgrade from a plain stream and certificate verification.
+- [HTTP message shaping](guides/http): the `@std/net/http` helpers and how they fit with a socket.

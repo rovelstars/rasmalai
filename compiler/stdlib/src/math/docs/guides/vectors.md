@@ -30,6 +30,8 @@ The fields print `3` and `4`. `lengthSq()` is `x*x + y*y`, so it prints `25`. `l
 `dot(other)` returns `this.x * other.x + this.y * other.y`. It is zero for two non-zero perpendicular vectors, and positive when they point in a similar direction.
 
 ```rnx
+import { Vec2 } from "@std/math";
+
 let v = new Vec2(3.0, 4.0);
 println!(v.dot(new Vec2(1.0, 0.0)));
 println!(v.dot(new Vec2(0.0, 1.0)));
@@ -43,6 +45,8 @@ The lines print `3`, `4`, and `0`. The last pair is perpendicular, so the dot pr
 The fields are not read-only:
 
 ```rnx
+import { Vec2 } from "@std/math";
+
 let v = new Vec2(3.0, 4.0);
 v.x = 6.0;
 println!(v.lengthSq());
@@ -53,6 +57,8 @@ The program prints `52`, because the squared length is now `6*6 + 4*4`. Nothing 
 ## A real case
 
 ```rnx
+import { Vec2 } from "@std/math";
+
 fn nearer(a: Vec2, b: Vec2, point: Vec2): Vec2 {
     let da = new Vec2(point.x - a.x, point.y - a.y);
     let db = new Vec2(point.x - b.x, point.y - b.y);

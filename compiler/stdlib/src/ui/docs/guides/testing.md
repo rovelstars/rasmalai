@@ -51,8 +51,10 @@ reader without a name.
 ## Driver test
 
 `Driver.on(app)` finds nodes by role and name. Each action rebuilds a frame, so
-the next lookup sees the new state:
+the next lookup sees the new state. Host-only: this block needs `@std/app` with
+the native wrapper libraries and a window, so it does not run headless:
 
+<!-- rnx-example: host-example: needs @std/app native hosting -->
 ```rnx
 import { App, Driver } from "@std/app"
 import { Button, Page, Text, View } from "@std/ui"
@@ -90,8 +92,11 @@ label is ambiguous or when a test needs a stable lookup key.
 ## Deterministic frames
 
 `App` normally reads a monotonic clock. `App.setFixedFrameNs` replaces it with a
-fixed step, which is what a frame-by-frame animation test needs:
+fixed step, which is what a frame-by-frame animation test needs. Host-only:
+the `@std/app` blocks in this section need the native wrapper libraries and a
+window, so they do not run headless:
 
+<!-- rnx-example: host-example: needs @std/app native hosting -->
 ```rnx
 import { App } from "@std/app"
 import { Page, Text, View } from "@std/ui"
@@ -110,6 +115,7 @@ frame and a spring or keyframe track lands on the same values on every run.
 For a reactive test, keep the app frame and the graph in step. Bind the graph
 before writing, then assert on the rebuild counters:
 
+<!-- rnx-example: host-example: needs @std/app native hosting -->
 ```rnx
 import { App } from "@std/app"
 import { Page, Reactive, Signal, Text, View } from "@std/ui"

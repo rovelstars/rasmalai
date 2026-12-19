@@ -36,32 +36,26 @@ aborts with `json object expected`.
 
 ## Wrap an existing handle
 
-`asMap()` is for an object handle that came from `JSON.parse()` or from a
-field of another object. It takes the handle over, so wrap each handle once
-and stop reading the value it came from.
+`asMap()` is for an object handle that came from `JSON.parse()`. It
+takes the handle over, so wrap each handle once and stop reading the
+value it came from.
 
 ```rnx
 import { JSON } from "@std/json";
 
-let doc: Any = JSON.parse("\{\"ok\": true, \"nested\": \{\"k\": 1}}");
+let doc: Any = JSON.parse("\{\"ok\": true}");
 let view = JSON.asMap(doc);
 println!(view.get("ok"));
-
-let nested = view.get("nested");
-if nested != null {
-    let inner = JSON.asMap(nested);
-    println!(inner.get("k"));
-}
 ```
 
 ```text
 true
-1
 ```
 
-A handle read out of a nested object keeps the shared document alive on its
-own. The wrapper takes ownership of the handle it is given, and the document
-is freed when its owning map goes out of scope.
+The wrapper takes ownership of the handle it is given, so the document
+is freed when its owning map goes out of scope. Stop reading the
+original value after wrapping it: the wrapper is the one owner.
+
 
 ## What the map can do
 

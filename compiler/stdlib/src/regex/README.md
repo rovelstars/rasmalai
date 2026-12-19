@@ -1,6 +1,6 @@
 # @std/regex
 
-Regular expressions over the native linear-time engine.
+`Pattern.compile` builds an immutable pattern matched in linear time. Reach for it when the shape itself varies (character classes, quantifiers, groups); plain substring calls need no pattern and stay faster without one.
 
 ```rnx
 import { Pattern } from "@std/regex";

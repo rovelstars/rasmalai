@@ -1,6 +1,6 @@
 # @std/process
 
-Control the host process and run child processes, with captured output or live pipes.
+`Process.run` starts a command, waits for it, and captures both output streams with the exit code. Reach for `spawn` when the parent must write, read, poll, or kill while the child runs.
 
 ```rnx
 import { Process } from "@std/process";

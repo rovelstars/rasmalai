@@ -24,6 +24,8 @@ The same formula works in reverse: `radians * 180.0 / Math.PI()` gives degrees.
 `Math.PI()` is the ratio of a circle's circumference to its diameter. `Math.TAU()` is a full turn, or `2 * PI()`. `Math.E()` is the base of the natural logarithm, and `Math.log(Math.E())` is 1.
 
 ```rnx
+import { Math } from "@std/math";
+
 println!(Math.PI());
 println!(Math.TAU());
 println!(Math.E());
@@ -32,6 +34,8 @@ println!(Math.E());
 ## Sine, cosine, and tangent
 
 ```rnx
+import { Math } from "@std/math";
+
 let deg = 90.0;
 println!(Math.sin(deg * Math.PI() / 180.0));
 println!(Math.cos(Math.PI()));
@@ -47,6 +51,8 @@ The first line is the sine of 90 degrees, which is 1. The second is the cosine o
 `Math.atan2(y, x)` returns the angle of the vector `(x, y)` in radians, in the range from `-PI` to `PI`, measured counterclockwise from the positive x axis. The argument order is vertical first, horizontal second.
 
 ```rnx
+import { Math } from "@std/math";
+
 println!(Math.atan2(1.0, 1.0) * 180.0 / Math.PI());
 println!(Math.atan2(0.0, -1.0) * 180.0 / Math.PI());
 ```
@@ -58,6 +64,8 @@ The first line is the angle of the vector `(1, 1)` in degrees, about 45. The sec
 `TAU()` is the natural upper bound for a phase. A value in `[0.0, TAU())` needs no normalization before it reaches `sin` or `cos`.
 
 ```rnx
+import { Math } from "@std/math";
+
 let phase = Math.TAU() / 4.0;
 println!(Math.round(Math.sin(phase) * 1000.0) / 1000.0);
 ```

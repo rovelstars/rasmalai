@@ -73,7 +73,9 @@ import {
 } from runtime "core";
 
 /**
-* Fixed-size raw byte buffer. All offsets and sizes are plain `Int`;
+* Fixed-size raw byte buffer.
+*
+* All offsets and sizes are plain `Int`;
 * integer lanes widen into 64-bit `Int` (signed lanes sign-extend,
 * unsigned lanes zero-extend) and float lanes widen into 64-bit `Float`.
 * Any access past the buffer length aborts with an out-of-bounds error.
@@ -92,7 +94,9 @@ import {
 */
 class ByteBuffer {
     /**
-    * Opaque handle to the native buffer. Other standard library modules
+    * Opaque handle to the native buffer.
+    *
+    * Other standard library modules
     * read it to hand the buffer to a native call, for example
     * `JSON.stringifyInto`. Do not invent a handle by hand: start from
     * `allocate`, `fromString`, or `fromArray`.
@@ -226,6 +230,7 @@ class ByteBuffer {
     /**
     * Raw address of the first byte, for `Pointer.fromAddress` inside
     * `unsafe` blocks.
+    *
     * The buffer must outlive every pointer made from it, and writes must
     * stay within `capacity()` so the backing store never moves.
     *
@@ -975,10 +980,15 @@ class ByteBuffer {
 
 /**
 * A packed view that can hand its buffer handle to a native call.
+*
 * Rust wrappers for slices and vectors accept one of these instead of a
 * pointer, a length, and a capacity.
 */
 export interface NumericBuffer {
+    /** Native handle of the packed buffer, for a native call.
+     *
+     * @returns the handle a Rust wrapper passes to the native side.
+     */
     fn handle(): Int;
 }
 
@@ -1005,6 +1015,11 @@ export class UInt8View with NumericBuffer {
     /** Wrapped buffer, kept alive for as long as this view exists. */
     let owner: Any;
 
+    /** Build a view over a native handle.
+     *
+     * @param byteLen byte length of the backing buffer.
+     * @param owner wrapped buffer, kept alive while the view exists.
+     */
     init(handle: Int, byteLen: Int, owner: Any) {
         this.h = handle;
         this.byteLen = byteLen;
@@ -1021,6 +1036,10 @@ export class UInt8View with NumericBuffer {
         return new UInt8View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
     }
 
+    /** Native handle borrowed from the wrapped buffer.
+     *
+     * @returns the buffer handle, for a native call.
+     */
     fn handle(): Int {
         return this.h;
     }
@@ -1035,10 +1054,22 @@ export class UInt8View with NumericBuffer {
         return this.byteLen;
     }
 
+    /** Read the byte at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside
+     * that range the program stops with `byte buffer out of bounds`.
+     * @returns the byte at `index`, 0 through 255.
+     */
     fn get(index: Int): Int {
         return __rnx_bytes_read_u8(this.h, index);
     }
 
+    /** Store the low 8 bits of `value` at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside
+     * that range the program stops with `byte buffer out of bounds`.
+     * @param value source value; only the low 8 bits are kept.
+     */
     fn set(index: Int, value: Int): Void {
         __rnx_bytes_write_u8(this.h, index, value);
     }
@@ -1050,42 +1081,78 @@ export class UInt8View with NumericBuffer {
 * The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 2`. Reads zero-extend,
 * so a stored 0xFFFF comes back as 65535. An index outside `0..length()`
 * stops the program with `byte buffer out of bounds`.
+* @example
+* import { ByteBuffer, UInt16View } from "@std/bytes";
+*
+* let buffer = ByteBuffer.allocate(4);
+* buffer.writeUInt16LE(0, 4660);
+* let view = UInt16View.wrap(buffer);
+* println!(view.length(), view.get(0));
 */
 export class UInt16View with NumericBuffer {
+    /** Native handle borrowed from the wrapped buffer. */
     let h: Int;
+    /** Byte length captured when the view was built. */
     let byteLen: Int;
+    /** Wrapped buffer, kept alive for as long as this view exists. */
     let owner: Any;
 
+    /** Build a view over a native handle.
+     *
+     * @param byteLen byte length of the backing buffer.
+     * @param owner wrapped buffer, kept alive while the view exists.
+     */
     init(handle: Int, byteLen: Int, owner: Any) {
         this.h = handle;
         this.byteLen = byteLen;
         this.owner = owner;
     }
 
+    /** Borrow a buffer as two-byte little-endian elements. */
     static wrap(buffer: ByteBuffer): UInt16View {
         return new UInt16View(buffer.handle, buffer.length(), buffer as Any);
     }
 
+    /** Wrap a native buffer handle, for use by generated Rust wrappers. */
     static fromHandle(handle: Int): UInt16View {
         return new UInt16View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
     }
 
+    /** Native handle borrowed from the wrapped buffer.
+     *
+     * @returns the buffer handle, for a native call.
+     */
     fn handle(): Int {
         return this.h;
     }
 
+    /** Number of elements in the view.
+     *
+     * @returns `byteLength()` divided by the element width.
+     */
     fn length(): Int {
         return this.byteLen / 2;
     }
 
+    /** Byte length of the backing buffer. */
     fn byteLength(): Int {
         return this.byteLen;
     }
 
+    /** Read the element at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @returns the element at `index`. Returns 0 through 65535.
+     */
     fn get(index: Int): Int {
         return __rnx_bytes_read_u16le(this.h, index * 2);
     }
 
+    /** Store `value` at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @param value source value; only the low bits of the element width are kept.
+     */
     fn set(index: Int, value: Int): Void {
         __rnx_bytes_write_u16le(this.h, index * 2, value);
     }
@@ -1097,42 +1164,78 @@ export class UInt16View with NumericBuffer {
 * The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 4`.
 * Reads zero-extend, so 0xFFFFFFFF comes back as 4294967295. An index outside
 * `0..length()` stops the program with `byte buffer out of bounds`.
+* @example
+* import { ByteBuffer, UInt32View } from "@std/bytes";
+*
+* let buffer = ByteBuffer.allocate(4);
+* buffer.writeUInt32LE(0, 16909060);
+* let view = UInt32View.wrap(buffer);
+* println!(view.length(), view.get(0));
 */
 export class UInt32View with NumericBuffer {
+    /** Native handle borrowed from the wrapped buffer. */
     let h: Int;
+    /** Byte length captured when the view was built. */
     let byteLen: Int;
+    /** Wrapped buffer, kept alive for as long as this view exists. */
     let owner: Any;
 
+    /** Build a view over a native handle.
+     *
+     * @param byteLen byte length of the backing buffer.
+     * @param owner wrapped buffer, kept alive while the view exists.
+     */
     init(handle: Int, byteLen: Int, owner: Any) {
         this.h = handle;
         this.byteLen = byteLen;
         this.owner = owner;
     }
 
+    /** Borrow a buffer as four-byte little-endian elements. */
     static wrap(buffer: ByteBuffer): UInt32View {
         return new UInt32View(buffer.handle, buffer.length(), buffer as Any);
     }
 
+    /** Wrap a native buffer handle, for use by generated Rust wrappers. */
     static fromHandle(handle: Int): UInt32View {
         return new UInt32View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
     }
 
+    /** Native handle borrowed from the wrapped buffer.
+     *
+     * @returns the buffer handle, for a native call.
+     */
     fn handle(): Int {
         return this.h;
     }
 
+    /** Number of elements in the view.
+     *
+     * @returns `byteLength()` divided by the element width.
+     */
     fn length(): Int {
         return this.byteLen / 4;
     }
 
+    /** Byte length of the backing buffer. */
     fn byteLength(): Int {
         return this.byteLen;
     }
 
+    /** Read the element at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @returns the element at `index`. Returns 0 through 4294967295.
+     */
     fn get(index: Int): Int {
         return __rnx_bytes_read_u32le(this.h, index * 4);
     }
 
+    /** Store `value` at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @param value source value; only the low bits of the element width are kept.
+     */
     fn set(index: Int, value: Int): Void {
         __rnx_bytes_write_u32le(this.h, index * 4, value);
     }
@@ -1146,42 +1249,78 @@ export class UInt32View with NumericBuffer {
 * as a negative number. Use `as UInt` when you need unsigned printing. An
 * index outside `0..length()` stops the program with `byte buffer out of
 * bounds`.
+* @example
+* import { ByteBuffer, UInt64View } from "@std/bytes";
+*
+* let buffer = ByteBuffer.allocate(8);
+* buffer.writeInt64LE(0, 42);
+* let view = UInt64View.wrap(buffer);
+* println!(view.length(), view.get(0));
 */
 export class UInt64View with NumericBuffer {
+    /** Native handle borrowed from the wrapped buffer. */
     let h: Int;
+    /** Byte length captured when the view was built. */
     let byteLen: Int;
+    /** Wrapped buffer, kept alive for as long as this view exists. */
     let owner: Any;
 
+    /** Build a view over a native handle.
+     *
+     * @param byteLen byte length of the backing buffer.
+     * @param owner wrapped buffer, kept alive while the view exists.
+     */
     init(handle: Int, byteLen: Int, owner: Any) {
         this.h = handle;
         this.byteLen = byteLen;
         this.owner = owner;
     }
 
+    /** Borrow a buffer as eight-byte little-endian elements. */
     static wrap(buffer: ByteBuffer): UInt64View {
         return new UInt64View(buffer.handle, buffer.length(), buffer as Any);
     }
 
+    /** Wrap a native buffer handle, for use by generated Rust wrappers. */
     static fromHandle(handle: Int): UInt64View {
         return new UInt64View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
     }
 
+    /** Native handle borrowed from the wrapped buffer.
+     *
+     * @returns the buffer handle, for a native call.
+     */
     fn handle(): Int {
         return this.h;
     }
 
+    /** Number of elements in the view.
+     *
+     * @returns `byteLength()` divided by the element width.
+     */
     fn length(): Int {
         return this.byteLen / 8;
     }
 
+    /** Byte length of the backing buffer. */
     fn byteLength(): Int {
         return this.byteLen;
     }
 
+    /** Read the element at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @returns the element at `index`. Returns the 64 bits as a signed `Int`.
+     */
     fn get(index: Int): Int {
         return __rnx_bytes_read_i64le(this.h, index * 8);
     }
 
+    /** Store `value` at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @param value source value; only the low bits of the element width are kept.
+     */
     fn set(index: Int, value: Int): Void {
         __rnx_bytes_write_u64le(this.h, index * 8, value);
     }
@@ -1194,42 +1333,78 @@ export class UInt64View with NumericBuffer {
 * A stored `Float` is narrowed to 32 bits, and a read widens it back, so 0.1
 * comes back with about seven decimal digits. An index outside `0..length()`
 * stops the program with `byte buffer out of bounds`.
+* @example
+* import { ByteBuffer, Float32View } from "@std/bytes";
+*
+* let buffer = ByteBuffer.allocate(4);
+* buffer.writeFloat32LE(0, 1.5);
+* let view = Float32View.wrap(buffer);
+* println!(view.length(), view.get(0));
 */
 export class Float32View with NumericBuffer {
+    /** Native handle borrowed from the wrapped buffer. */
     let h: Int;
+    /** Byte length captured when the view was built. */
     let byteLen: Int;
+    /** Wrapped buffer, kept alive for as long as this view exists. */
     let owner: Any;
 
+    /** Build a view over a native handle.
+     *
+     * @param byteLen byte length of the backing buffer.
+     * @param owner wrapped buffer, kept alive while the view exists.
+     */
     init(handle: Int, byteLen: Int, owner: Any) {
         this.h = handle;
         this.byteLen = byteLen;
         this.owner = owner;
     }
 
+    /** Borrow a buffer as four-byte little-endian float elements. */
     static wrap(buffer: ByteBuffer): Float32View {
         return new Float32View(buffer.handle, buffer.length(), buffer as Any);
     }
 
+    /** Wrap a native buffer handle, for use by generated Rust wrappers. */
     static fromHandle(handle: Int): Float32View {
         return new Float32View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
     }
 
+    /** Native handle borrowed from the wrapped buffer.
+     *
+     * @returns the buffer handle, for a native call.
+     */
     fn handle(): Int {
         return this.h;
     }
 
+    /** Number of elements in the view.
+     *
+     * @returns `byteLength()` divided by the element width.
+     */
     fn length(): Int {
         return this.byteLen / 4;
     }
 
+    /** Byte length of the backing buffer. */
     fn byteLength(): Int {
         return this.byteLen;
     }
 
+    /** Read the element at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @returns the element at `index`. Returns the stored float, widened to `Float`.
+     */
     fn get(index: Int): Float {
         return __rnx_bytes_read_f32le(this.h, index * 4);
     }
 
+    /** Store `value` at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @param value source value; narrowed to a 32-bit float before storing.
+     */
     fn set(index: Int, value: Float): Void {
         __rnx_bytes_write_f32le(this.h, index * 4, value);
     }
@@ -1241,42 +1416,78 @@ export class Float32View with NumericBuffer {
 * The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 8`.
 * A round trip through the view is exact. An index outside `0..length()`
 * stops the program with `byte buffer out of bounds`.
+* @example
+* import { ByteBuffer, Float64View } from "@std/bytes";
+*
+* let buffer = ByteBuffer.allocate(8);
+* buffer.writeFloat64LE(0, 1.5);
+* let view = Float64View.wrap(buffer);
+* println!(view.length(), view.get(0));
 */
 export class Float64View with NumericBuffer {
+    /** Native handle borrowed from the wrapped buffer. */
     let h: Int;
+    /** Byte length captured when the view was built. */
     let byteLen: Int;
+    /** Wrapped buffer, kept alive for as long as this view exists. */
     let owner: Any;
 
+    /** Build a view over a native handle.
+     *
+     * @param byteLen byte length of the backing buffer.
+     * @param owner wrapped buffer, kept alive while the view exists.
+     */
     init(handle: Int, byteLen: Int, owner: Any) {
         this.h = handle;
         this.byteLen = byteLen;
         this.owner = owner;
     }
 
+    /** Borrow a buffer as eight-byte little-endian float elements. */
     static wrap(buffer: ByteBuffer): Float64View {
         return new Float64View(buffer.handle, buffer.length(), buffer as Any);
     }
 
+    /** Wrap a native buffer handle, for use by generated Rust wrappers. */
     static fromHandle(handle: Int): Float64View {
         return new Float64View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
     }
 
+    /** Native handle borrowed from the wrapped buffer.
+     *
+     * @returns the buffer handle, for a native call.
+     */
     fn handle(): Int {
         return this.h;
     }
 
+    /** Number of elements in the view.
+     *
+     * @returns `byteLength()` divided by the element width.
+     */
     fn length(): Int {
         return this.byteLen / 8;
     }
 
+    /** Byte length of the backing buffer. */
     fn byteLength(): Int {
         return this.byteLen;
     }
 
+    /** Read the element at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @returns the element at `index`. Returns the stored float.
+     */
     fn get(index: Int): Float {
         return __rnx_bytes_read_f64le(this.h, index * 8);
     }
 
+    /** Store `value` at `index`.
+     *
+     * @param index element index, 0 through `length() - 1`; outside that range the program stops with `byte buffer out of bounds`.
+     * @param value source value; all bits are kept, so a round trip is exact.
+     */
     fn set(index: Int, value: Float): Void {
         __rnx_bytes_write_f64le(this.h, index * 8, value);
     }

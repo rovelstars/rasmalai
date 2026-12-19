@@ -127,8 +127,11 @@ import {
 
 /** The GPU backend an app asks for. Auto prefers Vulkan and falls back to GL. */
 pub enum Renderer {
+    /** Pick the backend automatically, preferring Vulkan. */
     auto,
+    /** Use the Vulkan backend. */
     vulkan,
+    /** Use the OpenGL ES backend. */
     gles,
 }
 
@@ -142,10 +145,14 @@ fn rendererId(r: Renderer): Int {
     return 0
 }
 
+/** Returns the host accessibility packet ABI version.
+ */
 pub fn abiVersion(): Int {
     return 3
 }
 
+/** Returns the host renderer ABI version, or 0 when no host answers.
+ */
 pub fn rendererVersion(): Int {
     let v = 0
     unsafe {
@@ -154,7 +161,13 @@ pub fn rendererVersion(): Int {
     return v
 }
 
-/** Width of shaped text at `size`, in device pixels. */
+/** Width of shaped text at `size`, in device pixels.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { measureText } from "@std/app"
+ *
+ * println!(measureText("Hello", 16.0) > 0.0, measureText("", 16.0))
+ */
 pub fn measureText(s: String, size: Float): Float {
     if s == "" {
         return 0.0
@@ -198,8 +211,11 @@ fn registerFonts(reg: FontRegistry): Int {
 
 /** The parley-backed text backend. Every text call uses generated parley wrappers. */
 class ParleyText {
+    /** Internal scratch buffer for shaped text. */
     let buf: ByteBuffer = ByteBuffer.allocate(16 * 24)
+    /** Internal parley font context. */
     let fcx: FontContext = new FontContext()
+    /** Internal parley layout context. */
     let cx: LayoutContext = new LayoutContext()
 
     fn ensure(bytes: Int) {
@@ -533,10 +549,20 @@ class ParleyText {
         }
 }
 
-/** The app's one window. */
+/** The app's one window description: title and logical size.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Window } from "@std/app"
+ *
+ * let w = new Window("Hello", 320, 240)
+ * println!(w.title, w.width, w.height)
+ */
 pub class Window {
+    /** Window title text. */
     let title: String
+    /** Window width in logical pixels. */
     let width: Int
+    /** Window height in logical pixels. */
     let height: Int
 
     init(title: String, width: Int, height: Int) {
@@ -546,22 +572,50 @@ pub class Window {
     }
 }
 
-/** One encoded frame: the display list plus the semantic snapshot that made it. */
+/** One encoded frame: the display list plus the semantic snapshot that made it.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { App } from "@std/app"
+ * import { Build, Node } from "@std/ui"
+ *
+ * let app = App.launch("Hi", 200, 100, (b: Build): Node => {
+ *     return b.column() {
+ *         b.text("hi")
+ *     }
+ * })
+ * let frame = app.frame()
+ * println!(frame.records() > 0, frame.bytes() > 32)
+ */
 pub class Frame {
+    /** Frame number, starting at 1 for the first built frame. */
     let index: Int
+    /** Encoded display list bytes for this frame. */
     let list: ByteBuffer
+    /** Semantic snapshot text of the tree that produced this frame. */
     let snapshot: String
+    /** Damage regions to repaint for this frame. */
     let damageList: Damage
+    /** Encoded layout and semantics packet for this frame. */
     let packetBuf: ByteBuffer
+    /** Output scale in thousandths stored with this frame. */
     let scaleV: Int
+    /** Color space wire id stored with this frame. */
     let colorV: Int
+    /** Records dropped when the display list budget filled. */
     let droppedV: Int
+    /** Node count read from the frame packet. */
     let nodeCountV: Int
+    /** Record count read from the display list. */
     let recordCountV: Int
+    /** Encoded display list length in bytes. */
     let byteCountV: Int
+    /** View build time in nanoseconds. */
     let buildNs: Int
+    /** Layout time in nanoseconds. */
     let layoutNs: Int
+    /** Paint time in nanoseconds. */
     let paintNs: Int
+    /** Total frame time in nanoseconds. */
     let totalNs: Int
 
     init(index: Int, list: ByteBuffer, snapshot: String, damageList: Damage, packetBuf: ByteBuffer, scaleV: Int, colorV: Int, dropped: Int, buildTime: Int = 0, layoutTime: Int = 0, paintTime: Int = 0, totalTime: Int = 0) {
@@ -602,10 +656,14 @@ pub class Frame {
         return this.colorV
     }
 
+    /** Returns the damage regions this frame must repaint.
+     */
     pub fn damage(): Damage {
         return this.damageList
     }
 
+    /** Returns the number of records in the encoded display list.
+     */
     pub fn records(): Int {
         return this.list.readUInt32LE(8)
     }
@@ -630,6 +688,8 @@ pub class Frame {
         return Display.textOf(this.list)
     }
 
+    /** Returns the encoded display list length in bytes, header included.
+     */
     pub fn bytes(): Int {
         return this.list.length()
     }
@@ -796,6 +856,10 @@ fn cpuStraighten(out: ByteBuffer, byteCount: Int): Int {
     return 0
 }
 
+/** Render a display list on the CPU into `out` and return the host status. Zero means success.
+ * @param list encoded display list from a `Frame`.
+ * @param out RGBA8 target, at least `width * height * 4` bytes.
+ */
 pub fn renderCpuNative(list: ByteBuffer, width: Int, height: Int, out: ByteBuffer): Int {
     if width <= 0 || height <= 0 || width > 65535 || height > 65535 {
         return -1
@@ -869,11 +933,31 @@ pub fn renderCpuNative(list: ByteBuffer, width: Int, height: Int, out: ByteBuffe
     return cpuStraighten(out, byteCount)
 }
 
+/** One rendered surface: pixels plus the display list that produced them.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { App, Surface } from "@std/app"
+ * import { Build, Node } from "@std/ui"
+ *
+ * let app = App.launch("CPU", 64, 48, (b: Build): Node => {
+ *     return b.column() {
+ *         b.text("hi")
+ *     }
+ * })
+ * let frame = app.frame()
+ * let surface = new Surface(64, 48, frame.list)
+ * println!(surface.drawCpu(), surface.backend())
+ */
 pub class Surface {
+    /** Surface width in pixels. */
     let width: Int
+    /** Surface height in pixels. */
     let height: Int
+    /** RGBA8 pixel storage, row-major. */
     let pixels: ByteBuffer
+    /** Encoded display list this surface renders. */
     let list: ByteBuffer
+    /** Backend of the last draw: 0 none, 1 GPU, 2 CPU. */
     let usedBackend: Int = 0
 
     init(width: Int, height: Int, list: ByteBuffer) {
@@ -950,6 +1034,8 @@ pub class Surface {
             this.pixels.readUInt8(at + 3),)
     }
 
+    /** Returns the number of records in the surface display list.
+     */
     pub fn records(): Int {
         return this.list.readUInt32LE(8)
     }
@@ -959,26 +1045,44 @@ pub class Surface {
         return Display.textOf(this.list)
     }
 
+    /** Returns one pixel at `x`, `y` as decimal `r,g,b,a` text.
+     * @param x column in pixels, from 0 at the left edge.
+     * @param y row in pixels, from 0 at the top edge.
+     */
     pub fn rgbaAt(x: Int, y: Int): String {
         let at = (y * this.width + x) * 4
         return this.pixels.readUInt8(at).toString() + "," + this.pixels.readUInt8(at + 1).toString() + "," + this.pixels.readUInt8(at + 2).toString() + "," + this.pixels.readUInt8(at + 3).toString()
     }
 }
 
-/**
- * An app: a window, a theme, and a view function. The view runs again on every
- * frame, because the MVP tree is append-only and reconciliation is not here yet.
+/** Per-window bookkeeping for an app that owns more than one surface.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { WindowSet } from "@std/app"
+ *
+ * let windows = new WindowSet()
+ * let main = windows.open("Main", 640, 480)
+ * let inspector = windows.open("Inspector", 320, 240)
+ * println!(windows.count(), windows.focus(main), windows.route(main))
  */
-/** Per-window state for an app that owns more than one surface. */
 pub class WindowSet {
+    /** Internal window ids in open order. */
     let ids: Array<Int> = []
+    /** Internal window titles, parallel to `ids`. */
     let titles: Array<String> = []
+    /** Internal window widths, parallel to `ids`. */
     let widths: Array<Int> = []
+    /** Internal window heights, parallel to `ids`. */
     let heights: Array<Int> = []
+    /** Internal window visibility flags, parallel to `ids`. */
     let visible: Array<Bool> = []
+    /** Internal window suspended flags, parallel to `ids`. */
     let paused: Array<Bool> = []
+    /** Internal per-window frame counts, parallel to `ids`. */
     let frames: Array<Int> = []
+    /** Internal next window id to assign. */
     let nextId: Int = 1
+    /** Internal focused window id, or -1 when no window is open. */
     let focusId: Int = -1
 
     fn indexOf(id: Int): Int {
@@ -992,6 +1096,10 @@ pub class WindowSet {
         return -1
     }
 
+    /** Open a tracked window and return its id, starting at 1.
+     * @param w width in logical pixels.
+     * @param h height in logical pixels.
+     */
     pub fn open(title: String, w: Int, h: Int): Int {
         let id = this.nextId
         this.nextId += 1
@@ -1008,6 +1116,8 @@ pub class WindowSet {
         return id
     }
 
+    /** Close the window with `id`. Returns true when a window was removed.
+     */
     pub fn close(id: Int): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1049,6 +1159,8 @@ pub class WindowSet {
         return true
     }
 
+    /** Give keyboard and pointer focus to the window with `id`. Returns true when that window is open.
+     */
     pub fn focus(id: Int): Bool {
         if this.indexOf(id) < 0 {
             return false
@@ -1057,22 +1169,34 @@ pub class WindowSet {
         return true
     }
 
+    /** Returns the focused window id, or -1 when no window is open.
+     */
     pub fn focused(): Int {
         return this.focusId
     }
 
+    /** Returns true when `id` is the focused window and receives routed input.
+     */
     pub fn route(id: Int): Bool {
         return id == this.focusId
     }
 
+    /** Returns how many windows are open.
+     */
     pub fn count(): Int {
         return this.ids.length()
     }
 
+    /** Returns true when the window with `id` is open.
+     */
     pub fn isOpen(id: Int): Bool {
         return this.indexOf(id) >= 0
     }
 
+    /** Resize the window with `id` to `w` by `h` logical pixels. Returns true when that window is open.
+     * @param w new width in logical pixels.
+     * @param h new height in logical pixels.
+     */
     pub fn resize(id: Int, w: Int, h: Int): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1083,6 +1207,8 @@ pub class WindowSet {
         return true
     }
 
+    /** Returns the title of the window with `id`, or an empty string when it is not open.
+     */
     pub fn titleOf(id: Int): String {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1091,6 +1217,8 @@ pub class WindowSet {
         return this.titles[at]
     }
 
+    /** Returns the width in logical pixels of the window with `id`, or 0 when it is not open.
+     */
     pub fn widthOf(id: Int): Int {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1099,6 +1227,8 @@ pub class WindowSet {
         return this.widths[at]
     }
 
+    /** Returns the height in logical pixels of the window with `id`, or 0 when it is not open.
+     */
     pub fn heightOf(id: Int): Int {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1107,6 +1237,8 @@ pub class WindowSet {
         return this.heights[at]
     }
 
+    /** Show or hide the window with `id`. Returns true when that window is open.
+     */
     pub fn setVisible(id: Int, on: Bool): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1116,6 +1248,8 @@ pub class WindowSet {
         return true
     }
 
+    /** Returns true when the window with `id` is open and visible.
+     */
     pub fn visibleAt(id: Int): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1124,6 +1258,8 @@ pub class WindowSet {
         return this.visible[at]
     }
 
+    /** Pause drawing for the window with `id`. Returns true when that window is open.
+     */
     pub fn suspend(id: Int): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1133,6 +1269,8 @@ pub class WindowSet {
         return true
     }
 
+    /** Resume drawing for the window with `id`. Returns true when that window is open.
+     */
     pub fn resume(id: Int): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1142,6 +1280,8 @@ pub class WindowSet {
         return true
     }
 
+    /** Returns true when the window with `id` is not open or is suspended.
+     */
     pub fn suspendedAt(id: Int): Bool {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1160,6 +1300,8 @@ pub class WindowSet {
         return true
     }
 
+    /** Returns how many frames the window with `id` has drawn.
+     */
     pub fn framesOf(id: Int): Int {
         let at = this.indexOf(id)
         if at < 0 {
@@ -1169,20 +1311,40 @@ pub class WindowSet {
     }
 }
 
-/** Normalized gamepad state. Axes are -1..1; buttons are pressed. */
+/** Normalized gamepad state. Axes are -1..1; buttons are pressed.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Gamepad } from "@std/app"
+ *
+ * let pad = new Gamepad()
+ * pad.setAxis(0, 32767)
+ * pad.setButton(0, true)
+ * println!(pad.connected(), pad.axis(0), pad.pressed(0))
+ */
 pub class Gamepad {
+    /** Internal normalized axis values by axis index. */
     let axes: Array<Float> = []
+    /** Internal button pressed flags by button index. */
     let buttons: Array<Bool> = []
+    /** Internal connected flag. */
     let online: Bool = false
 
+    /** Returns true when a gamepad is connected.
+     */
     pub fn connected(): Bool {
         return this.online
     }
 
+    /** Mark the gamepad connected or disconnected.
+     * @param on true when a device is present.
+     */
     pub fn setConnected(on: Bool) {
         this.online = on
     }
 
+    /** Set axis `i` from a raw signed value and clamp it to -1 to 1.
+     * @param raw raw axis value, normally -32768 to 32767.
+     */
     pub fn setAxis(i: Int, raw: Int) {
         if i < 0 {
             return
@@ -1200,6 +1362,8 @@ pub class Gamepad {
         this.axes[i] = v
     }
 
+    /** Set button `i` pressed or released.
+     */
     pub fn setButton(i: Int, down: Bool) {
         if i < 0 {
             return
@@ -1210,6 +1374,8 @@ pub class Gamepad {
         this.buttons[i] = down
     }
 
+    /** Returns axis `i` in -1 to 1, or 0 when that axis was never set.
+     */
     pub fn axis(i: Int): Float {
         if i < 0 || i >= this.axes.length() {
             return 0.0
@@ -1217,6 +1383,8 @@ pub class Gamepad {
         return this.axes[i]
     }
 
+    /** Returns true when button `i` is pressed.
+     */
     pub fn pressed(i: Int): Bool {
         if i < 0 || i >= this.buttons.length() {
             return false
@@ -1224,6 +1392,8 @@ pub class Gamepad {
         return this.buttons[i]
     }
 
+    /** Clear all axes, buttons, and the connected flag.
+     */
     pub fn reset() {
         this.axes = []
         this.buttons = []
@@ -1231,10 +1401,20 @@ pub class Gamepad {
     }
 }
 
-/** Bounds and step of a numeric control, as reported by `Driver.rangeOf`. */
+/** Bounds and step of a numeric control, as reported by `Driver.rangeOf`.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { A11yRange } from "@std/app"
+ *
+ * let range = new A11yRange(0.0, 10.0, 2.0)
+ * println!(range.min, range.max, range.step)
+ */
 pub class A11yRange {
+    /** Lowest value of the numeric control. */
     let min: Float
+    /** Highest value of the numeric control. */
     let max: Float
+    /** Step between values of the numeric control. */
     let step: Float
 
     init(low: Float, high: Float, by: Float) {
@@ -1337,9 +1517,25 @@ fn a11yPacket(nodes: Array<A11yNode>): ByteBuffer {
     return buf
 }
 
-/** The accessibility view of one frame, built from the semantic tree. */
+/** The accessibility view of one frame, built from the semantic tree.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { App } from "@std/app"
+ * import { Build, Node } from "@std/ui"
+ *
+ * let app = App.launch("A11y", 320, 240, (b: Build): Node => {
+ *     b.animate(false)
+ *     let root = b.column()
+ *     root.addChild(b.button("Add", () => {}))
+ *     return root
+ * })
+ * app.frame()
+ * println!(app.accessibility().find("button", "Add") >= 0)
+ */
 pub class Accessibility {
+    /** Internal projected nodes in tree order. */
     let nodes: Array<A11yNode> = []
+    /** Internal sequence used to mint synthetic link node ids. */
     let linkSeq: Int = 0
 
     static fn build(t: Tree, cam: Camera, cameraOn: Bool): Accessibility {
@@ -1451,10 +1647,15 @@ pub class Accessibility {
         }
     }
 
+    /** Returns how many nodes the projection holds.
+     */
     pub fn count(): Int {
         return this.nodes.length()
     }
 
+    /** Returns node `i` in projection order.
+     * @param i zero-based index; out of range returns an empty node with id -1.
+     */
     pub fn at(i: Int): A11yNode {
         if i < 0 || i >= this.nodes.length() {
             return new A11yNode(-1, -1, "", 0, "", "", 0, 0, 0, 0, 0, false, false, false, false, false, -1, false, false, 0, 0, 0, "", 0.0, 0.0, 0.0, 0, 0, 0, 0)
@@ -1462,6 +1663,9 @@ pub class Accessibility {
         return this.nodes[i]
     }
 
+    /** Returns the projection index of the node with `role` and `name`, or -1 when absent.
+     * @param role role name as shown by `dump()`, for example `button`.
+     */
     pub fn find(role: String, name: String): Int {
         let i = 0
         while i < this.nodes.length() {
@@ -1473,10 +1677,15 @@ pub class Accessibility {
         return -1
     }
 
+    /** Press the node with tree id `id` and return whether the press ran.
+     */
     pub fn press(t: Tree, id: Int): Bool {
         return t.tap(Node(tree: t, id: id))
     }
 
+    /** Increment the slider or toggle with tree id `id` by `delta`. Returns false for other roles.
+     * @param delta amount added to a slider, in slider units.
+     */
     pub fn increment(t: Tree, id: Int, delta: Float): Bool {
         let role = t.roleNameOf(id)
         if role == "slider" {
@@ -1488,6 +1697,8 @@ pub class Accessibility {
         return false
     }
 
+    /** Set the text value of the node with tree id `id`. Returns whether the value was applied.
+     */
     pub fn setValue(t: Tree, id: Int, s: String): Bool {
         return t.setTextValue(Node(tree: t, id: id), s)
     }
@@ -1497,6 +1708,8 @@ pub class Accessibility {
         return a11yPacket(this.nodes)
     }
 
+    /** Returns one text line per node for tests and debugging.
+     */
     pub fn dump(): String {
         let out = ""
         let i = 0
@@ -1508,19 +1721,41 @@ pub class Accessibility {
     }
 }
 
-/** Light, dark, or follow the desktop. */
+/** Light, dark, or follow the desktop.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { AppConfig, Appearance } from "@std/app"
+ *
+ * let config = new AppConfig("Notes", 800, 600, Appearance.system, "src/main.rnx")
+ * println!(config.theme(true).background != config.theme(false).background)
+ */
 pub enum Appearance {
+    /** Follow the desktop light or dark preference. */
     system,
+    /** Use the light appearance. */
     light,
+    /** Use the dark appearance. */
     dark,
 }
 
-/** Static app description, separate from the running window. */
+/** Static app description, separate from the running window.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { AppConfig } from "@std/app"
+ *
+ * let config = AppConfig.defaults("Notes")
+ * println!(config.titleText(), config.widthValue(), config.heightValue())
+ */
 pub class AppConfig {
+    /** Configured window title. */
     let title: String
+    /** Configured window width in logical pixels. */
     let width: Int
+    /** Configured window height in logical pixels. */
     let height: Int
+    /** Configured appearance choice. */
     let appearance: Appearance
+    /** Configured entry file path. */
     let entry: String
 
     init(title: String, width: Int, height: Int, appearance: Appearance, entry: String) {
@@ -1535,12 +1770,18 @@ pub class AppConfig {
         return new AppConfig(title, 760, 560, Appearance.system, "src/main.rnx")
     }
 
+    /** Returns the configured window title.
+     */
     pub fn titleText(): String {
         return this.title
     }
+    /** Returns the configured window width in logical pixels.
+     */
     pub fn widthValue(): Int {
         return this.width
     }
+    /** Returns the configured window height in logical pixels.
+     */
     pub fn heightValue(): Int {
         return this.height
     }
@@ -1560,13 +1801,30 @@ pub class AppConfig {
     }
 }
 
-/** A route table with a back stack. */
+/** A route table with a back stack.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Router } from "@std/app"
+ * import { Build, TextEngine, Tree } from "@std/ui"
+ *
+ * let router = new Router()
+ * router.route("home", () => new Build(new Tree(TextEngine.fixed())).text("home"))
+ * router.route("detail", () => new Build(new Tree(TextEngine.fixed())).text("detail"))
+ * println!(router.navigate("detail"), router.currentPath(), router.depth())
+ */
 pub class Router {
+    /** Internal registered paths in registration order. */
     let paths: Array<String> = []
+    /** Internal view builders, parallel to `paths`. */
     let builders: Array<fn(): Node> = []
+    /** Internal current path. */
     let current: String = ""
+    /** Internal back stack of previous paths. */
     let stack: Array<String> = []
 
+    /** Register `view` for `path` and return this router for chaining.
+     * @param path exact path string matched by `navigate`.
+     */
     pub fn route(path: String, view: fn(): Node): Router {
         let i = 0
         while i < this.paths.length() {
@@ -1587,6 +1845,8 @@ pub class Router {
         return this
     }
 
+    /** Move to `path`, pushing the current path on the back stack. Returns false for an unknown or current path.
+     */
     pub fn navigate(path: String): Bool {
         if !this.has(path) || path == this.current {
             return false
@@ -1598,6 +1858,8 @@ pub class Router {
         return true
     }
 
+    /** Switch to `path` without pushing history. Returns false for an unknown path.
+     */
     pub fn replace(path: String): Bool {
         if !this.has(path) {
             return false
@@ -1606,6 +1868,8 @@ pub class Router {
         return true
     }
 
+    /** Return to the previous path on the back stack. Returns false when the stack is empty.
+     */
     pub fn back(): Bool {
         if this.stack.length() == 0 {
             return false
@@ -1616,14 +1880,20 @@ pub class Router {
         return true
     }
 
+    /** Returns how many entries the back stack holds.
+     */
     pub fn depth(): Int {
         return this.stack.length()
     }
 
+    /** Returns the current path, or an empty string before any route is registered.
+     */
     pub fn currentPath(): String {
         return this.current
     }
 
+    /** Returns true when `path` has a registered route.
+     */
     pub fn has(path: String): Bool {
         let i = 0
         while i < this.paths.length() {
@@ -1635,6 +1905,8 @@ pub class Router {
         return false
     }
 
+    /** Build the view for the current path, or a `no route` text node when nothing matches.
+     */
     pub fn view(): Node {
         let i = 0
         while i < this.paths.length() {
@@ -1776,14 +2048,28 @@ fn viewRouteParams(pattern: String, path: String): Map<String, String> {
 /**
  * One level of a resolved nested route. The route build receives it, reads
  * `params()`, and places `outlet()` where the child view belongs.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Route, RouteMatch, ViewRouter } from "@std/app"
+ * import { Text, View } from "@std/ui"
+ *
+ * let root = new Route("/users/:id", (m: RouteMatch): View => Text("user " + (m.params().get("id") ?? "")), [])
+ * let router = ViewRouter.fromRoute(root)
+ * println!(router.resolve("/users/7").text)
  */
 pub class RouteMatch {
+    /** Internal full requested path, query included. */
     let fullPathV: String
+    /** Internal merged params map for this match. */
     let paramMapV: Map < String,
     String >
+    /** Internal remaining path segments for child routes. */
     let restV: Array < String >
+    /** Internal child routes used by `outlet()`. */
     let childrenV: Array < Route >
+    /** Internal view builder for this match. */
     let buildV: fn(RouteMatch): View
+    /** Internal matched flag behind `matched()`. */
     let matchedV: Bool
 
     init(
@@ -1811,6 +2097,8 @@ pub class RouteMatch {
         return this.paramMapV
     }
 
+    /** Returns true when a route pattern matched the requested path.
+     */
     pub fn matched(): Bool {
         return this.matchedV
     }
@@ -1828,10 +2116,21 @@ pub class RouteMatch {
     }
 }
 
-/** A route pattern relative to its parent, plus its own children. */
+/** A route pattern relative to its parent, plus its own children.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Route, RouteMatch } from "@std/app"
+ * import { Text, View } from "@std/ui"
+ *
+ * let route = new Route("/tasks", (m: RouteMatch): View => Text("tasks"), [])
+ * println!(route.pattern, route.children.length())
+ */
 pub class Route {
+    /** Route pattern relative to the parent route. */
     let pattern: String
+    /** Builder that renders this route. */
     let build: fn(RouteMatch): View
+    /** Child routes matched against the remaining path. */
     let children: Array < Route >
 
     init(pattern: String, build: fn(RouteMatch): View, children: Array<Route> = []) {
@@ -2019,21 +2318,46 @@ fn viewRouteParamsFor(root: Route, path: String): Map<String, String> {
  * segments, `:name` parameters, and a final `*` wildcard. Each router owns
  * its route list and history stack. A nested root adds parent layouts and
  * outlets while the flat `route` surface keeps working.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { ViewRouter } from "@std/app"
+ * import { Map } from "@std/collections"
+ * import { Text } from "@std/ui"
+ *
+ * let router = new ViewRouter()
+ * router.route("/", (_p: Map<String, String>) => Text("home"))
+ * router.route("/users/:id", (p: Map<String, String>) => Text("user " + (p.get("id") ?? "")))
+ * println!(router.resolve("/users/7").text)
  */
 pub class ViewRouter {
+    /** Internal registered patterns in registration order. */
     let patterns: Array<String> = []
+    /** Internal route builders, parallel to `patterns`. */
     let builders: Array<fn(Map<String, String>): View> = []
+    /** Internal current path, starting at `/`. */
     let current: String = "/"
+    /** Internal back stack of previous paths. */
     let stack: Array<String> = []
+    /** Internal nested root route, or null for flat routes. */
     let nestedRootV: Route? = null
+    /** Internal path-change transition, or null when none was set. */
     let transitionV: Transition? = null
+    /** Internal last rendered path for transition state. */
     let lastPath: String = ""
+    /** Internal generation key of the last rendered path. */
     let lastKey: String = ""
+    /** Internal last rendered view for transition state. */
     let lastView: View? = null
+    /** Internal outgoing view kept during a transition fade. */
     let previousView: View? = null
+    /** Internal generation key of the outgoing view. */
     let previousKey: String = ""
+    /** Internal navigation sequence used in generation keys. */
     let navSeq: Int = 0
 
+    /** Register `build` for `pattern` and return this router for chaining.
+     * @param pattern exact segments, `:name` parameters, or a final `*` wildcard.
+     */
     pub fn route(pattern: String, build: fn(Map<String, String>): View): ViewRouter {
         let i = 0
         while i < this.patterns.length() {
@@ -2109,6 +2433,8 @@ pub class ViewRouter {
         return best
     }
 
+    /** Move to `path`, pushing the current path on the back stack. Returns false when already there.
+     */
     pub fn navigate(path: String): Bool {
         if path == this.current {
             return false
@@ -2118,6 +2444,8 @@ pub class ViewRouter {
         return true
     }
 
+    /** Switch to `path` without pushing history. Returns false when already there.
+     */
     pub fn replace(path: String): Bool {
         if path == this.current {
             return false
@@ -2126,6 +2454,8 @@ pub class ViewRouter {
         return true
     }
 
+    /** Return to the previous path on the back stack. Returns false when the stack is empty.
+     */
     pub fn back(): Bool {
         if this.stack.length() == 0 {
             return false
@@ -2136,14 +2466,20 @@ pub class ViewRouter {
         return true
     }
 
+    /** Returns how many entries the back stack holds.
+     */
     pub fn depth(): Int {
         return this.stack.length()
     }
 
+    /** Returns the current path, starting at `/`.
+     */
     pub fn currentPath(): String {
         return this.current
     }
 
+    /** Returns the matched `:name` parameters plus query pairs for the current path.
+     */
     pub fn params(): Map<String, String> {
         let root = this.nestedRootV
         if root != null {
@@ -2160,6 +2496,8 @@ pub class ViewRouter {
         return path + "@" + this.navSeq.toString()
     }
 
+    /** Build the view for the current path.
+     */
     pub fn view(): View {
         let resolved = this.resolve(this.current)
         let t = this.transitionV
@@ -2197,6 +2535,9 @@ pub class ViewRouter {
         return Crossfade(children)
     }
 
+    /** Build the view for `path` without changing the current path.
+     * @param path path to resolve, query string allowed.
+     */
     pub fn resolve(path: String): View {
         let root = this.nestedRootV
         if root != null {
@@ -2214,10 +2555,20 @@ pub class ViewRouter {
     }
 }
 
-/** One transient message. */
+/** One transient message.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Notice } from "@std/app"
+ *
+ * let notice = new Notice(1, "Saved", "three files")
+ * println!(notice.id, notice.title, notice.body)
+ */
 pub class Notice {
+    /** Notice id assigned by `Notifications.post`. */
     let id: Int
+    /** Notice title text. */
     let title: String
+    /** Notice body text. */
     let body: String
 
     init(id: Int, title: String, body: String) {
@@ -2227,11 +2578,23 @@ pub class Notice {
     }
 }
 
-/** App-local notification queue. */
+/** App-local notification queue.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Notifications } from "@std/app"
+ *
+ * let notices = new Notifications()
+ * let id = notices.post("Saved", "three files")
+ * println!(notices.count(), notices.title(0), notices.dismiss(id), notices.count())
+ */
 pub class Notifications {
+    /** Internal queued notices in post order. */
     let items: Array<Notice> = []
+    /** Internal next notice id to assign. */
     let nextId: Int = 1
 
+    /** Add a notice and return its id, starting at 1.
+     */
     pub fn post(title: String, body: String): Int {
         let id = this.nextId
         this.nextId += 1
@@ -2239,6 +2602,8 @@ pub class Notifications {
         return id
     }
 
+    /** Remove the notice with `id`. Returns true when one was removed.
+     */
     pub fn dismiss(id: Int): Bool {
         let out: Array<Notice> = []
         let found = false
@@ -2255,22 +2620,33 @@ pub class Notifications {
         return found
     }
 
+    /** Remove every notice from the queue.
+     */
     pub fn clear() {
         this.items = []
     }
 
+    /** Returns how many notices are queued.
+     */
     pub fn count(): Int {
         return this.items.length()
     }
 
+    /** Returns the notice at zero-based index `i`.
+     * @param i zero-based index into the queue.
+     */
     pub fn at(i: Int): Notice {
         return this.items[i]
     }
 
+    /** Returns the title of notice `i`.
+     */
     pub fn title(i: Int): String {
         return this.items[i].title
     }
 
+    /** Returns the body text of notice `i`.
+     */
     pub fn body(i: Int): String {
         return this.items[i].body
     }
@@ -2297,28 +2673,57 @@ pub class Notifications {
     }
 }
 
-/** File helpers for app code. Paths are passed through untouched. */
+/** File helpers for app code. Paths are passed through untouched.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { AppFiles } from "@std/app"
+ *
+ * let files = new AppFiles()
+ * println!(files.join("/tmp", "example.txt"), files.exists("/tmp"), files.readText("/nonexistent-rnx-example.txt") == "")
+ */
 pub class AppFiles {
+    /** Read a text file, or return an empty string when the read fails.
+     * @param path file path, passed through untouched.
+     */
     pub fn readText(path: String): String {
         return fs.readText(path).unwrapOr("")
     }
 
+    /** Write `text` to `path`, replacing any existing file. Returns true on success.
+     */
     pub fn writeText(path: String, text: String): Bool {
         let r = fs.writeText(path, text, .Overwrite)
         return r.isOk()
     }
 
+    /** Returns true when `path` exists.
+     */
     pub fn exists(path: String): Bool {
         return fs.exists(path)
     }
 
+    /** Join `dir` and `name` with one `/` separator.
+     * @param dir directory part, used as written.
+     */
     pub fn join(dir: String, name: String): String {
         return dir + "/" + name
     }
 }
 
-/** A worker thread with a typed result. */
+/** A worker thread with a typed result.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { Worker } from "@std/app"
+ * import { Thread } from "@std/sync"
+ *
+ * fn answer(): Int {
+ *     return 42
+ * }
+ * let worker = Worker.of(Thread.spawn(answer))
+ * println!(worker.join())
+ */
 pub class Worker {
+    /** Internal worker thread handle. */
     let handle: Thread
 
     init(handle: Thread) {
@@ -2330,16 +2735,29 @@ pub class Worker {
         return new Worker(handle)
     }
 
+    /** Wait for the worker and return its `Int` result, or 0 when it produced none.
+     */
     pub fn join(): Int {
         return Int(this.handle.join().unwrapOr(0))
     }
 }
 
-/** The packaging manifest for an app bundle. */
+/** The packaging manifest for an app bundle.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { AppBundle } from "@std/app"
+ *
+ * let bundle = new AppBundle("demo", "0.1.0", "src/main.rnx", ["fs:delegated"])
+ * println!(bundle.manifest())
+ */
 pub class AppBundle {
+    /** Bundle name written to the manifest. */
     let name: String
+    /** Bundle version written to the manifest. */
     let version: String
+    /** Entry file path written to the manifest. */
     let entry: String
+    /** Capability strings written to the manifest. */
     let capabilities: Array < String >
 
     init(name: String, version: String, entry: String, capabilities: Array<String>) {
@@ -2355,6 +2773,8 @@ pub class AppBundle {
         return "\"" + out + "\""
     }
 
+    /** Returns the bundle manifest as one JSON object string.
+     */
     pub fn manifest(): String {
         let caps = ""
         let i = 0
@@ -2381,70 +2801,150 @@ pub class AppBundle {
 }
 
 class HostRunState {
+    /** Internal flag that a host run finished. */
     let done: Bool = false
+    /** Internal host frame count for a run. */
     let count: Int = 0
+    /** Internal status of the last render. */
     let status: Int = 0
+    /** Internal flag that the tree changed since the last frame. */
     let dirty: Bool = true
+    /** Internal flag that a screenshot was requested. */
     let shotPending: Bool = false
 }
 
+/** An app owns one window, one theme, and one view builder.
+ *
+ * The view runs again on every frame, because the MVP tree is append-only
+ * and reconciliation is not here yet. `frame()` builds and encodes a frame
+ * with no window open, so tests can drive it headless through `Driver`.
+ * `show()` opens the host window and is the only entry here that needs a
+ * display.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { App, Driver } from "@std/app"
+ * import { Page, Text } from "@std/ui"
+ *
+ * let app = App.launchView("Hello", 320, 240, () => Page(title: "Hello") {
+ *     Text("Hello from @std/app")
+ * })
+ * let driver = Driver.on(app)
+ * driver.frame()
+ * println!(driver.exists("text", "Hello from @std/app"))
+ */
 pub class App {
+    /** Internal window description for this app. */
     let window: Window
+    /** Internal current theme. */
     let theme: Theme
+    /** Internal theme revision counter. */
     let themeRevV: Int = 0
+    /** Internal view builder function. */
     let view: fn(Build): Node
+    /** Internal semantic tree the view builds into. */
     let rootTree: Tree
+    /** Internal count of built frames. */
     let frames: Int = 0
+    /** Internal fixed frame step in nanoseconds, or 0 for the real clock. */
     let fixedFrameNsV: Int = 0
+    /** Internal virtual clock value for fixed-step frames. */
     let fakeNowV: Int = 0
+    /** Internal stats text of the last built frame. */
     let lastStatsV: String = ""
+    /** Internal timeline text of the last built frame. */
     let lastTimelineV: String = ""
+    /** Internal state for this class. */
     let status: Int = 0
+    /** Internal chosen renderer. */
     let rendererChoice: Renderer
+    /** Internal frame clock ticked once per frame. */
     let frameClock: FrameClock = new FrameClock()
+    /** Internal effective animating flag. */
     let animatingFlag: Bool = true
+    /** Internal animating request set by `setAnimating`. */
     let explicitAnimating: Bool = false
+    /** Internal flag that defers tree commit after a frame. */
     let deferCommit: Bool = false
+    /** Internal damage overlay flag. */
     let damageOverlay: Bool = false
+    /** Internal inspector overlay flag. */
     let inspectorOn: Bool = false
+    /** Internal inspector node id, or -1 for none. */
     let inspectorNodeV: Int = -1
+    /** Internal flag that the inspector environment was read once. */
     let inspectorEnvRead: Bool = false
+    /** Internal width of the last built frame. */
     let lastW: Int = 0
+    /** Internal height of the last built frame. */
     let lastH: Int = 0
+    /** Internal text shaping engine for this app. */
     let textEngine: TextEngine
+    /** Internal keyboard shortcut table. */
     let shortcuts: Shortcuts = new Shortcuts()
+    /** Internal held keyboard modifiers bitmask. */
     let modifiers: Int = 0
+    /** Internal last pointer x position. */
     let pointerX: Int = 0
+    /** Internal last pointer y position. */
     let pointerY: Int = 0
+    /** Internal flag that forces the next frame to repaint fully. */
     let forceFull: Bool = false
+    /** Internal last host window generation seen. */
     let hostGenerationSeen: Int = -1
+    /** Internal flag that a text field holds host input focus. */
     let textInput: Bool = false
+    /** Internal app clipboard text. */
     let clipboard: String = ""
+    /** Internal flag that clipboard text must refresh from the host. */
     let clipboardStale: Bool = false
+    /** Internal host clipboard generation last seen. */
     let clipboardGen: Int = 0
+    /** Internal host clipboard store. */
     let hostClipboard: Clipboards = new Clipboards()
+    /** Internal host window table. */
     let hostTableP: HostTable = new HostTable()
     // A Pointer<Byte> field here confuses method resolution in dependent packages.
+    /** Internal host window address, or 0 when headless. */
     let hostAddr: Int = 0
+    /** Internal IME-focused node id, or -1. */
     let imeFocused: Int = -1
+    /** Internal output scale in thousandths. */
     let scaleV: Int = 1000
+    /** Internal color space wire id. */
     let colorV: Int = 0
+    /** Internal current scene camera. */
     let cameraV: Camera = Camera.identity()
+    /** Internal flag that a scene camera is set. */
     let cameraOn: Bool = false
+    /** Internal suspended flag. */
     let suspended: Bool = false
+    /** Internal animating request saved by `suspend`. */
     let resumeAnimating: Bool = true
+    /** Internal window id of the last host event. */
     let eventWindow: Int = 0
+    /** Internal count of extra host windows. */
     let extraWindows: Int = 0
+    /** Internal pointer capture mode: 0 free, 1 locked, 2 confined. */
     let pointerMode: Int = 0
+    /** Internal gamepad state. */
     let pad: Gamepad = new Gamepad()
+    /** Internal gamepad change handler. */
     let gamepadHandler: fn(Gamepad): Void
+    /** Internal link click handler. */
     let linkHandler: fn(String): Void
+    /** Internal flag that a link handler was set. */
     let linkHandlerSet: Bool = false
+    /** Internal bound reactive graph, or null. */
     let reactiveV: Reactive? = null
+    /** Internal last announcement text for assistive technology. */
     let announceTextV: String = ""
+    /** Internal last announcement priority. */
     let announcePriorityV: Int = 0
+    /** Internal announcement sequence counter. */
     let announceSeqV: Int = 0
+    /** Internal host frame hook. */
     let hostFrameHook: fn(Int): Void
+    /** Internal flag that the host loop was asked to close. */
     let closeRequested: Bool = false
 
     init(w: Window, th: Theme, v: fn(Build): Node) {
@@ -2510,6 +3010,19 @@ pub class App {
         this.rendererChoice = r
     }
 
+    /** Returns the renderer chosen for this app.
+     * @example
+     * host-example: needs the native app wrapper
+     * import { App, Renderer } from "@std/app"
+     * import { Build, Node } from "@std/ui"
+     *
+     * let app = App.launchWith(Renderer.gles, "GL", 100, 80, (b: Build): Node => {
+     *     return b.column() {
+     *         b.text("hi")
+     *     }
+     * })
+     * println!(app.renderer() == Renderer.gles)
+     */
     pub fn renderer(): Renderer {
         return this.rendererChoice
     }
@@ -2533,6 +3046,8 @@ pub class App {
         this.frameClock.setPaused(!effective)
     }
 
+    /** Returns true when continuous frames were requested.
+     */
     pub fn animating(): Bool {
         return this.animatingFlag
     }
@@ -2572,6 +3087,8 @@ pub class App {
         this.forceFull = true
     }
 
+    /** Returns true when the node inspector overlay is on.
+     */
     pub fn inspector(): Bool {
         return this.inspectorOn
     }
@@ -2587,6 +3104,8 @@ pub class App {
         this.shortcuts.bind(chord, run)
     }
 
+    /** Returns the keyboard shortcut table bound to this app.
+     */
     pub fn shortcuts(): Shortcuts {
         return this.shortcuts
     }
@@ -2625,6 +3144,8 @@ pub class App {
         return true
     }
 
+    /** Returns the gamepad state fed by host events.
+     */
     pub fn gamepad(): Gamepad {
         return this.pad
     }
@@ -2711,6 +3232,8 @@ pub class App {
         this.applyPointer(2)
     }
 
+    /** Release pointer capture taken by `lockPointer` or `confinePointer`.
+     */
     pub fn releasePointer() {
         this.applyPointer(0)
     }
@@ -2782,6 +3305,8 @@ pub class App {
         return this.clipboard
     }
 
+    /** Copy `s` into the app clipboard and, with a host window, the system clipboard.
+     */
     pub fn setClipboard(s: String) {
         this.writeClipboard(s)
     }
@@ -2838,6 +3363,8 @@ pub class App {
         return this.lastTimelineV
     }
 
+    /** Build one frame and return it without presenting it.
+     */
     pub fn frame(): Frame {
         return this.buildFrame(false)
     }
@@ -3021,10 +3548,14 @@ pub class App {
         return this.draw(this.frame())
     }
 
+    /** Returns the semantic tree the view builds into.
+     */
     pub fn tree(): Tree {
         return this.rootTree
     }
 
+    /** Returns the status of the last render, or 0 before the first draw.
+     */
     pub fn lastStatus(): Int {
         return this.status
     }
@@ -3046,6 +3577,8 @@ pub class App {
         return id
     }
 
+    /** Returns the number of open windows, counting this app window when headless.
+     */
     pub fn windowCount(): Int {
         if this.hostAddr == 0 {
             return 1
@@ -3057,6 +3590,9 @@ pub class App {
         return count
     }
 
+    /** Returns the width in logical pixels of window `id`. Headless, returns this app width.
+     * @param id window id from `openWindow`, or 0 for the main window.
+     */
     pub fn windowWidth(id: Int): Int {
         if this.hostAddr == 0 {
             return this.window.width
@@ -3068,6 +3604,9 @@ pub class App {
         return w
     }
 
+    /** Returns the height in logical pixels of window `id`. Headless, returns this app height.
+     * @param id window id from `openWindow`, or 0 for the main window.
+     */
     pub fn windowHeight(id: Int): Int {
         if this.hostAddr == 0 {
             return this.window.height
@@ -3079,6 +3618,9 @@ pub class App {
         return h
     }
 
+    /** Returns the generation of window `id`, or 0 when headless.
+     * @param id window id from `openWindow`, or 0 for the main window.
+     */
     pub fn windowGeneration(id: Int): Int {
         if this.hostAddr == 0 {
             return 0
@@ -3139,6 +3681,8 @@ pub class App {
         this.forceFull = true
     }
 
+    /** Returns true while the app is suspended.
+     */
     pub fn isSuspended(): Bool {
         return this.suspended
     }
@@ -3149,6 +3693,8 @@ pub class App {
         this.forceFull = true
     }
 
+    /** Returns the output scale in thousandths: 1000 is 1x, 2000 is 2x.
+     */
     pub fn scale(): Int {
         return this.scaleV
     }
@@ -3159,6 +3705,8 @@ pub class App {
         this.forceFull = true
     }
 
+    /** Returns the color space wire id: 0 sRGB, 1 linear, 2 Display P3.
+     */
     pub fn colorSpace(): Int {
         return this.colorV
     }
@@ -3183,16 +3731,28 @@ pub class App {
         this.forceFull = true
     }
 
+    /** Scale text by factor `f` before the next frame.
+     * @param f text scale factor, where 1.0 is unchanged.
+     */
     pub fn setTextScale(f: Float) {
         this.rootTree.setTextScale(f)
         this.forceFull = true
     }
 
+    /** Set the safe-area insets in logical pixels before the next frame.
+     * @param top top inset in logical pixels.
+     * @param right right inset in logical pixels.
+     * @param bottom bottom inset in logical pixels.
+     * @param left left inset in logical pixels.
+     */
     pub fn setSafeArea(top: Int, right: Int, bottom: Int, left: Int) {
         this.rootTree.setSafeArea(top, right, bottom, left)
         this.forceFull = true
     }
 
+    /** Reserve `bottom` logical pixels at the bottom for an on-screen keyboard.
+     * @param bottom bottom inset in logical pixels.
+     */
     pub fn setKeyboardInset(bottom: Int) {
         this.rootTree.setKeyboardInset(bottom)
         this.forceFull = true
@@ -3205,15 +3765,23 @@ pub class App {
         this.forceFull = true
     }
 
+    /** Remove the scene camera set by `setCamera`.
+     */
     pub fn clearCamera() {
         this.cameraOn = false
         this.forceFull = true
     }
 
+    /** Returns the current scene camera, identity when none is set.
+     */
     pub fn camera(): Camera {
         return this.cameraV
     }
 
+    /** Deliver a primary pointer press at logical coordinates `x`, `y`. Returns true when a node was hit.
+     * @param x horizontal position in logical pixels.
+     * @param y vertical position in logical pixels.
+     */
     pub fn pointerDown(x: Int, y: Int): Bool {
         if this.suspended {
             return false
@@ -3230,6 +3798,10 @@ pub class App {
         return hit
     }
 
+    /** Deliver pointer motion to logical coordinates `x`, `y`. Returns true when a node handled it.
+     * @param x horizontal position in logical pixels.
+     * @param y vertical position in logical pixels.
+     */
     pub fn pointerMove(x: Int, y: Int): Bool {
         if this.suspended {
             return false
@@ -3240,12 +3812,18 @@ pub class App {
         return this.rootTree.pointerMove(x, y)
     }
 
+    /** Deliver pointer-leave and release any pointer capture. Returns true when a node handled it.
+     */
     pub fn pointerLeave(): Bool {
         let out = this.rootTree.pointerLeave()
         this.releasePointer()
         return out
     }
 
+    /** Deliver a primary pointer release at logical coordinates `x`, `y`. Returns true when a node was hit.
+     * @param x horizontal position in logical pixels.
+     * @param y vertical position in logical pixels.
+     */
     pub fn pointerUp(x: Int, y: Int): Bool {
         if this.suspended {
             return false
@@ -3291,6 +3869,11 @@ pub class App {
         return this.rootTree.pointerCancelId(id)
     }
 
+    /** Scroll at logical coordinates `x`, `y` by `dy`. Returns true when a scrollable node handled it.
+     * @param x horizontal position in logical pixels.
+     * @param y vertical position in logical pixels.
+     * @param dy scroll delta in logical pixels, positive to scroll down.
+     */
     pub fn scrollAt(x: Int, y: Int, dy: Float): Bool {
         if this.cameraOn {
             return this.rootTree.scrollAtCamera(Float(x), Float(y), dy, this.cameraV)
@@ -3310,6 +3893,8 @@ pub class App {
         return this.rootTree.keyDown(Node(tree: this.rootTree, id: id), k)
     }
 
+    /** Move focus to the next focusable node and return its tree id, or -1 when none takes focus.
+     */
     pub fn focusNext(): Int {
         return this.rootTree.focusNext()
     }
@@ -4117,10 +4702,29 @@ fn uiKey(name: String): Key {
     return Key.enter
 }
 
-/** Test-driver API over the accessibility projection. */
+/** Test-driver API over the accessibility projection.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { App, Driver } from "@std/app"
+ * import { Build, Node } from "@std/ui"
+ *
+ * let hits: Array<Int> = [0]
+ * let app = App.launch("Form", 320, 220, (b: Build): Node => {
+ *     b.animate(false)
+ *     let root = b.column()
+ *     root.addChild(b.button("Save", () => { hits[0] += 1 }))
+ *     return root
+ * })
+ * let driver = Driver.on(app)
+ * driver.frame()
+ * println!(driver.press("button", "Save"), hits[0])
+ */
 pub class Driver {
+    /** Internal wrapped app. */
     let app: App
+    /** Internal pinch ratio from the last driver pinch. */
     let pinchValueV: Float = 1.0
+    /** Internal pinch rotation in radians from the last driver pinch. */
     let pinchRotationV: Float = 0.0
 
     init(a: App) {
@@ -4131,10 +4735,14 @@ pub class Driver {
         return new Driver(a)
     }
 
+    /** Returns the tree of the wrapped app.
+     */
     pub fn tree(): Tree {
         return this.app.tree()
     }
 
+    /** Returns the accessibility projection of the wrapped app tree.
+     */
     pub fn access(): Accessibility {
         return this.app.accessibilityTree()
     }
@@ -4144,6 +4752,8 @@ pub class Driver {
         this.app.announce(text, priority)
     }
 
+    /** Build one frame of the wrapped app.
+     */
     pub fn frame() {
         this.app.frame()
     }
@@ -4153,10 +4763,16 @@ pub class Driver {
         this.app.setInspector(on)
     }
 
+    /** Returns true when a node with `role` and `name` is present.
+     * @param role role name as shown by `dump()`, for example `button`.
+     */
     pub fn exists(role: String, name: String): Bool {
         return this.access().find(role, name) >= 0
     }
 
+    /** Press the node with `role` and `name`, then build a frame. Returns false when absent.
+     * @param role role name as shown by `dump()`, for example `button`.
+     */
     pub fn press(role: String, name: String): Bool {
         let a = this.access()
         let i = a.find(role, name)
@@ -4168,6 +4784,9 @@ pub class Driver {
         return ok
     }
 
+    /** Click the center of the node with `role` and `name`, then build a frame. Returns false when absent.
+     * @param role role name as shown by `dump()`, for example `button`.
+     */
     pub fn click(role: String, name: String): Bool {
         let a = this.access()
         let i = a.find(role, name)
@@ -4183,6 +4802,10 @@ pub class Driver {
         return down
     }
 
+    /** Increment the slider or toggle with `role` and `name` by `delta`. Returns false when absent or not incrementable.
+     * @param role role name as shown by `dump()`, for example `slider`.
+     * @param delta amount added, in slider units.
+     */
     pub fn increment(role: String, name: String, delta: Float): Bool {
         let a = this.access()
         let i = a.find(role, name)
@@ -4194,6 +4817,9 @@ pub class Driver {
         return ok
     }
 
+    /** Set the text value of the node with `role` and `name`. Returns false when absent.
+     * @param role role name as shown by `dump()`, for example `textbox`.
+     */
     pub fn setValue(role: String, name: String, value: String): Bool {
         let a = this.access()
         let i = a.find(role, name)
@@ -4205,6 +4831,9 @@ pub class Driver {
         return ok
     }
 
+    /** Focus the node with `role` and `name`. Returns false when absent.
+     * @param role role name as shown by `dump()`.
+     */
     pub fn focus(role: String, name: String): Bool {
         let a = this.access()
         let i = a.find(role, name)
@@ -4217,6 +4846,9 @@ pub class Driver {
         return true
     }
 
+    /** Returns the current text value of the node with `role` and `name`, or an empty string when absent.
+     * @param role role name as shown by `dump()`.
+     */
     pub fn value(role: String, name: String): String {
         let a = this.access()
         let i = a.find(role, name)
@@ -4809,13 +5441,31 @@ pub class Driver {
         return this.app.accessibility().encode()
     }
 
+    /** Returns one text line per accessibility node.
+     */
     pub fn dump(): String {
         return this.access().dump()
     }
 }
 
-/** MCP tool projection over a Driver. Off unless an app builds it. */
+/** MCP tool projection over a Driver. Off unless an app builds it.
+ * @example
+ * host-example: needs the native app wrapper
+ * import { App, Driver, Mcp } from "@std/app"
+ * import { Build, Node } from "@std/ui"
+ *
+ * let app = App.launch("Form", 320, 220, (b: Build): Node => {
+ *     b.animate(false)
+ *     let root = b.column()
+ *     root.addChild(b.button("Save", () => {}))
+ *     return root
+ * })
+ * app.frame()
+ * let mcp = Mcp.on(Driver.on(app))
+ * println!(mcp.tools().contains("ui.press"))
+ */
 pub class Mcp {
+    /** Internal wrapped driver. */
     let driver: Driver
 
     init(d: Driver) {
@@ -4898,10 +5548,17 @@ pub class Mcp {
         return out + "]"
     }
 
+    /** Returns the MCP tool schemas as a JSON array string.
+     */
     pub fn tools(): String {
         return this.braces("[<<\"name\":\"ui.list\",\"description\":\"List accessible nodes\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<>>>>>>,<<\"name\":\"ui.press\",\"description\":\"Press a node\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.increment\",\"description\":\"Increment a slider or toggle\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"delta\":<<\"type\":\"number\">>>>>>>>,<<\"name\":\"ui.setValue\",\"description\":\"Set a text value\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"value\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.screenshot\",\"description\":\"Write the current frame as a PNG\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"path\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.tree\",\"description\":\"Dump every node with its state\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<>>>>>>,<<\"name\":\"ui.assertSelected\",\"description\":\"Assert a node is selected\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"value\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.assertExpanded\",\"description\":\"Assert a node is expanded\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"value\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.assertBusy\",\"description\":\"Assert a node is busy\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"value\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.assertDescription\",\"description\":\"Assert a node description\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"value\":<<\"type\":\"string\">>>>>>>>,<<\"name\":\"ui.assertRange\",\"description\":\"Assert a node value range\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"role\":<<\"type\":\"string\">>,\"name\":<<\"type\":\"string\">>,\"value\":<<\"type\":\"string\",\"description\":\"min:max\">>>>>>>>,<<\"name\":\"ui.openLink\",\"description\":\"Open a link by accessible name or URL\",\"inputSchema\":<<\"type\":\"object\",\"properties\":<<\"name\":<<\"type\":\"string\">>,\"url\":<<\"type\":\"string\">>>>>>>>]")
     }
 
+    /** Run one MCP tool against the driver and return a JSON result string.
+     * @param tool tool name from `tools()`, for example `ui.press`.
+     * @param value text value, link URL, assert text, or screenshot path, by tool.
+     * @param delta numeric value for `ui.increment`, ignored by other tools.
+     */
     pub fn call(tool: String, role: String, name: String, value: String, delta: Float): String {
         if tool == "ui.list" {
             return this.braces("<<\"isError\":false,\"content\":[<<\"type\":\"text\",\"text\":" + this.quote(this.driver.dump()) + ">>]>>")

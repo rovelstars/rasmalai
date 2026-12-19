@@ -37,10 +37,16 @@ the value until a dependency version changes. `batch` coalesces a group of
 writes and drains once at the end:
 
 ```rnx
+import { Reactive } from "@std/ui"
+
+let rx = new Reactive()
+let count = rx.signal(0)
+
 rx.batch(() => {
     count.set(1)
     count.set(2)
 })
+println!(count.get())
 ```
 
 The graph is per object. Two apps, or two tests, never share dependencies.
@@ -77,8 +83,11 @@ site something to resolve.
 
 `App.bindReactive(rx)` connects the graph to the frame loop. At the start of
 each frame the app drains queued effects, and while a component is dirty or an
-effect is queued it keeps requesting frames:
+effect is queued it keeps requesting frames. Host-only: this block needs
+`@std/app` with the native wrapper libraries and a window, so it does not run
+headless:
 
+<!-- rnx-example: host-example: needs @std/app native hosting -->
 ```rnx
 import { App } from "@std/app"
 import { Button, Page, Reactive, Signal, Text, View } from "@std/ui"

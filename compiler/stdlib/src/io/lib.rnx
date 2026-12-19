@@ -8,7 +8,9 @@
 //! them. There is no ordinary `print` function.
 //!
 //! ```rnx
-//! import io, { ColorLevel } from "@std/io";
+//! import io from "@std/io";
+//!
+//! io.write("hello");
 //! ```
 //!
 //! The default import is the module namespace holding the free functions
@@ -272,7 +274,7 @@ fn readLine(prompt: String = ""): Result<String, String> {
 }
 
 /**
-* Whether stdin is a terminal.
+* Returns true when stdin is a terminal.
 *
 * @returns true when descriptor 0 is a TTY, false for pipes and files.
 * @example
@@ -390,7 +392,8 @@ fn setRawMode(enabled: Bool): Result<Bool, String> {
     return Result.Ok<Bool, String>(true);
 }
 
-fn ioFormatHasPlaceholder(text: String): Bool {
+/** Returns true when `text` holds a `{}`, `{{`, or `}}` sequence. */
+private fn ioFormatHasPlaceholder(text: String): Bool {
     let i = 0;
     while i < text.len() {
         let c = text.charCodeAt(i);
@@ -409,7 +412,13 @@ fn ioFormatHasPlaceholder(text: String): Bool {
     return false;
 }
 
-fn ioFormatJoin(args: Array<Any>, start: Int, fd: Int): String {
+/** Render `args` from `start` onward and join them with spaces.
+*
+* @param start first index to render.
+* @param fd output descriptor for color checks: 1 for stdout, 2 for stderr.
+* @returns the joined text.
+*/
+private fn ioFormatJoin(args: Array<Any>, start: Int, fd: Int): String {
     let out = "";
     let i = start;
     while i < args.len() {
@@ -422,7 +431,16 @@ fn ioFormatJoin(args: Array<Any>, start: Int, fd: Int): String {
     return out;
 }
 
-fn ioFormatFill(fmt: String, args: Array<Any>, start: Int, fd: Int): String {
+/** Fill the `{}` placeholders in `fmt` from `args` starting at `start`.
+*
+* `{{` and `}}` render as literal braces. A placeholder with no
+* argument left keeps its `{}` text and warns on stderr; arguments
+* left over after the last placeholder are appended space-joined.
+*
+* @param fd output descriptor for color checks: 1 for stdout, 2 for stderr.
+* @returns the filled text.
+*/
+private fn ioFormatFill(fmt: String, args: Array<Any>, start: Int, fd: Int): String {
     let out = "";
     let i = 0;
     let next = start;
@@ -470,7 +488,16 @@ fn ioFormatFill(fmt: String, args: Array<Any>, start: Int, fd: Int): String {
     return out;
 }
 
-fn ioFormat(args: Array<Any>, fd: Int): String {
+/** Format `args` by the print macro rules for descriptor `fd`.
+*
+* A first string argument holding a placeholder or escaped brace pair
+* is a format string; otherwise every argument is rendered and the
+* values are joined with spaces.
+*
+* @param fd output descriptor for color checks: 1 for stdout, 2 for stderr.
+* @returns the formatted text, `""` for no arguments.
+*/
+private fn ioFormat(args: Array<Any>, fd: Int): String {
     if args.len() == 0 {
         return "";
     }
@@ -484,11 +511,25 @@ fn ioFormat(args: Array<Any>, fd: Int): String {
     return ioFormatJoin(args, 0, fd);
 }
 
+/** Format `args` by the print macro rules for descriptor `fd`.
+*
+* @param fd output descriptor for color checks: 1 for stdout, 2 for stderr.
+* @returns the formatted text.
+* @example
+* import io from "@std/io";
+*
+* println!(io.formatArgs(["{} {}", 1, 2], 1));
+*/
 fn formatArgs(args: Array<Any>, fd: Int): String {
     return ioFormat(args, fd);
 }
 
-fn ioWriteArgs(args: Array<Any>, newline: Bool, fd: Int) {
+/** Write formatted `args` to descriptor `fd`.
+*
+* @param newline true to append a newline after the formatted text.
+* @param fd output descriptor: 1 for stdout, 2 for stderr.
+*/
+private fn ioWriteArgs(args: Array<Any>, newline: Bool, fd: Int) {
     let text = formatArgs(args, fd);
     if newline {
         text = text + "\n";
@@ -508,21 +549,55 @@ fn ioWriteArgs(args: Array<Any>, newline: Bool, fd: Int) {
     out.close();
 }
 
+/** Write formatted arguments to stdout with no trailing newline.
+*
+* When the first argument is a string holding `{}` placeholders (or
+* `{{` / `}}` for literal braces), the rest fill the placeholders in
+* order; otherwise every argument is rendered with the shared
+* renderer and joined with spaces. See `io.write` for rendering.
+* @example
+* print!("hello");
+* println!(" world");
+*/
 #[Macro]
 export fn print(args: Array<Any>) {
     ioWriteArgs(args, false, 1);
 }
 
+/** Write formatted arguments to stdout with a trailing newline.
+*
+* When the first argument is a string holding `{}` placeholders (or
+* `{{` / `}}` for literal braces), the rest fill the placeholders in
+* order; otherwise every argument is rendered with the shared
+* renderer and joined with spaces. See `io.write` for rendering.
+* @example
+* println!("hello", [1, 2]);
+*/
 #[Macro]
 export fn println(args: Array<Any>) {
     ioWriteArgs(args, true, 1);
 }
 
+/** Write formatted arguments to stderr with no trailing newline.
+*
+* Formatting follows `print!`. Diagnostics go here so normal stdout
+* output can be redirected without losing them.
+* @example
+* eprint!("warning");
+* println!("done");
+*/
 #[Macro]
 export fn eprint(args: Array<Any>) {
     ioWriteArgs(args, false, 2);
 }
 
+/** Write formatted arguments to stderr with a trailing newline.
+*
+* Formatting follows `println!`. Diagnostics go here so normal stdout
+* output can be redirected without losing them.
+* @example
+* eprintln!("warning: {}", 3);
+*/
 #[Macro]
 export fn eprintln(args: Array<Any>) {
     ioWriteArgs(args, true, 2);

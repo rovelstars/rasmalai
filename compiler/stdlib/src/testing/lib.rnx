@@ -12,7 +12,8 @@ import {
 } from runtime "testing";
 
 /**
-    * Opaque pass-through that defeats dead-code elimination in benchmarks.
+    * Passes a value through the black-box barrier unchanged.
+    *
     * The value goes through the backend's black-box barrier instead of being
     * folded at compile time, then comes back untouched, so a call to it reads
     * like any other call. It takes exactly one argument: two or more is a
@@ -50,9 +51,9 @@ pub fn blackBox(val: Any): Any {
 }
 
 /**
-* Live allocation count for leak assertions in tests.
+* Returns the runtime's live allocation count.
 *
-* Reads the runtime's live object-plus-array count: the same number the
+* The count covers live objects plus arrays: the same number the
 * toolchain itself uses to balance allocations in its own test suite.
 * Snapshot it before and after the code under test and compare the two;
 * user code must never branch on it for control flow, only assert

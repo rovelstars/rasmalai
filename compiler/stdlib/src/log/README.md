@@ -10,4 +10,6 @@ error!("failed: {}", "timeout");
 println!("still on stdout");
 ```
 
+The log lines go to stderr (`INFO starting`, `WARN retrying: 2`, `ERROR failed: timeout` at the default threshold, with `debug!` hidden); `still on stdout` goes to stdout.
+
 Read the [overview](/docs/@std/log/overview) or open the [API reference](/docs/@std/log/api).

@@ -17,6 +17,7 @@ dependencies.
 
 ## A counter
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App } from "@std/app"
 import { Button, Page, Panel, Reactive, Text } from "@std/ui"
@@ -38,6 +39,9 @@ fn Main(): Int {
 }
 ```
 
+This program opens the host window, so it needs a display. It is a host-only
+example.
+
 `rx.component(key, build)` is a keyed subtree boundary. The builder runs inside
 the reactive scope, so a signal read there subscribes that component and nothing
 else. When `count` changes, only the `counter` component is dirty. A clean
@@ -58,6 +62,8 @@ through `f` and writes the result.
 changed:
 
 ```rnx
+import { Reactive } from "@std/ui"
+
 let rx = new Reactive()
 let count = rx.signal(0)
 let doubled = rx.computed<Int>(() => count.get() * 2)
@@ -69,6 +75,8 @@ println!(doubled.get())
 order. `rx.batch(f)` coalesces a group of writes until the block ends:
 
 ```rnx
+import { Reactive } from "@std/ui"
+
 let rx = new Reactive()
 let count = rx.signal(0)
 

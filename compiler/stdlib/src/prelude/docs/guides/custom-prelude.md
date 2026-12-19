@@ -15,7 +15,7 @@ The target descriptor names its prelude package. The built-in descriptors alread
 
 A project can select a package explicitly with an alias on the prelude spec:
 
-```rnx
+```text
 export default {
     project: { name: "probe", version: "0.1.0" },
     dependencies: {

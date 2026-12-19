@@ -8,8 +8,7 @@ order: 20
 # Windows
 
 `App.show()` opens the platform window and runs the frame loop until the window
-closes. On Linux the window comes from `wrappers/host`, which speaks xdg-shell
-through Wayland and presents through wgpu and vello. App code never sees a
+closes, presenting through wgpu and vello on Linux. App code never sees a
 surface, a frame handle, or a present call.
 
 `Escape` closes the window unless a dialog is open. `App.quit()` asks the live
@@ -21,6 +20,7 @@ exit and a negative status when the host fails.
 Use `showFor(frames)` when you want the real host path without a person at the
 keyboard. It opens the same window, presents that many frames, and closes:
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App } from "@std/app"
 import { Page, Text } from "@std/ui"
@@ -33,8 +33,9 @@ fn Main(): Int {
 }
 ```
 
-This is the shortest check that the window, the GPU surface, and the display
-list all load.
+This program opens the host window, so it needs a display. It is a host-only
+example. It is the shortest check that the window, the GPU surface, and the
+display list all load.
 
 ## Choose a renderer
 
@@ -42,6 +43,7 @@ list all load.
 and falls back to GL. Call `setRenderer` before the first GPU call to force one
 backend:
 
+<!-- rnx-example: host-example: needs the native app wrapper (parley) -->
 ```rnx
 import { App, Renderer } from "@std/app"
 import { Page, Text } from "@std/ui"
@@ -54,6 +56,9 @@ fn Main(): Int {
     return app.show()
 }
 ```
+
+The program above also opens the host window. It needs a display and is a
+host-only example.
 
 `App.launchWith(Renderer.vulkan, title, width, height, view)` makes the same
 choice at launch time for a `fn(Build): Node` view. Use `App.renderer()` to read
@@ -85,6 +90,7 @@ Each extra window is independent. The app decides when to build and present its
 frame. `WindowSet` keeps the bookkeeping when you want to model that state
 yourself:
 
+<!-- rnx-example: host-example: needs the locked native app bridge (parley) -->
 ```rnx
 import { WindowSet } from "@std/app"
 

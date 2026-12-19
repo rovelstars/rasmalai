@@ -7,7 +7,7 @@ order: 30
 
 # Sets
 
-A `Set<T>` keeps one copy of each member. It is backed by a `Map<T, Bool>`, so members follow the same rules as map keys and come back in insertion order. Adding a member that is already there keeps one copy and leaves its position alone.
+`Set<T>` keeps one copy of each member, in insertion order. It is backed by a `Map<T, Bool>`, so members follow the same key rules as map keys.
 
 ## Add and test
 
@@ -29,6 +29,8 @@ The first line prints `2 true`. The second prints `iron, coal`. The duplicate `i
 ## Delete and clear
 
 ```rnx
+import { Set } from "@std/collections";
+
 let s = new Set<String>();
 s.add("ore");
 s.add("coal");
@@ -43,6 +45,8 @@ The first line prints `true 1`. The second prints `coal`. `delete` returns wheth
 ## Iterate
 
 ```rnx
+import { Set } from "@std/collections";
+
 let s = new Set<String>();
 s.add("iron");
 s.add("coal");
@@ -53,9 +57,11 @@ for member in s {
 
 The loop prints `iron` and then `coal`. `iterator()` starts a fresh pass each time, so two loops over the same set both see every member.
 
-## A real case
+## Deduplicating in order
 
 ```rnx
+import { Set } from "@std/collections";
+
 fn uniqueTags(tags: Array<String>): Array<String> {
     let seen = new Set<String>();
     let out: Array<String> = [];

@@ -1,6 +1,6 @@
 # @std/sync
 
-Share atomics, channels, locks, and threads through process-wide registry ids.
+Threads share through registry ids: a handle carries a number, and two handles built from the same id reach the same cell, queue, or lock. Reach for `@std/sync` when two threads must share that state.
 
 ```rnx
 import { AtomicInt } from "@std/sync";

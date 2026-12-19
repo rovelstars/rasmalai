@@ -22,6 +22,14 @@ import {
     fn __rnx_string_split(text: String, nd: String): Array<String>,
 } from runtime "core";
 
+/** Foundation integer type: a signed 64-bit whole number.
+ *
+ * Values are plain literals; see `@std/bytes` for the
+ * 8, 16, 32, and 64-bit lane accessors that store an `Int`.
+ * @example
+ * let n: Int = 40 + 2;
+ * println!(n);
+ */
 pub class Int {}
 
 /** Foundation float type: an IEEE-754 double.
@@ -52,7 +60,9 @@ pub class Float {}
 pub class FastFloat {}
 
 /** Single-precision float type: an IEEE-754 float with a 32-bit
- * representation. Storage in an `Array<Float32>` takes 4 bytes per
+ * representation.
+ *
+ * Storage in an `Array<Float32>` takes 4 bytes per
  * element, so large numeric data stays dense. Method names mirror
  * `Float`: `toString(): String`, `toBits(): Int`, `asFast():
  * FastFloat32`, `asStrict(): Float32`. Statics: `Float32.nan()`,
@@ -66,7 +76,9 @@ pub class FastFloat {}
  */
 pub class Float32 {}
 
-/** Relaxed single-precision float type. Same relaxation rules as
+/** Relaxed single-precision float type.
+ *
+ * Same relaxation rules as
  * `FastFloat`, at 32-bit width. Produced by `Float32.asFast()` and
  * read back with `asStrict()`.
  * @example
@@ -76,7 +88,9 @@ pub class Float32 {}
  */
 pub class FastFloat32 {}
 
-/** Explicit spelling of the 64-bit float type. `Float64` is the same
+/** Explicit spelling of the 64-bit float type.
+ *
+ * `Float64` is the same
  * type as `Float`; the longer name exists for code that wants the
  * width stated at the declaration site.
  * @example
@@ -85,7 +99,9 @@ pub class FastFloat32 {}
  */
 pub class Float64 {}
 
-/** Explicit spelling of the relaxed 64-bit float type. Same type as
+/** Explicit spelling of the relaxed 64-bit float type.
+ *
+ * Same type as
  * `FastFloat`.
  * @example
  * let c: FastFloat64 = 10.5.asFast();
@@ -132,7 +148,9 @@ pub class Bool {}
  */
 pub class String {}
 
-/** Single scalar view into a `String`. The checker treats a `Char` as a
+/** Single scalar view into a `String`.
+ *
+ * The checker treats a `Char` as a
  * `String`, and `charCodeAt` is how you read the scalar value.
  * @example
  * println!("a".charCodeAt(0));
@@ -163,19 +181,27 @@ pub class Char {}
  */
 pub class Array {}
 
-/** Insertion-ordered key-value table. Catalog stub: `Map` and its
+/** Insertion-ordered key-value table.
+ *
+ * Catalog stub: `Map` and its
  * methods live in `@std/collections`. */
 pub class Map {}
 
-/** Distinct-member collection. Catalog stub: `Set` and its methods live
+/** Distinct-member collection.
+ *
+ * Catalog stub: `Set` and its methods live
  * in `@std/collections`. */
 pub class Set {}
 
-/** Error value. Catalog stub: `throw` raises a `String` message and
+/** Error value.
+ *
+ * Catalog stub: `throw` raises a `String` message and
  * `catch (e)` binds it, so an `Error` carries nothing on its own. */
 pub class Error {}
 
-/** Untyped escape hatch. Nothing on an `Any` is resolved statically, so
+/** Untyped escape hatch.
+ *
+ * Nothing on an `Any` is resolved statically, so
  * cast before use with `v as Int` or `v as String`.
  * @example
  * let a: Any = 42;
@@ -183,42 +209,62 @@ pub class Error {}
  */
 pub class Any {}
 
-/** Absence of a return value. `Void` marks a function that only has
+/** Absence of a return value.
+ *
+ * `Void` marks a function that only has
  * effects; `null` is the absent value itself, of type `Null`. */
 pub class Void {}
 
-/** Generational reference for cyclic edges. `GenRef.of(x)` takes a
+/** Generational reference for cyclic edges.
+ *
+ * `GenRef.of(x)` takes a
  * reference without raising the owner's retain count, and `.get()` gives
  * `null` once the owner is gone, so a back edge never keeps a graph
  * alive. ARC owns, `GenRef` points back; use `#[Allow(CyclicReference)]`
  * on a field for a strong cycle you mean to break yourself. */
 pub class GenRef {}
 
-/** Instruction set family of the active target. `Target.arch` is a
+/** Instruction set family of the active target.
+ *
+ * `Target.arch` is a
  * comptime fact the compiler rewrites to a qualified member of this
  * enum, so `Arch.X86_64` names the x86_64 family and `Arch.Aarch64`
  * the AArch64 family. */
 pub enum Arch {
+    /** The x86_64 instruction set family. */
     X86_64,
+    /** The AArch64 instruction set family. */
     Aarch64,
+    /** The 32-bit WebAssembly target. */
     Wasm32,
 }
 
-/** Operating system of the active target. `Target.os` is a comptime
+/** Operating system of the active target.
+ *
+ * `Target.os` is a comptime
  * fact the compiler rewrites to a qualified member of this enum, so
  * `OS.macOS` names macOS and `OS.None` names a target with no host
  * operating system. */
 pub enum OS {
+    /** The Linux operating system. */
     Linux,
+    /** The Windows operating system. */
     Windows,
+    /** The macOS operating system. */
     macOS,
+    /** The UEFI boot environment, with no host operating system. */
     UEFI,
+    /** The WebAssembly System Interface, with no host operating system. */
     WASI,
+    /** The FreeBSD operating system. */
     FreeBSD,
+    /** A target with no host operating system. */
     None,
 }
 
-/** CPU feature tier of the running machine. Catalog stub: `CPU.tier()`
+/** CPU feature tier of the running machine.
+ *
+ * Catalog stub: `CPU.tier()`
  * is compiler-claimed and lowered to the `rnx_cpu_tier` runtime probe,
  * so the class has no members here.
  *
@@ -229,7 +275,9 @@ pub enum OS {
  */
 pub class CPU {}
 
-/** Build target facts. Catalog stub: `Target` is never instantiated
+/** Build target facts.
+ *
+ * Catalog stub: `Target` is never instantiated
  * and its members are comptime facts, not runtime fields, so the
  * class has no members here. The compiler strips and rewrites these
  * facts before code generation.
@@ -243,7 +291,9 @@ pub class CPU {}
 pub class Target {}
 
 /** Success-or-error value: `Ok` carries a payload, `Err` carries an
- * error. Merged into every program as `std.prelude.Result`.
+ * error.
+ *
+ * Merged into every program as `std.prelude.Result`.
  *
  * Methods: `isOk(): Bool`, `isErr(): Bool`, `unwrap()`, `unwrapOr(fallback)`,
  * `map(closure)`. `unwrap` hands back the `Ok` payload, `unwrapOr` hands
@@ -270,7 +320,9 @@ pub enum Result<T, E> {
 }
 
 /** Pull iterator: each `next()` yields the next item or `null` at the
- * end. A `for..in` loop drives it until `next()` answers `null`.
+ * end.
+ *
+ * A `for..in` loop drives it until `next()` answers `null`.
  */
 pub interface Iterator<T> {
     /**
@@ -285,7 +337,9 @@ pub interface Iterator<T> {
 }
 
 /** Type that can produce an `Iterator` over its items for `for..in`
- * loops. A value with `iterator()` or `next()` is enough; a bare
+ * loops.
+ *
+ * A value with `iterator()` or `next()` is enough; a bare
  * `Iterator` only works when its static type keeps the method.
  * @example
  * class Countdown with Iterable<Int> {
@@ -316,7 +370,9 @@ pub interface Iterable<T> {
     fn iterator(): Iterator<T>;
 }
 
-/** Index-based iterator over an array. It holds the array and a cursor,
+/** Index-based iterator over an array.
+ *
+ * It holds the array and a cursor,
  * walks the array in place, and yields `null` once the cursor passes the
  * end. `for..in` accepts it directly.
  * @example
@@ -403,7 +459,7 @@ extension Array<T> {
     }
 
     /**
-    * Whether any element satisfies `predicate`.
+    * Returns true when any element satisfies `predicate`.
     * @param predicate called once per element, in index order.
     * @returns true on the first match, false for an empty array.
     * @example
@@ -414,7 +470,7 @@ extension Array<T> {
     }
 
     /**
-    * Whether every element satisfies `predicate`.
+    * Returns true when every element satisfies `predicate`.
     * @param predicate called once per element, in index order.
     * @returns false on the first rejection, true for an empty array.
     * @example
@@ -524,7 +580,7 @@ extension Array<T> {
 /** Search and transform helpers for strings. */
 extension String {
     /**
-    * Whether `search` occurs anywhere in this string.
+    * Returns true when `search` occurs anywhere in this string.
     * @param search text to look for; `""` is always contained.
     * @returns true on a hit, false otherwise.
     * @example
@@ -535,7 +591,7 @@ extension String {
     }
 
     /**
-    * Whether this string begins with `prefix`.
+    * Returns true when this string begins with `prefix`.
     * @param prefix text to compare; `""` always matches.
     * @returns true on a match, false otherwise.
     * @example
@@ -546,7 +602,7 @@ extension String {
     }
 
     /**
-    * Whether this string ends with `suffix`.
+    * Returns true when this string ends with `suffix`.
     * @param suffix text to compare; `""` always matches.
     * @returns true on a match, false otherwise.
     * @example
@@ -641,7 +697,9 @@ extension String {
     }
 
     /**
-    * Fold this string to upper case. Only ASCII `a` to `z` change;
+    * Fold this string to upper case.
+    *
+    * Only ASCII `a` to `z` change;
     * every other character, accented Latin included, passes through
     * untouched, so `"héllo"` gives `"HéLLO"`.
     * @returns a new string with the ASCII letters upper-cased.
@@ -666,7 +724,9 @@ extension String {
     }
 
     /**
-    * Fold this string to lower case. Only ASCII `A` to `Z` change;
+    * Fold this string to lower case.
+    *
+    * Only ASCII `A` to `Z` change;
     * every other character, accented Latin included, passes through
     * untouched, so `"HÉLLO"` gives `"hÉllo"`.
     * @returns a new string with the ASCII letters lower-cased.

@@ -7,7 +7,7 @@ order: 0
 
 # Allocation arenas
 
-`@std/alloc` gives you `FrameArena`, a bump arena that hands out raw blocks from preallocated chunks and releases them all at once. Use it when a phase of work allocates many short-lived blocks (parse trees, frame buffers, per-request scratch) and most of them die together. Allocating is a bounds check and a pointer bump; there is no per-block free.
+`FrameArena` is a bump arena: it hands out raw blocks from preallocated chunks and releases them all at once, with no per-block free. Use it when many short-lived blocks (parse trees, frame buffers, per-request scratch) die together.
 
 Create an arena with `new FrameArena(chunkBytes)`. Pass 0 for the default 64 KiB chunk. `alloc(bytes, align)` returns the block address as an `Int`, or 0 when the request is refused (alignment is not a power of two, the arena was destroyed, or the size cannot be served). Blocks are uninitialized, so write before you read.
 

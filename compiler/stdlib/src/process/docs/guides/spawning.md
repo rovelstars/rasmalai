@@ -7,15 +7,11 @@ order: 40
 
 # Spawning a child
 
-`Process.run` is a one-shot call. When the parent has to write input, read
-output while the child is still running, poll for completion, or stop the
-child early, use `Process.spawn` instead.
+`Process.spawn` returns a `ChildProcess` immediately, for when the parent must write input, read output while the child runs, poll for completion, or stop it early. The handle is a slot in one host-wide table, not the OS process id; use the `pid` field when something outside the program needs the id.
 
-`spawn` returns a `ChildProcess` immediately. The handle is a slot in one
-host-wide table, not the OS process id. Use the `pid` field when something
-outside the program needs the id.
+## `spawn` and `wait`
 
-## Read a short command
+With no options all three streams are piped. `readStdoutText` drains the pipe to end of input, and `wait` blocks until the child exits and reaps it:
 
 ```rnx
 import { Process } from "@std/process";
@@ -25,17 +21,11 @@ println!(child.readStdoutText());
 println!(child.wait());
 ```
 
-This prints `streamed` and `0`. `readStdoutText` drains the pipe to end of
-input, and `wait` blocks until the child exits and reaps it.
+This prints `streamed` (plus a blank line from its trailing newline), then `0`. Drain the pipes before `wait()`: a child that fills a pipe blocks while the parent waits, which deadlocks. (That interleaving is what `Process.run` does for you.)
 
-With no options, all three streams are piped. That makes `wait` alone unsafe
-for a chatty child: the child can fill the stdout pipe and block while the
-parent waits for it to exit. Drain the pipes first, or use
-`Process.run`, which drains both streams on your behalf.
+## Writing to a child's stdin
 
-## Write to stdin
-
-A child that filters its input needs a write, then an end-of-input marker:
+A child that filters its input needs a write, then an end-of-input marker. `closeStdin` sends EOF, so call it before `wait()` or a program such as `cat` waits forever:
 
 ```rnx
 import { Process } from "@std/process";
@@ -47,18 +37,11 @@ println!(child.readStdoutText());
 println!(child.wait());
 ```
 
-This prints `ping` and `0`. `closeStdin` sends EOF. Call it before `wait`,
-or a program such as `cat` waits for input that never arrives.
+This prints `ping` (plus a blank line), then `0`. `writeStdinText` returns the byte count and `writeStdin` takes a `ByteBuffer`; a short write is normal on a pipe, so loop until the total matches, and both report -1 when stdin is not piped or already closed.
 
-`writeStdinText` returns the number of bytes written, and `writeStdin` takes
-a `ByteBuffer`. A short write is normal on a pipe with a small buffer; loop
-until the total matches the bytes you meant to send. Both calls report -1
-when stdin is not piped or the pipe is already closed.
+## `tryWait`
 
-## Poll instead of block
-
-`tryWait` checks whether the child has finished. It returns the exit code
-after the child is reaped and `null` while it is still running.
+Polls without blocking: it returns the exit code once the child is reaped (and keeps returning it, so `wait()` after a successful poll gives the same code), or `null` while the child still runs:
 
 ```rnx
 import { Process } from "@std/process";
@@ -70,15 +53,11 @@ while child.tryWait() == null {
 println!(child.wait());
 ```
 
-This prints `done` and `0`. Read the output first. Then poll until the child
-is reaped. The code stays available, so `wait` after a successful `tryWait`
-returns the same exit code.
+This prints `done` (plus a blank line), then `0`. Read the output first, then poll.
 
-## Stop a child
+## `kill`
 
-`kill` sends signal 15 (`SIGTERM`) by default. Signal 9 (`SIGKILL`) does not
-let the child run cleanup handlers. On Windows the signal number is ignored
-and the child is force killed.
+Sends signal 15 (`SIGTERM`) by default, or the given signal; 9 (`SIGKILL`) allows no cleanup handlers, and on Windows the number is ignored in favor of a force kill. `kill` returns false when the child is already reaped or the handle is gone, and you still owe the child a `wait()` afterward:
 
 ```rnx
 import { Process } from "@std/process";
@@ -88,20 +67,8 @@ println!(child.kill());
 println!(child.wait());
 ```
 
-This prints `true` and `143`, because the signal ended the child. `kill`
-returns false when the child has already been reaped or the handle is gone.
-You still owe the child a `wait` after killing it.
+This prints `true`, then `143`, the signal exit code on Unix.
 
-## Dropping a handle
+## Detaching by dropping the handle
 
-Letting a `ChildProcess` drop detaches it. The parent stops holding the
-pipes, so the child sees EOF on stdin and may fail on a full pipe. On Unix
-nobody reaps the child afterwards, so it stays a zombie until the host
-exits. Detach only for children you deliberately do not wait on.
-
-## Related API
-
-`Process.spawn` returns `ChildProcess`. Its fields are `handle` and `pid`.
-Its methods are `writeStdin`, `writeStdinText`, `closeStdin`, `readStdout`,
-`readStderr`, `readStdoutText`, `readStderrText`, `tryWait`, `wait`, and
-`kill`.
+Letting a `ChildProcess` drop detaches it: the parent stops holding the pipes, the child sees EOF on stdin and may fail on a full pipe, and on Unix nobody reaps it afterwards, leaving a zombie until the host exits. Detach only children you deliberately do not wait on; otherwise always `wait()` what you spawn.

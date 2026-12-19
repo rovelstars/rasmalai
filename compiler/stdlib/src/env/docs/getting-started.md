@@ -7,57 +7,56 @@ order: 10
 
 # Getting started with Env
 
-The module ships inside the compiler, so there is no install step:
+`Env` reads this process's argument list, environment variables, and working directory, and ends the process with `Env.exit(code)`. Nothing here reads a `.env` file: values are what the process inherited, plus what `Env.set` writes after that.
 
-```rnx
-import { Env } from "@std/env";
-```
+## Arguments
 
-## Copy this
-
-Save this as `hello-env.rnx`:
+Index 0 is the program path as typed on the command line; user arguments follow it. The path itself varies by machine and invocation, so this program prints checks on it rather than the value:
 
 ```rnx
 import { Env } from "@std/env";
 
 let args = Env.args();
-println!("program:", args[0]);
+println!("has program path:", args.len() > 0);
 println!("arguments:", args.len() - 1);
-Env.set("MODE", "demo");
-println!("mode:", Env.get("MODE"));
-println!("cwd:", Env.cwd());
 ```
-
-Run it:
-
-```sh
-rnx run hello-env.rnx
-```
-
-The output looks like this, with your own path in the first line:
 
 ```text
-program: hello-env.rnx
+has program path: true
 arguments: 0
-mode: demo
-cwd: /home/you/project
 ```
 
-`Env.args()` returns every command-line argument, with the program path at
-index 0. The count after index 0 is the number of user arguments.
-`Env.set("MODE", "demo")` writes a variable into this process, and the next
-`Env.get` sees it immediately. `Env.cwd()` returns an absolute path.
+Arguments passed after `--` land at index 1 onward.
 
-Pass arguments after `--` and run it again:
+## Variables
 
-```sh
-rnx run hello-env.rnx -- alpha beta
+A name that is not set reads as `""`, so `get` cannot tell unset from set-to-empty. `has(key)` makes that distinction. `set` writes into this process only; a child started with `Process.spawn` or `Process.run` does not inherit the write.
+
+```rnx
+import { Env } from "@std/env";
+
+Env.set("MODE", "demo");
+println!(Env.get("MODE"));
+println!(Env.has("MODE"), Env.has("NOT_SET_ANYWHERE"));
 ```
 
-The second line becomes `arguments: 2`.
+```text
+demo
+true false
+```
 
-## What to expect
+## Working directory
 
-The program prints four lines each run. There is no setup file and no
-cleanup. A variable written with `Env.set` lives for the rest of the process
-and does not change what a child process inherits.
+`cwd()` returns an absolute path, or `""` if the directory was deleted under the process. The value depends on where the program was started, so test it rather than printing it:
+
+```rnx
+import { Env } from "@std/env";
+
+println!(Env.cwd().len() > 0);
+```
+
+```text
+true
+```
+
+[Arguments](guides/arguments) covers the ambient `rnx` object. [Environment variables and the working directory](guides/environment) covers `exit` and child-process inheritance.

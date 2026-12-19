@@ -7,14 +7,7 @@ order: 0
 
 # OS
 
-@std/os answers questions about the machine that runs the program. Every
-call reads a snapshot from the host. Nothing here changes system state: no
-environment writes, no file creation, and no process control.
-
-All members are static. Call them as `OS.platform()` without constructing
-anything. Values come from the running process, and the directory queries
-follow its environment. A `TMPDIR` override changes what `tmpdir()` reports,
-for example.
+@std/os reads host facts: platform, architecture, hostname, directories, CPU count, and uptime. Every call is a read-only snapshot of the running process; a `TMPDIR` override, for example, changes what `tmpdir()` reports. All members are static, so call them as `OS.platform()` with nothing to construct.
 
 The surface is one class:
 
@@ -28,7 +21,6 @@ The surface is one class:
 - `OS.uptime()`: seconds since boot as a `Float`, or `0.0`.
 - `OS.eol()`: the platform end-of-line marker as a `String`.
 
-A first look at the host:
 
 ```rnx
 import { OS } from "@std/os";
@@ -41,7 +33,7 @@ println!(OS.tmpdir());
 On a Linux x86_64 machine this prints `linux x86_64`, the scheduler-visible
 CPU count, and the temporary directory, usually `/tmp`.
 
-## Fallbacks are values, not errors
+## Fallbacks
 
 A query that cannot be answered returns a documented fallback instead of
 throwing. `hostname()` returns `"unknown"`, `homedir()` returns `""`,

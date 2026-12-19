@@ -7,7 +7,7 @@ order: 20
 
 # Maps
 
-A `Map<K, V>` answers one question quickly: what value belongs to this key? Build one with `new Map<K, V>()`, fill it with `set`, and read it back with `get` or `has`. Entries keep insertion order, so the same map can also drive a stable list of keys or values.
+`Map<K, V>` stores one value under each key, in insertion order. Build one with `new Map<K, V>()`, fill it with `set`, and read it back with `get` or `has`.
 
 ## Store and read
 
@@ -24,11 +24,23 @@ println!(ore.len());
 
 The lines print `12`, `0`, and `2`. A missing key reads as `null` rather than aborting, so `??` and `?.` supply defaults. `len()` counts the live entries.
 
-`has(key)` tells you whether a key is present. It is the only way to tell an absent key from a key whose stored value is `null`.
+`has(key)` returns true when the key is present. It is the only way to tell an absent key from a key whose stored value is `null`.
+
+```rnx
+import { Map } from "@std/collections";
+
+let m = new Map<String, Int>();
+m.set("ore", 7);
+println!(m.has("ore"), m.has("coal"));
+```
+
+That prints `true false`.
 
 ## Overwrite and delete
 
 ```rnx
+import { Map } from "@std/collections";
+
 let m = new Map<String, Int>();
 m.set("a", 1);
 m.set("b", 2);
@@ -41,6 +53,8 @@ println!(m.len());
 The lines print `a,b`, `10,2`, and `2`. Overwriting `a` keeps its first position and replaces the value. The count does not change.
 
 ```rnx
+import { Map } from "@std/collections";
+
 let m = new Map<String, Int>();
 m.set("a", 1);
 m.set("b", 2);
@@ -58,6 +72,8 @@ That prints `true 1`, then `false`, then `b`. `delete` returns whether an entry 
 `keys()` and `values()` return fresh arrays in insertion order, aligned index by index. Writing to a returned array does not change the map. `for..in` walks the keys:
 
 ```rnx
+import { Map } from "@std/collections";
+
 let m = new Map<String, Int>();
 m.set("iron", 12);
 m.set("coal", 7);
@@ -68,9 +84,11 @@ for name in m {
 
 The loop prints `iron 12` and then `coal 7`. Each loop calls `iterator()` for a fresh pass, so two loops do not share a cursor.
 
-## A real case
+## Counting occurrences
 
 ```rnx
+import { Map } from "@std/collections";
+
 let counts = new Map<String, Int>();
 let words = ["iron", "coal", "iron"];
 

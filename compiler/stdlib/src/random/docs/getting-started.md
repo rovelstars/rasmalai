@@ -7,13 +7,11 @@ order: 10
 
 # Getting started with @std/random
 
-The module ships inside the compiler. Import what you need:
+`Rng` is a seeded Xoshiro256++ stream: the same seed and the same calls replay the same draws. `CryptoRng` draws from the operating system and has no seed. Reach for `Rng` in tests and simulations, and for `CryptoRng` when nobody may predict the value.
 
-```rnx
-import { Rng } from "@std/random";
-```
+## Seeded streams
 
-## Copy this
+`next()` returns one raw signed 64-bit word and advances the state. `int(min, max)` draws from the inclusive range. Equal seeds give equal streams.
 
 ```rnx
 import { Rng } from "@std/random";
@@ -26,8 +24,16 @@ println!(x == y);
 println!(a.int(1, 10), b.int(1, 10));
 ```
 
-Run it with `rnx run`. The first line is `true`, and the last line prints two equal numbers. Both streams started at seed `7`, and each received the same calls in the same order.
+The first line is `true`, and the last line prints two equal numbers, because both streams started at seed `7` and received the same calls in the same order.
 
-## Where the seeds go
+## OS entropy
 
-Use a fixed seed when you want the same run again, and a value from `CryptoRng.int()` when you want a different sequence each time. The seed is an `Int`, so any integer works.
+`CryptoRng.int()` returns one OS-provided word per call. There is no seed to replay and no state to save.
+
+```rnx
+import { CryptoRng } from "@std/random";
+
+println!(CryptoRng.int() == CryptoRng.int());
+```
+
+That prints `false` in practice: two calls draw two independent words. Use it for keys, tokens, and salts. [Seeded streams](guides/seeded-streams) covers ranges, `bool()`, and why a seeded stream is never a substitute for OS entropy.

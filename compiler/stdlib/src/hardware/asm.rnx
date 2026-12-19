@@ -25,5 +25,15 @@
  * an instruction synchronization barrier (`isb` on AArch64, `lfence`
  * on x86_64), flushing the pipeline so later instructions fetch
  * after it.
+ *
+ * Freestanding only: this example builds for a target whose descriptor
+ * provides the `hardware` capability.
+ * @example
+ * import { Asm } from "@std/hardware/asm";
+ *
+ * fn waitOnce(): Void {
+ *     Asm.pause();
+ *     Asm.memoryBarrier();
+ * }
  */
 pub class Asm {}

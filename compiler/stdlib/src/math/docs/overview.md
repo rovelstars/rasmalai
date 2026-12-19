@@ -7,9 +7,7 @@ order: 0
 
 # @std/math
 
-`@std/math` has two parts. `Math` is a class of static helpers for constants, comparisons, rounding, powers, roots, logarithms, and trigonometry. `Vec2` is a small two-component vector type for positions, offsets, and directions.
-
-Angles are radians. Turn degrees into radians with `value * Math.PI() / 180.0`.
+`@std/math` provides scalar `Float` helpers on `Math` and the `Vec2` type for 2D positions, offsets, and directions. Angles are radians; turn degrees into radians with `value * Math.PI() / 180.0`.
 
 ```rnx
 import { Math, Vec2 } from "@std/math";
@@ -19,7 +17,7 @@ println!(v.length());
 println!(Math.sin(Math.PI() / 2.0));
 ```
 
-The first line prints `5`, the length of the vector. The second prints the sine of a right angle, which is 1.
+The first line prints `5.0`, the length of the vector. The second prints the sine of a right angle, `1.0`.
 
 `Math` declares no `init`, so an instance holds nothing and reaches no method. Call every member as `Math.name(...)`. The runtime-backed functions are `sqrt`, `sin`, `cos`, `tan`, `atan2`, `pow`, `floor`, `ceil`, `round`, and `log`. They follow IEEE-754: a negative argument to `sqrt` or `log` gives NaN, `log(0.0)` gives negative infinity, and `0.0` raised to a negative power gives infinity. Nothing in the class throws.
 

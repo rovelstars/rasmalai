@@ -8,11 +8,7 @@ order: 80
 # Runtime boundary
 
 App code never sees a raw pointer, a surface handle, or a present call. It
-imports the curated surface:
-
-```rnx
-import { App } from "@std/app"
-```
+imports the curated surface (`import { App } from "@std/app"`).
 
 `@std/app` calls Rust through generated bindings. There are no hand-written C
 ABI wrapper libraries. winit owns the operating system event loop and rnx owns
@@ -20,7 +16,7 @@ app semantics, view building, and rendering.
 
 The package declares Rust dependencies and a handful of system libraries:
 
-```rnx
+```text
 dependencies: {
     vello_cpu: { rust: "0.4" },
     winit: { rust: "0.30" },

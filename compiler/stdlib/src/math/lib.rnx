@@ -82,7 +82,7 @@ class Math {
     }
 
     /**
-    * Absolute value.
+    * Returns the absolute value of a Float.
     * @param x input value.
     * @returns x when x is not less than 0.0, otherwise 0.0 - x. -0.0 and NaN
     * are not less than 0.0, so they come back unchanged.
@@ -99,7 +99,7 @@ class Math {
     }
 
     /**
-    * Smaller of two values.
+    * Returns the smaller of two Float values.
     * @param a first candidate.
     * @param b second candidate.
     * @returns a when a < b, otherwise b. Equal values give b, and a NaN in
@@ -117,7 +117,7 @@ class Math {
     }
 
     /**
-    * Larger of two values.
+    * Returns the larger of two Float values.
     * @param a first candidate.
     * @param b second candidate.
     * @returns a when a > b, otherwise b. Equal values give b, and a NaN in
@@ -158,7 +158,7 @@ class Math {
     }
 
     /**
-    * Square root, computed by the runtime math intrinsic.
+    * Returns the square root of a Float, computed by the runtime math intrinsic.
     * @param x value to take the root of.
     * @returns sqrt(x) as a Float. A negative x yields NaN, which IEEE-754
     * requires rather than a thrown error.
@@ -223,7 +223,7 @@ class Math {
         return __rnx_math_atan2(y, x);
     }
     /**
-    * Exponentiation, computed by the runtime math intrinsic.
+    * Returns a Float raised to a power, computed by the runtime math intrinsic.
     * @param base value to raise.
     * @param exp exponent.
     * @returns base raised to exp. pow(0.0, 0.0) is 1.0, a negative base with a
@@ -238,7 +238,7 @@ class Math {
         return __rnx_math_pow(base, exp);
     }
     /**
-    * Largest integer not greater than x.
+    * Returns the largest integer not greater than a Float, as a Float.
     * @param x input value.
     * @returns floor(x) as a Float, so 2.7 gives 2.0 and -2.5 gives -3.0.
     * @example
@@ -250,7 +250,7 @@ class Math {
         return __rnx_math_floor(x);
     }
     /**
-    * Smallest integer not less than x.
+    * Returns the smallest integer not less than a Float, as a Float.
     * @param x input value.
     * @returns ceil(x) as a Float, so 2.1 gives 3.0 and -2.7 gives -2.0.
     * @example
@@ -262,7 +262,7 @@ class Math {
         return __rnx_math_ceil(x);
     }
     /**
-    * Nearest integer, returned as a Float.
+    * Returns the nearest integer to a Float, as a Float.
     * @param x input value.
     * @returns round(x). Ties go away from zero rather than to the nearest even
     * number, so 2.5 gives 3.0, 0.5 gives 1.0, and -2.5 gives -3.0.
@@ -276,7 +276,7 @@ class Math {
         return __rnx_math_round(x);
     }
     /**
-    * Natural logarithm, computed by the runtime math intrinsic.
+    * Returns the natural logarithm of a Float, computed by the runtime math intrinsic.
     * @param x value to take the logarithm of.
     * @returns ln(x). log(1.0) is 0.0 and log(Math.E()) is 1.0. Per IEEE-754,
     * log(0.0) is -Infinity and a negative x gives NaN.

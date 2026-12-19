@@ -1,4 +1,14 @@
 //! Deterministic seeded random streams and OS entropy.
+//!
+//! `Rng` is a seeded Xoshiro256++ stream: the same seed and the same
+//! calls replay the same draws, which makes a randomized test
+//! reproducible after a failure. `CryptoRng.int()` draws one word
+//! from the operating system and has no seed, so use it for keys,
+//! tokens, and salts that nobody may predict.
+//!
+//! Use `Rng.seeded(seed)` in tests, simulations, and procedural
+//! generation. Use `CryptoRng` whenever an attacker must not predict
+//! the value; a seeded stream is never a substitute for OS entropy.
 import {
     fn __rnx_crypto_random_u64(): Int,
     fn __rnx_prng_next(state: Array<Int>): Int,
@@ -13,6 +23,16 @@ class Rng {
     /** Opaque 4-word stream state. */
     let state: Array<Int>;
 
+    /**
+    * Build a stream directly from a seed.
+    * @param seed any integer; equal seeds give equal streams.
+    * @returns the new Rng. `Rng.seeded(seed)` is the same call.
+    * @example
+    * import { Rng } from "@std/random";
+    *
+    * let r = new Rng(7);
+    * println!(r.next() == Rng.seeded(7).next());
+    */
     init(seed: Int) {
         this.state = [0, 0, 0, 0];
         __rnx_prng_seed(this.state, seed);
@@ -49,8 +69,8 @@ class Rng {
 
     /**
     * Draw an integer in [min, max], inclusive on both ends.
-    * @param min lower bound.
-    * @param max upper bound.
+    * @param min lower bound; must not exceed max.
+    * @param max upper bound; must not be below min.
     * @returns deterministic draw from the stream.
     * @example
     * import { Rng } from "@std/random";

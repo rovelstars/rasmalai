@@ -14,7 +14,8 @@
 import io from "@std/io";
 import { Env } from "@std/env";
 
-fn logThreshold(): Int {
+/** Threshold level selected by `RNX_LOG`, from 0 (`off`) to 4 (`debug`). */
+private fn logThreshold(): Int {
     let raw = Env.get("RNX_LOG");
     if raw == "off" {
         return 0;
@@ -31,7 +32,8 @@ fn logThreshold(): Int {
     return 3;
 }
 
-fn logLevelName(level: Int): String {
+/** Uppercase name of a level: `ERROR`, `WARN`, `INFO`, or `DEBUG`. */
+private fn logLevelName(level: Int): String {
     if level == 1 {
         return "ERROR";
     }
@@ -44,7 +46,8 @@ fn logLevelName(level: Int): String {
     return "INFO";
 }
 
-fn logEmit(level: Int, args: Array<Any>) {
+/** Write `args` to stderr at `level` when `level` is at or below the threshold. */
+private fn logEmit(level: Int, args: Array<Any>) {
     if level > logThreshold() {
         return;
     }
@@ -56,26 +59,74 @@ fn logEmit(level: Int, args: Array<Any>) {
     err.close();
 }
 
+/** Write a message at the info level to stderr.
+ *
+ * Visible at the `info` and `debug` thresholds (`RNX_LOG=info` or
+ * `RNX_LOG=debug`); the default threshold is `info`. `log!` and
+ * `info!` share this level. Formatting follows `@std/io`.
+ * @example
+ * import { log } from "@std/log";
+ *
+ * log!("starting");
+ */
 #[Macro]
 export fn log(args: Array<Any>) {
     logEmit(3, args);
 }
 
+/** Write a message at the debug level to stderr.
+ *
+ * Visible only at the `debug` threshold (`RNX_LOG=debug`); the
+ * default `info` threshold hides it and skips formatting. Formatting
+ * follows `@std/io`.
+ * @example
+ * import { debug } from "@std/log";
+ *
+ * debug!("cache size: {}", 12);
+ */
 #[Macro]
 export fn debug(args: Array<Any>) {
     logEmit(4, args);
 }
 
+/** Write a message at the info level to stderr.
+ *
+ * Visible at the `info` and `debug` thresholds (`RNX_LOG=info` or
+ * `RNX_LOG=debug`); the default threshold is `info`. `info!` and
+ * `log!` share this level. Formatting follows `@std/io`.
+ * @example
+ * import { info } from "@std/log";
+ *
+ * info!("starting");
+ */
 #[Macro]
 export fn info(args: Array<Any>) {
     logEmit(3, args);
 }
 
+/** Write a message at the warn level to stderr.
+ *
+ * Visible at the `warn`, `info`, and `debug` thresholds; hidden at
+ * `error` and `off`. Formatting follows `@std/io`.
+ * @example
+ * import { warn } from "@std/log";
+ *
+ * warn!("retrying: {}", 2);
+ */
 #[Macro]
 export fn warn(args: Array<Any>) {
     logEmit(2, args);
 }
 
+/** Write a message at the error level to stderr.
+ *
+ * Visible at every threshold except `off`. Formatting follows
+ * `@std/io`.
+ * @example
+ * import { error } from "@std/log";
+ *
+ * error!("failed: {}", "timeout");
+ */
 #[Macro]
 export fn error(args: Array<Any>) {
     logEmit(1, args);

@@ -30,6 +30,8 @@ Lane reads widen from 32-bit float to `Float`. A value outside the `f32` range b
 `get(lane)` takes a lane index from 0 to 3. Use it when the index comes from a loop or an array.
 
 ```rnx
+import { Vec4f } from "@std/simd";
+
 let v = new Vec4f(1.0, 2.0, 3.0, 4.0);
 let sum = 0.0;
 let i = 0;
@@ -47,6 +49,8 @@ The program prints `true`. An index outside 0 to 3 traps on every backend with `
 The four operators work lane by lane:
 
 ```rnx
+import { Vec4f } from "@std/simd";
+
 let a = new Vec4f(1.0, 2.0, 3.0, 4.0);
 let b = Vec4f.splat(2.0);
 let sum = a + b;
@@ -56,6 +60,8 @@ println!(sum.x() == 3.0, sum.w() == 6.0);
 That prints `true true`. `min`, `max`, and `sqrt` add the rest of the float surface:
 
 ```rnx
+import { Vec4f } from "@std/simd";
+
 let low = new Vec4f(1.0, 5.0, 3.0, 4.0).min(new Vec4f(4.0, 2.0, 6.0, 0.0));
 println!(low.x() == 1.0, low.y() == 2.0, low.z() == 3.0, low.w() == 0.0);
 
@@ -70,6 +76,8 @@ The first line prints four `true` values, and the second prints two. `min` and `
 `==` and `<` do not accept vectors. Extract the lanes you care about and compare those:
 
 ```rnx
+import { Vec4f } from "@std/simd";
+
 let a = new Vec4f(1.0, 2.0, 3.0, 4.0);
 let b = new Vec4f(1.0, 2.0, 0.0, 4.0);
 println!(a.z() == b.z(), a.w() == b.w());

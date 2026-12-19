@@ -7,9 +7,7 @@ order: 20
 
 # Levels and output
 
-A log line is either useful or noise depending on who is reading. During development you want detail; in production you usually want warnings and errors. The threshold is one environment variable, so the same binary can do both without a rebuild.
-
-The levels, from lowest to highest, are `debug`, `info`, `warn`, and `error`. `log!` and `info!` both write at info. `RNX_LOG` selects which macros are visible:
+The levels, lowest to highest, are `debug`, `info` (also `log!`), `warn`, and `error`. `RNX_LOG` selects the threshold, so the same binary can show development detail or only warnings and errors:
 
 | RNX_LOG | Visible macros |
 | --- | --- |
@@ -41,8 +39,8 @@ info!("literal braces: {{}}");
 
 That writes `WARN low disk: 3` and `INFO literal braces: {}`. The same pretty-printer is used for arrays, maps, results, and class instances, with the depth cap and cycle guard described in [Writing output](/docs/@std/io/guides/writing-output).
 
-## Hidden levels skip the work
+## Hidden levels
 
 A level above the threshold returns before the arguments are formatted. A `{}` with no matching argument therefore produces no warning when that level is hidden. When the level is visible, the placeholder stays in the text and a warning goes to stderr, matching `println!`.
 
-One call writes one line, because the writer appends a newline. Keep messages short and put structured values in the arguments rather than building strings by hand.
+One call writes one line; put structured values in the arguments rather than building strings by hand.
