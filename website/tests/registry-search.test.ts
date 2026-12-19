@@ -133,6 +133,10 @@ describe('humanDate', () => {
 		assert.equal(humanDate(NOW - 29 * 86400, NOW), '29 days ago');
 	});
 
+	it('renders no date for a zero timestamp', () => {
+		assert.equal(humanDate(0, NOW), '');
+	});
+
 	it('switches to ordinal dates past 30 days', () => {
 		assert.equal(humanDate(NOW - 30 * 86400, NOW), '16th December 2026');
 		assert.equal(humanDate(1741564800, NOW), '10th March 2025');

@@ -225,6 +225,8 @@ An instruction call resolves through an `#[InferFrom(...)]` context. The argumen
 
 <!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability and the instruction-call catalog, so the standalone checker does not run it -->
 ```rnx
+import { X86Asm, Reg } from "@std/hardware/asm/x86_64";
+
 #[Target(.isX86_64)]
 #[InferFrom(.X86_64)]
 fn cpuid7Ebx(): Int {

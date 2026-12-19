@@ -28,6 +28,7 @@ function ordinal(day: number): string {
 }
 
 export function humanDate(ts: number, nowSec?: number): string {
+	if (!ts || ts <= 0) return '';
 	const now = nowSec ?? Math.floor(Date.now() / 1000);
 	const diff = now - ts;
 	if (diff < 60) return 'just now';

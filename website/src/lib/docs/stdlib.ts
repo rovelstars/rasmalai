@@ -107,7 +107,7 @@ println!(u.href());
 println!(u.hostname(), u.port(), u.pathname());
 let h = new Headers();
 h.set("Content-Type", "text/plain");
-println!(h.get("content-type").unwrap());
+println!(h.get("content-type") ?? "missing");
 println!(statusCode(HttpStatus.NotFound));
 `;
 
@@ -115,8 +115,8 @@ const QUICKSTART_JSON = `import { JSON } from "@std/json";
 
 
 println!(JSON.stringify(JSON.parse("12345")));
-println!(JSON.stringify(JSON.parse("\"hello world\"")));
-let obj = JSON.parseObject("\{\"count\": 41}");
+println!(JSON.stringify(JSON.parse("\\\"hello world\\\"")));
+let obj = JSON.parseObject("\\{\\\"count\\\": 41}");
 println!(obj.get("count"));
 `;
 
@@ -137,9 +137,56 @@ listener.close();
 `;
 
 const QUICKSTART_PRELUDE = `println!("no import needed");
-let found = [1, 2, 3].find((n) => n > 1);
+let found = [1, 2, 3].find((n: Int): Bool => n > 1);
+println!(found ?? -1);
 assert("abc".contains("b"), "prelude");
-println!(found.unwrap(), typeOf(found));
+`;
+
+const QUICKSTART_ASYNC = `import { Promise } from "@std/async";
+
+
+println!(Promise.resolve(41).wait().unwrapOr(0));
+`;
+
+const QUICKSTART_FS = `import fs, { Path } from "@std/fs";
+
+
+let path = Path.join("demo", "hello.txt");
+fs.mkdirAll("demo");
+fs.writeText(path, "hello", .Overwrite);
+println!(fs.readText(path).unwrapOr("missing"));
+`;
+
+const QUICKSTART_SYNC = `import { AtomicInt } from "@std/sync";
+
+
+let counter = AtomicInt.byId(7);
+counter.set(40);
+counter.fetchAdd(2);
+println!(counter.get());
+`;
+
+const QUICKSTART_UI = `import { Page, Text, TextEngine, Tree, View } from "@std/ui"
+
+fn Main(): Int {
+    let tree = new Tree(TextEngine.fixed())
+    tree.beginFrame()
+    let root = View.mount(tree, Page(title: "Today", padding: 20, gap: 12) {
+        Text("3 open")
+        Text("Write the docs")
+    })
+    tree.endFrame()
+    tree.layout(root, 320)
+    println!(tree.snapshot())
+    return 0
+}
+`;
+
+const QUICKSTART_FREESTANDING = `fn Main(): Int {
+    let xs = [40, 2];
+    assert(xs[0] + xs[1] == 42, "total");
+    return 0;
+}
 `;
 
 export const STD_MODULES: StdModuleMeta[] = [
@@ -151,7 +198,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 			'Reach for @std/foundation when building a target prelude or a library that must not pull console or logging runtime code. It declares the language catalog and the Array/String extension methods; the stock prelude re-exports it.',
 		capabilities: ['Int/Float/Bool/String/Array/Map/Set', 'Result/Iterator/Iterable', 'Array/String extensions'],
 		quickstart:
-			'import { Result } from "@std/foundation";\n\nfn Main(): Int {\n    let hit = [1, 2, 3].find((n: Int): Bool => n == 2);\n    return hit ?? -1;\n}\n'
+			'import { Result } from "@std/foundation";\n\nlet hit = [1, 2, 3].find((n: Int): Bool => n == 2);\nprintln!(hit ?? -1);\n'
 	},
 	{
 		name: 'prelude',
@@ -168,7 +215,8 @@ export const STD_MODULES: StdModuleMeta[] = [
 		primaryExport: 'Promise',
 		whenToUse:
 			'Reach for @std/async when a function returns a value later: an async fn returns a Promise, await settles it, and the combinators in this package run several promises together. The stock prelude re-exports the types, so desktop programs need no import.',
-		capabilities: ['Promise', 'PromiseWithResolvers', 'PromiseResult', 'all/allSettled/race combinators']
+		capabilities: ['Promise', 'PromiseWithResolvers', 'PromiseResult', 'all/allSettled/race combinators'],
+		quickstart: QUICKSTART_ASYNC
 	},
 	{
 		name: 'config',
@@ -210,7 +258,8 @@ export const STD_MODULES: StdModuleMeta[] = [
 		primaryExport: 'fs',
 		whenToUse:
 			'Reach for @std/fs when a program persists anything. Bare names are sync and blocking one-shots (readText/writeText/copy/remove) with *Async twins on the process-wide pool; File handles carry a cursor with seek/tell plus advisory locks; Path covers joins and queries; mmap maps files into unsafe memory.',
-		capabilities: ['One-shot read/write plus *Async twins', 'File handles with cursor and locks', 'Path helpers', 'Mmap address mapping']
+		capabilities: ['One-shot read/write plus *Async twins', 'File handles with cursor and locks', 'Path helpers', 'Mmap address mapping'],
+		quickstart: QUICKSTART_FS
 	},
 	{
 		name: 'math',
@@ -260,7 +309,8 @@ export const STD_MODULES: StdModuleMeta[] = [
 		primaryExport: 'AtomicInt',
 		whenToUse:
 			'Reach for @std/sync whenever threads share anything. Every primitive is constructed byId so separate threads open the same cell — the only legal cross-thread sharing path in the language.',
-		capabilities: ['AtomicInt counters', 'Mutex/RwLock guards', 'Channel/Barrier coordination']
+		capabilities: ['AtomicInt counters', 'Mutex/RwLock guards', 'Channel/Barrier coordination'],
+		quickstart: QUICKSTART_SYNC
 	},
 	{
 		name: 'testing',
@@ -344,7 +394,8 @@ export const STD_MODULES: StdModuleMeta[] = [
 		primaryExport: 'Page',
 		whenToUse:
 			'Reach for @std/ui when an app needs a declarative value tree: Page, Stack, Card, Text, Button, and the other constructors return View values that App.launchView mounts. The package is headless, so the same view runs under the native host and under Driver tests.',
-		capabilities: ['View value constructors', 'Layout and focus', 'Controls and text', 'Accessibility projection']
+		capabilities: ['View value constructors', 'Layout and focus', 'Controls and text', 'Accessibility projection'],
+		quickstart: QUICKSTART_UI
 	},
 	{
 		name: 'app',
@@ -362,7 +413,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 			'Reach for @std/webserver when a native program needs to serve HTTP/1.1: HttpRequestParser turns bytes into a core Request, serializeResponse frames a core Response, and Server.listen runs a reactor-task listener with timeouts and keep-alive. ServerOptions.workers runs extra accept loops on their own threads behind SO_REUSEPORT listeners. Routing, middleware, and response helpers stay in third-party packages built on the handler shape fn(Request): Promise<Response>.',
 		capabilities: ['HTTP/1.1 request parser', 'Response serializer and chunked encoder', 'Reactor listener and ServerOptions', 'Throws/rejects become 500'],
 		quickstart:
-			'import { Server } from "@std/webserver";\nimport { Headers, Request, Response } from "@std/web";\n\nasync fn app(req: Request): Promise<Response> {\n    if req.url.pathname() == "/ping" {\n        return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "pong");\n    }\n    return new Response(404, "Not Found", new Headers(), "");\n}\n'
+			'import { Headers, Request, Response } from "@std/web";\n\nasync fn app(req: Request): Promise<Response> {\n    if req.method == "POST" && req.url.pathname() == "/echo" {\n        return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), req.body);\n    }\n    if req.url.pathname() == "/ping" {\n        return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "pong");\n    }\n    return new Response(404, "Not Found", new Headers(), "");\n}\n\nlet ping: Response = await app(new Request("GET", "/ping"));\nprintln!(ping.status, ping.text());\n'
 	},
 	{
 		name: 'regex',
@@ -408,7 +459,8 @@ export const STD_MODULES: StdModuleMeta[] = [
 		primaryExport: 'String',
 		whenToUse:
 			'@std/freestanding is the prelude on x86_64-unknown-none and aarch64-unknown-none. It re-exports the foundation catalog and RnxHost from @std/env, and leaves out the packages that need OS capabilities so a none target includes only what the alloc capability can serve.',
-		capabilities: ['Foundation catalog re-exports', 'RnxHost from @std/env', 'No clock, console, or log packages']
+		capabilities: ['Foundation catalog re-exports', 'RnxHost from @std/env', 'No clock, console, or log packages'],
+		quickstart: QUICKSTART_FREESTANDING
 	}
 ];
 
@@ -432,18 +484,31 @@ export function importSnippet(name: string): string {
 	return `import { ${stdMeta(name).primaryExport} } from "@std/${name}";`;
 }
 
+function stripHostExample(text: string): string {
+	const trimmed = text.trimStart();
+	if (!trimmed.startsWith('host-example')) return text;
+	const nl = trimmed.indexOf('\n');
+	return nl >= 0 ? trimmed.slice(nl + 1).trimStart() : '';
+}
+
 export function firstExample(name: string): string | null {
 	const mod = stdApiModule(name);
 	if (!mod) return null;
 	for (const c of mod.classes) {
 		for (const meth of c.methods) {
 			const ex = meth.docs.tags.find((t) => t.kind === 'example');
-			if (ex) return ex.text;
+			if (ex) {
+				const code = stripHostExample(ex.text);
+				if (code) return code;
+			}
 		}
 	}
 	for (const f of mod.functions) {
 		const ex = f.docs.tags.find((t) => t.kind === 'example');
-		if (ex) return ex.text;
+		if (ex) {
+			const code = stripHostExample(ex.text);
+			if (code) return code;
+		}
 	}
 	return null;
 }

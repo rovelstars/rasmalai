@@ -54,7 +54,21 @@ export async function load({ platform, params, url, setHeaders }) {
 		return { pkg: local.pkg, active: local.doc };
 	}
 	const pkg = await getPackage(env, full);
-	if (!pkg) error(404, 'package not found');
+	if (!pkg) {
+		// A standard module that has not been published to the registry
+		// yet has docs but no package page. Send readers there instead of
+		// a dead end. Temporary redirect: once published, this URL must
+		// start serving the package page again.
+		if (full.startsWith('@std/')) {
+			const { STD_MODULES } = await import('$lib/docs/stdlib');
+			const short = full.slice('@std/'.length);
+			if (STD_MODULES.some((m) => m.name === short)) {
+				redirect(307, `/docs/@std/${short}/overview`);
+			}
+		}
+		setHeaders({ 'Cache-Control': 'public, max-age=600, s-maxage=600' });
+		error(404, 'package not found');
+	}
 	const meta = pkg.versions.find((v) => v.version === want) ?? pkg.versions[0];
 	if (want && meta.version !== want) error(404, 'version not found');
 	const doc = await getVersionDoc(env, pkg.name, meta.version);

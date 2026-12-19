@@ -227,8 +227,7 @@ println!(bytes.length())
 println!(Display.textOf(bytes))
 ```
 
-Images are views. `pngSize` reads the IHDR header, and `Image` fits the decoded
-PNG inside its box:
+Images are views. `Image` fits the decoded PNG inside its box:
 
 ```rnx
 import fs from "@std/fs"

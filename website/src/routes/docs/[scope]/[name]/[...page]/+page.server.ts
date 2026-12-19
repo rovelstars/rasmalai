@@ -24,6 +24,7 @@ const STD_TOPS = [
 	'time',
 	'random',
 	'realm',
+	'hardware',
 	'sync',
 	'env',
 	'process',

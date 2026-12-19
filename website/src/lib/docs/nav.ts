@@ -192,6 +192,7 @@ export const STDLIB = [
 	'time',
 	'random',
 	'realm',
+	'hardware',
 	'sync',
 	'env',
 	'process',

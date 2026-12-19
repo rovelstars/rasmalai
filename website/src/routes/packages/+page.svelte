@@ -19,6 +19,8 @@
 		updatedAt: number;
 		versionCount: number;
 		dependents: number;
+		href: string;
+		synthetic: boolean;
 	};
 
 	let query = $state('');
@@ -98,7 +100,9 @@
 				latest: extra.latest ?? p.latest,
 				updatedAt: extra.updatedAt ?? p.updatedAt,
 				versionCount: extra.versionCount ?? p.versionCount,
-				dependents: extra.dependents ?? p.dependents ?? 0
+				dependents: extra.dependents ?? p.dependents ?? 0,
+				href: `/packages/${p.name}`,
+				synthetic: false
 			};
 		});
 		const known = new Set(registry.map((p) => p.name));
@@ -111,7 +115,12 @@
 			latest: LATEST_REF,
 			updatedAt: 0,
 			versionCount: 1,
-			dependents: 0
+			dependents: 0,
+			// Not published to the registry yet (or the registry is empty
+			// in local dev): the package page would 404 in production, so
+			// link the docs page, which serves every @std module.
+			href: `/docs/@std/${m.name}/overview`,
+			synthetic: true
 		}));
 		return [...std, ...registry];
 	});
@@ -315,7 +324,7 @@
 							<span class="reg-index">{String(i + 1).padStart(2, '0')}</span>
 							<div class="reg-row-main">
 								<div class="reg-row-title">
-									<a href="/packages/{p.name}" class="reg-name">{p.name}</a>
+									<a href={p.href} class="reg-name">{p.name}</a>
 									<span class="reg-version">{p.latest === LATEST_REF ? 'latest' : `v${p.latest}`}</span>
 									<span class="reg-license">{p.license}</span>
 								</div>
@@ -333,7 +342,11 @@
 									<span class="reg-avatar" aria-hidden="true">{avatarInitial(p.author)}</span>
 									<span>{p.author}</span>
 								</span>
-								<span class="reg-date" title={isoDate(p.updatedAt)}>{humanDate(p.updatedAt)}</span>
+								{#if p.synthetic}
+									<span class="reg-date">Standard library</span>
+								{:else}
+									<span class="reg-date" title={isoDate(p.updatedAt)}>{humanDate(p.updatedAt)}</span>
+								{/if}
 							</div>
 						</li>
 					{/each}
