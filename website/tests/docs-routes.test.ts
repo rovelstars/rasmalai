@@ -18,11 +18,11 @@ import { load as twoSegServerLoad } from '../src/routes/docs/[scope]/[name]/+pag
 
 const ROOT = join(import.meta.dirname, '..');
 const ROUTES = join(ROOT, 'src', 'routes');
-const LIB_RS = readFileSync(
-	join(ROOT, '..', 'compiler', 'stdlib', 'src', 'lib.rs'),
-	'utf8'
-);
-const STDLIB = [...LIB_RS.matchAll(/^    "([a-z]+)",$/gm)].map((m) => m[1]);
+// The Rust-side module list is generated from disk (compiler/stdlib/build.rs
+// scans package dirs), so derive the expected tops from disk here too.
+const STDLIB = readdirSync(join(ROOT, '..', 'compiler', 'stdlib', 'src'), { withFileTypes: true })
+	.filter((e) => e.isDirectory() && existsSync(join(ROOT, '..', 'compiler', 'stdlib', 'src', e.name, 'lib.rnx')))
+	.map((e) => e.name);
 
 function collect(dir: string, out: string[] = []): string[] {
 	for (const e of readdirSync(dir, { withFileTypes: true })) {
