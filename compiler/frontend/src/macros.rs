@@ -4827,6 +4827,44 @@ mod target_strip_tests {
     }
 
     #[test]
+    fn infer_from_rewrites_every_implicit_call_in_scope() {
+        let mut m = parse(
+            "#[InferFrom(.X86_64)] fn F(): Int { unsafe { .mov(.Rax, 7); .mov(.Rcx, 0); .cpuid(); return .read(.Rbx); } }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(diags.is_empty(), "{diags:?}");
+        let stmts = block_stmts(fn_decl(&m, "F"));
+        let b = match &stmts[0].node {
+            A::Stmt::UnsafeBlock(b) => b,
+            other => panic!("expected unsafe block, got {other:?}"),
+        };
+        let callees: Vec<(String, String)> = b
+            .stmts
+            .iter()
+            .filter_map(|s| match &s.node {
+                A::Stmt::Expr(e) => match &e.node {
+                    A::Expr::Call { callee, .. } => Some(qualified(&callee.node)),
+                    _ => None,
+                },
+                A::Stmt::Return(Some(e)) => match &e.node {
+                    A::Expr::Call { callee, .. } => Some(qualified(&callee.node)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            callees,
+            vec![
+                ("X86Asm".to_string(), "mov".to_string()),
+                ("X86Asm".to_string(), "mov".to_string()),
+                ("X86Asm".to_string(), "cpuid".to_string()),
+                ("X86Asm".to_string(), "read".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn infer_from_fn_level_rewrites_implicit_call() {
         let mut m = parse(
             "#[InferFrom(.X86_64)] fn F(): Int { .mov(.Rax, 7); return 0; }\n",

@@ -79,6 +79,7 @@ fn examples() -> Vec<(String, String)> {
             for t in tags {
                 if t.get("kind").and_then(|k| k.as_str()) == Some("example")
                     && let Some(code) = t.get("text").and_then(|t| t.as_str())
+                    && !code.trim_start().starts_with("host-example")
                 {
                     out.push((format!("{ctx}/{name}"), code.to_string()));
                 }

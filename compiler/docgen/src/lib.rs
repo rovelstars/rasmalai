@@ -102,7 +102,7 @@ fn collect_stdlib_module(
         e.message = format!("@std/{name}: {}", e.message);
         e
     })?;
-    let doc = std::sync::Arc::new(frontend::doc::collect_module(name, &module, true));
+    let doc = std::sync::Arc::new(frontend::doc::collect_module_non_private(name, &module));
     let mut cache = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(name, (src, std::sync::Arc::clone(&doc)));
     Ok(doc)
@@ -532,6 +532,56 @@ mod tests {
         assert!(path.is_file());
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("hello") || body.contains("fs"));
+    }
+
+    #[test]
+    fn stdlib_docs_exclude_private_helpers() {
+        let (_guard, _dir) = isolate("public-only");
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../stdlib/src");
+        let vendor = crate::scratch::dir("docgen-public-only-vendor");
+        frontend::stdlib_seed::stage_std_checkout_tree(&src, vendor.path())
+            .expect("stage checkout stdlib");
+        unsafe {
+            std::env::set_var(frontend::fetch::LOCAL_VENDOR_ENV, vendor.path());
+        }
+        let bytes = crate::collect_stdlib_module("bytes").expect("bytes docs collect");
+        assert!(
+            !bytes.fns.iter().any(|f| &*f.name == "utf8Len"),
+            "private helper utf8Len leaked into @std/bytes docs"
+        );
+        assert!(
+            bytes.classes.iter().any(|c| &*c.name == "UInt8View"),
+            "export class UInt8View missing from @std/bytes docs"
+        );
+        let config = crate::collect_stdlib_module("config").expect("config docs collect");
+        assert!(
+            !config.classes.iter().any(|c| &*c.name == "ConfigParser"),
+            "private class ConfigParser leaked into @std/config docs"
+        );
+        assert!(
+            config.classes.iter().any(|c| &*c.name == "Config"),
+            "export class Config missing from @std/config docs"
+        );
+        let log = crate::collect_stdlib_module("log").expect("log docs collect");
+        assert!(
+            log.fns.iter().any(|f| &*f.name == "info"),
+            "export fn info missing from @std/log docs"
+        );
+        let web = crate::collect_stdlib_module("web").expect("web docs collect");
+        assert!(
+            !web.fns.iter().any(|f| &*f.name == "lowerKey"),
+            "private helper lowerKey leaked into @std/web docs"
+        );
+        let math = crate::collect_stdlib_module("math").expect("math docs collect");
+        assert!(
+            math.classes.iter().any(|c| &*c.name == "Math"),
+            "importable class Math missing from @std/math docs"
+        );
+        let fs = crate::collect_stdlib_module("fs").expect("fs docs collect");
+        assert!(
+            fs.fns.iter().any(|f| &*f.name == "readText"),
+            "importable fn readText missing from @std/fs docs"
+        );
     }
 
     #[test]

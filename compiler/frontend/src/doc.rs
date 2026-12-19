@@ -115,11 +115,33 @@ fn fn_sig(name: &str, f: &A::FnDecl) -> String {
     out
 }
 
-fn is_pub(access: &A::Access) -> bool {
-    matches!(access, A::Access::Export)
+#[derive(Clone, Copy, PartialEq)]
+enum CollectMode {
+    All,
+    ExportOnly,
+    NonPrivate,
+}
+
+impl CollectMode {
+    fn includes(self, access: &A::Access) -> bool {
+        match self {
+            CollectMode::All => true,
+            CollectMode::ExportOnly => matches!(access, A::Access::Export),
+            CollectMode::NonPrivate => !matches!(access, A::Access::Private),
+        }
+    }
 }
 
 pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> DocModuleDoc {
+    let mode = if include_private { CollectMode::All } else { CollectMode::ExportOnly };
+    collect_module_mode(name, module, mode)
+}
+
+pub fn collect_module_non_private(name: &str, module: &A::Module) -> DocModuleDoc {
+    collect_module_mode(name, module, CollectMode::NonPrivate)
+}
+
+fn collect_module_mode(name: &str, module: &A::Module, mode: CollectMode) -> DocModuleDoc {
     let mut doc = DocModuleDoc {
         name: Arc::from(name),
         path: name.replace('.', "/"),
@@ -131,19 +153,19 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
     for decl in module.decls.iter() {
         match &decl.node {
             A::Decl::Fn(f) => {
-                if f.is_test || (!include_private && !is_pub(&f.access)) {
+                if f.is_test || !mode.includes(&f.access) {
                     continue;
                 }
                 doc.fns.push(DocFn { name: f.name.clone(), sig: fn_sig(&f.name, f), docs: f.docs.clone() });
             }
             A::Decl::Class { access, name, members, docs, .. } => {
-                if !include_private && !is_pub(access) {
+                if !mode.includes(access) {
                     continue;
                 }
-                doc.classes.push(collect_class(name, members, docs, include_private));
+                doc.classes.push(collect_class(name, members, docs, mode));
             }
             A::Decl::Enum { access, name, members, docs, .. } => {
-                if !include_private && !is_pub(access) {
+                if !mode.includes(access) {
                     continue;
                 }
                 let mut variants: Vec<DocVariant> = members
@@ -158,7 +180,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
                 doc.enums.push(DocEnum { name: name.clone(), docs: docs.clone(), variants });
             }
             A::Decl::Const { access, name, ty, docs, .. } => {
-                if !include_private && !is_pub(access) {
+                if !mode.includes(access) {
                     continue;
                 }
                 let ty = ty.as_ref().map(ty_name).unwrap_or_else(|| "Any".to_string());
@@ -173,7 +195,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
             _ => {}
         }
     }
-    if !include_private {
+    if mode != CollectMode::All {
         for specs in &export_lists {
             for spec in *specs {
                 let public: &str = spec.alias.as_deref().unwrap_or(&spec.name);
@@ -207,6 +229,42 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
                                 found = true;
                             }
                         }
+                        A::Decl::Class { name, members, docs, .. } => {
+                            if &**name == &*spec.name
+                                && !doc.classes.iter().any(|d| &*d.name == public)
+                            {
+                                let public_name =
+                                    spec.alias.clone().unwrap_or_else(|| spec.name.clone());
+                                doc.classes.push(collect_class(
+                                    &public_name,
+                                    members,
+                                    docs,
+                                    mode,
+                                ));
+                                found = true;
+                            }
+                        }
+                        A::Decl::Enum { name, members, docs, .. } => {
+                            if &**name == &*spec.name
+                                && !doc.enums.iter().any(|d| &*d.name == public)
+                            {
+                                let mut variants: Vec<DocVariant> = members
+                                    .iter()
+                                    .map(|m| DocVariant {
+                                        name: m.name.clone(),
+                                        payload: m.payload.iter().map(ty_name).collect(),
+                                        docs: m.docs.clone(),
+                                    })
+                                    .collect();
+                                variants.sort_by(|a, b| a.name.cmp(&b.name));
+                                doc.enums.push(DocEnum {
+                                    name: spec.alias.clone().unwrap_or_else(|| spec.name.clone()),
+                                    docs: docs.clone(),
+                                    variants,
+                                });
+                                found = true;
+                            }
+                        }
                         _ => {}
                     }
                     if found {
@@ -225,7 +283,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
         };
         for mem in members {
             if let A::ClassMember::Method(f) = &mem.node {
-                if !include_private && !is_pub(&f.access) {
+                if !mode.includes(&f.access) {
                     continue;
                 }
                 if cls.methods.iter().any(|m| &*m.name == &*f.name) {
@@ -251,7 +309,7 @@ fn collect_class(
     name: &Arc<str>,
     members: &[A::Spanned<A::ClassMember>],
     docs: &Arc<str>,
-    include_private: bool,
+    mode: CollectMode,
 ) -> DocClass {
     let mut fields = Vec::new();
     let mut methods = Vec::new();
@@ -263,7 +321,7 @@ fn collect_class(
                 fields.push(DocField { name: f.name.clone(), ty, docs: f.docs.clone() });
             }
             A::ClassMember::Method(f) => {
-                if !include_private && !is_pub(&f.access) {
+                if !mode.includes(&f.access) {
                     continue;
                 }
                 methods.push(DocMethod { name: f.name.clone(), sig: fn_sig(&f.name, f), docs: f.docs.clone() });
@@ -399,6 +457,18 @@ fn parse_jsdoc(docs: &str) -> JsDoc {
     out
 }
 
+fn example_code(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("host-example") {
+        match trimmed.find('\n') {
+            Some(i) => trimmed[i + 1..].trim_start(),
+            None => "",
+        }
+    } else {
+        text
+    }
+}
+
 fn tag_html(tag: &JsDocTag) -> String {
     match tag.kind.as_str() {
         "param" => format!(
@@ -413,7 +483,10 @@ fn tag_html(tag: &JsDocTag) -> String {
             format!("<dt>Throws</dt><dd>{}</dd>\n", inline_html(&tag.text))
         }
         "example" => {
-            format!("<dt>Example</dt><dd><pre><code>{}</code></pre></dd>\n", esc(&tag.text))
+            format!(
+                "<dt>Example</dt><dd><pre><code>{}</code></pre></dd>\n",
+                esc(example_code(&tag.text))
+            )
         }
         _ => format!(
             "<dt>@{} {}</dt><dd>{}</dd>\n",
@@ -656,7 +729,7 @@ pub fn render_hover_markdown(signature: &str, docs: &str) -> String {
     }
     for tag in examples {
         out.push_str("\n**Example**\n\n```rasmalai\n");
-        out.push_str(tag.text.trim());
+        out.push_str(example_code(&tag.text).trim());
         out.push_str("\n```\n");
     }
     for tag in other {
@@ -945,6 +1018,41 @@ mod tests {
     }
 
     #[test]
+    fn export_list_surfaces_reexported_private_classes_and_enums() {
+        let src = "/** A widget. */\nprivate class Widget {\n    /** Makes a widget. */\n    export fn make(): Int { return 1; }\n    fn helper(): Int { return 0; }\n}\n/** Hidden widget. */\nprivate class InternalWidget {}\n/** A colour. */\nenum Colour {\n    Red,\n    Blue\n}\nexport {\n    Widget as Gadget,\n    Colour\n}\n";
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let doc = collect_module("probe", &module, false);
+        let class_names: Vec<&str> = doc.classes.iter().map(|c| &*c.name).collect();
+        assert_eq!(class_names, vec!["Gadget"]);
+        assert_eq!(&*doc.classes[0].docs, "A widget.");
+        let method_names: Vec<&str> =
+            doc.classes[0].methods.iter().map(|m| &*m.name).collect();
+        assert_eq!(method_names, vec!["make"]);
+        let enum_names: Vec<&str> = doc.enums.iter().map(|e| &*e.name).collect();
+        assert_eq!(enum_names, vec!["Colour"]);
+        let variants: Vec<&str> = doc.enums[0].variants.iter().map(|v| &*v.name).collect();
+        assert_eq!(variants, vec!["Blue", "Red"]);
+    }
+
+    #[test]
+    fn non_private_collection_keeps_internal_and_export_but_drops_private() {
+        let src = "private fn helper(): Int { return 0; }\nfn internal_fn(): Int { return 1; }\nexport fn public_fn(): Int { return 2; }\nprivate class Hidden {}\nclass Open {\n    fn internal_method(): Int { return 1; }\n    private fn secret_method(): Int { return 0; }\n    export fn public_method(): Int { return 2; }\n}\nprivate enum Secret {\n    A\n}\nconst LEVEL: Int = 1\nprivate const CODE: Int = 2\nexport {\n    Secret as Shown\n}\n";
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let doc = collect_module_non_private("probe", &module);
+        let fn_names: Vec<&str> = doc.fns.iter().map(|f| &*f.name).collect();
+        assert_eq!(fn_names, vec!["internal_fn", "public_fn"]);
+        let class_names: Vec<&str> = doc.classes.iter().map(|c| &*c.name).collect();
+        assert_eq!(class_names, vec!["Open"]);
+        let method_names: Vec<&str> =
+            doc.classes[0].methods.iter().map(|m| &*m.name).collect();
+        assert_eq!(method_names, vec!["internal_method", "public_method"]);
+        let const_names: Vec<&str> = doc.consts.iter().map(|c| &*c.name).collect();
+        assert_eq!(const_names, vec!["LEVEL"]);
+        let enum_names: Vec<&str> = doc.enums.iter().map(|e| &*e.name).collect();
+        assert_eq!(enum_names, vec!["Shown"]);
+    }
+
+    #[test]
     fn plain_docs_render_without_tag_list() {
         let html = docs_html("Adds two numbers together.");
         assert!(html.contains("Adds two numbers together."));
@@ -964,6 +1072,13 @@ mod tests {
     fn example_tag_renders_verbatim_and_escapes_html() {
         let html = docs_html("Usage.\n@example\nquote(1.0, 2, <3)");
         assert!(html.contains("<pre><code>quote(1.0, 2, &lt;3)</code></pre>"));
+    }
+
+    #[test]
+    fn host_example_marker_line_is_stripped_from_rendering() {
+        let html = docs_html("Usage.\n@example\nhost-example: freestanding target only\nquote(1.0)");
+        assert!(html.contains("<pre><code>quote(1.0)</code></pre>"));
+        assert!(!html.contains("host-example"));
     }
 
     #[test]
