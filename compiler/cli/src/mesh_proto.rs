@@ -20,21 +20,44 @@ pub fn chunk_digests(data: &[u8]) -> Vec<String> {
         .collect()
 }
 
+pub fn local_host_triple() -> String {
+    linker::host_triple().0
+}
+
+// Toolchain identity for one target triple: compiler version, LLVM
+// version, and the digest of the installed sysroot pack for that target
+// ("nopack" when absent). Host-independent by design: any worker whose
+// digest matches the coordinator's for the action's target can build
+// the action, whatever the worker's own arch/OS is.
+pub fn toolchain_digest_for(target_triple: &str) -> String {
+    let pack = sysroot::store::Store::default_store()
+        .current_digest(target_triple)
+        .unwrap_or_else(|| "nopack".to_string());
+    let parts: Vec<&[u8]> = vec![
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        llvm::LLVM_VERSION.as_bytes(),
+        target_triple.as_bytes(),
+        pack.as_bytes(),
+    ];
+    frontend::cache::fingerprint_hex(&parts)
+}
+
 pub fn local_toolchain_digest() -> String {
-    let host = linker::host_triple().0;
-    let parts = frontend::cache::toolchain_parts(
-        false,
-        1,
-        None,
-        &host,
-        false,
-        env!("CARGO_PKG_VERSION"),
-        crate::runtime_archive_hash(),
-        llvm::LLVM_VERSION,
-    );
-    let owned: Vec<Vec<u8>> = parts.into_iter().collect();
-    let refs: Vec<&[u8]> = owned.iter().map(|b| b.as_slice()).collect();
-    frontend::cache::fingerprint_hex(&refs)
+    toolchain_digest_for(&local_host_triple())
+}
+
+// Triples this machine can build for: installed sysroot packs plus the
+// host triple (builtin runtime).
+pub fn local_target_triples() -> Vec<String> {
+    let store = sysroot::store::Store::default_store();
+    let mut out: Vec<String> = store.list().iter().map(|i| i.triple.clone()).collect();
+    let host = local_host_triple();
+    if !out.contains(&host) {
+        out.push(host);
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +70,7 @@ pub struct FileInput {
 pub struct Action {
     pub id: u64,
     pub toolchain_digest: String,
+    pub target_triple: String,
     pub manifest: String,
     pub entry_rel: String,
     pub vendor_rel: Option<String>,
@@ -183,6 +207,10 @@ pub struct Beacon {
     pub ram_free_mb: u64,
     pub cache_bytes: u64,
     pub cache_chunks: u64,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
     pub storage: String,
     pub ts_ms: u64,
     pub hmac: Option<String>,
