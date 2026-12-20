@@ -369,7 +369,11 @@ pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
             return if ready_work_pending_for(owner, any_waiter) { 1 } else { 0 };
         }
         if !super::reactor::reactor_thread_active() {
-            let wait = wake_at.map(|at| at.saturating_duration_since(Instant::now()));
+            let wait = Some(
+                wake_at
+                    .map(|at| at.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_millis(100)),
+            );
             INLINE_WAITER_COUNT.fetch_add(1, Ordering::SeqCst);
             drop(generation);
             let polled = super::reactor::poll_inline(wait);
@@ -404,7 +408,13 @@ pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
                     ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
                     return 1;
                 }
-                generation = WAKE_TABLE[slot].cv.wait(generation).unwrap_or_else(|e| e.into_inner());
+                // Bounded wait: a lost poke must not park this thread
+                // forever; the loop rechecks ready work every 100ms.
+                let (guard, _) = WAKE_TABLE[slot]
+                    .cv
+                    .wait_timeout(generation, Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner());
+                generation = guard;
                 ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
                 WAKE_PENDING[slot].store(false, Ordering::SeqCst);
             }
