@@ -363,6 +363,7 @@ impl<'a> EscapeCtx<'a> {
             | Instr::ArrayLen { .. }
             | Instr::ArrayGet { .. }
             | Instr::ObjNew { .. }
+            | Instr::ObjNewArena { .. }
             | Instr::StackAlloc { .. }
             | Instr::EnumPayload { .. }
             | Instr::EnumTag { .. }
@@ -511,6 +512,7 @@ impl<'a> EscapeCtx<'a> {
             | Instr::ArrayGet { .. }
             | Instr::PtrLoad { .. }
             | Instr::ObjNew { .. }
+            | Instr::ObjNewArena { .. }
             | Instr::StackAlloc { .. }
             | Instr::EnumPayload { .. }
             | Instr::EnumTag { .. }
@@ -565,6 +567,9 @@ pub fn compute_escape_states(module: &Module, func: &Function) -> Vec<Option<Esc
                     EscapeState::NoEscape
                 };
                 vec_insert(&mut states_vec, *dst, state);
+            }
+            if let Instr::ObjNewArena { dst, .. } = ins {
+                vec_insert(&mut states_vec, *dst, EscapeState::Escapes);
             }
         }
     }

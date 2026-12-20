@@ -233,11 +233,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             lit: Lit::Str(std::sync::Arc::from("dead object".to_string())),
         });
         self.emit_run_defers(0);
-        self.set_term(crate::instr::Terminator::Throw {
-            span,
-            src: msg,
-            catch: None,
-        });
+        self.set_throw_term(span, msg, None);
         self.set_current(merge);
         Ok((shared, ret_simple))
     }
@@ -2305,11 +2301,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 });
                 self.set_current(prop);
                 self.emit_run_defers(0);
-                self.set_term(Terminator::Throw {
-                    span,
-                    src: bind,
-                    catch: None,
-                });
+                self.set_throw_term(span, bind, None);
                 self.set_current(next);
             } else {
                 if !self.allows_uncaught_throw() {
@@ -2346,11 +2338,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 });
                 self.set_current(trap);
                 self.emit_run_defers(0);
-                self.set_term(Terminator::Throw {
-                    span,
-                    src: bind,
-                    catch: None,
-                });
+                self.set_throw_term(span, bind, None);
                 self.set_current(merge);
             }
         } else {
@@ -2717,11 +2705,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     .iter()
                     .rev()
                     .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
-                self.set_term(Terminator::Throw {
-                    span,
-                    src: msg,
-                    catch,
-                });
+                self.set_throw_term(span, msg, catch);
                 self.set_current(cont);
                 let dst = self.local(LirType::Null);
                 self.emit(Instr::Const {

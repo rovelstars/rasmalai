@@ -302,6 +302,20 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if &**n == "__rnx_arena_generation" => {
+                        let fid = *self.bytes_fns.get("rnx_arena_generation").ok_or_else(|| {
+                            "cranelift subset: missing runtime `rnx_arena_generation`".to_string()
+                        })?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv0 = self.val(b, args[0]);
+                        let inst = b.ins().call(callee, &[argv0]);
+                        let r = b.inst_results(inst)[0];
+                        let wide = b.ins().uextend(types::I64, r);
+                        if let Some(d) = dst {
+                            self.set(b, *d, wide)?;
+                        }
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_arena_") => {
                         if &**n == "__rnx_arena_install_global" {
                             let set_fid = *self.bytes_fns.get("rnx_set_allocator").ok_or_else(|| {
@@ -1715,6 +1729,15 @@ impl<M: Module> FnLower<'_, M> {
                     }
                     CallTarget::Builtin(n) if &**n == "__rnx_clock_mono" => {
                         let callee = self.module.declare_func_in_func(self.clock_mono, &mut b.func);
+                        let inst = b.ins().call(callee, &[]);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_clock_wall_ms" => {
+                        let callee = self.module.declare_func_in_func(self.clock_wall, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {

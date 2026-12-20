@@ -412,6 +412,7 @@ pub fn instr_dst(ins: &Instr) -> Option<Local> {
         | Instr::GetField { dst, .. }
         | Instr::GetFieldByName { dst, .. }
         | Instr::ObjNew { dst, .. }
+        | Instr::ObjNewArena { dst, .. }
         | Instr::StackAlloc { dst, .. }
         | Instr::ClosureNew { dst, .. }
         | Instr::GenRefOf { dst, .. }
@@ -901,6 +902,7 @@ pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
         | Instr::Release { obj: src, .. }
         | Instr::ReleaseAs { obj: src, .. }
         | Instr::ThreadJoin { handle: src, .. } => out.push(*src),
+        Instr::ObjNewArena { arena, .. } => out.push(*arena),
         Instr::PoolInit { id, workers, .. } => {
             out.push(*id);
             out.push(*workers);
@@ -2436,6 +2438,19 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
         } => Instr::ObjNew {
             span: *span,
             dst: r(*dst),
+            class: *class,
+            instance_size: *instance_size,
+        },
+        Instr::ObjNewArena {
+            span,
+            dst,
+            arena,
+            class,
+            instance_size,
+        } => Instr::ObjNewArena {
+            span: *span,
+            dst: r(*dst),
+            arena: r(*arena),
             class: *class,
             instance_size: *instance_size,
         },

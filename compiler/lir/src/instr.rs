@@ -483,6 +483,13 @@ pub enum Instr {
         class: usize,
         instance_size: usize,
     },
+    ObjNewArena {
+        span: Span,
+        dst: Local,
+        arena: Local,
+        class: usize,
+        instance_size: usize,
+    },
     StackAlloc {
         span: Span,
         dst: Local,
@@ -1316,6 +1323,7 @@ impl Instr {
             | Instr::ArrayGet { span, .. }
             | Instr::ArraySet { span, .. }
             | Instr::ObjNew { span, .. }
+            | Instr::ObjNewArena { span, .. }
             | Instr::StackAlloc { span, .. }
             | Instr::EnumNew { span, .. }
             | Instr::EnumPayload { span, .. }

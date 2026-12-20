@@ -296,12 +296,29 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let obj = self.local(LirType::Obj(self.module.classes[ci].name.clone().into()));
-        self.emit(Instr::ObjNew {
-            span,
-            dst: obj,
-            class: ci,
-            instance_size: instance_size(self.module.classes[ci].fields.len()),
+        let arena_handle = self.arena_stack.last().map(|ctx| {
+            (ctx.handle, obj, ci)
         });
+        if let Some((handle, _, _)) = arena_handle {
+            if let Some(ctx) = self.arena_stack.last_mut() {
+                ctx.locals.insert(obj);
+                ctx.classes.insert(ci);
+            }
+            self.emit(Instr::ObjNewArena {
+                span,
+                dst: obj,
+                arena: handle,
+                class: ci,
+                instance_size: instance_size(self.module.classes[ci].fields.len()),
+            });
+        } else {
+            self.emit(Instr::ObjNew {
+                span,
+                dst: obj,
+                class: ci,
+                instance_size: instance_size(self.module.classes[ci].fields.len()),
+            });
+        }
         let cname = self.module.classes[ci].name.clone();
         let save_self = self.self_local;
         self.self_local = Some(obj);
@@ -1813,11 +1830,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     .iter()
                     .rev()
                     .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
-                self.set_term(Terminator::Throw {
-                    span,
-                    src: msg,
-                    catch,
-                });
+                self.set_throw_term(span, msg, catch);
                 self.set_current(cont);
                 let inner_ty = self.payload_type(obj, None, &payload_ty);
                 let dst = self.local(inner_ty.clone());

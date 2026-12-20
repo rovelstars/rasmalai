@@ -209,6 +209,7 @@ fn lower_expanded_impl<'x>(
         .unwrap_or_else(|e| e.into_inner())
         .finish();
     l.synthesize_dtors();
+    l.resolve_arena_dtors();
     stage_trace(&mut step, "lir dtors");
     if let Some(d) = l.diags.into_iter().next() {
         return Err(d);
@@ -910,12 +911,30 @@ struct LoopCtx {
     break_bb: BlockId,
     cont_bb: BlockId,
     defer_depth: usize,
+    arena_depth: usize,
 }
 
 struct CatchCtx {
     catch_bb: Option<BlockId>,
     err_local: Local,
     defer_depth: usize,
+    arena_depth: usize,
+    arena_seq_mark: usize,
+}
+
+struct ArenaCtx {
+    handle: Local,
+    obj: Local,
+    classes: std::collections::BTreeSet<usize>,
+    locals: std::collections::BTreeSet<Local>,
+    seq: usize,
+}
+
+struct ArenaDone {
+    handle: Local,
+    obj: Local,
+    classes: std::collections::BTreeSet<usize>,
+    seq: usize,
 }
 
 struct Builder<'a, 'ast> {
@@ -959,6 +978,9 @@ struct Builder<'a, 'ast> {
     implicit_super: Option<usize>,
     loop_stack: Vec<LoopCtx>,
     catch_stack: Vec<CatchCtx>,
+    arena_stack: Vec<ArenaCtx>,
+    arena_done: Vec<ArenaDone>,
+    arena_seq_next: usize,
     fallthrough: Option<(Vec<BlockId>, usize)>,
     defer_count: usize,
     unsafe_depth: usize,
@@ -2108,7 +2130,9 @@ impl<'x> Lower<'x> {
                                 work.push(*func);
                             }
                         }
-                        Instr::ObjNew { class, .. } | Instr::StackAlloc { class, .. } => {
+                        Instr::ObjNew { class, .. }
+                        | Instr::ObjNewArena { class, .. }
+                        | Instr::StackAlloc { class, .. } => {
                             if *class < module.classes.len() {
                                 push_class(
                                     module,
@@ -2301,6 +2325,47 @@ impl<'x> Lower<'x> {
             return vec![true; n];
         }
         marked
+    }
+
+    fn resolve_arena_dtors(&mut self) {
+        fn rewrite(instrs: &mut [Instr], classes: &[ClassDesc]) {
+            for ins in instrs.iter_mut() {
+                match ins {
+                    Instr::Call(call) => {
+                        let target = match &call.target {
+                            CallTarget::Builtin(name) => Some(name.clone()),
+                            _ => None,
+                        };
+                        if let Some(name) = target {
+                            if let Some(rest) = name.strip_prefix("__rnx_arena_dtor:") {
+                                if let Ok(ci) = rest.parse::<usize>() {
+                                    match classes.get(ci).and_then(|c| c.dtor) {
+                                        Some(id) => call.target = CallTarget::Fn(id),
+                                        None => {
+                                            let arg = call.args.first().copied().unwrap_or(0);
+                                            let span = call.span;
+                                            *ins = Instr::Copy { span, dst: arg, src: arg };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Instr::Defer { body, .. } => {
+                        let body = std::sync::Arc::make_mut(body);
+                        rewrite(body, classes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let classes = std::mem::take(&mut self.out.classes);
+        for f in &mut self.out.functions {
+            for b in &mut f.blocks {
+                rewrite(&mut b.instrs, &classes);
+            }
+        }
+        self.out.classes = classes;
     }
 
     fn synthesize_dtors(&mut self) {

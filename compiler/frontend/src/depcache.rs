@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PRODUCT_FILE: &str = "product.bin";
 const MAGIC: &[u8; 8] = b"RNXDEP01";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_ENTRIES: usize = 1 << 20;
 const MAX_BLOB: usize = 256 << 20;
 const MAP_CAP: usize = 1 << 16;

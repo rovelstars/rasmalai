@@ -49,6 +49,7 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
         .unwrap_or_else(|e| e.into_inner())
         .finish();
     l.synthesize_dtors();
+    l.resolve_arena_dtors();
     if let Some(d) = l.diags.into_iter().next() {
         return Err(d);
     }

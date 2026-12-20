@@ -85,6 +85,7 @@ struct RtIds {
     thread_spawn: FuncId,
     thread_join: FuncId,
     clock_mono: FuncId,
+    clock_wall: FuncId,
     dev_tick: FuncId,
     crypto_random: FuncId,
     prng_seed: FuncId,
@@ -845,6 +846,7 @@ fn prebuilt_import_eligible(f: &LirFunction) -> bool {
             if matches!(
                 ins,
                 Instr::ObjNew { .. }
+                    | Instr::ObjNewArena { .. }
                     | Instr::StackAlloc { .. }
                     | Instr::EnumNew { .. }
                     | Instr::ReleaseAs { .. }

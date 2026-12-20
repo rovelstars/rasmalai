@@ -202,6 +202,18 @@ impl Jit {
         builder.symbol("rnx_thread_spawn", runtime::native::rnx_thread_spawn as *const u8);
         builder.symbol("rnx_thread_join", runtime::native::rnx_thread_join as *const u8);
         builder.symbol("rnx_clock_monotonic_nanos", runtime::native::rnx_clock_monotonic_nanos as *const u8);
+        builder.symbol("rnx_clock_wall_ms", runtime::native::rnx_clock_wall_ms as *const u8);
+        builder.symbol("rnx_arena_generation", runtime::native::rnx_arena_generation as *const u8);
+        builder.symbol("rnx_arena_track", runtime::native::rnx_arena_track as *const u8);
+        builder.symbol("rnx_arena_pop_tracked", runtime::native::rnx_arena_pop_tracked as *const u8);
+        builder.symbol("rnx_arena_new", runtime::native::rnx_arena_new as *const u8);
+        builder.symbol("rnx_arena_alloc", runtime::native::rnx_arena_alloc as *const u8);
+        builder.symbol("rnx_arena_reset", runtime::native::rnx_arena_reset as *const u8);
+        builder.symbol("rnx_arena_destroy", runtime::native::rnx_arena_destroy as *const u8);
+        builder.symbol("rnx_arena_global_reset", runtime::native::rnx_arena_global_reset as *const u8);
+        builder.symbol("rnx_arena_alloc_fn", runtime::native::rnx_arena_alloc_fn as *const u8);
+        builder.symbol("rnx_arena_free_fn", runtime::native::rnx_arena_free_fn as *const u8);
+        builder.symbol("rnx_set_allocator", runtime::native::rnx_set_allocator as *const u8);
         builder.symbol("rnx_dev_tick", runtime::native::rnx_dev_tick as *const u8);
         builder.symbol("rnx_sleep_nanos", runtime::native::rnx_sleep_nanos as *const u8);
         builder.symbol("rnx_crypto_random_u64", runtime::native::rnx_crypto_random_u64 as *const u8);
@@ -912,6 +924,11 @@ impl Jit {
         let clock_mono = module
             .declare_function("rnx_clock_monotonic_nanos", Linkage::Import, &clock_mono_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_clock_monotonic_nanos: {e}")))?;
+        let mut clock_wall_sig = Signature::new(host_call_conv());
+        clock_wall_sig.returns.push(AbiParam::new(types::I64));
+        let clock_wall = module
+            .declare_function("rnx_clock_wall_ms", Linkage::Import, &clock_wall_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_clock_wall_ms: {e}")))?;
         let mut dev_tick_sig = Signature::new(host_call_conv());
         dev_tick_sig.returns.push(AbiParam::new(types::I64));
         let dev_tick = module
@@ -1043,6 +1060,12 @@ impl Jit {
             crypto6_sig.params.push(AbiParam::new(types::I64));
         }
         crypto6_sig.returns.push(AbiParam::new(types::I64));
+        let mut arena_gen_sig = Signature::new(host_call_conv());
+        arena_gen_sig.params.push(AbiParam::new(types::I64));
+        arena_gen_sig.returns.push(AbiParam::new(types::I32));
+        let mut arena_track_sig = Signature::new(host_call_conv());
+        arena_track_sig.params.push(AbiParam::new(types::I64));
+        arena_track_sig.params.push(AbiParam::new(types::I64));
         for (name, sig) in [
             ("rnx_crypto_aes_gcm_encrypt", &crypto5_sig),
             ("rnx_crypto_aes_gcm_decrypt", &crypto6_sig),
@@ -1166,6 +1189,9 @@ impl Jit {
             ("rnx_arena_new", &str1_sig),
             ("rnx_arena_alloc", &str3_sig),
             ("rnx_arena_reset", &file_close_sig),
+            ("rnx_arena_generation", &arena_gen_sig),
+            ("rnx_arena_track", &arena_track_sig),
+            ("rnx_arena_pop_tracked", &str1_sig),
             ("rnx_arena_destroy", &file_close_sig),
             ("rnx_arena_global_reset", &io_warn_missing_arg_sig),
             ("rnx_set_allocator", &void2_sig),
@@ -1962,6 +1988,7 @@ impl Jit {
             thread_spawn,
             thread_join,
             clock_mono,
+            clock_wall,
             dev_tick,
             crypto_random,
             prng_seed,
@@ -2419,6 +2446,12 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                         _ => return Err(bad("bad class alloc")),
                     }
                 }
+                Instr::ObjNewArena { class, instance_size: size, .. } => {
+                    match lir.classes.get(*class) {
+                        Some(c) if *size == instance_size(c.fields.len()) => {}
+                        _ => return Err(bad("bad class alloc")),
+                    }
+                }
                 Instr::StackAlloc { class, instance_size: size, .. } => {
                     match lir.classes.get(*class) {
                         Some(c) if *size == instance_size(c.fields.len()) => {}
@@ -2576,6 +2609,7 @@ fn collect_static_texts(lir: &LirModule) -> BTreeSet<String> {
     texts.insert("len of null".to_string());
     texts.insert("field of null".to_string());
     texts.insert("field-set on null".to_string());
+    texts.insert("arena allocation failed".to_string());
     for f in &lir.functions {
         for b in &f.blocks {
             lir::instr::walk_instrs(&b.instrs, &mut |ins| {
@@ -2830,6 +2864,7 @@ pub(super) fn lower_fn<M: Module>(
         thread_spawn: rt.thread_spawn,
         thread_join: rt.thread_join,
         clock_mono: rt.clock_mono,
+        clock_wall: rt.clock_wall,
         dev_tick: rt.dev_tick,
         crypto_random: rt.crypto_random,
         prng_seed: rt.prng_seed,

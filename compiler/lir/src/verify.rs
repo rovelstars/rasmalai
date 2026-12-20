@@ -185,6 +185,24 @@ fn check_instr(
                 }
             }
         }
+        Instr::ObjNewArena {
+            dst,
+            arena,
+            class,
+            instance_size: size,
+            ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *arena, "", fname, diags);
+            match module.classes.get(*class) {
+                None => diags.push(Diagnostic::new(Code::E108, "class id out of range")),
+                Some(c) => {
+                    if *size != instance_size(c.fields.len()) {
+                        diags.push(Diagnostic::new(Code::E108, "instance size mismatch"));
+                    }
+                }
+            }
+        }
         Instr::StackAlloc {
             dst,
             class,

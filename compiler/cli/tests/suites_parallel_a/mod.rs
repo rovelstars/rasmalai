@@ -3,6 +3,7 @@ mod add_registry;
 mod advisory_feed;
 mod any_boxed;
 mod any_closure_call;
+mod arena_block_e2e;
 mod arc_cleanup;
 mod arc_opt;
 mod array_abi;

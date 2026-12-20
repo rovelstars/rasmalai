@@ -480,6 +480,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_clock_monotonic_nanos as *const () as usize,
             ),
             (
+                "rnx_clock_wall_ms",
+                runtime::native::rnx_clock_wall_ms as *const () as usize,
+            ),
+            (
                 "rnx_dev_tick",
                 runtime::native::rnx_dev_tick as *const () as usize,
             ),
@@ -650,6 +654,18 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_arena_reset",
                 runtime::native::rnx_arena_reset as *const () as usize,
+            ),
+            (
+                "rnx_arena_generation",
+                runtime::native::rnx_arena_generation as *const () as usize,
+            ),
+            (
+                "rnx_arena_track",
+                runtime::native::rnx_arena_track as *const () as usize,
+            ),
+            (
+                "rnx_arena_pop_tracked",
+                runtime::native::rnx_arena_pop_tracked as *const () as usize,
             ),
             (
                 "rnx_arena_destroy",

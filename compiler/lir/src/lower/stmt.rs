@@ -145,6 +145,299 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
     }
 
+    pub(super) fn emit_arena_exit(
+        &mut self,
+        handle: Local,
+        obj: Local,
+        classes: &std::collections::BTreeSet<usize>,
+        span: Span,
+    ) {
+        let _ = obj;
+        if classes.is_empty() {
+            return;
+        }
+        let header = self.new_block();
+        let body_bb = self.new_block();
+        let done_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(Terminator::Br(header));
+        self.set_current(header);
+        let ptr = self.local(LirType::I64);
+        let zero = self.local(LirType::I64);
+        let one = self.local(LirType::I64);
+        let four = self.local(LirType::I64);
+        let eight = self.local(LirType::I64);
+        let maxv = self.local(LirType::I64);
+        for (dst, v) in [(zero, 0i64), (one, 1), (four, 4), (eight, 8), (maxv, 4294967295)] {
+            self.emit(Instr::Const {
+                span,
+                dst,
+                lit: Lit::Int(v),
+            });
+        }
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![ptr],
+            err: None,
+            target: CallTarget::Builtin("__rnx_arena_pop_tracked".into()),
+            args: vec![handle],
+        })));
+        let notnull = self.local(LirType::Bool);
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::NotEq,
+            kind: NumKind::Int,
+            dst: notnull,
+            lhs: ptr,
+            rhs: zero,
+        });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond: notnull,
+            then_bb: body_bb,
+            else_bb: done_bb,
+        });
+        self.set_current(body_bb);
+        let cw_ptr = self.local(LirType::I64);
+        self.emit(Instr::Arith {
+            span,
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst: cw_ptr,
+            lhs: ptr,
+            rhs: eight,
+        });
+        let cw = self.local(LirType::I64);
+        self.emit(Instr::PtrLoad {
+            span,
+            dst: cw,
+            ptr: cw_ptr,
+            volatile: false,
+        });
+        let idx = self.local(LirType::I64);
+        self.emit(Instr::Arith {
+            span,
+            op: ArithOp::Sub,
+            kind: NumKind::Int,
+            dst: idx,
+            lhs: cw,
+            rhs: one,
+        });
+        let mut cases: Vec<(usize, BlockId)> = Vec::new();
+        let mut pats: Vec<(SwitchPat, BlockId)> = Vec::new();
+        for ci in classes.iter().copied() {
+            let case_bb = self.new_block();
+            cases.push((ci, case_bb));
+            pats.push((SwitchPat::Int(ci as i64), case_bb));
+        }
+        self.set_term(Terminator::Switch {
+            span,
+            scrut: idx,
+            cases: pats,
+            default: join_bb,
+        });
+        for (ci, case_bb) in cases {
+            self.set_current(case_bb);
+            self.emit(Instr::Call(Box::new(CallData {
+                span,
+                dsts: vec![],
+                err: None,
+                target: CallTarget::Builtin(format!("__rnx_arena_dtor:{ci}").into()),
+                args: vec![ptr],
+            })));
+            let gen_ptr = self.local(LirType::I64);
+            self.emit(Instr::Arith {
+                span,
+                op: ArithOp::Add,
+                kind: NumKind::Int,
+                dst: gen_ptr,
+                lhs: ptr,
+                rhs: four,
+            });
+            self.emit(Instr::PtrStore {
+                span,
+                ptr: gen_ptr,
+                val: maxv,
+                volatile: false,
+            });
+            self.set_term(Terminator::Br(join_bb));
+        }
+        self.set_current(join_bb);
+        self.set_term(Terminator::Br(header));
+        self.set_current(done_bb);
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![],
+            err: None,
+            target: CallTarget::Builtin("__rnx_arena_reset".into()),
+            args: vec![handle],
+        })));
+    }
+
+    pub(super) fn emit_arena_exits_down_to(&mut self, depth: usize, span: Span) {
+        let pending: Vec<(Local, Local, std::collections::BTreeSet<usize>)> = self
+            .arena_stack
+            .iter()
+            .skip(depth)
+            .rev()
+            .map(|c| (c.handle, c.obj, c.classes.clone()))
+            .collect();
+        for (handle, obj, classes) in pending {
+            self.emit_arena_exit(handle, obj, &classes, span);
+        }
+    }
+
+    pub(super) fn set_throw_term(
+        &mut self,
+        span: Span,
+        src: Local,
+        catch: Option<(BlockId, Local, usize)>,
+    ) {
+        if catch.is_none() {
+            self.emit_arena_exits_down_to(0, span);
+        }
+        self.set_term(Terminator::Throw { span, src, catch });
+    }
+
+    fn arena_escape_check(&mut self, ctx: &ArenaCtx, span: Span) -> Result<(), Diagnostic> {
+        let mut expanded: std::collections::BTreeSet<Local> = ctx.locals.clone();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in &self.blocks {
+                crate::instr::walk_instrs(block, &mut |ins| {
+                    if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = ins {
+                        if expanded.contains(src) && expanded.insert(*dst) {
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        }
+        let locals = &expanded;
+        let bad = |s: Span| {
+            self.err(
+                Code::E108,
+                "frame object escapes its arena block",
+                s,
+            )
+            .with_hint("frame object escapes its arena block")
+        };
+        let mut found: Option<Span> = None;
+        let mut scan = |ins: &Instr, found: &mut Option<Span>| {
+            if found.is_some() {
+                return;
+            }
+            let hit = match ins {
+                Instr::SetField { value, .. } | Instr::SetFieldByName { value, .. } => {
+                    locals.contains(value)
+                }
+                Instr::ArraySet { value, .. } | Instr::ArrayPush { value, .. } => {
+                    locals.contains(value)
+                }
+                Instr::StaticStore { src, .. } => locals.contains(src),
+                Instr::PtrStore { val, .. } => locals.contains(val),
+                Instr::ClosureNew { captures, .. } => {
+                    captures.iter().any(|c| locals.contains(c))
+                }
+                Instr::ThreadSpawn { closure, .. } => {
+                    closure.is_some_and(|c| locals.contains(&c))
+                }
+                Instr::PoolSubmit { arg, closure, .. } => {
+                    arg.is_some_and(|a| locals.contains(&a))
+                        || closure.is_some_and(|c| locals.contains(&c))
+                }
+                Instr::PoolParallelFor { closure, .. } => {
+                    closure.is_some_and(|c| locals.contains(&c))
+                }
+                Instr::EnumNew { payload, .. } => payload.iter().any(|p| locals.contains(p)),
+                _ => false,
+            };
+            if hit {
+                *found = Some(ins.span());
+            }
+        };
+        for block in &self.blocks.clone() {
+            crate::instr::walk_instrs(block, &mut |ins| scan(ins, &mut found));
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_none() {
+            for term in self.terms.iter().flatten() {
+                if let Terminator::Ret(vals) = term {
+                    if vals.iter().any(|v| locals.contains(v)) {
+                        found = Some(span);
+                        break;
+                    }
+                }
+            }
+        }
+        match found {
+            Some(s) => self.fail(bad(s)),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn lower_stmt_arena_block(
+        &mut self,
+        arena: &'ast A::Spanned<A::Expr>,
+        body: &'ast A::Block,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let (arena_obj, _) = self.lower_expr(&arena.node, arena.span)?;
+        let ci = crate::instr::class_idx_by_name(self.module, "FrameArena").map_err(|e| {
+            self.err(Code::E108, format!("arena block needs a `FrameArena`: {e}"), arena.span)
+        })?;
+        let fi = *self.module.classes[ci]
+            .field_index
+            .get("handle")
+            .ok_or_else(|| {
+                self.err(
+                    Code::E108,
+                    "arena block needs a `FrameArena` with a `handle` field",
+                    arena.span,
+                )
+            })?;
+        let handle = self.local(LirType::I64);
+        self.emit(Instr::GetField {
+            span: arena.span,
+            dst: handle,
+            obj: arena_obj,
+            field: fi,
+        });
+        self.emit(Instr::Retain {
+            span: arena.span,
+            obj: arena_obj,
+            local: false,
+        });
+        let seq = self.arena_seq_next;
+        self.arena_seq_next += 1;
+        self.arena_stack.push(ArenaCtx {
+            handle,
+            obj: arena_obj,
+            classes: std::collections::BTreeSet::new(),
+            locals: std::collections::BTreeSet::new(),
+            seq,
+        });
+        let r = self.lower_block(body);
+        let ctx = self.arena_stack.pop().ok_or_else(|| {
+            self.err(Code::E108, "arena context lost", span)
+        })?;
+        self.arena_done.push(ArenaDone {
+            handle: ctx.handle,
+            obj: ctx.obj,
+            classes: ctx.classes.clone(),
+            seq: ctx.seq,
+        });
+        r?;
+        self.arena_escape_check(&ctx, span)?;
+        if !self.terminated {
+            self.emit_arena_exit(ctx.handle, ctx.obj, &ctx.classes, span);
+        }
+        Ok(())
+    }
+
     pub(super) fn lower_block(&mut self, b: &'ast A::Block) -> Result<(), Diagnostic> {
         self.push_scope();
         for st in &b.stmts {
@@ -343,10 +636,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             } => self.lower_stmt_guard(name, value, otherwise, span),
             A::Stmt::Try { body, catch, .. } => self.lower_stmt_try(body, catch),
             A::Stmt::UnsafeBlock(b) => self.lower_stmt_unsafe(b),
-            A::Stmt::ArenaBlock { arena, body } => {
-                self.lower_expr(&arena.node, arena.span)?;
-                self.lower_block(body)
-            }
+            A::Stmt::ArenaBlock { arena, body } => self.lower_stmt_arena_block(arena, body, span),
             A::Stmt::Throw(v) => self.lower_stmt_throw(v, span),
             A::Stmt::Slot { .. } => self.fail(self.err(
                 Code::E108,
@@ -1881,6 +2171,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             break_bb: merge,
             cont_bb: header,
             defer_depth: depth,
+            arena_depth: self.arena_stack.len(),
         });
         self.set_current(lbody);
         self.lower_block(body)?;
@@ -1907,6 +2198,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             break_bb: merge,
             cont_bb: header,
             defer_depth: depth,
+            arena_depth: self.arena_stack.len(),
         });
         self.set_current(lbody);
         self.lower_block(body)?;
@@ -1963,6 +2255,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             None => Vec::new(),
         };
         self.emit_run_defers(0);
+        self.emit_arena_exits_down_to(0, span);
         let mut ifaces: Vec<(Local, usize)> = Vec::new();
         let mut seen: Vec<bool> = vec![false; self.func.locals.len()];
         let mut nub_dead: Vec<Local> = Vec::new();
@@ -2021,11 +2314,12 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             ));
         }
 
-        let (bb, depth) = match self.loop_stack.last() {
-            Some(c) => (c.break_bb, c.defer_depth),
+        let (bb, depth, arena_depth) = match self.loop_stack.last() {
+            Some(c) => (c.break_bb, c.defer_depth, c.arena_depth),
             None => return self.fail(self.err(Code::E108, "`break` outside loop", span)),
         };
         self.emit_run_defers(depth);
+        self.emit_arena_exits_down_to(arena_depth, span);
         self.set_term(Terminator::Br(bb));
         Ok(())
     }
@@ -2043,13 +2337,14 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             ));
         }
 
-        let (bb, depth) = match self.loop_stack.last() {
-            Some(c) => (c.cont_bb, c.defer_depth),
+        let (bb, depth, arena_depth) = match self.loop_stack.last() {
+            Some(c) => (c.cont_bb, c.defer_depth, c.arena_depth),
             None => {
                 return self.fail(self.err(Code::E108, "`continue` outside loop", span));
             }
         };
         self.emit_run_defers(depth);
+        self.emit_arena_exits_down_to(arena_depth, span);
         self.set_term(Terminator::Br(bb));
         Ok(())
     }
@@ -2172,19 +2467,36 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 Ok(())
             }
             Some((id, cbody)) => {
+                let tramp_bb = self.new_block();
                 let catch_bb = self.new_block();
                 let err_local = self.local(LirType::Error);
                 let depth = self.defer_count;
+                let arena_depth = self.arena_stack.len();
+                let arena_seq_mark = self.arena_seq_next;
                 self.catch_stack.push(CatchCtx {
-                    catch_bb: Some(catch_bb),
+                    catch_bb: Some(tramp_bb),
                     err_local,
                     defer_depth: depth,
+                    arena_depth,
+                    arena_seq_mark,
                 });
                 self.lower_block(body)?;
                 if !self.terminated {
                     self.set_term(Terminator::Br(merge));
                 }
                 self.catch_stack.pop();
+                let pending: Vec<(Local, Local, std::collections::BTreeSet<usize>)> = self
+                    .arena_done
+                    .iter()
+                    .filter(|d| d.seq >= arena_seq_mark)
+                    .rev()
+                    .map(|d| (d.handle, d.obj, d.classes.clone()))
+                    .collect();
+                self.set_current(tramp_bb);
+                for (handle, obj, classes) in pending {
+                    self.emit_arena_exit(handle, obj, &classes, crate::instr::UNKNOWN_SPAN);
+                }
+                self.set_term(Terminator::Br(catch_bb));
                 self.set_current(catch_bb);
                 self.push_scope();
                 self.def(id.to_string(), err_local, Simple::Other, LirType::Error);
@@ -2192,6 +2504,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     catch_bb: None,
                     err_local,
                     defer_depth: depth,
+                    arena_depth,
+                    arena_seq_mark,
                 });
                 self.lower_block(cbody)?;
                 self.catch_stack.pop();
@@ -2245,11 +2559,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 }
                 let depth = self.catch_stack.last().map(|c| c.defer_depth).unwrap_or(0);
                 self.emit_run_defers(depth);
-                self.set_term(Terminator::Throw {
-                    span,
-                    src: err,
-                    catch,
-                });
+                self.set_throw_term(span, err, catch);
                 Ok(())
             }
             None => {
@@ -2273,11 +2583,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         }
                         let _ = c;
                         self.emit_run_defers(depth);
-                        self.set_term(Terminator::Throw {
-                            span,
-                            src: err,
-                            catch,
-                        });
+                        self.set_throw_term(span, err, catch);
                         Ok(())
                     }
                     _ => self.fail(self.err(Code::E108, "bare `throw` only inside `catch`", span)),
@@ -2363,6 +2669,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             break_bb: merge,
             cont_bb: header,
             defer_depth: depth,
+            arena_depth: self.arena_stack.len(),
         });
         let (nx, _) = self.lower_call_member(
             MemberBase::Synth(iter_l, iter_var.clone().into(), zspan),
@@ -2562,6 +2869,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             break_bb: merge,
             cont_bb: header,
             defer_depth: depth,
+            arena_depth: self.arena_stack.len(),
         });
         // continue must step before jumping: use step block
         let step_bb = self.new_block();

@@ -3159,11 +3159,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
             let depth = self.catch_stack.last().map(|c| c.defer_depth).unwrap_or(0);
             self.emit_run_defers(depth);
-            self.set_term(Terminator::Throw {
-                span,
-                src: e,
-                catch,
-            });
+            self.set_throw_term(span, e, catch);
         }
         self.set_current(merge);
         let chain = self.shifted_result_chain(v);

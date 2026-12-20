@@ -2316,6 +2316,19 @@ fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
             class: *class,
             instance_size: *instance_size,
         },
+        Instr::ObjNewArena {
+            span,
+            dst,
+            arena,
+            class,
+            instance_size,
+        } => Instr::ObjNewArena {
+            span: *span,
+            dst: r(*dst),
+            arena: r(*arena),
+            class: *class,
+            instance_size: *instance_size,
+        },
         Instr::StackAlloc {
             span,
             dst,

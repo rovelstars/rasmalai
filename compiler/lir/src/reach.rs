@@ -347,7 +347,9 @@ impl<'a> Reach<'a> {
 
     fn scan_ins(&mut self, f: &Function, ins: &Instr) {
         match ins {
-            Instr::ObjNew { class, .. } | Instr::StackAlloc { class, .. } => {
+            Instr::ObjNew { class, .. }
+            | Instr::ObjNewArena { class, .. }
+            | Instr::StackAlloc { class, .. } => {
                 if *class < self.module.classes.len() {
                     self.ref_classes.insert(*class);
                 }

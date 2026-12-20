@@ -496,6 +496,20 @@ impl H {
                 self.usize_(*class);
                 self.usize_(*instance_size);
             }
+            Instr::ObjNewArena {
+                span,
+                dst,
+                arena,
+                class,
+                instance_size,
+            } => {
+                self.u8(68);
+                self.span(span);
+                self.local(*dst);
+                self.local(*arena);
+                self.usize_(*class);
+                self.usize_(*instance_size);
+            }
             Instr::StackAlloc {
                 span,
                 dst,

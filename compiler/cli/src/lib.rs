@@ -1209,7 +1209,7 @@ mod run_lir_cache {
     use std::sync::Arc;
 
     const MAGIC: &[u8; 8] = b"RNXLIR01";
-    const FORMAT_VERSION: u32 = 7;
+    const FORMAT_VERSION: u32 = 8;
     const MAX_ENTRIES: usize = 1 << 20;
     const MAX_BLOB: usize = 256 << 20;
     const MAX_TYPE_DEPTH: usize = 64;
@@ -2175,6 +2175,13 @@ mod run_lir_cache {
                 put_usize(out, *class);
                 put_usize(out, *instance_size);
             }
+            Instr::ObjNewArena { span, dst, arena, class, instance_size } => {
+                head!(68, *span);
+                put_u32(out, *dst);
+                put_u32(out, *arena);
+                put_usize(out, *class);
+                put_usize(out, *instance_size);
+            }
             Instr::StackAlloc { span, dst, class, instance_size } => {
                 head!(21, *span);
                 put_u32(out, *dst);
@@ -2563,6 +2570,7 @@ mod run_lir_cache {
             18 => Instr::ArrayGet { span, dst: c.u32v()?, arr: c.u32v()?, index: c.u32v()?, elem_size: c.usizev()?, unchecked: c.boolv()? },
             19 => Instr::ArraySet { span, arr: c.u32v()?, index: c.u32v()?, value: c.u32v()?, elem_size: c.usizev()?, unchecked: c.boolv()? },
             20 => Instr::ObjNew { span, dst: c.u32v()?, class: c.usizev()?, instance_size: c.usizev()? },
+            68 => Instr::ObjNewArena { span, dst: c.u32v()?, arena: c.u32v()?, class: c.usizev()?, instance_size: c.usizev()? },
             21 => Instr::StackAlloc { span, dst: c.u32v()?, class: c.usizev()?, instance_size: c.usizev()? },
             22 => Instr::EnumNew { span, dst: c.u32v()?, enu: c.usizev()?, variant: c.usizev()?, payload: c.locals()? },
             23 => Instr::EnumPayload { span, dst: c.u32v()?, scrut: c.u32v()?, index: c.usizev()? },

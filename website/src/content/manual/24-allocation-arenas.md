@@ -110,6 +110,105 @@ fn Main(): Int {
 }
 ```
 
+## Arena blocks
+
+An arena block ties object allocation to a `FrameArena` for the length of a block:
+
+```rnx
+import { FrameArena } from "@std/alloc";
+
+class Point {
+    let x: Int;
+    let y: Int;
+    init(x: Int, y: Int) {
+        this.x = x;
+        this.y = y;
+    }
+    deinit {
+        println!("drop {this.x} {this.y}");
+    }
+}
+
+fn Main(): Int {
+    let a = new FrameArena(4096);
+    arena a {
+        let p = new Point(1, 2);
+        let q = new Point(3, 4);
+        println!(p.x + q.y);
+    }
+    // Both points are gone here. The drop lines printed at block exit.
+    println!(a.alloc(24, 8) != 0);
+    return 0;
+}
+```
+
+The arena expression is a `FrameArena` value: a variable or a fresh `new FrameArena(...)`. While the block runs, every `new` of a class inside the block allocates from that arena instead of the heap. Nested arena blocks work, and the innermost block wins for objects created inside it. Strings, arrays, closures, and enum values still allocate normally; only class construction changes.
+
+At block exit the runtime walks the objects the block allocated, in reverse allocation order. For each object it calls the class destructor, which runs `deinit` and releases owned fields, then invalidates the object's generation stamp. After the walk it resets the arena, so the next allocation of the same size and alignment reuses the same address if it fits in the first chunk. Exit also runs when the block leaves by `return`, `break`, `continue`, or a `throw` that crosses the block, not only on fallthrough. A throw caught inside the block does not exit arenas that enclose the `try`.
+
+### Escape rules
+
+A frame object may not outlive its block. The compiler rejects these uses with E108 and the hint `frame object escapes its arena block`:
+
+- returning the object from the enclosing function
+- storing it into a field, an array element, or a static
+- capturing it in a closure created inside the block, including a closure handed to `Thread.spawn` or a pool
+- passing it to a thread or pool submission
+
+Local uses are fine, including reading and writing fields, comparing identity, and passing the object as a call argument. Treat call arguments as borrowed: the callee must not retain the object past the call. Plain copies through variables are followed by the check, but a reference that passes out through a call and comes back in another variable is not tracked; the generation stamp is the backstop for `GenRef` below, not for raw references.
+
+### GenRef and the generation stamp
+
+Every arena object carries the arena generation it was allocated in. `reset` bumps the generation, and block exit stamps each object with the invalid generation before resetting. A `GenRef<T>` taken inside the block therefore resolves to `null` after the block ends, even if the same address is handed out again:
+
+```rnx
+import { FrameArena } from "@std/alloc";
+
+class Point {
+    let x: Int;
+    let y: Int;
+    init(x: Int, y: Int) {
+        this.x = x;
+        this.y = y;
+    }
+}
+
+class Holder {
+    let g: GenRef<Point>;
+    init(g: GenRef<Point>) { this.g = g; }
+    fn getX(): Int {
+        let v = this.g.get();
+        if v == null { return -1; }
+        return v.x;
+    }
+}
+
+fn Main(): Int {
+    let a = new FrameArena(4096);
+    let heap = new Point(9, 9);
+    let holder = new Holder(GenRef.of(heap));
+    arena a {
+        let p = new Point(1, 2);
+        holder.g = GenRef.of(p);
+        println!(holder.getX());
+    }
+    println!(holder.getX());
+    return 0;
+}
+```
+
+That prints `1`, then `-1`.
+
+### Limitations
+
+- Only class construction (`new SomeClass(...)`) allocates from the arena. Strings, arrays, closures, and enums keep their normal allocation.
+- The destructor walk pops the arena's tracked list, so nesting two blocks on the same arena value resets the arena at the inner exit and invalidates outer objects allocated before the inner block. Use a separate `FrameArena` per nesting level.
+- Escape checking follows plain variable copies, but not references that leave through a call and return in another variable. Do not retain frame objects in aliases that outlive the block.
+- Passing a frame object to a callee is allowed on the borrow contract above. Nothing stops a callee from keeping the reference; after block exit the object is dead even though the pointer value still exists.
+- Arena objects are immortal under ARC: retain and release counts on them do nothing. Lifetime is the block, not the count.
+- Entering a block retains the arena object once and does not release that retain, so the arena object's destructor runs only when its last other reference goes away. Code that creates a fresh `FrameArena` per block in a long loop keeps those arenas (and their chunks) allocated until the references are otherwise released; call `destroy()` yourself when a block's arena is done.
+- On freestanding targets an instance `FrameArena` is backed by the bump allocator, which never reuses blocks. Block exit still runs destructors and stamps generations, but the memory is not recycled.
+
 ## Summary
 
 - A `FrameArena` hands out raw blocks by bumping a pointer in a preallocated chunk. There is no per-block free.
@@ -117,4 +216,5 @@ fn Main(): Int {
 - `reset()` rewinds the arena and `destroy()` releases the chunks. Both invalidate every outstanding block.
 - An instance arena belongs to one thread at a time.
 - `install_global_arena()` must be the first statement in `Main`. A late or repeated install stops the program.
+- An `arena` block allocates class objects from a `FrameArena` until block exit, then runs destructors in reverse order, invalidates generations, and resets the arena. Frame objects may not escape the block.
 - `global_reset()` is locked and safe to call from any thread, but it invalidates blocks other threads may still point at.

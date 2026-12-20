@@ -971,8 +971,14 @@ pub(super) fn lower_calls(
                     let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
                     for (i, a) in args.iter().enumerate() {
                         let raw = load(cx, *a)?;
-                        if i == 0
-                            && (sym == "rnx_arena_reset" || sym == "rnx_arena_destroy" || sym == "rnx_arena_alloc")
+                        if (i == 0
+                            && (sym == "rnx_arena_reset"
+                                || sym == "rnx_arena_destroy"
+                                || sym == "rnx_arena_alloc"
+                                || sym == "rnx_arena_generation"
+                                || sym == "rnx_arena_track"
+                                || sym == "rnx_arena_pop_tracked"))
+                            || (i == 1 && sym == "rnx_arena_track")
                         {
                             argv.push(as_ptr(cx, raw)?.into());
                         } else {
@@ -983,17 +989,30 @@ pub(super) fn lower_calls(
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
                             if let Some(d) = dst {
-                                let h = cx
-                                    .builder
-                                    .build_ptr_to_int(v.into_pointer_value(), cx.context.i64_type(), "")
-                                    .map_err(err)?;
-                                store(cx, *d, h.into())?;
+                                if sym == "rnx_arena_generation" {
+                                    let wide = cx
+                                        .builder
+                                        .build_int_z_extend(
+                                            v.into_int_value(),
+                                            cx.context.i64_type(),
+                                            "",
+                                        )
+                                        .map_err(err)?;
+                                    store(cx, *d, wide.into())?;
+                                } else {
+                                    let h = cx
+                                        .builder
+                                        .build_ptr_to_int(v.into_pointer_value(), cx.context.i64_type(), "")
+                                        .map_err(err)?;
+                                    store(cx, *d, h.into())?;
+                                }
                             }
                         }
                         ValueKind::Instruction(_) => {
                             if sym != "rnx_arena_reset"
                                 && sym != "rnx_arena_destroy"
                                 && sym != "rnx_arena_global_reset"
+                                && sym != "rnx_arena_track"
                             {
                                 return Err(Diagnostic::new(
                                     Code::E108,
@@ -4233,6 +4252,23 @@ pub(super) fn lower_calls(
                             return Err(Diagnostic::new(
                                 Code::E108,
                                 "llvm subset: dev tick returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_clock_wall_ms" {
+                    let site = cx.builder.build_call(cx.clock_wall, &[], "").map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: clock returned void",
                             ));
                         }
                     }

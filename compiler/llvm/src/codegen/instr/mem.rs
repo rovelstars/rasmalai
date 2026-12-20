@@ -158,6 +158,111 @@ pub(super) fn lower_mem(
                 }
             }
         }
+        Instr::ObjNewArena {
+            span,
+            dst,
+            arena,
+            class,
+            instance_size: size,
+        } => {
+            let ptr_t = cx.context.ptr_type(inkwell::AddressSpace::default());
+            let arena_alloc = cx.bytes_fns.get("rnx_arena_alloc").copied().ok_or_else(|| {
+                Diagnostic::new(Code::E108, "llvm subset: missing runtime `rnx_arena_alloc`")
+            })?;
+            let arena_gen = cx.bytes_fns.get("rnx_arena_generation").copied().ok_or_else(|| {
+                Diagnostic::new(Code::E108, "llvm subset: missing runtime `rnx_arena_generation`")
+            })?;
+            let arena_track = cx.bytes_fns.get("rnx_arena_track").copied().ok_or_else(|| {
+                Diagnostic::new(Code::E108, "llvm subset: missing runtime `rnx_arena_track`")
+            })?;
+            let handle_int = load(cx, *arena)?;
+            let handle_ptr = cx
+                .builder
+                .build_int_to_ptr(handle_int, ptr_t, "")
+                .map_err(err)?;
+            let n = cx.context.i64_type().const_int(*size as u64, false);
+            let eight = cx.context.i64_type().const_int(8, false);
+            let site = cx
+                .builder
+                .build_call(arena_alloc, &[handle_ptr.into(), n.into(), eight.into()], "")
+                .map_err(err)?;
+            let raw_ptr = match site.try_as_basic_value() {
+                ValueKind::Basic(v) => v.into_pointer_value(),
+                ValueKind::Instruction(_) => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "llvm subset: arena alloc returned void",
+                    ));
+                }
+            };
+            let ptr = cx
+                .builder
+                .build_ptr_to_int(raw_ptr, cx.context.i64_type(), "")
+                .map_err(err)?;
+            trap_if_null(cx, *span, "arena allocation failed", ptr)?;
+            store(cx, *dst, ptr.into())?;
+            let i32t = cx.context.i32_type();
+            let minus_one = i32t.const_int(u32::MAX as u64, false);
+            let zero64 = cx.context.i64_type().const_zero();
+            let gen_site = cx
+                .builder
+                .build_call(arena_gen, &[handle_ptr.into()], "")
+                .map_err(err)?;
+            let generation = match gen_site.try_as_basic_value() {
+                ValueKind::Basic(v) => v.into_int_value(),
+                ValueKind::Instruction(_) => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "llvm subset: arena generation returned void",
+                    ));
+                }
+            };
+            let raw = load(cx, *dst)?;
+            let type_idx = cx.context.i64_type().const_int(*class as u64 + 1, false);
+            for (off, word) in [
+                (0usize, BasicValueEnum::from(minus_one)),
+                (4, BasicValueEnum::from(generation)),
+                (8, BasicValueEnum::from(type_idx)),
+            ] {
+                let at = byte_ptr(cx, raw, off)?;
+                cx.builder.build_store(at, word).map_err(err)?;
+            }
+            let fields = (*size as usize).saturating_sub(HEADER_SIZE) / SLOT_SIZE;
+            for i in 0..fields {
+                let at = byte_ptr(cx, raw, HEADER_SIZE + i * SLOT_SIZE)?;
+                cx.builder.build_store(at, zero64).map_err(err)?;
+            }
+            let cname = lir
+                .classes
+                .get(*class)
+                .map(|c| c.name.rsplit('.').next().unwrap_or(&c.name).to_string())
+                .unwrap_or_default();
+            let name_ptr = str_addr(cx, &cname)?;
+            cx.builder
+                .build_call(cx.note_type, &[type_idx.into(), name_ptr.into()], "")
+                .map_err(err)?;
+            if let Some(desc) = lir.classes.get(*class) {
+                let fields_desc = lir::instr::pretty_field_desc(desc);
+                let desc_ptr = str_addr(cx, &fields_desc)?;
+                cx.builder
+                    .build_call(cx.note_fields, &[type_idx.into(), desc_ptr.into()], "")
+                    .map_err(err)?;
+                if let Some(ns) = lir.namespaces.get(&desc.name) {
+                    let ns_desc = lir::instr::pretty_namespace_desc(ns);
+                    let ns_ptr = str_addr(cx, &ns_desc)?;
+                    cx.builder
+                        .build_call(cx.note_namespace, &[type_idx.into(), ns_ptr.into()], "")
+                        .map_err(err)?;
+                }
+            }
+            let obj_ptr = cx
+                .builder
+                .build_int_to_ptr(raw, ptr_t, "")
+                .map_err(err)?;
+            cx.builder
+                .build_call(arena_track, &[handle_ptr.into(), obj_ptr.into()], "")
+                .map_err(err)?;
+        }
         Instr::EnumNew {
             dst,
             enu,

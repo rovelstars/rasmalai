@@ -39,6 +39,55 @@ impl<M: Module> FnLower<'_, M> {
         Ok(())
     }
 
+    pub(super) fn lower_obj_new_arena(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
+        let Instr::ObjNewArena { dst, arena, class, instance_size: size, span } = ins else {
+            return Err("unreachable".to_string());
+        };
+                let alloc_fid = *self.bytes_fns.get("rnx_arena_alloc").ok_or_else(|| {
+                    "cranelift subset: missing runtime `rnx_arena_alloc`".to_string()
+                })?;
+                let gen_fid = *self.bytes_fns.get("rnx_arena_generation").ok_or_else(|| {
+                    "cranelift subset: missing runtime `rnx_arena_generation`".to_string()
+                })?;
+                let track_fid = *self.bytes_fns.get("rnx_arena_track").ok_or_else(|| {
+                    "cranelift subset: missing runtime `rnx_arena_track`".to_string()
+                })?;
+                let handle = self.val(b, *arena);
+                let callee = self.module.declare_func_in_func(alloc_fid, &mut b.func);
+                let n = b.ins().iconst(types::I64, *size as i64);
+                let eight = b.ins().iconst(types::I64, 8);
+                let inst = b.ins().call(callee, &[handle, n, eight]);
+                let ptr = b.inst_results(inst)[0];
+                self.trap_if_null(b, *span, "arena allocation failed", ptr)?;
+                let minus_one = b.ins().iconst(types::I32, -1);
+                let gen_callee = self.module.declare_func_in_func(gen_fid, &mut b.func);
+                let gen_inst = b.ins().call(gen_callee, &[handle]);
+                let generation = b.inst_results(gen_inst)[0];
+                let zero64 = b.ins().iconst(types::I64, 0);
+                let type_idx = b.ins().iconst(types::I64, *class as i64 + 1);
+                b.ins().store(MemFlagsData::trusted(), minus_one, ptr, 0);
+                b.ins().store(MemFlagsData::trusted(), generation, ptr, 4);
+                b.ins().store(MemFlagsData::trusted(), type_idx, ptr, 8);
+                let fields = (*size as usize).saturating_sub(HEADER_SIZE) / SLOT_SIZE;
+                for i in 0..fields {
+                    b.ins().store(MemFlagsData::trusted(), zero64, ptr, (HEADER_SIZE + i * SLOT_SIZE) as i32);
+                }
+                self.set(b, *dst, ptr)?;
+                let cname = self.lir.classes.get(*class).map(|c| c.name.rsplit('.').next().unwrap_or(&c.name).to_string()).unwrap_or_default();
+                let name_ptr = self.str_addr(b, &cname)?;
+                let callee = self.module.declare_func_in_func(self.note_type, &mut b.func);
+                b.ins().call(callee, &[type_idx, name_ptr]);
+                if let Some(desc) = self.lir.classes.get(*class) {
+                    let fields = lir::instr::pretty_field_desc(desc);
+                    let desc_ptr = self.str_addr(b, &fields)?;
+                    let callee = self.module.declare_func_in_func(self.note_fields, &mut b.func);
+                    b.ins().call(callee, &[type_idx, desc_ptr]);
+                }
+                let track_callee = self.module.declare_func_in_func(track_fid, &mut b.func);
+                b.ins().call(track_callee, &[handle, ptr]);
+        Ok(())
+    }
+
     pub(super) fn lower_stack_alloc(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
         let Instr::StackAlloc { dst, class, instance_size: size , ..} = ins else {
             return Err("unreachable".to_string());

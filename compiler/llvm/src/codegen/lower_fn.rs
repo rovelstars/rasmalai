@@ -655,6 +655,7 @@ pub(super) fn build_module_subset<'ctx>(
     );
     module.add_function("rnx_thread_join", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("rnx_clock_monotonic_nanos", i64t.fn_type(&[], false), None);
+    module.add_function("rnx_clock_wall_ms", i64t.fn_type(&[], false), None);
     module.add_function("rnx_dev_tick", i64t.fn_type(&[], false), None);
     module.add_function(
         "rnx_sleep_nanos",
@@ -808,6 +809,21 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function("rnx_arena_global_reset", void_t.fn_type(&[], false), None);
+    module.add_function(
+        "rnx_arena_generation",
+        context.i32_type().fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_track",
+        void_t.fn_type(&[ptr_t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_pop_tracked",
+        ptr_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
     module.add_function(
         "rnx_set_allocator",
         void_t.fn_type(&[ptr_t.into(), ptr_t.into()], false),
@@ -2231,6 +2247,14 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     Some(c) if *size == instance_size(c.fields.len()) => {}
                     _ => return Err(bad("bad class alloc")),
                 },
+                Instr::ObjNewArena {
+                    class,
+                    instance_size: size,
+                    ..
+                } => match lir.classes.get(*class) {
+                    Some(c) if *size == instance_size(c.fields.len()) => {}
+                    _ => return Err(bad("bad class alloc")),
+                },
                 Instr::StackAlloc {
                     class,
                     instance_size: size,
@@ -2478,6 +2502,7 @@ fn declare_strings<'a>(
     texts.insert("len of null".to_string());
     texts.insert("field of null".to_string());
     texts.insert("field-set on null".to_string());
+    texts.insert("arena allocation failed".to_string());
     for f in &lir.functions {
         for b in &f.blocks {
             lir::instr::walk_instrs(&b.instrs, &mut |ins| {
@@ -2647,10 +2672,13 @@ const CRYPTO_FNS: [&str; 6] = [
     "rnx_crypto_ed25519_verify",
 ];
 
-const ARENA_FNS: [&str; 8] = [
+const ARENA_FNS: [&str; 11] = [
     "rnx_arena_new",
     "rnx_arena_alloc",
     "rnx_arena_reset",
+    "rnx_arena_generation",
+    "rnx_arena_track",
+    "rnx_arena_pop_tracked",
     "rnx_arena_destroy",
     "rnx_arena_global_reset",
     "rnx_set_allocator",
@@ -2765,6 +2793,7 @@ struct RuntimeSymbols<'a> {
     thread_spawn: FunctionValue<'a>,
     thread_join: FunctionValue<'a>,
     clock_mono: FunctionValue<'a>,
+    clock_wall: FunctionValue<'a>,
     dev_tick: FunctionValue<'a>,
     crypto_random: FunctionValue<'a>,
     prng_seed: FunctionValue<'a>,
@@ -3098,6 +3127,7 @@ fn resolve_runtime_symbols<'a>(
     let thread_spawn = runtime_fn("rnx_thread_spawn")?;
     let thread_join = runtime_fn("rnx_thread_join")?;
     let clock_mono = runtime_fn("rnx_clock_monotonic_nanos")?;
+    let clock_wall = runtime_fn("rnx_clock_wall_ms")?;
     let dev_tick = runtime_fn("rnx_dev_tick")?;
     let crypto_random = runtime_fn("rnx_crypto_random_u64")?;
     let prng_seed = runtime_fn("rnx_prng_seed")?;
@@ -3420,6 +3450,7 @@ fn resolve_runtime_symbols<'a>(
         thread_spawn,
         thread_join,
         clock_mono,
+        clock_wall,
         dev_tick,
         crypto_random,
         prng_seed,
@@ -3916,7 +3947,7 @@ fn lower_fn<'a>(
         string_char_code_at, string_from_char_code, array_pop_fn, any_box, any_unbox, any_unbox_heap, any_retain, any_release_box,
         any_release, any_release_ptr, heap_track, closure_new, closure_set, closure_release, spawn_closure, join_val,
         join_err, task_val, task_err, pool_new, submit_handle, submit_closure, parallel_closure,
-        fatal_span, release_array, thread_spawn, thread_join, clock_mono, dev_tick, crypto_random, prng_seed,
+        fatal_span, release_array, thread_spawn, thread_join, clock_mono, clock_wall, dev_tick, crypto_random, prng_seed,
         prng_next, file_open, file_close, file_read, file_read_err, file_write, file_flush, file_seek,
         file_tell, file_from_handle, io_is_tty, io_winsize, io_read_line, io_set_raw, io_warn_missing_arg, uefi_println,
         uefi_write, wasi_println, wasi_eprintln, wasi_write, wasi_ewrite, path_exists, path_remove, fs_exists,
@@ -4103,6 +4134,7 @@ fn lower_fn<'a>(
         thread_spawn,
         thread_join,
         clock_mono,
+        clock_wall,
         dev_tick,
         crypto_random,
         prng_seed,
