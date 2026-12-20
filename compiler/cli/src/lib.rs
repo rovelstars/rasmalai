@@ -1204,7 +1204,7 @@ mod run_lir_cache {
     use std::sync::Arc;
 
     const MAGIC: &[u8; 8] = b"RNXLIR01";
-    const FORMAT_VERSION: u32 = 4;
+    const FORMAT_VERSION: u32 = 5;
     const MAX_ENTRIES: usize = 1 << 20;
     const MAX_BLOB: usize = 256 << 20;
     const MAX_TYPE_DEPTH: usize = 64;
@@ -2435,6 +2435,7 @@ mod run_lir_cache {
                 head!(66, span);
                 put_str(out, &data.arch);
                 put_str(out, &data.mnemonic);
+                put_u32(out, data.implicit_tail);
                 put_count(out, {
                     let n = data.operands.len();
                     n
@@ -2578,6 +2579,7 @@ mod run_lir_cache {
             66 => {
                 let arch: Arc<str> = Arc::from(c.strv()?.as_str());
                 let mnemonic: Arc<str> = Arc::from(c.strv()?.as_str());
+                let implicit_tail = c.u32v()?;
                 let n = c.usizev()?;
                 let mut operands = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -2606,6 +2608,7 @@ mod run_lir_cache {
                     arch,
                     mnemonic,
                     operands,
+                    implicit_tail,
                 }))
             }
             67 => Instr::AsmLabel { span, name: c.strv()?.into() },

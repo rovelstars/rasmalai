@@ -51,8 +51,16 @@ x86_64	rol	reg,imm	rolq ${1}, {0}
 x86_64	ror	reg,imm	rorq ${1}, {0}
 x86_64	mul	reg	mulq {0}
 x86_64	imul	reg	imulq {0}
+x86_64	imul	reg,reg	imulq {1}, {0}
+x86_64	imul	reg,reg,imm	imulq ${2}, {1}, {0}
 x86_64	div	reg	divq {0}
 x86_64	idiv	reg	idivq {0}
+x86_64	cbw		cbw
+x86_64	cwde		cwde
+x86_64	cdqe		cdqe
+x86_64	cwd		cwd
+x86_64	cdq		cdq
+x86_64	cqo		cqo
 # x86_64 branches; imm is the target address
 x86_64	jmp	imm	jmp {0}
 x86_64	call	imm	call {0}
@@ -97,6 +105,8 @@ x86_64	popcnt	reg,reg	popcntq {1}, {0}
 x86_64	lzcnt	reg,reg	lzcntq {1}, {0}
 x86_64	tzcnt	reg,reg	tzcntq {1}, {0}
 x86_64	cpuid		cpuid
+x86_64	xgetbv		xgetbv
+x86_64	rdtsc		rdtsc
 x86_64	rdtscp		rdtscp
 x86_64	syscall		syscall
 x86_64	sysret		sysret
@@ -440,11 +450,9 @@ def emit_frontend(rows):
         lines.append(f"        catalog: {rust_str(catalog)},")
         lines.append(f"        reg_enum: {rust_str('Reg')},")
         lines.append("        methods: &[")
-        seen_names = set()
         for row in rows:
-            if row["arch"] != arch or row["mnemonic"] in seen_names:
+            if row["arch"] != arch:
                 continue
-            seen_names.add(row["mnemonic"])
             lines.append(
                 f"            AsmMethodInfo {{ name: {rust_str(row['mnemonic'])}, "
                 f"kinds: {kinds_rust(row['kinds'])} }},"

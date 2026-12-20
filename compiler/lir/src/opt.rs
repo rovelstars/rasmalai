@@ -2825,6 +2825,7 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
             span: data.span,
             arch: data.arch.clone(),
             mnemonic: data.mnemonic.clone(),
+            implicit_tail: data.implicit_tail,
             operands: data
                 .operands
                 .iter()

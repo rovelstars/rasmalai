@@ -239,6 +239,19 @@ fn cpuid7Ebx(): Int {
 }
 ```
 
+Some instructions read or write registers that are not in their operand list. The compiler appends those registers as implicit operands, so `read(Reg.Rax)` after the call returns the value the instruction left there, and an explicit operand naming the same register is taken as the input the instruction reads first:
+
+- `div` and `idiv` divide `Rdx:Rax` by their operand. The quotient lands in `Rax`, the remainder in `Rdx`.
+- One-operand `mul` and `imul` multiply `Rax` by their operand. The low half lands in `Rax`, the high half in `Rdx`. Two- and three-operand `imul` write only their destination operand and have no implicit registers.
+- `rdtsc` writes `Rdx:Rax`; `rdtscp` writes `Rax` and `Rdx` and `Rcx` (the TSC{AUX} value).
+- `syscall` takes the syscall number in `Rax` and returns in `Rax`. It destroys `Rcx` and `R11`, so a tracked value in either register does not survive the call.
+- `cmpxchg` compares against `Rax` and writes the accumulator back to `Rax` on failure.
+- `cbw`, `cwde`, and `cdqe` sign-extend `Rax`; `cwd`, `cdq`, and `cqo` sign-extend `Rax` into `Rdx`.
+- `xgetbv` takes its index in `Rcx` and writes `Rdx:Rax`.
+- The string operations (`movsb`, `stosb`, `lodsb`, `cmpsb`, `scasb`, and the `rep_` forms) advance `Rsi` and `Rdi` and, in the `rep_` forms, count `Rcx` down to zero.
+- `cpuid` writes `Rax` through `Rdx` at 32-bit width, zero-extended into the 64-bit tracking slots.
+- `call` and `bl` write the return register (`Rax` on x86_64, `X0` on AArch64), so `read()` after a call returns the callee's result.
+
 Instruction calls execute only through the LLVM backend, which lowers them to inline assembly. The Cranelift backend and the interpreter diagnose them with `E108` instead, so code that uses this tier needs LLVM. RISC-V has no instruction-call catalog yet, because there is no RISC-V backend to lower one to.
 
 ### Root-level assembly functions

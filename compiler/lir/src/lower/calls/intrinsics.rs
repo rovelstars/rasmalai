@@ -2351,6 +2351,53 @@ impl<'a, 'ast> Builder<'a, 'ast> {
     fn asm_is_vreg(arch: &str, reg: i64) -> bool {
         if arch == "aarch64" { (32..48).contains(&reg) } else { (16..32).contains(&reg) }
     }
+    fn asm_implicit_regs(arch: &str, field: &str, explicit_count: usize) -> Vec<i64> {
+        if arch == "aarch64" {
+            return match field {
+                "bl" => vec![0],
+                _ => Vec::new(),
+            };
+        }
+        if arch != "x86_64" {
+            return Vec::new();
+        }
+        match field {
+            "call" => vec![0],
+            "div" | "idiv" | "mul" => vec![0, 2],
+            "imul" => {
+                if explicit_count == 1 {
+                    vec![0, 2]
+                } else {
+                    Vec::new()
+                }
+            }
+            "rdtsc" => vec![0, 2],
+            "rdtscp" => vec![0, 2, 1],
+            "syscall" => vec![0, 1, 11],
+            "cmpxchg" => vec![0],
+            "cbw" | "cwde" | "cdqe" => vec![0],
+            "cwd" | "cdq" | "cqo" => vec![0, 2],
+            "xgetbv" => vec![1, 0, 2],
+            _ if field.starts_with("rep_") => {
+                let base = &field["rep_".len()..];
+                if base.starts_with("movs") || base.starts_with("cmps") {
+                    vec![6, 7, 1]
+                } else if base.starts_with("lods") {
+                    vec![6, 1]
+                } else {
+                    vec![7, 1]
+                }
+            }
+            _ if field.starts_with("movs")
+                || field.starts_with("lods")
+                || field.starts_with("cmps") =>
+            {
+                vec![6, 7]
+            }
+            _ if field.starts_with("stos") || field.starts_with("scas") => vec![7],
+            _ => Vec::new(),
+        }
+    }
     fn asm_tracked_regs(&self) -> BTreeMap<i64, Local> {
         let mut map = BTreeMap::new();
         for block in &self.blocks {
@@ -2705,6 +2752,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     arch: Arc::from(arch),
                     mnemonic: Arc::from("cpuid"),
                     operands,
+                    implicit_tail: 4,
                 })));
                 Ok(self.asm_null(span))
             }
@@ -2998,22 +3046,42 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         }
                     }
                 }
-                if (arch == "x86_64" && field == "call") || (arch == "aarch64" && field == "bl") {
-                    let src = self.asm_tracked_value(arch, 0, span);
+                let explicit_count = operands.len();
+                let implicit_kind = operands.iter().find_map(|op| match op {
+                    AsmOperand::Reg { kind, .. } => Some(*kind),
+                    _ => None,
+                });
+                for reg in Self::asm_implicit_regs(arch, field, explicit_count) {
+                    if operands
+                        .iter()
+                        .any(|op| matches!(op, AsmOperand::Reg { reg: r, .. } if *r == reg))
+                    {
+                        continue;
+                    }
+                    let kind = if matches!(field, "div" | "idiv" | "cmpxchg")
+                        && implicit_kind == Some(AsmRegKind::WReg)
+                    {
+                        AsmRegKind::WReg
+                    } else {
+                        AsmRegKind::Reg
+                    };
+                    let src = self.asm_tracked_value(arch, reg, span);
                     let out = self.local(LirType::I64);
                     operands.push(AsmOperand::Reg {
-                        idx: self.const_int(0, span),
-                        reg: 0,
+                        idx: self.const_int(reg, span),
+                        reg,
                         src,
                         out,
-                        kind: AsmRegKind::Reg,
+                        kind,
                     });
                 }
+                let implicit_tail = (operands.len() - explicit_count) as u32;
                 self.emit(Instr::InlineAsm(Box::new(InlineAsmData {
                     span,
                     arch: Arc::from(arch),
                     mnemonic: Arc::from(field),
                     operands,
+                    implicit_tail,
                 })));
                 Ok(self.asm_null(span))
             }

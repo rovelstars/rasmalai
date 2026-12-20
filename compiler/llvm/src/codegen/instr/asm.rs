@@ -225,15 +225,8 @@ fn template_for(data: &InlineAsmData) -> Result<String, Diagnostic> {
     if arch == "x86_64" && mnemonic == "cpuid" {
         return Ok("cpuid".to_string());
     }
-    let implicit_tail = (mnemonic == "call" && arch == "x86_64")
-        || (mnemonic == "bl" && arch == "aarch64");
-    let form_ops: &[AsmOperand] = if implicit_tail
-        && matches!(data.operands.last(), Some(AsmOperand::Reg { reg: 0, .. }))
-    {
-        &data.operands[..data.operands.len() - 1]
-    } else {
-        &data.operands
-    };
+    let tail = (data.implicit_tail as usize).min(data.operands.len());
+    let form_ops: &[AsmOperand] = &data.operands[..data.operands.len() - tail];
     let derived: Vec<&str> = form_ops
         .iter()
         .map(|op| match op {

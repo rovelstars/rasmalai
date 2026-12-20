@@ -950,6 +950,7 @@ impl H {
                 self.span(&data.span);
                 self.str(&data.arch);
                 self.str(&data.mnemonic);
+                self.usize_(data.implicit_tail as usize);
                 self.usize_(data.operands.len());
                 for op in &data.operands {
                     match op {

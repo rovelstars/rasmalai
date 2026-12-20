@@ -781,6 +781,7 @@ pub struct InlineAsmData {
     pub arch: Arc<str>,
     pub mnemonic: Arc<str>,
     pub operands: Vec<AsmOperand>,
+    pub implicit_tail: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]

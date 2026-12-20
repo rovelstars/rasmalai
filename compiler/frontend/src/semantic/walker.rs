@@ -963,11 +963,29 @@ impl<'a> ScopeCheck<'a> {
             self.check_hw_unknown(catalog, method, span);
             return;
         };
-        let Some(m) = info.methods.iter().find(|m| m.name == method) else {
+        let mut arities: Vec<usize> = info
+            .methods
+            .iter()
+            .filter(|m| m.name == method)
+            .map(|m| m.kinds.len())
+            .collect();
+        if arities.is_empty() {
             self.check_hw_unknown(catalog, method, span);
             return;
-        };
-        self.check_hw_arity(catalog, method, args, m.kinds.len(), span);
+        }
+        arities.sort_unstable();
+        arities.dedup();
+        if !arities.contains(&args.len()) {
+            let takes = arities
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            self.diags.push(
+                Diagnostic::new(Code::E108, format!("`{catalog}.{method}` takes {takes} args"))
+                    .with_span(self.span(span)),
+            );
+        }
     }
 
     fn check_x86asm_static(&mut self, method: &str, args: &[CallArg], span: Span) {

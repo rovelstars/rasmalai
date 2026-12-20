@@ -2712,6 +2712,7 @@ fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
             span: data.span,
             arch: data.arch.clone(),
             mnemonic: data.mnemonic.clone(),
+            implicit_tail: data.implicit_tail,
             operands: data
                 .operands
                 .iter()
