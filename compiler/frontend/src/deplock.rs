@@ -973,6 +973,9 @@ fn check_nodes(nodes: Vec<PkgNode>, lock: &ProjectDepLock, expected_grants: &BTr
     let node_names: BTreeSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
     for locked_pkg in &lock.packages {
         if !node_names.contains(locked_pkg.name.as_str()) {
+            if locked_pkg.name.starts_with("@std/") && locked_pkg.source.starts_with("registry:") {
+                continue;
+            }
             return Err(Diagnostic::new(
                 Code::E108,
                 format!(
@@ -1160,6 +1163,7 @@ impl ProjectDepLock {
     ) -> Result<ProjectDepLock, Diagnostic> {
         let have = existing_have(root);
         let mut lock = nodes_to_lock(collect_graph(root, config, &have, prefer, overrides, &BTreeMap::new())?, None)?;
+        merge_std_pins(root, &mut lock);
         stamp_grants(&mut lock, config)?;
         if resolve_rust {
             lock.rust = resolve_rust_graph(root, &[(root, config)])?;
@@ -1208,6 +1212,7 @@ impl ProjectDepLock {
     ) -> Result<ProjectDepLock, Diagnostic> {
         let have = existing_have(ws_root);
         let mut lock = nodes_to_lock(collect_workspace_graph(ws_root, members, &have, prefer, overrides, &BTreeMap::new())?, None)?;
+        merge_std_pins(ws_root, &mut lock);
         let grants = workspace_grants(ws_root, members)?;
         stamp_grants_set(&mut lock, &grants);
         if resolve_rust {
@@ -1297,6 +1302,40 @@ impl ProjectDepLock {
         std::fs::write(&path, self.to_rnx()).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot write {}: {e}", path.display()))
         })
+    }
+
+    pub fn std_version(&self, pkg: &str) -> Option<String> {
+        self.packages
+            .iter()
+            .find(|p| p.name == pkg && p.name.starts_with("@std/") && !p.version.is_empty())
+            .map(|p| p.version.clone())
+    }
+
+    pub fn upsert_std_package(&mut self, name: &str, version: &str, checksum: Option<&str>) {
+        if let Some(existing) = self.packages.iter_mut().find(|p| p.name == name) {
+            existing.version = version.to_string();
+            existing.source = format!("registry:{name}@{version}");
+            if let Some(checksum) = checksum.filter(|c| !c.is_empty()) {
+                existing.checksum = checksum.to_string();
+            }
+        } else {
+            self.packages.push(LockedPackage {
+                name: name.to_string(),
+                alias: None,
+                version: version.to_string(),
+                source: format!("registry:{name}@{version}"),
+                checksum: checksum.unwrap_or_default().to_string(),
+                artifact_digest: None,
+                license: None,
+                link: Some("static".to_string()),
+                dependencies: Vec::new(),
+                tier: "pure".to_string(),
+                requires: Vec::new(),
+                effective_requires: Vec::new(),
+                dynamic_requires: Vec::new(),
+            });
+        }
+        self.packages.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
     pub fn to_rnx(&self) -> String {
@@ -1447,6 +1486,107 @@ impl ProjectDepLock {
         };
         Ok(ProjectDepLock { version, grants, grants_hash, packages, sysroots, rust })
     }
+}
+
+fn empty_lock(root: &Path) -> ProjectDepLock {
+    let mut lock = ProjectDepLock {
+        version: LOCK_VERSION,
+        grants: Vec::new(),
+        grants_hash: None,
+        packages: Vec::new(),
+        sysroots: BTreeMap::new(),
+        rust: None,
+    };
+    if let Ok(Some(config)) = ProjectConfig::load_from_dir(root) {
+        let _ = stamp_grants(&mut lock, &config);
+    }
+    lock
+}
+
+pub fn record_std_pins(
+    root: &Path,
+    pins: &[(String, String, Option<String>)],
+) -> Result<(), Diagnostic> {
+    let existed = root.join(LOCK_FILE).is_file();
+    let mut lock = match ProjectDepLock::load(root)? {
+        Some(lock) => lock,
+        None => empty_lock(root),
+    };
+    if existed {
+        lock.version = LOCK_VERSION;
+    }
+    for (name, version, checksum) in pins {
+        if name.starts_with("@std/") && !version.is_empty() {
+            lock.upsert_std_package(name, version, checksum.as_deref());
+        }
+    }
+    lock.write(root)
+}
+
+pub fn record_missing_std_pins(
+    root: &Path,
+    pins: &[(String, String, Option<String>)],
+) -> Result<(), Diagnostic> {
+    let Some(mut lock) = ProjectDepLock::load(root)? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for (name, version, checksum) in pins {
+        if name.starts_with("@std/")
+            && !version.is_empty()
+            && !lock.packages.iter().any(|p| p.name == *name)
+        {
+            lock.upsert_std_package(name, version, checksum.as_deref());
+            changed = true;
+        }
+    }
+    if changed {
+        lock.write(root)?;
+    }
+    Ok(())
+}
+
+fn merge_std_pins(root: &Path, lock: &mut ProjectDepLock) {
+    let mut candidates: BTreeMap<String, LockedPackage> = BTreeMap::new();
+    if let Some(pin) = crate::stdlib_seed::read_project_pin(root) {
+        for (name, version) in &pin.packages {
+            if !name.starts_with("@std/") || version.is_empty() {
+                continue;
+            }
+            let checksum =
+                crate::stdlib_seed::std_pin_checksum(root, &pin.registry, name, version)
+                    .unwrap_or_default();
+            candidates.insert(
+                name.clone(),
+                LockedPackage {
+                    name: name.clone(),
+                    alias: None,
+                    version: version.clone(),
+                    source: format!("registry:{name}@{version}"),
+                    checksum,
+                    artifact_digest: None,
+                    license: None,
+                    link: Some("static".to_string()),
+                    dependencies: Vec::new(),
+                    tier: "pure".to_string(),
+                    requires: Vec::new(),
+                    effective_requires: Vec::new(),
+                    dynamic_requires: Vec::new(),
+                },
+            );
+        }
+    }
+    if let Ok(Some(old)) = ProjectDepLock::load(root) {
+        for pkg in old.packages.iter().filter(|p| p.name.starts_with("@std/")) {
+            candidates.insert(pkg.name.clone(), pkg.clone());
+        }
+    }
+    for (name, entry) in candidates {
+        if !lock.packages.iter().any(|p| p.name == name) {
+            lock.packages.push(entry);
+        }
+    }
+    lock.packages.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 fn append_str_list(out: &mut String, key: &str, items: &[String], trailing_comma: bool) {
@@ -1912,6 +2052,7 @@ impl ProjectDepLock {
         candidate.sysroots = old.sysroots.clone();
         stamp_grants(&mut candidate, config)?;
         let updated = summarize_update(&old, &candidate);
+        merge_std_pins(root, &mut candidate);
         Ok((candidate, UpdateSummary { updated, held }))
     }
 
@@ -1948,6 +2089,7 @@ impl ProjectDepLock {
         let grants = workspace_grants(ws_root, members)?;
         stamp_grants_set(&mut candidate, &grants);
         let updated = summarize_update(&old, &candidate);
+        merge_std_pins(ws_root, &mut candidate);
         Ok((candidate, UpdateSummary { updated, held }))
     }
 }
@@ -2210,6 +2352,38 @@ mod tests {
         let err = verify_lock(&root, &cfg, &lock).unwrap_err();
         assert_eq!(err.code, diagnostics::Code::E108);
         assert!(err.message.contains("extra package `ghost`"), "{}", err.message);
+    }
+
+    #[test]
+    fn resolve_merges_project_std_pin_and_preserves_it_after_pin_deletion() {
+        let dir = tree("stdpin");
+        let root = dir.join("app");
+        let pin_path = root.join(".rnx-cache").join("std-pin.json");
+        std::fs::create_dir_all(pin_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &pin_path,
+            "{\"version\": 1, \"date\": 1, \"registry\": \"http://127.0.0.1:9\", \"packages\": {\"@std/bytes\": \"0.6.0\"}}",
+        )
+        .unwrap();
+        let cfg = ProjectConfig::load_from_dir(&root).unwrap().unwrap();
+        let lock = ProjectDepLock::resolve(&root, &cfg).unwrap();
+        let bytes = lock
+            .packages
+            .iter()
+            .find(|p| p.name == "@std/bytes")
+            .expect("project pin recorded by resolve");
+        assert_eq!(bytes.version, "0.6.0");
+        assert_eq!(bytes.source, "registry:@std/bytes@0.6.0");
+        verify_lock(&root, &cfg, &lock).unwrap();
+        lock.write(&root).unwrap();
+        std::fs::remove_file(&pin_path).unwrap();
+        let again = ProjectDepLock::resolve(&root, &cfg).unwrap();
+        assert_eq!(
+            again.std_version("@std/bytes"),
+            Some("0.6.0".to_string()),
+            "@std pin survives in deplock after the cache pin is deleted"
+        );
+        verify_lock(&root, &cfg, &again).unwrap();
     }
 
     #[test]

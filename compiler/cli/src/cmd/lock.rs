@@ -20,6 +20,13 @@ pub(super) fn run_lock(
     });
     match result {
         Ok(count) => {
+            if let Ok(cwd) = std::env::current_dir()
+                && let Some(scope) = frontend::project::find_workspace_root(&cwd)
+                && let Err(e) = frontend::stdlib_seed::record_project_std_pins_missing(&scope)
+            {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
             let theme = diagnostics::theme::AuraTheme::active();
             println!(
                 "{} {} packages to Project.deplock",

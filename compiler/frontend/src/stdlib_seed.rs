@@ -113,7 +113,7 @@ pub fn seed_stdlib_cache(
     let fetched =
         fetch::ensure_registry_requirements(&requirements, default_registry, overrides, &have)
             .map_err(|e| seed_error(&base, e))?;
-    finish_seed(&base, fetched, &requirements, &std_pin_path())
+    finish_seed(&base, fetched, &requirements, &std_pin_path(), None)
 }
 
 pub fn seed_stdlib_cache_local(
@@ -138,7 +138,7 @@ pub fn seed_stdlib_cache_local(
         &|_, _| {},
     )
     .map_err(|e| seed_error(&base, e))?;
-    finish_seed(&base, fetched, &requirements, &project_pin_path(scope_root))
+    finish_seed(&base, fetched, &requirements, &project_pin_path(scope_root), Some(scope_root))
 }
 
 fn finish_seed(
@@ -146,9 +146,14 @@ fn finish_seed(
     fetched: Vec<fetch::FetchedPackage>,
     requirements: &BTreeMap<String, String>,
     pin_path: &Path,
+    scope_root: Option<&Path>,
 ) -> Result<StdSeedReport, Diagnostic> {
-    let versions: BTreeMap<String, String> =
-        fetched.into_iter().map(|f| (f.name, f.version)).collect();
+    let mut versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut checksums: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for f in fetched {
+        checksums.insert(f.name.clone(), fetch::cached_integrity(&f.dir));
+        versions.insert(f.name, f.version);
+    }
     let mut packages: Vec<(String, String)> = Vec::with_capacity(requirements.len());
     for name in requirements.keys() {
         match versions.get(name) {
@@ -162,7 +167,22 @@ fn finish_seed(
             }
         }
     }
-    pin_report(pin_path, base.to_string(), packages)
+    let report = pin_report(pin_path, base.to_string(), packages)?;
+    if let Some(scope) = scope_root {
+        let detailed: Vec<(String, String, Option<String>)> = report
+            .packages
+            .iter()
+            .map(|(name, version)| {
+                (
+                    name.clone(),
+                    version.clone(),
+                    checksums.get(name).cloned().unwrap_or(None),
+                )
+            })
+            .collect();
+        crate::deplock::record_std_pins(scope, &detailed)?;
+    }
+    Ok(report)
 }
 
 pub fn pin_report(
@@ -184,22 +204,74 @@ pub fn pin_report(
     })
 }
 
+pub(crate) fn std_pin_checksum(
+    scope_root: &Path,
+    registry: &str,
+    name: &str,
+    version: &str,
+) -> Option<String> {
+    let dir = fetch::project_package_dir(scope_root, registry, name, version);
+    if let Some(checksum) = fetch::cached_integrity(&dir) {
+        return Some(checksum);
+    }
+    let dir = fetch::find_cached_package_dir(registry, name, version)?;
+    fetch::cached_integrity(&dir)
+}
+
 pub fn merge_project_pin(
     scope_root: &Path,
     registry: &str,
     packages: &[(String, String)],
 ) -> Result<StdSeedReport, Diagnostic> {
+    let detailed: Vec<(String, String, Option<String>)> = packages
+        .iter()
+        .map(|(name, version)| {
+            (
+                name.clone(),
+                version.clone(),
+                std_pin_checksum(scope_root, registry, name, version),
+            )
+        })
+        .collect();
+    merge_project_pin_detailed(scope_root, registry, &detailed)
+}
+
+pub fn merge_project_pin_detailed(
+    scope_root: &Path,
+    registry: &str,
+    packages: &[(String, String, Option<String>)],
+) -> Result<StdSeedReport, Diagnostic> {
     let mut merged: BTreeMap<String, String> = read_project_pin(scope_root)
         .map(|pin| pin.packages)
         .unwrap_or_default();
-    for (name, version) in packages {
+    for (name, version, _) in packages {
         merged.insert(name.clone(), version.clone());
     }
-    pin_report(
+    let report = pin_report(
         &project_pin_path(scope_root),
         registry.to_string(),
         merged.into_iter().collect(),
-    )
+    )?;
+    crate::deplock::record_std_pins(scope_root, packages)?;
+    Ok(report)
+}
+
+pub fn record_project_std_pins_missing(scope_root: &Path) -> Result<(), Diagnostic> {
+    let Some(pin) = read_project_pin(scope_root) else {
+        return Ok(());
+    };
+    let detailed: Vec<(String, String, Option<String>)> = pin
+        .packages
+        .iter()
+        .map(|(name, version)| {
+            (
+                name.clone(),
+                version.clone(),
+                std_pin_checksum(scope_root, &pin.registry, name, version),
+            )
+        })
+        .collect();
+    crate::deplock::record_missing_std_pins(scope_root, &detailed)
 }
 
 fn seed_error(base: &str, err: Diagnostic) -> Diagnostic {
@@ -262,8 +334,16 @@ pub fn read_project_pin(scope_root: &Path) -> Option<StdPin> {
     read_pin_cached(&project_pin_path(scope_root))
 }
 
+pub fn deplock_std_version(scope_root: &Path, pkg: &str) -> Option<String> {
+    let lock = crate::deplock::ProjectDepLock::load(scope_root).ok()??;
+    lock.std_version(pkg)
+}
+
 pub fn unpinned_std_version_for(scope_root: Option<&Path>, pkg: &str) -> String {
     if let Some(scope) = scope_root {
+        if let Some(version) = deplock_std_version(scope, pkg) {
+            return version;
+        }
         if let Some(version) = read_project_pin(scope)
             .and_then(|pin| pin.packages.get(pkg).cloned())
         {
@@ -848,6 +928,157 @@ mod tests {
                 .contains(&("@std/fs".to_string(), "1.0.0".to_string()))
         );
         assert!(missing_std_packages().is_empty());
+    }
+
+    fn pin_with(version: &str) -> StdPin {
+        StdPin {
+            date_secs: 1,
+            registry: "http://127.0.0.1:9".to_string(),
+            packages: BTreeMap::from([("@std/bytes".to_string(), version.to_string())]),
+        }
+    }
+
+    fn deplock_with_std(scope: &Path, version: &str) {
+        let lock = crate::deplock::ProjectDepLock {
+            version: crate::deplock::LOCK_VERSION,
+            grants: Vec::new(),
+            grants_hash: None,
+            packages: vec![crate::deplock::LockedPackage {
+                name: "@std/bytes".to_string(),
+                alias: None,
+                version: version.to_string(),
+                source: format!("registry:@std/bytes@{version}"),
+                checksum: "a".repeat(64),
+                artifact_digest: None,
+                license: None,
+                link: Some("static".to_string()),
+                dependencies: Vec::new(),
+                tier: "pure".to_string(),
+                requires: Vec::new(),
+                effective_requires: Vec::new(),
+                dynamic_requires: Vec::new(),
+            }],
+            sysroots: BTreeMap::new(),
+            rust: None,
+        };
+        lock.write(scope).unwrap();
+    }
+
+    #[test]
+    fn std_version_precedence_is_deplock_then_project_pin_then_global() {
+        let (_guard, _dir) = isolate_cache("stdprec");
+        let scope = crate::scratch::dir("stdprecedence");
+        write_std_pin(&std_pin_path(), &pin_with("9.9.9")).unwrap();
+        write_std_pin(&project_pin_path(scope.path()), &pin_with("0.6.0")).unwrap();
+        assert_eq!(
+            unpinned_std_version_for(Some(scope.path()), "@std/bytes"),
+            "0.6.0"
+        );
+        deplock_with_std(scope.path(), "0.7.0");
+        assert_eq!(
+            unpinned_std_version_for(Some(scope.path()), "@std/bytes"),
+            "0.7.0"
+        );
+        std::fs::remove_file(project_pin_path(scope.path())).unwrap();
+        assert_eq!(
+            unpinned_std_version_for(Some(scope.path()), "@std/bytes"),
+            "0.7.0",
+            "deplock entry must survive deletion of the project cache pin"
+        );
+        std::fs::remove_file(scope.join(crate::deplock::LOCK_FILE)).unwrap();
+        assert_eq!(
+            unpinned_std_version_for(Some(scope.path()), "@std/bytes"),
+            "9.9.9"
+        );
+    }
+
+    #[test]
+    fn merge_project_pin_records_std_entry_in_deplock() {
+        let (_guard, _dir) = isolate_cache("stdrecord");
+        let scope = crate::scratch::dir("stdrecord");
+        let registry = "http://127.0.0.1:9";
+        let integrity = "b".repeat(64);
+        let pkg_dir =
+            fetch::project_package_dir(scope.path(), registry, "@std/bytes", "0.6.0");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join(crate::project::MANIFEST_FILE),
+            "export default {\n    project: { name: \"@std/bytes\", version: \"0.6.0\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join(".rnx-integrity"),
+            format!("@std/bytes\n0.6.0\n{integrity}\n"),
+        )
+        .unwrap();
+        let mut existing = crate::deplock::ProjectDepLock {
+            version: crate::deplock::LOCK_VERSION,
+            grants: Vec::new(),
+            grants_hash: None,
+            packages: vec![crate::deplock::LockedPackage {
+                name: "app".to_string(),
+                alias: None,
+                version: "0.1.0".to_string(),
+                source: "root".to_string(),
+                checksum: "c".repeat(64),
+                artifact_digest: None,
+                license: None,
+                link: Some("static".to_string()),
+                dependencies: Vec::new(),
+                tier: "pure".to_string(),
+                requires: Vec::new(),
+                effective_requires: Vec::new(),
+                dynamic_requires: Vec::new(),
+            }],
+            sysroots: BTreeMap::new(),
+            rust: None,
+        };
+        existing.write(scope.path()).unwrap();
+        merge_project_pin(
+            scope.path(),
+            registry,
+            &[("@std/bytes".to_string(), "0.6.0".to_string())],
+        )
+        .unwrap();
+        let lock = crate::deplock::ProjectDepLock::load(scope.path())
+            .unwrap()
+            .expect("deplock written");
+        let bytes = lock
+            .packages
+            .iter()
+            .find(|p| p.name == "@std/bytes")
+            .expect("@std/bytes recorded in deplock");
+        assert_eq!(bytes.version, "0.6.0");
+        assert_eq!(bytes.source, "registry:@std/bytes@0.6.0");
+        assert_eq!(bytes.checksum, integrity);
+        assert!(
+            lock.packages.iter().any(|p| p.name == "app"),
+            "unrelated deplock entries preserved: {:?}",
+            lock.packages.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        std::fs::remove_file(project_pin_path(scope.path())).unwrap();
+        assert_eq!(
+            unpinned_std_version_for(Some(scope.path()), "@std/bytes"),
+            "0.6.0",
+            "resolution still comes from deplock after the cache pin is deleted"
+        );
+    }
+
+    #[test]
+    fn merge_project_pin_creates_minimal_deplock_when_absent() {
+        let (_guard, _dir) = isolate_cache("stdrecordnew");
+        let scope = crate::scratch::dir("stdrecordnew");
+        merge_project_pin(
+            scope.path(),
+            "http://127.0.0.1:9",
+            &[("@std/bytes".to_string(), "0.6.0".to_string())],
+        )
+        .unwrap();
+        let lock = crate::deplock::ProjectDepLock::load(scope.path())
+            .unwrap()
+            .expect("minimal deplock created");
+        assert_eq!(lock.std_version("@std/bytes"), Some("0.6.0".to_string()));
+        assert_eq!(lock.packages.len(), 1);
     }
 
     #[test]

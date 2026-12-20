@@ -142,7 +142,43 @@ fn vendor_std_module(pkg: &str, sub: Option<&str>) -> LocalModule {
     }
 }
 
+fn exact_project_std_dir(anchor: &Path, pkg: &str, version: &str) -> Option<PathBuf> {
+    let root = crate::fetch::project_registry_root(anchor);
+    let hosts = std::fs::read_dir(&root).ok()?;
+    for host in hosts.flatten() {
+        let dir = host.path().join(pkg).join(version);
+        if dir.join(crate::project::MANIFEST_FILE).is_file()
+            && crate::fetch::cached_integrity(&dir).is_some()
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn exact_store_std_dir(pkg: &str, version: &str) -> Option<PathBuf> {
+    for have in crate::fetch::store_have().iter() {
+        if have.full == pkg && have.version == version {
+            return crate::fetch::store_pkg_dir(&have.integrity);
+        }
+    }
+    None
+}
+
+fn deplock_std_dir(pkg: &str) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let anchor = crate::fetch::cache_anchor(&cwd);
+    let version = crate::stdlib_seed::deplock_std_version(&anchor, pkg)?;
+    exact_project_std_dir(&anchor, pkg, &version)
+        .or_else(|| exact_store_std_dir(pkg, &version))
+}
+
 fn project_std_source(pkg: &str, sub: Option<&str>) -> Option<String> {
+    if let Some(dir) = deplock_std_dir(pkg)
+        && let Some(src) = read_tree_module(&dir, sub)
+    {
+        return Some(src);
+    }
     let cwd = std::env::current_dir().ok()?;
     let anchor = crate::fetch::cache_anchor(&cwd);
     let pin = crate::stdlib_seed::read_project_pin(&anchor)?;
@@ -316,9 +352,10 @@ fn scanned_store_std_dir(pkg: &str) -> Option<PathBuf> {
 }
 
 // Directory form of the seeded-store lookup in `cached_std_source_result`,
-// in the same order: project pin, global pin, scanned project registry,
-// scanned global store. Relative imports inside a virtual std package
-// resolve through this when no vendor/checkout override exists.
+// in the same order: Project.deplock, project pin, global pin, scanned
+// project registry, scanned global store. Relative imports inside a
+// virtual std package resolve through this when no vendor/checkout
+// override exists.
 pub fn seeded_std_package_dir(pkg: &str) -> Option<PathBuf> {
     if let Some(dir) = project_seeded_std_dir(pkg) {
         return Some(dir);
@@ -333,6 +370,9 @@ pub fn seeded_std_package_dir(pkg: &str) -> Option<PathBuf> {
 }
 
 fn project_seeded_std_dir(pkg: &str) -> Option<PathBuf> {
+    if let Some(dir) = deplock_std_dir(pkg) {
+        return Some(dir);
+    }
     let cwd = std::env::current_dir().ok()?;
     let anchor = crate::fetch::cache_anchor(&cwd);
     let pin = crate::stdlib_seed::read_project_pin(&anchor)?;
@@ -620,6 +660,36 @@ mod tests {
         assert!(is_known_module("@std/net/http"));
         assert!(!is_known_module("nope"));
         assert!(!is_known_module(""));
+    }
+
+    #[test]
+    fn exact_project_std_dir_finds_only_the_requested_version() {
+        let (_guard, _cache) = testkit::isolate_cache("exactprojstd");
+        let scope = crate::scratch::dir("exactprojstd-scope");
+        for version in ["0.6.0", "0.7.0"] {
+            let dir = crate::fetch::project_package_dir(
+                scope.path(),
+                "http://127.0.0.1:9",
+                "@std/bytes",
+                version,
+            );
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(crate::project::MANIFEST_FILE),
+                format!(
+                    "export default {{\n    project: {{ name: \"@std/bytes\", version: \"{version}\" }}\n}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(".rnx-integrity"),
+                format!("@std/bytes\n{version}\n{}\n", "d".repeat(64)),
+            )
+            .unwrap();
+        }
+        let found = exact_project_std_dir(scope.path(), "@std/bytes", "0.6.0").unwrap();
+        assert!(found.ends_with("0.6.0"), "{}", found.display());
+        assert!(exact_project_std_dir(scope.path(), "@std/bytes", "0.8.0").is_none());
     }
 
     #[test]

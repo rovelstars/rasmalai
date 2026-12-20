@@ -126,10 +126,16 @@ pub(super) fn run_download(packages: Vec<String>, local: bool, registry: Option<
                             .to_string()
                     )
                 );
-                let std: Vec<(String, String)> = fetched
+                let std: Vec<(String, String, Option<String>)> = fetched
                     .iter()
                     .filter(|f| f.name.starts_with("@std/"))
-                    .map(|f| (f.name.clone(), f.version.clone()))
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            f.version.clone(),
+                            frontend::fetch::cached_integrity(&f.dir),
+                        )
+                    })
                     .collect();
                 if !std.is_empty() {
                     let base = frontend::fetch::registry_base_for(
@@ -137,7 +143,7 @@ pub(super) fn run_download(packages: Vec<String>, local: bool, registry: Option<
                         default.as_ref(),
                         &overrides,
                     );
-                    match frontend::stdlib_seed::merge_project_pin(scope, &base, &std) {
+                    match frontend::stdlib_seed::merge_project_pin_detailed(scope, &base, &std) {
                         Ok(report) => {
                             println!(
                                 "Pinned {} package{} to {}.",

@@ -418,6 +418,15 @@ fn download_range_into_global_cache_then_local() {
     assert!(root.join(".rnx-cache").join("registry").is_dir(), "project cache seeded");
     let out = run(&root, &cache, &url, &["download", "--local", &format!("@std/prelude@{cli_version}")]);
     assert!(out.status.success(), "{}", combined(&out));
+    let deplock_text = std::fs::read_to_string(root.join("Project.deplock"))
+        .expect("download --local records the @std pin in Project.deplock");
+    assert!(
+        deplock_text.contains("name: \"@std/prelude\"")
+            && deplock_text.contains(&format!("source: \"registry:@std/prelude@{cli_version}\"")),
+        "{deplock_text}"
+    );
+    std::fs::remove_file(root.join(".rnx-cache").join("std-pin.json"))
+        .expect("project cache pin removed; deplock entry must carry the version");
     let prelude_before = prelude_posts.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(prelude_before, 1, "only the explicit prelude download resolves @std/prelude");
     let cold = _dir.join("cold");
