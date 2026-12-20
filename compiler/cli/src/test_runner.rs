@@ -81,6 +81,17 @@ fn apply_worker_env(command: &mut Command, req: &RunRequest, file: &str, order: 
     } else {
         command.env_remove("RNX_TEST_UPDATE_SNAPSHOTS");
     }
+    if req.coverage {
+        command.env("RNX_TEST_COVERAGE", "1");
+    } else {
+        command.env_remove("RNX_TEST_COVERAGE");
+    }
+}
+
+pub const COVERAGE_ENV: &str = "RNX_TEST_COVERAGE";
+
+pub fn coverage_enabled() -> bool {
+    std::env::var(COVERAGE_ENV).is_ok_and(|value| value == "1")
 }
 
 pub fn worker_file() -> Option<String> {
@@ -107,6 +118,7 @@ pub struct RunRequest {
     pub timeout_ms: Option<u64>,
     pub config_fingerprint: Option<String>,
     pub update_snapshots: bool,
+    pub coverage: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +221,8 @@ pub struct FileOutcome {
     pub orphan_stdout: Vec<String>,
     pub snapshots_written: usize,
     pub inline_snapshots: Vec<InlineSnapshot>,
+    pub coverage_index: Vec<(String, String, i64)>,
+    pub coverage_hits: Vec<(String, String, i64)>,
 }
 
 struct Event {
@@ -258,6 +272,8 @@ pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOu
                 orphan_stdout: Vec::new(),
                 snapshots_written: 0,
                 inline_snapshots: Vec::new(),
+                coverage_index: Vec::new(),
+                coverage_hits: Vec::new(),
             };
         }
     };
@@ -292,6 +308,8 @@ pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOu
     let mut orphan_stdout: Vec<String> = Vec::new();
     let mut snapshots_written = 0usize;
     let mut inline_snapshots: Vec<InlineSnapshot> = Vec::new();
+    let mut coverage_index: Vec<(String, String, i64)> = Vec::new();
+    let mut coverage_hits: Vec<(String, String, i64)> = Vec::new();
     loop {
         let received = match deadline {
             Some(limit) => {
@@ -368,6 +386,12 @@ pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOu
                         value: event.message.clone(),
                     });
                 }
+                "coverage_index" => {
+                    coverage_index.push((event.file.clone(), event.name.clone(), event.ns));
+                }
+                "coverage_hit" => {
+                    coverage_hits.push((event.file.clone(), event.name.clone(), event.ns));
+                }
                 "file_done" | "summary" => {
                     saw_done = true;
                 }
@@ -409,7 +433,14 @@ pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOu
             results.push(synthetic);
         }
     }
-    FileOutcome { results, orphan_stdout, snapshots_written, inline_snapshots }
+    FileOutcome {
+        results,
+        orphan_stdout,
+        snapshots_written,
+        inline_snapshots,
+        coverage_index,
+        coverage_hits,
+    }
 }
 
 pub fn merge_attempt(base: &mut Vec<TestResult>, attempt: Vec<TestResult>) {
@@ -736,7 +767,29 @@ pub struct ReporterSpec {
     pub output_file: Option<PathBuf>,
 }
 
-pub const REPORTER_NAMES: &[&str] = &["spec", "dot", "json", "tap", "junit", "github-actions"];
+pub fn render_html(results: &[TestResult]) -> String {
+    let (passed, failed, skipped) = summarize(results);
+    let mut out = String::from(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>rnx test report</title></head><body>\n",
+    );
+    out.push_str(&format!(
+        "<h1>rnx test</h1><p>{passed} passed, {failed} failed, {skipped} skipped</p>\n<table>\n<tr><th>File</th><th>Test</th><th>Status</th><th>ms</th><th>Message</th></tr>\n"
+    ));
+    for result in results {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td><td>{}</td></tr>\n",
+            xml_escape(&result.file),
+            xml_escape(&result.name),
+            result.status.as_str(),
+            result.ms,
+            xml_escape(result.message.lines().next().unwrap_or(""))
+        ));
+    }
+    out.push_str("</table>\n</body></html>\n");
+    out
+}
+
+pub const REPORTER_NAMES: &[&str] = &["spec", "dot", "json", "tap", "junit", "github-actions", "html"];
 
 pub fn build_reporters(reporters: &[String], output_files: &[PathBuf]) -> Result<Vec<ReporterSpec>, String> {
     for name in reporters {
@@ -778,6 +831,7 @@ pub fn render_reporter(spec: &ReporterSpec, results: &[TestResult], show_stdout:
         "json" => render_json(results),
         "tap" => render_tap(results),
         "junit" => render_junit(results),
+        "html" => render_html(results),
         "github-actions" => {
             let mut out = render_github_annotations(results);
             out.push_str(&render_github_summary(results));
@@ -944,6 +998,507 @@ mod tests {
         assert!(base[0].flaky);
         assert_eq!(base[0].attempts, 2);
     }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct CoverageData {
+    pub index: std::collections::BTreeSet<(String, String, i64)>,
+    pub hits: std::collections::BTreeSet<(String, String, i64)>,
+}
+
+impl CoverageData {
+    pub fn merge_outcome(&mut self, outcome: &FileOutcome) {
+        for point in &outcome.coverage_index {
+            self.index.insert(point.clone());
+        }
+        for point in &outcome.coverage_hits {
+            self.hits.insert(point.clone());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileCoverage {
+    pub file: String,
+    pub source_key: String,
+    pub total_lines: usize,
+    pub covered_lines: usize,
+    pub total_funcs: usize,
+    pub covered_funcs: usize,
+    pub uncovered_lines: Vec<u32>,
+    pub fn_lines: Vec<(String, u32, bool)>,
+}
+
+fn coverage_line_starts(src: &str) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i as u32 + 1);
+        }
+    }
+    starts
+}
+
+fn coverage_line_of(starts: &[u32], offset: i64) -> u32 {
+    let off = offset.max(0) as u32;
+    starts.partition_point(|&s| s <= off).max(1) as u32
+}
+
+fn coverage_source_path(file: &str, pkg_root: &Path) -> Option<PathBuf> {
+    let direct = if Path::new(file).is_absolute() {
+        PathBuf::from(file)
+    } else {
+        pkg_root.join(file)
+    };
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Some(rest) = file.strip_prefix("@std/") {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if let Ok(vendor) = std::env::var("RNX_VENDOR_DIR") {
+            bases.push(PathBuf::from(vendor));
+        }
+        if let Some(parent) = pkg_root.parent() {
+            bases.push(parent.to_path_buf());
+        }
+        for base in bases {
+            for cand in import_candidates(&base, Path::new(rest)) {
+                if cand.is_file() {
+                    return Some(
+                        std::fs::canonicalize(&cand).unwrap_or(cand),
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn coverage_rows(data: &CoverageData, pkg_root: &Path) -> Vec<FileCoverage> {
+    let mut files: Vec<String> = Vec::new();
+    for (file, _, _) in &data.index {
+        if !files.contains(file) {
+            files.push(file.clone());
+        }
+    }
+    files.sort();
+    let mut rows = Vec::new();
+    for file in files {
+        let Some(path) = coverage_source_path(&file, pkg_root) else {
+            continue;
+        };
+        let label = match path.strip_prefix(pkg_root) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => file.clone(),
+        };
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let starts = coverage_line_starts(&src);
+        let mut index_lines: std::collections::BTreeSet<u32> = Default::default();
+        let mut hit_lines: std::collections::BTreeSet<u32> = Default::default();
+        let mut fn_min: std::collections::BTreeMap<String, u32> = Default::default();
+        let mut index_fns: std::collections::BTreeSet<String> = Default::default();
+        let mut hit_fns: std::collections::BTreeSet<String> = Default::default();
+        for (f, name, offset) in &data.index {
+            if f != &file {
+                continue;
+            }
+            let line = coverage_line_of(&starts, *offset);
+            index_lines.insert(line);
+            index_fns.insert(name.clone());
+            let entry = fn_min.entry(name.clone()).or_insert(line);
+            *entry = (*entry).min(line);
+        }
+        for (f, name, offset) in &data.hits {
+            if f != &file {
+                continue;
+            }
+            hit_lines.insert(coverage_line_of(&starts, *offset));
+            hit_fns.insert(name.clone());
+        }
+        let covered_lines = index_lines.intersection(&hit_lines).count();
+        let uncovered_lines: Vec<u32> = index_lines.difference(&hit_lines).copied().collect();
+        let covered_funcs = index_fns.intersection(&hit_fns).count();
+        let fn_lines: Vec<(String, u32, bool)> = fn_min
+            .iter()
+            .map(|(name, line)| (name.clone(), *line, hit_fns.contains(name)))
+            .collect();
+        rows.push(FileCoverage {
+            source_key: file.clone(),
+            file: label,
+            total_lines: index_lines.len(),
+            covered_lines,
+            total_funcs: index_fns.len(),
+            covered_funcs,
+            uncovered_lines,
+            fn_lines,
+        });
+    }
+    rows
+}
+
+pub fn coverage_pct(covered: usize, total: usize) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        covered as f64 * 100.0 / total as f64
+    }
+}
+
+fn uncovered_ranges(lines: &[u32]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = lines[i];
+        let mut end = start;
+        while i + 1 < lines.len() && lines[i + 1] == end + 1 {
+            i += 1;
+            end = lines[i];
+        }
+        if end > start {
+            parts.push(format!("{start}-{end}"));
+        } else {
+            parts.push(start.to_string());
+        }
+        i += 1;
+    }
+    parts.join(",")
+}
+
+pub fn render_coverage_table(rows: &[FileCoverage]) -> String {
+    let mut out = String::from("% Coverage report from interpreter counters (lines and functions only; branches and statements are not instrumented)\n");
+    out.push_str("File            | % Lines | % Funcs | Uncovered Line #s\n");
+    let total_lines: usize = rows.iter().map(|r| r.total_lines).sum();
+    let covered_lines: usize = rows.iter().map(|r| r.covered_lines).sum();
+    let total_funcs: usize = rows.iter().map(|r| r.total_funcs).sum();
+    let covered_funcs: usize = rows.iter().map(|r| r.covered_funcs).sum();
+    out.push_str(&format!(
+        "All files       | {:>7.2} | {:>7.2} | ({} lines, {} functions)\n",
+        coverage_pct(covered_lines, total_lines),
+        coverage_pct(covered_funcs, total_funcs),
+        total_lines,
+        total_funcs
+    ));
+    for row in rows {
+        out.push_str(&format!(
+            "{:<15} | {:>7.2} | {:>7.2} | {}\n",
+            row.file,
+            coverage_pct(row.covered_lines, row.total_lines),
+            coverage_pct(row.covered_funcs, row.total_funcs),
+            uncovered_ranges(&row.uncovered_lines)
+        ));
+    }
+    out
+}
+
+pub fn render_coverage_lcov(rows: &[FileCoverage], data: &CoverageData, pkg_root: &Path) -> String {
+    let mut out = String::new();
+    for row in rows {
+        let path = coverage_source_path(&row.source_key, pkg_root)
+            .unwrap_or_else(|| pkg_root.join(&row.file));
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let starts = coverage_line_starts(&src);
+        let mut index_lines: std::collections::BTreeSet<u32> = Default::default();
+        let mut hit_lines: std::collections::BTreeSet<u32> = Default::default();
+        for (f, _, offset) in &data.index {
+            if f == &row.source_key {
+                index_lines.insert(coverage_line_of(&starts, *offset));
+            }
+        }
+        for (f, _, offset) in &data.hits {
+            if f == &row.source_key {
+                hit_lines.insert(coverage_line_of(&starts, *offset));
+            }
+        }
+        out.push_str(&format!("TN:\nSF:{}\n", row.file));
+        for (name, line, hit) in &row.fn_lines {
+            out.push_str(&format!("FN:{line},{name}\n"));
+            let _ = hit;
+        }
+        out.push_str(&format!("FNF:{}\n", row.total_funcs));
+        out.push_str(&format!(
+            "FNH:{}\n",
+            row.fn_lines.iter().filter(|(_, _, hit)| *hit).count()
+        ));
+        for line in &index_lines {
+            let hits = if hit_lines.contains(line) { 1 } else { 0 };
+            out.push_str(&format!("DA:{line},{hits}\n"));
+        }
+        out.push_str(&format!("LF:{}\n", index_lines.len()));
+        out.push_str(&format!(
+            "LH:{}\n",
+            index_lines.intersection(&hit_lines).count()
+        ));
+        out.push_str("end_of_record\n");
+    }
+    out
+}
+
+pub fn render_coverage_json(rows: &[FileCoverage]) -> String {
+    let total_lines: usize = rows.iter().map(|r| r.total_lines).sum();
+    let covered_lines: usize = rows.iter().map(|r| r.covered_lines).sum();
+    let total_funcs: usize = rows.iter().map(|r| r.total_funcs).sum();
+    let covered_funcs: usize = rows.iter().map(|r| r.covered_funcs).sum();
+    let file_items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "file": r.file,
+                "lines": {"covered": r.covered_lines, "total": r.total_lines, "pct": coverage_pct(r.covered_lines, r.total_lines)},
+                "functions": {"covered": r.covered_funcs, "total": r.total_funcs, "pct": coverage_pct(r.covered_funcs, r.total_funcs)},
+                "uncovered_lines": r.uncovered_lines,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema": 1,
+        "lines": {"covered": covered_lines, "total": total_lines, "pct": coverage_pct(covered_lines, total_lines)},
+        "functions": {"covered": covered_funcs, "total": total_funcs, "pct": coverage_pct(covered_funcs, total_funcs)},
+        "files": file_items,
+    })
+    .to_string()
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn absolutize(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    std::fs::canonicalize(&joined).unwrap_or_else(|_| normalize_lexical(&joined))
+}
+
+fn collect_pkg_rnx_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if dir != root && path.join("Project.config").is_file() {
+                continue;
+            }
+            if name.starts_with('.')
+                || name == "target"
+                || name == ".rnx-cache"
+                || name == ".git"
+            {
+                continue;
+            }
+            collect_pkg_rnx_files(&path, root, out);
+        } else if path.extension().is_some_and(|ext| ext == "rnx") {
+            out.push(path);
+        }
+    }
+}
+
+fn import_candidates(base: &Path, rest: &Path) -> Vec<PathBuf> {
+    if rest.as_os_str().is_empty() {
+        return vec![base.join("lib.rnx"), base.join("mod.rnx"), base.join("index.rnx")];
+    }
+    let joined = base.join(rest);
+    let mut out = vec![joined.clone()];
+    if joined.extension().is_none() {
+        out.push(joined.with_extension("rnx"));
+    }
+    out.push(joined.join("lib.rnx"));
+    out.push(joined.join("mod.rnx"));
+    out.push(joined.join("index.rnx"));
+    out
+}
+
+fn resolve_import(
+    importer: &Path,
+    spec: &str,
+    pkg_root: &Path,
+    package_name: &str,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if spec.starts_with('.') {
+        let base = importer.parent()?.join(spec);
+        if base.extension().is_some() {
+            candidates.push(base);
+        } else {
+            candidates.push(base.with_extension("rnx"));
+            candidates.push(base.join("mod.rnx"));
+            candidates.push(base.join("index.rnx"));
+        }
+    } else if let Some(rest) = spec.strip_prefix("@std/") {
+        let mut segments = rest.split('/');
+        let first = segments.next().unwrap_or("");
+        let tail: Vec<&str> = segments.collect();
+        let tail_path = tail.iter().collect::<PathBuf>();
+        let pkg_short = package_name.rsplit('/').next().unwrap_or(package_name);
+        if first == pkg_short {
+            candidates.extend(import_candidates(pkg_root, &tail_path));
+            if tail.is_empty()
+                && let Ok(Some(cfg)) = frontend::project::ProjectConfig::load_from_dir(pkg_root)
+            {
+                candidates.push(cfg.main_path(pkg_root));
+            }
+            if tail.is_empty() {
+                candidates.push(pkg_root.join("src").join("lib.rnx"));
+            }
+        }
+        if let Ok(vendor) = std::env::var("RNX_VENDOR_DIR") {
+            let vendor_root = PathBuf::from(vendor);
+            candidates.extend(import_candidates(&vendor_root, Path::new(rest)));
+            candidates.extend(import_candidates(&vendor_root.join(first), &tail_path));
+        }
+        if let Some(parent) = pkg_root.parent() {
+            candidates.extend(import_candidates(&parent.join(first), &tail_path));
+            candidates.extend(import_candidates(parent, Path::new(rest)));
+        }
+    } else {
+        if let Some(parent) = pkg_root.parent() {
+            let spec_path = Path::new(spec);
+            candidates.extend(import_candidates(&parent.join(spec_path), Path::new("")));
+            let first = spec.split('/').next().unwrap_or(spec);
+            let tail = spec.strip_prefix(first).unwrap_or("").trim_start_matches('/');
+            candidates.extend(import_candidates(
+                &parent.join(first),
+                Path::new(tail),
+            ));
+        }
+    }
+    for cand in candidates {
+        if let Ok(canon) = std::fs::canonicalize(&cand) {
+            return Some(canon);
+        }
+    }
+    None
+}
+
+pub fn related_test_files(
+    pkg_root: &Path,
+    package_name: &str,
+    test_files: &[String],
+    changed: &[PathBuf],
+) -> std::collections::BTreeSet<String> {
+    let root_abs = absolutize(pkg_root);
+    let changed_abs: std::collections::BTreeSet<PathBuf> =
+        changed.iter().map(|p| absolutize(p)).collect();
+    for path in &changed_abs {
+        if let Ok(rel) = path.strip_prefix(&root_abs) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if rel == "Project.config" || rel == "tests/setup.rnx" {
+                return test_files.iter().cloned().collect();
+            }
+        }
+    }
+    let mut scanned: Vec<PathBuf> = Vec::new();
+    collect_pkg_rnx_files(&root_abs, &root_abs, &mut scanned);
+    let mut edges: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+    for file in &scanned {
+        let abs = absolutize(file);
+        let Ok(src) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let Ok(module) = frontend::parser::Parser::parse_module(&src) else {
+            continue;
+        };
+        let mut targets = Vec::new();
+        for (spec, _) in frontend::modules::module_sources(&module.decls) {
+            if let Some(target) = resolve_import(&abs, spec, &root_abs, package_name) {
+                targets.push(target);
+            }
+        }
+        edges.insert(abs, targets);
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for test_file in test_files {
+        let start = absolutize(&root_abs.join(test_file));
+        if changed_abs.contains(&start) {
+            out.insert(test_file.clone());
+            continue;
+        }
+        let mut seen: std::collections::BTreeSet<PathBuf> = Default::default();
+        let mut stack = vec![start];
+        let mut hit = false;
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node.clone()) {
+                continue;
+            }
+            if changed_abs.contains(&node) {
+                hit = true;
+                break;
+            }
+            if let Some(targets) = edges.get(&node) {
+                for target in targets {
+                    stack.push(target.clone());
+                }
+            }
+        }
+        if hit {
+            out.insert(test_file.clone());
+        }
+    }
+    out
+}
+
+pub fn changed_since_git(cwd: &Path, git_ref: &str) -> Result<Vec<PathBuf>, String> {
+    let top = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| {
+            format!(
+                "--changed-since needs `git` on PATH: {e}; hint: pass the changed files with `--related` instead"
+            )
+        })?;
+    if !top.status.success() {
+        let stderr = String::from_utf8_lossy(&top.stderr).trim().to_string();
+        return Err(format!(
+            "--changed-since {git_ref}: not inside a git repository ({stderr}); hint: pass the changed files with `--related` instead"
+        ));
+    }
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let diff = Command::new("git")
+        .args(["diff", "--name-only", git_ref])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| {
+            format!(
+                "--changed-since needs `git` on PATH: {e}; hint: pass the changed files with `--related` instead"
+            )
+        })?;
+    if !diff.status.success() {
+        let stderr = String::from_utf8_lossy(&diff.stderr).trim().to_string();
+        return Err(format!(
+            "--changed-since {git_ref}: `git diff --name-only {git_ref}` failed: {stderr}; hint: check the ref, or pass the changed files with `--related`"
+        ));
+    }
+    let text = String::from_utf8_lossy(&diff.stdout);
+    Ok(text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| toplevel.join(line.trim()))
+        .collect())
 }
 
 pub fn default_seed() -> u64 {

@@ -1102,6 +1102,17 @@ impl<'a> Machine<'a> {
             }
             Some(BuiltinId::RnxTestEvent) => match args.as_slice() {
                 [Value::Str(kind), Value::Str(file), Value::Str(name), Value::Int(ns), Value::Str(message)] => {
+                    if &**kind == "coverage_hit" {
+                        static SEEN: std::sync::OnceLock<
+                            std::sync::Mutex<std::collections::HashSet<(String, String, i64)>>,
+                        > = std::sync::OnceLock::new();
+                        let seen = SEEN.get_or_init(|| std::sync::Mutex::new(Default::default()));
+                        let key = (file.to_string(), name.to_string(), *ns);
+                        let fresh = seen.lock().map(|mut set| set.insert(key)).unwrap_or(true);
+                        if !fresh {
+                            return Ok(Value::Null);
+                        }
+                    }
                     self.output.push(crate::native::test_event_line(kind, file, name, *ns, message));
                     Ok(Value::Null)
                 }

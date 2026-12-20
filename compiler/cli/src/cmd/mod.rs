@@ -916,6 +916,12 @@ pub(super) fn dispatch(
                 seed,
                 update_snapshots,
                 bench,
+                watch,
+                related,
+                changed_since,
+                coverage,
+                coverage_threshold,
+                coverage_threshold_per_file,
                 opt_level,
                 backend,
                 exact,
@@ -924,7 +930,7 @@ pub(super) fn dispatch(
                 memory_cap,
                 cpu_versions,
             } => {
-                run_test(filter, package, project, skip, list, json, opt_level, backend, exact, nocapture, jobs, memory_cap, verbose, quiet, no_color, cpu_versions, workspace, reporter, output_file, timeout, retries, rerun_failed, bail, max_failures, shuffle, shuffle_files, shuffle_tests, seed, update_snapshots, bench);
+                run_test(filter, package, project, skip, list, json, opt_level, backend, exact, nocapture, jobs, memory_cap, verbose, quiet, no_color, cpu_versions, workspace, reporter, output_file, timeout, retries, rerun_failed, bail, max_failures, shuffle, shuffle_files, shuffle_tests, seed, update_snapshots, bench, watch, related, changed_since, coverage, coverage_threshold, coverage_threshold_per_file);
             }
             cli::args::Command::Task { name, package, all, explain, allow, force, watch } => {
                 run_task(name, package, all, explain, allow, force, watch, prefer);

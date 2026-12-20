@@ -628,6 +628,39 @@ pub enum Command {
         /// and fail the run when a bench fails to build or run
         #[arg(long = "bench")]
         bench: bool,
+        /// Watch for file changes and rerun only the related tests.
+        /// Keyboard loop while watching: `h` help, `f` failed only,
+        /// `p` file filter, `t` name filter, `w` project filter, `u`
+        /// update snapshots, `a`/Enter all, `r` rerun current pattern,
+        /// `q` quit. On a non-interactive terminal (pipe, CI) a plain
+        /// `rnx test` never watches; `--watch` there runs once unless
+        /// `RNX_TEST_WATCH=1` forces the loop for scripted drives
+        #[arg(long = "watch")]
+        watch: bool,
+        /// Run only the tests related to these changed files (the
+        /// files themselves plus every test file whose import graph
+        /// reaches them); repeatable, takes one or more files per use
+        #[arg(long = "related", value_name = "FILE", num_args = 1..)]
+        related: Vec<PathBuf>,
+        /// Run only the tests related to the files changed since this
+        /// git ref (`git diff --name-only <ref>`; untracked files are
+        /// not reported by git diff and are ignored)
+        #[arg(long = "changed-since", value_name = "REF")]
+        changed_since: Option<String>,
+        /// Measure interpreter line and function coverage and print a
+        /// summary table; also writes `.rnx-cache/coverage/lcov.info`
+        /// and `coverage.json` per target package. Coverage implies
+        /// the interpreter backend: the JIT backends have no counters
+        #[arg(long = "coverage")]
+        coverage: bool,
+        /// Fail the run when line coverage is below this percent
+        /// (for example `--coverage-threshold 80`)
+        #[arg(long = "coverage-threshold", value_name = "PCT")]
+        coverage_threshold: Option<f64>,
+        /// Fail the run when any single file's line coverage is below
+        /// this percent
+        #[arg(long = "coverage-threshold-per-file", value_name = "PCT")]
+        coverage_threshold_per_file: Option<f64>,
         /// Optimization level (0 or 1)
         #[arg(short = 'O', long = "opt-level", default_value = "1", hide = true)]
         opt_level: String,

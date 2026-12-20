@@ -933,6 +933,303 @@ fn test_rnx_test_bench_smoke() {
     assert!(text.contains("ns/iter"), "{text}");
 }
 
+fn proj_related(tag: &str) -> (crate::scratch::Scratch, std::path::PathBuf) {
+    proj(
+        tag,
+        "calc",
+        &[
+            ("src/main.rnx", MAIN),
+            (
+                "src/base.rnx",
+                "fn base(): Int {\n    return 40;\n}\n",
+            ),
+            (
+                "src/lib.rnx",
+                "import { base } from \"./base\";\nfn add(a: Int, b: Int): Int {\n    return a + b + base();\n}\n",
+            ),
+            (
+                "src/other.rnx",
+                "fn sub(a: Int, b: Int): Int {\n    return a - b;\n}\n",
+            ),
+            (
+                "tests/a.rnx",
+                "import { add } from \"../src/lib\";\ntest fn test_a() {\n    assert(add(1, 1) == 42, \"add broken\");\n}\n",
+            ),
+            (
+                "tests/b.rnx",
+                "import { sub } from \"../src/other\";\ntest fn test_b() {\n    assert(sub(5, 3) == 2, \"sub broken\");\n}\n",
+            ),
+            (
+                "tests/c.rnx",
+                "test fn test_c() {\n    assert(true, \"no\");\n}\n",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn test_rnx_test_related_selection() {
+    let (_g, root) = proj_related("related");
+
+    let (code, text) = rnx_test(&root, &["--related", "src/base.rnx"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("✓ test_a"), "{text}");
+    assert!(!text.contains("test_b"), "{text}");
+    assert!(!text.contains("test_c"), "{text}");
+    assert!(text.contains("tests: 1 passed, 0 failed in "), "{text}");
+
+    let (code, text) = rnx_test(&root, &["--related", "src/other.rnx"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("✓ test_b"), "{text}");
+    assert!(!text.contains("test_a"), "{text}");
+
+    let (code, text) = rnx_test(&root, &["--related", "tests/a.rnx", "--list"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests/a.rnx > test_a"), "{text}");
+    assert!(!text.contains("test_b"), "{text}");
+
+    let (code, text) = rnx_test(&root, &["--related", "src/main.rnx"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("no tests related to the changed files"), "{text}");
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_rnx_test_changed_since_selection() {
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        eprintln!("skip: git unavailable");
+        return;
+    }
+    let (_g, root) = proj_related("changedsince");
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["add", "-A"]);
+    git_ok(
+        &root,
+        &[
+            "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "seed",
+        ],
+    );
+    std::fs::write(
+        root.join("src/lib.rnx"),
+        "import { base } from \"./base\";\nfn add(a: Int, b: Int): Int {\n    return a + b + base() + 0;\n}\n",
+    )
+    .unwrap();
+
+    let (code, text) = rnx_test(&root, &["--changed-since", "HEAD"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("✓ test_a"), "{text}");
+    assert!(!text.contains("✓ test_b"), "{text}");
+    assert!(!text.contains("✓ test_c"), "{text}");
+
+    let (code, text) = rnx_test(&root, &["--changed-since", "no-such-ref"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("--related"), "{text}");
+
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let out = std::process::Command::new(rnx)
+        .arg("test")
+        .arg("--changed-since")
+        .arg("HEAD")
+        .current_dir(&root)
+        .env("PATH", "/nonexistent-rnx-test-dir")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code().unwrap(), 1);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned()
+        + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("needs `git` on PATH"), "{text}");
+    assert!(text.contains("--related"), "{text}");
+}
+
+#[test]
+fn test_rnx_test_watch_reruns_related_only() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (_g, root) = proj_related("watch");
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let mut child = std::process::Command::new(rnx)
+        .arg("test")
+        .arg("--watch")
+        .current_dir(&root)
+        .env("RNX_TEST_WATCH", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn watch");
+    let mut stdin = child.stdin.take().expect("watch stdin");
+    let stdout = child.stdout.take().expect("watch stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.trim_end_matches(['\n', '\r']).to_string()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut text = String::new();
+    let wait_for = |needle: &str, text: &mut String, rx: &mpsc::Receiver<String>| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !text.contains(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for `{needle}`:\n{text}"
+            );
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("watch exited while waiting for `{needle}`:\n{text}")
+                }
+            }
+        }
+    };
+    wait_for("Waiting for file changes", &mut text, &rx);
+    assert!(text.contains("✓ test_a"), "{text}");
+    assert!(text.contains("✓ test_b"), "{text}");
+    assert!(text.contains("tests: 3 passed, 0 failed in "), "{text}");
+
+    std::fs::write(
+        root.join("src/lib.rnx"),
+        "import { base } from \"./base\";\n// touched by the watch test\nfn add(a: Int, b: Int): Int {\n    return a + b + base();\n}\n",
+    )
+    .unwrap();
+    wait_for("changed:", &mut text, &rx);
+    {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while text.matches("Waiting for file changes").count() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the rerun:\n{text}"
+            );
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("watch exited during the rerun:\n{text}")
+                }
+            }
+        }
+    }
+    let segments: Vec<&str> = text.splitn(2, "changed:").collect();
+    let after_change = segments.get(1).copied().unwrap_or("");
+    assert!(after_change.contains("✓ test_a"), "{text}");
+    assert!(after_change.contains("tests: 1 passed, 0 failed in "), "{text}");
+    assert!(!after_change.contains("✓ test_b"), "{text}");
+
+    writeln!(stdin, "q").unwrap();
+    let _ = stdin.flush();
+    let status = child.wait().expect("watch exit");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn test_rnx_test_coverage_numbers_and_threshold() {
+    let (_g, root) = proj(
+        "coverage",
+        "calc",
+        &[
+            ("src/main.rnx", MAIN),
+            (
+                "src/lib.rnx",
+                "fn used(x: Int): Int {\n    return x + 1;\n}\nfn unused(x: Int): Int {\n    let a = x + 1;\n    let b = a + 2;\n    return b + 3;\n}\n",
+            ),
+            (
+                "tests/t.rnx",
+                "import { used } from \"../src/lib\";\ntest fn test_used() {\n    assert(used(41) == 42, \"used broken\");\n}\n",
+            ),
+        ],
+    );
+    let (code, text) = rnx_test(&root, &["--coverage"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("% Coverage report from interpreter counters"), "{text}");
+    let lib_row = text
+        .lines()
+        .find(|line| line.starts_with("src/lib.rnx"))
+        .expect("lib coverage row");
+    assert!(lib_row.contains("5-7"), "unused lines 5-7 uncovered: {lib_row}");
+    assert!(
+        text.contains("coverage: interpreter counters only"),
+        "{text}"
+    );
+    let lcov = std::fs::read_to_string(root.join(".rnx-cache/coverage/lcov.info"))
+        .expect("lcov written");
+    assert!(lcov.contains("SF:src/lib.rnx"), "{lcov}");
+    assert!(lcov.contains("DA:2,1"), "{lcov}");
+    assert!(lcov.contains("DA:6,0"), "{lcov}");
+    let json = std::fs::read_to_string(root.join(".rnx-cache/coverage/coverage.json"))
+        .expect("coverage json written");
+    assert!(json.contains("\"schema\":1"), "{json}");
+    assert!(json.contains("\"uncovered_lines\":[5,6,7]"), "{json}");
+
+    let (code, text) = rnx_test(&root, &["--coverage", "--coverage-threshold", "100"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("does not meet threshold (100%)"), "{text}");
+
+    let (code, text) = rnx_test(&root, &["--backend", "cranelift", "--coverage"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("% Coverage report from interpreter counters"), "{text}");
+}
+
+#[test]
+fn test_rnx_test_concurrent_falls_back_to_serial_correctly() {
+    let (_g, root) = proj(
+        "concserial",
+        "calc",
+        &[
+            ("src/main.rnx", MAIN),
+            (
+                "tests/conc.rnx",
+                "#[Concurrent]\ntest fn test_a_passes() {\n    assert(true, \"no\");\n}\n#[Concurrent]\ntest fn test_b_fails() {\n    assert(1 == 2, \"b broken\");\n}\n#[Concurrent]\ntest fn test_c_passes() {\n    assert(true, \"no\");\n}\n",
+            ),
+        ],
+    );
+    let (code, text) = rnx_test(&root, &[]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("✓ test_a_passes"), "{text}");
+    assert!(text.contains("✗ test_b_fails"), "{text}");
+    assert!(text.contains("b broken"), "{text}");
+    assert!(text.contains("✓ test_c_passes"), "{text}");
+    assert!(text.contains("tests: 2 passed, 1 failed in "), "{text}");
+}
+
+#[test]
+fn test_rnx_test_html_reporter() {
+    let (_g, root) = proj_pass_fail("htmlrep");
+    let (code, text) = rnx_test(&root, &["--reporter", "html"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("<table>"), "{text}");
+    assert!(text.contains("test_math"), "{text}");
+    assert!(text.contains("math broken"), "{text}");
+}
+
 #[test]
 fn test_rnx_test_github_actions_auto_reporter() {
     let (_g, root) = proj_pass_fail("ghauto");

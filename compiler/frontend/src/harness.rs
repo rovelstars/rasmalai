@@ -558,6 +558,358 @@ pub fn display_for(files: &[(String, String)], name: &str) -> String {
     }
 }
 
+pub const COVERAGE_ENV: &str = "RNX_TEST_COVERAGE";
+
+pub fn coverage_enabled() -> bool {
+    std::env::var(COVERAGE_ENV).is_ok_and(|value| value == "1")
+}
+
+type CoveragePoint = (String, String, i64);
+
+fn coverage_stmt(display: &str, fn_name: &str, offset: i64, span: Span) -> A::Spanned<A::Stmt> {
+    sp(
+        A::Stmt::Expr(call(
+            "__rnx_test_event",
+            vec![
+                strlit("coverage_hit"),
+                strlit(display),
+                strlit(fn_name),
+                intlit(offset),
+                strlit(""),
+            ],
+        )),
+        span,
+    )
+}
+
+fn instrument_block(
+    block: &mut A::Block,
+    display: &str,
+    fn_name: &str,
+    points: &mut std::collections::BTreeSet<CoveragePoint>,
+) {
+    let old = std::mem::take(&mut block.stmts);
+    let mut next: Vec<A::Spanned<A::Stmt>> = Vec::with_capacity(old.len() * 2);
+    for mut stmt in old {
+        instrument_stmt(&mut stmt, display, fn_name, points);
+        let offset = stmt.span.start as i64;
+        points.insert((display.to_string(), fn_name.to_string(), offset));
+        next.push(coverage_stmt(display, fn_name, offset, stmt.span));
+        next.push(stmt);
+    }
+    block.stmts = next;
+}
+
+fn instrument_fn_body(
+    body: &mut A::FnBody,
+    display: &str,
+    fn_name: &str,
+    points: &mut std::collections::BTreeSet<CoveragePoint>,
+) {
+    if let A::FnBody::Block(block) = body {
+        instrument_block(block, display, fn_name, points);
+    }
+}
+
+fn instrument_stmt(
+    stmt: &mut A::Spanned<A::Stmt>,
+    display: &str,
+    fn_name: &str,
+    points: &mut std::collections::BTreeSet<CoveragePoint>,
+) {
+    match &mut stmt.node {
+        A::Stmt::Var { value, .. }
+        | A::Stmt::DestructureTuple { value, .. }
+        | A::Stmt::DestructureRecord { value, .. }
+        | A::Stmt::DestructureArray { value, .. } => instrument_expr(value, display, fn_name, points),
+        A::Stmt::Assign { target, value, .. } => {
+            instrument_expr(target, display, fn_name, points);
+            instrument_expr(value, display, fn_name, points);
+        }
+        A::Stmt::Expr(expr) => instrument_expr(expr, display, fn_name, points),
+        A::Stmt::If { cond, then, otherwise } => {
+            match cond {
+                A::IfCond::Expr(expr) => instrument_expr(expr, display, fn_name, points),
+                A::IfCond::Let { value, .. } => instrument_expr(value, display, fn_name, points),
+            }
+            instrument_block(then, display, fn_name, points);
+            match otherwise {
+                Some(A::Else::Block(block)) => instrument_block(block, display, fn_name, points),
+                Some(A::Else::If(inner)) => instrument_stmt(inner, display, fn_name, points),
+                None => {}
+            }
+        }
+        A::Stmt::For { iter, body, .. } => {
+            instrument_expr(iter, display, fn_name, points);
+            instrument_block(body, display, fn_name, points);
+        }
+        A::Stmt::While { cond, body } => {
+            instrument_expr(cond, display, fn_name, points);
+            instrument_block(body, display, fn_name, points);
+        }
+        A::Stmt::DoWhile { body, cond } => {
+            instrument_block(body, display, fn_name, points);
+            instrument_expr(cond, display, fn_name, points);
+        }
+        A::Stmt::Switch { scrutinee, cases, default } => {
+            instrument_expr(scrutinee, display, fn_name, points);
+            for case in cases.iter_mut() {
+                if let Some(guard) = case.guard.as_mut() {
+                    instrument_expr(guard, display, fn_name, points);
+                }
+                for inner in case.body.iter_mut() {
+                    instrument_stmt(inner, display, fn_name, points);
+                }
+            }
+            if let Some(stmts) = default.as_mut() {
+                for inner in stmts.iter_mut() {
+                    instrument_stmt(inner, display, fn_name, points);
+                }
+            }
+        }
+        A::Stmt::Return(Some(expr)) | A::Stmt::Throw(Some(expr)) | A::Stmt::Assert(expr) => {
+            instrument_expr(expr, display, fn_name, points)
+        }
+        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::Slot { body: block, .. } => {
+            instrument_block(block, display, fn_name, points)
+        }
+        A::Stmt::Guard { value, otherwise, .. } => {
+            instrument_expr(value, display, fn_name, points);
+            instrument_block(otherwise, display, fn_name, points);
+        }
+        A::Stmt::Try { body, catch, finally } => {
+            instrument_block(body, display, fn_name, points);
+            if let Some((_, block)) = catch.as_mut() {
+                instrument_block(block, display, fn_name, points);
+            }
+            if let Some(block) = finally.as_mut() {
+                instrument_block(block, display, fn_name, points);
+            }
+        }
+        A::Stmt::Spread { value } => instrument_expr(value, display, fn_name, points),
+        _ => {}
+    }
+}
+
+fn instrument_expr(
+    expr: &mut A::Spanned<A::Expr>,
+    display: &str,
+    fn_name: &str,
+    points: &mut std::collections::BTreeSet<CoveragePoint>,
+) {
+    match &mut expr.node {
+        A::Expr::Binary { lhs, rhs, .. } => {
+            instrument_expr(lhs, display, fn_name, points);
+            instrument_expr(rhs, display, fn_name, points);
+        }
+        A::Expr::Unary { rhs, .. } | A::Expr::Postfix { expr: rhs, .. } => {
+            instrument_expr(rhs, display, fn_name, points)
+        }
+        A::Expr::Call { callee, args, trailing, .. } => {
+            instrument_expr(callee, display, fn_name, points);
+            for arg in args.iter_mut() {
+                instrument_expr(&mut arg.value, display, fn_name, points);
+            }
+            if let Some(block) = trailing.as_mut() {
+                instrument_block(block, display, fn_name, points);
+            }
+        }
+        A::Expr::Member { base, .. } | A::Expr::OptChain { base, .. } => {
+            instrument_expr(base, display, fn_name, points)
+        }
+        A::Expr::OptCall { base, args, .. } => {
+            instrument_expr(base, display, fn_name, points);
+            for arg in args.iter_mut() {
+                instrument_expr(&mut arg.value, display, fn_name, points);
+            }
+        }
+        A::Expr::Index { base, index } => {
+            instrument_expr(base, display, fn_name, points);
+            instrument_expr(index, display, fn_name, points);
+        }
+        A::Expr::Interp(parts) => {
+            for part in parts.iter_mut() {
+                if let A::InterpPart::Expr(inner) = part {
+                    instrument_expr(inner, display, fn_name, points);
+                }
+            }
+        }
+        A::Expr::Array(elems) => {
+            for elem in elems.iter_mut() {
+                instrument_expr(&mut elem.expr, display, fn_name, points);
+            }
+        }
+        A::Expr::Record(entries) => {
+            for entry in entries.iter_mut() {
+                instrument_expr(entry.value_mut(), display, fn_name, points);
+            }
+        }
+        A::Expr::MapLiteral(entries) => {
+            for entry in entries.iter_mut() {
+                instrument_expr(entry.value_mut(), display, fn_name, points);
+            }
+        }
+        A::Expr::Closure { body, .. } => instrument_fn_body(body, display, fn_name, points),
+        A::Expr::Ternary { cond, then, otherwise } => {
+            instrument_expr(cond, display, fn_name, points);
+            instrument_expr(then, display, fn_name, points);
+            instrument_expr(otherwise, display, fn_name, points);
+        }
+        A::Expr::Coalesce { lhs, rhs } => {
+            instrument_expr(lhs, display, fn_name, points);
+            instrument_expr(rhs, display, fn_name, points);
+        }
+        A::Expr::Switch { scrutinee, cases, default } => {
+            instrument_expr(scrutinee, display, fn_name, points);
+            for case in cases.iter_mut() {
+                if let Some(guard) = case.guard.as_mut() {
+                    instrument_expr(guard, display, fn_name, points);
+                }
+                match &mut case.body {
+                    A::SwitchExprBody::Expr(inner) => instrument_expr(inner, display, fn_name, points),
+                    A::SwitchExprBody::Block(block) => instrument_block(block, display, fn_name, points),
+                }
+            }
+            if let Some(body) = default.as_mut() {
+                match body {
+                    A::SwitchExprBody::Expr(inner) => instrument_expr(inner, display, fn_name, points),
+                    A::SwitchExprBody::Block(block) => instrument_block(block, display, fn_name, points),
+                }
+            }
+        }
+        A::Expr::Cast { expr: inner, .. } | A::Expr::Is { base: inner, .. } => {
+            instrument_expr(inner, display, fn_name, points)
+        }
+        A::Expr::Await(inner) | A::Expr::Propagate(inner) => instrument_expr(inner, display, fn_name, points),
+        A::Expr::Tuple(elems) => {
+            for elem in elems.iter_mut() {
+                instrument_expr(elem, display, fn_name, points);
+            }
+        }
+        A::Expr::TupleGet { base, .. } => instrument_expr(base, display, fn_name, points),
+        A::Expr::Macro { args, .. } => {
+            for arg in args.iter_mut() {
+                instrument_expr(arg, display, fn_name, points);
+            }
+        }
+        A::Expr::New { args, .. } => {
+            for arg in args.iter_mut() {
+                instrument_expr(&mut arg.value, display, fn_name, points);
+            }
+        }
+        A::Expr::UnsafeBlock(block) => instrument_block(block, display, fn_name, points),
+        _ => {}
+    }
+}
+
+fn instrument_member(
+    member: &mut A::Spanned<A::ClassMember>,
+    display: &str,
+    owner: &str,
+    points: &mut std::collections::BTreeSet<CoveragePoint>,
+) {
+    match &mut member.node {
+        A::ClassMember::Method(f) => {
+            let fn_name = f.name.to_string();
+            instrument_fn_body(&mut f.body, display, &fn_name, points);
+        }
+        A::ClassMember::Init { body, .. } => {
+            instrument_block(body, display, &format!("{owner}.init"), points)
+        }
+        A::ClassMember::Deinit(body) => {
+            instrument_block(body, display, &format!("{owner}.deinit"), points)
+        }
+        A::ClassMember::OnReload { body, .. } => {
+            instrument_block(body, display, &format!("{owner}.onReload"), points)
+        }
+        A::ClassMember::Field(field) => {
+            if let Some(value) = field.value.as_mut() {
+                instrument_expr(value, display, owner, points);
+            }
+        }
+    }
+}
+
+fn instrument_module(
+    module: &mut A::Module,
+    files: &[(String, String)],
+) -> std::collections::BTreeSet<CoveragePoint> {
+    let mut points: std::collections::BTreeSet<CoveragePoint> = Default::default();
+    for idx in 0..module.decls.len() {
+        let display = match &module.decls[idx].node {
+            A::Decl::Fn(f) => Some(display_for(files, &f.name)),
+            A::Decl::Class { name, .. }
+            | A::Decl::Struct { name, .. }
+            | A::Decl::Trait { name, .. }
+            | A::Decl::Interface { name, .. } => Some(display_for(files, name)),
+            A::Decl::Extension { target, .. } => {
+                Some(display_for(files, &target.path.join(".")))
+            }
+            _ => None,
+        };
+        let Some(display) = display else { continue };
+        let decl = module.decl_at_mut(idx);
+        match &mut decl.node {
+            A::Decl::Fn(f) => {
+                // The harness replaces Main; its body never runs in a
+                // test process, so it is not a coverable line.
+                if short_of(&f.name) != "Main" {
+                    let fn_name = f.name.to_string();
+                    instrument_fn_body(&mut f.body, &display, &fn_name, &mut points);
+                }
+            }
+            A::Decl::Class { name, members, .. }
+            | A::Decl::Struct { name, members, .. }
+            | A::Decl::Trait { name, members, .. }
+            | A::Decl::Interface { name, members, .. } => {
+                let owner = name.to_string();
+                for member in members.iter_mut() {
+                    instrument_member(member, &display, &owner, &mut points);
+                }
+            }
+            A::Decl::Extension { target, members, .. } => {
+                let owner = target.path.join(".");
+                for member in members.iter_mut() {
+                    instrument_member(member, &display, &owner, &mut points);
+                }
+            }
+            _ => {}
+        }
+    }
+    points
+}
+
+fn synthesize_coverage_index(
+    name: &str,
+    points: &std::collections::BTreeSet<CoveragePoint>,
+) -> A::Spanned<A::Decl> {
+    let mut stmts: Vec<A::Spanned<A::Stmt>> = Vec::with_capacity(points.len() + 1);
+    for (file, fn_name, offset) in points {
+        stmts.push(event_stmt("coverage_index", file, fn_name, intlit(*offset), strlit("")));
+    }
+    stmts.push(stmt(A::Stmt::Return(Some(intlit(0)))));
+    sp(
+        A::Decl::Fn(A::FnDecl {
+            docs: A::empty_docs(),
+            access: A::Access::Internal,
+            name: name.into(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret: Some(A::Type::named("Int")),
+            throws: false,
+            is_unsafe: false,
+            is_async: false,
+            is_static: false,
+            is_test: false,
+            is_bench: false,
+            is_macro: false,
+            body: A::FnBody::Block(A::Block { attrs: Vec::new(), stmts }),
+            attrs: Vec::new(),
+        }),
+        Z,
+    )
+}
+
 pub fn generate_test_harness(
     module: &mut A::Module,
     filter: Option<&str>,
@@ -620,6 +972,11 @@ pub fn generate_test_harness_ordered(
                     .get(&display_for(files, &info.name))
                     .is_some_and(|h| h.any())
             }));
+    let cov_points = if coverage_enabled() {
+        instrument_module(module, files)
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let mut decls = module.decls.to_vec();
     decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if &*f.name == "Main"));
     decls.retain(|d| !matches!(&d.node, A::Decl::Stmt(_)));
@@ -627,10 +984,17 @@ pub fn generate_test_harness_ordered(
     for wrapper in synthesize_wrappers(&infos, files, &hooks, &prefix) {
         decls.push(std::sync::Arc::new(wrapper));
     }
-    let main = if uses_hooks {
-        synthesize_main_hooks(&infos, files, &hooks, setup_fn.as_deref(), &prefix)
+    let cov_index_name = if cov_points.is_empty() {
+        None
     } else {
-        synthesize_main_inner(&names, &prefix)
+        let name = format!("{prefix}cov_index");
+        decls.push(std::sync::Arc::new(synthesize_coverage_index(&name, &cov_points)));
+        Some(name)
+    };
+    let main = if uses_hooks {
+        synthesize_main_hooks(&infos, files, &hooks, setup_fn.as_deref(), &prefix, cov_index_name.as_deref())
+    } else {
+        synthesize_main_inner_cov(&names, &prefix, cov_index_name.as_deref())
     };
     decls.push(std::sync::Arc::new(main));
     module.decls = std::sync::Arc::from(decls);
@@ -1060,6 +1424,14 @@ pub fn synthesize_main(names: &[String], files: &[(String, String)]) -> A::Spann
 }
 
 fn synthesize_main_inner(names: &[String], prefix: &str) -> A::Spanned<A::Decl> {
+    synthesize_main_inner_cov(names, prefix, None)
+}
+
+fn synthesize_main_inner_cov(
+    names: &[String],
+    prefix: &str,
+    cov_index_name: Option<&str>,
+) -> A::Spanned<A::Decl> {
     let total = names.len() as i64;
     let descriptor_ty = A::Type {
         path: vec!["Array".into()],
@@ -1106,14 +1478,19 @@ fn synthesize_main_inner(names: &[String], prefix: &str) -> A::Spanned<A::Decl> 
         counter("passed"),
         counter("failed"),
         counter("skipped"),
-        stmt(A::Stmt::Var {
-            mutable: true,
-            is_static: false,
-            name: "tests".into(),
-            ty: Some(descriptor_ty),
-            value: table,
-        }),
-        counter("i"),
+    ];
+    if let Some(cov) = cov_index_name {
+        stmts.push(stmt(A::Stmt::Expr(call(cov, Vec::new()))));
+    }
+    stmts.push(stmt(A::Stmt::Var {
+        mutable: true,
+        is_static: false,
+        name: "tests".into(),
+        ty: Some(descriptor_ty),
+        value: table,
+    }));
+    stmts.push(counter("i"));
+    stmts.push(
         stmt(A::Stmt::While {
             cond: binop(A::BinOp::Lt, ident("i"), intlit(total)),
             body: A::Block {
@@ -1142,8 +1519,7 @@ fn synthesize_main_inner(names: &[String], prefix: &str) -> A::Spanned<A::Decl> 
                     }),
                 ],
             },
-        }),
-    ];
+        }));
     stmts.push(stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
@@ -1193,6 +1569,7 @@ fn synthesize_main_hooks(
     hooks: &std::collections::BTreeMap<String, FileHooks>,
     setup_fn: Option<&str>,
     prefix: &str,
+    cov_index_name: Option<&str>,
 ) -> A::Spanned<A::Decl> {
     let mut file_list: Vec<String> = Vec::new();
     for info in infos {
@@ -1214,6 +1591,9 @@ fn synthesize_main_hooks(
         counter("failed"),
         counter("skipped"),
     ];
+    if let Some(cov) = cov_index_name {
+        stmts.push(stmt(A::Stmt::Expr(call(cov, Vec::new()))));
+    }
     for fi in 0..file_list.len() {
         stmts.push(var_bool(&format!("ba_bad_{fi}"), bool_lit(false)));
         stmts.push(var_str(&format!("ba_msg_{fi}")));
