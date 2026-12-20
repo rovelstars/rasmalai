@@ -671,7 +671,7 @@ fn url_parser_edges() {
         assert(new URL(\"HTTPS://EXAMPLE.COM/Path\").href() == \"https://example.com/Path\", \"scheme host folded\");\n\
         assert(removeDotSegments(\"/a/b/../c\") == \"/a/c\", \"dotdot\");\n\
         assert(removeDotSegments(\"/a/./b/\") == \"/a/b/\", \"dot\");\n\
-        assert(removeDotSegments(\"/a/../../b\") == \"b\", \"dotdot past root\");\n\
+        assert(removeDotSegments(\"/a/../../b\") == \"/b\", \"dotdot past root\");\n\
         assert(removeDotSegments(\"/x.y/z..w\") == \"/x.y/z..w\", \"dots inside segments kept\");\n\
         assert(removeDotSegments(\"\") == \"\", \"empty path\");\n\
         assert(removeDotSegments(\"/a/b/.\") == \"/a/b/\", \"trailing dot\");\n\
@@ -1729,4 +1729,31 @@ fn Main(): Int {
 }
 "#;
     check_all_backends(src, 0, &["fails 0".to_string()], "loop-overwrite-leak");
+}
+
+#[test]
+fn subclass_typed_fields_do_not_leak() {
+    let src = r#"import { liveCount } from "@std/testing";
+
+class Base { let b: String; init() { this.b = "base"; } }
+class Sub extends Base { let s: String; init() { this.s = "sub"; } }
+class OuterSub { let sub: Sub; let n: Int; init(n: Int) { this.sub = new Sub(); this.n = n; } }
+
+fn Main(): Int {
+    let b0 = liveCount();
+    let i = 0;
+    while i < 500 {
+        let o = new OuterSub(i);
+        if o.n < 0 {
+            println!("never");
+        }
+        i = i + 1;
+    }
+    if liveCount() - b0 > 3 {
+        return 1;
+    }
+    return 0;
+}
+"#;
+    check_all_backends(src, 0, &[], "subclass-field-leak");
 }

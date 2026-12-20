@@ -2342,6 +2342,7 @@ fn own_transfer(
     exit_slot_from: usize,
     pos: (usize, usize),
     later: &BTreeMap<(usize, usize), bool>,
+    escaping: &[bool],
     state: &mut [OwnCat],
     ins: &Instr,
 ) {
@@ -2372,8 +2373,10 @@ fn own_transfer(
                     own_set(state, *dst, OwnCat::SafeMix);
                 } else if own_ty(func, *dst, true) && own_ty(func, *src, true) {
                     let c0 = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);
-                    let retained = c0 == OwnCat::Unsafe
-                        || later.get(&pos).copied().unwrap_or(false);
+                    let param_alias = (*dst as usize) < func.params.len()
+                        || (*src == 0 && !escaping.get(*dst as usize).copied().unwrap_or(true));
+                    let retained = !param_alias
+                        && (c0 == OwnCat::Unsafe || later.get(&pos).copied().unwrap_or(false));
                     let c = if retained { OwnCat::Owned } else { c0 };
                     own_set(state, *dst, c);
                     if !retained {
@@ -2401,8 +2404,10 @@ fn own_transfer(
                 let (dt, st) = (ty(*dst), ty(*src));
                 if own_ty(func, *dst, false) && own_ty(func, *src, false) {
                     let c0 = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);
-                    let retained = c0 == OwnCat::Unsafe
-                        || later.get(&pos).copied().unwrap_or(false);
+                    let param_alias = (*dst as usize) < func.params.len()
+                        || (*src == 0 && !escaping.get(*dst as usize).copied().unwrap_or(true));
+                    let retained = !param_alias
+                        && (c0 == OwnCat::Unsafe || later.get(&pos).copied().unwrap_or(false));
                     own_set(state, *dst, if retained { OwnCat::Owned } else { c0 });
                     if !retained {
                         let zeroed = !forced.get(*dst as usize).copied().unwrap_or(false)
@@ -2411,8 +2416,10 @@ fn own_transfer(
                     }
                 } else if own_ty(func, *dst, false) && matches!(st, LirType::Any) {
                     let c0 = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);
-                    let retained = c0 == OwnCat::Unsafe
-                        || later.get(&pos).copied().unwrap_or(false);
+                    let param_alias = (*dst as usize) < func.params.len()
+                        || (*src == 0 && !escaping.get(*dst as usize).copied().unwrap_or(true));
+                    let retained = !param_alias
+                        && (c0 == OwnCat::Unsafe || later.get(&pos).copied().unwrap_or(false));
                     own_set(state, *dst, if retained { OwnCat::Owned } else { c0 });
                     if !retained {
                         let zeroed = !forced.get(*dst as usize).copied().unwrap_or(false)
@@ -2666,6 +2673,57 @@ fn own_read_before_def(func: &Function, from_bi: usize, from_ii: usize, src: Loc
     false
 }
 
+fn escaping_locals(func: &Function, nlocals: usize) -> Vec<bool> {
+    let mut escaping = vec![false; nlocals];
+    let mut mark = |l: Local, escaping: &mut Vec<bool>| {
+        if (l as usize) < nlocals {
+            escaping[l as usize] = true;
+        }
+    };
+    let mut reads_buf: Vec<Local> = Vec::new();
+    for block in &func.blocks {
+        match &block.term {
+            Terminator::Ret(vals) => {
+                for v in vals {
+                    mark(*v, &mut escaping);
+                }
+            }
+            Terminator::Throw { src, .. } => mark(*src, &mut escaping),
+            _ => {}
+        }
+        crate::instr::walk_instrs(&block.instrs, &mut |ins| {
+            match ins {
+                Instr::Copy { src, .. }
+                | Instr::Cast { src, .. }
+                | Instr::GetField { obj: src, .. }
+                | Instr::GetFieldByName { obj: src, .. }
+                | Instr::ReleaseField { obj: src, .. } => {}
+                Instr::SetField { value, .. } | Instr::SetFieldByName { value, .. } => {
+                    mark(*value, &mut escaping);
+                }
+                Instr::ThreadSpawn { closure, .. } => {
+                    if let Some(c) = closure {
+                        mark(*c, &mut escaping);
+                    }
+                }
+                Instr::PoolSubmit { closure, .. } | Instr::PoolParallelFor { closure, .. } => {
+                    if let Some(c) = closure {
+                        mark(*c, &mut escaping);
+                    }
+                }
+                _ => {
+                    reads_buf.clear();
+                    crate::opt::instr_reads(ins, &mut reads_buf);
+                    for l in reads_buf.drain(..) {
+                        mark(l, &mut escaping);
+                    }
+                }
+            }
+        });
+    }
+    escaping
+}
+
 pub fn release_old_sites(
     module: &Module,
     func: &Function,
@@ -2768,6 +2826,7 @@ pub fn release_old_sites(
             }
         }
     }
+    let escaping = escaping_locals(func, nlocals);
     let mut later: BTreeMap<(usize, usize), bool> = BTreeMap::new();
     for (bi, block) in func.blocks.iter().enumerate() {
         for (ii, ins) in block.instrs.iter().enumerate() {
@@ -2781,7 +2840,7 @@ pub fn release_old_sites(
     let transfer_block = |state_in: &[OwnCat], bi: usize| -> Vec<OwnCat> {
         let mut state = state_in.to_vec();
         for (ii, ins) in func.blocks[bi].instrs.iter().enumerate() {
-            own_transfer(func, &fresh, in_enum_dtor, &stack_forced, exit_slot_from, (bi, ii), &later, &mut state, ins);
+            own_transfer(func, &fresh, in_enum_dtor, &stack_forced, exit_slot_from, (bi, ii), &later, &escaping, &mut state, ins);
         }
         state
     };
@@ -2913,8 +2972,10 @@ pub fn release_old_sites(
                         && !stack.get(*dst as usize).copied().unwrap_or(false)
                     {
                         let c = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);
-                        let retained = c == OwnCat::Unsafe
-                            || later.get(&(bi, ii)).copied().unwrap_or(false);
+                        let param_alias = (*dst as usize) < func.params.len()
+                        || (*src == 0 && !escaping.get(*dst as usize).copied().unwrap_or(true));
+                        let retained = !param_alias
+                            && (c == OwnCat::Unsafe || later.get(&(bi, ii)).copied().unwrap_or(false));
                         retains.insert((bi, ii), retained);
                     }
                 }
@@ -2924,14 +2985,16 @@ pub fn release_old_sites(
                         && !stack.get(*dst as usize).copied().unwrap_or(false)
                     {
                         let c = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);
-                        let retained = c == OwnCat::Unsafe
-                            || later.get(&(bi, ii)).copied().unwrap_or(false);
+                        let param_alias = (*dst as usize) < func.params.len()
+                        || (*src == 0 && !escaping.get(*dst as usize).copied().unwrap_or(true));
+                        let retained = !param_alias
+                            && (c == OwnCat::Unsafe || later.get(&(bi, ii)).copied().unwrap_or(false));
                         retains.insert((bi, ii), retained);
                     }
                 }
                 _ => {}
             }
-            own_transfer(func, &fresh, in_enum_dtor, &stack_forced, exit_slot_from, (bi, ii), &later, &mut state, ins);
+            own_transfer(func, &fresh, in_enum_dtor, &stack_forced, exit_slot_from, (bi, ii), &later, &escaping, &mut state, ins);
             for d in &dsts {
                 if own_heap_ty(func, *d)
                     && matches!(

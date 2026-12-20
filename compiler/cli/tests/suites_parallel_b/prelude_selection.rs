@@ -117,7 +117,7 @@ fn broken_prelude_reports_the_missing_name() {
     assert!(combined.contains("@local/broken"), "{combined}");
 }
 
-const STOCK_SURFACE: &str = "async fn work(v: Int): Int {\n    return v;\n}\n\nasync fn run(): Int {\n    let a = await work(20);\n    return a + 22;\n}\n\nfn Main(): Int {\n    let d: Date = new Date();\n    let got = run().wait().unwrapOr(-1);\n    let ps: Array<Promise<Int>> = [Promise.resolve(1), Promise.reject<Int>(\"bad\")];\n    let settled: Array<PromiseResult<Int>> = Promise.allSettled<Int>(ps).wait().unwrap();\n    let cwd = rnx.cwd();\n    if got == 42 && settled[0].status == \"fulfilled\" && settled[1].status == \"rejected\" && cwd.length() > 0 {\n        return 0;\n    }\n    return 1;\n}\n";
+const STOCK_SURFACE: &str = "async fn work(v: Int): Int {\n    return v;\n}\n\nasync fn run(): Int {\n    let a = await work(20);\n    return a + 22;\n}\n\nfn Main(): Int {\n    let d: Date = new Date(0);\n    let got = run().wait().unwrapOr(-1);\n    let ps: Array<Promise<Int>> = [Promise.resolve(1), Promise.reject<Int>(\"bad\")];\n    let settled: Array<PromiseResult<Int>> = Promise.allSettled<Int>(ps).wait().unwrap();\n    let cwd = rnx.cwd();\n    if got == 42 && settled[0].status == \"fulfilled\" && settled[1].status == \"rejected\" && cwd.length() > 0 {\n        return 0;\n    }\n    return 1;\n}\n";
 
 #[test]
 fn stock_prelude_surface_runs() {
@@ -148,7 +148,7 @@ fn uefi_prelude_alias_selects_the_target_surface() {
     .unwrap();
     std::fs::write(
         dir.join("src").join("main.rnx"),
-        "fn parse(text: String): Result<Int, String> {\n    if text == \"42\" {\n        return Result.Ok<Int, String>(42);\n    }\n    return Result.Err<Int, String>(\"not 42\");\n}\n\nfn Main(): Int {\n    let xs: Array<Int> = [1, 2, 3];\n    let hit = xs.find((n: Int): Bool => n == 2) ?? 0;\n    let label = \" uefi \".trim().toUpperCase();\n    let today: Date = new Date();\n    let parsed = parse(\"42\");\n    if label.length() > 0 && today != null && parsed.isOk() {\n        return 42;\n    }\n    return hit;\n}\n",
+        "fn parse(text: String): Result<Int, String> {\n    if text == \"42\" {\n        return Result.Ok<Int, String>(42);\n    }\n    return Result.Err<Int, String>(\"not 42\");\n}\n\nfn Main(): Int {\n    let xs: Array<Int> = [1, 2, 3];\n    let hit = xs.find((n: Int): Bool => n == 2) ?? 0;\n    let label = \" uefi \".trim().toUpperCase();\n    let today: Date = new Date(0);\n    let parsed = parse(\"42\");\n    if label.length() > 0 && today != null && parsed.isOk() {\n        return 42;\n    }\n    return hit;\n}\n",
     )
     .unwrap();
 
