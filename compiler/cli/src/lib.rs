@@ -14,6 +14,7 @@ pub mod fix;
 pub mod fmt;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod mesh_proto;
 pub mod styles;
 pub mod lint;
 pub mod lsp;
