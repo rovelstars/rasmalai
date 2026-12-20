@@ -429,6 +429,11 @@ impl Walker {
                 self.check_empty(block, stmt.span);
                 self.walk_block(block, dead);
             }
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.walk_expr(arena);
+                self.check_empty(body, stmt.span);
+                self.walk_block(body, dead);
+            }
             A::Stmt::Slot { body, .. } => {
                 self.check_empty(body, stmt.span);
                 self.walk_block(body, dead);

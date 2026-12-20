@@ -658,6 +658,10 @@ impl<'a> Collector<'a> {
                 }
             }
             A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) => self.collect_block(block),
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.collect_expr(arena);
+                self.collect_block(body);
+            }
             A::Stmt::Guard { value, otherwise, .. } => {
                 self.collect_expr(value);
                 self.collect_block(otherwise);

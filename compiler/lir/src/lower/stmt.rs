@@ -343,6 +343,10 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             } => self.lower_stmt_guard(name, value, otherwise, span),
             A::Stmt::Try { body, catch, .. } => self.lower_stmt_try(body, catch),
             A::Stmt::UnsafeBlock(b) => self.lower_stmt_unsafe(b),
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.lower_expr(&arena.node, arena.span)?;
+                self.lower_block(body)
+            }
             A::Stmt::Throw(v) => self.lower_stmt_throw(v, span),
             A::Stmt::Slot { .. } => self.fail(self.err(
                 Code::E108,

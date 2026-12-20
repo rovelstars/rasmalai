@@ -2305,6 +2305,26 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         Ok(Block { attrs: Vec::new(), stmts })
     }
 
+    fn arena_block_ahead(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if &**name == "arena")
+            && matches!(
+                self.kind_at_offset(1),
+                Some(
+                    TokenKind::Ident(_)
+                        | TokenKind::New
+                        | TokenKind::This
+                        | TokenKind::Super
+                        | TokenKind::Int(_)
+                        | TokenKind::UInt(_)
+                        | TokenKind::Float(_)
+                        | TokenKind::True
+                        | TokenKind::False
+                        | TokenKind::Null
+                        | TokenKind::StrOpen
+                )
+            )
+    }
+
     fn slot_ahead(&self) -> bool {
         matches!(self.peek(), TokenKind::Ident(_))
             && matches!(
@@ -2526,6 +2546,35 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 )
                 .with_span(self.peek_span())),
             };
+        }
+        if self.arena_block_ahead() {
+            let save = self.snapshot();
+            let errlen = self.errors.len();
+            self.bump();
+            let committed_new = matches!(self.peek(), TokenKind::New);
+            let s = self.peek_span().start;
+            match self.cond() {
+                Ok(arena) if self.at(&TokenKind::LBrace) => {
+                    let e = self.peek_span().start;
+                    let body = self.block()?;
+                    return Ok(Stmt::ArenaBlock {
+                        arena: sp(arena, Span { start: s, end: e }),
+                        body,
+                    });
+                }
+                Ok(_) if committed_new => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "expected `{` after arena expression",
+                    )
+                    .with_span(self.peek_span())
+                    .with_hint("an arena block is `arena <expr> { ... }`"));
+                }
+                _ => {
+                    self.restore(save);
+                    self.errors.truncate(errlen);
+                }
+            }
         }
         if self.at(&TokenKind::Pass) {
             self.bump();

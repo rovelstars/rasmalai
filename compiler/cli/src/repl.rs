@@ -269,6 +269,10 @@ impl Rewriter<'_> {
                 }
             }
             A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => self.rewrite_block(b),
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.rewrite_expr(arena);
+                self.rewrite_block(body);
+            }
             _ => {}
         }
     }
@@ -1660,6 +1664,10 @@ impl ReplSession {
                         }
                     }
                     A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => self.scan_block(b),
+                    A::Stmt::ArenaBlock { arena, body } => {
+                        self.scan_expr(arena);
+                        self.scan_block(body);
+                    }
                     _ => {}
                 }
             }

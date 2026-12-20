@@ -909,7 +909,7 @@ fn check_binding_stmt(
             }
         }
         Stmt::Return(Some(expr)) => check_binding_expr(expr, generics, named, bridge_new, file, out),
-        Stmt::Defer(block) | Stmt::UnsafeBlock(block) => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
+        Stmt::Defer(block) | Stmt::UnsafeBlock(block) | Stmt::ArenaBlock { body: block, .. } => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
         Stmt::Slot { body, .. } => check_binding_stmts(&body.stmts, generics, named, bridge_new, file, out),
         Stmt::Guard { value, otherwise, .. } => {
             check_binding_expr(value, generics, named, bridge_new, file, out);

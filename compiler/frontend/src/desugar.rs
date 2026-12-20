@@ -91,7 +91,7 @@ pub fn desugar_with_files(module: &mut Module, files: &DeclFiles) -> Vec<Diagnos
             Stmt::While { cond, body } => expr_hit_d(&cond.node) || block_hit_d(body),
             Stmt::DoWhile { body, cond } => block_hit_d(body) || expr_hit_d(&cond.node),
             Stmt::Switch { .. } => true,
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => block_hit_d(b),
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => block_hit_d(b),
             Stmt::Guard {
                 value, otherwise, ..
             } => expr_hit_d(&value.node) || block_hit_d(otherwise),
@@ -355,7 +355,7 @@ fn rewrite_unions(module: &mut Module, diags: &mut Vec<Diagnostic>) {
                     || catch.as_ref().is_some_and(|(_, b)| block_has_union(b))
                     || finally.as_ref().is_some_and(block_has_union)
             }
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::Slot { body: b, .. } => block_has_union(b),
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } | Stmt::Slot { body: b, .. } => block_has_union(b),
             _ => false,
         }
     }
@@ -828,7 +828,7 @@ fn union_stmt_ctx(
                 union_block(rw, b, span, ctx, diags);
             }
         }
-        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::Slot { body: b, .. } => {
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } | Stmt::Slot { body: b, .. } => {
             union_block(rw, b, span, ctx, diags);
         }
         _ => {}
@@ -1227,7 +1227,7 @@ fn top_stmt_has_await(s: &Stmt) -> bool {
                 })
                 || default.as_ref().map(|d| d.iter().any(|x| top_stmt_has_await(&x.node))).unwrap_or(false)
         }
-        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => top_block_has_await(b),
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => top_block_has_await(b),
         Stmt::Guard { value, otherwise, .. } => ex(value) || top_block_has_await(otherwise),
         Stmt::Try { body, catch, finally } => {
             top_block_has_await(body)
@@ -1764,6 +1764,10 @@ impl FinAudit {
                 }
             }
             Stmt::UnsafeBlock(b) => self.block(b, in_closure, loop_depth),
+            Stmt::ArenaBlock { arena, body } => {
+                self.expr(&arena.node, in_closure, loop_depth);
+                self.block(body, in_closure, loop_depth);
+            }
             Stmt::Slot { name, body } => {
                 self.scopes.push(BTreeSet::new());
                 self.bind(name);
@@ -2061,6 +2065,7 @@ fn descend_exits(st: &mut Spanned<Stmt>, fin: &FinUse, throw_escapes: bool, loop
             }
         }
         Stmt::UnsafeBlock(b) => rewrite_exits(b, fin, throw_escapes, loop_depth),
+        Stmt::ArenaBlock { body, .. } => rewrite_exits(body, fin, throw_escapes, loop_depth),
         Stmt::Guard { otherwise, .. } => {
             rewrite_exits(otherwise, fin, throw_escapes, loop_depth);
         }
@@ -2149,6 +2154,10 @@ fn rewrite_propagates_stmt(st: &mut Stmt, fin: &FinUse) {
             }
         }
         Stmt::UnsafeBlock(b) => rewrite_propagates(b, fin),
+        Stmt::ArenaBlock { arena, body } => {
+            rewrite_propagates_expr(&mut arena.node, fin, arena.span);
+            rewrite_propagates(body, fin);
+        }
         Stmt::Slot { body, .. } => rewrite_propagates(body, fin),
         Stmt::Spread { value, .. } => {
             rewrite_propagates_expr(&mut value.node, fin, value.span)
@@ -2441,6 +2450,10 @@ fn desugar_stmt(st: &mut Stmt, diags: &mut Vec<Diagnostic>) {
         }
         Stmt::Defer(b) => desugar_block(b, diags),
         Stmt::UnsafeBlock(b) => desugar_block(b, diags),
+        Stmt::ArenaBlock { arena, body } => {
+            desugar_expr(&mut arena.node, diags);
+            desugar_block(body, diags);
+        }
         Stmt::Guard { value, otherwise, .. } => {
             desugar_expr(&mut value.node, diags);
             desugar_block(otherwise, diags);

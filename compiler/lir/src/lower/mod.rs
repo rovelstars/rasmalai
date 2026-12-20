@@ -1271,6 +1271,9 @@ fn stmt_can_throw(s: &A::Stmt) -> bool {
             }
             out
         }
+        A::Stmt::ArenaBlock { arena, body } => {
+            expr_can_throw(&arena.node) || body.stmts.iter().any(|x| stmt_can_throw(&x.node))
+        }
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) | A::Stmt::Guard { otherwise: b, .. } => {
             b.stmts.iter().any(|x| stmt_can_throw(&x.node))
         }
@@ -2599,6 +2602,7 @@ impl<'x> Lower<'x> {
                 | A::Stmt::For { body, .. }
                 | A::Stmt::Defer(body)
                 | A::Stmt::UnsafeBlock(body)
+                | A::Stmt::ArenaBlock { body, .. }
                 | A::Stmt::Slot { body, .. } => walk_block(alloc, unit, body),
                 A::Stmt::Guard { otherwise, .. } => walk_block(alloc, unit, otherwise),
                 A::Stmt::Switch { cases, default, .. } => {

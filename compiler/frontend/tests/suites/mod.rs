@@ -1,3 +1,4 @@
+mod arena_block;
 mod arity;
 mod async_lowering_v2;
 mod bindgen;

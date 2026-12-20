@@ -358,6 +358,7 @@ struct ScopeCheck<'a> {
     deprecated_fields: BTreeMap<String, String>,
     must_use_fns: BTreeSet<Arc<str>>,
     must_use_methods: BTreeSet<String>,
+    frame_arena_locals: BTreeSet<Arc<str>>,
     scopes: Vec<BTreeMap<Arc<str>, VarInfo>>,
     used_prelude: BTreeSet<Arc<str>>,
     allow_this: bool,
@@ -471,6 +472,7 @@ fn let_names_stmt(s: &Stmt, out: &mut BTreeSet<Arc<str>>) {
             }
         }
         Stmt::Defer(b) | Stmt::UnsafeBlock(b) => let_names_block(b, out),
+        Stmt::ArenaBlock { body: b, .. } => let_names_block(b, out),
         Stmt::Guard { name, otherwise, .. } => {
             out.insert(name.clone());
             let_names_block(otherwise, out);
@@ -568,6 +570,7 @@ fn run_scope_check_with<'m>(
     let mut deprecated_fields: BTreeMap<String, String> = BTreeMap::new();
     let mut must_use_fns: BTreeSet<Arc<str>> = BTreeSet::new();
     let mut must_use_methods: BTreeSet<String> = BTreeSet::new();
+    let mut frame_arena_locals: BTreeSet<Arc<str>> = BTreeSet::new();
     let mut extensions: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (usize, usize)>> = BTreeMap::new();
     let mut ext_params: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>> =
         BTreeMap::new();
@@ -597,6 +600,16 @@ fn run_scope_check_with<'m>(
             }
             Decl::Class { name, extends, with, attrs, .. } => {
                 index_type_attrs(name, attrs, &mut deprecated_types);
+                if crate::prelude::short_name(name) == "FrameArena"
+                    && (&**name == "std.alloc.FrameArena"
+                        || decl_file(files, decl.span).is_some_and(|p| {
+                            let s = p.to_string_lossy();
+                            s.starts_with("@std/alloc") || s.contains("/alloc/lib.rnx")
+                        }))
+                {
+                    frame_arena_locals.insert(name.clone());
+                    frame_arena_locals.insert(Arc::from("FrameArena"));
+                }
                 globals.insert(name.clone());
                 classes.insert(name.clone());
                 let cshort: Arc<str> = Arc::from(crate::prelude::short_name(name));
@@ -725,6 +738,25 @@ fn run_scope_check_with<'m>(
                                     }
                                 }
                             }
+                        }
+                        _ => {}
+                    }
+                }
+                if let ImportSource::Module(source) = &d.source
+                    && source == "@std/alloc"
+                {
+                    match &d.clause {
+                        ImportClause::Named(specs) | ImportClause::DefaultAndNamed(_, specs) => {
+                            for spec in specs {
+                                if &*spec.name == "FrameArena" {
+                                    frame_arena_locals.insert(Arc::from(
+                                        crate::modules::import_local_name(spec).as_str(),
+                                    ));
+                                }
+                            }
+                        }
+                        ImportClause::Namespace(ns) | ImportClause::Default(ns) => {
+                            frame_arena_locals.insert(Arc::from(format!("{ns}.FrameArena")));
                         }
                         _ => {}
                     }
@@ -967,6 +999,7 @@ fn run_scope_check_with<'m>(
         deprecated_fields,
         must_use_fns,
         must_use_methods,
+        frame_arena_locals,
         scopes: Vec::new(),
         used_prelude: BTreeSet::new(),
         allow_this: false,

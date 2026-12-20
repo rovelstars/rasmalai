@@ -399,7 +399,7 @@ fn walk_stmt(stmt: &mut A::Spanned<A::Stmt>, display: &str, checked: &str) {
         A::Stmt::Return(Some(expr)) | A::Stmt::Throw(Some(expr)) | A::Stmt::Assert(expr) => {
             walk_expr(expr, display, checked)
         }
-        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::Slot { body: block, .. } => {
+        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::ArenaBlock { body: block, .. } | A::Stmt::Slot { body: block, .. } => {
             walk_block(block, display, checked)
         }
         A::Stmt::Guard { value, otherwise, .. } => {
@@ -670,7 +670,7 @@ fn instrument_stmt(
         A::Stmt::Return(Some(expr)) | A::Stmt::Throw(Some(expr)) | A::Stmt::Assert(expr) => {
             instrument_expr(expr, display, fn_name, points)
         }
-        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::Slot { body: block, .. } => {
+        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::ArenaBlock { body: block, .. } | A::Stmt::Slot { body: block, .. } => {
             instrument_block(block, display, fn_name, points)
         }
         A::Stmt::Guard { value, otherwise, .. } => {

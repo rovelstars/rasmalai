@@ -440,6 +440,11 @@ fn hash_stmt(h: &mut BodyHasher, stmt: &A::Stmt) {
             h.tag(25);
             hash_expr(h, &value.node);
         }
+        A::Stmt::ArenaBlock { arena, body } => {
+            h.tag(26);
+            hash_expr(h, &arena.node);
+            hash_block(h, body);
+        }
     }
 }
 

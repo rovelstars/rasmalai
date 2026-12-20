@@ -336,6 +336,10 @@ pub(super) fn free_stmt(
             }
         }
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => scoped_block(b, bound, journal, used),
+        A::Stmt::ArenaBlock { arena, body } => {
+            free_expr(&arena.node, bound, journal, used);
+            scoped_block(body, bound, journal, used);
+        }
         A::Stmt::Guard {
             name,
             value,
@@ -572,6 +576,9 @@ pub(super) fn stmt_uses_this(s: &A::Stmt) -> bool {
             expr_uses_this(&iter.node) || body.stmts.iter().any(|x| stmt_uses_this(&x.node))
         }
         A::Stmt::Switch { scrutinee, .. } => expr_uses_this(&scrutinee.node),
+        A::Stmt::ArenaBlock { arena, body } => {
+            expr_uses_this(&arena.node) || body.stmts.iter().any(|x| stmt_uses_this(&x.node))
+        }
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) | A::Stmt::Guard { otherwise: b, .. } => {
             b.stmts.iter().any(|x| stmt_uses_this(&x.node))
         }
@@ -618,6 +625,9 @@ pub(super) fn stmt_uses_super(s: &A::Stmt) -> bool {
             expr_uses_super(&iter.node) || body.stmts.iter().any(|x| stmt_uses_super(&x.node))
         }
         A::Stmt::Switch { scrutinee, .. } => expr_uses_super(&scrutinee.node),
+        A::Stmt::ArenaBlock { arena, body } => {
+            expr_uses_super(&arena.node) || body.stmts.iter().any(|x| stmt_uses_super(&x.node))
+        }
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) | A::Stmt::Guard { otherwise: b, .. } => {
             b.stmts.iter().any(|x| stmt_uses_super(&x.node))
         }

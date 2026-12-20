@@ -752,6 +752,10 @@ impl RefScan {
             }
             A::Stmt::Assert(e) => self.expr(e),
             A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => self.block(b),
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.expr(arena);
+                self.block(body);
+            }
             A::Stmt::Guard { name, value, otherwise } => {
                 self.expr(value);
                 self.declare(name);
@@ -3113,6 +3117,10 @@ impl IsoCheck<'_> {
                 }
             }
             A::Stmt::UnsafeBlock(b) => self.block(b),
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.expr(arena);
+                self.block(body);
+            }
             A::Stmt::Slot { body, .. } => self.block(body),
             A::Stmt::Spread { value, .. } => self.expr(value),
             A::Stmt::Break
@@ -6736,6 +6744,10 @@ impl Rewriter<'_> {
                 }
             }
             A::Stmt::UnsafeBlock(b) => self.block(b),
+            A::Stmt::ArenaBlock { arena, body } => {
+                self.expr(&mut arena.node);
+                self.block(body);
+            }
             A::Stmt::Slot { body, .. } => self.block(body),
             A::Stmt::Spread { value, .. } => self.expr(&mut value.node),
             A::Stmt::Break | A::Stmt::Continue | A::Stmt::Fallthrough | A::Stmt::Pass | A::Stmt::Empty => {}

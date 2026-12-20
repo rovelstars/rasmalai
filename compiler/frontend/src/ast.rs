@@ -347,6 +347,10 @@ pub enum Stmt {
     },
     Throw(Option<Spanned<Expr>>),
     UnsafeBlock(Block),
+    ArenaBlock {
+        arena: Spanned<Expr>,
+        body: Block,
+    },
     Slot {
         name: Arc<str>,
         body: Block,

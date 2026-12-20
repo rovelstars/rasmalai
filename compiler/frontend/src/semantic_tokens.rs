@@ -126,6 +126,10 @@ fn visit_stmt(out: &mut Vec<Span>, stmt: &Stmt) {
         }
         Stmt::Assert(e) => visit_expr(out, &e.node),
         Stmt::Defer(b) | Stmt::UnsafeBlock(b) => visit_block(out, b),
+        Stmt::ArenaBlock { arena, body } => {
+            visit_expr(out, &arena.node);
+            visit_block(out, body);
+        }
         Stmt::Guard { value, otherwise, .. } => {
             visit_expr(out, &value.node);
             visit_block(out, otherwise);
@@ -203,6 +207,7 @@ fn stmt_nodes(stmt: &Stmt) -> usize {
             }
         }
         Stmt::Defer(b) | Stmt::UnsafeBlock(b) => n += block_nodes(b),
+        Stmt::ArenaBlock { arena, body } => n += expr_nodes(&arena.node) + block_nodes(body),
         Stmt::Guard { value, otherwise, .. } => {
             n += expr_nodes(&value.node) + block_nodes(otherwise)
         }

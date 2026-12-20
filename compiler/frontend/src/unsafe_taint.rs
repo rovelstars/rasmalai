@@ -426,6 +426,11 @@ fn hash_stmt(h: &mut FnvHasher, stmt: &Stmt) {
             22u8.hash(h);
             hash_block(h, b);
         }
+        Stmt::ArenaBlock { arena, body } => {
+            25u8.hash(h);
+            hash_spanned_expr(h, arena);
+            hash_block(h, body);
+        }
         Stmt::Slot { name, body } => {
             23u8.hash(h);
             hash_arc_str(h, name);
@@ -983,6 +988,10 @@ fn walk_stmt(
             if let Some(e) = e {
                 walk_expr(facts, uses, owner, e, depth);
             }
+        }
+        Stmt::ArenaBlock { arena, body } => {
+            walk_expr(facts, uses, owner, arena, depth);
+            walk_block(facts, uses, owner, body, depth);
         }
         Stmt::UnsafeBlock(b) => {
             push_block(uses, owner, stmt.span);

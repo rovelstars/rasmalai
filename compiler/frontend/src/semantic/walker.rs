@@ -2769,6 +2769,37 @@ impl<'a> ScopeCheck<'a> {
                 }
             }
             Stmt::UnsafeBlock(b) => self.walk_block(b),
+            Stmt::ArenaBlock { arena, body } => {
+                self.walk_expr(arena);
+                let ty = self.member_receiver_ty(&arena.node);
+                let resolved = ty.as_deref().is_some_and(|t| {
+                    let short = crate::prelude::short_name(t);
+                    self.frame_arena_locals.contains(t)
+                        || self.frame_arena_locals.contains(short)
+                        || matches!(&arena.node, Expr::New { target, .. } if self.frame_arena_locals.contains(&**target))
+                });
+                if !resolved {
+                    let message = match ty.as_deref() {
+                        Some(t) if crate::prelude::short_name(t) == "FrameArena" => {
+                            "arena block needs a `FrameArena` from `@std/alloc`, got an unresolved `FrameArena`"
+                                .to_string()
+                        }
+                        Some(t) => format!(
+                            "arena block needs a `FrameArena` from `@std/alloc`, got `{}`",
+                            crate::prelude::short_name(t)
+                        ),
+                        None => "arena block needs a `FrameArena` from `@std/alloc`".to_string(),
+                    };
+                    self.diags.push(
+                        Diagnostic::new(Code::E108, message)
+                            .with_span(self.span(arena.span))
+                            .with_hint(
+                                "import { FrameArena } from \"@std/alloc\" and pass a FrameArena: `arena new FrameArena(4096) { ... }`",
+                            ),
+                    );
+                }
+                self.walk_block(body);
+            }
             Stmt::Slot { body, .. } => self.walk_block(body),
             Stmt::Spread { value, .. } => self.walk_expr(value),
             Stmt::Break | Stmt::Continue | Stmt::Fallthrough | Stmt::Pass | Stmt::Empty => {}

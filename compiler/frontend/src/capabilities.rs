@@ -2533,6 +2533,10 @@ fn walk_stmt(
             }, stmt.span, RecordKind::Direct);
             walk_block(an, f, b, params, env, nodes, stack)?;
         }
+        Stmt::ArenaBlock { arena, body } => {
+            walk_expr(an, f, arena, params, env, nodes, stack)?;
+            walk_block(an, f, body, params, env, nodes, stack)?;
+        }
         Stmt::Slot { body, .. } => walk_block(an, f, body, params, env, nodes, stack)?,
         Stmt::Spread { value, .. } => walk_expr(an, f, value, params, env, nodes, stack)?,
         Stmt::Break | Stmt::Continue | Stmt::Fallthrough | Stmt::Pass | Stmt::Empty => {}

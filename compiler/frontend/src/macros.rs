@@ -985,6 +985,10 @@ pub fn expand_syntax(
             }
             A::Stmt::Assert(x) => expr_hit_a(x, fns, shorts, check_calls),
             A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => block_hit_a(b, fns, shorts, check_calls),
+            A::Stmt::ArenaBlock { arena, body } => {
+                expr_hit_a(arena, fns, shorts, check_calls)
+                    || block_hit_a(body, fns, shorts, check_calls)
+            }
             A::Stmt::Guard { value, otherwise, .. } => {
                 expr_hit_a(value, fns, shorts, check_calls)
                     || block_hit_a(otherwise, fns, shorts, check_calls)
@@ -1200,6 +1204,10 @@ fn rewrite_stmt_a(stmt: &mut A::Stmt, ctx: &mut PassCtx) {
         }
         A::Stmt::Assert(e) => rewrite_expr_a(&mut e.node, e.span, ctx),
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => rewrite_block_a(b, ctx),
+        A::Stmt::ArenaBlock { arena, body } => {
+            rewrite_expr_a(&mut arena.node, arena.span, ctx);
+            rewrite_block_a(body, ctx);
+        }
         A::Stmt::Guard { value, otherwise, .. } => {
             rewrite_expr_a(&mut value.node, value.span, ctx);
             rewrite_block_a(otherwise, ctx);
@@ -4258,6 +4266,11 @@ fn strip_stmt_inner(stmt: &mut A::Stmt, facts: &TargetFacts, diags: &mut Vec<Dia
         }
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => {
             strip_block_stmts(b, facts, diags, ctx);
+        }
+        A::Stmt::ArenaBlock { arena, body } => {
+            let s = arena.span;
+            strip_expr(&mut arena.node, s, facts, diags, ctx);
+            strip_block_stmts(body, facts, diags, ctx);
         }
         A::Stmt::Guard {
             value, otherwise, ..

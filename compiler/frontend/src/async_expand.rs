@@ -112,7 +112,7 @@ fn stmt_has_await(s: &Stmt) -> bool {
                 })
                 || default.as_ref().map(|d| d.iter().any(|x| stmt_has_await(&x.node))).unwrap_or(false)
         }
-        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => block_has_await(b),
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => block_has_await(b),
         Stmt::Guard { value, otherwise, .. } => {
             expr_has_await(&value.node) || block_has_await(otherwise)
         }
@@ -221,7 +221,7 @@ fn check_await_positions_stmt(s: &Spanned<Stmt>, diags: &mut Vec<Diagnostic>) ->
                 && catch.as_ref().map(|(_, b)| check_await_positions_block(b, diags)).unwrap_or(true)
                 && finally.as_ref().map(|b| check_await_positions_block(b, diags)).unwrap_or(true)
         }
-        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => check_await_positions_block(b, diags),
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => check_await_positions_block(b, diags),
         Stmt::Guard { value, otherwise, .. } => {
             if expr_has_await(&value.node) {
                 diags.push(await_position_error(s.span));
@@ -1075,6 +1075,7 @@ fn stmt_diverges(s: &Stmt) -> bool {
                 && catch.as_ref().map(|(_, b)| block_diverges(b)).unwrap_or(true)
         }
         Stmt::UnsafeBlock(b) => block_diverges(b),
+        Stmt::ArenaBlock { body, .. } => block_diverges(body),
         _ => false,
     }
 }
@@ -1282,7 +1283,7 @@ impl<'a> AwaitPlacement<'a> {
                     self.block(b);
                 }
             }
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => {
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => {
                 if block_has_await(b) {
                     self.unsupported = true;
                 }
@@ -1463,7 +1464,7 @@ fn collect_types_stmt(s: &Stmt, types: &mut TypeMap, fns: &FnSignatures) {
             }
         }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. }
-        | Stmt::Defer(body) | Stmt::UnsafeBlock(body) => collect_types_block(body, types, fns),
+        | Stmt::Defer(body) | Stmt::UnsafeBlock(body) | Stmt::ArenaBlock { body, .. } => collect_types_block(body, types, fns),
         Stmt::Switch { cases, default, .. } => {
             for c in cases {
                 collect_types_vec(&c.body, types, fns);
@@ -2305,7 +2306,7 @@ fn rewrite_loop_control(s: &mut Spanned<Stmt>, cont: &Spanned<Stmt>, after: &Spa
                 }
             }
         }
-        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => {
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => {
             for x in &mut b.stmts {
                 rewrite_loop_control(x, cont, after);
             }
@@ -2656,7 +2657,7 @@ fn trim_after_returns(stmts: &mut Vec<Spanned<Stmt>>) {
                     trim_after_returns(&mut b.stmts);
                 }
             }
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::Slot { body: b, .. } => {
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } | Stmt::Slot { body: b, .. } => {
                 trim_after_returns(&mut b.stmts);
             }
             Stmt::Guard { otherwise, .. } => trim_after_returns(&mut otherwise.stmts),
@@ -3566,7 +3567,7 @@ impl FreeVars {
                     self.walk_stmts_scoped(d);
                 }
             }
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => self.walk_block(b),
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => self.walk_block(b),
             Stmt::Guard { name, value, otherwise } => {
                 self.walk_expr(&value.node);
                 if let Some(scope) = self.scopes.last_mut() {
@@ -3845,7 +3846,7 @@ impl ClosureLifter {
                         })
                         || default.as_ref().is_some_and(|d| d.iter().any(|st| stmt_hit_c(&st.node)))
                 }
-                Stmt::Defer(b) | Stmt::UnsafeBlock(b) => block_hit_c(b),
+                Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => block_hit_c(b),
                 Stmt::Guard { value, otherwise, .. } => {
                     expr_hit_c(&value.node) || block_hit_c(otherwise)
                 }
@@ -3988,7 +3989,7 @@ impl ClosureLifter {
                     }
                 }
             }
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => self.lift_block(b),
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => self.lift_block(b),
             Stmt::Guard { value, otherwise, .. } => {
                 self.lift_expr(&mut value.node);
                 self.lift_block(otherwise);
@@ -4426,7 +4427,7 @@ fn stmt_has_sync_wait(s: &Stmt) -> bool {
                 })
                 || default.as_ref().map(|d| d.iter().any(|x| stmt_has_sync_wait(&x.node))).unwrap_or(false)
         }
-        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => block_has_sync_wait(b),
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::ArenaBlock { body: b, .. } => block_has_sync_wait(b),
         Stmt::Slot { body, .. } => block_has_sync_wait(body),
         Stmt::Spread { value, .. } => expr_has_sync_wait(&value.node),
         Stmt::Guard { value, otherwise, .. } => {

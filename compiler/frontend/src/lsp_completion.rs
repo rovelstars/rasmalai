@@ -148,7 +148,7 @@ fn collect_stmt_vars<'m>(stmt: &'m A::Spanned<A::Stmt>, cutoff: u32, out: &mut V
                 }
             }
         }
-        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) => collect_vars(block, cutoff, out),
+        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::ArenaBlock { body: block, .. } => collect_vars(block, cutoff, out),
         A::Stmt::Try { body, catch, finally } => {
             collect_vars(body, cutoff, out);
             if let Some((_, block)) = catch {
@@ -233,7 +233,7 @@ fn find_var_stmt<'m>(stmt: &'m A::Spanned<A::Stmt>, cutoff: u32, name: &str) -> 
                 None => None,
             }
         }
-        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) => find_var(block, cutoff, name),
+        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) | A::Stmt::ArenaBlock { body: block, .. } => find_var(block, cutoff, name),
         A::Stmt::Try { body, catch, finally } => {
             if let Some(found) = find_var(body, cutoff, name) {
                 return Some(found);
