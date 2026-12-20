@@ -823,10 +823,11 @@ pub(super) fn dispatch(
                 no_deps,
                 all,
                 json,
+                serve,
                 out_dir,
                 stdlib,
             } => {
-                run_doc(package, open, no_deps, all, json, out_dir, stdlib, quiet);
+                run_doc(package, open, no_deps, all, json, serve, out_dir, stdlib, quiet);
             }
             cli::args::Command::Pack {
                 package,

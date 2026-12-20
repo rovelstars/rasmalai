@@ -840,7 +840,7 @@ fn quote(base: Float): Float {
 println!(quote(2.0));
 ```
 
-`rnx doc` collects documented items into a static site under `target/doc` (`pub` only; `--all` adds internals; `--open` opens a browser; `--json` writes `api.json`). Every `@example` in the standard library executes as a documentation test and fails the build when broken.
+`rnx doc` collects documented items into a static site under `target/doc` (`pub` only; `--all` adds internals; `--open` opens a browser; `--json` writes `api.json`). With `--serve`, it generates the site once, then serves the generated tree at `http://127.0.0.1:<port>/` (an ephemeral port on the loopback interface) until you stop it with Ctrl-C. The URL is printed when the server starts. `--serve` cannot be combined with `--json`. Every `@example` in the standard library executes as a documentation test and fails the build when broken.
 
 ## CLI command reference
 
@@ -853,7 +853,7 @@ println!(quote(2.0));
 | `rnx build` | write an optimized native binary to `.rnx-cache/build/release/<name>` | `--debug`, `--lib`, `--emit-obj`, `--target`, `--cpu-versions <fat\|baseline>`, `--entry F`, `-p`, `--context <dir>`, `--locked`, `--deny-perf-lints[=codes]`, `--show-perf-notes`, `--fix[--force]`, `--fix-keep-backup` |
 | `rnx test` | run `test fn` blocks in the JIT | `[filter/@project...]`, `-p/--package`, `--project`, `--workspace`, `--list`, `--json`, `--skip`, `--exact`, `--nocapture`, `--reporter`, `--output-file`, `--timeout`, `--retries`, `--rerun-failed`, `--bail`, `--shuffle`, `--seed`, `--bench`, `--watch`, `--related`, `--changed-since`, `--coverage`, `--coverage-threshold`, `--coverage-threshold-per-file`, `-u` |
 | `rnx bench` | build an optimized artifact and time `bench` blocks | `-p`, `--filter`, `--write-result <file>`, `--compare <file>`, `--compare-tolerance-pct <pct>` |
-| `rnx doc` | docs to `target/doc` (HTML or `--json`) | `-p`, `--open`, `--no-deps`, `--all`/`--private`, `--json`, `--stdlib`, `--out-dir` |
+| `rnx doc` | docs to `target/doc` (HTML or `--json`), or serve the generated site with `--serve` | `-p`, `--open`, `--no-deps`, `--all`/`--private`, `--json`, `--serve`, `--stdlib`, `--out-dir` |
 | `rnx lint` | static checks over sources | `[paths...]`, `-p`, `--sarif`, `--json`, `--deny-warnings`, `--fix` |
 | `rnx fmt` | format `.rnx` sources | `[paths...]`, `--check`, `--diff` |
 | `rnx add` | add a registry (`<name>[@range]`) or local path dependency with capability approval | `<package>[@range]`, `--path <dir>`, `--accept-caps <list>`, `--accept-all-caps` |

@@ -502,6 +502,9 @@ pub enum Command {
         /// Emit machine-readable JSON instead of the HTML site
         #[arg(long)]
         json: bool,
+        /// Serve the generated site over HTTP on 127.0.0.1 (ephemeral port) until killed
+        #[arg(long, conflicts_with = "json")]
+        serve: bool,
         /// Write output under this directory instead of `target/doc`
         #[arg(long)]
         out_dir: Option<PathBuf>,
