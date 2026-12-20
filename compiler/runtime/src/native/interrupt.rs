@@ -4,6 +4,19 @@
 
 include!("isr_stubs.rs");
 
+// host_exports.txt lists both symbols unconditionally, and the Windows
+// .def linker rejects exports of undefined symbols, so hosted builds
+// need stubs even though the real floor is freestanding-only.
+#[cfg(not(feature = "freestanding"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_irq_dispatch(_vec: u64, _err: u64) -> usize {
+    0
+}
+
+#[cfg(not(feature = "freestanding"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_a64_exception(_kind: u64) {}
+
 #[cfg(feature = "freestanding")]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
