@@ -5,6 +5,12 @@ fn profile_name(release: bool) -> &'static str {
     if release { "release" } else { "debug" }
 }
 
+fn print_mesh_summary(summary: &Option<String>) {
+    if let Some(line) = summary {
+        eprintln!("{line}");
+    }
+}
+
 fn build_key(
     input: &str,
     root: &std::path::Path,
@@ -1050,7 +1056,7 @@ fn env_flag_enabled(name: &str) -> bool {
     }
 }
 
-pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer, cpu_versions: Option<cli::args::CpuVersionsArg>) {
+pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer, cpu_versions: Option<cli::args::CpuVersionsArg>, mesh: bool, mesh_peers: Vec<String>) {
             let resolved = frontend::config::resolve::current();
             let jobs = resolved.jobs().or(jobs);
             let memory_cap = resolved.memory_cap().or(memory_cap);
@@ -1109,6 +1115,13 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let input = target.entry;
             let root = project_root_for(&input);
             let scope_root = target.scope_root.clone().unwrap_or_else(|| root.clone());
+            let mesh_summary = super::mesh_coord::run_mesh_phase(
+                &root,
+                target_triple.as_deref(),
+                mesh,
+                &mesh_peers,
+                verbose,
+            );
             let seal_mode_now = seal_mode();
             let seal_gate = seal_mode_now != SealMode::Off
                 && !lib
@@ -1180,6 +1193,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             eprintln!("noop-seal: hit (settled={})", check.settled);
                         }
                         println!("artifact: {} (fresh)", candidate.display());
+                        print_mesh_summary(&mesh_summary);
                         return;
                     }
                     SealMode::Shadow => {
@@ -1309,6 +1323,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     }
                 }
                 println!("artifact: {} (fresh)", fresh.display());
+                print_mesh_summary(&mesh_summary);
                 super::cache::auto_gc_at_completion(
                     &frontend::cache::global_cache_dir(),
                     std::slice::from_ref(&root),
@@ -1575,6 +1590,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         std::process::exit(1);
                     }
                     println!("artifact: {}", obj_path.display());
+                    print_mesh_summary(&mesh_summary);
                     super::cache::auto_gc_at_completion(
                         &frontend::cache::global_cache_dir(),
                         std::slice::from_ref(&root),
@@ -1597,6 +1613,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     std::process::exit(1);
                 }
                 println!("artifact: {}", out_path.display());
+                print_mesh_summary(&mesh_summary);
                 super::cache::auto_gc_at_completion(
                     &frontend::cache::global_cache_dir(),
                     std::slice::from_ref(&root),
@@ -1643,6 +1660,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     std::process::exit(1);
                 }
                 println!("artifact: {}", obj_path.display());
+                print_mesh_summary(&mesh_summary);
                 super::cache::auto_gc_at_completion(
                     &frontend::cache::global_cache_dir(),
                     std::slice::from_ref(&root),
@@ -1806,6 +1824,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         }
                         let _ = write_fingerprint_inputs(&inputs_path, &key, &bundled_paths);
                         println!("artifact: {} (fresh)", path.display());
+                        print_mesh_summary(&mesh_summary);
                         super::cache::auto_gc_at_completion(
                             &frontend::cache::global_cache_dir(),
                             std::slice::from_ref(&root),
@@ -2393,6 +2412,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             );
             if quiet {
                 println!("artifact: {out_path}");
+                print_mesh_summary(&mesh_summary);
             } else {
                 print!(
                     "{}",
@@ -2407,6 +2427,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     )
                 );
                 println!("artifact: {out_path}");
+                print_mesh_summary(&mesh_summary);
             }
             super::cache::auto_gc_at_completion(
                 &frontend::cache::global_cache_dir(),

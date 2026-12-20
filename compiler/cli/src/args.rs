@@ -258,6 +258,12 @@ pub enum Command {
         /// Build the generated benchmark harness instead of the package entry
         #[arg(long = "bench-harness", value_name = "FILTER", num_args = 0..=1, default_missing_value = "", hide = true)]
         bench_harness: Option<String>,
+        /// Distribute missing @std product builds to mesh nodes (or RNX_MESH=1); falls back to a local build on any mesh failure
+        #[arg(long)]
+        mesh: bool,
+        /// Directed mesh discovery target `ip:port`, repeatable; the shared token comes from RNX_MESH_TOKEN only
+        #[arg(long = "mesh-peer", value_name = "ADDR")]
+        mesh_peers: Vec<String>,
     },
     /// Fast type-check and semantic validation
     Check {

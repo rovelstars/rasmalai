@@ -599,6 +599,7 @@ mod outdated;
 mod lint;
 mod lock;
 mod lsp;
+pub(super) mod mesh_coord;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod pack;
@@ -765,13 +766,15 @@ pub(super) fn dispatch(
                 fix_keep_backup,
                 expand_macros,
                 bench_harness,
+                mesh,
+                mesh_peers,
                 cpu_versions,
             } => {
                 if release && debug {
                     eprintln!("error: `--debug` and `--release` select opposite builds; `--release` is the default, so drop it");
                     std::process::exit(2);
                 }
-                run_build(path, entry, !debug, lib, lib_prefix, emit_obj, target_triple, locked, opt_level, time_passes, trace, debug, jobs, memory_cap, package, context, deny_perf_lints, show_perf_notes, fix, fix_force, fix_keep_backup, expand_macros, bench_harness, verbose, quiet, prefer, cpu_versions);
+                run_build(path, entry, !debug, lib, lib_prefix, emit_obj, target_triple, locked, opt_level, time_passes, trace, debug, jobs, memory_cap, package, context, deny_perf_lints, show_perf_notes, fix, fix_force, fix_keep_backup, expand_macros, bench_harness, verbose, quiet, prefer, cpu_versions, mesh, mesh_peers);
             }
             cli::args::Command::Init { name } => {
                 run_init(name);

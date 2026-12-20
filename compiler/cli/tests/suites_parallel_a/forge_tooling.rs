@@ -91,8 +91,9 @@ fn watch_reruns_on_touch() {
     let marker = dir.join("marker.txt");
     let deadline = Instant::now() + Duration::from_secs(20);
     let initial = loop {
-        if marker.exists() {
-            break std::fs::read_to_string(&marker).unwrap_or_default();
+        let text = std::fs::read_to_string(&marker).unwrap_or_default();
+        if !text.is_empty() {
+            break text;
         }
         if Instant::now() > deadline {
             let _ = child.kill();

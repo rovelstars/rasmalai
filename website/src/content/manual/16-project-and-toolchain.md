@@ -1520,6 +1520,18 @@ Useful daemon options: `--listen <addr>` (default `0.0.0.0:0`), `--name`, `--slo
 
 Chunks the node receives and produces live in a content-addressed store. `--storage ram` (the default) keeps them in memory under a budget of 25% of free RAM at startup (min 64 MiB, max 4 GiB, override with `--ram-limit-mb`) and discards them when the daemon stops. `--storage disk` puts them under `--storage-dir` (default `~/.cache/rnx/mesh-cas`) and keeps them across restarts, which is the operator's choice for a long-lived node. `--idle-ttl <secs>` (default 600) sweeps disk chunks untouched for that long; in ram mode the byte budget does the evicting instead. Cancellation is best effort: the daemon records a `Cancel` frame and drops the late result when it can, but an action already running to completion inside the worker is not interrupted mid-build.
 
+### Building with mesh nodes
+
+`rnx build --mesh` looks for nodes before the normal build starts. The first version covers standard library products only. The coordinator compares the `@std/*` packages in the seeded pin against the products already in the cache, and sends each missing package, with its `@std/*` dependency closure, to a node that can build for the build target. Returned products are installed into the same product cache path a local precompile would use, so the build that follows finds them ready. `--mesh-peer <ip:port>` adds a directed discovery target and can be repeated; `RNX_MESH=1` turns the phase on without the flag. A mesh failure never fails the build: no nodes, a refused token, a timeout, or a worker error all leave the missing products to the normal local build.
+
+```sh
+rnx build --mesh
+rnx build --mesh --mesh-peer 192.168.1.40:49711
+RNX_MESH=1 rnx build
+```
+
+The coordinator speaks TLS with the certificate fingerprint from the node's beacon, unless `RNX_MESH_INSECURE=1` selects plaintext. The shared token comes from `RNX_MESH_TOKEN` only. Scheduling estimates local and remote time from past runs stored in `.rnx-cache/mesh-stats.json`, measured bandwidth, and chunks the node already holds; small actions below 300 ms estimated local time stay local. After the artifact line, the build prints one summary line, for example `mesh: 1 remote, 0 local, 0 cache hits · 1.2 MiB transferred · 1 nodes used`. When no node answers discovery the line is `mesh: no nodes found, building locally` on stderr. Per-action lines appear with `--verbose`. A node that fails three times is dropped for the rest of the build, with a warning naming the node.
+
 ## Summary
 
 - `Project.config` (`project`, `registry`, `dependencies`) with SemVer 2.0 requirements; `Project.deplock` plus `--locked` for repeatable builds; `workspace` for monorepos.
