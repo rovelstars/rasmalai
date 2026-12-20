@@ -2448,6 +2448,7 @@ name = "sysroot"
 version = "0.5.1"
 dependencies = [
  "diagnostics",
+ "libc",
  "serde_json",
  "sha2",
 ]

@@ -4342,6 +4342,7 @@ fn tar_entry_header(entry: &ChunkEntry, full: &str, version: &str) -> Result<[u8
 struct DirectTree {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
+    chunks: BTreeMap<String, Vec<String>>,
 }
 
 fn feed_capped(
@@ -4413,6 +4414,7 @@ fn assemble_direct_tree(
 ) -> Result<DirectTree, Diagnostic> {
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut chunks: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut hash = Sha256::new();
     let mut total: u64 = 0;
     const ZEROS: [u8; 1024] = [0; 1024];
@@ -4472,10 +4474,13 @@ fn assemble_direct_tree(
         feed_capped(&mut hash, &data, &mut total, full, version)?;
         let pad = (512 - (e.size % 512)) % 512;
         feed_capped(&mut hash, &ZEROS[..pad as usize], &mut total, full, version)?;
+        if e.chunks.len() > 1 {
+            chunks.insert(path.clone(), e.chunks.clone());
+        }
         files.insert(path, data);
     }
     feed_capped(&mut hash, &ZEROS, &mut total, full, version)?;
-    Ok(DirectTree { files, dirs })
+    Ok(DirectTree { files, dirs, chunks })
 }
 
 fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path, store_modes: bool) -> Result<(), Diagnostic> {
@@ -4507,7 +4512,7 @@ fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path, store_modes: bo
     }
     for (path, data) in &tree.files {
         let target = dest.join(path);
-        let cloned = (!data.is_empty())
+        let mut cloned = (!data.is_empty())
             .then(|| Sha256::hexdigest(data))
             .and_then(|hash| cas_blob_path(&hash))
             .filter(|blob| {
@@ -4516,6 +4521,27 @@ fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path, store_modes: bo
                 })
             })
             .is_some_and(|blob| crate::cache::clone_or_copy(&blob, &target).is_ok());
+        if !cloned && let Some(hashes) = tree.chunks.get(path) {
+            let parts: Option<Vec<(PathBuf, u64)>> = hashes
+                .iter()
+                .map(|h| {
+                    let blob = cas_blob_path(h)?;
+                    let meta = std::fs::symlink_metadata(&blob).ok()?;
+                    if !meta.file_type().is_file() {
+                        return None;
+                    }
+                    Some((blob, meta.len()))
+                })
+                .collect();
+            if let Some(parts) = parts
+                && parts.iter().map(|(_, len)| *len).sum::<u64>() == data.len() as u64
+                && sysroot::cow::reflink_ranges(&target, &parts).is_ok()
+            {
+                cloned = true;
+            } else {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
         if !cloned {
             std::fs::write(&target, data).map_err(|e| {
                 Diagnostic::new(

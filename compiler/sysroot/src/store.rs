@@ -573,7 +573,7 @@ fn copy_tree_files(source: &Path, dest: &Path, files: &[String]) -> Result<(), P
                 PackError::new(source, format!("cannot create `{}`: {e}", parent.display()))
             })?;
         }
-        std::fs::copy(&from, &to)
+        crate::cow::clone_or_copy(&from, &to)
             .map_err(|e| PackError::at(source, &rel, format!("cannot copy into the store: {e}")))?;
     }
     Ok(())

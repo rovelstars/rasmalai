@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 diagnostics = { path = "../diagnostics" }
+libc = "0.2"
 serde_json = "1"
 sha2 = "0.10"

@@ -350,87 +350,14 @@ pub fn key_rel_path(root: &Path, path: &Path) -> String {
         .unwrap_or_else(|| slash(path))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloneOrCopy {
-    Reflinked,
-    Copied,
-}
-
-fn cow_disabled() -> bool {
-    match std::env::var("RNX_NO_COW") {
-        Ok(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            matches!(v.as_str(), "1" | "true" | "yes" | "on")
-        }
-        Err(_) => false,
-    }
-}
-
-pub fn clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<CloneOrCopy> {
-    clone_or_copy_with(src, dst, !cow_disabled())
-}
+pub use sysroot::cow::{clone_or_copy, CloneOrCopy};
 
 pub(crate) fn clone_or_copy_with(
     src: &Path,
     dst: &Path,
     allow_reflink: bool,
 ) -> std::io::Result<CloneOrCopy> {
-    if allow_reflink && reflink(src, dst).is_ok() {
-        preserve_permissions(src, dst);
-        return Ok(CloneOrCopy::Reflinked);
-    }
-    std::fs::copy(src, dst)?;
-    Ok(CloneOrCopy::Copied)
-}
-
-fn preserve_permissions(src: &Path, dst: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Ok(meta) = std::fs::metadata(src) {
-            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(meta.mode()));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (src, dst);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    let src_file = std::fs::File::open(src)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    let dst_file = opts.open(dst)?;
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(dst);
-    let src_c = std::ffi::CString::new(src.as_os_str().as_encoded_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let dst_c = std::ffi::CString::new(dst.as_os_str().as_encoded_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn reflink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "reflink unavailable on this platform",
-    ))
+    sysroot::cow::clone_or_copy_with(src, dst, allow_reflink)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
