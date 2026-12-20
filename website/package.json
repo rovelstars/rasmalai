@@ -17,6 +17,7 @@
 		"build:rnx": "node scripts/build-rnx-wasm.mjs && tsx scripts/build-rnx-highlight.ts",
 		"check:registry": "node scripts/operator-check.mjs",
 		"check:examples": "tsx scripts/check-examples.ts",
+		"check:examples:run": "tsx scripts/check-examples.ts --run",
 		"build:wasm": "node scripts/build-wasm.mjs",
 		"build:wasm:ci": "wasm-pack build ../compiler/wasm_playground --target web --profile wasm-release --out-dir ../../website/src/lib/wasm --no-opt",
 		"build:docs": "node scripts/build-docs.mjs",

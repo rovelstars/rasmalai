@@ -1,8 +1,9 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { runnableSnippet } from '../src/lib/playground/share.ts';
 
 type Marker =
@@ -396,60 +397,8 @@ function resolveBinary(): string | null {
 	return null;
 }
 
-interface WasmEngine {
-	initSync(input: { module: Buffer }): void;
-	check_project(files: string, entry: string): string;
-	std_missing(source: string): string;
-	std_provide(name: string, source: string): string;
-}
-
-function stdSourceFor(name: string): string | null {
-	const parts = name.split('/');
-	const top = parts[0];
-	const candidates = [`${vendorDir}/${top}/lib.rnx`];
-	if (parts.length > 1) {
-		const sub = parts.slice(1).join('/');
-		candidates.unshift(
-			`${vendorDir}/${top}/src/${sub}.rnx`,
-			`${vendorDir}/${top}/src/${sub}/lib.rnx`,
-			`${vendorDir}/${top}/${sub}.rnx`,
-			`${vendorDir}/${top}/${sub}/lib.rnx`
-		);
-	}
-	for (const candidate of candidates) {
-		if (existsSync(candidate)) return readFileSync(candidate, 'utf8');
-	}
-	return null;
-}
-
-async function loadWasmEngine(): Promise<WasmEngine | null> {
-	const pkgDir = process.env['RNX_WASM_PKG'] ?? join(root, 'src', 'lib', 'wasm');
-	const js = join(pkgDir, 'wasm_playground.js');
-	const wasm = join(pkgDir, 'wasm_playground_bg.wasm');
-	if (!existsSync(js) || !existsSync(wasm)) return null;
-	const mod = (await import(pathToFileURL(js).href)) as WasmEngine;
-	mod.initSync({ module: readFileSync(wasm) });
-	return mod;
-}
-
-function provideStd(engine: WasmEngine, source: string): string | null {
-	for (let guard = 0; guard < 100; guard += 1) {
-		const raw = engine.std_missing(source);
-		let parsed: { missing?: string[] };
-		try {
-			parsed = JSON.parse(raw) as { missing?: string[] };
-		} catch {
-			return raw;
-		}
-		if (!parsed.missing || parsed.missing.length === 0) return null;
-		for (const name of parsed.missing) {
-			const std = stdSourceFor(name);
-			if (std === null) return `no local source for @std/${name}`;
-			const result = JSON.parse(engine.std_provide(name, std)) as { ok?: boolean; error?: string };
-			if (result.ok === false) return result.error ?? `cannot provide @std/${name}`;
-		}
-	}
-	return 'standard library dependency loop';
+function poolSize(): number {
+	return Math.max(1, availableParallelism() - 1);
 }
 
 interface Result {
@@ -459,24 +408,37 @@ interface Result {
 	skipped?: boolean;
 }
 
-function runRnx(bin: string, args: string[], cwd: string, cacheHome: string) {
-	const result = spawnSync(bin, args, {
-		cwd,
-		encoding: 'utf8',
-		timeout: 20_000,
-		env: {
-			...process.env,
-			NO_COLOR: '1',
-			RNX_VENDOR_DIR: vendorDir,
-			RNX_CACHE_HOME: cacheHome,
-			RNX_CACHE_AUTO_GC: '0'
-		}
+function runRnx(bin: string, args: string[], cwd: string, cacheHome: string): Promise<{ status: number; output: string }> {
+	return new Promise((resolve) => {
+		const child = spawn(bin, args, {
+			cwd,
+			stdio: ['ignore', 'pipe', 'pipe'],
+			env: {
+				...process.env,
+				NO_COLOR: '1',
+				RNX_VENDOR_DIR: vendorDir,
+				RNX_CACHE_HOME: cacheHome,
+				RNX_CACHE_AUTO_GC: '0'
+			}
+		});
+		let stdout = '';
+		let stderr = '';
+		const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+		child.stdout.on('data', (data) => {
+			stdout += data;
+		});
+		child.stderr.on('data', (data) => {
+			stderr += data;
+		});
+		child.on('error', (error) => {
+			clearTimeout(timer);
+			resolve({ status: 1, output: String(error) });
+		});
+		child.on('close', (code) => {
+			clearTimeout(timer);
+			resolve({ status: code ?? 1, output: `${stdout}${stderr}` });
+		});
 	});
-	if (result.error) return { status: 1, output: String(result.error) };
-	return {
-		status: result.status ?? 1,
-		output: `${result.stdout ?? ''}${result.stderr ?? ''}`
-	};
 }
 
 function prepareProject(dir: string, source: string) {
@@ -490,13 +452,13 @@ function prepareProject(dir: string, source: string) {
 	mkdirSync(join(dir, '..', 'compiler', 'stdlib', 'src'), { recursive: true });
 }
 
-function runExample(example: Example, bin: string, tempRoot: string, cacheHome: string, index: number): Result {
+async function runExample(example: Example, bin: string, tempRoot: string, cacheHome: string, index: number): Promise<Result> {
 	const dir = join(tempRoot, `example-${index}`);
 	mkdirSync(dir, { recursive: true });
 	if (example.marker.kind === 'run') {
 		const source = runnableSnippet(example.code);
 		writeFileSync(join(dir, 'main.rnx'), source);
-		const result = runRnx(bin, ['run', '--backend', 'interpreter', 'main.rnx'], dir, cacheHome);
+		const result = await runRnx(bin, ['run', '--backend', 'interpreter', 'main.rnx'], dir, cacheHome);
 		const bad =
 			result.status !== 0 ||
 			/error\[(E\d+|W\d+)\]/i.test(result.output) ||
@@ -507,7 +469,7 @@ function runExample(example: Example, bin: string, tempRoot: string, cacheHome: 
 	if (example.marker.kind === 'expect-error') {
 		const source = runnableSnippet(example.code);
 		writeFileSync(join(dir, 'main.rnx'), source);
-		const result = runRnx(bin, ['run', '--backend', 'interpreter', 'main.rnx'], dir, cacheHome);
+		const result = await runRnx(bin, ['run', '--backend', 'interpreter', 'main.rnx'], dir, cacheHome);
 		const pattern = new RegExp(`error\\[${example.marker.code}\\]`);
 		const ok = result.status !== 0 && pattern.test(result.output);
 		return { example, ok, output: result.output };
@@ -516,7 +478,7 @@ function runExample(example: Example, bin: string, tempRoot: string, cacheHome: 
 		const source = runnableSnippet(example.code);
 		writeFileSync(join(dir, 'main.rnx'), source);
 		// `rnx run` suppresses entry-file warnings; `rnx check` reports them.
-		const result = runRnx(bin, ['check', 'main.rnx'], dir, cacheHome);
+		const result = await runRnx(bin, ['check', 'main.rnx'], dir, cacheHome);
 		const pattern = new RegExp(`warning\\[${example.marker.code}\\]`);
 		const ok = result.status === 0 && pattern.test(result.output) && !/error\[E\d+\]/.test(result.output);
 		return { example, ok, output: result.output };
@@ -524,14 +486,14 @@ function runExample(example: Example, bin: string, tempRoot: string, cacheHome: 
 	if (example.marker.kind === 'expect-runtime-error') {
 		const source = runnableSnippet(example.code);
 		writeFileSync(join(dir, 'main.rnx'), source);
-		const result = runRnx(bin, ['run', '--backend', 'interpreter', 'main.rnx'], dir, cacheHome);
+		const result = await runRnx(bin, ['run', '--backend', 'interpreter', 'main.rnx'], dir, cacheHome);
 		return { example, ok: result.status !== 0, output: result.output };
 	}
 	if (example.marker.kind === 'config') {
 		prepareProject(dir, example.code);
-		let result = runRnx(bin, ['check', 'src/main.rnx'], dir, cacheHome);
+		let result = await runRnx(bin, ['check', 'src/main.rnx'], dir, cacheHome);
 		if (result.status !== 0 && result.output.includes('lists multiple targets')) {
-			result = runRnx(bin, ['check', '--target', 'x86_64-unknown-linux-gnu', 'src/main.rnx'], dir, cacheHome);
+			result = await runRnx(bin, ['check', '--target', 'x86_64-unknown-linux-gnu', 'src/main.rnx'], dir, cacheHome);
 		}
 		return { example, ok: result.status === 0, output: result.output };
 	}
@@ -552,9 +514,12 @@ const skipped = examples.filter((e) =>
 	['fragment', 'config-fragment', 'host-example'].includes(e.marker.kind)
 );
 const active = examples.filter((e) => !skipped.includes(e));
-const bin = process.env['RNX_FORCE_WASM'] === '1' ? null : resolveBinary();
+const runNative =
+	process.env['RNX_FORCE_WASM'] !== '1' &&
+	(process.argv.includes('--run') || process.env['RNX_DOC_EXAMPLES_RUN'] === '1');
+const bin = runNative ? resolveBinary() : null;
 const results: Result[] = new Array(active.length);
-let mode = 'run';
+let mode = 'wasm-check';
 
 function makeTempRoot(): string {
 	try {
@@ -569,18 +534,25 @@ function makeTempRoot(): string {
 	}
 }
 
-if (bin) {
+if (runNative) {
+	if (!bin) {
+		throw new Error(
+			'--run needs an rnx binary; build cli with `cargo build -p cli` or set RNX_BIN, or drop --run to use the wasm checker'
+		);
+	}
+	mode = 'run';
 	const tempRoot = makeTempRoot();
-	const cacheHome = join(tempRoot, 'cache');
-	mkdirSync(cacheHome, { recursive: true });
+	const workers = Math.min(poolSize(), Math.max(1, active.length));
+	const cacheHomes = Array.from({ length: workers }, (_, w) => join(tempRoot, `cache-${w}`));
+	for (const cacheHome of cacheHomes) mkdirSync(cacheHome, { recursive: true });
 	let next = 0;
-	async function worker() {
+	async function worker(w: number) {
 		for (;;) {
 			const index = next;
 			next += 1;
 			if (index >= active.length) return;
 			try {
-				results[index] = runExample(active[index], bin, tempRoot, cacheHome, index);
+				results[index] = await runExample(active[index], bin as string, tempRoot, cacheHomes[w], index);
 			} catch (error) {
 				results[index] = { example: active[index], ok: false, output: String(error) };
 			} finally {
@@ -589,45 +561,61 @@ if (bin) {
 		}
 	}
 	try {
-		await Promise.all(Array.from({ length: 4 }, () => worker()));
+		await Promise.all(Array.from({ length: workers }, (_, w) => worker(w)));
 	} finally {
 		rmSync(tempRoot, { recursive: true, force: true });
 	}
 } else {
-	const engine = await loadWasmEngine();
-	if (!engine) {
+	const pkgDir = process.env['RNX_WASM_PKG'] ?? join(root, 'src', 'lib', 'wasm');
+	const wasmJsPath = join(pkgDir, 'wasm_playground.js');
+	const wasmPath = join(pkgDir, 'wasm_playground_bg.wasm');
+	if (!existsSync(wasmJsPath) || !existsSync(wasmPath)) {
 		throw new Error(
-			'rnx binary not found and no wasm playground engine found; build cli with `cargo build -p cli` or build the wasm package'
+			'no wasm playground engine found; build it with `npm run build:wasm:ci`, or pass --run with a built rnx binary'
 		);
 	}
-	mode = 'wasm-check';
-	for (const [index, example] of active.entries()) {
+	interface Job {
+		activeIndex: number;
+		source: string;
+		marker: Marker;
+	}
+	const jobs: Job[] = [];
+	active.forEach((example, index) => {
 		if (example.marker.kind === 'config' || example.marker.kind === 'expect-runtime-error') {
-			results[index] = {
-				example,
-				ok: true,
-				output: '',
-				skipped: true
-			};
-			continue;
-		}
-		const source = runnableSnippet(example.code);
-		const provided = provideStd(engine, source);
-		if (provided) {
-			results[index] = { example, ok: false, output: provided };
-			continue;
-		}
-		const output = engine.check_project(JSON.stringify({ 'main.rnx': source }), 'main.rnx');
-		if (example.marker.kind === 'expect-error') {
-			const pattern = new RegExp(`error\\[${example.marker.code}\\]`);
-			results[index] = { example, ok: pattern.test(output), output };
-		} else if (example.marker.kind === 'expect-warning') {
-			const pattern = new RegExp(`warning\\[${example.marker.code}\\]`);
-			results[index] = { example, ok: pattern.test(output) && !/error\[E\d+\]/.test(output), output };
+			results[index] = { example, ok: true, output: '', skipped: true };
 		} else {
-			// Warnings alone do not fail a run example (native mode agrees).
-			results[index] = { example, ok: !/error\[E\d+\]/.test(output), output };
+			jobs.push({ activeIndex: index, source: runnableSnippet(example.code), marker: example.marker });
 		}
+	});
+	if (jobs.length > 0) {
+		const sharedBuffer = new SharedArrayBuffer(4);
+		const workerPath = fileURLToPath(new URL('./check-examples-worker.mjs', import.meta.url));
+		const workers = Math.min(poolSize(), jobs.length);
+		let done = 0;
+		await Promise.all(
+			Array.from({ length: workers }, () =>
+				new Promise<void>((resolve, reject) => {
+					const worker = new Worker(workerPath, {
+						workerData: { wasmJsPath, wasmPath, vendorDir, jobs, sharedBuffer }
+					});
+					worker.on('message', (message: { index: number; ok: boolean; output: string }) => {
+						const job = jobs[message.index];
+						results[job.activeIndex] = {
+							example: active[job.activeIndex],
+							ok: message.ok,
+							output: message.output
+						};
+						done += 1;
+						if (done % 250 === 0) console.error(`checked ${done}/${jobs.length}`);
+					});
+					worker.on('error', reject);
+					worker.on('exit', (code) => {
+						if (code !== 0) reject(new Error(`check-examples worker exited with code ${code}`));
+						else resolve();
+					});
+				})
+			)
+		);
 	}
 }
 

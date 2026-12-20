@@ -86,6 +86,8 @@ Free functions and methods use `camelCase` (`calculateDamage`, `updatePosition`)
 
 Short abbreviations of two to four letters are conventionally written all-caps when they stand as names (`CPU`, `OS`, `ASM`), because the short spelling reads better that way. This is a readability guideline, not a rule the compiler enforces, and established spellings stand: `Reg` stays `Reg`, not `REG`, and `macOS` keeps its mixed case.
 
+Names beginning with `__` are compiler and runtime internals (`__rnx_arena_alloc` and similar). They are snake_case on purpose, so they read as inside machinery at a glance. They are not public API: do not call them from user code, and expect them to change without notice. Library packages wrap them in public functions, so import the wrapper instead.
+
 ## Reserved keywords
 
 The following words are reserved and cannot serve as identifiers: `true`, `false`, `null`, `this`, `new`, `class`, `struct`, `record`, `trait`, `interface`, `extension`, `enum`, `fn`, `init`, `deinit`, `onReload`, `extends`, `with`, `let`, `const`, `static`, `if`, `else`, `for`, `while`, `in`, `return`, `break`, `continue`, `try`, `catch`, `finally`, `throw`, `throws`, `defer`, `guard`, `switch`, `case`, `default`, `do`, `fallthrough`, `is`, `import`, `from`, `as`, `public`, `pub`, `private`, `unsafe`, `comptime`, `native`, `runtime`, `async`, `await`, `pass`.
