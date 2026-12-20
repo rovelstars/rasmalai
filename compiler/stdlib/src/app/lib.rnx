@@ -79,8 +79,7 @@ import {
     RoundedRectRadii,
 } from "vello_cpu"
 import {
-    hostA11y,
-    hostFramePacket
+    hostA11y
 } from "./src/host/a11y"
 import {
     hostOpenWindow,
@@ -994,12 +993,14 @@ pub class Surface {
         return rc
     }
 
-    /** Number of images still decoding. The native renderer has no async decoder. */
+    /** Number of images still decoding. Always 0: decodes finish inside
+     * `draw()`, because neither renderer has an async decoder. */
     pub fn pendingImages(): Int {
         return 0
     }
 
-    /** Wait for image decodes. The native renderer has no async decoder. */
+    /** Wait for image decodes. Always returns 0 at once and ignores
+     * `timeoutMs`: there is no async decoder queue to drain. */
     pub fn waitImages(timeoutMs: Int): Int {
         return 0
     }
@@ -2702,10 +2703,20 @@ pub class AppFiles {
         return fs.exists(path)
     }
 
-    /** Join `dir` and `name` with one `/` separator.
-     * @param dir directory part, used as written.
+    /** Join `dir` and `name` with one `/` separator. An empty side passes
+     * through, and a trailing `/` on `dir` is not doubled (except for `/`).
+     * @param dir directory part.
      */
     pub fn join(dir: String, name: String): String {
+        if dir == "" {
+            return name
+        }
+        if name == "" {
+            return dir
+        }
+        if dir.endsWith("/") && dir.length() > 1 {
+            return dir.slice(0, dir.length() - 1) + "/" + name
+        }
         return dir + "/" + name
     }
 }
@@ -3218,16 +3229,18 @@ pub class App {
             return
         }
         unsafe {
-            hostPointerCapture(this.hostAddr, mode)
+            hostPointerCapture(this.hostTableP, this.hostAddr, mode)
         }
     }
 
-    /** Lock the pointer to its current position. */
+    /** Lock the pointer to its current position. With no host window the
+     * mode is only recorded, so this has no visible effect headless. */
     pub fn lockPointer() {
         this.applyPointer(1)
     }
 
-    /** Keep pointer motion inside the window. */
+    /** Keep pointer motion inside the window. With no host window the
+     * mode is only recorded, so this has no visible effect headless. */
     pub fn confinePointer() {
         this.applyPointer(2)
     }
@@ -3260,7 +3273,9 @@ pub class App {
         this.clipboard = this.hostClipboard.forHost(this.hostAddr).get()
     }
 
-    /** Copy the focused text box's selection into the system clipboard. */
+    /** Copy the focused text box's selection into the app clipboard. The
+     * clipboard is in-memory per host: it is not connected to the OS
+     * clipboard, so other programs neither see nor supply it. */
     pub fn copy(): Bool {
         let id = this.rootTree.focused()
         if id < 0 {
@@ -3286,7 +3301,7 @@ pub class App {
         return this.rootTree.replaceSelection(Node(tree: this.rootTree, id: id), "")
     }
 
-    /** Paste the system clipboard into the focused text box. */
+    /** Paste the app clipboard (see `copy`) into the focused text box. */
     pub fn paste(): Bool {
         this.refreshClipboard()
         if this.clipboard == "" {
@@ -3299,13 +3314,15 @@ pub class App {
         return this.rootTree.replaceSelection(Node(tree: this.rootTree, id: id), this.clipboard)
     }
 
-    /** The current clipboard text. Reads the host selection lazily. */
+    /** The current app clipboard text. Refreshes from the per-host
+     * in-memory store when the host event routed a clipboard change. */
     pub fn clipboardText(): String {
         this.refreshClipboard()
         return this.clipboard
     }
 
-    /** Copy `s` into the app clipboard and, with a host window, the system clipboard.
+    /** Copy `s` into the in-memory app clipboard. This does not reach the
+     * OS clipboard.
      */
     pub fn setClipboard(s: String) {
         this.writeClipboard(s)
@@ -3460,11 +3477,6 @@ pub class App {
             this.rootTree.commit()
         }
         let packet = FramePacket.encode(this.rootTree, this.window.width, this.window.height, this.scaleV, this.colorV)
-        if this.hostAddr != 0 {
-            unsafe {
-                hostFramePacket(this.hostAddr, UInt8View.wrap(packet))
-            }
-        }
         let t3 = Clock.mono().nanos
         let buildNs = t1 - t0
         if buildNs < 0 {

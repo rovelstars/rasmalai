@@ -1,7 +1,8 @@
 import {
     ActiveEventLoop,
     Window,
-    CursorIcon
+    CursorIcon,
+    CursorGrabMode
 } from "winit"
 import { WindowAttributes } from "winit/window/WindowAttributes"
 import {
@@ -173,9 +174,26 @@ fn hostImeDisable(table: HostTable, handle: Int) {
     }
 }
 
-fn hostPointerCapture(handle: Int, mode: Int): Int {
-    if mode == 0 {
-        return 0
+fn hostPointerCapture(table: HostTable, handle: Int, mode: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
     }
-    return -1
+    let window = state.primary.window
+    if window == null {
+        return -1
+    }
+    let grab = CursorGrabMode.None
+    if mode == 1 {
+        grab = CursorGrabMode.Locked
+    } else if mode == 2 {
+        grab = CursorGrabMode.Confined
+    } else if mode != 0 {
+        return -1
+    }
+    let made = window.setCursorGrab(grab)
+    if made.isErr() {
+        return -1
+    }
+    return 0
 }

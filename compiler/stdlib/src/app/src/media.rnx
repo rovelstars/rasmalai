@@ -11,8 +11,13 @@
 //! let frame = video?.next()
 //! ```
 //!
-//! Audio and video decode through native Rust libraries. Camera capture falls
-//! back to synthetic frames when `RNX_CAMERA=stub` or no device is available.
+//! Video decodes through native Rust libraries. Audio opens through FFmpeg
+//! and tracks position and state, but no samples reach an output device yet:
+//! `play()` advances the reported position on a clock, it does not emit
+//! sound. Camera capture has no device binding yet: `CameraStream.open`
+//! succeeds only for the synthetic stub (`RNX_CAMERA=stub`, or any
+//! `RNX_HEADLESS` run) and returns `null` otherwise. `FilePicker` likewise
+//! has no native dialog binding yet and reads only `RNX_PICK_FILE`.
 //! Every handle is reference-counted by the runtime and closes when dropped;
 //! call `close()` when a lifetime ends earlier.
 //!
@@ -90,7 +95,8 @@ fn copyPixels(dst: ByteBuffer, src: ByteBuffer, offset: Int, count: Int) {
     }
 }
 
-/** A decoded audio stream with a bounded playback queue. */
+/** An opened audio stream. Position and state are tracked on a clock;
+ * no decoded samples are queued or sent to an output device. */
 pub class AudioPlayer {
     let addr: Int
     let durationMsV: Int
@@ -183,6 +189,9 @@ pub class AudioPlayer {
     }
 
     pub fn play(): Bool {
+        if this.addr == 0 {
+            return false
+        }
         this.syncPosition()
         if this.stateV == 3 {
             this.positionV = 0
@@ -198,6 +207,9 @@ pub class AudioPlayer {
     }
 
     pub fn pause(): Bool {
+        if this.addr == 0 {
+            return false
+        }
         this.syncPosition()
         if this.stateV == 1 {
             this.stateV = 2
@@ -206,13 +218,19 @@ pub class AudioPlayer {
     }
 
     pub fn stop(): Bool {
+        if this.addr == 0 {
+            return false
+        }
         this.stateV = 0
         this.positionV = 0
         return true
     }
 
-    /** Seek in milliseconds. Returns the clamped position, or -1. */
+    /** Seek in milliseconds. Returns the clamped position, or -1 when closed. */
     pub fn seek(ms: Int): Int {
+        if this.addr == 0 {
+            return -1
+        }
         let target = ms
         if target < 0 {
             target = 0
@@ -246,8 +264,12 @@ pub class AudioPlayer {
         return this.sampleRateV
     }
 
-    /** Volume in percent, clamped to 0..=200 by the decoder. */
+    /** Volume in percent, clamped to 0..=200. Stores the value only: no
+     * output sink consumes it yet. Returns false when closed. */
     pub fn volume(percent: Int): Bool {
+        if this.addr == 0 {
+            return false
+        }
         let value = percent
         if value < 0 {
             value = 0
@@ -270,7 +292,8 @@ pub class AudioPlayer {
         return this.stateV
     }
 
-    /** Samples waiting in the bounded queue. */
+    /** Always 0: no samples are queued, because playback is a clock, not
+     * an output queue. */
     pub fn pending(): Int {
         return 0
     }
@@ -278,6 +301,8 @@ pub class AudioPlayer {
     pub fn close() {
         if this.addr != 0 {
             this.addr = 0
+            this.stateV = 0
+            this.positionV = 0
             this.input = FFInput.wrap(0)
         }
     }
@@ -295,6 +320,7 @@ pub class VideoPlayer {
     let fpsMilliV: Int
     let hasAudioV: Bool
     let frame: ByteBuffer
+    let closedV: Bool = false
 
     init(path: String, input: FFInput, decoder: FFVideoDecoder, w: Int, h: Int, durationMs: Int, fpsMilli: Int, hasAudio: Bool) {
         this.path = path
@@ -375,8 +401,11 @@ pub class VideoPlayer {
         return this.hasAudioV
     }
 
-    /** Pop the next decoded frame, or null when none is ready yet. */
+    /** Pop the next decoded frame, or null when none is ready yet or the player is closed. */
     pub fn next(): ByteBuffer? {
+        if this.closedV {
+            return null
+        }
         let frame = Video.empty()
         let frameRef = FFVideoFrame.wrap(frame.handle)
         let got = false
@@ -415,7 +444,7 @@ pub class VideoPlayer {
     }
 
     pub fn seek(ms: Int): Bool {
-        if ms != 0 {
+        if this.closedV || ms != 0 {
             return false
         }
         let input = FFInput.open(this.path)
@@ -432,18 +461,21 @@ pub class VideoPlayer {
         return true
     }
 
+    /** Always 0: frames decode on demand in `next()`, none are queued. */
     pub fn pending(): Int {
         return 0
     }
 
     pub fn close() {
+        this.closedV = true
         this.input = FFInput.wrap(0)
     }
 }
 
 /**
- * A camera stream. `RNX_CAMERA=stub` produces synthetic frames, so the same
- * API works in headless tests and on a machine without a capture device.
+ * A camera stream over synthetic frames. There is no capture-device binding
+ * yet: `open` succeeds only when `RNX_CAMERA=stub` or `RNX_HEADLESS` is set,
+ * and returns `null` on a windowed run otherwise.
  */
 pub class CameraStream {
     let widthV: Int
@@ -451,6 +483,7 @@ pub class CameraStream {
     let fpsMilliV: Int
     let framesV: Int
     let frame: ByteBuffer
+    let closedV: Bool = false
 
     init(w: Int, h: Int, fpsMilli: Int) {
         this.widthV = w
@@ -471,7 +504,8 @@ pub class CameraStream {
         return new CameraStream(width, height, 30000)
     }
 
-    /** Open the default device, or the stub selected by `RNX_CAMERA`. */
+    /** Open the synthetic stub stream. Returns `null` on a windowed run
+     * unless `RNX_CAMERA=stub` or `RNX_HEADLESS` is set. */
     static fn openDefault(width: Int, height: Int): CameraStream? {
         return CameraStream.open("", width, height)
     }
@@ -493,7 +527,11 @@ pub class CameraStream {
         return this.framesV
     }
 
+    /** Produce the next synthetic frame, or `null` when closed. */
     pub fn next(): ByteBuffer? {
+        if this.closedV {
+            return null
+        }
         let count = this.widthV * this.heightV * 4
         writeFrameHeader(this.frame, this.widthV, this.heightV)
         let view = UInt8View.wrap(this.frame)
@@ -506,14 +544,20 @@ pub class CameraStream {
         return this.frame.slice(0, FRAME_HEADER + count)
     }
 
+    /** Always 0: frames are produced on demand in `next()`, none are queued. */
     pub fn pending(): Int {
         return 0
     }
 
-    pub fn close() {}
+    /** Close the stream. Later `next()` calls return `null`. */
+    pub fn close() {
+        this.closedV = true
+    }
 }
 
-/** Native file dialogs. Headless runs read `RNX_PICK_FILE` instead. */
+/** File picker stub. There is no native dialog binding yet: picks come only
+ * from `RNX_PICK_FILE` (one path per line), in headless and windowed runs
+ * alike, so with that variable unset every pick is `null` or empty. */
 pub class FilePicker {
     static fn allow(filters: String, path: String): Bool {
         if filters == "" {

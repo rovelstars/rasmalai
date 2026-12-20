@@ -14,6 +14,7 @@ pub class Worker {
         return new Worker(handle)
     }
 
+    /** Wait for the worker and return its `Int` result, or 0 when it produced none. */
     pub fn join(): Int {
         return Int(this.handle.join().unwrapOr(0))
     }

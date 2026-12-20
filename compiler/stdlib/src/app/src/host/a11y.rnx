@@ -453,10 +453,6 @@ fn hostA11y(table: HostTable, handle: Int, nodes: Array<A11yNode>): Int {
     return nodes.length()
 }
 
-fn hostFramePacket(handle: Int, data: UInt8View): Int {
-    return 0
-}
-
 fn makeA11yAdapter(state: HostState, el: ActiveEventLoop, window: Window): A11yAdapter? {
     let activation = new ActivationHandlerImpl((): AccesskitTreeUpdate? => {
         return new A11yTreeBuilder().buildTree(state.a11yNodes)

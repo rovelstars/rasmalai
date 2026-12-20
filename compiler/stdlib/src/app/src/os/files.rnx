@@ -3,6 +3,7 @@ import fs from "@std/fs"
 
 /** Caller-path file reads and writes. */
 pub class Files {
+    /** Read a text file, or return an empty string when the read fails. */
     static readText(path: String): String {
         return fs.readText(path).unwrapOr("")
     }
@@ -15,7 +16,18 @@ pub class Files {
         return fs.exists(path)
     }
 
+    /** Join `dir` and `name` with one `/` separator. An empty side passes
+     * through, and a trailing `/` on `dir` is not doubled (except for `/`). */
     static join(dir: String, name: String): String {
+        if dir == "" {
+            return name
+        }
+        if name == "" {
+            return dir
+        }
+        if dir.endsWith("/") && dir.length() > 1 {
+            return dir.slice(0, dir.length() - 1) + "/" + name
+        }
         return dir + "/" + name
     }
 }
