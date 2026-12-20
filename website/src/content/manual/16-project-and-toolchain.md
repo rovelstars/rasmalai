@@ -970,6 +970,118 @@ Leases are still not written on every path. The wrapper digest step, `rnx lock`,
 
 `rnx fmt` rewrites sources with the canonical style (4-space indents, Egyptian braces, single spaces around binary operators, at most one blank line, no trailing whitespace); comments and string contents are never altered and formatting is idempotent. `rnx lint` checks `L001` (unused variable), `L002` (unused parameter), `L003` (unreachable code), `L004` (missing doc comment), and `L005` (empty block).
 
+## Resolution order
+
+Committed files decide, caches derive. `Project.config` and `Project.deplock` travel with the repository and decide which versions a build uses. Pin files and cache directories are copies on one machine: anything in them can be recreated by `rnx download`, `rnx lock`, or the next build.
+
+### Standard library versions
+
+A local source override (`patch.vendor`, `RNX_VENDOR_DIR`, or `.vendor/<pkg>/`) is consulted before the pins below. Among registry copies of an `@std/<pkg>` package, the version is picked in this order:
+
+| Rank | Source | Version it names |
+| --- | --- | --- |
+| 1 | `Project.deplock` entry for the package, with a `registry:<pkg>@<version>` source | The locked version. This is the committed layer, so a fresh clone resolves the same `@std/*` versions. |
+| 2 | Per-project pin, `.rnx-cache/std-pin.json` | The version recorded for this project only. |
+| 3 | Global pin, `std-pin.json` under the global cache root | The version recorded for this machine by seeding. |
+| 4 | No lock entry and no pin names the package | The toolchain version: the version `rnx --version` prints for the running binary. |
+
+`rnx download` with no names preseeds 22 tops at `*` and writes the global pin: `alloc`, `async`, `bytes`, `collections`, `config`, `crypto`, `env`, `foundation`, `fs`, `io`, `json`, `log`, `math`, `net`, `os`, `prelude`, `process`, `random`, `regex`, `sync`, `testing`, and `time`. Other tops, including `app`, `ui`, `web`, `webserver`, `realm`, and `simd`, are not preseeded and resolve on the first import that needs them. `rnx download --local @std/<pkg>@<range>` merges that one package into the project pin. `rnx download --local` with no names seeds the same 22 tops into the project cache instead of the global one.
+
+If no lock entry and no pin names a package, the reader also accepts the highest version already present in the project registry (`.rnx-cache/registry/`) or in the global store.
+
+### Prelude selection
+
+Every file sees a prelude without importing it. The compiler always imports `@std/prelude`; the specifier is resolved in this order:
+
+| Rank | Source | Selected prelude |
+| --- | --- | --- |
+| 1 | `dependencies["@std/prelude"]` in the root `Project.config`, including an `alias:` chain | The aliased package |
+| 2 | The active target descriptor's `prelude` field | The target's prelude |
+| 3 | Neither of the above | The stock `@std/prelude` package |
+
+Target preludes follow the target. The built-in descriptors name `@std/wasi` for `wasm32-unknown-wasi`, `@std/uefi` for `x86_64-unknown-uefi`, and `@std/freestanding` for the `*-unknown-none` targets; every other built-in target names the stock `@std/prelude`. A project can still override any of these with an alias in its manifest:
+
+<!-- rnx-example: config-fragment complete manifest, but it aliases @std/prelude to a local deps/prelude package that the standalone checker project does not contain -->
+```rnx
+export default {
+    project: { name: "app", version: "0.1.0" },
+    dependencies: {
+        "@std/prelude": { alias: "@local/prelude" },
+        "@local/prelude": { path: "deps/prelude" }
+    }
+}
+```
+
+### Cache locations
+
+| Location | Holds | Deleting it |
+| --- | --- | --- |
+| Global cache, `~/.cache/rnx` (or `RNX_CACHE_HOME`) | The global `std-pin.json`, the content-addressed registry `store/`, bridge surfaces and wrappers, dependency products, object pools, and installed target packs in `sysroots/` | Loses downloaded packages and compiled products only. `rnx download` reseeds the pin and the preseeded packages, and builds re-download what they need when a registry is reachable. |
+| Project cache, `<project>/.rnx-cache/` | The project `std-pin.json`, local registry packages under `registry/`, dependency products, the Rust bridge, patches, and build artifacts under `build/<profile>/` | Loses local copies and compiled products. `rnx clean` empties it, and the next build recreates it. Dependency product keys include the rnx version and the cache-key format, so a toolchain change does not serve stale products. |
+| `target/` in the project | Generated documentation output, under `target/doc/` | Loses the last generated doc site. `rnx doc` regenerates it. Native build artifacts do not go here; they go to `.rnx-cache/build/<profile>/`. |
+
+### Environment variables
+
+The variables below are the ones read by the CLI and the frontend (plus `RNX_LINKER` and `RNX_CPU_FEATURES`, which the linker and runtime read) that change resolution, documentation, or builds. A flag wins where a flag sets the same option. Display toggles, internal child-process plumbing, and compile-time build-stamp variables are not listed here.
+
+| Variable | What it overrides |
+| --- | --- |
+| `RNX_VENDOR_DIR` | Extra local source tree for `@std/*` and registry packages, consulted before the caches and the registry. `patch.vendor` in the manifest wins over it. |
+| `RNX_REGISTRY` | Default registry endpoint for resolve, download, audit, and publish when a command flag and the manifest do not name one. |
+| `RNX_CACHE_HOME` | Global cache root. Unset, the CLI uses `$XDG_CACHE_HOME/rnx` or `~/.cache/rnx`. |
+| `RNX_CACHE_MAX_BYTES` | Global cache budget, default 16 GiB. `rnx cache prune --max-bytes` wins for that run. |
+| `RNX_CACHE_STORE_MAX_BYTES` | Budget reported for the `store/` pool, default 8 GiB. Cache prune does not delete from `store/`. |
+| `RNX_CACHE_PROJECT_MAX_BYTES` | Prune target for one project's `.rnx-cache/`, default 1 GiB. |
+| `RNX_CACHE_FREE_FLOOR_BYTES` | Free space kept aside when the effective global budget is computed. |
+| `RNX_CACHE_ORPHAN_GRACE_SECS` | Age, in seconds, past which a registered project cache counts as stale. Default 30 days. |
+| `RNX_CACHE_AUTO_GC` | Set to `0` or `false` to turn off automatic cache cleanup at the end of `build`, `run`, `test`, and `check`. |
+| `RNX_OFFLINE` | Any non-empty, non-zero value turns off registry downloads and automatic target pack fetch. `--offline` sets it. |
+| `RNX_SYSROOT` | Custom sysroot root for the linker. `--sysroot` wins. The root is validated but not pinned in the lockfile. |
+| `RNX_SYSROOT_OCI` | OCI repository that `rnx sysroot add` and `rnx sysroot publish` use. Default `ghcr.io/rovelstars/rnx-sysroot`. |
+| `RNX_OCI_PUSH_URL` | OCI push base URL for `rnx publish`, `rnx sysroot publish`, and bridge publishing. |
+| `RNX_OCI_PUSH_TOKEN` | Token for OCI push, and for pulling a private sysroot pack or bridge artifact. |
+| `RNX_OCI_PUSH_USERNAME` | Username for the OCI bearer-token exchange. |
+| `RNX_RUST_BRIDGE_OCI` | Bare repository for `rnx publish bridge` when `--repo` is absent. |
+| `RNX_TOKEN` | Token for `rnx publish` and `rnx unpublish` when `--token` is absent. A manifest `registry.token_env` entry can name this variable, or another one, for registry requests. |
+| `RNX_TARGET_ENV` | Target environment (`gnu`, `msvc`, and so on) used when computing the host triple. |
+| `RNX_PREFER_NATIVE` | Default source for native dependencies: `system` or `bundled`. Manifest pins and the `--prefer-*` flags win. |
+| `RNX_NATIVE_LINK` | `1` forces the in-house linker, `0` forces the C compiler driver. |
+| `RNX_LINKER` | Linker selection for native links. An explicit programmatic override wins over it, and it wins over a `build.linker` value in `Project.config`. |
+| `RNX_CPU_FEATURES` | Hex CPU feature mask pinned in the runtime, replacing the detected mask used for runtime dispatch. |
+| `RNX_JOBS` | Parallel worker count. `--jobs` and the `jobs` profile key set the same option. |
+| `RNX_MEMORY_CAP` | Build memory cap, in bytes or with a `KB`/`MB`/`GB` suffix. `--memory-cap` and the `memory_cap` profile key set the same option. |
+| `RNX_CPU_VERSIONS` | CPU feature-set mode for native builds: `fat` or `baseline`. `--cpu-versions` wins. |
+| `RNX_RUST_LTO` | `0` forces the native-archive Rust bridge instead of an LTO link. |
+| `RNX_RUST_LTO_MODE` | Rust bridge LTO mode for the release link: `thin` or `fat`. |
+| `RNX_STRICT_RUST_LLVM` | `1` turns the rustc/LLVM version-mismatch warning at `rnx lock` into an error. |
+| `RNX_RUSTC_LLVM` | LLVM version string reported for `rustc`, used by the bridge toolchain checks at `rnx lock`. |
+| `RNX_RUST_TARGET_ROOT` | Shared Cargo target root for Rust bridge builds, replacing the one under the global cache. |
+| `RNX_MESH` | `1`, `true`, `yes`, or `on` turns on mesh product builds without `--mesh`. |
+| `RNX_MESH_TOKEN` | Shared token a mesh node requires from coordinators. The node's `--token` flag reads the same variable. |
+| `RNX_MESH_INSECURE` | `1`, `true`, `yes`, or `on` selects plaintext mesh transport instead of TLS. |
+| `RNX_MANUAL_DIR` | Directory holding the manual markdown files, read first by the MCP server's spec resources. It counts only if it contains `01-lexicon-and-structure.md`. |
+| `RNX_STDLIB_API` | Explicit path to a stdlib `api.json` catalog for the MCP server, replacing the cached catalog. |
+| `RNX_MCP_RUN_TIMEOUT_SECS` | Timeout, in seconds, for one MCP `run` call. Default 30. |
+| `RNX_MCP_JOB_TIMEOUT_SECS` | Timeout, in seconds, for a background MCP job. Default 180. |
+
+### Documentation targets
+
+`rnx doc` picks its packages by where it is run:
+
+- At a workspace root: every member, or the one member named with `-p`/`--package`. Unless `--no-deps` is given, the direct path dependencies of the selected members are added as well, including alias entries that resolve to a path dependency. Each package is deduplicated by name.
+- In a single project: that project, plus its direct path dependencies under the same rule, unless `--no-deps` is given.
+
+Under the same rule, `@std` packages the selected packages actually import are added from the seeded standard library (registry and git dependencies are not). `--stdlib --json` documents the whole seeded standard library instead of the project. Output goes to `target/doc/` (`index.html` for the site, `api.json` with `--json`, one subdirectory per package when more than one package is rendered).
+
+```sh
+rnx doc
+rnx doc --no-deps
+rnx doc --serve
+rnx doc --stdlib --json
+```
+
+`--serve` generates the site once, then serves the generated tree at `http://127.0.0.1:<port>/` on the loopback interface with an ephemeral port, until you stop it with Ctrl-C. It cannot be combined with `--json`.
+
 ## Native matrix and author tasks
 
 Native dependencies choose their source per entry: a host system library or a bundled OCI blob. The declaration carries the choice:
