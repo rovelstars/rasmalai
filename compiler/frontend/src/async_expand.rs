@@ -1014,6 +1014,15 @@ fn convert_returns_vec_in(
                 }
                 out.push(sp(Stmt::UnsafeBlock(b), span));
             }
+            Stmt::ArenaBlock { arena, mut body } => {
+                let mut prefix = Vec::new();
+                let arena = rewrite_awaits_in_expr(arena, &mut prefix);
+                out.extend(prefix);
+                if !convert_returns_block_in(&mut body, wr, inline, box_tag, in_try, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::ArenaBlock { arena, body }, span));
+            }
             Stmt::Guard { name, value, mut otherwise } => {
                 if !convert_returns_block_in(&mut otherwise, wr, inline, box_tag, in_try, diags) {
                     return false;
@@ -2608,6 +2617,12 @@ fn settle_segment_returns(
                     return false;
                 }
                 out.push(sp(Stmt::UnsafeBlock(b), span));
+            }
+            Stmt::ArenaBlock { arena, mut body } => {
+                if !settle_segment_returns(&mut body.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::ArenaBlock { arena, body }, span));
             }
             Stmt::Guard { name, value, mut otherwise } => {
                 if !settle_segment_returns(&mut otherwise.stmts, frame, box_tag, in_try, return_via, diags) {

@@ -242,10 +242,19 @@ fn prelude_without_promise_fails_async_with_e108() {
     assert!(combined.contains("@local/no-promise"), "{combined}");
 }
 
+fn strip_io_class(prelude: &str) -> String {
+    let start = prelude.find("pub class IO {").expect("stock prelude declares IO");
+    let end = prelude[start..]
+        .find("\n}\n")
+        .map(|i| start + i + 3)
+        .expect("IO class block closes at column 0");
+    format!("{}{}", &prelude[..start], &prelude[end..])
+}
+
 #[test]
 fn prelude_without_io_hides_io_but_keeps_print_and_assert() {
     let dir = crate::scratch::dir("prelude-no-io");
-    let prelude = stock_prelude().replace("pub class IO {}\n", "");
+    let prelude = strip_io_class(&stock_prelude());
     write_package(&dir.join("deps").join("prelude"), "@local/no-io", &prelude);
     write_app(
         &dir,

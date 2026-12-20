@@ -188,6 +188,76 @@ fn arena_block_fmt_and_minify_round_trip() {
     assert_eq!(arena_blocks(&parse(&min)).len(), 2);
 }
 
+fn module_has_await_expr(m: &frontend::ast::Module) -> bool {
+    fn expr_has(e: &Expr) -> bool {
+        match e {
+            Expr::Await(_) => true,
+            Expr::Binary { lhs, rhs, .. } => expr_has(&lhs.node) || expr_has(&rhs.node),
+            Expr::Call { callee, args, trailing, .. } => {
+                expr_has(&callee.node)
+                    || args.iter().any(|a| expr_has(&a.value.node))
+                    || trailing.as_ref().is_some_and(|b| b.stmts.iter().any(|s| stmt_has(&s.node)))
+            }
+            Expr::Member { base, .. } => expr_has(&base.node),
+            Expr::Index { base, index } => expr_has(&base.node) || expr_has(&index.node),
+            Expr::Unary { rhs, .. } => expr_has(&rhs.node),
+            Expr::Coalesce { lhs, rhs } => expr_has(&lhs.node) || expr_has(&rhs.node),
+            _ => false,
+        }
+    }
+    fn stmt_has(s: &Stmt) -> bool {
+        match s {
+            Stmt::Var { value, .. } | Stmt::Assign { value, .. } => expr_has(&value.node),
+            Stmt::Expr(e) | Stmt::Assert(e) | Stmt::Return(Some(e)) | Stmt::Throw(Some(e)) => expr_has(&e.node),
+            Stmt::ArenaBlock { arena, body } => {
+                expr_has(&arena.node) || body.stmts.iter().any(|x| stmt_has(&x.node))
+            }
+            Stmt::If { cond, then, otherwise } => {
+                let c = match cond {
+                    frontend::ast::IfCond::Expr(e) => expr_has(&e.node),
+                    frontend::ast::IfCond::Let { value, .. } => expr_has(&value.node),
+                };
+                c || then.stmts.iter().any(|x| stmt_has(&x.node))
+                    || otherwise.as_ref().map(|o| match o {
+                        frontend::ast::Else::Block(b) => b.stmts.iter().any(|x| stmt_has(&x.node)),
+                        frontend::ast::Else::If(s) => stmt_has(&s.node),
+                    }).unwrap_or(false)
+            }
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => b.stmts.iter().any(|x| stmt_has(&x.node)),
+            _ => false,
+        }
+    }
+    m.decls.iter().any(|d| match &d.node {
+        Decl::Fn(f) => match &f.body {
+            FnBody::Block(b) => b.stmts.iter().any(|s| stmt_has(&s.node)),
+            FnBody::Expr(e) => expr_has(&e.node),
+        },
+        Decl::Class { members, .. } => members.iter().any(|mm| match &mm.node {
+            frontend::ast::ClassMember::Method(f) => match &f.body {
+                FnBody::Block(b) => b.stmts.iter().any(|s| stmt_has(&s.node)),
+                FnBody::Expr(e) => expr_has(&e.node),
+            },
+            frontend::ast::ClassMember::Init { body, .. } => body.stmts.iter().any(|s| stmt_has(&s.node)),
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+#[test]
+fn await_inside_arena_block_expands_away() {
+    let src = "import { FrameArena } from \"@std/alloc\";\nasync fn later(): Int { return 41; }\nasync fn F(): Int { arena new FrameArena(4096) { let x = await later(); return x + 1; } return 0; }\n";
+    let mut m = parse(src);
+    let diags = frontend::desugar::desugar(&mut m);
+    assert!(diags.iter().all(|d| d.code.is_warning()), "{diags:?}");
+    assert!(!module_has_await_expr(&m), "await inside arena block must be expanded");
+    let sem = frontend::semantic::check(&m);
+    assert!(
+        sem.iter().all(|d| d.code.is_warning()),
+        "expanded await-in-arena must check clean: {sem:?}"
+    );
+}
+
 #[test]
 fn arena_identifier_fmt_round_trip() {
     let src = "fn F(): Int {\n    let arena = 5\n    arena = 6\n    return arena\n}\n";

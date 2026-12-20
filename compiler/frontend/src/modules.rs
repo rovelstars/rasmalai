@@ -1072,6 +1072,7 @@ fn target_always_kept(
     target: &PreludeTarget,
     scan: &RefScan,
     force_keep: &BTreeSet<String>,
+    user_references_io: bool,
 ) -> bool {
     if target.keep || target.rest == "prelude" {
         return true;
@@ -1098,6 +1099,12 @@ fn target_always_kept(
             .names
             .iter()
             .any(|n| matches!(&**n, "Promise" | "PromiseWithResolvers" | "PromiseResult"))
+        || (target.rest == "async" && user_references_io)
+}
+
+fn is_prelude_seed_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains("/prelude/") || s.ends_with("/prelude") || (is_virtual(path) && std_submodule(path).starts_with("prelude"))
 }
 
 fn compute_prelude_prune(
@@ -1120,20 +1127,31 @@ fn compute_prelude_prune(
                 required.insert(rest);
             }
         }
-        for (spec, _) in module_sources(&module.decls) {
-            if is_std_spec(spec) {
-                let r = std_rest(spec);
-                if !r.is_empty() {
-                    required.insert(r.to_string());
+        let is_prelude_seed = is_prelude_seed_path(path);
+        if !is_prelude_seed {
+            for (spec, _) in module_sources(&module.decls) {
+                if is_std_spec(spec) {
+                    let r = std_rest(spec);
+                    if !r.is_empty() {
+                        required.insert(r.to_string());
+                    }
                 }
             }
         }
     }
+    let user_references_io = seed.iter().any(|(path, module)| {
+        if is_prelude_seed_path(path) {
+            return false;
+        }
+        let mut own = RefScan::default();
+        own.module(module);
+        own.names.contains("IO")
+    });
     let mut scanned: BTreeSet<String> = BTreeSet::new();
     loop {
         let mut changed = false;
         for target in &targets {
-            if !required.contains(&target.rest) && target_always_kept(target, &scan, force_keep) {
+            if !required.contains(&target.rest) && target_always_kept(target, &scan, force_keep, user_references_io) {
                 required.insert(target.rest.clone());
                 changed = true;
             }
@@ -1179,6 +1197,15 @@ fn strip_pruned_prelude_decls(module: &mut A::Module, pruned: &BTreeSet<String>)
             }
             _ => true,
         },
+        A::Decl::Import(d) => match &d.source {
+            A::ImportSource::Module(source) => {
+                !(is_std_spec(source) && pruned.contains(std_rest(source)))
+            }
+            _ => true,
+        },
+        A::Decl::Class { name, .. } => {
+            !(name.rsplit('.').next() == Some("IO") && pruned.contains("io"))
+        }
         _ => true,
     });
     module.decls = Arc::from(decls);
@@ -2519,7 +2546,7 @@ impl ModuleGraph {
                     if entry.private {
                         continue;
                     }
-                    if matches!(&**plain, "IO" | "Thread" | "ThreadPool") {
+                    if matches!(&**plain, "Thread" | "ThreadPool") {
                         continue;
                     }
                     if entry.is_macro {

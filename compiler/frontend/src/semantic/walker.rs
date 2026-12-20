@@ -582,6 +582,41 @@ impl<'a> ScopeCheck<'a> {
         );
     }
 
+    fn check_catalog_stub_new(&mut self, target: &str, span: Span) {
+        let short = crate::prelude::short_name(target);
+        let hint = match short {
+            "Int" => "use an integer literal or the conversion `Int(x)`",
+            "Float" | "Float64" => "use a float literal or the conversion `Float(x)`",
+            "Float32" => "use a float literal or the conversion `Float32(x)`",
+            "FastFloat" | "FastFloat64" => "use a plain `Float` value and convert with `asFast()`",
+            "FastFloat32" => "use a plain `Float32` value and convert with `asFast()`",
+            "Bool" => "use `true` or `false`",
+            "String" | "Char" => "use a string literal",
+            "Array" => "use an array literal such as `[1, 2, 3]`",
+            "Map" | "Set" => "import the working collection from `@std/collections`",
+            "Error" => "throw a `String` message instead",
+            "Any" | "Void" => "`Any` and `Void` values are never constructed",
+            "GenRef" => "use `GenRef.of(x)` or `GenRef.empty()`",
+            "CPU" => "use `CPU.has(name)` for feature checks",
+            "Target" => "read the comptime facts such as `Target.arch` and `Target.os`",
+            "IO" => "call the static methods on the type, e.g. `IO.println(\"hi\")`",
+            "Thread" => "use `Thread.spawn(fn)`",
+            "ThreadPool" => "use `ThreadPool.new(workers)`",
+            _ => return,
+        };
+        if self.ctors.contains_key(short) || self.ctors.contains_key(target) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::new(
+                Code::E108,
+                format!("`{short}` is a catalog stub type and cannot be instantiated with `new`"),
+            )
+            .with_span(self.span(span))
+            .with_hint(hint),
+        );
+    }
+
     fn check_ctor_arity(&mut self, target: &str, args: &[CallArg], span: Span) {
         let short = crate::prelude::short_name(target);
         let Some((mandatory, total)) = self
@@ -2213,6 +2248,9 @@ impl<'a> ScopeCheck<'a> {
             Expr::New { target, args, .. } => {
                 if crate::prelude::short_name(target) == "Option" {
                     self.deny_removed_value(target, e.span);
+                }
+                if !self.shadowed_local(target) {
+                    self.check_catalog_stub_new(target, e.span);
                 }
                 if starts_uppercase(target) {
                     self.use_name(target);

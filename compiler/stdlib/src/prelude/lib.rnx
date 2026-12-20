@@ -13,10 +13,13 @@
 //! print family comes from `@std/io` and the log family from `@std/log`; a
 //! target prelude can pick a different set.
 //!
-//! `IO`, `Thread`, and `ThreadPool` are catalog stubs declared here, so a
+//! `Thread` and `ThreadPool` are catalog stubs declared here, and `IO`
+//! is declared here with static methods delegating to `@std/io`, so a
 //! prelude that omits them makes those names unavailable. `Pointer` and
 //! `Address` remain compiler builtins, and `Null` is a language builtin
 //! with no declaration.
+import io from "@std/io";
+
 export {
     Int,
     Float,
@@ -65,20 +68,101 @@ export {
     error
 } from "@std/log";
 
-/** Reserved stream name.
+/** Terminal stream surface.
  *
- * Catalog stub: this class declares no members, and no `IO` member is
- * callable today. Calls such as `IO.print(...)` fail with E108
- * (`unknown IO`); the compiler has no `IO` lowering. The working
- * print surface is the `print!`/`println!`/`eprint!`/`eprintln!`
- * macros re-exported above from `@std/io`; line input and terminal
- * queries live on the `@std/io` module functions (`readLine`, `write`,
- * and friends). A prelude that omits this declaration makes the name
- * unavailable, but nothing else changes.
+ * Static methods delegate to the `@std/io` module functions, so
+ * `IO.print` and friends render exactly like the `print!`/`println!`/
+ * `eprint!`/`eprintln!` macros and `io.write`/`io.readLine`:
+ * values pretty-print, strings print as-is, and a newline separates
+ * `println` output but not `print` output. A prelude that omits this
+ * declaration makes the name unavailable.
  * @example
- * println!("hello");
+ * IO.println("hello");
+ * IO.print("value: ");
+ * IO.println(42);
  */
-pub class IO {}
+pub class IO {
+    /** Write one value to stdout with no trailing newline. */
+    static print(value: Any) {
+        let out = io.stdout();
+        if out.isOpen {
+            out.writeText(io.formatArgs([value], 1));
+        }
+        out.close();
+    }
+
+    /** Write one value to stdout with a trailing newline. */
+    static println(value: Any) {
+        let out = io.stdout();
+        if out.isOpen {
+            out.writeText(io.formatArgs([value], 1) + "\n");
+        }
+        out.close();
+    }
+
+    /** Write one value to stderr with no trailing newline. */
+    static eprint(value: Any) {
+        let err = io.stderr();
+        if err.isOpen {
+            err.writeText(io.formatArgs([value], 2));
+        }
+        err.close();
+    }
+
+    /** Write one value to stderr with a trailing newline. */
+    static eprintln(value: Any) {
+        let err = io.stderr();
+        if err.isOpen {
+            err.writeText(io.formatArgs([value], 2) + "\n");
+        }
+        err.close();
+    }
+
+    /** Print one value with a trailing newline on stdout (the `@std/io` `write`). */
+    static write(value: Any) {
+        io.write(value);
+    }
+
+    /** Print one value with a trailing newline on stderr (the `@std/io` `writeError`). */
+    static writeError(value: Any) {
+        io.writeError(value);
+    }
+
+    /** Read stdin to EOF: `Ok(text)`, or `Err(message)` when stdin is unavailable. */
+    static read(): Result<String, String> {
+        return io.read();
+    }
+
+    /** Read one line from stdin, prompting first when `prompt` is non-empty. */
+    static readLine(prompt: String = ""): Result<String, String> {
+        return io.readLine(prompt);
+    }
+
+    /** True when stdin is a terminal. */
+    static isTTY(): Bool {
+        return io.isTTY();
+    }
+
+    /** Terminal width in columns (80 when the size cannot be read). */
+    static width(): Int {
+        return io.width();
+    }
+
+    /** Terminal height in rows (24 when the size cannot be read). */
+    static height(): Int {
+        return io.height();
+    }
+
+    /** Clear the screen and home the cursor; a no-op when stdout is not a TTY. */
+    static clear() {
+        io.clear();
+    }
+
+    /** Toggle character-at-a-time, no-echo input on stdin. */
+    static setRawMode(enabled: Bool): Result<Bool, String> {
+        return io.setRawMode(enabled);
+    }
+}
 
 /** Handle for a spawned OS thread.
  *

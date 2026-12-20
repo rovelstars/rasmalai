@@ -7,7 +7,7 @@ order: 10
 
 # Getting started with @std/prelude
 
-The prelude is the set of names already in scope in every file, with no import. It re-exports the foundation catalog (`Int`, `Float`, `String`, `Array`, `Map`, `Result`, `Error`, and the rest) from `@std/foundation`, plus `Date` from `@std/time`, the promise types from `@std/async`, `RnxHost` from `@std/env`, the print macros from `@std/io`, and the log macros from `@std/log`. `Thread` and `ThreadPool` are catalog stubs the compiler lowers (`Thread.spawn`, `ThreadPool.new`/`byId`, and the pool methods). `IO` is a reserved catalog stub with no callable members; use the print macros from `@std/io`.
+The prelude is the set of names already in scope in every file, with no import. It re-exports the foundation catalog (`Int`, `Float`, `String`, `Array`, `Map`, `Result`, `Error`, and the rest) from `@std/foundation`, plus `Date` from `@std/time`, the promise types from `@std/async`, `RnxHost` from `@std/env`, the print macros from `@std/io`, and the log macros from `@std/log`. `Thread` and `ThreadPool` are catalog stubs the compiler lowers (`Thread.spawn`, `ThreadPool.new`/`byId`, and the pool methods). `IO` is a prelude class whose static methods (`print`, `println`, `readLine`, and friends) delegate to `@std/io`; the print macros from `@std/io` work the same way.
 
 ## Ambient names
 

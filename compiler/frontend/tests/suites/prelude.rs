@@ -101,6 +101,55 @@ fn prelude_use_tracking_is_demand_driven() {
 }
 
 #[test]
+fn io_surface_resolves_through_graph_and_checks_clean() {
+    let dir = tree(
+        "io-surface",
+        &[(
+            "main.rnx",
+            "fn Main(): Int {\nIO.println(\"hello\");\nIO.print(\"x\");\nIO.write(42);\nlet r = IO.readLine(\"> \");\nlet w = IO.width();\nlet t = IO.isTTY();\nif w > 0 { return 0; }\nreturn 1;\n}\n",
+        )],
+    );
+    let g = ModuleGraph::build(&dir.join("main.rnx")).unwrap();
+    let mut m = g.resolve().unwrap();
+    let diags = frontend::desugar::desugar(&mut m);
+    assert!(diags.iter().all(|d| d.code.is_warning()), "{diags:?}");
+    let lifted: Vec<String> = m
+        .decls
+        .iter()
+        .filter_map(|d| match &d.node {
+            frontend::ast::Decl::Fn(f) => Some(f.name.to_string()),
+            _ => None,
+        })
+        .collect();
+    for name in ["std.prelude.IO.print", "std.prelude.IO.println", "std.prelude.IO.write", "std.prelude.IO.readLine"] {
+        assert!(lifted.iter().any(|n| n == name), "{name} missing from {lifted:?}");
+    }
+    let sem = semantic::check_with_files(&m, &frontend::modules::merged_decl_files(&g));
+    let io_errors: Vec<_> = sem
+        .iter()
+        .filter(|d| !d.code.is_warning() && d.message.contains("IO"))
+        .collect();
+    assert!(io_errors.is_empty(), "{io_errors:?} in {sem:?}");
+}
+
+#[test]
+fn imported_collections_map_is_not_a_catalog_stub() {
+    let dir = tree(
+        "collections-map",
+        &[(
+            "main.rnx",
+            "import { Map } from \"@std/collections\";\nfn Main(): Int { let m = new Map<String, Int>(); m.set(\"a\", 1); return m.get(\"a\") ?? 0; }\n",
+        )],
+    );
+    let g = ModuleGraph::build(&dir.join("main.rnx")).unwrap();
+    let mut m = g.resolve().unwrap();
+    let _ = frontend::desugar::desugar(&mut m);
+    let sem = semantic::check_with_files(&m, &frontend::modules::merged_decl_files(&g));
+    let catalog: Vec<_> = sem.iter().filter(|d| d.message.contains("catalog stub")).collect();
+    assert!(catalog.is_empty(), "{catalog:?} in {sem:?}");
+}
+
+#[test]
 fn user_struct_shadows_prelude_symbol() {
     let src = "struct Option { let value: Int }\nfn pick(o: Option): Int { return o.value; }\nfn Main(): Int { return 0; }\n";
     let errs = errors(src);
