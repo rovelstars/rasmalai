@@ -55,18 +55,15 @@ pub(super) fn run_watch(
             .join(", ")
     );
     let _ = run_chain(&commands, clear, None);
-    for w in &mut watchers {
-        w.drain();
-    }
     loop {
-        let changed = wait_for_change(&mut watchers, debounce);
+        // Events that arrived while the chain ran are still queued in the
+        // watchers; consume one as the next change instead of draining.
+        let changed =
+            take_pending(&mut watchers).or_else(|| wait_for_change(&mut watchers, debounce));
         match changed {
             Some(first) => {
                 println!("change detected: {}", first.display());
                 let _ = run_chain(&commands, clear, Some(&first));
-                for w in &mut watchers {
-                    w.drain();
-                }
             }
             None => {
                 eprintln!("warning: file watcher stopped; exiting");
@@ -102,11 +99,24 @@ fn run_chain(commands: &[String], clear: bool, changed: Option<&std::path::Path>
     0
 }
 
+fn take_pending(watchers: &mut [cli::watcher::Watcher]) -> Option<PathBuf> {
+    for w in watchers.iter_mut() {
+        let set = w.poll_set(Duration::from_millis(1));
+        if let Some(first) = set.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn wait_for_change(watchers: &mut [cli::watcher::Watcher], debounce: Duration) -> Option<PathBuf> {
     let slice = Duration::from_millis(10);
     let mut quiet_since: Option<Instant> = None;
     let mut first: Option<PathBuf> = None;
     loop {
+        if watchers.iter().any(|w| !w.alive()) {
+            return None;
+        }
         let mut found: Option<PathBuf> = None;
         for w in watchers.iter_mut() {
             let set = w.poll_set(slice);

@@ -28,6 +28,7 @@ pub struct Watcher {
     watched: BTreeSet<PathBuf>,
     dirs: BTreeSet<PathBuf>,
     tree_root: Option<PathBuf>,
+    disconnected: bool,
 }
 
 fn tree_relevant(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -64,7 +65,14 @@ impl Watcher {
                 .watch(d, RecursiveMode::NonRecursive)
                 .map_err(|e| format!("watch {}: {e}", d.display()))?;
         }
-        Ok(Watcher { rx, _watcher: watcher, watched, dirs, tree_root: None })
+        Ok(Watcher {
+            rx,
+            _watcher: watcher,
+            watched,
+            dirs,
+            tree_root: None,
+            disconnected: false,
+        })
     }
 
     pub fn new_tree(root: &Path) -> Result<Self, String> {
@@ -77,11 +85,22 @@ impl Watcher {
             .map_err(|e| format!("watch {}: {e}", tree_root.display()))?;
         let mut dirs = BTreeSet::new();
         dirs.insert(tree_root.clone());
-        Ok(Watcher { rx, _watcher: watcher, watched: BTreeSet::new(), dirs, tree_root: Some(tree_root) })
+        Ok(Watcher {
+            rx,
+            _watcher: watcher,
+            watched: BTreeSet::new(),
+            dirs,
+            tree_root: Some(tree_root),
+            disconnected: false,
+        })
     }
 
     pub fn drain(&mut self) {
         while self.rx.try_recv().is_ok() {}
+    }
+
+    pub fn alive(&self) -> bool {
+        !self.disconnected
     }
 
     pub fn set_files(&mut self, files: &[PathBuf]) -> Result<(), String> {
@@ -157,7 +176,11 @@ impl Watcher {
                         idle_deadline = Some(if quiet < burst_cap { quiet } else { burst_cap });
                     }
                 }
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Err(_)) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.disconnected = true;
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
             }
         }

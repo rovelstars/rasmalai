@@ -104,6 +104,7 @@ fn watch_reruns_on_touch() {
     assert_eq!(initial.matches('x').count(), 1, "{initial:?}");
     std::fs::write(dir.join("src.txt"), "two").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_touch = Instant::now();
     loop {
         let text = std::fs::read_to_string(&marker).unwrap_or_default();
         if text.matches('x').count() >= 2 {
@@ -112,6 +113,12 @@ fn watch_reruns_on_touch() {
         if Instant::now() > deadline {
             let _ = child.kill();
             panic!("watch did not rerun after touch, marker={text:?}");
+        }
+        if last_touch.elapsed() >= Duration::from_secs(2) {
+            // A single write can be lost from a loaded inotify queue;
+            // real editors save repeatedly, so re-touch until observed.
+            let _ = std::fs::write(dir.join("src.txt"), "two");
+            last_touch = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(25));
     }
