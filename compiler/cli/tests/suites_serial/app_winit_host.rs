@@ -132,8 +132,20 @@ fn winit_host_boundary_headless_frames_events_and_driver() {
 
     let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var_os("DISPLAY").is_some();
-    if has_display {
-        let output = Command::new(&exe)
+    let gui_opt_in = std::env::var_os("RNX_WINIT_TEST_GUI").is_some();
+    let xvfb = Command::new("xvfb-run").arg("--version").output().is_ok();
+    if has_display && (gui_opt_in || xvfb) {
+        // Visible window only on explicit opt-in; otherwise run under Xvfb
+        // so a developer desktop never sees a flash window from the suite.
+        let mut cmd = if gui_opt_in {
+            Command::new(&exe)
+        } else {
+            let mut c = Command::new("xvfb-run");
+            c.arg("-a").arg(&exe);
+            c.env_remove("WAYLAND_DISPLAY");
+            c
+        };
+        let output = cmd
             .current_dir(&app)
             .env("RNX_WINIT_TEST_GUI", "1")
             .env_remove("RNX_UI_SCRIPT")
@@ -146,6 +158,8 @@ fn winit_host_boundary_headless_frames_events_and_driver() {
             output.status
         );
     } else {
-        eprintln!("skipping window case: no display server for the winit event loop");
+        eprintln!(
+            "skipping window case: set RNX_WINIT_TEST_GUI=1 for a visible window or install xvfb-run for a virtual one"
+        );
     }
 }
