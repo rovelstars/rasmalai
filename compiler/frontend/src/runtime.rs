@@ -214,6 +214,9 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_arena_install_global", "alloc", &[], "Void", &[]),
     d("__rnx_arena_new", "alloc", &["Int"], "Int", &[]),
     d("__rnx_arena_reset", "alloc", &["Int"], "Void", &[]),
+    d("__rnx_arena_generation", "alloc", &["Int"], "Int", &[]),
+    d("__rnx_arena_track", "alloc", &["Int", "Int"], "Void", &[]),
+    d("__rnx_arena_pop_tracked", "alloc", &["Int"], "Int", &[]),
     d("__rnx_bytes_alloc", "bytes", &["Int"], "Int", &[]),
     d("__rnx_bytes_cap", "bytes", &["Int"], "Int", &[]),
     d("__rnx_bytes_copy_within", "bytes", &["Int", "Int", "Int", "Int"], "Void", &[]),
@@ -687,6 +690,7 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_type_name", "core", &["Int"], "String", &[]),
     d("__rnx_typeof_any", "core", &["Any"], "String", &[]),
     d("__rnx_test_event", "testing", &["String", "String", "String", "Int", "String"], "Void", &[]),
+    d("__rnx_clock_wall_ms", "time", &[], "Int", &[Sink::Clock]),
 ];
 
 #[cfg(test)]

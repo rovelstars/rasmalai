@@ -409,6 +409,11 @@ pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 {
+    wasi::clock_wall_ms()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {
     wasi::sleep_nanos(nanos);
 }

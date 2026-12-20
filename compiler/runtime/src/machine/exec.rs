@@ -100,6 +100,19 @@ impl<'a> Machine<'a> {
                 fr.locals[*dst as usize] = r;
             }
             Instr::Arith { op, kind, dst, lhs, rhs, .. } => {
+                if *op == ArithOp::Add {
+                    if let (Value::Obj { .. }, Value::Int(off)) =
+                        (&fr.locals[*lhs as usize], &fr.locals[*rhs as usize])
+                    {
+                        let base = fr.locals[*lhs as usize].clone();
+                        let off = *off;
+                        self.ptr_seq += 1;
+                        let id = self.ptr_seq;
+                        self.arena_tokens.insert(id, (base, off));
+                        fr.locals[*dst as usize] = Value::StackToken(id);
+                        return Ok(());
+                    }
+                }
                 let dst32 = matches!(self.local_ty(fr, *dst), LirType::F32(_));
                 let r = if dst32 {
                     let (a, ak) = num(&fr.locals[*lhs as usize])?;
@@ -398,6 +411,29 @@ impl<'a> Machine<'a> {
                     self.own(fr, *dst);
                 }
             }
+            Instr::ObjNewArena { dst, arena, class, .. } => {
+                let desc = self.module.classes.get(*class);
+                let n = desc.map(|c| c.fields.len()).unwrap_or(0);
+                let is_struct = desc.map(|c| c.is_struct).unwrap_or(false);
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
+                if is_struct {
+                    fr.locals[*dst as usize] = Value::Struct {
+                        class: *class,
+                        fields: std::sync::Arc::from(vec![Value::Null; n]),
+                    };
+                } else {
+                    let (slot, epoch) = self.arena.alloc(*class, vec![Value::Null; n]);
+                    let v = Value::Obj { slot, epoch };
+                    fr.locals[*dst as usize] = v.clone();
+                    let handle = match &fr.locals[*arena as usize] {
+                        Value::Int(h) => *h,
+                        _ => 0,
+                    };
+                    self.arena_tracked.entry(handle).or_default().push(v);
+                }
+            }
             Instr::StackAlloc { dst, class, .. } => {
                 let desc = self.module.classes.get(*class);
                 let n = desc.map(|c| c.fields.len()).unwrap_or(0);
@@ -520,6 +556,13 @@ impl<'a> Machine<'a> {
                 fr.locals[*dst as usize] = Value::StackToken(token);
             }
             Instr::PtrLoad { dst, ptr, volatile, .. } => {
+                if let Value::StackToken(id) = &fr.locals[*ptr as usize] {
+                    if let Some((Value::Obj { slot, epoch }, 8)) = self.arena_tokens.get(id).cloned() {
+                        let class = self.arena.get(slot, epoch).unwrap_or(0);
+                        fr.locals[*dst as usize] = Value::Int(class as i64 + 1);
+                        return Ok(());
+                    }
+                }
                 let addr = match &fr.locals[*ptr as usize] {
                     Value::Pointer(a) | Value::Int(a) => *a as u64,
                     Value::StackToken(_) => {
@@ -560,6 +603,18 @@ impl<'a> Machine<'a> {
                 fr.locals[*dst as usize] = v;
             }
             Instr::PtrStore { ptr, val, volatile, .. } => {
+                if let Value::StackToken(id) = &fr.locals[*ptr as usize] {
+                    if let Some((Value::Obj { slot, .. }, 4)) = self.arena_tokens.get(id).cloned() {
+                        let mut guard = 0;
+                        while self.arena.count(slot).is_some_and(|c| c > 0) && guard < 100000 {
+                            if self.arena.release(slot).is_some() {
+                                break;
+                            }
+                            guard += 1;
+                        }
+                        return Ok(());
+                    }
+                }
                 let addr = match &fr.locals[*ptr as usize] {
                     Value::Pointer(a) | Value::Int(a) => *a as u64,
                     Value::StackToken(_) => {

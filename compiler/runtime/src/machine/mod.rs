@@ -42,6 +42,8 @@ pub struct Machine<'a> {
     ever_owned_pool: Vec<BTreeSet<Local>>,
     defers_pool: Vec<Vec<std::sync::Arc<[Instr]>>>,
     lit_strs: std::collections::BTreeMap<usize, std::sync::Arc<str>>,
+    arena_tracked: std::collections::BTreeMap<i64, Vec<Value>>,
+    arena_tokens: std::collections::BTreeMap<i64, (Value, i64)>,
 }
 
 fn term_span(term: &Terminator) -> Option<Span> {
@@ -208,6 +210,8 @@ impl<'a> Machine<'a> {
             ever_owned_pool: Vec::new(),
             defers_pool: Vec::new(),
             lit_strs,
+            arena_tracked: std::collections::BTreeMap::new(),
+            arena_tokens: std::collections::BTreeMap::new(),
         }
     }
 

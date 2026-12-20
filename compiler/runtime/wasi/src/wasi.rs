@@ -55,6 +55,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const EVENTTYPE_CLOCK: u8 = 0;
 
@@ -65,6 +66,15 @@ pub fn clock_monotonic_nanos() -> u64 {
         return 0;
     }
     value
+}
+
+pub fn clock_wall_ms() -> i64 {
+    let mut value = 0u64;
+    let errno = unsafe { clock_time_get(CLOCK_REALTIME, 0, &mut value) };
+    if errno != 0 {
+        return 0;
+    }
+    (value / 1_000_000).min(i64::MAX as u64) as i64
 }
 
 pub fn fill_random(buf: &mut [u8]) -> bool {

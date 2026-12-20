@@ -288,6 +288,23 @@ pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
     T0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+#[cfg(all(target_arch = "wasm32", not(reactor_stub)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 {
+    // wasm32-unknown carries no wall-clock source in this runtime, so the
+    // wall clock reads as the epoch there, matching freestanding targets.
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(_) => 0,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {
     std::thread::sleep(std::time::Duration::from_nanos(nanos));

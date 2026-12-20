@@ -250,6 +250,9 @@ enum BuiltinId {
     RnxArenaInstallGlobal,
     RnxArenaNew,
     RnxArenaReset,
+    RnxArenaGeneration,
+    RnxArenaTrack,
+    RnxArenaPopTracked,
     RnxBytesAlloc,
     RnxBytesFree,
     RnxBytesLen,
@@ -583,6 +586,7 @@ enum BuiltinId {
     RnxPrngSeed,
     RnxPrngNext,
     RnxTestEvent,
+    RnxClockWallMs,
 }
 
 const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
@@ -623,6 +627,9 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_arena_install_global", BuiltinId::RnxArenaInstallGlobal),
     ("__rnx_arena_new", BuiltinId::RnxArenaNew),
     ("__rnx_arena_reset", BuiltinId::RnxArenaReset),
+    ("__rnx_arena_generation", BuiltinId::RnxArenaGeneration),
+    ("__rnx_arena_track", BuiltinId::RnxArenaTrack),
+    ("__rnx_arena_pop_tracked", BuiltinId::RnxArenaPopTracked),
     ("__rnx_bytes_alloc", BuiltinId::RnxBytesAlloc),
     ("__rnx_bytes_free", BuiltinId::RnxBytesFree),
     ("__rnx_bytes_len", BuiltinId::RnxBytesLen),
@@ -956,6 +963,7 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_prng_seed", BuiltinId::RnxPrngSeed),
     ("__rnx_prng_next", BuiltinId::RnxPrngNext),
     ("__rnx_test_event", BuiltinId::RnxTestEvent),
+    ("__rnx_clock_wall_ms", BuiltinId::RnxClockWallMs),
 ];
 
 struct BuiltinTable {
@@ -1123,6 +1131,12 @@ impl<'a> Machine<'a> {
                     return Err(self.native_arity_error(span));
                 }
                 Ok(Value::Int(unsafe { crate::native::rnx_clock_monotonic_nanos() } as i64))
+            }
+            Some(BuiltinId::RnxClockWallMs) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Int(unsafe { crate::native::rnx_clock_wall_ms() }))
             }
             Some(BuiltinId::RnxDevTick) => {
                 if !args.is_empty() {
@@ -1382,10 +1396,61 @@ impl<'a> Machine<'a> {
             },
             Some(BuiltinId::RnxArenaReset) => match args.as_slice() {
                 [Value::Int(handle)] => {
+                    if let Some(tracked) = self.arena_tracked.remove(handle) {
+                        for v in tracked {
+                            if let Value::Obj { slot, .. } = v {
+                                self.arena.release(slot);
+                            }
+                        }
+                    }
                     unsafe {
                         crate::native::rnx_arena_reset(*handle as usize as *mut crate::native::RnxArena)
                     };
                     Ok(Value::Null)
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxArenaGeneration) => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Int(
+                    unsafe {
+                        crate::native::rnx_arena_generation(
+                            *handle as usize as *mut crate::native::RnxArena,
+                        )
+                    } as i64,
+                )),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxArenaTrack) => match args.as_slice() {
+                [Value::Int(handle), v] => {
+                    let raw = match v {
+                        Value::Int(p) | Value::Pointer(p) => *p as usize as *mut u8,
+                        _ => core::ptr::null_mut(),
+                    };
+                    if !raw.is_null() {
+                        unsafe {
+                            crate::native::rnx_arena_track(
+                                *handle as usize as *mut crate::native::RnxArena,
+                                raw,
+                            )
+                        };
+                    }
+                    self.arena_tracked.entry(*handle).or_default().push(v.clone());
+                    Ok(Value::Null)
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxArenaPopTracked) => match args.as_slice() {
+                [Value::Int(handle)] => {
+                    unsafe {
+                        let _ = crate::native::rnx_arena_pop_tracked(
+                            *handle as usize as *mut crate::native::RnxArena,
+                        );
+                    }
+                    let popped = self
+                        .arena_tracked
+                        .get_mut(handle)
+                        .and_then(|list| list.pop());
+                    Ok(popped.unwrap_or(Value::Int(0)))
                 }
                 _ => Err(self.native_value_error(span)),
             },
@@ -4123,7 +4188,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 370);
+        assert_eq!(BUILTIN_NAMES.len(), 374);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

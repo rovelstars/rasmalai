@@ -3,6 +3,8 @@
 pub(crate) use std::alloc::{alloc, dealloc, Layout};
 #[cfg(feature = "freestanding")]
 pub(crate) use alloc::alloc::Layout;
+#[cfg(feature = "freestanding")]
+pub(crate) use alloc::vec::Vec;
 #[cfg(not(feature = "freestanding"))]
 pub(crate) use std::collections::HashMap;
 #[cfg(not(feature = "freestanding"))]
@@ -588,39 +590,82 @@ pub unsafe extern "C" fn rnx_free(ptr: *mut u8, size: usize) {
 
 #[cfg(not(feature = "freestanding"))]
 const ARENA_DEFAULT_CHUNK: usize = 64 * 1024;
-#[cfg(not(feature = "freestanding"))]
+#[cfg(feature = "freestanding")]
+const ARENA_DEFAULT_CHUNK: usize = 16 * 1024;
 const ARENA_CHUNK_ALIGN: usize = 16;
 
-#[cfg(not(feature = "freestanding"))]
 struct ArenaChunk {
     base: usize,
     cap: usize,
 }
 
-#[cfg(not(feature = "freestanding"))]
 fn align_up_addr(value: usize, align: usize) -> usize {
     value.wrapping_add(align - 1) & !(align - 1)
 }
 
-// Bump arena over `std::alloc` chunks (never through `rnx_alloc`, so an
-// arena installed as the hook cannot recurse). Not thread-safe: one arena
-// is used from one thread at a time; the global hook arena below
-// serializes access on a Mutex. Free is a no-op; reset rewinds the first
-// chunk and returns every later chunk to `std::alloc`.
 #[cfg(not(feature = "freestanding"))]
+fn arena_chunk_alloc(layout: Layout) -> *mut u8 {
+    unsafe { alloc(layout) }
+}
+
+#[cfg(feature = "freestanding")]
+fn arena_chunk_alloc(layout: Layout) -> *mut u8 {
+    super::freestanding_stub::bump::bump_alloc_layout(layout)
+}
+
+#[cfg(not(feature = "freestanding"))]
+fn arena_chunk_dealloc(ptr: *mut u8, layout: Layout) {
+    unsafe { dealloc(ptr, layout) }
+}
+
+#[cfg(feature = "freestanding")]
+fn arena_chunk_dealloc(_ptr: *mut u8, _layout: Layout) {}
+
+// Bump arena over chunks allocated directly (never through `rnx_alloc`,
+// so an arena installed as the hook cannot recurse). Not thread-safe: one
+// arena is used from one thread at a time; the global hook arena below
+// serializes access on a Mutex. Free is a no-op; reset rewinds the first
+// chunk and returns every later chunk. Freestanding chunks come from the
+// bump heap, which has no free path, so later chunks leak instead.
 pub struct RnxArena {
     chunks: Vec<ArenaChunk>,
     off: usize,
     chunk_bytes: usize,
+    generation: u32,
+    tracked: Vec<*mut u8>,
 }
 
-#[cfg(not(feature = "freestanding"))]
+// Tracked pointers are stored and returned, never dereferenced here, and
+// the global arena serializes access on its Mutex.
+unsafe impl Send for RnxArena {}
+
 impl RnxArena {
     const fn new_const(chunk_bytes: usize) -> Self {
         Self {
             chunks: Vec::new(),
             off: 0,
             chunk_bytes,
+            generation: 1,
+            tracked: Vec::new(),
+        }
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub fn track(&mut self, ptr: *mut u8) {
+        self.tracked.push(ptr);
+    }
+
+    pub fn pop_tracked(&mut self) -> Option<*mut u8> {
+        self.tracked.pop()
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.generation = 1;
         }
     }
 
@@ -650,7 +695,7 @@ impl RnxArena {
                 Ok(found) => found,
                 Err(_) => return core::ptr::null_mut(),
             };
-            let base = unsafe { alloc(layout) };
+            let base = arena_chunk_alloc(layout);
             if base.is_null() {
                 return core::ptr::null_mut();
             }
@@ -663,44 +708,69 @@ impl RnxArena {
     }
 
     pub fn reset(&mut self) {
+        self.bump_generation();
+        self.tracked.clear();
         if self.chunks.is_empty() {
             return;
         }
         for chunk in self.chunks.drain(1..) {
             if let Ok(layout) = Layout::from_size_align(chunk.cap, ARENA_CHUNK_ALIGN) {
-                unsafe { dealloc(chunk.base as *mut u8, layout) };
+                arena_chunk_dealloc(chunk.base as *mut u8, layout);
             }
         }
         self.off = 0;
     }
 }
 
-#[cfg(not(feature = "freestanding"))]
 impl Drop for RnxArena {
     fn drop(&mut self) {
         for chunk in self.chunks.drain(..) {
             if let Ok(layout) = Layout::from_size_align(chunk.cap, ARENA_CHUNK_ALIGN) {
-                unsafe { dealloc(chunk.base as *mut u8, layout) };
+                arena_chunk_dealloc(chunk.base as *mut u8, layout);
             }
         }
     }
 }
 
-#[cfg(not(feature = "freestanding"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rnx_arena_new(chunk_bytes: usize) -> *mut RnxArena {
-    Box::into_raw(Box::new(RnxArena::new(chunk_bytes)))
-}
-
-#[cfg(not(feature = "freestanding"))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_arena_destroy(arena: *mut RnxArena) {
-    if !arena.is_null() {
-        drop(unsafe { Box::from_raw(arena) });
+    #[cfg(not(feature = "freestanding"))]
+    {
+        Box::into_raw(Box::new(RnxArena::new(chunk_bytes)))
+    }
+    #[cfg(feature = "freestanding")]
+    {
+        let layout = match Layout::from_size_align(
+            core::mem::size_of::<RnxArena>(),
+            core::mem::align_of::<RnxArena>(),
+        ) {
+            Ok(found) => found,
+            Err(_) => return core::ptr::null_mut(),
+        };
+        let raw = super::freestanding_stub::bump::bump_alloc_layout(layout);
+        if raw.is_null() {
+            return core::ptr::null_mut();
+        }
+        unsafe { core::ptr::write(raw as *mut RnxArena, RnxArena::new(chunk_bytes)) };
+        raw as *mut RnxArena
     }
 }
 
-#[cfg(not(feature = "freestanding"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_arena_destroy(arena: *mut RnxArena) {
+    if arena.is_null() {
+        return;
+    }
+    #[cfg(not(feature = "freestanding"))]
+    {
+        drop(unsafe { Box::from_raw(arena) });
+    }
+    #[cfg(feature = "freestanding")]
+    {
+        unsafe { core::ptr::drop_in_place(arena) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_arena_reset(arena: *mut RnxArena) {
     if !arena.is_null() {
@@ -708,7 +778,6 @@ pub unsafe extern "C" fn rnx_arena_reset(arena: *mut RnxArena) {
     }
 }
 
-#[cfg(not(feature = "freestanding"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_arena_alloc(arena: *mut RnxArena, size: usize, align: usize) -> *mut u8 {
     if arena.is_null() {
@@ -717,10 +786,32 @@ pub unsafe extern "C" fn rnx_arena_alloc(arena: *mut RnxArena, size: usize, alig
     unsafe { (*arena).alloc_raw(size, align) }
 }
 
-#[cfg(not(feature = "freestanding"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_arena_free(arena: *mut RnxArena, _ptr: *mut u8, _size: usize, _align: usize) {
     let _ = arena;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_arena_generation(arena: *mut RnxArena) -> u32 {
+    if arena.is_null() {
+        return 0;
+    }
+    unsafe { (*arena).generation() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_arena_track(arena: *mut RnxArena, ptr: *mut u8) {
+    if !arena.is_null() {
+        unsafe { (*arena).track(ptr) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_arena_pop_tracked(arena: *mut RnxArena) -> *mut u8 {
+    if arena.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { (*arena).pop_tracked() }.unwrap_or_else(core::ptr::null_mut)
 }
 
 #[cfg(not(feature = "freestanding"))]
@@ -755,35 +846,6 @@ pub extern "C" fn rnx_arena_global_reset() {
 // freed here was allocated here. Blocks are fungible within a class, so a
 // free on any thread may land in that thread's cache; cache contents drain
 // to the global lists in batches and at thread exit.
-
-#[cfg(feature = "freestanding")]
-pub struct RnxArena {
-    _priv: u8,
-}
-
-#[cfg(feature = "freestanding")]
-#[unsafe(no_mangle)]
-pub extern "C" fn rnx_arena_new(_chunk_bytes: usize) -> *mut RnxArena {
-    core::ptr::null_mut()
-}
-
-#[cfg(feature = "freestanding")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_arena_destroy(_arena: *mut RnxArena) {}
-
-#[cfg(feature = "freestanding")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_arena_reset(_arena: *mut RnxArena) {}
-
-#[cfg(feature = "freestanding")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_arena_alloc(_arena: *mut RnxArena, _size: usize, _align: usize) -> *mut u8 {
-    core::ptr::null_mut()
-}
-
-#[cfg(feature = "freestanding")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_arena_free(_arena: *mut RnxArena, _ptr: *mut u8, _size: usize, _align: usize) {}
 
 #[cfg(feature = "freestanding")]
 #[unsafe(no_mangle)]
@@ -2249,6 +2311,45 @@ mod allocator_tests {
             rnx_arena_destroy(arena);
             rnx_arena_destroy(core::ptr::null_mut());
             rnx_arena_reset(core::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn arena_generation_and_tracked_log() {
+        unsafe {
+            let arena = rnx_arena_new(1024);
+            assert!(!arena.is_null());
+            assert_eq!(rnx_arena_generation(arena), 1);
+            assert_eq!(rnx_arena_generation(core::ptr::null_mut()), 0);
+            assert!(rnx_arena_pop_tracked(arena).is_null());
+            assert!(rnx_arena_pop_tracked(core::ptr::null_mut()).is_null());
+            let a = rnx_arena_alloc(arena, 32, 8);
+            let b = rnx_arena_alloc(arena, 32, 8);
+            assert!(!a.is_null() && !b.is_null());
+            rnx_arena_track(core::ptr::null_mut(), a);
+            rnx_arena_track(arena, a);
+            rnx_arena_track(arena, b);
+            assert_eq!(rnx_arena_pop_tracked(arena), b);
+            assert_eq!(rnx_arena_pop_tracked(arena), a);
+            assert!(rnx_arena_pop_tracked(arena).is_null());
+            rnx_arena_track(arena, a);
+            rnx_arena_reset(arena);
+            assert_eq!(rnx_arena_generation(arena), 2);
+            assert!(rnx_arena_pop_tracked(arena).is_null());
+            let fresh = rnx_arena_new(1024);
+            assert!(!fresh.is_null());
+            rnx_arena_reset(fresh);
+            assert_eq!(rnx_arena_generation(fresh), 2);
+            rnx_arena_destroy(fresh);
+            (*arena).generation = u32::MAX;
+            rnx_arena_reset(arena);
+            assert_eq!(rnx_arena_generation(arena), 1);
+            (*arena).track(a);
+            (*arena).track(b);
+            assert_eq!((*arena).pop_tracked(), Some(b));
+            assert_eq!((*arena).pop_tracked(), Some(a));
+            assert_eq!((*arena).generation(), 1);
+            rnx_arena_destroy(arena);
         }
     }
 

@@ -156,6 +156,12 @@ pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 {
+    // No RTC read is wired up here, so the wall clock reads as the epoch.
+    0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {
     firmware::stall((nanos / 1_000) as usize);
 }

@@ -62,9 +62,12 @@ rnx_arena_alloc_fn
 rnx_arena_destroy
 rnx_arena_free
 rnx_arena_free_fn
+rnx_arena_generation
 rnx_arena_global_reset
 rnx_arena_new
+rnx_arena_pop_tracked
 rnx_arena_reset
+rnx_arena_track
 rnx_array_get
 rnx_array_get_unchecked
 rnx_array_len
@@ -100,6 +103,7 @@ rnx_bytes_write_f64le
 rnx_bytes_write_string
 rnx_clear_spawn_restriction
 rnx_clock_monotonic_nanos
+rnx_clock_wall_ms
 rnx_closure_invoke0
 rnx_closure_invoke1
 rnx_closure_invoke_many

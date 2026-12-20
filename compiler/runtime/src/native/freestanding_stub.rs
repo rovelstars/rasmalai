@@ -1779,6 +1779,8 @@ pub unsafe extern "C" fn rnx_init(argc: i32, argv: *const *const u8) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 { 0 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_wall_ms() -> i64 { 0 }
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_file_open(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
