@@ -916,8 +916,21 @@ pub(super) fn dispatch(
                 filter,
                 jobs,
                 memory_cap,
+                write_result,
+                compare,
+                compare_tolerance_pct,
             } => {
-                run_bench(package, filter, jobs, memory_cap, verbose, quiet);
+                run_bench(
+                    package,
+                    filter,
+                    jobs,
+                    memory_cap,
+                    verbose,
+                    quiet,
+                    write_result,
+                    compare,
+                    compare_tolerance_pct,
+                );
             }
             cli::args::Command::Test {
                 filter,

@@ -800,6 +800,8 @@ Snapshot assertions live in `@std/testing/snapshot`. `assertSnapshot(name, value
 
 `bench` blocks report timings instead of pass/fail; `blackBox` from `@std/testing` wraps values the optimizer must not fold away. `rnx bench` builds the package as an optimized artifact with the bench harness as the entry, then runs it, so the numbers describe the shipped code path rather than the JIT. Pass `--filter` to run a subset.
 
+`--write-result <file>` also writes the results as a schema 1 JSON baseline after the run: `{"schema":1,"benches":[{"name":...,"mean_ns":...,"sd_ns":...,"iters":...}]}`. `mean_ns` and `sd_ns` are numbers in nanoseconds per iteration and `iters` is the integer batch size. Parent directories are created, and the write is atomic (temporary file plus rename), so an interrupted run never leaves a half-written baseline. `--compare <baseline.json>` loads a baseline written this way, runs the benches, and prints one line per bench on stderr: `bench <name> baseline <mean> current <mean> (<delta>%)`. The run exits 1 when a bench is slower than the baseline by more than the tolerance, when a bench in the baseline did not run, or when a bench that ran is not in the baseline. A faster bench never fails the run. `--compare-tolerance-pct <pct>` sets the tolerance in percent and defaults to 10. A missing or malformed baseline is an error before any bench runs. Both flags together work: the old baseline is loaded first, the comparison runs, and the new baseline is written over it afterwards, so `rnx bench --compare bench.json --write-result bench.json` checks against the old numbers and then records the new ones.
+
 ```rnx
 import { Vec4f } from "@std/simd";
 import { blackBox } from "@std/testing";
@@ -850,7 +852,7 @@ println!(quote(2.0));
 | `rnx run` | compile in memory and run once (Cranelift JIT) | `--entry F`, `-p`, `--context <dir>`, `--locked`, `-- <args>` |
 | `rnx build` | write an optimized native binary to `.rnx-cache/build/release/<name>` | `--debug`, `--lib`, `--emit-obj`, `--target`, `--cpu-versions <fat\|baseline>`, `--entry F`, `-p`, `--context <dir>`, `--locked`, `--deny-perf-lints[=codes]`, `--show-perf-notes`, `--fix[--force]`, `--fix-keep-backup` |
 | `rnx test` | run `test fn` blocks in the JIT | `[filter/@project...]`, `-p/--package`, `--project`, `--workspace`, `--list`, `--json`, `--skip`, `--exact`, `--nocapture`, `--reporter`, `--output-file`, `--timeout`, `--retries`, `--rerun-failed`, `--bail`, `--shuffle`, `--seed`, `--bench`, `--watch`, `--related`, `--changed-since`, `--coverage`, `--coverage-threshold`, `--coverage-threshold-per-file`, `-u` |
-| `rnx bench` | build an optimized artifact and time `bench` blocks | `[filter]`, `-p` |
+| `rnx bench` | build an optimized artifact and time `bench` blocks | `-p`, `--filter`, `--write-result <file>`, `--compare <file>`, `--compare-tolerance-pct <pct>` |
 | `rnx doc` | docs to `target/doc` (HTML or `--json`) | `-p`, `--open`, `--no-deps`, `--all`/`--private`, `--json`, `--stdlib`, `--out-dir` |
 | `rnx lint` | static checks over sources | `[paths...]`, `-p`, `--sarif`, `--json`, `--deny-warnings`, `--fix` |
 | `rnx fmt` | format `.rnx` sources | `[paths...]`, `--check`, `--diff` |

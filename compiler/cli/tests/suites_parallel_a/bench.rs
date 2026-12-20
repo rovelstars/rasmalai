@@ -83,3 +83,196 @@ fn test_bench_stripped_in_regular_build() {
     let run = std::process::Command::new(&bin).output().unwrap();
     assert_eq!(run.status.code().unwrap(), 0);
 }
+
+fn number_after(text: &str, key: &str) -> f64 {
+    let start = text.find(key).expect("key missing") + key.len();
+    let rest = text[start..].trim_start();
+    let end = rest
+        .find(|c: char| {
+            !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+')
+        })
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().expect("number parse")
+}
+
+fn fabricated_baseline(name: &str, mean_ns: f64) -> String {
+    format!(
+        "{{\"schema\":1,\"benches\":[{{\"name\":\"{name}\",\"mean_ns\":{mean_ns},\"sd_ns\":1.0,\"iters\":10}}]}}\n"
+    )
+}
+
+#[test]
+fn test_bench_write_result_then_compare_passes() {
+    let dir = write_project("writecompare", "b1", SUM_SRC);
+    let baseline_rel = "nested/dir/baseline.json";
+    let baseline = dir.join(baseline_rel);
+    let out = run_bench(&dir, &["--write-result", baseline_rel]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&baseline).expect("baseline written into nested dirs");
+    assert!(text.contains("\"schema\": 1"), "schema missing:\n{text}");
+    assert!(
+        text.contains("\"name\": \"sum_1000\""),
+        "bench name missing:\n{text}"
+    );
+    let mean = number_after(&text, "\"mean_ns\":");
+    assert!(mean > 0.0, "mean must be positive: {mean}");
+    assert!(number_after(&text, "\"sd_ns\":") >= 0.0, "sd:\n{text}");
+    assert!(text.contains("\"iters\":"), "iters missing:\n{text}");
+
+    let out = run_bench(
+        &dir,
+        &["--compare", baseline_rel, "--compare-tolerance-pct", "25"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bench sum_1000 baseline"),
+        "compare line missing:\n{stderr}"
+    );
+    assert!(stderr.contains("current"), "current missing:\n{stderr}");
+    assert!(
+        stderr.contains("no regressions"),
+        "summary missing:\n{stderr}"
+    );
+
+    std::fs::write(&baseline, fabricated_baseline("sum_1000", mean * 4.0)).unwrap();
+    let out = run_bench(&dir, &["--compare", baseline_rel]);
+    assert!(
+        out.status.success(),
+        "improvement must not fail: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_bench_compare_regression_fails() {
+    let dir = write_project("regress", "b1", SUM_SRC);
+    let baseline = dir.join("baseline.json");
+    let out = run_bench(&dir, &["--write-result", "baseline.json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&baseline).unwrap();
+    let mean = number_after(&text, "\"mean_ns\":");
+    std::fs::write(&baseline, fabricated_baseline("sum_1000", mean * 0.5)).unwrap();
+    let out = run_bench(&dir, &["--compare", "baseline.json"]);
+    assert!(!out.status.success(), "100% regression must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bench sum_1000 baseline"),
+        "regression line missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("regression"),
+        "regression marker missing:\n{stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn test_bench_compare_and_write_result_same_file() {
+    let dir = write_project("comparewrite", "b1", SUM_SRC);
+    let baseline = dir.join("baseline.json");
+    std::fs::write(&baseline, fabricated_baseline("sum_1000", 1.0)).unwrap();
+    let out = run_bench(
+        &dir,
+        &[
+            "--compare",
+            "baseline.json",
+            "--write-result",
+            "baseline.json",
+        ],
+    );
+    assert!(!out.status.success(), "stale 1ns baseline must regress");
+    let text = std::fs::read_to_string(&baseline).unwrap();
+    assert!(
+        number_after(&text, "\"mean_ns\":") > 10.0,
+        "baseline must be rewritten:\n{text}"
+    );
+}
+
+#[test]
+fn test_bench_compare_missing_benches_both_ways() {
+    let dir = write_project("missing", "b1", SUM_SRC);
+    std::fs::write(
+        dir.join("baseline.json"),
+        fabricated_baseline("ghost_bench", 123.0),
+    )
+    .unwrap();
+    let out = run_bench(&dir, &["--compare", "baseline.json"]);
+    assert!(!out.status.success(), "mismatched bench sets must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bench ghost_bench"),
+        "baseline-only bench missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("not run"),
+        "not-run diagnostic missing:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("bench sum_1000 not in baseline"),
+        "run-only bench missing:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_bench_compare_missing_and_malformed_baseline() {
+    let dir = write_project("badbase", "b1", SUM_SRC);
+    let out = run_bench(&dir, &["--compare", "does-not-exist.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot read baseline"),
+        "missing diagnostic:\n{stderr}"
+    );
+    assert!(!stderr.contains("panic"), "must not panic:\n{stderr}");
+
+    std::fs::write(dir.join("baseline.json"), "not json {\n").unwrap();
+    let out = run_bench(&dir, &["--compare", "baseline.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot parse baseline"),
+        "malformed diagnostic:\n{stderr}"
+    );
+    assert!(!stderr.contains("panic"), "must not panic:\n{stderr}");
+
+    std::fs::write(dir.join("baseline.json"), "{\"schema\":2,\"benches\":[]}\n").unwrap();
+    let out = run_bench(&dir, &["--compare", "baseline.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("schema 2 (expected 1)"),
+        "schema diagnostic:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_bench_help_lists_baseline_flags() {
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let out = std::process::Command::new(rnx)
+        .arg("bench")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for flag in ["--write-result", "--compare", "--compare-tolerance-pct"] {
+        assert!(stdout.contains(flag), "{flag} missing from help:\n{stdout}");
+    }
+}

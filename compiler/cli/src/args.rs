@@ -617,6 +617,17 @@ pub enum Command {
         /// Build memory cap in bytes; KB/MB/GB suffixes allowed (or RNX_MEMORY_CAP). Default: min(50% RAM, 8GB); 4GB when RAM size is unreadable
         #[arg(long, env = "RNX_MEMORY_CAP", value_parser = crate::parse_memory_cap)]
         memory_cap: Option<u64>,
+        /// Write the results as a schema-1 JSON baseline after the run:
+        /// `{"schema":1,"benches":[{"name":...,"mean_ns":...,"sd_ns":...,"iters":...}]}`
+        #[arg(long = "write-result", value_name = "FILE")]
+        write_result: Option<PathBuf>,
+        /// Compare against a schema-1 JSON baseline from `--write-result`;
+        /// fail when a bench regresses beyond `--compare-tolerance-pct`
+        #[arg(long = "compare", value_name = "FILE")]
+        compare: Option<PathBuf>,
+        /// Regression tolerance for `--compare`, in percent (default 10)
+        #[arg(long = "compare-tolerance-pct", value_name = "PCT")]
+        compare_tolerance_pct: Option<f64>,
     },
     /// Run package unit tests and integration suites
     Test {

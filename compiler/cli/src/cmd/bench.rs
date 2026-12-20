@@ -15,6 +15,8 @@ fn artifact_from(stdout: &str) -> Option<PathBuf> {
     None
 }
 
+const DEFAULT_COMPARE_TOLERANCE_PCT: f64 = 10.0;
+
 pub(super) fn run_bench(
     package: Option<String>,
     filter: Option<String>,
@@ -22,7 +24,26 @@ pub(super) fn run_bench(
     memory_cap: Option<u64>,
     verbose: bool,
     quiet: bool,
+    write_result: Option<PathBuf>,
+    compare: Option<PathBuf>,
+    compare_tolerance_pct: Option<f64>,
 ) {
+    let tolerance = compare_tolerance_pct.unwrap_or(DEFAULT_COMPARE_TOLERANCE_PCT);
+    if compare_tolerance_pct.is_some() && compare.is_none() {
+        eprintln!("rnx bench: --compare-tolerance-pct requires --compare");
+        std::process::exit(2);
+    }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        eprintln!("rnx bench: --compare-tolerance-pct must be finite and >= 0");
+        std::process::exit(2);
+    }
+    let baseline = match &compare {
+        Some(path) => Some(load_baseline(path).unwrap_or_else(|e| {
+            eprintln!("rnx bench: {e}");
+            std::process::exit(1);
+        })),
+        None => None,
+    };
     let targets = cli::test_targets(package.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
@@ -32,29 +53,80 @@ pub(super) fn run_bench(
         std::process::exit(1);
     });
     let mut code = 0;
+    let mut results: Vec<BenchSample> = Vec::new();
     for (pkg_root, _) in &targets {
-        let artifact = match build_harness(&exe, pkg_root, filter.as_deref(), jobs, memory_cap, verbose, quiet) {
+        let artifact = match build_harness(
+            &exe,
+            pkg_root,
+            filter.as_deref(),
+            jobs,
+            memory_cap,
+            verbose,
+            quiet,
+        ) {
             Ok(path) => path,
             Err(message) => {
                 eprintln!("{message}");
                 std::process::exit(1);
             }
         };
-        if run_artifact(&artifact, pkg_root, verbose, quiet, filter.as_deref()) != 0 {
+        let (status, mut found) =
+            run_artifact(&artifact, pkg_root, verbose, quiet, filter.as_deref());
+        results.append(&mut found);
+        if status != 0 {
             code = 1;
+        }
+    }
+    if code == 0 && (baseline.is_some() || write_result.is_some()) {
+        if results.is_empty()
+            && baseline
+                .as_ref()
+                .map(|b| b.benches.is_empty())
+                .unwrap_or(true)
+        {
+            eprintln!("rnx bench: no benchmark results produced");
+            code = 1;
+        } else {
+            if let Some(base) = &baseline {
+                if compare_results(base, &results, compare.as_deref().unwrap(), tolerance) != 0 {
+                    code = 1;
+                }
+            }
+            if let Some(path) = &write_result {
+                if results.is_empty() {
+                    eprintln!(
+                        "rnx bench: no benchmark results to write to {}",
+                        path.display()
+                    );
+                    code = 1;
+                } else if let Err(e) = write_baseline(path, &results) {
+                    eprintln!("rnx bench: {e}");
+                    code = 1;
+                }
+            }
         }
     }
     std::process::exit(code);
 }
 
-fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, filter: Option<&str>) -> i32 {
+fn run_artifact(
+    artifact: &Path,
+    pkg_root: &Path,
+    verbose: bool,
+    quiet: bool,
+    filter: Option<&str>,
+) -> (i32, Vec<BenchSample>) {
     use std::io::{BufRead, BufReader, Write};
 
     let package = frontend::project::load_manifest(pkg_root)
         .ok()
         .flatten()
         .and_then(|m| m.project.map(|p| p.name.clone()))
-        .or_else(|| pkg_root.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| {
+            pkg_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "package".to_string());
     let theme = diagnostics::theme::AuraTheme::active();
     let mut live = cli::term::Live::new(quiet);
@@ -69,7 +141,7 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
         Ok(child) => child,
         Err(e) => {
             eprintln!("rnx bench: cannot run {}: {e}", artifact.display());
-            return 1;
+            return (1, Vec::new());
         }
     };
     if verbose {
@@ -77,7 +149,7 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
     }
     let stdout = match child.stdout.take() {
         Some(pipe) => pipe,
-        None => return 1,
+        None => return (1, Vec::new()),
     };
     let mut reader = BufReader::new(stdout);
     let mut buf = String::new();
@@ -86,6 +158,7 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
     let mut recent: Vec<(String, String)> = Vec::new();
     let mut frame = 0usize;
     let mut saw_result = false;
+    let mut samples: Vec<BenchSample> = Vec::new();
     loop {
         buf.clear();
         match reader.read_line(&mut buf) {
@@ -95,7 +168,7 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
                 live.finish();
                 eprintln!("rnx bench: cannot read results: {e}");
                 let _ = child.wait();
-                return 1;
+                return (1, samples);
             }
         }
         let line = buf.trim_end_matches(['\n', '\r']).to_string();
@@ -115,6 +188,9 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
         }
         if let Some((name, detail)) = parse_bench_line(&line) {
             saw_result = true;
+            if let Some(sample) = parse_bench_sample(&line) {
+                samples.push(sample);
+            }
             done += 1;
             current = None;
             recent.push((name, detail));
@@ -150,31 +226,235 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
                 Some(name) => eprintln!("No bench blocks matched `{name}`."),
                 None => eprintln!("No bench blocks found."),
             }
-            return if filter.is_some() { 1 } else { 0 };
+            return (if filter.is_some() { 1 } else { 0 }, samples);
         }
-        return 1;
+        return (1, samples);
     }
     if !status.map(|s| s.success()).unwrap_or(false) {
-        return 1;
+        return (1, samples);
     }
     if !quiet {
         eprintln!(
             "{} {} benchmark block{} in {}.",
             theme.paint(diagnostics::theme::AuraColor::Purple, "Ran"),
-            theme.paint(
-                diagnostics::theme::AuraColor::Orange,
-                &done.to_string()
-            ),
+            theme.paint(diagnostics::theme::AuraColor::Orange, &done.to_string()),
             if done == 1 { "" } else { "s" },
             theme.paint(
                 diagnostics::theme::AuraColor::Orange,
-                &cli::term::human_duration_ms(
-                    started.elapsed().as_secs_f64() * 1000.0
-                )
+                &cli::term::human_duration_ms(started.elapsed().as_secs_f64() * 1000.0)
             )
         );
     }
-    0
+    (0, samples)
+}
+
+struct BenchSample {
+    name: String,
+    mean_ns: f64,
+    sd_ns: f64,
+    iters: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BaselineFile {
+    schema: u32,
+    benches: Vec<BaselineBench>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BaselineBench {
+    name: String,
+    mean_ns: f64,
+    sd_ns: f64,
+    iters: u64,
+}
+
+fn parse_bench_sample(line: &str) -> Option<BenchSample> {
+    let parts = parse_bench_parts(line)?;
+    let mean_ns = parts.mean.trim().parse::<f64>().ok()?;
+    let sd_ns = parts.sd.trim().parse::<f64>().ok()?;
+    let iters = parts.iters.trim().parse::<u64>().ok()?;
+    if !mean_ns.is_finite() || !sd_ns.is_finite() {
+        return None;
+    }
+    Some(BenchSample {
+        name: parts.name.trim().to_string(),
+        mean_ns,
+        sd_ns,
+        iters,
+    })
+}
+
+fn load_baseline(path: &Path) -> Result<BaselineFile, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read baseline {}: {e}", path.display()))?;
+    let baseline: BaselineFile = serde_json::from_str(&text)
+        .map_err(|e| format!("cannot parse baseline {}: {e}", path.display()))?;
+    if baseline.schema != 1 {
+        return Err(format!(
+            "baseline {} has schema {} (expected 1)",
+            path.display(),
+            baseline.schema
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for bench in &baseline.benches {
+        if !bench.mean_ns.is_finite() || bench.mean_ns < 0.0 {
+            return Err(format!(
+                "baseline {} has invalid mean_ns for bench {}",
+                path.display(),
+                bench.name
+            ));
+        }
+        if !bench.sd_ns.is_finite() || bench.sd_ns < 0.0 {
+            return Err(format!(
+                "baseline {} has invalid sd_ns for bench {}",
+                path.display(),
+                bench.name
+            ));
+        }
+        if !seen.insert(bench.name.as_str()) {
+            return Err(format!(
+                "baseline {} has duplicate bench {}",
+                path.display(),
+                bench.name
+            ));
+        }
+    }
+    Ok(baseline)
+}
+
+fn write_baseline(path: &Path, results: &[BenchSample]) -> Result<(), String> {
+    let file = BaselineFile {
+        schema: 1,
+        benches: results
+            .iter()
+            .map(|s| BaselineBench {
+                name: s.name.clone(),
+                mean_ns: s.mean_ns,
+                sd_ns: s.sd_ns,
+                iters: s.iters,
+            })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("cannot serialize baseline {}: {e}", path.display()))?;
+    text.push('\n');
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "cannot create {} for baseline {}: {e}",
+                parent.display(),
+                path.display()
+            )
+        })?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "baseline.json".to_string());
+    let tmp_name = format!("{file_name}.tmp.{}", std::process::id());
+    let tmp = match parent {
+        Some(parent) => parent.join(&tmp_name),
+        None => PathBuf::from(&tmp_name),
+    };
+    std::fs::write(&tmp, &text)
+        .map_err(|e| format!("cannot write baseline {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write baseline {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn compare_results(
+    baseline: &BaselineFile,
+    current: &[BenchSample],
+    path: &Path,
+    tolerance: f64,
+) -> i32 {
+    let by_name: std::collections::BTreeMap<&str, &BaselineBench> = baseline
+        .benches
+        .iter()
+        .map(|b| (b.name.as_str(), b))
+        .collect();
+    let current_names: std::collections::BTreeSet<&str> =
+        current.iter().map(|s| s.name.as_str()).collect();
+    let mut regressions = 0usize;
+    let mut missing = 0usize;
+    for sample in current {
+        match by_name.get(sample.name.as_str()) {
+            Some(base) => {
+                let delta = if base.mean_ns == 0.0 {
+                    if sample.mean_ns == 0.0 {
+                        0.0
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    (sample.mean_ns - base.mean_ns) / base.mean_ns * 100.0
+                };
+                let regressed = delta > tolerance;
+                if regressed {
+                    regressions += 1;
+                }
+                eprintln!(
+                    "bench {} baseline {} current {} ({:+.1}%){}",
+                    sample.name,
+                    fmt_ns(base.mean_ns),
+                    fmt_ns(sample.mean_ns),
+                    delta,
+                    if regressed { " regression" } else { "" }
+                );
+            }
+            None => {
+                missing += 1;
+                eprintln!("bench {} not in baseline {}", sample.name, path.display());
+            }
+        }
+    }
+    for base in &baseline.benches {
+        if !current_names.contains(base.name.as_str()) {
+            missing += 1;
+            eprintln!(
+                "bench {} baseline {} not run",
+                base.name,
+                fmt_ns(base.mean_ns)
+            );
+        }
+    }
+    if regressions == 0 && missing == 0 {
+        eprintln!(
+            "rnx bench: compared {} benches against {}: no regressions beyond {:.1}% tolerance",
+            current.len(),
+            path.display(),
+            tolerance
+        );
+        0
+    } else {
+        eprintln!(
+            "rnx bench: compared {} benches against {}: {} regression(s) beyond {:.1}% tolerance, {} missing",
+            current.len(),
+            path.display(),
+            regressions,
+            tolerance,
+            missing
+        );
+        1
+    }
+}
+
+fn fmt_ns(v: f64) -> String {
+    if v >= 100.0 {
+        format!("{v:.1}")
+    } else if v >= 1.0 {
+        format!("{v:.2}")
+    } else if v >= 0.01 {
+        format!("{v:.3}")
+    } else {
+        format!("{v:.4}")
+    }
 }
 
 struct BenchResult<'a> {
@@ -205,10 +485,7 @@ fn parse_bench_parts(line: &str) -> Option<BenchResult<'_>> {
 
 fn bench_number(text: &str) -> String {
     match text.trim().parse::<f64>() {
-        Ok(v) if v >= 100.0 => format!("{v:.1}"),
-        Ok(v) if v >= 1.0 => format!("{v:.2}"),
-        Ok(v) if v >= 0.01 => format!("{v:.3}"),
-        Ok(v) => format!("{v:.4}"),
+        Ok(v) => fmt_ns(v),
         Err(_) => text.trim().to_string(),
     }
 }
