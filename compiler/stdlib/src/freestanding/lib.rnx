@@ -1,18 +1,24 @@
 //! Names every compilation unit sees without an import on freestanding
 //! targets (`x86_64-unknown-none` and `aarch64-unknown-none`).
 //!
-//! These targets declare only the `alloc` capability, so this prelude
-//! re-exports the foundation catalog from `@std/foundation` and `RnxHost`
-//! from `@std/env`, and nothing else. It does not re-export `Date` from
+//! These targets do not declare the `clock`, `console`, or `log`
+//! capabilities, so this prelude re-exports the foundation catalog from
+//! `@std/foundation` and `RnxHost` from `@std/env`, and nothing else. It
+//! does not re-export `Date` from
 //! `@std/time`, the promise types from `@std/async`, the print family from
 //! `@std/io`, or the log family from `@std/log`. Naming one of those
 //! packages in a program still loads that package, and the capability
 //! gate then rejects it on a none target with `E108`, naming the missing
 //! capability. There is no silent substitute.
 //!
-//! `Date` stays in the catalog as a local stub with no members, the same
-//! declaration `@std/time` carries. The clock itself lives in
-//! `@std/time`, so using `Clock` still needs the `clock` capability.
+//! `Date` stays in the catalog as a local stub with no members. The
+//! hosted `@std/time` package carries the full `Date` implementation;
+//! it is not re-exported here, and naming `@std/time` on a none target
+//! is rejected with `E108` because the target has no `clock`
+//! capability. The wall clock behind `Date.now()` reads 0 on
+//! freestanding targets, so if it is ever linked there, `Date.now()`
+//! is the epoch. The clock itself lives in `@std/time`, so using
+//! `Clock` still needs the `clock` capability.
 //!
 //! ```rnx
 //! fn Main(): Int {
@@ -50,8 +56,10 @@ export {
 } from "@std/foundation";
 export { RnxHost } from "@std/env";
 
-/** Calendar view over the wall clock.
+/** No calendar functionality on a freestanding target.
  *
- * Catalog stub: a freestanding target has no clock, and `@std/time` is
- * not re-exported here. */
+ * Catalog stub with no members: the full `Date` implementation lives
+ * in hosted `@std/time`, which a freestanding target rejects for the
+ * missing `clock` capability. The freestanding wall clock reads 0, so
+ * hosted `Date.now()` semantics would be the epoch here. */
 pub class Date {}

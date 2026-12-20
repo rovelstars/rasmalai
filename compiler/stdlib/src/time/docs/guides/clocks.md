@@ -1,13 +1,13 @@
 ---
 title: Clocks
-description: Measure real elapsed time with Clock.mono and drive deterministic time with Clock.virtual.
+description: Measure real elapsed time with Clock.mono, drive deterministic time with Clock.virtual, and read calendar time with Date.
 section: Clocks
 order: 30
 ---
 
 # Clocks
 
-`@std/time` has two clocks and no default: `Clock.mono()` for real elapsed time, `Clock.virtual()` for test time you advance yourself.
+`@std/time` has three clocks and no default: `Clock.mono()` for real elapsed time, `Clock.virtual()` for test time you advance yourself, and the wall clock behind `Date.now()` for calendar timestamps.
 
 ## Monotonic time
 
@@ -52,4 +52,14 @@ That prints `30.0`. The loop records 30 seconds of virtual time without spending
 
 ## Calendar time
 
-The package does not report dates or wall-clock times. The exported `Date` name is a placeholder with no fields or methods. If a program needs a calendar date, it has to get one from another source.
+`Date.now()` reads the system wall clock as milliseconds since 1970-01-01T00:00:00Z. Unlike the monotonic clock, that reading can move backward when the system clock is corrected, so use it for timestamps that belong on a calendar, not for measuring how long work took. `Date.fromEpochMillis(ms)` builds a timestamp from a count you already have, and `Date.parse(iso)` reads `YYYY-MM-DD` with an optional `THH:mm[:ss[.fff]]` time and `Z` or `±HH:MM` zone. Malformed input throws.
+
+```rnx
+import { Date } from "@std/time";
+
+let d = Date.parse("2024-02-29T09:30:00Z");
+println!(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+println!(d.toISOString());
+```
+
+That prints `2024 1 29` and `2024-02-29T09:30:00.000Z`. Every getter is UTC. There is no local-time source in this package, so there are no local getters; `getFullYear` included, use `getUTCFullYear`. On freestanding targets the wall clock reads 0 and this package is rejected for the missing `clock` capability. On `wasm32-unknown` the wall clock also reads 0, so `Date.now()` is the epoch there.

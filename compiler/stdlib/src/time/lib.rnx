@@ -1,27 +1,39 @@
-//! Time sources for measuring elapsed work and for tests that need a clock
-//! they control.
+//! Time sources: measuring elapsed work, reporting calendar time, and
+//! waiting. Three clocks answer three different questions.
 //!
-//! The module has two kinds of clock, and they answer different questions.
-//! `Clock.mono()` is monotonic hardware time: it always moves forward, and it
-//! is unaffected by system clock adjustments, so it is what you want for
-//! timeouts, deadlines, and profiling. `Clock.virtual()` is a plain `Int` you
-//! advance yourself: it never reads the OS clock, so the same sequence of
-//! ticks produces the same timestamps on every run.
+//! `Clock.mono()` is monotonic hardware time: it always moves forward, and
+//! it is unaffected by system clock adjustments, so it is what you want for
+//! timeouts, deadlines, and profiling. `Clock.virtual()` is a plain `Int`
+//! you advance yourself: it never reads the OS clock, so the same sequence
+//! of ticks produces the same timestamps on every run. `Date.now()` is the
+//! wall clock: milliseconds since 1970-01-01T00:00:00Z, which can move
+//! backward when the system clock is corrected, so it is for timestamps
+//! that land on a calendar, not for measuring how long work took.
 //!
-//! Nothing here reports calendar time. A `Duration` counts nanoseconds from an
-//! epoch chosen by its source, so it can measure how long something took but
-//! cannot tell you what date it is.
+//! `Date` is UTC only. There is no local-time source in this package, so
+//! every getter is a `getUTC*` getter and there are no local-time getters
+//! to mistake for one. On freestanding targets the wall clock reads 0 and
+//! this package is rejected anyway (the target has no `clock`
+//! capability); on `wasm32-unknown` the wall clock also reads 0, so
+//! `Date.now()` is the epoch there. Hosted targets read the system clock.
+//!
+//! Waiting for real time is `sleep(Duration)`, which resolves through the
+//! `@std/async` scheduler timer queue rather than blocking a thread. Tests
+//! that must reach a deadline without waiting use a `VirtualClock`.
 //!
 //! ```rnx
-//! import { Clock } from "@std/time";
+//! import { Clock, Date } from "@std/time";
 //!
 //! let clock = Clock.virtual(0);
 //! clock.tick(2500000);
 //! println!(clock.now().toMillis());
+//! println!(Date.fromEpochMillis(0).toISOString());
 //! ```
 import {
     fn __rnx_clock_mono(): Int,
+    fn __rnx_clock_wall_ms(): Int,
 } from runtime "time";
+import { Promise } from "@std/async";
 
 /**
 * A signed nanosecond count, plus conversions to other units.
@@ -176,6 +188,26 @@ class VirtualClock {
     }
 
     /**
+    * Advance the clock by a `Duration`, without touching the OS.
+    *
+    * This is `tick(d.nanos)` with the unit carried by the value, so a
+    * duration measured by `Clock.mono()` advances a virtual clock by the
+    * same amount. A negative duration moves the clock backward, exactly
+    * as a negative `tick` delta does.
+    *
+    * @param d amount to add to the current virtual time.
+    * @example
+    * import { Clock, Duration } from "@std/time";
+    *
+    * let c = Clock.virtual(0);
+    * c.advance(new Duration(2000000));
+    * println!(c.now().toMillis());
+    */
+    advance(d: Duration) {
+        this.currentNanos = this.currentNanos + d.nanos;
+    }
+
+    /**
     * Jump to an explicit timestamp.
     *
     * This overwrites the clock instead of adding to it, which breaks
@@ -265,8 +297,556 @@ class Clock {
     }
 }
 
-/** Calendar view over the wall clock.
+fn floorDiv(a: Int, b: Int): Int {
+    let q = a / b;
+    if a % b != 0 && (a < 0) != (b < 0) {
+        return q - 1;
+    }
+    return q;
+}
+
+fn floorMod(a: Int, b: Int): Int {
+    return a - floorDiv(a, b) * b;
+}
+
+fn isLeapYear(y: Int): Bool {
+    return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+}
+
+fn daysInMonth(y: Int, m: Int): Int {
+    if m == 2 {
+        if isLeapYear(y) {
+            return 29;
+        }
+        return 28;
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30;
+    }
+    return 31;
+}
+
+fn daysFromCivil(yIn: Int, m: Int, d: Int): Int {
+    let y = yIn - 1;
+    if m > 2 {
+        y = yIn;
+    }
+    let era = floorDiv(y, 400);
+    let yoe = y - era * 400;
+    let mp = m - 3;
+    if m <= 2 {
+        mp = m + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+fn civilFromDays(zIn: Int): Array<Int> {
+    let z = zIn + 719468;
+    let era = floorDiv(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + 3;
+    if mp >= 10 {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y = y + 1;
+    }
+    return[y, m, d];
+}
+
+fn twoDigits(v: Int): String {
+    if v < 10 {
+        return "0" + v;
+    }
+    return "" + v;
+}
+
+fn fourDigits(v: Int): String {
+    if v < 0 {
+        return "-" + fourDigits(0 - v);
+    }
+    if v > 9999 {
+        return "" + v;
+    }
+    if v < 10 {
+        return "000" + v;
+    }
+    if v < 100 {
+        return "00" + v;
+    }
+    if v < 1000 {
+        return "0" + v;
+    }
+    return "" + v;
+}
+
+fn digitAt(s: String, i: Int): Int throws {
+    let c = s.charCodeAt(i);
+    if c < 48 || c > 57 {
+        throw "Date.parse: expected a digit at position " + i + " in \"" + s + "\"";
+    }
+    return c - 48;
+}
+
+fn twoDigitsAt(s: String, i: Int): Int throws {
+    return digitAt(s, i) * 10 + digitAt(s, i + 1);
+}
+
+fn fourDigitsAt(s: String, i: Int): Int throws {
+    return digitAt(s, i) * 1000 + digitAt(s, i + 1) * 100 + digitAt(s, i + 2) * 10 + digitAt(s, i + 3);
+}
+
+/**
+* Wait for a duration of real time, without blocking a thread.
+*
+* The wait lives in the `@std/async` scheduler timer queue, so other
+* tasks keep running during the wait; `await` it (or call `wait()` on
+* the result) to park until it resolves. A zero or negative duration
+* resolves at once. This is the one waiting primitive in `@std/time`;
+* `@std/async` also offers `Promise.timeout` when the wait is a
+* deadline racing other work instead of a plain delay.
+*
+* @param d how long to wait; read in whole milliseconds.
+* @returns a promise that fulfills with nothing once the time passes.
+* @example
+* import { Duration, sleep } from "@std/time";
+*
+* sleep(new Duration(1000000)).wait();
+* println!("slept");
+*/
+fn sleep(d: Duration): Promise<Void> {
+    let ms = d.toMillis();
+    if ms <= 0 {
+        return Promise.resolve<Void>(null);
+    }
+    return Promise.timeout<Void>(ms).catchReject<Void>((reason: String): Void => {
+        return null;
+    });
+}
+
+/** A calendar timestamp: milliseconds since 1970-01-01T00:00:00Z.
  *
- * Catalog stub: the clocks in this package do not report calendar
- * dates. */
-pub class Date {}
+ * `Date` is an immutable value object. It stores one `Int` of epoch
+ * milliseconds and converts to calendar fields in UTC; there are no
+ * setters, so derive a new `Date` with `fromEpochMillis` or `parse`
+ * when you need a different instant. Negative values are instants
+ * before 1970 and are handled by the same arithmetic.
+ *
+ * There are no local-time getters. No local offset source exists in
+ * this package, so local getters would silently report UTC; every
+ * getter here is named `getUTC*` and means UTC.
+ *
+ * Throws are strings, raised with `throw`. `parse` throws on malformed
+ * input instead of returning a NaN-flavoured sentinel.
+ *
+ * On freestanding targets the wall clock reads 0 and this package is
+ * not available there; on hosted targets `now()` reads the system
+ * clock.
+ *
+ * @example
+ * import { Date } from "@std/time";
+ *
+ * let d = Date.fromEpochMillis(1709164800000);
+ * println!(d.getUTCFullYear());
+ * println!(d.getUTCMonth());
+ * println!(d.getUTCDate());
+ */
+pub class Date {
+    /** Milliseconds since 1970-01-01T00:00:00Z. Internal storage; build
+     * values with the static constructors instead of writing this
+     * field. */
+    let epochMillis: Int;
+
+    /**
+    * Wrap an epoch millisecond count directly.
+    * @param epochMillis milliseconds since 1970-01-01T00:00:00Z; any
+    * signed value.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(new Date(0).getTime());
+    */
+    init(epochMillis: Int) {
+        this.epochMillis = epochMillis;
+    }
+
+    /**
+    * The current wall-clock time.
+    *
+    * Reads milliseconds since 1970-01-01T00:00:00Z from the system
+    * clock. The reading can move backward when the system clock is
+    * corrected, so use `Clock.mono()` instead for measuring elapsed
+    * time. On freestanding and `wasm32-unknown` targets the wall
+    * clock reads 0, so this returns the epoch there.
+    *
+    * @returns a `Date` for the current instant.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.now().getTime() >= 0);
+    */
+    static now(): Date {
+        return new Date(__rnx_clock_wall_ms());
+    }
+
+    /**
+    * Build a `Date` from epoch milliseconds.
+    *
+    * This is the constructor to use when a source already counts
+    * milliseconds since 1970-01-01T00:00:00Z; the value is stored
+    * unchanged, negative included.
+    *
+    * @param ms milliseconds since 1970-01-01T00:00:00Z.
+    * @returns a `Date` holding `ms`.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(86400000).getUTCDate());
+    */
+    static fromEpochMillis(ms: Int): Date {
+        return new Date(ms);
+    }
+
+    /**
+    * Parse an ISO-8601 subset into a `Date`.
+    *
+    * Accepted forms are `YYYY-MM-DD` and
+    * `YYYY-MM-DDTHH:mm[:ss[.fff]][Z|+HH:MM|-HH:MM]`. A date alone is
+    * midnight UTC. A time with no zone is read as UTC. Fractional
+    * seconds past three digits are truncated to milliseconds. Field
+    * ranges are checked: month 01-12, day within the month (leap
+    * years included), hour 00-23, minute and second 00-59.
+    *
+    * Malformed input throws a `String` naming the problem; unlike
+    * JavaScript, there is no NaN result to check.
+    * @throws a `String` describing the malformed field when `iso`
+    * does not match the accepted forms or a field is out of range.
+    *
+    * @param iso the timestamp text.
+    * @returns the parsed instant.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * let d = Date.parse("2024-02-29T12:00:00Z");
+    * println!(d.getUTCHours());
+    */
+    static parse(iso: String): Date throws {
+        let n = iso.length();
+        if n < 10 {
+            throw "Date.parse: expected YYYY-MM-DD at the start of \"" + iso + "\"";
+        }
+        let year = fourDigitsAt(iso, 0);
+        if iso.slice(4, 5) != "-" || iso.slice(7, 8) != "-" {
+            throw "Date.parse: expected YYYY-MM-DD at the start of \"" + iso + "\"";
+        }
+        let month = twoDigitsAt(iso, 5);
+        let day = twoDigitsAt(iso, 8);
+        if month < 1 || month > 12 {
+            throw "Date.parse: month out of range in \"" + iso + "\"";
+        }
+        if day < 1 || day > daysInMonth(year, month) {
+            throw "Date.parse: day out of range in \"" + iso + "\"";
+        }
+        let days = daysFromCivil(year, month, day);
+        let ms = days * 86400000;
+        let idx = 10;
+        if idx == n {
+            return new Date(ms);
+        }
+        if iso.slice(idx, idx + 1) != "T" {
+            throw "Date.parse: expected T after the date in \"" + iso + "\"";
+        }
+        idx = idx + 1;
+        if idx + 5 > n {
+            throw "Date.parse: expected HH:mm after T in \"" + iso + "\"";
+        }
+        let hour = twoDigitsAt(iso, idx);
+        if iso.slice(idx + 2, idx + 3) != ":" {
+            throw "Date.parse: expected HH:mm after T in \"" + iso + "\"";
+        }
+        let minute = twoDigitsAt(iso, idx + 3);
+        idx = idx + 5;
+        if hour > 23 {
+            throw "Date.parse: hour out of range in \"" + iso + "\"";
+        }
+        if minute > 59 {
+            throw "Date.parse: minute out of range in \"" + iso + "\"";
+        }
+        let second = 0;
+        if idx < n && iso.slice(idx, idx + 1) == ":" {
+            if idx + 3 > n {
+                throw "Date.parse: expected ss after HH:mm in \"" + iso + "\"";
+            }
+            second = twoDigitsAt(iso, idx + 1);
+            if second > 59 {
+                throw "Date.parse: second out of range in \"" + iso + "\"";
+            }
+            idx = idx + 3;
+        }
+        let fracMs = 0;
+        if idx < n && iso.slice(idx, idx + 1) == "." {
+            idx = idx + 1;
+            let fracStart = idx;
+            let fracValue = 0;
+            let fracDigits = 0;
+            while idx < n {
+                let c = iso.charCodeAt(idx);
+                if c < 48 || c > 57 {
+                    break;
+                }
+                if fracDigits < 3 {
+                    fracValue = fracValue * 10 + (c - 48);
+                    fracDigits = fracDigits + 1;
+                }
+                idx = idx + 1;
+            }
+            if idx == fracStart {
+                throw "Date.parse: expected fractional digits after . in \"" + iso + "\"";
+            }
+            while fracDigits < 3 {
+                fracValue = fracValue * 10;
+                fracDigits = fracDigits + 1;
+            }
+            fracMs = fracValue;
+        }
+        let offsetMs = 0;
+        if idx < n {
+            let zone = iso.slice(idx, idx + 1);
+            if zone == "Z" {
+                idx = idx + 1;
+            } else if zone == "+" || zone == "-" {
+                if idx + 6 > n || iso.slice(idx + 3, idx + 4) != ":" {
+                    throw "Date.parse: expected offset +HH:MM or -HH:MM in \"" + iso + "\"";
+                }
+                let offHour = twoDigitsAt(iso, idx + 1);
+                let offMinute = twoDigitsAt(iso, idx + 4);
+                if offHour > 23 || offMinute > 59 {
+                    throw "Date.parse: offset out of range in \"" + iso + "\"";
+                }
+                offsetMs = offHour * 3600000 + offMinute * 60000;
+                if zone == "-" {
+                    offsetMs = 0 - offsetMs;
+                }
+                idx = idx + 6;
+            } else {
+                throw "Date.parse: expected Z or a numeric offset in \"" + iso + "\"";
+            }
+        }
+        if idx != n {
+            throw "Date.parse: trailing characters in \"" + iso + "\"";
+        }
+        return new Date(ms + hour * 3600000 + minute * 60000 + second * 1000 + fracMs - offsetMs);
+    }
+
+    /**
+    * Epoch milliseconds, the stored value.
+    * @returns milliseconds since 1970-01-01T00:00:00Z.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800000).getTime());
+    */
+    getTime(): Int {
+        return this.epochMillis;
+    }
+
+    /**
+    * Epoch milliseconds, as a number.
+    *
+    * This is `getTime()` under the JavaScript name, for code that
+    * treats a `Date` as a number.
+    *
+    * @returns milliseconds since 1970-01-01T00:00:00Z.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(42).valueOf());
+    */
+    valueOf(): Int {
+        return this.epochMillis;
+    }
+
+    /**
+    * Milliseconds within the current second, 0 to 999.
+    * @returns the millisecond field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800123).getUTCMilliseconds());
+    */
+    getUTCMilliseconds(): Int {
+        return floorMod(this.epochMillis, 1000);
+    }
+
+    /**
+    * Seconds within the current minute, 0 to 59.
+    * @returns the seconds field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164805000).getUTCSeconds());
+    */
+    getUTCSeconds(): Int {
+        return floorMod(floorDiv(this.epochMillis, 1000), 60);
+    }
+
+    /**
+    * Minutes within the current hour, 0 to 59.
+    * @returns the minutes field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164860000).getUTCMinutes());
+    */
+    getUTCMinutes(): Int {
+        return floorMod(floorDiv(this.epochMillis, 60000), 60);
+    }
+
+    /**
+    * Hours within the current day, 0 to 23.
+    * @returns the hours field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709208000000).getUTCHours());
+    */
+    getUTCHours(): Int {
+        return floorMod(floorDiv(this.epochMillis, 3600000), 24);
+    }
+
+    /**
+    * Day of the month, 1 to 31.
+    * @returns the day-of-month field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800000).getUTCDate());
+    */
+    getUTCDate(): Int {
+        return civilFromDays(floorDiv(this.epochMillis, 86400000))[2];
+    }
+
+    /**
+    * Month, 0 to 11; January is 0.
+    * @returns the month field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800000).getUTCMonth());
+    */
+    getUTCMonth(): Int {
+        return civilFromDays(floorDiv(this.epochMillis, 86400000))[1] - 1;
+    }
+
+    /**
+    * Day of the week, 0 to 6; Sunday is 0.
+    * @returns the weekday field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(0).getUTCDay());
+    */
+    getUTCDay(): Int {
+        return floorMod(floorDiv(this.epochMillis, 86400000) + 4, 7);
+    }
+
+    /**
+    * Day of the week, 0 to 6; Sunday is 0. Same value as `getUTCDay`.
+    * @returns the weekday field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(0).getUTCWeekday());
+    */
+    getUTCWeekday(): Int {
+        return this.getUTCDay();
+    }
+
+    /**
+    * Full year, for example 2024.
+    * @returns the year field in UTC.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800000).getUTCFullYear());
+    */
+    getUTCFullYear(): Int {
+        return civilFromDays(floorDiv(this.epochMillis, 86400000))[0];
+    }
+
+    /**
+    * ISO-8601 UTC form: `YYYY-MM-DDTHH:mm:ss.sssZ`.
+    *
+    * Years 0 to 9999 are zero-padded to four digits; years outside
+    * that range render as plain decimal. The output parses back
+    * through `Date.parse` to the same millisecond.
+    *
+    * @returns this instant in ISO-8601 UTC form.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800000).toISOString());
+    */
+    toISOString(): String {
+        let civil = civilFromDays(floorDiv(this.epochMillis, 86400000));
+        return fourDigits(civil[0])
+        + "-" + twoDigits(civil[1])
+        + "-" + twoDigits(civil[2])
+        + "T" + twoDigits(this.getUTCHours())
+        + ":" + twoDigits(this.getUTCMinutes())
+        + ":" + twoDigits(this.getUTCSeconds())
+        + "." + threeDigits(this.getUTCMilliseconds())
+        + "Z";
+    }
+
+    /**
+    * Readable UTC form: `YYYY-MM-DDTHH:mm:ss UTC`.
+    *
+    * This is `toISOString()` without the fractional seconds, ending
+    * in ` UTC` instead of `Z`. It is for display; parse
+    * `toISOString()` output with `Date.parse` when the text must
+    * round-trip.
+    *
+    * @returns this instant in readable UTC form.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(1709164800000).toString());
+    */
+    toString(): String {
+        return this.toISOString().slice(0, 19) + " UTC";
+    }
+
+    /**
+    * ISO form, for JSON encoding.
+    *
+    * Identical to `toISOString()`, so a `Date` placed in JSON data
+    * encodes as its ISO string.
+    *
+    * @returns this instant in ISO-8601 UTC form.
+    * @example
+    * import { Date } from "@std/time";
+    *
+    * println!(Date.fromEpochMillis(0).toJSON());
+    */
+    toJSON(): String {
+        return this.toISOString();
+    }
+}
+
+fn threeDigits(v: Int): String {
+    if v < 10 {
+        return "00" + v;
+    }
+    if v < 100 {
+        return "0" + v;
+    }
+    return "" + v;
+}

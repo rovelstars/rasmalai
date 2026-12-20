@@ -7,7 +7,7 @@ order: 10
 
 # Getting started with @std/time
 
-`@std/time` measures elapsed time with two clocks and no calendar. `Clock.mono()` reads hardware monotonic time for timeouts and profiling. `Clock.virtual(start)` is a clock you advance yourself, for tests that must reach a deadline without waiting. Both return a `Duration` of signed nanoseconds.
+`@std/time` measures elapsed time with `Clock.mono()`, gives tests a clock they advance themselves with `Clock.virtual(start)`, and reports calendar time with `Date`. Both clocks return a `Duration` of signed nanoseconds.
 
 ## VirtualClock
 

@@ -1,0 +1,142 @@
+import {
+    Clock,
+    Date,
+    Duration,
+    sleep
+} from "../lib";
+
+test fn epochZero() {
+    let d = Date.fromEpochMillis(0);
+    assert(d.getTime() == 0, "epoch millis stored");
+    assert(d.valueOf() == 0, "valueOf is getTime");
+    assert(d.getUTCFullYear() == 1970, "epoch year");
+    assert(d.getUTCMonth() == 0, "epoch month is January as 0");
+    assert(d.getUTCDate() == 1, "epoch day of month");
+    assert(d.getUTCDay() == 4, "epoch was a Thursday");
+    assert(d.getUTCWeekday() == 4, "weekday alias matches getUTCDay");
+    assert(d.getUTCHours() == 0, "epoch hour");
+    assert(d.getUTCMinutes() == 0, "epoch minute");
+    assert(d.getUTCSeconds() == 0, "epoch second");
+    assert(d.getUTCMilliseconds() == 0, "epoch millisecond");
+    assert(d.toISOString() == "1970-01-01T00:00:00.000Z", "epoch ISO form");
+    assert(d.toJSON() == "1970-01-01T00:00:00.000Z", "toJSON is toISOString");
+    assert(d.toString() == "1970-01-01T00:00:00 UTC", "epoch readable form");
+}
+
+test fn leapDay2024() {
+    let d = Date.fromEpochMillis(1709164800000);
+    assert(d.getUTCFullYear() == 2024, "leap day year");
+    assert(d.getUTCMonth() == 1, "leap day month is February as 1");
+    assert(d.getUTCDate() == 29, "leap day date");
+    assert(d.getUTCDay() == 4, "2024-02-29 was a Thursday");
+    assert(d.toISOString() == "2024-02-29T00:00:00.000Z", "leap day ISO form");
+}
+
+test fn beforeEpoch() {
+    let d = Date.fromEpochMillis(0 - 86400000);
+    assert(d.getUTCFullYear() == 1969, "day before epoch year");
+    assert(d.getUTCMonth() == 11, "day before epoch month is December as 11");
+    assert(d.getUTCDate() == 31, "day before epoch date");
+    assert(d.getUTCDay() == 3, "1969-12-31 was a Wednesday");
+    assert(d.toISOString() == "1969-12-31T00:00:00.000Z", "day before epoch ISO form");
+    let neg = Date.fromEpochMillis(0 - 1);
+    assert(neg.getUTCMilliseconds() == 999, "millisecond before epoch wraps into previous second");
+    assert(neg.getUTCSeconds() == 59, "second before epoch");
+    assert(neg.getUTCHours() == 23, "hour before epoch");
+    assert(neg.getUTCDate() == 31, "date before epoch");
+}
+
+test fn year2100IsNotLeap() {
+    let feb28 = Date.fromEpochMillis(4107456000000);
+    assert(feb28.getUTCFullYear() == 2100, "2100 year");
+    assert(feb28.getUTCMonth() == 1, "2100 February");
+    assert(feb28.getUTCDate() == 28, "2100-02-28 date");
+    let mar1 = Date.fromEpochMillis(4107542400000);
+    assert(mar1.getUTCMonth() == 2, "day after 2100-02-28 is March");
+    assert(mar1.getUTCDate() == 1, "2100-03-01 date");
+    assert(mar1.getUTCDay() == 1, "2100-03-01 was a Monday");
+}
+
+test fn timeOfDayFields() throws {
+    let d = Date.fromEpochMillis(1709208000123);
+    assert(d.getUTCHours() == 12, "hour field");
+    assert(d.getUTCMinutes() == 0, "minute field at the hour");
+    let e = Date.parse("2024-02-29T23:59:58.007Z");
+    assert(e.getUTCHours() == 23, "parsed hour");
+    assert(e.getUTCMinutes() == 59, "parsed minute");
+    assert(e.getUTCSeconds() == 58, "parsed second");
+    assert(e.getUTCMilliseconds() == 7, "parsed millisecond");
+    assert(e.toISOString() == "2024-02-29T23:59:58.007Z", "parsed fields round-trip");
+}
+
+test fn parseForms() throws {
+    assert(Date.parse("1970-01-01").getTime() == 0, "date only is midnight UTC");
+    assert(Date.parse("2024-02-29").getTime() == 1709164800000, "date only leap day");
+    assert(Date.parse("2024-02-29T12:00:00Z").getTime() == 1709208000000, "Z suffix");
+    assert(Date.parse("2024-02-29T12:00Z").getTime() == 1709208000000, "no seconds");
+    assert(Date.parse("2024-02-29T12:00:00").getTime() == 1709208000000, "no zone reads as UTC");
+    assert(Date.parse("2024-02-29T12:00:00.5Z").getUTCMilliseconds() == 500, "one fractional digit");
+    assert(Date.parse("2024-02-29T12:00:00.07Z").getUTCMilliseconds() == 70, "two fractional digits");
+    assert(Date.parse("2024-02-29T12:00:00.1239Z").getUTCMilliseconds() == 123, "extra fractional digits truncate");
+    assert(Date.parse("2024-02-29T12:00:00+02:30").getTime() == 1709199000000, "positive offset");
+    assert(Date.parse("2024-02-29T12:00:00-01:00").getTime() == 1709211600000, "negative offset");
+    assert(Date.parse("2024-02-29T12:00:00.250+00:00").getTime() == 1709208000250, "zero offset with fraction");
+}
+
+test fn parseRoundTrips() throws {
+    let samples = ["1970-01-01T00:00:00.000Z", "1969-12-31T23:59:59.999Z", "2024-02-29T09:30:15.250Z", "2100-03-01T00:00:00.000Z"];
+    let i = 0;
+    while i < samples.length() {
+        let d = Date.parse(samples[i]);
+        assert(d.toISOString() == samples[i], "ISO round-trip for " + samples[i]);
+        assert(Date.parse(d.toISOString()).getTime() == d.getTime(), "millisecond round-trip for " + samples[i]);
+        i = i + 1;
+    }
+}
+
+test fn parseMalformedThrows() {
+    let bad = ["", "2024-13-01", "2023-02-29", "2024-02-30", "2024/02/29", "2024-02-29 12:00:00Z", "2024-02-29T24:00:00Z", "2024-02-29T12:60:00Z", "2024-02-29T12:00:60Z", "2024-02-29T12:00:00+25:00", "2024-02-29T12:00:00Zjunk", "not-a-date", "2024-02-29T12:00:00."];
+    let i = 0;
+    while i < bad.length() {
+        let threw = false;
+        try {
+            let d = Date.parse(bad[i]);
+            println!(d.getTime());
+        } catch (e) {
+            threw = true;
+        }
+        assert(threw, "malformed input rejected: " + bad[i]);
+        i = i + 1;
+    }
+}
+
+test fn weekdaySequence() {
+    let thursday = Date.fromEpochMillis(0);
+    assert(thursday.getUTCDay() == 4, "Thursday");
+    assert(Date.fromEpochMillis(86400000).getUTCDay() == 5, "Friday");
+    assert(Date.fromEpochMillis(172800000).getUTCDay() == 6, "Saturday");
+    assert(Date.fromEpochMillis(259200000).getUTCDay() == 0, "Sunday");
+    assert(Date.fromEpochMillis(0 - 86400000).getUTCDay() == 3, "Wednesday before epoch");
+}
+
+test fn nowIsSane() {
+    let before = Date.now().getTime();
+    let after = Date.now().getTime();
+    assert(before >= 0, "wall clock is at or after the epoch on hosted targets");
+    assert(after >= before, "wall clock does not move backward between two reads");
+}
+
+test fn virtualClockAdvance() {
+    let c = Clock.virtual(0);
+    c.advance(new Duration(2000000));
+    assert(c.now().toMillis() == 2, "advance by Duration ticks nanoseconds");
+    c.tick(1000000);
+    assert(c.now().toMillis() == 3, "tick still works beside advance");
+}
+
+test fn sleepResolves() {
+    let r = sleep(new Duration(1000000)).wait();
+    assert(r.isOk(), "one millisecond sleep fulfills");
+    let z = sleep(new Duration(0)).wait();
+    assert(z.isOk(), "zero sleep fulfills at once");
+}
