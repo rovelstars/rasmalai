@@ -305,6 +305,10 @@ pub fn fingerprint_hex(parts: &[&[u8]]) -> String {
 }
 
 pub const CACHE_KEY_FORMAT: u32 = 2;
+// Bump by hand whenever lowering or LIR-emission logic changes what a lowered
+// module contains for the same inputs. Old entries simply never hit again
+// because their key differs; no migration is needed.
+pub const LOWERED_MODULE_CACHE_LOGIC_VERSION: u32 = 1;
 
 pub fn scheduling_free_fingerprint(fingerprint: &str) -> String {
     let mut out = String::with_capacity(fingerprint.len());
@@ -651,8 +655,33 @@ pub fn toolchain_parts(
     runtime_hash: &str,
     llvm_version: &str,
 ) -> Vec<Vec<u8>> {
+    toolchain_parts_with_logic_version(
+        release,
+        opt_level,
+        target_triple,
+        host_triple,
+        debug,
+        rnx_version,
+        runtime_hash,
+        llvm_version,
+        LOWERED_MODULE_CACHE_LOGIC_VERSION,
+    )
+}
+
+fn toolchain_parts_with_logic_version(
+    release: bool,
+    opt_level: u8,
+    target_triple: Option<&str>,
+    host_triple: &str,
+    debug: bool,
+    rnx_version: &str,
+    runtime_hash: &str,
+    llvm_version: &str,
+    lowered_module_cache_logic_version: u32,
+) -> Vec<Vec<u8>> {
     vec![
         format!("rnx-cache-key-v{CACHE_KEY_FORMAT}").into_bytes(),
+        format!("lowered-module-logic-v{lowered_module_cache_logic_version}").into_bytes(),
         format!(
             "release={release} opt={opt_level} debug={debug} target={}",
             target_triple.unwrap_or(host_triple)
@@ -2246,6 +2275,60 @@ mod tests {
             toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22")
         );
         assert_eq!(base.last().cloned().unwrap_or_default(), stdlib_sources_digest());
+    }
+
+    #[test]
+    fn lowered_module_logic_version_changes_cache_key() {
+        let (_guard, _dir) = crate::fetch::testkit::isolate_cache("logicver");
+        let current = toolchain_parts_with_logic_version(
+            false,
+            1,
+            None,
+            "x86_64-unknown-linux-gnu",
+            false,
+            "0.1.0",
+            "rt",
+            "llvm23",
+            LOWERED_MODULE_CACHE_LOGIC_VERSION,
+        );
+        let bumped = toolchain_parts_with_logic_version(
+            false,
+            1,
+            None,
+            "x86_64-unknown-linux-gnu",
+            false,
+            "0.1.0",
+            "rt",
+            "llvm23",
+            LOWERED_MODULE_CACHE_LOGIC_VERSION + 1,
+        );
+        assert_eq!(
+            current,
+            toolchain_parts_with_logic_version(
+                false,
+                1,
+                None,
+                "x86_64-unknown-linux-gnu",
+                false,
+                "0.1.0",
+                "rt",
+                "llvm23",
+                LOWERED_MODULE_CACHE_LOGIC_VERSION,
+            )
+        );
+        assert_eq!(
+            current,
+            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23")
+        );
+        assert_ne!(current, bumped);
+        let key = |parts: &[Vec<u8>]| {
+            fingerprint_hex(&parts.iter().map(|p| p.as_slice()).collect::<Vec<&[u8]>>())
+        };
+        assert_ne!(key(&current), key(&bumped));
+        assert!(current.iter().any(|part| {
+            part == format!("lowered-module-logic-v{LOWERED_MODULE_CACHE_LOGIC_VERSION}")
+                .as_bytes()
+        }));
     }
 
     #[test]
