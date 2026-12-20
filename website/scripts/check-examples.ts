@@ -9,6 +9,7 @@ type Marker =
 	| { kind: 'run' }
 	| { kind: 'config' }
 	| { kind: 'expect-error'; code: string }
+	| { kind: 'expect-warning'; code: string }
 	| { kind: 'expect-runtime-error' }
 	| { kind: 'fragment'; reason: string }
 	| { kind: 'config-fragment'; reason: string }
@@ -58,6 +59,11 @@ function parseMarker(text: string): Marker {
 		const code = trimmed.split(/\s+/)[1];
 		if (!code) throw new Error(`expect-error marker needs an error code: ${text}`);
 		return { kind: 'expect-error', code };
+	}
+	if (trimmed.startsWith('expect-warning')) {
+		const code = trimmed.split(/\s+/)[1];
+		if (!code) throw new Error(`expect-warning marker needs a warning code: ${text}`);
+		return { kind: 'expect-warning', code };
 	}
 	if (trimmed.startsWith('fragment')) return { kind: 'fragment', reason: trimmed.slice('fragment'.length).trim() };
 	if (trimmed.startsWith('config-fragment'))
@@ -506,6 +512,15 @@ function runExample(example: Example, bin: string, tempRoot: string, cacheHome: 
 		const ok = result.status !== 0 && pattern.test(result.output);
 		return { example, ok, output: result.output };
 	}
+	if (example.marker.kind === 'expect-warning') {
+		const source = runnableSnippet(example.code);
+		writeFileSync(join(dir, 'main.rnx'), source);
+		// `rnx run` suppresses entry-file warnings; `rnx check` reports them.
+		const result = runRnx(bin, ['check', 'main.rnx'], dir, cacheHome);
+		const pattern = new RegExp(`warning\\[${example.marker.code}\\]`);
+		const ok = result.status === 0 && pattern.test(result.output) && !/error\[E\d+\]/.test(result.output);
+		return { example, ok, output: result.output };
+	}
 	if (example.marker.kind === 'expect-runtime-error') {
 		const source = runnableSnippet(example.code);
 		writeFileSync(join(dir, 'main.rnx'), source);
@@ -606,8 +621,12 @@ if (bin) {
 		if (example.marker.kind === 'expect-error') {
 			const pattern = new RegExp(`error\\[${example.marker.code}\\]`);
 			results[index] = { example, ok: pattern.test(output), output };
+		} else if (example.marker.kind === 'expect-warning') {
+			const pattern = new RegExp(`warning\\[${example.marker.code}\\]`);
+			results[index] = { example, ok: pattern.test(output) && !/error\[E\d+\]/.test(output), output };
 		} else {
-			results[index] = { example, ok: output.trim() === '', output };
+			// Warnings alone do not fail a run example (native mode agrees).
+			results[index] = { example, ok: !/error\[E\d+\]/.test(output), output };
 		}
 	}
 }
