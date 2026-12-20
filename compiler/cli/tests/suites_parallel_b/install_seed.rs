@@ -421,7 +421,8 @@ fn cached_bytes(cache: &std::path::Path) -> Vec<Vec<u8>> {
 
 #[test]
 fn fresh_install_seed_is_byte_identical() {
-    let (_dir, _root, cache, tops) = seed_fresh_cache("identical");
+    let (_dir, _root, cache, _tops) = seed_fresh_cache("identical");
+    let tops = frontend::stdlib_seed::std_seed_tops();
     let pin_path = cache.join("std-pin.json");
     let pin = std::fs::read(&pin_path).unwrap_or_else(|_| panic!("seed writes {}", pin_path.display()));
     let pin_text = String::from_utf8_lossy(&pin).into_owned();

@@ -50,6 +50,7 @@ pub fn std_package_names() -> Vec<String> {
 // on demand instead of being downloaded and precompiled by every
 // `rnx download`.
 pub(crate) const STD_SEED_TOPS: &[&str] = &[
+    "alloc",
     "async",
     "bytes",
     "collections",
@@ -73,7 +74,7 @@ pub(crate) const STD_SEED_TOPS: &[&str] = &[
     "time",
 ];
 
-pub(crate) fn std_seed_tops() -> Vec<String> {
+pub fn std_seed_tops() -> Vec<String> {
     STD_SEED_TOPS.iter().map(|s| s.to_string()).collect()
 }
 
