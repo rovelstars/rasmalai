@@ -3,7 +3,6 @@
 //!
 //! `Asm` is a catalog stub: the methods listed on the class are
 //! compiler builtins, so the class has no members here.
-
 /** CPU wait, yield, counter, and ordering helpers. Catalog stub:
  * every method is compiler-lowered to the target instruction, so
  * the class has no members here.

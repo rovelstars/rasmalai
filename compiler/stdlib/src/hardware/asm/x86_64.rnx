@@ -2,7 +2,6 @@
 //!
 //! This module is x86_64 only. Importing it on another architecture
 //! fails instead of silently mapping the names onto different lines.
-
 /** PC/AT IRQ lines, in line order. The variant index is the IRQ
  * number: `Timer0` is IRQ 0 and `AtaSecondary` is IRQ 15. The CPU
  * vector for a line is `32 + index`, which is what an `Irq` variant

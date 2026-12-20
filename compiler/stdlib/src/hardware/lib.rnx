@@ -19,7 +19,6 @@
 //!     return 0;
 //! }
 //! ```
-
 /** Interrupt handler registration and control. Catalog stub: every
  * method is compiler-lowered to the target runtime floor, so the class
  * has no members here.

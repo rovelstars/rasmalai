@@ -3,7 +3,6 @@
 //! This module is AArch64 only. Importing it on another architecture
 //! fails instead of silently mapping the names onto different
 //! registers.
-
 /** System registers reachable through `SysRegs`, in the order the
  * target runtime floor assigns them. The variant index is the
  * register number the floor reads and writes, so the order here is
