@@ -430,14 +430,23 @@ fn start_discovery(
     query_socket
         .set_read_timeout(Some(Duration::from_millis(50)))
         .ok();
-    let listen_socket =
-        mesh_disc::bind_discovery(SocketAddr::from(([0, 0, 0, 0], cli::mesh_proto::DISCOVERY_PORT)))
-            .ok()
-            .map(|s| {
-                s.set_broadcast(true).ok();
-                s.set_read_timeout(Some(Duration::from_millis(50))).ok();
-                s
-            });
+    // Directed mode (explicit peers): query-only on the ephemeral socket.
+    // Binding the shared discovery port would also admit ambient beacons
+    // from unrelated nodes (and parallel test daemons) into this build.
+    let listen_socket = if peers.is_empty() {
+        mesh_disc::bind_discovery(SocketAddr::from((
+            [0, 0, 0, 0],
+            cli::mesh_proto::DISCOVERY_PORT,
+        )))
+        .ok()
+        .map(|s| {
+            s.set_broadcast(true).ok();
+            s.set_read_timeout(Some(Duration::from_millis(50))).ok();
+            s
+        })
+    } else {
+        None
+    };
     let thread_cache = cache.clone();
     let thread_stop = stop.clone();
     let handle = std::thread::spawn(move || {
@@ -467,8 +476,9 @@ fn start_discovery(
                 mesh_disc::send_probe_query(&query_socket, &peers, &mesh_disc::probe_nonce());
                 last_directed = now;
             }
-            if now.duration_since(last_broadcast)
-                >= Duration::from_millis(BROADCAST_QUERY_INTERVAL_MS)
+            if peers.is_empty()
+                && now.duration_since(last_broadcast)
+                    >= Duration::from_millis(BROADCAST_QUERY_INTERVAL_MS)
             {
                 let socket = listen_socket.as_ref().unwrap_or(&query_socket);
                 mesh_disc::send_probe_query(socket, &[broadcast_target()], &mesh_disc::probe_nonce());
