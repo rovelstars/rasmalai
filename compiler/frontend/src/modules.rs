@@ -3868,7 +3868,9 @@ fn virtual_package_ctx(file: &Path) -> Result<Option<(PathBuf, Arc<ProjectConfig
     else {
         return Ok(None);
     };
-    let Some(dir) = crate::fetch::local_override_dir(&pkg, &anchor) else {
+    let Some(dir) = crate::fetch::local_override_dir(&pkg, &anchor)
+        .or_else(|| crate::stdvfs::seeded_std_package_dir(&pkg))
+    else {
         return Ok(None);
     };
     Ok(ProjectConfig::load_from_dir(&dir)?.map(|cfg| (dir, cfg)))
@@ -5527,7 +5529,8 @@ fn build_dep_product(
     let mut real_paths: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for target in &files {
         if is_virtual(target) {
-            let Some(real) = std_overlay_lookup(target) else {
+            let Some(real) = std_overlay_lookup(target).or_else(|| virtual_source_path(target))
+            else {
                 return;
             };
             real_paths.insert(target.clone(), real);
@@ -7968,13 +7971,19 @@ mod tests {
     }
 
     fn start_std_install_server() -> StdInstallServer {
+        start_std_install_server_broken(None)
+    }
+
+    fn start_std_install_server_broken(broken_top: Option<&str>) -> StdInstallServer {
         use std::io::{Read, Write};
         let pin = env!("CARGO_PKG_VERSION");
         let mut balls: BTreeMap<(String, String), (String, Vec<(String, Vec<u8>)>, String)> =
             BTreeMap::new();
         for full in crate::stdlib_seed::std_package_names() {
             let top = full.strip_prefix("@std/").unwrap_or(&full);
-            let main = if full == PRELUDE_SPEC {
+            let main = if Some(top) == broken_top {
+                "import { missing } from \"./src/missing\";\nexport fn hello(): Int { return missing(); }\n".to_string()
+            } else if full == PRELUDE_SPEC {
                 testkit::minimal_prelude_source().to_string()
             } else if top == "time" {
                 "export fn tick(): Int { return 1; }\nexport fn hello(): Int { return 1; }\n".to_string()
@@ -8220,6 +8229,38 @@ mod tests {
             crate::stdlib_seed::std_package_names().len() as u64,
             "a seeded store serves the offline build from verified cached bytes"
         );
+        assert!(!crate::products::product_files().is_empty());
+        assert!(!crate::products::std_scaffold_dir().exists());
+    }
+
+    #[test]
+    fn precompile_std_isolates_a_broken_package() {
+        let _serial = DEP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, _dir) = testkit::isolate_cache("stdbrokenpre");
+        crate::depcache::reset_stats();
+        crate::products::reset_stats();
+        crate::stdvfs::clear();
+        let server = start_std_install_server_broken(Some("app"));
+        let _reg = EnvVarGuard::set("RNX_REGISTRY", &server.base);
+        let seed = seed_from_env();
+        assert!(!seed.packages.is_empty());
+        drop(_reg);
+        let _dead = EnvVarGuard::set("RNX_REGISTRY", "http://127.0.0.1:9");
+        let pre = crate::products::precompile_std().expect("one broken package must not fail the rest");
+        let tops = crate::stdlib_seed::std_package_names().len();
+        assert_eq!(pre.entries, tops - 1, "every healthy top still precompiles");
+        assert_eq!(pre.failures.len(), 1, "{:?}", pre.failures);
+        assert!(
+            pre.failures[0].contains("`@std/app`"),
+            "failure must name the broken package: {}",
+            pre.failures[0]
+        );
+        assert!(
+            pre.failures[0].contains("cannot resolve module `./src/missing`"),
+            "failure must carry the build error: {}",
+            pre.failures[0]
+        );
+        assert!(pre.populated > 0);
         assert!(!crate::products::product_files().is_empty());
         assert!(!crate::products::std_scaffold_dir().exists());
     }

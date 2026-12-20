@@ -247,6 +247,11 @@ fn read_module_file(path: &Path) -> Option<String> {
 }
 
 fn find_scanned_project_std_source(pkg: &str, sub: Option<&str>) -> Option<String> {
+    let dir = scanned_project_std_dir(pkg)?;
+    read_tree_module(&dir, sub)
+}
+
+fn scanned_project_std_dir(pkg: &str) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     let anchor = crate::fetch::cache_anchor(&cwd);
     let root = crate::fetch::project_registry_root(&anchor);
@@ -282,11 +287,15 @@ fn find_scanned_project_std_source(pkg: &str, sub: Option<&str>) -> Option<Strin
             }
         }
     }
-    let (_, dir) = best?;
-    read_tree_module(&dir, sub)
+    best.map(|(_, dir)| dir)
 }
 
 fn find_scanned_std_source(pkg: &str, sub: Option<&str>) -> Option<String> {
+    let dir = scanned_store_std_dir(pkg)?;
+    read_tree_module(&dir, sub)
+}
+
+fn scanned_store_std_dir(pkg: &str) -> Option<PathBuf> {
     let mut best: Option<(SemKey, PathBuf)> = None;
     for have in crate::fetch::store_have().iter() {
         if have.full != pkg {
@@ -303,8 +312,36 @@ fn find_scanned_std_source(pkg: &str, sub: Option<&str>) -> Option<String> {
             best = Some((next, dir));
         }
     }
-    let (_, dir) = best?;
-    read_tree_module(&dir, sub)
+    best.map(|(_, dir)| dir)
+}
+
+// Directory form of the seeded-store lookup in `cached_std_source_result`,
+// in the same order: project pin, global pin, scanned project registry,
+// scanned global store. Relative imports inside a virtual std package
+// resolve through this when no vendor/checkout override exists.
+pub fn seeded_std_package_dir(pkg: &str) -> Option<PathBuf> {
+    if let Some(dir) = project_seeded_std_dir(pkg) {
+        return Some(dir);
+    }
+    if let Some(pin) = crate::stdlib_seed::read_std_pin()
+        && let Some(version) = pin.packages.get(pkg)
+        && let Some(dir) = crate::fetch::find_cached_package_dir(&pin.registry, pkg, version)
+    {
+        return Some(dir);
+    }
+    scanned_project_std_dir(pkg).or_else(|| scanned_store_std_dir(pkg))
+}
+
+fn project_seeded_std_dir(pkg: &str) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let anchor = crate::fetch::cache_anchor(&cwd);
+    let pin = crate::stdlib_seed::read_project_pin(&anchor)?;
+    let version = pin.packages.get(pkg)?;
+    let dir = crate::fetch::project_package_dir(&anchor, &pin.registry, pkg, version);
+    if crate::fetch::cached_integrity(&dir).is_none() {
+        return None;
+    }
+    Some(dir)
 }
 
 type SemKey = (u64, u64, u64, String);

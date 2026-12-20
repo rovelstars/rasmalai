@@ -258,6 +258,23 @@ fn run_stdlib_seed(
     }
 }
 
+fn report_std_precompile(pre: &frontend::products::PrecompileReport) {
+    if pre.entries > 0 {
+        println!(
+            "Precompiled {} standard library product{} across {} project{}.",
+            pre.populated,
+            plural(pre.populated),
+            pre.projects,
+            plural(pre.projects as u64)
+        );
+    }
+    for failure in &pre.failures {
+        println!(
+            "warning: standard library precompile skipped for {failure}; the first build will populate its product."
+        );
+    }
+}
+
 pub(super) fn finish_global_seed(report: &frontend::stdlib_seed::StdSeedReport) {
     let theme = diagnostics::theme::AuraTheme::active();
     println!(
@@ -287,17 +304,7 @@ pub(super) fn finish_global_seed(report: &frontend::stdlib_seed::StdSeedReport) 
         }
     }
     match frontend::products::precompile_std() {
-        Ok(pre) => {
-            if pre.entries > 0 {
-                println!(
-                    "Precompiled {} standard library product{} across {} project{}.",
-                    pre.populated,
-                    plural(pre.populated),
-                    pre.projects,
-                    plural(pre.projects as u64)
-                );
-            }
-        }
+        Ok(pre) => report_std_precompile(&pre),
         Err(reason) => {
             println!(
                 "warning: standard library precompile skipped ({reason}); the first build will populate products."
@@ -379,17 +386,7 @@ pub(super) fn repair_stdlib(registry: Option<String>, quiet: bool) {
                 );
             }
             match frontend::products::precompile_std() {
-                Ok(pre) => {
-                    if pre.entries > 0 {
-                        println!(
-                            "Precompiled {} standard library product{} across {} project{}.",
-                            pre.populated,
-                            plural(pre.populated),
-                            pre.projects,
-                            plural(pre.projects as u64)
-                        );
-                    }
-                }
+                Ok(pre) => report_std_precompile(&pre),
                 Err(reason) => {
                     println!(
                         "warning: standard library precompile skipped ({reason}); the first build will populate products."

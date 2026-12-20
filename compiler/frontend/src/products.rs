@@ -478,10 +478,11 @@ pub struct PrecompileReport {
     pub projects: usize,
     pub entries: usize,
     pub populated: u64,
+    pub failures: Vec<String>,
 }
 
 pub fn empty_precompile_report() -> PrecompileReport {
-    PrecompileReport { projects: 0, entries: 0, populated: 0 }
+    PrecompileReport { projects: 0, entries: 0, populated: 0, failures: Vec::new() }
 }
 
 pub const STD_PRECOMPILE_PROJECT: &str = "std-precompile";
@@ -529,6 +530,10 @@ fn scrub_scratch_edges<'a>(product: &'a DepProduct, scratch: &Path) -> Cow<'a, D
     Cow::Owned(DepProduct { edges, ..product.clone() })
 }
 
+fn std_scaffold_entry_for(top: &str) -> String {
+    format!("import \"@std/{top}\";\nfn Main(): Int {{ return 0; }}\n")
+}
+
 fn std_scaffold_entry() -> String {
     let mut out = String::new();
     for top in crate::stdlib_seed::std_top_modules() {
@@ -538,10 +543,41 @@ fn std_scaffold_entry() -> String {
     out
 }
 
-pub fn write_std_scaffold(root: &Path) -> Result<(), String> {
-    let manifest = format!(
-        "export default {{\n    project: {{\n        name: \"{STD_PRECOMPILE_PROJECT}\",\n        version: \"{STD_PRECOMPILE_VERSION}\"\n    }}\n}}\n"
+fn label_std_failure(failure: &str, root: &Path, top: &str) -> String {
+    let entry = root.join("src").join("main.rnx");
+    let labeled = failure.replace(
+        &format!("entry `{}`", entry.display()),
+        &format!("`@std/{top}`"),
     );
+    let root_text = root.to_string_lossy().into_owned();
+    labeled.replace(root_text.as_str(), "<std-precompile>")
+}
+
+pub fn write_std_scaffold(root: &Path) -> Result<(), String> {
+    let mut manifest = format!(
+        "export default {{\n    project: {{\n        name: \"{STD_PRECOMPILE_PROJECT}\",\n        version: \"{STD_PRECOMPILE_VERSION}\"\n    }}"
+    );
+    // Declared deps route @std resolution through the registry path, which
+    // records the source overlay dep-product building needs. Ambient imports
+    // take the embedded shortcut, record no overlay, and mirror nothing.
+    if let Some(pin) = crate::stdlib_seed::read_std_pin()
+        && !pin.packages.is_empty()
+    {
+        manifest.push_str(",\n    dependencies: {\n");
+        let mut items = pin.packages.iter().peekable();
+        while let Some((pkg, version)) = items.next() {
+            manifest.push_str(&format!(
+                "        \"{}\": {{ version: \"{}\" }}",
+                crate::fetch::json_escape(pkg),
+                crate::fetch::json_escape(version)
+            ));
+            if items.peek().is_some() {
+                manifest.push_str(",\n");
+            }
+        }
+        manifest.push_str("\n    }");
+    }
+    manifest.push_str("\n}\n");
     let entry = root.join("src").join("main.rnx");
     if let Some(parent) = entry.parent()
         && std::fs::create_dir_all(parent).is_err()
@@ -578,9 +614,54 @@ pub fn precompile_std() -> Result<PrecompileReport, String> {
         return Err(e);
     }
     let report = precompile_scope(&root);
+    let result = if report.entries > 0 {
+        Ok(report)
+    } else {
+        precompile_std_per_top(&root, report)
+    };
     let _ = std::fs::remove_dir_all(&root);
+    result
+}
+
+fn precompile_std_per_top(
+    root: &Path,
+    combined: PrecompileReport,
+) -> Result<PrecompileReport, String> {
+    let mut report = PrecompileReport {
+        projects: combined.projects,
+        entries: 0,
+        populated: 0,
+        failures: Vec::new(),
+    };
+    let entry = root.join("src").join("main.rnx");
+    for top in crate::stdlib_seed::std_top_modules() {
+        if std::fs::write(&entry, std_scaffold_entry_for(&top)).is_err() {
+            report
+                .failures
+                .push(format!("`@std/{top}`: cannot write scaffold entry"));
+            continue;
+        }
+        let one = precompile_scope(root);
+        report.entries += one.entries;
+        report.populated += one.populated;
+        for failure in &one.failures {
+            report.failures.push(label_std_failure(failure, root, &top));
+        }
+    }
     if report.entries == 0 {
-        return Err("stdlib entry failed to build against the seeded cache".to_string());
+        let detail = report
+            .failures
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "scaffold entry produced no products".to_string());
+        let extra = report.failures.len().saturating_sub(1);
+        return Err(if extra > 0 {
+            format!(
+                "stdlib scaffold entry failed to build against the seeded cache: {detail} (+{extra} more)"
+            )
+        } else {
+            format!("stdlib scaffold entry failed to build against the seeded cache: {detail}")
+        });
     }
     Ok(report)
 }
@@ -613,6 +694,7 @@ pub fn precompile_scope(scope_root: &Path) -> PrecompileReport {
         projects: 0,
         entries: 0,
         populated: 0,
+        failures: Vec::new(),
     };
     if !crate::depcache::dep_cache_enabled() {
         return report;
@@ -647,10 +729,16 @@ pub fn precompile_scope(scope_root: &Path) -> PrecompileReport {
         report.projects += 1;
         let entry = cfg.main_path(root);
         if !entry.is_file() {
+            report
+                .failures
+                .push(format!("entry `{}` not found", entry.display()));
             continue;
         }
-        if crate::modules::ModuleGraph::build(&entry).is_ok() {
-            report.entries += 1;
+        match crate::modules::ModuleGraph::build(&entry) {
+            Ok(_) => report.entries += 1,
+            Err(diag) => report
+                .failures
+                .push(format!("entry `{}`: {diag}", entry.display())),
         }
     }
     report.populated = PROD_POPULATED
@@ -1097,5 +1185,36 @@ mod tests {
             !std_scaffold_dir().exists(),
             "the scratch workspace must be removed on both paths"
         );
+    }
+
+    #[test]
+    fn per_top_failure_names_the_package_not_the_scratch_path() {
+        let root = Path::new("/tmp/rnx-std-precompile-42");
+        let entry = root.join("src").join("main.rnx");
+        let failure = format!(
+            "entry `{}`: error[E108]: cannot resolve module `./src/host/clipboard`",
+            entry.display()
+        );
+        let labeled = label_std_failure(&failure, root, "app");
+        assert_eq!(
+            labeled,
+            "`@std/app`: error[E108]: cannot resolve module `./src/host/clipboard`"
+        );
+        assert!(!labeled.contains("rnx-std-precompile-42"));
+    }
+
+    #[test]
+    fn single_top_scaffold_imports_only_that_top() {
+        assert_eq!(
+            std_scaffold_entry_for("time"),
+            "import \"@std/time\";\nfn Main(): Int { return 0; }\n"
+        );
+        let combined = std_scaffold_entry();
+        for top in crate::stdlib_seed::std_top_modules() {
+            assert!(
+                combined.contains(&format!("import \"@std/{top}\";")),
+                "combined scaffold must import @std/{top}"
+            );
+        }
     }
 }
