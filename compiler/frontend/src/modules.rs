@@ -5335,6 +5335,25 @@ fn read_product_current(
     Some((crate::depcache::hex_bytes(&hasher.finalize()), out))
 }
 
+fn dep_current_root(
+    product: &crate::depcache::DepProduct,
+    entry_root: &Path,
+    entry_cfg: &ProjectConfig,
+) -> Option<PathBuf> {
+    use crate::depcache::*;
+    if product.kind == KIND_STD {
+        let anchor = crate::fetch::cache_anchor(entry_root);
+        let dir = crate::fetch::local_override_dir(&product.pkg, &anchor)
+            .or_else(|| crate::stdvfs::seeded_std_package_dir(&product.pkg))?;
+        return std::fs::canonicalize(&dir).ok().or(Some(dir));
+    }
+    if product.kind == KIND_PATH || product.kind == KIND_WORKSPACE {
+        return dep_expected_root(&product.kind, &product.pkg, entry_root, entry_cfg, "");
+    }
+    let version_key = dep_version_key(&product.kind, &product.pkg, entry_root, entry_cfg, None)?;
+    dep_expected_root(&product.kind, &product.pkg, entry_root, entry_cfg, &version_key)
+}
+
 fn validate_dep_product(
     product: &crate::depcache::DepProduct,
     entry_root: &Path,
@@ -5355,7 +5374,23 @@ fn validate_dep_product(
     if product.spec != expected_spec {
         return false;
     }
-    let root_path = PathBuf::from(&product.root);
+    let stored_product = product;
+    let stored_root = PathBuf::from(&product.root);
+    let Some(current_root) = dep_current_root(product, entry_root, entry_cfg) else {
+        return false;
+    };
+    let stored_canon =
+        std::fs::canonicalize(&stored_root).unwrap_or_else(|_| stored_root.clone());
+    let mut rebased_owned: Option<crate::depcache::DepProduct> = None;
+    let product: &crate::depcache::DepProduct = if current_root != stored_canon {
+        let mut p = product.clone();
+        p.rebase_onto(&current_root);
+        rebased_owned = Some(p);
+        rebased_owned.as_ref().expect("just set")
+    } else {
+        product
+    };
+    let root_path = current_root;
     let dep_cfg_raw = match std::fs::read(root_path.join(crate::project::MANIFEST_FILE)) {
         Ok(b) => b,
         Err(_) => return false,
@@ -5423,8 +5458,38 @@ fn validate_dep_product(
     if expected_dep_set != product.dep_set {
         return false;
     }
-    let Some((digest, mut current)) = read_product_current(&product.files) else {
-        return false;
+    let (digest, mut current) = if rebased_owned.is_some() {
+        let mut entries: Vec<(String, Vec<u8>)> =
+            Vec::with_capacity(stored_product.files.len());
+        for f in &stored_product.files {
+            let disk = crate::depcache::rebase_path_under(
+                Path::new(&f.path),
+                &stored_root,
+                &root_path,
+            );
+            let bytes = if is_virtual(&disk) {
+                let rest = std_submodule(&disk);
+                match crate::stdvfs::std_source_result(&rest) {
+                    Ok(Some(src)) => src.into_bytes(),
+                    _ => return false,
+                }
+            } else {
+                match std::fs::read(&disk) {
+                    Ok(b) => b,
+                    Err(_) => return false,
+                }
+            };
+            entries.push((f.path.clone(), bytes));
+        }
+        let Some((_, current)) = read_product_current(&product.files) else {
+            return false;
+        };
+        (crate::depcache::content_digest_hex(&entries), current)
+    } else {
+        let Some(pair) = read_product_current(&product.files) else {
+            return false;
+        };
+        pair
     };
     if digest != product.content {
         return false;
@@ -8117,7 +8182,7 @@ mod tests {
                 panic!("seed failed: {e}");
             }
         };
-        assert_eq!(seed.packages.len(), crate::stdlib_seed::std_package_names().len());
+        assert_eq!(seed.packages.len(), crate::stdlib_seed::std_seed_tops().len());
         let root = std_install_app("cold");
         let entry = root.join("src").join("main.rnx");
         let first = merged_debug(&entry);
@@ -8137,7 +8202,7 @@ mod tests {
         let server = start_std_install_server();
         let _reg = EnvVarGuard::set("RNX_REGISTRY", &server.base);
         let seed = seed_from_env();
-        assert_eq!(seed.packages.len(), crate::stdlib_seed::std_package_names().len());
+        assert_eq!(seed.packages.len(), crate::stdlib_seed::std_seed_tops().len());
         assert!(crate::products::product_files().is_empty());
         let start = std::time::Instant::now();
         let pre = crate::products::precompile_std().expect("standalone std precompile");

@@ -120,6 +120,52 @@ fn same_sources_at_a_different_path_hit_the_shared_cache() {
     assert!(!changed_err.contains("lir_cache_hit"), "{changed_err}");
 }
 
+const DIV_ZERO: &str = "fn Main(): Int {\n    let z: Int = 0;\n    return 10 / z;\n}\n";
+
+#[test]
+fn cross_checkout_hit_rebases_diagnostic_paths() {
+    let first_dir = crate::scratch::dir("run-lir-rebase-a");
+    let first_src = first_dir.join("main.rnx");
+    std::fs::write(&first_src, DIV_ZERO).unwrap();
+
+    let (first, first_err) = run_timed(&first_src);
+    assert_eq!(first.status.code(), Some(1), "{first_err}");
+    assert!(first_err.contains("lir_cache_miss"), "{first_err}");
+    assert!(
+        first_err.contains(&first_src.to_string_lossy().into_owned()),
+        "first run diagnostic did not name its own checkout:\n{first_err}"
+    );
+
+    let second_dir = crate::scratch::dir("run-lir-rebase-b");
+    let second_src = second_dir.join("main.rnx");
+    std::fs::write(&second_src, DIV_ZERO).unwrap();
+    copy_tree(
+        &first_dir.join(".rnx-cache").join("run-lir"),
+        &second_dir.join(".rnx-cache").join("run-lir"),
+    );
+
+    let (second, second_err) = run_timed_scheduling(&second_src, "1", "64MB");
+    assert_eq!(second.status.code(), Some(1), "{second_err}");
+    assert!(
+        second_err.contains("note: lir_cache_hit = 1"),
+        "cross-checkout run did not hit the shared cache:\n{second_err}"
+    );
+    let second_text = second_src.to_string_lossy().into_owned();
+    let first_text = first_src.to_string_lossy().into_owned();
+    assert!(
+        !second_err.contains(&first_text),
+        "diagnostic still points at the first checkout:\n{second_err}"
+    );
+    let frame = second_err
+        .lines()
+        .find(|line| line.contains("#0"))
+        .unwrap_or_else(|| panic!("no stack frame in:\n{second_err}"));
+    assert!(
+        frame.contains(&second_text),
+        "stack frame was not rebased to the second checkout: {frame}"
+    );
+}
+
 #[test]
 fn stale_source_recomputes_and_corrupt_entry_falls_back() {
     let dir = crate::scratch::dir("run-lir-stale");

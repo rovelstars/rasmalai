@@ -1206,7 +1206,7 @@ mod run_lir_cache {
     use std::sync::Arc;
 
     const MAGIC: &[u8; 8] = b"RNXLIR01";
-    const FORMAT_VERSION: u32 = 6;
+    const FORMAT_VERSION: u32 = 7;
     const MAX_ENTRIES: usize = 1 << 20;
     const MAX_BLOB: usize = 256 << 20;
     const MAX_TYPE_DEPTH: usize = 64;
@@ -1214,6 +1214,7 @@ mod run_lir_cache {
     pub struct Ctx {
         pub key: String,
         pub file: PathBuf,
+        pub root: PathBuf,
     }
 
     pub struct Cached {
@@ -1223,6 +1224,7 @@ mod run_lir_cache {
         pub fn_lines: BTreeMap<Arc<str>, frontend::modules::FnLine>,
         pub source_paths: Vec<PathBuf>,
         pub root: PathBuf,
+        pub project_root: PathBuf,
     }
 
     pub fn enabled() -> bool {
@@ -1348,17 +1350,54 @@ mod run_lir_cache {
         let file = frontend::cache::project_cache_dir(&root)
             .join("run-lir")
             .join(format!("{key}.bin"));
-        Some(Ctx { key, file })
+        let rebase_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        Some(Ctx { key, file, root: rebase_root })
     }
 
     pub fn load(ctx: &Ctx, jobs: usize) -> Option<Cached> {
         let data = std::fs::read(&ctx.file).ok()?;
-        let cached = decode_bundle(&data, &ctx.key)?;
+        let mut cached = decode_bundle(&data, &ctx.key)?;
+        rebase(&mut cached, &ctx.root);
         if lir::verify::verify_parallel(&cached.module, jobs).is_empty() {
             Some(cached)
         } else {
             None
         }
+    }
+
+    fn rebase(cached: &mut Cached, current_root: &Path) {
+        let stored_root = cached.project_root.clone();
+        if stored_root.as_os_str().is_empty() {
+            return;
+        }
+        let rebased = |p: &Path| {
+            frontend::depcache::rebase_path_under(p, &stored_root, current_root)
+        };
+        for d in &mut cached.warnings {
+            if let Some(file) = &d.file {
+                d.file = Some(rebased(file));
+            }
+        }
+        for file in cached.decl_files.values_mut() {
+            *file = rebased(file);
+        }
+        for p in &mut cached.source_paths {
+            *p = rebased(p);
+        }
+        cached.root = rebased(&cached.root);
+    }
+
+    fn project_root_for(entry: &Path) -> PathBuf {
+        let dir = if entry.is_dir() {
+            entry.to_path_buf()
+        } else {
+            entry
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        frontend::project::find_project_root(&dir).unwrap_or(dir)
     }
 
     pub fn store(
@@ -3319,6 +3358,7 @@ mod run_lir_cache {
             put_str(&mut payload, &p.to_string_lossy());
         }
         put_str(&mut payload, &root.to_string_lossy());
+        put_str(&mut payload, &project_root_for(root).to_string_lossy());
         let mut out = Vec::with_capacity(payload.len() + 64);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -3396,6 +3436,7 @@ mod run_lir_cache {
             source_paths.push(PathBuf::from(c.strv()?));
         }
         let root = PathBuf::from(c.strv()?);
+        let project_root = PathBuf::from(c.strv()?);
         if c.pos != body.len() {
             return None;
         }
@@ -3406,6 +3447,7 @@ mod run_lir_cache {
             fn_lines,
             source_paths,
             root,
+            project_root,
         })
     }
 
@@ -3689,6 +3731,7 @@ mod run_lir_cache {
             let ok = decode_bundle(&bytes, "key-a").expect("decode bundle");
             assert_eq!(ok.warnings, warnings);
             assert_eq!(ok.decl_files, decl_files);
+            assert_eq!(ok.project_root, project_root_for(Path::new(".")));
             assert_eq!(lir::codegen_hash::module_salt(&ok.module), lir::codegen_hash::module_salt(&m));
             assert!(decode_bundle(&bytes, "key-b").is_none());
             assert!(decode_bundle(&[], "key-a").is_none());
@@ -3700,6 +3743,48 @@ mod run_lir_cache {
             let mut trailing = bytes.clone();
             trailing.push(0);
             assert!(decode_bundle(&trailing, "key-a").is_none());
+        }
+
+        #[test]
+        fn rebase_moves_only_paths_under_the_stored_project_root() {
+            let mut cached = Cached {
+                module: synthetic(),
+                warnings: vec![
+                    Diagnostic::new(Code::W104, "w")
+                        .with_span(sp(1))
+                        .with_file(PathBuf::from("/tmp/checkout-a/src/main.rnx")),
+                    Diagnostic::new(Code::W104, "outside")
+                        .with_span(sp(2))
+                        .with_file(PathBuf::from("/usr/include/stdio.h")),
+                ],
+                decl_files: BTreeMap::from([
+                    ((1, 2), PathBuf::from("/tmp/checkout-a/src/main.rnx")),
+                    ((3, 4), PathBuf::from("/tmp/checkout-a/deps/dep/src/lib.rnx")),
+                    ((5, 6), PathBuf::from("/tmp/checkout-a2/src/sibling.rnx")),
+                    ((7, 8), PathBuf::from("relative/src/main.rnx")),
+                ]),
+                fn_lines: BTreeMap::new(),
+                source_paths: vec![
+                    PathBuf::from("/tmp/checkout-a/src/main.rnx"),
+                    PathBuf::from("/tmp/checkout-a/deps/dep/src/lib.rnx"),
+                    PathBuf::from("/home/dev/other/src/lib.rnx"),
+                ],
+                root: PathBuf::from("/tmp/checkout-a/src/main.rnx"),
+                project_root: PathBuf::from("/tmp/checkout-a"),
+            };
+            rebase(&mut cached, Path::new("/tmp/checkout-b"));
+            assert_eq!(cached.warnings[0].file.as_deref(), Some(Path::new("/tmp/checkout-b/src/main.rnx")));
+            assert_eq!(cached.warnings[1].file.as_deref(), Some(Path::new("/usr/include/stdio.h")));
+            assert_eq!(cached.decl_files[&(1, 2)], PathBuf::from("/tmp/checkout-b/src/main.rnx"));
+            assert_eq!(cached.decl_files[&(3, 4)], PathBuf::from("/tmp/checkout-b/deps/dep/src/lib.rnx"));
+            assert_eq!(cached.decl_files[&(5, 6)], PathBuf::from("/tmp/checkout-a2/src/sibling.rnx"));
+            assert_eq!(cached.decl_files[&(7, 8)], PathBuf::from("relative/src/main.rnx"));
+            assert_eq!(cached.source_paths[0], PathBuf::from("/tmp/checkout-b/src/main.rnx"));
+            assert_eq!(cached.source_paths[1], PathBuf::from("/tmp/checkout-b/deps/dep/src/lib.rnx"));
+            assert_eq!(cached.source_paths[2], PathBuf::from("/home/dev/other/src/lib.rnx"));
+            assert_eq!(cached.root, PathBuf::from("/tmp/checkout-b/src/main.rnx"));
+            rebase(&mut cached, Path::new("/tmp/checkout-b"));
+            assert_eq!(cached.root, PathBuf::from("/tmp/checkout-b/src/main.rnx"));
         }
 
         fn load_fixture(tag: &str, src: &str) -> (crate::scratch::Scratch, PathBuf) {

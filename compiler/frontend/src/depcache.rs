@@ -277,6 +277,42 @@ pub fn decode_product(data: &[u8]) -> Option<DepProduct> {
     })
 }
 
+pub fn rebase_path_under(path: &Path, stored_root: &Path, current_root: &Path) -> PathBuf {
+    if stored_root.as_os_str().is_empty() || current_root.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    match path.strip_prefix(stored_root) {
+        Ok(rel) if rel.as_os_str().is_empty() => current_root.to_path_buf(),
+        Ok(rel) => current_root.join(rel),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+impl DepProduct {
+    pub fn rebase_onto(&mut self, current_root: &Path) {
+        if self.root.is_empty() || current_root.as_os_str().is_empty() {
+            return;
+        }
+        let stored_root = PathBuf::from(&self.root);
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        for f in &mut self.files {
+            f.path = slash(&rebase_path_under(Path::new(&f.path), &stored_root, current_root));
+        }
+        for e in &mut self.edges {
+            e.from = slash(&rebase_path_under(Path::new(&e.from), &stored_root, current_root));
+            e.target = slash(&rebase_path_under(Path::new(&e.target), &stored_root, current_root));
+            if let Some(dep_root) = &e.dep_root {
+                e.dep_root = Some(slash(&rebase_path_under(
+                    Path::new(dep_root),
+                    &stored_root,
+                    current_root,
+                )));
+            }
+        }
+        self.root = slash(current_root);
+    }
+}
+
 pub fn content_digest_hex(entries: &[(String, Vec<u8>)]) -> String {
     let mut sorted: Vec<(&String, &Vec<u8>)> =
         entries.iter().map(|(k, v)| (k, v)).collect();
@@ -573,6 +609,69 @@ mod tests {
         let mut good = encode_product(&sample());
         good[8] = 0x7f;
         assert!(decode_product(&good).is_none());
+    }
+
+    #[test]
+    fn rebase_moves_only_paths_under_the_stored_root() {
+        let stored = Path::new("/tmp/checkout-a");
+        let current = Path::new("/tmp/checkout-b");
+        assert_eq!(
+            rebase_path_under(Path::new("/tmp/checkout-a/src/a.rnx"), stored, current),
+            PathBuf::from("/tmp/checkout-b/src/a.rnx")
+        );
+        assert_eq!(
+            rebase_path_under(stored, stored, current),
+            PathBuf::from("/tmp/checkout-b")
+        );
+        for kept in [
+            "/tmp/checkout-a2/src/a.rnx",
+            "/usr/include/stdio.h",
+            "/home/dev/app/src/main.rnx",
+            "relative/src/main.rnx",
+            "@std/time/src/lib.rnx",
+            "",
+        ] {
+            assert_eq!(
+                rebase_path_under(Path::new(kept), stored, current),
+                PathBuf::from(kept),
+                "path outside the stored root must stay untouched: {kept}"
+            );
+        }
+        assert_eq!(
+            rebase_path_under(Path::new("/tmp/checkout-a/src/a.rnx"), Path::new(""), current),
+            PathBuf::from("/tmp/checkout-a/src/a.rnx")
+        );
+        assert_eq!(
+            rebase_path_under(Path::new("/tmp/checkout-a/src/a.rnx"), stored, Path::new("")),
+            PathBuf::from("/tmp/checkout-a/src/a.rnx")
+        );
+    }
+
+    #[test]
+    fn product_rebase_onto_current_root_keeps_outside_paths() {
+        let mut product = sample();
+        product.files.push(DepFile {
+            path: "/usr/include/stdio.h".to_string(),
+            bytes: b"h".to_vec(),
+        });
+        product.edges[0].from = "/home/dev/app/src/main.rnx".to_string();
+        let before = product.clone();
+        product.rebase_onto(Path::new("/tmp/y"));
+        assert_eq!(product.root, "/tmp/y");
+        assert_eq!(product.files[0].path, "/tmp/y/src/a.rnx");
+        assert_eq!(product.files[1].path, "/tmp/y/src/b.rnx");
+        assert_eq!(product.files[2].path, "/usr/include/stdio.h");
+        assert_eq!(product.edges[0].from, "/home/dev/app/src/main.rnx");
+        assert_eq!(product.edges[0].target, "/tmp/y/src/b.rnx");
+        assert_eq!(product.edges[0].dep_root.as_deref(), Some("/tmp/y"));
+        assert_eq!(product.content, before.content);
+        let mut same = before.clone();
+        same.rebase_onto(Path::new("/tmp/x"));
+        assert_eq!(same, {
+            let mut want = before.clone();
+            want.edges[0].from = "/home/dev/app/src/main.rnx".to_string();
+            want
+        });
     }
 
     #[test]

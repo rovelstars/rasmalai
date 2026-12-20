@@ -155,13 +155,20 @@ fn touch_global(path: &Path, bytes: u64) {
 }
 
 pub fn read_product_file(path: &Path) -> Option<DepProduct> {
+    read_product_file_rebased(path, None)
+}
+
+pub fn read_product_file_rebased(path: &Path, current_root: Option<&Path>) -> Option<DepProduct> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() {
         PROD_MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     match crate::depcache::decode_product(&bytes) {
-        Some(product) => {
+        Some(mut product) => {
+            if let Some(current_root) = current_root {
+                product.rebase_onto(current_root);
+            }
             touch_global(path, bytes.len() as u64);
             PROD_HITS.fetch_add(1, Ordering::Relaxed);
             Some(product)
@@ -530,13 +537,24 @@ fn scrub_scratch_edges<'a>(product: &'a DepProduct, scratch: &Path) -> Cow<'a, D
     Cow::Owned(DepProduct { edges, ..product.clone() })
 }
 
+fn pin_tops() -> Vec<String> {
+    crate::stdlib_seed::read_std_pin()
+        .map(|pin| {
+            pin.packages
+                .keys()
+                .filter_map(|p| p.strip_prefix("@std/").map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn std_scaffold_entry_for(top: &str) -> String {
     format!("import \"@std/{top}\";\nfn Main(): Int {{ return 0; }}\n")
 }
 
 fn std_scaffold_entry() -> String {
     let mut out = String::new();
-    for top in crate::stdlib_seed::std_top_modules() {
+    for top in pin_tops() {
         out.push_str(&format!("import \"@std/{top}\";\n"));
     }
     out.push_str("fn Main(): Int { return 0; }\n");
@@ -634,7 +652,7 @@ fn precompile_std_per_top(
         failures: Vec::new(),
     };
     let entry = root.join("src").join("main.rnx");
-    for top in crate::stdlib_seed::std_top_modules() {
+    for top in pin_tops() {
         if std::fs::write(&entry, std_scaffold_entry_for(&top)).is_err() {
             report
                 .failures
@@ -874,6 +892,43 @@ mod tests {
         let floating = sample(KIND_SEMVER, "^1.0.0");
         assert!(!mirror_product(&floating));
         assert_eq!(stats().2, 1);
+    }
+
+    #[test]
+    fn read_rebased_onto_current_root_keeps_outside_paths() {
+        let (_guard, _dir) = crate::fetch::testkit::isolate_cache("prebase");
+        reset_stats();
+        let mut product = sample(KIND_SEMVER, "1.2.0");
+        product.files = vec![
+            crate::depcache::DepFile {
+                path: "/tmp/x/src/a.rnx".to_string(),
+                bytes: b"a".to_vec(),
+            },
+            crate::depcache::DepFile {
+                path: "/usr/include/stdio.h".to_string(),
+                bytes: b"h".to_vec(),
+            },
+        ];
+        product.edges = vec![DepEdge {
+            from: "/home/dev/app/src/main.rnx".to_string(),
+            source: "./a".to_string(),
+            target: "/tmp/x/src/a.rnx".to_string(),
+            dep_root: Some("/tmp/x".to_string()),
+            meta: Some(("@acme/widget".to_string(), KIND_SEMVER.to_string())),
+        }];
+        assert!(mirror_product(&product));
+        let dir = product_dir(KIND_SEMVER, &product.base, &product.pkg, "1.2.0", "abc123").unwrap();
+        let path = scan_product_files(&dir).pop().unwrap();
+        assert_eq!(read_product_file_rebased(&path, None), Some(product.clone()));
+        let back = read_product_file_rebased(&path, Some(Path::new("/tmp/y"))).expect("decode");
+        assert_eq!(back.root, "/tmp/y");
+        assert_eq!(back.files[0].path, "/tmp/y/src/a.rnx");
+        assert_eq!(back.files[1].path, "/usr/include/stdio.h");
+        assert_eq!(back.edges[0].from, "/home/dev/app/src/main.rnx");
+        assert_eq!(back.edges[0].target, "/tmp/y/src/a.rnx");
+        assert_eq!(back.edges[0].dep_root.as_deref(), Some("/tmp/y"));
+        assert_eq!(back.content, product.content);
+        assert_eq!(read_product_file(&path), Some(product));
     }
 
     #[test]
