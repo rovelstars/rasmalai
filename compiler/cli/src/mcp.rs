@@ -58,14 +58,131 @@ Tool Protocol:\n\
 5. `run` caps output (`max_output_bytes`) and enforces a 30 s limit; a timed-out worker blocks further `run`/`build` calls until it exits. `build` and `test` cap output the same way; `build` with `release: true` runs LLVM and is slow.\n\
 6. Publishing, dependency mutation, cache writes, and dev-watcher spawning are intentionally unavailable over MCP; use the `rnx` CLI for those.";
 
-const GRAMMAR_SPEC: &str =
-    include_str!("../../../website/src/content/manual/01-lexicon-and-structure.md");
-const ARCHITECTURE_SPEC: &str =
-    include_str!("../../../website/src/content/manual/11-memory-and-arc.md");
-const MANIFEST_SPEC: &str =
-    include_str!("../../../website/src/content/manual/16-project-and-toolchain.md");
-const PACKAGES_SPEC: &str =
-    include_str!("../../../website/src/content/manual/18-packages-and-registries.md");
+const MANUAL_GRAMMAR_FILE: &str = "01-lexicon-and-structure.md";
+const MANUAL_ARCHITECTURE_FILE: &str = "11-memory-and-arc.md";
+const MANUAL_MANIFEST_FILE: &str = "16-project-and-toolchain.md";
+const MANUAL_PACKAGES_FILE: &str = "18-packages-and-registries.md";
+const MANUAL_ENV: &str = "RNX_MANUAL_DIR";
+
+fn is_manual_dir(dir: &Path) -> bool {
+    dir.join(MANUAL_GRAMMAR_FILE).is_file()
+}
+
+fn manual_dir_from_ancestors(start: &Path) -> Option<PathBuf> {
+    for ancestor in start.ancestors() {
+        let candidate = ancestor
+            .join("website")
+            .join("src")
+            .join("content")
+            .join("manual");
+        if is_manual_dir(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_manual_dir_with(
+    env_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    vendor_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(dir) = env_dir.filter(|dir| is_manual_dir(dir)) {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = exe_dir.and_then(manual_dir_from_ancestors) {
+        return Some(dir);
+    }
+    if let Some(dir) = cwd.and_then(manual_dir_from_ancestors) {
+        return Some(dir);
+    }
+    for vendor in vendor_dirs {
+        for candidate in [vendor.join("..").join("manual"), vendor.join("manual")] {
+            if is_manual_dir(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn seeded_vendor_dirs() -> Vec<PathBuf> {
+    let mut vendors: Vec<PathBuf> = Vec::new();
+    if let Ok(raw) = std::env::var("RNX_VENDOR_DIR")
+        && !raw.trim().is_empty()
+    {
+        vendors.push(PathBuf::from(raw));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let anchor = frontend::fetch::cache_anchor(&cwd);
+        let mut derived: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = frontend::fetch::local_override_dir("@std/foundation", &anchor) {
+            derived.push(dir);
+        }
+        if let Some(dir) = frontend::stdvfs::seeded_std_package_dir("@std/foundation") {
+            derived.push(dir);
+        }
+        for dir in derived {
+            let mut bases: Vec<PathBuf> = Vec::new();
+            if let Some(parent) = dir.parent() {
+                if let Some(grandparent) = parent.parent() {
+                    bases.push(grandparent.to_path_buf());
+                }
+                bases.push(parent.to_path_buf());
+            }
+            bases.push(dir.clone());
+            for base in bases {
+                if !vendors.contains(&base) {
+                    vendors.push(base);
+                }
+            }
+        }
+    }
+    vendors
+}
+
+static MANUAL_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn manual_dir() -> Option<&'static Path> {
+    MANUAL_DIR
+        .get_or_init(|| {
+            let env_dir = std::env::var(MANUAL_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from);
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let cwd = std::env::current_dir().ok();
+            resolve_manual_dir_with(
+                env_dir.as_deref(),
+                exe_dir.as_deref(),
+                cwd.as_deref(),
+                &seeded_vendor_dirs(),
+            )
+        })
+        .as_deref()
+}
+
+fn spec_stub(title: &str) -> String {
+    format!(
+        "# {title}\n\nNot available locally. Run `rnx download` to seed toolchain docs, set RNX_MANUAL_DIR to a manual directory, or read the online manual. For API signatures use `rasmalai_lookup_symbol`; for package guides use `rasmalai_read_package_docs`.\n"
+    )
+}
+
+fn spec_text_with_dir(dir: Option<&Path>, title: &str, filename: &str) -> String {
+    if let Some(dir) = dir
+        && let Ok(text) = std::fs::read_to_string(dir.join(filename))
+    {
+        return text;
+    }
+    spec_stub(title)
+}
+
+fn spec_text(title: &str, filename: &str) -> String {
+    spec_text_with_dir(manual_dir(), title, filename)
+}
 
 const RESOURCE_GRAMMAR: &str = "rasmalai://spec/grammar";
 const RESOURCE_ARCHITECTURE: &str = "rasmalai://spec/architecture";
@@ -2446,10 +2563,22 @@ fn resource_entries() -> Vec<Resource> {
 
 fn read_resource_text(uri: &str) -> Result<(String, String), McpError> {
     match uri {
-        RESOURCE_GRAMMAR => Ok((GRAMMAR_SPEC.to_string(), "text/markdown".to_string())),
-        RESOURCE_ARCHITECTURE => Ok((ARCHITECTURE_SPEC.to_string(), "text/markdown".to_string())),
-        RESOURCE_MANIFEST => Ok((MANIFEST_SPEC.to_string(), "text/markdown".to_string())),
-        RESOURCE_PACKAGES => Ok((PACKAGES_SPEC.to_string(), "text/markdown".to_string())),
+        RESOURCE_GRAMMAR => Ok((
+            spec_text("Rasmalai grammar", MANUAL_GRAMMAR_FILE),
+            "text/markdown".to_string(),
+        )),
+        RESOURCE_ARCHITECTURE => Ok((
+            spec_text("Rasmalai architecture", MANUAL_ARCHITECTURE_FILE),
+            "text/markdown".to_string(),
+        )),
+        RESOURCE_MANIFEST => Ok((
+            spec_text("Project.config manifest", MANUAL_MANIFEST_FILE),
+            "text/markdown".to_string(),
+        )),
+        RESOURCE_PACKAGES => Ok((
+            spec_text("Package management lifecycle", MANUAL_PACKAGES_FILE),
+            "text/markdown".to_string(),
+        )),
         RESOURCE_STDLIB_API => {
             let api = stdlib_api()
                 .as_ref()
@@ -2895,5 +3024,121 @@ mod lookup_tests {
         assert_eq!(parsed["status"], "error");
         assert_eq!(parsed["errors"][0]["line"], 2);
         assert_eq!(parsed["errors"][0]["excerpt"], "fn b(): Int { return unknown; }");
+    }
+}
+
+#[cfg(test)]
+mod manual_dir_tests {
+    use super::{
+        MANUAL_GRAMMAR_FILE, resolve_manual_dir_with, spec_stub, spec_text_with_dir,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn manual_with_grammar(root: &Path, tag: &str) -> PathBuf {
+        let dir = root.join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MANUAL_GRAMMAR_FILE), "grammar").unwrap();
+        dir
+    }
+
+    fn checkout_manual(root: &Path) -> PathBuf {
+        let dir = root.join("website/src/content/manual");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MANUAL_GRAMMAR_FILE), "grammar").unwrap();
+        dir
+    }
+
+    #[test]
+    fn env_dir_wins_and_invalid_env_falls_through() {
+        let env_root = crate::scratch::dir("manual-env");
+        let env_manual = manual_with_grammar(env_root.as_ref(), "env-manual");
+        let exe_root = crate::scratch::dir("manual-exe");
+        let exe_manual = checkout_manual(exe_root.as_ref());
+        let exe_dir = exe_root.join("target/debug");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(
+            resolve_manual_dir_with(
+                Some(env_manual.as_path()),
+                Some(exe_dir.as_path()),
+                None,
+                &[],
+            ),
+            Some(env_manual.clone())
+        );
+        let empty_root = crate::scratch::dir("manual-empty");
+        assert_eq!(
+            resolve_manual_dir_with(
+                Some(empty_root.as_ref()),
+                Some(exe_dir.as_path()),
+                None,
+                &[],
+            ),
+            Some(exe_manual)
+        );
+    }
+
+    #[test]
+    fn exe_then_cwd_ancestors_find_checkout_manual() {
+        let exe_root = crate::scratch::dir("manual-exe-anc");
+        let exe_manual = checkout_manual(exe_root.as_ref());
+        let exe_dir = exe_root.join("target/ci/deps");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(
+            resolve_manual_dir_with(None, Some(exe_dir.as_path()), None, &[]),
+            Some(exe_manual)
+        );
+        let cwd_root = crate::scratch::dir("manual-cwd-anc");
+        let cwd_manual = checkout_manual(cwd_root.as_ref());
+        let cwd = cwd_root.join("compiler/cli");
+        std::fs::create_dir_all(&cwd).unwrap();
+        assert_eq!(
+            resolve_manual_dir_with(None, None, Some(cwd.as_path()), &[]),
+            Some(cwd_manual)
+        );
+    }
+
+    #[test]
+    fn vendor_sibling_then_inner_manual() {
+        let root = crate::scratch::dir("manual-vendor");
+        let vendor = root.join("stdlib/src");
+        std::fs::create_dir_all(&vendor).unwrap();
+        let sibling = manual_with_grammar(root.join("stdlib").as_path(), "manual");
+        assert_eq!(
+            resolve_manual_dir_with(None, None, None, std::slice::from_ref(&vendor)),
+            Some(vendor.join("..").join("manual"))
+        );
+        assert_eq!(sibling, root.join("stdlib/manual"));
+
+        let root2 = crate::scratch::dir("manual-vendor-inner");
+        let vendor2 = root2.join("stdlib/src");
+        let inner = manual_with_grammar(vendor2.as_path(), "manual");
+        assert_eq!(
+            resolve_manual_dir_with(None, None, None, std::slice::from_ref(&vendor2)),
+            Some(inner)
+        );
+    }
+
+    #[test]
+    fn no_manual_dir_yields_stub() {
+        let stub = spec_stub("Rasmalai grammar");
+        assert_eq!(
+            stub,
+            "# Rasmalai grammar\n\nNot available locally. Run `rnx download` to seed toolchain docs, set RNX_MANUAL_DIR to a manual directory, or read the online manual. For API signatures use `rasmalai_lookup_symbol`; for package guides use `rasmalai_read_package_docs`.\n"
+        );
+        assert_eq!(spec_text_with_dir(None, "Rasmalai grammar", MANUAL_GRAMMAR_FILE), stub);
+        let root = crate::scratch::dir("manual-stub");
+        let manual = manual_with_grammar(root.as_ref(), "manual");
+        assert_eq!(
+            spec_text_with_dir(Some(manual.as_path()), "Rasmalai grammar", MANUAL_GRAMMAR_FILE),
+            "grammar"
+        );
+        assert_eq!(
+            spec_text_with_dir(
+                Some(manual.as_path()),
+                "Rasmalai architecture",
+                super::MANUAL_ARCHITECTURE_FILE,
+            ),
+            spec_stub("Rasmalai architecture")
+        );
     }
 }

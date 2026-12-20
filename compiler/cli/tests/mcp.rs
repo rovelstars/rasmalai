@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "../../testkit/scratch.rs"]
+mod scratch;
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -16,13 +20,19 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
-        let mut child = Command::new(rnx())
-            .arg("mcp")
+        Self::start_with_env(&[])
+    }
+
+    fn start_with_env(envs: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(rnx());
+        cmd.arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn rnx mcp");
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn rnx mcp");
         let stdout = child.stdout.take().expect("stdout");
         Session {
             child,
@@ -409,4 +419,35 @@ fn mcp_read_package_docs_lists_and_reads_std_bytes() {
         serde_json::json!({ "uri": "rasmalai://pkg/@std/bytes/docs/../../Project.config" }),
     );
     assert!(bad_resource.get("error").is_some(), "{bad_resource:?}");
+}
+
+#[test]
+fn mcp_spec_resource_uses_rnx_manual_dir_env() {
+    let manual = crate::scratch::dir("mcp-manual-env");
+    let marker = "RNX_MANUAL_DIR_MARKER_7f3a9c";
+    std::fs::write(
+        manual.join("01-lexicon-and-structure.md"),
+        format!("# Grammar\n\n{marker}\n"),
+    )
+    .unwrap();
+    let manual_str = manual.path().to_str().expect("manual path is utf8");
+    let mut s = Session::start_with_env(&[("RNX_MANUAL_DIR", manual_str)]);
+    handshake(&mut s);
+    let read = s.request(
+        "resources/read",
+        serde_json::json!({ "uri": "rasmalai://spec/grammar" }),
+    );
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains(marker), "{text:?}");
+    assert_eq!(
+        read["result"]["contents"][0]["mimeType"], "text/markdown",
+        "{read:?}"
+    );
+    let arch = s.request(
+        "resources/read",
+        serde_json::json!({ "uri": "rasmalai://spec/architecture" }),
+    );
+    let arch_text = arch["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(arch_text.contains("Not available locally"), "{arch_text:?}");
+    assert!(arch_text.contains("RNX_MANUAL_DIR"), "{arch_text:?}");
 }
