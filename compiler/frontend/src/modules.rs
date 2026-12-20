@@ -8226,7 +8226,7 @@ mod tests {
         assert_eq!(pre.entries, 1);
         assert_eq!(
             pre.populated,
-            crate::stdlib_seed::std_package_names().len() as u64,
+            crate::stdlib_seed::std_seed_tops().len() as u64,
             "a seeded store serves the offline build from verified cached bytes"
         );
         assert!(!crate::products::product_files().is_empty());
@@ -8240,18 +8240,18 @@ mod tests {
         crate::depcache::reset_stats();
         crate::products::reset_stats();
         crate::stdvfs::clear();
-        let server = start_std_install_server_broken(Some("app"));
+        let server = start_std_install_server_broken(Some("fs"));
         let _reg = EnvVarGuard::set("RNX_REGISTRY", &server.base);
         let seed = seed_from_env();
         assert!(!seed.packages.is_empty());
         drop(_reg);
         let _dead = EnvVarGuard::set("RNX_REGISTRY", "http://127.0.0.1:9");
         let pre = crate::products::precompile_std().expect("one broken package must not fail the rest");
-        let tops = crate::stdlib_seed::std_package_names().len();
+        let tops = crate::stdlib_seed::std_seed_tops().len();
         assert_eq!(pre.entries, tops - 1, "every healthy top still precompiles");
         assert_eq!(pre.failures.len(), 1, "{:?}", pre.failures);
         assert!(
-            pre.failures[0].contains("`@std/app`"),
+            pre.failures[0].contains("`@std/fs`"),
             "failure must name the broken package: {}",
             pre.failures[0]
         );

@@ -45,8 +45,40 @@ pub fn std_package_names() -> Vec<String> {
         .collect()
 }
 
+// Preseed only the common core. Heavyweight or specialized tops (app,
+// ui, web, webserver, realm, simd, alternate-target preludes) resolve
+// on demand instead of being downloaded and precompiled by every
+// `rnx download`.
+pub(crate) const STD_SEED_TOPS: &[&str] = &[
+    "async",
+    "bytes",
+    "collections",
+    "config",
+    "crypto",
+    "env",
+    "foundation",
+    "fs",
+    "io",
+    "json",
+    "log",
+    "math",
+    "net",
+    "os",
+    "prelude",
+    "process",
+    "random",
+    "regex",
+    "sync",
+    "testing",
+    "time",
+];
+
+pub(crate) fn std_seed_tops() -> Vec<String> {
+    STD_SEED_TOPS.iter().map(|s| s.to_string()).collect()
+}
+
 pub fn std_requirements() -> BTreeMap<String, String> {
-    std_package_tops()
+    std_seed_tops()
         .iter()
         .map(|m| (format!("@std/{m}"), STD_SEED_RANGE.to_string()))
         .collect()
@@ -617,7 +649,7 @@ mod tests {
         let (_guard, _dir) = isolate_cache("stdorigin");
         let (server, cfg) = start_generation_server(false);
         let report = seed_stdlib_cache(Some(&cfg), &BTreeMap::new()).unwrap();
-        assert_eq!(report.packages.len(), std_package_tops().len());
+        assert_eq!(report.packages.len(), std_seed_tops().len());
         assert!(report.packages.iter().all(|(_, v)| v == "1.0.0"));
         let logged = server.log.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let manifests: Vec<_> = logged
@@ -640,7 +672,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(fetched.len(), std_package_tops().len());
+        for top in std_seed_tops() {
+            assert!(
+                fetched.iter().any(|f| f.name == format!("@std/{top}")),
+                "seed package @std/{top} was fetched"
+            );
+        }
         let logged = server.log.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let manifests: Vec<_> = logged
             .iter()
@@ -736,16 +773,18 @@ mod tests {
     }
 
     #[test]
-    fn requirements_cover_every_top_level_package_at_star() {
+    fn requirements_cover_the_seed_set_at_star() {
         let reqs = std_requirements();
-        assert_eq!(reqs.len(), std_package_tops().len());
-        for m in std_package_tops() {
+        assert_eq!(reqs.len(), std_seed_tops().len());
+        for m in std_seed_tops() {
             assert_eq!(
                 reqs.get(&format!("@std/{m}")).map(|s| s.as_str()),
                 Some("*")
             );
         }
         assert!(!reqs.contains_key("@std/net/http"));
+        assert!(!reqs.contains_key("@std/app"));
+        assert!(!reqs.contains_key("@std/ui"));
     }
 
     #[test]
@@ -753,13 +792,13 @@ mod tests {
         let (_guard, _dir) = isolate_cache("stdseed");
         let (server, digests, cfg) = start_std_registry("1.0.0");
         let report = seed_stdlib_cache(Some(&cfg), &BTreeMap::new()).unwrap();
-        assert_eq!(report.packages.len(), std_package_tops().len());
+        assert_eq!(report.packages.len(), std_seed_tops().len());
         assert!(report.packages.iter().all(|(_, v)| v == "1.0.0"));
         assert_eq!(report.registry, server.base);
         assert_eq!(report.pin_path, std_pin_path());
         assert_eq!(server.resolve_bodies().len(), 1);
         let body = &server.resolve_bodies()[0];
-        for name in std_package_names() {
+        for name in std_seed_tops().iter().map(|m| format!("@std/{m}")) {
             assert_eq!(requirement(body, &name), "*");
             let dir = fetch::find_cached_package_dir(&report.registry, &name, "1.0.0")
                 .expect("seeded package is cached");
@@ -770,14 +809,20 @@ mod tests {
             );
         }
         let pin = read_std_pin().expect("pin file written");
-        assert_eq!(pin.packages.len(), std_package_tops().len());
+        assert_eq!(pin.packages.len(), std_seed_tops().len());
         assert_eq!(pin.registry, server.base);
         assert!(pin.date_secs > 0);
-        for name in std_package_names() {
+        for name in std_seed_tops().iter().map(|m| format!("@std/{m}")) {
             assert_eq!(pin.packages.get(&name).map(|s| s.as_str()), Some("1.0.0"));
         }
         let have = fetch::scan_cache_have();
-        assert_eq!(have.len(), std_package_tops().len());
+        assert!(have.len() >= std_seed_tops().len());
+        for top in std_seed_tops() {
+            assert!(
+                have.iter().any(|h| h.full == format!("@std/{top}")),
+                "seed package @std/{top} is cached"
+            );
+        }
         for h in have.iter() {
             assert_eq!(digests.get(&h.full).map(String::as_str), Some(h.integrity.as_str()), "{}", h.full);
         }
