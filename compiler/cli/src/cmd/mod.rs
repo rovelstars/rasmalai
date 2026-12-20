@@ -592,6 +592,7 @@ pub(super) mod download;
 
 mod fmt;
 mod init;
+mod outdated;
 mod lint;
 mod lock;
 mod lsp;
@@ -611,7 +612,9 @@ mod sysroots;
 mod target;
 mod task;
 mod test;
+mod timings;
 mod unpack;
+mod watch;
 #[cfg(feature = "publish")]
 mod unpublish;
 mod update;
@@ -655,8 +658,11 @@ use self::setup::run_setup;
 use self::sysroots::run_sysroot;
 use self::target::run_target;
 use self::task::run_task;
+use self::outdated::run_outdated;
 use self::test::run_test;
+use self::timings::run_timings;
 use self::unpack::run_unpack;
+use self::watch::run_watch;
 #[cfg(feature = "publish")]
 use self::unpublish::run_unpublish;
 use self::update::run_update;
@@ -881,8 +887,19 @@ pub(super) fn dispatch(
                 licenses,
                 deny_license,
                 registry,
+                sbom,
+                sbom_out,
             } => {
-                run_audit(path, json, export_manifest, licenses, deny_license, registry);
+                run_audit(path, json, export_manifest, licenses, deny_license, registry, sbom, sbom_out);
+            }
+            cli::args::Command::Watch { execute, watch_paths, debounce_ms, clear, once } => {
+                run_watch(execute, watch_paths, debounce_ms, clear, once);
+            }
+            cli::args::Command::Timings { path, json, package, trace_out } => {
+                run_timings(path, json, package, trace_out);
+            }
+            cli::args::Command::Outdated { package, json } => {
+                run_outdated(package, json, prefer);
             }
             cli::args::Command::Add { package, path, accept_caps, accept_all_caps } => {
                 run_add(package, path, accept_caps, accept_all_caps);

@@ -716,11 +716,15 @@ rnx audit --path ../dep        # audit another directory (defaults to current)
 rnx audit --json               # full report as JSON for CI
 rnx audit --export-manifest    # minimal publishing manifest as JSON
 rnx audit --registry https://rnx.acme.internal  # check advisories against another registry (or RNX_REGISTRY)
+rnx audit --sbom cyclonedx             # CycloneDX 1.5 SBOM for the locked dependencies
+rnx audit --sbom spdx --sbom-out sbom.spdx.json  # SPDX 2.3 SBOM written to a file
 ```
 
 When the directory holds a `Project.deplock`, the audit also fetches the registry-signed advisory feed (`GET /api/v0/advisories`), verifies the operator signature, and matches the locked entries (versions and `artifactDigest` pins) against it. A `critical` finding fails the audit with a security hold; a `warning` warns exactly like a yanked version; an `info` finding is a plain note. A feed whose signature does not verify fails the audit closed; a feed that cannot be reached only warns and the audit passes on the capability report alone. `RNX_ADVISORY_KEY` pins the expected feed key id or public key for registries whose key is known out of band. The audit never rewrites the lockfile: re-pinning an affected dependency stays an explicit update step.
 
 There is no `--unsafe` flag: the default audit already prints every capability, including hazard-tier grants (`c-ffi:*`, `raw-pointers`). `unsafe` is a language block, not a CLI switch, and capability checks stay enforced at compile time.
+
+With `--sbom cyclonedx` or `--sbom spdx`, the audit prints a software bill of materials for the packages in `Project.deplock` and skips the rest of the report. Each component carries the locked name and version, the recorded license (a CycloneDX license id or an SPDX `licenseConcluded` value, `NOASSERTION` when the lock records none), the link kind, and the capability tier from the lock entry. `--sbom-out <path>` writes the document to a file and keeps stdout clean. Without a lockfile the command fails and points at `rnx lock`.
 
 Two files bound the surface. `Project.config` takes an optional ceiling. Each entry is either a bare capability string or a `{ perm, reason }` table; the reason is shown on the package page next to the grant, and entries without one render as "no reason given":
 
@@ -736,6 +740,16 @@ export default {
 ```
 
 Any deduced capability outside `permissions`, counting the package's own code plus every dependency, fails the build as `S102`, on `rnx check` and `rnx build` alike, with or without a `Project.deplock`. Bare `rnx run` executes without enforcing the ceiling; `rnx run --locked` enforces it. `Project.deplock` records the approved ledger (schema version 4): each entry stores its `tier`, `requires`, and `effectiveRequires`, plus `dynamicRequires` when the package has caller-dependent requirements, and the file carries top-level `grants` and `grantsHash`; it is written by `rnx lock` and re-verified by `--locked` builds. Hand-editing the ledger does not grant anything; the next `rnx lock` overwrites it from the scan, and the next `--locked` build fails on the difference (`S101`). Adding a dependency whose surface reaches the ambient or hazard tiers requires explicit approval through `rnx add --accept-caps <list>` or `--accept-all-caps`.
+
+## Watch, timings, and outdated dependencies
+
+`rnx watch` runs a shell command chain at startup and again after watched files change. It takes repeatable `-x <cmd>` flags, which run in order through the system shell (`sh -c` on Unix, `cmd /C` on Windows) and stop at the first failing command. Repeatable `-w <path>` flags pick the watched trees; with none, the project root (or the current directory outside a project) is watched. The watcher ignores `.rnx-cache`, `target`, and `.git`. With no `-x`, the command is this binary running `rnx build`. `--debounce-ms <n>` sets the quiet period after the last event before a rerun; the default is the underlying watcher's 15 ms debounce. `--clear` clears the terminal before each run. Commands run in the directory `rnx watch` was started from, with `RNX_WATCH=1` set and `RNX_WATCH_CHANGED` naming the first changed path on reruns. `--once` runs the chain a single time and exits with its status, which suits CI and scripts.
+
+`rnx timings` builds the current project with pass timings and a Chrome trace, then reports both. The human output is the pass summary from `rnx build --time-passes`, one line per dependency saying whether its dep product was already cached (`hit`) or had to be built (`miss`), the wall time, and the trace path. The trace goes to `.rnx-cache/timings.trace.json` (or `--trace-out <path>`) and opens in the Chrome trace viewer or Perfetto. `--json` prints schema 1: `total_ms` is the wall time of the build, `phases` lists the top-level passes with their exclusive milliseconds (nested subpasses stay in the text summary only), and `deps` lists `{name, hit, ms}` where `ms` is `0.0` for a hit and `null` for a miss, because per-dependency compile time is not recorded.
+
+`rnx outdated` reports locked registry versions that have a newer compatible release. It resolves the manifest ranges in memory, the same way `rnx update` does, and never writes `Project.deplock`. A version that crosses a major boundary is reported separately, since plain `rnx update` holds those back. `--json` prints schema 1: an `outdated` array of `{name, locked, available, major}`. The command needs registry access and fails with a clear error under `--offline` or `RNX_OFFLINE`.
+
+`rnx doctor` also checks linker availability through the normal linker selection, writability of the global cache store, registry reachability, and whether the `rnx` on `PATH` is the binary that is running. Each check prints a `pass`, `warn`, or `FAIL` line with a fix hint where one applies. A registry that cannot be reached is a warning, and an offline run skips that check. The doctor exits 1 when the stdlib cache is incomplete or a check fails.
 
 ## Testing and benchmarking
 
@@ -846,7 +860,10 @@ println!(quote(2.0));
 | `rnx lsp` | Language Server Protocol over stdio | none |
 | `rnx mcp` | Model Context Protocol server over stdio | none |
 | `rnx explain` | diagnostic text plus fix | `<code>` |
-| `rnx audit` | report capability and tier surface per package, plus advisory check against the lockfile | `--path <dir>`, `--json`, `--export-manifest`, `--licenses`, `--deny-license <spdx>`, `--registry <url>` |
+| `rnx audit` | report capability and tier surface per package, plus advisory check against the lockfile | `--path <dir>`, `--json`, `--export-manifest`, `--licenses`, `--deny-license <spdx>`, `--registry <url>`, `--sbom <cyclonedx\|spdx>`, `--sbom-out <path>` |
+| `rnx watch` | run shell commands at startup and on file changes | `-x <cmd>` (repeatable), `-w <path>` (repeatable), `--debounce-ms <n>`, `--clear`, `--once` |
+| `rnx timings` | build and report per-pass timings, dep cache hits, and a Chrome trace | `[path]`, `--json`, `-p`, `--trace-out <path>` |
+| `rnx outdated` | report locked versions with a newer compatible release (never rewrites the lock) | `-p`, `--json` |
 | `rnx bindgen` | generate `bindgen.rnx` plus OCI annotations from C headers | `--header <file>`, `--native-lib <lib>`, `--pkg-name <name>`, `--out <dir>`, `--target`, `--prefix`, `--skip`, `--include`, `--case keep\|camel\|pascal`, `--rename old=new`, `--check` |
 | `rnx task` | run a local task or an exported task from a direct dependency (`bindgen` replays the driver table) | `[<ref>]` (lists local tasks when omitted), `--all`, `--explain <ref>`, `--allow <pkg#task>`, `--force`, `--watch`, `-p <package>` |
 | `rnx completions` | shell completion scripts | `bash`, `zsh`, `fish`, `powershell`, `elvish` |
@@ -868,7 +885,7 @@ println!(quote(2.0));
 | `rnx update` | re-resolve registry ranges and rewrite `Project.deplock` with new digests | `[packages...]`, `--major`, `-p <package>` |
 | `rnx x` | download and run a CLI tool from a package | `<package>[@version]`, `[bin]`, `--yes`, `-- <args>` |
 | `rnx download` | seed the registry cache with libraries (`@std/*` when no names are given) | `[packages]`, `--local`, `--registry <url>` |
-| `rnx doctor` | check the stdlib cache pin and contents, plus dep product status | `--repair-std`, `--registry <url>` |
+| `rnx doctor` | check the stdlib cache pin and contents, dep products, linker, store writability, registry reachability, and `rnx` on `PATH` | `--repair-std`, `--registry <url>` |
 | `rnx cache status` | report global and project cache usage from the cached snapshot, or rescan with `--reconcile` | `--json`, `--reconcile` |
 | `rnx cache prune` | prune reclaimable cache pools to the policy targets | `--max-bytes <bytes>`, `--dry-run`, `--projects`, `--cargo`, `--cargo-target-dir <DIR>` |
 | `rnx clean` | empty the project cache recursively | `-p <package>` |

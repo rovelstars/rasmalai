@@ -1243,7 +1243,7 @@ fn apply_task_env(
     }
 }
 
-fn shell_program() -> &'static str {
+pub fn shell_program() -> &'static str {
     #[cfg(windows)]
     {
         "cmd"
@@ -1254,7 +1254,7 @@ fn shell_program() -> &'static str {
     }
 }
 
-fn shell_flag() -> &'static str {
+pub fn shell_flag() -> &'static str {
     #[cfg(windows)]
     {
         "/C"

@@ -7,7 +7,7 @@ fn rnx() -> String {
     env!("CARGO_BIN_EXE_rnx").to_string()
 }
 
-struct VersionFiles {
+pub(super) struct VersionFiles {
     version: String,
     manifest: String,
     pairs: Vec<(String, Vec<u8>)>,
@@ -15,7 +15,7 @@ struct VersionFiles {
     engine: String,
 }
 
-fn version_files(full: &str, version: &str, marker: u32) -> VersionFiles {
+pub(super) fn version_files(full: &str, version: &str, marker: u32) -> VersionFiles {
     version_files_engine(full, version, marker, "")
 }
 
@@ -144,7 +144,7 @@ fn satisfies(version: &str, range: &str) -> bool {
     v == base.0
 }
 
-fn serve(packages: BTreeMap<String, Vec<VersionFiles>>) -> String {
+pub(super) fn serve(packages: BTreeMap<String, Vec<VersionFiles>>) -> String {
     let packages = std::sync::Arc::new(packages);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -327,7 +327,7 @@ fn clear_env(cmd: &mut std::process::Command) {
     cmd.env_remove("RNX_PREFER_NATIVE");
 }
 
-fn proj(
+pub(super) fn proj(
     tag: &str,
     deps: &str,
     registry: &str,
@@ -356,7 +356,7 @@ fn proj(
     (dir, root, cache)
 }
 
-fn run(root: &std::path::Path, cache: &std::path::Path, args: &[&str]) -> std::process::Output {
+pub(super) fn run(root: &std::path::Path, cache: &std::path::Path, args: &[&str]) -> std::process::Output {
     let mut cmd = std::process::Command::new(rnx());
     cmd.args(args)
         .current_dir(root)
@@ -366,7 +366,7 @@ fn run(root: &std::path::Path, cache: &std::path::Path, args: &[&str]) -> std::p
     cmd.output().unwrap()
 }
 
-fn combined(out: &std::process::Output) -> String {
+pub(super) fn combined(out: &std::process::Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

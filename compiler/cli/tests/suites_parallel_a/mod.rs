@@ -59,6 +59,7 @@ mod exception_dispatch;
 mod file_collections_ergonomics;
 mod finally_order_cli;
 mod fmt_test;
+mod forge_tooling;
 mod foreign_abi;
 mod generic_closure_jobs;
 mod generic_conformance;

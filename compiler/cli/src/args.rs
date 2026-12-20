@@ -10,6 +10,12 @@ pub enum ColorWhen {
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SbomFormat {
+    Cyclonedx,
+    Spdx,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuVersionsArg {
     Fat,
     Baseline,
@@ -62,6 +68,9 @@ impl Mode {
             | Command::X { .. }
             | Command::Download { .. }
             | Command::Doctor { .. }
+            | Command::Watch { .. }
+            | Command::Timings { .. }
+            | Command::Outdated { .. }
             | Command::Doc { .. }
             | Command::Pack { .. }
             | Command::Unpack { .. }
@@ -419,6 +428,47 @@ pub enum Command {
         #[arg(long, env = "RNX_REGISTRY")]
         registry: Option<String>,
     },
+    /// Watch paths and rerun shell commands on change (default command: `rnx build`)
+    Watch {
+        /// Shell command to run on startup and after each change; repeatable, runs in order and stops at the first failure
+        #[arg(short = 'x', value_name = "CMD")]
+        execute: Vec<String>,
+        /// Path to watch recursively; repeatable (defaults to the project root, or the current directory)
+        #[arg(short = 'w', value_name = "PATH")]
+        watch_paths: Vec<PathBuf>,
+        /// Quiet period in milliseconds after the last event before rerunning (default: the watcher's 15 ms debounce)
+        #[arg(long = "debounce-ms", value_name = "N")]
+        debounce_ms: Option<u64>,
+        /// Clear the terminal before each run
+        #[arg(long)]
+        clear: bool,
+        /// Run the command chain once and exit with its status (CI-friendly)
+        #[arg(long)]
+        once: bool,
+    },
+    /// Build the current project and report per-pass timings plus per-dependency cache hits
+    Timings {
+        /// Target entry path or directory (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Emit schema-1 JSON: {schema, total_ms, phases[{name, ms}], deps[{name, hit, ms}], trace}
+        #[arg(long)]
+        json: bool,
+        /// Package selection for workspace builds
+        #[arg(short = 'p', long = "package")]
+        package: Option<String>,
+        /// Write the Chrome trace JSON to this path instead of `.rnx-cache/timings.trace.json`
+        #[arg(long = "trace-out", value_name = "PATH")]
+        trace_out: Option<PathBuf>,
+    },
+    /// Report locked registry versions that have a newer compatible release (report only; never rewrites Project.deplock)
+    Outdated {
+        /// Package selection for workspace builds
+        #[arg(short = 'p', long = "package")]
+        package: Option<String>,
+        /// Emit schema-1 JSON: {schema, outdated[{name, locked, available, major}]}
+        #[arg(long)]
+        json: bool,
+    },
     /// Check toolchain health and optionally repair the stdlib cache
     Doctor {
         /// Re-download missing standard library packages into the global cache
@@ -525,6 +575,12 @@ pub enum Command {
         /// Registry base URL for the advisory feed (or RNX_REGISTRY)
         #[arg(long, env = "RNX_REGISTRY")]
         registry: Option<String>,
+        /// Emit a software bill of materials for the locked dependencies instead of the audit report (`cyclonedx` or `spdx`)
+        #[arg(long = "sbom", value_name = "FORMAT")]
+        sbom: Option<SbomFormat>,
+        /// Write the SBOM to this file instead of stdout (requires --sbom)
+        #[arg(long = "sbom-out", value_name = "PATH", requires = "sbom")]
+        sbom_out: Option<PathBuf>,
     },
     /// Add a package dependency with capability approval (`name[@range]` from the registry or `--path <dir>` local)
     Add {

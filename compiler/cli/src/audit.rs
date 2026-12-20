@@ -468,6 +468,57 @@ mod tests {
         let err = license_report_for_dir(&dir).unwrap_err();
         assert!(err.message.contains("no Project.deplock"), "{}", err.message);
     }
+
+    #[test]
+    fn sbom_cyclonedx_lists_locked_components_with_licenses() {
+        let dir = license_fixture("sbom-cyclonedx");
+        let root = dir.join("app");
+        let cfg = frontend::project::ProjectConfig::load_from_dir(&root).unwrap().unwrap();
+        let lock = frontend::deplock::ProjectDepLock::resolve(&root, &cfg).unwrap();
+        lock.write(&root).unwrap();
+        let text = sbom_cyclonedx(&root).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["bomFormat"], "CycloneDX");
+        assert_eq!(doc["specVersion"], "1.5");
+        let components = doc["components"].as_array().unwrap();
+        assert_eq!(components.len(), lock.packages.len(), "{text}");
+        let dep = components.iter().find(|c| c["name"] == "dep").unwrap();
+        assert_eq!(dep["version"], "0.2.0");
+        assert_eq!(dep["licenses"][0]["license"]["id"], "LGPL-3.0-only");
+        let props = dep["properties"].as_array().unwrap();
+        assert!(props.iter().any(|p| p["name"] == "rnx:link" && p["value"] == "static"), "{props:?}");
+    }
+
+    #[test]
+    fn sbom_spdx_lists_locked_packages() {
+        let dir = license_fixture("sbom-spdx");
+        let root = dir.join("app");
+        let cfg = frontend::project::ProjectConfig::load_from_dir(&root).unwrap().unwrap();
+        let lock = frontend::deplock::ProjectDepLock::resolve(&root, &cfg).unwrap();
+        lock.write(&root).unwrap();
+        let text = sbom_spdx(&root).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["spdxVersion"], "SPDX-2.3");
+        let packages = doc["packages"].as_array().unwrap();
+        assert_eq!(packages.len(), lock.packages.len(), "{text}");
+        let dep = packages.iter().find(|p| p["name"] == "dep").unwrap();
+        assert_eq!(dep["versionInfo"], "0.2.0");
+        assert_eq!(dep["licenseConcluded"], "LGPL-3.0-only");
+        assert!(dep["SPDXID"].as_str().unwrap().starts_with("SPDXRef-Package-"));
+    }
+
+    #[test]
+    fn sbom_needs_a_lockfile() {
+        let dir = scratch("sbom-nolock");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Project.config"),
+            "export default {\n    project: { name: \"a\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" }\n}\n",
+        )
+        .unwrap();
+        let err = sbom_cyclonedx(&dir).unwrap_err();
+        assert!(err.message.contains("no Project.deplock"), "{}", err.message);
+    }
 }
 
 pub fn lockfile_drift(dir: &Path) -> Vec<String> {
@@ -597,6 +648,171 @@ pub fn parse_deny_licenses(raw: &[String]) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+struct SbomComponent {
+    name: String,
+    version: String,
+    license: Option<String>,
+    link: String,
+    tier: String,
+    capabilities: Vec<String>,
+    checksum: String,
+}
+
+fn sbom_components(dir: &Path) -> Result<Vec<SbomComponent>, Diagnostic> {
+    let lock = frontend::deplock::ProjectDepLock::load(dir)?.ok_or_else(|| {
+        Diagnostic::new(
+            Code::E108,
+            "no Project.deplock found; run `rnx lock` before generating an SBOM".to_string(),
+        )
+    })?;
+    let mut out: Vec<SbomComponent> = lock
+        .packages
+        .iter()
+        .map(|p| SbomComponent {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            license: p.license.clone().filter(|l| !l.trim().is_empty()),
+            link: p.link.clone().unwrap_or_else(|| "static".to_string()),
+            tier: p.tier.clone(),
+            capabilities: p.effective_requires.clone(),
+            checksum: p.checksum.clone(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+    Ok(out)
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn spdx_id(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("SPDXRef-Package-{cleaned}")
+}
+
+pub fn sbom_cyclonedx(dir: &Path) -> Result<String, Diagnostic> {
+    let components = sbom_components(dir)?;
+    let json_components: Vec<serde_json::Value> = components
+        .iter()
+        .map(|c| {
+            let mut component = serde_json::json!({
+                "type": "library",
+                "bom-ref": format!("{}@{}", c.name, c.version),
+                "name": c.name,
+                "version": c.version,
+            });
+            if let Some(license) = c.license.as_deref()
+                && frontend::license::is_known_spdx(license)
+            {
+                component["licenses"] = serde_json::json!([
+                    { "license": { "id": license } }
+                ]);
+            }
+            if is_sha256_hex(&c.checksum) {
+                component["hashes"] = serde_json::json!([
+                    { "alg": "SHA-256", "content": c.checksum }
+                ]);
+            }
+            if !c.tier.is_empty() {
+                component["properties"] = serde_json::json!([
+                    { "name": "rnx:tier", "value": c.tier },
+                    { "name": "rnx:link", "value": c.link },
+                ]);
+                if !c.capabilities.is_empty() {
+                    component["properties"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({
+                            "name": "rnx:capabilities",
+                            "value": c.capabilities.join(","),
+                        }));
+                }
+            }
+            component
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "components": json_components,
+    });
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+    ))
+}
+
+pub fn sbom_spdx(dir: &Path) -> Result<String, Diagnostic> {
+    let components = sbom_components(dir)?;
+    let project = frontend::project::ProjectConfig::load_from_dir(dir)
+        .ok()
+        .flatten()
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "project".to_string());
+    let packages: Vec<serde_json::Value> = components
+        .iter()
+        .map(|c| {
+            let license = c
+                .license
+                .as_deref()
+                .filter(|l| frontend::license::is_known_spdx(l))
+                .unwrap_or("NOASSERTION");
+            let mut package = serde_json::json!({
+                "name": c.name,
+                "SPDXID": spdx_id(&format!("{}-{}", c.name, c.version)),
+                "versionInfo": c.version,
+                "downloadLocation": "NOASSERTION",
+                "filesAnalyzed": false,
+                "licenseConcluded": license,
+                "licenseDeclared": license,
+                "copyrightText": "NOASSERTION",
+            });
+            if is_sha256_hex(&c.checksum) {
+                package["checksums"] = serde_json::json!([
+                    { "algorithm": "SHA256", "checksumValue": c.checksum }
+                ]);
+            }
+            let mut notes = Vec::new();
+            if !c.tier.is_empty() {
+                notes.push(format!("tier: {}", c.tier));
+            }
+            notes.push(format!("link: {}", c.link));
+            if !c.capabilities.is_empty() {
+                notes.push(format!("capabilities: {}", c.capabilities.join(",")));
+            }
+            package["comment"] = serde_json::Value::String(notes.join("; "));
+            package
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": format!("{project}-sbom"),
+        "documentNamespace": format!("https://rasmalai.invalid/sbom/{project}"),
+        "creationInfo": {
+            "created": "1970-01-01T00:00:00Z",
+            "creators": ["Tool: rnx audit"],
+        },
+        "packages": packages,
+    });
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+    ))
 }
 
 pub fn advisory_registry(flag: Option<&str>) -> String {

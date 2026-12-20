@@ -6,6 +6,8 @@ pub(super) fn run_audit(
     licenses: bool,
     deny_license: Vec<String>,
     registry: Option<String>,
+    sbom: Option<cli::args::SbomFormat>,
+    sbom_out: Option<std::path::PathBuf>,
 ) {
     let dir = match path {
         Some(p) => p,
@@ -17,6 +19,30 @@ pub(super) fn run_audit(
             }
         },
     };
+    if let Some(format) = sbom {
+        let text = match format {
+            cli::args::SbomFormat::Cyclonedx => cli::audit::sbom_cyclonedx(&dir),
+            cli::args::SbomFormat::Spdx => cli::audit::sbom_spdx(&dir),
+        };
+        let text = match text {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        };
+        match sbom_out {
+            Some(out) => {
+                if let Err(e) = std::fs::write(&out, &text) {
+                    eprintln!("error: cannot write SBOM to `{}`: {e}", out.display());
+                    std::process::exit(1);
+                }
+                eprintln!("sbom: wrote {} to {}", format_label(format), out.display());
+            }
+            None => print!("{text}"),
+        }
+        return;
+    }
     let report = match cli::audit::audit_path(&dir) {
         Ok(r) => r,
         Err(e) => {
@@ -103,5 +129,12 @@ pub(super) fn run_audit(
     }
     if license_failed {
         std::process::exit(1);
+    }
+}
+
+fn format_label(format: cli::args::SbomFormat) -> &'static str {
+    match format {
+        cli::args::SbomFormat::Cyclonedx => "cyclonedx",
+        cli::args::SbomFormat::Spdx => "spdx",
     }
 }
