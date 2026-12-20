@@ -1,6 +1,7 @@
 //! Foundation types shared by every target prelude.
 //!
-//! This package declares `Int`, `Float`, `FastFloat`, `Bool`, `String`,
+//! This package declares `Int`, `Float`, `FastFloat`, `Float32`,
+//! `FastFloat32`, `Float64`, `FastFloat64`, `Bool`, `String`,
 //! `Char`, `Array`, `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`,
 //! `Arch`, `OS`, `CPU`, `Target`, `Result`, `Iterator`, `Iterable`, and
 //! `ArrayIter`, together with the
@@ -24,15 +25,22 @@ import {
 
 /** Foundation integer type: a signed 64-bit whole number.
  *
- * Values are plain literals; see `@std/bytes` for the
+ * Catalog stub: the class declares no members here. Values are plain
+ * literals and arithmetic results, never constructed with `new`.
+ * Method: `toString(): String`, a compiler builtin.
+ * See `@std/bytes` for the
  * 8, 16, 32, and 64-bit lane accessors that store an `Int`.
  * @example
  * let n: Int = 40 + 2;
- * println!(n);
+ * println!(n, n.toString());
  */
 pub class Int {}
 
 /** Foundation float type: an IEEE-754 double.
+ *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. Values are plain literals and
+ * arithmetic results, never constructed with `new`.
  *
  * Methods: `toString(): String`, `toBits(): Int`, `asFast(): FastFloat`,
  * `asStrict(): Float`. Statics: `Float.nan()`, `Float.isNaN(x)`,
@@ -49,6 +57,12 @@ pub class Float {}
 
 /** Relaxed float type.
  *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. There are no `FastFloat` statics.
+ *
+ * Methods: `toString(): String`, `toBits(): Int`, `asFast(): FastFloat`,
+ * `asStrict(): Float`.
+ *
  * Produced by `Float.asFast()` and read back with `asStrict()`. It mixes
  * with `Float` only after an explicit conversion, and comparing one with
  * the other needs `82.5.asFast()`-style literals.
@@ -61,6 +75,10 @@ pub class FastFloat {}
 
 /** Single-precision float type: an IEEE-754 float with a 32-bit
  * representation.
+ *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. Values are plain literals and
+ * arithmetic results, never constructed with `new`.
  *
  * Storage in an `Array<Float32>` takes 4 bytes per
  * element, so large numeric data stays dense. Method names mirror
@@ -78,6 +96,12 @@ pub class Float32 {}
 
 /** Relaxed single-precision float type.
  *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. There are no `FastFloat32` statics.
+ *
+ * Methods: `toString(): String`, `toBits(): Int`,
+ * `asFast(): FastFloat32`, `asStrict(): Float32`.
+ *
  * Same relaxation rules as
  * `FastFloat`, at 32-bit width. Produced by `Float32.asFast()` and
  * read back with `asStrict()`.
@@ -90,9 +114,15 @@ pub class FastFloat32 {}
 
 /** Explicit spelling of the 64-bit float type.
  *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below.
+ *
  * `Float64` is the same
  * type as `Float`; the longer name exists for code that wants the
- * width stated at the declaration site.
+ * width stated at the declaration site. Methods mirror `Float`:
+ * `toString(): String`, `toBits(): Int`, `asFast(): FastFloat`,
+ * `asStrict(): Float`. Statics mirror `Float` too: `Float64.nan()`,
+ * `Float64.isNaN(x)`, `Float64.fma(a, b, c)`, `Float64.fromBits(bits)`.
  * @example
  * let c: Float64 = 10.5;
  * println!(c.asStrict());
@@ -101,8 +131,12 @@ pub class Float64 {}
 
 /** Explicit spelling of the relaxed 64-bit float type.
  *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. There are no `FastFloat64` statics.
+ *
  * Same type as
- * `FastFloat`.
+ * `FastFloat`. Methods mirror `FastFloat`: `toString(): String`,
+ * `toBits(): Int`, `asFast(): FastFloat`, `asStrict(): Float`.
  * @example
  * let c: FastFloat64 = 10.5.asFast();
  * println!(c.asStrict());
@@ -111,6 +145,10 @@ pub class FastFloat64 {}
 
 /** Foundation boolean type: `true` or `false`.
  *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. Values are `true` and `false` literals,
+ * never constructed with `new`.
+ *
  * Methods: `toString(): String`, which prints `true` or `false`.
  * @example
  * println!((1 < 2).toString());
@@ -118,6 +156,10 @@ pub class FastFloat64 {}
 pub class Bool {}
 
 /** Canonical UTF-8 string type.
+ *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. Values are literals and results of
+ * string operations, never constructed with `new`.
  *
  * Every index counts characters, not bytes, so a multi-byte character is
  * one step like any other.
@@ -150,14 +192,20 @@ pub class String {}
 
 /** Single scalar view into a `String`.
  *
- * The checker treats a `Char` as a
- * `String`, and `charCodeAt` is how you read the scalar value.
+ * Catalog stub: the class declares no members here and has no members
+ * of its own. The checker treats a `Char` as a
+ * `String` (so `typeOf` a `Char` value answers `String`), and
+ * `charCodeAt` is how you read the scalar value.
  * @example
  * println!("a".charCodeAt(0));
  */
 pub class Char {}
 
 /** Dense growable sequence with `Int` indexes.
+ *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below. Values are array literals and results
+ * of array operations, never constructed with `new`.
  *
  * Methods, all compiler builtins needing no import:
  * `length(): Int`, `len(): Int`, `isEmpty(): Bool`, `push(item)`,
@@ -183,25 +231,51 @@ pub class Array {}
 
 /** Insertion-ordered key-value table.
  *
- * Catalog stub: `Map` and its
- * methods live in `@std/collections`. */
+ * Catalog stub: this class declares no members and the ambient `Map`
+ * has no methods. Do not instantiate it; import the working table from
+ * `@std/collections`, which provides `set`, `get`, `has`, and the rest.
+ * @example
+ * import { Map } from "@std/collections";
+ *
+ * let ore = new Map<String, Int>();
+ * ore.set("iron", 12);
+ * println!(ore.get("iron") ?? 0, ore.has("iron"));
+ */
 pub class Map {}
 
 /** Distinct-member collection.
  *
- * Catalog stub: `Set` and its methods live
- * in `@std/collections`. */
+ * Catalog stub: this class declares no members and the ambient `Set`
+ * has no methods. Do not instantiate it; import the working
+ * collection from `@std/collections`.
+ * @example
+ * import { Set } from "@std/collections";
+ *
+ * let seen = new Set<Int>();
+ * seen.add(1);
+ * seen.add(1);
+ * println!(seen.has(1), seen.len());
+ */
 pub class Set {}
 
 /** Error value.
  *
- * Catalog stub: `throw` raises a `String` message and
- * `catch (e)` binds it, so an `Error` carries nothing on its own. */
+ * Catalog stub: the class declares no members and there are no
+ * `Error` methods or fields. `throw` raises a `String` message and
+ * `catch (e)` binds it, so an `Error` carries nothing on its own.
+ * @example
+ * try {
+ *     throw "boom";
+ * } catch (e) {
+ *     println!(e);
+ * }
+ */
 pub class Error {}
 
 /** Untyped escape hatch.
  *
- * Nothing on an `Any` is resolved statically, so
+ * Catalog stub: the class declares no members. Nothing on an `Any`
+ * is resolved statically, so
  * cast before use with `v as Int` or `v as String`.
  * @example
  * let a: Any = 42;
@@ -211,17 +285,43 @@ pub class Any {}
 
 /** Absence of a return value.
  *
- * `Void` marks a function that only has
- * effects; `null` is the absent value itself, of type `Null`. */
+ * Catalog stub: the class declares no members and `Void` values are
+ * never constructed. `Void` marks a function that only has
+ * effects; `null` is the absent value itself, of type `Null`.
+ * @example
+ * fn hi(): Void {
+ *     println!("hi");
+ * }
+ * hi();
+ */
 pub class Void {}
 
 /** Generational reference for cyclic edges.
  *
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below.
+ *
  * `GenRef.of(x)` takes a
- * reference without raising the owner's retain count, and `.get()` gives
- * `null` once the owner is gone, so a back edge never keeps a graph
+ * reference without raising the owner's retain count,
+ * `GenRef.empty()` makes a reference to nothing, and `.get()` gives
+ * `null` once the owner is gone (and for an empty reference), so a
+ * back edge never keeps a graph
  * alive. ARC owns, `GenRef` points back; use `#[Allow(CyclicReference)]`
- * on a field for a strong cycle you mean to break yourself. */
+ * on a field for a strong cycle you mean to break yourself.
+ * @example
+ * class Node {
+ *     let name: String;
+ *     let back: GenRef<Node>;
+ *     init(name: String) {
+ *         this.name = name;
+ *         this.back = GenRef.empty();
+ *     }
+ * }
+ * let b = new Node("b");
+ * let a = new Node("a");
+ * a.back = GenRef.of(b);
+ * println!(a.back.get().name, GenRef.empty().get() == null);
+ */
 pub class GenRef {}
 
 /** Instruction set family of the active target.
@@ -304,8 +404,8 @@ pub class CPU {}
  * facts before code generation.
  *
  * Facts: `arch: Arch`, `os: OS`, `pointerBits: Int`, `level: Int`,
- * `isX86_64: Bool`, `isAarch64: Bool`, `isTest: Bool`, and
- * `hasThreads: Bool`. A live `Target.arch` read becomes the matching
+ * `isX86_64: Bool`, `isAarch64: Bool`, `isWasm32: Bool`, `isTest: Bool`,
+ * and `hasThreads: Bool`. A live `Target.arch` read becomes the matching
  * qualified enum member, such as `Arch.X86_64`, and `Target.os`
  * becomes a member such as `OS.macOS`.
  */

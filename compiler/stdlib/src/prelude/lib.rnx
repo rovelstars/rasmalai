@@ -1,7 +1,8 @@
 //! Names every compilation unit sees without an import.
 //!
 //! Foundation declarations come from `@std/foundation` and are re-exported
-//! here, so `Int`, `Float`, `FastFloat`, `Bool`, `String`, `Char`, `Array`,
+//! here, so `Int`, `Float`, `FastFloat`, `Float32`, `FastFloat32`,
+//! `Float64`, `FastFloat64`, `Bool`, `String`, `Char`, `Array`,
 //! `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`, `Arch`, `OS`, `CPU`,
 //! `Target`, `Result`, `Iterator`, `Iterable`, and `ArrayIter` stay
 //! ambient. An explicit declaration or an
@@ -64,20 +65,68 @@ export {
     error
 } from "@std/log";
 
-/** Standard stream handle for input, output, and error.
+/** Reserved stream name.
  *
- * Catalog stub: the frontend lowers `IO.print` and friends to the
- * runtime, so the class has no members here. */
+ * Catalog stub: this class declares no members, and no `IO` member is
+ * callable today. Calls such as `IO.print(...)` fail with E108
+ * (`unknown IO`); the compiler has no `IO` lowering. The working
+ * print surface is the `print!`/`println!`/`eprint!`/`eprintln!`
+ * macros re-exported above from `@std/io`; line input and terminal
+ * queries live on the `@std/io` module functions (`readLine`, `write`,
+ * and friends). A prelude that omits this declaration makes the name
+ * unavailable, but nothing else changes.
+ * @example
+ * println!("hello");
+ */
 pub class IO {}
 
 /** Handle for a spawned OS thread.
  *
- * Catalog stub: `Thread.spawn` is compiler-lowered, so the class has
- * no members here. */
+ * Catalog stub: the class declares no members here. The compiler
+ * provides `Thread.spawn(task)`: `task` is a zero-argument
+ * non-throwing function or closure returning `Int`, `Bool`, `Float`,
+ * `String`, or null. Without an import, `spawn` returns the raw
+ * thread slot id, and `join()` on that handle waits for the worker
+ * (up to 30 seconds) and gives a `Result` with the worker value or an
+ * error message. Importing `Thread` from `@std/sync` instead returns
+ * the nominal thread handle whose `join()` gives the same `Result`;
+ * see `@std/sync` for that surface.
+ * @example
+ * fn worker(): Int {
+ *     return 40 + 2;
+ * }
+ * let t = Thread.spawn(worker);
+ * println!(t.join().unwrapOr(0));
+ */
 pub class Thread {}
 
 /** Bounded pool of worker threads.
  *
- * Catalog stub: `ThreadPool.new` and friends are compiler-lowered, so
- * the class has no members here. */
+ * Catalog stub: the class declares no members here; the compiler
+ * provides the surface below and there is no `new ThreadPool()`.
+ * Statics: `ThreadPool.new(workers: Int)` and
+ * `ThreadPool.byId(id: Int, workers: Int)` (a named, shared pool).
+ * Instance methods: `submit(task)` queues a zero-argument function or
+ * closure and returns a task handle, `submitArg(task, arg)` queues a
+ * one-`Int`-argument task, `parallelFor(start, end, chunk, worker)`
+ * runs `worker(index)` over the range in chunks,
+ * `join()` waits for queued work, and `shutdown()` stops the pool.
+ * A task handle's `join()` blocks once and returns that task's
+ * `Result`. Tasks run on pool threads; share state through
+ * `@std/sync` `byId` handles.
+ * @example
+ * import { AtomicInt } from "@std/sync";
+ *
+ * fn inc() {
+ *     AtomicInt.byId(771).fetchAdd(1);
+ * }
+ * let counter = AtomicInt.byId(771);
+ * counter.set(0);
+ * let pool = ThreadPool.new(2);
+ * pool.submit(inc);
+ * pool.submit(inc);
+ * pool.join();
+ * pool.shutdown();
+ * println!(counter.get());
+ */
 pub class ThreadPool {}
