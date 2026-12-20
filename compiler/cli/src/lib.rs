@@ -4304,6 +4304,164 @@ pub struct DocTargets {
     pub workspace: bool,
 }
 
+type DocPackage = (String, std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>);
+
+fn seeded_std_doc_package(pkg: &str, anchors: &[std::path::PathBuf]) -> Option<DocPackage> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for anchor in anchors {
+        if let Some(dir) = frontend::fetch::local_override_dir(pkg, anchor)
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    }
+    if let Some(dir) = frontend::stdvfs::seeded_std_package_dir(pkg)
+        && !dirs.contains(&dir)
+    {
+        dirs.push(dir);
+    }
+    for dir in dirs {
+        if let Ok(Some(cfg)) = frontend::project::ProjectConfig::load_from_dir(&dir)
+            && !cfg.name.is_empty()
+        {
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            return Some((cfg.name.clone(), dir, cfg));
+        }
+    }
+    None
+}
+
+fn std_filtered_doc_package(
+    name: &str,
+    cwd: &std::path::Path,
+    root: &std::path::Path,
+) -> Option<DocPackage> {
+    let top = name.strip_prefix("@std/")?;
+    if top.is_empty() || top.contains('/') || top.contains('\\') || top == "." || top == ".." {
+        return None;
+    }
+    let anchors = vec![
+        cwd.to_path_buf(),
+        frontend::fetch::cache_anchor(cwd),
+        root.to_path_buf(),
+        frontend::fetch::cache_anchor(root),
+    ];
+    seeded_std_doc_package(name, &anchors)
+}
+
+fn scan_std_tops(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut tops = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        let mut paths: Vec<std::path::PathBuf> =
+            entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                let skip = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        matches!(name, "tests" | "docs" | "target" | ".vendor" | ".git")
+                    });
+                if !skip {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rnx")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                for (index, _) in text.match_indices("\"@std/") {
+                    let rest = &text[index + 6..];
+                    let top: String = rest
+                        .chars()
+                        .take_while(|c| {
+                            c.is_ascii_alphanumeric() || *c == '_' || *c == '-'
+                        })
+                        .collect();
+                    if !top.is_empty() {
+                        tops.insert(top);
+                    }
+                }
+            }
+        }
+    }
+    tops
+}
+
+fn imported_std_tops(
+    dir: &std::path::Path,
+    cfg: &frontend::project::ProjectConfig,
+) -> std::collections::BTreeSet<String> {
+    let entry = cfg.main_path(dir);
+    if let Ok(graph) = frontend::modules::ModuleGraph::build(&entry) {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut tops = std::collections::BTreeSet::new();
+        for file in &graph.files {
+            if !file.path.extension().is_some_and(|ext| ext == "rnx") {
+                continue;
+            }
+            if !file.path.starts_with(dir) && !file.path.starts_with(&canon) {
+                continue;
+            }
+            for (source, _) in frontend::modules::module_sources(&file.module.decls) {
+                if let Some(rest) = source.strip_prefix("@std/")
+                    && let Some(top) = rest.split('/').next()
+                    && !top.is_empty()
+                {
+                    tops.insert(top.to_string());
+                }
+            }
+        }
+        return tops;
+    }
+    scan_std_tops(dir)
+}
+
+fn std_doc_packages(
+    seeds: &[DocPackage],
+    existing: &[DocPackage],
+    cwd: &std::path::Path,
+) -> Vec<DocPackage> {
+    let mut tops = std::collections::BTreeSet::new();
+    for (name, dir, cfg) in seeds {
+        if name.starts_with("@std/") {
+            continue;
+        }
+        tops.extend(imported_std_tops(dir, cfg));
+    }
+    let mut anchors: Vec<std::path::PathBuf> = vec![
+        cwd.to_path_buf(),
+        frontend::fetch::cache_anchor(cwd),
+    ];
+    for (_, dir, _) in seeds {
+        for anchor in [dir.clone(), frontend::fetch::cache_anchor(dir)] {
+            if !anchors.contains(&anchor) {
+                anchors.push(anchor);
+            }
+        }
+    }
+    let mut out: Vec<DocPackage> = Vec::new();
+    for top in tops {
+        let pkg = format!("@std/{top}");
+        if existing.iter().any(|(name, _, _)| name == &pkg)
+            || out.iter().any(|(name, _, _)| name == &pkg)
+        {
+            continue;
+        }
+        if let Some(entry) = seeded_std_doc_package(&pkg, &anchors)
+            && !existing.iter().any(|(name, _, _)| name == &entry.0)
+            && !out.iter().any(|(name, _, _)| name == &entry.0)
+        {
+            out.push(entry);
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 pub fn resolve_doc_targets(
     cwd: &std::path::Path,
     package: Option<&str>,
@@ -4320,10 +4478,16 @@ pub fn resolve_doc_targets(
         let members = frontend::project::resolve_workspace_members(&ws_root, &ws)?;
         let mut packages = Vec::new();
         if let Some(name) = package {
-            let (dir, cfg) = members.get(name).ok_or_else(|| {
-                Diagnostic::new(Code::E108, format!("unknown workspace member `{name}`"))
-            })?;
-            packages.push((name.to_string(), dir.clone(), cfg.clone()));
+            if let Some((dir, cfg)) = members.get(name) {
+                packages.push((name.to_string(), dir.clone(), cfg.clone()));
+            } else if let Some(entry) = std_filtered_doc_package(name, cwd, &ws_root) {
+                packages.push(entry);
+            } else {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    format!("unknown workspace member `{name}`"),
+                ));
+            }
         } else {
             for (name, (dir, cfg)) in &members {
                 packages.push((name.clone(), dir.clone(), cfg.clone()));
@@ -4371,6 +4535,8 @@ pub fn resolve_doc_targets(
             }
             extra.sort_by(|a, b| a.0.cmp(&b.0));
             packages.extend(extra);
+            let seeds = packages.clone();
+            packages.extend(std_doc_packages(&seeds, &packages, cwd));
         }
         return Ok(DocTargets { root: ws_root, packages, workspace: true });
     }
@@ -4378,15 +4544,20 @@ pub fn resolve_doc_targets(
         let cfg = frontend::project::ProjectConfig::load_from_dir(&proj_root)?.ok_or_else(|| {
             Diagnostic::new(Code::E108, "project has no Project.config".to_string())
         })?;
-        if let Some(name) = package {
-            if name != cfg.name {
+        let mut packages = if let Some(name) = package {
+            if name == cfg.name {
+                vec![(cfg.name.clone(), proj_root.clone(), cfg)]
+            } else if let Some(entry) = std_filtered_doc_package(name, cwd, &proj_root) {
+                vec![entry]
+            } else {
                 return Err(Diagnostic::new(
                     Code::E108,
                     format!("unknown workspace member `{name}`"),
                 ));
             }
-        }
-        let mut packages = vec![(cfg.name.clone(), proj_root.clone(), cfg)];
+        } else {
+            vec![(cfg.name.clone(), proj_root.clone(), cfg)]
+        };
         if !no_deps {
             let (_, dir, cfg) = &packages[0].clone();
             for (dep_name, dep) in &cfg.dependencies {
@@ -4418,6 +4589,8 @@ pub fn resolve_doc_targets(
                     }
                 }
             }
+            let seeds = packages.clone();
+            packages.extend(std_doc_packages(&seeds, &packages, cwd));
         }
         return Ok(DocTargets { root: proj_root, packages, workspace: false });
     }

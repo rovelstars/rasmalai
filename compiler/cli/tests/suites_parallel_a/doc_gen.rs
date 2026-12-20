@@ -26,6 +26,41 @@ fn run_doc(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
     cmd.output().unwrap()
 }
 
+fn run_doc_with_vendor(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let vendor = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../stdlib/src");
+    let mut cmd = std::process::Command::new(rnx);
+    cmd.arg("doc").current_dir(dir).env("RNX_VENDOR_DIR", &vendor);
+    for a in extra {
+        cmd.arg(a);
+    }
+    cmd.output().unwrap()
+}
+
+fn tree_text(root: &std::path::Path) -> String {
+    let mut text = String::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "html")
+                && let Ok(page) = std::fs::read_to_string(&path)
+            {
+                text.push_str(&page);
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+
+const STD_SRC: &str = "import { ByteBuffer } from \"@std/bytes\";\n\n/** Makes a byte buffer. */\npub fn makeBuffer(): Int { let b = ByteBuffer.allocate(4); return b.length(); }\n\nfn Main(): Int { return makeBuffer(); }\n";
+
 fn sha256(path: &std::path::Path) -> String {
     let out = std::process::Command::new("sha256sum").arg(path).output().unwrap();
     assert!(out.status.success(), "sha256sum failed");
@@ -61,6 +96,57 @@ fn test_doc_generation_structure() {
     }
     assert!(found_add, "add undocumented");
     assert!(found_point, "Point undocumented");
+}
+
+#[test]
+fn test_doc_includes_imported_stdlib_package() {
+    let dir = write_project("stdbytes", "calc", STD_SRC);
+    let out = run_doc_with_vendor(&dir, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc = dir.join("target").join("doc");
+    let bytes_index = doc.join("@std").join("bytes").join("index.html");
+    assert!(bytes_index.is_file(), "bytes index missing: {}", bytes_index.display());
+    assert!(doc.join("calc").join("index.html").is_file(), "calc index missing");
+    let index = std::fs::read_to_string(doc.join("index.html")).unwrap();
+    assert!(
+        index.contains("@std/bytes/index.html"),
+        "workspace index must link to bytes:\n{index}"
+    );
+    let bytes_text = tree_text(&doc.join("@std").join("bytes"));
+    assert!(bytes_text.contains("ByteBuffer"), "ByteBuffer missing from bytes docs");
+}
+
+#[test]
+fn test_doc_no_deps_excludes_imported_stdlib_package() {
+    let dir = write_project("stdnodeps", "calc", STD_SRC);
+    let out = run_doc_with_vendor(&dir, &["--no-deps"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc = dir.join("target").join("doc");
+    assert!(!doc.join("@std").exists(), "@std docs leaked with --no-deps");
+    let index = std::fs::read_to_string(doc.join("index.html")).unwrap();
+    assert!(!index.contains("@std/bytes"), "--no-deps index links bytes:\n{index}");
+}
+
+#[test]
+fn test_doc_no_std_imports_unchanged() {
+    let dir = write_project("nostd", "calc", LIB_SRC);
+    let out = run_doc_with_vendor(&dir, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc = dir.join("target").join("doc");
+    assert!(!doc.join("@std").exists(), "unexpected stdlib docs dir");
+    let index = std::fs::read_to_string(doc.join("index.html")).unwrap();
+    assert!(index.contains("calc"), "package index missing:\n{index}");
+    assert!(!index.contains("@std/"), "unexpected stdlib link:\n{index}");
+}
+
+#[test]
+fn test_doc_package_filter_imported_stdlib_package() {
+    let dir = write_project("stdpkg", "calc", STD_SRC);
+    let out = run_doc_with_vendor(&dir, &["--package", "@std/bytes"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc = dir.join("target").join("doc");
+    let text = tree_text(&doc);
+    assert!(text.contains("ByteBuffer"), "filtered bytes docs missing ByteBuffer");
 }
 
 #[test]
