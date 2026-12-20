@@ -1,0 +1,63 @@
+import { ByteBuffer } from "../lib";
+
+test fn allocateIsZeroFilled() {
+    let b = ByteBuffer.allocate(4);
+    assert(b.length() == 4, "length matches capacity");
+    assert(b.capacity() == 4, "capacity is the allocated size");
+    assert(b.readUInt8(0) == 0, "fresh bytes are zero");
+    assert(b.readUInt8(3) == 0, "last byte is zero");
+    let empty = ByteBuffer.allocate(0);
+    assert(empty.length() == 0, "zero capacity buffer is empty");
+}
+
+test fn endianLanesRoundTripAndMismatch() {
+    let b = ByteBuffer.allocate(4);
+    b.writeUInt16LE(0, 0x1234);
+    assert(b.readUInt16LE(0) == 0x1234, "LE write reads back LE");
+    assert(b.readUInt16BE(0) == 0x3412, "LE write read BE is byte-swapped");
+    b.writeUInt32BE(0, 0x01020304);
+    assert(b.readUInt32BE(0) == 0x01020304, "BE write reads back BE");
+    assert(b.readUInt8(0) == 1, "BE puts the high byte first");
+    assert(b.readUInt8(3) == 4, "BE puts the low byte last");
+}
+
+test fn int8SignExtends() {
+    let b = ByteBuffer.allocate(1);
+    b.writeInt8(0, 0xFF);
+    assert(b.readInt8(0) == -1, "0xFF sign-extends to -1");
+    assert(b.readUInt8(0) == 255, "0xFF zero-extends to 255");
+}
+
+test fn floatLanesRoundTrip() {
+    let b = ByteBuffer.allocate(16);
+    b.writeFloat64LE(0, 2.5);
+    assert(b.readFloat64LE(0) == 2.5, "float64 LE round trip");
+    b.writeFloat32LE(8, 1.5);
+    assert(b.readFloat32LE(8) == 1.5, "float32 LE round trip");
+    b.writeInt64LE(0, -42);
+    assert(b.readInt64LE(0) == -42, "int64 LE round trip");
+}
+
+test fn fromStringSliceAndCopyWithin() {
+    let b = ByteBuffer.fromString("hello");
+    assert(b.length() == 5, "fromString length");
+    assert(b.readString(0, 5) == "hello", "fromString content");
+    let s = b.slice(1, 4);
+    assert(s.length() == 3, "slice length");
+    assert(s.readString(0, 3) == "ell", "slice content");
+    let c = ByteBuffer.fromArray([1, 2, 3, 4]);
+    c.copyWithin(2, 0, 2);
+    let arr = c.toArray();
+    assert(arr[0] == 1 && arr[1] == 2 && arr[2] == 1 && arr[3] == 2, "copyWithin shifts the range");
+}
+
+test fn fromArrayAndWriteString() {
+    let b = ByteBuffer.fromArray([65, 66, 67]);
+    assert(b.length() == 3, "fromArray length");
+    assert(b.readString(0, 3) == "ABC", "fromArray content");
+    let n = b.writeString(0, "xy");
+    assert(n == 2, "writeString reports bytes written");
+    assert(b.readString(0, 3) == "xyC", "writeString overwrites in place");
+    let arr = b.toArray();
+    assert(arr[0] == 120 && arr[1] == 121 && arr[2] == 67, "toArray reflects writes");
+}

@@ -254,6 +254,14 @@ Some instructions read or write registers that are not in their operand list. Th
 
 Instruction calls execute only through the LLVM backend, which lowers them to inline assembly. The Cranelift backend and the interpreter diagnose them with `E108` instead, so code that uses this tier needs LLVM. RISC-V has no instruction-call catalog yet, because there is no RISC-V backend to lower one to.
 
+The instruction table also covers single-instruction VMX primitives (`vmxon`, `vmxoff`, `vmclear`, `vmptrld`, `vmptrst`, `vmread`, `vmwrite`, `vmcall`, `vmlaunch`, `vmresume`, plus `invept` and `invvpid`), memory forms of the common data instructions, locked forms, and a set of miscellaneous system instructions (`pause`, `sysenter`, `sysexit`, `int`, `invpcid`, `clflush`, `clflushopt`, `clwb`, the FS and GS base read and write forms, and `rdpid`). Field numbers for `vmread` and `vmwrite` are raw caller constants; the compiler does not name VMCS fields. `vmread` takes the field register first and the destination second, and `vmwrite` takes the value first and the field register second, matching the order in the Intel manual.
+
+Memory operands work the same way in the new forms as in `lea`: build the address with `mem(...)` and pass it where the form takes `mem`. Locked forms are separate `lock_` names such as `lock_xadd` and `lock_inc`, because the operand model has no prefix operand. A plain `cmpxchg` or `xadd` memory form carries no lock prefix.
+
+On AArch64 the table adds `dsb` and `dmb` with a numeric barrier option (15 is `sy`, 11 is `ish`), `isb`, `smc`, `hvc`, `hlt`, `sevl`, and the exclusive and acquire/release atomic families (`ldxr`, `stxr`, `ldaxr`, `stlxr`, `ldar`, `stlr`, and the byte and halfword forms). The byte and halfword forms and the `stxr` status operand take X register names and emit W register names, as the existing `crc32b` forms do.
+
+Some instructions need registers that are not in their operand list, and the table only carries a form when the compiler declares those registers (see the list above). `monitor`, `mwait`, the `xsave` family, `xsetbv`, `rdpmc`, `rdpkru`, `wrpkru`, and `vmfunc` stay out for now because the compiler does not declare their implicit registers. AMD SVM instructions (`vmrun`, `vmload`, `vmsave`, `stgi`, `clgi`, `invlpga`, `skinit`, and the SVM spelling `vmmcall`) also stay out, because there is no AMD manual in the tree to verify them against and the Intel manual does not describe them. AArch64 system register access by encoding (`mrs` and `msr` with a raw encoding) and symbol relocation forms such as `adrp` with `:lo12:` are not in the table either. Both need a new operand kind, not more rows.
+
 ### Root-level assembly functions
 
 Plain tier-2 calls still run inside a normal compiled function, so the compiler emits its usual prologue and epilogue around them. `#[RootASM]` removes that frame. The whole function is assembly: the compiler adds no prologue and no epilogue, and the function body is lowered to the instructions as written. The attribute goes on an `unsafe fn`, and the body may hold tier-2 instruction calls only. Ordinary Rasmalai statements do not belong there, and there is no `return` statement to fall back on.
@@ -296,7 +304,7 @@ A function can ask for CPU features beyond the baseline of the build target with
 
 Execution splits by backend. The Cranelift backend rejects a function that carries the attribute with `E108`, so attributed code needs LLVM. The interpreter ignores the attribute for ordinary code and runs the function as written. Tier-2 assembly is still diagnosed with `E108` there, because the interpreter does not execute instruction calls at all.
 
-The attribute changes what the compiler may emit. It does not check the machine the program runs on, and it inserts no runtime dispatch. Calling an attributed function on a machine without the feature faults, so guard the call yourself. `CPU.tier()` reports the running machine (see [Macros and Comptime](/manual/19-macros-and-comptime)): on x86_64, tier 2 is the x86-64-v3 class, which includes AVX2. Check the tier first, then call:
+The attribute changes what the compiler may emit. It does not check the machine the program runs on, and it inserts no runtime dispatch. Calling an attributed function on a machine without the feature faults, so guard the call yourself. `CPU.has(name)` reports the running machine (see [Macros and Comptime](/manual/19-macros-and-comptime)): the runtime probes one cached feature bitmask, and `CPU.has(name)` tests one named bit such as `"avx2"` or `"sha"`. Separate from this manual attribute, release builds clone eligible functions for every feature bundle (baseline, x86-64-v2, x86-64-v3, and x86-64-v4 on x86_64; baseline and SVE on AArch64) and dispatch at startup to the best bundle the machine supports. A `#[TargetFeature]` function is not cloned: it stays a single manual version, so its caller still guards it. Passing `--cpu-versions baseline` to `rnx build` turns the automatic clones off. Check the individual features first, then call:
 
 <!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
 ```rnx
@@ -313,7 +321,7 @@ fn addVectorBytes(): Int {
 }
 
 fn Main(): Int {
-    if CPU.tier() < 2 {
+    if !CPU.has("avx2") || !CPU.has("avx-os") {
         return 0;
     }
     return addVectorBytes();

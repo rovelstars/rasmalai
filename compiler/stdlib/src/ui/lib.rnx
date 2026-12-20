@@ -104,7 +104,7 @@ pub struct ImageRect {
  * chunk are inspected, so this stays allocation-free and never decodes.
  * Invalid or short input returns 0x0.
  */
-private fn pngSize(data: ByteBuffer): ImageSize {
+fn pngSize(data: ByteBuffer): ImageSize {
     if data.length() < 24 {
         return new ImageSize(0, 0)
     }
@@ -366,7 +366,7 @@ private fn svgBoxDims(raw: String): Array<Int> {
  * whitespace and a UTF-8 BOM are skipped. Non-SVG or truncated input returns
  * 0x0; percentages and other units are ignored for sizing.
  */
-private fn svgSize(data: ByteBuffer): ImageSize {
+fn svgSize(data: ByteBuffer): ImageSize {
     let start = svgStart(data)
     if start < 0 {
         return new ImageSize(0, 0)
@@ -544,7 +544,7 @@ private fn imageFitRect(f: ImageFit, boxW: Float, boxH: Float, imageW: Float, im
     return ImageRect(x: (boxW - w) / 2.0, y: (boxH - h) / 2.0, w: w, h: h)
 }
 
-private fn imageRect(f: ImageFit, boxW: Float, boxH: Float, imageW: Float, imageH: Float): ImageRect {
+fn imageRect(f: ImageFit, boxW: Float, boxH: Float, imageW: Float, imageH: Float): ImageRect {
     return imageFitRect(f, boxW, boxH, imageW, imageH)
 }
 
@@ -17528,6 +17528,7 @@ private fn monoRichRuns(
                                                         }
                                                     }
 
+                                                    // --- tests ---
                                                     test fn displayListRoundTripsRecords() {
                                                         let d = DisplayList.create(8)
                                                         d.fillRect(rgba(10, 20, 30, 255), 1.0, 2.0, 3.0, 4.0)

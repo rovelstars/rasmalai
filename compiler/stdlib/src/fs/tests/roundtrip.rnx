@@ -1,0 +1,80 @@
+import fs from "@std/fs";
+
+fn scratchBase(): String {
+    return ".rnx-test-fs";
+}
+
+test fn writeThenReadRoundTrips() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base).isOk(), "mkdirAll scratch");
+    let path = base + "/hello.txt";
+    assert(fs.writeText(path, "hello", .Overwrite).unwrap() == 5, "writeText byte count");
+    assert(fs.readText(path).unwrap() == "hello", "read back written text");
+    assert(fs.exists(path), "exists after write");
+    assert(fs.isFile(path), "isFile after write");
+    assert(!fs.isDir(path), "file is not a directory");
+    let st = fs.stat(path).unwrap();
+    assert(st.size == 5, "stat size");
+    assert(st.isFile, "stat isFile");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn writeModesAppendAndCreateNew() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base).isOk(), "mkdirAll scratch");
+    let path = base + "/modes.txt";
+    assert(fs.writeText(path, "a", .CreateNew).isOk(), "CreateNew on a fresh file");
+    assert(fs.writeText(path, "b", .CreateNew).isErr(), "CreateNew refuses an existing file");
+    assert(fs.writeText(path, "b", .Append).isOk(), "Append");
+    assert(fs.readText(path).unwrap() == "ab", "appended content");
+    assert(fs.writeText(path, "z", .Overwrite).isOk(), "Overwrite");
+    assert(fs.readText(path).unwrap() == "z", "overwrite truncates");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn mkdirAllAndReadDirSorted() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base + "/deep/nested").isOk(), "mkdirAll creates parents");
+    assert(fs.isDir(base + "/deep/nested"), "nested dir exists");
+    assert(fs.writeText(base + "/b.txt", "b", .Overwrite).isOk(), "write b");
+    assert(fs.writeText(base + "/a.txt", "a", .Overwrite).isOk(), "write a");
+    let names = fs.readDir(base).unwrap();
+    assert(names.join(",") == "a.txt,b.txt,deep", "readDir returns sorted names");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn copyModesAndRenameTruncate() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base).isOk(), "mkdirAll scratch");
+    let src = base + "/src.txt";
+    let dst = base + "/dst.txt";
+    assert(fs.writeText(src, "hello world", .Overwrite).isOk(), "write src");
+    assert(fs.copy(src, dst, .Overwrite).isOk(), "copy overwrite");
+    assert(fs.readText(dst).unwrap() == "hello world", "copied content");
+    assert(fs.writeText(src, "changed", .Overwrite).isOk(), "rewrite src");
+    assert(fs.copy(src, dst, .SkipExisting).isOk(), "copy skip existing");
+    assert(fs.readText(dst).unwrap() == "hello world", "skip keeps destination");
+    assert(fs.copy(src, dst, .Overwrite).isOk(), "copy overwrite again");
+    assert(fs.readText(dst).unwrap() == "changed", "overwrite replaces destination");
+    assert(fs.rename(dst, base + "/moved.txt").isOk(), "rename");
+    assert(!fs.exists(dst), "rename removes the old path");
+    assert(fs.truncate(base + "/moved.txt", 4).isOk(), "truncate");
+    assert(fs.readText(base + "/moved.txt").unwrap() == "chan", "truncated content");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn readMissingReturnsErr() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    let missing = base + "/missing.txt";
+    assert(fs.readText(missing).isErr(), "readText on a missing file is Err");
+    assert(fs.stat(missing).isErr(), "stat on a missing file is Err");
+    assert(fs.readDir(missing).isErr(), "readDir on a missing directory is Err");
+    assert(fs.copy(missing, base + "/out.txt", .Overwrite).isErr(), "copy from a missing file is Err");
+    assert(!fs.exists(missing), "missing path does not exist");
+    assert(!fs.isFile(missing), "missing path is not a file");
+}

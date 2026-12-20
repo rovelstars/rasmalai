@@ -1,0 +1,59 @@
+import {
+    Map,
+    sortBy,
+    sortInPlaceBy
+} from "../lib";
+
+test fn mapSetGetHasLen() {
+    let m = new Map<String, Int>();
+    assert(m.len() == 0, "fresh map is empty");
+    m.set("iron", 12);
+    m.set("coal", 7);
+    assert(m.len() == 2, "two entries after two sets");
+    assert((m.get("iron") ?? 0) == 12, "get stored value");
+    assert(m.has("coal"), "has stored key");
+    assert(!m.has("gold"), "has reports a missing key as absent");
+}
+
+test fn mapOverwriteKeepsPositionAndLen() {
+    let m = new Map<String, Int>();
+    m.set("a", 1);
+    m.set("b", 2);
+    m.set("a", 10);
+    assert(m.len() == 2, "overwrite does not grow the map");
+    assert((m.get("a") ?? 0) == 10, "overwrite replaces the value");
+    assert(m.keys().join(",") == "a,b", "overwrite keeps insertion position");
+    assert(m.values().join(",") == "10,2", "values line up with keys");
+}
+
+test fn mapDeleteAndResetMovesToEnd() {
+    let m = new Map<String, Int>();
+    m.set("a", 1);
+    m.set("b", 2);
+    m.set("c", 3);
+    assert(m.delete("a"), "delete reports the removed entry");
+    assert(m.len() == 2, "len shrinks after delete");
+    m.set("a", 9);
+    assert(m.keys().join(",") == "b,c,a", "a reset key lands at the end");
+}
+
+test fn mapMissingKeyAndClear() {
+    let m = new Map<String, Int>();
+    m.set("a", 1);
+    assert((m.get("missing") ?? -1) == -1, "missing key reads as null, default applies");
+    assert(!m.delete("missing"), "delete on a missing key returns false");
+    assert(m.len() == 1, "failed delete leaves the map unchanged");
+    m.clear();
+    assert(m.len() == 0, "clear empties the map");
+    assert(!m.has("a"), "cleared key is absent");
+}
+
+test fn sortByLeavesInputUnchanged() {
+    let xs = [3, 1, 2];
+    let sorted = sortBy(xs, (a: Int, b: Int): Int => a - b);
+    assert(sorted.join(",") == "1,2,3", "sortBy sorts ascending");
+    assert(xs.join(",") == "3,1,2", "sortBy leaves the input alone");
+    let inPlace = [3, 1, 2];
+    sortInPlaceBy(inPlace, (a: Int, b: Int): Int => b - a);
+    assert(inPlace.join(",") == "3,2,1", "sortInPlaceBy sorts descending in place");
+}

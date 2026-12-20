@@ -185,9 +185,10 @@ class JSON {
     * The wrapper takes the handle over, so the document is freed when
     * the wrapper goes out of scope: wrap a handle once and stop
     * reading the value it came from. Reads behave as on a map from
-    * `parseObject`. Pass a handle from `parse`; a handle read out of a
-    * nested object with `Map.get` is not accepted here.
-    * @param value an object handle from `parse`.
+    * `parseObject`. Pass a handle from `parse`, or a nested object
+    * handle read out of a map with `Map.get`.
+    * @param value an object handle from `parse` or from `Map.get` on a
+    * parsed object.
     * @returns a map over the same object.
     * @throws aborts with `json object expected` when value is not a
     * parsed object handle, `null` included.

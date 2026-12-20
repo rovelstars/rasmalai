@@ -245,6 +245,16 @@ export const STD_MODULES: StdModuleMeta[] = [
 		capabilities: ['Insertion-ordered Map', 'Distinct-member Set', 'for..in iteration']
 	},
 	{
+		name: 'crypto',
+		tagline: 'SHA-256/384/512 digests, HMAC, HKDF, PBKDF2, hex helpers, and OS entropy over ByteBuffer.',
+		primaryExport: 'Hasher',
+		whenToUse:
+			'Reach for @std/crypto when bytes need a fingerprint or a secret: sha256Hex for file and cache digests, Hasher for streamed input, hmacSha256 and verifyHmac for message authentication, hkdf and pbkdf2 for derived keys, and randomBytes for OS entropy. Hashing needs no capability; randomBytes needs the random capability from @std/random.',
+		capabilities: ['SHA-256/384/512 one-shot and streaming digests', 'HMAC, HKDF, and PBKDF2', 'Hex encode/decode', 'randomBytes via @std/random'],
+		quickstart:
+			'import { sha256HexText, Hasher, HashAlgorithm } from "@std/crypto";\nimport { ByteBuffer } from "@std/bytes";\n\nprintln!(sha256HexText("abc"));\nlet h = new Hasher(HashAlgorithm.Sha256);\nh.update(ByteBuffer.fromString("abc"));\nprintln!(h.finishHex());\n'
+	},
+	{
 		name: 'env',
 		tagline: 'Environment variables, command-line arguments, working directory.',
 		primaryExport: 'Env',

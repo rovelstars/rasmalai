@@ -392,6 +392,18 @@ fn setRawMode(enabled: Bool): Result<Bool, String> {
     return Result.Ok<Bool, String>(true);
 }
 
+/** Returns true when `text` holds a `{}` substitution placeholder. */
+private fn ioFormatHasSubstitution(text: String): Bool {
+    let i = 0;
+    while i + 1 < text.len() {
+        if text.charCodeAt(i) == 123 && text.charCodeAt(i + 1) == 125 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 /** Returns true when `text` holds a `{}`, `{{`, or `}}` sequence. */
 private fn ioFormatHasPlaceholder(text: String): Bool {
     let i = 0;
@@ -490,9 +502,12 @@ private fn ioFormatFill(fmt: String, args: Array<Any>, start: Int, fd: Int): Str
 
 /** Format `args` by the print macro rules for descriptor `fd`.
 *
-* A first string argument holding a placeholder or escaped brace pair
-* is a format string; otherwise every argument is rendered and the
-* values are joined with spaces.
+* A first string argument holding a `{}` placeholder is a format
+* string. Escaped brace pairs (`{{`, `}}`) also mark a format string
+* when extra arguments follow to fill it. A lone string argument is
+* printed as-is, so a value that happens to contain brace pairs (for
+* example JSON text ending in `}}`) is not rewritten. Otherwise every
+* argument is rendered and the values are joined with spaces.
 *
 * @param fd output descriptor for color checks: 1 for stdout, 2 for stderr.
 * @returns the formatted text, `""` for no arguments.
@@ -504,7 +519,8 @@ private fn ioFormat(args: Array<Any>, fd: Int): String {
     let first = args[0];
     if typeOf(first) == "String" {
         let fmt = first as String;
-        if ioFormatHasPlaceholder(fmt) {
+        if ioFormatHasPlaceholder(fmt)
+            && (ioFormatHasSubstitution(fmt) || args.len() > 1) {
             return ioFormatFill(fmt, args, 1, fd);
         }
     }

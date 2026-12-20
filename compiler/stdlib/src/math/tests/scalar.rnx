@@ -1,0 +1,58 @@
+import {
+    Math,
+    Vec2
+} from "../lib";
+
+test fn constantsAndLogOfE() {
+    assert(Math.PI() > 3.14 && Math.PI() < 3.15, "PI is near 3.14159");
+    assert(Math.TAU() == Math.PI() * 2.0, "TAU is two PI");
+    assert(Math.E() > 2.71 && Math.E() < 2.72, "E is near 2.71828");
+    assert(Math.log(Math.E()) == 1.0, "log(E) is exactly 1");
+}
+
+test fn roundingEdges() {
+    assert(Math.floor(2.7) == 2.0, "floor drops the fraction");
+    assert(Math.floor(0.0 - 1.5) == -2.0, "floor goes to the next lower integer");
+    assert(Math.ceil(2.1) == 3.0, "ceil rises to the next integer");
+    assert(Math.ceil(0.0 - 1.5) == -1.0, "ceil goes to the next higher integer");
+    assert(Math.round(2.4) == 2.0, "round down below the half");
+    assert(Math.round(2.6) == 3.0, "round up above the half");
+}
+
+test fn minMaxClampAndAbs() {
+    assert(Math.min(3.0, 7.0) == 3.0, "min picks the smaller");
+    assert(Math.max(3.0, 7.0) == 7.0, "max picks the larger");
+    assert(Math.abs(0.0 - 5.0) == 5.0, "abs of a negative");
+    assert(Math.abs(5.0) == 5.0, "abs of a positive");
+    assert(Math.clamp(15.0, 0.0, 10.0) == 10.0, "clamp caps at the top");
+    assert(Math.clamp(0.0 - 5.0, 0.0, 10.0) == 0.0, "clamp floors at the bottom");
+    assert(Math.clamp(5.0, 0.0, 10.0) == 5.0, "clamp keeps in-range values");
+}
+
+test fn transcendentalExactAndNear() {
+    assert(Math.sqrt(16.0) == 4.0, "sqrt of a perfect square");
+    assert(Math.pow(2.0, 10.0) == 1024.0, "pow of exact integers");
+    assert(Math.abs(Math.sin(Math.PI() / 2.0) - 1.0) < 0.000000001, "sin of a quarter turn is 1");
+    assert(Math.abs(Math.cos(0.0) - 1.0) < 0.000000001, "cos of zero is 1");
+    assert(Math.abs(Math.atan2(1.0, 1.0) - Math.PI() / 4.0) < 0.000000001, "atan2 diagonal is PI/4");
+}
+
+test fn nanAndInfinityEdges() {
+    let nan = Math.sqrt(0.0 - 1.0);
+    assert(nan != nan, "sqrt of a negative is NaN");
+    assert(Math.min(nan, 1.0) == 1.0, "min drops NaN and returns the other side");
+    assert(Math.max(nan, 1.0) == 1.0, "max drops NaN and returns the other side");
+    let inf = Math.pow(0.0, 0.0 - 1.0);
+    assert(inf > 0.0, "zero to a negative power is positive infinity");
+    assert(inf - inf != inf - inf, "infinity minus infinity is NaN");
+    assert(Math.log(0.0) < 0.0 && Math.log(0.0) - Math.log(0.0) != Math.log(0.0) - Math.log(0.0), "log of zero is negative infinity");
+}
+
+test fn vec2Geometry() {
+    let v = new Vec2(3.0, 4.0);
+    assert(v.x == 3.0 && v.y == 4.0, "components store as given");
+    assert(v.lengthSq() == 25.0, "squared length of a 3-4-5 vector");
+    assert(v.length() == 5.0, "length of a 3-4-5 vector");
+    assert(v.dot(new Vec2(1.0, 0.0)) == 3.0, "dot with the x axis");
+    assert(new Vec2(1.0, 0.0).dot(new Vec2(0.0, 1.0)) == 0.0, "perpendicular vectors dot to zero");
+}

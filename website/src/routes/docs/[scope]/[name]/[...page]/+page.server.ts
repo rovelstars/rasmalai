@@ -17,6 +17,7 @@ const STD_TOPS = [
 	'async',
 	'simd',
 	'collections',
+	'crypto',
 	'config',
 	'math',
 	'fs',

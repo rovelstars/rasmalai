@@ -1,0 +1,31 @@
+import { Set } from "../lib";
+
+test fn setAddDuplicateKeepsLen() {
+    let s = new Set<String>();
+    s.add("iron");
+    s.add("iron");
+    s.add("coal");
+    assert(s.len() == 2, "duplicate add does not grow the set");
+    assert(s.values().join(",") == "iron,coal", "values keep insertion order");
+}
+
+test fn setHasAndDelete() {
+    let s = new Set<String>();
+    s.add("a");
+    s.add("b");
+    assert(s.has("a"), "has a member");
+    assert(!s.has("z"), "missing member is absent");
+    assert(s.delete("a"), "delete reports the removed member");
+    assert(!s.has("a"), "deleted member is gone");
+    assert(s.len() == 1, "len shrinks after delete");
+}
+
+test fn setDeleteMissingAndClear() {
+    let s = new Set<String>();
+    s.add("a");
+    assert(!s.delete("missing"), "delete on a missing member returns false");
+    assert(s.len() == 1, "failed delete leaves the set unchanged");
+    s.clear();
+    assert(s.len() == 0, "clear empties the set");
+    assert(!s.has("a"), "cleared member is absent");
+}

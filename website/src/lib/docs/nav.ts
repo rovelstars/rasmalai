@@ -185,6 +185,7 @@ export const STDLIB = [
 	'async',
 	'simd',
 	'collections',
+	'crypto',
 	'config',
 	'math',
 	'fs',

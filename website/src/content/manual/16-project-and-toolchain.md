@@ -631,7 +631,7 @@ import "./setup";
 
 A default import binds the module namespace; `import * as ns` is the explicit spelling of the same binding; `import "./setup"` loads a file for declarations alone. Relative imports probe `<path>.rnx`, `<path>/mod.rnx`, `<path>/index.rnx` in order, and the error lists every path tried. Specifiers with a `:` are rejected as `E108` (`std:time` becomes `@std/time`). There is no `::` in the language; paths, variants, and generics use `.` and `<>`.
 
-`@std/` imports resolve from the standard library that ships with the toolchain, with no separate install step. In this checkout the sources live in `compiler/stdlib/src`; a released `rnx` resolves them from its seeded cache or the registry. Thirty-one modules ship with the compiler: `prelude`, `foundation`, `async`, `simd`, `math`, `collections`, `config`, `fs`, `bytes`, `time`, `random`, `sync`, `env`, `process`, `os`, `testing`, `web`, `webserver`, `json`, `regex`, `net`, `io`, `log`, `uefi`, `wasi`, `ui`, `app`, `alloc`, `realm`, `freestanding`, and `hardware`. `@std/realm` owns loaded-instance lifecycles: a `Realm` scopes registrations and capability grants to one live plugin or driver instance and unwinds them together on unload, `Emitter<T>` delivers typed events to scoped subscriptions, and the container and seam helpers (`ContainerWriter`, `SeamRegistry`, `verifySha256`) cover the bytes side of loading. `@std/net` provides the TCP, TLS, and DNS primitives the `net:*` capability domain refers to. `@std/io` owns the terminal streams and the `term:*` capability domain: `write`/`writeError` pretty-printing, `writeRaw` for exact bytes, `read`/`readLine` line input, `isTTY`/`width`/`height`/`colorProfile` queries, `setRawMode`, and TTY-guarded `clear`. Every file also sees `@std/prelude` without importing it; local declarations and imports always win, and anything found in neither scope is `E303`. Each `@std/*` module ships reference docs at `/docs/@std/<module>/overview` (overview, getting started, API reference, and any topic guides the package ships), any published `@scope/<name>` package gets the same pages at `/docs/@scope/<name>/overview`, and unscoped packages get them at `/docs/<name>/overview`.
+`@std/` imports resolve from the standard library that ships with the toolchain, with no separate install step. In this checkout the sources live in `compiler/stdlib/src`; a released `rnx` resolves them from its seeded cache or the registry. Thirty-two modules ship with the compiler: `prelude`, `foundation`, `async`, `simd`, `math`, `collections`, `crypto`, `config`, `fs`, `bytes`, `time`, `random`, `sync`, `env`, `process`, `os`, `testing`, `web`, `webserver`, `json`, `regex`, `net`, `io`, `log`, `uefi`, `wasi`, `ui`, `app`, `alloc`, `realm`, `freestanding`, and `hardware`. `@std/realm` owns loaded-instance lifecycles: a `Realm` scopes registrations and capability grants to one live plugin or driver instance and unwinds them together on unload, `Emitter<T>` delivers typed events to scoped subscriptions, and the container and seam helpers (`ContainerWriter`, `SeamRegistry`, `verifySha256`) cover the bytes side of loading. `@std/net` provides the TCP, TLS, and DNS primitives the `net:*` capability domain refers to. `@std/io` owns the terminal streams and the `term:*` capability domain: `write`/`writeError` pretty-printing, `writeRaw` for exact bytes, `read`/`readLine` line input, `isTTY`/`width`/`height`/`colorProfile` queries, `setRawMode`, and TTY-guarded `clear`. Every file also sees `@std/prelude` without importing it; local declarations and imports always win, and anything found in neither scope is `E303`. Each `@std/*` module ships reference docs at `/docs/@std/<module>/overview` (overview, getting started, API reference, and any topic guides the package ships), any published `@scope/<name>` package gets the same pages at `/docs/@scope/<name>/overview`, and unscoped packages get them at `/docs/<name>/overview`.
 
 ```rnx
 import { Vec2 } from "@std/math";
@@ -755,7 +755,7 @@ The surface is exactly the `export fn` declarations physically in that file: a
 surface with no `export fn`, a re-export, or a non-C-representable signature is
 `E108`. A manifest that names a missing file is also `E108`.
 
-A `test fn` takes no parameters and returns nothing. The runner discovers every one in `src/**/*.rnx` and `tests/**/*.rnx`, times each, and reports one line apiece. `assert` takes a `Bool` condition and a `String` message; on false it prints the message and marks that test failed without aborting it. `test fn` blocks are stripped from normal `run`/`build` pipelines. Tests run in the Cranelift JIT. Filter by substring, pass `--exact` for full names. Output captures per test; `--nocapture` streams live.
+A `test fn` takes no parameters and returns nothing. The runner discovers every one in `src/**/*.rnx` and `tests/**/*.rnx`, times each, and reports one line apiece. `assert` takes a `Bool` condition and a `String` message; on false it prints the message and marks that test failed without aborting it. `test fn` blocks are stripped from normal `run`/`build` pipelines. Tests run in the Cranelift JIT, one worker process per test file, so a crash or hang in one file fails that file and leaves the rest of the run intact. Results print at the end of the run. Filter by substring, pass `--exact` for full names. Output captures per test and shows with the failure that owns it; `--nocapture` also shows output from passing tests.
 
 ```rnx
 test fn addsUp() {
@@ -767,6 +767,16 @@ test fn startsEmpty() {
     assert(items.length == 0, "fresh array");
 }
 ```
+
+Discovery does not descend into a directory that has its own `Project.config`: that directory is a separate package with its own suite, which is how the nested `@std/app/tests` package stays out of the `@std/app` run. `rnx test --list` prints the tests that would run, one per line as `file > name`. `--list --json` prints schema 1 JSON: an array of `{package, file, name, ignored, serial, reason}` objects. `--skip <pattern>` excludes tests whose qualified name contains the pattern and can be repeated. When a filter or the `--skip` set matches no tests, the run exits 1 after the usual summary. `--list` with a filter that matches nothing prints an empty list (or `[]` with `--json`) and exits 0. From a workspace root, select projects positionally (`rnx test @std/fs`), with `-p`/`--package`, or with the repeatable `--project`. Patterns accept `*` wildcards and `!` negation, so `--project @std/* --project !@std/app` runs every member except `@std/app`. Both `-p @std/fs` and `-p fs` resolve. `--workspace` runs every member.
+
+Four attributes mark plain no-argument functions as hooks: `#[BeforeAll]` and `#[AfterAll]` run once per test file, `#[BeforeEach]` and `#[AfterEach]` run around every test. At most one function may carry each attribute in a file. A `setup()` function in `tests/setup.rnx` runs once per file, before `#[BeforeAll]`. A failing `#[BeforeAll]` (or `setup()`) fails every test in the file without running test bodies, and `#[AfterAll]` still runs. A failing `#[BeforeEach]` skips that test's body, and `#[AfterEach]` still runs.
+
+`#[Ignore("reason")]` skips a test and reports the reason. `#[ShouldThrow]` passes a test only when its body throws; `#[ShouldThrow("text")]` also requires the thrown message to contain the text. `#[Serial]` marks a test for serial execution. `#[Concurrent]` is accepted and the test runs in file order; concurrent execution is not implemented yet.
+
+Snapshot assertions live in `@std/testing/snapshot`. `assertSnapshot(name, value)` compares the serialized value against `tests/__snapshots__/<name>.snap`, and `assertFileSnapshot(path, bytes)` does the same for files. `assertInlineSnapshot(value)` keeps the expected text in a string literal at the call site. A plain run never writes snapshots. Pass `-u` (or `--update-snapshots`) to write missing goldens and rewrite inline literals in place; the run then reports how many snapshots it updated on stderr.
+
+`--reporter <spec|dot|json|tap|junit>` selects the output format, can be repeated, and pairs with `--output-file` by position. The default `spec` reporter prints one line per test and flags tests slower than 300 ms. Under `GITHUB_ACTIONS=true` a `github-actions` reporter is added automatically. `--timeout <ms>` bounds each test file. `--retries <n>` reruns failing files, and `--rerun-failed` selects the failures stored in `.rnx-cache/test-results.json` from the previous run; a test that passes on retry is reported as flaky. `--bail <n>` (also `--max-failures <n>`) stops launching files after that many failures. `--shuffle` with `--seed <n>` randomizes file and test order and prints the seed. `--bench` runs the tests first and then the benchmarks; a bench failure fails the run. `@std/testing` also provides `expectEq(actual, expected, label)` with diffs on failure, `expectThrow`, `Spy`, and `tempDir()`.
 
 `bench` blocks report timings instead of pass/fail; `blackBox` from `@std/testing` wraps values the optimizer must not fold away. `rnx bench` builds the package as an optimized artifact with the bench harness as the entry, then runs it, so the numbers describe the shipped code path rather than the JIT. Pass `--filter` to run a subset.
 
@@ -786,7 +796,7 @@ bench "vec add" {
 
 Color follows the usual rules. `--color=auto` is the default, `--color=always` keeps escapes in a pipe, and `--color=never` or `--no-color` strips them. `NO_COLOR`, `TERM=dumb`, and `CLICOLOR=0` turn color off; `CLICOLOR_FORCE` and `FORCE_COLOR` turn it on for a pipe. The 256-color and truecolor paths are chosen from `COLORTERM`.
 
-`rnx test`, `rnx bench`, `rnx build`, `rnx check`, `rnx download`, and `rnx fetch` draw one small block while work is in flight: a spinner, the current item, a count, and elapsed time. The block is cleared before any permanent line, so failures and summaries are never overwritten. In a terminal, a passing test rolls through the block and only the summary remains; failures always print in full. `RNX_NO_PROGRESS=1` disables the block, and `--quiet` keeps only results and errors.
+`rnx bench`, `rnx build`, `rnx check`, `rnx download`, and `rnx fetch` draw one small block while work is in flight: a spinner, the current item, a count, and elapsed time. The block is cleared before any permanent line, so failures and summaries are never overwritten. Completed items roll through the block and only the summary remains on screen; failures always print in full. `rnx test` prints its report at the end of the run instead. `RNX_NO_PROGRESS=1` disables the block, and `--quiet` keeps only results and errors.
 
 Wording follows one rule: labels and command names stay lowercase (`artifact:`, `tests:`, `bench`, `build`), while a sentence starts with a capital and ends with a period. `rnx test` ends with a `tests:` summary; `rnx bench` ends with `Ran N benchmark blocks in X.` and reports each result as `bench <name> ... <mean> ns/iter (+/- <sd>) [<iters> iters]`.
 
@@ -818,8 +828,8 @@ println!(quote(2.0));
 | `rnx dev` | watch sources, hot-swap function bodies at frame boundaries; structural edits restart the session | `[path]`, `--entry F`, `--no-rerun`, `--mcp`, `--screenshot <path>` |
 | `rnx repl` | interactive JIT shell | none |
 | `rnx run` | compile in memory and run once (Cranelift JIT) | `--entry F`, `-p`, `--context <dir>`, `--locked`, `-- <args>` |
-| `rnx build` | write an optimized native binary to `.rnx-cache/build/release/<name>` | `--debug`, `--lib`, `--emit-obj`, `--target`, `--entry F`, `-p`, `--context <dir>`, `--locked`, `--deny-perf-lints[=codes]`, `--show-perf-notes`, `--fix[--force]`, `--fix-keep-backup` |
-| `rnx test` | run `test fn` blocks in the JIT | `[filter]`, `-p`, `--exact`, `--nocapture` |
+| `rnx build` | write an optimized native binary to `.rnx-cache/build/release/<name>` | `--debug`, `--lib`, `--emit-obj`, `--target`, `--cpu-versions <fat\|baseline>`, `--entry F`, `-p`, `--context <dir>`, `--locked`, `--deny-perf-lints[=codes]`, `--show-perf-notes`, `--fix[--force]`, `--fix-keep-backup` |
+| `rnx test` | run `test fn` blocks in the JIT | `[filter/@project...]`, `-p/--package`, `--project`, `--workspace`, `--list`, `--json`, `--skip`, `--exact`, `--nocapture`, `--reporter`, `--output-file`, `--timeout`, `--retries`, `--rerun-failed`, `--bail`, `--shuffle`, `--seed`, `--bench`, `-u` |
 | `rnx bench` | build an optimized artifact and time `bench` blocks | `[filter]`, `-p` |
 | `rnx doc` | docs to `target/doc` (HTML or `--json`) | `-p`, `--open`, `--no-deps`, `--all`/`--private`, `--json`, `--stdlib`, `--out-dir` |
 | `rnx lint` | static checks over sources | `[paths...]`, `-p`, `--sarif`, `--json`, `--deny-warnings`, `--fix` |
@@ -837,7 +847,7 @@ println!(quote(2.0));
 | `rnx pack` | deterministic ustar plus SHA-256 | `-p`, `--out-dir`, `--gzip/-z` |
 | `rnx unpack` | verify and extract archive | `--out-dir <dir>` |
 | `rnx target list` | show built-in target triples, tiers, object formats, facilities, and pack status | `--json`, `--tier <1\|2\|3>` |
-| `rnx cpu-tier` | print the CPU tier (0-3) this machine reports for release dispatch | none |
+| `rnx cpu-features` | print the CPU feature mask (hex) this machine reports | none |
 | `rnx sysroot build` | seal a target pack from a source sysroot and a runtime archive | `<triple>`, `--from <dir>`, `--runtime <archive>`, `--out <dir>`, `--builtins <archive>`, `--force` |
 | `rnx sysroot publish` | push a sealed pack to an OCI registry | `[<dir>]`, `--repo <bare>`, `--tag <tag>`, `--version <version>`, `--push-url <url>` |
 | `rnx sysroot add` | install a target pack from OCI or from a local directory | `<triple>[@<version>]`, `--local <dir>`, `--digest <sha256>` |
@@ -1460,7 +1470,7 @@ tests and can change or disappear.
 - `RNX_TASK`, `RNX_TARGET`, `RNX_TASK_DIR`, `RNX_TASK_ORIGIN`,
   `RNX_TASK_PACKAGE_DIR`, `RNX_ALLOW_TASKS`: set by `rnx task` for its child
   steps.
-- `RNX_CPU_TIER`, `RNX_TASK_STALL_MS`, `RNX_TEST_TLS_CA_DER`, `RNX_BENCH_SCALE`,
+- `RNX_CPU_FEATURES`, `RNX_CPU_VERSIONS`, `RNX_TASK_STALL_MS`, `RNX_TEST_TLS_CA_DER`, `RNX_BENCH_SCALE`,
   `RNX_TOUR`, `RNX_DEBUG_LIR`: test, benchmark, or regression sentinels.
 - `RNX_DEV`, `RNX_DEV_SHOT`, `RNX_DEV_TRACE`: set by `rnx dev` for the frame-loop
   safepoint, `--screenshot`, and watcher tracing.

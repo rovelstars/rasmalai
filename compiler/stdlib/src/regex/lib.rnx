@@ -21,6 +21,14 @@
 //! and `replace`) needs no pattern and stays faster without one. Reach
 //! for a pattern when the shape itself varies: classes, quantifiers,
 //! anchors, groups.
+//!
+//! A counted repetition in a pattern string literal writes its opening
+//! brace escaped, as in `"\\d\{4}"`. A bare `{...}` inside a string is
+//! interpolation, so `"\\d{4}"` read the `4` as an interpolated value
+//! and compiled as `\d4`, never matching four digits. A malformed
+//! counted repetition such as `{a}` or `{2,1}` is a compile error
+//! from the engine, not literal text; a literal brace uses the
+//! pattern escape `\{`.
 import {
     Map
 } from "@std/collections";
@@ -160,7 +168,7 @@ pub class RegexMatch {
     * @example
     * import { Pattern } from "@std/regex";
     *
-    * let m = Pattern.compile("(?<year>\\d{4})").search("in 2026");
+    * let m = Pattern.compile("(?<year>\\d\{4})").search("in 2026");
     * println!(m?.groupNamed("year"));
     */
     fn groupNamed(name: String): String? {
@@ -322,7 +330,7 @@ pub class Pattern {
     * @example
     * import { Pattern } from "@std/regex";
     *
-    * println!(Pattern.compile("(?<y>\\d{4})-(\\d{2})").captureCount());
+    * println!(Pattern.compile("(?<y>\\d\{4})-(\\d\{2})").captureCount());
     */
     fn captureCount(): Int {
         return __rnx_regex_capture_count(this.handle);
@@ -334,7 +342,7 @@ pub class Pattern {
     * @example
     * import { Pattern } from "@std/regex";
     *
-    * println!(Pattern.compile("(?<y>\\d{4})-(?<m>\\d{2})").groupNames().join(","));
+    * println!(Pattern.compile("(?<y>\\d\{4})-(?<m>\\d\{2})").groupNames().join(","));
     */
     fn groupNames(): Array<String> {
         return __rnx_regex_group_names(this.handle);

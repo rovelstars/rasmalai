@@ -1,0 +1,46 @@
+import { JSON } from "../lib";
+import { Math } from "@std/math";
+
+test fn scalarsRoundTrip() {
+    assert(JSON.stringify(JSON.parse("null")) == "null", "null round trip");
+    assert(JSON.stringify(JSON.parse("true")) == "true", "true round trip");
+    assert(JSON.stringify(JSON.parse("false")) == "false", "false round trip");
+    assert(JSON.stringify(JSON.parse("12345")) == "12345", "int round trip");
+    assert(JSON.stringify(JSON.parse("-7")) == "-7", "negative int round trip");
+    assert(JSON.stringify(JSON.parse("3.0")) == "3.0", "float round trip");
+    assert(JSON.stringify(JSON.parse("\"hello\"")) == "\"hello\"", "string round trip");
+}
+
+test fn objectKeysAreCanonical() {
+    let doc: Any = JSON.parse("\{\"b\": 2, \"a\": 1}");
+    assert(JSON.stringify(doc) == "\{\"a\":1,\"b\":2}", "keys come back byte-sorted with no spaces");
+}
+
+test fn arraysRoundTrip() {
+    let doc: Any = JSON.parse("[1, true, null, \"two\"]");
+    assert(JSON.stringify(doc) == "[1,true,null,\"two\"]", "array round trip");
+}
+
+test fn parseObjectReadsFields() {
+    let m = JSON.parseObject("\{\"count\": 42, \"name\": \"rasmalai\", \"ok\": true}");
+    assert(m.len() == 3, "three fields");
+    assert(m.has("name"), "name field present");
+    assert(JSON.stringify(m.get("name")) == "\"rasmalai\"", "string field");
+    assert(JSON.stringify(m.get("count")) == "42", "int field");
+    assert(JSON.stringify(m.get("ok")) == "true", "bool field");
+    assert(m.keys().join(",") == "count,name,ok", "keys arrive byte-sorted");
+}
+
+test fn nestedObjectViaAsMap() {
+    let m = JSON.parseObject("\{\"outer\": \{\"inner\": 7}}");
+    let inner = JSON.asMap(m.get("outer"));
+    assert(JSON.stringify(inner.get("inner")) == "7", "nested field reads through asMap");
+}
+
+test fn missingKeyAndNonFiniteStringify() {
+    let m = JSON.parseObject("\{\"a\": 1}");
+    assert(!m.has("nope"), "missing key is absent");
+    assert(JSON.stringify(m.get("nope")) == "null", "missing key reads as null");
+    assert(JSON.stringify(Math.sqrt(0.0 - 1.0)) == "null", "NaN renders as null");
+    assert(JSON.stringify(m.get("a")) == "1", "present key still reads after missing lookups");
+}

@@ -7,13 +7,13 @@ order: 40
 
 # Portability
 
-Vector code produces the same values on every machine of a target architecture, on the interpreter, Cranelift, and LLVM alike. The instruction baseline, release tiers, and lane rules below say where that sameness holds and where it does not.
+Vector code produces the same values on every machine of a target architecture, on the interpreter, Cranelift, and LLVM alike. The instruction baseline, release feature bundles, and lane rules below say where that sameness holds and where it does not.
 
 ## Instruction baseline
 
 Every `Vec4f` and `Vec4i` operation is a single 128-bit instruction on the portable baseline: SSE2 on x86-64 and NEON on aarch64. A release artifact built for a target architecture runs on any CPU of that architecture.
 
-Functions that contain loops additionally ship tiered versions. The baseline is joined by x86-64 micro-architecture levels v2, v3, and v4 on x86-64, with a startup-resolved dispatch stub. Every tier computes identical values. The tier only changes which instructions carry the operation.
+Functions that contain loops or float and vector arithmetic additionally ship feature-bundle versions in release builds. The baseline is joined by the x86-64-v2, v3, and v4 feature sets on x86-64, and by an SVE version on AArch64, with a startup-resolved dispatch stub. Every bundle computes identical values. The bundle only changes which instructions carry the operation. `rnx build --cpu-versions baseline` ships baseline bodies only.
 
 ## No heap traffic
 

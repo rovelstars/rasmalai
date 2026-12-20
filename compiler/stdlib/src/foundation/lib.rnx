@@ -262,16 +262,37 @@ pub enum OS {
     None,
 }
 
-/** CPU feature tier of the running machine.
+/** CPU feature checks for the running machine.
  *
- * Catalog stub: `CPU.tier()`
- * is compiler-claimed and lowered to the `rnx_cpu_tier` runtime probe,
- * so the class has no members here.
+ * Catalog stub: `CPU.has(name)` is compiler-claimed and lowered to the
+ * `rnx_cpu_has` runtime function, so the class has no members here.
  *
- * `CPU.tier()` returns 0..3: 0 is the baseline, 1 is the x86-64-v2
- * class, 2 is x86-64-v3, and 3 is x86-64-v4. On AArch64, 1 means the
- * machine is SVE-capable and 0 means it is not. On a freestanding
- * target `CPU.tier()` returns 0 today; that is temporary.
+ * The runtime probes one cached feature bitmask. Release builds ship
+ * clones of eligible functions for every feature bundle (baseline,
+ * x86-64-v2, x86-64-v3, x86-64-v4 on x86_64; baseline and SVE on
+ * AArch64) and pick the best bundle whose features are all present in
+ * that mask at startup. Building with `--cpu-versions baseline` skips
+ * the clones and ships the baseline only. Setting the
+ * `RNX_CPU_FEATURES` environment variable to a hex mask (for example
+ * `0xff`) overrides the detected mask, for `CPU.has` and for clone
+ * dispatch alike. On a freestanding target the probe is limited to
+ * what the CPUID or system-register reads report.
+ *
+ * `CPU.has(name)` takes a string literal feature name and returns
+ * whether the running machine has that feature. Known names:
+ * `sse`, `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2`, `popcnt`,
+ * `cmpxchg16b`, `sahf`, `avx`, `avx-os`, `xsave-os`, `fma`, `f16c`,
+ * `movbe`, `lzcnt`, `bmi1`, `bmi2`, `avx2`, `avx512f`, `avx512dq`,
+ * `avx512cd`, `avx512bw`, `avx512vl`, `avx512-os`, `aes`, `sha`,
+ * `tsc`, `neon`, `sve`, `sve2`, `fp`, `crc`, `lse`, and `sme`. An
+ * unknown name is a compile error. `avx` and `avx2` report the
+ * hardware bit; `avx-os` and `avx512-os` report whether the operating
+ * system saves the wider register state, so check `avx-os` together
+ * with `avx2` before relying on AVX instructions.
+ * @example
+ * if CPU.has("avx2") && CPU.has("avx-os") {
+ *     println!("avx2 usable");
+ * }
  */
 pub class CPU {}
 

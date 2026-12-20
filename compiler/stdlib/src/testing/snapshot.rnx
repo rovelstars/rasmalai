@@ -1,0 +1,242 @@
+//! Snapshot assertions and scratch directories for `rnx test` suites.
+//!
+//! These helpers read and write files, so they live outside the main
+//! `@std/testing` module: importing them pulls in `@std/fs` and
+//! `@std/env` capabilities, while `blackBox`, `expectEq`, `expectThrow`,
+//! and `Spy` in the main module stay dependency-free.
+import {
+    fn __rnx_test_event(kind: String, file: String, name: String, ns: Int, message: String): Void,
+} from runtime "testing";
+import {
+    fn __rnx_crypto_random_u64(): Int,
+} from runtime "random";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+import { expectEq } from "@std/testing";
+
+/**
+ * Returns a fresh scratch directory path under the system temp directory.
+ *
+ * The base is `$TMPDIR`, then `$TEMP`, then `/tmp`. The directory is
+ * created before returning, so tests can write into it directly. Each
+ * call returns a different path, so parallel test files cannot collide.
+ *
+ * @returns a created, uniquely named empty directory path.
+ * @example
+ * import { tempDir } from "@std/testing/snapshot";
+ *
+ * test fn scratchExists() {
+ *     assert(tempDir().length() > 0, "tempDir returns a path");
+ * }
+ */
+pub fn tempDir(): String {
+    let base = Env.get("TMPDIR");
+    if base == "" {
+        base = Env.get("TEMP");
+    }
+    if base == "" {
+        base = "/tmp";
+    }
+    let path = base + "/rnx-testing-" + "${__rnx_crypto_random_u64()}";
+    fs.mkdirAll(path);
+    return path;
+}
+
+fn snapshotUpdateMode(): Bool {
+    return Env.get("RNX_TEST_UPDATE_SNAPSHOTS") == "1";
+}
+
+fn snapshotDir(): String {
+    return "tests/__snapshots__";
+}
+
+fn snapshotFileName(name: String): String {
+    return name.split("/").join("-").split("\\").join("-");
+}
+
+fn parentDir(path: String): String {
+    let parts = path.split("/");
+    if parts.length() <= 1 {
+        return "";
+    }
+    let dir = "";
+    let i = 0;
+    while i < parts.length() - 1 {
+        if dir != "" {
+            dir = dir + "/";
+        }
+        dir = dir + parts[i];
+        i = i + 1;
+    }
+    return dir;
+}
+
+fn serializeSnapshotValue(value: Any): String {
+    if value is String {
+        return value as String;
+    }
+    return "${value}";
+}
+
+/**
+ * Fails the enclosing test unless `value` matches the stored snapshot.
+ *
+ * The snapshot lives at `tests/__snapshots__/<name>.snap`, relative to
+ * the package root the runner runs in, and holds the serialized value
+ * exactly: strings verbatim, other values in their display form. Slashes
+ * in `name` become `-`, so a name maps to one file.
+ *
+ * A plain `rnx test` run never writes: a missing snapshot fails telling
+ * you to run `rnx test -u`, and a mismatch fails with a line diff.
+ * `rnx test -u` (or `--update-snapshots`) writes and updates the file
+ * and passes; the runner reports how many snapshots it wrote.
+ *
+ * @param name snapshot name; becomes the `.snap` file name.
+ * @param value the value to compare, serialized as text.
+ * @example
+ * import { assertSnapshot } from "@std/testing/snapshot";
+ *
+ * test fn listingMatchesSnapshot() {
+ *     assertSnapshot("roundtrip-text", "line one\nline two\n");
+ * }
+ */
+pub fn assertSnapshot(name: String, value: Any) {
+    let text = serializeSnapshotValue(value);
+    let dir = snapshotDir();
+    let path = dir + "/" + snapshotFileName(name) + ".snap";
+    if snapshotUpdateMode() {
+        fs.mkdirAll(dir);
+        fs.writeText(path, text, .Overwrite);
+        __rnx_test_event("snapshot_written", path, name, 0, "");
+        return;
+    }
+    if !fs.exists(path) {
+        assert(
+            false,
+            "AssertionError: snapshot `" + name + "` not found at " + path
+            + "\nrun `rnx test -u` to create it",);
+            return;
+    }
+    let want = fs.readText(path).unwrapOr("");
+    if want != text {
+        expectEq(text, want, "snapshot `" + name + "` mismatch at " + path);
+    }
+}
+
+/**
+ * Fails the enclosing test unless the golden file at `path` holds exactly
+ * `bytes`.
+ *
+ * This is the file form of `assertSnapshot` for binary content. Plain
+ * runs never write: a missing golden fails telling you to run
+ * `rnx test -u`, and a mismatch reports both lengths. Update mode writes
+ * the bytes, creating parent directories first.
+ *
+ * @param path golden file path, relative to the package root.
+ * @param bytes the bytes the file must hold.
+ * @example
+ * import { assertFileSnapshot } from "@std/testing/snapshot";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * test fn frameMatchesGolden() {
+ *     assertFileSnapshot("tests/goldens/frame.rgba", ByteBuffer.fromArray([1, 2, 3]));
+ * }
+ */
+pub fn assertFileSnapshot(path: String, bytes: ByteBuffer) {
+    if snapshotUpdateMode() {
+        let dir = parentDir(path);
+        if dir != "" {
+            fs.mkdirAll(dir);
+        }
+        fs.writeBytes(path, bytes, .Overwrite);
+        __rnx_test_event("snapshot_written", path, path, 0, "");
+        return;
+    }
+    if !fs.exists(path) {
+        assert(
+            false,
+            "AssertionError: file snapshot not found at " + path
+            + "\nrun `rnx test -u` to create it",);
+            return;
+    }
+    let want = fs.readBytes(path).unwrapOr(ByteBuffer.allocate(0));
+    let same = want.length() == bytes.length();
+    if same {
+        let i = 0;
+        while i < bytes.length() {
+            if want.readUInt8(i) != bytes.readUInt8(i) {
+                assert(
+                    false,
+                    "AssertionError: file snapshot mismatch at " + path
+                    + " (first difference at byte " + "${i}" + ")",);
+                    return;
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    assert(
+        false,
+        "AssertionError: file snapshot mismatch at " + path
+        + "\n- Expected: " + "${want.length()}" + " bytes"
+        + "\n+ Received: " + "${bytes.length()}" + " bytes",);
+}
+
+const INLINE_SNAPSHOT_MISSING: String = "\u{1}__rnx_missing_inline_snapshot__";
+
+/**
+ * Fails the enclosing test unless `value` matches the inline snapshot.
+ *
+ * The runner rewrites this call under `rnx test -u`: the first argument
+ * on disk becomes a string literal holding the current value, and plain
+ * runs compare against that literal. Write the call with the computed
+ * value as the only argument; after `rnx test -u` the source on disk
+ * reads `assertInlineSnapshot("...")` with the captured text. Only a
+ * single-line argument span is rewritten.
+ *
+ * @param value the value to compare against the inline literal.
+ * @example
+ * import { assertInlineSnapshot } from "@std/testing/snapshot";
+ *
+ * test fn listingMatchesInlineSnapshot() {
+ *     assertInlineSnapshot("line one\nline two\n");
+ * }
+ */
+pub fn assertInlineSnapshot(value: String) {
+    assert(
+        false,
+        "AssertionError: assertInlineSnapshot needs `rnx test` "
+        + "(the runner rewrites this call); run it through `rnx test`, "
+        + "or use assertSnapshot for a stored golden",);
+        println!(value);
+}
+
+/**
+ * The runner-rewritten form of `assertInlineSnapshot`; tests do not call
+ * this directly. The harness rewrites each `assertInlineSnapshot` call
+ * to this function with a span key, the stored literal (or a sentinel
+ * when none is stored yet), and the computed value. Update mode emits
+ * an `inline_snapshot` event so the runner can rewrite the source;
+ * plain mode compares the two texts.
+ */
+pub fn assertInlineSnapshotChecked(key: String, expected: String, actual: String) {
+    if snapshotUpdateMode() {
+        if expected != INLINE_SNAPSHOT_MISSING && expected == actual {
+            return;
+        }
+        let file = key.split("#")[0];
+        __rnx_test_event("inline_snapshot", file, key, 0, actual);
+        return;
+    }
+    if expected == INLINE_SNAPSHOT_MISSING {
+        assert(
+            false,
+            "AssertionError: inline snapshot has no stored value at " + key
+            + "\nrun `rnx test -u` to create it",);
+            return;
+    }
+    if actual != expected {
+        expectEq(actual, expected, "inline snapshot mismatch at " + key);
+    }
+}

@@ -140,7 +140,7 @@ fn Main(): Int {
 
 ## Target attributes and target facts
 
-`Target` names facts about the build target: `arch` and `os` (the `Arch` and `OS` enums), `pointerBits`, `level`, `isX86_64`, `isAarch64`, `isTest`, and `hasThreads`. These are comptime facts, not fields you can read at runtime. The compiler rewrites a live `Target.arch` read to the matching enum member, such as `Arch.X86_64`, and replaces the other facts with their values before it checks your code. `CPU.tier()` is different: it is a runtime call that returns 0 to 3 for the machine the program runs on (0 baseline, 1 is the x86-64-v2 class, 2 is v3, and 3 is v4; on AArch64, 1 means SVE is present). A freestanding program gets 0 today, and that is temporary.
+`Target` names facts about the build target: `arch` and `os` (the `Arch` and `OS` enums), `pointerBits`, `level`, `isX86_64`, `isAarch64`, `isTest`, and `hasThreads`. These are comptime facts, not fields you can read at runtime. The compiler rewrites a live `Target.arch` read to the matching enum member, such as `Arch.X86_64`, and replaces the other facts with their values before it checks your code. `CPU.has(name)` is different: it is a runtime call about the machine the program runs on. The runtime probes one cached feature bitmask, and `CPU.has(name)` tests a single named feature bit (for example `"avx2"`, `"sha"`, or `"sve"`) in that mask; the name must be a string literal, and an unknown name is a compile error. Release builds use the same mask to dispatch cloned functions: every eligible function ships in each feature bundle (baseline, x86-64-v2, x86-64-v3, and x86-64-v4 on x86_64; baseline and SVE on AArch64), and a cached stub picks the highest bundle whose features are all present. `rnx build --cpu-versions baseline` ships the baseline body only. Setting `RNX_CPU_FEATURES` to a hex mask (for example `0xff`) overrides the detected mask for both `CPU.has` and clone dispatch, which is how tests pin a bundle. On a freestanding target the probe is limited to what the CPUID or system-register reads report.
 
 `#[Target(predicate)]` keeps a declaration only when the predicate holds for the active target. A declaration whose predicate is false is removed before typechecking, so its body is not checked against APIs the target lacks. Inside a predicate, `.X86_64` means the `Arch` member and `.macOS` means the `OS` member:
 
@@ -167,6 +167,7 @@ fn blockSize(): Int {
 
 `#[Deprecated("message")]` marks a declaration as deprecated. Each use warns with your message and the place where the name was used. The build still succeeds:
 
+<!-- rnx-example: expect-warning W207 -->
 ```rnx
 #[Deprecated("use blockSize instead")]
 fn oldBlockSize(): Int {

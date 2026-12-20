@@ -66,15 +66,18 @@ on old and new CPUs alike: SSE2 on x86-64, NEON on aarch64. The baseline
 already covers every `Vec4f`/`Vec4i` operation with a single 128-bit
 instruction, and the object bytes do not depend on the build machine.
 
-Functions that contain loops additionally ship tiered versions on x86-64:
-a baseline body plus x86-64 micro-architecture levels v2, v3, and v4. A
-small dispatch stub checks the CPU once per call through a cached probe
-(`rnx cpu-tier` prints this machine's tier, 0-3) and tail-jumps to the
-best version. Loop bodies contain no dispatch, and the steady-state cost
-is one cached probe plus predictable branches per function call. Every
-tier computes identical values: same IR, `fp-contract=off`, no fast-math
-divergence. `RNX_CPU_TIER=0..3` pins the tier for testing; pins above the
-machine's tier are never selected implicitly.
+Functions with loops or float and vector arithmetic additionally ship
+feature-bundle versions in release builds: on x86-64 a baseline body plus
+the x86-64-v2, v3, and v4 feature sets, and on AArch64 a baseline body plus
+an SVE body. A small dispatch stub resolves once per function through a
+cached probe (`rnx cpu-features` prints this machine's hex mask) and
+tail-calls the best bundle whose features are all present. Loop bodies
+contain no dispatch. Every bundle computes identical values: same IR,
+`fp-contract=off`, no fast-math divergence. Clones whose optimized body is
+identical to the baseline clone are dropped after optimization.
+`RNX_CPU_FEATURES=<hex>` pins the mask for testing, so a pin selects the
+highest bundle contained in it. `rnx build --cpu-versions baseline` ships
+baseline bodies only.
 
 Numeric edges are specified, not accidental: `min`/`max` return the other
 lane when exactly one side is NaN (both NaN yields NaN with

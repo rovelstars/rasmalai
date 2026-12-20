@@ -5,8 +5,10 @@
 //! measurement of nothing. `blackBox` hands the value to the runtime as an
 //! opaque value and hands it straight back, so the work stays in the timing.
 //!
-//! Tests are not this module's job: write `test fn` blocks, check values with
-//! the `assert(cond, message)` builtin, and run them with `rnx test`.
+//! Write `test fn` blocks, check values with the `assert(cond, message)`
+//! builtin or the helpers in this module, and run them with `rnx test`.
+//! The runner owns discovery, hooks, and reporting; this module carries
+//! the assertion helpers tests import.
 import {
     fn __rnx_debug_live_count(): Int,
 } from runtime "testing";
@@ -72,4 +74,250 @@ pub fn blackBox(val: Any): Any {
 */
 pub fn liveCount(): Int {
     return __rnx_debug_live_count();
+}
+
+fn expectEqLineDiff(expected: String, actual: String): String {
+    let eLines = expected.split("\n");
+    let aLines = actual.split("\n");
+    let prefix = 0;
+    while prefix < eLines.length() && prefix < aLines.length() && eLines[prefix] == aLines[prefix] {
+        prefix = prefix + 1;
+    }
+    let suffix = 0;
+    while suffix < eLines.length() - prefix
+    && suffix < aLines.length() - prefix
+    && eLines[eLines.length() - 1 - suffix] == aLines[aLines.length() - 1 - suffix] {
+        suffix = suffix + 1;
+    }
+    let out = "- Expected\n+ Received";
+    let i = 0;
+    while i < prefix {
+        out = out + "\n  " + eLines[i];
+        i = i + 1;
+    }
+    let eEnd = eLines.length() - suffix;
+    let aEnd = aLines.length() - suffix;
+    let shown = 0;
+    let j = prefix;
+    while j < eEnd {
+        if shown < 20 {
+            out = out + "\n- " + eLines[j];
+            shown = shown + 1;
+        }
+        j = j + 1;
+    }
+    shown = 0;
+    let k = prefix;
+    while k < aEnd {
+        if shown < 20 {
+            out = out + "\n+ " + aLines[k];
+            shown = shown + 1;
+        }
+        k = k + 1;
+    }
+    if eEnd - prefix > 20 || aEnd - prefix > 20 {
+        out = out + "\n... (diff truncated)";
+    }
+    let s = 0;
+    while s < suffix {
+        out = out + "\n  " + eLines[eLines.length() - suffix + s];
+        s = s + 1;
+    }
+    return out;
+}
+
+/**
+ * Fails the enclosing test when `actual` does not equal `expected`.
+ *
+ * Equality is the runtime's `Any` equality, so numbers, booleans, and
+ * strings compare by value. On a mismatch this calls `assert(false, ...)`
+ * with a message that names the expected and received values. Multi-line
+ * strings render a line-based `- Expected` / `+ Received` diff; anything
+ * else renders both values inline. The diff rides the test event stream,
+ * so every reporter (spec, JSON, TAP, JUnit) shows it.
+ *
+ * @param actual the value produced by the code under test.
+ * @param expected the value the test requires.
+ * @param label what is being compared, shown in the failure message.
+ * @example
+ * import { expectEq } from "@std/testing";
+ *
+ * test fn textRoundTrips() {
+ *     expectEq(readBack(), "hello", "text round-trips");
+ * }
+ */
+pub fn expectEq(actual: Any, expected: Any, label: String) {
+    if actual == expected {
+        return;
+    }
+    let head = "AssertionError: expectEq failed: " + label;
+    if actual is String {
+        if expected is String {
+            let aText = actual as String;
+            let eText = expected as String;
+            if aText.contains("\n") || eText.contains("\n") {
+                assert(false, head + "\n" + expectEqLineDiff(eText, aText));
+                return;
+            }
+            assert(false, head + "\n- Expected: " + eText + "\n+ Received: " + aText);
+            return;
+        }
+    }
+    assert(false, head + "\n- Expected: " + "${expected}" + "\n+ Received: " + "${actual}");
+}
+
+/**
+ * Fails the enclosing test unless `body` reports a throw whose text
+ * contains `needle`.
+ *
+ * Throws do not propagate through closure values on the current
+ * backends, so the supported pattern catches inside the closure and
+ * returns the thrown text; an empty return means nothing was caught.
+ * A throw that does reach this function (direct calls on backends that
+ * propagate it) is matched the same way. An empty needle accepts any
+ * non-empty caught text. A body that completes without reporting a
+ * throw, reports non-matching text, or fails `assert` instead, fails
+ * with both texts shown; the assert flag is drained in that last case,
+ * because a failed assert is not the throw this helper asked for.
+ *
+ * For a plain throwing call with no closure, prefer `#[ShouldThrow]`
+ * on the test function: the runner wraps the call in `try`/`catch`.
+ *
+ * @param body closure returning the caught throw text, or "" if none.
+ * @param needle substring the thrown text must contain; empty means any.
+ * @param label what is being checked, shown in the failure message.
+ * @example
+ * import { expectThrow } from "@std/testing";
+ *
+ * fn mustPath(path: String): String throws {
+ *     if path == "" {
+ *         throw "empty path";
+ *     }
+ *     return path;
+ * }
+ *
+ * test fn blankPathRejected() {
+ *     expectThrow(() => {
+ *         try {
+ *             mustPath("");
+ *         } catch (e) {
+ *             return "${e}";
+ *         }
+ *         return "";
+ *     }, "empty path", "blank path rejected");
+ * }
+ */
+pub fn expectThrow(body: fn(): Any, needle: String, label: String) {
+    let caught = "";
+    let threw = false;
+    try {
+        let reported = body();
+        if reported is String {
+            let text = reported as String;
+            if text != "" {
+                threw = true;
+                caught = text;
+            }
+        }
+    } catch (e) {
+        threw = true;
+        caught = "${e}";
+    }
+    if threw {
+        if needle == "" || caught.contains(needle) {
+            return;
+        }
+        assert(
+            false,
+            "AssertionError: expectThrow failed: " + label
+            + "\n- Expected throw containing: " + needle
+            + "\n+ Received: " + caught,);
+            return;
+    }
+    if __testCheck() {
+        assert(
+            false,
+            "AssertionError: expectThrow failed: " + label
+            + "\n- Expected: a throw\n+ Received: an assert failure",);
+            return;
+    }
+    assert(
+        false,
+        "AssertionError: expectThrow failed: " + label
+        + "\n- Expected: a throw\n+ Received: normal completion",);
+}
+
+/**
+ * A closure wrapper that records how often it was called and what it
+ * returned.
+ *
+ * Code under test takes the wrapped function as a plain `fn(): T` value
+ * (pass `spy.fnValue()`), or the test calls `spy.call()` directly. Each
+ * call increments the count first, forwards to the target, and records
+ * the result; a throw from the target propagates and records no result,
+ * but the count still moves. `reset()` clears the count and results.
+ *
+ * @example
+ * import { Spy, expectEq } from "@std/testing";
+ *
+ * test fn spyRecordsCalls() {
+ *     let hits: Array<String> = [];
+ *     let spy = new Spy<String>(() => {
+ *         hits.push("hit");
+ *         return "done";
+ *     });
+ *     let first = spy.call();
+ *     spy.fnValue()();
+ *     expectEq(first, "done", "spy forwards the target result");
+ *     expectEq(spy.calls(), 2, "spy recorded both calls");
+ *     expectEq(hits.length(), 2, "target ran twice");
+ * }
+ */
+pub class Spy<T> {
+    let target: fn(): T
+    let count: Int = 0
+    let seen: Array<T> = []
+
+    init(target: fn(): T) {
+        this.target = target
+    }
+
+    /**
+     * Forwards one call to the target, records the result, and returns it.
+     */
+    pub fn call(): T {
+        this.count = this.count + 1
+        let result = this.target()
+        this.seen.push(result)
+        return result
+    }
+
+    /**
+     * Returns how many times the target was invoked through this spy.
+     */
+    pub fn calls(): Int {
+        return this.count
+    }
+
+    /**
+     * Returns every recorded result, in call order.
+     */
+    pub fn results(): Array<T> {
+        return this.seen
+    }
+
+    /**
+     * Returns this spy as a plain function value for code under test.
+     */
+    pub fn fnValue(): fn(): T {
+        return () => this.call()
+    }
+
+    /**
+     * Clears the call count and the recorded results.
+     */
+    pub fn reset() {
+        this.count = 0
+        this.seen = []
+    }
 }
