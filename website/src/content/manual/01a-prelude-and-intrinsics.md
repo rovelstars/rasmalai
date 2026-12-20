@@ -223,12 +223,12 @@ assert("HeLLo".toLowerCase() == "hello", "toLowerCase");
 
 ## Scope-builtin types
 
-`IO`, `Thread`, and `ThreadPool` are declared by the selected prelude as catalog stubs, and their methods are compiler-lowered. A prelude that omits one of them makes that name unavailable, so a target prelude chooses which ambient surfaces exist. `Pointer` and `Address` remain compiler builtins regardless of the prelude. Threading is specified in [Concurrency and Threads](/manual/14-concurrency-and-threads); raw pointers and C-ABI in [Hardware and FFI](/manual/13-hardware-and-ffi).
+`IO`, `Thread`, and `ThreadPool` are declared by the selected prelude as catalog stubs. A prelude that omits one of them makes that name unavailable, so a target prelude chooses which ambient surfaces exist. The methods on `Thread` and `ThreadPool` are compiler-lowered. `IO` is the exception: the declared class has no members and the compiler has no `IO` lowering, so a call such as `IO.print("hi")` fails with `E108` (`unknown IO`) on both `rnx check` and `rnx run --backend interpreter`. Print through the `print!`, `println!`, `eprint!`, and `eprintln!` macros from `@std/io` instead; line input and terminal output are `@std/io` module functions such as `readLine` and `write`. `Pointer` and `Address` remain compiler builtins regardless of the prelude. Threading is specified in [Concurrency and Threads](/manual/14-concurrency-and-threads); raw pointers and C-ABI in [Hardware and FFI](/manual/13-hardware-and-ffi).
 
 ## Summary
 
 - Resolution order: local scopes, then globals and builtins, then `@std/prelude`; explicit declarations shadow prelude names.
 - Root intrinsics: `assert` and `typeOf`, plus the `PanicIf!` macro form. The print family comes from `@std/io` through the prelude. No bare `panic()` exists.
 - Foundation types, `null`/`T?` and `Result`, and iteration traits resolve everywhere.
-- The stock prelude re-exports `@std/time`, `@std/async`, and `@std/env`; `IO`, `Thread`, and `ThreadPool` exist only when the selected prelude declares them.
+- The stock prelude re-exports `@std/time`, `@std/async`, and `@std/env`; `IO`, `Thread`, and `ThreadPool` exist only when the selected prelude declares them, and `IO` declares no callable members.
 - Array and String extensions (`find`, `reduce`, `contains`, `split`, and siblings) require no import.

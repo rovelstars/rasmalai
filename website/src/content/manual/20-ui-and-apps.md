@@ -241,17 +241,17 @@ Image(png, fit: ImageFit.cover, width: 320, height: 200)
 The fit modes are `fill`, `contain`, `cover`, `scaleDown`, and `none`. `cover`
 clips to the node box; `none` draws at the intrinsic size. `imageSize` reads PNG,
 JPEG, WebP, or SVG headers without decoding pixels. SVG rasterizes through
-`resvg` at the requested display size. The CPU renderer decodes those formats on
-a bounded worker queue, so the frame thread never blocks; the next
-frame paints from the ready cache, and `Surface.waitImages` /
-`cpu_wait_images` drains the queue for screenshots and tests. The view projects
+`resvg` at the requested display size. Image decodes are not asynchronous:
+neither renderer has a decoder queue, and decodes finish inside `draw()`.
+`Surface.pendingImages()` always returns `0`, and `Surface.waitImages(timeoutMs)`
+always returns `0` at once and ignores the timeout. The view projects
 as an image role, so accessibility bounds and screenshots match the pixels.
 A single screen can mix all of these: one icon under every fit mode, a WebP
 tile, an SVG card, a decoded video frame, and a camera frame.
 
 ## Media playback
 
-`@std/app/media` adds audio, video, camera, and a native file picker:
+`@std/app/media` adds audio, video, camera, and file-picking types:
 
 <!-- rnx-example: host-example needs the generated ffmpeg bridge wrapper for @std/app/media -->
 ```rnx
@@ -272,17 +272,31 @@ let shot = camera?.next()
 let path = FilePicker.pickFile("Open media", "png,jpg,wav,mp4")
 ```
 
-`AudioPlayer` decodes with FFmpeg, resamples to stereo, and feeds a bounded
-two-second ring to ALSA or a null sink. `VideoPlayer` decodes on a worker and
-keeps at most four RGBA frames queued; `next` never blocks. Video and camera
-frames use the same raw RGBA image path as decoded files, so no PNG round trip
-is involved. `CameraStream` uses V4L2 and converts YUYV or RGB24 to RGBA.
+`AudioPlayer.open` opens a file through FFmpeg and reports its channels,
+sample rate, duration, and state. Playback is a clock, not an output queue:
+`play()` advances the reported position on a clock, and no decoded samples are
+queued or sent to an output device. `pending()` always returns `0`, and
+`volume(percent)` only stores the clamped value; nothing consumes it. With
+`RNX_AUDIO=fast`, the reported position jumps straight to the end of the file
+instead of advancing in real time.
 
-Headless runs use the stubs: `RNX_CAMERA=stub` generates moving frames,
-`RNX_AUDIO=fast` drains the audio queue without pacing, and
-`RNX_PICK_FILE` supplies the picker result. A real picker uses the XDG portal
-and is only opened in a windowed session. Video tests read `RNX_TEST_VIDEO`
-and use the camera and picker stubs.
+`VideoPlayer` actually decodes, but on demand: `next()` feeds packets to the
+FFmpeg decoder synchronously, converts the frame to RGBA, and returns it, or
+returns `null` when no frame is ready yet or the player is closed. There is no
+worker and no frame queue, so `pending()` always returns `0`. Video and camera
+frames carry a 24-byte header and use the same raw RGBA image path as decoded
+files, so no PNG round trip is involved.
+
+`CameraStream` has no capture-device binding. `open` and `openDefault` succeed
+only for the synthetic stub, when `RNX_CAMERA=stub` or `RNX_HEADLESS` is set,
+and return `null` on a windowed run otherwise. `next()` produces the next
+synthetic RGBA frame on demand, and `pending()` always returns `0`.
+
+`FilePicker` has no native dialog binding either. It reads only
+`RNX_PICK_FILE`, one path per line, in headless and windowed runs alike, and
+filters those paths by the extension list you pass. With that variable unset,
+`pickFile` returns `null` and `pickFiles` returns an empty array; no dialog is
+opened on any platform. Video tests read `RNX_TEST_VIDEO`.
 
 `Painter.paint(tree, width, height, theme)` walks the tree and produces the same
 primitives for every node. `Theme.dark()`, `Theme.light()`, and
@@ -797,16 +811,17 @@ path without a person at the keyboard.
 ## Platform support
 
 The compiler and CLI install on Linux, macOS, and Windows. Native UI apps are
-Linux/Wayland only: the window host, accessibility bridge, audio output, camera
-capture, and file picker are Linux backends. Other platforms keep the language,
-compiler, and headless image and scene paths, but there is no window host or
-accessibility bridge yet. `rnx build` links native Linux executables.
+Linux/Wayland only: the window host and accessibility bridge are Linux
+backends. Other platforms keep the language, compiler, and headless image and
+scene paths, but there is no window host or accessibility bridge yet.
+`rnx build` links native Linux executables.
 
 The accessibility packet is platform neutral. AccessKit consumes it on Linux;
 Windows UIA and macOS NSAccessibility need native window hosts before they can
 expose the same roles, names, values, bounds, actions, relations, and live
-announcements. Headless media uses the stubs described above on any host, but
-the native media wrapper itself is Linux-only.
+announcements. The media limits described above apply on every platform:
+audio has no output device, the camera is synthetic-only, and the file picker
+reads only `RNX_PICK_FILE`.
 
 The approved order for other platforms is: complete the sysroot
 implementation, then the in-house linker for the other operating systems and
