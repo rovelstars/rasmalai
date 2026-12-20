@@ -235,7 +235,11 @@ pub fn collect_tests_detailed(
             }
             let info = parse_test_info(f, decl.span)?;
             if let Some(sub) = filter
-                && !(if exact { &*f.name == sub } else { f.name.contains(sub) })
+                && !(if exact {
+                    &*f.name == sub || short_of(&f.name) == sub
+                } else {
+                    f.name.contains(sub)
+                })
             {
                 continue;
             }
