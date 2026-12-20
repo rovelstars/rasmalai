@@ -143,6 +143,7 @@ pub enum Reg {
  * Freestanding x86_64 only: builds for a target whose descriptor
  * provides the `hardware` capability, such as `x86_64-unknown-none`.
  * @example
+ * host-example: freestanding target only
  * import { Ports } from "@std/hardware/asm/x86_64";
  *
  * fn status(): Int {
@@ -164,14 +165,13 @@ pub class Ports {}
  *
  * Freestanding x86_64 only, as for `Ports`.
  * @example
+ * host-example: freestanding target only
  * import { Msrs } from "@std/hardware/asm/x86_64";
  *
  * const IA32_EFER: Int = 0xC0000080;
  *
  * fn efer(): Int {
- *     unsafe {
- *         return Msrs.read(IA32_EFER);
- *     }
+ *     return Msrs.read(IA32_EFER);
  * }
  */
 pub class Msrs {}
@@ -190,6 +190,7 @@ pub class Msrs {}
  *
  * Freestanding x86_64 only, as for `Ports`.
  * @example
+ * host-example: freestanding target only
  * import { Cpuid } from "@std/hardware/asm/x86_64";
  *
  * fn leaf7Ebx(): Int {
@@ -216,6 +217,7 @@ pub class Cpuid {}
  *
  * Freestanding x86_64 only, as for `Ports`.
  * @example
+ * host-example: freestanding target only
  * import { Paging } from "@std/hardware/asm/x86_64";
  *
  * fn root(): Int {
@@ -270,6 +272,7 @@ pub class Paging {}
  * Freestanding x86_64 only: builds for a target whose descriptor
  * provides the `hardware` capability, such as `x86_64-unknown-none`.
  * @example
+ * host-example: freestanding target only
  * import { X86Asm, Reg } from "@std/hardware/asm/x86_64";
  *
  * fn fortyOne(): Int {

@@ -468,7 +468,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'Prelude for none targets with no clock, console, or log packages.',
 		primaryExport: 'String',
 		whenToUse:
-			'@std/freestanding is the prelude on x86_64-unknown-none and aarch64-unknown-none. It re-exports the foundation catalog and RnxHost from @std/env, and leaves out the packages that need OS capabilities so a none target includes only what the alloc capability can serve.',
+			'@std/freestanding is the prelude on x86_64-unknown-none and aarch64-unknown-none. It re-exports the foundation catalog and RnxHost from @std/env, and leaves out the packages that need OS capabilities (clock, console, log) that none targets do not declare.'	,
 		capabilities: ['Foundation catalog re-exports', 'RnxHost from @std/env', 'No clock, console, or log packages'],
 		quickstart: QUICKSTART_FREESTANDING
 	}

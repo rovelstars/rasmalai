@@ -36,7 +36,7 @@ A handler runs in interrupt context: record that something happened, set a flag,
 
 ## Ports and registers
 
-x86_64 device code talks to I/O ports; AArch64 code talks to named system registers. Both stay inside `unsafe` blocks:
+x86_64 device code talks to I/O ports; AArch64 code talks to named system registers. Port access stays inside an `unsafe` block. `SysRegs.read` and `SysRegs.write` are not unsafe-gated:
 
 <!-- rnx-example: fragment freestanding code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
 ```rnx
@@ -54,9 +54,7 @@ fn status(): Int {
 import { SysRegs, SysReg } from "@std/hardware/asm/aarch64";
 
 fn savedStatus(): Int {
-    unsafe {
-        return SysRegs.read(SysReg.Daif);
-    }
+    return SysRegs.read(SysReg.Daif);
 }
 ```
 
@@ -73,13 +71,11 @@ import { Msrs } from "@std/hardware/asm/x86_64";
 const IA32_EFER: Int = 0xC0000080;
 
 fn efer(): Int {
-    unsafe {
-        return Msrs.read(IA32_EFER);
-    }
+    return Msrs.read(IA32_EFER);
 }
 ```
 
-`Msrs.write(index, value)` sets the register inside `unsafe`, with the same raw index.
+`Msrs.write(index, value)` sets the register inside `unsafe`, with the same raw index. `Msrs.read` needs no `unsafe` block.
 
 ## Instruction calls
 

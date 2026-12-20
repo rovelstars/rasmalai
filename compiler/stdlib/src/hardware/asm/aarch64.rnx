@@ -193,12 +193,11 @@ pub enum Reg {
  * Freestanding AArch64 only: builds for a target whose descriptor
  * provides the `hardware` capability.
  * @example
+ * host-example: freestanding target only
  * import { SysRegs, SysReg } from "@std/hardware/asm/aarch64";
  *
  * fn savedStatus(): Int {
- *     unsafe {
- *         return SysRegs.read(SysReg.Daif);
- *     }
+ *     return SysRegs.read(SysReg.Daif);
  * }
  */
 pub class SysRegs {}
@@ -218,6 +217,7 @@ pub class SysRegs {}
  *
  * Freestanding AArch64 only, as for `SysRegs`.
  * @example
+ * host-example: freestanding target only
  * import { Cache } from "@std/hardware/asm/aarch64";
  *
  * fn makeExecutable(addr: Int): Void {
@@ -273,6 +273,7 @@ pub class Cache {}
  * Freestanding AArch64 only: builds for a target whose descriptor
  * provides the `hardware` capability.
  * @example
+ * host-example: freestanding target only
  * import { A64Asm, Reg } from "@std/hardware/asm/aarch64";
  *
  * fn fortyOne(): Int {

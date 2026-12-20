@@ -143,7 +143,7 @@ unsafe {
 
 ## Interrupts on freestanding targets
 
-Kernel code for a none target uses `@std/hardware`. The package declares the `hardware` capability, so the import builds only where the target descriptor provides that facility. `x86_64-unknown-none` provides it. `aarch64-unknown-none` does not yet, and a host target never does, so importing the package there fails with `E108` naming `hardware`.
+Kernel code for a none target uses `@std/hardware`. The package declares the `hardware` capability, so the import builds only where the target descriptor provides that facility. Both `x86_64-unknown-none` and `aarch64-unknown-none` provide it. A host target never does, so importing the package there fails with `E108` naming `hardware`.
 
 `Interrupts.register` installs a handler on a line, `enable` and `disable` control delivery, `enabled` reports the current state, and `end` acknowledges a line so it can fire again. `Asm` in `@std/hardware/asm` holds `waitForInterrupt`, `pause`, and `memoryBarrier`, which lower to `hlt`/`wfi`, `pause`/`yield`, and `mfence`/`dsb sy` per architecture.
 

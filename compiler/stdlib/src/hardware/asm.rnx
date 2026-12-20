@@ -28,6 +28,7 @@
  * Freestanding only: this example builds for a target whose descriptor
  * provides the `hardware` capability.
  * @example
+ * host-example: freestanding target only
  * import { Asm } from "@std/hardware/asm";
  *
  * fn waitOnce(): Void {
