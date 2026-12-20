@@ -80,6 +80,78 @@ class Math {
     static E(): Float {
         return 2.718281828459045;
     }
+    /**
+    * Positive infinity, as a Float value. It is the result of dividing
+    * a positive value by 0.0, and compares greater than every finite
+    * value. print renders it as inf.
+    * @returns Infinity.
+    * @example
+    * import { Math } from "@std/math";
+    *
+    * println!(Math.INF());
+    */
+    static INF(): Float {
+        return 1.0 / 0.0;
+    }
+    /**
+    * Negative infinity, as a Float value. It compares less than every
+    * finite value. print renders it as -inf.
+    * @returns -Infinity.
+    * @example
+    * import { Math } from "@std/math";
+    *
+    * println!(Math.NEG_INF());
+    */
+    static NEG_INF(): Float {
+        return 0.0 - Math.INF();
+    }
+    /**
+    * Not-a-number, as a Float value. It compares unequal to everything,
+    * including itself, so test with `x != x` or `Math.isNaN(x)` where
+    * you have it. print renders it as NaN.
+    * @returns NaN.
+    * @example
+    * import { Math } from "@std/math";
+    *
+    * println!(Math.NAN());
+    */
+    static NAN(): Float {
+        return 0.0 / 0.0;
+    }
+    /**
+    * The largest finite Float value.
+    * @returns 1.7976931348623157e308.
+    * @example
+    * import { Math } from "@std/math";
+    *
+    * println!(Math.MAX_VALUE());
+    */
+    static MAX_VALUE(): Float {
+        return 1.7976931348623157 e308;
+    }
+    /**
+    * The smallest positive Float value (a subnormal).
+    * @returns 5e-324.
+    * @example
+    * import { Math } from "@std/math";
+    *
+    * println!(Math.MIN_VALUE());
+    */
+    static MIN_VALUE(): Float {
+        return 5 e - 324;
+    }
+    /**
+    * The difference between 1.0 and the next representable Float value
+    * above it: the machine epsilon for Float.
+    * @returns 2.220446049250313e-16.
+    * @example
+    * import { Math } from "@std/math";
+    *
+    * println!(Math.EPSILON());
+    */
+    static EPSILON(): Float {
+        return 2.220446049250313 e - 16;
+    }
 
     /**
     * Returns the absolute value of a Float.

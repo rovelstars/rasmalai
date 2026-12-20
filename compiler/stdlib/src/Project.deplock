@@ -143,7 +143,7 @@ export default {
             name: "@std/math",
             version: "0.5.1",
             source: "path:math",
-            checksum: "ab06fccca410eca2d1dfe12bafd75f997ca322152968b4d667853681b5697af6",
+            checksum: "0040849da123fea9a442f0a90d5efc5b31518dbefb0e4efc716e0d5b9292d4b2",
             license: "unknown",
             link: "static",
             dependencies: [],
