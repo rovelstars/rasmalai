@@ -2121,12 +2121,26 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     args.view(0).span(),
                 )
             })?;
+            // Spawn through the closure form so backends pass ret_tag to the
+            // runtime and the result arrives Any-boxed. The bare-func form
+            // drops ret_tag at the rnx_thread_spawn boundary, leaving a raw
+            // scalar word where join() promises an Any, which native
+            // Any consumers dereference as a heap pointer.
+            let clo = self.local(LirType::Closure);
+            self.emit(Instr::ClosureNew {
+                span,
+                dst: clo,
+                func: id,
+                captures: Vec::new(),
+                decay: false,
+                decay_this: false,
+            });
             let dst = self.local(LirType::I64);
             self.emit(Instr::ThreadSpawn {
                 span,
                 dst,
-                func: id,
-                closure: None,
+                func: usize::MAX,
+                closure: Some(clo),
                 ret_tag,
             });
             if !wrap {
@@ -2242,21 +2256,47 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        if field != "tier" {
-            return self.fail(self.err(Code::E108, format!("unknown `CPU.{field}`"), span));
+        if field == "has" {
+            if args.len() != 1 {
+                return self.fail(self.err(Code::E108, "`CPU.has` takes 1 arg", span));
+            }
+            let arg = args.view(0);
+            let arg_span = arg.span();
+            let name = arg.node().and_then(|e| match e {
+                A::Expr::Interp(parts) => {
+                    let mut text = String::new();
+                    for part in parts {
+                        match part {
+                            A::InterpPart::Text(t) => text.push_str(t),
+                            A::InterpPart::Expr(_) => return None,
+                        }
+                    }
+                    Some(text)
+                }
+                _ => None,
+            });
+            let Some(name) = name else {
+                return self.fail(
+                    self.err(Code::E108, "`CPU.has` needs a string literal feature name", arg_span),
+                );
+            };
+            let Some(idx) = frontend::runtime::cpu_feature_index(&name) else {
+                return self.fail(
+                    self.err(Code::E108, format!("unknown CPU feature `{name}`"), arg_span),
+                );
+            };
+            let idx_local = self.const_int(idx, arg_span);
+            let dst = self.local(LirType::Bool);
+            self.emit(Instr::Call(Box::new(CallData {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin("__rnx_cpu_has".into()),
+                args: vec![idx_local],
+            })));
+            return Ok((dst, Simple::Other));
         }
-        if !args.is_empty() {
-            return self.fail(self.err(Code::E108, "`CPU.tier` takes no args", span));
-        }
-        let dst = self.local(LirType::I64);
-        self.emit(Instr::Call(Box::new(CallData {
-            span,
-            dsts: vec![dst],
-            err: None,
-            target: CallTarget::Builtin("__rnx_cpu_tier".into()),
-            args: vec![],
-        })));
-        Ok((dst, Simple::Int))
+        self.fail(self.err(Code::E108, format!("unknown `CPU.{field}`"), span))
     }
     fn hw_int_arg(
         &mut self,

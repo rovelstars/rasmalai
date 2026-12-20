@@ -1009,6 +1009,12 @@ struct TestInput {
     backend: Option<String>,
     /// Match the filter as an exact test name.
     exact: Option<bool>,
+    /// Reporter forwarded to `rnx test --reporter` (for example `json`).
+    reporter: Option<String>,
+    /// Per-file timeout in milliseconds forwarded to `rnx test --timeout`.
+    timeout_ms: Option<u64>,
+    /// Extra attempts for failing files forwarded to `rnx test --retries`.
+    retries: Option<usize>,
     /// Cap on captured output, in bytes. Defaults to 32768, max 262144.
     max_output_bytes: Option<u64>,
 }
@@ -2037,6 +2043,18 @@ impl RnxMcp {
         args.push(backend);
         if params.0.exact.unwrap_or(false) {
             args.push("--exact".to_string());
+        }
+        if let Some(reporter) = &params.0.reporter {
+            args.push("--reporter".to_string());
+            args.push(reporter.clone());
+        }
+        if let Some(timeout_ms) = params.0.timeout_ms {
+            args.push("--timeout".to_string());
+            args.push(timeout_ms.to_string());
+        }
+        if let Some(retries) = params.0.retries {
+            args.push("--retries".to_string());
+            args.push(retries.to_string());
         }
         let mut child = std::process::Command::new(exe)
             .args(&args)

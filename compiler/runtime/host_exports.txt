@@ -110,7 +110,14 @@ rnx_condvar_notify_all
 rnx_condvar_notify_one
 rnx_condvar_wait
 rnx_condvar_wait_timeout
-rnx_cpu_tier
+rnx_cpu_has
+rnx_cpu_features
+rnx_crypto_aes_gcm_decrypt
+rnx_crypto_aes_gcm_encrypt
+rnx_crypto_ed25519_generate
+rnx_crypto_ed25519_public
+rnx_crypto_ed25519_sign
+rnx_crypto_ed25519_verify
 rnx_crypto_random_u64
 rnx_debug_cycle_suspects_dry_run
 rnx_debug_live_count
@@ -405,6 +412,7 @@ rnx_task_await_err
 rnx_task_await_val
 rnx_task_tag
 rnx_test_check
+rnx_test_event
 rnx_thread_join
 rnx_thread_join_err
 rnx_thread_join_val

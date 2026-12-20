@@ -211,6 +211,14 @@ const KNOWN_ATTRS: &[&str] = &[
     "RootASM",
     "Align",
     "Export",
+    "Ignore",
+    "ShouldThrow",
+    "Serial",
+    "Concurrent",
+    "BeforeAll",
+    "BeforeEach",
+    "AfterEach",
+    "AfterAll",
 ];
 
 pub fn is_syntax_macro(name: &str) -> bool {

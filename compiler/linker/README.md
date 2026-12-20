@@ -17,6 +17,21 @@ Turns compiled output into host programs.
 The linker shells out to the system toolchain; it contains no codegen of
 its own.
 
+## External linker selection (`src/selection.rs`, cc-driver links only)
+
+`link_executable()` and `link_executable_dynamic()` pick a C driver
+(`cc`, then `gcc`, then `clang`) and an optional `-fuse-ld=` flag.
+Precedence: explicit override (set programmatically), then `RNX_LINKER`,
+then `build.linker` in the nearest `Project.config`, then auto.
+Values are `auto`, `wild`, `mold`, `lld`, or `system`. Auto order on
+Linux is wild, mold, lld (PATH `ld.lld`, else the rustc sysroot
+`rust-lld`), then the system linker; wild is Linux-only and skipped on
+macOS and Windows. An explicitly requested linker that is not on PATH
+warns and falls back. If a chosen external linker cannot be spawned or
+the driver rejects its flag, the link retries once with the system
+linker; other link failures surface unchanged. The in-house native
+linker (`RNX_NATIVE_LINK`) never uses external linkers.
+
 ## Native linker (`src/native.rs`, `RNX_NATIVE_LINK=1`)
 
 System files (`crt1.o`, `crti.o`, `crtbeginT.o`, `crtend.o`, `crtn.o`,

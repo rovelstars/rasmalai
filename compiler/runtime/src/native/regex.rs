@@ -354,4 +354,52 @@ mod tests {
         assert!(regex_is_match_impl(id, "a1"));
         regex_free_impl(id);
     }
+
+    #[test]
+    fn counted_repetitions_match() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("\\d{4}", "2026", true),
+            ("\\d{4}", "202", false),
+            ("[0-9]{4}", "2026", true),
+            ("a{2}", "aa", true),
+            ("a{2}", "a", false),
+            ("a{0}", "b", true),
+            ("a{1}", "a", true),
+            ("a{1}", "", false),
+            ("a{2,}", "aaaaa", true),
+            ("a{2,}", "a", false),
+            ("a{2,3}", "aa", true),
+            ("(ab){2}", "abab", true),
+            ("(ab){2}", "ab", false),
+            ("x\\{", "x{", true),
+            ("x\\{", "x", false),
+        ];
+        for (pattern, text, want) in cases {
+            let id = regex_compile_impl(pattern, REGEX_FLAG_UNICODE, 0, 0, 0);
+            assert!(id > 0, "pattern {pattern} failed to compile");
+            assert_eq!(
+                regex_is_match_impl(id, text),
+                *want,
+                "pattern {pattern} on {text:?}"
+            );
+            regex_free_impl(id);
+        }
+        let hundred = "a".repeat(100);
+        let id = regex_compile_impl("^a{100}$", REGEX_FLAG_UNICODE, 0, 0, 0);
+        assert!(regex_is_match_impl(id, &hundred));
+        assert!(!regex_is_match_impl(id, &format!("{hundred}a")));
+        regex_free_impl(id);
+        let greedy = regex_compile_impl("a{2,3}", REGEX_FLAG_UNICODE, 0, 0, 0);
+        assert_eq!(regex_captures_spans_impl(greedy, "aaaa", 0), vec![1, 0, 3]);
+        regex_free_impl(greedy);
+        let lazy = regex_compile_impl("a{2,3}?", REGEX_FLAG_UNICODE, 0, 0, 0);
+        assert_eq!(regex_captures_spans_impl(lazy, "aaaa", 0), vec![1, 0, 2]);
+        regex_free_impl(lazy);
+        assert_eq!(regex_compile_impl("a{a}", REGEX_FLAG_UNICODE, 0, 0, 0), -1);
+        assert_eq!(
+            regex_compile_impl("a{2,1}", REGEX_FLAG_UNICODE, 0, 0, 0),
+            -1
+        );
+        assert_eq!(regex_compile_impl("x{", REGEX_FLAG_UNICODE, 0, 0, 0), -1);
+    }
 }

@@ -581,7 +581,7 @@ mod build;
 mod cache;
 mod check;
 mod completions;
-mod cputier;
+mod cpufeatures;
 #[cfg(feature = "dev")]
 mod dev;
 mod doc;
@@ -627,7 +627,7 @@ use self::build::run_build;
 use self::cache::{run_cache, run_clean};
 use self::check::run_check;
 use self::completions::run_completions;
-use self::cputier::run_cpu_tier;
+use self::cpufeatures::run_cpu_features;
 #[cfg(feature = "dev")]
 use self::dev::run_dev;
 use self::doc::run_doc;
@@ -717,18 +717,19 @@ pub(super) fn dispatch(
                 time_passes,
                 trace,
                 perf_map,
+                cpu_versions,
                 jobs,
                 memory_cap,
                 expand_macros,
                 args: rest,
             } => {
-                run_run(path, entry, package, context, locked, opt_level, backend, time_passes, trace, perf_map, jobs, memory_cap, expand_macros, verbose, rest, prefer);
+                run_run(path, entry, package, context, locked, opt_level, backend, time_passes, trace, perf_map, jobs, memory_cap, expand_macros, verbose, rest, prefer, cpu_versions);
             }
             cli::args::Command::Explain { code } => {
                 run_explain(code);
             }
-            cli::args::Command::CpuTier => {
-                run_cpu_tier();
+            cli::args::Command::CpuFeatures => {
+                run_cpu_features();
             }
             cli::args::Command::Build {
                 path,
@@ -754,12 +755,13 @@ pub(super) fn dispatch(
                 fix_keep_backup,
                 expand_macros,
                 bench_harness,
+                cpu_versions,
             } => {
                 if release && debug {
                     eprintln!("error: `--debug` and `--release` select opposite builds; `--release` is the default, so drop it");
                     std::process::exit(2);
                 }
-                run_build(path, entry, !debug, lib, lib_prefix, emit_obj, target_triple, locked, opt_level, time_passes, trace, debug, jobs, memory_cap, package, context, deny_perf_lints, show_perf_notes, fix, fix_force, fix_keep_backup, expand_macros, bench_harness, verbose, quiet, prefer);
+                run_build(path, entry, !debug, lib, lib_prefix, emit_obj, target_triple, locked, opt_level, time_passes, trace, debug, jobs, memory_cap, package, context, deny_perf_lints, show_perf_notes, fix, fix_force, fix_keep_backup, expand_macros, bench_harness, verbose, quiet, prefer, cpu_versions);
             }
             cli::args::Command::Init { name } => {
                 run_init(name);
@@ -896,14 +898,33 @@ pub(super) fn dispatch(
             cli::args::Command::Test {
                 filter,
                 package,
+                project,
+                list,
+                json,
+                skip,
+                workspace,
+                reporter,
+                output_file,
+                timeout,
+                retries,
+                rerun_failed,
+                bail,
+                max_failures,
+                shuffle,
+                shuffle_files,
+                shuffle_tests,
+                seed,
+                update_snapshots,
+                bench,
                 opt_level,
                 backend,
                 exact,
                 nocapture,
                 jobs,
                 memory_cap,
+                cpu_versions,
             } => {
-                run_test(filter, package, opt_level, backend, exact, nocapture, jobs, memory_cap, verbose, quiet, no_color);
+                run_test(filter, package, project, skip, list, json, opt_level, backend, exact, nocapture, jobs, memory_cap, verbose, quiet, no_color, cpu_versions, workspace, reporter, output_file, timeout, retries, rerun_failed, bail, max_failures, shuffle, shuffle_files, shuffle_tests, seed, update_snapshots, bench);
             }
             cli::args::Command::Task { name, package, all, explain, allow, force, watch } => {
                 run_task(name, package, all, explain, allow, force, watch, prefer);

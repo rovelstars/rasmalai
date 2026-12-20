@@ -3964,7 +3964,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         match self.paren_matching.get(self.pos).copied().flatten() {
             Some(close) => matches!(
                 self.toks.get(close + 1).map(|t| &t.kind),
-                Some(TokenKind::FatArrow) | Some(TokenKind::Colon)
+                Some(TokenKind::FatArrow) | Some(TokenKind::Colon) | Some(TokenKind::Throws)
             ),
             None => false,
         }
@@ -3988,6 +3988,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         } else {
             None
         };
+        let throws = self.eat(&TokenKind::Throws);
         self.expect(&TokenKind::FatArrow, "`=>`")?;
         let body = self.arrow_body()?;
         Ok(Expr::Closure {
@@ -3995,7 +3996,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             is_async: false,
             params,
             ret: ret.map(Box::new),
-            throws: false,
+            throws,
             body,
         })
     }

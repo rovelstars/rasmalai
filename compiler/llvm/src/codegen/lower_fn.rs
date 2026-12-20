@@ -50,7 +50,24 @@ struct FnFacts {
     dom: lir::licm::DominatorTree,
     loops: Vec<lir::licm::NaturalLoop>,
     exact: Vec<lir::bce::ExactCountLoop>,
-    tier_candidate: bool,
+    clone_candidate: bool,
+}
+
+fn has_float_or_vector_work(f: &Function) -> bool {
+    let float_local = |t: &LirType| {
+        matches!(t, LirType::F64(_) | LirType::F32(_) | LirType::Vec4f | LirType::Vec4i)
+    };
+    if f.params.iter().chain(f.locals.iter()).any(|t| float_local(t)) || float_local(&f.ret) {
+        return true;
+    }
+    f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|ins| match ins {
+        Instr::Fma { .. }
+        | Instr::VecArith { .. }
+        | Instr::VecUnary { .. }
+        | Instr::VecDot { .. } => true,
+        Instr::Arith { kind: NumKind::Float(_), .. } => true,
+        _ => false,
+    })
 }
 
 fn fn_facts_for<'x>(
@@ -61,9 +78,9 @@ fn fn_facts_for<'x>(
     if facts[i].is_none() {
         let dom = lir::licm::compute_dominators(f);
         let loops = lir::licm::find_natural_loops(f, &dom);
-        let tier_candidate = !loops.is_empty();
+        let clone_candidate = !loops.is_empty() || has_float_or_vector_work(f);
         let exact = lir::bce::exact_count_loops_with_dom(f, &dom, &loops);
-        facts[i] = Some(FnFacts { dom, loops, exact, tier_candidate });
+        facts[i] = Some(FnFacts { dom, loops, exact, clone_candidate });
     }
     facts[i].as_ref().unwrap()
 }
@@ -82,7 +99,8 @@ pub(super) fn build_module_subset<'ctx>(
     let builder = context.create_builder();
     let mut funcs: BTreeMap<Arc<str>, FunctionValue<'ctx>> = BTreeMap::new();
     let mut versioned: BTreeMap<Arc<str>, FunctionValue<'ctx>> = BTreeMap::new();
-    let tiered = version.is_some_and(version::triple_versions);
+    let bundles: &[version::CpuBundle] = version.map_or(&[], version::bundles_for_triple);
+    let fat = !bundles.is_empty();
     let mut fn_facts: Vec<Option<FnFacts>> =
         (0..lir.functions.len()).map(|_| None).collect();
     for (fi, f) in lir.functions.iter().enumerate() {
@@ -157,26 +175,31 @@ pub(super) fn build_module_subset<'ctx>(
             fv.as_global_value().set_alignment(f.align as u32);
         }
         funcs.insert(Arc::clone(&f.name), fv);
-        if tiered && !f.naked && fn_facts_for(&mut fn_facts, fi, f).tier_candidate {
+        if fat
+            && !f.naked
+            && f.target_features.is_empty()
+            && fn_facts_for(&mut fn_facts, fi, f).clone_candidate
+        {
             let noinline_stub = context.create_enum_attribute(
                 inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
                 0,
             );
             fv.add_attribute(inkwell::attributes::AttributeLoc::Function, noinline_stub);
-            for (suffix, cpu, _) in version::VERSIONS {
-                let vname = version::version_name(&f.name, suffix);
+            fv.remove_string_attribute(inkwell::attributes::AttributeLoc::Function, "disable-tail-calls");
+            for bundle in bundles {
+                let vname = version::clone_name(&f.name, bundle.suffix);
                 let vfv = module.add_function(&vname, fty, None);
                 let keep = context.create_string_attribute("fp-contract", "off");
                 vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, keep);
                 let no_tco = context.create_string_attribute("disable-tail-calls", "true");
                 vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, no_tco);
-                if let Some(cpu_name) = cpu {
-                    let tier = context.create_string_attribute("target-cpu", cpu_name);
-                    vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, tier);
+                if let Some(cpu_name) = bundle.target_cpu {
+                    let attr = context.create_string_attribute("target-cpu", cpu_name);
+                    vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
                 }
-                if let Some(value) = target_features_value(f) {
-                    let feats = context.create_string_attribute("target-features", &value);
-                    vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, feats);
+                if let Some(feats) = bundle.target_features {
+                    let attr = context.create_string_attribute("target-features", feats);
+                    vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
                 }
                 let noinline = context.create_enum_attribute(
                     inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
@@ -640,6 +663,45 @@ pub(super) fn build_module_subset<'ctx>(
     );
     module.add_function("rnx_crypto_random_u64", i64t.fn_type(&[], false), None);
     module.add_function(
+        "rnx_crypto_aes_gcm_encrypt",
+        ptr_t.fn_type(
+            &[ptr_t.into(), ptr_t.into(), ptr_t.into(), ptr_t.into(), i64t.into()],
+            false,
+        ),
+        None,
+    );
+    module.add_function(
+        "rnx_crypto_aes_gcm_decrypt",
+        ptr_t.fn_type(
+            &[
+                ptr_t.into(),
+                ptr_t.into(),
+                ptr_t.into(),
+                ptr_t.into(),
+                ptr_t.into(),
+                i64t.into(),
+            ],
+            false,
+        ),
+        None,
+    );
+    module.add_function("rnx_crypto_ed25519_generate", ptr_t.fn_type(&[], false), None);
+    module.add_function(
+        "rnx_crypto_ed25519_public",
+        ptr_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_crypto_ed25519_sign",
+        ptr_t.fn_type(&[ptr_t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_crypto_ed25519_verify",
+        i64t.fn_type(&[ptr_t.into(), ptr_t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
         "rnx_prng_seed",
         void_t.fn_type(&[ptr_t.into(), i64t.into()], false),
         None,
@@ -1019,6 +1081,20 @@ pub(super) fn build_module_subset<'ctx>(
         context.bool_type().fn_type(&[], false),
         None,
     );
+    module.add_function(
+        "rnx_test_event",
+        void_t.fn_type(
+            &[
+                i64t.into(),
+                i64t.into(),
+                i64t.into(),
+                i64t.into(),
+                i64t.into(),
+            ],
+            false,
+        ),
+        None,
+    );
     module.add_function("rnx_env_args_count", i64t.fn_type(&[], false), None);
     module.add_function(
         "rnx_env_args_get",
@@ -1286,7 +1362,8 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function("rnx_os_homedir", ptr_t.fn_type(&[], false), None);
     module.add_function("rnx_os_cpu_count", i64t.fn_type(&[], false), None);
     module.add_function("rnx_os_uptime", i64t.fn_type(&[], false), None);
-    module.add_function("rnx_cpu_tier", i64t.fn_type(&[], false), None);
+    module.add_function("rnx_cpu_features", i64t.fn_type(&[], false), None);
+    module.add_function("rnx_cpu_has", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("__rnx_hw_register", i64t.fn_type(&[i64t.into(), i64t.into()], false), None);
     module.add_function("__rnx_hw_register_code", void_t.fn_type(&[i64t.into(), i64t.into()], false), None);
     module.add_function("__rnx_hw_enable", void_t.fn_type(&[], false), None);
@@ -2002,15 +2079,15 @@ pub(super) fn build_module_subset<'ctx>(
             None
         };
         let facts = fn_facts_for(&mut fn_facts, i, f);
-        if tiered && facts.tier_candidate {
-            let tier_fn = match tier_decl {
+        if fat && !f.naked && f.target_features.is_empty() && facts.clone_candidate {
+            let features_fn = match tier_decl {
                 Some(decl) => decl,
                 None => {
                     let decl = module
-                        .get_function("rnx_cpu_tier")
+                        .get_function("rnx_cpu_features")
                         .unwrap_or_else(|| {
                             module.add_function(
-                                "rnx_cpu_tier",
+                                "rnx_cpu_features",
                                 context.i64_type().fn_type(&[], false),
                                 None,
                             )
@@ -2021,11 +2098,11 @@ pub(super) fn build_module_subset<'ctx>(
             };
             let stub = funcs[&*f.name];
             let mut vmap = (*funcs).clone();
-            let mut targets = Vec::with_capacity(version::VERSIONS.len());
-            for (suffix, _, _) in version::VERSIONS {
-                let vname = version::version_name(&f.name, suffix);
+            let mut targets = Vec::with_capacity(bundles.len());
+            for bundle in bundles {
+                let vname = version::clone_name(&f.name, bundle.suffix);
                 let vfv = versioned.get(vname.as_str()).copied().ok_or_else(|| {
-                    Diagnostic::new(Code::E108, format!("tier codegen missing `{vname}`"))
+                    Diagnostic::new(Code::E108, format!("clone codegen missing `{vname}`"))
                 })?;
                 vmap.insert(vname.clone().into(), vfv);
                 let mut shadow = f.clone();
@@ -2038,7 +2115,7 @@ pub(super) fn build_module_subset<'ctx>(
                 )?;
                 targets.push(vfv);
             }
-            version::synthesize_stub(context, stub, &targets, tier_fn)?;
+            version::synthesize_dispatch(context, &module, stub, &targets, bundles, features_fn)?;
             continue;
         }
         lower_fn(context, &builder, &module, lir, &funcs, f, release, loc, &strings, &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
@@ -2305,7 +2382,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_features" || &**n == "__rnx_cpu_has" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2561,6 +2638,15 @@ const BYTES_SINGLE: [&str; 12] = [
     "rnx_file_write_bytes",
 ];
 
+const CRYPTO_FNS: [&str; 6] = [
+    "rnx_crypto_aes_gcm_encrypt",
+    "rnx_crypto_aes_gcm_decrypt",
+    "rnx_crypto_ed25519_generate",
+    "rnx_crypto_ed25519_public",
+    "rnx_crypto_ed25519_sign",
+    "rnx_crypto_ed25519_verify",
+];
+
 const ARENA_FNS: [&str; 8] = [
     "rnx_arena_new",
     "rnx_arena_alloc",
@@ -2606,6 +2692,7 @@ fn bytes_fns_map<'ctx>(module: &LlModule<'ctx>) -> BTreeMap<Arc<str>, FunctionVa
         .chain(BYTES_SINGLE)
         .chain(FLOAT_FNS)
         .chain(REGEX_FNS)
+        .chain(CRYPTO_FNS)
         .chain(ARENA_FNS)
     {
         if let Some(fv) = module.get_function(name) {
@@ -2745,6 +2832,7 @@ struct RuntimeSymbols<'a> {
     fs_mmap_close: FunctionValue<'a>,
     test_assert: FunctionValue<'a>,
     test_check: FunctionValue<'a>,
+    test_event: FunctionValue<'a>,
     env_count: FunctionValue<'a>,
     env_args_get: FunctionValue<'a>,
     env_get: FunctionValue<'a>,
@@ -2803,7 +2891,8 @@ struct RuntimeSymbols<'a> {
     os_homedir: FunctionValue<'a>,
     os_cpu_count: FunctionValue<'a>,
     os_uptime: FunctionValue<'a>,
-    cpu_tier: FunctionValue<'a>,
+    cpu_features: FunctionValue<'a>,
+    cpu_has: FunctionValue<'a>,
     hw_register: FunctionValue<'a>,
     hw_register_code: FunctionValue<'a>,
     hw_enable: FunctionValue<'a>,
@@ -3076,6 +3165,7 @@ fn resolve_runtime_symbols<'a>(
     let fs_mmap_close = runtime_fn("rnx_fs_mmap_close")?;
     let test_assert = runtime_fn("rnx_assert")?;
     let test_check = runtime_fn("rnx_test_check")?;
+    let test_event = runtime_fn("rnx_test_event")?;
     let env_count = runtime_fn("rnx_env_args_count")?;
     let env_args_get = runtime_fn("rnx_env_args_get")?;
     let env_get = runtime_fn("rnx_env_get")?;
@@ -3134,7 +3224,8 @@ fn resolve_runtime_symbols<'a>(
     let os_homedir = runtime_fn("rnx_os_homedir")?;
     let os_cpu_count = runtime_fn("rnx_os_cpu_count")?;
     let os_uptime = runtime_fn("rnx_os_uptime")?;
-    let cpu_tier = runtime_fn("rnx_cpu_tier")?;
+    let cpu_features = runtime_fn("rnx_cpu_features")?;
+    let cpu_has = runtime_fn("rnx_cpu_has")?;
     let hw_register = runtime_fn("__rnx_hw_register")?;
     let hw_register_code = runtime_fn("__rnx_hw_register_code")?;
     let hw_enable = runtime_fn("__rnx_hw_enable")?;
@@ -3396,6 +3487,7 @@ fn resolve_runtime_symbols<'a>(
         fs_mmap_close,
         test_assert,
         test_check,
+        test_event,
         env_count,
         env_args_get,
         env_get,
@@ -3454,7 +3546,8 @@ fn resolve_runtime_symbols<'a>(
         os_homedir,
         os_cpu_count,
         os_uptime,
-        cpu_tier,
+        cpu_features,
+        cpu_has,
         hw_register,
         hw_register_code,
         hw_enable,
@@ -3831,14 +3924,14 @@ fn lower_fn<'a>(
         fs_read_link, fs_read_link_err, fs_remove, fs_remove_err, fs_remove_all, fs_remove_all_err, fs_mkdir_err, fs_copy_err,
         fs_move_err, fs_rename_err, fs_truncate_err, fs_chmod_err, fs_symlink_err, fs_fsync_err, fs_read_text, fs_read_text_err,
         fs_write_text, fs_write_text_err, fs_read_bytes, fs_read_bytes_err, fs_write_bytes, fs_write_bytes_err, fs_mmap, fs_mmap_err,
-        fs_mmap_anon, fs_mmap_anon_err, fs_mmap_addr, fs_mmap_len, fs_mmap_flush, fs_mmap_close, test_assert, test_check,
+        fs_mmap_anon, fs_mmap_anon_err, fs_mmap_addr, fs_mmap_len, fs_mmap_flush, fs_mmap_close, test_assert, test_check, test_event,
         env_count, env_args_get, env_get, env_has, env_set, env_cwd, host_version, env_exit, net_connect,
         net_take_error, net_connect_wait, net_recv_wait, net_send_wait, net_recv_get, net_send_buf, net_recv_array, net_error_text,
         net_close, net_listener_bind, net_listener_bind_reuseport, net_listener_port, net_listener_accept_start, net_listener_accept_wait, net_listener_close, tls_connect_start, tls_handshake_start,
         tls_handshake_wait, tls_recv_wait, tls_send_wait, tls_recv_get, tls_error_text, tls_close, proc_pid, proc_remove_env,
         proc_all_env_count, proc_all_env_get, proc_chdir, proc_spawn, proc_run, proc_pid_of, proc_write_stdin, proc_read_stdout,
         proc_read_stderr, proc_close_stdin, proc_wait, proc_try_wait, proc_kill, proc_take_stdout, proc_take_stderr, proc_exit_code,
-        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_tier, hw_register, hw_register_code, hw_enable, hw_disable, hw_enabled, hw_end, port_in, port_out, asm_wait, asm_pause, asm_barrier, sysreg_read, sysreg_write, msr_read, msr_write, cpuid, rdtsc, cr3_read, cr3_write, invlpg, dc_cvac, ic_ivau, asm_dsb, asm_dmb, asm_isb,
+        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_features, cpu_has, hw_register, hw_register_code, hw_enable, hw_disable, hw_enabled, hw_end, port_in, port_out, asm_wait, asm_pause, asm_barrier, sysreg_read, sysreg_write, msr_read, msr_write, cpuid, rdtsc, cr3_read, cr3_write, invlpg, dc_cvac, ic_ivau, asm_dsb, asm_dmb, asm_isb,
         map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
         gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
@@ -4077,6 +4170,7 @@ fn lower_fn<'a>(
         fs_mmap_close,
         test_assert,
         test_check,
+        test_event,
         env_count,
         env_args_get,
         env_get,
@@ -4135,7 +4229,8 @@ fn lower_fn<'a>(
         os_homedir,
         os_cpu_count,
         os_uptime,
-        cpu_tier,
+        cpu_features,
+        cpu_has,
         hw_register,
         hw_register_code,
         hw_enable,

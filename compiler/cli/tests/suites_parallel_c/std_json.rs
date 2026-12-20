@@ -318,3 +318,64 @@ fn json_parse_typed_rfc8259() {
         "-12\n3.25\na\"b\\cé\n{\"a\":[]}\n[[1],{\"k\":null}]\n",
     );
 }
+
+const NESTED_HANDLE: &str = r#"import { JSON } from "@std/json";
+fn Main(): Int {
+    let view = JSON.parseObject("\{\"arr\": [1, 2], \"nested\": \{\"a\": 1}, \"s\": \"x\"}");
+    let nested = view.get("nested");
+    println!(JSON.stringify(nested));
+    let sub = JSON.asMap(nested);
+    println!(sub.get("a"));
+    println!(JSON.stringify(view.get("arr")));
+    let arr: Any = view.get("arr");
+    println!((arr as Array<Any>).length());
+    println!(arr[1]);
+    return 0;
+}
+"#;
+
+#[test]
+fn json_nested_handle_from_get_round_trips() {
+    expect_backends(
+        "nestedhandle",
+        NESTED_HANDLE,
+        "{\"a\":1}\n1\n[1,2]\n2\n2\n",
+    );
+}
+
+const NESTED_HANDLE_PARSE_ROOT: &str = r#"import { JSON } from "@std/json";
+fn Main(): Int {
+    let doc: Any = JSON.parse("\{\"nested\": \{\"a\": 1}, \"s\": \"x\"}");
+    let view = JSON.asMap(doc);
+    println!(JSON.stringify(view.get("nested")));
+    let sub = JSON.asMap(view.get("nested"));
+    println!(sub.get("a"));
+    return 0;
+}
+"#;
+
+#[test]
+fn json_nested_handle_from_parse_root_round_trips() {
+    expect_backends("nestedparse", NESTED_HANDLE_PARSE_ROOT, "{\"a\":1}\n1\n");
+}
+
+const DEEP_NESTED_HANDLE: &str = r#"import { JSON } from "@std/json";
+fn Main(): Int {
+    let view = JSON.parseObject("\{\"l1\": \{\"l2\": \{\"l3\": \{\"v\": 42}}}}");
+    let a = JSON.asMap(view.get("l1"));
+    let b = JSON.asMap(a.get("l2"));
+    println!(JSON.stringify(b.get("l3")));
+    let c = JSON.asMap(b.get("l3"));
+    println!(c.get("v"));
+    return 0;
+}
+"#;
+
+#[test]
+fn json_deep_nested_handle_round_trips() {
+    expect_backends(
+        "deepnestedhandle",
+        DEEP_NESTED_HANDLE,
+        "{\"v\":42}\n42\n",
+    );
+}

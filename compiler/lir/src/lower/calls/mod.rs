@@ -776,6 +776,43 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 })));
                 return Ok((dst, Simple::Other));
             }
+            if n == "__rnx_test_event" {
+                if args.len() != 5 {
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`__rnx_test_event` takes 5 args",
+                        span,
+                    ));
+                }
+                let mut argv = Vec::with_capacity(5);
+                for i in 0..5 {
+                    let a = args.view(i);
+                    let (v, _) = a.lower(self)?;
+                    let want = if i == 3 { LirType::I64 } else { LirType::Str };
+                    if self.func.locals[v as usize] != want {
+                        return self.fail(self.err(
+                            Code::E108,
+                            "`__rnx_test_event` argument has the wrong type",
+                            a.span(),
+                        ));
+                    }
+                    argv.push(v);
+                }
+                self.emit(Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![],
+                    err: None,
+                    target: CallTarget::Builtin("__rnx_test_event".into()),
+                    args: argv,
+                })));
+                let dst = self.local(LirType::Null);
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
+                return Ok((dst, Simple::Other));
+            }
             if n == "Thread" || n == "std.sync.Thread" {
                 return self.fail(self.err(
                     Code::E108,

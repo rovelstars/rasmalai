@@ -763,20 +763,25 @@ fn thread_spawn_join_lower() {
     let f = m.functions.iter().find(|f| &*f.name == "Main").unwrap();
     let mut saw_spawn = false;
     let mut saw_enum = false;
+    let mut saw_worker_closure = false;
     for b in &f.blocks {
         for i in &b.instrs {
             match i {
-                Instr::ThreadSpawn { func, closure, .. } => {
+                Instr::ClosureNew { func, .. } => {
+                    if &*m.functions[*func].name == "worker" {
+                        saw_worker_closure = true;
+                    }
+                }
+                Instr::ThreadSpawn { closure, .. } => {
                     saw_spawn = true;
-                    assert!(closure.is_none());
-                    assert_eq!(&*m.functions[*func].name, "worker");
+                    assert!(closure.is_some());
                 }
                 Instr::EnumNew { .. } => saw_enum = true,
                 _ => {}
             }
         }
     }
-    assert!(saw_spawn && saw_enum);
+    assert!(saw_spawn && saw_enum && saw_worker_closure);
 }
 
 fn lower_graph(src: &str, tag: &str) -> lir::instr::Module {
@@ -1760,4 +1765,174 @@ fn plain_let_has_no_static_cells() {
 fn static_tuple_let_is_rejected() {
     let code = lower_err("fn F(): Int { static let p = (1, 2) return 0 }");
     assert_eq!(code.as_str(), "E108");
+}
+
+fn dtor_invalidates(m: &lir::instr::Module, class_name: &str) -> bool {
+    let class = m
+        .classes
+        .iter()
+        .find(|c| &*c.name == class_name)
+        .unwrap_or_else(|| panic!("class {class_name} missing"));
+    let id = class.dtor.unwrap_or_else(|| panic!("{class_name} has no dtor"));
+    m.functions[id]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .any(|i| matches!(i, lir::instr::Instr::GenRefInvalidate { .. }))
+}
+
+#[test]
+fn plain_classes_elide_genref_invalidate() {
+    let m = compile(
+        r#"class Point { let x: Int = 3 let y: Int = 4 }
+class Inner { let v: Int = 5 }
+class Outer {
+    let inner: Inner
+    let s: String = "x"
+    init() { this.inner = new Inner() }
+}
+fn Main(): Int {
+    let acc = 0
+    let i = 0
+    while i < 10 {
+        let p = new Point()
+        let o = new Outer()
+        acc += p.x + o.inner.v
+        i += 1
+    }
+    return acc
+}"#,
+    );
+    for name in ["Point", "Inner", "Outer"] {
+        assert!(
+            !dtor_invalidates(&m, name),
+            "{name} dtor must elide GenRefInvalidate when no GenRef exists"
+        );
+    }
+}
+
+#[test]
+fn genref_target_and_only_target_keep_invalidate() {
+    let m = compile(
+        r#"class Widget { let n: Int = 42 }
+class Point { let x: Int = 3 }
+class Holder {
+    let g: GenRef<Widget>
+    init(g: GenRef<Widget>) { this.g = g }
+}
+fn makeRef(): GenRef<Widget> {
+    let w = new Widget()
+    return GenRef.of(w)
+}
+fn Main(): Int {
+    let holder = new Holder(makeRef())
+    let v = holder.g.get()
+    if v == null { return 42 }
+    return v.n
+}"#,
+    );
+    assert!(dtor_invalidates(&m, "Widget"), "GenRef target must invalidate");
+    assert!(
+        !dtor_invalidates(&m, "Point"),
+        "unrelated plain class must elide even in a GenRef program"
+    );
+    assert!(
+        !dtor_invalidates(&m, "Holder"),
+        "GenRef holder is not itself a target"
+    );
+}
+
+#[test]
+fn genref_in_array_container_keeps_invalidate() {
+    let m = compile(
+        r#"class Widget { let n: Int = 42 }
+class Registry {
+    let refs: Array<GenRef<Widget>> = []
+    fn add(w: Widget) { this.refs.push(GenRef.of(w)) }
+}
+fn Main(): Int {
+    let r = new Registry()
+    r.add(new Widget())
+    return r.refs.length()
+}"#,
+    );
+    assert!(dtor_invalidates(&m, "Widget"));
+    assert!(!dtor_invalidates(&m, "Registry"));
+}
+
+#[test]
+fn genref_in_map_container_keeps_invalidate() {
+    let m = compile(
+        r#"class Widget { let n: Int = 42 }
+class Registry {
+    let refs: Map<String, GenRef<Widget>> = new Map<String, GenRef<Widget>>()
+    fn add(w: Widget) { this.refs.set("w", GenRef.of(w)) }
+}
+fn Main(): Int {
+    let r = new Registry()
+    r.add(new Widget())
+    return 0
+}"#,
+    );
+    assert!(dtor_invalidates(&m, "Widget"));
+}
+
+#[test]
+fn genref_of_subtype_keeps_base_and_subtype() {
+    let m = compile(
+        r#"class Base { let n: Int = 1 }
+class Child extends Base { let m: Int = 2 }
+class Point { let x: Int = 3 }
+fn hold(b: Base): GenRef<Base> {
+    return GenRef.of(b)
+}
+fn Main(): Int {
+    let g = hold(new Child())
+    return g.get() == null ? 1 : 0
+}"#,
+    );
+    assert!(dtor_invalidates(&m, "Base"), "GenRef<Base> operand target");
+    assert!(
+        dtor_invalidates(&m, "Child"),
+        "Child instance flows into GenRef<Base>"
+    );
+    assert!(!dtor_invalidates(&m, "Point"));
+}
+
+#[test]
+fn erased_genref_operand_keeps_every_dtor() {
+    let m = compile(
+        r#"class Widget { let n: Int = 42 }
+class Point { let x: Int = 3 }
+fn holdAny(a: Any): Any {
+    return GenRef.of(a)
+}
+fn Main(): Int {
+    let p = new Point()
+    let _g = holdAny(p)
+    return 0
+}"#,
+    );
+    assert!(dtor_invalidates(&m, "Widget"), "erased operand taints all");
+    assert!(dtor_invalidates(&m, "Point"), "erased operand taints all");
+}
+
+#[test]
+fn erased_genref_field_keeps_target() {
+    let m = compile(
+        r#"class Widget { let n: Int = 42 }
+class Point { let x: Int = 3 }
+class Holder {
+    let g: GenRef
+    init(g: GenRef) { this.g = g }
+}
+fn Main(): Int {
+    let p = new Point()
+    let _w = new Widget()
+    let _h = new Holder(GenRef.empty())
+    return p.x
+}"#,
+    );
+    assert!(dtor_invalidates(&m, "Widget"), "erased GenRef field taints all");
+    assert!(dtor_invalidates(&m, "Point"), "erased GenRef field taints all");
 }

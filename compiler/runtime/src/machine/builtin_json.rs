@@ -79,25 +79,11 @@ impl<'a> Machine<'a> {
     }
 
 
-    pub(super) fn json_free_deep(&mut self, h: i64, st: &mut crate::value::GenericMapState) -> Result<(), ExecError> {
-        if !self.json_maps.remove(&h) {
-            return Ok(());
-        }
-        let vals: Vec<Value> = st.live_vals();
-        for v in vals {
-            let n = match v {
-                Value::Pointer(n) => n,
-                _ => continue,
-            };
-            if self.json_maps.contains(&n) {
-                if let Some(mut sub) = self.gmaps.remove(n) {
-                    self.json_free_deep(n, &mut sub)?;
-                    for sv in sub.drain() {
-                        self.drop_value(sv)?;
-                    }
-                }
-            }
-        }
+    pub(super) fn json_free_deep(&mut self, h: i64, _st: &mut crate::value::GenericMapState) -> Result<(), ExecError> {
+        // Only untrack h itself. Child object handles can be returned by
+        // Map.get and outlive this map, so freeing them here would leave
+        // live Pointer values pointing at deleted maps.
+        self.json_maps.remove(&h);
         Ok(())
     }
 

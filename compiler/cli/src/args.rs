@@ -9,6 +9,20 @@ pub enum ColorWhen {
     Never,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuVersionsArg {
+    Fat,
+    Baseline,
+}
+
+pub fn resolve_cpu_versions(v: Option<CpuVersionsArg>) -> llvm::codegen::CpuVersions {
+    match v {
+        Some(CpuVersionsArg::Fat) => llvm::codegen::CpuVersions::Fat,
+        Some(CpuVersionsArg::Baseline) => llvm::codegen::CpuVersions::Baseline,
+        None => llvm::codegen::CpuVersions::from_env(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Dev,
@@ -35,7 +49,7 @@ impl Mode {
             Command::Repl => Mode::Repl,
             // These commands are not build profiles, so they share the neutral run profile.
             Command::Explain { .. }
-            | Command::CpuTier
+            | Command::CpuFeatures
             | Command::Init { .. }
             | Command::Setup { .. }
             | Command::Lsp
@@ -183,6 +197,9 @@ pub enum Command {
         /// Target triple override (e.g. x86_64-unknown-linux-gnu)
         #[arg(long)]
         target: Option<String>,
+        /// CPU feature-set clones for native builds: `fat` (default) builds every feature bundle with runtime dispatch; `baseline` builds the baseline only. Ignored by JIT/interpreter execution. Reads RNX_CPU_VERSIONS when the flag is absent; the flag wins
+        #[arg(long = "cpu-versions", value_name = "MODE", env = "RNX_CPU_VERSIONS")]
+        cpu_versions: Option<CpuVersionsArg>,
         /// Verify Project.deplock checksums (floating ranges always resolve from the lock; accepted for compatibility)
         #[arg(long)]
         locked: bool,
@@ -280,6 +297,9 @@ pub enum Command {
         /// Append JIT symbol entries for perf tooling
         #[arg(long, hide = true)]
         perf_map: bool,
+        /// CPU feature-set mode (accepted for symmetry with `build`; JIT/interpreter runs execute host-native code, so it has no effect there). Reads RNX_CPU_VERSIONS when the flag is absent; the flag wins
+        #[arg(long = "cpu-versions", value_name = "MODE", env = "RNX_CPU_VERSIONS")]
+        cpu_versions: Option<CpuVersionsArg>,
         /// Parallel worker count (or RNX_JOBS). Default: available parallelism
         #[arg(long, env = "RNX_JOBS")]
         jobs: Option<usize>,
@@ -295,8 +315,8 @@ pub enum Command {
         /// Diagnostic code to explain
         code: Option<String>,
     },
-    /// Print the CPU tier (0-3) this machine reports for release tier dispatch
-    CpuTier,
+    /// Print the CPU feature mask (hex) this machine reports
+    CpuFeatures,
     /// Scaffold a new Rasmalai project
     Init {
         /// Project name
@@ -537,11 +557,77 @@ pub enum Command {
     },
     /// Run package unit tests and integration suites
     Test {
-        /// Filter test names containing this substring
-        filter: Option<String>,
-        /// Package selection
+        /// Filter test names containing this substring; a token starting
+        /// with `@` selects a workspace project instead (for example
+        /// `@std/fs`)
+        filter: Vec<String>,
+        /// Package selection; repeatable. Accepts member names and
+        /// `@<scope>/<name>` spellings
         #[arg(short = 'p', long = "package")]
-        package: Option<String>,
+        package: Vec<String>,
+        /// Workspace project selection; repeatable. Supports `*`
+        /// wildcards and `!` negation (for example `--project
+        /// '@std/*' --project '!@std/app'`)
+        #[arg(long = "project")]
+        project: Vec<String>,
+        /// List the selected tests without running them
+        #[arg(long)]
+        list: bool,
+        /// With `--list`, print the list as schema-1 JSON
+        #[arg(long)]
+        json: bool,
+        /// Exclude tests whose qualified name contains this substring;
+        /// repeatable
+        #[arg(long = "skip")]
+        skip: Vec<String>,
+        /// Run every package in the workspace at the current root
+        #[arg(long = "workspace")]
+        workspace: bool,
+        /// Reporter to use; repeatable. One of `spec` (default), `dot`,
+        /// `json`, `tap`, `junit`, `github-actions`. Pair with
+        /// `--output-file` (same position) to write that report to a file
+        /// instead of stdout
+        #[arg(long = "reporter", value_name = "NAME")]
+        reporter: Vec<String>,
+        /// Output file for the reporter at the same position; repeatable
+        #[arg(long = "output-file", value_name = "PATH")]
+        output_file: Vec<PathBuf>,
+        /// Per-file timeout in milliseconds; 0 means unlimited
+        #[arg(long = "timeout", value_name = "MS")]
+        timeout: Option<u64>,
+        /// Rerun a failing test file this many extra times
+        #[arg(long = "retries", value_name = "N", default_value_t = 0)]
+        retries: usize,
+        /// Run only the tests that failed in the stored results
+        /// (`.rnx-cache/test-results.json`)
+        #[arg(long = "rerun-failed")]
+        rerun_failed: bool,
+        /// Stop after this many failing tests
+        #[arg(long = "bail", value_name = "N")]
+        bail: Option<usize>,
+        /// Alias for `--bail`
+        #[arg(long = "max-failures", value_name = "N")]
+        max_failures: Option<usize>,
+        /// Shuffle test files and tests within them
+        #[arg(long = "shuffle")]
+        shuffle: bool,
+        /// Shuffle the order of test files
+        #[arg(long = "shuffle-files")]
+        shuffle_files: bool,
+        /// Shuffle the order of tests within each file
+        #[arg(long = "shuffle-tests")]
+        shuffle_tests: bool,
+        /// Seed for `--shuffle` ordering (printed when shuffling)
+        #[arg(long = "seed", value_name = "N")]
+        seed: Option<u64>,
+        /// Write or update snapshot goldens instead of comparing them;
+        /// plain runs never write
+        #[arg(short = 'u', long = "update-snapshots")]
+        update_snapshots: bool,
+        /// After the tests, smoke-run each bench block via `rnx bench`
+        /// and fail the run when a bench fails to build or run
+        #[arg(long = "bench")]
+        bench: bool,
         /// Optimization level (0 or 1)
         #[arg(short = 'O', long = "opt-level", default_value = "1", hide = true)]
         opt_level: String,
@@ -554,6 +640,9 @@ pub enum Command {
         /// Do not capture stdout/stderr; print test output immediately
         #[arg(long)]
         nocapture: bool,
+        /// CPU feature-set mode (accepted for symmetry with `build`; JIT/interpreter test runs execute host-native code, so it has no effect there). Reads RNX_CPU_VERSIONS when the flag is absent; the flag wins
+        #[arg(long = "cpu-versions", value_name = "MODE", env = "RNX_CPU_VERSIONS")]
+        cpu_versions: Option<CpuVersionsArg>,
         /// Parallel worker count (or RNX_JOBS). Default: available parallelism
         #[arg(long, env = "RNX_JOBS")]
         jobs: Option<usize>,
@@ -855,7 +944,7 @@ pub enum ShimAction {
 /// Build cache management
 #[derive(Subcommand, Debug, Clone)]
 pub enum CacheAction {
-    /// Prune least-recently-used entries to the shared cache budget (also removes the old registry/ tree left by previous versions; the content-addressed store/ is retained)
+    /// Prune least-recently-used entries to the shared cache budget (also removes the old registry/ tree left by previous versions; use `cache gc` for the content-addressed store/)
     Prune {
         /// Total budget in bytes across the global cache pools (default RNX_CACHE_MAX_BYTES or 16 GiB)
         #[arg(long)]
@@ -873,6 +962,24 @@ pub enum CacheAction {
         #[arg(long = "cargo-target-dir", value_name = "DIR", requires = "cargo")]
         cargo_target_dir: Option<PathBuf>,
     },
+    /// GC the content-addressed store (cas/ chunks and pkgs/ trees) by age and size, least-recently-used first
+    Gc {
+        /// Evict least-recently-used store entries until the store fits this size in MiB
+        #[arg(long = "max-size", value_name = "MB")]
+        max_size_mb: Option<u64>,
+        /// Evict store entries not used within this many days
+        #[arg(long = "max-age-days", value_name = "DAYS")]
+        max_age_days: Option<u64>,
+        /// Report victims and bytes without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Re-hash store chunks and package sidecars, check object magic, and quarantine corrupt entries
+    Verify {
+        /// Report corrupt entries without moving them to quarantine
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show global and project cache usage from the cached snapshot unless --reconcile is given
     Status {
         /// Print machine-readable JSON instead of the human table
@@ -889,6 +996,31 @@ mod tests {
     use super::{CacheAction, Cli, Command};
     use clap::Parser;
     use std::path::PathBuf;
+
+    #[test]
+    fn cpu_versions_flag_parses_on_build_run_test() {
+        use super::CpuVersionsArg;
+        let get = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Some(Command::Build { cpu_versions, .. }) => cpu_versions,
+            Some(Command::Run { cpu_versions, .. }) => cpu_versions,
+            Some(Command::Test { cpu_versions, .. }) => cpu_versions,
+            other => panic!("expected build/run/test, got {other:?}"),
+        };
+        assert_eq!(get(&["rnx", "build"]), None);
+        assert_eq!(get(&["rnx", "build", "--cpu-versions", "fat"]), Some(CpuVersionsArg::Fat));
+        assert_eq!(
+            get(&["rnx", "build", "--cpu-versions", "baseline"]),
+            Some(CpuVersionsArg::Baseline)
+        );
+        assert_eq!(get(&["rnx", "run", "--cpu-versions", "baseline"]), Some(CpuVersionsArg::Baseline));
+        assert_eq!(get(&["rnx", "test", "--cpu-versions", "fat"]), Some(CpuVersionsArg::Fat));
+        assert!(Cli::try_parse_from(["rnx", "build", "--cpu-versions", "bogus"]).is_err());
+        assert_eq!(
+            super::resolve_cpu_versions(Some(CpuVersionsArg::Baseline)),
+            llvm::codegen::CpuVersions::Baseline
+        );
+        assert_eq!(super::resolve_cpu_versions(None), llvm::codegen::CpuVersions::from_env());
+    }
 
     fn prune_action(args: &[&str]) -> CacheAction {
         let cli = Cli::try_parse_from(args).unwrap();
@@ -933,5 +1065,58 @@ mod tests {
             other => panic!("expected prune, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["rnx", "cache", "prune", "--cargo-target-dir", "/tmp/x"]).is_err());
+    }
+
+    fn cache_action(args: &[&str]) -> CacheAction {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Some(Command::Cache { action }) => action,
+            other => panic!("expected cache command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_gc_and_verify_flags_parse() {
+        match cache_action(&["rnx", "cache", "gc"]) {
+            CacheAction::Gc {
+                max_size_mb,
+                max_age_days,
+                dry_run,
+            } => {
+                assert_eq!(max_size_mb, None);
+                assert_eq!(max_age_days, None);
+                assert!(!dry_run);
+            }
+            other => panic!("expected gc, got {other:?}"),
+        }
+        match cache_action(&[
+            "rnx",
+            "cache",
+            "gc",
+            "--max-size",
+            "512",
+            "--max-age-days",
+            "30",
+            "--dry-run",
+        ]) {
+            CacheAction::Gc {
+                max_size_mb,
+                max_age_days,
+                dry_run,
+            } => {
+                assert_eq!(max_size_mb, Some(512));
+                assert_eq!(max_age_days, Some(30));
+                assert!(dry_run);
+            }
+            other => panic!("expected gc, got {other:?}"),
+        }
+        match cache_action(&["rnx", "cache", "verify"]) {
+            CacheAction::Verify { dry_run } => assert!(!dry_run),
+            other => panic!("expected verify, got {other:?}"),
+        }
+        match cache_action(&["rnx", "cache", "verify", "--dry-run"]) {
+            CacheAction::Verify { dry_run } => assert!(dry_run),
+            other => panic!("expected verify, got {other:?}"),
+        }
     }
 }

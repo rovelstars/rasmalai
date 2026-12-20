@@ -461,6 +461,34 @@ fn jit_int_div_mod_match_interpreter() {
 }
 
 #[test]
+fn jit_array_reduce_int_println() {
+    let lir = jit_of("fn Main(): Int { let xs = [1, 2, 3, 4, 5, 6, 7, 8]; println!(xs.reduce(0, (acc: Int, x: Int): Int => acc + x)); println!([4, 9, 16].reduce<Int>(0, (acc: Int, x: Int): Int => acc + x)); return 7; }");
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 7);
+}
+
+#[test]
+fn jit_array_reduce_float_and_bool_println() {
+    let lir = jit_of("fn Main(): Int { println!([1.5, 2.5].reduce(0.0, (acc: Float, x: Float): Float => acc + x)); println!([true, true].reduce(true, (acc: Bool, x: Bool): Bool => acc && x)); return 7; }");
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 7);
+}
+
+#[test]
+fn jit_arrayiter_strings_from_helper() {
+    let lir = jit_of("fn make(): ArrayIter<String> { return new ArrayIter<String>([\"a\", \"b\", \"c\"]); } fn Main(): Int { let it = make(); let a = it.next() ?? \"\"; let b = it.next() ?? \"\"; let c = it.next() ?? \"\"; if a == \"a\" && b == \"b\" && c == \"c\" { return 42; } return 0; }");
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 42);
+}
+
+#[test]
+fn jit_chunks_guide_last_chunk() {
+    let lir = jit_of("class Chunks with Iterable<String> { let text: String; let size: Int; init(text: String, size: Int) { this.text = text; this.size = size; } fn iterator(): Iterator<String> { let parts: Array<String> = []; let i = 0; while i < this.text.length() { parts.push(this.text.slice(i, i + this.size)); i = i + this.size; } return new ArrayIter<String>(parts); } } fn Main(): Int { let last = \"\"; let n = 0; for part in new Chunks(\"abcdefg\", 3) { last = part; n = n + 1; } if n == 3 && last == \"g\" { return 42; } return 0; }");
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 42);
+}
+
+#[test]
 fn jit_local_arc_ops_execute_plain_retain_release() {
     use lir::instr::Instr;
     let mut lir = jit_of("class Point { let x: Int; let y: Int; init(x: Int, y: Int) { this.x = x; this.y = y; } } fn Main(): Int { let a = new Point(1, 2); let b = new Point(3, 4); b = a; return b.x + b.y; }");

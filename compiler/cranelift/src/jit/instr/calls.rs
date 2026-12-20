@@ -130,6 +130,27 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n)
+                        if n.starts_with("__rnx_crypto_aes")
+                            || n.starts_with("__rnx_crypto_ed25519") =>
+                    {
+                        let sym = format!("rnx_{}", &n[6..]);
+                        let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
+                            format!("cranelift subset: missing runtime `{sym}`")
+                        })?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        if dst.is_none() {
+                            b.ins().call(callee, &argv);
+                            return Ok(());
+                        }
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if &**n == "__rnx_prng_seed" => {
                         let callee = self.module.declare_func_in_func(self.prng_seed, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
@@ -654,6 +675,11 @@ impl<M: Module> FnLower<'_, M> {
                         let callee = self.module.declare_func_in_func(self.any_release_box, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
+                        for a in args.iter() {
+                            self.owned.remove(a);
+                            self.ever_owned.remove(a);
+                            self.ever_union.remove(a);
+                        }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
@@ -801,6 +827,12 @@ impl<M: Module> FnLower<'_, M> {
                         if let Some(d) = dst {
                             self.set(b, *d, r)?;
                         }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_test_event" => {
+                        let callee = self.module.declare_func_in_func(self.test_event, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        b.ins().call(callee, &argv);
                         return Ok(());
                     }
                     CallTarget::Builtin(n) if &**n == "__rnx_path_exists" || &**n == "__rnx_path_remove" => {
@@ -1005,7 +1037,7 @@ impl<M: Module> FnLower<'_, M> {
                             || &**n == "__rnx_process_all_env_count"
                             || &**n == "__rnx_os_cpu_count"
                             || &**n == "__rnx_os_uptime"
-                            || &**n == "__rnx_cpu_tier"
+                            || &**n == "__rnx_cpu_features"
                             || &**n == "__rnx_hw_enabled"
                             || &**n == "__rnx_rdtsc"
                             || &**n == "__rnx_cr3_read" =>
@@ -1014,7 +1046,7 @@ impl<M: Module> FnLower<'_, M> {
                             "__rnx_process_pid" => self.proc_pid,
                             "__rnx_process_all_env_count" => self.proc_all_env_count,
                             "__rnx_os_cpu_count" => self.os_cpu_count,
-                            "__rnx_cpu_tier" => self.cpu_tier,
+                            "__rnx_cpu_features" => self.cpu_features,
                             "__rnx_hw_enabled" => self.hw_enabled,
                             "__rnx_rdtsc" => self.rdtsc,
                             "__rnx_cr3_read" => self.cr3_read,
@@ -1076,9 +1108,9 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_msr_read" =>
+                        if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_msr_read" || &**n == "__rnx_cpu_has" =>
                     {
-                        let fid = if &**n == "__rnx_port_in" { self.port_in } else if &**n == "__rnx_msr_read" { self.msr_read } else { self.sysreg_read };
+                        let fid = if &**n == "__rnx_port_in" { self.port_in } else if &**n == "__rnx_msr_read" { self.msr_read } else if &**n == "__rnx_cpu_has" { self.cpu_has } else { self.sysreg_read };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
@@ -1874,6 +1906,43 @@ impl<M: Module> FnLower<'_, M> {
                             let inst = b.ins().call(callee, &callargs);
                             if let Some(slot) = slot {
                                 let r = b.inst_results(inst)[0];
+                                let r = match (
+                                    dst.and_then(|d| self.ftypes.get(*d as usize)),
+                                    &self.lir.functions[*ci].ret,
+                                ) {
+                                    (Some(LirType::Any), LirType::I64) => {
+                                        let tag = b.ins().iconst(types::I64, runtime::native::TAG_INT as i64);
+                                        let bc = self.module.declare_func_in_func(self.any_box, &mut b.func);
+                                        let bi = b.ins().call(bc, &[tag, r]);
+                                        b.inst_results(bi)[0]
+                                    }
+                                    (Some(LirType::Any), LirType::Bool) => {
+                                        let tag = b.ins().iconst(types::I64, runtime::native::TAG_BOOL as i64);
+                                        let bc = self.module.declare_func_in_func(self.any_box, &mut b.func);
+                                        let bi = b.ins().call(bc, &[tag, r]);
+                                        b.inst_results(bi)[0]
+                                    }
+                                    (Some(LirType::Any), LirType::U64) => {
+                                        let tag = b.ins().iconst(types::I64, runtime::native::TAG_UINT as i64);
+                                        let bc = self.module.declare_func_in_func(self.any_box, &mut b.func);
+                                        let bi = b.ins().call(bc, &[tag, r]);
+                                        b.inst_results(bi)[0]
+                                    }
+                                    (Some(LirType::Any), LirType::F64(_)) => {
+                                        let tag = b.ins().iconst(types::I64, runtime::native::TAG_FLOAT as i64);
+                                        let bc = self.module.declare_func_in_func(self.any_box, &mut b.func);
+                                        let bi = b.ins().call(bc, &[tag, r]);
+                                        b.inst_results(bi)[0]
+                                    }
+                                    (Some(LirType::Any), LirType::F32(_)) => {
+                                        let bits = self.i64_from_f32(b, r);
+                                        let tag = b.ins().iconst(types::I64, runtime::native::TAG_FLOAT as i64);
+                                        let bc = self.module.declare_func_in_func(self.any_box, &mut b.func);
+                                        let bi = b.ins().call(bc, &[tag, bits]);
+                                        b.inst_results(bi)[0]
+                                    }
+                                    _ => r,
+                                };
                                 b.ins().stack_store(types::I64, r, slot, 0);
                             }
                             b.ins().jump(join, &[]);

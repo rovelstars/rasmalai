@@ -163,3 +163,44 @@ fn Main(): Int {
 fn regex_compile_aborts_on_bad_dynamic_pattern() {
     expect_failure_everywhere("baddynamic", BAD_DYNAMIC, "invalid regex");
 }
+
+const COUNTED_REPETITIONS: &str = r#"import { Pattern } from "@std/regex";
+
+fn Main(): Int {
+    println!(Pattern.compile("\\d\{4}").isMatch("2026"));
+    println!(Pattern.compile("\\d\{4}").isMatch("202"));
+    println!(Pattern.compile("[0-9]\{4}").isMatch("2026"));
+    println!(Pattern.compile("a\{2}").isMatch("aa"), Pattern.compile("a\{2}").isMatch("a"));
+    let dated = Pattern.compile("(?<year>\\d\{4})-(?<month>\\d\{2})");
+    let m = dated.search("released 2026-12");
+    println!(m?.groupNamed("year") ?? "none", m?.groupNamed("month") ?? "none");
+    println!(Pattern.compile("a\{2,}").isMatch("aaaaa"), Pattern.compile("a\{2,}").isMatch("a"));
+    println!(Pattern.compile("a\{2,3}").search("aaaa")?.text);
+    println!(Pattern.compile("a\{2,3}?").search("aaaa")?.text);
+    println!(Pattern.compile("(ab)\{2}").isMatch("abab"), Pattern.compile("(ab)\{2}").isMatch("ab"));
+    println!(Pattern.compile("a\{0}").search("b")?.text == "");
+    println!(Pattern.compile("a\{1}").isMatch("a"), Pattern.compile("a\{1}").isMatch(""));
+    println!(Pattern.compile("x\\\{").isMatch("x\{"));
+    let hundred = "";
+    let i = 0;
+    while i < 100 {
+        hundred = hundred + "a";
+        i = i + 1;
+    }
+    println!(Pattern.compile("^a\{100}$").isMatch(hundred), Pattern.compile("^a\{100}$").isMatch(hundred + "a"));
+    let badRange = Pattern.tryCompile("a" + "\{2,1}");
+    println!(badRange.isErr());
+    let badCount = Pattern.tryCompile("x" + "\{a}");
+    println!(badCount.isErr());
+    return 0;
+}
+"#;
+
+#[test]
+fn regex_counted_repetitions() {
+    expect_backends(
+        "counted",
+        COUNTED_REPETITIONS,
+        "true\nfalse\ntrue\ntrue false\n2026 12\ntrue false\naaa\naa\ntrue false\ntrue\ntrue false\ntrue\ntrue false\ntrue\ntrue\n",
+    );
+}

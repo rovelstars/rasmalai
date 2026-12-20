@@ -2,7 +2,7 @@ use super::*;
 use cli::RunOutcome;
 use runtime::value::Value;
 
-pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: Option<String>, context: Option<std::path::PathBuf>, locked: bool, opt_level: String, backend: String, time_passes: bool, trace: Option<std::path::PathBuf>, perf_map: bool, jobs: Option<usize>, memory_cap: Option<u64>, expand_macros: bool, verbose: bool, rest: Vec<String>, prefer: frontend::native::NativePrefer) {
+pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: Option<String>, context: Option<std::path::PathBuf>, locked: bool, opt_level: String, backend: String, time_passes: bool, trace: Option<std::path::PathBuf>, perf_map: bool, jobs: Option<usize>, memory_cap: Option<u64>, expand_macros: bool, verbose: bool, rest: Vec<String>, prefer: frontend::native::NativePrefer, cpu_versions: Option<cli::args::CpuVersionsArg>) {
             let path = path.map(|p| p.to_string_lossy().into_owned());
             let opt_level = parse_opt_level(&opt_level);
             let backend = match backend.as_str() {
@@ -89,6 +89,7 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                 expand_macros,
                 perf_scan: false,
                 bench_harness: None,
+                cpu_versions: cli::args::resolve_cpu_versions(cpu_versions),
             };
             if verbose {
                 eprintln!("rnx: jobs={} memory-cap={} bytes", cfg.jobs, cfg.memory_cap);

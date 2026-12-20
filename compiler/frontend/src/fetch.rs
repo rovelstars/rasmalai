@@ -471,7 +471,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Diagnostic> {
             if &*name == ".rnx-fetch" {
                 continue;
             }
-            std::fs::copy(&path, &dest).map_err(|e| {
+            crate::cache::clone_or_copy(&path, &dest).map_err(|e| {
                 Diagnostic::new(Code::E108, format!("cannot copy `{}`: {e}", path.display()))
             })?;
         }
@@ -2624,6 +2624,7 @@ pub fn cas_get(hash: &str) -> Result<Option<Vec<u8>>, Diagnostic> {
             format!("chunk {hash} failed its integrity check"),
         ));
     }
+    touch_if_stale(&path);
     Ok(Some(bytes))
 }
 
@@ -2719,6 +2720,7 @@ fn store_hit_for_node(node: &ResolveNode) -> Option<PathBuf> {
     if !node_artifacts_ready(&dir, node.artifact_digest.as_deref()) {
         return None;
     }
+    touch_if_stale(&integrity_path(&dir));
     Some(dir)
 }
 
@@ -2809,6 +2811,90 @@ fn read_store_index_uncached() -> Vec<StoreIndexEntry> {
     out
 }
 
+fn write_store_index_at(root: &Path, entries: &[StoreIndexEntry]) -> bool {
+    let mut sorted: Vec<StoreIndexEntry> = entries.to_vec();
+    sorted.sort_by(|a, b| (&a.base, &a.full, &a.version).cmp(&(&b.base, &b.full, &b.version)));
+    sorted.dedup_by(|a, b| a.base == b.base && a.full == b.full && a.version == b.version);
+    let mut body = String::from("{\"version\": 1, \"entries\": [");
+    for (i, e) in sorted.iter().enumerate() {
+        if i > 0 {
+            body.push_str(", ");
+        }
+        body.push_str(&format!(
+            "{{\"base\": \"{}\", \"full\": \"{}\", \"version\": \"{}\", \"integrity\": \"{}\"}}",
+            json_escape(&e.base),
+            json_escape(&e.full),
+            json_escape(&e.version),
+            e.integrity
+        ));
+    }
+    body.push_str("]}");
+    let path = root.join("registry.index.json");
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let tmp = path.with_file_name(unique_tmp_name("index"));
+    if std::fs::write(&tmp, body.as_bytes()).is_err() {
+        return false;
+    }
+    set_store_file_mode(&tmp);
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn read_store_index_at(root: &Path) -> Vec<StoreIndexEntry> {
+    let text = match std::fs::read_to_string(root.join("registry.index.json")) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let value = match parse_json(text.as_bytes()) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    let Some(items) = value.get("entries").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let field = |key: &str| item.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+        let (base, full, version, integrity) =
+            (field("base"), field("full"), field("version"), field("integrity"));
+        let Some(hex) = normalize_hex64(integrity) else {
+            continue;
+        };
+        if base.is_empty() || full.is_empty() || version.is_empty() {
+            continue;
+        }
+        out.push(StoreIndexEntry {
+            base: base.to_string(),
+            full: full.to_string(),
+            version: version.to_string(),
+            integrity: hex,
+        });
+    }
+    out
+}
+
+fn prune_store_index_at(root: &Path, removed: &BTreeSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    let entries: Vec<StoreIndexEntry> = read_store_index_at(root)
+        .into_iter()
+        .filter(|e| !removed.contains(&e.integrity))
+        .collect();
+    let _ = write_store_index_at(root, &entries);
+    if root == store_root() {
+        *store_index_memo().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *store_have_memo().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 fn note_store_install(base: &str, full: &str, version: &str, integrity: &str) {
     let Some(hex) = normalize_hex64(integrity) else {
         return;
@@ -2827,35 +2913,10 @@ fn note_store_install(base: &str, full: &str, version: &str, integrity: &str) {
         });
     }
     entries.sort_by(|a, b| (&a.base, &a.full, &a.version).cmp(&(&b.base, &b.full, &b.version)));
-    let mut body = String::from("{\"version\": 1, \"entries\": [");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            body.push_str(", ");
-        }
-        body.push_str(&format!(
-            "{{\"base\": \"{}\", \"full\": \"{}\", \"version\": \"{}\", \"integrity\": \"{}\"}}",
-            json_escape(&e.base),
-            json_escape(&e.full),
-            json_escape(&e.version),
-            e.integrity
-        ));
+    if !write_store_index_at(&store_root(), &entries) {
+        return;
     }
-    body.push_str("]}");
     let path = store_index_path();
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let tmp = path.with_file_name(unique_tmp_name("index"));
-    if std::fs::write(&tmp, body.as_bytes()).is_err() {
-        return;
-    }
-    set_store_file_mode(&tmp);
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return;
-    }
     if let Some((secs, nanos, len)) = store_index_stamp(&path) {
         *store_index_memo().lock().unwrap_or_else(|e| e.into_inner()) =
             Some((path, secs, nanos, len, std::sync::Arc::new(entries)));
@@ -3032,6 +3093,636 @@ pub fn prune_old_registry_tree() -> u64 {
 
 pub fn store_usage_bytes() -> u64 {
     dir_tree_usage_bytes(&store_root())
+}
+
+pub const STORE_GC_GUARD_SECS: u64 = 60;
+pub const STORE_GC_LOCK_STALE_SECS: u64 = 60 * 60;
+const STORE_TOUCH_STALE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const STORE_LOCK_NAME: &str = "gc.lock";
+
+fn touch_if_stale(path: &Path) {
+    // mtime is the store GC last-used stamp; only touch when stale so hot reads stay one stat.
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let accessed = meta.accessed().unwrap_or(modified);
+    let last = modified.max(accessed);
+    let now = std::time::SystemTime::now();
+    if now
+        .duration_since(last)
+        .map(|age| age < STORE_TOUCH_STALE)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let Ok(file) = std::fs::File::options().write(true).open(path) else {
+        return;
+    };
+    let times = std::fs::FileTimes::new()
+        .set_accessed(accessed)
+        .set_modified(now);
+    let _ = file.set_times(times);
+}
+
+fn store_lock_path(root: &Path) -> PathBuf {
+    root.join(STORE_LOCK_NAME)
+}
+
+fn store_lock_fresh(root: &Path, now: std::time::SystemTime) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(store_lock_path(root)) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    now.duration_since(modified)
+        .map(|age| age.as_secs() < STORE_GC_LOCK_STALE_SECS)
+        .unwrap_or(true)
+}
+
+struct StoreLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for StoreLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_store_lock(root: &Path) -> Result<Option<StoreLockGuard>, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    let path = store_lock_path(root);
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(Some(StoreLockGuard { path })),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt == 0 && !store_lock_fresh(root, std::time::SystemTime::now()) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+        }
+    }
+    Ok(None)
+}
+
+fn is_recent_mtime(mtime: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(mtime)
+        .map(|age| age.as_secs() < STORE_GC_GUARD_SECS)
+        .unwrap_or(true)
+}
+
+fn meta_mtime(path: &Path) -> std::time::SystemTime {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+fn meta_last_used(path: &Path) -> std::time::SystemTime {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let accessed = meta.accessed().unwrap_or(modified);
+            modified.max(accessed)
+        }
+        Err(_) => std::time::SystemTime::UNIX_EPOCH,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoreGcOptions {
+    pub max_size_bytes: Option<u64>,
+    pub max_age: Option<std::time::Duration>,
+    pub dry_run: bool,
+    pub now: std::time::SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreGcVictim {
+    pub kind: String,
+    pub id: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub last_used_secs: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StoreGcReport {
+    pub locked: bool,
+    pub dry_run: bool,
+    pub entry_count: usize,
+    pub total_bytes: u64,
+    pub victims: Vec<StoreGcVictim>,
+    pub victim_bytes: u64,
+    pub removed_bytes: u64,
+    pub projected_bytes: u64,
+    pub over_cap_after: bool,
+    pub skipped_recent: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StoreEntry {
+    kind: String,
+    id: String,
+    path: PathBuf,
+    bytes: u64,
+    last_used: std::time::SystemTime,
+}
+
+fn inventory_store(root: &Path) -> Vec<StoreEntry> {
+    let mut out = Vec::new();
+    let cas_root = root.join("cas");
+    if let Ok(shards) = std::fs::read_dir(&cas_root) {
+        let mut shard_paths: Vec<PathBuf> = shards.flatten().map(|e| e.path()).collect();
+        shard_paths.sort();
+        for shard in shard_paths {
+            let Ok(meta) = std::fs::symlink_metadata(&shard) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let name = shard
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push(StoreEntry {
+                    kind: "cas".to_string(),
+                    id: name,
+                    path: shard.clone(),
+                    bytes: meta.len(),
+                    last_used: meta_last_used(&shard),
+                });
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let shard_name = shard
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Ok(files) = std::fs::read_dir(&shard) else {
+                continue;
+            };
+            let mut file_paths: Vec<PathBuf> = files.flatten().map(|e| e.path()).collect();
+            file_paths.sort();
+            for path in file_paths {
+                let Ok(file_meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if file_meta.is_dir() && !file_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let id = if normalize_hex64(&format!("{shard_name}{name}")).is_some() {
+                    format!("{shard_name}{name}").to_ascii_lowercase()
+                } else {
+                    name
+                };
+                out.push(StoreEntry {
+                    kind: "cas".to_string(),
+                    id,
+                    path: path.clone(),
+                    bytes: file_meta.len(),
+                    last_used: meta_last_used(&path),
+                });
+            }
+        }
+    }
+    let pkgs_root = root.join("pkgs");
+    if let Ok(entries) = std::fs::read_dir(&pkgs_root) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                out.push(StoreEntry {
+                    kind: "pkg".to_string(),
+                    id: name,
+                    path: path.clone(),
+                    bytes: meta.len(),
+                    last_used: meta_last_used(&path),
+                });
+                continue;
+            }
+            let kind = if name.starts_with(".tmp-pkg-") {
+                "tmp"
+            } else {
+                "pkg"
+            };
+            let tree_newest =
+                sysroot::store::tree_newest_mtime(&path).unwrap_or_else(|| meta_mtime(&path));
+            let dir_used = meta_mtime(&path);
+            out.push(StoreEntry {
+                kind: kind.to_string(),
+                id: name,
+                path: path.clone(),
+                bytes: dir_tree_usage_bytes(&path),
+                last_used: tree_newest.max(dir_used),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.last_used, &a.kind, &a.id, &a.path).cmp(&(b.last_used, &b.kind, &b.id, &b.path))
+    });
+    out
+}
+
+pub fn plan_store_gc(root: &Path, opts: &StoreGcOptions) -> StoreGcReport {
+    let entries = inventory_store(root);
+    let total_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+    let mut skipped_recent = 0usize;
+    let mut victim_idx: BTreeSet<usize> = BTreeSet::new();
+    let mut victim_bytes = 0u64;
+    if let Some(max_age) = opts.max_age {
+        let cutoff = opts
+            .now
+            .checked_sub(max_age)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.last_used > cutoff {
+                continue;
+            }
+            if is_recent_mtime(entry.last_used, opts.now) {
+                skipped_recent += 1;
+                continue;
+            }
+            if victim_idx.insert(i) {
+                victim_bytes += entry.bytes;
+            }
+        }
+    }
+    let mut over_cap_after = false;
+    if let Some(cap) = opts.max_size_bytes {
+        if total_bytes > cap {
+            let mut remaining = total_bytes.saturating_sub(victim_bytes);
+            for (i, entry) in entries.iter().enumerate() {
+                if remaining <= cap {
+                    break;
+                }
+                if victim_idx.contains(&i) {
+                    continue;
+                }
+                if is_recent_mtime(entry.last_used, opts.now) {
+                    skipped_recent += 1;
+                    continue;
+                }
+                victim_idx.insert(i);
+                victim_bytes += entry.bytes;
+                remaining = remaining.saturating_sub(entry.bytes);
+            }
+            over_cap_after = remaining > cap;
+        }
+    }
+    let mut victims: Vec<StoreGcVictim> = victim_idx
+        .iter()
+        .map(|&i| {
+            let e = &entries[i];
+            StoreGcVictim {
+                kind: e.kind.clone(),
+                id: e.id.clone(),
+                path: e.path.clone(),
+                bytes: e.bytes,
+                last_used_secs: e
+                    .last_used
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            }
+        })
+        .collect();
+    victims.sort_by(|a, b| {
+        (a.last_used_secs, &a.kind, &a.id).cmp(&(b.last_used_secs, &b.kind, &b.id))
+    });
+    StoreGcReport {
+        locked: store_lock_fresh(root, opts.now),
+        dry_run: opts.dry_run,
+        entry_count: entries.len(),
+        total_bytes,
+        victim_bytes,
+        removed_bytes: 0,
+        projected_bytes: total_bytes.saturating_sub(victim_bytes),
+        over_cap_after,
+        skipped_recent,
+        victims,
+    }
+}
+
+pub fn run_store_gc_at(root: &Path, opts: &StoreGcOptions) -> Result<StoreGcReport, String> {
+    let mut report = plan_store_gc(root, opts);
+    report.dry_run = opts.dry_run;
+    if opts.dry_run {
+        return Ok(report);
+    }
+    let Some(_guard) = acquire_store_lock(root)? else {
+        report.locked = true;
+        report.victims.clear();
+        report.victim_bytes = 0;
+        report.projected_bytes = report.total_bytes;
+        return Ok(report);
+    };
+    report = plan_store_gc(root, opts);
+    report.locked = false;
+    let mut removed_bytes = 0u64;
+    let mut removed_integrities: BTreeSet<String> = BTreeSet::new();
+    let mut shard_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for victim in &report.victims {
+        let removed = if victim.kind == "cas" {
+            if let Some(parent) = victim.path.parent() {
+                shard_dirs.insert(parent.to_path_buf());
+            }
+            std::fs::remove_file(&victim.path).is_ok()
+        } else {
+            let gone = std::fs::remove_dir_all(&victim.path).is_ok();
+            if gone && victim.kind == "pkg" {
+                if let Some(hex) = normalize_hex64(&victim.id) {
+                    removed_integrities.insert(hex);
+                }
+            }
+            gone
+        };
+        if removed {
+            removed_bytes += victim.bytes;
+        }
+    }
+    for shard in &shard_dirs {
+        let _ = std::fs::remove_dir(&shard);
+    }
+    prune_store_index_at(root, &removed_integrities);
+    report.removed_bytes = removed_bytes;
+    report.projected_bytes = report.total_bytes.saturating_sub(removed_bytes);
+    Ok(report)
+}
+
+pub fn run_store_gc(opts: &StoreGcOptions) -> Result<StoreGcReport, String> {
+    run_store_gc_at(&store_root(), opts)
+}
+
+#[derive(Debug, Clone)]
+pub struct StoreVerifyOptions {
+    pub dry_run: bool,
+    pub now: std::time::SystemTime,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StoreVerifyReport {
+    pub locked: bool,
+    pub dry_run: bool,
+    pub cas_checked: usize,
+    pub cas_corrupt: Vec<String>,
+    pub pkgs_checked: usize,
+    pub pkgs_corrupt: Vec<String>,
+    pub objects_checked: usize,
+    pub objects_corrupt: Vec<String>,
+    pub objects_magic_only: usize,
+    pub skipped_recent: usize,
+    pub quarantined: Vec<PathBuf>,
+    pub quarantine_dir: PathBuf,
+}
+
+impl StoreVerifyReport {
+    pub fn corrupt_total(&self) -> usize {
+        self.cas_corrupt.len() + self.pkgs_corrupt.len() + self.objects_corrupt.len()
+    }
+}
+
+fn quarantine_move(src: &Path, quarantine_dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::create_dir_all(quarantine_dir).ok()?;
+    let mut dest = quarantine_dir.join(format!("{name}.bad"));
+    let mut n = 1u64;
+    while dest.exists() || std::fs::symlink_metadata(&dest).is_ok() {
+        dest = quarantine_dir.join(format!("{name}.bad.{n}"));
+        n += 1;
+    }
+    std::fs::rename(src, &dest).ok()?;
+    Some(dest)
+}
+
+fn collect_tree_files(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            out.push(path);
+        } else if meta.is_dir() {
+            collect_tree_files(&path, out);
+        } else if meta.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn pkg_sidecar_ok(dir: &Path, integrity: &str) -> bool {
+    if !dir.join(crate::project::MANIFEST_FILE).is_file() {
+        return false;
+    }
+    let text = match std::fs::read_to_string(integrity_path(dir)) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let mut lines = text.lines();
+    match (lines.next(), lines.next(), lines.next()) {
+        (Some(full), Some(version), Some(digest)) => {
+            !full.is_empty() && !version.is_empty() && digest.trim().eq_ignore_ascii_case(integrity)
+        }
+        _ => false,
+    }
+}
+
+pub fn verify_store_at(
+    store_root_path: &Path,
+    objects_root: &Path,
+    opts: &StoreVerifyOptions,
+) -> StoreVerifyReport {
+    let quarantine_dir = store_root_path.join("quarantine");
+    let locked = store_lock_fresh(store_root_path, opts.now);
+    let can_quarantine = !opts.dry_run && !locked;
+    let mut report = StoreVerifyReport {
+        locked,
+        dry_run: opts.dry_run,
+        quarantine_dir: quarantine_dir.clone(),
+        ..Default::default()
+    };
+    let mut quarantined_pkgs: BTreeSet<String> = BTreeSet::new();
+    let cas_root = store_root_path.join("cas");
+    let mut cas_files = Vec::new();
+    collect_tree_files(&cas_root, &mut cas_files);
+    for path in &cas_files {
+        let rel = path.strip_prefix(&cas_root).unwrap_or(path);
+        let shard = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let hash = format!("{shard}{name}").to_ascii_lowercase();
+        let mtime = meta_mtime(path);
+        if is_recent_mtime(mtime, opts.now) {
+            report.skipped_recent += 1;
+            continue;
+        }
+        report.cas_checked += 1;
+        let meta = std::fs::symlink_metadata(path);
+        let corrupt = match &meta {
+            Ok(m) if m.file_type().is_symlink() => true,
+            Ok(m) if !m.is_file() => true,
+            _ => {
+                let well_formed = normalize_hex64(&hash).is_some()
+                    && rel.components().count() == 2
+                    && shard.len() == 2;
+                if !well_formed {
+                    true
+                } else {
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            bytes.len() > MAX_CHUNK_BYTES || Sha256::hexdigest(&bytes) != hash
+                        }
+                        Err(_) => true,
+                    }
+                }
+            }
+        };
+        if corrupt {
+            report.cas_corrupt.push(hash.clone());
+            if can_quarantine && let Some(dest) = quarantine_move(path, &quarantine_dir, &hash) {
+                report.quarantined.push(dest);
+            }
+        }
+    }
+    let pkgs_root = store_root_path.join("pkgs");
+    if let Ok(entries) = std::fs::read_dir(&pkgs_root) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with(".tmp-pkg-") {
+                continue;
+            }
+            let newest =
+                sysroot::store::tree_newest_mtime(&path).unwrap_or_else(|| meta_mtime(&path));
+            if is_recent_mtime(newest, opts.now) {
+                report.skipped_recent += 1;
+                continue;
+            }
+            report.pkgs_checked += 1;
+            let meta = std::fs::symlink_metadata(&path);
+            let corrupt = match &meta {
+                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => true,
+                Ok(_) => match normalize_hex64(&name) {
+                    Some(hex) => !pkg_sidecar_ok(&path, &hex),
+                    None => true,
+                },
+                Err(_) => continue,
+            };
+            if corrupt {
+                report.pkgs_corrupt.push(name.clone());
+                if can_quarantine && let Some(dest) = quarantine_move(&path, &quarantine_dir, &name)
+                {
+                    report.quarantined.push(dest);
+                    if let Some(hex) = normalize_hex64(&name) {
+                        quarantined_pkgs.insert(hex);
+                    }
+                }
+            }
+        }
+    }
+    prune_store_index_at(store_root_path, &quarantined_pkgs);
+    let mut object_files = Vec::new();
+    collect_tree_files(objects_root, &mut object_files);
+    for path in &object_files {
+        let mtime = meta_mtime(path);
+        if is_recent_mtime(mtime, opts.now) {
+            report.skipped_recent += 1;
+            continue;
+        }
+        report.objects_checked += 1;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let sidecar = path.with_extension("sha256");
+        let has_sidecar = sidecar.is_file();
+        if !has_sidecar {
+            report.objects_magic_only += 1;
+        }
+        let meta = std::fs::symlink_metadata(path);
+        let corrupt = match &meta {
+            Ok(m) if m.file_type().is_symlink() => true,
+            _ => match std::fs::read(path) {
+                Ok(bytes) => {
+                    let magic_ok = bytes.len() >= 64
+                        && bytes[0] == 0x7f
+                        && bytes[1] == b'E'
+                        && bytes[2] == b'L'
+                        && bytes[3] == b'F';
+                    if !magic_ok {
+                        true
+                    } else if has_sidecar {
+                        let expected = std::fs::read_to_string(&sidecar).unwrap_or_default();
+                        let expected = expected
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        normalize_hex64(&expected)
+                            .map(|hex| Sha256::hexdigest(&bytes) != hex)
+                            .unwrap_or(true)
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => true,
+            },
+        };
+        if corrupt {
+            report.objects_corrupt.push(name.clone());
+            if can_quarantine && let Some(dest) = quarantine_move(path, &quarantine_dir, &name) {
+                report.quarantined.push(dest);
+            }
+        }
+    }
+    report.cas_corrupt.sort();
+    report.pkgs_corrupt.sort();
+    report.objects_corrupt.sort();
+    report.quarantined.sort();
+    report
+}
+
+pub fn verify_store(opts: &StoreVerifyOptions) -> StoreVerifyReport {
+    let objects_root = crate::cache::global_cache_dir().join(crate::products::GLOBAL_OBJECTS_DIR);
+    verify_store_at(&store_root(), &objects_root, opts)
 }
 
 const STALE_STORE_TMP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -3815,12 +4506,24 @@ fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path, store_modes: bo
         }
     }
     for (path, data) in &tree.files {
-        std::fs::write(dest.join(path), data).map_err(|e| {
-            Diagnostic::new(
-                Code::E108,
-                format!("cannot write `{}`: {e}", dest.join(path).display()),
-            )
-        })?;
+        let target = dest.join(path);
+        let cloned = (!data.is_empty())
+            .then(|| Sha256::hexdigest(data))
+            .and_then(|hash| cas_blob_path(&hash))
+            .filter(|blob| {
+                std::fs::symlink_metadata(blob).is_ok_and(|m| {
+                    m.file_type().is_file() && m.len() == data.len() as u64
+                })
+            })
+            .is_some_and(|blob| crate::cache::clone_or_copy(&blob, &target).is_ok());
+        if !cloned {
+            std::fs::write(&target, data).map_err(|e| {
+                Diagnostic::new(
+                    Code::E108,
+                    format!("cannot write `{}`: {e}", target.display()),
+                )
+            })?;
+        }
         if store_modes {
             set_store_file_mode(&dest.join(path));
         }
@@ -5571,6 +6274,259 @@ pub(crate) mod testkit {
 mod tests {
     use super::testkit::*;
     use super::*;
+
+    fn store_gc_set_times(path: &Path, at: std::time::SystemTime) {
+        let times = || std::fs::FileTimes::new().set_accessed(at).set_modified(at);
+        if path.is_dir() {
+            std::fs::File::options()
+                .read(true)
+                .open(path)
+                .unwrap()
+                .set_times(times())
+                .unwrap();
+        } else {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times())
+                .unwrap();
+        }
+    }
+
+    fn store_gc_cas(root: &Path, bytes: &[u8], age_secs: u64) -> (String, PathBuf) {
+        let hash = Sha256::hexdigest(bytes);
+        let path = root
+            .join("cas")
+            .join(&hash[..2])
+            .join(&hash[2..]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        store_gc_set_times(&path, at);
+        (hash, path)
+    }
+
+    fn store_gc_pkg(
+        root: &Path,
+        integrity_seed: &str,
+        payload_bytes: usize,
+        age_secs: u64,
+        sidecar_integrity: Option<&str>,
+    ) -> (String, PathBuf) {
+        let integrity = Sha256::hexdigest(integrity_seed.as_bytes());
+        let dir = root.join("pkgs").join(&integrity);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Project.config"), b"name = \"fixture\"\n").unwrap();
+        std::fs::write(dir.join("src").join("lib.rnx"), vec![b'x'; payload_bytes]).unwrap();
+        std::fs::write(
+            integrity_path(&dir),
+            format!(
+                "@std/fixture\n0.1.0\n{}\n",
+                sidecar_integrity.unwrap_or(&integrity)
+            ),
+        )
+        .unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        for p in [
+            dir.join("Project.config"),
+            dir.join("src").join("lib.rnx"),
+            integrity_path(&dir),
+        ] {
+            store_gc_set_times(&p, at);
+        }
+        store_gc_set_times(&dir.join("src"), at);
+        store_gc_set_times(&dir, at);
+        (integrity, dir)
+    }
+
+    fn store_gc_opts(
+        max_size: Option<u64>,
+        max_age_days: Option<u64>,
+        dry_run: bool,
+    ) -> StoreGcOptions {
+        StoreGcOptions {
+            max_size_bytes: max_size,
+            max_age: max_age_days.map(|d| std::time::Duration::from_secs(d * 24 * 60 * 60)),
+            dry_run,
+            now: std::time::SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn store_gc_age_dry_run_then_real_evicts_only_stale() {
+        let scratch = crate::scratch::dir("fetch-store-gc-age");
+        let root = scratch.path().join("store");
+        let day = 24 * 60 * 60;
+        let (_old_hash, old_cas) = store_gc_cas(&root, b"old chunk", 40 * day);
+        let (_new_hash, new_cas) = store_gc_cas(&root, b"new chunk", day);
+        let (_recent_hash, recent_cas) = store_gc_cas(&root, b"recent chunk", 0);
+        let (_old_int, old_pkg) = store_gc_pkg(&root, "old-pkg", 64, 40 * day, None);
+        let (_new_int, new_pkg) = store_gc_pkg(&root, "new-pkg", 64, day, None);
+
+        let dry = run_store_gc_at(&root, &store_gc_opts(None, Some(30), true)).unwrap();
+        assert!(!dry.locked);
+        assert_eq!(dry.victims.len(), 2, "victims: {:?}", dry.victims);
+        assert!(old_cas.exists() && old_pkg.exists());
+
+        let real = run_store_gc_at(&root, &store_gc_opts(None, Some(30), false)).unwrap();
+        assert_eq!(real.victims.len(), 2, "victims: {:?}", real.victims);
+        assert_eq!(real.removed_bytes, real.victim_bytes);
+        assert!(!old_cas.exists());
+        assert!(!old_pkg.exists());
+        assert!(new_cas.exists());
+        assert!(new_pkg.exists());
+        assert!(recent_cas.exists());
+        assert!(!root.join("gc.lock").exists());
+    }
+
+    #[test]
+    fn store_gc_size_cap_evicts_lru_and_never_recent() {
+        let scratch = crate::scratch::dir("fetch-store-gc-size");
+        let root = scratch.path().join("store");
+        let day = 24 * 60 * 60;
+        let (_h1, oldest) = store_gc_cas(&root, b"oldest chunk bytes", 10 * day);
+        let (_h2, middle) = store_gc_cas(&root, b"middle chunk bytes", 5 * day);
+        let (_h3, recent) = store_gc_cas(&root, b"recent chunk bytes", 0);
+        let total = 20 + 20 + 20u64;
+        let cap = total - 20;
+        let report = run_store_gc_at(&root, &store_gc_opts(Some(cap), None, false)).unwrap();
+        assert_eq!(report.victims.len(), 1, "victims: {:?}", report.victims);
+        assert!(report.victims[0].path == oldest);
+        assert!(!oldest.exists());
+        assert!(middle.exists());
+        assert!(recent.exists());
+        assert!(!report.over_cap_after);
+
+        let stuck = run_store_gc_at(&root, &store_gc_opts(Some(1), None, false)).unwrap();
+        assert!(recent.exists(), "recent entry must survive even over cap");
+        assert!(stuck.over_cap_after);
+        assert!(stuck.skipped_recent >= 1);
+    }
+
+    #[test]
+    fn store_gc_respects_fresh_lock_and_steals_stale_lock() {
+        let scratch = crate::scratch::dir("fetch-store-gc-lock");
+        let root = scratch.path().join("store");
+        let day = 24 * 60 * 60;
+        let (_hash, old_cas) = store_gc_cas(&root, b"locked chunk", 40 * day);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("gc.lock"), b"held\n").unwrap();
+
+        let blocked = run_store_gc_at(&root, &store_gc_opts(None, Some(30), false)).unwrap();
+        assert!(blocked.locked);
+        assert!(blocked.victims.is_empty());
+        assert!(old_cas.exists());
+
+        let stale = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(STORE_GC_LOCK_STALE_SECS + 60);
+        store_gc_set_times(&root.join("gc.lock"), stale);
+        let stolen = run_store_gc_at(&root, &store_gc_opts(None, Some(30), false)).unwrap();
+        assert!(!stolen.locked);
+        assert!(!old_cas.exists());
+        assert!(!root.join("gc.lock").exists());
+    }
+
+    #[test]
+    fn store_verify_quarantines_corrupt_and_reports_counts() {
+        let scratch = crate::scratch::dir("fetch-store-verify");
+        let root = scratch.path().join("store");
+        let objects = scratch.path().join("objects");
+        let day = 24 * 60 * 60;
+        let (good_hash, good_cas) = store_gc_cas(&root, b"good chunk", day);
+        let (bad_hash, bad_cas) = store_gc_cas(&root, b"real bytes", day);
+        std::fs::write(&bad_cas, b"tampered").unwrap();
+        store_gc_set_times(
+            &bad_cas,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(day),
+        );
+        let (_recent_bad_hash, recent_bad) = store_gc_cas(&root, b"recent bytes", 0);
+        std::fs::write(&recent_bad, b"tampered recent").unwrap();
+        let (_good_int, good_pkg) = store_gc_pkg(&root, "verify-good", 32, day, None);
+        let (bad_int, bad_pkg) = store_gc_pkg(
+            &root,
+            "verify-bad",
+            32,
+            day,
+            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        );
+        std::fs::create_dir_all(objects.join("release")).unwrap();
+        let good_obj = objects.join("release").join("goodkey");
+        let mut elf = vec![0u8; 64];
+        elf[0] = 0x7f;
+        elf[1] = b'E';
+        elf[2] = b'L';
+        elf[3] = b'F';
+        std::fs::write(&good_obj, &elf).unwrap();
+        store_gc_set_times(
+            &good_obj,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(day),
+        );
+        let bad_obj = objects.join("release").join("badkey");
+        std::fs::write(
+            &bad_obj,
+            b"not an object file at all, definitely not ELF....",
+        )
+        .unwrap();
+        store_gc_set_times(
+            &bad_obj,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(day),
+        );
+
+        let opts = StoreVerifyOptions {
+            dry_run: true,
+            now: std::time::SystemTime::now(),
+        };
+        let dry = verify_store_at(&root, &objects, &opts);
+        assert_eq!(dry.corrupt_total(), 3, "dry: {dry:?}");
+        assert!(dry.cas_corrupt.contains(&bad_hash));
+        assert!(dry.pkgs_corrupt.contains(&bad_int));
+        assert!(dry.objects_corrupt.iter().any(|n| n == "badkey"));
+        assert!(dry.skipped_recent >= 1);
+        assert!(bad_cas.exists() && bad_pkg.exists() && bad_obj.exists());
+        assert!(dry.quarantined.is_empty());
+
+        let opts = StoreVerifyOptions {
+            dry_run: false,
+            now: std::time::SystemTime::now(),
+        };
+        let real = verify_store_at(&root, &objects, &opts);
+        assert_eq!(real.corrupt_total(), 3, "real: {real:?}");
+        assert_eq!(real.objects_magic_only, 2);
+        assert!(!bad_cas.exists());
+        assert!(!bad_pkg.exists());
+        assert!(!bad_obj.exists());
+        assert!(good_cas.exists() && good_pkg.exists() && good_obj.exists());
+        assert!(
+            recent_bad.exists(),
+            "recently modified entry must be skipped"
+        );
+        let quarantine = root.join("quarantine");
+        assert!(quarantine.join(format!("{bad_hash}.bad")).exists());
+        assert!(quarantine.join(format!("{bad_int}.bad")).exists());
+        assert!(quarantine.join("badkey.bad").exists());
+        assert_eq!(real.quarantined.len(), 3);
+        assert!(!real.cas_corrupt.contains(&good_hash));
+    }
+
+    #[test]
+    fn touch_if_stale_only_touches_old_files() {
+        let scratch = crate::scratch::dir("fetch-store-touch");
+        let path = scratch.path().join("blob");
+        std::fs::write(&path, b"x").unwrap();
+        let day = 24 * 60 * 60;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * day);
+        store_gc_set_times(&path, old);
+        touch_if_stale(&path);
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let age = std::time::SystemTime::now()
+            .duration_since(mtime)
+            .unwrap_or_default();
+        assert!(age.as_secs() < 60, "expected fresh mtime, age {age:?}");
+        let fresh = mtime;
+        touch_if_stale(&path);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), fresh);
+    }
 
     #[test]
     fn short_rev_sanitizes() {

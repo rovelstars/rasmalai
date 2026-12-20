@@ -205,6 +205,12 @@ impl Jit {
         builder.symbol("rnx_dev_tick", runtime::native::rnx_dev_tick as *const u8);
         builder.symbol("rnx_sleep_nanos", runtime::native::rnx_sleep_nanos as *const u8);
         builder.symbol("rnx_crypto_random_u64", runtime::native::rnx_crypto_random_u64 as *const u8);
+        builder.symbol("rnx_crypto_aes_gcm_encrypt", runtime::native::rnx_crypto_aes_gcm_encrypt as *const u8);
+        builder.symbol("rnx_crypto_aes_gcm_decrypt", runtime::native::rnx_crypto_aes_gcm_decrypt as *const u8);
+        builder.symbol("rnx_crypto_ed25519_generate", runtime::native::rnx_crypto_ed25519_generate as *const u8);
+        builder.symbol("rnx_crypto_ed25519_public", runtime::native::rnx_crypto_ed25519_public as *const u8);
+        builder.symbol("rnx_crypto_ed25519_sign", runtime::native::rnx_crypto_ed25519_sign as *const u8);
+        builder.symbol("rnx_crypto_ed25519_verify", runtime::native::rnx_crypto_ed25519_verify as *const u8);
         builder.symbol("rnx_prng_seed", runtime::native::rnx_prng_seed as *const u8);
         builder.symbol("rnx_prng_next", runtime::native::rnx_prng_next as *const u8);
         builder.symbol("rnx_file_open", runtime::native::rnx_file_open as *const u8);
@@ -337,6 +343,7 @@ impl Jit {
         builder.symbol("rnx_path_remove", runtime::native::rnx_path_remove as *const u8);
         builder.symbol("rnx_assert", runtime::native::rnx_assert as *const u8);
         builder.symbol("rnx_test_check", runtime::native::rnx_test_check as *const u8);
+        builder.symbol("rnx_test_event", runtime::native::rnx_test_event as *const u8);
         builder.symbol("rnx_env_args_count", runtime::native::rnx_env_args_count as *const u8);
         builder.symbol("rnx_env_args_get", runtime::native::rnx_env_args_get as *const u8);
         builder.symbol("rnx_env_get", runtime::native::rnx_env_get as *const u8);
@@ -425,7 +432,8 @@ impl Jit {
         builder.symbol("rnx_os_homedir", runtime::native::rnx_os_homedir as *const u8);
         builder.symbol("rnx_os_cpu_count", runtime::native::rnx_os_cpu_count as *const u8);
         builder.symbol("rnx_os_uptime", runtime::native::rnx_os_uptime as *const u8);
-        builder.symbol("rnx_cpu_tier", runtime::native::rnx_cpu_tier as *const u8);
+        builder.symbol("rnx_cpu_features", runtime::native::rnx_cpu_features as *const u8);
+        builder.symbol("rnx_cpu_has", runtime::native::rnx_cpu_has as *const u8);
         builder.symbol("__rnx_hw_register", runtime::native::__rnx_hw_register as *const u8);
         builder.symbol("__rnx_hw_register_code", runtime::native::__rnx_hw_register_code as *const u8);
         builder.symbol("__rnx_hw_enable", runtime::native::__rnx_hw_enable as *const u8);
@@ -1025,7 +1033,23 @@ impl Jit {
             regex5_sig.params.push(AbiParam::new(types::I64));
         }
         regex5_sig.returns.push(AbiParam::new(types::I64));
+        let mut crypto5_sig = Signature::new(host_call_conv());
+        for _ in 0..5 {
+            crypto5_sig.params.push(AbiParam::new(types::I64));
+        }
+        crypto5_sig.returns.push(AbiParam::new(types::I64));
+        let mut crypto6_sig = Signature::new(host_call_conv());
+        for _ in 0..6 {
+            crypto6_sig.params.push(AbiParam::new(types::I64));
+        }
+        crypto6_sig.returns.push(AbiParam::new(types::I64));
         for (name, sig) in [
+            ("rnx_crypto_aes_gcm_encrypt", &crypto5_sig),
+            ("rnx_crypto_aes_gcm_decrypt", &crypto6_sig),
+            ("rnx_crypto_ed25519_generate", &gmap_new_sig),
+            ("rnx_crypto_ed25519_public", &str1_sig),
+            ("rnx_crypto_ed25519_sign", &str2_sig),
+            ("rnx_crypto_ed25519_verify", &str3_sig),
             ("rnx_io_warn_missing_arg", &io_warn_missing_arg_sig),
             ("rnx_bytes_alloc", &str1_sig),
             ("rnx_bytes_len", &str1_sig),
@@ -1179,6 +1203,13 @@ impl Jit {
         let test_check = module
             .declare_function("rnx_test_check", Linkage::Import, &test_check_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_test_check: {e}")))?;
+        let mut test_event_sig = Signature::new(host_call_conv());
+        for _ in 0..5 {
+            test_event_sig.params.push(AbiParam::new(types::I64));
+        }
+        let test_event = module
+            .declare_function("rnx_test_event", Linkage::Import, &test_event_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_test_event: {e}")))?;
         let mut env_count_sig = Signature::new(host_call_conv());
         env_count_sig.returns.push(AbiParam::new(types::I64));
         let env_count = module
@@ -1354,7 +1385,8 @@ impl Jit {
         let os_homedir = proc_decl(&mut *module, "rnx_os_homedir", &proc0_sig)?;
         let os_cpu_count = proc_decl(&mut *module, "rnx_os_cpu_count", &proc0_sig)?;
         let os_uptime = proc_decl(&mut *module, "rnx_os_uptime", &proc0_sig)?;
-        let cpu_tier = proc_decl(&mut *module, "rnx_cpu_tier", &proc0_sig)?;
+        let cpu_features = proc_decl(&mut *module, "rnx_cpu_features", &proc0_sig)?;
+        let cpu_has = proc_decl(&mut *module, "rnx_cpu_has", &hw1_sig)?;
         let hw_register = proc_decl(&mut *module, "__rnx_hw_register", &hw2_sig)?;
         let hw_register_code = proc_decl(&mut *module, "__rnx_hw_register_code", &void2_sig)?;
         let hw_enable = proc_decl(&mut *module, "__rnx_hw_enable", &hw_void0_sig)?;
@@ -1950,6 +1982,7 @@ impl Jit {
             path_remove,
             test_assert,
             test_check,
+            test_event,
             env_count,
             env_args_get,
             env_get,
@@ -2008,7 +2041,8 @@ impl Jit {
             os_homedir,
             os_cpu_count,
             os_uptime,
-            cpu_tier,
+            cpu_features,
+            cpu_has,
             hw_register,
             hw_register_code,
             hw_enable,
@@ -2486,7 +2520,7 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_features" || &**n == "__rnx_cpu_has" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2816,6 +2850,7 @@ pub(super) fn lower_fn<M: Module>(
         path_remove: rt.path_remove,
         test_assert: rt.test_assert,
         test_check: rt.test_check,
+        test_event: rt.test_event,
         env_count: rt.env_count,
         env_args_get: rt.env_args_get,
         env_get: rt.env_get,
@@ -2874,7 +2909,8 @@ pub(super) fn lower_fn<M: Module>(
         os_homedir: rt.os_homedir,
         os_cpu_count: rt.os_cpu_count,
         os_uptime: rt.os_uptime,
-        cpu_tier: rt.cpu_tier,
+        cpu_features: rt.cpu_features,
+        cpu_has: rt.cpu_has,
         hw_register: rt.hw_register,
         hw_register_code: rt.hw_register_code,
         hw_enable: rt.hw_enable,

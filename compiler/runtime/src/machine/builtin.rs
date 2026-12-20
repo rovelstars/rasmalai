@@ -227,6 +227,12 @@ enum BuiltinId {
     RnxAnyRetain,
     RnxArraySyncFromAny,
     RnxCryptoRandomU64,
+    RnxCryptoAesGcmEncrypt,
+    RnxCryptoAesGcmDecrypt,
+    RnxCryptoEd25519Generate,
+    RnxCryptoEd25519Public,
+    RnxCryptoEd25519Sign,
+    RnxCryptoEd25519Verify,
     RnxFileOpen,
     RnxFileClose,
     RnxFileFlush,
@@ -401,7 +407,8 @@ enum BuiltinId {
     RnxOsHomedir,
     RnxOsCpuCount,
     RnxOsUptime,
-    RnxCpuTier,
+    RnxCpuFeatures,
+    RnxCpuHas,
     RnxHwRegister,
     RnxHwRegisterCode,
     RnxHwEnable,
@@ -575,6 +582,7 @@ enum BuiltinId {
     RnxFloatFma,
     RnxPrngSeed,
     RnxPrngNext,
+    RnxTestEvent,
 }
 
 const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
@@ -592,6 +600,12 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_any_retain", BuiltinId::RnxAnyRetain),
     ("__rnx_array_sync_from_any", BuiltinId::RnxArraySyncFromAny),
     ("__rnx_crypto_random_u64", BuiltinId::RnxCryptoRandomU64),
+    ("__rnx_crypto_aes_gcm_encrypt", BuiltinId::RnxCryptoAesGcmEncrypt),
+    ("__rnx_crypto_aes_gcm_decrypt", BuiltinId::RnxCryptoAesGcmDecrypt),
+    ("__rnx_crypto_ed25519_generate", BuiltinId::RnxCryptoEd25519Generate),
+    ("__rnx_crypto_ed25519_public", BuiltinId::RnxCryptoEd25519Public),
+    ("__rnx_crypto_ed25519_sign", BuiltinId::RnxCryptoEd25519Sign),
+    ("__rnx_crypto_ed25519_verify", BuiltinId::RnxCryptoEd25519Verify),
     ("__rnx_file_open", BuiltinId::RnxFileOpen),
     ("__rnx_file_close", BuiltinId::RnxFileClose),
     ("__rnx_file_flush", BuiltinId::RnxFileFlush),
@@ -766,7 +780,8 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_os_homedir", BuiltinId::RnxOsHomedir),
     ("__rnx_os_cpu_count", BuiltinId::RnxOsCpuCount),
     ("__rnx_os_uptime", BuiltinId::RnxOsUptime),
-    ("__rnx_cpu_tier", BuiltinId::RnxCpuTier),
+    ("__rnx_cpu_features", BuiltinId::RnxCpuFeatures),
+    ("__rnx_cpu_has", BuiltinId::RnxCpuHas),
     ("__rnx_hw_register", BuiltinId::RnxHwRegister),
     ("__rnx_hw_register_code", BuiltinId::RnxHwRegisterCode),
     ("__rnx_hw_enable", BuiltinId::RnxHwEnable),
@@ -940,6 +955,7 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_float_fma", BuiltinId::RnxFloatFma),
     ("__rnx_prng_seed", BuiltinId::RnxPrngSeed),
     ("__rnx_prng_next", BuiltinId::RnxPrngNext),
+    ("__rnx_test_event", BuiltinId::RnxTestEvent),
 ];
 
 struct BuiltinTable {
@@ -1084,6 +1100,13 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Value::Bool(crate::native::test_flag_check()))
             }
+            Some(BuiltinId::RnxTestEvent) => match args.as_slice() {
+                [Value::Str(kind), Value::Str(file), Value::Str(name), Value::Int(ns), Value::Str(message)] => {
+                    self.output.push(crate::native::test_event_line(kind, file, name, *ns, message));
+                    Ok(Value::Null)
+                }
+                _ => Err(self.native_value_error(span)),
+            },
             Some(BuiltinId::RnxClockMono) => {
                 if !args.is_empty() {
                     return Err(self.native_arity_error(span));
@@ -1182,6 +1205,82 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Value::Int(unsafe { crate::native::rnx_crypto_random_u64() } as i64))
             }
+            Some(BuiltinId::RnxCryptoAesGcmEncrypt) => match args.as_slice() {
+                [
+                    Value::Int(key),
+                    Value::Int(nonce),
+                    Value::Int(plaintext),
+                    Value::Int(aad),
+                    Value::Int(has_aad),
+                ] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_crypto_aes_gcm_encrypt(
+                        *key as usize as *mut u8,
+                        *nonce as usize as *mut u8,
+                        *plaintext as usize as *mut u8,
+                        *aad as usize as *mut u8,
+                        *has_aad,
+                    ) as usize as i64
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxCryptoAesGcmDecrypt) => match args.as_slice() {
+                [
+                    Value::Int(key),
+                    Value::Int(nonce),
+                    Value::Int(ciphertext),
+                    Value::Int(tag),
+                    Value::Int(aad),
+                    Value::Int(has_aad),
+                ] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_crypto_aes_gcm_decrypt(
+                        *key as usize as *mut u8,
+                        *nonce as usize as *mut u8,
+                        *ciphertext as usize as *mut u8,
+                        *tag as usize as *mut u8,
+                        *aad as usize as *mut u8,
+                        *has_aad,
+                    ) as usize as i64
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxCryptoEd25519Generate) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Int(unsafe {
+                    crate::native::rnx_crypto_ed25519_generate() as usize as i64
+                }))
+            }
+            Some(BuiltinId::RnxCryptoEd25519Public) => match args.as_slice() {
+                [Value::Int(secret)] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_crypto_ed25519_public(*secret as usize as *mut u8)
+                        as usize as i64
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxCryptoEd25519Sign) => match args.as_slice() {
+                [Value::Int(secret), Value::Int(message)] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_crypto_ed25519_sign(
+                        *secret as usize as *mut u8,
+                        *message as usize as *mut u8,
+                    ) as usize as i64
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxCryptoEd25519Verify) => match args.as_slice() {
+                [
+                    Value::Int(public),
+                    Value::Int(message),
+                    Value::Int(signature),
+                ] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_crypto_ed25519_verify(
+                        *public as usize as *mut u8,
+                        *message as usize as *mut u8,
+                        *signature as usize as *mut u8,
+                    )
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
             Some(BuiltinId::RnxFileOpen) => match args.as_slice() {
                 [Value::Str(path), Value::Int(mode)] => {
                     Ok(Value::Int(crate::native::file_open_impl(path, *mode as u64) as usize as i64))
@@ -2360,12 +2459,19 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Value::Float(f64::from_bits(unsafe { crate::native::rnx_os_uptime() }), lir::instr::FloatKind::Strict))
             }
-            Some(BuiltinId::RnxCpuTier) => {
+            Some(BuiltinId::RnxCpuFeatures) => {
                 if !args.is_empty() {
                     return Err(self.native_arity_error(span));
                 }
-                Ok(Value::Int(unsafe { crate::native::rnx_cpu_tier() }))
+                Ok(Value::Int(unsafe { crate::native::rnx_cpu_features() as i64 }))
             }
+            Some(BuiltinId::RnxCpuHas) => match args.as_slice() {
+                [v] => match int_arg(v) {
+                    Some(f) => Ok(Value::Bool(unsafe { crate::native::rnx_cpu_has(f) != 0 })),
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
             Some(BuiltinId::RnxHwRegister) => match args.as_slice() {
                 [v, f] => match (int_arg(v), int_arg(f)) {
                     (Some(v), Some(f)) => Ok(Value::Bool(unsafe {
@@ -4006,7 +4112,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 362);
+        assert_eq!(BUILTIN_NAMES.len(), 370);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

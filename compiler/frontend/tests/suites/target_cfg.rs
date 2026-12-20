@@ -152,12 +152,12 @@ fn embed_string_invalid_utf8_is_e122() {
 }
 
 #[test]
-fn target_cfg_cpu_tier_typechecks() {
+fn cpu_has_known_feature_typechecks() {
     pin_host_target();
-    let dir = crate::scratch::dir("fe-cpu-tier");
+    let dir = crate::scratch::dir("fe-cpu-has");
     std::fs::write(
         dir.join("main.rnx"),
-        "fn Main(): Int {\n    return CPU.tier();\n}\n",
+        "fn Main(): Int {\n    if CPU.has(\"avx2\") {\n        return 1;\n    }\n    return 0;\n}\n",
     )
     .unwrap();
     let g = ModuleGraph::build(&dir.join("main.rnx")).unwrap();
@@ -165,4 +165,58 @@ fn target_cfg_cpu_tier_typechecks() {
     let diags = frontend::semantic::check(&m);
     let errs = errors(&diags);
     assert!(errs.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn cpu_has_unknown_feature_is_e108() {
+    pin_host_target();
+    let dir = crate::scratch::dir("fe-cpu-has-bogus");
+    std::fs::write(
+        dir.join("main.rnx"),
+        "fn Main(): Int {\n    if CPU.has(\"bogus\") {\n        return 1;\n    }\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let g = ModuleGraph::build(&dir.join("main.rnx")).unwrap();
+    let m = g.resolve().unwrap();
+    let diags = frontend::semantic::check(&m);
+    assert!(
+        diags.iter().any(|d| d.code == Code::E108),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn cpu_feature_table_indices_are_sequential() {
+    for (i, (name, idx)) in frontend::runtime::CPU_FEATURES.iter().enumerate() {
+        assert_eq!(*idx, i as i64, "feature {name}");
+    }
+    assert_eq!(frontend::runtime::cpu_feature_index("avx2"), Some(18));
+    assert_eq!(frontend::runtime::cpu_feature_index("bogus"), None);
+}
+
+#[test]
+fn target_cfg_cpu_has_typechecks() {
+    pin_host_target();
+    let dir = crate::scratch::dir("fe-cpu-has");
+    std::fs::write(
+        dir.join("main.rnx"),
+        "fn Main(): Int {\n    return CPU.has(\"avx2\") ? 1 : 0;\n}\n",
+    )
+    .unwrap();
+    let g = ModuleGraph::build(&dir.join("main.rnx")).unwrap();
+    let m = g.resolve().unwrap();
+    let diags = frontend::semantic::check(&m);
+    let errs = errors(&diags);
+    assert!(errs.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn target_cfg_cpu_tier_is_unknown_static() {
+    let diags = check_here("fn Main(): Int {\n    return CPU.tier();\n}\n");
+    let errs = errors(&diags);
+    assert!(!errs.is_empty(), "CPU.tier must be rejected: {diags:?}");
+    assert!(
+        diags.iter().any(|d| d.message.contains("unknown static `CPU.tier`")),
+        "{diags:?}"
+    );
 }

@@ -87,11 +87,27 @@ fn check_all_backends(src: &str, want: i64, want_out: &[String], tag: &str) {
     );
 }
 
-fn host_cpu_tier() -> u64 {
+fn host_cpu_features_mask() -> u64 {
     let rnx = env!("CARGO_BIN_EXE_rnx");
-    let out = std::process::Command::new(rnx).arg("cpu-tier").output().unwrap();
+    let out = std::process::Command::new(rnx).arg("cpu-features").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().expect("cpu-tier prints 0-3")
+    let text = String::from_utf8_lossy(&out.stdout);
+    runtime::native::parse_cpu_features_pin(text.trim()).expect("cpu-features prints a hex mask")
+}
+
+fn bundle_pin_masks() -> Vec<u64> {
+    let triple = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-unknown-linux-gnu",
+        "aarch64" => "aarch64-unknown-linux-gnu",
+        other => other,
+    };
+    let mut pins: Vec<u64> = vec![0, host_cpu_features_mask()];
+    for bundle in runtime::native::cpu_bundles_for_triple(triple) {
+        if !pins.contains(&bundle.required_mask) {
+            pins.push(bundle.required_mask);
+        }
+    }
+    pins
 }
 
 fn check_release_agrees(src: &str, want: i64, want_out: &[String], tag: &str) {
@@ -107,16 +123,14 @@ fn check_release_agrees(src: &str, want: i64, want_out: &[String], tag: &str) {
         .unwrap();
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
     let bin = String::from_utf8_lossy(&build.stdout).lines().rev().find_map(|l| l.strip_prefix("artifact: ")).map(|s| s.trim().trim_end_matches(" (fresh)").to_string()).expect("build prints artifact path");
-    let max_tier = host_cpu_tier();
-    assert!(max_tier <= 3, "tier out of range: {max_tier}");
     let suffix = if want_out.is_empty() { "" } else { "\n" };
-    for pin in 0..=max_tier {
-        let run = std::process::Command::new(&bin).env("RNX_CPU_TIER", pin.to_string()).output().unwrap();
-        assert_exit(&run.status, want as i32, &format!("release {tag} tier pin {pin}"));
+    for pin in bundle_pin_masks() {
+        let run = std::process::Command::new(&bin).env("RNX_CPU_FEATURES", format!("0x{pin:x}")).output().unwrap();
+        assert_exit(&run.status, want as i32, &format!("release {tag} mask pin 0x{pin:x}"));
         assert_eq!(
             String::from_utf8(run.stdout).unwrap(),
             want_out.join("\n") + suffix,
-            "release {tag} tier pin {pin} stdout"
+            "release {tag} mask pin 0x{pin:x} stdout"
         );
     }
 }
@@ -247,19 +261,19 @@ fn test_vec4f_oob_lane_negative_traps_on_all_backends() {
     check_oob_traps(OOB_NEG_SRC, "vecoob-neg");
 }
 
-const TIER_SRC: &str = "import { Vec4f } from \"@std/simd\";\n\nfn Main(): Int {\n    let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];\n    let acc = Vec4f.splat(0.0);\n    let i = 0;\n    while i < 8 {\n        let x = a[i];\n        let v = new Vec4f(x, x, x, x);\n        acc = acc + v * Vec4f.splat(2.0);\n        i = i + 1;\n    }\n    let t = Int(acc.x() + acc.y() + acc.z() + acc.w());\n    println!(\"acc:\", t);\n    if t == 288 {\n        return 42;\n    }\n    return 1;\n}\n";
+const MASK_PIN_SRC: &str = "import { Vec4f } from \"@std/simd\";\n\nfn Main(): Int {\n    let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];\n    let acc = Vec4f.splat(0.0);\n    let i = 0;\n    while i < 8 {\n        let x = a[i];\n        let v = new Vec4f(x, x, x, x);\n        acc = acc + v * Vec4f.splat(2.0);\n        i = i + 1;\n    }\n    let t = Int(acc.x() + acc.y() + acc.z() + acc.w());\n    println!(\"acc:\", t);\n    if t == 288 {\n        return 42;\n    }\n    return 1;\n}\n";
 
 #[test]
-fn test_release_tiers_agree_numerically() {
-    check_all_backends(TIER_SRC, 42, &["acc: 288".to_string()], "vectier");
-    check_release_agrees(TIER_SRC, 42, &["acc: 288".to_string()], "vectier");
+fn test_release_mask_pins_agree_numerically() {
+    check_all_backends(MASK_PIN_SRC, 42, &["acc: 288".to_string()], "vectier");
+    check_release_agrees(MASK_PIN_SRC, 42, &["acc: 288".to_string()], "vectier");
 }
 
 #[test]
 fn test_release_object_is_deterministic_across_builds() {
     let dir = crate::scratch::dir("simddet-rel");
     let main = dir.join("main.rnx");
-    std::fs::write(&main, TIER_SRC).unwrap();
+    std::fs::write(&main, MASK_PIN_SRC).unwrap();
     let rnx = env!("CARGO_BIN_EXE_rnx");
     let mut digests = Vec::new();
     for _ in 0..2 {

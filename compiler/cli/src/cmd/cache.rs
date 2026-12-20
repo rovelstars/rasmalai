@@ -587,6 +587,139 @@ pub(super) fn run_cache(action: cli::args::CacheAction) {
                 }
             }
         }
+        cli::args::CacheAction::Gc {
+            max_size_mb,
+            max_age_days,
+            dry_run,
+        } => {
+            let store = frontend::fetch::store_root();
+            let opts = frontend::fetch::StoreGcOptions {
+                max_size_bytes: max_size_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+                max_age: max_age_days
+                    .map(|days| std::time::Duration::from_secs(days.saturating_mul(24 * 60 * 60))),
+                dry_run,
+                now: std::time::SystemTime::now(),
+            };
+            if opts.max_size_bytes.is_none() && opts.max_age.is_none() {
+                println!(
+                    "No --max-size or --max-age-days given; nothing to evict in {}.",
+                    store.display()
+                );
+                return;
+            }
+            match frontend::fetch::run_store_gc_at(&store, &opts) {
+                Ok(report) => {
+                    if report.locked && !dry_run {
+                        eprintln!(
+                            "error: another store GC holds {}; skipping.",
+                            store.join("gc.lock").display()
+                        );
+                        std::process::exit(1);
+                    }
+                    if report.locked {
+                        println!("  note: a store GC lock is present; this was a dry run");
+                    }
+                    println!(
+                        "{}: {} entr{} ({}), {} skipped as recently modified",
+                        if dry_run { "Dry run" } else { "Store GC" },
+                        report.entry_count,
+                        if report.entry_count == 1 { "y" } else { "ies" },
+                        size(&theme, report.total_bytes),
+                        report.skipped_recent
+                    );
+                    for victim in &report.victims {
+                        let age_secs = cache::unix_now_secs().saturating_sub(victim.last_used_secs);
+                        println!(
+                            "  {} {} {} ({}, last used {}s ago)",
+                            if dry_run { "would remove" } else { "remove" },
+                            victim.kind,
+                            victim.id,
+                            size(&theme, victim.bytes),
+                            age_secs
+                        );
+                    }
+                    if report.victims.is_empty() {
+                        println!("  nothing to evict");
+                    }
+                    println!(
+                        "  {} {} of {} (store would be {} afterwards)",
+                        if dry_run { "would free" } else { "freed" },
+                        size(
+                            &theme,
+                            if dry_run {
+                                report.victim_bytes
+                            } else {
+                                report.removed_bytes
+                            }
+                        ),
+                        report.victims.len(),
+                        size(&theme, report.projected_bytes)
+                    );
+                    if report.over_cap_after {
+                        println!(
+                            "  note: store still over --max-size after eviction (recently modified entries are never evicted)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: cannot gc {}: {e}", store.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+        cli::args::CacheAction::Verify { dry_run } => {
+            let opts = frontend::fetch::StoreVerifyOptions {
+                dry_run,
+                now: std::time::SystemTime::now(),
+            };
+            let report = frontend::fetch::verify_store(&opts);
+            if report.locked && !dry_run {
+                println!("  note: a store GC lock is present; quarantine moves skipped");
+            }
+            println!(
+                "cas: {} checked, {} corrupt",
+                report.cas_checked,
+                report.cas_corrupt.len()
+            );
+            for hash in &report.cas_corrupt {
+                println!("  corrupt cas chunk {hash}");
+            }
+            println!(
+                "pkgs: {} checked, {} corrupt",
+                report.pkgs_checked,
+                report.pkgs_corrupt.len()
+            );
+            for name in &report.pkgs_corrupt {
+                println!("  corrupt pkg {name}");
+            }
+            println!(
+                "objects: {} checked ({} magic-only, no sidecar hash), {} corrupt",
+                report.objects_checked,
+                report.objects_magic_only,
+                report.objects_corrupt.len()
+            );
+            for name in &report.objects_corrupt {
+                println!("  corrupt object {name}");
+            }
+            println!("{} skipped as recently modified", report.skipped_recent);
+            for dest in &report.quarantined {
+                println!("  quarantined to {}", dest.display());
+            }
+            if report.corrupt_total() > 0 {
+                if dry_run {
+                    println!("Dry run: corrupt entries left in place.");
+                } else if report.locked {
+                    println!("Corrupt entries reported but not quarantined (store GC lock held).");
+                } else {
+                    println!(
+                        "Corrupt entries quarantined under {}.",
+                        report.quarantine_dir.display()
+                    );
+                }
+                std::process::exit(1);
+            }
+            println!("Store verified: no corruption found.");
+        }
         cli::args::CacheAction::Status { json, reconcile } => {
             let global = cache::global_cache_dir();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

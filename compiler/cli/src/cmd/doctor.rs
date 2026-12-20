@@ -68,9 +68,46 @@ pub(super) fn run_doctor(repair_std: bool, registry: Option<String>, quiet: bool
         }
     };
     print_product_status();
+    print_linker_status();
     if stdlib_missing {
         std::process::exit(1);
     }
+}
+
+fn print_linker_status() {
+    let theme = AuraTheme::active();
+    let target_os = linker::host_target()
+        .map(|target| target.os.as_str())
+        .unwrap_or(std::env::consts::OS);
+    let report = linker::selection::describe_selection(target_os);
+    let driver = report.driver.as_deref().unwrap_or("none found");
+    println!(
+        "linker: {} selected (requested {}, source {}), C driver {}",
+        theme.paint(AuraColor::Green, report.effective.label()),
+        report.requested.label(),
+        report.source.label(),
+        driver
+    );
+    let present = |label: &str, found: bool| {
+        let state = if found {
+            theme.paint(AuraColor::Green, "present")
+        } else {
+            theme.paint(AuraColor::Orange, "absent")
+        };
+        println!("  {label}: {state}");
+    };
+    present("wild", report.wild_present);
+    present("mold", report.mold_present);
+    println!(
+        "  lld: {}",
+        if report.lld_present {
+            theme.paint(AuraColor::Green, "present on PATH")
+        } else if report.rust_lld_present {
+            theme.paint(AuraColor::Green, "present via rust-lld sysroot")
+        } else {
+            theme.paint(AuraColor::Orange, "absent")
+        }
+    );
 }
 
 fn print_product_status() {

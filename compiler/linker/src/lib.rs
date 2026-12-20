@@ -54,6 +54,7 @@ pub mod macho;
 pub mod native;
 pub mod pe;
 pub mod plan;
+pub mod selection;
 pub mod target;
 pub mod wasm;
 
@@ -110,38 +111,35 @@ pub fn link_executable_with_lib_dirs(
     let dir = std::env::temp_dir().join(format!("rnx-link-{}-{}", std::process::id(), output_name(output_path)));
     std::fs::create_dir_all(&dir).map_err(|e| LinkError::Io(e.to_string()))?;
     let staged = stage_inputs(inputs, &dir)?;
-    let (driver, ld_flag) = pick_driver()?;
-    let mut cmd = Command::new(&driver);
-    if let Some(flag) = ld_flag {
-        cmd.arg(flag);
-    }
-    cmd.arg("-Wl,--allow-multiple-definition");
-    if release {
-        cmd.arg("-Wl,--gc-sections");
-        cmd.arg("-s");
-    }
-    for dir in lib_dirs {
-        cmd.arg(format!("-L{}", dir.display()));
-    }
-    let (objects, libs) = link_argument_order(&staged);
-    for s in objects {
-        cmd.arg(s);
-    }
-    for s in libs {
-        cmd.arg(s);
-    }
-    for lib in ["gcc_s", "pthread", "dl", "m", "c"] {
-        cmd.arg(format!("-l{lib}"));
-    }
-    cmd.arg("-o").arg(output_path);
-    let out = cmd.output().map_err(|e| LinkError::Io(e.to_string()))?;
+    let first = pick_driver(target)?;
+    let result = run_cc_link(&first, |choice| {
+        let mut cmd = Command::new(&choice.driver);
+        for arg in &choice.prefix_args {
+            cmd.arg(arg);
+        }
+        cmd.arg("-Wl,--allow-multiple-definition");
+        if release {
+            cmd.arg("-Wl,--gc-sections");
+            cmd.arg("-s");
+        }
+        for dir in lib_dirs {
+            cmd.arg(format!("-L{}", dir.display()));
+        }
+        let (objects, libs) = link_argument_order(&staged);
+        for s in objects {
+            cmd.arg(s);
+        }
+        for s in libs {
+            cmd.arg(s);
+        }
+        for lib in ["gcc_s", "pthread", "dl", "m", "c"] {
+            cmd.arg(format!("-l{lib}"));
+        }
+        cmd.arg("-o").arg(output_path);
+        cmd
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    if !out.status.success() {
-        return Err(LinkError::LinkFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    Ok(())
+    result
 }
 
 /// Dynamic-link parameters for dev-mode builds: link the user object
@@ -192,38 +190,35 @@ pub fn link_executable_dynamic(
     let dir = std::env::temp_dir().join(format!("rnx-link-{}-{}", std::process::id(), output_name(output_path)));
     std::fs::create_dir_all(&dir).map_err(|e| LinkError::Io(e.to_string()))?;
     let staged = stage_inputs(objects, &dir)?;
-    let (driver, ld_flag) = pick_driver()?;
-    let mut cmd = Command::new(&driver);
-    if let Some(flag) = ld_flag {
-        cmd.arg(flag);
-    }
-    cmd.arg("-O0");
-    cmd.arg("-Wl,--build-id=none");
-    for s in &staged {
-        cmd.arg(s);
-    }
-    cmd.arg(format!("-L{}", dyn_link.lib_dir.display()));
-    for dir in &dyn_link.lib_dirs {
-        cmd.arg(format!("-L{}", dir.display()));
-    }
-    for lib in &dyn_link.libs {
-        cmd.arg(format!("-l{lib}"));
-    }
-    let mut runpath = vec![dyn_link.lib_dir.display().to_string()];
-    runpath.extend(dyn_link.lib_dirs.iter().map(|d| d.display().to_string()));
-    cmd.arg(format!("-Wl,-rpath,{}", runpath.join(":")));
-    for lib in ["pthread", "dl", "m", "c"] {
-        cmd.arg(format!("-l{lib}"));
-    }
-    cmd.arg("-o").arg(output_path);
-    let out = cmd.output().map_err(|e| LinkError::Io(e.to_string()))?;
+    let first = pick_driver(target)?;
+    let result = run_cc_link(&first, |choice| {
+        let mut cmd = Command::new(&choice.driver);
+        for arg in &choice.prefix_args {
+            cmd.arg(arg);
+        }
+        cmd.arg("-O0");
+        cmd.arg("-Wl,--build-id=none");
+        for s in &staged {
+            cmd.arg(s);
+        }
+        cmd.arg(format!("-L{}", dyn_link.lib_dir.display()));
+        for dir in &dyn_link.lib_dirs {
+            cmd.arg(format!("-L{}", dir.display()));
+        }
+        for lib in &dyn_link.libs {
+            cmd.arg(format!("-l{lib}"));
+        }
+        let mut runpath = vec![dyn_link.lib_dir.display().to_string()];
+        runpath.extend(dyn_link.lib_dirs.iter().map(|d| d.display().to_string()));
+        cmd.arg(format!("-Wl,-rpath,{}", runpath.join(":")));
+        for lib in ["pthread", "dl", "m", "c"] {
+            cmd.arg(format!("-l{lib}"));
+        }
+        cmd.arg("-o").arg(output_path);
+        cmd
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    if !out.status.success() {
-        return Err(LinkError::LinkFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    Ok(())
+    result
 }
 
 pub fn bundle_static_library(
@@ -448,27 +443,83 @@ fn output_name(path: &Path) -> String {
         .unwrap_or_else(|| "a.out".to_string())
 }
 
-fn pick_driver() -> Result<(String, Option<String>), LinkError> {
-    let cc = first_present(&["cc", "gcc", "clang"]).ok_or_else(|| {
-        LinkError::NoLinker("no C driver found: install gcc or clang".to_string())
-    })?;
-    if has_program("mold") {
-        return Ok((cc, Some("-fuse-ld=mold".to_string())));
-    }
-    if has_program("ld.lld") {
-        return Ok((cc, Some("-fuse-ld=lld".to_string())));
-    }
-    Ok((cc, None))
+fn pick_driver(target: &TargetTriple) -> Result<selection::DriverChoice, LinkError> {
+    let target_os = TargetDescriptor::parse(&target.0)
+        .map(|descriptor| descriptor.os.as_str())
+        .unwrap_or(std::env::consts::OS);
+    let explicit = selection::linker_override();
+    let env = std::env::var("RNX_LINKER").ok();
+    let config = selection::config_linker_value();
+    selection::resolve_driver(
+        explicit.as_deref(),
+        env.as_deref(),
+        config.as_deref(),
+        target_os,
+        &|name: &str| selection::has_program(name),
+        &|| {
+            crate::lto::find_rust_lld()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        },
+    )
 }
 
-fn first_present(names: &[&str]) -> Option<String> {
-    names.iter().find(|n| has_program(n)).map(|n| n.to_string())
+enum AttemptError {
+    Spawn(std::io::Error),
+    Failed(String),
 }
 
-fn has_program(name: &str) -> bool {
-    std::env::var_os("PATH").map_or(false, |paths| {
-        std::env::split_paths(&paths).any(|d| d.join(name).is_file())
-    })
+fn attempt_link<F>(choice: &selection::DriverChoice, make: &mut F) -> Result<(), AttemptError>
+where
+    F: FnMut(&selection::DriverChoice) -> Command,
+{
+    match make(choice).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(AttemptError::Failed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )),
+        Err(e) => Err(AttemptError::Spawn(e)),
+    }
+}
+
+fn attempt_error(error: AttemptError) -> LinkError {
+    match error {
+        AttemptError::Spawn(e) => LinkError::Io(e.to_string()),
+        AttemptError::Failed(stderr) => LinkError::LinkFailed(stderr),
+    }
+}
+
+fn run_cc_link<F>(first: &selection::DriverChoice, mut make: F) -> Result<(), LinkError>
+where
+    F: FnMut(&selection::DriverChoice) -> Command,
+{
+    for warning in &first.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let retryable = first.effective != selection::LinkerKind::System;
+    match attempt_link(first, &mut make) {
+        Ok(()) => Ok(()),
+        Err(AttemptError::Spawn(e))
+            if retryable && e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            eprintln!(
+                "warning: linker `{}` via {} could not be run; retrying with the system linker",
+                first.effective.label(),
+                first.driver
+            );
+            attempt_link(&first.system_fallback(), &mut make).map_err(attempt_error)
+        }
+        Err(AttemptError::Failed(stderr))
+            if retryable && selection::is_linker_flag_rejection(&stderr) =>
+        {
+            eprintln!(
+                "warning: linker `{}` rejected the link; retrying with the system linker",
+                first.effective.label()
+            );
+            attempt_link(&first.system_fallback(), &mut make).map_err(attempt_error)
+        }
+        Err(error) => Err(attempt_error(error)),
+    }
 }
 
 fn link_argument_order(staged: &[PathBuf]) -> (Vec<&PathBuf>, Vec<&PathBuf>) {

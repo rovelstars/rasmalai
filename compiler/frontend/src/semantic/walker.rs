@@ -704,18 +704,48 @@ impl<'a> ScopeCheck<'a> {
     }
 
     fn check_cpu_static(&mut self, method: &str, args: &[CallArg], span: Span) {
-        if method != "tier" {
-            self.diags.push(
-                Diagnostic::new(Code::E108, format!("unknown static `CPU.{method}`"))
-                    .with_span(self.span(span)),
-            );
-            return;
-        }
-        if !args.is_empty() {
-            self.diags.push(
-                Diagnostic::new(Code::E108, "`CPU.tier` takes 0 args")
-                    .with_span(self.span(span)),
-            );
+        match method {
+            "has" => {
+                if args.len() != 1 {
+                    self.diags.push(
+                        Diagnostic::new(Code::E108, "`CPU.has` takes 1 arg")
+                            .with_span(self.span(span)),
+                    );
+                    return;
+                }
+                let arg = &args[0];
+                match str_literal_value(&arg.value.node) {
+                    Some(name) => {
+                        if crate::runtime::cpu_feature_index(&name).is_none() {
+                            let known: Vec<&str> =
+                                crate::runtime::CPU_FEATURES.iter().map(|(n, _)| *n).collect();
+                            self.diags.push(
+                                Diagnostic::new(
+                                    Code::E108,
+                                    format!("unknown CPU feature `{name}`"),
+                                )
+                                .with_span(self.span(arg.value.span))
+                                .with_hint(format!("known features: {}", known.join(", "))),
+                            );
+                        }
+                    }
+                    None => {
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                "`CPU.has` needs a string literal feature name",
+                            )
+                            .with_span(self.span(arg.value.span)),
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, format!("unknown static `CPU.{method}`"))
+                        .with_span(self.span(span)),
+                );
+            }
         }
     }
 

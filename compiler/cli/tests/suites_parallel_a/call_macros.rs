@@ -70,6 +70,24 @@ fn format_placeholders_braces_missing_and_extra() {
 }
 
 #[test]
+fn plain_brace_strings_print_verbatim_on_all_backends() {
+    let dir = crate::scratch::dir("call-macro-plain-braces");
+    write_program(
+        &dir,
+        "import { JSON } from \"@std/json\";\nfn Main(): Int {\n    let s = \"x}}\";\n    println!(s.length());\n    println!(s);\n    println!(\"x}\");\n    println!(\"x}}\");\n    println!(\"x}}}\");\n    println!(\"{{\");\n    println!(\"a{{b\");\n    println!(\"}\");\n    println!(\"x\" + \"}}\");\n    println!(JSON.stringify(JSON.parse(\"\\{\\\"a\\\": \\{\\\"b\\\": 1}}\")));\n    println!(\"{{literal}}\", 2);\n    println!(\"{}\", \"}}\");\n    println!(\"{{}} is literal braces\");\n    println!(\"val={}\", s);\n    return 0\n}\n",
+    );
+    for backend in ["interpreter", "cranelift", "llvm"] {
+        let out = run(&["run", "--backend", backend, "main.rnx"], &dir);
+        assert!(out.status.success(), "{backend}: {}", clean_stderr(&out));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "3\nx}}\nx}\nx}}\nx}}}\n{{\na{{b\n}\nx}}\n{\"a\":{\"b\":1}}\n{literal} 2\n}}\n{} is literal braces\nval=x}}\n",
+            "{backend} stdout mismatch"
+        );
+    }
+}
+
+#[test]
 fn explicit_import_and_ambient_macro_both_resolve() {
     let dir = crate::scratch::dir("call-macro-explicit");
     write_program(

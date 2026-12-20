@@ -167,7 +167,7 @@ fn mcp_prompts_teach_new_for_classes() {
 }
 
 const EXPECTED_MODULES: &[&str] = &[
-    "prelude", "foundation", "async", "simd", "math", "collections", "config", "fs", "bytes",
+    "prelude", "foundation", "async", "simd", "math", "collections", "crypto", "config", "fs", "bytes",
     "time", "random", "sync", "env", "process", "os", "testing", "web", "webserver", "json",
     "regex", "net", "io", "log", "uefi", "wasi", "ui", "app", "alloc", "realm", "freestanding",
     "hardware",
@@ -193,8 +193,8 @@ fn stdlib_module_list_matches_docs() {
         assert!(manual.contains(m), "manual/16 must list @std/{m}");
     }
     assert!(
-        manual.contains("Thirty-one modules"),
-        "manual/16 must count thirty-one"
+        manual.contains("Thirty-two modules"),
+        "manual/16 must count thirty-two"
     );
     let stdlib_ts =
         std::fs::read_to_string(crate_dir().join("../../website/src/lib/docs/stdlib.ts")).unwrap();

@@ -192,6 +192,54 @@ fn object_arguments_release_on_normal_and_throwing_paths() {
         assert_eq!(stdout(&out), "live: 0 a: 1 d: 1\n", "{backend} live count");
     }
 }
+
+const GENREF_INVALIDATE_SRC: &str = r#"class Widget {
+    let n: Int = 42
+}
+
+fn makeRef(): GenRef<Widget> {
+    let w = new Widget()
+    return GenRef.of(w)
+}
+
+class Holder {
+    let g: GenRef<Widget>
+    let bag: Array<GenRef<Widget>>
+    init(g: GenRef<Widget>) {
+        this.g = g
+        this.bag = [g]
+    }
+    fn getN(): Int {
+        let v = this.g.get()
+        if v == null {
+            return -1
+        }
+        return v.n
+    }
+}
+
+fn Main(): Int {
+    let holder = new Holder(makeRef())
+    let live = holder.getN()
+    let bagged = holder.bag[0].get()
+    if live == -1 && bagged == null {
+        println!("invalidated")
+        return 42
+    }
+    println!("NOT-invalidated live:", live)
+    return 1
+}
+"#;
+
+#[test]
+fn genref_invalidates_on_destroy_all_backends() {
+    let (path, _dir) = write_src("genref-invalidate-parity", GENREF_INVALIDATE_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        assert_status(&out, 42, backend);
+        assert_eq!(stdout(&out), "invalidated\n", "{backend} genref invalidation");
+    }
+}
 // Regression for erased-payload ARC in Result/Promise helpers. Generic
 // payloads are stored as `Any`; unwrap/unwrapOr used to retain the payload a
 // second time, and a fresh fallback that only appeared on one branch of an
@@ -442,6 +490,62 @@ const FLOAT32_MIX_SRC: &str = r#"fn Main(): Int {
     return 42;
 }
 "#;
+
+const REDUCE_PRINT_SRC: &str = r#"fn Main(): Int {
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8];
+    println!(xs.reduce(0, (acc: Int, x: Int): Int => acc + x));
+    println!([4, 9, 16].reduce<Int>(0, (acc: Int, x: Int): Int => acc + x));
+    return 42;
+}
+"#;
+
+#[test]
+fn array_reduce_prints_across_backends() {
+    let (path, _dir) = write_src("reduce-parity", REDUCE_PRINT_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        assert_status(&out, 42, backend);
+        assert_eq!(stdout(&out), "36\n29\n", "{backend} reduce result");
+    }
+}
+
+const CHUNKS_GUIDE_SRC: &str = r#"class Chunks with Iterable<String> {
+    let text: String;
+    let size: Int;
+
+    init(text: String, size: Int) {
+        this.text = text;
+        this.size = size;
+    }
+
+    fn iterator(): Iterator<String> {
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < this.text.length() {
+            parts.push(this.text.slice(i, i + this.size));
+            i = i + this.size;
+        }
+        return new ArrayIter<String>(parts);
+    }
+}
+
+fn Main(): Int {
+    for part in new Chunks("abcdefg", 3) {
+        println!(part);
+    }
+    return 42;
+}
+"#;
+
+#[test]
+fn chunks_guide_prints_across_backends() {
+    let (path, _dir) = write_src("chunks-guide-parity", CHUNKS_GUIDE_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        assert_status(&out, 42, backend);
+        assert_eq!(stdout(&out), "abc\ndef\ng\n", "{backend} chunks result");
+    }
+}
 
 #[test]
 fn float32_strict_fast_mix_is_e305() {

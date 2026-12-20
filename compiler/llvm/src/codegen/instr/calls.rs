@@ -379,6 +379,49 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if n.starts_with("__rnx_crypto_aes") || n.starts_with("__rnx_crypto_ed25519") {
+                    let sym = format!("rnx_{}", &n[6..]);
+                    let callee = cx.bytes_fns.get(sym.as_str()).copied().ok_or_else(|| {
+                        Diagnostic::new(Code::E108, format!("llvm subset: missing runtime `{sym}`"))
+                    })?;
+                    let has_flag = sym.contains("aes_gcm");
+                    let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+                    for (i, a) in args.iter().enumerate() {
+                        let raw = load(cx, *a)?;
+                        if has_flag && i + 1 == args.len() {
+                            argv.push(raw.into());
+                        } else {
+                            argv.push(as_ptr(cx, raw)?.into());
+                        }
+                    }
+                    let site = cx.builder.build_call(callee, &argv, "").map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                if sym == "rnx_crypto_ed25519_verify" {
+                                    store(cx, *d, v)?;
+                                } else {
+                                    let h = cx
+                                        .builder
+                                        .build_ptr_to_int(
+                                            v.into_pointer_value(),
+                                            cx.context.i64_type(),
+                                            "",
+                                        )
+                                        .map_err(err)?;
+                                    store(cx, *d, h.into())?;
+                                }
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                format!("llvm subset: {sym} returned void"),
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 if &**n == "__rnx_prng_seed" {
                     let argv: Vec<_> = args
                         .iter()
@@ -1281,6 +1324,9 @@ pub(super) fn lower_calls(
                     cx.builder
                         .build_call(cx.any_release_box, &[a.into()], "")
                         .map_err(err)?;
+                    cx.owned.remove(&args[0]);
+                    cx.ever_owned.remove(&args[0]);
+                    cx.ever_union.remove(&args[0]);
                     return Ok(());
                 }
                 if &**n == "__rnx_any_tag" || &**n == "__rnx_obj_class" {
@@ -1850,6 +1896,17 @@ pub(super) fn lower_calls(
                     let m = load(cx, args[1])?;
                     cx.builder
                         .build_call(cx.test_assert, &[c.into(), m.into()], "")
+                        .map_err(err)?;
+                    return Ok(());
+                }
+                if &**n == "__rnx_test_event" {
+                    let a0 = load(cx, args[0])?;
+                    let a1 = load(cx, args[1])?;
+                    let a2 = load(cx, args[2])?;
+                    let a3 = load(cx, args[3])?;
+                    let a4 = load(cx, args[4])?;
+                    cx.builder
+                        .build_call(cx.test_event, &[a0.into(), a1.into(), a2.into(), a3.into(), a4.into()], "")
                         .map_err(err)?;
                     return Ok(());
                 }
@@ -2696,7 +2753,7 @@ pub(super) fn lower_calls(
                     || &**n == "__rnx_process_all_env_count"
                     || &**n == "__rnx_os_cpu_count"
                     || &**n == "__rnx_os_uptime"
-                    || &**n == "__rnx_cpu_tier"
+                    || &**n == "__rnx_cpu_features"
                     || &**n == "__rnx_hw_enabled"
                     || &**n == "__rnx_rdtsc"
                     || &**n == "__rnx_cr3_read"
@@ -2705,7 +2762,7 @@ pub(super) fn lower_calls(
                         "__rnx_process_pid" => cx.proc_pid,
                         "__rnx_process_all_env_count" => cx.proc_all_env_count,
                         "__rnx_os_cpu_count" => cx.os_cpu_count,
-                        "__rnx_cpu_tier" => cx.cpu_tier,
+                        "__rnx_cpu_features" => cx.cpu_features,
                         "__rnx_hw_enabled" => cx.hw_enabled,
                         "__rnx_rdtsc" => cx.rdtsc,
                         "__rnx_cr3_read" => cx.cr3_read,
@@ -2786,9 +2843,11 @@ pub(super) fn lower_calls(
                     cx.builder.build_call(callee, &[], "").map_err(err)?;
                     return Ok(());
                 }
-                if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_msr_read" {
+                if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_msr_read" || &**n == "__rnx_cpu_has" {
                     let callee = if &**n == "__rnx_port_in" {
                         cx.port_in
+                    } else if &**n == "__rnx_cpu_has" {
+                        cx.cpu_has
                     } else if &**n == "__rnx_msr_read" {
                         cx.msr_read
                     } else {
@@ -4227,7 +4286,11 @@ pub(super) fn lower_calls(
                     }
                     argvals.push(loaded);
                 }
-                if let Some(table_global) = cx.closure_table {
+                let dst_is_any = matches!(
+                    dst.and_then(|d| cx.ftypes.get(*d as usize)),
+                    Some(&LirType::Any)
+                );
+                if let Some(table_global) = cx.closure_table && !dst_is_any {
                     let ptr_t = cx.context.ptr_type(inkwell::AddressSpace::default());
                     let fid_lo = cx
                         .builder
@@ -4511,6 +4574,50 @@ pub(super) fn lower_calls(
                     if let Some(s) = slot {
                         match site.try_as_basic_value() {
                             ValueKind::Basic(r) => {
+                                let box_tag = match (
+                                    dst.and_then(|d| cx.ftypes.get(*d as usize)),
+                                    &lir.functions[*ci].ret,
+                                ) {
+                                    (Some(&LirType::Any), LirType::I64) => {
+                                        Some(runtime::native::TAG_INT)
+                                    }
+                                    (Some(&LirType::Any), LirType::Bool) => {
+                                        Some(runtime::native::TAG_BOOL)
+                                    }
+                                    (Some(&LirType::Any), LirType::U64) => {
+                                        Some(runtime::native::TAG_UINT)
+                                    }
+                                    (Some(&LirType::Any), LirType::F64(_) | LirType::F32(_)) => {
+                                        Some(runtime::native::TAG_FLOAT)
+                                    }
+                                    _ => None,
+                                };
+                                let r = match (box_tag, r) {
+                                    (
+                                        Some(tag),
+                                        inkwell::values::BasicValueEnum::IntValue(iv),
+                                    ) => {
+                                        let tagv = i64t.const_int(tag as u64, false);
+                                        let bc = cx
+                                            .builder
+                                            .build_call(
+                                                cx.any_box,
+                                                &[tagv.into(), iv.into()],
+                                                "",
+                                            )
+                                            .map_err(err)?;
+                                        match bc.try_as_basic_value() {
+                                            ValueKind::Basic(v) => v,
+                                            ValueKind::Instruction(_) => {
+                                                return Err(Diagnostic::new(
+                                                    Code::E108,
+                                                    "llvm subset: any_box returned void",
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    _ => r,
+                                };
                                 cx.builder.build_store(s, r).map_err(err)?;
                             }
                             ValueKind::Instruction(_) => {

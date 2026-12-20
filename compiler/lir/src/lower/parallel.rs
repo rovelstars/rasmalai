@@ -274,6 +274,7 @@ impl<'x> Lower<'x> {
                 self.ingest(&mut queue, out)?;
             }
         }
+        mark_direct_closure_targets(&mut self.out);
         Ok(())
     }
 }

@@ -13,14 +13,15 @@ fn build_key(
     opt_level: u8,
     target_triple: Option<&str>,
     debug: bool,
-    jobs: usize,
-    memory_cap: u64,
+    _jobs: usize,
+    _memory_cap: u64,
     prefer: frontend::native::NativePrefer,
     bundled: &[std::path::PathBuf],
     pack_digest: Option<&str>,
     runtime_sha256: &str,
     runtime_abi: u32,
     bench_harness: Option<&str>,
+    cpu_versions: &str,
 ) -> String {
     // Path-dep manifests and path-dep src trees (src/**/*.rnx, skipping
     // target/, .git/, .rnx-cache/) feed the fingerprint. Files outside a
@@ -38,6 +39,8 @@ fn build_key(
         owned.push(b"bench-harness".to_vec());
         owned.push(filter.as_bytes().to_vec());
     }
+    owned.push(b"cpu-versions".to_vec());
+    owned.push(cpu_versions.as_bytes().to_vec());
     if let Some(cfg) = &manifest {
         for (name, target) in &cfg.entries.bins {
             owned.push(name.as_bytes().to_vec());
@@ -83,21 +86,19 @@ fn build_key(
         }
     }
     owned.push(entry.as_bytes().to_vec());
-    owned.push(format!("jobs={jobs} memory-cap={memory_cap}").into_bytes());
     owned.push(format!("prefer={prefer:?}").into_bytes());
     owned.push(
-        format!("resolved={}", frontend::config::resolve::current().fingerprint()).into_bytes(),
+        format!("resolved={}", frontend::cache::output_config_fingerprint()).into_bytes(),
     );
     let mut bundled: Vec<&std::path::PathBuf> = bundled.iter().collect();
     bundled.sort();
     for path in bundled {
-        owned.push(path.display().to_string().into_bytes());
+        owned.push(frontend::cache::key_rel_path(root, path).into_bytes());
         owned.push(std::fs::read(path).unwrap_or_default());
     }
     if let Ok(vendor) = std::env::var("RNX_VENDOR_DIR") {
         if !vendor.is_empty() {
             let vendor_root = std::path::Path::new(&vendor);
-            owned.push(vendor.as_bytes().to_vec());
             owned.push(frontend::cache::hash_src_tree(vendor_root));
         }
     }
@@ -176,6 +177,677 @@ fn write_fingerprint_inputs(
     std::fs::write(path, text).is_ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SealMode {
+    Off,
+    Shadow,
+    Enforce,
+}
+
+fn seal_mode_from(value: Option<&str>) -> SealMode {
+    match value {
+        None => SealMode::Enforce,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" => SealMode::Off,
+            "shadow" => SealMode::Shadow,
+            "enforce" | "1" | "true" => SealMode::Enforce,
+            _ => SealMode::Off,
+        },
+    }
+}
+
+fn seal_mode() -> SealMode {
+    seal_mode_from(std::env::var("RNX_NOOP_SEAL").ok().as_deref())
+}
+
+type SealStat = (u64, u64, u64, u64, u64, u64, u64);
+
+fn seal_time_parts(t: std::time::SystemTime) -> (u64, u64) {
+    t.duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| (d.as_secs(), u64::from(d.subsec_nanos())))
+        .unwrap_or((0, 0))
+}
+
+fn seal_stat_of(path: &std::path::Path) -> Option<SealStat> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let (mtime_s, mtime_ns) = seal_time_parts(meta.modified().ok()?);
+    #[cfg(unix)]
+    let (ctime_s, ctime_ns, ino, dev) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.ctime().max(0) as u64,
+            meta.ctime_nsec().max(0) as u64,
+            meta.ino(),
+            meta.dev(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (ctime_s, ctime_ns, ino, dev) = (mtime_s, mtime_ns, 0u64, 0u64);
+    Some((meta.len(), mtime_s, mtime_ns, ctime_s, ctime_ns, ino, dev))
+}
+
+fn seal_stat_csv(s: &SealStat) -> String {
+    format!("{},{},{},{},{},{},{}", s.0, s.1, s.2, s.3, s.4, s.5, s.6)
+}
+
+fn seal_path_for(out_path: &std::path::Path) -> std::path::PathBuf {
+    let stem = out_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    out_path.with_file_name(format!("{stem}.noop-seal"))
+}
+
+#[derive(Clone, Debug)]
+struct SealFile {
+    label: String,
+    path: std::path::PathBuf,
+    stat: SealStat,
+}
+
+#[derive(Clone, Debug)]
+struct SealTree {
+    label: String,
+    all_files: bool,
+    root: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct SealData {
+    settled: u32,
+    key: String,
+    scalars: Vec<(String, String)>,
+    files: Vec<SealFile>,
+    trees: Vec<SealTree>,
+    absent: Vec<std::path::PathBuf>,
+    pack_digest: Option<String>,
+    pack_path: Option<std::path::PathBuf>,
+    runtime_sha: String,
+    runtime_abi: u32,
+}
+
+fn seal_value_clean(value: &str) -> bool {
+    !value.chars().any(|c| c == '\t' || c == '\n' || c == '\r')
+}
+
+fn seal_serialize(data: &SealData) -> Option<String> {
+    if !seal_value_clean(&data.key) {
+        return None;
+    }
+    let mut text = String::from("rnx-noop-seal v1\n");
+    text.push_str(&format!("settled={}\n", data.settled));
+    text.push_str(&format!("key={}\n", data.key));
+    text.push_str(&format!(
+        "pack_digest={}\n",
+        data.pack_digest.as_deref().unwrap_or("-")
+    ));
+    text.push_str(&format!(
+        "pack_path={}\n",
+        data.pack_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".to_string())
+    ));
+    text.push_str(&format!("runtime={}/{}\n", data.runtime_sha, data.runtime_abi));
+    for (name, value) in &data.scalars {
+        if !seal_value_clean(name) || !seal_value_clean(value) {
+            return None;
+        }
+        text.push_str(&format!("scalar.{name}={value}\n"));
+    }
+    for tree in &data.trees {
+        let root = tree.root.display().to_string();
+        if !seal_value_clean(&tree.label) || !seal_value_clean(&root) {
+            return None;
+        }
+        text.push_str(&format!(
+            "tree.{}\t{}\t{}\n",
+            tree.label,
+            if tree.all_files { "all" } else { "rnx" },
+            root
+        ));
+    }
+    for path in &data.absent {
+        let text_path = path.display().to_string();
+        if !seal_value_clean(&text_path) {
+            return None;
+        }
+        text.push_str(&format!("absent={text_path}\n"));
+    }
+    for file in &data.files {
+        let path = file.path.display().to_string();
+        if !seal_value_clean(&file.label) || !seal_value_clean(&path) {
+            return None;
+        }
+        text.push_str(&format!(
+            "f\t{}\t{}\t{}\n",
+            file.label,
+            path,
+            seal_stat_csv(&file.stat)
+        ));
+    }
+    Some(text)
+}
+
+fn seal_parse_stat(text: &str) -> Option<SealStat> {
+    let mut parts = text.split(',');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn read_seal(path: &std::path::Path) -> Option<SealData> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "rnx-noop-seal v1" {
+        return None;
+    }
+    let mut data = SealData {
+        settled: 0,
+        key: String::new(),
+        scalars: Vec::new(),
+        files: Vec::new(),
+        trees: Vec::new(),
+        absent: Vec::new(),
+        pack_digest: None,
+        pack_path: None,
+        runtime_sha: String::new(),
+        runtime_abi: 0,
+    };
+    let mut seen_settled = false;
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("settled=") {
+            data.settled = rest.parse().ok()?;
+            seen_settled = true;
+        } else if let Some(rest) = line.strip_prefix("key=") {
+            data.key = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix("pack_digest=") {
+            data.pack_digest = (rest != "-").then(|| rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("pack_path=") {
+            data.pack_path = (rest != "-").then(|| std::path::PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("runtime=") {
+            let (sha, abi) = rest.split_once('/')?;
+            data.runtime_sha = sha.to_string();
+            data.runtime_abi = abi.parse().ok()?;
+        } else if let Some(rest) = line.strip_prefix("scalar.") {
+            let (name, value) = rest.split_once('=')?;
+            data.scalars.push((name.to_string(), value.to_string()));
+        } else if let Some(rest) = line.strip_prefix("tree.") {
+            let mut fields = rest.split('\t');
+            let label = fields.next()?.to_string();
+            let kind = fields.next()?;
+            let root = fields.next()?;
+            data.trees.push(SealTree {
+                label,
+                all_files: kind == "all",
+                root: std::path::PathBuf::from(root),
+            });
+        } else if let Some(rest) = line.strip_prefix("absent=") {
+            data.absent.push(std::path::PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("f\t") {
+            let mut fields = rest.split('\t');
+            let label = fields.next()?.to_string();
+            let path = std::path::PathBuf::from(fields.next()?);
+            let stat = seal_parse_stat(fields.next()?)?;
+            data.files.push(SealFile { label, path, stat });
+        } else {
+            return None;
+        }
+    }
+    seen_settled.then_some(data)
+}
+
+fn write_seal(path: &std::path::Path, data: &SealData) -> bool {
+    let Some(text) = seal_serialize(data) else {
+        return false;
+    };
+    let tmp = path.with_extension(format!(
+        "noop-seal.tmp-{}",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, text).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, path).is_ok()
+}
+
+fn bump_seal(out_path: &std::path::Path) -> bool {
+    let path = seal_path_for(out_path);
+    let Some(mut data) = read_seal(&path) else {
+        return false;
+    };
+    data.settled = data.settled.saturating_add(1).min(2);
+    write_seal(&path, &data)
+}
+
+const SEAL_TREE_CAP: usize = 100_000;
+
+fn seal_walk(dir: &std::path::Path, all_files: bool, out: &mut Vec<std::path::PathBuf>) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return out.len() <= SEAL_TREE_CAP,
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() > SEAL_TREE_CAP {
+            return false;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            let skip = path
+                .file_name()
+                .is_some_and(|n| n == "target" || n == ".git" || n == ".rnx-cache");
+            if !skip && !seal_walk(&path, all_files, out) {
+                return false;
+            }
+        } else if meta.file_type().is_file()
+            && (all_files || path.extension().is_some_and(|e| e == "rnx"))
+        {
+            out.push(path);
+        }
+    }
+    true
+}
+
+fn seal_scalars_now(
+    release: bool,
+    opt_level: u8,
+    debug: bool,
+    jobs: usize,
+    memory_cap: u64,
+    prefer: frontend::native::NativePrefer,
+    entry: &str,
+    target_arg: Option<&str>,
+    bench_harness: Option<&str>,
+    cpu_versions: &str,
+    effective: &str,
+    config_fingerprint: &str,
+) -> Option<Vec<(String, String)>> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_stat = seal_stat_of(&exe)?;
+    let sysroot_root = sysroot::Sysroot::discover(None)
+        .root()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let vendor_env = std::env::var("RNX_VENDOR_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    Some(vec![
+        ("version".to_string(), env!("CARGO_PKG_VERSION").to_string()),
+        (
+            "exe".to_string(),
+            format!("{}|{}", exe.display(), seal_stat_csv(&exe_stat)),
+        ),
+        ("release".to_string(), release.to_string()),
+        ("opt".to_string(), opt_level.to_string()),
+        ("debug".to_string(), debug.to_string()),
+        ("jobs".to_string(), jobs.to_string()),
+        ("memcap".to_string(), memory_cap.to_string()),
+        ("prefer".to_string(), format!("{prefer:?}")),
+        ("entry".to_string(), entry.to_string()),
+        (
+            "target_arg".to_string(),
+            target_arg.unwrap_or("-").to_string(),
+        ),
+        (
+            "bench".to_string(),
+            bench_harness.unwrap_or("-").to_string(),
+        ),
+        ("cpu_versions".to_string(), cpu_versions.to_string()),
+        ("effective".to_string(), effective.to_string()),
+        ("host".to_string(), linker::host_triple().0),
+        ("llvm".to_string(), llvm::LLVM_VERSION.to_string()),
+        (
+            "config_fp".to_string(),
+            frontend::cache::fingerprint_hex(&[config_fingerprint.as_bytes()]),
+        ),
+        (
+            "stdlib".to_string(),
+            {
+                let pin_bytes = std::fs::read(frontend::stdlib_seed::std_pin_path())
+                    .unwrap_or_default();
+                let index_path =
+                    frontend::fetch::store_root().join("registry.index.json");
+                let index_stamp = seal_stat_of(&index_path)
+                    .map(|s| seal_stat_csv(&s))
+                    .unwrap_or_else(|| "absent".to_string());
+                format!(
+                    "{}|{}",
+                    frontend::cache::fingerprint_hex(&[&pin_bytes]),
+                    index_stamp
+                )
+            },
+        ),
+        ("vendor_env".to_string(), vendor_env),
+        ("sysroot_root".to_string(), sysroot_root),
+    ])
+}
+
+struct SealCollect {
+    files: Vec<SealFile>,
+    trees: Vec<SealTree>,
+    absent: Vec<std::path::PathBuf>,
+}
+
+fn seal_push_file(
+    collect: &mut SealCollect,
+    label: &str,
+    path: &std::path::Path,
+) -> bool {
+    let Some(stat) = seal_stat_of(path) else {
+        return false;
+    };
+    if !collect
+        .files
+        .iter()
+        .any(|f| f.label == label && f.path == path)
+    {
+        collect.files.push(SealFile {
+            label: label.to_string(),
+            path: path.to_path_buf(),
+            stat,
+        });
+    }
+    true
+}
+
+fn seal_push_tree(
+    collect: &mut SealCollect,
+    label: &str,
+    all_files: bool,
+    root: &std::path::Path,
+) -> bool {
+    let mut found = Vec::new();
+    if !seal_walk(root, all_files, &mut found) {
+        return false;
+    }
+    collect.trees.push(SealTree {
+        label: label.to_string(),
+        all_files,
+        root: root.to_path_buf(),
+    });
+    for path in &found {
+        if !seal_push_file(collect, label, path) {
+            return false;
+        }
+    }
+    true
+}
+
+fn seal_push_or_absent(
+    collect: &mut SealCollect,
+    label: &str,
+    path: &std::path::Path,
+) -> bool {
+    if std::fs::symlink_metadata(path).is_ok() {
+        seal_push_file(collect, label, path)
+    } else {
+        collect.absent.push(path.to_path_buf());
+        true
+    }
+}
+
+fn collect_seal_inputs(
+    root: &std::path::Path,
+    input: &str,
+    bundled: &[std::path::PathBuf],
+    pack_path: Option<&std::path::Path>,
+    sysroot_root: Option<&std::path::Path>,
+    artifact: &std::path::Path,
+) -> Option<SealCollect> {
+    let mut collect = SealCollect {
+        files: Vec::new(),
+        trees: Vec::new(),
+        absent: Vec::new(),
+    };
+    if !seal_push_file(&mut collect, "input", std::path::Path::new(input)) {
+        return None;
+    }
+    if !seal_push_or_absent(
+        &mut collect,
+        "manifest",
+        &root.join(frontend::project::MANIFEST_FILE),
+    ) {
+        return None;
+    }
+    if !seal_push_or_absent(&mut collect, "deplock", &root.join("Project.deplock")) {
+        return None;
+    }
+    if !seal_push_tree(&mut collect, "root", false, root) {
+        return None;
+    }
+    let manifest = frontend::project::load_manifest(root)
+        .ok()
+        .flatten()
+        .and_then(|m| m.project);
+    if let Some(cfg) = &manifest {
+        for (name, target) in &cfg.entries.bins {
+            if !seal_value_clean(name)
+                || !seal_push_file(&mut collect, "entry", &root.join(target))
+            {
+                return None;
+            }
+        }
+        for extra in cfg
+            .entries
+            .lib
+            .as_deref()
+            .into_iter()
+            .chain(cfg.entries.cabi.as_deref())
+        {
+            if !seal_push_file(&mut collect, "entry", &root.join(extra)) {
+                return None;
+            }
+        }
+        for (name, spec) in &cfg.dependencies {
+            if !seal_value_clean(name) {
+                return None;
+            }
+            let path = match spec {
+                frontend::project::DependencySpec::Path { path, .. } => Some(path.clone()),
+                frontend::project::DependencySpec::Alias { .. } => {
+                    let scope = frontend::project::find_workspace_root(root)
+                        .unwrap_or_else(|| root.to_path_buf());
+                    match frontend::modules::resolve_alias_spec(
+                        &scope,
+                        cfg,
+                        name,
+                        &mut Vec::new(),
+                    ) {
+                        Ok((_, frontend::project::DependencySpec::Path { path, .. })) => {
+                            Some(path)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(path) = path {
+                let dep_root = root.join(&path);
+                let label = format!("dep:{name}");
+                if !seal_push_or_absent(
+                    &mut collect,
+                    &format!("dep-manifest:{name}"),
+                    &dep_root.join(frontend::project::MANIFEST_FILE),
+                ) || !seal_push_tree(&mut collect, &label, false, &dep_root)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    for path in bundled {
+        if !seal_push_file(&mut collect, "bundled", path) {
+            return None;
+        }
+    }
+    if let Ok(vendor) = std::env::var("RNX_VENDOR_DIR")
+        && !vendor.is_empty()
+        && !seal_push_tree(
+            &mut collect,
+            "vendor",
+            false,
+            std::path::Path::new(&vendor),
+        )
+    {
+        return None;
+    }
+    if let Some(pack) = pack_path
+        && !seal_push_tree(&mut collect, "pack", true, pack)
+    {
+        return None;
+    }
+    if let Some(sysroot) = sysroot_root
+        && !seal_push_tree(&mut collect, "sysroot", true, sysroot)
+    {
+        return None;
+    }
+    for (index, dir) in frontend::cache::stdlib_source_dirs().iter().enumerate() {
+        if !seal_push_tree(&mut collect, &format!("stdlib:{index}"), true, dir) {
+            return None;
+        }
+    }
+    if !seal_push_file(&mut collect, "artifact", artifact) {
+        return None;
+    }
+    collect.files.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
+    Some(collect)
+}
+
+fn seal_effective_target(
+    root: &std::path::Path,
+    target_arg: Option<&str>,
+) -> Option<sysroot::target::Target> {
+    let loaded = match target_arg {
+        Some(triple) => {
+            frontend::project::load_manifest_for_triple(root, Some(triple))
+                .or_else(|_| frontend::project::load_manifest(root))
+        }
+        None => frontend::project::load_manifest(root),
+    }
+    .ok()?;
+    let project_targets = match &loaded {
+        Some(m) => m
+            .project
+            .as_ref()
+            .map(|cfg| cfg.targets.clone())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    sysroot::target::select_target(target_arg, &project_targets).ok()
+}
+
+struct SealCheck {
+    settled: u32,
+    hit: bool,
+    reason: String,
+}
+
+fn seal_check(
+    out_path: &std::path::Path,
+    scalars_now: &[(String, String)],
+) -> SealCheck {
+    let miss = |settled: u32, reason: String| SealCheck {
+        settled,
+        hit: false,
+        reason,
+    };
+    let path = seal_path_for(out_path);
+    let Some(data) = read_seal(&path) else {
+        return miss(0, "no readable seal".to_string());
+    };
+    let settled = data.settled;
+    let scalar = |name: &str| {
+        data.scalars
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    if data.scalars.len() != scalars_now.len() {
+        return miss(settled, "scalar set changed".to_string());
+    }
+    for (name, value) in scalars_now {
+        if scalar(name).as_deref() != Some(value.as_str()) {
+            return miss(settled, format!("scalar {name} changed"));
+        }
+    }
+    for absent in &data.absent {
+        if std::fs::symlink_metadata(absent).is_ok() {
+            return miss(settled, format!("{} appeared", absent.display()));
+        }
+    }
+    for file in &data.files {
+        match seal_stat_of(&file.path) {
+            Some(stat) if stat == file.stat => {}
+            _ => return miss(settled, format!("{} changed", file.path.display())),
+        }
+    }
+    for tree in &data.trees {
+        let mut found = Vec::new();
+        if !seal_walk(&tree.root, tree.all_files, &mut found) {
+            return miss(settled, format!("tree {} exceeds cap", tree.root.display()));
+        }
+        let mut recorded: Vec<std::path::PathBuf> = data
+            .files
+            .iter()
+            .filter(|f| f.label == tree.label)
+            .map(|f| f.path.clone())
+            .collect();
+        recorded.sort();
+        found.sort();
+        if recorded != found {
+            return miss(settled, format!("tree {} file set changed", tree.root.display()));
+        }
+    }
+    let effective = scalar("effective").unwrap_or_default();
+    let host = scalar("host").unwrap_or_default();
+    let custom_sysroot = scalar("sysroot_root").is_some_and(|v| v != "-");
+    match &data.pack_digest {
+        Some(digest) => {
+            if !custom_sysroot
+                && sysroot::store::Store::default_store()
+                    .current_digest(&effective)
+                    .as_deref()
+                    != Some(digest.as_str())
+            {
+                return miss(settled, "target pack changed".to_string());
+            }
+        }
+        None => {
+            if !custom_sysroot
+                && effective != host
+                && sysroot::store::Store::default_store()
+                    .current_digest(&effective)
+                    .is_some()
+            {
+                return miss(settled, "target pack appeared".to_string());
+            }
+        }
+    }
+    SealCheck {
+        settled,
+        hit: true,
+        reason: String::new(),
+    }
+}
+
 fn early_fresh_path(
     input: &str,
     root: &std::path::Path,
@@ -188,6 +860,7 @@ fn early_fresh_path(
     memory_cap: u64,
     prefer: frontend::native::NativePrefer,
     bench_harness: Option<&str>,
+    cpu_versions: &str,
 ) -> Option<std::path::PathBuf> {
     let loaded = match target_triple {
         Some(triple) => frontend::project::load_manifest_for_triple(root, Some(triple))
@@ -271,6 +944,7 @@ fn early_fresh_path(
         &resolved_runtime.sha256,
         runtime_abi,
         bench_harness,
+        cpu_versions,
     );
     if key != recorded_key {
         return None;
@@ -376,7 +1050,7 @@ fn env_flag_enabled(name: &str) -> bool {
     }
 }
 
-pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer) {
+pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer, cpu_versions: Option<cli::args::CpuVersionsArg>) {
             let resolved = frontend::config::resolve::current();
             let jobs = resolved.jobs().or(jobs);
             let memory_cap = resolved.memory_cap().or(memory_cap);
@@ -435,6 +1109,99 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let input = target.entry;
             let root = project_root_for(&input);
             let scope_root = target.scope_root.clone().unwrap_or_else(|| root.clone());
+            let seal_mode_now = seal_mode();
+            let seal_gate = seal_mode_now != SealMode::Off
+                && !lib
+                && !emit_obj
+                && !fix
+                && deny.is_empty()
+                && !show_notes
+                && scope_root == root
+                && !expand_macros
+                && !time_passes
+                && trace.is_none();
+            let seal_selected = seal_gate
+                .then(|| seal_effective_target(&root, target_triple.as_deref()))
+                .flatten();
+            let seal_candidate = seal_selected.as_ref().map(|selected| {
+                default_out_path(
+                    &input,
+                    &root,
+                    release,
+                    if selected.object == sysroot::target::ObjectFormat::Wasm {
+                        ".wasm"
+                    } else {
+                        ""
+                    },
+                    bench_harness.is_some(),
+                )
+            });
+            let seal_scalars = match (&seal_selected, seal_gate) {
+                (Some(selected), true)
+                    if seal_candidate.as_ref().is_some_and(|c| c.is_file()) =>
+                {
+                    seal_scalars_now(
+                    release,
+                    opt_level,
+                    debug,
+                    cli::resolve_jobs(jobs),
+                    cli::resolve_memory_cap(memory_cap),
+                    prefer,
+                    &entry,
+                    target_triple.as_deref(),
+                    bench_harness.as_deref(),
+                    cli::args::resolve_cpu_versions(cpu_versions).as_str(),
+                    &selected.triple,
+                    &resolved.fingerprint(),
+                    )
+                }
+                _ => None,
+            };
+            if seal_gate
+                && let (Some(candidate), Some(scalars)) = (&seal_candidate, &seal_scalars)
+                && candidate.is_file()
+            {
+                let check = seal_check(candidate, scalars);
+                match seal_mode_now {
+                    SealMode::Enforce if check.hit && check.settled >= 2 => {
+                        if locked {
+                            let locked_ok = match &target.scope_root {
+                                Some(locked_root) => {
+                                    cli::enforce_locked_at_with(locked_root, prefer)
+                                }
+                                None => Err(cli::missing_lock()),
+                            };
+                            if let Err(e) = locked_ok {
+                                eprintln!("{e}");
+                                std::process::exit(1);
+                            }
+                        }
+                        if verbose {
+                            eprintln!("noop-seal: hit (settled={})", check.settled);
+                        }
+                        println!("artifact: {} (fresh)", candidate.display());
+                        return;
+                    }
+                    SealMode::Shadow => {
+                        if verbose {
+                            if check.hit && check.settled >= 2 {
+                                eprintln!("noop-seal: would-skip (shadow)");
+                            } else if check.hit {
+                                eprintln!(
+                                    "noop-seal: stats match but unsettled ({}/2), verifying full key (shadow)",
+                                    check.settled
+                                );
+                            } else if check.settled >= 2 {
+                                eprintln!(
+                                    "noop-seal: disagreement: {} (shadow)",
+                                    check.reason
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             validate_project_name(&root);
             frontend::cache::register_project_root(
                 &frontend::cache::global_cache_dir(),
@@ -473,6 +1240,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     cli::resolve_memory_cap(memory_cap),
                     prefer,
                     bench_harness.as_deref(),
+                    cli::args::resolve_cpu_versions(cpu_versions).as_str(),
                 )
             {
                 if locked {
@@ -483,6 +1251,61 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     if let Err(e) = locked_ok {
                         eprintln!("{e}");
                         std::process::exit(1);
+                    }
+                }
+                if seal_mode_now != SealMode::Off {
+                    let seal_path = seal_path_for(&fresh);
+                    let seal_current = seal_path.is_file()
+                        && seal_scalars
+                            .as_ref()
+                            .is_some_and(|s| seal_check(&fresh, s).hit);
+                    if seal_current {
+                        let _ = bump_seal(&fresh);
+                    } else if let (Some(selected), Some(scalars)) =
+                        (&seal_selected, &seal_scalars)
+                    {
+                        let stamp = match fresh.file_name().map(|s| s.to_string_lossy().into_owned())
+                        {
+                            Some(stem) => fresh.with_file_name(format!("{stem}.fingerprint")),
+                            None => fresh.with_file_name(".fingerprint"),
+                        };
+                        let inputs_path = fingerprint_inputs_path(&stamp);
+                        if let Some((recorded_key, bundled)) =
+                            read_fingerprint_inputs(&inputs_path)
+                            && let Ok(resolved_pack) = super::resolve_target_pack(
+                                &root,
+                                selected,
+                                &linker::host_triple().0,
+                            )
+                            && let Ok(resolved_runtime) =
+                                super::resolve_runtime(resolved_pack.as_ref())
+                            && let Some(collect) = collect_seal_inputs(
+                                &root,
+                                &input,
+                                &bundled,
+                                resolved_pack.as_ref().map(|p| p.path.as_path()),
+                                sysroot::Sysroot::discover(None).root(),
+                                &fresh,
+                            )
+                        {
+                            let data = SealData {
+                                settled: 1,
+                                key: recorded_key,
+                                scalars: scalars.clone(),
+                                files: collect.files,
+                                trees: collect.trees,
+                                absent: collect.absent,
+                                pack_digest: resolved_pack
+                                    .as_ref()
+                                    .and_then(|p| p.digest.clone()),
+                                pack_path: resolved_pack
+                                    .as_ref()
+                                    .map(|p| p.path.clone()),
+                                runtime_sha: resolved_runtime.sha256,
+                                runtime_abi: resolved_runtime.abi,
+                            };
+                            let _ = write_seal(&seal_path, &data);
+                        }
                     }
                 }
                 println!("artifact: {} (fresh)", fresh.display());
@@ -662,7 +1485,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             }
             let cfg = cli::CompileConfig {
                 time_passes,
-                trace,
+                trace: trace.clone(),
                 perf_map: false,
                 debug,
                 jobs: cli::resolve_jobs(jobs),
@@ -670,6 +1493,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 expand_macros,
                 perf_scan: fix || show_notes || deny.denies("P202") || deny.denies("P203"),
                 bench_harness,
+                cpu_versions: cli::args::resolve_cpu_versions(cpu_versions),
             };
             if verbose {
                 eprintln!("rnx: jobs={} memory-cap={} bytes", cfg.jobs, cfg.memory_cap);
@@ -965,7 +1789,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             std::process::exit(1);
                         }
                     }
-                    let key = build_key(&input, &root, &entry, release, opt_level, compile_target, debug, cfg.jobs, cfg.memory_cap, prefer, &bundled_paths, resolved_pack.as_ref().and_then(|pack| pack.digest.as_deref()), &resolved_runtime.sha256, runtime_abi, cfg.bench_harness.as_deref());
+                    let key = build_key(&input, &root, &entry, release, opt_level, compile_target, debug, cfg.jobs, cfg.memory_cap, prefer, &bundled_paths, resolved_pack.as_ref().and_then(|pack| pack.digest.as_deref()), &resolved_runtime.sha256, runtime_abi, cfg.bench_harness.as_deref(), cfg.cpu_versions.as_str());
                     let stamp = match path.file_name().map(|s| s.to_string_lossy().into_owned()) {
                         Some(stem) => path.with_file_name(format!("{stem}.fingerprint")),
                         None => path.with_file_name(".fingerprint"),
@@ -973,6 +1797,13 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     let inputs_path = fingerprint_inputs_path(&stamp);
                     let fresh = std::fs::read_to_string(&stamp).map(|s| s.trim() == key).unwrap_or(false);
                     if fresh && path.is_file() {
+                        if seal_mode_now != SealMode::Off
+                            && seal_scalars
+                                .as_ref()
+                                .is_some_and(|s| seal_check(&path, s).hit)
+                        {
+                            let _ = bump_seal(&path);
+                        }
                         let _ = write_fingerprint_inputs(&inputs_path, &key, &bundled_paths);
                         println!("artifact: {} (fresh)", path.display());
                         super::cache::auto_gc_at_completion(
@@ -1473,6 +2304,67 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     std::process::exit(1);
                 }
             }
+            if seal_mode_now != SealMode::Off
+                && !fix
+                && deny.is_empty()
+                && !show_notes
+                && scope_root == root
+                && !expand_macros
+                && !time_passes
+                && trace.is_none()
+                && let Some(scalars) = seal_scalars_now(
+                    release,
+                    opt_level,
+                    debug,
+                    cfg.jobs,
+                    cfg.memory_cap,
+                    prefer,
+                    &entry,
+                    target_triple.as_deref(),
+                    cfg.bench_harness.as_deref(),
+                    cfg.cpu_versions.as_str(),
+                    effective,
+                    &resolved.fingerprint(),
+                )
+                && let Some(collect) = collect_seal_inputs(
+                    &root,
+                    &input,
+                    &bundled_paths,
+                    resolved_pack.as_ref().map(|p| p.path.as_path()),
+                    sysroot::Sysroot::discover(None).root(),
+                    std::path::Path::new(&out_path),
+                )
+            {
+                let stamp = match std::path::Path::new(&out_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                {
+                    Some(stem) => std::path::Path::new(&out_path)
+                        .with_file_name(format!("{stem}.fingerprint")),
+                    None => std::path::Path::new(&out_path).with_file_name(".fingerprint"),
+                };
+                let key = std::fs::read_to_string(&stamp)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let data = SealData {
+                    settled: 0,
+                    key,
+                    scalars,
+                    files: collect.files,
+                    trees: collect.trees,
+                    absent: collect.absent,
+                    pack_digest: resolved_pack
+                        .as_ref()
+                        .and_then(|p| p.digest.clone()),
+                    pack_path: resolved_pack.as_ref().map(|p| p.path.clone()),
+                    runtime_sha: resolved_runtime.sha256.clone(),
+                    runtime_abi: resolved_runtime.abi,
+                };
+                let seal_path = seal_path_for(std::path::Path::new(&out_path));
+                if !write_seal(&seal_path, &data) {
+                    eprintln!("warning: cannot write {}", seal_path.display());
+                }
+            }
             let total_ms = wall.elapsed().as_secs_f64() * 1000.0;
             let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
             let mut steps: Vec<cli::telemetry::BusStep> = built
@@ -1577,10 +2469,10 @@ mod tests {
         let dep_src = dep.join("src").join("lib.rnx");
         std::fs::write(&dep_src, "pub fn helper(): Int {\n    return 1;\n}\n").unwrap();
         let input = main.to_string_lossy().into_owned();
-        let key_before = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None);
-        assert_eq!(key_before, build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None));
+        let key_before = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat");
+        assert_eq!(key_before, build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat"));
         std::fs::write(&dep_src, "pub fn helper(): Int {\n    return 2;\n}\n").unwrap();
-        let key_after = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None);
+        let key_after = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat");
         assert_ne!(key_before, key_after);
     }
 
@@ -1611,6 +2503,134 @@ mod tests {
             "abc123",
             &[std::path::PathBuf::from("bad\npath.a")]
         ));
+    }
+
+    #[test]
+    fn seal_mode_parsing() {
+        assert_eq!(seal_mode_from(None), SealMode::Enforce);
+        assert_eq!(seal_mode_from(Some("off")), SealMode::Off);
+        assert_eq!(seal_mode_from(Some("0")), SealMode::Off);
+        assert_eq!(seal_mode_from(Some(" SHADOW ")), SealMode::Shadow);
+        assert_eq!(seal_mode_from(Some("enforce")), SealMode::Enforce);
+        assert_eq!(seal_mode_from(Some("1")), SealMode::Enforce);
+        assert_eq!(seal_mode_from(Some("bogus")), SealMode::Off);
+    }
+
+    #[test]
+    fn seal_round_trip_and_stat_tamper() {
+        let root = crate::scratch::dir("build-seal");
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        write_manifest(&root.path(), "app", "");
+        let main = root.path().join("src").join("main.rnx");
+        std::fs::write(&main, "fn Main(): Int {\n    return 0;\n}\n").unwrap();
+        let artifact = root.path().join("app");
+        std::fs::write(&artifact, b"elf").unwrap();
+        let input = main.to_string_lossy().into_owned();
+        let collect = collect_seal_inputs(
+            &root.path(),
+            &input,
+            &[],
+            None,
+            None,
+            &artifact,
+        )
+        .unwrap();
+        let scalars = vec![("release".to_string(), "false".to_string())];
+        let data = SealData {
+            settled: 2,
+            key: "abc123".to_string(),
+            scalars: scalars.clone(),
+            files: collect.files,
+            trees: collect.trees,
+            absent: collect.absent,
+            pack_digest: None,
+            pack_path: None,
+            runtime_sha: "sha".to_string(),
+            runtime_abi: 1,
+        };
+        let seal_path = seal_path_for(&artifact);
+        assert!(write_seal(&seal_path, &data));
+        let round_trip = read_seal(&seal_path).unwrap();
+        assert_eq!(round_trip.settled, 2);
+        assert_eq!(round_trip.key, "abc123");
+        assert_eq!(round_trip.scalars, scalars);
+        assert!(!round_trip.files.is_empty());
+        let check = seal_check(&artifact, &scalars);
+        assert!(check.hit, "{}", check.reason);
+        std::fs::write(&main, "fn Main(): Int {\n    return 1;\n}\n").unwrap();
+        let check = seal_check(&artifact, &scalars);
+        assert!(!check.hit);
+        std::fs::write(&seal_path, "garbage\n").unwrap();
+        assert!(read_seal(&seal_path).is_none());
+        let check = seal_check(&artifact, &scalars);
+        assert!(!check.hit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seal_catches_preserved_mtime_rewrite_via_ctime() {
+        let root = crate::scratch::dir("build-seal-ctime");
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        write_manifest(&root.path(), "app", "");
+        let main = root.path().join("src").join("main.rnx");
+        std::fs::write(&main, "fn Main(): Int {\n    return 0;\n}\n").unwrap();
+        let artifact = root.path().join("app");
+        std::fs::write(&artifact, b"elf").unwrap();
+        let input = main.to_string_lossy().into_owned();
+        let collect = collect_seal_inputs(&root.path(), &input, &[], None, None, &artifact).unwrap();
+        let scalars = vec![("release".to_string(), "false".to_string())];
+        let data = SealData {
+            settled: 2,
+            key: "abc123".to_string(),
+            scalars: scalars.clone(),
+            files: collect.files,
+            trees: collect.trees,
+            absent: collect.absent,
+            pack_digest: None,
+            pack_path: None,
+            runtime_sha: "sha".to_string(),
+            runtime_abi: 1,
+        };
+        let seal_path = seal_path_for(&artifact);
+        assert!(write_seal(&seal_path, &data));
+        assert!(seal_check(&artifact, &scalars).hit);
+        let recorded = seal_stat_of(&main).unwrap();
+        std::fs::write(&main, "fn Main(): Int {\n    return 9;\n}\n").unwrap();
+        let when = std::time::UNIX_EPOCH
+            + std::time::Duration::new(recorded.1, recorded.2 as u32);
+        std::fs::File::open(&main).unwrap().set_modified(when).unwrap();
+        let after = seal_stat_of(&main).unwrap();
+        assert_eq!(after.0, recorded.0);
+        assert_eq!((after.1, after.2), (recorded.1, recorded.2));
+        assert_ne!((after.3, after.4), (recorded.3, recorded.4));
+        assert!(!seal_check(&artifact, &scalars).hit);
+    }
+
+    #[test]
+    fn seal_bump_caps_at_two_and_ignores_missing() {
+        let root = crate::scratch::dir("build-seal-bump");
+        let artifact = root.path().join("app");
+        std::fs::write(&artifact, b"elf").unwrap();
+        assert!(!bump_seal(&artifact));
+        let seal_path = seal_path_for(&artifact);
+        let data = SealData {
+            settled: 0,
+            key: "k".to_string(),
+            scalars: Vec::new(),
+            files: Vec::new(),
+            trees: Vec::new(),
+            absent: Vec::new(),
+            pack_digest: None,
+            pack_path: None,
+            runtime_sha: "s".to_string(),
+            runtime_abi: 1,
+        };
+        assert!(write_seal(&seal_path, &data));
+        assert!(bump_seal(&artifact));
+        assert_eq!(read_seal(&seal_path).unwrap().settled, 1);
+        assert!(bump_seal(&artifact));
+        assert!(bump_seal(&artifact));
+        assert_eq!(read_seal(&seal_path).unwrap().settled, 2);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::value::Value;
 const DENY_SUBSTRINGS: &[&str] = &[
     "clock",
     "random",
+    "crypto_",
     "file",
     "env",
     "dns",

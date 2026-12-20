@@ -1767,7 +1767,541 @@ impl<'x> Lower<'x> {
         Ok(())
     }
 
+    // GenRefInvalidate on a class dtor is elided only when no GenRef can
+    // target an instance of the class: no GenRefOf operand is the class (or
+    // a supertype/subtype of it), no GenRef<T> type mentions it, no erased
+    // GenRef/Any/foreign/inline-asm channel could have registered it. Every
+    // imprecise case marks the class, or every class, conservatively.
+    // Scans cover only code reachable from the entry point when the module
+    // has one; a module with no Main/main entry is scanned whole.
+    fn genref_invalidate_classes(&self) -> Vec<bool> {
+        let module = &self.out;
+        let n = module.classes.len();
+        let mut marked = vec![false; n];
+        let mut all = false;
+        let hits = |name: &str| -> Vec<usize> {
+            let suffix = format!(".{name}");
+            module
+                .classes
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    &*c.name == name
+                        || c.name.ends_with(suffix.as_str())
+                        || name.ends_with(format!(".{}", c.name).as_str())
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        fn mark_related(module: &Module, marked: &mut [bool], target: usize) {
+            marked[target] = true;
+            let mut ci = target;
+            loop {
+                match module.classes.get(ci).and_then(|c| c.parent) {
+                    Some(p) => {
+                        marked[p] = true;
+                        ci = p;
+                    }
+                    None => break,
+                }
+            }
+            for (i, c) in module.classes.iter().enumerate() {
+                let mut cur = c.parent;
+                let mut guard = 0;
+                while let Some(p) = cur {
+                    guard += 1;
+                    if guard > module.classes.len() + 1 {
+                        break;
+                    }
+                    if p == target {
+                        marked[i] = true;
+                        break;
+                    }
+                    cur = module.classes.get(p).and_then(|x| x.parent);
+                }
+            }
+        }
+        let mark_name = |marked: &mut Vec<bool>, name: &str| {
+            for ci in hits(name) {
+                mark_related(module, marked, ci);
+            }
+        };
+        fn scan_ty(
+            module: &Module,
+            ty: &LirType,
+            marked: &mut Vec<bool>,
+            all: &mut bool,
+            hits: &dyn Fn(&str) -> Vec<usize>,
+            erased_marks_all: bool,
+        ) {
+            match ty {
+                LirType::GenRef(Some(name)) => {
+                    for ci in hits(name) {
+                        mark_related(module, marked, ci);
+                    }
+                }
+                LirType::GenRef(None) => {
+                    if erased_marks_all {
+                        *all = true;
+                    }
+                }
+                LirType::Array(inner) | LirType::Pointer(inner) => {
+                    scan_ty(module, inner, marked, all, hits, erased_marks_all)
+                }
+                LirType::Tuple(items) => {
+                    for t in items.iter() {
+                        scan_ty(module, t, marked, all, hits, erased_marks_all);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn scan_foreign_ty(
+            module: &Module,
+            ty: &LirType,
+            marked: &mut Vec<bool>,
+            all: &mut bool,
+            hits: &dyn Fn(&str) -> Vec<usize>,
+            enums_seen: &mut Vec<usize>,
+        ) {
+            match ty {
+                LirType::Obj(name) => {
+                    let found = hits(name);
+                    if found.is_empty() {
+                        *all = true;
+                    }
+                    for ci in found {
+                        mark_related(module, marked, ci);
+                    }
+                }
+                LirType::Any => {
+                    *all = true;
+                }
+                LirType::Enum(ei) => {
+                    if !enums_seen.contains(ei) {
+                        enums_seen.push(*ei);
+                        if let Some(en) = module.enums.get(*ei) {
+                            for v in &en.variants {
+                                for t in v.payload.iter() {
+                                    scan_foreign_ty(module, t, marked, all, hits, enums_seen);
+                                }
+                            }
+                        }
+                    }
+                }
+                LirType::Array(inner) | LirType::Pointer(inner) => {
+                    scan_foreign_ty(module, inner, marked, all, hits, enums_seen)
+                }
+                LirType::Tuple(items) => {
+                    for t in items.iter() {
+                        scan_foreign_ty(module, t, marked, all, hits, enums_seen);
+                    }
+                }
+                other => scan_ty(module, other, marked, all, hits, true),
+            }
+        }
+        fn collect_refs(
+            module: &Module,
+            ty: &LirType,
+            hits: &dyn Fn(&str) -> Vec<usize>,
+            classes: &mut BTreeSet<usize>,
+            enums: &mut BTreeSet<usize>,
+            ifaces: &mut BTreeSet<usize>,
+        ) {
+            match ty {
+                LirType::Obj(name) => {
+                    for ci in hits(name) {
+                        classes.insert(ci);
+                    }
+                    for (iname, ii) in &module.interface_index {
+                        if &**iname == &**name
+                            || iname.ends_with(format!(".{name}").as_str())
+                            || name.ends_with(format!(".{iname}").as_str())
+                        {
+                            ifaces.insert(*ii);
+                        }
+                    }
+                }
+                LirType::Enum(ei) => {
+                    enums.insert(*ei);
+                }
+                LirType::Array(inner) | LirType::Pointer(inner) => {
+                    collect_refs(module, inner, hits, classes, enums, ifaces)
+                }
+                LirType::Tuple(items) => {
+                    for t in items.iter() {
+                        collect_refs(module, t, hits, classes, enums, ifaces);
+                    }
+                }
+                LirType::GenRef(Some(name)) => {
+                    for ci in hits(name) {
+                        classes.insert(ci);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn push_class(
+            module: &Module,
+            ci: usize,
+            work: &mut Vec<usize>,
+            classes: &mut BTreeSet<usize>,
+            done: &mut BTreeSet<usize>,
+        ) {
+            let mut cur = Some(ci);
+            let mut guard = 0;
+            while let Some(c) = cur {
+                guard += 1;
+                if guard > module.classes.len() + 1 {
+                    break;
+                }
+                classes.insert(c);
+                if done.insert(c) {
+                    if let Some(class) = module.classes.get(c) {
+                        for m in class.methods.values() {
+                            work.push(m.id);
+                        }
+                        if let Some(d) = class.deinit {
+                            work.push(d);
+                        }
+                        for ii in &class.ifaces {
+                            if let Some(iface) = module.interfaces.get(*ii) {
+                                for im in &iface.methods {
+                                    let mut c2 = Some(c);
+                                    let mut g2 = 0;
+                                    while let Some(cc) = c2 {
+                                        g2 += 1;
+                                        if g2 > module.classes.len() + 1 {
+                                            break;
+                                        }
+                                        if let Some(mr) = module
+                                            .classes
+                                            .get(cc)
+                                            .and_then(|x| x.methods.get(&im.name))
+                                        {
+                                            work.push(mr.id);
+                                            break;
+                                        }
+                                        c2 = module.classes.get(cc).and_then(|x| x.parent);
+                                    }
+                                }
+                            }
+                        }
+                        let short = class.name.rsplit('.').next().unwrap_or(&class.name);
+                        for cand in [format!("{}.init", class.name), format!("{short}.init")] {
+                            if let Some(id) = module.fn_index.get(cand.as_str()) {
+                                work.push(*id);
+                            }
+                        }
+                    }
+                }
+                cur = module.classes.get(c).and_then(|x| x.parent);
+            }
+        }
+        let mut live: BTreeSet<usize> = (0..module.functions.len()).collect();
+        let mut ref_classes: BTreeSet<usize> = (0..n).collect();
+        let mut ref_enums: BTreeSet<usize> = (0..module.enums.len()).collect();
+        let mut ref_ifaces: BTreeSet<usize> = (0..module.interfaces.len()).collect();
+        let mut used_slots: BTreeSet<usize> = (0..module.statics.len()).collect();
+        let mut used_foreign: BTreeSet<(Arc<str>, Arc<str>)> = module
+            .foreign
+            .iter()
+            .map(|f| (f.lib.clone(), f.symbol.clone()))
+            .collect();
+        let mut roots: Vec<usize> = Vec::new();
+        for entry in ["Main", "main"] {
+            if let Some(id) = module.fn_id(entry) {
+                roots.push(id);
+            }
+        }
+        let restricted = !roots.is_empty();
+        if restricted {
+            for (i, f) in module.functions.iter().enumerate() {
+                if f.asm_export.is_some() {
+                    roots.push(i);
+                }
+                if f.is_pub && !f.name.contains('.') && !f.name.contains('#') {
+                    roots.push(i);
+                }
+            }
+            live.clear();
+            ref_classes.clear();
+            ref_enums.clear();
+            ref_ifaces.clear();
+            used_slots.clear();
+            used_foreign.clear();
+            let mut methods_done: BTreeSet<usize> = BTreeSet::new();
+            let mut work: Vec<usize> = roots;
+            let mut saw_value = false;
+            let mut value_done = false;
+            while !work.is_empty() || (saw_value && !value_done) {
+                if work.is_empty() && saw_value && !value_done {
+                    for (i, f) in module.functions.iter().enumerate() {
+                        if f.is_closure {
+                            work.push(i);
+                        }
+                    }
+                    value_done = true;
+                }
+                let Some(fi) = work.pop() else { continue };
+                if !live.insert(fi) {
+                    continue;
+                }
+                let Some(func) = module.functions.get(fi) else {
+                    continue;
+                };
+                for t in func
+                    .locals
+                    .iter()
+                    .chain(func.params.iter())
+                    .chain(func.sig_params.iter())
+                    .chain(std::iter::once(&func.ret))
+                {
+                    collect_refs(
+                        module,
+                        t,
+                        &hits,
+                        &mut ref_classes,
+                        &mut ref_enums,
+                        &mut ref_ifaces,
+                    );
+                }
+                for ci in ref_classes.clone() {
+                    push_class(module, ci, &mut work, &mut ref_classes, &mut methods_done);
+                }
+                for block in &func.blocks {
+                    walk_instrs(&block.instrs, &mut |ins| match ins {
+                        Instr::Call(call) => match &call.target {
+                            CallTarget::Fn(id) => work.push(*id),
+                            CallTarget::Method { method, .. } => work.push(*method),
+                            CallTarget::Dyn { method, .. } => {
+                                let suffix = format!(".{method}");
+                                for (fname, id) in &module.fn_index {
+                                    if fname.ends_with(suffix.as_str()) {
+                                        work.push(*id);
+                                    }
+                                }
+                                for class in &module.classes {
+                                    if let Some(mr) = class.methods.get(method.as_ref()) {
+                                        work.push(mr.id);
+                                    }
+                                }
+                            }
+                            CallTarget::Value(_) => saw_value = true,
+                            CallTarget::Foreign { lib, symbol } => {
+                                used_foreign.insert((lib.clone(), symbol.clone()));
+                            }
+                            CallTarget::Builtin(_) => {}
+                        },
+                        Instr::ClosureNew { func, .. } => {
+                            if *func != usize::MAX {
+                                work.push(*func);
+                            }
+                        }
+                        Instr::ThreadSpawn { func, .. }
+                        | Instr::PoolSubmit { func, .. }
+                        | Instr::PoolParallelFor { func, .. } => {
+                            if *func != usize::MAX {
+                                work.push(*func);
+                            }
+                        }
+                        Instr::ObjNew { class, .. } | Instr::StackAlloc { class, .. } => {
+                            if *class < module.classes.len() {
+                                push_class(
+                                    module,
+                                    *class,
+                                    &mut work,
+                                    &mut ref_classes,
+                                    &mut methods_done,
+                                );
+                            }
+                        }
+                        Instr::EnumNew { enu, .. } => {
+                            ref_enums.insert(*enu);
+                        }
+                        Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } => {
+                            used_slots.insert(*slot);
+                        }
+                        Instr::Cast { dst, .. } => {
+                            if let Some(t) = func.locals.get(*dst as usize) {
+                                collect_refs(
+                                    module,
+                                    t,
+                                    &hits,
+                                    &mut ref_classes,
+                                    &mut ref_enums,
+                                    &mut ref_ifaces,
+                                );
+                            }
+                        }
+                        Instr::InlineAsm(data) => {
+                            for op in &data.operands {
+                                if let AsmOperand::Sym { name } = op {
+                                    if let Some(id) = module.fn_index.get(name.as_ref()) {
+                                        work.push(*id);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            }
+            loop {
+                let before_classes = ref_classes.len();
+                let before_enums = ref_enums.len();
+                let add_fields = |ci: usize,
+                                      classes: &mut BTreeSet<usize>,
+                                      enums: &mut BTreeSet<usize>,
+                                      ifaces: &mut BTreeSet<usize>| {
+                    if let Some(class) = module.classes.get(ci) {
+                        for ii in &class.ifaces {
+                            ifaces.insert(*ii);
+                        }
+                        for f in &class.fields {
+                            collect_refs(module, &f.ty, &hits, classes, enums, ifaces);
+                        }
+                    }
+                };
+                for ci in ref_classes.clone() {
+                    add_fields(ci, &mut ref_classes, &mut ref_enums, &mut ref_ifaces);
+                }
+                for ei in ref_enums.clone() {
+                    if let Some(en) = module.enums.get(ei) {
+                        for v in &en.variants {
+                            for t in v.payload.iter() {
+                                collect_refs(
+                                    module,
+                                    t,
+                                    &hits,
+                                    &mut ref_classes,
+                                    &mut ref_enums,
+                                    &mut ref_ifaces,
+                                );
+                            }
+                        }
+                    }
+                }
+                if ref_classes.len() == before_classes && ref_enums.len() == before_enums {
+                    break;
+                }
+            }
+        }
+        for (ci, c) in module.classes.iter().enumerate() {
+            if !ref_classes.contains(&ci) {
+                continue;
+            }
+            for f in &c.fields {
+                scan_ty(module, &f.ty, &mut marked, &mut all, &hits, true);
+            }
+        }
+        for (ei, e) in module.enums.iter().enumerate() {
+            if !ref_enums.contains(&ei) {
+                continue;
+            }
+            for v in &e.variants {
+                for t in v.payload.iter() {
+                    scan_ty(module, t, &mut marked, &mut all, &hits, true);
+                }
+            }
+        }
+        for (si, t) in module.statics.iter().enumerate() {
+            if !used_slots.contains(&si) {
+                continue;
+            }
+            scan_ty(module, t, &mut marked, &mut all, &hits, true);
+        }
+        for (ii, iface) in module.interfaces.iter().enumerate() {
+            if !ref_ifaces.contains(&ii) {
+                continue;
+            }
+            for m in &iface.methods {
+                for t in m.params.iter() {
+                    scan_ty(module, t, &mut marked, &mut all, &hits, true);
+                }
+                scan_ty(module, &m.ret, &mut marked, &mut all, &hits, true);
+            }
+        }
+        for f in &module.foreign {
+            if !used_foreign.contains(&(f.lib.clone(), f.symbol.clone())) {
+                continue;
+            }
+            let mut seen = Vec::new();
+            for t in f.params.iter() {
+                scan_foreign_ty(module, t, &mut marked, &mut all, &hits, &mut seen);
+            }
+            scan_foreign_ty(module, &f.ret, &mut marked, &mut all, &hits, &mut seen);
+        }
+        for (fi, func) in module.functions.iter().enumerate() {
+            if restricted && !live.contains(&fi) {
+                continue;
+            }
+            if func.naked {
+                all = true;
+            }
+            for t in func.locals.iter() {
+                scan_ty(module, t, &mut marked, &mut all, &hits, false);
+            }
+            for t in func.params.iter().chain(func.sig_params.iter()) {
+                scan_ty(module, t, &mut marked, &mut all, &hits, true);
+            }
+            scan_ty(module, &func.ret, &mut marked, &mut all, &hits, true);
+            for block in &func.blocks {
+                walk_instrs(&block.instrs, &mut |ins| match ins {
+                    Instr::GenRefOf { obj, .. } => match func.locals.get(*obj as usize) {
+                        Some(LirType::Obj(name)) => {
+                            let found = hits(name);
+                            if found.is_empty() {
+                                all = true;
+                            }
+                            for ci in found {
+                                mark_related(module, &mut marked, ci);
+                            }
+                        }
+                        _ => {
+                            all = true;
+                        }
+                    },
+                    Instr::GenRefGet { gref, .. } => {
+                        match func.locals.get(*gref as usize) {
+                            Some(LirType::GenRef(Some(name))) => mark_name(&mut marked, name),
+                            _ => {
+                                all = true;
+                            }
+                        }
+                    }
+                    Instr::Cast { src, .. } => {
+                        if matches!(func.locals.get(*src as usize), Some(LirType::Any)) {
+                            all = true;
+                        }
+                    }
+                    Instr::Call(call) => {
+                        if !matches!(call.target, CallTarget::Fn(_) | CallTarget::Method { .. })
+                            && call.dsts.iter().any(|d| {
+                                matches!(
+                                    func.locals.get(*d as usize),
+                                    Some(LirType::GenRef(None))
+                                )
+                            })
+                        {
+                            all = true;
+                        }
+                    }
+                    Instr::InlineAsm(_) => {
+                        all = true;
+                    }
+                    _ => {}
+                });
+            }
+        }
+        if all {
+            return vec![true; n];
+        }
+        marked
+    }
+
     fn synthesize_dtors(&mut self) {
+        let needs_invalidate = self.genref_invalidate_classes();
         let mut dtors: Vec<(usize, usize)> = Vec::new();
         for (ci, class) in self.out.classes.iter().enumerate() {
             if class.is_struct {
@@ -1808,10 +2342,12 @@ impl<'x> Lower<'x> {
                     field: *i, local: false,
                 });
             }
-            instrs.push(Instr::GenRefInvalidate {
-                span: crate::instr::UNKNOWN_SPAN,
-                obj: 0,
-            });
+            if needs_invalidate[ci] {
+                instrs.push(Instr::GenRefInvalidate {
+                    span: crate::instr::UNKNOWN_SPAN,
+                    obj: 0,
+                });
+            }
             let id = self.out.functions.len();
             self.out.functions.push(Function {
                 name: format!("__dtor_{}", class.name).into(),
@@ -2337,12 +2873,33 @@ impl<'x> Lower<'x> {
                 }
             }
         }
+        mark_direct_closure_targets(&mut self.out);
         if std::env::var_os("RNX_DEV_TRACE").is_some() {
             eprintln!("[rnx dev] lir reuse: {reused} reused, {lowered} lowered");
         }
         Ok(())
     }
 }
+
+fn mark_direct_closure_targets(module: &mut Module) {
+    let mut marked: BTreeSet<usize> = BTreeSet::new();
+    for f in &module.functions {
+        for block in &f.blocks {
+            for ins in &block.instrs {
+                if let Instr::ClosureNew { func, .. } = ins
+                    && *func != usize::MAX
+                    && *func < module.functions.len()
+                {
+                    marked.insert(*func);
+                }
+            }
+        }
+    }
+    for id in marked {
+        module.functions[id].is_closure = true;
+    }
+}
+
 fn closure_targets(f: &Function) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for block in &f.blocks {

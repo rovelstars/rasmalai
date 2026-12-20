@@ -304,6 +304,135 @@ pub fn fingerprint_hex(parts: &[&[u8]]) -> String {
     hex_encode(&hasher.finalize())
 }
 
+pub const CACHE_KEY_FORMAT: u32 = 2;
+
+pub fn scheduling_free_fingerprint(fingerprint: &str) -> String {
+    let mut out = String::with_capacity(fingerprint.len());
+    for line in fingerprint.split_inclusive('\n') {
+        if line.starts_with("jobs=") || line.starts_with("memory_cap=") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub fn output_config_fingerprint() -> String {
+    scheduling_free_fingerprint(&crate::config::resolve::current().fingerprint())
+}
+
+pub fn key_rel_path(root: &Path, path: &Path) -> String {
+    let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    if let Ok(rel) = path.strip_prefix(root) {
+        let text = slash(rel);
+        let text = text.strip_prefix("./").unwrap_or(&text).to_string();
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    if let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize())
+        && let Ok(rel) = path.strip_prefix(&root)
+    {
+        let text = slash(rel);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    if path.is_relative() {
+        let text = slash(path);
+        let text = text.strip_prefix("./").unwrap_or(&text).to_string();
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| slash(path))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneOrCopy {
+    Reflinked,
+    Copied,
+}
+
+fn cow_disabled() -> bool {
+    match std::env::var("RNX_NO_COW") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            matches!(v.as_str(), "1" | "true" | "yes" | "on")
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<CloneOrCopy> {
+    clone_or_copy_with(src, dst, !cow_disabled())
+}
+
+pub(crate) fn clone_or_copy_with(
+    src: &Path,
+    dst: &Path,
+    allow_reflink: bool,
+) -> std::io::Result<CloneOrCopy> {
+    if allow_reflink && reflink(src, dst).is_ok() {
+        preserve_permissions(src, dst);
+        return Ok(CloneOrCopy::Reflinked);
+    }
+    std::fs::copy(src, dst)?;
+    Ok(CloneOrCopy::Copied)
+}
+
+fn preserve_permissions(src: &Path, dst: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(meta) = std::fs::metadata(src) {
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(meta.mode()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let src_file = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let dst_file = opts.open(dst)?;
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(dst);
+    let src_c = std::ffi::CString::new(src.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dst_c = std::ffi::CString::new(dst.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reflink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "reflink unavailable on this platform",
+    ))
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -372,6 +501,25 @@ fn is_stdlib_digest_source(path: &Path) -> bool {
 fn is_generated_dir(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| n == "target" || n == ".git" || n == ".rnx-cache")
+}
+
+pub fn stdlib_source_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(pin) = crate::stdlib_seed::read_std_pin() {
+        for (full, version) in &pin.packages {
+            if let Some(dir) = crate::fetch::find_cached_package_dir(&pin.registry, full, version) {
+                dirs.push(dir);
+            }
+        }
+    } else {
+        let anchor = local_stdlib_anchor();
+        for name in stdlib::MODULES {
+            if let Some(dir) = resolve_local_module(name, &anchor) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
 }
 
 fn stdlib_digest_key() -> StdlibDigestKey {
@@ -577,6 +725,7 @@ pub fn toolchain_parts(
     llvm_version: &str,
 ) -> Vec<Vec<u8>> {
     vec![
+        format!("rnx-cache-key-v{CACHE_KEY_FORMAT}").into_bytes(),
         format!(
             "release={release} opt={opt_level} debug={debug} target={}",
             target_triple.unwrap_or(host_triple)
@@ -588,7 +737,7 @@ pub fn toolchain_parts(
         format!(
             "profile={} resolved={}",
             crate::config::resolve::current().profile(),
-            crate::config::resolve::current().fingerprint()
+            output_config_fingerprint()
         )
         .into_bytes(),
         stdlib_sources_digest(),
@@ -2032,6 +2181,84 @@ pub fn clean_dir(dir: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduling_free_fingerprint_drops_jobs_and_memory_cap() {
+        let fp = "profile=default\njobs=8\nmemory_cap=4294967296\nopt_level=2\n";
+        assert_eq!(
+            scheduling_free_fingerprint(fp),
+            "profile=default\nopt_level=2\n"
+        );
+        assert_eq!(scheduling_free_fingerprint("opt_level=2\n"), "opt_level=2\n");
+        assert_eq!(scheduling_free_fingerprint(""), "");
+    }
+
+    #[test]
+    fn key_rel_path_is_root_relative() {
+        let root = Path::new("/tmp/checkout-a");
+        assert_eq!(
+            key_rel_path(root, Path::new("/tmp/checkout-a/src/main.rnx")),
+            "src/main.rnx"
+        );
+        assert_eq!(
+            key_rel_path(Path::new("/tmp/checkout-b"), Path::new("/tmp/checkout-b/src/main.rnx")),
+            "src/main.rnx"
+        );
+        assert_eq!(
+            key_rel_path(root, Path::new("src/main.rnx")),
+            "src/main.rnx"
+        );
+        assert_eq!(
+            key_rel_path(root, Path::new("/elsewhere/main.rnx")),
+            "main.rnx"
+        );
+    }
+
+    #[test]
+    fn clone_or_copy_fallback_copies_bytes_and_permissions() {
+        let dir = std::env::temp_dir().join(format!("rnx-cow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        std::fs::write(&src, b"payload-bytes").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o751)).unwrap();
+        }
+        let outcome = clone_or_copy_with(&src, &dst, false).unwrap();
+        assert_eq!(outcome, CloneOrCopy::Copied);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+                0o751
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_or_copy_with_reflink_delivers_the_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("rnx-cow-reflink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        let payload = vec![b'x'; 1024 * 64];
+        std::fs::write(&src, &payload).unwrap();
+        let outcome = clone_or_copy_with(&src, &dst, true).unwrap();
+        eprintln!("clone_or_copy outcome: {outcome:?}");
+        assert!(
+            matches!(outcome, CloneOrCopy::Reflinked | CloneOrCopy::Copied),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn fingerprint_is_stable_and_length_prefixed() {

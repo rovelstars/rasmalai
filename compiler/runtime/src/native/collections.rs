@@ -4154,6 +4154,10 @@ pub unsafe extern "C" fn rnx_obj_class(ptr: *const u8) -> u64 {
     if any_box_addr(ptr as u64).is_some() {
         return 0;
     }
+    let addr = ptr as u64;
+    if addr < MIN_HEAP_ADDR || addr >> 48 != 0 {
+        return 0;
+    }
     let word = unsafe { ((ptr.add(8)) as *const u64).read_unaligned() };
     if word & (1u64 << 63) != 0 {
         return 0;
@@ -7986,6 +7990,10 @@ pub mod freestanding_floor {
             return 0;
         }
         if any_box_addr(ptr as u64).is_some() {
+            return 0;
+        }
+        let addr = ptr as u64;
+        if addr < MIN_HEAP_ADDR || addr >> 48 != 0 {
             return 0;
         }
         let word = unsafe { ((ptr.add(8)) as *const u64).read_unaligned() };

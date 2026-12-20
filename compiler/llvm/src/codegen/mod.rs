@@ -48,6 +48,35 @@ pub enum OptLevel {
     Release,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CpuVersions {
+    #[default]
+    Fat,
+    Baseline,
+}
+
+impl CpuVersions {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "fat" => Ok(Self::Fat),
+            "baseline" => Ok(Self::Baseline),
+            other => Err(format!("cpu versions must be `fat` or `baseline`, got `{other}`")),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fat => "fat",
+            Self::Baseline => "baseline",
+        }
+    }
+    pub fn from_env() -> Self {
+        match std::env::var_os("RNX_CPU_VERSIONS") {
+            Some(v) => v.to_str().and_then(|s| Self::parse(s).ok()).unwrap_or(Self::Fat),
+            None => Self::Fat,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DebugInfo {
     pub file: String,
@@ -461,6 +490,30 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_crypto_random_u64",
                 runtime::native::rnx_crypto_random_u64 as *const () as usize,
+            ),
+            (
+                "rnx_crypto_aes_gcm_encrypt",
+                runtime::native::rnx_crypto_aes_gcm_encrypt as *const () as usize,
+            ),
+            (
+                "rnx_crypto_aes_gcm_decrypt",
+                runtime::native::rnx_crypto_aes_gcm_decrypt as *const () as usize,
+            ),
+            (
+                "rnx_crypto_ed25519_generate",
+                runtime::native::rnx_crypto_ed25519_generate as *const () as usize,
+            ),
+            (
+                "rnx_crypto_ed25519_public",
+                runtime::native::rnx_crypto_ed25519_public as *const () as usize,
+            ),
+            (
+                "rnx_crypto_ed25519_sign",
+                runtime::native::rnx_crypto_ed25519_sign as *const () as usize,
+            ),
+            (
+                "rnx_crypto_ed25519_verify",
+                runtime::native::rnx_crypto_ed25519_verify as *const () as usize,
             ),
             (
                 "rnx_prng_seed",
@@ -931,6 +984,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_test_check as *const () as usize,
             ),
             (
+                "rnx_test_event",
+                runtime::native::rnx_test_event as *const () as usize,
+            ),
+            (
                 "rnx_env_args_count",
                 runtime::native::rnx_env_args_count as *const () as usize,
             ),
@@ -1171,8 +1228,12 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_os_uptime as *const () as usize,
             ),
             (
-                "rnx_cpu_tier",
-                runtime::native::rnx_cpu_tier as *const () as usize,
+                "rnx_cpu_features",
+                runtime::native::rnx_cpu_features as *const () as usize,
+            ),
+            (
+                "rnx_cpu_has",
+                runtime::native::rnx_cpu_has as *const () as usize,
             ),
             (
                 "__rnx_hw_register",
@@ -2153,6 +2214,7 @@ const RT_READWRITE_NOFREE: &[&str] = &[
     "rnx_defer_pop",
     "rnx_error_take",
     "rnx_test_check",
+    "rnx_test_event",
     "rnx_debug_live_count",
     "rnx_fs_mmap_addr",
     "rnx_fs_mmap_len",
@@ -2191,7 +2253,8 @@ const RT_READWRITE_FREEING: &[&str] = &[
     "rnx_error_location",
     "rnx_error_backtrace",
     "rnx_type_name",
-    "rnx_cpu_tier",
+    "rnx_cpu_features",
+    "rnx_cpu_has",
 ];
 
 fn mark_pure_runtime_fns(context: &Context, module: &LlModule) {
@@ -2621,10 +2684,21 @@ pub fn emit_bitcode(
     opt: OptLevel,
     target: Option<&str>,
 ) -> Result<Vec<u8>, Diagnostic> {
+    emit_bitcode_versions(lir, name, entry, opt, target, CpuVersions::Fat)
+}
+
+pub fn emit_bitcode_versions(
+    lir: &Module,
+    name: &str,
+    entry: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    versions: CpuVersions,
+) -> Result<Vec<u8>, Diagnostic> {
     check_build(lir, entry)?;
     let context = Context::create();
     let release = opt == OptLevel::Release;
-    let version = version_target_for(target, release);
+    let version = version_target_for_versions(target, release, versions);
     let (module, funcs) =
         build_module(&context, lir, name, release, None, version.as_deref(), None)?;
     rename_entry_for_glue(&funcs, entry);
@@ -2653,10 +2727,22 @@ pub fn emit_object_with_debug(
     target: Option<&str>,
     debug: Option<&DebugInfo>,
 ) -> Result<Vec<u8>, Diagnostic> {
+    emit_object_with_debug_versions(lir, name, entry, opt, target, debug, CpuVersions::Fat)
+}
+
+pub fn emit_object_with_debug_versions(
+    lir: &Module,
+    name: &str,
+    entry: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    debug: Option<&DebugInfo>,
+    versions: CpuVersions,
+) -> Result<Vec<u8>, Diagnostic> {
     check_build(lir, entry)?;
     let context = Context::create();
     let release = opt == OptLevel::Release;
-    let version = version_target_for(target, release);
+    let version = version_target_for_versions(target, release, versions);
     let (module, funcs) =
         build_module(&context, lir, name, release, debug, version.as_deref(), None)?;
     rename_entry_for_glue(&funcs, entry);
@@ -3183,6 +3269,7 @@ fn emit_unit(
     opt: OptLevel,
     target: Option<&str>,
     debug: Option<&DebugInfo>,
+    versions: CpuVersions,
     define: &BTreeSet<usize>,
     with_glue: bool,
     used_foreign: &BTreeSet<(Arc<str>, Arc<str>)>,
@@ -3190,7 +3277,7 @@ fn emit_unit(
     let context = acquire_context();
     let result = (|| {
         let release = opt == OptLevel::Release;
-        let version = version_target_for(target, release);
+        let version = version_target_for_versions(target, release, versions);
         let (module, funcs) = build_module_subset(
             &context,
             lir,
@@ -3227,10 +3314,23 @@ pub fn emit_objects(
     debug: Option<&DebugInfo>,
     units: usize,
 ) -> Result<Vec<Vec<u8>>, Diagnostic> {
+    emit_objects_versions(lir, name, entry, opt, target, debug, units, CpuVersions::Fat)
+}
+
+pub fn emit_objects_versions(
+    lir: &Module,
+    name: &str,
+    entry: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    debug: Option<&DebugInfo>,
+    units: usize,
+    versions: CpuVersions,
+) -> Result<Vec<Vec<u8>>, Diagnostic> {
     let plan = plan_cgus(lir, units, opt);
     if plan.units.len() <= 1 {
-        return Ok(vec![emit_object_with_debug(
-            lir, name, entry, opt, target, debug,
+        return Ok(vec![emit_object_with_debug_versions(
+            lir, name, entry, opt, target, debug, versions,
         )?]);
     }
     check_build(lir, entry)?;
@@ -3247,6 +3347,7 @@ pub fn emit_objects(
             opt,
             target,
             debug,
+            versions,
             &define,
             unit == 0,
             used_foreign,
@@ -3284,12 +3385,30 @@ pub fn unit_hash(
     glue: bool,
     module_name: &str,
 ) -> String {
+    unit_hash_versions(lir, define, entry, opt, target, debug, glue, module_name, CpuVersions::Fat)
+}
+
+pub fn unit_hash_versions(
+    lir: &Module,
+    define: Option<&BTreeSet<usize>>,
+    entry: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    debug: Option<&DebugInfo>,
+    glue: bool,
+    module_name: &str,
+    versions: CpuVersions,
+) -> String {
     let mut parts: Vec<Vec<u8>> = Vec::new();
-    parts.push(b"rnx-unit-v4".to_vec());
+    parts.push(b"rnx-unit-v5".to_vec());
     parts.push(module_name.as_bytes().to_vec());
     parts.push(vec![match opt {
         OptLevel::Dev => 0,
         OptLevel::Release => 1,
+    }]);
+    parts.push(vec![match versions {
+        CpuVersions::Fat => 1,
+        CpuVersions::Baseline => 0,
     }]);
     parts.push(target.unwrap_or("host").as_bytes().to_vec());
     parts.push(entry.as_bytes().to_vec());
@@ -3351,12 +3470,13 @@ fn unit_cache_key(
     debug: Option<&DebugInfo>,
     glue: bool,
     name: &str,
+    versions: CpuVersions,
 ) -> String {
     cache_key(
         profile_str(opt),
         cache.module_hash,
         cache.toolchain_hash,
-        &unit_hash(lir, define, entry, opt, target, debug, glue, name),
+        &unit_hash_versions(lir, define, entry, opt, target, debug, glue, name, versions),
     )
 }
 
@@ -3369,11 +3489,24 @@ pub fn emit_object_cached(
     debug: Option<&DebugInfo>,
     cache: &ObjectCache,
 ) -> Result<Vec<u8>, Diagnostic> {
-    let key = unit_cache_key(cache, lir, None, entry, opt, target, debug, true, name);
+    emit_object_cached_versions(lir, name, entry, opt, target, debug, cache, CpuVersions::Fat)
+}
+
+pub fn emit_object_cached_versions(
+    lir: &Module,
+    name: &str,
+    entry: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    debug: Option<&DebugInfo>,
+    cache: &ObjectCache,
+    versions: CpuVersions,
+) -> Result<Vec<u8>, Diagnostic> {
+    let key = unit_cache_key(cache, lir, None, entry, opt, target, debug, true, name, versions);
     if let Some(bytes) = (cache.lookup)(&key) {
         return Ok(bytes);
     }
-    let bytes = emit_object_with_debug(lir, name, entry, opt, target, debug)?;
+    let bytes = emit_object_with_debug_versions(lir, name, entry, opt, target, debug, versions)?;
     (cache.store)(&key, &bytes);
     Ok(bytes)
 }
@@ -3388,13 +3521,27 @@ pub fn emit_objects_cached(
     units: usize,
     cache: Option<&ObjectCache>,
 ) -> Result<Vec<Vec<u8>>, Diagnostic> {
+    emit_objects_cached_versions(lir, name, entry, opt, target, debug, units, cache, CpuVersions::Fat)
+}
+
+pub fn emit_objects_cached_versions(
+    lir: &Module,
+    name: &str,
+    entry: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    debug: Option<&DebugInfo>,
+    units: usize,
+    cache: Option<&ObjectCache>,
+    versions: CpuVersions,
+) -> Result<Vec<Vec<u8>>, Diagnostic> {
     let Some(cache) = cache else {
-        return emit_objects(lir, name, entry, opt, target, debug, units);
+        return emit_objects_versions(lir, name, entry, opt, target, debug, units, versions);
     };
     let plan = plan_cgus(lir, units, opt);
     if plan.units.len() <= 1 {
-        return Ok(vec![emit_object_cached(
-            lir, name, entry, opt, target, debug, cache,
+        return Ok(vec![emit_object_cached_versions(
+            lir, name, entry, opt, target, debug, cache, versions,
         )?]);
     }
     check_build(lir, entry)?;
@@ -3412,6 +3559,7 @@ pub fn emit_objects_cached(
             debug,
             unit == 0,
             name,
+            versions,
         ));
     }
     let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(count);
@@ -3432,6 +3580,7 @@ pub fn emit_objects_cached(
             opt,
             target,
             debug,
+            versions,
             &define,
             unit == 0,
             used_foreign,
@@ -3458,11 +3607,19 @@ pub fn host_triple_str() -> &'static str {
 }
 
 pub fn version_target_for(target: Option<&str>, release: bool) -> Option<String> {
-    if !release {
+    version_target_for_versions(target, release, CpuVersions::Fat)
+}
+
+pub fn version_target_for_versions(
+    target: Option<&str>,
+    release: bool,
+    versions: CpuVersions,
+) -> Option<String> {
+    if !release || versions == CpuVersions::Baseline {
         return None;
     }
     let t = target.unwrap_or_else(|| host_triple_str());
-    t.starts_with("x86_64").then(|| t.to_string())
+    version::triple_versions(t).then(|| t.to_string())
 }
 
 static LLVM_TARGETS: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -3592,6 +3749,8 @@ fn finish_object(
         module
             .run_passes("default<O3>", &machine, PassBuilderOptions::create())
             .map_err(|e| Diagnostic::new(Code::E108, format!("llvm O3 passes: {e}")))?;
+        let bundles = version::bundles_for_triple(triple.unwrap_or_else(|| host_triple_str()));
+        version::dedupe_clones(module, bundles);
         module.verify().map_err(|e| {
             Diagnostic::new(
                 Code::E108,
@@ -3622,6 +3781,18 @@ pub fn emit_library_with_debug(
     debug: Option<&DebugInfo>,
     lib_prefix: &str,
 ) -> Result<Vec<u8>, Diagnostic> {
+    emit_library_with_debug_versions(lir, name, opt, target, debug, lib_prefix, CpuVersions::Fat)
+}
+
+pub fn emit_library_with_debug_versions(
+    lir: &Module,
+    name: &str,
+    opt: OptLevel,
+    target: Option<&str>,
+    debug: Option<&DebugInfo>,
+    lib_prefix: &str,
+    versions: CpuVersions,
+) -> Result<Vec<u8>, Diagnostic> {
     runtime::native::rnx_set_closure_epoch(0);
     for f in &lir.functions {
         check_supported(lir, f)?;
@@ -3634,7 +3805,7 @@ pub fn emit_library_with_debug(
     }
     let release = opt == OptLevel::Release;
     let context = Context::create();
-    let version = version_target_for(target, release);
+    let version = version_target_for_versions(target, release, versions);
     let (module, funcs) =
         build_module(&context, lir, name, release, debug, version.as_deref(), None)?;
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();

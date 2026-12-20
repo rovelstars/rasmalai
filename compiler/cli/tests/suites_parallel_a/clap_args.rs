@@ -221,7 +221,8 @@ fn piped_test_output_stays_line_based() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn tty_test_output_redraws_a_live_block() {    if std::process::Command::new("script")
+fn tty_test_output_is_colored() {
+    if std::process::Command::new("script")
         .arg("--version")
         .output()
         .is_err()
@@ -262,10 +263,6 @@ fn tty_test_output_redraws_a_live_block() {    if std::process::Command::new("sc
         "{text}"
     );
     assert!(text.contains("\x1b["), "no color on a TTY: {text:?}");
-    assert!(
-        text.contains("\x1b[J") || text.contains("\x1b[2K"),
-        "no live block redraw: {text:?}"
-    );
 }
 
 #[test]

@@ -14,6 +14,7 @@ pub const RUNTIME_MODULES: &[&str] = &[
     "alloc",
     "bytes",
     "core",
+    "crypto",
     "dev",
     "env",
     "fs",
@@ -52,6 +53,53 @@ pub fn lookup(name: &str) -> Option<&'static RuntimeDecl> {
 
 pub fn is_runtime_symbol(name: &str) -> bool {
     lookup(name).is_some()
+}
+
+// CPU.has feature names in runtime bit-index order. Indices are
+// append-only and must match the FEAT_* constants in
+// compiler/runtime/src/native/common.rs exactly: the LIR intrinsic
+// passes this index to __rnx_cpu_has, so a mismatch silently queries
+// the wrong feature.
+pub const CPU_FEATURES: &[(&str, i64)] = &[
+    ("sse", 0),
+    ("sse2", 1),
+    ("sse3", 2),
+    ("ssse3", 3),
+    ("sse4.1", 4),
+    ("sse4.2", 5),
+    ("popcnt", 6),
+    ("cmpxchg16b", 7),
+    ("sahf", 8),
+    ("avx", 9),
+    ("avx-os", 10),
+    ("xsave-os", 11),
+    ("fma", 12),
+    ("f16c", 13),
+    ("movbe", 14),
+    ("lzcnt", 15),
+    ("bmi1", 16),
+    ("bmi2", 17),
+    ("avx2", 18),
+    ("avx512f", 19),
+    ("avx512dq", 20),
+    ("avx512cd", 21),
+    ("avx512bw", 22),
+    ("avx512vl", 23),
+    ("avx512-os", 24),
+    ("aes", 25),
+    ("sha", 26),
+    ("tsc", 27),
+    ("neon", 28),
+    ("sve", 29),
+    ("sve2", 30),
+    ("fp", 31),
+    ("crc", 32),
+    ("lse", 33),
+    ("sme", 34),
+];
+
+pub fn cpu_feature_index(name: &str) -> Option<i64> {
+    CPU_FEATURES.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)
 }
 
 fn manifest_ty(name: &str) -> Type {
@@ -211,8 +259,15 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_cpuid", "core", &["Int", "Int", "Int"], "Int", &[]),
     d("__rnx_cr3_read", "core", &[], "Int", &[]),
     d("__rnx_cr3_write", "core", &["Int"], "Void", &[]),
+    d("__rnx_crypto_aes_gcm_decrypt", "crypto", &["Int", "Int", "Int", "Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_crypto_aes_gcm_encrypt", "crypto", &["Int", "Int", "Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_crypto_ed25519_generate", "crypto", &[], "Int", &[]),
+    d("__rnx_crypto_ed25519_public", "crypto", &["Int"], "Int", &[]),
+    d("__rnx_crypto_ed25519_sign", "crypto", &["Int", "Int"], "Int", &[]),
+    d("__rnx_crypto_ed25519_verify", "crypto", &["Int", "Int", "Int"], "Int", &[]),
     d("__rnx_crypto_random_u64", "random", &[], "Int", &[Sink::Random]),
-    d("__rnx_cpu_tier", "core", &[], "Int", &[]),
+    d("__rnx_cpu_features", "core", &[], "Int", &[]),
+    d("__rnx_cpu_has", "core", &["Int"], "Int", &[]),
     d("__rnx_dc_cvac", "core", &["Int"], "Void", &[]),
     d("__rnx_debug_live_count", "testing", &[], "Int", &[]),
     d("__rnx_dns_lookup_error", "net", &["Int"], "String", &[]),
@@ -631,6 +686,7 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_tls_send_or_wait", "net", &["Int", "Int"], "Int", &[]),
     d("__rnx_type_name", "core", &["Int"], "String", &[]),
     d("__rnx_typeof_any", "core", &["Any"], "String", &[]),
+    d("__rnx_test_event", "testing", &["String", "String", "String", "Int", "String"], "Void", &[]),
 ];
 
 #[cfg(test)]

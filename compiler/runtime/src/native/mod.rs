@@ -75,6 +75,7 @@ pub mod fs;
 pub mod net;
 #[cfg(not(feature = "freestanding"))]
 pub mod math;
+pub mod crypto;
 #[cfg(all(not(reactor_stub), not(feature = "freestanding")))]
 pub mod regex;
 #[cfg(not(feature = "freestanding"))]
@@ -91,6 +92,7 @@ pub use io::*;
 pub use fs::*;
 pub use net::*;
 pub use math::*;
+pub use crypto::*;
 #[cfg(not(reactor_stub))]
 pub use regex::*;
 pub use export::*;

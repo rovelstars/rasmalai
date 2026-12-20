@@ -19,6 +19,34 @@ fn run_timed(src: &Path) -> (std::process::Output, String) {
     (out, stderr)
 }
 
+fn run_timed_scheduling(src: &Path, jobs: &str, memory_cap: &str) -> (std::process::Output, String) {
+    let out = Command::new(rnx())
+        .arg("run")
+        .arg("--time-passes")
+        .arg("--jobs")
+        .arg(jobs)
+        .arg("--memory-cap")
+        .arg(memory_cap)
+        .arg(src)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr.clone()).unwrap();
+    (out, stderr)
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &dest);
+        } else {
+            std::fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
 fn cache_bins(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.join(".rnx-cache").join("run-lir")];
@@ -57,6 +85,39 @@ fn warm_run_skips_frontend_and_opt() {
         "second run did not report a cache hit:\n{second_err}"
     );
     assert!(!second_err.contains("lir_cache_miss"), "{second_err}");
+}
+
+#[test]
+fn same_sources_at_a_different_path_hit_the_shared_cache() {
+    let first_dir = crate::scratch::dir("run-lir-path-a");
+    let first_src = first_dir.join("main.rnx");
+    std::fs::write(&first_src, FIB10).unwrap();
+
+    let (first, first_err) = run_timed(&first_src);
+    assert_eq!(first.status.code(), Some(55), "{first_err}");
+    assert!(first_err.contains("lir_cache_miss"), "{first_err}");
+    let bins = cache_bins(&first_dir);
+    assert!(!bins.is_empty(), "cache entry missing");
+
+    let second_dir = crate::scratch::dir("run-lir-path-b");
+    let second_src = second_dir.join("main.rnx");
+    std::fs::write(&second_src, FIB10).unwrap();
+    copy_tree(
+        &first_dir.join(".rnx-cache").join("run-lir"),
+        &second_dir.join(".rnx-cache").join("run-lir"),
+    );
+
+    let (second, second_err) = run_timed_scheduling(&second_src, "1", "64MB");
+    assert_eq!(second.status.code(), Some(55), "{second_err}");
+    assert!(
+        second_err.contains("note: lir_cache_hit = 1"),
+        "different absolute path or scheduling options missed the cache:\n{second_err}"
+    );
+
+    std::fs::write(&second_src, FIB12).unwrap();
+    let (changed, changed_err) = run_timed_scheduling(&second_src, "1", "64MB");
+    assert_eq!(changed.status.code(), Some(144), "{changed_err}");
+    assert!(!changed_err.contains("lir_cache_hit"), "{changed_err}");
 }
 
 #[test]

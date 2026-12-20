@@ -455,6 +455,7 @@ pub struct CompileConfig {
     /// Replace the entry with the generated benchmark harness, keeping only
     /// bench blocks whose display name contains this filter. Empty means all.
     pub bench_harness: Option<String>,
+    pub cpu_versions: llvm::codegen::CpuVersions,
 }
 
 impl Default for CompileConfig {
@@ -469,6 +470,7 @@ impl Default for CompileConfig {
             expand_macros: false,
             perf_scan: false,
             bench_harness: None,
+            cpu_versions: llvm::codegen::CpuVersions::from_env(),
         }
     }
 }
@@ -1204,7 +1206,7 @@ mod run_lir_cache {
     use std::sync::Arc;
 
     const MAGIC: &[u8; 8] = b"RNXLIR01";
-    const FORMAT_VERSION: u32 = 5;
+    const FORMAT_VERSION: u32 = 6;
     const MAX_ENTRIES: usize = 1 << 20;
     const MAX_BLOB: usize = 256 << 20;
     const MAX_TYPE_DEPTH: usize = 64;
@@ -1256,9 +1258,12 @@ mod run_lir_cache {
         };
         let root = frontend::project::find_project_root(&anchor).unwrap_or(anchor);
         let mut owned: Vec<Vec<u8>> = Vec::new();
-        owned.push(b"run-lir-cache-v1".to_vec());
+        owned.push(b"run-lir-cache-v2".to_vec());
         owned.push(std::fs::read(input).unwrap_or_default());
-        owned.push(path.as_bytes().to_vec());
+        owned.push(
+            frontend::cache::key_rel_path(&root, input)
+                .into_bytes(),
+        );
         owned.push(
             std::fs::read(root.join(frontend::project::MANIFEST_FILE)).unwrap_or_default(),
         );
@@ -1315,20 +1320,12 @@ mod run_lir_cache {
             }
         }
         owned.push(entry.as_bytes().to_vec());
-        owned.push(
-            format!("jobs={} memory-cap={}", cfg.jobs, cfg.memory_cap).into_bytes(),
-        );
         owned.push(format!("perf-scan={}", cfg.perf_scan).into_bytes());
         owned.push(
-            format!(
-                "resolved={}",
-                frontend::config::resolve::current().fingerprint()
-            )
-            .into_bytes(),
+            format!("resolved={}", frontend::cache::output_config_fingerprint()).into_bytes(),
         );
         if let Ok(vendor) = std::env::var("RNX_VENDOR_DIR") {
             if !vendor.is_empty() {
-                owned.push(vendor.as_bytes().to_vec());
                 owned.push(frontend::cache::hash_src_tree(Path::new(&vendor)));
             }
         }
@@ -4188,13 +4185,14 @@ pub fn build_lib_files_cfg_failure(
         if release { llvm::codegen::OptLevel::Release } else { llvm::codegen::OptLevel::Dev };
     let debug = if release { None } else { debug.as_ref() };
     profiler.start("codegen");
-    let object = llvm::codegen::emit_library_with_debug(
+    let object = llvm::codegen::emit_library_with_debug_versions(
         &lowered,
         "rnx_module",
         opt,
         target,
         debug,
         lib_prefix,
+        cfg.cpu_versions,
     )
     .map_err(|e| report::CompileFailure::new(vec![e], snapshot.clone()));
     profiler.stop();
@@ -5251,7 +5249,7 @@ fn build_files_staged_units(
     };
     prog.profiler.start("codegen");
     if emit_bitcode {
-        let bytes = llvm::codegen::emit_bitcode(&prog.lir, "rnx_module", entry, opt, target)
+        let bytes = llvm::codegen::emit_bitcode_versions(&prog.lir, "rnx_module", entry, opt, target, cfg.cpu_versions)
             .map_err(|e| report::CompileFailure::new(vec![e], None))?;
         prog.profiler.stop();
         prog.profiler.finish();
@@ -5306,7 +5304,7 @@ fn build_files_staged_units(
                 },
             };
             if single_object {
-                llvm::codegen::emit_object_cached(
+                llvm::codegen::emit_object_cached_versions(
                     &prog.lir,
                     "rnx_module",
                     entry,
@@ -5314,11 +5312,12 @@ fn build_files_staged_units(
                     target,
                     debug,
                     &cache,
+                    cfg.cpu_versions,
                 )
                 .map(|bytes| vec![bytes])
                 .map_err(|e| report::CompileFailure::new(vec![e], None))
             } else {
-                llvm::codegen::emit_objects_cached(
+                llvm::codegen::emit_objects_cached_versions(
                     &prog.lir,
                     "rnx_module",
                     entry,
@@ -5327,24 +5326,26 @@ fn build_files_staged_units(
                     debug,
                     units,
                     Some(&cache),
+                    cfg.cpu_versions,
                 )
                 .map_err(|e| report::CompileFailure::new(vec![e], None))
             }
         }
         None => {
             if single_object {
-                llvm::codegen::emit_object_with_debug(
+                llvm::codegen::emit_object_with_debug_versions(
                     &prog.lir,
                     "rnx_module",
                     entry,
                     opt,
                     target,
                     debug,
+                    cfg.cpu_versions,
                 )
                 .map(|bytes| vec![bytes])
                 .map_err(|e| report::CompileFailure::new(vec![e], None))
             } else {
-                llvm::codegen::emit_objects(
+                llvm::codegen::emit_objects_versions(
                     &prog.lir,
                     "rnx_module",
                     entry,
@@ -5352,6 +5353,7 @@ fn build_files_staged_units(
                     target,
                     debug,
                     units,
+                    cfg.cpu_versions,
                 )
                 .map_err(|e| report::CompileFailure::new(vec![e], None))
             }
@@ -5800,11 +5802,15 @@ pub enum TestOutcome {
     Runtime(String),
 }
 
+fn is_nested_package(dir: &std::path::Path) -> bool {
+    dir.join("Project.config").is_file()
+}
+
 pub fn discover_test_files(pkg_root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Diagnostic> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     for sub in ["src", "tests"] {
         let base = pkg_root.join(sub);
-        if !base.is_dir() {
+        if !base.is_dir() || is_nested_package(&base) {
             continue;
         }
         let mut stack = vec![base];
@@ -5826,7 +5832,7 @@ pub fn discover_test_files(pkg_root: &std::path::Path) -> Result<Vec<std::path::
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if path.is_dir() {
-                    if !name.starts_with('.') {
+                    if !name.starts_with('.') && !is_nested_package(&path) {
                         stack.push(path);
                     }
                 } else if name.ends_with(".rnx") {
@@ -5883,6 +5889,224 @@ pub fn test_targets(
     }
 }
 
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut retry) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            retry = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            retry += 1;
+            ti = retry;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn member_matches(
+    spec: &str,
+    cfg_name: &str,
+    root: &std::path::Path,
+) -> bool {
+    let short = match cfg_name.rfind('/') {
+        Some(i) if cfg_name.starts_with('@') => &cfg_name[i + 1..],
+        _ => cfg_name,
+    };
+    let dir_name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let scoped = format!("@std/{short}");
+    [cfg_name, short, scoped.as_str(), dir_name.as_str()]
+        .iter()
+        .any(|cand| glob_match(spec, cand))
+}
+
+pub fn test_targets_multi(
+    specs: &[String],
+) -> Result<Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)>, Diagnostic> {
+    if specs.is_empty() {
+        return test_targets(None);
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read working directory: {e}")))?;
+    let ws_root = frontend::project::find_workspace_root_strict(&cwd).ok_or_else(|| {
+        Diagnostic::new(
+            Code::E108,
+            format!("unknown workspace member `{}`", specs[0]),
+        )
+    })?;
+    let manifest = frontend::project::load_manifest(&ws_root)?.ok_or_else(no_manifest)?;
+    let ws = manifest.workspace.ok_or_else(|| {
+        Diagnostic::new(
+            Code::E108,
+            format!("unknown workspace member `{}`", specs[0]),
+        )
+    })?;
+    let members = frontend::project::resolve_workspace_members(&ws_root, &ws)?;
+    let positives: Vec<&str> = specs
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.starts_with('!'))
+        .collect();
+    let negatives: Vec<&str> = specs
+        .iter()
+        .filter_map(|s| s.strip_prefix('!'))
+        .collect();
+    for spec in &positives {
+        if !members
+            .values()
+            .any(|(root, cfg)| member_matches(spec, &cfg.name, root))
+        {
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("unknown workspace member `{spec}`"),
+            ));
+        }
+    }
+    let mut out: Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)> =
+        Vec::new();
+    for (root, cfg) in members.values() {
+        let wanted = if positives.is_empty() {
+            true
+        } else {
+            positives
+                .iter()
+                .any(|spec| member_matches(spec, &cfg.name, root))
+        };
+        let excluded = negatives
+            .iter()
+            .any(|spec| member_matches(spec, &cfg.name, root));
+        if wanted && !excluded {
+            out.push((root.clone(), cfg.clone()));
+        }
+    }
+    if out.is_empty() {
+        return Err(Diagnostic::new(
+            Code::E108,
+            "no packages selected by the given project patterns".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+pub fn test_targets_workspace(
+) -> Result<Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)>, Diagnostic> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read working directory: {e}")))?;
+    let ws_root = frontend::project::find_workspace_root_strict(&cwd).ok_or_else(|| {
+        Diagnostic::new(Code::E108, "`--workspace` needs a workspace root".to_string())
+    })?;
+    let manifest = frontend::project::load_manifest(&ws_root)?.ok_or_else(no_manifest)?;
+    let ws = manifest.workspace.ok_or_else(|| {
+        Diagnostic::new(Code::E108, "`--workspace` needs a workspace root".to_string())
+    })?;
+    let members = frontend::project::resolve_workspace_members(&ws_root, &ws)?;
+    let mut out: Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)> =
+        members.into_values().collect();
+    out.sort_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| a.0.cmp(&b.0)));
+    if out.is_empty() {
+        return Err(Diagnostic::new(
+            Code::E108,
+            "no packages selected by `--workspace`".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct ListedTest {
+    pub file: String,
+    pub name: String,
+    pub span: diagnostics::Span,
+    pub ignored: bool,
+    pub serial: bool,
+    pub reason: String,
+}
+
+pub fn list_tests(
+    pkg_root: &std::path::Path,
+    filter: Option<&str>,
+    exact: bool,
+    skip: &[String],
+) -> Result<Vec<ListedTest>, Vec<Diagnostic>> {
+    let config = frontend::project::ProjectConfig::load_from_dir(pkg_root)
+        .map_err(|e| vec![e])?
+        .ok_or_else(|| {
+            vec![Diagnostic::new(
+                Code::E108,
+                format!("{}: missing [project] section", pkg_root.display()),
+            )]
+        })?;
+    let entry = config.main_path(pkg_root);
+    let mut extra = discover_test_files(pkg_root).map_err(|e| vec![e])?;
+    if let Some(shim) = config.shims_path(pkg_root)
+        && shim.is_file()
+    {
+        extra.push(shim);
+    }
+    let keep = harness_prelude_keep();
+    let graph = frontend::modules::ModuleGraph::build_collecting_extra_parallel_with_keep(
+        &entry,
+        &extra,
+        resolve_jobs(None),
+        &keep,
+    )?;
+    let display_files: Vec<(String, String)> = graph
+        .files
+        .iter()
+        .map(|f| {
+            let display = f
+                .path
+                .strip_prefix(pkg_root)
+                .unwrap_or(&f.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (f.key.clone(), display)
+        })
+        .collect();
+    let module = graph.resolve_owned().map_err(|e| vec![e])?;
+    let mut infos =
+        frontend::harness::collect_tests_detailed(&module, filter, exact).map_err(|e| vec![e])?;
+    infos.retain(|info| !skip.iter().any(|s| info.name.contains(s.as_str())));
+    let mut out = Vec::new();
+    for info in &infos {
+        let name = &info.name;
+        let span = module
+            .decls
+            .iter()
+            .find_map(|d| match &d.node {
+                frontend::ast::Decl::Fn(f) if f.is_test && &*f.name == name.as_str() => {
+                    Some(d.span)
+                }
+                _ => None,
+            })
+            .unwrap_or(diagnostics::Span { start: 0, end: 0 });
+        let bare = name.rsplit('.').next().unwrap_or(name.as_str()).to_string();
+        out.push(ListedTest {
+            file: frontend::harness::display_for(&display_files, name),
+            name: bare,
+            span,
+            ignored: info.ignored.is_some(),
+            serial: info.serial,
+            reason: info.ignored.clone().unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
 pub fn load_test_program(
     pkg_root: &std::path::Path,
     filter: Option<&str>,
@@ -5916,6 +6140,31 @@ pub fn load_test_program_cfg_failure(
     opt_level: u8,
     cfg: &CompileConfig,
 ) -> Result<(lir::instr::Module, frontend::profiler::PassProfiler), report::CompileFailure> {
+    load_test_program_cfg_failure_skip(pkg_root, filter, exact, opt_level, cfg, &[])
+        .map(|(m, p, _)| (m, p))
+}
+
+pub fn load_test_program_cfg_failure_skip(
+    pkg_root: &std::path::Path,
+    filter: Option<&str>,
+    exact: bool,
+    opt_level: u8,
+    cfg: &CompileConfig,
+    skip: &[String],
+) -> Result<(lir::instr::Module, frontend::profiler::PassProfiler, usize), report::CompileFailure> {
+    load_test_program_cfg_failure_skip_only(pkg_root, filter, exact, opt_level, cfg, skip, None, None)
+}
+
+pub fn load_test_program_cfg_failure_skip_only(
+    pkg_root: &std::path::Path,
+    filter: Option<&str>,
+    exact: bool,
+    opt_level: u8,
+    cfg: &CompileConfig,
+    skip: &[String],
+    only_file: Option<&str>,
+    order: Option<&[String]>,
+) -> Result<(lir::instr::Module, frontend::profiler::PassProfiler, usize), report::CompileFailure> {
     let mut profiler = cfg.profiler();
     profiler.start("lex_parse");
     let config = frontend::project::ProjectConfig::load_from_dir(pkg_root)
@@ -5931,10 +6180,22 @@ pub fn load_test_program_cfg_failure(
         })?;
     let entry = config.main_path(pkg_root);
     let cache_ctx = {
-        let cache_entry = format!("Main:test:{filter:?}:{exact}");
+        let mut cache_entry = format!("Main:test:{filter:?}:{exact}");
+        if !skip.is_empty() {
+            cache_entry.push_str(&format!(":{skip:?}"));
+        }
+        if let Some(only) = only_file {
+            cache_entry.push_str(&format!(":file:{only}"));
+        }
+        if let Some(order) = order {
+            cache_entry.push_str(&format!(":order:{order:?}"));
+        }
         run_lir_cache::context(&entry.to_string_lossy(), opt_level, &cache_entry, cfg)
     };
-    if let Some(ctx) = &cache_ctx {
+    // Filtered runs rebuild so the caller gets an exact test count; a cache
+    // hit cannot report how many tests the filter selected.
+    if filter.is_none() && skip.is_empty() {
+        if let Some(ctx) = &cache_ctx {
         if let Some(cached) = run_lir_cache::load(ctx, cfg.jobs) {
             profiler.stop();
             for pass in ["typecheck", "lower", "opt_pipeline", "verify"] {
@@ -5951,7 +6212,8 @@ pub fn load_test_program_cfg_failure(
                 }
                 profiler.set_lines(n);
             }
-            return Ok((cached.module, profiler));
+            return Ok((cached.module, profiler, usize::MAX));
+        }
         }
     }
     let mut extra = discover_test_files(pkg_root)
@@ -6006,11 +6268,18 @@ pub fn load_test_program_cfg_failure(
     profiler.start("typecheck");
     let mut module = module;
     let display_files = display_files_pre;
-    if let Err(e) =
-        frontend::harness::generate_test_harness(&mut module, filter, exact, &display_files)
-    {
-        return Err(report::CompileFailure::new(vec![e], snapshot.clone()));
+    if !skip.is_empty() {
+        let mut decls = module.decls.to_vec();
+        decls.retain(|d| {
+            !matches!(&d.node, frontend::ast::Decl::Fn(f) if f.is_test && skip.iter().any(|s| f.name.contains(s.as_str())))
+        });
+        module.decls = std::sync::Arc::from(decls);
     }
+    let test_count =
+        match frontend::harness::generate_test_harness_ordered(&mut module, filter, exact, &display_files, order, only_file) {
+            Ok(names) => names.len(),
+            Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
+        };
     let dump = runtime::comptime::dump_dir_for(&base_dir, cfg.expand_macros);
     let exp_diags = crate::comptime::expand_all(&mut module, &base_dir, dump, Some(&mut profiler));
     let mut exp_errs: Vec<Diagnostic> = Vec::new();
@@ -6070,7 +6339,7 @@ pub fn load_test_program_cfg_failure(
             &root_pre,
         );
     }
-    Ok((lowered, profiler))
+    Ok((lowered, profiler, test_count))
 }
 
 pub fn run_test_harness(lowered: lir::instr::Module, backend: TestBackend) -> TestOutcome {
