@@ -1,8 +1,8 @@
 // Project.deplock - GENERATED AUTOMATICALLY BY RNX LOCK - DO NOT EDIT
 export default {
     version: 4,
-    grants: ["c-ffi:asound", "c-ffi:avcodec", "c-ffi:avformat", "c-ffi:avutil", "c-ffi:fontconfig", "c-ffi:swresample", "c-ffi:swscale", "env:read:RNX_AUDIO", "env:read:RNX_CAMERA", "env:read:RNX_DEV", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_TEST_VIDEO", "env:read:RNX_UI_SCRIPT", "fs:delegated", "native-host", "raw-pointers", "term:write"],
-    grantsHash: "sha256:0cf87d35fc91ac61bcbd81e033e0bcf4c56f445e48ca4e4c2f0653ce706769d7",
+    grants: ["c-ffi:asound", "c-ffi:avcodec", "c-ffi:avformat", "c-ffi:avutil", "c-ffi:fontconfig", "c-ffi:swresample", "c-ffi:swscale", "env:read:RNX_AUDIO", "env:read:RNX_CAMERA", "env:read:RNX_DEV", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_TEST_VIDEO", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "native-host", "net:http:*", "raw-pointers", "term:write"],
+    grantsHash: "sha256:7f59b60115e1f6f83f2f56b8a86fd3560ce034f195c4e411a62f48c3d6d6d5d7",
     packages: [
         {
             name: "@std/app",
@@ -11,10 +11,10 @@ export default {
             checksum: "74c896247385f8e1176e150016490fa6d520d6e43a174a8038b3f61dd404f366",
             license: "unknown",
             link: "static",
-            dependencies: ["asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],
+            dependencies: ["@std/crypto 0.5.1", "asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],
             tier: "hazard",
             requires: ["clock", "env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "native-host", "net:http:*", "raw-pointers", "term:write"],
-            effectiveRequires: ["clock", "env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "native-host", "net:http:*", "raw-pointers", "term:write"],
+            effectiveRequires: ["clock", "env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "native-host", "net:http:*", "random", "raw-pointers", "term:write"],
             dynamicRequires: ["env:read:*", "fs:read:*", "fs:write:*", "net:http:*"]
         },
         {
@@ -64,6 +64,18 @@ export default {
             tier: "pure",
             requires: [],
             effectiveRequires: []
+        },
+        {
+            name: "@std/crypto",
+            version: "0.5.1",
+            source: "path:crypto",
+            checksum: "f2c2212f03bd91af88415bde251e941351bcf852a8521c9f5e01d2d2b0a146b9",
+            license: "unknown",
+            link: "static",
+            dependencies: ["@std/bytes 0.5.1", "@std/random 0.5.1"],
+            tier: "ambient",
+            requires: ["random"],
+            effectiveRequires: ["random"]
         },
         {
             name: "@std/env",
@@ -213,6 +225,18 @@ export default {
             effectiveRequires: ["random"]
         },
         {
+            name: "@std/realm",
+            version: "0.5.1",
+            source: "path:realm",
+            checksum: "605acffd447de2691f5b85569318f8e11dc39573c86a3416e0f36e44d34e2f71",
+            license: "unknown",
+            link: "static",
+            dependencies: ["@std/crypto 0.5.1"],
+            tier: "ambient",
+            requires: [],
+            effectiveRequires: ["random"]
+        },
+        {
             name: "@std/regex",
             version: "0.5.1",
             source: "path:regex",
@@ -256,9 +280,10 @@ export default {
             license: "unknown",
             link: "static",
             dependencies: [],
-            tier: "pure",
-            requires: [],
-            effectiveRequires: []
+            tier: "hazard",
+            requires: ["env:read:RNX_TEST_UPDATE_SNAPSHOTS", "env:read:TEMP", "env:read:TMPDIR", "fs:delegated", "fs:read:*", "fs:write:*", "random", "term:write"],
+            effectiveRequires: ["env:read:RNX_TEST_UPDATE_SNAPSHOTS", "env:read:TEMP", "env:read:TMPDIR", "fs:delegated", "fs:read:*", "fs:write:*", "random", "term:write"],
+            dynamicRequires: ["fs:read:*", "fs:write:*"]
         },
         {
             name: "@std/time",
@@ -483,15 +508,9 @@ export default {
             },
             {
                 name: "android-activity",
-                version: "0.6.1",
+                version: "0.6.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default"]
-            },
-            {
-                name: "android-properties",
-                version: "0.2.2",
-                source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
             },
             {
                 name: "android_system_properties",
@@ -543,7 +562,7 @@ export default {
             },
             {
                 name: "async-io",
-                version: "2.6.0",
+                version: "2.7.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -711,7 +730,7 @@ export default {
             },
             {
                 name: "cc",
-                version: "1.14.0",
+                version: "1.15.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["parallel"]
             },
@@ -1371,7 +1390,7 @@ export default {
             },
             {
                 name: "libc",
-                version: "0.2.191",
+                version: "0.2.192",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "extra_traits", "std"]
             },
@@ -2355,7 +2374,7 @@ export default {
             },
             {
                 name: "smallvec",
-                version: "1.16.6",
+                version: "1.16.7",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["const_generics", "const_new", "union"]
             },
@@ -3236,7 +3255,7 @@ export default {
                 features: ["default"]
             }
         ],
-        cargoLockDigest: "sha256:64bf8dec0730702f3e380ffb36382a3fb4c3bbf331cdb8bab183047b448555e2",
+        cargoLockDigest: "sha256:cddb8ca9b11cba0a901ab64a586d97d50a1dddba67b3e30b546f07e7c3a8b47a",
         rustcVersion: "1.100.1",
         llvmVersion: "23.1",
         bridgeAbi: 9,

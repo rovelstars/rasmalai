@@ -350,16 +350,8 @@ impl ProjectConfig {
         let text = std::fs::read_to_string(&path).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot read {}: {e}", path.display()))
         })?;
-        match parse_config_with(&text, target) {
-            Ok(c) => {
-                let cached = Arc::new(c);
-                let mut cache = config_cache().lock().unwrap_or_else(|e| e.into_inner());
-                if cache.len() >= 256 {
-                    cache.clear();
-                }
-                cache.insert(key, cached.clone());
-                Ok(Some(cached))
-            }
+        let (project, workspace_only) = match parse_manifest_with(&text, target) {
+            Ok((project, workspace)) => (project, workspace.is_some()),
             Err(msg) => {
                 let mut diagnostic = Diagnostic::new(
                     Code::E108,
@@ -369,9 +361,26 @@ impl ProjectConfig {
                     diagnostic = diagnostic
                         .with_hint("Project.config is an `.rnx` module exporting a default object");
                 }
-                Err(diagnostic)
+                return Err(diagnostic);
             }
+        };
+        let Some(c) = project else {
+            if workspace_only {
+                return Ok(None);
+            }
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("{}: missing `project` object", path.display()),
+            )
+            .with_hint("Project.config is an `.rnx` module exporting a default object"));
+        };
+        let cached = Arc::new(c);
+        let mut cache = config_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 256 {
+            cache.clear();
         }
+        cache.insert(key, cached.clone());
+        Ok(Some(cached))
     }
 
     pub fn main_path(&self, root: &Path) -> PathBuf {
@@ -3155,6 +3164,7 @@ fn parse_config(text: &str) -> Result<ProjectConfig, String> {
     parse_config_with(text, crate::config::evaluation_target())
 }
 
+#[cfg(test)]
 fn parse_config_with(text: &str, target: ConfigTarget) -> Result<ProjectConfig, String> {
     match parse_manifest_with(text, target)? {
         (Some(config), _) => Ok(config),
@@ -5177,6 +5187,32 @@ mod tests {
         let second = ProjectConfig::load_from_dir(&dir).unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.name, "demo");
+    }
+
+    #[test]
+    fn load_from_dir_workspace_only_manifest_has_no_package_config() {
+        let dir = crate::scratch::dir("pcfg-workspace-only");
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            "export default {\n    workspace: { members: [\"alpha\"] }\n}\n",
+        )
+        .unwrap();
+        assert!(ProjectConfig::load_from_dir(&dir).unwrap().is_none());
+        let manifest = load_manifest(&dir).unwrap().unwrap();
+        assert!(manifest.project.is_none());
+        assert!(manifest.workspace.is_some());
+    }
+
+    #[test]
+    fn load_from_dir_missing_project_and_workspace_errors() {
+        let dir = crate::scratch::dir("pcfg-no-project");
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            "export default {\n    entries: { main: \"src/app.rnx\" }\n}\n",
+        )
+        .unwrap();
+        let err = ProjectConfig::load_from_dir(&dir).unwrap_err();
+        assert!(err.message.contains("missing `project` object"), "{}", err.message);
     }
 
     #[test]

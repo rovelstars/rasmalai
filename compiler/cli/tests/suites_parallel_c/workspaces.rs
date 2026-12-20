@@ -45,6 +45,56 @@ fn test_workspace_lock() {
 }
 
 #[test]
+fn test_workspace_lock_member_importing_std() {
+    let ws = crate::scratch::dir("ws-lock-std");
+    std::fs::write(
+        ws.join("Project.config"),
+        "export default {\n    workspace: { members: [\"libs/calc\", \"apps/player\"] }\n}\n",
+    )
+    .unwrap();
+    let calc = ws.join("libs").join("calc");
+    std::fs::create_dir_all(calc.join("src")).unwrap();
+    std::fs::write(
+        calc.join("Project.config"),
+        "export default {\n    project: { name: \"calc\", version: \"0.1.0\" },\n    entries: { main: \"src/lib.rnx\" }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        calc.join("src").join("lib.rnx"),
+        "import { Clock } from \"@std/time\";\n\nfn computeScore(): Int {\n    return 42;\n}\n",
+    )
+    .unwrap();
+    let player = ws.join("apps").join("player");
+    std::fs::create_dir_all(player.join("src")).unwrap();
+    std::fs::write(
+        player.join("Project.config"),
+        "export default {\n    project: { name: \"player\", version: \"0.1.0\" },\n    dependencies: { calc: { path: \"../../libs/calc\" } }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        player.join("src").join("main.rnx"),
+        "import { computeScore } from \"calc\";\n\nfn Main(): Int {\n    return computeScore();\n}\n",
+    )
+    .unwrap();
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let out = std::process::Command::new(rnx)
+        .arg("lock")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Locked 2 packages to Project.deplock\n"
+    );
+    let text = std::fs::read_to_string(ws.join("Project.deplock")).unwrap();
+    assert!(text.contains("name: \"calc\""), "{text}");
+    assert!(text.contains("name: \"player\""), "{text}");
+    assert!(text.contains("source: \"path:libs/calc\""), "{text}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn test_workspace_run_package_flag() {
     let ws = workspace_tree("run");
     let rnx = env!("CARGO_BIN_EXE_rnx");
