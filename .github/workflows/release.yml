@@ -299,16 +299,29 @@ jobs:
       - name: Upload tarballs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RNX_RELEASE_KEY: ${{ secrets.RNX_RELEASE_KEY }}
         run: |
           if [ -n "${{ inputs.tag }}" ]; then
             tag="${{ inputs.tag }}"
           else
             tag="${GITHUB_REF_NAME}"
           fi
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          assets=(dist/*.tar.gz dist/SHA256SUMS)
+          if [ -n "$RNX_RELEASE_KEY" ]; then
+            key="$RUNNER_TEMP/rnx-release-key"
+            printf '%s\n' "$RNX_RELEASE_KEY" > "$key"
+            chmod 600 "$key"
+            ssh-keygen -Y sign -f "$key" -n rnx-release dist/SHA256SUMS
+            rm -f "$key"
+            assets+=(dist/SHA256SUMS.sig)
+          else
+            echo "::warning::RNX_RELEASE_KEY secret not set; SHA256SUMS will be unsigned"
+          fi
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "$tag" --notes "rnx $tag" --draft=false
           fi
-          gh release upload "$tag" dist/*.tar.gz --clobber
+          gh release upload "$tag" "${assets[@]}" --clobber
 
   publish-std:
     name: publish stdlib packages to registry

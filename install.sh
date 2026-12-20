@@ -141,6 +141,29 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 
 echo "downloading $URL"
 fetch "$URL" "$TMP/$ARCHIVE" || fail "download failed: $URL"
+# Verify against the release SHA256SUMS when present (older releases have
+# none and keep the previous TLS-only behavior). Signature verified with
+# the release public key embedded below when ssh-keygen is available.
+if fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
+  SUM_LINE="$(grep " $ARCHIVE\$" "$TMP/SHA256SUMS" || true)"
+  if [ -n "$SUM_LINE" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "$TMP" && printf '%s\n' "$SUM_LINE" | sha256sum -c - >/dev/null) || fail "checksum mismatch for $ARCHIVE"
+    elif command -v shasum >/dev/null 2>&1; then
+      (cd "$TMP" && printf '%s\n' "$SUM_LINE" | shasum -a 256 -c - >/dev/null) || fail "checksum mismatch for $ARCHIVE"
+    else
+      echo "warning: no sha256sum or shasum found; skipping checksum verification" >&2
+    fi
+  fi
+  if fetch "$BASE/SHA256SUMS.sig" "$TMP/SHA256SUMS.sig" 2>/dev/null; then
+    if command -v ssh-keygen >/dev/null 2>&1; then
+      printf '%s\n' "rnx-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOJwyju78VsWYzMVzjvpZa8cW68dfI6I7clGjUceIyC/ rnx-release" > "$TMP/allowed_signers"
+      ssh-keygen -Y verify -f "$TMP/allowed_signers" -I rnx-release -n rnx-release -s "$TMP/SHA256SUMS.sig" < "$TMP/SHA256SUMS" >/dev/null 2>&1 || fail "signature verification failed for SHA256SUMS"
+    else
+      echo "warning: ssh-keygen not found; skipping signature verification" >&2
+    fi
+  fi
+fi
 tar -xzf "$TMP/$ARCHIVE" -C "$TMP" || fail "unpack failed"
 STAGE="$TMP/rnx-$TARGET"
 [ -d "$STAGE/bin" ] || fail "archive has no bin/ directory"
