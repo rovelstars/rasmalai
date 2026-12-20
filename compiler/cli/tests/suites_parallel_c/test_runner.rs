@@ -1061,16 +1061,16 @@ fn test_rnx_test_watch_reruns_related_only() {
 
     let (_g, root) = proj_related("watch");
     let rnx = env!("CARGO_BIN_EXE_rnx");
-    let mut child = std::process::Command::new(rnx)
-        .arg("test")
+    let mut cmd = std::process::Command::new(rnx);
+    cmd.arg("test")
         .arg("--watch")
         .current_dir(&root)
         .env("RNX_TEST_WATCH", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn watch");
+        .stderr(std::process::Stdio::piped());
+    let mut child =
+        crate::scratch::ChildGuard::spawn(&mut cmd).expect("spawn watch");
     let mut stdin = child.stdin.take().expect("watch stdin");
     let stdout = child.stdout.take().expect("watch stdout");
     let (tx, rx) = mpsc::channel::<String>();

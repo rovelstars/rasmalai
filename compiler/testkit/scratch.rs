@@ -31,6 +31,10 @@
 //! working directory or via absolute paths into it.
 
 use std::path::Path;
+use std::process::{Child, Command};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use tempfile::TempDir;
 
@@ -74,5 +78,98 @@ impl std::ops::Deref for Scratch {
 
     fn deref(&self) -> &Path {
         self.temp.path()
+    }
+}
+
+// A long-lived test child (`rnx watch`, `rnx node`, `rnx test --watch`)
+// spawned in its own process group. Plain `Child` leaks on every path that
+// does not reach an explicit kill -- an assertion panic between polls is
+// enough -- and killing only the leader leaves any grandchildren it spawned
+// running. The guard terminates the whole group on drop, including during
+// panic unwinding, so no daemon outlives the test process.
+#[allow(dead_code)]
+pub struct ChildGuard {
+    child: Child,
+}
+
+#[allow(dead_code)]
+impl ChildGuard {
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        Ok(Self { child: cmd.spawn()? })
+    }
+}
+
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn kill_group(pid: u32, signal: &str) {
+    let _ = Command::new("kill")
+        .args([format!("-{signal}"), format!("-{pid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn group_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &format!("-{pid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let pid = self.child.id();
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                kill_group(pid, "TERM");
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        _ => {
+                            kill_group(pid, "KILL");
+                            let _ = self.child.wait();
+                            break;
+                        }
+                    }
+                }
+            }
+            if group_alive(pid) {
+                kill_group(pid, "TERM");
+                kill_group(pid, "KILL");
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }

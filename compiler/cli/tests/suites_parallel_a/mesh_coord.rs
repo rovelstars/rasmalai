@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ fn repo() -> PathBuf {
 }
 
 struct NodeProc {
-    child: Child,
+    child: crate::scratch::ChildGuard,
     lines: Arc<Mutex<Vec<String>>>,
     _dir: crate::scratch::Scratch,
 }
@@ -85,13 +85,6 @@ impl NodeProc {
     }
 }
 
-impl Drop for NodeProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn spawn_node(tag: &str, extra: &[&str]) -> NodeProc {
     let dir = crate::scratch::dir(&format!("mesh-coord-{tag}"));
     let mut args: Vec<String> = vec![
@@ -106,17 +99,16 @@ fn spawn_node(tag: &str, extra: &[&str]) -> NodeProc {
         "2".to_string(),
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
-    let mut child = Command::new(rnx())
-        .args(&args)
+    let mut cmd = Command::new(rnx());
+    cmd.args(&args)
         .current_dir(dir.path())
         .env_remove("RNX_MESH_TOKEN")
         .env_remove("RNX_MESH_INSECURE")
         .env_remove("RNX_MESH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let mut child = crate::scratch::ChildGuard::spawn(&mut cmd).unwrap();
     let stderr = child.stderr.take().unwrap();
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();

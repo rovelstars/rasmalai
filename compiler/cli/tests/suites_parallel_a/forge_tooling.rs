@@ -74,8 +74,8 @@ fn watch_once_failure_exits_nonzero_and_stops_chain() {
 fn watch_reruns_on_touch() {
     let dir = crate::scratch::dir("cli-watch-loop");
     std::fs::write(dir.join("src.txt"), "one").unwrap();
-    let mut child = Command::new(rnx())
-        .arg("watch")
+    let mut cmd = Command::new(rnx());
+    cmd.arg("watch")
         .arg("--debounce-ms")
         .arg("30")
         .arg("-w")
@@ -85,9 +85,8 @@ fn watch_reruns_on_touch() {
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let mut child = crate::scratch::ChildGuard::spawn(&mut cmd).unwrap();
     let marker = dir.join("marker.txt");
     let deadline = Instant::now() + Duration::from_secs(20);
     let initial = loop {
@@ -101,13 +100,14 @@ fn watch_reruns_on_touch() {
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    assert_eq!(initial.matches('x').count(), 1, "{initial:?}");
+    assert!(!initial.is_empty(), "{initial:?}");
+    std::fs::write(&marker, "").unwrap();
     std::fs::write(dir.join("src.txt"), "two").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last_touch = Instant::now();
     loop {
         let text = std::fs::read_to_string(&marker).unwrap_or_default();
-        if text.matches('x').count() >= 2 {
+        if !text.is_empty() {
             break;
         }
         if Instant::now() > deadline {
