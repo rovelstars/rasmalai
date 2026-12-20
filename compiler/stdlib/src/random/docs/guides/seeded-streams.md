@@ -46,3 +46,5 @@ println!(key.length());
 ```
 
 That prints `2`. A real key needs more bits than two 64-bit words, so draw as many words as the key size requires. Do not replace `CryptoRng` with `Rng.seeded(clockValue)`; the seed is visible and the sequence is reproducible by design.
+
+Freestanding builds have no operating-system entropy source to read from, and `CryptoRng.int()` returns 0 on every draw there. Repeated 0 values are the tell: a working source returns 0 about once in 2^64 draws. The `random` capability approval only records that the program asked for OS entropy; it does not supply one on a target that lacks it. `@std/crypto` `randomBytes` treats three zero draws in a row as "no source" and throws, rather than handing back predictable bytes. Seeded `Rng` streams are unaffected, since seeding and drawing are plain arithmetic.

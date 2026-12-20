@@ -10,6 +10,20 @@ test fn constantsAndLogOfE() {
     assert(Math.log(Math.E()) == 1.0, "log(E) is exactly 1");
 }
 
+test fn floatLimitConstants() {
+    assert(Math.INF() > Math.MAX_VALUE(), "INF exceeds the largest finite value");
+    assert(Math.NEG_INF() < 0.0 - Math.MAX_VALUE(), "NEG_INF is below the smallest finite value");
+    assert(Math.NAN() != Math.NAN(), "NaN compares unequal to itself");
+    assert(Math.MAX_VALUE() * 2.0 == Math.INF(), "doubling MAX_VALUE overflows to INF");
+    assert(Math.MAX_VALUE() + Math.MAX_VALUE() == Math.INF(), "MAX_VALUE plus itself overflows");
+    assert(Math.MIN_VALUE() > 0.0, "MIN_VALUE is a positive subnormal");
+    assert(Math.MIN_VALUE() < Math.EPSILON(), "MIN_VALUE is far below EPSILON");
+    assert(Math.MIN_VALUE() * 2.0 != Math.MIN_VALUE(), "doubling MIN_VALUE moves to the next subnormal");
+    assert(Math.EPSILON() > 0.0, "EPSILON is positive");
+    assert((1.0 + Math.EPSILON()) - 1.0 == Math.EPSILON(), "EPSILON is the gap above 1.0");
+    assert(Math.INF() - Math.INF() != Math.INF() - Math.INF(), "INF minus INF is NaN");
+}
+
 test fn roundingEdges() {
     assert(Math.floor(2.7) == 2.0, "floor drops the fraction");
     assert(Math.floor(0.0 - 1.5) == -2.0, "floor goes to the next lower integer");

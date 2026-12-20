@@ -27,6 +27,8 @@ unsafe {
 
 For a whole program, `install_global_arena()` swaps the allocator behind every normal allocation for one shared arena. It is set-once and must be the first statement in `Main`, before any string, array, or object exists; a late or repeated install stops the program. `global_reset()` rewinds that shared arena in bulk and is only safe once nothing allocated through it is still reachable.
 
+On freestanding targets an instance `FrameArena` behaves the same, backed by the runtime bump allocator. The global arena differs there: installing it swaps in the bump allocator, and `global_reset()` does nothing, because bump blocks are never reused. Global-arena blocks on freestanding stay allocated for the life of the program.
+
 ```rnx
 import { install_global_arena, global_reset } from "@std/alloc";
 

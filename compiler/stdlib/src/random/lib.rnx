@@ -9,16 +9,38 @@
 //! Use `Rng.seeded(seed)` in tests, simulations, and procedural
 //! generation. Use `CryptoRng` whenever an attacker must not predict
 //! the value; a seeded stream is never a substitute for OS entropy.
+//!
+//! The seeded stream is plain `Int` arithmetic written in Rasmalai,
+//! so it draws the same sequence on every target, freestanding
+//! included. `CryptoRng` is different: it needs an entropy source in
+//! the runtime, and freestanding targets have none. There the
+//! underlying call returns 0 on every draw, silently. Approving the
+//! `random` capability does not change that; the capability only
+//! records that the program wants OS entropy. Never use `CryptoRng`
+//! for keys, tokens, or salts in a freestanding build. A single 0
+//! from a real source has probability 2^-64; repeated 0 draws mean
+//! there is no source. `@std/crypto` `randomBytes` and
+//! `fillRandomBytes` check for that case and throw instead of
+//! filling a buffer with predictable bytes.
 import {
     fn __rnx_crypto_random_u64(): Int,
-    fn __rnx_prng_next(state: Array<Int>): Int,
-    fn __rnx_prng_seed(state: Array<Int>, seed: Int): Void,
 } from runtime "random";
 
+private fn rotl64(x: Int, n: Int): Int {
+    return (x << n) | (x >>> (64 - n));
+}
+
+private fn splitmixNext(mix: Array<Int>): Int {
+    mix[0] = mix[0] + -7046029254386353131;
+    let z1 = (mix[0] ^ (mix[0] >>> 30)) * -4658895280553007687;
+    let z2 = (z1 ^ (z1 >>> 27)) * -7723592293110705685;
+    return z2 ^ (z2 >>> 31);
+}
+
 /**
-* Seeded Xoshiro256++ stream. Same seed replays the same sequence,
-* which makes randomized tests reproducible.
-*/
+ * Seeded Xoshiro256++ stream. Same seed replays the same sequence,
+ * which makes randomized tests reproducible.
+ */
 class Rng {
     /** Opaque 4-word stream state. */
     let state: Array<Int>;
@@ -34,8 +56,17 @@ class Rng {
     * println!(r.next() == Rng.seeded(7).next());
     */
     init(seed: Int) {
-        this.state = [0, 0, 0, 0];
-        __rnx_prng_seed(this.state, seed);
+        let mix: Array<Int> = [seed];
+        let s: Array<Int> = [0, 0, 0, 0];
+        let i = 0;
+        while i < 4 {
+            s[i] = splitmixNext(mix);
+            i = i + 1;
+        }
+        if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+            s[0] = 1;
+        }
+        this.state = s;
     }
 
     /**
@@ -64,7 +95,16 @@ class Rng {
     * println!(a.next() == b.next());
     */
     next(): Int {
-        return __rnx_prng_next(this.state);
+        let s = this.state;
+        let result = rotl64(s[0] + s[3], 23) + s[0];
+        let t = s[1] << 17;
+        s[2] = s[2] ^ s[0];
+        s[3] = s[3] ^ s[1];
+        s[1] = s[1] ^ s[2];
+        s[0] = s[0] ^ s[3];
+        s[2] = s[2] ^ t;
+        s[3] = rotl64(s[3], 45);
+        return result;
     }
 
     /**
@@ -84,6 +124,9 @@ class Rng {
         if raw < 0 {
             raw = 0 - raw;
         }
+        if raw < 0 {
+            raw = 0;
+        }
         return min + (raw % range);
     }
 
@@ -102,11 +145,21 @@ class Rng {
 }
 
 /**
-* Non-deterministic OS entropy for keys and tokens. Never seed-dependent.
-*/
+ * Non-deterministic OS entropy for keys and tokens. Never seed-dependent.
+ *
+ * On freestanding targets there is no entropy source and every draw
+ * returns 0. Do not use this class for anything secret there; use
+ * `@std/crypto` `randomBytes`, which throws when it detects a
+ * constant-zero source.
+ */
 class CryptoRng {
     /**
     * One cryptographic random word from the OS.
+    *
+    * On freestanding targets, where the runtime has no entropy
+    * source, this returns 0 on every call. Repeated 0 values mean no
+    * entropy is available; a real source returns 0 once in 2^64
+    * draws on average.
     * @returns unsigned 64-bit value as Int.
     * @example
     * import { CryptoRng } from "@std/random";

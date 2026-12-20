@@ -37,3 +37,5 @@ println!(CryptoRng.int() == CryptoRng.int());
 ```
 
 That prints `false` in practice: two calls draw two independent words. Use it for keys, tokens, and salts. [Seeded streams](guides/seeded-streams) covers ranges, `bool()`, and why a seeded stream is never a substitute for OS entropy.
+
+On freestanding targets there is no entropy source, and `CryptoRng.int()` returns 0 on every call. Two calls then compare equal, which is the tell. Do not use `CryptoRng` for secrets in a freestanding build; `Rng.seeded(seed)` still works there, because it is plain arithmetic with no runtime source behind it.

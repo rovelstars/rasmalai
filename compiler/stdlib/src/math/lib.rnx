@@ -21,6 +21,24 @@ import {
     fn __rnx_math_tan(x: Float): Float,
 } from runtime "math";
 
+private fn pow2Of(n: Int): Float {
+    let r = 1.0;
+    if n >= 0 {
+        let i = 0;
+        while i < n {
+            r = r * 2.0;
+            i = i + 1;
+        }
+    } else {
+        let i = 0;
+        while i < 0 - n {
+            r = r / 2.0;
+            i = i + 1;
+        }
+    }
+    return r;
+}
+
 /**
 * Static numeric helpers: constants, comparisons, rounding, and the
 * runtime-backed transcendental functions. The class declares no init, so an
@@ -38,6 +56,11 @@ import {
 * and the other argument comes back. Reach one with Math.sqrt(0.0 - 1.0).
 *
 * Nothing in this class throws.
+*
+* On freestanding targets the runtime has no math backend, so the
+* runtime-backed functions above return 0.0 there. The constants and
+* the Rasmalai-written helpers (abs, min, max, clamp) are plain
+* arithmetic and work on every target.
 * @example
 * import { Math } from "@std/math";
 *
@@ -107,8 +130,8 @@ class Math {
     }
     /**
     * Not-a-number, as a Float value. It compares unequal to everything,
-    * including itself, so test with `x != x` or `Math.isNaN(x)` where
-    * you have it. print renders it as NaN.
+    * including itself, so test with `x != x` or `Float.isNaN(x)`.
+    * print renders it as NaN.
     * @returns NaN.
     * @example
     * import { Math } from "@std/math";
@@ -127,7 +150,7 @@ class Math {
     * println!(Math.MAX_VALUE());
     */
     static MAX_VALUE(): Float {
-        return 1.7976931348623157 e308;
+        return (2.0 - pow2Of(0 - 52)) * pow2Of(1023);
     }
     /**
     * The smallest positive Float value (a subnormal).
@@ -138,7 +161,7 @@ class Math {
     * println!(Math.MIN_VALUE());
     */
     static MIN_VALUE(): Float {
-        return 5 e - 324;
+        return pow2Of(0 - 1074);
     }
     /**
     * The difference between 1.0 and the next representable Float value
@@ -150,7 +173,7 @@ class Math {
     * println!(Math.EPSILON());
     */
     static EPSILON(): Float {
-        return 2.220446049250313 e - 16;
+        return pow2Of(0 - 52);
     }
 
     /**

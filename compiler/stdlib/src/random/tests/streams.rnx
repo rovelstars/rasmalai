@@ -1,0 +1,51 @@
+import { Rng } from "../lib";
+
+test fn seededStreamsReplay() {
+    let a = Rng.seeded(7);
+    let b = Rng.seeded(7);
+    let i = 0;
+    while i < 16 {
+        assert(a.next() == b.next(), "equal seeds give equal draws");
+        i = i + 1;
+    }
+}
+
+test fn seededSequenceIsPinned() {
+    let r = Rng.seeded(7);
+    assert(r.next() == 1021219803524665661, "first draw for seed 7");
+    assert(r.next() == 3174977118032272916, "second draw for seed 7");
+    assert(r.next() == -5209800880474007438, "third draw for seed 7");
+    assert(r.next() == 7880630202246103356, "fourth draw for seed 7");
+}
+
+test fn differentSeedsDiverge() {
+    assert(Rng.seeded(7).next() != Rng.seeded(8).next(), "different seeds give different first draws");
+}
+
+test fn intStaysInRange() {
+    let r = Rng.seeded(42);
+    let i = 0;
+    while i < 200 {
+        let v = r.int(1, 6);
+        assert(v >= 1 && v <= 6, "inclusive range draw");
+        let w = r.int(-5, 5);
+        assert(w >= -5 && w <= 5, "negative range draw");
+        i = i + 1;
+    }
+}
+
+test fn boolStreamAdvances() {
+    let r = Rng.seeded(3);
+    let seenTrue = false;
+    let seenFalse = false;
+    let i = 0;
+    while i < 32 {
+        if r.bool() {
+            seenTrue = true;
+        } else {
+            seenFalse = true;
+        }
+        i = i + 1;
+    }
+    assert(seenTrue && seenFalse, "bool draws both ways");
+}

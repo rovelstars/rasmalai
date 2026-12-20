@@ -58,7 +58,7 @@ That prints `true` and `64`.
 
 ## Hex and random bytes
 
-`toHex` and `fromHex` convert between bytes and hex text; `fromHex` returns a `Result` and accepts upper- and lowercase. `randomBytes` and `fillRandomBytes` draw from the operating system through `@std/random`, never silently fall back to predictable bytes, and throw on entropy failure.
+`toHex` and `fromHex` convert between bytes and hex text; `fromHex` returns a `Result` and accepts upper- and lowercase. `randomBytes` and `fillRandomBytes` draw from the operating system through `@std/random`, never silently fall back to predictable bytes, and throw on entropy failure: on a target with no entropy source (freestanding builds, where every draw returns 0) they detect three zero draws in a row and throw `crypto: no entropy source available on this target` instead of filling the buffer with zeros.
 
 ```rnx
 import { fromHex, toHex, randomBytes } from "@std/crypto";

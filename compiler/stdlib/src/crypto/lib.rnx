@@ -5,7 +5,9 @@
 //! `ByteBuffer`; `Hasher` hashes a stream fed in pieces. `hmac`, `hkdf`,
 //! and `pbkdf2` build on the hashes (RFC 2104, RFC 5869, RFC 8018).
 //! `randomBytes` and `fillRandomBytes` draw OS entropy through
-//! `@std/random`. `aesGcmEncrypt`/`aesGcmDecrypt` (NIST SP 800-38D) and
+//! `@std/random` and throw when the target has no entropy source to
+//! draw from (three zero words in a row), rather than filling
+//! predictable bytes. `aesGcmEncrypt`/`aesGcmDecrypt` (NIST SP 800-38D) and
 //! the `ed25519*` functions (RFC 8032) run in the runtime over the `ring`
 //! crate; on targets without that backend (freestanding, wasm) they
 //! return `Err` rather than a made-up answer.
@@ -924,8 +926,10 @@ export fn pbkdf2(algorithm: HashAlgorithm, password: ByteBuffer, salt: ByteBuffe
  * @param length byte count to draw.
  * @returns a fresh buffer of `length` entropy bytes.
  * @throws `crypto: randomBytes length must not be negative` when
- * `length` is negative, and any entropy failure from the operating
- * system (this function never returns predictable bytes silently).
+ * `length` is negative, any entropy failure from the operating
+ * system, and `crypto: no entropy source available on this target`
+ * when the target has no entropy source (this function never
+ * returns predictable bytes silently).
  * @example
  * import { randomBytes } from "@std/crypto";
  *
@@ -944,8 +948,12 @@ export fn randomBytes(length: Int): ByteBuffer throws {
  * Fill `buffer` in place with operating system entropy.
  *
  * @param buffer storage to fill; the length is unchanged.
- * @throws any entropy failure from the operating system (this
- * function never fills predictable bytes silently).
+ * @throws any entropy failure from the operating system, and
+ * `crypto: no entropy source available on this target` when three
+ * probe draws in a row come back 0, as they do on freestanding
+ * targets with no entropy source (this function never fills
+ * predictable bytes silently). An empty buffer draws nothing and
+ * never throws for this.
  * @example
  * import { fillRandomBytes } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
@@ -955,6 +963,14 @@ export fn randomBytes(length: Int): ByteBuffer throws {
  * println!(b.length());
  */
 export fn fillRandomBytes(buffer: ByteBuffer): Void throws {
+    if buffer.length() > 0 {
+        let probeA = CryptoRng.int();
+        let probeB = CryptoRng.int();
+        let probeC = CryptoRng.int();
+        if probeA == 0 && probeB == 0 && probeC == 0 {
+            throw "crypto: no entropy source available on this target";
+        }
+    }
     let offset = 0;
     while offset < buffer.length() {
         let word = CryptoRng.int();

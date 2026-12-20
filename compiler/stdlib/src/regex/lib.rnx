@@ -15,7 +15,10 @@
 //! The engine guarantees worst-case linear search time. It does not
 //! support lookaround or backreferences. Patterns that need those are
 //! compile errors here, where PCRE, JavaScript, and Oniguruma habits
-//! would accept them.
+//! would accept them. Freestanding targets have no pattern engine at
+//! all: every compile fails there, `tryCompile` answers `Err` with
+//! `pattern engine unavailable on this target`, and `compile` stops
+//! the program, rather than matching nothing silently.
 //!
 //! Literal search (`contains`, `startsWith`, `indexOf`, plain `split`
 //! and `replace`) needs no pattern and stays faster without one. Reach
@@ -245,6 +248,8 @@ pub class Pattern {
     *
     * On failure the
     * `Err` carries the engine message, starting `invalid regex:`.
+    * On a freestanding target, which has no pattern engine, every
+    * pattern fails with `pattern engine unavailable on this target`.
     * @param source pattern text.
     * @param options compile flags and size limits, or `null` for the
     * defaults.
@@ -283,6 +288,9 @@ pub class Pattern {
             nestLimit = o.nestLimit;
         }
         let handle = __rnx_regex_compile(source, flags, sizeLimit, dfaSizeLimit, nestLimit);
+        if handle == 0 {
+            return Result.Err<Pattern, String>("invalid regex: pattern engine unavailable on this target");
+        }
         if handle < 0 {
             return Result.Err<Pattern, String>(__rnx_regex_error());
         }

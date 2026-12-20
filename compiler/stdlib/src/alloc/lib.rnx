@@ -18,6 +18,12 @@
 //! address as an `Int`, or 0 when the request cannot be served. Turn
 //! the address into a typed pointer with `Pointer.fromAddress` inside
 //! an `unsafe` block, as `@std/bytes` does with a buffer address.
+//!
+//! On freestanding targets an instance `FrameArena` works the same
+//! way, backed by the runtime bump allocator. The global arena is
+//! the exception: installing it swaps in that bump allocator, and
+//! `global_reset` does nothing there, because bump blocks are never
+//! reused. Plan freestanding memory with that in mind.
 import {
     fn __rnx_arena_new(chunkBytes: Int): Int,
     fn __rnx_arena_alloc(handle: Int, bytes: Int, align: Int): Int,
@@ -194,6 +200,11 @@ export fn install_global_arena(): Void {
  * instance arena this call is safe to make from any thread. The lock
  * makes the reset atomic; it does not keep other threads from holding
  * pointers into blocks the reset just invalidated.
+ *
+ * On freestanding targets this call does nothing: the installed
+ * allocator is the bump allocator, which never reuses blocks, so
+ * there is nothing to rewind. Blocks allocated through the global
+ * arena on freestanding stay allocated for the life of the program.
  *
  * @example
  * import { install_global_arena, global_reset } from "@std/alloc";

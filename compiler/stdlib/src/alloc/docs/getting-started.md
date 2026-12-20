@@ -45,6 +45,8 @@ After `reset()`, the same size and alignment return the same address, because th
 
 `install_global_arena()` swaps the allocator behind every normal allocation for one shared arena. It is set-once and must run before the first allocation of any kind, so it goes first in `Main`. A late or repeated install stops the program. `global_reset()` rewinds that arena in bulk, only once nothing allocated through it is still reachable.
 
+On freestanding targets, instance `FrameArena`s work as above over the bump allocator, but `global_reset()` is a no-op: the installed global allocator is the bump allocator, which never reuses blocks, so global-arena memory is kept for the life of the program.
+
 ```rnx
 import { install_global_arena } from "@std/alloc";
 

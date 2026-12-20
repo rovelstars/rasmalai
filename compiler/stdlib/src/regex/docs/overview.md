@@ -23,7 +23,7 @@ A pattern may be shared across threads and stored in a `static`. Build one from 
 
 ## Engine limits
 
-Search is worst-case linear on any input. There is no lookaround and no backreferences, so patterns written for PCRE, JavaScript, or Oniguruma habits sometimes fail to compile here. A literal pattern that does not parse is a compile error with a span; a pattern built at run time fails through `tryCompile`, or aborts with `invalid regex: <reason>` from `compile`.
+Search is worst-case linear on any input. There is no lookaround and no backreferences, so patterns written for PCRE, JavaScript, or Oniguruma habits sometimes fail to compile here. A literal pattern that does not parse is a compile error with a span; a pattern built at run time fails through `tryCompile`, or aborts with `invalid regex: <reason>` from `compile`. Freestanding targets have no pattern engine: `tryCompile` answers `Err` with `pattern engine unavailable on this target` for every pattern there, and `compile` stops the program.
 
 ## When not to use a pattern
 
