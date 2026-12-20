@@ -142,6 +142,13 @@ fn tokenize(src: &str) -> Result<Vec<Ft>, String> {
                     while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
                         i += 1;
                     }
+                } else if c == b'0' && matches!(bytes.get(i + 1), Some(b'b') | Some(b'B')) {
+                    i += 2;
+                    while i < bytes.len()
+                        && (bytes[i] == b'0' || bytes[i] == b'1' || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
                 } else {
                     while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                         i += 1;
@@ -153,6 +160,21 @@ fn tokenize(src: &str) -> Result<Vec<Ft>, String> {
                         i += 1;
                         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                             i += 1;
+                        }
+                    }
+                    if matches!(bytes.get(i), Some(b'e') | Some(b'E')) {
+                        let mut k = i + 1;
+                        if matches!(bytes.get(k), Some(b'+') | Some(b'-')) {
+                            k += 1;
+                        }
+                        let d = k;
+                        while k < bytes.len()
+                            && (bytes[k].is_ascii_digit() || bytes[k] == b'_')
+                        {
+                            k += 1;
+                        }
+                        if k > d {
+                            i = k;
                         }
                     }
                 }

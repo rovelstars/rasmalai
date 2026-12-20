@@ -13,6 +13,7 @@ mod data_imports;
 mod depth_and_utf8_regressions;
 mod entry_conflict;
 mod finally_desugar_regression;
+mod fmt;
 mod implicit_members;
 mod lexer;
 mod macro_isolation_regression;
