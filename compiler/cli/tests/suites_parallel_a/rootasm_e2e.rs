@@ -355,3 +355,186 @@ fn llvm_new_a64_atomic_barrier_forms_compile() {
     let text = combined(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
 }
+
+const SHIFT_BY_CL_SRC: &str = r##"import {
+    fn malloc(n: Int): Int
+} from native "c";
+
+enum Reg {
+    Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi,
+    R8, R9, R10, R11, R12, R13, R14, R15,
+    Ymm0, Ymm1, Ymm2, Ymm3, Ymm4, Ymm5, Ymm6, Ymm7,
+    Ymm8, Ymm9, Ymm10, Ymm11, Ymm12, Ymm13, Ymm14, Ymm15,
+    None
+}
+
+class X86Asm {}
+
+fn myMalloc(): Int {
+    unsafe {
+        return malloc(64);
+    }
+}
+
+fn Main(): Int {
+    unsafe {
+        X86Asm.mov(Reg.Rax, 1);
+        X86Asm.mov(Reg.Rcx, 4);
+        X86Asm.shl(Reg.Rax);
+        println!("shl-cl:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 256);
+        X86Asm.mov(Reg.Rcx, 4);
+        X86Asm.shr(Reg.Rax);
+        println!("shr-cl:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 256);
+        X86Asm.neg(Reg.Rax);
+        X86Asm.mov(Reg.Rcx, 4);
+        X86Asm.sar(Reg.Rax);
+        println!("sar-cl:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 12);
+        X86Asm.mov(Reg.Rcx, 2);
+        X86Asm.rol(Reg.Rax);
+        println!("rol-cl:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 12);
+        X86Asm.mov(Reg.Rcx, 2);
+        X86Asm.ror(Reg.Rax);
+        println!("ror-cl:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 1);
+        X86Asm.shl(Reg.Rax, 4);
+        println!("shl-imm:", X86Asm.read(Reg.Rax));
+        X86Asm.call(sym(myMalloc));
+        X86Asm.mov(Reg.Rbx, Reg.Rax);
+        X86Asm.mov(Reg.Rax, 5);
+        X86Asm.mov(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0), Reg.Rax);
+        X86Asm.mov(Reg.Rcx, 3);
+        X86Asm.shl(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.mov(Reg.Rax, X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        println!("shl-mem-cl:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 41);
+        X86Asm.mov(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0), Reg.Rax);
+        X86Asm.mov(Reg.Rax, 41);
+        X86Asm.mov(Reg.Rcx, 99);
+        X86Asm.lock_cmpxchg(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0), Reg.Rcx);
+        println!("lockcmpxchg-ok-rax:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        println!("lockcmpxchg-mem:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 50);
+        X86Asm.mov(Reg.Rcx, 77);
+        X86Asm.lock_cmpxchg(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0), Reg.Rcx);
+        println!("lockcmpxchg-fail-rax:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        println!("lockcmpxchg-still:", X86Asm.read(Reg.Rax));
+        X86Asm.mov(Reg.Rax, 7);
+        X86Asm.mov(Reg.Rcx, 0);
+        X86Asm.cpuid();
+        let leaf7Ecx = X86Asm.read(Reg.Rcx);
+        if (leaf7Ecx & 24) == 24 {
+            X86Asm.mov(Reg.Rcx, 0);
+            X86Asm.rdpkru();
+            println!("rdpkru-edx:", X86Asm.read(Reg.Rdx));
+            println!("rdpkru-eax-nonneg:", X86Asm.read(Reg.Rax) >= 0);
+            X86Asm.mov(Reg.Rcx, 0);
+            X86Asm.mov(Reg.Rdx, 0);
+            X86Asm.wrpkru();
+            X86Asm.mov(Reg.Rcx, 0);
+            X86Asm.rdpkru();
+            println!("wrpkru-edx:", X86Asm.read(Reg.Rdx));
+        } else {
+            println!("rdpkru: skipped");
+        }
+    }
+    return 0;
+}
+"##;
+
+#[test]
+fn llvm_shift_by_cl_and_lock_cmpxchg_run() {
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let out = run_backend(SHIFT_BY_CL_SRC, "llvm");
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("shl-cl: 16"), "{text}");
+    assert!(text.contains("shr-cl: 16"), "{text}");
+    assert!(text.contains("sar-cl: -16"), "{text}");
+    assert!(text.contains("rol-cl: 48"), "{text}");
+    assert!(text.contains("ror-cl: 3"), "{text}");
+    assert!(text.contains("shl-imm: 16"), "{text}");
+    assert!(text.contains("shl-mem-cl: 40"), "{text}");
+    assert!(text.contains("lockcmpxchg-ok-rax: 41"), "{text}");
+    assert!(text.contains("lockcmpxchg-mem: 99"), "{text}");
+    assert!(text.contains("lockcmpxchg-fail-rax: 99"), "{text}");
+    assert!(text.contains("lockcmpxchg-still: 99"), "{text}");
+    assert!(
+        text.contains("rdpkru-edx: 0") || text.contains("rdpkru: skipped"),
+        "{text}"
+    );
+    if text.contains("rdpkru-edx: 0") {
+        assert!(text.contains("rdpkru-eax-nonneg: true"), "{text}");
+        assert!(text.contains("wrpkru-edx: 0"), "{text}");
+    }
+}
+
+const X86_IMPLICIT_PRIVILEGED_SRC: &str = r##"enum Reg {
+    Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi,
+    R8, R9, R10, R11, R12, R13, R14, R15,
+    Ymm0, Ymm1, Ymm2, Ymm3, Ymm4, Ymm5, Ymm6, Ymm7,
+    Ymm8, Ymm9, Ymm10, Ymm11, Ymm12, Ymm13, Ymm14, Ymm15,
+    None
+}
+
+class X86Asm {}
+
+fn allForms(): Int {
+    unsafe {
+        X86Asm.mov(Reg.Rbx, 4096);
+        X86Asm.mov(Reg.Rax, 4096);
+        X86Asm.mov(Reg.Rcx, 0);
+        X86Asm.mov(Reg.Rdx, 0);
+        X86Asm.monitor();
+        X86Asm.mwait();
+        X86Asm.mov(Reg.Rcx, 0);
+        X86Asm.mov(Reg.Rdx, 1);
+        X86Asm.mov(Reg.Rax, 3);
+        X86Asm.xsetbv();
+        X86Asm.mov(Reg.Rcx, 0);
+        X86Asm.rdpmc();
+        X86Asm.mov(Reg.Rcx, 0);
+        X86Asm.rdpkru();
+        X86Asm.mov(Reg.Rcx, 0);
+        X86Asm.mov(Reg.Rdx, 0);
+        X86Asm.wrpkru();
+        X86Asm.mov(Reg.Rax, 7);
+        X86Asm.mov(Reg.Rdx, 0);
+        X86Asm.xsave(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.xrstor(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.xsaveopt(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.xsavec(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.xsaves(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.xrstors(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.mov(Reg.Rcx, 1);
+        X86Asm.shr(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.sar(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.rol(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.ror(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0));
+        X86Asm.mov(Reg.Rax, 0);
+        X86Asm.lock_cmpxchg(X86Asm.mem(Reg.Rbx, Reg.None, 1, 0), Reg.Rax);
+        return X86Asm.read(Reg.Rax);
+    }
+}
+
+fn Main(): Int {
+    return allForms();
+}
+"##;
+
+#[test]
+fn llvm_new_x86_implicit_privileged_forms_compile() {
+    let dir = crate::scratch::dir("asmforms-x86-implicit");
+    write_package(&dir, "asmformsx86implicit", X86_IMPLICIT_PRIVILEGED_SRC);
+    let main = dir.join("src").join("main.rnx");
+    let out = build_emit_obj(&dir, &main, "x86_64-unknown-linux-gnu");
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+}

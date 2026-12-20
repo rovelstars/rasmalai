@@ -2414,7 +2414,19 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             "rdtsc" => vec![0, 2],
             "rdtscp" => vec![0, 2, 1],
             "syscall" => vec![0, 1, 11],
-            "cmpxchg" => vec![0],
+            "cmpxchg" | "lock_cmpxchg" => vec![0],
+            "monitor" => vec![0, 1, 2],
+            "mwait" => vec![0, 1],
+            "xsetbv" | "rdpmc" | "rdpkru" => vec![1, 0, 2],
+            "wrpkru" => vec![0, 1, 2],
+            "xsave" | "xrstor" | "xsaveopt" | "xsavec" | "xsaves" | "xrstors" => vec![0, 2],
+            "rol" | "ror" | "shl" | "shr" | "sar" => {
+                if explicit_count == 1 {
+                    vec![1]
+                } else {
+                    Vec::new()
+                }
+            }
             "cbw" | "cwde" | "cdqe" => vec![0],
             "cwd" | "cdq" | "cqo" => vec![0, 2],
             "xgetbv" => vec![1, 0, 2],

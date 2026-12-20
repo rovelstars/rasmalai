@@ -35,6 +35,17 @@ x86_64	shr	reg,imm	shrq ${1}, {0}
 x86_64	sar	reg,imm	sarq ${1}, {0}
 x86_64	rol	reg,imm	rolq ${1}, {0}
 x86_64	ror	reg,imm	rorq ${1}, {0}
+# x86_64 shift/rotate by CL; the count is implicit in CL (RCX), so no count operand is passed and %cl is fixed in the template
+x86_64	shl	reg	shlq %cl, {0}
+x86_64	shr	reg	shrq %cl, {0}
+x86_64	sar	reg	sarq %cl, {0}
+x86_64	rol	reg	rolq %cl, {0}
+x86_64	ror	reg	rorq %cl, {0}
+x86_64	shl	mem	shlq %cl, ({0})
+x86_64	shr	mem	shrq %cl, ({0})
+x86_64	sar	mem	sarq %cl, ({0})
+x86_64	rol	mem	rolq %cl, ({0})
+x86_64	ror	mem	rorq %cl, ({0})
 x86_64	mul	reg	mulq {0}
 x86_64	imul	reg	imulq {0}
 x86_64	imul	reg,reg	imulq {1}, {0}
@@ -144,6 +155,7 @@ x86_64	lock_and	mem,reg	lock andq {1}, ({0})
 x86_64	lock_or	mem,reg	lock orq {1}, ({0})
 x86_64	lock_xor	mem,reg	lock xorq {1}, ({0})
 x86_64	lock_xadd	mem,reg	lock xaddq {1}, ({0})
+x86_64	lock_cmpxchg	mem,reg	lock cmpxchgq {1}, ({0})
 # x86_64 VMX instructions; vmread takes (field reg, dest), vmwrite takes (src, field reg), matching Intel syntax order
 x86_64	vmxon	mem	vmxon ({0})
 x86_64	vmxoff		vmxoff
@@ -173,6 +185,19 @@ x86_64	rdgsbase	reg	rdgsbase {0}
 x86_64	wrfsbase	reg	wrfsbase {0}
 x86_64	wrgsbase	reg	wrgsbase {0}
 x86_64	rdpid	reg	rdpid {0}
+# x86_64 implicit-register system forms; operands are implicit (see asm_implicit_regs)
+x86_64	monitor		monitor
+x86_64	mwait		mwait
+x86_64	xsetbv		xsetbv
+x86_64	rdpmc		rdpmc
+x86_64	rdpkru		rdpkru
+x86_64	wrpkru		wrpkru
+x86_64	xsave	mem	xsave ({0})
+x86_64	xrstor	mem	xrstor ({0})
+x86_64	xsaveopt	mem	xsaveopt ({0})
+x86_64	xsavec	mem	xsavec ({0})
+x86_64	xsaves	mem	xsaves ({0})
+x86_64	xrstors	mem	xrstors ({0})
 # x86_64 string operations; operands are implicit
 x86_64	movsb		movsb
 x86_64	stosb		stosb
