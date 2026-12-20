@@ -8,7 +8,20 @@
 //! reusable at once, or `destroy` (or let the arena go out of scope) to
 //! release the chunks.
 //!
-//! `install_global_arena` swaps the allocator behind every normal
+//! The `arena <expr> { ... }` block form allocates class objects from
+//! a `FrameArena` instead of the heap. The expression is an existing
+//! `FrameArena` variable or a fresh `new FrameArena(bytes)`. Inside
+//! the block, every `new Class(...)` allocates from that arena;
+//! strings, arrays, closures, and enum values still allocate normally.
+//! At block exit the runtime runs each object's destructor in reverse
+//! allocation order, invalidates its generation stamp (so a `GenRef`
+//! taken inside the block reads `null` afterwards), and resets the
+//! arena. Frame objects must not escape the block: returning one,
+//! storing it in a field, array element, or static, capturing it in a
+//! closure, or passing it to a thread or pool submission is E108.
+//! Manual 24 ("Allocation Arenas") covers the full rules.
+//!
+//! `installGlobalArena` swaps the allocator behind every normal
 //! allocation in the program for a single shared arena. That install
 //! is set-once and must run before the first allocation of any kind,
 //! so call it as the very first statement in `Main`. A later call, or
@@ -22,7 +35,7 @@
 //! On freestanding targets an instance `FrameArena` works the same
 //! way, backed by the runtime bump allocator. The global arena is
 //! the exception: installing it swaps in that bump allocator, and
-//! `global_reset` does nothing there, because bump blocks are never
+//! `globalReset` does nothing there, because bump blocks are never
 //! reused. Plan freestanding memory with that in mind.
 import {
     fn __rnx_arena_new(chunkBytes: Int): Int,
@@ -163,7 +176,7 @@ class FrameArena {
  *
  * After this call, every normal allocation (strings, arrays, objects)
  * comes from one runtime arena behind a lock, and freeing a block
- * does nothing. Blocks are reclaimed only by `global_reset` in bulk,
+ * does nothing. Blocks are reclaimed only by `globalReset` in bulk,
  * or never.
  *
  * The install is set-once and happens before the first allocation or
@@ -173,27 +186,27 @@ class FrameArena {
  * through the wrong allocator would corrupt the heap.
  *
  * @example
- * import { install_global_arena } from "@std/alloc";
+ * import { installGlobalArena } from "@std/alloc";
  *
  * fn Main(): Int {
- *     install_global_arena();
+ *     installGlobalArena();
  *     let s = "first allocation after install";
  *     println!(s.length());
  *     return 0;
  * }
  */
-export fn install_global_arena(): Void {
+export fn installGlobalArena(): Void {
     __rnx_arena_install_global();
 }
 
 /**
- * Rewind the shared arena installed by `install_global_arena`.
+ * Rewind the shared arena installed by `installGlobalArena`.
  *
  * Every block allocated through the global allocator becomes invalid
  * at this call, including strings, arrays, and objects still in use.
  * Only call this at a point where no such block is reachable any
  * more, for example when a frame of work is done and its results have
- * been consumed. Calling it before `install_global_arena` has run
+ * been consumed. Calling it before `installGlobalArena` has run
  * rewinds an arena nothing allocates from, and does no harm.
  *
  * The runtime locks the shared arena while it resets, so unlike an
@@ -207,17 +220,31 @@ export fn install_global_arena(): Void {
  * arena on freestanding stay allocated for the life of the program.
  *
  * @example
- * import { install_global_arena, global_reset } from "@std/alloc";
+ * import { installGlobalArena, globalReset } from "@std/alloc";
  *
  * fn Main(): Int {
- *     install_global_arena();
+ *     installGlobalArena();
  *     let s = "one frame of work";
  *     println!(s.length());
- *     global_reset();
+ *     globalReset();
  *     println!("second".length());
  *     return 0;
  * }
  */
-export fn global_reset(): Void {
+export fn globalReset(): Void {
     __rnx_arena_global_reset();
+}
+
+/**
+ * Deprecated alias for `installGlobalArena`. Prefer the camelCase spelling.
+ */
+export fn install_global_arena(): Void {
+    installGlobalArena();
+}
+
+/**
+ * Deprecated alias for `globalReset`. Prefer the camelCase spelling.
+ */
+export fn global_reset(): Void {
+    globalReset();
 }

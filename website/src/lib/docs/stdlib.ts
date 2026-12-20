@@ -440,7 +440,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'Bump allocation arenas with bulk release.',
 		primaryExport: 'FrameArena',
 		whenToUse:
-			'Reach for @std/alloc when a program needs fast short-lived allocations that are released together: FrameArena hands out blocks from preallocated chunks and reset or destroy reclaims them at once, while install_global_arena swaps the program allocator for one shared arena.',
+			'Reach for @std/alloc when a program needs fast short-lived allocations that are released together: FrameArena hands out blocks from preallocated chunks and reset or destroy reclaims them at once, while installGlobalArena swaps the program allocator for one shared arena.',
 		capabilities: ['FrameArena bump allocation', 'Bulk reset and destroy', 'Set-once global arena swap'],
 		quickstart:
 			'import { FrameArena } from "@std/alloc";\n\nfn Main(): Int {\n    let scratch = new FrameArena(4096);\n    let p = scratch.alloc(16, 8);\n    scratch.reset();\n    println!(scratch.alloc(16, 8) == p);\n    return 0;\n}\n'

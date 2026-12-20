@@ -19,4 +19,6 @@ fn Main(): Int {
 }
 ```
 
+The `arena <expr> { ... }` block form allocates class objects from a `FrameArena` for the length of the block; see the overview.
+
 Read the [overview](/docs/@std/alloc/overview) or open the [API reference](/docs/@std/alloc/api).

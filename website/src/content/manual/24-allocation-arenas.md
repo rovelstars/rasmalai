@@ -76,15 +76,15 @@ unsafe {
 
 ## The global arena
 
-`install_global_arena()` swaps the allocator behind every normal allocation in the program for a single shared arena. After that call, strings, arrays, and objects come from one runtime arena behind a lock, and freeing a block does nothing. Blocks are reclaimed only by `global_reset()` in bulk, or never.
+`installGlobalArena()` swaps the allocator behind every normal allocation in the program for a single shared arena. After that call, strings, arrays, and objects come from one runtime arena behind a lock, and freeing a block does nothing. Blocks are reclaimed only by `globalReset()` in bulk, or never.
 
 The install is set-once and must run before the first allocation of any kind. Call it as the very first statement in `Main`, before you create any string, array, or object:
 
 ```rnx
-import { install_global_arena } from "@std/alloc";
+import { installGlobalArena } from "@std/alloc";
 
 fn Main(): Int {
-    install_global_arena();
+    installGlobalArena();
     let s = "first allocation after install";
     println!(s.length());
     return 0;
@@ -93,18 +93,18 @@ fn Main(): Int {
 
 A late call, or a second call, stops the program with an allocator error. That stop is the point: a block freed through the wrong allocator would corrupt the heap, so the runtime refuses the install instead of mixing allocators.
 
-`global_reset()` rewinds the shared arena. Every block allocated through the global allocator becomes invalid at that call, including strings, arrays, and objects still in use. Call it only at a point where no such block is reachable any more, for example when a frame of work is done and its results have been consumed. Calling `global_reset()` before `install_global_arena()` has run rewinds an arena nothing allocates from, and does no harm.
+`globalReset()` rewinds the shared arena. Every block allocated through the global allocator becomes invalid at that call, including strings, arrays, and objects still in use. Call it only at a point where no such block is reachable any more, for example when a frame of work is done and its results have been consumed. Calling `globalReset()` before `installGlobalArena()` has run rewinds an arena nothing allocates from, and does no harm.
 
 The runtime locks the shared arena while it resets, so the call is safe to make from any thread. The lock makes the reset atomic. It does not keep other threads from holding pointers into blocks the reset just invalidated, so a reset while another thread still holds such a pointer leaves that thread with undefined memory to read or write.
 
 ```rnx
-import { install_global_arena, global_reset } from "@std/alloc";
+import { installGlobalArena, globalReset } from "@std/alloc";
 
 fn Main(): Int {
-    install_global_arena();
+    installGlobalArena();
     let s = "one frame of work";
     println!(s.length());
-    global_reset();
+    globalReset();
     println!("second".length());
     return 0;
 }
@@ -215,6 +215,6 @@ That prints `1`, then `-1`.
 - `alloc(bytes, align)` returns an `Int` address or 0 on refusal. Blocks are uninitialized, so write before you read.
 - `reset()` rewinds the arena and `destroy()` releases the chunks. Both invalidate every outstanding block.
 - An instance arena belongs to one thread at a time.
-- `install_global_arena()` must be the first statement in `Main`. A late or repeated install stops the program.
+- `installGlobalArena()` must be the first statement in `Main`. A late or repeated install stops the program.
 - An `arena` block allocates class objects from a `FrameArena` until block exit, then runs destructors in reverse order, invalidates generations, and resets the arena. Frame objects may not escape the block.
-- `global_reset()` is locked and safe to call from any thread, but it invalidates blocks other threads may still point at.
+- `globalReset()` is locked and safe to call from any thread, but it invalidates blocks other threads may still point at.
