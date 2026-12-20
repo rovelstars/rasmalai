@@ -15,6 +15,8 @@ pub mod fmt;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod mesh_proto;
+#[path = "cmd/mesh_worker.rs"]
+pub mod mesh_worker;
 pub mod styles;
 pub mod lint;
 pub mod lsp;

@@ -125,6 +125,8 @@ schemars = { version = "1.2.2", optional = true }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"], optional = true }
 rayon = "1.12"
 rustyline = { version = "14", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.14"
 
 [dev-dependencies]
 fancy-regex = "0.11"

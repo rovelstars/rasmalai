@@ -65,6 +65,7 @@ mod generic_closure_jobs;
 mod generic_conformance;
 mod generics_extensions_bits;
 mod git_vendor;
+mod mesh_node;
 mod target_cfg_e2e;
 mod target_feature_e2e;
 mod rootasm_e2e;

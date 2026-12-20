@@ -857,7 +857,12 @@ pub fn accepted_triples() -> Vec<&'static str> {
         .collect()
 }
 
-static ACTIVE_TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+// Replaceable (not first-wins): a long-lived mesh worker daemon switches
+// targets between actions in one process. The leaked ref cache only grows
+// on an actual target change, bounded by the distinct targets served.
+static ACTIVE_TARGET: std::sync::RwLock<Option<Target>> = std::sync::RwLock::new(None);
+static ACTIVE_TARGET_REF: std::sync::Mutex<Option<(Target, &'static Target)>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 static TEST_ACTIVE_TARGET: std::sync::Mutex<Option<Target>> = std::sync::Mutex::new(None);
@@ -867,7 +872,7 @@ pub fn set_active_target(target: Target) {
     {
         *TEST_ACTIVE_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
     }
-    let _ = ACTIVE_TARGET.set(target);
+    *ACTIVE_TARGET.write().unwrap_or_else(|e| e.into_inner()) = Some(target);
 }
 
 pub fn active_target_ref() -> &'static Target {
@@ -878,9 +883,22 @@ pub fn active_target_ref() -> &'static Target {
             return Box::leak(Box::new(target.clone()));
         }
     }
-    ACTIVE_TARGET.get_or_init(|| {
-        Target::host().unwrap_or_else(|_| Target::all()[0].clone())
-    })
+    let current = {
+        let guard = ACTIVE_TARGET.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(t) => t.clone(),
+            None => Target::host().unwrap_or_else(|_| Target::all()[0].clone()),
+        }
+    };
+    let mut cache = ACTIVE_TARGET_REF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, r)) = cache.as_ref()
+        && *t == current
+    {
+        return r;
+    }
+    let leaked: &'static Target = Box::leak(Box::new(current.clone()));
+    *cache = Some((current, leaked));
+    leaked
 }
 
 pub fn active_target() -> Target {

@@ -100,8 +100,74 @@ fn should_embed_build_info(
         || value_present(installation_no_timestamp)
 }
 
+fn toolchain_fingerprint() -> String {
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let compiler_dir = manifest_dir.parent().expect("compiler dir").to_path_buf();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![compiler_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" && name != "target" && !name.starts_with('.') {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") || name == "Cargo.toml" {
+                files.push(path);
+            }
+        }
+    }
+    if let Ok(lock) = std::fs::canonicalize(manifest_dir.join("../../Cargo.lock")) {
+        files.push(lock);
+    }
+    files.sort();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for f in &files {
+        if let Ok(rel) = f.strip_prefix(&compiler_dir) {
+            mix(rel.to_string_lossy().as_bytes());
+        }
+        if let Ok(bytes) = std::fs::read(f) {
+            mix(&bytes);
+        }
+    }
+    format!("{hash:016x}")
+}
+
 fn main() {
     windows_host_exports();
+    println!(
+        "cargo:rustc-env=RNX_TOOLCHAIN_FINGERPRINT={}",
+        toolchain_fingerprint()
+    );
+    {
+        let manifest_dir =
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
+        if let Ok(read) = std::fs::read_dir(manifest_dir.parent().expect("compiler dir")) {
+            for entry in read.flatten() {
+                if entry.path().is_dir() {
+                    println!(
+                        "cargo:rerun-if-changed={}/src",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest_dir.join("../../Cargo.lock").display()
+        );
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RNX_INSTALLATION_MANAGED");
     println!("cargo:rerun-if-env-changed=RNX_INSTALLATION_NO_TIMESTAMP");

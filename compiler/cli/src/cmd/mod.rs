@@ -592,6 +592,9 @@ pub(super) mod download;
 
 mod fmt;
 mod init;
+#[allow(dead_code)]
+pub(super) mod mesh_disc;
+mod node;
 mod outdated;
 mod lint;
 mod lock;
@@ -653,6 +656,7 @@ use self::publish::run_publish;
 use self::publish_bridge::run_publish_bridge;
 #[cfg(feature = "repl")]
 use self::repl::run_repl;
+use self::node::run_node;
 use self::run::run_run;
 use self::setup::run_setup;
 use self::sysroots::run_sysroot;
@@ -969,6 +973,37 @@ pub(super) fn dispatch(
                 run_mcp();
                 #[cfg(not(feature = "mcp"))]
                 unavailable("mcp", "mcp");
+            }
+            cli::args::Command::Node {
+                probe,
+                timeout_ms,
+                json,
+                listen,
+                discovery_addr,
+                storage,
+                storage_dir,
+                ram_limit_mb,
+                idle_ttl,
+                slots,
+                name,
+                token,
+                insecure,
+            } => {
+                run_node(node::NodeOptions {
+                    probe,
+                    timeout_ms: timeout_ms.unwrap_or(1500),
+                    json,
+                    listen: listen.unwrap_or_else(|| "0.0.0.0:0".to_string()),
+                    discovery_addr,
+                    storage,
+                    storage_dir,
+                    ram_limit_mb,
+                    idle_ttl_secs: idle_ttl.unwrap_or(600),
+                    slots,
+                    name,
+                    token,
+                    insecure,
+                });
             }
             cli::args::Command::Bindgen {
                 header,

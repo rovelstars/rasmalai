@@ -88,6 +88,7 @@ impl Mode {
             | Command::Task { .. }
             | Command::Permissions { .. }
             | Command::Completions { .. }
+            | Command::Node { .. }
             | Command::Mcp => Mode::Run,
         }
     }
@@ -844,6 +845,48 @@ pub enum Command {
     },
     /// Serve a Model Context Protocol (stdio) server exposing the toolchain
     Mcp,
+    /// Run a mesh build node daemon, or probe for nodes on the LAN with `--probe`
+    Node {
+        /// Probe for mesh nodes, print the table (or JSON with `--json`), and exit
+        #[arg(long)]
+        probe: bool,
+        /// Probe collection window in milliseconds
+        #[arg(long = "timeout-ms", value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// With `--probe`, print schema-1 JSON to stdout instead of the table
+        #[arg(long)]
+        json: bool,
+        /// TCP bind address for the daemon (default `0.0.0.0:0`; the OS picks the port and the startup line prints it)
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+        /// UDP discovery endpoint `host:port` instead of broadcast on port 49711 (directed mode for loopback and container nets)
+        #[arg(long = "discovery-addr", value_name = "ADDR")]
+        discovery_addr: Option<String>,
+        /// Chunk storage for the daemon: `ram` (default) discards cached chunks on exit; `disk` persists them in `--storage-dir` across restarts
+        #[arg(long, value_parser = ["ram", "disk"], default_value = "ram")]
+        storage: String,
+        /// Disk chunk store directory (default `~/.cache/rnx/mesh-cas`)
+        #[arg(long = "storage-dir", value_name = "PATH")]
+        storage_dir: Option<PathBuf>,
+        /// RAM cache budget in MiB (default 25% of free RAM at startup, min 64, max 4096)
+        #[arg(long = "ram-limit-mb", value_name = "MB")]
+        ram_limit_mb: Option<u64>,
+        /// Idle seconds before cached chunks are swept (default 600). Disk mode sweeps by file age; ram mode only evicts to its byte budget
+        #[arg(long = "idle-ttl", value_name = "SECS")]
+        idle_ttl: Option<u64>,
+        /// Concurrent build action slots (default half the CPUs, min 1, max 8)
+        #[arg(long)]
+        slots: Option<u32>,
+        /// Node display name (default: hostname)
+        #[arg(long)]
+        name: Option<String>,
+        /// Shared token clients must present in `Hello` (or RNX_MESH_TOKEN)
+        #[arg(long, env = "RNX_MESH_TOKEN")]
+        token: Option<String>,
+        /// Serve plaintext TCP instead of TLS. Explicit opt-out: the connection carries build inputs and outputs with no encryption
+        #[arg(long)]
+        insecure: bool,
+    },
 }
 
 /// Target descriptor management

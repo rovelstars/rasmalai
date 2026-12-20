@@ -33,8 +33,10 @@ pub fn toolchain_digest_for(target_triple: &str) -> String {
     let pack = sysroot::store::Store::default_store()
         .current_digest(target_triple)
         .unwrap_or_else(|| "nopack".to_string());
+    let fingerprint =
+        option_env!("RNX_TOOLCHAIN_FINGERPRINT").unwrap_or(env!("CARGO_PKG_VERSION"));
     let parts: Vec<&[u8]> = vec![
-        env!("CARGO_PKG_VERSION").as_bytes(),
+        fingerprint.as_bytes(),
         llvm::LLVM_VERSION.as_bytes(),
         target_triple.as_bytes(),
         pack.as_bytes(),
