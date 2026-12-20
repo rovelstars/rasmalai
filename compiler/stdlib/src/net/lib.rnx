@@ -907,6 +907,104 @@ class TlsStream {
     }
 
     /**
+    * Read up to len decrypted bytes into a ByteBuffer starting at off.
+    *
+    * One step settles after one `read()`, so the count can be short
+    * and a caller that needs an exact count calls again with a
+    * larger off and a smaller len. Zero means the peer closed its
+    * end. The bytes pass through `read()` and are copied into the
+    * buffer, so this shares that call's byte-at-a-time session
+    * handling rather than a reactor buffer step; unlike
+    * `TcpStream.readInto()` there is no deadline parameter, because
+    * the TLS reactor bindings take no timeout.
+    *
+    * @param buf destination buffer.
+    * @param off first byte of the buffer to write.
+    * @param len byte count to read; clamped to 1..65536 as in `read()`.
+    * @returns promise for the byte count written into buf, 0 for a
+    * zero length or at end of stream. It rejects with
+    * `tls recv failed: ...` on a session error and with
+    * `tls recv failed: byte buffer out of bounds` for bad bounds.
+    * @example
+    * import { TcpStream, TlsStream } from "@std/net";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * async fn readHead(host: String): Promise<Int> {
+    *     let stream = await TcpStream.connect(host, 443);
+    *     let tls = await TlsStream.connect(stream, host);
+    *     let buf = ByteBuffer.allocate(64);
+    *     return await tls.readInto(buf, 0, 64);
+    * }
+    * println!("readHead resolves to the decrypted byte count, or 0 at end of stream");
+    */
+    fn readInto(buf: ByteBuffer, off: Int, len: Int): Promise<Int> {
+        let cap = buf.length();
+        if off < 0 || len < 0 || off > cap || len > cap - off {
+            return Promise.reject<Int>("tls recv failed: byte buffer out of bounds");
+        }
+        if len == 0 {
+            return Promise.resolve<Int>(0);
+        }
+        let wr = Promise.withResolvers<Int>();
+        this.read(len).attach((bytes: Array<Int>): Void => {
+            let i = 0;
+            while i < bytes.length() {
+                buf.writeUInt8(off + i, bytes[i]);
+                i = i + 1;
+            }
+            wr.resolve(bytes.length());
+        }, (e: String): Void => {
+            wr.reject(e);
+        });
+        return wr.promise;
+    }
+
+    /**
+    * Send bytes from a ByteBuffer starting at off through the session.
+    *
+    * `len` bytes are handed to `write()` unchanged in count, so the
+    * send keeps that call's byte-at-a-time handling and its
+    * low-8-bits truncation; unlike `TcpStream.writeBuf()` there is
+    * no deadline parameter, because the TLS reactor bindings take
+    * no timeout. The buffer is copied into an array first, so it
+    * does not need to stay alive past this call.
+    *
+    * @param buf source buffer.
+    * @param off first byte to send.
+    * @param len byte count to send.
+    * @returns promise for the byte count sent, which on success is
+    * `len`. It rejects with `tls send failed: ...` on a session
+    * error and with `tls send failed: byte buffer out of bounds`
+    * for bad bounds.
+    * @example
+    * import { TcpStream, TlsStream } from "@std/net";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * async fn writeHi(host: String): Promise<Int> {
+    *     let stream = await TcpStream.connect(host, 443);
+    *     let tls = await TlsStream.connect(stream, host);
+    *     return await tls.writeBuf(ByteBuffer.fromString("hi"), 0, 2);
+    * }
+    * println!("writeHi resolves to the number of plaintext bytes accepted");
+    */
+    fn writeBuf(buf: ByteBuffer, off: Int, len: Int): Promise<Int> {
+        let cap = buf.length();
+        if off < 0 || len < 0 || off > cap || len > cap - off {
+            return Promise.reject<Int>("tls send failed: byte buffer out of bounds");
+        }
+        if len == 0 {
+            return Promise.resolve<Int>(0);
+        }
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < len {
+            bytes.push(buf.readUInt8(off + i));
+            i = i + 1;
+        }
+        return this.write(bytes);
+    }
+
+    /**
     * The reactor handle behind this session.
     *
     * @returns session handle number, the same one the constructor was

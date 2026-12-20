@@ -49,9 +49,12 @@ flag has no second effect, a passive listener cannot call
 `preventDefault()`, and a listener whose abort signal has fired is skipped
 at dispatch time. Call `dispatchEvent()` on the concrete node value:
 dispatching through a variable typed as the plain `EventTarget` base sees
-only the target. A listener that faults does not stop dispatch, and
-`dispatchEvent()` returns false when a listener marked a cancelable event
-with `preventDefault()`.
+only the target. A fault inside a listener, such as a failed
+`assert`, aborts the program and stops dispatch: the standard's
+report-and-continue rule needs a catchable fault boundary across
+callback calls that this runtime does not provide yet.
+`dispatchEvent()` returns false when a listener marked a cancelable
+event with `preventDefault()`.
 
 ## Nodes and documents
 

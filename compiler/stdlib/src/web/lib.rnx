@@ -1183,6 +1183,31 @@ class Headers with Iterable<Array<String>> {
     iterator(): Iterator<Array<String>> {
         return new ArrayIter<Array<String>>(this.entries());
     }
+
+    /**
+    * Call a callback once per entry, in insertion order, with the
+    * value first and the name second, as the Web `Headers.forEach`
+    * callback receives them. The walk uses a snapshot from
+    * `entries()`, so changing the table inside the callback does
+    * not affect the calls still to come.
+    * @param callback taking value and name, in that order.
+    * @example
+    * import { Headers } from "@std/web";
+    *
+    * let h = Headers.fromPairs([["Content-Type", "text/plain"], ["X-N", "1"]]);
+    * let seen: Array<String> = [];
+    * h.forEach((value: String, name: String): Void => seen.push(name + "=" + value));
+    * println!(seen.join(","));
+    */
+    fn forEach(callback: fn(String, String): Void) {
+        let es = this.entries();
+        let i = 0;
+        while i < es.length() {
+            let pair: Array<String> = es[i];
+            callback(pair[1], pair[0]);
+            i = i + 1;
+        }
+    }
 }
 
 /**
@@ -1434,6 +1459,7 @@ fn defaultPort(scheme: String): String {
 * println!(removeDotSegments("/a/b/../c"));
 * println!(removeDotSegments("/a/./b/"));
 * println!(removeDotSegments("/a/../../b"));
+ * println!(removeDotSegments("/../z"));
 */
 fn removeDotSegments(path: String): String {
     let hasDot = false;
@@ -1472,7 +1498,7 @@ fn removeDotSegments(path: String): String {
                 out.push("");
             }
         } else if seg == ".." {
-            if out.length() > 0 {
+            if out.length() > 1 || (out.length() == 1 && out[0] != "") {
                 out.pop();
             }
             if i == segs.length() - 1 {
@@ -1986,6 +2012,129 @@ class URL {
         }
         this.fragment = h;
     }
+
+    /**
+    * Replace the scheme. One trailing `:` is stripped and the rest
+    * is lowercased, so `"HTTPS:"` and `"https"` both store `https`.
+    * An empty value clears the scheme, which makes the URL relative.
+    * @param p new scheme, with or without the trailing colon.
+    * @example
+    * import { URL } from "@std/web";
+    *
+    * let u = new URL("http://a.com/x");
+    * u.setProtocol("HTTPS:");
+    * println!(u.href(), u.protocol());
+    */
+    fn setProtocol(p: String) {
+        let v = p;
+        if v.endsWith(":") {
+            v = v.slice(0, v.length() - 1);
+        }
+        this.scheme = lowerAscii(v);
+    }
+
+    /**
+    * Replace host and port together, as `host()` writes them: the
+    * value goes through the same authority split as parsing, so
+    * `"b.com:8443"` sets the host to `b.com` and the port to `8443`,
+    * and a value with no port clears the port.
+    * @param h new host, with or without a `:port` suffix.
+    * @example
+    * import { URL } from "@std/web";
+    *
+    * let u = new URL("https://a.com/x");
+    * u.setHost("b.com:8443");
+    * println!(u.href(), u.hostname(), u.port());
+    */
+    fn setHost(h: String) {
+        let parts = new UrlParts();
+        parseAuthority(h, parts);
+        this.host = parts.host;
+        this.port = parts.port;
+    }
+
+    /**
+    * Replace the host without the port. A `:port` suffix in the
+    * value is dropped and the current port is left alone; host
+    * text folds to lowercase as parsing does.
+    * @param hostname new host name.
+    * @example
+    * import { URL } from "@std/web";
+    *
+    * let u = new URL("https://a.com:8443/x");
+    * u.setHostname("B.com");
+    * println!(u.href(), u.hostname());
+    */
+    fn setHostname(hostname: String) {
+        let parts = new UrlParts();
+        parseAuthority(hostname, parts);
+        this.host = parts.host;
+    }
+
+    /**
+    * Replace the port. One leading `:` is stripped, `""` clears
+    * the port, and a value that is not all digits is ignored, so
+    * the current port stays. A port equal to the scheme default
+    * is stored as given and left out of `href()` by serialization.
+    * @param p new port digits, with or without the leading colon.
+    * @example
+    * import { URL } from "@std/web";
+    *
+    * let u = new URL("https://a.com/x");
+    * u.setPort(":8443");
+    * println!(u.href(), u.port());
+    * u.setPort("");
+    * println!(u.href(), u.port() == "");
+    */
+    fn setPort(p: String) {
+        let v = p;
+        if v.startsWith(":") {
+            v = v.slice(1, v.length());
+        }
+        if v == "" {
+            this.port = "";
+            return;
+        }
+        if isAllDigits(v) {
+            this.port = v;
+        }
+    }
+
+    /**
+    * Replace the whole URL by parsing the new text, resolving a
+    * relative value against the current href as the base. A value
+    * that cannot be parsed and has no usable base is kept as a
+    * path-only URL, exactly as the constructor keeps it.
+    * @param h new URL text, absolute or relative to this URL.
+    * @example
+    * import { URL } from "@std/web";
+    *
+    * let u = new URL("https://a.com/x/y");
+    * u.setHref("../z?q=1");
+    * println!(u.href());
+    */
+    fn setHref(h: String) {
+        let u = new URL(h, this.href());
+        this.scheme = u.scheme;
+        this.host = u.host;
+        this.port = u.port;
+        this.path = u.path;
+        this.query = u.query;
+        this.fragment = u.fragment;
+    }
+
+    /**
+    * The href string, for serializers that ask a value for its
+    * JSON form. Same text as `href()` and `toString()`.
+    * @returns serialized URL.
+    * @example
+    * import { URL } from "@std/web";
+    *
+    * println!(new URL("https://a.com/x").toJSON());
+    */
+    fn toJSON(): String {
+        return this.href();
+    }
 }
 
 /**
@@ -2397,6 +2546,31 @@ class URLSearchParams with Iterable<Array<String>> {
     iterator(): Iterator<Array<String>> {
         return new ArrayIter<Array<String>>(this.entries());
     }
+
+    /**
+    * Call a callback once per entry, in order, with the value
+    * first and the name second, as the Web `URLSearchParams.forEach`
+    * callback receives them. The walk uses a snapshot from
+    * `entries()`, so changing the table inside the callback does
+    * not affect the calls still to come.
+    * @param callback taking value and name, in that order.
+    * @example
+    * import { URLSearchParams } from "@std/web";
+    *
+    * let p = new URLSearchParams("a=1&b=2&a=3");
+    * let seen: Array<String> = [];
+    * p.forEach((value: String, name: String): Void => seen.push(name + "=" + value));
+    * println!(seen.join(","));
+    */
+    fn forEach(callback: fn(String, String): Void) {
+        let es = this.entries();
+        let i = 0;
+        while i < es.length() {
+            let pair: Array<String> = es[i];
+            callback(pair[1], pair[0]);
+            i = i + 1;
+        }
+    }
 }
 
 /**
@@ -2494,31 +2668,36 @@ class Response {
     */
     let bodyUsed: Bool;
     /**
-    * Wire-read scratch buffer for a response read off a socket; null on a hand-built response.
+    * Cached wire rendering from `@std/webserver` serialization,
+    * reused while status, body, headers, and framing options
+    * still match the `_wire*` snapshot below it; null until the
+    * first serialization. Do not set this by hand.
     */
     let _wireBuf: ByteBuffer?;
     /**
-    * Reserved wire-read scratch field; unused by the current readers.
+    * Wire cache key from `@std/webserver` response serialization:
+    * which framing options `_wireBuf` was rendered with. Zero
+    * means no cached rendering yet. Do not set this by hand.
     */
     let _wireKey: Int;
     /**
-    * Reserved wire-read scratch field; unused by the current readers.
+    * Status `_wireBuf` was rendered for. See `_wireKey`.
     */
     let _wireStatus: Int;
     /**
-    * Reserved wire-read scratch field; unused by the current readers.
+    * Status text `_wireBuf` was rendered for. See `_wireKey`.
     */
     let _wireText: String;
     /**
-    * Reserved wire-read scratch field; unused by the current readers.
+    * Body text `_wireBuf` was rendered for. See `_wireKey`.
     */
     let _wireBody: String;
     /**
-    * Reserved wire-read scratch field; unused by the current readers.
+    * Header names `_wireBuf` was rendered from. See `_wireKey`.
     */
     let _wireNames: Array<String>?;
     /**
-    * Reserved wire-read scratch field; unused by the current readers.
+    * Header values `_wireBuf` was rendered from. See `_wireKey`.
     */
     let _wireValues: Array<String>?;
 
@@ -3080,9 +3259,21 @@ class RequestOptions {
 *
 * The signal itself is plain state: reading it never waits and never
 * touches a socket. Canceling work that is already parked, such as a
-* socket read that has not answered yet, is binding layer work for a
-* later step, so treat the signal as a flag to poll at your own
-* checkpoints until those bindings land.
+* socket read that has not answered yet is woken by the callbacks
+* registered on the signal: `fetch()`, byte streams, and the
+* `@std/webserver` listener close the socket or cancel the queue
+* a parked read waits on, inside the `abort()` call. Polling
+* `aborted()` at your own checkpoints also works everywhere the
+* signal reaches.
+*
+* A signal is also an `EventTarget`: `addEventListener("abort", ...)`
+* listeners run when the signal fires, with an `Event` of type
+* `"abort"` whose target is the signal. A listener registered after
+* the signal fired is not called for that firing; `onAbort()` is
+* the spelling that still calls back at once in that case.
+* `AbortSignal.timeout(ms)` builds a signal that fires on its own
+* after a delay, and `AbortSignal.any(signals)` builds one that
+* fires when any of its inputs fires.
 * @example
 * import { AbortController } from "@std/web";
 *
@@ -3091,7 +3282,7 @@ class RequestOptions {
 * c.abort("stop");
 * println!(c.signal.aborted(), c.signal.reason());
 */
-class AbortSignal {
+class AbortSignal extends EventTarget {
     /**
     * True once `AbortController.abort()` has fired. Starts false and
     * never goes back.
@@ -3117,6 +3308,7 @@ class AbortSignal {
     * println!(s.aborted(), s.reason() == "");
     */
     init() {
+        super();
         this.isAborted = false;
         this.abortReason = "";
         this.listeners = [];
@@ -3198,6 +3390,70 @@ class AbortSignal {
         }
         this.listeners.push(listener);
     }
+
+    /**
+    * A signal that fires itself after a delay, for work that
+    * should give up when a deadline passes instead of when the
+    * caller says so. The delay runs on the scheduler timer queue
+    * (`Promise.timeout`), so no thread sleeps for it, but the
+    * signal only fires while the program is running scheduler
+    * work that lets the timer settle, such as an `await`.
+    * A non-positive delay gives a signal that has already fired.
+    * @param ms milliseconds until the signal fires.
+    * @returns signal already aborted when `ms` is not positive,
+    * otherwise a signal that aborts with a `TimeoutError` reason
+    * once the delay passes. The reason for the immediate case is
+    * the same text.
+    * @example
+    * import { AbortSignal } from "@std/web";
+    *
+    * let s = AbortSignal.timeout(0);
+    * println!(s.aborted(), s.reason());
+    */
+    static timeout(ms: Int): AbortSignal {
+        let c = new AbortController();
+        if ms <= 0 {
+            c.abort("TimeoutError: The operation timed out");
+            return c.signal;
+        }
+        let timer = Promise.timeout<Int>(ms);
+        timer.attach((v: Int): Void => {}, (e: String): Void => {
+            c.abort("TimeoutError: The operation timed out");
+        });
+        return c.signal;
+    }
+
+    /**
+    * A signal that fires when any of the given signals fires,
+    * carrying that signal's reason. A signal that has already
+    * fired makes the result fire at once with its reason, and an
+    * empty list gives a signal that never fires from an input.
+    * The inputs keep their own listeners, so aborting one input
+    * does not stop the others from holding their own state.
+    * @param signals candidate signals to relay.
+    * @returns combined signal.
+    * @example
+    * import { AbortSignal, AbortController } from "@std/web";
+    *
+    * let a = new AbortController();
+    * let b = new AbortController();
+    * let s = AbortSignal.any([a.signal, b.signal]);
+    * println!(s.aborted());
+    * b.abort("second fired");
+    * println!(s.aborted(), s.reason());
+    */
+    static any(signals: Array<AbortSignal>): AbortSignal {
+        let c = new AbortController();
+        let i = 0;
+        while i < signals.length() {
+            let src: AbortSignal = signals[i];
+            src.onAbort((reason: String): Void => {
+                c.abort(reason);
+            });
+            i = i + 1;
+        }
+        return c.signal;
+    }
 }
 
 /**
@@ -3234,7 +3490,9 @@ class AbortController {
 
     /**
     * Fire the signal. A second call is ignored, so the first reason
-    * text is the one that sticks.
+    * text is the one that sticks. Registered `onAbort()` callbacks
+    * run in registration order, then an `"abort"` event is
+    * dispatched to listeners registered with `addEventListener()`.
     * @param reason why the work should stop, "" for a plain cancel.
     * @example
     * import { AbortController } from "@std/web";
@@ -3259,6 +3517,9 @@ class AbortController {
             cb(reason);
             i = i + 1;
         }
+        try {
+            this.signal.dispatchEvent(new Event("abort"));
+        } catch (e) {}
     }
 }
 
@@ -4493,9 +4754,13 @@ private class EventListenerEntry {
 * `dispatchEvent()` runs capture listeners from the root down to the
 * target's parent, then all listeners at the target in registration
 * order, then bubble listeners back up when the event bubbles. A
-* listener that throws propagates out of `dispatchEvent()`; the
-* standard's report-and-continue rule needs a cross-module catch this
-* runtime does not provide yet. The return value is false when a
+* listener cannot throw a checked error out of the
+* `fn(Event): Void` signature, so there is no throw to propagate
+* or report: a fault inside a listener, such as a failed `assert`,
+* aborts the program and stops dispatch instead of following the
+* standard's report-and-continue rule, which needs a catchable
+* fault boundary across callback calls that this runtime does
+* not provide yet. The return value is false when a
 * listener marked a cancelable event default prevented, true
 * otherwise.
 * @example
@@ -6387,7 +6652,7 @@ private fn findElementByIdOn(node: Node, id: String): Element? {
 * f.append("tag", "y");
 * println!(f.size(), f.get("name") ?? "", f.getAll("tag").join(","));
 */
-class FormData {
+class FormData with Iterable<Array<String>> {
     /**
     * Field names in order, duplicates kept. `keys()` returns a copy.
     */
@@ -6770,6 +7035,49 @@ class FormData {
             i = i + 1;
         }
         return out;
+    }
+
+    /**
+    * Iterate [name, value] pairs in order with `for..in`. This is
+    * what makes `FormData` an `Iterable`, so a `for` loop over one
+    * yields pairs. The iterator walks a snapshot from `entries()`,
+    * so changing the table inside the loop does not affect the walk.
+    * @returns pair iterator.
+    * @example
+    * import { FormData } from "@std/web";
+    *
+    * let f = FormData.parseUrlEncodedBody("name=ada&tag=x");
+    * for pair in f {
+    *     println!(pair[0], pair[1]);
+    * }
+    */
+    iterator(): Iterator<Array<String>> {
+        return new ArrayIter<Array<String>>(this.entries());
+    }
+
+    /**
+    * Call a callback once per field, in order, with the value
+    * first and the name second, as the Web `FormData.forEach`
+    * callback receives them. The walk uses a snapshot from
+    * `entries()`, so changing the table inside the callback does
+    * not affect the calls still to come.
+    * @param callback taking value and name, in that order.
+    * @example
+    * import { FormData } from "@std/web";
+    *
+    * let f = FormData.parseUrlEncodedBody("name=ada&tag=x&tag=y");
+    * let seen: Array<String> = [];
+    * f.forEach((value: String, name: String): Void => seen.push(name + "=" + value));
+    * println!(seen.join(","));
+    */
+    fn forEach(callback: fn(String, String): Void) {
+        let es = this.entries();
+        let i = 0;
+        while i < es.length() {
+            let pair: Array<String> = es[i];
+            callback(pair[1], pair[0]);
+            i = i + 1;
+        }
     }
 
     /**
@@ -7380,10 +7688,9 @@ fn mediaTypeAccepted(acceptHeader: String, mediaType: String): Bool {
 * there, so repeat reads keep working. A body that cannot be read as
 * JSON rejects the `json()` promise instead of faulting the program.
 *
-* Streaming bodies arriving over a socket or a host stream are
-* binding layer work for a later step. Until then a server handler
-* receives either the complete body in one value like this one, or a
-* stream the transport framed itself.
+* A `@std/webserver` handler receives either the complete body in
+* one value like this one, or, with `streamRequestBodies` set, a
+* live stream the transport frames as bytes arrive.
 * @param method HTTP method, `"GET"` by default.
 * @param url request URL text, parsed into the `url` field.
 * @param headers request headers, a new empty table when null.

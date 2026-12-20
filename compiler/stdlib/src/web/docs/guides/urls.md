@@ -63,6 +63,9 @@ so `new URL("https://a.com/a/../b").pathname()` stays `/a/../b`.
 
 `setPathname()`, `setSearch()`, and `setHash()` update a parsed URL in place
 and accept the value with or without its leading separator.
+`setProtocol()`, `setHost()`, `setHostname()`, and `setPort()` edit the
+authority the same way, and `setHref()` replaces the whole URL by parsing
+new text against the current one as its base.
 
 ```rnx
 import { URL } from "@std/web";
