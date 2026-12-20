@@ -1,0 +1,1024 @@
+import fs from "@std/fs"
+import { Env } from "@std/env"
+import { JSON } from "@std/json"
+import { Map } from "@std/collections"
+
+fn fail(msg: String): Int {
+    eprintln!(msg)
+    return 1
+}
+
+fn isWsCode(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn splitWs(s: String): Array<String> {
+    let out: Array<String> = []
+    let start0 = -1
+    let start = start0
+    let i0 = 0
+    let i = i0
+    while i < s.length() {
+        let c = s.charCodeAt(i)
+        if isWsCode(c) {
+            if start >= 0 {
+                out.push(s.slice(start, i))
+                start = -1
+            }
+        } else if start < 0 {
+            start = i
+        }
+        i = i + 1
+    }
+    if start >= 0 {
+        out.push(s.slice(start, s.length()))
+    }
+    return out
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn tokHas(toks: Array<String>, needle: String): Bool {
+    return containsStr(toks, needle)
+}
+
+fn allDigits(s: String): Bool {
+    if s.length() == 0 {
+        return false
+    }
+    let i = 0
+    while i < s.length() {
+        let c = s.charCodeAt(i)
+        if c < 48 || c > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn specRestOk(rest: String): Bool {
+    let names = ["AX", "CX", "DX", "BX", "SP", "BP", "SI", "DI", "8", "9", "10", "11", "12", "13", "14", "15"]
+    return containsStr(names, rest)
+}
+
+fn isSpecReg(e: String, prefix: String): Bool {
+    if !e.startsWith(prefix) {
+        return false
+    }
+    return specRestOk(e.slice(prefix.length(), e.length()))
+}
+
+fn isSpecVec(e: String): Bool {
+    if e.startsWith("XED_REG_XMM") {
+        return allDigits(e.slice(11, e.length()))
+    }
+    if e.startsWith("XED_REG_YMM") {
+        return allDigits(e.slice(11, e.length()))
+    }
+    return false
+}
+
+fn isSpecK(e: String): Bool {
+    if e.startsWith("XED_REG_K") {
+        return allDigits(e.slice(9, e.length()))
+    }
+    return false
+}
+
+fn classifyReg(exprRaw: String): String {
+    let e = exprRaw.trim()
+    let paren = e.indexOf("(")
+    let base = paren >= 0 ? e.slice(0, paren) : e
+    if base.startsWith("GPR64") || base.startsWith("GPRv") {
+        return "reg"
+    }
+    if base.startsWith("GPR32") {
+        return "wreg"
+    }
+    if base.startsWith("GPR8") {
+        return ""
+    }
+    if base.startsWith("GPR16") {
+        return ""
+    }
+    if base.startsWith("GPRz") {
+        return ""
+    }
+    if base.startsWith("GPRy") {
+        return "reg"
+    }
+    if base == "OrAX" || base == "OrDX" || base == "OeAX" || base == "ArCX" || base == "ArBX" || base == "ArBP" || base == "OrBP" || base == "OrSP" {
+        return "reg"
+    }
+    if base.startsWith("XMM") || base.startsWith("YMM") {
+        return "vreg"
+    }
+    if base.startsWith("ZMM") {
+        return ""
+    }
+    if isSpecReg(e, "XED_REG_R") {
+        return "reg"
+    }
+    if isSpecReg(e, "XED_REG_E") {
+        return "wreg"
+    }
+    if isSpecVec(e) {
+        return "vreg"
+    }
+    if base.startsWith("OPMASK") || base.startsWith("KREG") || isSpecK(e) {
+        return ""
+    }
+    if base.startsWith("MMX") || base.startsWith("X87") {
+        return ""
+    }
+    if base.startsWith("SEG") {
+        return ""
+    }
+    if base.startsWith("CR") || base.startsWith("DR") {
+        return ""
+    }
+    if base.startsWith("BND") {
+        return ""
+    }
+    if e.contains("TILE") {
+        return ""
+    }
+    return ""
+}
+
+fn isVis(p: String): Bool {
+    return p == "EXPLICIT" || p == "IMPL" || p == "SUPP" || p == "ECOND"
+}
+
+fn parseOperand(tok: String): Array<String> {
+    let name0 = ""
+    let expr0 = ""
+    let vis0 = "EXPLICIT"
+    let width0 = ""
+    let name = name0
+    let expr = expr0
+    let vis = vis0
+    let width = width0
+    let eq = tok.indexOf("=")
+    if eq >= 0 {
+        name = tok.slice(0, eq)
+        let cn = name.indexOf(":")
+        if cn >= 0 {
+            name = name.slice(0, cn)
+        }
+        let parts = tok.slice(eq + 1, tok.length()).split(":")
+        expr = parts[0]
+        let i = 1
+        while i < parts.length() {
+            let p = parts[i]
+            if isVis(p) {
+                vis = p
+            } else if p != "" && width == "" {
+                width = p
+            }
+            i = i + 1
+        }
+    } else {
+        let parts = tok.split(":")
+        name = parts[0]
+        let i = 2
+        while i < parts.length() {
+            let p = parts[i]
+            if isVis(p) {
+                vis = p
+            } else if p != "" && width == "" {
+                width = p
+            }
+            i = i + 1
+        }
+    }
+    return [name, expr, vis, width]
+}
+
+fn isNonOperand(name: String): Bool {
+    return name.startsWith("BASE") || name.startsWith("INDEX") || name.startsWith("SEG") || name.startsWith("SCALE")
+}
+
+fn ccAliasOf(cc: String): String {
+    if cc == "z" {
+        return "e"
+    }
+    if cc == "nz" {
+        return "ne"
+    }
+    if cc == "nb" {
+        return "ae"
+    }
+    if cc == "nbe" {
+        return "a"
+    }
+    if cc == "nl" {
+        return "ge"
+    }
+    if cc == "nle" {
+        return "g"
+    }
+    if cc == "ng" {
+        return "le"
+    }
+    if cc == "nge" {
+        return "ge"
+    }
+    return ""
+}
+
+fn ccNormalize(mnemonic: String): String {
+    let prefixes = ["cmov", "set", "j"]
+    let i = 0
+    while i < prefixes.length() {
+        let p = prefixes[i]
+        if mnemonic.startsWith(p) && mnemonic.length() > p.length() {
+            let alias = ccAliasOf(mnemonic.slice(p.length(), mnemonic.length()))
+            if alias != "" {
+                return p + alias
+            }
+        }
+        i = i + 1
+    }
+    return mnemonic
+}
+
+fn normalizeMnemonic(src: String): String {
+    let lowered = src.trim().toLowerCase()
+    let parts: Array<String> = []
+    let inWs = false
+    let i = 0
+    while i < lowered.length() {
+        let c = lowered.charCodeAt(i)
+        if isWsCode(c) {
+            if !inWs {
+                parts.push("_")
+                inWs = true
+            }
+        } else {
+            parts.push(lowered.slice(i, i + 1))
+            inWs = false
+        }
+        i = i + 1
+    }
+    return parts.join("")
+}
+
+fn validMnemonic(m: String): Bool {
+    if m.length() == 0 {
+        return false
+    }
+    let c0 = m.charCodeAt(0)
+    if c0 < 97 || c0 > 122 {
+        return false
+    }
+    let i = 1
+    while i < m.length() {
+        let c = m.charCodeAt(i)
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn isNoSuffix(plain: String): Bool {
+    let xs = ["setb", "sete", "setne", "setl", "setge", "setle", "setg", "seta", "setae", "setbe", "jmp", "call", "je", "jne", "jl", "jge", "jle", "jg", "ja", "jb", "jae", "jbe", "ret", "pushf", "popf", "pusha", "popa", "enter", "leave", "into", "xlat", "sal", "sah", "lahf"]
+    return containsStr(xs, plain)
+}
+
+fn templateFor(mnemonic: String, kinds: Array<String>, opNames: Array<String>, opWidths: Array<String>, attrs: String, ext: String): String {
+    let n = kinds.length()
+    if n == 0 {
+        if mnemonic.startsWith("lock_") {
+            return "lock " + mnemonic.slice(5, mnemonic.length())
+        }
+        if mnemonic.startsWith("repne_") {
+            return "repne " + mnemonic.slice(6, mnemonic.length())
+        }
+        if mnemonic.startsWith("rep_") {
+            return "rep " + mnemonic.slice(4, mnemonic.length())
+        }
+        return mnemonic
+    }
+    let plain0 = mnemonic
+    let plain = plain0
+    let pfxs = ["lock_", "repne_", "rep_"]
+    let pi = 0
+    while pi < pfxs.length() {
+        if plain.startsWith(pfxs[pi]) {
+            plain = plain.slice(pfxs[pi].length(), plain.length())
+        }
+        pi = pi + 1
+    }
+    let suffix0 = ""
+    let suffix = suffix0
+    let extBlocked = ext == "VTX" || ext == "SGX" || ext == "TDX" || ext == "VMX"
+    if !isNoSuffix(plain) && !plain.startsWith("v") && !plain.startsWith("set") && !plain.startsWith("j") && !extBlocked {
+        let i = 0
+        while i < n {
+            if kinds[i] == "reg" {
+                suffix = "q"
+                break
+            }
+            if kinds[i] == "wreg" {
+                suffix = "l"
+                break
+            }
+            i = i + 1
+        }
+        if suffix == "" {
+            let j = 0
+            while j < n {
+                if kinds[j] == "mem" && (opWidths[j] == "v" || opWidths[j] == "q") {
+                    suffix = "q"
+                    break
+                }
+                if kinds[j] == "mem" && opWidths[j] == "d" {
+                    suffix = "l"
+                    break
+                }
+                j = j + 1
+            }
+        }
+        if plain.endsWith("q") && suffix == "q" {
+            suffix = ""
+        }
+    }
+    let order: Array<Int> = []
+    if attrs.contains("ATT_OPERAND_ORDER_EXCEPTION") {
+        let i = 0
+        while i < n {
+            order.push(i)
+            i = i + 1
+        }
+    } else if (mnemonic == "shld" || mnemonic == "shrd") && n == 3 {
+        order.push(1)
+        order.push(2)
+        order.push(0)
+    } else if n >= 2 {
+        let i = n - 1
+        while i >= 0 {
+            order.push(i)
+            i = i - 1
+        }
+    } else {
+        order.push(0)
+    }
+    let outParts: Array<String> = []
+    let oi = 0
+    while oi < order.length() {
+        let idx = order[oi]
+        if opNames[idx].startsWith("RELBR") {
+            outParts.push("\{" + idx + "}")
+        } else if kinds[idx] == "imm" {
+            outParts.push("$\{" + idx + "}")
+        } else if kinds[idx] == "mem" {
+            outParts.push("(\{" + idx + "})")
+        } else {
+            outParts.push("\{" + idx + "}")
+        }
+        oi = oi + 1
+    }
+    let prefix0 = ""
+    let prefix = prefix0
+    let base0 = mnemonic
+    let base = base0
+    if base.startsWith("lock_") {
+        prefix = "lock "
+        base = base.slice(5, base.length())
+    } else if base.startsWith("repne_") {
+        prefix = "repne "
+        base = base.slice(6, base.length())
+    } else if base.startsWith("rep_") {
+        prefix = "rep "
+        base = base.slice(4, base.length())
+    }
+    return prefix + base + suffix + " " + outParts.join(", ")
+}
+
+fn wscoreOf(expr: String, width: String): Int {
+    if expr.startsWith("GPR64") || expr.startsWith("GPRv") || width == "v" || width == "q" {
+        return 2
+    }
+    if expr.startsWith("GPR32") || width == "d" {
+        return 1
+    }
+    return 0
+}
+
+class Collector {
+    let index: Map<String, Int>
+    let mnemonics: Array<String>
+    let kindsList: Array<Array<String>>
+    let kindsStrs: Array<String>
+    let templates: Array<String>
+    let iclasses: Array<String>
+    let extensions: Array<String>
+    let iforms: Array<String>
+    let hasIformFlags: Array<Bool>
+    let files: Array<String>
+    let patterns: Array<String>
+    let lockedFlags: Array<Bool>
+    let wscores: Array<Int>
+    let counts: Array<Int>
+    init() {
+        this.index = new Map<String, Int>()
+        this.mnemonics = []
+        this.kindsList = []
+        this.kindsStrs = []
+        this.templates = []
+        this.iclasses = []
+        this.extensions = []
+        this.iforms = []
+        this.hasIformFlags = []
+        this.files = []
+        this.patterns = []
+        this.lockedFlags = []
+        this.wscores = []
+        this.counts = []
+    }
+    fn add(mnemonic: String, kinds: Array<String>, kindsStr: String, template: String, iclass: String, extVal: String, iform: String, hasIform: Bool, file: String, pattern: String, locked: Bool, wscore: Int) {
+        if this.index.has(mnemonic + "\t" + kindsStr) {
+            let at = this.index.get(mnemonic + "\t" + kindsStr) ?? 0
+            this.counts[at] = this.counts[at] + 1
+            if wscore > this.wscores[at] {
+                this.mnemonics[at] = mnemonic
+                this.kindsList[at] = kinds
+                this.kindsStrs[at] = kindsStr
+                this.templates[at] = template
+                this.iclasses[at] = iclass
+                this.extensions[at] = extVal
+                this.iforms[at] = iform
+                this.hasIformFlags[at] = hasIform
+                this.files[at] = file
+                this.patterns[at] = pattern
+                this.lockedFlags[at] = locked
+                this.wscores[at] = wscore
+            }
+            return
+        }
+        let at = this.mnemonics.length()
+        this.index.set(mnemonic + "\t" + kindsStr, at)
+        this.mnemonics.push(mnemonic)
+        this.kindsList.push(kinds)
+        this.kindsStrs.push(kindsStr)
+        this.templates.push(template)
+        this.iclasses.push(iclass)
+        this.extensions.push(extVal)
+        this.iforms.push(iform)
+        this.hasIformFlags.push(hasIform)
+        this.files.push(file)
+        this.patterns.push(pattern)
+        this.lockedFlags.push(locked)
+        this.wscores.push(wscore)
+        this.counts.push(1)
+    }
+    fn processTuple(iclass: String, disasmAttsv: String, disasm: String, extVal: String, attrs: String, pattern: String, operandsStr: String, iform: String, hasIform: Bool, relFile: String) {
+        let toks = splitWs(pattern)
+        let ti = 0
+        while ti < toks.length() {
+            if toks[ti] == "mode16" || toks[ti] == "mode32" || toks[ti] == "not64" {
+                return
+            }
+            ti = ti + 1
+        }
+        let src = iclass
+        if disasm != "" {
+            src = disasm
+        }
+        if disasmAttsv != "" {
+            src = disasmAttsv
+        }
+        let mnemonic0 = normalizeMnemonic(src)
+        if !validMnemonic(mnemonic0) {
+            return
+        }
+        let mnemonic = ccNormalize(mnemonic0)
+        let locked = tokHas(toks, "lock_prefix") && !tokHas(toks, "nolock_prefix")
+        if locked {
+            mnemonic = "lock_" + mnemonic
+        }
+        if tokHas(toks, "repe") || tokHas(toks, "REP=1") || iclass.startsWith("REP_") {
+            mnemonic = "rep_" + mnemonic
+        } else if tokHas(toks, "repne") || tokHas(toks, "REP=2") || iclass.startsWith("REPNE_") {
+            mnemonic = "repne_" + mnemonic
+        }
+        let rawToks = splitWs(operandsStr)
+        let rNames: Array<String> = []
+        let rExprs: Array<String> = []
+        let rVis: Array<String> = []
+        let rWidths: Array<String> = []
+        let ri = 0
+        while ri < rawToks.length() {
+            if rawToks[ri] != "" && rawToks[ri].contains(":") {
+                let parsed = parseOperand(rawToks[ri])
+                rNames.push(parsed[0])
+                rExprs.push(parsed[1])
+                rVis.push(parsed[2])
+                rWidths.push(parsed[3])
+            }
+            ri = ri + 1
+        }
+        let ii = 0
+        while ii < rNames.length() {
+            if rVis[ii] == "IMPL" && !isNonOperand(rNames[ii]) {
+                return
+            }
+            ii = ii + 1
+        }
+        let kinds: Array<String> = []
+        let eNames: Array<String> = []
+        let eExprs: Array<String> = []
+        let eWidths: Array<String> = []
+        let blocked = false
+        let oi = 0
+        while oi < rNames.length() && !blocked {
+            let nm = rNames[oi]
+            if isNonOperand(nm) {
+                oi = oi + 1
+                continue
+            }
+            if rVis[oi] != "EXPLICIT" {
+                oi = oi + 1
+                continue
+            }
+            if nm.startsWith("MEM") || nm == "AGEN" {
+                kinds.push("mem")
+                eNames.push(nm)
+                eExprs.push(rExprs[oi])
+                eWidths.push(rWidths[oi])
+            } else if nm.startsWith("IMM") {
+                kinds.push("imm")
+                eNames.push(nm)
+                eExprs.push(rExprs[oi])
+                eWidths.push(rWidths[oi])
+            } else if nm.startsWith("RELBR") {
+                kinds.push("imm")
+                eNames.push(nm)
+                eExprs.push(rExprs[oi])
+                eWidths.push(rWidths[oi])
+            } else if nm.startsWith("PTR") {
+                blocked = true
+            } else if nm.startsWith("REG") {
+                let kind = classifyReg(rExprs[oi])
+                if kind == "" {
+                    blocked = true
+                } else {
+                    kinds.push(kind)
+                    eNames.push(nm)
+                    eExprs.push(rExprs[oi])
+                    eWidths.push(rWidths[oi])
+                }
+            } else {
+                blocked = true
+            }
+            oi = oi + 1
+        }
+        if blocked {
+            return
+        }
+        let tmpl = templateFor(mnemonic, kinds, eNames, eWidths, attrs, extVal)
+        let best = 0
+        let wi = 0
+        while wi < eNames.length() {
+            let sc = wscoreOf(eExprs[wi], eWidths[wi])
+            if sc > best {
+                best = sc
+            }
+            wi = wi + 1
+        }
+        this.add(mnemonic, kinds, kinds.join(","), tmpl, iclass, extVal, iform, hasIform, relFile, pattern, locked, best)
+    }
+}
+
+fn parseKeyLine(s: String): Array<String> {
+    let colon = s.indexOf(":")
+    if colon < 0 {
+        return []
+    }
+    let key = s.slice(0, colon).trim()
+    if key.length() == 0 {
+        return []
+    }
+    let i = 0
+    while i < key.length() {
+        let c = key.charCodeAt(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+        if !ok {
+            return []
+        }
+        i = i + 1
+    }
+    return [key, s.slice(colon + 1, s.length()).trim()]
+}
+
+fn ioErrText(r: Result<String, String>): String {
+    switch r {
+        case.Ok(c):
+        return "";
+        case.Err(e):
+        return e as String;
+    }
+    return "";
+}
+
+fn globErrText(r: Result<Array<String>, String>): String {
+    switch r {
+        case.Ok(c):
+        return "";
+        case.Err(e):
+        return e as String;
+    }
+    return "";
+}
+
+fn writeErrText(r: Result<Int, String>): String {
+    switch r {
+        case.Ok(c):
+        return "";
+        case.Err(e):
+        return e as String;
+    }
+    return "";
+}
+
+fn processFile(st: Collector, path: String, relFile: String): String {
+    let res = fs.readText(path)
+    if res.isErr() {
+        return "cannot read '" + path + "': " + ioErrText(res)
+    }
+    let text = res.unwrapOr("")
+    let lines = text.split("\n")
+    let inBlock = false
+    let iclass = ""
+    let hasIclass = false
+    let disasm = ""
+    let hasDisasm = false
+    let disasmAttsv = ""
+    let hasAttsv = false
+    let extVal = ""
+    let hasExt = false
+    let attrs = ""
+    let hasAttrs = false
+    let stateHeader = true
+    let tupleActive = false
+    let curPattern = ""
+    let curOperands = ""
+    let curIform = ""
+    let curHasIform = false
+    let bPatterns: Array<String> = []
+    let bOperands: Array<String> = []
+    let bIforms: Array<String> = []
+    let bHas: Array<Bool> = []
+    let li = 0
+    while li < lines.length() {
+        let s = lines[li].trim()
+        li = li + 1
+        if !inBlock {
+            if s == "\{" {
+                inBlock = true
+                iclass = ""
+                hasIclass = false
+                disasm = ""
+                hasDisasm = false
+                disasmAttsv = ""
+                hasAttsv = false
+                extVal = ""
+                hasExt = false
+                attrs = ""
+                hasAttrs = false
+                stateHeader = true
+                tupleActive = false
+                bPatterns = []
+                bOperands = []
+                bIforms = []
+                bHas = []
+            }
+            continue
+        }
+        if s == "}" {
+            if tupleActive {
+                bPatterns.push(curPattern)
+                bOperands.push(curOperands)
+                bIforms.push(curIform)
+                bHas.push(curHasIform)
+                tupleActive = false
+            }
+            if hasIclass {
+                let bi = 0
+                while bi < bPatterns.length() {
+                    st.processTuple(iclass, disasmAttsv, disasm, extVal, attrs, bPatterns[bi], bOperands[bi], bIforms[bi], bHas[bi], relFile)
+                    bi = bi + 1
+                }
+            }
+            inBlock = false
+            continue
+        }
+        if s == "" || s.startsWith("#") {
+            continue
+        }
+        let kv = parseKeyLine(s)
+        if kv.length() == 0 {
+            continue
+        }
+        let k = kv[0]
+        let v = kv[1]
+        if k == "PATTERN" {
+            if tupleActive {
+                bPatterns.push(curPattern)
+                bOperands.push(curOperands)
+                bIforms.push(curIform)
+                bHas.push(curHasIform)
+            }
+            tupleActive = true
+            curPattern = v
+            curOperands = ""
+            curIform = ""
+            curHasIform = false
+            stateHeader = false
+        } else if k == "OPERANDS" && tupleActive {
+            curOperands = v
+        } else if k == "IFORM" && tupleActive {
+            curIform = v
+            curHasIform = true
+        } else if stateHeader {
+            if k == "ICLASS" && !hasIclass {
+                iclass = v
+                hasIclass = true
+            } else if k == "DISASM" && !hasDisasm {
+                disasm = v
+                hasDisasm = true
+            } else if k == "DISASM_ATTSV" && !hasAttsv {
+                disasmAttsv = v
+                hasAttsv = true
+            } else if k == "EXTENSION" && !hasExt {
+                extVal = v
+                hasExt = true
+            } else if k == "ATTRIBUTES" && !hasAttrs {
+                attrs = v
+                hasAttrs = true
+            }
+        }
+    }
+    return ""
+}
+
+fn baseName(p: String): String {
+    let cut0 = -1
+    let cut = cut0
+    let i = 0
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            cut = i
+        }
+        i = i + 1
+    }
+    return p.slice(cut + 1, p.length())
+}
+
+fn prioOf(rel: String): Int {
+    if baseName(rel) == "xed-isa.txt" {
+        return 0
+    }
+    if rel.contains("apx") {
+        return 9
+    }
+    return 1
+}
+
+fn cmpRows(st: Collector, a: Int, b: Int): Int {
+    let am = st.mnemonics[a]
+    let bm = st.mnemonics[b]
+    if am < bm {
+        return 0 - 1
+    }
+    if am > bm {
+        return 1
+    }
+    let ak = st.kindsList[a]
+    let bk = st.kindsList[b]
+    let n = ak.length() < bk.length() ? ak.length() : bk.length()
+    let i = 0
+    while i < n {
+        if ak[i] < bk[i] {
+            return 0 - 1
+        }
+        if ak[i] > bk[i] {
+            return 1
+        }
+        i = i + 1
+    }
+    if ak.length() < bk.length() {
+        return 0 - 1
+    }
+    if ak.length() > bk.length() {
+        return 1
+    }
+    return 0
+}
+
+fn mergeSortRange(st: Collector, idx: Array<Int>, aux: Array<Int>, lo: Int, hi: Int) {
+    if hi - lo <= 1 {
+        return
+    }
+    let mid = lo + (hi - lo) / 2
+    mergeSortRange(st, idx, aux, lo, mid)
+    mergeSortRange(st, idx, aux, mid, hi)
+    let i = lo
+    let j = mid
+    let k = lo
+    while i < mid && j < hi {
+        if cmpRows(st, idx[i], idx[j]) <= 0 {
+            aux[k] = idx[i]
+            i = i + 1
+        } else {
+            aux[k] = idx[j]
+            j = j + 1
+        }
+        k = k + 1
+    }
+    while i < mid {
+        aux[k] = idx[i]
+        i = i + 1
+        k = k + 1
+    }
+    while j < hi {
+        aux[k] = idx[j]
+        j = j + 1
+        k = k + 1
+    }
+    let t = lo
+    while t < hi {
+        idx[t] = aux[t]
+        t = t + 1
+    }
+}
+
+fn jsonStr(s: String): String {
+    return JSON.stringify(s)
+}
+
+fn Main(): Int {
+    let argv = Env.args()
+    if argv.length() != 4 {
+        return fail("usage: xed-to-tsv.rnx <xed-datafiles-dir> <out-tsv> <out-provenance-json>")
+    }
+    let dataDir0 = argv[1]
+    let dataDir = dataDir0
+    while dataDir.length() > 1 && dataDir.endsWith("/") {
+        dataDir = dataDir.slice(0, dataDir.length() - 1)
+    }
+    let outTsv = argv[2]
+    let outJson = argv[3]
+    if !fs.isDir(dataDir) {
+        return fail("error: '" + dataDir + "' is not a directory")
+    }
+    let globRes = fs.glob(dataDir + "/**/*.txt")
+    if globRes.isErr() {
+        return fail("cannot list '" + dataDir + "': " + globErrText(globRes))
+    }
+    let allPaths = globRes.unwrapOr([])
+    let paths: Array<String> = []
+    let rels: Array<String> = []
+    let prefix = dataDir + "/"
+    let gi = 0
+    while gi < allPaths.length() {
+        let p = allPaths[gi]
+        let rel = p.startsWith(prefix) ? p.slice(prefix.length(), p.length()) : p
+        if baseName(p).contains("isa") {
+            paths.push(p)
+            rels.push(rel)
+        }
+        gi = gi + 1
+    }
+    let amdPath = dataDir + "/xed-amd-prefetch.txt"
+    if fs.isFile(amdPath) && !containsStr(paths, amdPath) {
+        paths.push(amdPath)
+        rels.push("xed-amd-prefetch.txt")
+    }
+    let basePath = dataDir + "/xed-isa.txt"
+    if fs.isFile(basePath) && !containsStr(paths, basePath) {
+        paths.push(basePath)
+        rels.push("xed-isa.txt")
+    }
+    let fi = 1
+    while fi < paths.length() {
+        let kp = paths[fi]
+        let kr = rels[fi]
+        let kpr = prioOf(kr)
+        let fj = fi - 1
+        let done = false
+        while fj >= 0 && !done {
+            let jp = prioOf(rels[fj])
+            if jp > kpr || (jp == kpr && paths[fj] > kp) {
+                paths[fj + 1] = paths[fj]
+                rels[fj + 1] = rels[fj]
+                fj = fj - 1
+            } else {
+                done = true
+            }
+        }
+        paths[fj + 1] = kp
+        rels[fj + 1] = kr
+        fi = fi + 1
+    }
+    let st = new Collector()
+    let pi2 = 0
+    while pi2 < paths.length() {
+        let err = processFile(st, paths[pi2], rels[pi2])
+        if err != "" {
+            return fail(err)
+        }
+        pi2 = pi2 + 1
+    }
+    let nRows = st.mnemonics.length()
+    let order: Array<Int> = []
+    let aux: Array<Int> = []
+    let oi2 = 0
+    while oi2 < nRows {
+        order.push(oi2)
+        aux.push(oi2)
+        oi2 = oi2 + 1
+    }
+    mergeSortRange(st, order, aux, 0, nRows)
+    let tsvParts: Array<String> = []
+    let ti2 = 0
+    while ti2 < order.length() {
+        let r = order[ti2]
+        tsvParts.push("x86_64\t" + st.mnemonics[r] + "\t" + st.kindsStrs[r] + "\t" + st.templates[r] + "\n")
+        ti2 = ti2 + 1
+    }
+    let tsvText = tsvParts.join("")
+    let w1 = fs.writeText(outTsv, tsvText, .Overwrite)
+    if w1.isErr() {
+        return fail("cannot write '" + outTsv + "': " + writeErrText(w1))
+    }
+    let jsonParts: Array<String> = []
+    if nRows == 0 {
+        jsonParts.push("[]")
+    } else {
+        jsonParts.push("[\n")
+        let ji = 0
+        while ji < order.length() {
+            let r = order[ji]
+            jsonParts.push(" \{\n")
+            jsonParts.push("  \"mnemonic\": " + jsonStr(st.mnemonics[r]) + ",\n")
+            let ks = st.kindsList[r]
+            if ks.length() == 0 {
+                jsonParts.push("  \"kinds\": [],\n")
+            } else {
+                jsonParts.push("  \"kinds\": [\n")
+                let ki = 0
+                while ki < ks.length() {
+                    jsonParts.push("   " + jsonStr(ks[ki]))
+                    if ki + 1 < ks.length() {
+                        jsonParts.push(",\n")
+                    } else {
+                        jsonParts.push("\n")
+                    }
+                    ki = ki + 1
+                }
+                jsonParts.push("  ],\n")
+            }
+            jsonParts.push("  \"template\": " + jsonStr(st.templates[r]) + ",\n")
+            jsonParts.push("  \"iclass\": " + jsonStr(st.iclasses[r]) + ",\n")
+            jsonParts.push("  \"extension\": " + jsonStr(st.extensions[r]) + ",\n")
+            let iformTxt = st.hasIformFlags[r] ? jsonStr(st.iforms[r]) : "null"
+            jsonParts.push("  \"iform\": " + iformTxt + ",\n")
+            jsonParts.push("  \"file\": " + jsonStr(st.files[r]) + ",\n")
+            jsonParts.push("  \"pattern\": " + jsonStr(st.patterns[r]) + ",\n")
+            let lockedTxt = st.lockedFlags[r] ? "true" : "false"
+            jsonParts.push("  \"locked\": " + lockedTxt + ",\n")
+            jsonParts.push("  \"_wscore\": " + st.wscores[r] + ",\n")
+            jsonParts.push("  \"n_xed_patterns\": " + st.counts[r] + "\n")
+            if ji + 1 < order.length() {
+                jsonParts.push(" },\n")
+            } else {
+                jsonParts.push(" }\n")
+            }
+            ji = ji + 1
+        }
+        jsonParts.push("]")
+    }
+    let jsonText = jsonParts.join("")
+    let w2 = fs.writeText(outJson, jsonText, .Overwrite)
+    if w2.isErr() {
+        return fail("cannot write '" + outJson + "': " + writeErrText(w2))
+    }
+    println!("wrote " + outTsv + " (" + nRows + " rows)")
+    println!("wrote " + outJson)
+    return 0
+}

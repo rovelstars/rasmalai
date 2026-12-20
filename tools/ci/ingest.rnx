@@ -1,0 +1,146 @@
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { JSON } from "@std/json";
+import { ByteBuffer } from "@std/bytes";
+import { TcpStream, TlsStream } from "@std/net";
+import { encodeRequestLine, statusCode } from "@std/net/http";
+import {
+    sliceStr, lastIndexOfChar, rstripChar, canonString,
+    validIntText, parseIntText, parseHexText, decodeChunked
+} from "./shared";
+
+struct IngestPlan {
+    let ok: Bool;
+    let errMsg: String;
+    let req: String;
+    let host: String;
+    let port: Int;
+    let useTls: Bool;
+}
+
+fn buildIngestPlan(): IngestPlan {
+    let fileRes = fs.readText("benches/data/benchmarks.json");
+    if fileRes.isErr() {
+        return IngestPlan(false, "benchmarks: cannot read benches/data/benchmarks.json", "", "", 0, false);
+    }
+    let snapshotDoc: Any = JSON.parse(fileRes.unwrapOr(""));
+    let runIdText = Env.get("GITHUB_RUN_ID");
+    if !validIntText(runIdText) {
+        return IngestPlan(false, "benchmarks: invalid GITHUB_RUN_ID", "", "", 0, false);
+    }
+    let runId = parseIntText(runIdText);
+    let tag = Env.get("RNX_RELEASE_TAG");
+    let siteUrl = Env.get("SITE_URL");
+    let token = Env.get("PUBLISH_TOKEN");
+    let body = "\{\"githubRunId\":" + runId + ",\"commitSha\":" + canonString(tag) + ",\"snapshot\":" + JSON.stringify(snapshotDoc) + "}";
+    let url = rstripChar(siteUrl, "/") + "/api/benchmarks";
+    let schemeEnd = url.indexOf("://");
+    if schemeEnd == -1 {
+        return IngestPlan(false, "benchmarks: invalid SITE_URL", "", "", 0, false);
+    }
+    let scheme = url.slice(0, schemeEnd);
+    let rest = url.slice(schemeEnd + 3, url.length());
+    let slash = rest.indexOf("/");
+    let hostport = slash == -1 ? rest : rest.slice(0, slash);
+    let target = slash == -1 ? "" : rest.slice(slash, rest.length());
+    let host = lastIndexOfChar(hostport, ":") == -1 ? hostport : hostport.slice(0, lastIndexOfChar(hostport, ":"));
+    let badPlan = IngestPlan(false, "benchmarks: invalid SITE_URL", "", "", 0, false);
+    let port = scheme == "https" ? 443 : 80;
+    if lastIndexOfChar(hostport, ":") != -1 {
+        let portText = hostport.slice(lastIndexOfChar(hostport, ":") + 1, hostport.length());
+        if !validIntText(portText) {
+            return badPlan;
+        }
+        port = parseIntText(portText);
+    }
+    let bodyBytes = ByteBuffer.fromString(body);
+    let crlf = "\u{D}\u{A}";
+    let req0 = encodeRequestLine("POST", target);
+    let req1 = req0 + "Host: " + hostport + crlf;
+    let req2 = req1 + "Content-Type: application/json" + crlf;
+    let req3 = req2 + "Authorization: Bearer " + token + crlf;
+    let req4 = req3 + "User-Agent: rnx-benchmarks (+https://github.com/rovelstars/rasmalai)" + crlf;
+    let req5 = req4 + "Content-Length: " + bodyBytes.length() + crlf;
+    let req6 = req5 + "Connection: close" + crlf + crlf;
+    let req = req6 + body;
+    return IngestPlan(true, "", req, host, port, scheme == "https");
+}
+
+
+fn bytesOf(text: String): Array<Int> {
+    let buf: ByteBuffer = ByteBuffer.fromString(text);
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < buf.length() {
+        out.push(buf.readUInt8(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+async fn runIngest(): Promise<Int> {
+    let plan = buildIngestPlan();
+    if !plan.ok {
+        eprintln!(plan.errMsg);
+        return 1;
+    }
+    let collected: Array<Int> = [];
+    let stream: TcpStream = await TcpStream.connect(plan.host, plan.port);
+    if plan.useTls {
+        let tls: TlsStream = await TlsStream.connect(stream, plan.host);
+        await tls.write(bytesOf(plan.req));
+        let chunk: Array<Int> = await tls.read(65536);
+        while chunk.length() > 0 {
+            let ci = 0;
+            while ci < chunk.length() {
+                collected.push(chunk[ci]);
+                ci = ci + 1;
+            }
+            chunk = await tls.read(65536);
+        }
+        tls.close();
+    } else {
+        await stream.write(bytesOf(plan.req));
+        let chunk2: Array<Int> = await stream.read(65536);
+        while chunk2.length() > 0 {
+            let ci = 0;
+            while ci < chunk2.length() {
+                collected.push(chunk2[ci]);
+                ci = ci + 1;
+            }
+            chunk2 = await stream.read(65536);
+        }
+        stream.close();
+    }
+    let respBuf = ByteBuffer.fromArray(collected);
+    let respText = respBuf.readString(0, respBuf.length());
+    let crlf2 = "\u{D}\u{A}";
+    let headerEnd = respText.indexOf(crlf2 + crlf2);
+    let statusLine0 = headerEnd == -1 ? respText : respText.slice(0, headerEnd);
+    let headerPart = statusLine0;
+    let respBody0 = headerEnd == -1 ? "" : respText.slice(headerEnd + 4, respText.length());
+    let firstNl = statusLine0.indexOf(crlf2);
+    let statusLine = firstNl == -1 ? statusLine0 : statusLine0.slice(0, firstNl);
+    let respBody = headerPart.toLowerCase().contains("chunked") ? decodeChunked(respBody0) : respBody0;
+    let code = statusCode(statusLine);
+    if code >= 200 && code < 300 {
+        println!("benchmarks: API ingest " + code + " " + sliceStr(respBody, 0, 200));
+        return 0;
+    }
+    println!("benchmarks: ingest failed " + code + " " + sliceStr(respBody, 0, 500));
+    return 1;
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    if args.length() < 2 || args[1] != "ingest" {
+        eprintln!("usage: ingest.rnx ingest");
+        return 2;
+    }
+    try {
+        return runIngest().wait().unwrap();
+    } catch (e) {
+        eprintln!("benchmarks: " + (e as String ?? "ingest failed"));
+        return 1;
+    }
+}

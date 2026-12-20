@@ -15,7 +15,7 @@
  * t0 is taken before fork() on purpose: elapsed_ns is external wall time
  * including process startup, which is the comparable quantity across
  * languages. Callers that need work-only time subtract a no-op baseline
- * they timed through this same helper (runner.py does, per language/mode)
+ * they timed through this same helper (runner.rnx does, per language/mode)
  * instead of moving t0, which would change the headline definition.
  */
 #define _GNU_SOURCE

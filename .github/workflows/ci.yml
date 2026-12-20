@@ -150,6 +150,10 @@ jobs:
           set -e
           [ "$code" -eq 2 ] || { echo "probe binary returned $code (want 2)"; exit 1; }
 
+      - name: Build rnx (affected-tests helper)
+        if: github.event_name == 'pull_request'
+        run: cargo build --release -p cli
+
       - name: Workspace test suite (affected on PR, full on main)
         run: |
           sudo sysctl -w kernel.core_pattern='/tmp/rnx-core-%e-%p' >/dev/null

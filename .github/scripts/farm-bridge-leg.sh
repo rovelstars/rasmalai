@@ -37,50 +37,17 @@ SOURCE
 )
 
 mkdir -p "$stage/$triple/rust-bridge"
-python3 - "$triple" "$os" "$arch" "$stage" "$fixture" <<'EOF'
-import hashlib
-import json
-import os
-import re
-import sys
 
-triple, target_os, target_arch, stage, fixture = sys.argv[1:6]
-source = os.path.join(fixture, ".rnx-cache", "publish-bridge", triple, "rust-bridge")
-metadata_path = os.path.join(source, "bridge.json")
-with open(metadata_path, "rb") as fh:
-    metadata_bytes = fh.read()
-meta = json.loads(metadata_bytes)
-with open("compiler/cli/Cargo.toml") as fh:
-    found = re.search(r'^version\s*=\s*"([^"]+)"', fh.read(), re.MULTILINE)
-if not found:
-    raise SystemExit("farm-bridge-leg: cannot read rnx version from compiler/cli/Cargo.toml")
-version = found.group(1)
-graph_material = "abi:%d\nrnx:%s\nrustc:%s\nllvm:%s\nupstream:%s\n" % (
-    meta["bridgeAbi"], version, meta["rustcVersion"], meta["llvmVersion"], meta["upstream"])
-graph_digest = "sha256:" + hashlib.sha256(graph_material.encode()).hexdigest()
+case "$rnx_bin" in
+  /*) rnx_abs="$rnx_bin" ;;
+  *) rnx_abs="$work/$rnx_bin" ;;
+esac
+[ -x "$rnx_abs" ] || { echo "farm-bridge-leg: rnx binary not found at $rnx_abs" >&2; exit 1; }
+export RNX_VENDOR_DIR="${RNX_VENDOR_DIR:-$work/compiler/stdlib/src}"
 
-titles = ("librnx_rust_bridge.a", "librnx_rust_bridge.so",
-          "wrappers.tar.gz", "bridge.json")
-for title in titles:
-    name = title.replace(".", "-")
-    blob = "%s/rust-bridge/%s" % (triple, title)
-    data = open(os.path.join(source, title), "rb").read()
-    os.makedirs(os.path.dirname(os.path.join(stage, blob)), exist_ok=True)
-    with open(os.path.join(stage, blob), "wb") as fh:
-        fh.write(data)
-    leg = {
-        "target": triple,
-        "role": "rust-bridge",
-        "title": title,
-        "kind": "binary",
-        "generator": "rnx-bridge %s" % version,
-        "upstream": meta["upstream"],
-        "os": target_os,
-        "architecture": target_arch,
-        "blob": blob,
-        "annotations": {"run.rasmalai.bridge-metadata": graph_digest},
-    }
-    with open(os.path.join(stage, "%s-rust-bridge-%s.meta.json" % (triple, name)), "w") as fh:
-        json.dump(leg, fh, sort_keys=True)
-print("farm-bridge-leg: staged %s with graph %s" % (triple, graph_digest))
-EOF
+err_file="$(mktemp "${TMPDIR:-/tmp}/farmtool-stderr.XXXXXX")"
+rc=0
+"$rnx_abs" run "$work/tools/ci/farmtool.rnx" -- bridge-leg "$triple" "$os" "$arch" "$stage" "$fixture" 2>"$err_file" || rc=$?
+grep -v 'using local packages from' "$err_file" >&2 || true
+rm -f "$err_file"
+exit "$rc"

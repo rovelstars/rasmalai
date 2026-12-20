@@ -23,11 +23,11 @@ Node, Bun, and nginx need no build step.
 ## Run
 
 ```sh
-python3 tools/web-bench/bench.py screen     # quick plaintext c=64 screen
-python3 tools/web-bench/bench.py full       # full matrix (about 20 minutes)
-python3 tools/web-bench/bench.py memory     # idle keep-alive memory
-python3 tools/web-bench/bench.py coldstart  # cold start to first response
-python3 tools/web-bench/bench.py sizes      # artifact sizes
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- screen     # quick plaintext c=64 screen
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- full       # full matrix (about 20 minutes)
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- memory     # idle keep-alive memory
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- coldstart  # cold start to first response
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- sizes      # artifact sizes
 ```
 
 Servers are pinned with `taskset` (1-core and 4-core modes) and `oha` is
@@ -46,7 +46,8 @@ this harness was written for (8 physical cores, SMT pairs (0,1), (2,3),
 and 0,2,4,6 / 8,10,12,14 in 4-core mode, as before.
 
 Each oha row records the load generator's own CPU time
-(`loadgen_cpu_s`, from `RUSAGE_CHILDREN` around the oha run), cores used,
+(`loadgen_cpu_s`, from the wait4 rusage of the oha run via
+`benches/harness/measure.sh`), cores used,
 and utilization of the pinned load CPUs (`loadgen_util_pct`). The harness
 prints a warning and marks `loadgen_saturated` when oha reaches 85 percent
 of its pinned capacity; treat those rows as possibly client-capped. Rows
@@ -54,10 +55,13 @@ saved before this measurement have no loadgen fields, and claims that oha
 was not the bottleneck do not cover them.
 
 Cold start polls every 0.2 ms with the polling process pinned to a loadgen
-CPU (never the 1-core server CPU), and records every launch plus median,
+CPU (never the 1-core server CPU; the harness re-execs itself under
+`taskset` to get that pinning), and records every launch plus median,
 min, max, and spread. One HTTP connect is still part of the measured time,
-so medians differing by less than 2 ms should not be ranked against each
-other. Runs saved before this change polled every 2 ms from an unpinned
+and the rnx poller's connect path adds overhead the old Python poller did
+not have, so absolute cold-start times from `bench.rnx` run higher than
+from the Python harness. Medians differing by less than 2 ms should not
+be ranked against each other. Runs saved before this change polled every 2 ms from an unpinned
 client; gaps under 2 ms in those runs (for example rnx 7.01 ms against Go
 6.53 ms in the first report tables) are within one poll interval.
 
@@ -80,9 +84,9 @@ was aggregated from). Later rnx optimization passes do not rebuild or
 rerun the peers; they run rnx only and merge the saved baseline:
 
 ```sh
-BENCH_LABEL=passN python3 tools/web-bench/bench.py full --peers=saved
-BENCH_LABEL=passN python3 tools/web-bench/bench.py memory --peers=saved
-BENCH_LABEL=passN python3 tools/web-bench/bench.py coldstart --peers=saved
+BENCH_LABEL=passN RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- full --peers=saved
+BENCH_LABEL=passN RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- memory --peers=saved
+BENCH_LABEL=passN RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- coldstart --peers=saved
 ```
 
 `--peers=saved` writes `results/bench-<label>.json` (rnx rows) plus
@@ -92,10 +96,10 @@ merge. Regenerate `peer-baseline.json` only on a deliberate full
 revalidation, then rebuild it from the labeled raw files:
 
 ```sh
-BENCH_LABEL=passN python3 tools/web-bench/bench.py full --peers=run
-BENCH_LABEL=passN python3 tools/web-bench/bench.py memory --peers=run
-BENCH_LABEL=passN python3 tools/web-bench/bench.py coldstart --peers=run
-python3 tools/web-bench/bench.py aggregate passN
+BENCH_LABEL=passN RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- full --peers=run
+BENCH_LABEL=passN RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- memory --peers=run
+BENCH_LABEL=passN RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- coldstart --peers=run
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" ./target/release/rnx run tools/web-bench/bench.rnx -- aggregate passN
 ```
 
 `aggregate <label>` reads `results/bench-<label>.json` and
@@ -123,7 +127,7 @@ Provenance notes in the file record the known defects in the current
 baseline (CRIT-0405): the nginx 5,000-connection idle-memory level was
 measured under the old `worker_connections 4096` cap and is marked invalid
 there, and the Node rows were measured with `--max-old-space-size=512`,
-a flag since removed from `bench.py` (Node now runs at its default heap
+a flag since removed from `bench.rnx` (Node now runs at its default heap
 limit) without rerunning the peers.
 
 Remaining limitations, stated plainly: peers always run in the same fixed

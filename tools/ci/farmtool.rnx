@@ -1,0 +1,964 @@
+import { Env } from "@std/env";
+import fs, { Path, WriteMode, FileStat } from "@std/fs";
+import { JSON } from "@std/json";
+import { Map } from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { sha256Hex } from "@std/realm";
+import { Process, SpawnOptions } from "@std/process";
+import {
+    fail, failRaw, isDigest, validName, validTarget, lastIndexOfChar, validUpstream,
+    validTitle, roleAllowed, canonicalArch, containsStr, sliceStr, lastN, kindOf, hasWhitespace, rstripChar,
+    anyInt, truthyOf, jsonEqTwo, anyStr, mapStr, mapTruthy, canonString, canonAnn,
+    readBytesOr, readTextOr, join2, writeBytesChecked, writeTextChecked, sortStrs,
+    isDigitCode
+} from "./shared";
+
+struct Descr {
+    let digest: String;
+    let json: String;
+}
+
+struct VInfo {
+    let target: String;
+    let platOs: String;
+    let platArch: String;
+    let platTruthy: Bool;
+    let role: String;
+    let title: String;
+    let kind: String;
+    let upstream: String;
+    let generator: String;
+    let bridgeMeta: String;
+}
+
+struct MetaOutcome {
+    let ok: Bool;
+    let text: String;
+    let errText: String;
+}
+
+fn cutAtFirst(value: String, ch: String): String {
+    let at = value.indexOf(ch);
+    if at == -1 {
+        return value;
+    }
+    return value.slice(0, at);
+}
+
+fn validGenerator(value: String): Bool {
+    let at = value.indexOf(" ");
+    if at == -1 {
+        return false;
+    }
+    let name = value.slice(0, at);
+    if !validName(name) {
+        return false;
+    }
+    let version = value.slice(at + 1, value.length());
+    let core = cutAtFirst(cutAtFirst(version, "-"), "+");
+    let nums = core.split(".");
+    if nums.length() != 3 {
+        return false;
+    }
+    let i = 0;
+    while i < nums.length() {
+        let n = nums[i];
+        if n.length() == 0 {
+            return false;
+        }
+        let j = 0;
+        while j < n.length() {
+            if !isDigitCode(n.charCodeAt(j)) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn shaOfText(s: String): String {
+    return "sha256:" + sha256Hex(ByteBuffer.fromString(s));
+}
+
+fn shaOfBytes(b: ByteBuffer): String {
+    return "sha256:" + sha256Hex(b);
+}
+
+fn sortDescrs(xs: Array<Descr>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let key = xs[i];
+        let j = i - 1;
+        while j >= 0 && xs[j].digest > key.digest {
+            xs[j + 1] = xs[j];
+            j = j - 1;
+        }
+        xs[j + 1] = key;
+        i = i + 1;
+    }
+}
+
+fn manifestText(configDigest: String, blobDigest: String, blobSize: Int): String {
+    let text = "\{\"config\": \{";
+    text = text + "\"digest\": " + canonString(configDigest);
+    text = text + ",\"mediaType\": " + canonString("application/vnd.oci.image.config.v1+json");
+    text = text + ",\"size\": 2}";
+    text = text + ",\"layers\": [\{";
+    text = text + "\"digest\": " + canonString(blobDigest);
+    text = text + ",\"mediaType\": " + canonString("application/vnd.oci.image.layer.v1.tar");
+    text = text + ",\"size\": " + blobSize + "}]";
+    text = text + ",\"mediaType\": " + canonString("application/vnd.oci.image.manifest.v1+json");
+    text = text + ",\"schemaVersion\": 2}";
+    return text;
+}
+
+fn runAssemble(stage: String, out: String): Int {
+    let pf = "farm-assemble";
+    let dirRes = fs.readDir(stage);
+    if dirRes.isErr() {
+        return fail(pf, "no leg metadata in " + stage);
+    }
+    let allNames: Array<String> = dirRes.unwrapOr([]);
+    let metas: Array<String> = [];
+    let n = 0;
+    while n < allNames.length() {
+        if allNames[n].endsWith(".meta.json") {
+            metas.push(allNames[n]);
+        }
+        n = n + 1;
+    }
+    let sortedMetas = sortStrs(metas);
+    if sortedMetas.length() == 0 {
+        return fail(pf, "no leg metadata in " + stage);
+    }
+    let configText = "\{}";
+    let configDigest = shaOfText(configText);
+    let seen = new Map<String, Bool>();
+    let descs: Array<Descr> = [];
+    let manifestFiles = new Map<String, String>();
+    let blobSrcs: Array<String> = [];
+    let blobRelPaths: Array<String> = [];
+    let blobHexes: Array<String> = [];
+    let mi = 0;
+    while mi < sortedMetas.length() {
+        let metaName = sortedMetas[mi];
+        let metaPath = join2(stage, metaName);
+        if !fs.isFile(metaPath) {
+            return fail(pf, "cannot read " + metaPath);
+        }
+        let meta = JSON.parseObject(readTextOr(metaPath));
+        let requiredKeys: Array<String> = ["target", "role", "title", "kind", "generator", "upstream", "os", "architecture", "blob"];
+        let ki = 0;
+        while ki < requiredKeys.length() {
+            let key = requiredKeys[ki];
+            if !mapTruthy(meta, key) {
+                return fail(pf, metaName + ": missing " + key);
+            }
+            ki = ki + 1;
+        }
+        let target = mapStr(meta, "target");
+        let role = mapStr(meta, "role");
+        let title = mapStr(meta, "title");
+        let kind = mapStr(meta, "kind");
+        let generator = mapStr(meta, "generator");
+        let upstream = mapStr(meta, "upstream");
+        let osName = mapStr(meta, "os");
+        let arch = mapStr(meta, "architecture");
+        let blob = mapStr(meta, "blob");
+        let legKey = target + "\u{0}" + role + "\u{0}" + title;
+        if seen.has(legKey) {
+            return fail(pf, "duplicate leg " + target + "/" + role + "/" + title);
+        }
+        seen.set(legKey, true);
+        if role == "rust-bridge" && kind != "binary" {
+            return fail(pf, metaName + ": rust-bridge must use kind binary");
+        }
+        if !validTarget(target) {
+            return fail(pf, metaName + ": bad target " + target);
+        }
+        if !roleAllowed(kind, role) {
+            return fail(pf, metaName + ": role " + role + " not admitted by kind " + kind);
+        }
+        if !validGenerator(generator) {
+            return fail(pf, metaName + ": bad generator " + generator);
+        }
+        if !validUpstream(upstream) {
+            return fail(pf, metaName + ": bad upstream " + upstream);
+        }
+        if !validTitle(title) {
+            return fail(pf, metaName + ": bad title " + title);
+        }
+        let blobPath = join2(stage, blob);
+        if !fs.isFile(blobPath) {
+            return fail(pf, "missing blob " + blob);
+        }
+        let blobBytes = readBytesOr(blobPath);
+        let blobDigest = shaOfBytes(blobBytes);
+        let manifest = manifestText(configDigest, blobDigest, blobBytes.length());
+        let manifestBytes = ByteBuffer.fromString(manifest);
+        let manifestDigest = "sha256:" + sha256Hex(manifestBytes);
+        let manifestHex = manifestDigest.slice(7, manifestDigest.length());
+        manifestFiles.set(manifestHex, manifest);
+        let annotations = new Map<String, String>();
+        annotations.set("org.opencontainers.image.title", title);
+        annotations.set("run.rasmalai.generator", generator);
+        annotations.set("run.rasmalai.kind", kind);
+        annotations.set("run.rasmalai.role", role);
+        annotations.set("run.rasmalai.target", target);
+        annotations.set("run.rasmalai.upstream", upstream);
+        if meta.has("annotations") {
+            let extraV: Any = meta.get("annotations") ?? null;
+            if kindOf(extraV) != "object" {
+                return fail(pf, metaName + ": annotations must be an object");
+            }
+            let extra = JSON.asMap(extraV);
+            let extraKeys = extra.keys();
+            let ei = 0;
+            while ei < extraKeys.length() {
+                let ekey = extraKeys[ei];
+                let evalV: Any = extra.get(ekey) ?? null;
+                let evalStr = anyStr(evalV);
+                let badKey = ekey.length() == 0;
+                let ci = 0;
+                while ci < ekey.length() {
+                    let ch = ekey.slice(ci, ci + 1);
+                    if !"._-/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".contains(ch) {
+                        badKey = true;
+                        break;
+                    }
+                    ci = ci + 1;
+                }
+                if badKey || kindOf(evalV) != "string" || hasWhitespace(evalStr) {
+                    return fail(pf, metaName + ": bad extra annotation " + ekey);
+                }
+                if annotations.has(ekey) {
+                    return fail(pf, metaName + ": extra annotation " + ekey + " conflicts with a required annotation");
+                }
+                annotations.set(ekey, evalStr);
+                ei = ei + 1;
+            }
+        }
+        let descrJson = "\{\"annotations\": " + canonAnn(annotations, ",", ": ");
+        descrJson = descrJson + ",\"digest\": " + canonString(manifestDigest);
+        descrJson = descrJson + ",\"mediaType\": " + canonString("application/vnd.oci.image.manifest.v1+json");
+        descrJson = descrJson + ",\"platform\": \{";
+        descrJson = descrJson + "\"architecture\": " + canonString(arch);
+        descrJson = descrJson + ",\"os\": " + canonString(osName) + "}";
+        descrJson = descrJson + ",\"size\": " + manifestBytes.length() + "}";
+        descs.push(Descr(manifestDigest, descrJson));
+        blobSrcs.push(blobPath);
+        blobRelPaths.push(blob);
+        blobHexes.push(blobDigest.slice(7, blobDigest.length()));
+        mi = mi + 1;
+    }
+    sortDescrs(descs);
+    let indexText = "\{\"manifests\": [";
+    let di = 0;
+    while di < descs.length() {
+        if di > 0 {
+            indexText = indexText + ",";
+        }
+        indexText = indexText + descs[di].json;
+        di = di + 1;
+    }
+    indexText = indexText + "],\"schemaVersion\": 2}";
+    let digest = shaOfText(indexText);
+    fs.mkdirAll(join2(out, "blobs"));
+    fs.mkdirAll(join2(out, "manifests"));
+    let configPath = join2(join2(out, "blobs"), configDigest.slice(7, configDigest.length()));
+    if !writeBytesChecked(pf, configPath, ByteBuffer.fromString(configText)) {
+        return 1;
+    }
+    if !writeTextChecked(pf, join2(out, "index.json"), indexText) {
+        return 1;
+    }
+    let mkeys = manifestFiles.keys();
+    let fi = 0;
+    while fi < mkeys.length() {
+        let hexpart = mkeys[fi];
+        let body = manifestFiles.get(hexpart) ?? "";
+        if !writeTextChecked(pf, join2(join2(out, "manifests"), hexpart), body) {
+            return 1;
+        }
+        if !writeTextChecked(pf, join2(join2(out, "manifests"), hexpart + ".json"), body) {
+            return 1;
+        }
+        fi = fi + 1;
+    }
+    let bi = 0;
+    while bi < blobSrcs.length() {
+        if !fs.isFile(blobSrcs[bi]) {
+            return fail(pf, "missing blob " + blobRelPaths[bi]);
+        }
+        let bodyBytes = readBytesOr(blobSrcs[bi]);
+        let outPath = join2(join2(out, "blobs"), blobHexes[bi]);
+        if !writeBytesChecked(pf, outPath, bodyBytes) {
+            return 1;
+        }
+        bi = bi + 1;
+    }
+    if !writeTextChecked(pf, join2(out, "digest.txt"), digest + "\n") {
+        return 1;
+    }
+    println!("farm-assemble: index " + digest + " (" + descs.length() + " manifests)");
+    return 0;
+}
+
+fn walkStage(dir: String, staged: Map<String, Bool>): Void {
+    let names: Array<String> = fs.readDir(dir).unwrapOr([]);
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let path = join2(dir, name);
+        if fs.isDir(path) {
+            walkStage(path, staged);
+        } else if !name.endsWith(".meta.json") {
+            let res = fs.readBytes(path);
+            if res.isOk() {
+                let bytes = res.unwrapOr(ByteBuffer.allocate(0));
+                staged.set(shaOfBytes(bytes), true);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn runVerify(indexDir: String, stage: String, bridgeMode: String, scriptDir: String): Int {
+    let pf = "farm-verify";
+    let indexPath = join2(indexDir, "index.json");
+    let indexBytesRes = fs.readBytes(indexPath);
+    if indexBytesRes.isErr() {
+        return fail(pf, "cannot read " + indexPath);
+    }
+    let indexBytes = indexBytesRes.unwrapOr(ByteBuffer.allocate(0));
+    let digestPath = join2(indexDir, "digest.txt");
+    let digestRes = fs.readText(digestPath);
+    if digestRes.isErr() {
+        return fail(pf, "cannot read " + digestPath);
+    }
+    let asserted = digestRes.unwrapOr("").trim();
+    let served = shaOfBytes(indexBytes);
+    if served != asserted {
+        return fail(pf, "digest mismatch (asserted " + asserted + ", index hashes to " + served + ")");
+    }
+    if !isDigest(asserted) {
+        return fail(pf, "bad digest spelling " + asserted);
+    }
+    let indexText = indexBytes.readString(0, indexBytes.length());
+    let index = JSON.parseObject(indexText);
+    let manifestsV: Any = index.get("manifests") ?? null;
+    if kindOf(manifestsV) != "array" {
+        return fail(pf, "index carries no manifests");
+    }
+    let manifests = manifestsV as Array<Any>;
+    if manifests.length() == 0 {
+        return fail(pf, "index carries no manifests");
+    }
+    let schemaV: Any = index.get("schemaVersion") ?? null;
+    if !jsonEqTwo(schemaV) {
+        return fail(pf, "index schemaVersion is not 2");
+    }
+    let staged = new Map<String, Bool>();
+    walkStage(stage, staged);
+    let infos: Array<VInfo> = [];
+    let mi = 0;
+    while mi < manifests.length() {
+        let itemV: Any = manifests[mi];
+        if kindOf(itemV) != "object" {
+            return fail(pf, "bad descriptor digest ");
+        }
+        let item = JSON.asMap(itemV);
+        let digest = mapStr(item, "digest");
+        if !isDigest(digest) {
+            return fail(pf, "bad descriptor digest " + sliceStr(digest, 0, 24));
+        }
+        let annV: Any = item.get("annotations") ?? null;
+        if kindOf(annV) != "object" {
+            return fail(pf, "descriptor " + digest + " carries no annotations");
+        }
+        let ann = JSON.asMap(annV);
+        let requiredAnn: Array<String> = ["run.rasmalai.kind", "run.rasmalai.role", "run.rasmalai.target", "run.rasmalai.generator", "run.rasmalai.upstream", "org.opencontainers.image.title"];
+        let ai = 0;
+        while ai < requiredAnn.length() {
+            let akey = requiredAnn[ai];
+            if !mapTruthy(ann, akey) {
+                return fail(pf, "descriptor " + digest + " misses " + akey);
+            }
+            ai = ai + 1;
+        }
+        let kind = mapStr(ann, "run.rasmalai.kind");
+        let role = mapStr(ann, "run.rasmalai.role");
+        let target = mapStr(ann, "run.rasmalai.target");
+        let upstream = mapStr(ann, "run.rasmalai.upstream");
+        let generator = mapStr(ann, "run.rasmalai.generator");
+        let title = mapStr(ann, "org.opencontainers.image.title");
+        let bridgeMeta = mapStr(ann, "run.rasmalai.bridge-metadata");
+        if kind != "binary" && kind != "bindings" && kind != "media" && kind != "sysroot" {
+            return fail(pf, "descriptor " + digest + " has bad kind " + kind);
+        }
+        if !roleAllowed(kind, role) {
+            return fail(pf, "descriptor " + digest + ": role " + role + " not admitted by kind " + kind);
+        }
+        if !validTarget(target) {
+            return fail(pf, "descriptor " + digest + " has bad target " + target);
+        }
+        let at = upstream.indexOf("@");
+        if at == -1 {
+            return fail(pf, "descriptor " + digest + " has bad upstream");
+        }
+        let uname = upstream.slice(0, at);
+        let udigest = upstream.slice(at + 1, upstream.length());
+        if !validName(uname) || !isDigest(udigest) {
+            return fail(pf, "descriptor " + digest + " has bad upstream");
+        }
+        let platV: Any = item.get("platform") ?? null;
+        let platKind = kindOf(platV);
+        let platPresent = item.has("platform") && platKind != "null";
+        let platOs = "";
+        let platArch = "";
+        let platGood = false;
+        let platTruthyVal = truthyOf(platV);
+        if platKind == "object" {
+            let plat = JSON.asMap(platV);
+            platOs = mapStr(plat, "os");
+            platArch = mapStr(plat, "architecture");
+            platGood = mapTruthy(plat, "os") && mapTruthy(plat, "architecture");
+        }
+        if role == "rust-bridge" && !platGood {
+            return fail(pf, "rust-bridge descriptor " + digest + " must carry a platform");
+        }
+        if platPresent && !platGood {
+            return fail(pf, "descriptor " + digest + " has a bad platform");
+        }
+        infos.push(VInfo(target, platOs, platArch, platTruthyVal, role, title, kind, upstream, generator, bridgeMeta));
+        let hex = digest.slice(7, digest.length());
+        let manPath = join2(join2(indexDir, "manifests"), hex + ".json");
+        if !fs.isFile(manPath) {
+            return fail(pf, "manifest file missing for " + digest);
+        }
+        let manBytes = readBytesOr(manPath);
+        if shaOfBytes(manBytes) != digest {
+            return fail(pf, "manifest bytes do not match " + digest);
+        }
+        let manText = manBytes.readString(0, manBytes.length());
+        let man = JSON.parseObject(manText);
+        let cfgV: Any = man.get("config") ?? null;
+        let cdigest = "";
+        if kindOf(cfgV) == "object" {
+            let cfg = JSON.asMap(cfgV);
+            cdigest = mapStr(cfg, "digest");
+        }
+        if !isDigest(cdigest) {
+            return fail(pf, "manifest " + digest + " carries a bad config digest");
+        }
+        let cfgPath = join2(join2(indexDir, "blobs"), cdigest.slice(7, cdigest.length()));
+        if !fs.isFile(cfgPath) {
+            return fail(pf, "config blob missing for " + digest);
+        }
+        let cfgBytes = readBytesOr(cfgPath);
+        if shaOfBytes(cfgBytes) != cdigest {
+            return fail(pf, "config bytes do not match " + cdigest);
+        }
+        let layersV: Any = man.get("layers") ?? null;
+        if kindOf(layersV) != "array" {
+            return fail(pf, "manifest " + digest + " carries no layers");
+        }
+        let layers = layersV as Array<Any>;
+        if layers.length() == 0 {
+            return fail(pf, "manifest " + digest + " carries no layers");
+        }
+        let li = 0;
+        while li < layers.length() {
+            let layerV: Any = layers[li];
+            let ldigest = "";
+            if kindOf(layerV) == "object" {
+                let layer = JSON.asMap(layerV);
+                ldigest = mapStr(layer, "digest");
+            }
+            if !isDigest(ldigest) {
+                return fail(pf, "manifest " + digest + " carries a bad layer digest");
+            }
+            if !staged.has(ldigest) {
+                return fail(pf, "layer " + ldigest + " of " + digest + " matches no staged blob");
+            }
+            li = li + 1;
+        }
+        mi = mi + 1;
+    }
+    if bridgeMode == "--bridge" {
+        let btPath = join2(scriptDir, "bridge-targets.txt");
+        let btRes = fs.readText(btPath);
+        if btRes.isErr() {
+            return fail(pf, "cannot read " + btPath);
+        }
+        let btLines = btRes.unwrapOr("").split("\n");
+        let required: Array<String> = [];
+        let ri = 0;
+        while ri < btLines.length() {
+            let line = btLines[ri].trim();
+            if line.length() > 0 {
+                required.push(line);
+            }
+            ri = ri + 1;
+        }
+        let bridgeSeen = new Map<String, Bool>();
+        let graphDigest = "";
+        let haveGraph = false;
+        let graphUpstream = "";
+        let graphGenerator = "";
+        let titles: Array<String> = ["librnx_rust_bridge.a", "librnx_rust_bridge.so", "wrappers.tar.gz", "bridge.json"];
+        let bi = 0;
+        while bi < infos.length() {
+            let info = infos[bi];
+            if info.role == "rust-bridge" {
+                if info.kind != "binary" || !info.platTruthy {
+                    return fail(pf, "bridge descriptor " + info.target + "/" + info.title + " needs kind binary and a platform");
+                }
+                let bkey = info.target + "\u{0}" + info.title;
+                if bridgeSeen.has(bkey) {
+                    return fail(pf, "duplicate bridge leg " + info.target + "/" + info.title);
+                }
+                bridgeSeen.set(bkey, true);
+                if !isDigest(info.bridgeMeta) {
+                    return fail(pf, "bridge descriptor " + info.target + "/" + info.title + " has a bad bridge-metadata annotation");
+                }
+                if !haveGraph {
+                    graphDigest = info.bridgeMeta;
+                    graphUpstream = info.upstream;
+                    graphGenerator = info.generator;
+                    haveGraph = true;
+                } else if info.bridgeMeta != graphDigest {
+                    return fail(pf, "bridge legs mix graph digests (" + info.bridgeMeta + " and " + graphDigest + ")");
+                } else if info.upstream != graphUpstream || info.generator != graphGenerator {
+                    return fail(pf, "bridge legs " + info.target + "/" + info.title + " mix upstream or generator");
+                }
+            }
+            bi = bi + 1;
+        }
+        let ti = 0;
+        while ti < required.length() {
+            let tj = 0;
+            while tj < titles.length() {
+                let bkey = required[ti] + "\u{0}" + titles[tj];
+                if !bridgeSeen.has(bkey) {
+                    return fail(pf, "missing bridge leg " + required[ti] + "/" + titles[tj]);
+                }
+                tj = tj + 1;
+            }
+            ti = ti + 1;
+        }
+    }
+    let hasRuntime = false;
+    let rtTargets: Array<String> = [];
+    let rtOs: Array<String> = [];
+    let rtArch: Array<String> = [];
+    let ii = 0;
+    while ii < infos.length() {
+        if infos[ii].role == "runtime" {
+            hasRuntime = true;
+            rtTargets.push(infos[ii].target);
+            rtOs.push(infos[ii].platOs);
+            rtArch.push(infos[ii].platArch);
+        }
+        ii = ii + 1;
+    }
+    if hasRuntime {
+        let hosts: Array<String> = ["x86_64", "aarch64"];
+        let wants: Array<String> = ["amd64", "arm64"];
+        let hi2 = 0;
+        while hi2 < hosts.length() {
+            let matched = 0;
+            let tj2 = 0;
+            while tj2 < rtTargets.length() {
+                let hostSeg = rtTargets[tj2].split("-")[0];
+                if rtOs[tj2] == "linux" && canonicalArch(hosts[hi2]) == rtArch[tj2] && canonicalArch(hostSeg) == wants[hi2] {
+                    matched = matched + 1;
+                }
+                tj2 = tj2 + 1;
+            }
+            if matched != 1 {
+                return fail(pf, "host linux/" + hosts[hi2] + " matches " + matched + " runtime descriptors, want 1");
+            }
+            hi2 = hi2 + 1;
+        }
+    }
+    let suffix = "";
+    if bridgeMode == "--bridge" {
+        suffix = ", full rust bridge matrix";
+    }
+    println!("farm-verify: index " + asserted + " ok (" + manifests.length() + " descriptors" + suffix + ")");
+    return 0;
+}
+
+fn readCargoVersion(): String {
+    let text = readTextOr("compiler/cli/Cargo.toml");
+    let lines = text.split("\n");
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        if line.startsWith("version") {
+            let pos = 7;
+            while pos < line.length() && (line.charCodeAt(pos) == 32 || line.charCodeAt(pos) == 9) {
+                pos = pos + 1;
+            }
+            if pos < line.length() && line.charCodeAt(pos) == 61 {
+                pos = pos + 1;
+                while pos < line.length() && (line.charCodeAt(pos) == 32 || line.charCodeAt(pos) == 9) {
+                    pos = pos + 1;
+                }
+                if pos < line.length() && line.charCodeAt(pos) == 34 {
+                    let start = pos + 1;
+                    let endq = line.indexOf("\"", start);
+                    if endq != -1 && endq > start {
+                        return line.slice(start, endq);
+                    }
+                }
+            }
+        }
+        li = li + 1;
+    }
+    return "";
+}
+
+fn initStr(v: Any): String {
+    let k = kindOf(v);
+    if k == "int" {
+        return "" + anyInt(v);
+    }
+    if k == "float" {
+        return "" + anyInt(v);
+    }
+    if k == "string" {
+        return "" + v;
+    }
+    return "";
+}
+
+fn runBridgeLeg(triple: String, targetOs: String, targetArch: String, stage: String, fixture: String): Int {
+    let pf = "farm-bridge-leg";
+    let source = join2(join2(join2(join2(fixture, ".rnx-cache"), "publish-bridge"), triple), "rust-bridge");
+    let metaPath = join2(source, "bridge.json");
+    let metaRes = fs.readText(metaPath);
+    if metaRes.isErr() {
+        return fail(pf, "cannot read " + metaPath);
+    }
+    let meta = JSON.parseObject(metaRes.unwrapOr(""));
+    let version = readCargoVersion();
+    if version == "" {
+        return failRaw("farm-bridge-leg: cannot read rnx version from compiler/cli/Cargo.toml");
+    }
+    let abiV: Any = meta.get("bridgeAbi") ?? null;
+    let rustcV: Any = meta.get("rustcVersion") ?? null;
+    let llvmV: Any = meta.get("llvmVersion") ?? null;
+    let upstreamV: Any = meta.get("upstream") ?? null;
+    let graphMaterial = "abi:" + initStr(abiV) + "\nrnx:" + version + "\nrustc:" + initStr(rustcV) + "\nllvm:" + initStr(llvmV) + "\nupstream:" + initStr(upstreamV) + "\n";
+    let graphDigest = shaOfText(graphMaterial);
+    let titles: Array<String> = ["librnx_rust_bridge.a", "librnx_rust_bridge.so", "wrappers.tar.gz", "bridge.json"];
+    let ti = 0;
+    while ti < titles.length() {
+        let title = titles[ti];
+        let name = title.replaceAll(".", "-");
+        let blob = triple + "/rust-bridge/" + title;
+        let srcPath = join2(source, title);
+        let dataRes = fs.readBytes(srcPath);
+        if dataRes.isErr() {
+            return fail(pf, "cannot read " + srcPath);
+        }
+        let data = dataRes.unwrapOr(ByteBuffer.allocate(0));
+        let dstPath = join2(stage, blob);
+        fs.mkdirAll(Path.dir(dstPath));
+        if !writeBytesChecked(pf, dstPath, data) {
+            return 1;
+        }
+        let legText = "\{\"annotations\": \{";
+        legText = legText + "\"run.rasmalai.bridge-metadata\": " + canonString(graphDigest) + "}";
+        legText = legText + ", \"architecture\": " + canonString(targetArch);
+        legText = legText + ", \"blob\": " + canonString(blob);
+        legText = legText + ", \"generator\": " + canonString("rnx-bridge " + version);
+        legText = legText + ", \"kind\": " + canonString("binary");
+        legText = legText + ", \"os\": " + canonString(targetOs);
+        legText = legText + ", \"role\": " + canonString("rust-bridge");
+        legText = legText + ", \"target\": " + canonString(triple);
+        legText = legText + ", \"title\": " + canonString(title);
+        legText = legText + ", \"upstream\": " + canonString(initStr(upstreamV));
+        legText = legText + "}";
+        let metaOut = join2(stage, triple + "-rust-bridge-" + name + ".meta.json");
+        if !writeTextChecked(pf, metaOut, legText) {
+            return 1;
+        }
+        ti = ti + 1;
+    }
+    println!("farm-bridge-leg: staged " + triple + " with graph " + graphDigest);
+    return 0;
+}
+
+fn runCargoMetadata(root: String, noDeps: Bool): MetaOutcome {
+    let args: Array<String> = ["metadata", "--format-version", "1", "--manifest-path", join2(root, "Cargo.toml")];
+    if noDeps {
+        args.push("--no-deps");
+    }
+    let opts = new SpawnOptions(root, Process.allEnv());
+    let out = Process.run("cargo", args, opts);
+    if out.exitCode != 0 {
+        return MetaOutcome(false, "", lastN(out.stderrText(), 500));
+    }
+    return MetaOutcome(true, out.stdoutText(), "");
+}
+
+fn relativeDir(root: String, dir: String): String {
+    if dir == root {
+        return "";
+    }
+    let prefix = root + "/";
+    if dir.startsWith(prefix) {
+        return dir.slice(prefix.length(), dir.length());
+    }
+    return dir;
+}
+
+fn reaches(member: String, target: String, seen: Array<String>, forward: Map<String, Array<String>>): Bool {
+    if containsStr(seen, member) {
+        return false;
+    }
+    seen.push(member);
+    let direct: Array<String> = forward.get(member) ?? [];
+    if containsStr(direct, target) {
+        return true;
+    }
+    let i = 0;
+    while i < direct.length() {
+        if reaches(direct[i], target, seen, forward) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn findOnPath(prog: String): Bool {
+    let pathEnv = Env.get("PATH");
+    let dirs = pathEnv.split(":");
+    let i = 0;
+    while i < dirs.length() {
+        let dir = dirs[i] == "" ? "." : dirs[i];
+        let candidate = dir + "/" + prog;
+        let st = fs.stat(candidate);
+        if st.isOk() {
+            let info = st.unwrapOr(new FileStat(0, false, false, false, 0, 0));
+            if (info.isFile || info.isLink) && (info.mode & 73) != 0 {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn runAffected(rootIn: String): Int {
+    let root = rootIn;
+    if root.length() > 1 && root.endsWith("/") {
+        root = rstripChar(root, "/");
+    }
+    if !fs.exists(root) {
+        eprintln!("affected-tests: [Errno 2] No such file or directory: '" + root + "'");
+        return 1;
+    }
+    if !fs.isDir(root) {
+        eprintln!("affected-tests: [Errno 20] Not a directory: '" + root + "'");
+        return 1;
+    }
+    if !findOnPath("cargo") {
+        eprintln!("affected-tests: [Errno 2] No such file or directory: 'cargo'");
+        return 1;
+    }
+    let changedText = Env.get("RAS_AFFECTED_CHANGED");
+    let changed = changedText.split("\n");
+    let first = runCargoMetadata(root, true);
+    if !first.ok {
+        eprintln!("affected-tests: cargo metadata failed: " + first.errText);
+        return 1;
+    }
+    let meta = JSON.parseObject(first.text);
+    let names: Array<String> = [];
+    let dirs: Array<String> = [];
+    let pkgsV: Any = meta.get("packages") ?? null;
+    if kindOf(pkgsV) == "array" {
+        let pkgs = pkgsV as Array<Any>;
+        let pi = 0;
+        while pi < pkgs.length() {
+            let pkgV: Any = pkgs[pi];
+            if kindOf(pkgV) == "object" {
+                let pkg = JSON.asMap(pkgV);
+                let pkgName = mapStr(pkg, "name");
+                let manifestPath = mapStr(pkg, "manifest_path");
+                let pkgDir = Path.dir(manifestPath);
+                names.push(pkgName);
+                dirs.push(relativeDir(root, pkgDir));
+            }
+            pi = pi + 1;
+        }
+    }
+    let touched: Array<String> = [];
+    let ci = 0;
+    while ci < changed.length() {
+        let path = changed[ci].trim();
+        if path.length() > 0 {
+            if path == "Cargo.toml" || path == "Cargo.lock" || path.startsWith(".github/") || path.startsWith("website/") {
+                return 2;
+            }
+            let ownerIdx = 0 - 1;
+            let oi = 0;
+            while oi < names.length() {
+                let rel = dirs[oi];
+                if rel.length() > 0 && (path == rel || path.startsWith(rel + "/")) {
+                    if ownerIdx == 0 - 1 || rel.length() > dirs[ownerIdx].length() {
+                        ownerIdx = oi;
+                    }
+                }
+                oi = oi + 1;
+            }
+            if ownerIdx == 0 - 1 {
+                return 2;
+            }
+            if !containsStr(touched, names[ownerIdx]) {
+                touched.push(names[ownerIdx]);
+            }
+        }
+        ci = ci + 1;
+    }
+    if touched.length() == 0 {
+        return 2;
+    }
+    let full = runCargoMetadata(root, false);
+    if !full.ok {
+        eprintln!("affected-tests: cargo metadata failed: " + full.errText);
+        return 1;
+    }
+    let fullMeta = JSON.parseObject(full.text);
+    let byId = new Map<String, String>();
+    let fullPkgsV: Any = fullMeta.get("packages") ?? null;
+    if kindOf(fullPkgsV) == "array" {
+        let fullPkgs = fullPkgsV as Array<Any>;
+        let pi = 0;
+        while pi < fullPkgs.length() {
+            let pkgV: Any = fullPkgs[pi];
+            if kindOf(pkgV) == "object" {
+                let pkg = JSON.asMap(pkgV);
+                byId.set(mapStr(pkg, "id"), mapStr(pkg, "name"));
+            }
+            pi = pi + 1;
+        }
+    }
+    let forward = new Map<String, Array<String>>();
+    let resolveV: Any = fullMeta.get("resolve") ?? null;
+    if kindOf(resolveV) == "object" {
+        let resolve = JSON.asMap(resolveV);
+        let nodesV: Any = resolve.get("nodes") ?? null;
+        if kindOf(nodesV) == "array" {
+            let nodes = nodesV as Array<Any>;
+            let ni = 0;
+            while ni < nodes.length() {
+                let nodeV: Any = nodes[ni];
+                if kindOf(nodeV) == "object" {
+                    let node = JSON.asMap(nodeV);
+                    let nodeName = byId.get(mapStr(node, "id")) ?? "";
+                    if containsStr(names, nodeName) {
+                        let deps: Array<String> = [];
+                        let depsV: Any = node.get("deps") ?? null;
+                        if kindOf(depsV) == "array" {
+                            let nodeDeps = depsV as Array<Any>;
+                            let di = 0;
+                            while di < nodeDeps.length() {
+                                let depV: Any = nodeDeps[di];
+                                if kindOf(depV) == "object" {
+                                    let dep = JSON.asMap(depV);
+                                    let depName = byId.get(mapStr(dep, "pkg")) ?? "";
+                                    if containsStr(names, depName) && depName != nodeName && !containsStr(deps, depName) {
+                                        deps.push(depName);
+                                    }
+                                }
+                                di = di + 1;
+                            }
+                        }
+                        forward.set(nodeName, deps);
+                    }
+                }
+                ni = ni + 1;
+            }
+        }
+    }
+    let affected: Array<String> = [];
+    let ti = 0;
+    while ti < touched.length() {
+        affected.push(touched[ti]);
+        ti = ti + 1;
+    }
+    let mi = 0;
+    while mi < names.length() {
+        let member = names[mi];
+        if !containsStr(affected, member) {
+            let tj = 0;
+            while tj < touched.length() {
+                let seen: Array<String> = [];
+                if reaches(member, touched[tj], seen, forward) {
+                    affected.push(member);
+                    break;
+                }
+                tj = tj + 1;
+            }
+        }
+        mi = mi + 1;
+    }
+    let sortedAffected = sortStrs(affected);
+    let line = "";
+    let si = 0;
+    while si < sortedAffected.length() {
+        if si > 0 {
+            line = line + " ";
+        }
+        line = line + "-p " + sortedAffected[si];
+        si = si + 1;
+    }
+    println!(line);
+    return 0;
+}
+
+fn usageErr(): Int {
+    eprintln!("usage: farmtool.rnx <assemble|verify|bridge-leg|affected> ...");
+    return 2;
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    if args.length() < 2 {
+        return usageErr();
+    }
+    let sub = args[1];
+    if sub == "assemble" {
+        if args.length() < 4 {
+            return usageErr();
+        }
+        return runAssemble(args[2], args[3]);
+    }
+    if sub == "verify" {
+        if args.length() < 6 {
+            return usageErr();
+        }
+        return runVerify(args[2], args[3], args[4], args[5]);
+    }
+    if sub == "bridge-leg" {
+        if args.length() < 7 {
+            return usageErr();
+        }
+        return runBridgeLeg(args[2], args[3], args[4], args[5], args[6]);
+    }
+    if sub == "affected" {
+        if args.length() < 3 {
+            return usageErr();
+        }
+        return runAffected(args[2]);
+    }
+    return usageErr();
+}

@@ -1,0 +1,1139 @@
+//! Compiler-throughput corpus: time `rnx build --time-passes` per phase.
+//!
+//! Builds a fixed corpus (hello, fib, matmul, json_stress, and a synthetic
+//! large module) cold, once per run in a fresh temp directory, and reports
+//! the median wall time and per-pass milliseconds with per-pass peak RSS
+//! (the peakMB column of the pass summary). This measures the compiler
+//! itself, unlike harness/runner.py which measures generated programs.
+//!
+//! Run from the repository root:
+//!     RNX_VENDOR_DIR=$PWD/compiler/stdlib/src rnx run benches/compiler/throughput.rnx -- [--runs 3] [--rnx PATH] [--extra-flag FLAG ...] [--json OUT]
+//!
+//! RNX_VENDOR_DIR defaults to compiler/stdlib/src (the value
+//! .cargo/config.toml sets for cargo-driven runs) so builds serve the
+//! bundled stdlib locally instead of contacting a registry.
+import fs, { Path, WriteMode, CopyMode } from "@std/fs";
+import { Env } from "@std/env";
+import { OS } from "@std/os";
+import { Process, SpawnOptions, Stdio } from "@std/process";
+import { Clock } from "@std/time";
+import { Math } from "@std/math";
+import { sortBy } from "@std/collections";
+
+struct CorpusEntry {
+    let name: String = "";
+    let path: String = "";
+    let generated: String = "";
+    let hasGenerated: Bool = false;
+}
+
+struct NumParse {
+    let ok: Bool = false;
+    let value: Float = 0.0;
+}
+
+struct IntParse {
+    let ok: Bool = false;
+    let value: Int = 0;
+}
+
+class RunResult {
+    let ok: Bool;
+    let wallMs: Float;
+    let totalMs: Float;
+    let hasTotal: Bool;
+    let phaseNames: Array<String>;
+    let phaseMs: Array<Float>;
+    let phasePeak: Array<Float>;
+    let phaseHasPeak: Array<Bool>;
+
+    init(ok: Bool, wallMs: Float, totalMs: Float, hasTotal: Bool, phaseNames: Array<String>, phaseMs: Array<Float>, phasePeak: Array<Float>, phaseHasPeak: Array<Bool>) {
+        this.ok = ok;
+        this.wallMs = wallMs;
+        this.totalMs = totalMs;
+        this.hasTotal = hasTotal;
+        this.phaseNames = phaseNames;
+        this.phaseMs = phaseMs;
+        this.phasePeak = phasePeak;
+        this.phaseHasPeak = phaseHasPeak;
+    }
+}
+
+class Summary {
+    let wallMs: Float;
+    let hasWall: Bool;
+    let totalMs: Float;
+    let hasTotal: Bool;
+    let phaseNames: Array<String>;
+    let phaseMs: Array<Float>;
+    let phaseHasMs: Array<Bool>;
+    let phasePeak: Array<Float>;
+    let phaseHasPeak: Array<Bool>;
+
+    init(wallMs: Float, hasWall: Bool, totalMs: Float, hasTotal: Bool, phaseNames: Array<String>, phaseMs: Array<Float>, phaseHasMs: Array<Bool>, phasePeak: Array<Float>, phaseHasPeak: Array<Bool>) {
+        this.wallMs = wallMs;
+        this.hasWall = hasWall;
+        this.totalMs = totalMs;
+        this.hasTotal = hasTotal;
+        this.phaseNames = phaseNames;
+        this.phaseMs = phaseMs;
+        this.phaseHasMs = phaseHasMs;
+        this.phasePeak = phasePeak;
+        this.phaseHasPeak = phaseHasPeak;
+    }
+}
+
+fn outLine(s: String) {
+    println!("{}", s);
+}
+
+fn errLine(s: String) {
+    eprintln!("{}", s);
+}
+
+fn repeatStr(s: String, n: Int): String {
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + s;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn padRight(s: String, width: Int): String {
+    let out = s;
+    while out.length() < width {
+        out = out + " ";
+    }
+    return out;
+}
+
+fn padLeftZeros(s: String, width: Int): String {
+    let out = s;
+    while out.length() < width {
+        out = "0" + out;
+    }
+    return out;
+}
+
+fn formatFixed(v: Float, decimals: Int): String {
+    if v != v {
+        return "nan";
+    }
+    let sign = "";
+    let a = v;
+    if v < 0.0 {
+        sign = "-";
+        a = Math.abs(v);
+    }
+    let factorInt = 1;
+    let i = 0;
+    while i < decimals {
+        factorInt = factorInt * 10;
+        i = i + 1;
+    }
+    let units = Int(Math.floor(a * Float(factorInt) + 0.5));
+    let intPart = units / factorInt;
+    if decimals == 0 {
+        return sign + "" + intPart;
+    }
+    let fracPart = units % factorInt;
+    let frac = padLeftZeros("" + fracPart, decimals);
+    return sign + "" + intPart + "." + frac;
+}
+
+fn isDigitCode(c: Int): Bool {
+    return c >= 48 && c <= 57;
+}
+
+fn isAlphaCode(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn isIdent(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let chars = s.split("");
+    let c0 = chars[0].charCodeAt(0);
+    if !isAlphaCode(c0) && c0 != 95 {
+        return false;
+    }
+    let i = 1;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if !isAlphaCode(c) && !isDigitCode(c) && c != 95 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isDecimalStrict(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let chars = s.split("");
+    let i = 0;
+    let before = 0;
+    while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+        i = i + 1;
+        before = before + 1;
+    }
+    if before == 0 {
+        return false;
+    }
+    if i == chars.length() {
+        return true;
+    }
+    if chars[i].charCodeAt(0) != 46 {
+        return false;
+    }
+    i = i + 1;
+    let after = 0;
+    while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+        i = i + 1;
+        after = after + 1;
+    }
+    return after > 0 && i == chars.length();
+}
+
+fn parseNumberLoose(s: String): NumParse {
+    let r = NumParse();
+    if s.length() == 0 {
+        return r;
+    }
+    let chars = s.split("");
+    let i = 0;
+    let neg = false;
+    if chars[0].charCodeAt(0) == 45 {
+        neg = true;
+        i = 1;
+    } else if chars[0].charCodeAt(0) == 43 {
+        i = 1;
+    }
+    let value = 0.0;
+    let digits = 0;
+    let fracDigits = 0;
+    while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+        value = value * 10.0 + Float(chars[i].charCodeAt(0) - 48);
+        i = i + 1;
+        digits = digits + 1;
+    }
+    if i < chars.length() && chars[i].charCodeAt(0) == 46 {
+        i = i + 1;
+        while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+            value = value * 10.0 + Float(chars[i].charCodeAt(0) - 48);
+            i = i + 1;
+            digits = digits + 1;
+            fracDigits = fracDigits + 1;
+        }
+    }
+    let divisor = 1.0;
+    let di = 0;
+    while di < fracDigits {
+        divisor = divisor * 10.0;
+        di = di + 1;
+    }
+    value = value / divisor;
+    if digits == 0 {
+        return r;
+    }
+    let expNeg = false;
+    let expVal = 0;
+    if i < chars.length() && (chars[i].charCodeAt(0) == 101 || chars[i].charCodeAt(0) == 69) {
+        i = i + 1;
+        if i < chars.length() && chars[i].charCodeAt(0) == 45 {
+            expNeg = true;
+            i = i + 1;
+        } else if i < chars.length() && chars[i].charCodeAt(0) == 43 {
+            i = i + 1;
+        }
+        let expDigits = 0;
+        while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+            expVal = expVal * 10 + (chars[i].charCodeAt(0) - 48);
+            i = i + 1;
+            expDigits = expDigits + 1;
+        }
+        if expDigits == 0 {
+            return r;
+        }
+    }
+    if i != chars.length() {
+        return r;
+    }
+    let k = 0;
+    while k < expVal {
+        if expNeg {
+            value = value / 10.0;
+        } else {
+            value = value * 10.0;
+        }
+        k = k + 1;
+    }
+    if neg {
+        value = 0.0 - value;
+    }
+    r.ok = true;
+    r.value = value;
+    return r;
+}
+
+fn parseIntStrict(s: String): IntParse {
+    let r = IntParse();
+    if s.length() == 0 {
+        return r;
+    }
+    let chars = s.split("");
+    let i = 0;
+    let neg = false;
+    if chars[0].charCodeAt(0) == 45 {
+        neg = true;
+        i = 1;
+    } else if chars[0].charCodeAt(0) == 43 {
+        i = 1;
+    }
+    if i >= chars.length() {
+        return r;
+    }
+    let value = 0;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if !isDigitCode(c) {
+            return r;
+        }
+        value = value * 10 + (c - 48);
+        i = i + 1;
+    }
+    if neg {
+        value = 0 - value;
+    }
+    r.ok = true;
+    r.value = value;
+    return r;
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let chars = s.split("");
+    let cur = "";
+    let i = 0;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            if cur.length() > 0 {
+                out.push(cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + chars[i];
+        }
+        i = i + 1;
+    }
+    if cur.length() > 0 {
+        out.push(cur);
+    }
+    return out;
+}
+
+fn indexOfString(arr: Array<String>, s: String): Int {
+    let i = 0;
+    while i < arr.length() {
+        if arr[i] == s {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn cmpFloat(a: Float, b: Float): Int {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+
+fn medianOf(values: Array<Float>): NumParse {
+    let r = NumParse();
+    if values.length() == 0 {
+        return r;
+    }
+    let sorted = sortBy(values, (a: Float, b: Float): Int => cmpFloat(a, b));
+    let mid = sorted.length() / 2;
+    if sorted.length() % 2 == 1 {
+        r.ok = true;
+        r.value = sorted[mid];
+        return r;
+    }
+    r.ok = true;
+    r.value = (sorted[mid - 1] + sorted[mid]) / 2.0;
+    return r;
+}
+
+fn normalizePath(p: String): String {
+    let abs = Path.isAbs(p);
+    let parts = p.split("/");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < parts.length() {
+        let seg = parts[i];
+        if seg == ".." {
+            if out.length() > 0 && out[out.length() - 1] != ".." {
+                out.pop();
+            } else if !abs {
+                out.push(seg);
+            }
+        } else if seg != "" && seg != "." {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = out.join("/");
+    if abs {
+        if joined.length() == 0 {
+            return "/";
+        }
+        return "/" + joined;
+    }
+    if joined.length() == 0 {
+        return ".";
+    }
+    return joined;
+}
+
+fn absolutePath(p: String, cwd: String): String {
+    if Path.isAbs(p) {
+        return normalizePath(p);
+    }
+    return normalizePath(cwd + "/" + p);
+}
+
+fn repoRoot(): String {
+    let argv = Env.args();
+    if argv.length() == 0 || argv[0].length() == 0 {
+        return normalizePath(Env.cwd());
+    }
+    let scriptAbs = absolutePath(argv[0], Env.cwd());
+    let compilerDir = Path.dir(scriptAbs);
+    let benchesDir = Path.dir(compilerDir);
+    return Path.dir(benchesDir);
+}
+
+fn progName(): String {
+    let argv = Env.args();
+    if argv.length() == 0 || argv[0].length() == 0 {
+        return "throughput.rnx";
+    }
+    let base = Path.base(argv[0]);
+    if base.length() == 0 {
+        return "throughput.rnx";
+    }
+    return base;
+}
+
+fn usageLines(prog: String): Array<String> {
+    let indent = repeatStr(" ", prog.length() + 7);
+    let lines: Array<String> = [];
+    lines.push("usage: " + prog + " [-h] [--runs RUNS] [--rnx RNX] [--large-fns LARGE_FNS]");
+    lines.push(indent + "[--extra-flag EXTRA_FLAG] [--json JSON] [--only ONLY]");
+    return lines;
+}
+
+fn printUsageError(prog: String, message: String): Int {
+    let lines = usageLines(prog);
+    let i = 0;
+    while i < lines.length() {
+        errLine(lines[i]);
+        i = i + 1;
+    }
+    errLine(prog + ": error: " + message);
+    return 2;
+}
+
+fn wrapText(text: String, width: Int): Array<String> {
+    let words = splitWhitespace(text);
+    let lines: Array<String> = [];
+    let cur = "";
+    let i = 0;
+    while i < words.length() {
+        let w = words[i];
+        if cur.length() == 0 {
+            cur = w;
+        } else if cur.length() + 1 + w.length() <= width {
+            cur = cur + " " + w;
+        } else {
+            lines.push(cur);
+            cur = w;
+        }
+        i = i + 1;
+    }
+    if cur.length() > 0 {
+        lines.push(cur);
+    }
+    return lines;
+}
+
+fn printHelp(prog: String) {
+    let lines = usageLines(prog);
+    let i = 0;
+    while i < lines.length() {
+        outLine(lines[i]);
+        i = i + 1;
+    }
+    outLine("");
+    let description = "Compiler-throughput corpus: time `rnx build --time-passes` per phase. Builds a fixed corpus (hello, fib, matmul, json_stress, and a synthetic large module) cold, once per run in a fresh temp directory, and reports the median wall time and per-pass milliseconds with per-pass peak RSS (the peakMB column of the pass summary). This measures the compiler itself, unlike harness/runner.py which measures generated programs. Usage: rnx run benches/compiler/throughput.rnx -- [--runs 3] [--rnx PATH] [--extra-flag FLAG ...] [--json OUT] RNX_VENDOR_DIR defaults to compiler/stdlib/src (the value .cargo/config.toml sets for cargo-driven runs) so builds serve the bundled stdlib locally instead of contacting a registry.";
+    let wrapped = wrapText(description, 80);
+    let j = 0;
+    while j < wrapped.length() {
+        outLine(wrapped[j]);
+        j = j + 1;
+    }
+    outLine("");
+    outLine("options:");
+    outLine("  -h, --help            show this help message and exit");
+    outLine("  --runs RUNS");
+    outLine("  --rnx RNX");
+    outLine("  --large-fns LARGE_FNS");
+    outLine("  --extra-flag EXTRA_FLAG");
+    outLine("  --json JSON");
+    outLine("  --only ONLY           comma-separated corpus names to run");
+}
+
+fn isNegativeNumberToken(s: String): Bool {
+    if s.length() < 2 {
+        return false;
+    }
+    let chars = s.split("");
+    if chars[0].charCodeAt(0) != 45 {
+        return false;
+    }
+    let i = 1;
+    let digits = 0;
+    let dots = 0;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if isDigitCode(c) {
+            digits = digits + 1;
+        } else if c == 46 {
+            dots = dots + 1;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return digits > 0 && dots <= 1;
+}
+
+fn isOptionLike(s: String): Bool {
+    if s.length() < 2 {
+        return false;
+    }
+    if s.charCodeAt(0) != 45 {
+        return false;
+    }
+    return !isNegativeNumberToken(s);
+}
+
+fn resolveLong(namePart: String): String {
+    let known: Array<String> = ["--help", "--runs", "--rnx", "--large-fns", "--extra-flag", "--json", "--only"];
+    let i = 0;
+    while i < known.length() {
+        if known[i] == namePart {
+            return known[i];
+        }
+        i = i + 1;
+    }
+    let found = "";
+    let count = 0;
+    let j = 0;
+    while j < known.length() {
+        if known[j].startsWith(namePart) {
+            found = known[j];
+            count = count + 1;
+        }
+        j = j + 1;
+    }
+    if count == 1 {
+        return found;
+    }
+    return "";
+}
+
+fn hexDigit(d: Int): String {
+    let digits = "0123456789abcdef";
+    return digits.slice(d, d + 1);
+}
+
+fn hex4(v: Int): String {
+    let out = "";
+    let shift = 12;
+    while shift >= 0 {
+        let d = (v / (1 << shift)) % 16;
+        out = out + hexDigit(d);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn jsonEscape(s: String): String {
+    let parts: Array<String> = [];
+    let chars = s.split("");
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        let c = ch.charCodeAt(0);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c == 8 {
+            parts.push("\\b");
+        } else if c == 12 {
+            parts.push("\\f");
+        } else if c < 32 {
+            parts.push("\\u" + hex4(c));
+        } else if c > 127 && c <= 65535 {
+            parts.push("\\u" + hex4(c));
+        } else if c > 65535 {
+            let v = c - 65536;
+            let hi = 55296 + v / 1024;
+            let lo = 56320 + v % 1024;
+            parts.push("\\u" + hex4(hi) + "\\u" + hex4(lo));
+        } else {
+            parts.push(ch);
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn jsonQuote(s: String): String {
+    return "\"" + jsonEscape(s) + "\"";
+}
+
+fn jsonFloat(v: Float): String {
+    return v.toString();
+}
+
+fn failRun(): RunResult {
+    let names: Array<String> = [];
+    let ms: Array<Float> = [];
+    let peak: Array<Float> = [];
+    let hasPeak: Array<Bool> = [];
+    return new RunResult(false, 0.0, 0.0, false, names, ms, peak, hasPeak);
+}
+
+fn largeModule(nfuncs: Int): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < nfuncs {
+        parts.push("fn f" + i + "(): Int \{\n    let x = " + i + ";\n    let mut s = 0;\n    let mut k = 0;\n    while k < 16 \{\n        s = s + x + k;\n        k = k + 1;\n    }\n    return s;\n}\n");
+        i = i + 1;
+    }
+    parts.push("fn Main(): Int \{\n    println!(\"RESULT checksum\", f0() + f1());\n    return 0;\n}\n");
+    return parts.join("");
+}
+
+fn corpusEntries(repo: String, nfuncs: Int): Array<CorpusEntry> {
+    let entries: Array<CorpusEntry> = [];
+    let hello = CorpusEntry();
+    hello.name = "hello";
+    hello.generated = "fn Main(): Int \{\n    println!(\"hello\");\n    return 0;\n}\n";
+    hello.hasGenerated = true;
+    entries.push(hello);
+    let fib = CorpusEntry();
+    fib.name = "fib";
+    fib.path = Path.join(repo, "benches/compute/fib/main.rnx");
+    entries.push(fib);
+    let matmul = CorpusEntry();
+    matmul.name = "matmul";
+    matmul.path = Path.join(repo, "benches/compute/matmul/main.rnx");
+    entries.push(matmul);
+    let jsonStress = CorpusEntry();
+    jsonStress.name = "json_stress";
+    jsonStress.path = Path.join(repo, "benches/memory/json_stress/main.rnx");
+    entries.push(jsonStress);
+    let large = CorpusEntry();
+    large.name = "large";
+    large.generated = largeModule(nfuncs);
+    large.hasGenerated = true;
+    entries.push(large);
+    return entries;
+}
+
+fn parsePasses(stderrText: String): RunResult {
+    let names: Array<String> = [];
+    let msVals: Array<Float> = [];
+    let peakVals: Array<Float> = [];
+    let hasPeakVals: Array<Bool> = [];
+    let total = 0.0;
+    let hasTotal = false;
+    let lines = stderrText.split("\n");
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li].trim();
+        li = li + 1;
+        if line.length() == 0 {
+            continue;
+        }
+        let tokens = splitWhitespace(line);
+        if tokens.length() >= 2 && tokens[0] == "total" && isDecimalStrict(tokens[1]) {
+            let parsed = parseNumberLoose(tokens[1]);
+            total = parsed.value;
+            hasTotal = true;
+            continue;
+        }
+        if (tokens.length() == 3 || tokens.length() == 4) && isIdent(tokens[0]) && tokens[0] != "pass" && isDecimalStrict(tokens[1]) {
+            let pct = tokens[2];
+            if pct.length() >= 2 && pct.slice(pct.length() - 1, pct.length()) == "%" && isDecimalStrict(pct.slice(0, pct.length() - 1)) {
+                let msParsed = parseNumberLoose(tokens[1]);
+                let peakVal = 0.0;
+                let hasPeak = false;
+                if tokens.length() == 4 && tokens[3] != "-" {
+                    let peakParsed = parseNumberLoose(tokens[3]);
+                    if peakParsed.ok {
+                        peakVal = peakParsed.value;
+                        hasPeak = true;
+                    }
+                }
+                let idx = indexOfString(names, tokens[0]);
+                if idx == -1 {
+                    names.push(tokens[0]);
+                    msVals.push(msParsed.value);
+                    peakVals.push(peakVal);
+                    hasPeakVals.push(hasPeak);
+                } else {
+                    msVals[idx] = msParsed.value;
+                    peakVals[idx] = peakVal;
+                    hasPeakVals[idx] = hasPeak;
+                }
+            }
+        }
+    }
+    return new RunResult(true, 0.0, total, hasTotal, names, msVals, peakVals, hasPeakVals);
+}
+
+fn makeTempDir(prefix: String): String {
+    let stamp = "" + Process.pid() + "-" + Clock.mono().nanos;
+    let base = Path.join(OS.tmpdir(), prefix + stamp);
+    let path = base;
+    let n = 0;
+    while fs.exists(path) {
+        n = n + 1;
+        path = base + "-" + n;
+    }
+    if fs.mkdirAll(path).isOk() {
+        return path;
+    }
+    return "";
+}
+
+fn removePathBestEffort(path: String) {
+    if path.length() > 0 {
+        let ignored = fs.removeAll(path).isOk();
+        if ignored && path.length() == -1 {
+            errLine("unreachable");
+        }
+    }
+}
+
+fn pythonListRepr(argv: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < argv.length() {
+        let s = argv[i];
+        let esc = s.replaceAll("\\", "\\\\");
+        esc = esc.replaceAll("'", "\\'");
+        parts.push("'" + esc + "'");
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn buildOnce(rnxPath: String, sourcePath: String, extraFlags: Array<String>, env: Map<String, String>): RunResult {
+    let work = makeTempDir("rnx-throughput-");
+    if work.length() == 0 {
+        errLine("error: cannot create temp directory");
+        return failRun();
+    }
+    let target = Path.join(work, Path.base(sourcePath));
+    if !fs.copy(sourcePath, target, CopyMode.Overwrite).isOk() {
+        errLine("error: cannot copy source to " + target);
+        removePathBestEffort(work);
+        return failRun();
+    }
+    let argv: Array<String> = [rnxPath, "build", "--time-passes"];
+    let fi = 0;
+    while fi < extraFlags.length() {
+        argv.push(extraFlags[fi]);
+        fi = fi + 1;
+    }
+    argv.push(target);
+    let spawnArgs: Array<String> = [];
+    let ai = 1;
+    while ai < argv.length() {
+        spawnArgs.push(argv[ai]);
+        ai = ai + 1;
+    }
+    let started = Clock.mono().nanos;
+    let opts = new SpawnOptions(work, env, Stdio.Piped, Stdio.Piped, Stdio.Piped);
+    let child = Process.spawn(rnxPath, spawnArgs, opts);
+    child.closeStdin();
+    let exitCode: Int? = null;
+    let timedOut = false;
+    while exitCode == null {
+        exitCode = child.tryWait();
+        if exitCode == null && Clock.mono().nanos - started > 900000000000 {
+            timedOut = true;
+            let killed = child.kill(9);
+            let waited = child.wait();
+            if killed && waited == -999999999 {
+                errLine("unreachable");
+            }
+            break;
+        }
+    }
+    if timedOut {
+        errLine("Command " + pythonListRepr(argv) + " timed out after 900 seconds");
+        removePathBestEffort(work);
+        return failRun();
+    }
+    let stdoutText = child.readStdoutText();
+    let stderrText = child.readStderrText();
+    let finalCode = child.wait();
+    let wallMs = Float(Clock.mono().nanos - started) / 1000000.0;
+    if finalCode != 0 {
+        errLine("build failed rc=" + finalCode + " argv=" + pythonListRepr(argv) + "\nstdout:\n" + stdoutText + "\nstderr:\n" + stderrText);
+        removePathBestEffort(work);
+        return failRun();
+    }
+    removePathBestEffort(work);
+    let parsed = parsePasses(stderrText);
+    return new RunResult(true, wallMs, parsed.totalMs, parsed.hasTotal, parsed.phaseNames, parsed.phaseMs, parsed.phasePeak, parsed.phaseHasPeak);
+}
+
+fn buildJson(rnxPath: String, runs: Int, names: Array<String>, summaries: Array<Summary>): String {
+    let out = "\{\n";
+    out = out + "  \"rnx\": " + jsonQuote(rnxPath) + ",\n";
+    out = out + "  \"runs\": " + runs + ",\n";
+    if names.length() == 0 {
+        out = out + "  \"results\": \{}\n";
+    } else {
+        out = out + "  \"results\": \{\n";
+        let i = 0;
+        while i < names.length() {
+            let summary = summaries[i];
+            out = out + "    " + jsonQuote(names[i]) + ": \{\n";
+            let wallText = "null";
+            if summary.hasWall {
+                wallText = jsonFloat(summary.wallMs);
+            }
+            out = out + "      \"wall_ms\": " + wallText + ",\n";
+            let totalText = "null";
+            if summary.hasTotal {
+                totalText = jsonFloat(summary.totalMs);
+            }
+            out = out + "      \"total_ms\": " + totalText + ",\n";
+            if summary.phaseNames.length() == 0 {
+                out = out + "      \"phases\": \{}\n";
+            } else {
+                out = out + "      \"phases\": \{\n";
+                let pi = 0;
+                while pi < summary.phaseNames.length() {
+                    out = out + "        " + jsonQuote(summary.phaseNames[pi]) + ": \{\n";
+                    let msText = "null";
+                    if summary.phaseHasMs[pi] {
+                        msText = jsonFloat(summary.phaseMs[pi]);
+                    }
+                    out = out + "          \"ms\": " + msText + ",\n";
+                    let peakText = "null";
+                    if summary.phaseHasPeak[pi] {
+                        peakText = jsonFloat(summary.phasePeak[pi]);
+                    }
+                    out = out + "          \"peak_mb\": " + peakText + "\n";
+                    if pi + 1 < summary.phaseNames.length() {
+                        out = out + "        },\n";
+                    } else {
+                        out = out + "        }\n";
+                    }
+                    pi = pi + 1;
+                }
+                out = out + "      }\n";
+            }
+            if i + 1 < names.length() {
+                out = out + "    },\n";
+            } else {
+                out = out + "    }\n";
+            }
+            i = i + 1;
+        }
+        out = out + "  }\n";
+    }
+    out = out + "}";
+    return out;
+}
+
+fn Main(): Int {
+    let prog = progName();
+    let repo = repoRoot();
+    let runsCount = 3;
+    let largeFns = 800;
+    let rnxArg = "";
+    let jsonOut = "";
+    let jsonSet = false;
+    let onlyStr = "";
+    let extraFlags: Array<String> = [];
+    let unrecognized: Array<String> = [];
+    let args = rnx.args;
+    let endOfOptions = false;
+    let i = 0;
+    while i < args.length() {
+        let a = args[i];
+        if endOfOptions {
+            unrecognized.push(a);
+            i = i + 1;
+            continue;
+        }
+        if a == "--" {
+            endOfOptions = true;
+            i = i + 1;
+            continue;
+        }
+        if a == "-h" {
+            printHelp(prog);
+            return 0;
+        }
+        if a.length() > 2 && a.charCodeAt(0) == 45 && a.charCodeAt(1) == 45 {
+            let eq = a.indexOf("=");
+            let namePart = a;
+            let eqValue = "";
+            let hasEq = false;
+            if eq != -1 {
+                namePart = a.slice(0, eq);
+                eqValue = a.slice(eq + 1, a.length());
+                hasEq = true;
+            }
+            let canon = resolveLong(namePart);
+            if canon.length() == 0 {
+                unrecognized.push(a);
+                i = i + 1;
+                continue;
+            }
+            if canon == "--help" {
+                printHelp(prog);
+                return 0;
+            }
+            let value = "";
+            if hasEq {
+                value = eqValue;
+                i = i + 1;
+            } else if i + 1 < args.length() && !isOptionLike(args[i + 1]) {
+                value = args[i + 1];
+                i = i + 2;
+            } else {
+                return printUsageError(prog, "argument " + canon + ": expected one argument");
+            }
+            if canon == "--runs" {
+                let parsed = parseIntStrict(value);
+                if !parsed.ok {
+                    return printUsageError(prog, "argument --runs: invalid int value: '" + value + "'");
+                }
+                runsCount = parsed.value;
+            } else if canon == "--large-fns" {
+                let parsedLarge = parseIntStrict(value);
+                if !parsedLarge.ok {
+                    return printUsageError(prog, "argument --large-fns: invalid int value: '" + value + "'");
+                }
+                largeFns = parsedLarge.value;
+            } else if canon == "--rnx" {
+                rnxArg = value;
+            } else if canon == "--extra-flag" {
+                extraFlags.push(value);
+            } else if canon == "--json" {
+                jsonOut = value;
+                jsonSet = true;
+            } else if canon == "--only" {
+                onlyStr = value;
+            }
+            continue;
+        }
+        unrecognized.push(a);
+        i = i + 1;
+    }
+    if unrecognized.length() > 0 {
+        return printUsageError(prog, "unrecognized arguments: " + unrecognized.join(" "));
+    }
+    if rnxArg.length() == 0 {
+        rnxArg = Path.join(Path.join(repo, "target/release"), "rnx");
+    }
+    if !fs.isFile(rnxArg) {
+        errLine("error: rnx binary not found at " + rnxArg + " (build it or pass --rnx)");
+        return 2;
+    }
+    let rnxPath = absolutePath(rnxArg, Env.cwd());
+    if runsCount < 1 {
+        errLine("error: --runs must be at least 1");
+        return 1;
+    }
+    let envMap = Process.allEnv();
+    if !envMap.has("RNX_VENDOR_DIR") {
+        envMap.set("RNX_VENDOR_DIR", Path.join(repo, "compiler/stdlib/src"));
+    }
+    let wanted: Array<String> = [];
+    let hasWanted = false;
+    if onlyStr.length() > 0 {
+        hasWanted = true;
+        wanted = onlyStr.split(",");
+    }
+    let resultNames: Array<String> = [];
+    let summaries: Array<Summary> = [];
+    let entries = corpusEntries(repo, largeFns);
+    let ei = 0;
+    while ei < entries.length() {
+        let entry = entries[ei];
+        ei = ei + 1;
+        if hasWanted && indexOfString(wanted, entry.name) == -1 {
+            continue;
+        }
+        let runs: Array<RunResult> = [];
+        let srcDir = makeTempDir("rnx-throughput-src-");
+        if srcDir.length() == 0 {
+            errLine("error: cannot create temp directory");
+            return 1;
+        }
+        let sourcePath = "";
+        if entry.hasGenerated {
+            sourcePath = Path.join(srcDir, entry.name + ".rnx");
+            if !fs.writeText(sourcePath, entry.generated, WriteMode.Overwrite).isOk() {
+                errLine("error: cannot write source to " + sourcePath);
+                removePathBestEffort(srcDir);
+                return 1;
+            }
+        } else {
+            sourcePath = Path.join(srcDir, Path.base(entry.path));
+            if !fs.copy(entry.path, sourcePath, CopyMode.Overwrite).isOk() {
+                errLine("error: cannot copy corpus source " + entry.path + " to " + sourcePath);
+                removePathBestEffort(srcDir);
+                return 1;
+            }
+        }
+        let failed = false;
+        let ri = 0;
+        while ri < runsCount {
+            let one = buildOnce(rnxPath, sourcePath, extraFlags, envMap);
+            if !one.ok {
+                failed = true;
+                break;
+            }
+            runs.push(one);
+            ri = ri + 1;
+        }
+        removePathBestEffort(srcDir);
+        if failed {
+            return 1;
+        }
+        let phaseNames: Array<String> = [];
+        let rj = 0;
+        while rj < runs.length() {
+            let run = runs[rj];
+            let pj = 0;
+            while pj < run.phaseNames.length() {
+                if indexOfString(phaseNames, run.phaseNames[pj]) == -1 {
+                    phaseNames.push(run.phaseNames[pj]);
+                }
+                pj = pj + 1;
+            }
+            rj = rj + 1;
+        }
+        let wallVals: Array<Float> = [];
+        let totalVals: Array<Float> = [];
+        let rk = 0;
+        while rk < runs.length() {
+            let run2 = runs[rk];
+            wallVals.push(run2.wallMs);
+            if run2.hasTotal {
+                totalVals.push(run2.totalMs);
+            }
+            rk = rk + 1;
+        }
+        let wallMed = medianOf(wallVals);
+        let totalMed = medianOf(totalVals);
+        let sPhaseMs: Array<Float> = [];
+        let sPhaseHasMs: Array<Bool> = [];
+        let sPhasePeak: Array<Float> = [];
+        let sPhaseHasPeak: Array<Bool> = [];
+        let ph = 0;
+        while ph < phaseNames.length() {
+            let pname = phaseNames[ph];
+            let msVals: Array<Float> = [];
+            let peakVals2: Array<Float> = [];
+            let rm = 0;
+            while rm < runs.length() {
+                let run3 = runs[rm];
+                let idx = indexOfString(run3.phaseNames, pname);
+                if idx != -1 {
+                    msVals.push(run3.phaseMs[idx]);
+                    if run3.phaseHasPeak[idx] {
+                        peakVals2.push(run3.phasePeak[idx]);
+                    }
+                }
+                rm = rm + 1;
+            }
+            let msMed = medianOf(msVals);
+            let peakMed = medianOf(peakVals2);
+            sPhaseMs.push(msMed.value);
+            sPhaseHasMs.push(msMed.ok);
+            sPhasePeak.push(peakMed.value);
+            sPhaseHasPeak.push(peakMed.ok);
+            ph = ph + 1;
+        }
+        let summary = new Summary(wallMed.value, wallMed.ok, totalMed.value, totalMed.ok, phaseNames, sPhaseMs, sPhaseHasMs, sPhasePeak, sPhaseHasPeak);
+        resultNames.push(entry.name);
+        summaries.push(summary);
+        outLine("");
+        outLine("== " + entry.name + " (" + runsCount + " runs, median) ==");
+        let wallText2 = "None";
+        if summary.hasWall {
+            wallText2 = formatFixed(summary.wallMs, 1);
+        }
+        outLine("  " + padRight("wall", 14) + " " + wallText2 + " ms");
+        if summary.hasTotal {
+            outLine("  " + padRight("total", 14) + " " + formatFixed(summary.totalMs, 3) + " ms");
+        }
+        let pp = 0;
+        while pp < summary.phaseNames.length() {
+            let peakText = "-";
+            if summary.phaseHasPeak[pp] {
+                peakText = formatFixed(summary.phasePeak[pp], 2) + " MB";
+            }
+            let msText2 = "None";
+            if summary.phaseHasMs[pp] {
+                msText2 = formatFixed(summary.phaseMs[pp], 3);
+            }
+            outLine("  " + padRight(summary.phaseNames[pp], 14) + " " + msText2 + " ms  peak " + peakText);
+            pp = pp + 1;
+        }
+    }
+    if jsonSet {
+        let doc = buildJson(rnxPath, runsCount, resultNames, summaries);
+        if !fs.writeText(jsonOut, doc, WriteMode.Overwrite).isOk() {
+            errLine("error: cannot write json to " + jsonOut);
+            return 1;
+        }
+        outLine("");
+        outLine("wrote " + jsonOut);
+    }
+    return 0;
+}

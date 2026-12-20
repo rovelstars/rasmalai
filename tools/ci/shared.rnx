@@ -1,0 +1,523 @@
+import fs, { Path, WriteMode } from "@std/fs";
+import { JSON } from "@std/json";
+import { Map } from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+
+fn fail(prefix: String, msg: String): Int {
+    eprintln!(prefix + ": " + msg);
+    return 1;
+}
+
+fn failRaw(msg: String): Int {
+    eprintln!(msg);
+    return 1;
+}
+
+fn isDigitCode(c: Int): Bool {
+    return c >= 48 && c <= 57;
+}
+
+fn isAlnumCode(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn isHex64(value: String): Bool {
+    if value.length() != 64 {
+        return false;
+    }
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isDigest(value: String): Bool {
+    return value.length() == 71 && value.startsWith("sha256:") && isHex64(value.slice(7, value.length()));
+}
+
+fn validName(value: String): Bool {
+    if value.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        if !isAlnumCode(c) && c != 46 && c != 95 && c != 45 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validTarget(value: String): Bool {
+    let parts = value.split("-");
+    if parts.length() != 3 && parts.length() != 4 {
+        return false;
+    }
+    let i = 0;
+    while i < parts.length() {
+        let p = parts[i];
+        if p.length() == 0 {
+            return false;
+        }
+        let j = 0;
+        while j < p.length() {
+            let c = p.charCodeAt(j);
+            if !isAlnumCode(c) && c != 95 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lastIndexOfChar(value: String, ch: String): Int {
+    let at = -1;
+    let i = 0;
+    while i < value.length() {
+        if value.slice(i, i + 1) == ch {
+            at = i;
+        }
+        i = i + 1;
+    }
+    return at;
+}
+
+fn validUpstream(value: String): Bool {
+    let at = lastIndexOfChar(value, "@");
+    if at == -1 {
+        return false;
+    }
+    let name = value.slice(0, at);
+    let digest = value.slice(at + 1, value.length());
+    if !digest.startsWith("sha256:") || !isHex64(digest.slice(7, digest.length())) {
+        return false;
+    }
+    if name.startsWith("@") {
+        let rest = name.slice(1, name.length());
+        let slash = rest.indexOf("/");
+        if slash == -1 {
+            return false;
+        }
+        let scope = rest.slice(0, slash);
+        let pkg = rest.slice(slash + 1, rest.length());
+        return validName(scope) && validName(pkg);
+    }
+    return validName(name);
+}
+
+fn validTitle(value: String): Bool {
+    return value.length() > 0 && value != "." && value != ".." && !value.contains("/") && !value.contains("\\");
+}
+
+fn roleAllowed(kind: String, role: String): Bool {
+    if kind == "binary" && (role == "runtime" || role == "wasm" || role == "rust-bridge") {
+        return true;
+    }
+    if kind == "bindings" && role == "bindgen" {
+        return true;
+    }
+    if kind == "media" && role == "media" {
+        return true;
+    }
+    if kind == "sysroot" && role == "sysroot" {
+        return true;
+    }
+    return false;
+}
+
+fn canonicalArch(arch: String): String {
+    if arch == "x86_64" {
+        return "amd64";
+    }
+    if arch == "aarch64" {
+        return "arm64";
+    }
+    return arch;
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sliceStr(value: String, startIn: Int, endIn: Int): String {
+    let start = startIn;
+    let end = endIn;
+    if start < 0 {
+        start = 0;
+    }
+    if end > value.length() {
+        end = value.length();
+    }
+    if end < start {
+        end = start;
+    }
+    return value.slice(start, end);
+}
+
+fn lastN(value: String, n: Int): String {
+    if value.length() <= n {
+        return value;
+    }
+    return value.slice(value.length() - n, value.length());
+}
+
+fn rstripChar(value: String, ch: String): String {
+    let end = value.length();
+    while end > 0 && value.slice(end - 1, end) == ch {
+        end = end - 1;
+    }
+    return value.slice(0, end);
+}
+
+fn isSpaceCode(c: Int): Bool {
+    if c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13 {
+        return true;
+    }
+    if c >= 28 && c <= 31 {
+        return true;
+    }
+    if c == 133 || c == 160 {
+        return true;
+    }
+    if c >= 8192 && c <= 8202 {
+        return true;
+    }
+    return c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288;
+}
+
+fn hasWhitespace(value: String): Bool {
+    let chars = value.split("");
+    let i = 0;
+    while i < chars.length() {
+        if chars[i].length() > 0 && isSpaceCode(chars[i].charCodeAt(0)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn kindOf(v: Any): String {
+    if v == null {
+        return "null";
+    }
+    let t = typeOf(v);
+    if t == "String" {
+        return "string";
+    }
+    if t == "Int" {
+        return "int";
+    }
+    if t == "Bool" {
+        return "bool";
+    }
+    if t == "Float" {
+        return "float";
+    }
+    let s = JSON.stringify(v);
+    if s.startsWith("\{") {
+        return "object";
+    }
+    return "array";
+}
+
+fn anyInt(v: Any): Int {
+    let k = kindOf(v);
+    if k != "int" && k != "float" {
+        return 0;
+    }
+    let s = "" + v;
+    let neg = s.startsWith("-");
+    let i = neg ? 1 : 0;
+    let val = 0;
+    let seen = false;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !isDigitCode(c) {
+            break;
+        }
+        val = val * 10 + (c - 48);
+        seen = true;
+        i = i + 1;
+    }
+    if !seen {
+        return 0;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn truthyOf(v: Any): Bool {
+    let k = kindOf(v);
+    if k == "null" {
+        return false;
+    }
+    if k == "bool" {
+        return ("" + v) == "true";
+    }
+    if k == "int" {
+        return anyInt(v) != 0;
+    }
+    if k == "float" {
+        let s = "" + v;
+        return s != "0.0" && s != "-0.0" && s != "0";
+    }
+    if k == "string" {
+        return ("" + v).length() > 0;
+    }
+    return JSON.stringify(v).length() > 2;
+}
+
+fn jsonEqTwo(v: Any): Bool {
+    let k = kindOf(v);
+    if k == "int" {
+        return anyInt(v) == 2;
+    }
+    if k == "float" {
+        return ("" + v) == "2.0";
+    }
+    return false;
+}
+
+fn anyStr(v: Any): String {
+    if kindOf(v) == "string" {
+        return "" + v;
+    }
+    return "";
+}
+
+fn mapStr(m: Map<String, Any>, key: String): String {
+    let v: Any = m.get(key) ?? null;
+    return anyStr(v);
+}
+
+fn mapTruthy(m: Map<String, Any>, key: String): Bool {
+    let v: Any = m.get(key) ?? null;
+    return truthyOf(v);
+}
+
+fn hex4(c: Int): String {
+    let digits = "0123456789abcdef";
+    let out = digits.slice((c >> 12) & 15, ((c >> 12) & 15) + 1);
+    let out2 = out + digits.slice((c >> 8) & 15, ((c >> 8) & 15) + 1);
+    let out3 = out2 + digits.slice((c >> 4) & 15, ((c >> 4) & 15) + 1);
+    return out3 + digits.slice(c & 15, (c & 15) + 1);
+}
+
+fn canonString(s: String): String {
+    let out = "\"";
+    let chars = s.split("");
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        if ch.length() == 0 {
+            i = i + 1;
+            continue;
+        }
+        let c = ch.charCodeAt(0);
+        if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\\" {
+            out = out + "\\\\";
+        } else if c == 8 {
+            out = out + "\\b";
+        } else if c == 12 {
+            out = out + "\\f";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c < 32 || c == 127 {
+            out = out + "\\u" + hex4(c);
+        } else if c < 128 {
+            out = out + ch;
+        } else if c <= 65535 {
+            out = out + "\\u" + hex4(c);
+        } else {
+            let v = c - 65536;
+            let hi = 55296 + (v / 1024);
+            let lo = 56320 + (v % 1024);
+            out = out + "\\u" + hex4(hi) + "\\u" + hex4(lo);
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+fn canonAnn(m: Map<String, String>, itemSep: String, kvSep: String): String {
+    let keys = sortStrs(m.keys());
+    let out = "\{";
+    let i = 0;
+    while i < keys.length() {
+        if i > 0 {
+            out = out + itemSep;
+        }
+        let v = m.get(keys[i]) ?? "";
+        out = out + canonString(keys[i]) + kvSep + canonString(v);
+        i = i + 1;
+    }
+    return out + "}";
+}
+
+fn readBytesOr(path: String): ByteBuffer {
+    return fs.readBytes(path).unwrapOr(ByteBuffer.allocate(0));
+}
+
+fn readTextOr(path: String): String {
+    return fs.readText(path).unwrapOr("");
+}
+
+fn join2(a: String, b: String): String {
+    return Path.join(a, b);
+}
+
+fn writeBytesChecked(prefix: String, path: String, data: ByteBuffer): Bool {
+    let r = fs.writeBytes(path, data, WriteMode.Overwrite);
+    if r.isErr() {
+        eprintln!(prefix + ": cannot write " + path);
+        return false;
+    }
+    return true;
+}
+
+fn writeTextChecked(prefix: String, path: String, text: String): Bool {
+    let r = fs.writeText(path, text, WriteMode.Overwrite);
+    if r.isErr() {
+        eprintln!(prefix + ": cannot write " + path);
+        return false;
+    }
+    return true;
+}
+
+fn sortStrs(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn validIntText(sIn: String): Bool {
+    let s = sIn.trim();
+    if s.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    if s.charCodeAt(0) == 45 || s.charCodeAt(0) == 43 {
+        i = 1;
+    }
+    if i >= s.length() {
+        return false;
+    }
+    while i < s.length() {
+        if !isDigitCode(s.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn parseIntText(sIn: String): Int {
+    let s = sIn.trim();
+    let i = 0;
+    let neg = false;
+    if s.length() > 0 && (s.charCodeAt(0) == 45 || s.charCodeAt(0) == 43) {
+        neg = s.charCodeAt(0) == 45;
+        i = 1;
+    }
+    let val = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !isDigitCode(c) {
+            break;
+        }
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn parseHexText(sIn: String): Int {
+    let s = sIn.trim();
+    let val = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let d = 0 - 1;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        if d == 0 - 1 {
+            break;
+        }
+        val = val * 16 + d;
+        i = i + 1;
+    }
+    return val;
+}
+
+fn decodeChunked(s: String): String {
+    let out = "";
+    let pos = 0;
+    while pos < s.length() {
+        let lineEnd = s.indexOf("\u{D}\n", pos);
+        if lineEnd == -1 {
+            break;
+        }
+        let sizeText = s.slice(pos, lineEnd).trim();
+        let semi = sizeText.indexOf(";");
+        if semi != -1 {
+            sizeText = sizeText.slice(0, semi);
+        }
+        let size = parseHexText(sizeText);
+        if size <= 0 {
+            break;
+        }
+        let start = lineEnd + 2;
+        out = out + sliceStr(s, start, start + size);
+        pos = start + size + 2;
+    }
+    return out;
+}

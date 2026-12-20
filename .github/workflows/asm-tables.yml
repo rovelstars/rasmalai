@@ -1,0 +1,115 @@
+name: ASM tables
+
+# Two jobs, two different data policies:
+#
+# drift (push/PR touching the tables or generator): regenerate the committed
+# Rust tables from tools/asm-table.tsv with the rnx generator and fail if the
+# committed files differ. The generated files are the build input, so they
+# stay in git, but only as the small filtered output of the curated TSV.
+#
+# candidates (monthly schedule / manual dispatch): fetch the pinned Intel
+# XED datafiles, run the XED mapper, and upload the candidate TSV as a
+# workflow artifact. The full vendor dump and the unfiltered candidate list
+# never enter git; promotion from candidates to tools/asm-table.tsv is a
+# reviewed change that turns the diff into curated rows.
+on:
+  push:
+    paths:
+      - "tools/asm-table.tsv"
+      - "tools/asm-table-gen.rnx"
+      - "tools/xed-to-tsv.rnx"
+      - "compiler/lir/src/asm_table.rs"
+      - "compiler/frontend/src/asm_names.rs"
+      - ".github/workflows/asm-tables.yml"
+  pull_request:
+    paths:
+      - "tools/asm-table.tsv"
+      - "tools/asm-table-gen.rnx"
+      - "tools/xed-to-tsv.rnx"
+      - "compiler/lir/src/asm_table.rs"
+      - "compiler/frontend/src/asm_names.rs"
+      - ".github/workflows/asm-tables.yml"
+  schedule:
+    - cron: "0 0 2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  XED_TAG: v2026.11.29
+
+jobs:
+  drift:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-debug
+
+      - name: Build rnx
+        run: cargo build -q -p cli --bin rnx
+
+      - name: Regenerate tables and check for drift
+        run: |
+          RNX_VENDOR_DIR="$GITHUB_WORKSPACE/compiler/stdlib/src" \
+            ./target/debug/rnx run tools/asm-table-gen.rnx
+          git diff --exit-code -- compiler/lir/src/asm_table.rs compiler/frontend/src/asm_names.rs
+
+  candidates:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-debug
+
+      - name: Build rnx
+        run: cargo build -q -p cli --bin rnx
+
+      - name: Fetch pinned Intel XED datafiles
+        run: |
+          git clone --depth 1 --branch "$XED_TAG" --filter=blob:none --sparse \
+            https://github.com/intelxed/xed "$RUNNER_TEMP/xed"
+          git -C "$RUNNER_TEMP/xed" sparse-checkout set datafiles
+          test -d "$RUNNER_TEMP/xed/datafiles"
+
+      - name: Generate candidate rows from XED
+        run: |
+          RNX_VENDOR_DIR="$GITHUB_WORKSPACE/compiler/stdlib/src" \
+            ./target/debug/rnx run tools/xed-to-tsv.rnx -- \
+            "$RUNNER_TEMP/xed/datafiles" \
+            "$RUNNER_TEMP/candidates.tsv" \
+            "$RUNNER_TEMP/candidates.json"
+
+      - name: Summarize candidate drift
+        run: |
+          grep -vc '^#' tools/asm-table.tsv > "$RUNNER_TEMP/current.count" || true
+          grep -vc '^#' "$RUNNER_TEMP/candidates.tsv" > "$RUNNER_TEMP/candidates.count" || true
+          {
+            echo "XED pin: intelxed/xed $XED_TAG"
+            echo "committed rows: $(cat "$RUNNER_TEMP/current.count")"
+            echo "candidate rows: $(cat "$RUNNER_TEMP/candidates.count")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload candidates artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xed-candidates
+          path: |
+            ${{ runner.temp }}/candidates.tsv
+            ${{ runner.temp }}/candidates.json
+          retention-days: 90

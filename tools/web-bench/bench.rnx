@@ -1,0 +1,3273 @@
+//! Fair web-server benchmark harness.
+//!
+//! Runs each peer server pinned to fixed CPUs, drives it with oha pinned to
+//! disjoint CPUs, and records throughput, latency percentiles, CPU time and
+//! PSS/RSS memory. All runs are sequential on an otherwise idle machine.
+//!
+//! Run from the repository root:
+//!     RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" rnx run tools/web-bench/bench.rnx -- screen
+//!     RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" rnx run tools/web-bench/bench.rnx -- aggregate <label>
+
+import fs, { Path, WriteMode, FileStat } from "@std/fs";
+import { Env } from "@std/env";
+import { OS } from "@std/os";
+import { Process, SpawnOptions, Stdio, ChildProcess } from "@std/process";
+import { Clock } from "@std/time";
+import { Math } from "@std/math";
+import { Map } from "@std/collections";
+import { JSON } from "@std/json";
+import { ByteBuffer } from "@std/bytes";
+import { TcpStream } from "@std/net";
+import { Promise } from "@std/async";
+import { encodeRequestLine, statusCode } from "@std/net/http";
+
+class RawJson {
+    let text: String;
+    init(text: String) {
+        this.text = text;
+    }
+}
+
+class Ctx {
+    let root: String;
+    let repo: String;
+    let results: String;
+    let prog: String;
+    let scriptAbs: String;
+    let clkTck: Int;
+    let clkDone: Bool;
+    let tmpCounter: Int;
+    let modeCache: Map<String, ModeCfg>;
+    init(root: String, repo: String, results: String, prog: String, scriptAbs: String) {
+        this.root = root;
+        this.repo = repo;
+        this.results = results;
+        this.prog = prog;
+        this.scriptAbs = scriptAbs;
+        this.clkTck = 100;
+        this.clkDone = false;
+        this.tmpCounter = 0;
+        this.modeCache = new Map<String, ModeCfg>();
+    }
+}
+
+class ModeCfg {
+    let serverCpus: String;
+    let loadCpus: String;
+    let workers: String;
+    let reps: Array<Int>;
+    let serverList: Array<Int>;
+    let loadList: Array<Int>;
+    init(serverCpus: String, loadCpus: String, workers: String, reps: Array<Int>, serverList: Array<Int>, loadList: Array<Int>) {
+        this.serverCpus = serverCpus;
+        this.loadCpus = loadCpus;
+        this.workers = workers;
+        this.reps = reps;
+        this.serverList = serverList;
+        this.loadList = loadList;
+    }
+}
+
+class ModeRes {
+    let ok: Bool;
+    let err: String;
+    let cfg: ModeCfg;
+    init(ok: Bool, err: String, cfg: ModeCfg) {
+        this.ok = ok;
+        this.err = err;
+        this.cfg = cfg;
+    }
+}
+
+class IntRes {
+    let ok: Bool;
+    let val: Int;
+    let err: String;
+    init(ok: Bool, val: Int, err: String) {
+        this.ok = ok;
+        this.val = val;
+        this.err = err;
+    }
+}
+
+class StrRes {
+    let ok: Bool;
+    let val: String;
+    let err: String;
+    init(ok: Bool, val: String, err: String) {
+        this.ok = ok;
+        this.val = val;
+        this.err = err;
+    }
+}
+
+class CapRes {
+    let rc: Int;
+    let out: String;
+    let err: String;
+    init(rc: Int, out: String, err: String) {
+        this.rc = rc;
+        this.out = out;
+        this.err = err;
+    }
+}
+
+class Server {
+    let ctx: Ctx;
+    let name: String;
+    let mode: String;
+    let cfg: ModeCfg;
+    let proc: ChildProcess?;
+    let rundir: String;
+    let conf: String;
+    let startErr: String;
+    init(ctx: Ctx, name: String, mode: String, cfg: ModeCfg) {
+        this.ctx = ctx;
+        this.name = name;
+        this.mode = mode;
+        this.cfg = cfg;
+        this.proc = null;
+        this.rundir = Path.join(Path.join(ctx.results, "tmp"), "nginx-" + mode + "-18911");
+        this.conf = "";
+        this.startErr = "";
+    }
+}
+
+class ServerRes {
+    let ok: Bool;
+    let err: String;
+    let server: Server;
+    init(ok: Bool, err: String, server: Server) {
+        this.ok = ok;
+        this.err = err;
+        this.server = server;
+    }
+}
+
+class HttpRes {
+    let ok: Bool;
+    let err: String;
+    let status: Int;
+    let head: String;
+    let body: String;
+    init(ok: Bool, err: String, status: Int, head: String, body: String) {
+        this.ok = ok;
+        this.err = err;
+        this.status = status;
+        this.head = head;
+        this.body = body;
+    }
+}
+
+class TcpRes {
+    let ok: Bool;
+    let err: String;
+    let stream: TcpStream?;
+    init(ok: Bool, err: String, stream: TcpStream?) {
+        this.ok = ok;
+        this.err = err;
+        this.stream = stream;
+    }
+}
+
+class StageRes {
+    let ok: Bool;
+    let err: String;
+    let rc: Int;
+    init(ok: Bool, err: String, rc: Int) {
+        this.ok = ok;
+        this.err = err;
+        this.rc = rc;
+    }
+}
+
+class OhaRes {
+    let ok: Bool;
+    let err: String;
+    let row: Map<String, Any>;
+    init(ok: Bool, err: String, row: Map<String, Any>) {
+        this.ok = ok;
+        this.err = err;
+        this.row = row;
+    }
+}
+
+class MatrixRes {
+    let ok: Bool;
+    let err: String;
+    let rows: Array<Any>;
+    init(ok: Bool, err: String, rows: Array<Any>) {
+        this.ok = ok;
+        this.err = err;
+        this.rows = rows;
+    }
+}
+
+class ReexecRes {
+    let launched: Bool;
+    let rc: Int;
+    init(launched: Bool, rc: Int) {
+        this.launched = launched;
+        this.rc = rc;
+    }
+}
+
+fn outLine(s: String) {
+    println!("{}", s);
+}
+
+fn errLine(s: String) {
+    eprintln!("{}", s);
+}
+
+fn isDigitCode(c: Int): Bool {
+    return c >= 48 && c <= 57;
+}
+
+fn isAlnumCode(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn isSpaceCode(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn containsInt(xs: Array<Int>, needle: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sliceStr(value: String, startIn: Int, endIn: Int): String {
+    let start = startIn;
+    let end = endIn;
+    if start < 0 {
+        start = 0;
+    }
+    if end > value.length() {
+        end = value.length();
+    }
+    if end < start {
+        end = start;
+    }
+    return value.slice(start, end);
+}
+
+fn last2000(s: String): String {
+    if s.length() <= 2000 {
+        return s;
+    }
+    return s.slice(s.length() - 2000, s.length());
+}
+
+fn lastIndexOfChar(value: String, ch: String): Int {
+    let at = -1;
+    let i = 0;
+    while i < value.length() {
+        if value.slice(i, i + 1) == ch {
+            at = i;
+        }
+        i = i + 1;
+    }
+    return at;
+}
+
+fn validIntText(sIn: String): Bool {
+    let s = sIn.trim();
+    if s.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    if s.charCodeAt(0) == 45 || s.charCodeAt(0) == 43 {
+        i = 1;
+    }
+    if i >= s.length() {
+        return false;
+    }
+    while i < s.length() {
+        if !isDigitCode(s.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn parseIntText(sIn: String): Int {
+    let s = sIn.trim();
+    let i = 0;
+    let neg = false;
+    if s.length() > 0 && (s.charCodeAt(0) == 45 || s.charCodeAt(0) == 43) {
+        neg = s.charCodeAt(0) == 45;
+        i = 1;
+    }
+    let val = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !isDigitCode(c) {
+            break;
+        }
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn sortStrs(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sortInts(xs: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let cur = "";
+    let chars = s.split("");
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        if ch.length() > 0 && isSpaceCode(ch.charCodeAt(0)) {
+            if cur.length() > 0 {
+                out.push(cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + ch;
+        }
+        i = i + 1;
+    }
+    if cur.length() > 0 {
+        out.push(cur);
+    }
+    return out;
+}
+
+fn joinIntsComma(xs: Array<Int>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push("" + xs[i]);
+        i = i + 1;
+    }
+    return parts.join(",");
+}
+
+fn pyListInts(xs: Array<Int>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push("" + xs[i]);
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn normalizePath(p: String): String {
+    let abs = Path.isAbs(p);
+    let parts = p.split("/");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < parts.length() {
+        let seg = parts[i];
+        if seg == ".." {
+            if out.length() > 0 && out[out.length() - 1] != ".." {
+                out.pop();
+            } else if !abs {
+                out.push(seg);
+            }
+        } else if seg != "" && seg != "." {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = out.join("/");
+    if abs {
+        if joined.length() == 0 {
+            return "/";
+        }
+        return "/" + joined;
+    }
+    if joined.length() == 0 {
+        return ".";
+    }
+    return joined;
+}
+
+fn absolutePath(p: String, cwd: String): String {
+    if Path.isAbs(p) {
+        return normalizePath(p);
+    }
+    return normalizePath(cwd + "/" + p);
+}
+
+fn makeCtx(): Ctx {
+    let argv = Env.args();
+    let argv0 = argv.length() > 0 ? argv[0] : "";
+    let scriptAbs = argv0.length() > 0 ? absolutePath(argv0, Env.cwd()) : absolutePath("tools/web-bench/bench.rnx", Env.cwd());
+    let root = Path.dir(scriptAbs);
+    let repo = Path.dir(Path.dir(root));
+    let prog = Path.base(argv0);
+    if prog.length() == 0 {
+        prog = "bench.rnx";
+    }
+    let results = Path.join(root, "results");
+    return new Ctx(root, repo, results, prog, scriptAbs);
+}
+
+fn isExecutableFile(p: String): Bool {
+    let st = fs.stat(p);
+    if st.isOk() {
+        let info: FileStat = st.unwrapOr(new FileStat(0, false, false, false, 0, 0));
+        if (info.isFile || info.isLink) && (info.mode & 73) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn which(prog: String): Bool {
+    if prog.contains("/") {
+        return isExecutableFile(prog);
+    }
+    let pathEnv = Env.get("PATH");
+    if pathEnv.length() == 0 {
+        return false;
+    }
+    let dirs = pathEnv.split(":");
+    let i = 0;
+    while i < dirs.length() {
+        let dir = dirs[i] == "" ? "." : dirs[i];
+        if isExecutableFile(dir + "/" + prog) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn safeRun(argv: Array<String>, env: Map<String, String>): CapRes {
+    if argv.length() == 0 {
+        return new CapRes(127, "", "empty argv");
+    }
+    let cmd = argv[0];
+    if cmd.contains("/") {
+        if !isExecutableFile(cmd) {
+            return new CapRes(127, "", cmd + ": not found");
+        }
+    } else if !which(cmd) {
+        return new CapRes(127, "", cmd + ": not found");
+    }
+    let args: Array<String> = [];
+    let i = 1;
+    while i < argv.length() {
+        args.push(argv[i]);
+        i = i + 1;
+    }
+    let opts = new SpawnOptions(null, env, Stdio.Piped, Stdio.Piped, Stdio.Piped);
+    let proc = Process.run(cmd, args, opts);
+    return new CapRes(proc.exitCode, proc.stdoutText(), proc.stderrText());
+}
+
+fn runCapture(argv: Array<String>): CapRes {
+    return safeRun(argv, Process.allEnv());
+}
+
+fn monoSec(): Float {
+    return Float(Clock.mono().nanos) / 1000000000.0;
+}
+
+fn sleepMs(ms: Int): Int {
+    if ms <= 0 {
+        return 0;
+    }
+    let wr = Promise.withResolvers<Int>();
+    Promise.timeout<Int>(ms).attach((v: Int): Void => wr.resolve(v), (e: String): Void => wr.resolve(0));
+    return wr.promise.wait().unwrapOr(0);
+}
+
+fn utcStamp(): String {
+    if which("date") {
+        let res = runCapture(["date", "-u", "+%Y%m%dT%H%M%SZ"]);
+        if res.rc == 0 && res.out.trim().length() > 0 {
+            return res.out.trim();
+        }
+    }
+    return "" + Clock.mono().nanos;
+}
+
+fn envLabelTrimmed(): String {
+    return Env.get("BENCH_LABEL").trim();
+}
+
+fn ensureWritableRes(path: String): StrRes {
+    if fs.exists(path) && Env.get("BENCH_OVERWRITE") != "1" {
+        return new StrRes(false, "", "refusing to overwrite " + path + "; set BENCH_LABEL to a new label or BENCH_OVERWRITE=1 to replace it deliberately");
+    }
+    return new StrRes(true, "", "");
+}
+
+fn labeledResultPath(ctx: Ctx, kind: String): String {
+    let label = envLabelTrimmed();
+    if label.length() == 0 {
+        label = utcStamp();
+    }
+    return Path.join(ctx.results, kind + "-" + label + ".json");
+}
+
+fn expandCpuList(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let parts = text.trim().split(",");
+    let i = 0;
+    while i < parts.length() {
+        let part = parts[i].trim();
+        if part.length() > 0 {
+            let dash = part.indexOf("-");
+            if dash != -1 {
+                let lo = parseIntText(part.slice(0, dash));
+                let hi = parseIntText(part.slice(dash + 1, part.length()));
+                let c = lo;
+                while c <= hi {
+                    if !containsInt(out, c) {
+                        out.push(c);
+                    }
+                    c = c + 1;
+                }
+            } else {
+                let v = parseIntText(part);
+                if !containsInt(out, v) {
+                    out.push(v);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return sortInts(out);
+}
+
+fn readIntFile(path: String): IntRes {
+    let res = fs.readText(path);
+    if res.isErr() {
+        return new IntRes(false, 0, "cannot read " + path);
+    }
+    let text = res.unwrapOr("");
+    let trimmed = text.trim();
+    if !validIntText(trimmed) {
+        return new IntRes(false, 0, "not an integer in " + path + ": " + trimmed);
+    }
+    return new IntRes(true, parseIntText(trimmed), "");
+}
+
+fn physicalCoreReps(): IntResList {
+    let base = "/sys/devices/system/cpu";
+    let dirRes = fs.readDir(base);
+    if dirRes.isErr() {
+        return new IntResList(false, [], "cannot derive CPU topology from sysfs (cannot list " + base + "); refusing to guess SMT numbering");
+    }
+    let names = dirRes.unwrapOr([]);
+    let cpus: Array<Int> = [];
+    let ni = 0;
+    while ni < names.length() {
+        let name = Path.base(names[ni]);
+        if name.startsWith("cpu") && name.length() > 3 {
+            let rest = name.slice(3, name.length());
+            let digits = rest.length() > 0;
+            let di = 0;
+            while di < rest.length() && digits {
+                if !isDigitCode(rest.charCodeAt(di)) {
+                    digits = false;
+                }
+                di = di + 1;
+            }
+            if digits {
+                cpus.push(parseIntText(rest));
+            }
+        }
+        ni = ni + 1;
+    }
+    let sortedCpus = sortInts(cpus);
+    let groupKeys: Array<String> = [];
+    let groupMins: Array<Int> = [];
+    let ci = 0;
+    while ci < sortedCpus.length() {
+        let cpu = sortedCpus[ci];
+        let root = base + "/cpu" + cpu;
+        let onlinePath = root + "/online";
+        if fs.exists(onlinePath) {
+            let onRes = readIntFile(onlinePath);
+            if onRes.ok && onRes.val != 1 {
+                ci = ci + 1;
+                continue;
+            }
+        }
+        let pkgRes = readIntFile(root + "/topology/package_id");
+        let coreRes = readIntFile(root + "/topology/core_id");
+        let key = "";
+        if pkgRes.ok && coreRes.ok {
+            key = "core|" + pkgRes.val + "|" + coreRes.val;
+        } else {
+            let sibRes = fs.readText(root + "/topology/thread_siblings_list");
+            if sibRes.isErr() {
+                return new IntResList(false, [], "cannot derive CPU topology for cpu" + cpu + " from sysfs (cannot read thread_siblings_list)");
+            }
+            let sibText = sibRes.unwrapOr("");
+            if sibText.trim().length() == 0 {
+                return new IntResList(false, [], "cannot derive CPU topology for cpu" + cpu + " from sysfs (empty thread_siblings_list)");
+            }
+            key = "siblings|" + joinIntsComma(expandCpuList(sibText));
+        }
+        let gi = 0;
+        let found = false;
+        while gi < groupKeys.length() {
+            if groupKeys[gi] == key {
+                if cpu < groupMins[gi] {
+                    groupMins[gi] = cpu;
+                }
+                found = true;
+            }
+            gi = gi + 1;
+        }
+        if !found {
+            groupKeys.push(key);
+            groupMins.push(cpu);
+        }
+        ci = ci + 1;
+    }
+    if groupKeys.length() == 0 {
+        return new IntResList(false, [], "cannot derive CPU topology from sysfs: no online CPUs found; refusing to guess SMT numbering");
+    }
+    return new IntResList(true, sortInts(groupMins), "");
+}
+
+class IntResList {
+    let ok: Bool;
+    let vals: Array<Int>;
+    let err: String;
+    init(ok: Bool, vals: Array<Int>, err: String) {
+        this.ok = ok;
+        this.vals = vals;
+        this.err = err;
+    }
+}
+
+fn emptyModeCfg(): ModeCfg {
+    return new ModeCfg("", "", "", [], [], []);
+}
+
+fn getMode(ctx: Ctx, mode: String): ModeRes {
+    let cached = ctx.modeCache.get(mode);
+    if cached != null {
+        return new ModeRes(true, "", cached);
+    }
+    let repsRes = physicalCoreReps();
+    if !repsRes.ok {
+        return new ModeRes(false, repsRes.err, emptyModeCfg());
+    }
+    let reps = repsRes.vals;
+    let serverList: Array<Int> = [];
+    let loadList: Array<Int> = [];
+    let workers = "";
+    if mode == "1core" {
+        if reps.length() < 2 {
+            return new ModeRes(false, "1core mode needs at least 2 physical cores, found " + reps.length() + " (" + pyListInts(reps) + ")", emptyModeCfg());
+        }
+        let i = 0;
+        while i < reps.length() {
+            if i == 0 {
+                serverList.push(reps[i]);
+            } else {
+                loadList.push(reps[i]);
+            }
+            i = i + 1;
+        }
+        workers = "1";
+    } else if mode == "4core" {
+        if reps.length() < 8 {
+            return new ModeRes(false, "4core mode needs 8 physical cores (4 server + 4 loadgen), found " + reps.length() + " (" + pyListInts(reps) + "); refusing to guess SMT numbering", emptyModeCfg());
+        }
+        let j = 0;
+        while j < 8 {
+            if j < 4 {
+                serverList.push(reps[j]);
+            } else {
+                loadList.push(reps[j]);
+            }
+            j = j + 1;
+        }
+        workers = "4";
+    } else {
+        return new ModeRes(false, "unknown mode '" + mode + "'", emptyModeCfg());
+    }
+    let oi = 0;
+    let overlap = false;
+    while oi < serverList.length() {
+        if containsInt(loadList, serverList[oi]) {
+            overlap = true;
+        }
+        oi = oi + 1;
+    }
+    if overlap {
+        return new ModeRes(false, "server and loadgen CPU sets overlap: server=" + pyListInts(serverList) + " load=" + pyListInts(loadList), emptyModeCfg());
+    }
+    let cfg = new ModeCfg(joinIntsComma(serverList), joinIntsComma(loadList), workers, reps, serverList, loadList);
+    ctx.modeCache.set(mode, cfg);
+    return new ModeRes(true, "", cfg);
+}
+
+fn modesTable(ctx: Ctx): Map<String, Any> {
+    let out = new Map<String, Any>();
+    let modes: Array<String> = ["1core", "4core"];
+    let i = 0;
+    while i < modes.length() {
+        let res = getMode(ctx, modes[i]);
+        if res.ok {
+            let entry = new Map<String, Any>();
+            entry.set("server_cpus", res.cfg.serverCpus as Any);
+            entry.set("load_cpus", res.cfg.loadCpus as Any);
+            entry.set("workers", res.cfg.workers as Any);
+            out.set(modes[i], entry as Any);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn kindOf(v: Any): String {
+    if v == null {
+        return "null";
+    }
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return t;
+    }
+    if t == "RawJson" {
+        return "RawJson";
+    }
+    if t == "Map" {
+        return "Map";
+    }
+    if t == "Array" {
+        return "Array";
+    }
+    let s = JSON.stringify(v);
+    if s.startsWith("[") {
+        return "Array";
+    }
+    // Constructed arrays boxed as Any lose their type and stringify to null; parsed values never do here.
+    if s == "null" {
+        return "Array";
+    }
+    return "Object";
+}
+
+fn hex4(c: Int): String {
+    let digits = "0123456789abcdef";
+    let out = digits.slice((c >> 12) & 15, ((c >> 12) & 15) + 1);
+    let out2 = out + digits.slice((c >> 8) & 15, ((c >> 8) & 15) + 1);
+    let out3 = out2 + digits.slice((c >> 4) & 15, ((c >> 4) & 15) + 1);
+    return out3 + digits.slice(c & 15, (c & 15) + 1);
+}
+
+fn hex2(c: Int): String {
+    let digits = "0123456789abcdef";
+    return digits.slice((c >> 4) & 15, ((c >> 4) & 15) + 1) + digits.slice(c & 15, (c & 15) + 1);
+}
+
+fn canonString(s: String): String {
+    let out = "\"";
+    let chars = s.split("");
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        if ch.length() == 0 {
+            i = i + 1;
+            continue;
+        }
+        let c = ch.charCodeAt(0);
+        if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\\" {
+            out = out + "\\\\";
+        } else if c == 8 {
+            out = out + "\\b";
+        } else if c == 12 {
+            out = out + "\\f";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c < 32 || c == 127 {
+            out = out + "\\u" + hex4(c);
+        } else if c < 128 {
+            out = out + ch;
+        } else if c <= 65535 {
+            out = out + "\\u" + hex4(c);
+        } else {
+            let v = c - 65536;
+            let hi = 55296 + (v / 1024);
+            let lo = 56320 + (v % 1024);
+            out = out + "\\u" + hex4(hi) + "\\u" + hex4(lo);
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+fn reformatCompact(text: String, baseDepth: Int): String {
+    let out = "";
+    let depth = baseDepth;
+    let inStr = false;
+    let esc = false;
+    let i = 0;
+    while i < text.length() {
+        let ch = text.slice(i, i + 1);
+        if inStr {
+            out = out + ch;
+            if esc {
+                esc = false;
+            } else if ch == "\\" {
+                esc = true;
+            } else if ch == "\"" {
+                inStr = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if ch == "\"" {
+            inStr = true;
+            out = out + ch;
+        } else if ch == "\{" {
+            let nxt = i + 1 < text.length() ? text.slice(i + 1, i + 2) : "";
+            if nxt == "}" {
+                out = out + "\{}";
+                i = i + 2;
+                continue;
+            }
+            depth = depth + 1;
+            out = out + "\{\n" + " ".repeat(depth);
+        } else if ch == "}" {
+            depth = depth - 1;
+            out = out + "\n" + " ".repeat(depth) + "}";
+        } else if ch == "[" {
+            let nxt2 = i + 1 < text.length() ? text.slice(i + 1, i + 2) : "";
+            if nxt2 == "]" {
+                out = out + "[]";
+                i = i + 2;
+                continue;
+            }
+            depth = depth + 1;
+            out = out + "[\n" + " ".repeat(depth);
+        } else if ch == "]" {
+            depth = depth - 1;
+            out = out + "\n" + " ".repeat(depth) + "]";
+        } else if ch == "," {
+            out = out + ",\n" + " ".repeat(depth);
+        } else if ch == ":" {
+            out = out + ": ";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn emitAny(v: Any, depth: Int): String {
+    let t = kindOf(v);
+    if t == "null" {
+        return "null";
+    }
+    if t == "String" {
+        return canonString("" + v);
+    }
+    if t == "Int" {
+        return "" + v;
+    }
+    if t == "Bool" {
+        return "" + v;
+    }
+    if t == "Float" {
+        return JSON.stringify(v);
+    }
+    if t == "RawJson" {
+        let raw = v as RawJson ?? new RawJson("");
+        return reformatCompact(raw.text, depth);
+    }
+    if t == "Object" {
+        return reformatCompact(JSON.stringify(v), depth);
+    }
+    if t == "Array" {
+        let a: Array<Any> = v as Array<Any> ?? [];
+        if a.length() == 0 {
+            return "[]";
+        }
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < a.length() {
+            parts.push(" ".repeat(depth + 1) + emitAny(a[i], depth + 1));
+            i = i + 1;
+        }
+        return "[\n" + parts.join(",\n") + "\n" + " ".repeat(depth) + "]";
+    }
+    let m: Map<String, Any> = v as Map<String, Any> ?? new Map<String, Any>();
+    let keys = m.keys();
+    if keys.length() == 0 {
+        return "\{}";
+    }
+    let parts2: Array<String> = [];
+    let j = 0;
+    while j < keys.length() {
+        let child: Any = m.get(keys[j]) ?? null;
+        parts2.push(" ".repeat(depth + 1) + canonString(keys[j]) + ": " + emitAny(child, depth + 1));
+        j = j + 1;
+    }
+    return "\{\n" + parts2.join(",\n") + "\n" + " ".repeat(depth) + "}";
+}
+
+fn emitJson(v: Any): String {
+    return emitAny(v, 0);
+}
+
+fn anyFloat(v: Any): Float {
+    let t = kindOf(v);
+    if t == "Int" {
+        return Float(v as Int ?? 0);
+    }
+    if t == "Float" {
+        return v as Float ?? 0.0;
+    }
+    return 0.0;
+}
+
+fn anyInt(v: Any): Int {
+    let t = kindOf(v);
+    if t == "Int" {
+        return v as Int ?? 0;
+    }
+    if t == "Float" {
+        return Int(v as Float ?? 0.0);
+    }
+    return 0;
+}
+
+fn anyStr(v: Any): String {
+    if kindOf(v) == "String" {
+        return "" + v;
+    }
+    return "";
+}
+
+fn isNumKind(t: String): Bool {
+    return t == "Int" || t == "Float";
+}
+
+fn rawOf(v: Any): Any {
+    if v == null {
+        return null;
+    }
+    let raw = new RawJson(JSON.stringify(v));
+    let out: Any = raw;
+    return out;
+}
+
+fn pyTruthyAny(v: Any): Bool {
+    let t = kindOf(v);
+    if t == "null" {
+        return false;
+    }
+    if t == "Bool" {
+        return ("" + v) == "true";
+    }
+    if t == "Int" {
+        return anyInt(v) != 0;
+    }
+    if t == "Float" {
+        return anyFloat(v) != 0.0;
+    }
+    if t == "String" {
+        return ("" + v).length() > 0;
+    }
+    if t == "Array" {
+        let a: Array<Any> = v as Array<Any> ?? [];
+        return a.length() > 0;
+    }
+    if t == "Map" {
+        let m: Map<String, Any> = v as Map<String, Any> ?? new Map<String, Any>();
+        return m.len() > 0;
+    }
+    return JSON.stringify(v).length() > 2;
+}
+
+fn roundHalfEven(v: Float, decimals: Int): Float {
+    if v != v {
+        return v;
+    }
+    let neg = v < 0.0;
+    let a = Math.abs(v);
+    let factor = 1.0;
+    let i = 0;
+    while i < decimals {
+        factor = factor * 10.0;
+        i = i + 1;
+    }
+    let scaled = a * factor;
+    let fl = Math.floor(scaled);
+    let frac = scaled - fl;
+    let up = false;
+    if frac > 0.5 {
+        up = true;
+    } else if frac == 0.5 {
+        if Int(fl) % 2 == 1 {
+            up = true;
+        }
+    }
+    let units = fl;
+    let finalUnits = units;
+    if up {
+        finalUnits = fl + 1.0;
+    }
+    let r = finalUnits / factor;
+    if neg {
+        return 0.0 - r;
+    }
+    return r;
+}
+
+fn padLeftZeros(s: String, width: Int): String {
+    let out = s;
+    while out.length() < width {
+        out = "0" + out;
+    }
+    return out;
+}
+
+fn formatFixed(v: Float, decimals: Int): String {
+    if v != v {
+        return "nan";
+    }
+    if v > 0.0 && JSON.stringify(v) == "Infinity" {
+        return "inf";
+    }
+    let neg = v < 0.0;
+    let a = Math.abs(v);
+    let factorInt = 1;
+    let i = 0;
+    while i < decimals {
+        factorInt = factorInt * 10;
+        i = i + 1;
+    }
+    let rounded = roundHalfEven(a, decimals);
+    let units = Int(Math.floor(rounded * Float(factorInt) + 0.5));
+    let intPart = units / factorInt;
+    let sign = neg ? "-" : "";
+    if decimals == 0 {
+        return sign + "" + intPart;
+    }
+    let fracPart = units % factorInt;
+    let frac = padLeftZeros("" + fracPart, decimals);
+    return sign + "" + intPart + "." + frac;
+}
+
+fn pyReprStr(s: String): String {
+    let hasSingle = s.contains("'");
+    let hasDouble = s.contains("\"");
+    let quote = "'";
+    if hasSingle && !hasDouble {
+        quote = "\"";
+    }
+    let out = quote;
+    let chars = s.split("");
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        if ch.length() == 0 {
+            i = i + 1;
+            continue;
+        }
+        let c = ch.charCodeAt(0);
+        if ch == "\\" {
+            out = out + "\\\\";
+        } else if ch == quote {
+            out = out + "\\" + quote;
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c < 32 || c == 127 {
+            out = out + "\\x" + hex2(c);
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out + quote;
+}
+
+fn pyReprAny(v: Any): String {
+    let t = kindOf(v);
+    if t == "null" {
+        return "None";
+    }
+    if t == "Bool" {
+        return ("" + v) == "true" ? "True" : "False";
+    }
+    if t == "Int" {
+        return "" + v;
+    }
+    if t == "Float" {
+        return JSON.stringify(v);
+    }
+    if t == "String" {
+        return pyReprStr("" + v);
+    }
+    if t == "RawJson" {
+        let raw = v as RawJson ?? new RawJson("null");
+        let parsed: Any = JSON.parse(raw.text);
+        return pyReprAny(parsed);
+    }
+    if t == "Object" {
+        let m = JSON.parseObject(JSON.stringify(v));
+        return pyReprAny(m as Any);
+    }
+    if t == "Array" {
+        let a: Array<Any> = v as Array<Any> ?? [];
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < a.length() {
+            parts.push(pyReprAny(a[i]));
+            i = i + 1;
+        }
+        return "[" + parts.join(", ") + "]";
+    }
+    let mm: Map<String, Any> = v as Map<String, Any> ?? new Map<String, Any>();
+    let keys = mm.keys();
+    let parts2: Array<String> = [];
+    let j = 0;
+    while j < keys.length() {
+        let child: Any = mm.get(keys[j]) ?? null;
+        parts2.push(pyReprStr(keys[j]) + ": " + pyReprAny(child));
+        j = j + 1;
+    }
+    return "\{" + parts2.join(", ") + "}";
+}
+
+fn sortAnyByFloat(xs: Array<Any>): Array<Any> {
+    let out: Array<Any> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let keyF = anyFloat(key);
+        let j = a - 1;
+        while j >= 0 && anyFloat(out[j]) > keyF {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn medianAny(vals: Array<Any>): Any {
+    if vals.length() == 0 {
+        return null;
+    }
+    let sorted = sortAnyByFloat(vals);
+    let n = sorted.length();
+    if n % 2 == 1 {
+        return sorted[n / 2];
+    }
+    let mid: Float = (anyFloat(sorted[n / 2 - 1]) + anyFloat(sorted[n / 2])) / 2.0;
+    let out: Any = mid;
+    return out;
+}
+
+fn minAny(vals: Array<Any>): Any {
+    let best: Any = vals[0];
+    let bestF = anyFloat(best);
+    let i = 1;
+    while i < vals.length() {
+        let f = anyFloat(vals[i]);
+        if f < bestF {
+            bestF = f;
+            best = vals[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn maxAny(vals: Array<Any>): Any {
+    let best: Any = vals[0];
+    let bestF = anyFloat(best);
+    let i = 1;
+    while i < vals.length() {
+        let f = anyFloat(vals[i]);
+        if f > bestF {
+            bestF = f;
+            best = vals[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn subMap(parent: Map<String, Any>, key: String): Map<String, Any> {
+    let v: Any = parent.get(key) ?? null;
+    if v == null {
+        return new Map<String, Any>();
+    }
+    let text = JSON.stringify(v);
+    if !text.startsWith("\{") {
+        return new Map<String, Any>();
+    }
+    return JSON.parseObject(text);
+}
+
+fn mapGetOr(m: Map<String, Any>, key: String, fallback: Any): Any {
+    if m.has(key) {
+        let v: Any = m.get(key) ?? null;
+        return v;
+    }
+    return fallback;
+}
+
+fn artifactPath(ctx: Ctx, name: String): String {
+    if name == "rnx" {
+        return ctx.repo + "/tools/web-bench/rnx-server/.rnx-cache/build/release/web-bench-rnx";
+    }
+    if name == "go" {
+        return ctx.root + "/go-server/server";
+    }
+    if name == "rust" {
+        return ctx.root + "/rust-server/target/release/web-bench-rust";
+    }
+    if name == "node" {
+        return ctx.root + "/node-server/server.js";
+    }
+    if name == "bun" {
+        return ctx.root + "/bun-server/server.js";
+    }
+    return "/usr/bin/nginx";
+}
+
+fn fileSizeRes(path: String): IntRes {
+    let st = fs.stat(path);
+    if st.isErr() {
+        return new IntRes(false, 0, path);
+    }
+    let info: FileStat = st.unwrapOr(new FileStat(0, false, false, false, 0, 0));
+    return new IntRes(true, info.size, "");
+}
+
+fn emptyStrArr(): Array<String> {
+    let out: Array<String> = [];
+    return out;
+}
+
+fn emptyAnyArr(): Array<Any> {
+    let out: Array<Any> = [];
+    return out;
+}
+
+fn peersList(): Array<String> {
+    return ["rnx", "go", "rust", "node", "bun", "nginx"];
+}
+
+fn nginxConf(ctx: Ctx, server: Server, port: Int, workers: String, rundir: String): StrRes {
+    let mk = fs.mkdirAll(rundir);
+    let tplPath = ctx.root + "/nginx/nginx.conf.in";
+    let tplRes = fs.readText(tplPath);
+    if tplRes.isErr() {
+        return new StrRes(false, "", "cannot read " + tplPath);
+    }
+    let text0 = tplRes.unwrapOr("");
+    let user = Env.get("USER");
+    if user.length() == 0 && which("id") {
+        let idRes = runCapture(["id", "-un"]);
+        if idRes.rc == 0 {
+            user = idRes.out.trim();
+        }
+    }
+    let text1 = text0.replaceAll("__USER__", user);
+    let text2 = text1.replaceAll("__WORKERS__", workers);
+    let text3 = text2.replaceAll("__PORT__", "" + port);
+    let text4 = text3.replaceAll("__RUNDIR__", rundir);
+    let conf = rundir + "/nginx.conf";
+    let wr = fs.writeText(conf, text4, WriteMode.Overwrite);
+    if wr.isErr() {
+        return new StrRes(false, "", "cannot write " + conf);
+    }
+    return new StrRes(true, conf, "");
+}
+
+fn makeServer(ctx: Ctx, name: String, mode: String): ServerRes {
+    let modeRes = getMode(ctx, mode);
+    if !modeRes.ok {
+        return new ServerRes(false, modeRes.err, new Server(ctx, name, mode, emptyModeCfg()));
+    }
+    return new ServerRes(true, "", new Server(ctx, name, mode, modeRes.cfg));
+}
+
+fn serverStart(srv: Server): Bool {
+    let ctx = srv.ctx;
+    if !which("taskset") {
+        srv.startErr = "taskset: not found";
+        return false;
+    }
+    if !which("setsid") {
+        srv.startErr = "setsid: not found";
+        return false;
+    }
+    if !which("sh") {
+        srv.startErr = "sh: not found";
+        return false;
+    }
+    let env = Process.allEnv();
+    env.set("PORT", "18911");
+    if srv.name == "go" {
+        env.set("GOMAXPROCS", srv.cfg.workers);
+    }
+    if srv.name == "rnx" {
+        env.set("WORKERS", srv.cfg.workers);
+    }
+    let cmd: Array<String> = [];
+    if srv.name == "rnx" {
+        cmd.push(artifactPath(ctx, "rnx"));
+    } else if srv.name == "go" {
+        cmd.push(artifactPath(ctx, "go"));
+    } else if srv.name == "rust" {
+        cmd.push(artifactPath(ctx, "rust"));
+    } else if srv.name == "node" {
+        if !which("node") {
+            srv.startErr = "node: not found";
+            return false;
+        }
+        cmd.push("node");
+        cmd.push(artifactPath(ctx, "node"));
+    } else if srv.name == "bun" {
+        if !which("bun") {
+            srv.startErr = "bun: not found";
+            return false;
+        }
+        cmd.push("bun");
+        cmd.push(artifactPath(ctx, "bun"));
+    } else if srv.name == "nginx" {
+        let confRes = nginxConf(ctx, srv, 18911, srv.cfg.workers, srv.rundir);
+        if !confRes.ok {
+            srv.startErr = confRes.err;
+            return false;
+        }
+        srv.conf = confRes.val;
+        cmd.push("nginx");
+        cmd.push("-c");
+        cmd.push(confRes.val);
+        cmd.push("-g");
+        cmd.push("daemon off;");
+    } else {
+        srv.startErr = srv.name;
+        return false;
+    }
+    let full: Array<String> = ["taskset", "-c", srv.cfg.serverCpus];
+    let ci = 0;
+    while ci < cmd.length() {
+        full.push(cmd[ci]);
+        ci = ci + 1;
+    }
+    let mk = fs.mkdirAll(ctx.results);
+    let logpath = ctx.results + "/server-" + srv.name + "-" + srv.mode + ".log";
+    let spawnArgs: Array<String> = ["sh", "-c", "exec \"$@\" >>\"$0\" 2>&1", logpath];
+    let fi = 0;
+    while fi < full.length() {
+        spawnArgs.push(full[fi]);
+        fi = fi + 1;
+    }
+    let opts = new SpawnOptions(null, env, Stdio.Null, Stdio.Null, Stdio.Null);
+    srv.proc = Process.spawn("setsid", spawnArgs, opts);
+    return true;
+}
+
+fn bytesOf(text: String): Array<Int> {
+    let buf: ByteBuffer = ByteBuffer.fromString(text);
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < buf.length() {
+        out.push(buf.readUInt8(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tcpConnectSend(reqText: String): TcpRes {
+    try {
+        let stream: TcpStream = TcpStream.connect("127.0.0.1", 18911).wait().unwrap();
+        stream.write(bytesOf(reqText)).wait().unwrap();
+        return new TcpRes(true, "", stream);
+    } catch (errVal) {
+        return new TcpRes(false, errVal as String ?? "connect failed", null);
+    }
+}
+
+fn readHttpResponse(stream: TcpStream, timeoutMs: Int): HttpRes {
+    let buf = ByteBuffer.allocate(65536);
+    let off = 0;
+    let statusText = "";
+    let headText = "";
+    let bodyText = "";
+    let clen = -1;
+    while true {
+        let remaining = 65536 - off;
+        if remaining <= 0 {
+            return new HttpRes(false, "response too large", 0, headText, bodyText);
+        }
+        let n = stream.readIntoStatus(buf, off, remaining, timeoutMs).wait().unwrapOr(-1);
+        if n == -3 {
+            return new HttpRes(false, "timed out", 0, headText, bodyText);
+        }
+        if n < 0 {
+            return new HttpRes(false, "recv failed", 0, headText, bodyText);
+        }
+        if n == 0 {
+            let all0 = buf.readString(0, off);
+            let he0 = all0.indexOf("\u{D}\u{A}\u{D}\u{A}");
+            if he0 == -1 {
+                return new HttpRes(false, "eof before headers", 0, all0, "");
+            }
+            headText = all0.slice(0, he0);
+            bodyText = all0.slice(he0 + 4, all0.length());
+            if clen >= 0 && bodyText.length() > clen {
+                bodyText = bodyText.slice(0, clen);
+            }
+            let firstNl0 = headText.indexOf("\u{D}\u{A}");
+            statusText = firstNl0 == -1 ? headText : headText.slice(0, firstNl0);
+            return new HttpRes(true, "", statusCode(statusText), headText, bodyText);
+        }
+        off = off + n;
+        let all = buf.readString(0, off);
+        let he = all.indexOf("\u{D}\u{A}\u{D}\u{A}");
+        if he != -1 {
+            headText = all.slice(0, he);
+            bodyText = all.slice(he + 4, all.length());
+            if clen == -1 {
+                let lines = headText.split("\u{D}\u{A}");
+                let li = 0;
+                while li < lines.length() {
+                    let line = lines[li];
+                    if line.toLowerCase().startsWith("content-length:") {
+                        let colon = line.indexOf(":");
+                        clen = parseIntText(line.slice(colon + 1, line.length()).trim());
+                    }
+                    li = li + 1;
+                }
+            }
+            if clen >= 0 && bodyText.length() >= clen {
+                bodyText = bodyText.slice(0, clen);
+                let firstNl = headText.indexOf("\u{D}\u{A}");
+                statusText = firstNl == -1 ? headText : headText.slice(0, firstNl);
+                return new HttpRes(true, "", statusCode(statusText), headText, bodyText);
+            }
+        }
+    }
+    return new HttpRes(false, "incomplete response", 0, headText, bodyText);
+}
+
+fn waitReady(srv: Server, timeoutMs: Int, pollMs: Int): StrRes {
+    let deadline = Clock.mono().nanos + timeoutMs * 1000000;
+    let last = "";
+    let crlf = "\u{D}\u{A}";
+    while Clock.mono().nanos < deadline {
+        let proc = srv.proc;
+        if proc != null {
+            let code = proc.tryWait();
+            if code != null {
+                return new StrRes(false, "", srv.name + " exited early rc=" + code);
+            }
+        }
+        let req = encodeRequestLine("GET", "/plaintext") + "Host: 127.0.0.1" + crlf + "Connection: close" + crlf + crlf;
+        let conn = tcpConnectSend(req);
+        if conn.ok {
+            let stream = conn.stream;
+            if stream != null {
+                let resp = readHttpResponse(stream, 1000);
+                stream.close();
+                if resp.ok && resp.status == 200 && resp.body == "Hello, World!" {
+                    return new StrRes(true, "", "");
+                }
+                if resp.ok {
+                    last = "(" + resp.status + ", '" + resp.body + "')";
+                } else {
+                    last = resp.err;
+                }
+            }
+        } else {
+            last = conn.err;
+        }
+        if pollMs > 0 {
+            sleepMs(pollMs);
+        }
+    }
+    return new StrRes(false, "", srv.name + " not ready: " + last);
+}
+
+fn pidsList(srv: Server): Array<Int> {
+    let out: Array<Int> = [];
+    let proc = srv.proc;
+    if proc == null {
+        return out;
+    }
+    let seen: Array<Int> = [];
+    let stack: Array<Int> = [proc.pid];
+    while stack.length() > 0 {
+        // Array.pop() returns a corrupted Int in this build, so shrink by copy instead.
+        let pid = stack[stack.length() - 1];
+        let trimmedStack: Array<Int> = [];
+        let sti = 0;
+        while sti < stack.length() - 1 {
+            trimmedStack.push(stack[sti]);
+            sti = sti + 1;
+        }
+        stack = trimmedStack;
+        if containsInt(seen, pid) {
+            continue;
+        }
+        seen.push(pid);
+        out.push(pid);
+        if which("pgrep") {
+            let res = runCapture(["pgrep", "-P", "" + pid]);
+            let toks = splitWhitespace(res.out);
+            let ti = 0;
+            while ti < toks.length() {
+                if validIntText(toks[ti]) {
+                    stack.push(parseIntText(toks[ti]));
+                }
+                ti = ti + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn memSnapshot(srv: Server): Map<String, Any> {
+    let pss = 0;
+    let rss = 0;
+    let pids = pidsList(srv);
+    let i = 0;
+    while i < pids.length() {
+        let res = fs.readText("/proc/" + pids[i] + "/smaps_rollup");
+        if res.isOk() {
+            let lines = res.unwrapOr("").split("\n");
+            let li = 0;
+            while li < lines.length() {
+                let line = lines[li];
+                if line.startsWith("Pss:") {
+                    let toks = splitWhitespace(line);
+                    if toks.length() > 1 && validIntText(toks[1]) {
+                        pss = pss + parseIntText(toks[1]);
+                    }
+                } else if line.startsWith("Rss:") {
+                    let toks2 = splitWhitespace(line);
+                    if toks2.length() > 1 && validIntText(toks2[1]) {
+                        rss = rss + parseIntText(toks2[1]);
+                    }
+                }
+                li = li + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let m = new Map<String, Any>();
+    let pssAny: Any = pss;
+    let rssAny: Any = rss;
+    m.set("pss_kib", pssAny);
+    m.set("rss_kib", rssAny);
+    let pidArr: Array<Any> = [];
+    let pi = 0;
+    while pi < pids.length() {
+        let pv: Any = pids[pi];
+        pidArr.push(pv);
+        pi = pi + 1;
+    }
+    m.set("pids", pidArr as Any);
+    return m;
+}
+
+fn clkTck(ctx: Ctx): Float {
+    if ctx.clkDone {
+        return Float(ctx.clkTck);
+    }
+    ctx.clkDone = true;
+    if which("getconf") {
+        let res = runCapture(["getconf", "CLK_TCK"]);
+        if res.rc == 0 && validIntText(res.out.trim()) {
+            let v = parseIntText(res.out.trim());
+            if v > 0 {
+                ctx.clkTck = v;
+            }
+        }
+    }
+    return Float(ctx.clkTck);
+}
+
+fn cpuTimes(ctx: Ctx, srv: Server): Float {
+    let total = 0.0;
+    let pids = pidsList(srv);
+    let tick = clkTck(ctx);
+    let i = 0;
+    while i < pids.length() {
+        let res = fs.readText("/proc/" + pids[i] + "/stat");
+        if res.isOk() {
+            let text = res.unwrapOr("");
+            let cut = lastIndexOfChar(text, ")");
+            if cut != -1 {
+                let fields = splitWhitespace(text.slice(cut + 1, text.length()));
+                if fields.length() > 12 && validIntText(fields[11]) && validIntText(fields[12]) {
+                    total = total + (Float(parseIntText(fields[11])) + Float(parseIntText(fields[12]))) / tick;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn killGroup(srv: Server, signal: Int) {
+    let proc = srv.proc;
+    if proc == null {
+        return;
+    }
+    if which("kill") {
+        let sigText = signal == 9 ? "-KILL" : "-TERM";
+        let res = runCapture(["kill", sigText, "-" + proc.pid]);
+        if res.rc == 0 {
+            return;
+        }
+    }
+    proc.kill(signal);
+}
+
+fn serverStop(srv: Server): Int {
+    let proc = srv.proc;
+    if proc == null {
+        return 0;
+    }
+    killGroup(srv, 15);
+    let deadline = Clock.mono().nanos + 5000000000;
+    let done = proc.tryWait();
+    while done == null && Clock.mono().nanos < deadline {
+        sleepMs(25);
+        done = proc.tryWait();
+    }
+    if done == null {
+        killGroup(srv, 9);
+        let deadline2 = Clock.mono().nanos + 5000000000;
+        while done == null && Clock.mono().nanos < deadline2 {
+            sleepMs(25);
+            done = proc.tryWait();
+        }
+    }
+    if done == null {
+        proc.kill(9);
+        done = proc.tryWait();
+        while done == null {
+            sleepMs(25);
+            done = proc.tryWait();
+        }
+        if proc.pid == -1 {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn extractMeasureNumber(line: String, key: String): Float {
+    try {
+        let parsedMap = JSON.parseObject(line);
+        if parsedMap.has(key) {
+            return anyFloat(parsedMap.get(key) ?? null);
+        }
+    } catch (errVal) {
+        if errVal == null {
+            return 0.0;
+        }
+    }
+    let idx = line.indexOf("\"" + key + "\"");
+    if idx == -1 {
+        return 0.0;
+    }
+    let rest = line.slice(idx + key.length() + 2, line.length());
+    let colon = rest.indexOf(":");
+    if colon == -1 {
+        return 0.0;
+    }
+    let numText = rest.slice(colon + 1, rest.length()).trim();
+    let end = 0;
+    while end < numText.length() {
+        let c = numText.charCodeAt(end);
+        if isDigitCode(c) || c == 45 || c == 46 || c == 101 || c == 69 || c == 43 {
+            end = end + 1;
+        } else {
+            break;
+        }
+    }
+    let tok = numText.slice(0, end);
+    if tok.length() == 0 || tok == "-" {
+        return 0.0;
+    }
+    let parsed: Any = JSON.parse(tok);
+    return anyFloat(parsed);
+}
+
+fn runOha(ctx: Ctx, srv: Server, mode: String, endpoint: String, conc: Int, durationS: Int, tag: String): OhaRes {
+    let modeRes = getMode(ctx, mode);
+    if !modeRes.ok {
+        return new OhaRes(false, modeRes.err, new Map<String, Any>());
+    }
+    let loadCpus = modeRes.cfg.loadCpus;
+    let nLoad = modeRes.cfg.loadList.length();
+    let si = 0;
+    let overlap = false;
+    while si < modeRes.cfg.serverList.length() {
+        if containsInt(modeRes.cfg.loadList, modeRes.cfg.serverList[si]) {
+            overlap = true;
+        }
+        si = si + 1;
+    }
+    if overlap {
+        return new OhaRes(false, "server and loadgen CPU sets overlap for mode " + mode, new Map<String, Any>());
+    }
+    let url = "http://127.0.0.1:18911" + endpoint;
+    let outJson = ctx.results + "/oha-" + tag + ".json";
+    let cmd: Array<String> = ["taskset", "-c", loadCpus, "oha", "-z", "" + durationS + "s", "-c", "" + conc, "-w", "--no-tui", "--output-format", "json", url];
+    let t0 = monoSec();
+    let cpu0 = cpuTimes(ctx, srv);
+    let rc = 127;
+    let stdoutText = "";
+    let stderrText = "";
+    let loadgenCpuS = 0.0;
+    let measureSh = ctx.repo + "/benches/harness/measure.sh";
+    if isExecutableFile(measureSh) && which("taskset") {
+        ctx.tmpCounter = ctx.tmpCounter + 1;
+        let tmpOut = OS.tmpdir() + "/rnx-webbench-oha-" + Process.pid() + "-" + ctx.tmpCounter + ".json";
+        let made = fs.writeText(tmpOut, "", WriteMode.Overwrite);
+        let measureArgs: Array<String> = [tmpOut];
+        let mi = 0;
+        while mi < cmd.length() {
+            measureArgs.push(cmd[mi]);
+            mi = mi + 1;
+        }
+        let procRes = safeRun(measureShFull(measureSh, measureArgs), Process.allEnv());
+        stdoutText = fs.readText(tmpOut).unwrapOr("");
+        let rmRes = fs.remove(tmpOut);
+        stderrText = procRes.err;
+        let trimmed = procRes.out.trim();
+        if trimmed.length() > 0 {
+            let lines = trimmed.split("\n");
+            let last = lines[lines.length() - 1].trim();
+            if last.startsWith("\{") && last.contains("user_time_ns") {
+                let userNs = extractMeasureNumber(last, "user_time_ns");
+                let sysNs = extractMeasureNumber(last, "sys_time_ns");
+                loadgenCpuS = (userNs + sysNs) / 1000000000.0;
+                rc = Int(extractMeasureNumber(last, "exit_code"));
+            } else {
+                rc = procRes.rc;
+            }
+        } else {
+            rc = procRes.rc;
+        }
+    } else {
+        let direct = runCapture(cmd);
+        rc = direct.rc;
+        stdoutText = direct.out;
+        stderrText = direct.err;
+        loadgenCpuS = 0.0;
+    }
+    let wall = monoSec() - t0;
+    let cpu1 = cpuTimes(ctx, srv);
+    let loadgenCores = wall > 0.0 ? loadgenCpuS / wall : 0.0;
+    let loadgenUtil = wall > 0.0 && nLoad > 0 ? 100.0 * loadgenCpuS / (wall * Float(nLoad)) : 0.0;
+    let saturated = loadgenUtil >= 85.0;
+    if saturated {
+        outLine("WARNING " + tag + ": oha used " + formatFixed(loadgenCpuS, 2) + "s CPU over " + formatFixed(wall, 2) + "s wall (" + formatFixed(loadgenUtil, 1) + "% of " + nLoad + " pinned loadgen CPUs); throughput may be client-capped, not server-limited");
+    }
+    if rc != 0 {
+        return new OhaRes(false, "oha failed " + tag + ": " + last2000(stderrText), new Map<String, Any>());
+    }
+    if stdoutText.trim().length() == 0 {
+        return new OhaRes(false, "oha failed " + tag + ": empty oha output", new Map<String, Any>());
+    }
+    let dataAny: Any = JSON.parse(stdoutText);
+    let wr = fs.writeText(outJson, emitAny(dataAny, 0), WriteMode.Overwrite);
+    if wr.isErr() {
+        return new OhaRes(false, "cannot write " + outJson, new Map<String, Any>());
+    }
+    let ohaMap = JSON.parseObject(stdoutText);
+    let summary = subMap(ohaMap, "summary");
+    let latS = subMap(ohaMap, "latencyPercentiles");
+    let metrics = subMap(ohaMap, "metrics");
+    let latMs = subMap(metrics, "latency_ms");
+    let statusMap = subMap(ohaMap, "statusCodeDistribution");
+    let nReq = 0;
+    let statusDist = new Map<String, Any>();
+    let sk = statusMap.keys();
+    let ski = 0;
+    while ski < sk.length() {
+        let v: Any = statusMap.get(sk[ski]) ?? null;
+        nReq = nReq + anyInt(v);
+        statusDist.set(sk[ski], v);
+        ski = ski + 1;
+    }
+    let errorsVal: Any = ohaMap.has("errorDistribution") ? rawOf(ohaMap.get("errorDistribution") ?? null) : null;
+    let cpuS = cpu1 - cpu0;
+    let row = new Map<String, Any>();
+    row.set("server", srv.name as Any);
+    row.set("mode", mode as Any);
+    row.set("endpoint", endpoint as Any);
+    let concAny: Any = conc;
+    row.set("concurrency", concAny);
+    let durAny: Any = durationS;
+    row.set("duration_s", durAny);
+    let wallAny: Any = roundHalfEven(wall, 3);
+    row.set("wall_s", wallAny);
+    let rpsVal: Any = summary.has("requestsPerSec") ? (summary.get("requestsPerSec") ?? null) : null;
+    row.set("rps", rpsVal);
+    let nReqAny: Any = nReq;
+    row.set("requests", nReqAny);
+    row.set("status_dist", statusDist as Any);
+    row.set("errors", errorsVal);
+    let zeroAny: Any = 0.0;
+    let p50Fallback: Any = orZeroTimes1000(latS, "p50");
+    row.set("p50_ms", mapGetOr(latMs, "p50", p50Fallback));
+    let p75Any: Any = orZeroTimes1000(latS, "p75");
+    row.set("p75_ms", p75Any);
+    let p90Any: Any = orZeroTimes1000(latS, "p90");
+    row.set("p90_ms", p90Any);
+    let p95Fallback: Any = orZeroTimes1000(latS, "p95");
+    row.set("p95_ms", mapGetOr(latMs, "p95", p95Fallback));
+    let p99Fallback: Any = orZeroTimes1000(latS, "p99");
+    row.set("p99_ms", mapGetOr(latMs, "p99", p99Fallback));
+    row.set("p999_ms", orZeroTimes1000(latS, "p99.9"));
+    let avgFallback: Any = orZeroTimes1000(summary, "average");
+    row.set("avg_ms", mapGetOr(latMs, "mean", avgFallback));
+    let maxFallback: Any = orZeroTimes1000(summary, "slowest");
+    row.set("max_ms", mapGetOr(latMs, "max", maxFallback));
+    let cpuAny: Any = roundHalfEven(cpuS, 3);
+    row.set("server_cpu_s", cpuAny);
+    let perReq = roundHalfEven(cpuS / Float(nReq > 1 ? nReq : 1) * 1000000.0, 2);
+    let perReqAny: Any = perReq;
+    row.set("server_cpu_per_req_us", perReqAny);
+    let lgAny: Any = roundHalfEven(loadgenCpuS, 3);
+    row.set("loadgen_cpu_s", lgAny);
+    let lgcAny: Any = roundHalfEven(loadgenCores, 3);
+    row.set("loadgen_cores_used", lgcAny);
+    let lguAny: Any = roundHalfEven(loadgenUtil, 1);
+    row.set("loadgen_util_pct", lguAny);
+    row.set("loadgen_cpus", loadCpus as Any);
+    let satAny: Any = saturated;
+    row.set("loadgen_saturated", satAny);
+    row.set("tag", tag as Any);
+    return new OhaRes(true, "", row);
+}
+
+fn measureShFull(measureSh: String, args: Array<String>): Array<String> {
+    let out: Array<String> = [measureSh];
+    let i = 0;
+    while i < args.length() {
+        out.push(args[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn orZeroTimes1000(m: Map<String, Any>, key: String): Float {
+    if !m.has(key) {
+        return 0.0;
+    }
+    let v: Any = m.get(key) ?? null;
+    if v == null {
+        return 0.0;
+    }
+    let f = anyFloat(v);
+    if f == 0.0 {
+        return 0.0;
+    }
+    return f * 1000.0;
+}
+
+fn benchMatrix(ctx: Ctx, peers: Array<String>, modes: Array<String>, endpoints: Array<String>, concs: Array<Int>, trials: Int, durationS: Int, label: String): MatrixRes {
+    let mk = fs.mkdirAll(ctx.results);
+    let outPath = ctx.results + "/bench-" + label + ".json";
+    let writable = ensureWritableRes(outPath);
+    if !writable.ok {
+        return new MatrixRes(false, writable.err, []);
+    }
+    let rows: Array<Any> = [];
+    let pi = 0;
+    while pi < peers.length() {
+        let name = peers[pi];
+        let modi = 0;
+        while modi < modes.length() {
+            let mode = modes[modi];
+            let srvRes = makeServer(ctx, name, mode);
+            if !srvRes.ok {
+                return new MatrixRes(false, srvRes.err, rows);
+            }
+            let srv = srvRes.server;
+            if !serverStart(srv) {
+                return new MatrixRes(false, srv.startErr, rows);
+            }
+            let ready = waitReady(srv, 15000, 2);
+            if !ready.ok {
+                serverStop(srv);
+                return new MatrixRes(false, ready.err, rows);
+            }
+            let warm = runOha(ctx, srv, mode, "/plaintext", 8, 2, label + "-warmup-" + name + "-" + mode);
+            if !warm.ok {
+                serverStop(srv);
+                return new MatrixRes(false, warm.err, rows);
+            }
+            let ei = 0;
+            let failed = "";
+            while ei < endpoints.length() && failed.length() == 0 {
+                let endpoint = endpoints[ei];
+                let cci = 0;
+                while cci < concs.length() && failed.length() == 0 {
+                    let conc = concs[cci];
+                    let tri = 0;
+                    while tri < trials && failed.length() == 0 {
+                        let epName = endpoint.replaceAll("/", "");
+                        let tag = label + "-" + name + "-" + mode + "-" + epName + "-c" + conc + "-t" + tri;
+                        let res = runOha(ctx, srv, mode, endpoint, conc, durationS, tag);
+                        if !res.ok {
+                            failed = res.err;
+                        } else {
+                            let trialAny: Any = tri;
+                            res.row.set("trial", trialAny);
+                            rows.push(res.row as Any);
+                            let rpsF = anyFloat(res.row.get("rps") ?? null);
+                            let p50F = anyFloat(res.row.get("p50_ms") ?? null);
+                            let p99F = anyFloat(res.row.get("p99_ms") ?? null);
+                            let cpuReqF = anyFloat(res.row.get("server_cpu_per_req_us") ?? null);
+                            let lgF = anyFloat(res.row.get("loadgen_util_pct") ?? null);
+                            outLine(tag + ": rps=" + formatFixed(rpsF, 0) + " p50=" + formatFixed(p50F, 3) + "ms p99=" + formatFixed(p99F, 3) + "ms cpu/req=" + formatFixed(cpuReqF, 1) + "us loadgen=" + formatFixed(lgF, 1) + "%");
+                            tri = tri + 1;
+                        }
+                    }
+                    cci = cci + 1;
+                }
+                ei = ei + 1;
+            }
+            if failed.length() > 0 {
+                serverStop(srv);
+                return new MatrixRes(false, failed, rows);
+            }
+            let snap = memSnapshot(srv);
+            outLine(name + " " + mode + " post-load mem: " + pyReprAny(snap as Any));
+            let postRow = new Map<String, Any>();
+            postRow.set("server", name as Any);
+            postRow.set("mode", mode as Any);
+            postRow.set("post_load_mem", snap as Any);
+            rows.push(postRow as Any);
+            serverStop(srv);
+            modi = modi + 1;
+        }
+        pi = pi + 1;
+    }
+    let wr = fs.writeText(outPath, emitAny(rows as Any, 0), WriteMode.Overwrite);
+    if wr.isErr() {
+        return new MatrixRes(false, "cannot write " + outPath, rows);
+    }
+    outLine("wrote " + outPath);
+    return new MatrixRes(true, "", rows);
+}
+
+fn locateRnx(ctx: Ctx): String {
+    let rel = ctx.repo + "/target/release/rnx";
+    if isExecutableFile(rel) {
+        return rel;
+    }
+    let dbg = ctx.repo + "/target/debug/rnx";
+    if isExecutableFile(dbg) {
+        return dbg;
+    }
+    if which("rnx") {
+        return "rnx";
+    }
+    return "";
+}
+
+fn reexecSelf(ctx: Ctx, prefix: Array<String>, guardKey: String, extraKey: String, extraVal: String): ReexecRes {
+    if !ctx.scriptAbs.endsWith(".rnx") {
+        return new ReexecRes(false, 0);
+    }
+    if prefix.length() == 0 || !which(prefix[0]) {
+        return new ReexecRes(false, 0);
+    }
+    let bin = locateRnx(ctx);
+    if bin.length() == 0 {
+        return new ReexecRes(false, 0);
+    }
+    let argv: Array<String> = [];
+    let i = 0;
+    while i < prefix.length() {
+        argv.push(prefix[i]);
+        i = i + 1;
+    }
+    argv.push(bin);
+    argv.push("run");
+    argv.push(ctx.scriptAbs);
+    argv.push("--");
+    let userArgs = Env.args();
+    let ui = 1;
+    while ui < userArgs.length() {
+        argv.push(userArgs[ui]);
+        ui = ui + 1;
+    }
+    let env = Process.allEnv();
+    env.set(guardKey, "1");
+    if extraKey.length() > 0 {
+        env.set(extraKey, extraVal);
+    }
+    let childArgs: Array<String> = [];
+    let ai = 1;
+    while ai < argv.length() {
+        childArgs.push(argv[ai]);
+        ai = ai + 1;
+    }
+    let opts = new SpawnOptions(null, env, Stdio.Inherit, Stdio.Inherit, Stdio.Inherit);
+    let child = Process.spawn(argv[0], childArgs, opts);
+    let rc = child.wait();
+    return new ReexecRes(true, rc);
+}
+
+fn verifySocketsAlive(socks: Array<TcpStream>): IntRes {
+    let alive = 0;
+    let i = 0;
+    while i < socks.length() {
+        let buf = ByteBuffer.allocate(1);
+        let st = socks[i].readIntoStatus(buf, 0, 1, 0).wait().unwrapOr(-1);
+        if st == 0 || st == -1 {
+            return new IntRes(false, alive, "idle-memory check: a held connection was closed by the server; refusing to publish a diluted per-connection figure");
+        }
+        alive = alive + 1;
+        i = i + 1;
+    }
+    return new IntRes(true, alive, "");
+}
+
+fn idleConnMemory(ctx: Ctx, peers: Array<String>, mode: String): StageRes {
+    if Env.get("__RNX_WEBBENCH_RLIMIT") != "1" {
+        let re = reexecSelf(ctx, ["prlimit", "--nofile=65536:65536"], "__RNX_WEBBENCH_RLIMIT", "", "");
+        if re.launched {
+            if re.rc == 0 {
+                return new StageRes(true, "", 0);
+            }
+            return new StageRes(false, "prlimit re-exec failed rc=" + re.rc, re.rc);
+        }
+    }
+    let results = new Map<String, Any>();
+    let pi = 0;
+    while pi < peers.length() {
+        let name = peers[pi];
+        let srvRes = makeServer(ctx, name, mode);
+        if !srvRes.ok {
+            return new StageRes(false, srvRes.err, 1);
+        }
+        let srv = srvRes.server;
+        if !serverStart(srv) {
+            return new StageRes(false, srv.startErr, 1);
+        }
+        let socks: Array<TcpStream> = [];
+        let failMsg = "";
+        let ready = waitReady(srv, 15000, 2);
+        if !ready.ok {
+            failMsg = ready.err;
+        }
+        let baseSnap = new Map<String, Any>();
+        let levels = new Map<String, Any>();
+        if failMsg.length() == 0 {
+            sleepMs(500);
+            baseSnap = memSnapshot(srv);
+            let levelVals: Array<Int> = [100, 1000, 5000];
+            let target = 0;
+            let li = 0;
+            while li < levelVals.length() && failMsg.length() == 0 {
+                let levelN = levelVals[li];
+                while target < levelN && failMsg.length() == 0 {
+                    let req = encodeRequestLine("GET", "/plaintext") + "Host: 127.0.0.1\u{D}\u{A}\u{D}\u{A}";
+                    let conn = tcpConnectSend(req);
+                    if !conn.ok {
+                        failMsg = conn.err;
+                    } else {
+                        let stream = conn.stream;
+                        if stream == null {
+                            failMsg = "connect failed";
+                        } else {
+                            let resp = readHttpResponse(stream, 10000);
+                            if !resp.ok {
+                                stream.close();
+                                failMsg = resp.err;
+                            } else {
+                                socks.push(stream);
+                                target = target + 1;
+                            }
+                        }
+                    }
+                }
+                if failMsg.length() == 0 {
+                    sleepMs(500);
+                    let aliveRes = verifySocketsAlive(socks);
+                    if !aliveRes.ok {
+                        failMsg = aliveRes.err;
+                    } else {
+                    let snap = memSnapshot(srv);
+                    let pssNow = anyInt(snap.get("pss_kib") ?? null);
+                    let rssNow = anyInt(snap.get("rss_kib") ?? null);
+                    let pssBase = anyInt(baseSnap.get("pss_kib") ?? null);
+                    let entry = new Map<String, Any>();
+                    let pssAny: Any = pssNow;
+                    let rssAny: Any = rssNow;
+                    let deltaAny: Any = pssNow - pssBase;
+                    let deltaF: Float = Float(pssNow - pssBase);
+                    let levelF: Float = anyFloat(levelN as Any);
+                    let perConnAny: Any = deltaF / levelF;
+                    let aliveAny: Any = aliveRes.val;
+                    entry.set("pss_kib", pssAny);
+                    entry.set("rss_kib", rssAny);
+                    entry.set("delta_pss_kib_vs_base", deltaAny);
+                    entry.set("per_conn_pss_kib", perConnAny);
+                    entry.set("sockets_verified_alive", aliveAny);
+                    levels.set("" + levelN, entry as Any);
+                    outLine(name + " idle " + levelN + ": " + pyReprAny(entry as Any));
+                    }
+                }
+                li = li + 1;
+            }
+        }
+        if failMsg.length() == 0 {
+            let peerEntry = new Map<String, Any>();
+            peerEntry.set("mode", mode as Any);
+            peerEntry.set("baseline", baseSnap as Any);
+            peerEntry.set("levels", levels as Any);
+            results.set(name, peerEntry as Any);
+        }
+        let ci = 0;
+        while ci < socks.length() {
+            socks[ci].close();
+            ci = ci + 1;
+        }
+        serverStop(srv);
+        if failMsg.length() > 0 {
+            return new StageRes(false, failMsg, 1);
+        }
+        sleepMs(500);
+        pi = pi + 1;
+    }
+    let out = labeledResultPath(ctx, "idle-memory");
+    let writable = ensureWritableRes(out);
+    if !writable.ok {
+        return new StageRes(false, writable.err, 1);
+    }
+    let wr = fs.writeText(out, emitAny(results as Any, 0), WriteMode.Overwrite);
+    if wr.isErr() {
+        return new StageRes(false, "cannot write " + out, 1);
+    }
+    outLine("wrote " + out);
+    return new StageRes(true, "", 0);
+}
+
+fn coldStart(ctx: Ctx, peers: Array<String>): StageRes {
+    let launches = 7;
+    let modeRes = getMode(ctx, "1core");
+    if !modeRes.ok {
+        return new StageRes(false, modeRes.err, 1);
+    }
+    let pollerCpu = modeRes.cfg.loadList[0];
+    let pollerPinned = false;
+    if Env.get("__RNX_WEBBENCH_PINNED") == "1" {
+        pollerPinned = true;
+        let envCpu = Env.get("__RNX_WEBBENCH_POLLER_CPU");
+        if validIntText(envCpu) {
+            pollerCpu = parseIntText(envCpu);
+        }
+    } else {
+        let re = reexecSelf(ctx, ["taskset", "-c", "" + pollerCpu], "__RNX_WEBBENCH_PINNED", "__RNX_WEBBENCH_POLLER_CPU", "" + pollerCpu);
+        if re.launched {
+            if re.rc == 0 {
+                return new StageRes(true, "", 0);
+            }
+            return new StageRes(false, "taskset re-exec failed rc=" + re.rc, re.rc);
+        }
+        pollerPinned = false;
+    }
+    let results = new Map<String, Any>();
+    let pi = 0;
+    while pi < peers.length() {
+        let name = peers[pi];
+        let times: Array<Any> = [];
+        let failMsg = "";
+        let li = 0;
+        while li < launches && failMsg.length() == 0 {
+            let srvRes = makeServer(ctx, name, "1core");
+            if !srvRes.ok {
+                failMsg = srvRes.err;
+            } else {
+                let srv = srvRes.server;
+                let t0 = monoSec();
+                if !serverStart(srv) {
+                    failMsg = srv.startErr;
+                } else {
+                    let ready = waitReady(srv, 15000, 0);
+                    if !ready.ok {
+                        failMsg = ready.err;
+                        serverStop(srv);
+                        sleepMs(200);
+                    } else {
+                        let elapsedMsAny: Any = (monoSec() - t0) * 1000.0;
+                        times.push(elapsedMsAny);
+                        serverStop(srv);
+                        sleepMs(200);
+                        li = li + 1;
+                    }
+                }
+            }
+        }
+        if failMsg.length() > 0 {
+            return new StageRes(false, failMsg, 1);
+        }
+        let launchesRounded: Array<Any> = [];
+        let ti = 0;
+        let minT = anyFloat(times[0]);
+        let maxT = anyFloat(times[0]);
+        while ti < times.length() {
+            let f = anyFloat(times[ti]);
+            if f < minT {
+                minT = f;
+            }
+            if f > maxT {
+                maxT = f;
+            }
+            let rv: Any = roundHalfEven(f, 2);
+            launchesRounded.push(rv);
+            ti = ti + 1;
+        }
+        let medianRounded = roundHalfEven(anyFloat(medianAny(times)), 2);
+        let entry = new Map<String, Any>();
+        entry.set("launches_ms", launchesRounded as Any);
+        let medAny: Any = medianRounded;
+        let minAnyVal: Any = roundHalfEven(minT, 2);
+        let maxAnyVal: Any = roundHalfEven(maxT, 2);
+        let spreadAny: Any = roundHalfEven(maxT - minT, 2);
+        let pollAny: Any = roundHalfEven(0.2, 2);
+        entry.set("median_ms", medAny);
+        entry.set("min_ms", minAnyVal);
+        entry.set("max_ms", maxAnyVal);
+        entry.set("spread_ms", spreadAny);
+        entry.set("poll_interval_ms", pollAny);
+        if pollerPinned {
+            let cpuAny: Any = pollerCpu;
+            entry.set("poller_cpu", cpuAny);
+        } else {
+            entry.set("poller_cpu", null);
+        }
+        let pinAny: Any = pollerPinned;
+        entry.set("poller_pinned", pinAny);
+        entry.set("resolution_note", "Polled every 0.2 ms plus one HTTP connect; do not rank medians differing by less than 2 ms" as Any);
+        results.set(name, entry as Any);
+        outLine(name + " cold start median " + JSON.stringify(medianRounded) + " ms " + pyReprAny(launchesRounded as Any));
+        pi = pi + 1;
+    }
+    let out = labeledResultPath(ctx, "cold-start");
+    let writable = ensureWritableRes(out);
+    if !writable.ok {
+        return new StageRes(false, writable.err, 1);
+    }
+    let wr = fs.writeText(out, emitAny(results as Any, 0), WriteMode.Overwrite);
+    if wr.isErr() {
+        return new StageRes(false, "cannot write " + out, 1);
+    }
+    outLine("wrote " + out);
+    return new StageRes(true, "", 0);
+}
+
+fn sizesText(ctx: Ctx, peersMode: String): StrRes {
+    let out = new Map<String, Any>();
+    if peersMode == "run" {
+        let peers = peersList();
+        let i = 0;
+        while i < peers.length() {
+            let name = peers[i];
+            let p = artifactPath(ctx, name);
+            let sz = fileSizeRes(p);
+            if !sz.ok {
+                return new StrRes(false, "", "FileNotFoundError: [Errno 2] No such file or directory: '" + p + "'");
+            }
+            let entry = new Map<String, Any>();
+            entry.set("artifact", p as Any);
+            let bytesAny: Any = sz.val;
+            entry.set("bytes", bytesAny);
+            if name == "node" || name == "bun" {
+                entry.set("note", "script" as Any);
+            }
+            out.set(name, entry as Any);
+            i = i + 1;
+        }
+    } else {
+        let p = artifactPath(ctx, "rnx");
+        let sz = fileSizeRes(p);
+        if !sz.ok {
+            return new StrRes(false, "", "FileNotFoundError: [Errno 2] No such file or directory: '" + p + "'");
+        }
+        let entry = new Map<String, Any>();
+        entry.set("artifact", p as Any);
+        let bytesAny: Any = sz.val;
+        entry.set("bytes", bytesAny);
+        out.set("rnx", entry as Any);
+    }
+    return new StrRes(true, emitAny(out as Any, 0), "");
+}
+
+fn relPath(ctx: Ctx, path: String): String {
+    let abs = absolutePath(path, Env.cwd());
+    let base = ctx.root;
+    if abs == base {
+        return ".";
+    }
+    if abs.startsWith(base + "/") {
+        return abs.slice(base.length() + 1, abs.length());
+    }
+    let absParts = abs.split("/");
+    let baseParts = base.split("/");
+    let common = 0;
+    while common < absParts.length() && common < baseParts.length() && absParts[common] == baseParts[common] {
+        common = common + 1;
+    }
+    let parts: Array<String> = [];
+    let bi = common;
+    while bi < baseParts.length() {
+        if baseParts[bi].length() > 0 {
+            parts.push("..");
+        }
+        bi = bi + 1;
+    }
+    let ai = common;
+    while ai < absParts.length() {
+        if absParts[ai].length() > 0 {
+            parts.push(absParts[ai]);
+        }
+        ai = ai + 1;
+    }
+    if parts.length() == 0 {
+        return ".";
+    }
+    return parts.join("/");
+}
+
+fn machineInfo(ctx: Ctx): Map<String, Any> {
+    let cpu: Any = null;
+    let res = fs.readText("/proc/cpuinfo");
+    if res.isOk() {
+        let lines = res.unwrapOr("").split("\n");
+        let i = 0;
+        while i < lines.length() {
+            if lines[i].startsWith("model name") {
+                let colon = lines[i].indexOf(":");
+                if colon != -1 {
+                    cpu = lines[i].slice(colon + 1, lines[i].length()).trim() as Any;
+                }
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    let m = new Map<String, Any>();
+    m.set("host", OS.hostname() as Any);
+    m.set("os", (OS.platform() + "-" + OS.arch()) as Any);
+    m.set("cpu", cpu);
+    let ncpu: Any = OS.cpuCount();
+    m.set("logical_cpus", ncpu);
+    return m;
+}
+
+fn peerConfigs(ctx: Ctx): Map<String, Any> {
+    let m = new Map<String, Any>();
+    m.set("go", "tools/web-bench/go-server/main.go, GOMAXPROCS=workers per mode, IdleTimeout 120s" as Any);
+    m.set("rust", "tools/web-bench/rust-server (axum, tokio multi_thread), release profile" as Any);
+    m.set("node", "tools/web-bench/node-server/server.js, node (default heap; former --max-old-space-size=512 flag removed after CRIT-0442), keepAliveTimeout 120000" as Any);
+    m.set("bun", "tools/web-bench/bun-server/server.js, Bun.serve idleTimeout 120" as Any);
+    m.set("nginx", "tools/web-bench/nginx/nginx.conf.in, worker_processes per mode, worker_connections 65536, access_log off, sendfile on" as Any);
+    return m;
+}
+
+fn loadBaselineMap(ctx: Ctx): Map<String, Any> {
+    let path = ctx.root + "/peer-baseline.json";
+    let res = fs.readText(path);
+    if res.isErr() {
+        return new Map<String, Any>();
+    }
+    return JSON.parseObject(res.unwrapOr(""));
+}
+
+fn writeCombined(ctx: Ctx, label: String, rows: Array<Any>): StrRes {
+    let baseline = loadBaselineMap(ctx);
+    let peersMap = subMap(baseline, "peers");
+    let peerMedians = new Map<String, Any>();
+    let binaryBytesTop = subMap(baseline, "binary_bytes");
+    let pkeys = peersMap.keys();
+    let pi = 0;
+    while pi < pkeys.length() {
+        let name = pkeys[pi];
+        let entryMap = subMap(peersMap, name);
+        let matrixMap = subMap(entryMap, "matrix");
+        let matrixOut = new Map<String, Any>();
+        let modeKeys = matrixMap.keys();
+        let mi = 0;
+        while mi < modeKeys.length() {
+            let mode = modeKeys[mi];
+            let modesMap = subMap(matrixMap, mode);
+            let modesOut = new Map<String, Any>();
+            let epKeys = modesMap.keys();
+            let ei = 0;
+            while ei < epKeys.length() {
+                let ep = epKeys[ei];
+                let cellsMap = subMap(modesMap, ep);
+                let cellsOut = new Map<String, Any>();
+                let concKeys = cellsMap.keys();
+                let ci = 0;
+                while ci < concKeys.length() {
+                    let conc = concKeys[ci];
+                    let cellMap = subMap(cellsMap, conc);
+                    let cellOut = new Map<String, Any>();
+                    let cellKeys = cellMap.keys();
+                    let ki = 0;
+                    while ki < cellKeys.length() {
+                        let k = cellKeys[ki];
+                        if k.endsWith("_median") || k.endsWith("_min") || k.endsWith("_max") || k == "trials" {
+                            let cv: Any = cellMap.get(k) ?? null;
+                            cellOut.set(k, cv);
+                        }
+                        ki = ki + 1;
+                    }
+                    cellsOut.set(conc, cellOut as Any);
+                    ci = ci + 1;
+                }
+                modesOut.set(ep, cellsOut as Any);
+                ei = ei + 1;
+            }
+            matrixOut.set(mode, modesOut as Any);
+            mi = mi + 1;
+        }
+        let entryOut = new Map<String, Any>();
+        entryOut.set("matrix", matrixOut as Any);
+        let idleV: Any = entryMap.has("idle_memory_1core") ? rawOf(entryMap.get("idle_memory_1core") ?? null) : null;
+        entryOut.set("idle_memory_1core", idleV);
+        let coldV: Any = entryMap.has("cold_start") ? rawOf(entryMap.get("cold_start") ?? null) : null;
+        entryOut.set("cold_start", coldV);
+        let postV: Any = entryMap.has("post_load_mem") ? rawOf(entryMap.get("post_load_mem") ?? null) : null;
+        entryOut.set("post_load_mem", postV);
+        let bbV: Any = binaryBytesTop.has(name) ? rawOf(binaryBytesTop.get(name) ?? null) : null;
+        entryOut.set("binary_bytes", bbV);
+        peerMedians.set(name, entryOut as Any);
+        pi = pi + 1;
+    }
+    let combined = new Map<String, Any>();
+    combined.set("label", label as Any);
+    combined.set("peers_mode", "saved" as Any);
+    combined.set("peer_baseline_file", "peer-baseline.json" as Any);
+    combined.set("peer_baseline_generated_from", baseline.has("generated_from") ? rawOf(baseline.get("generated_from") ?? null) : null);
+    combined.set("peer_baseline_methodology", baseline.has("methodology") ? rawOf(baseline.get("methodology") ?? null) : null);
+    combined.set("peer_baseline_versions", baseline.has("versions") ? rawOf(baseline.get("versions") ?? null) : null);
+    combined.set("rnx_rows", rows as Any);
+    combined.set("peer_medians", peerMedians as Any);
+    let out = ctx.results + "/bench-" + label + "-combined.json";
+    let writable = ensureWritableRes(out);
+    if !writable.ok {
+        return new StrRes(false, "", writable.err);
+    }
+    let mk = fs.mkdirAll(ctx.results);
+    let wr = fs.writeText(out, emitAny(combined as Any, 0), WriteMode.Overwrite);
+    if wr.isErr() {
+        return new StrRes(false, "", "cannot write " + out);
+    }
+    outLine("wrote " + out);
+    return new StrRes(true, "", "");
+}
+
+fn validLabel(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    if !isAlnumCode(s.charCodeAt(0)) {
+        return false;
+    }
+    let i = 1;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !isAlnumCode(c) && c != 46 && c != 95 && c != 45 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pickExisting(candidates: Array<String>): String {
+    let i = 0;
+    while i < candidates.length() {
+        let p = candidates[i];
+        if p.length() > 0 && fs.exists(p) {
+            return p;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn aggregateFields(): Array<String> {
+    return ["rps", "p50_ms", "p75_ms", "p90_ms", "p95_ms", "p99_ms", "p999_ms", "avg_ms", "max_ms", "server_cpu_per_req_us", "server_cpu_s", "loadgen_cpu_s", "loadgen_cores_used", "loadgen_util_pct", "requests"];
+}
+
+fn existingField(existingHas: Bool, existing: Map<String, Any>, key: String): Any {
+    if !existingHas || !existing.has(key) {
+        return null;
+    }
+    let v: Any = existing.get(key) ?? null;
+    if !pyTruthyAny(v) {
+        return null;
+    }
+    return rawOf(v);
+}
+
+fn runAggregate(ctx: Ctx, label: String, output: String, idleFile: String, coldFile: String): StrRes {
+    if !validLabel(label) {
+        return new StrRes(false, "", "aggregate needs a plain label (no paths), got " + pyReprStr(label));
+    }
+    let plainPath = ctx.results + "/bench-" + label + ".json";
+    let jsonPath = ctx.results + "/bench-" + label + "-json.json";
+    let checkPaths: Array<String> = [plainPath, jsonPath];
+    let cpi = 0;
+    while cpi < checkPaths.length() {
+        if !fs.exists(checkPaths[cpi]) {
+            return new StrRes(false, "", "aggregate: missing matrix file " + checkPaths[cpi]);
+        }
+        cpi = cpi + 1;
+    }
+    let idleCand: Array<String> = [];
+    if idleFile.length() > 0 {
+        idleCand.push(idleFile);
+    }
+    idleCand.push(ctx.results + "/idle-memory-" + label + ".json");
+    idleCand.push(ctx.results + "/idle-memory.json");
+    let idlePath = pickExisting(idleCand);
+    let coldCand: Array<String> = [];
+    if coldFile.length() > 0 {
+        coldCand.push(coldFile);
+    }
+    coldCand.push(ctx.results + "/cold-start-" + label + ".json");
+    coldCand.push(ctx.results + "/cold-start.json");
+    let coldPath = pickExisting(coldCand);
+    let idleMap = new Map<String, Any>();
+    let hasIdle = false;
+    if idlePath.length() > 0 {
+        idleMap = JSON.parseObject(fs.readText(idlePath).unwrapOr(""));
+        hasIdle = true;
+    }
+    let coldMap = new Map<String, Any>();
+    let hasCold = false;
+    if coldPath.length() > 0 {
+        coldMap = JSON.parseObject(fs.readText(coldPath).unwrapOr(""));
+        hasCold = true;
+    }
+    let grouped = new Map<String, Array<Any>>();
+    let groupedKeys: Array<String> = [];
+    let postLoad = new Map<String, Map<String, Any>>();
+    let durations: Array<Any> = [];
+    let matrixPaths: Array<String> = [plainPath, jsonPath];
+    let hints: Array<String> = ["plaintext", "json"];
+    let fpi = 0;
+    while fpi < matrixPaths.length() {
+        let hint = hints[fpi];
+        let text = fs.readText(matrixPaths[fpi]).unwrapOr("");
+        let rowsAny: Any = JSON.parse(text);
+        let rowsArr: Array<Any> = rowsAny as Array<Any> ?? [];
+        let ri = 0;
+        while ri < rowsArr.length() {
+            let rowHandle: Any = rowsArr[ri];
+            let rowMap = JSON.parseObject(JSON.stringify(rowHandle));
+            let server = anyStr(rowMap.get("server") ?? null);
+            if server.length() > 0 && server != "rnx" {
+                let mode = anyStr(rowMap.get("mode") ?? null);
+                if rowMap.has("post_load_mem") {
+                    let byServerExisting: Map<String, Any>? = postLoad.get(server);
+                    let byServer: Map<String, Any> = byServerExisting ?? new Map<String, Any>();
+                    if byServerExisting == null {
+                        postLoad.set(server, byServer);
+                    }
+                    byServer.set(mode + "-" + hint, rawOf(rowMap.get("post_load_mem") ?? null));
+                } else {
+                    let endpoint = anyStr(rowMap.get("endpoint") ?? null);
+                    let concAnyVal: Any = rowMap.get("concurrency") ?? null;
+                    let concKey = "" + concAnyVal;
+                    let gkey = server + "|" + mode + "|" + endpoint + "|" + concKey;
+                    let arrExisting: Array<Any>? = grouped.get(gkey);
+                    let arr: Array<Any> = arrExisting ?? emptyAnyArr();
+                    if arrExisting == null {
+                        grouped.set(gkey, arr);
+                        groupedKeys.push(gkey);
+                    }
+                    arr.push(rowMap as Any);
+                    if rowMap.has("duration_s") {
+                        let dv: Any = rowMap.get("duration_s") ?? null;
+                        if dv != null {
+                            let df = anyFloat(dv);
+                            let seen = false;
+                            let di = 0;
+                            while di < durations.length() {
+                                if anyFloat(durations[di]) == df {
+                                    seen = true;
+                                }
+                                di = di + 1;
+                            }
+                            if !seen {
+                                durations.push(dv);
+                            }
+                        }
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+        fpi = fpi + 1;
+    }
+    if groupedKeys.length() == 0 {
+        return new StrRes(false, "", "aggregate: no peer rows in " + plainPath + " / " + jsonPath + " (rnx-only label?)");
+    }
+    let peersOut = new Map<String, Any>();
+    let peerNames = peersList();
+    let fields = aggregateFields();
+    let ppi = 0;
+    while ppi < peerNames.length() {
+        let server = peerNames[ppi];
+        if server != "rnx" {
+            let serverHas = false;
+            let gi0 = 0;
+            while gi0 < groupedKeys.length() {
+                if groupedKeys[gi0].startsWith(server + "|") {
+                    serverHas = true;
+                }
+                gi0 = gi0 + 1;
+            }
+            if serverHas {
+                let modesSeen: Array<String> = [];
+                let endpointsByMode = new Map<String, Array<String>>();
+                let concsByKey = new Map<String, Array<String>>();
+                let gk = 0;
+                while gk < groupedKeys.length() {
+                    let parts = groupedKeys[gk].split("|");
+                    if parts.length() >= 4 && parts[0] == server {
+                        if !containsStr(modesSeen, parts[1]) {
+                            modesSeen.push(parts[1]);
+                        }
+                        let epsExisting: Array<String>? = endpointsByMode.get(parts[1]);
+                        let eps: Array<String> = epsExisting ?? emptyStrArr();
+                        if epsExisting == null {
+                            endpointsByMode.set(parts[1], eps);
+                        }
+                        if !containsStr(eps, parts[2]) {
+                            eps.push(parts[2]);
+                        }
+                        let prefix = parts[0] + "|" + parts[1] + "|" + parts[2] + "|";
+                        let concsExisting: Array<String>? = concsByKey.get(prefix);
+                        let concs: Array<String> = concsExisting ?? emptyStrArr();
+                        if concsExisting == null {
+                            concsByKey.set(prefix, concs);
+                        }
+                        if !containsStr(concs, parts[3]) {
+                            concs.push(parts[3]);
+                        }
+                    }
+                    gk = gk + 1;
+                }
+                let matrix = new Map<String, Any>();
+                let sortedModes = sortStrs(modesSeen);
+                let mi2 = 0;
+                while mi2 < sortedModes.length() {
+                    let mode = sortedModes[mi2];
+                    let eps: Array<String> = endpointsByMode.get(mode) ?? emptyStrArr();
+                    let sortedEps = sortStrs(eps);
+                    let modeOut = new Map<String, Any>();
+                    let ei3 = 0;
+                    while ei3 < sortedEps.length() {
+                        let ep = sortedEps[ei3];
+                        let prefix2 = server + "|" + mode + "|" + ep + "|";
+                        let concs: Array<String> = concsByKey.get(prefix2) ?? emptyStrArr();
+                        let sortedConcs = sortConcKeys(concs);
+                        let epOut = new Map<String, Any>();
+                        let ci3 = 0;
+                        while ci3 < sortedConcs.length() {
+                            let concKey = sortedConcs[ci3];
+                            let gkey = prefix2 + concKey;
+                            let trials: Array<Any> = grouped.get(gkey) ?? emptyAnyArr();
+                            let cell = new Map<String, Any>();
+                            let trialsAny: Any = trials.length();
+                            cell.set("trials", trialsAny);
+                            let fi2 = 0;
+                            while fi2 < fields.length() {
+                                let field = fields[fi2];
+                                let vals: Array<Any> = [];
+                                let ti2 = 0;
+                                while ti2 < trials.length() {
+                                    let rm: Map<String, Any> = trials[ti2] as Map<String, Any> ?? new Map<String, Any>();
+                                    if rm.has(field) {
+                                        let fv: Any = rm.get(field) ?? null;
+                                        if fv != null {
+                                            vals.push(fv);
+                                        }
+                                    }
+                                    ti2 = ti2 + 1;
+                                }
+                                if vals.length() > 0 {
+                                    cell.set(field + "_median", medianAny(vals));
+                                    cell.set(field + "_min", minAny(vals));
+                                    cell.set(field + "_max", maxAny(vals));
+                                }
+                                fi2 = fi2 + 1;
+                            }
+                            let statusSum = new Map<String, Any>();
+                            let errorSum = new Map<String, Any>();
+                            let tri3 = 0;
+                            while tri3 < trials.length() {
+                                let rm3: Map<String, Any> = trials[tri3] as Map<String, Any> ?? new Map<String, Any>();
+                                if rm3.has("status_dist") {
+                                    let sd = subMap(rm3, "status_dist");
+                                    let sdk = sd.keys();
+                                    let sdi = 0;
+                                    while sdi < sdk.length() {
+                                        let kk = sdk[sdi];
+                                        let cur = anyInt(statusSum.get(kk) ?? null);
+                                        let addV: Any = cur + anyInt(sd.get(kk) ?? null);
+                                        statusSum.set(kk, addV);
+                                        sdi = sdi + 1;
+                                    }
+                                }
+                                if rm3.has("errors") {
+                                    let ev: Any = rm3.get("errors") ?? null;
+                                    if ev != null && JSON.stringify(ev).startsWith("\{") {
+                                        let em = JSON.parseObject(JSON.stringify(ev));
+                                        let ek = em.keys();
+                                        let eki = 0;
+                                        while eki < ek.length() {
+                                            let kk2 = ek[eki];
+                                            let cur2 = anyInt(errorSum.get(kk2) ?? null);
+                                            let addV2: Any = cur2 + anyInt(em.get(kk2) ?? null);
+                                            errorSum.set(kk2, addV2);
+                                            eki = eki + 1;
+                                        }
+                                    }
+                                }
+                                tri3 = tri3 + 1;
+                            }
+                            cell.set("status_dist", statusSum as Any);
+                            cell.set("errors", errorSum as Any);
+                            epOut.set("c" + concKey, cell as Any);
+                            ci3 = ci3 + 1;
+                        }
+                        modeOut.set(ep, epOut as Any);
+                        ei3 = ei3 + 1;
+                    }
+                    matrix.set(mode, modeOut as Any);
+                    mi2 = mi2 + 1;
+                }
+                let entry = new Map<String, Any>();
+                entry.set("matrix", matrix as Any);
+                if hasIdle && idleMap.has(server) {
+                    entry.set("idle_memory_1core", rawOf(idleMap.get(server) ?? null));
+                }
+                if hasCold && coldMap.has(server) {
+                    entry.set("cold_start", rawOf(coldMap.get(server) ?? null));
+                }
+                let plExisting: Map<String, Any>? = postLoad.get(server);
+                if plExisting != null {
+                    entry.set("post_load_mem", plExisting as Any);
+                }
+                peersOut.set(server, entry as Any);
+            }
+        }
+        ppi = ppi + 1;
+    }
+    let existing = new Map<String, Any>();
+    let existingHas = false;
+    let existingPath = ctx.root + "/peer-baseline.json";
+    if fs.exists(existingPath) {
+        let exRes = fs.readText(existingPath);
+        if exRes.isOk() {
+            try {
+                existing = JSON.parseObject(exRes.unwrapOr(""));
+                existingHas = true;
+            } catch (e) {
+                existing = new Map<String, Any>();
+                existingHas = false;
+            }
+        }
+    }
+    let binaryBytes: Any = null;
+    let existingBb = existingField(existingHas, existing, "binary_bytes");
+    if existingBb != null {
+        binaryBytes = existingBb;
+    } else {
+        let bbMap = new Map<String, Any>();
+        let pk = peersOut.keys();
+        let bbi = 0;
+        while bbi < pk.length() {
+            let nm = pk[bbi];
+            let p = artifactPath(ctx, nm);
+            let sz = fileSizeRes(p);
+            if sz.ok {
+                let be = new Map<String, Any>();
+                be.set("artifact", p as Any);
+                let bv: Any = sz.val;
+                be.set("bytes", bv);
+                if nm == "node" || nm == "bun" {
+                    be.set("note", "script" as Any);
+                }
+                bbMap.set(nm, be as Any);
+            }
+            bbi = bbi + 1;
+        }
+        binaryBytes = bbMap as Any;
+    }
+    let generatedFrom = new Map<String, Any>();
+    let mfArr: Array<Any> = [];
+    let mf0: Any = relPath(ctx, plainPath);
+    let mf1: Any = relPath(ctx, jsonPath);
+    mfArr.push(mf0);
+    mfArr.push(mf1);
+    generatedFrom.set("matrix_files", mfArr as Any);
+    if idlePath.length() > 0 {
+        let iv: Any = relPath(ctx, idlePath);
+        generatedFrom.set("idle_memory_file", iv);
+    } else {
+        generatedFrom.set("idle_memory_file", null);
+    }
+    if coldPath.length() > 0 {
+        let cv2: Any = relPath(ctx, coldPath);
+        generatedFrom.set("cold_start_file", cv2);
+    } else {
+        generatedFrom.set("cold_start_file", null);
+    }
+    generatedFrom.set("pass", label as Any);
+    generatedFrom.set("generated_by", (ctx.prog + " aggregate " + label) as Any);
+    generatedFrom.set("note", ("Peer medians over 3 trials of 5s after a 2s warmup at c8. Regenerate only on deliberate revalidation: rebuild peers, run " + ctx.prog + " full --peers=run with a new BENCH_LABEL, run memory and coldstart with the same label, then run " + ctx.prog + " aggregate <label>.") as Any);
+    let provenance: Any = null;
+    let exProv = existingField(existingHas, existing, "provenance_notes");
+    if exProv != null {
+        provenance = exProv;
+    } else {
+        let defaults: Array<Any> = [];
+        defaults.push("Curated one-time reference baseline, tracked in git on purpose while raw results/ stay gitignored; see README (Peer baseline)." as Any);
+        defaults.push(("Rebuild with " + ctx.prog + " aggregate <label> from labeled raw results on the machine that ran them.") as Any);
+        provenance = defaults as Any;
+    }
+    let methodology = new Map<String, Any>();
+    methodology.set("harness", ("tools/web-bench/" + ctx.prog + " (oha load generator)") as Any);
+    methodology.set("pinning", modesTable(ctx) as Any);
+    let portAny: Any = 18911;
+    methodology.set("port", portAny);
+    let endpointsMap = new Map<String, Any>();
+    endpointsMap.set("/plaintext", "HTTP 200 text/plain \"Hello, World!\" (13 bytes, Content-Length set)" as Any);
+    endpointsMap.set("/json", "HTTP 200 application/json \u{7B}\u{22}message\u{22}:\u{22}Hello, World!\u{22}\u{7D} (27 bytes, Content-Length set)" as Any);
+    methodology.set("endpoints", endpointsMap as Any);
+    let concMap = new Map<String, Any>();
+    let ptArr: Array<Any> = [];
+    let ptVals: Array<Int> = [1, 8, 64, 256];
+    let pti = 0;
+    while pti < ptVals.length() {
+        let pv: Any = ptVals[pti];
+        ptArr.push(pv);
+        pti = pti + 1;
+    }
+    concMap.set("plaintext", ptArr as Any);
+    let jsArr: Array<Any> = [];
+    let jsV: Any = 64;
+    jsArr.push(jsV);
+    concMap.set("json", jsArr as Any);
+    methodology.set("concurrency", concMap as Any);
+    let trialsAny2: Any = 3;
+    methodology.set("trials", trialsAny2);
+    let durVal: Any = 5;
+    if durations.length() > 0 {
+        let best: Any = durations[0];
+        let bestF = anyFloat(best);
+        let di2 = 1;
+        while di2 < durations.length() {
+            let f2 = anyFloat(durations[di2]);
+            if f2 < bestF {
+                bestF = f2;
+                best = durations[di2];
+            }
+            di2 = di2 + 1;
+        }
+        durVal = best;
+    }
+    methodology.set("duration_s", durVal);
+    methodology.set("warmup", "2s at c8 on /plaintext, not recorded" as Any);
+    methodology.set("keepalive", "on (oha default); server keep-alive timeout 120s" as Any);
+    let machineVal: Any = null;
+    let exMachine = existingField(existingHas, existing, "machine");
+    if exMachine != null {
+        machineVal = exMachine;
+    } else {
+        machineVal = machineInfo(ctx) as Any;
+    }
+    let versionsVal: Any = null;
+    let exVersions = existingField(existingHas, existing, "versions");
+    if exVersions != null {
+        versionsVal = exVersions;
+    } else {
+        versionsVal = new Map<String, Any>() as Any;
+    }
+    let peerCfgVal: Any = null;
+    let exPeerCfg = existingField(existingHas, existing, "peer_configs");
+    if exPeerCfg != null {
+        peerCfgVal = exPeerCfg;
+    } else {
+        peerCfgVal = peerConfigs(ctx) as Any;
+    }
+    let baseline = new Map<String, Any>();
+    baseline.set("format", "web-bench peer baseline v1" as Any);
+    baseline.set("generated_from", generatedFrom as Any);
+    baseline.set("provenance_notes", provenance);
+    baseline.set("methodology", methodology as Any);
+    baseline.set("machine", machineVal);
+    baseline.set("versions", versionsVal);
+    baseline.set("peer_configs", peerCfgVal);
+    baseline.set("binary_bytes", binaryBytes);
+    baseline.set("peers", peersOut as Any);
+    let out = output.length() > 0 ? output : existingPath;
+    let outAbs = absolutePath(out, Env.cwd());
+    let outDir = Path.dir(outAbs);
+    if outDir.length() > 0 {
+        let mk2 = fs.mkdirAll(outDir);
+    }
+    let wr = fs.writeText(out, emitAny(baseline as Any, 0) + "\n", WriteMode.Overwrite);
+    if wr.isErr() {
+        return new StrRes(false, "", "cannot write " + out);
+    }
+    outLine("wrote " + out);
+    return new StrRes(true, "", "");
+}
+
+fn sortConcKeys(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let keyF = parseFloatText(key);
+        let j = a - 1;
+        while j >= 0 && parseFloatText(out[j]) > keyF {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn parseFloatText(sIn: String): Float {
+    let s = sIn.trim();
+    if s.length() == 0 {
+        return 0.0;
+    }
+    let parsed: Any = JSON.parse(s);
+    return anyFloat(parsed);
+}
+
+fn helpLines(prog: String): Array<String> {
+    return [
+        "Fair web-server benchmark harness.",
+        "",
+        "Runs each peer server pinned to fixed CPUs, drives it with oha pinned to",
+        "disjoint CPUs, and records throughput, latency percentiles, CPU time and",
+        "PSS/RSS memory. All runs are sequential on an otherwise idle machine.",
+        "",
+        "Usage:",
+        "  " + prog + " screen     quick baseline (plaintext, 1-core, c=64, 3 trials, 3s)",
+        "  " + prog + " full       full matrix (see PLAN below)",
+        "  " + prog + " memory     idle-connection memory (100/1000/5000) per peer",
+        "  " + prog + " coldstart  cold start to first correct response, 7 launches",
+        "  " + prog + " sizes      binary sizes (already-built artifacts)",
+        "  " + prog + " aggregate <label> [--output=PATH] [--idle=FILE] [--cold=FILE]",
+        "                      rebuild peer-baseline.json from labeled results",
+        "",
+        "Peer selection with --peers=<mode> (full/screen/memory/coldstart/sizes):",
+        "  --peers=run     measure every peer (default; the fair full run)",
+        "  --peers=saved   measure rnx only, then merge the saved peer scores",
+        "                  from peer-baseline.json (see that file for provenance)",
+        "  --peers=none    measure rnx only, no peer merge",
+        "",
+        "For rnx-only passes use e.g.:",
+        "  BENCH_LABEL=passN python3 " + prog + " full --peers=saved",
+        "which writes results/bench-<label>.json (rnx rows),",
+        "results/bench-<label>-combined.json (rnx rows + peer baseline medians),",
+        "and per-run oha JSON under results/.",
+        "",
+        "Result labels are explicit. Memory and cold-start stages write",
+        "results/idle-memory-<label>.json and results/cold-start-<label>.json,",
+        "where <label> is BENCH_LABEL when set and otherwise a UTC timestamp.",
+        "Existing result files are not overwritten unless BENCH_OVERWRITE=1.",
+        "Regenerate peer-baseline.json only on a deliberate --peers=run",
+        "revalidation, with " + prog + " aggregate <label>.",
+        "",
+        "Raw per-run oha JSON is kept under results/."
+    ];
+}
+
+fn runMain(): Int {
+    let ctx = makeCtx();
+    let allArgs = Env.args();
+    let userArgs: Array<String> = [];
+    let ai = 1;
+    while ai < allArgs.length() {
+        userArgs.push(allArgs[ai]);
+        ai = ai + 1;
+    }
+    let optPrefixes: Array<String> = ["--peers=", "--output=", "--idle=", "--cold="];
+    let args: Array<String> = [];
+    let peersMode = "run";
+    let optOutput = "";
+    let optIdle = "";
+    let optCold = "";
+    let i = 0;
+    while i < userArgs.length() {
+        let a = userArgs[i];
+        let isOpt = false;
+        let pi2 = 0;
+        while pi2 < optPrefixes.length() {
+            if a.startsWith(optPrefixes[pi2]) {
+                isOpt = true;
+            }
+            pi2 = pi2 + 1;
+        }
+        if !isOpt {
+            args.push(a);
+        }
+        if a.startsWith("--peers=") {
+            peersMode = a.slice(8, a.length());
+        } else if a.startsWith("--output=") {
+            optOutput = a.slice(9, a.length());
+        } else if a.startsWith("--idle=") {
+            optIdle = a.slice(7, a.length());
+        } else if a.startsWith("--cold=") {
+            optCold = a.slice(7, a.length());
+        }
+        i = i + 1;
+    }
+    if peersMode != "run" && peersMode != "saved" && peersMode != "none" {
+        errLine("unknown --peers mode " + pyReprStr(peersMode) + " (want run|saved|none)");
+        return 1;
+    }
+    let runPeers: Array<String> = [];
+    if peersMode == "run" {
+        runPeers = peersList();
+    } else {
+        runPeers = ["rnx"];
+    }
+    let label = Env.has("BENCH_LABEL") ? Env.get("BENCH_LABEL") : "full";
+    let what = args.length() > 0 ? args[0] : "screen";
+    if what == "-h" || what == "--help" || what == "help" {
+        let lines = helpLines(ctx.prog);
+        let hi = 0;
+        while hi < lines.length() {
+            outLine(lines[hi]);
+            hi = hi + 1;
+        }
+        outLine("");
+        return 0;
+    }
+    if what == "aggregate" {
+        let aggLabel = args.length() > 1 ? args[1] : Env.get("BENCH_LABEL");
+        if aggLabel.length() == 0 {
+            errLine("usage: " + ctx.prog + " aggregate <label> [--output=PATH] [--idle=FILE] [--cold=FILE]");
+            return 1;
+        }
+        let res = runAggregate(ctx, aggLabel, optOutput, optIdle, optCold);
+        if !res.ok {
+            errLine(res.err);
+            return 1;
+        }
+        return 0;
+    }
+    if what == "screen" {
+        let screenLabel = envLabelTrimmed();
+        if screenLabel.length() == 0 {
+            screenLabel = "screen-" + utcStamp();
+        }
+        let modes: Array<String> = ["1core"];
+        let endpoints: Array<String> = ["/plaintext"];
+        let concs: Array<Int> = [64];
+        let res = benchMatrix(ctx, runPeers, modes, endpoints, concs, 3, 3, screenLabel);
+        if !res.ok {
+            errLine(res.err);
+            return 1;
+        }
+        return 0;
+    }
+    if what == "full" {
+        let w1 = ensureWritableRes(ctx.results + "/bench-" + label + ".json");
+        if !w1.ok {
+            errLine(w1.err);
+            return 1;
+        }
+        let w2 = ensureWritableRes(ctx.results + "/bench-" + label + "-json.json");
+        if !w2.ok {
+            errLine(w2.err);
+            return 1;
+        }
+        if peersMode == "saved" {
+            let w3 = ensureWritableRes(ctx.results + "/bench-" + label + "-combined.json");
+            if !w3.ok {
+                errLine(w3.err);
+                return 1;
+            }
+        }
+        let modes2: Array<String> = ["1core", "4core"];
+        let epPlain: Array<String> = ["/plaintext"];
+        let concsAll: Array<Int> = [1, 8, 64, 256];
+        let res1 = benchMatrix(ctx, runPeers, modes2, epPlain, concsAll, 3, 5, label);
+        if !res1.ok {
+            errLine(res1.err);
+            return 1;
+        }
+        let epJson: Array<String> = ["/json"];
+        let concsJson: Array<Int> = [64];
+        let res2 = benchMatrix(ctx, runPeers, modes2, epJson, concsJson, 3, 5, label + "-json");
+        if !res2.ok {
+            errLine(res2.err);
+            return 1;
+        }
+        let allRows: Array<Any> = [];
+        let r1i = 0;
+        while r1i < res1.rows.length() {
+            allRows.push(res1.rows[r1i]);
+            r1i = r1i + 1;
+        }
+        let r2i = 0;
+        while r2i < res2.rows.length() {
+            allRows.push(res2.rows[r2i]);
+            r2i = r2i + 1;
+        }
+        if peersMode == "saved" {
+            let comb = writeCombined(ctx, label, allRows);
+            if !comb.ok {
+                errLine(comb.err);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if what == "memory" {
+        let mode = Env.has("BENCH_MODE") ? Env.get("BENCH_MODE") : "1core";
+        let res = idleConnMemory(ctx, runPeers, mode);
+        if !res.ok {
+            errLine(res.err);
+            return res.rc != 0 ? res.rc : 1;
+        }
+        return 0;
+    }
+    if what == "coldstart" {
+        let res = coldStart(ctx, runPeers);
+        if !res.ok {
+            errLine(res.err);
+            return res.rc != 0 ? res.rc : 1;
+        }
+        return 0;
+    }
+    if what == "sizes" {
+        let res = sizesText(ctx, peersMode);
+        if !res.ok {
+            errLine(res.err);
+            return 1;
+        }
+        outLine(res.val);
+        return 0;
+    }
+    errLine("unknown command " + what);
+    return 1;
+}
+
+fn Main(): Int {
+    try {
+        return runMain();
+    } catch (e) {
+        errLine(e as String ?? "bench failed");
+        return 1;
+    }
+}

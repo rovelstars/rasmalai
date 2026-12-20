@@ -1,18 +1,4 @@
-#!/usr/bin/env python3
-import pathlib
-import re
-import sys
-
-ALLOWED_KINDS = {"reg", "wreg", "vreg", "imm", "mem"}
-X86_BRANCHES = {
-    "jmp", "call", "je", "jne", "jl", "jge", "jle", "jg", "ja", "jb", "jae", "jbe",
-}
-MNEMONIC_RE = re.compile(r"[a-z][a-z0-9_]*")
-PLACEHOLDER_RE = re.compile(r"\{(\d+)\}")
-
-# TSV rows: arch, mnemonic, comma-separated operand kinds, template.
-# Author order is preserved in both generated files.
-TSV = """# x86_64 general-purpose data transfer
+# x86_64 general-purpose data transfer
 x86_64	mov	reg,reg	movq {1}, {0}
 x86_64	mov	reg,imm	movq ${1}, {0}
 x86_64	movzx	reg,reg	movzbq {1}, {0}
@@ -128,6 +114,65 @@ x86_64	lfence		lfence
 x86_64	sfence		sfence
 x86_64	cmpxchg	reg,reg	cmpxchgq {1}, {0}
 x86_64	xadd	reg,reg	xaddq {1}, {0}
+# x86_64 memory forms; mem is the address built by mem(...), dst is first in AT&T reversed templates
+x86_64	mov	reg,mem	movq ({1}), {0}
+x86_64	mov	mem,reg	movq {1}, ({0})
+x86_64	add	reg,mem	addq ({1}), {0}
+x86_64	sub	reg,mem	subq ({1}), {0}
+x86_64	adc	reg,mem	adcq ({1}), {0}
+x86_64	sbb	reg,mem	sbbq ({1}), {0}
+x86_64	and	reg,mem	andq ({1}), {0}
+x86_64	or	reg,mem	orq ({1}), {0}
+x86_64	xor	reg,mem	xorq ({1}), {0}
+x86_64	cmp	reg,mem	cmpq ({1}), {0}
+x86_64	test	reg,mem	testq ({1}), {0}
+x86_64	inc	mem	incq ({0})
+x86_64	dec	mem	decq ({0})
+x86_64	not	mem	notq ({0})
+x86_64	neg	mem	negq ({0})
+x86_64	xchg	mem,reg	xchgq {1}, ({0})
+x86_64	cmpxchg	mem,reg	cmpxchgq {1}, ({0})
+x86_64	xadd	mem,reg	xaddq {1}, ({0})
+# x86_64 locked forms; the catalog has no prefix operand kind, so locked forms are distinct lock_ mnemonics (rep_ precedent)
+x86_64	lock_inc	mem	lock incq ({0})
+x86_64	lock_dec	mem	lock decq ({0})
+x86_64	lock_add	mem,reg	lock addq {1}, ({0})
+x86_64	lock_sub	mem,reg	lock subq {1}, ({0})
+x86_64	lock_adc	mem,reg	lock adcq {1}, ({0})
+x86_64	lock_sbb	mem,reg	lock sbbq {1}, ({0})
+x86_64	lock_and	mem,reg	lock andq {1}, ({0})
+x86_64	lock_or	mem,reg	lock orq {1}, ({0})
+x86_64	lock_xor	mem,reg	lock xorq {1}, ({0})
+x86_64	lock_xadd	mem,reg	lock xaddq {1}, ({0})
+# x86_64 VMX instructions; vmread takes (field reg, dest), vmwrite takes (src, field reg), matching Intel syntax order
+x86_64	vmxon	mem	vmxon ({0})
+x86_64	vmxoff		vmxoff
+x86_64	vmclear	mem	vmclear ({0})
+x86_64	vmptrld	mem	vmptrld ({0})
+x86_64	vmptrst	mem	vmptrst ({0})
+x86_64	vmread	reg,reg	vmreadq {0}, {1}
+x86_64	vmread	reg,mem	vmreadq {0}, ({1})
+x86_64	vmwrite	reg,reg	vmwriteq {0}, {1}
+x86_64	vmwrite	mem,reg	vmwriteq ({0}), {1}
+x86_64	vmcall		vmcall
+x86_64	vmlaunch		vmlaunch
+x86_64	vmresume		vmresume
+x86_64	invept	reg,mem	invept ({1}), {0}
+x86_64	invvpid	reg,mem	invvpid ({1}), {0}
+# x86_64 miscellaneous system instructions
+x86_64	pause		pause
+x86_64	sysenter		sysenter
+x86_64	sysexit		sysexitq
+x86_64	int	imm	int ${0}
+x86_64	invpcid	reg,mem	invpcid ({1}), {0}
+x86_64	clflush	mem	clflush ({0})
+x86_64	clflushopt	mem	clflushopt ({0})
+x86_64	clwb	mem	clwb ({0})
+x86_64	rdfsbase	reg	rdfsbase {0}
+x86_64	rdgsbase	reg	rdgsbase {0}
+x86_64	wrfsbase	reg	wrfsbase {0}
+x86_64	wrgsbase	reg	wrgsbase {0}
+x86_64	rdpid	reg	rdpid {0}
 # x86_64 string operations; operands are implicit
 x86_64	movsb		movsb
 x86_64	stosb		stosb
@@ -286,6 +331,33 @@ aarch64	eret		eret
 aarch64	sev		sev
 aarch64	tlbi_vmalle1is		tlbi vmalle1is
 aarch64	tlbi_vaae1is	reg	tlbi vaae1is, {0}
+# aarch64 barriers, exception generation, and hints; dsb/dmb take the numeric barrier option
+aarch64	dsb	imm	dsb {0}
+aarch64	dmb	imm	dmb {0}
+aarch64	isb		isb
+aarch64	smc	imm	smc {0}
+aarch64	hvc	imm	hvc {0}
+aarch64	hlt	imm	hlt {0}
+aarch64	sevl		sevl
+# aarch64 load/store exclusive and acquire/release atomics; wreg forms take X register names and emit W names
+aarch64	ldxr	reg,mem	ldxr {0}, [{1}]
+aarch64	stxr	wreg,reg,mem	stxr {0}, {1}, [{2}]
+aarch64	ldaxr	reg,mem	ldaxr {0}, [{1}]
+aarch64	stlxr	wreg,reg,mem	stlxr {0}, {1}, [{2}]
+aarch64	ldar	reg,mem	ldar {0}, [{1}]
+aarch64	stlr	reg,mem	stlr {0}, [{1}]
+aarch64	ldxrb	wreg,mem	ldxrb {0}, [{1}]
+aarch64	stxrb	wreg,wreg,mem	stxrb {0}, {1}, [{2}]
+aarch64	ldaxrb	wreg,mem	ldaxrb {0}, [{1}]
+aarch64	stlxrb	wreg,wreg,mem	stlxrb {0}, {1}, [{2}]
+aarch64	ldarb	wreg,mem	ldarb {0}, [{1}]
+aarch64	stlrb	wreg,mem	stlrb {0}, [{1}]
+aarch64	ldxrh	wreg,mem	ldxrh {0}, [{1}]
+aarch64	stxrh	wreg,wreg,mem	stxrh {0}, {1}, [{2}]
+aarch64	ldaxrh	wreg,mem	ldaxrh {0}, [{1}]
+aarch64	stlxrh	wreg,wreg,mem	stlxrh {0}, {1}, [{2}]
+aarch64	ldarh	wreg,mem	ldarh {0}, [{1}]
+aarch64	stlrh	wreg,mem	stlrh {0}, [{1}]
 # aarch64 CRC32
 aarch64	crc32b	wreg,wreg,wreg	crc32b {0}, {1}, {2}
 aarch64	crc32h	wreg,wreg,wreg	crc32h {0}, {1}, {2}
@@ -312,171 +384,3 @@ aarch64	scvtf	vreg,reg	scvtf {0}, {1}
 aarch64	ucvtf	vreg,reg	ucvtf {0}, {1}
 aarch64	fcvtzs	reg,vreg	fcvtzs {0}, {1}
 aarch64	fcvtzu	reg,vreg	fcvtzu {0}, {1}
-"""
-
-
-def parse_rows():
-    rows = []
-    seen = set()
-    for lineno, line in enumerate(TSV.splitlines(), 1):
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        parts = line.split("	")
-        if len(parts) != 4:
-            parts = line.split(None, 3)
-        if len(parts) != 4:
-            sys.exit(f"line {lineno}: expected 4 TSV fields: {line!r}")
-        arch, mnemonic, kinds_field, template = parts
-        kinds = [k for k in kinds_field.split(",") if k]
-        if arch not in ("x86_64", "aarch64"):
-            sys.exit(f"line {lineno}: unknown arch {arch!r}")
-        if not MNEMONIC_RE.fullmatch(mnemonic):
-            sys.exit(f"line {lineno}: bad mnemonic {mnemonic!r}")
-        form = (arch, mnemonic, tuple(kinds))
-        if form in seen:
-            sys.exit(f"line {lineno}: duplicate form {arch} {mnemonic} {kinds}")
-        seen.add(form)
-        for kind in kinds:
-            if kind not in ALLOWED_KINDS:
-                sys.exit(f"line {lineno}: unknown kind {kind!r}")
-        if not template.isascii():
-            sys.exit(f"line {lineno}: non-ASCII template")
-        placeholders = [int(p) for p in PLACEHOLDER_RE.findall(template)]
-        if sorted(set(placeholders)) != list(range(len(kinds))):
-            sys.exit(
-                f"line {lineno}: placeholders {placeholders} do not cover "
-                f"{len(kinds)} kinds in {template!r}"
-            )
-        for index, kind in enumerate(kinds):
-            is_x86_branch = arch == "x86_64" and mnemonic in X86_BRANCHES
-            if (
-                arch == "x86_64"
-                and kind == "imm"
-                and not is_x86_branch
-                and f"${{{index}}}" not in template
-            ):
-                sys.exit(f"line {lineno}: x86_64 imm {index} must be written ${{{index}}}")
-            if arch == "x86_64" and kind == "mem" and f"({{{index}}})" not in template:
-                sys.exit(f"line {lineno}: x86_64 mem {index} must be written ({{{index}}})")
-            if arch == "aarch64" and kind == "mem" and f"[{{{index}}}]" not in template:
-                sys.exit(f"line {lineno}: aarch64 mem {index} must be written [{{{index}}}]")
-        rows.append(
-            {"arch": arch, "mnemonic": mnemonic, "kinds": kinds, "template": template}
-        )
-    return rows
-
-
-def rust_str(value):
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def kinds_rust(kinds):
-    if not kinds:
-        return "&[]"
-    inner = ", ".join(rust_str(k) for k in kinds)
-    return f"&[{inner}]"
-
-
-def emit_lir(rows):
-    lines = [
-        "// generated by tools/asm-table-gen.py - do not edit",
-        "//",
-        "// Template conventions: {0}, {1}, ... refer to source operands in order.",
-        "// x86_64 templates use AT&T syntax; an immediate operand is written ${i}",
-        "// (branch target immediates are written {i} with no dollar prefix) and a",
-        "// mem operand is written ({i}). aarch64 templates use ARM syntax and",
-        "// a mem operand is written [{i}]. Lowering substitutes {i} with $i for both",
-        "// targets after the template is selected.",
-        "",
-        "pub struct AsmInstr {",
-        "    pub arch: &'static str,",
-        "    pub mnemonic: &'static str,",
-        "    pub kinds: &'static [&'static str],",
-        "    pub template: &'static str,",
-        "}",
-        "",
-        "pub static ASM_INSTRUCTIONS: &[AsmInstr] = &[",
-    ]
-    for row in rows:
-        lines.append(
-            f"    AsmInstr {{ arch: {rust_str(row['arch'])}, "
-            f"mnemonic: {rust_str(row['mnemonic'])}, "
-            f"kinds: {kinds_rust(row['kinds'])}, "
-            f"template: {rust_str(row['template'])} }},"
-        )
-    lines.extend(
-        [
-            "];",
-            "",
-            "pub fn lookup(arch: &str, mnemonic: &str) -> Option<&'static AsmInstr> {",
-            "    ASM_INSTRUCTIONS",
-            "        .iter()",
-            "        .find(|instr| instr.arch == arch && instr.mnemonic == mnemonic)",
-            "}",
-            "",
-            "pub fn lookup_all(arch: &str, mnemonic: &str) -> Vec<&'static AsmInstr> {",
-            "    ASM_INSTRUCTIONS",
-            "        .iter()",
-            "        .filter(|instr| instr.arch == arch && instr.mnemonic == mnemonic)",
-            "        .collect()",
-            "}",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def emit_frontend(rows):
-    lines = [
-        "// generated by tools/asm-table-gen.py - do not edit",
-        "",
-        "pub struct AsmMethodInfo {",
-        "    pub name: &'static str,",
-        "    pub kinds: &'static [&'static str],",
-        "}",
-        "",
-        "pub struct AsmCatalogInfo {",
-        "    pub arch: &'static str,",
-        "    pub catalog: &'static str,",
-        "    pub reg_enum: &'static str,",
-        "    pub methods: &'static [AsmMethodInfo],",
-        "}",
-        "",
-        "pub static ASM_CATALOGS: &[AsmCatalogInfo] = &[",
-    ]
-    catalogs = [("x86_64", "X86Asm"), ("aarch64", "A64Asm")]
-    for arch, catalog in catalogs:
-        lines.append("    AsmCatalogInfo {")
-        lines.append(f"        arch: {rust_str(arch)},")
-        lines.append(f"        catalog: {rust_str(catalog)},")
-        lines.append(f"        reg_enum: {rust_str('Reg')},")
-        lines.append("        methods: &[")
-        for row in rows:
-            if row["arch"] != arch:
-                continue
-            lines.append(
-                f"            AsmMethodInfo {{ name: {rust_str(row['mnemonic'])}, "
-                f"kinds: {kinds_rust(row['kinds'])} }},"
-            )
-        lines.append("        ],")
-        lines.append("    },")
-    lines.extend(["];", ""])
-    return "\n".join(lines)
-
-
-def main():
-    rows = parse_rows()
-    root = pathlib.Path(__file__).resolve().parent.parent
-    lir_path = root / "compiler" / "lir" / "src" / "asm_table.rs"
-    frontend_path = root / "compiler" / "frontend" / "src" / "asm_names.rs"
-    lir_path.write_text(emit_lir(rows), encoding="ascii")
-    frontend_path.write_text(emit_frontend(rows), encoding="ascii")
-    x86 = sum(1 for r in rows if r["arch"] == "x86_64")
-    a64 = sum(1 for r in rows if r["arch"] == "aarch64")
-    print(f"x86_64: {x86} instructions")
-    print(f"aarch64: {a64} instructions")
-    print(f"wrote {lir_path}")
-    print(f"wrote {frontend_path}")
-
-
-if __name__ == "__main__":
-    main()

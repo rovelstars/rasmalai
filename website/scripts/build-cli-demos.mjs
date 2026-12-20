@@ -8,19 +8,53 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const compilerDir = join(root, '..', 'compiler');
 const dataFile = join(root, 'static', 'data', 'cli-demos.json');
 
+const RELEASE_TARGETS = {
+	'linux-x64': 'x86_64-linux',
+	'linux-arm64': 'aarch64-linux',
+	'darwin-arm64': 'aarch64-macos'
+};
+
+function releaseBin() {
+	const target = RELEASE_TARGETS[`${process.platform}-${process.arch}`];
+	if (!target) return null;
+	const dir = join(tmpdir(), `rnx-release-${target}`);
+	const bin = join(dir, `rnx-${target}`, 'bin', 'rnx');
+	if (existsSync(bin)) return bin;
+	const tgz = join(dir, 'rnx.tar.gz');
+	mkdirSync(dir, { recursive: true });
+	execFileSync(
+		'curl',
+		['-fsSL', '--retry', '3', '-o', tgz, `https://github.com/rovelstars/rasmalai/releases/latest/download/rnx-${target}.tar.gz`],
+		{ stdio: 'pipe' }
+	);
+	execFileSync('tar', ['-xzf', tgz, '-C', dir], { stdio: 'pipe' });
+	return existsSync(bin) ? bin : null;
+}
+
 function rnxBin() {
-	try {
-		execFileSync('cargo', ['build', '-q', '-p', 'cli'], { cwd: compilerDir, stdio: 'pipe' });
-	} catch {
-		throw new Error('cargo build failed');
-	}
+	// Dev fast path: a warm local build wins. Otherwise use the latest
+	// public release instead of a cold cargo build (demos depict CLI
+	// output, which does not need HEAD), falling back to cargo offline.
 	const candidates = [
 		join(compilerDir, '..', 'target', 'debug', 'rnx'),
 		join(compilerDir, 'target', 'debug', 'rnx')
 	];
 	const hit = candidates.find((p) => existsSync(p));
-	if (!hit) throw new Error('rnx binary not found in workspace or compiler target dir');
-	return hit;
+	if (hit) return hit;
+	try {
+		const rel = releaseBin();
+		if (rel) return rel;
+	} catch {
+		// fall through to the cargo build
+	}
+	try {
+		execFileSync('cargo', ['build', '-q', '-p', 'cli'], { cwd: compilerDir, stdio: 'pipe' });
+	} catch {
+		throw new Error('cargo build failed');
+	}
+	const built = candidates.find((p) => existsSync(p));
+	if (!built) throw new Error('rnx binary not found in workspace or compiler target dir');
+	return built;
 }
 
 function makeFixture(withError) {

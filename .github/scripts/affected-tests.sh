@@ -33,103 +33,13 @@ CHANGED="$(git diff --name-only "$MERGE_BASE" HEAD -- 2>/dev/null)" || fail_open
 
 export RAS_AFFECTED_CHANGED="$CHANGED"
 
-python3 - "$ROOT" <<'EOF' || echo "FULL"
-import json
-import os
-import subprocess
-import sys
+rnx_bin="${RNX_BIN:-$ROOT/target/release/rnx}"
+[ -x "$rnx_bin" ] || fail_open
+export RNX_VENDOR_DIR="${RNX_VENDOR_DIR:-$ROOT/compiler/stdlib/src}"
 
-root = sys.argv[1]
-changed = os.environ.get("RAS_AFFECTED_CHANGED", "").splitlines()
-
-
-def run_metadata(no_deps):
-    cmd = ["cargo", "metadata", "--format-version", "1", "--manifest-path",
-           os.path.join(root, "Cargo.toml")]
-    if no_deps:
-        cmd.append("--no-deps")
-    out = subprocess.run(cmd, capture_output=True, text=True, cwd=root)
-    if out.returncode != 0:
-        raise RuntimeError("cargo metadata failed: " + out.stderr[-500:])
-    return json.loads(out.stdout)
-
-
-try:
-    meta = run_metadata(no_deps=True)
-except Exception as e:
-    sys.stderr.write("affected-tests: %s\n" % e)
-    sys.exit(1)
-
-members = {}  # name -> rel dir
-for pkg in meta.get("packages", []):
-    manifest = pkg["manifest_path"]
-    pkg_dir = os.path.dirname(manifest)
-    rel = os.path.relpath(pkg_dir, root)
-    members[pkg["name"]] = "" if rel == "." else rel
-
-ROOT_FILES = ("Cargo.toml", "Cargo.lock")
-
-touched = set()
-for path in changed:
-    path = path.strip()
-    if not path:
-        continue
-    if path in ROOT_FILES or path.startswith(".github/") or path.startswith("website/"):
-        sys.exit(2)  # conservative: non-crate change runs everything
-    owner = None
-    for name, rel in members.items():
-        if rel and (path == rel or path.startswith(rel + "/")):
-            if owner is None or len(rel) > len(members[owner]):
-                owner = name
-    if owner is None:
-        sys.exit(2)  # unknown mapping runs everything
-    touched.add(owner)
-
-if not touched:
-    sys.exit(2)
-
-try:
-    full = run_metadata(no_deps=False)
-except Exception as e:
-    sys.stderr.write("affected-tests: %s\n" % e)
-    sys.exit(1)
-
-by_id = {}
-for pkg in full.get("packages", []):
-    by_id[pkg["id"]] = pkg["name"]
-
-resolve = (full.get("resolve") or {}).get("nodes", [])
-forward = {}  # member -> workspace members it depends on
-for node in resolve:
-    name = by_id.get(node["id"])
-    if name not in members:
-        continue
-    deps = set()
-    for dep in node.get("deps", []):
-        dep_name = by_id.get(dep.get("pkg"))
-        if dep_name in members and dep_name != name:
-            deps.add(dep_name)
-    forward[name] = deps
-
-
-def reaches(member, target, seen):
-    if member in seen:
-        return False
-    seen.add(member)
-    direct = forward.get(member, set())
-    if target in direct:
-        return True
-    return any(reaches(d, target, seen) for d in direct)
-
-
-affected = set(touched)
-for member in members:
-    if member in affected:
-        continue
-    for t in touched:
-        if reaches(member, t, set()):
-            affected.add(member)
-            break
-
-print(" ".join("-p %s" % name for name in sorted(affected)))
-EOF
+err_file="$(mktemp "${TMPDIR:-/tmp}/farmtool-stderr.XXXXXX")" || fail_open
+rc=0
+"$rnx_bin" run "$ROOT/tools/ci/farmtool.rnx" -- affected "$ROOT" 2>"$err_file" || rc=$?
+grep -v 'using local packages from' "$err_file" >&2 || true
+rm -f "$err_file"
+[ "$rc" -eq 0 ] || echo "FULL"

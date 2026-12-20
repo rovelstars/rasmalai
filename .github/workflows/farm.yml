@@ -116,16 +116,12 @@ jobs:
           out="$(./target/release/rnx --no-color build --emit-obj --target ${{ matrix.triple }} "$src")"
           obj="$(printf '%s\n' "$out" | grep '^artifact: ' | tail -1 | sed -e 's/^artifact: //' -e 's/ (fresh)$//')"
           [ -n "$obj" ] && [ -f "$obj" ] || { echo "no object emitted for ${{ matrix.triple }}"; exit 1; }
-          python3 - "$obj" "${{ matrix.machine }}" <<'EOF'
-          import sys
-          path, want = sys.argv[1], int(sys.argv[2])
-          with open(path, "rb") as fh:
-              data = fh.read()
-          assert data[0:4] == b"\x7fELF", "not an ELF object"
-          machine = int.from_bytes(data[18:20], "little")
-          assert machine == want, "machine %d != %d" % (machine, want)
-          print("ok: %s machine=%d" % (path, machine))
-          EOF
+          test "$(head -c 4 "$obj" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" || { echo "not an ELF object"; exit 1; }
+          lo="$(od -An -tu1 -j 18 -N 1 "$obj" 2>/dev/null | tr -d ' ')" || true
+          hi="$(od -An -tu1 -j 19 -N 1 "$obj" 2>/dev/null | tr -d ' ')" || true
+          machine=$(( ${lo:-0} + ${hi:-0} * 256 ))
+          [ "$machine" = "${{ matrix.machine }}" ] || { echo "machine $machine != ${{ matrix.machine }}"; exit 1; }
+          echo "ok: $obj machine=$machine"
           mkdir -p "farm-stage/${{ matrix.triple }}/runtime"
           cp "$obj" "farm-stage/${{ matrix.triple }}/runtime/canary"
 
@@ -277,6 +273,9 @@ jobs:
           pattern: bridge-leg-*
           merge-multiple: true
 
+      - name: Build rnx
+        run: cargo build --release -p cli
+
       - name: Assemble bridge index
         run: bash .github/scripts/farm-assemble.sh farm-stage bridge-index
 
@@ -284,7 +283,7 @@ jobs:
         run: bash .github/scripts/farm-verify.sh bridge-index farm-stage --bridge
 
       - name: Verify the index with rnx
-        run: cargo build --release -p cli && ./target/release/rnx --no-color publish bridge --verify-only bridge-index
+        run: ./target/release/rnx --no-color publish bridge --verify-only bridge-index
 
       - name: Stage bridge layers for publication
         run: |
@@ -367,6 +366,9 @@ jobs:
           path: farm-stage
           pattern: farm-leg-*
           merge-multiple: true
+
+      - name: Build rnx
+        run: cargo build --release -p cli
 
       - name: Assemble multi-target index
         id: assemble

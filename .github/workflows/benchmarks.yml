@@ -2,9 +2,13 @@ name: Monthly benchmarks
 
 # Re-measures the benchmark suite on the first of every month and ingests the
 # result into Turso via POST /api/benchmarks. The homepage Pareto chart reads
-# /api/benchmarks at runtime, so the published numbers track the current tree
-# with no snapshot committed to git. Standard runners are noisy neighbors:
-# treat month-to-month deltas as trends, not records.
+# /api/benchmarks at runtime. Numbers measure the latest public rnx release
+# (downloaded below, not built from this checkout): compiling the compiler
+# per-run cost ~12 minutes and bought nothing, since the harness benchmarks
+# language programs, not the compiler (that is benches/compiler/throughput.py,
+# run manually against a from-source build). The ingest commitSha field
+# carries the release tag instead of a tree SHA. Standard runners are noisy
+# neighbors: treat month-to-month deltas as trends, not records.
 on:
   schedule:
     - cron: "0 0 1 * *"
@@ -27,22 +31,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install LLVM 23
-        run: |
-          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 23
-          sudo apt-get install -y llvm-23-dev libpolly-23-dev
-          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: workspace-release
-          save-if: false
-
       # ubuntu-24.04 ships clang, go, node and a JDK but no dart, so the
       # harness detects it as absent and drops the whole dart column. The
       # SDK zip is pinned by version *and* digest: a re-uploaded archive at
@@ -57,19 +45,19 @@ jobs:
           echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/dart/dart-sdk/bin/dart" --version
 
-      - name: Build rnx (release)
+      - name: Download latest rnx release
         run: |
-          ulimit -c 0
-          cargo build --release --bin rnx
-
-      - name: Use the checkout stdlib
-        run: |
-          test -f compiler/stdlib/src/prelude/lib.rnx
-          echo "RNX_VENDOR_DIR=$GITHUB_WORKSPACE/compiler/stdlib/src" >> "$GITHUB_ENV"
+          tag="$(curl -fsSL https://api.github.com/repos/rovelstars/rasmalai/releases/latest | jq -r .tag_name)"
+          test -n "$tag" && test "$tag" != "null"
+          echo "RNX_RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/rnx-release"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rnx.tar.gz" "https://github.com/rovelstars/rasmalai/releases/latest/download/rnx-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/rnx.tar.gz" -C "$RUNNER_TEMP/rnx-release"
+          "$RUNNER_TEMP/rnx-release/rnx-x86_64-linux/bin/rnx" --version
 
       - name: Run benchmark harness
         run: |
-          python3 benches/harness/runner.py --out benches/data/benchmarks.json
+          "$RUNNER_TEMP/rnx-release/rnx-x86_64-linux/bin/rnx" run benches/harness/runner.rnx -- --rnx "$RUNNER_TEMP/rnx-release/rnx-x86_64-linux/bin/rnx" --out benches/data/benchmarks.json
 
       - name: Ingest benchmarks into Turso
         env:
@@ -80,30 +68,10 @@ jobs:
             echo "benchmarks: PUBLISH_TOKEN or SITE_URL unset, cannot ingest" >&2
             exit 1
           fi
-          python3 - <<'EOF'
-          import json, os, urllib.request, urllib.error
-          with open('benches/data/benchmarks.json') as f:
-              snapshot = json.load(f)
-          body = json.dumps({
-              'githubRunId': int(os.environ['GITHUB_RUN_ID']),
-              'commitSha': os.environ['GITHUB_SHA'],
-              'snapshot': snapshot,
-          }).encode()
-          req = urllib.request.Request(
-              os.environ['SITE_URL'].rstrip('/') + '/api/benchmarks',
-              data=body,
-              headers={
-                  'Content-Type': 'application/json',
-                  'Authorization': 'Bearer ' + os.environ['PUBLISH_TOKEN'],
-                  'User-Agent': 'rnx-benchmarks (+https://github.com/rovelstars/rasmalai)',
-              },
-              method='POST',
-          )
-          try:
-              with urllib.request.urlopen(req, timeout=60) as res:
-                  print('benchmarks: API ingest', res.status, res.read().decode()[:200])
-          except urllib.error.HTTPError as e:
-              print('benchmarks: ingest failed', e.code, e.read().decode()[:500])
-              raise SystemExit(1)
-          EOF
+          err_file="$(mktemp "${TMPDIR:-/tmp}/farmtool-stderr.XXXXXX")"
+          rc=0
+          "$RUNNER_TEMP/rnx-release/rnx-x86_64-linux/bin/rnx" run tools/ci/ingest.rnx -- ingest 2>"$err_file" || rc=$?
+          grep -v 'using local packages from' "$err_file" >&2 || true
+          rm -f "$err_file"
+          exit "$rc"
 

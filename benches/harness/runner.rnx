@@ -1,0 +1,2569 @@
+//! Unified multi-language benchmark suite runner.
+//!
+//! Runs every benchmark in benches/compute/* and benches/memory/*/ across all
+//! available toolchains (rnx, c, rust, go, node, java, dart). Each configuration
+//! gets one untimed warm-up and --runs timed executions. Configurations are
+//! interleaved by run index. Builds are cold: one untimed warm-up primes the
+//! OS page cache, then every timed build deletes its output artifact and uses
+//! a fresh compiler cache for rnx and Go. Timing uses harness/measure.sh
+//! (wait4 rusage). Output goes to benches/data/benchmarks.json.
+//!
+//! Run from the repository root:
+//!     rnx run benches/harness/runner.rnx -- [--benches fib,matmul] [--langs rnx,c]
+//!         [--runs 5] [--build-runs 3] [--out benches/data/benchmarks.json]
+//!         [--rnx PATH] [--cc clang] [--no-rebuild] [--dry-run]
+
+import fs, { Path, WriteMode, CopyMode, FileStat } from "@std/fs";
+import { Env } from "@std/env";
+import { OS } from "@std/os";
+import { Process, SpawnOptions, Stdio } from "@std/process";
+import { Clock } from "@std/time";
+import { Math } from "@std/math";
+import { Map } from "@std/collections";
+
+struct NumParse {
+    let ok: Bool;
+    let value: Float;
+}
+
+class SimpleRes {
+    let rc: Int;
+    let out: String;
+    let ms: Float;
+    init(rc: Int, out: String, ms: Float) {
+        this.rc = rc;
+        this.out = out;
+        this.ms = ms;
+    }
+}
+
+class TimedRes {
+    let rc: Int;
+    let out: String;
+    let wall: Float;
+    let user: Float;
+    let sys: Float;
+    let peakKb: Int;
+    init(rc: Int, out: String, wall: Float, user: Float, sys: Float, peakKb: Int) {
+        this.rc = rc;
+        this.out = out;
+        this.wall = wall;
+        this.user = user;
+        this.sys = sys;
+        this.peakKb = peakKb;
+    }
+}
+
+class BuildPlan {
+    let argv: Array<String>;
+    let artifact: Bool;
+    let hasCfg: Bool;
+    init(argv: Array<String>, artifact: Bool, hasCfg: Bool) {
+        this.argv = argv;
+        this.artifact = artifact;
+        this.hasCfg = hasCfg;
+    }
+}
+
+class CleanupRes {
+    let paths: Array<String>;
+    let env: Map<String, String>;
+    let hasEnv: Bool;
+    init(paths: Array<String>, env: Map<String, String>, hasEnv: Bool) {
+        this.paths = paths;
+        this.env = env;
+        this.hasEnv = hasEnv;
+    }
+}
+
+class BuildTimeRes {
+    let ok: Bool;
+    let ms: Float;
+    let err: String;
+    let lastOut: String;
+    init(ok: Bool, ms: Float, err: String, lastOut: String) {
+        this.ok = ok;
+        this.ms = ms;
+        this.err = err;
+        this.lastOut = lastOut;
+    }
+}
+
+class Cfg {
+    let lang: String;
+    let mode: String;
+    let tag: String;
+    let argv: Array<String>;
+    let src: String;
+    let workdir: String;
+    let buildMs: Float;
+    let artifact: Bool;
+    let bad: Bool;
+    let hasStartup: Bool;
+    let startupMs: Float;
+    let walls: Array<Float>;
+    let users: Array<Float>;
+    let syses: Array<Float>;
+    let peaks: Array<Int>;
+    init(lang: String, mode: String, tag: String, argv: Array<String>, src: String, workdir: String, buildMs: Float, artifact: Bool) {
+        this.lang = lang;
+        this.mode = mode;
+        this.tag = tag;
+        this.argv = argv;
+        this.src = src;
+        this.workdir = workdir;
+        this.buildMs = buildMs;
+        this.artifact = artifact;
+        this.bad = false;
+        this.hasStartup = false;
+        this.startupMs = 0.0;
+        this.walls = [];
+        this.users = [];
+        this.syses = [];
+        this.peaks = [];
+    }
+}
+
+class Row {
+    let lang: String;
+    let mode: String;
+    let label: String;
+    let runtimeMs: Float;
+    let hasStartup: Bool;
+    let startupMs: Float;
+    let correctedMs: Float;
+    let userMs: Float;
+    let sysMs: Float;
+    let minMs: Float;
+    let maxMs: Float;
+    let runs: Int;
+    let peakMb: Float;
+    let buildMs: Float;
+    let buildDesc: String;
+    let runDesc: String;
+    let artifact: Bool;
+    init(lang: String, mode: String, label: String, runtimeMs: Float, hasStartup: Bool, startupMs: Float, correctedMs: Float, userMs: Float, sysMs: Float, minMs: Float, maxMs: Float, runs: Int, peakMb: Float, buildMs: Float, buildDesc: String, runDesc: String, artifact: Bool) {
+        this.lang = lang;
+        this.mode = mode;
+        this.label = label;
+        this.runtimeMs = runtimeMs;
+        this.hasStartup = hasStartup;
+        this.startupMs = startupMs;
+        this.correctedMs = correctedMs;
+        this.userMs = userMs;
+        this.sysMs = sysMs;
+        this.minMs = minMs;
+        this.maxMs = maxMs;
+        this.runs = runs;
+        this.peakMb = peakMb;
+        this.buildMs = buildMs;
+        this.buildDesc = buildDesc;
+        this.runDesc = runDesc;
+        this.artifact = artifact;
+    }
+}
+
+class BenchOut {
+    let bid: String;
+    let name: String;
+    let category: String;
+    let desc: String;
+    let rows: Array<Row>;
+    init(bid: String, name: String, category: String, desc: String) {
+        this.bid = bid;
+        this.name = name;
+        this.category = category;
+        this.desc = desc;
+        this.rows = [];
+    }
+}
+
+class Toolchains {
+    let rnx: String;
+    let cc: String;
+    let tmp: String;
+    let okMap: Map<String, Bool>;
+    let msgMap: Map<String, String>;
+    init(rnx: String, cc: String, tmp: String) {
+        this.rnx = rnx;
+        this.cc = cc;
+        this.tmp = tmp;
+        this.okMap = new Map<String, Bool>();
+        this.msgMap = new Map<String, String>();
+    }
+}
+
+class Args {
+    let dryRun: Bool;
+    let benchesStr: String;
+    let langsStr: String;
+    let runs: Int;
+    let buildRuns: Int;
+    let out: String;
+    let rnx: String;
+    let cc: String;
+    let noRebuild: Bool;
+    init(dryRun: Bool, benchesStr: String, langsStr: String, runs: Int, buildRuns: Int, out: String, rnx: String, cc: String, noRebuild: Bool) {
+        this.dryRun = dryRun;
+        this.benchesStr = benchesStr;
+        this.langsStr = langsStr;
+        this.runs = runs;
+        this.buildRuns = buildRuns;
+        this.out = out;
+        this.rnx = rnx;
+        this.cc = cc;
+        this.noRebuild = noRebuild;
+    }
+}
+
+class StartupCache {
+    let langs: Array<String>;
+    let modes: Array<String>;
+    let vals: Array<Float>;
+    let has: Array<Bool>;
+    init() {
+        this.langs = [];
+        this.modes = [];
+        this.vals = [];
+        this.has = [];
+    }
+}
+
+class ResultVals {
+    let keys: Array<String>;
+    let vals: Array<Array<String>>;
+    init() {
+        this.keys = [];
+        this.vals = [];
+    }
+}
+
+fn outLine(s: String) {
+    println!(s);
+}
+
+fn isDigitCode(c: Int): Bool {
+    return c >= 48 && c <= 57;
+}
+
+fn isSpaceCode(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+fn sliceStr(value: String, startIn: Int, endIn: Int): String {
+    let start = startIn;
+    let end = endIn;
+    if start < 0 {
+        start = 0;
+    }
+    if end > value.length() {
+        end = value.length();
+    }
+    if end < start {
+        end = start;
+    }
+    return value.slice(start, end);
+}
+
+fn lastN(value: String, n: Int): String {
+    if value.length() <= n {
+        return value;
+    }
+    return value.slice(value.length() - n, value.length());
+}
+
+fn removeSuffix(s: String, suf: String): String {
+    if s.endsWith(suf) {
+        return s.slice(0, s.length() - suf.length());
+    }
+    return s;
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn indexOfStr(xs: Array<String>, needle: String): Int {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn joinComma(xs: Array<String>, sep: String): String {
+    return xs.join(sep);
+}
+
+fn sortStrs(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > key {
+            out[j + 1] = key;
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sortFloats(xs: Array<Float>): Array<Float> {
+    let out: Array<Float> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > key {
+            out[j + 1] = key;
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn medianOf(values: Array<Float>): Float {
+    if values.length() == 0 {
+        return 0.0;
+    }
+    let sorted = sortFloats(values);
+    let mid = sorted.length() / 2;
+    if sorted.length() % 2 == 1 {
+        return sorted[mid];
+    }
+    return (sorted[mid - 1] + sorted[mid]) / 2.0;
+}
+
+fn minOf(values: Array<Float>): Float {
+    let m = values[0];
+    let i = 1;
+    while i < values.length() {
+        if values[i] < m {
+            m = values[i];
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn maxOf(values: Array<Float>): Float {
+    let m = values[0];
+    let i = 1;
+    while i < values.length() {
+        if values[i] > m {
+            m = values[i];
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn padLeftZeros(s: String, width: Int): String {
+    let out = s;
+    while out.length() < width {
+        out = "0" + out;
+    }
+    return out;
+}
+
+fn formatFixed(v: Float, decimals: Int): String {
+    if v != v {
+        return "nan";
+    }
+    if (v - v) != 0.0 {
+        if v > 0.0 {
+            return "inf";
+        }
+        return "-inf";
+    }
+    let sign = "";
+    let a = v;
+    if v < 0.0 {
+        sign = "-";
+        a = Math.abs(v);
+    }
+    let factorInt = 1;
+    let i = 0;
+    while i < decimals {
+        factorInt = factorInt * 10;
+        i = i + 1;
+    }
+    let units = Int(Math.floor(a * Float(factorInt) + 0.5));
+    let intPart = units / factorInt;
+    if decimals == 0 {
+        return sign + "" + intPart;
+    }
+    let fracPart = units % factorInt;
+    let frac = padLeftZeros("" + fracPart, decimals);
+    return sign + "" + intPart + "." + frac;
+}
+
+fn round1(v: Float): Float {
+    if v != v {
+        return v;
+    }
+    let neg = v < 0.0;
+    let a = Math.abs(v);
+    let scaled = a * 10.0;
+    let fl = Math.floor(scaled);
+    let frac = scaled - fl;
+    let up = false;
+    if frac > 0.5 {
+        up = true;
+    } else if frac == 0.5 {
+        if Int(fl) % 2 == 1 {
+            up = true;
+        }
+    }
+    let units = fl;
+    let finalUnits = units;
+    if up {
+        finalUnits = fl + 1.0;
+    }
+    let r = finalUnits / 10.0;
+    if neg {
+        return 0.0 - r;
+    }
+    return r;
+}
+
+fn isFinite(v: Float): Bool {
+    return (v - v) == 0.0;
+}
+
+fn floatRepr(v: Float): String {
+    if v != v {
+        return "nan";
+    }
+    if !isFinite(v) {
+        if v > 0.0 {
+            return "inf";
+        }
+        return "-inf";
+    }
+    return formatFixed(v, 1);
+}
+
+fn hex4(c: Int): String {
+    let digits = "0123456789abcdef";
+    let out = digits.slice((c >> 12) & 15, ((c >> 12) & 15) + 1);
+    let out2 = out + digits.slice((c >> 8) & 15, ((c >> 8) & 15) + 1);
+    let out3 = out2 + digits.slice((c >> 4) & 15, ((c >> 4) & 15) + 1);
+    return out3 + digits.slice(c & 15, (c & 15) + 1);
+}
+
+fn jsonQuote(s: String): String {
+    let out = "\"";
+    let chars = s.split("");
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        if ch.length() == 0 {
+            i = i + 1;
+            continue;
+        }
+        let c = ch.charCodeAt(0);
+        if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\\" {
+            out = out + "\\\\";
+        } else if c == 8 {
+            out = out + "\\b";
+        } else if c == 12 {
+            out = out + "\\f";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c < 32 || c == 127 {
+            out = out + "\\u" + hex4(c);
+        } else if c < 128 {
+            out = out + ch;
+        } else if c <= 65535 {
+            out = out + "\\u" + hex4(c);
+        } else {
+            let v = c - 65536;
+            let hi = 55296 + (v / 1024);
+            let lo = 56320 + (v % 1024);
+            out = out + "\\u" + hex4(hi) + "\\u" + hex4(lo);
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+fn parseNumberLoose(s: String): NumParse {
+    if s.length() == 0 {
+        return NumParse(false, 0.0);
+    }
+    let chars = s.split("");
+    let i = 0;
+    let neg = false;
+    if chars[0].charCodeAt(0) == 45 {
+        neg = true;
+        i = 1;
+    } else if chars[0].charCodeAt(0) == 43 {
+        i = 1;
+    }
+    let value = 0.0;
+    let digits = 0;
+    let fracDigits = 0;
+    while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+        value = value * 10.0 + Float(chars[i].charCodeAt(0) - 48);
+        i = i + 1;
+        digits = digits + 1;
+    }
+    if i < chars.length() && chars[i].charCodeAt(0) == 46 {
+        i = i + 1;
+        while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+            value = value * 10.0 + Float(chars[i].charCodeAt(0) - 48);
+            i = i + 1;
+            digits = digits + 1;
+            fracDigits = fracDigits + 1;
+        }
+    }
+    let divisor = 1.0;
+    let di = 0;
+    while di < fracDigits {
+        divisor = divisor * 10.0;
+        di = di + 1;
+    }
+    value = value / divisor;
+    if digits == 0 {
+        return NumParse(false, 0.0);
+    }
+    let expNeg = false;
+    let expVal = 0;
+    if i < chars.length() && (chars[i].charCodeAt(0) == 101 || chars[i].charCodeAt(0) == 69) {
+        i = i + 1;
+        if i < chars.length() && chars[i].charCodeAt(0) == 45 {
+            expNeg = true;
+            i = i + 1;
+        } else if i < chars.length() && chars[i].charCodeAt(0) == 43 {
+            i = i + 1;
+        }
+        let expDigits = 0;
+        while i < chars.length() && isDigitCode(chars[i].charCodeAt(0)) {
+            expVal = expVal * 10 + (chars[i].charCodeAt(0) - 48);
+            i = i + 1;
+            expDigits = expDigits + 1;
+        }
+        if expDigits == 0 {
+            return NumParse(false, 0.0);
+        }
+    }
+    if i != chars.length() {
+        return NumParse(false, 0.0);
+    }
+    let k = 0;
+    while k < expVal {
+        if expNeg {
+            value = value / 10.0;
+        } else {
+            value = value * 10.0;
+        }
+        k = k + 1;
+    }
+    if neg {
+        value = 0.0 - value;
+    }
+    return NumParse(true, value);
+}
+
+fn parseIntStrict(s: String): NumParse {
+    if s.length() == 0 {
+        return NumParse(false, 0.0);
+    }
+    let chars = s.split("");
+    let i = 0;
+    let neg = false;
+    if chars[0].charCodeAt(0) == 45 {
+        neg = true;
+        i = 1;
+    } else if chars[0].charCodeAt(0) == 43 {
+        i = 1;
+    }
+    if i >= chars.length() {
+        return NumParse(false, 0.0);
+    }
+    let value = 0;
+    let seenDigit = false;
+    let prevUnderscore = true;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if c == 95 {
+            if prevUnderscore {
+                return NumParse(false, 0.0);
+            }
+            prevUnderscore = true;
+        } else if isDigitCode(c) {
+            value = value * 10 + (c - 48);
+            seenDigit = true;
+            prevUnderscore = false;
+        } else {
+            return NumParse(false, 0.0);
+        }
+        i = i + 1;
+    }
+    if !seenDigit || prevUnderscore {
+        return NumParse(false, 0.0);
+    }
+    if neg {
+        value = 0 - value;
+    }
+    return NumParse(true, Float(value));
+}
+
+fn normalizePath(p: String): String {
+    let abs = Path.isAbs(p);
+    let parts = p.split("/");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < parts.length() {
+        let seg = parts[i];
+        if seg == ".." {
+            if out.length() > 0 && out[out.length() - 1] != ".." {
+                out.pop();
+            } else if !abs {
+                out.push(seg);
+            }
+        } else if seg != "" && seg != "." {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = out.join("/");
+    if abs {
+        if joined.length() == 0 {
+            return "/";
+        }
+        return "/" + joined;
+    }
+    if joined.length() == 0 {
+        return ".";
+    }
+    return joined;
+}
+
+fn absolutePath(p: String, cwd: String): String {
+    if Path.isAbs(p) {
+        return normalizePath(p);
+    }
+    return normalizePath(cwd + "/" + p);
+}
+
+fn repoRoot(): String {
+    let argv = Env.args();
+    if argv.length() == 0 || argv[0].length() == 0 {
+        return normalizePath(Env.cwd());
+    }
+    let scriptAbs = absolutePath(argv[0], Env.cwd());
+    let harnessDir = Path.dir(scriptAbs);
+    let benchesDir = Path.dir(harnessDir);
+    return Path.dir(benchesDir);
+}
+
+fn progName(): String {
+    let argv = Env.args();
+    if argv.length() == 0 || argv[0].length() == 0 {
+        return "runner.rnx";
+    }
+    let base = Path.base(argv[0]);
+    if base.length() == 0 {
+        return "runner.rnx";
+    }
+    return base;
+}
+
+fn isExecutableFile(p: String): Bool {
+    let st = fs.stat(p);
+    if st.isOk() {
+        let info: FileStat = st.unwrapOr(new FileStat(0, false, false, false, 0, 0));
+        if (info.isFile || info.isLink) && (info.mode & 73) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn which(prog: String): Bool {
+    if prog.contains("/") {
+        return isExecutableFile(prog);
+    }
+    let pathEnv = Env.get("PATH");
+    if pathEnv.length() == 0 {
+        return false;
+    }
+    let dirs = pathEnv.split(":");
+    let i = 0;
+    while i < dirs.length() {
+        let dir = dirs[i] == "" ? "." : dirs[i];
+        let candidate = dir + "/" + prog;
+        if isExecutableFile(candidate) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn makeTempDir(prefix: String): String {
+    let stamp = "" + Process.pid() + "-" + Clock.mono().nanos;
+    let base = Path.join(OS.tmpdir(), prefix + stamp);
+    let path = base;
+    let n = 0;
+    while fs.exists(path) {
+        n = n + 1;
+        path = base + "-" + n;
+    }
+    if fs.mkdirAll(path).isOk() {
+        return path;
+    }
+    return "";
+}
+
+fn removePathBestEffort(path: String) {
+    if path.length() == 0 {
+        return;
+    }
+    let st = fs.stat(path);
+    if st.isOk() {
+        let info: FileStat = st.unwrapOr(new FileStat(0, false, false, false, 0, 0));
+        if info.isDir && !info.isLink {
+            let ignored = fs.removeAll(path).isOk();
+            if ignored && path.length() == -1 {
+                outLine("unreachable");
+            }
+            return;
+        }
+    }
+    let ignored2 = fs.remove(path).isOk();
+    if ignored2 && path.length() == -1 {
+        outLine("unreachable");
+    }
+}
+
+fn runSimpleEnv(argv: Array<String>, cwd: String, env: Map<String, String>): SimpleRes {
+    if argv.length() == 0 || !which(argv[0]) {
+        return new SimpleRes(127, "", 0.0);
+    }
+    let args: Array<String> = [];
+    let i = 1;
+    while i < argv.length() {
+        args.push(argv[i]);
+        i = i + 1;
+    }
+    let started = Clock.mono().nanos;
+    let opts = new SpawnOptions(cwd, env, Stdio.Piped, Stdio.Piped, Stdio.Piped);
+    let outp = Process.run(argv[0], args, opts);
+    let ms = Float(Clock.mono().nanos - started) / 1000000.0;
+    return new SimpleRes(outp.exitCode, outp.stdoutText() + outp.stderrText(), ms);
+}
+
+fn runSimple(argv: Array<String>, cwd: String): SimpleRes {
+    return runSimpleEnv(argv, cwd, Process.allEnv());
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let chars = s.split("");
+    let cur = "";
+    let i = 0;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if isSpaceCode(c) {
+            if cur.length() > 0 {
+                out.push(cur);
+                cur = "";
+            }
+        } else {
+            cur = cur + chars[i];
+        }
+        i = i + 1;
+    }
+    if cur.length() > 0 {
+        out.push(cur);
+    }
+    return out;
+}
+
+fn firstLineOf(s: String): String {
+    let t = s.trim();
+    if t.length() == 0 {
+        return "";
+    }
+    let parts = t.split("\n");
+    if parts.length() == 0 {
+        return "";
+    }
+    return parts[0].trim();
+}
+
+fn extractJsonNumber(line: String, key: String): NumParse {
+    let pat = "\"" + key + "\"";
+    let at = line.indexOf(pat);
+    if at == -1 {
+        return NumParse(false, 0.0);
+    }
+    let i = at + pat.length();
+    while i < line.length() && (line.charCodeAt(i) == 32 || line.charCodeAt(i) == 9 || line.charCodeAt(i) == 58) {
+        i = i + 1;
+    }
+    let start = i;
+    while i < line.length() {
+        let c = line.charCodeAt(i);
+        if isDigitCode(c) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if i <= start {
+        return NumParse(false, 0.0);
+    }
+    return parseNumberLoose(line.slice(start, i));
+}
+
+fn runTimed(harnessDir: String, argv: Array<String>, cwd: String): TimedRes {
+    let measureSh = Path.join(harnessDir, "measure.sh");
+    if !isExecutableFile(measureSh) {
+        return new TimedRes(127, "", 0.0, 0.0, 0.0, 0);
+    }
+    let stamp = "" + Process.pid() + "-" + Clock.mono().nanos;
+    let tmppath = Path.join(OS.tmpdir(), "bench-out-" + stamp);
+    let n = 0;
+    while fs.exists(tmppath) {
+        n = n + 1;
+        tmppath = Path.join(OS.tmpdir(), "bench-out-" + stamp + "-" + n);
+    }
+    let made = fs.writeText(tmppath, "", WriteMode.Overwrite).isOk();
+    if !made && tmppath.length() == -1 {
+        outLine("unreachable");
+    }
+    let spawnArgs: Array<String> = [tmppath];
+    let i = 0;
+    while i < argv.length() {
+        spawnArgs.push(argv[i]);
+        i = i + 1;
+    }
+    let opts = new SpawnOptions(cwd, Process.allEnv(), Stdio.Piped, Stdio.Piped, Stdio.Null);
+    let proc = Process.run(measureSh, spawnArgs, opts);
+    let stdoutText = proc.stdoutText();
+    let rc = 127;
+    let wallMs = 0.0;
+    let userMs = 0.0;
+    let sysMs = 0.0;
+    let peak = 0;
+    let parsedOk = false;
+    let trimmed = stdoutText.trim();
+    if trimmed.length() > 0 {
+        let lines = trimmed.split("\n");
+        let last = lines[lines.length() - 1].trim();
+        let eElapsed = extractJsonNumber(last, "elapsed_ns");
+        let eExit = extractJsonNumber(last, "exit_code");
+        let eUser = extractJsonNumber(last, "user_time_ns");
+        let eSys = extractJsonNumber(last, "sys_time_ns");
+        let ePeak = extractJsonNumber(last, "max_rss_bytes");
+        if eElapsed.ok && eExit.ok && eUser.ok && eSys.ok && ePeak.ok {
+            parsedOk = true;
+            rc = Int(eExit.value);
+            wallMs = eElapsed.value / 1000000.0;
+            userMs = eUser.value / 1000000.0;
+            sysMs = eSys.value / 1000000.0;
+            peak = Int(ePeak.value) / 1024;
+        }
+    }
+    if !parsedOk {
+        let tokens = splitWhitespace(stdoutText);
+        let j = 0;
+        while j < tokens.length() {
+            let token = tokens[j];
+            if token.startsWith("RC=") {
+                let p = parseNumberLoose(token.slice(3, token.length()));
+                if p.ok {
+                    rc = Int(p.value);
+                }
+            } else if token.startsWith("WALL_MS=") {
+                let p2 = parseNumberLoose(token.slice(8, token.length()));
+                if p2.ok {
+                    wallMs = p2.value;
+                }
+            } else if token.startsWith("PEAK_KB=") {
+                let p3 = parseNumberLoose(token.slice(8, token.length()));
+                if p3.ok {
+                    peak = Int(p3.value);
+                }
+            }
+            j = j + 1;
+        }
+    }
+    let fileRes = fs.readText(tmppath);
+    let outText = fileRes.unwrapOr("");
+    let removed = fs.remove(tmppath).isOk();
+    if removed && tmppath.length() == -1 {
+        outLine("unreachable");
+    }
+    return new TimedRes(rc, outText, wallMs, userMs, sysMs, peak);
+}
+
+fn allLangs(): Array<String> {
+    return ["rnx", "c", "rust", "go", "node", "java", "dart"];
+}
+
+fn modesFor(lang: String): Array<String> {
+    if lang == "rnx" {
+        return ["dev", "rel"];
+    }
+    if lang == "c" {
+        return ["dev", "rel"];
+    }
+    if lang == "rust" {
+        return ["dev", "rel"];
+    }
+    if lang == "dart" {
+        return ["dev", "rel"];
+    }
+    if lang == "go" {
+        return ["rel"];
+    }
+    if lang == "node" {
+        return ["rel"];
+    }
+    if lang == "java" {
+        return ["rel"];
+    }
+    return [];
+}
+
+fn benchIds(): Array<String> {
+    return ["fib", "mandelbrot", "nbody", "spectral", "matmul", "binary_trees", "json_stress"];
+}
+
+fn benchDirOf(bid: String): String {
+    if bid == "fib" {
+        return "compute/fib";
+    }
+    if bid == "mandelbrot" {
+        return "compute/mandelbrot";
+    }
+    if bid == "nbody" {
+        return "compute/nbody";
+    }
+    if bid == "spectral" {
+        return "compute/spectral";
+    }
+    if bid == "matmul" {
+        return "compute/matmul";
+    }
+    if bid == "binary_trees" {
+        return "memory/binary_trees";
+    }
+    if bid == "json_stress" {
+        return "memory/json_stress";
+    }
+    return "";
+}
+
+fn benchName(bid: String): String {
+    if bid == "fib" {
+        return "fib(35)";
+    }
+    if bid == "mandelbrot" {
+        return "mandelbrot 400x400";
+    }
+    if bid == "nbody" {
+        return "nbody 100k steps";
+    }
+    if bid == "spectral" {
+        return "spectral N=300";
+    }
+    if bid == "matmul" {
+        return "matmul 256x256";
+    }
+    if bid == "binary_trees" {
+        return "binary trees depth 16";
+    }
+    if bid == "json_stress" {
+        return "json stress 20k objects";
+    }
+    return bid;
+}
+
+fn benchCategory(bid: String): String {
+    if bid == "binary_trees" {
+        return "memory";
+    }
+    if bid == "json_stress" {
+        return "memory";
+    }
+    return "compute";
+}
+
+fn benchDesc(bid: String): String {
+    if bid == "fib" {
+        return "Naive double recursion, call overhead";
+    }
+    if bid == "mandelbrot" {
+        return "Double float loops, branches, 1000 escape iterations";
+    }
+    if bid == "nbody" {
+        return "sqrt-heavy float arrays, 5 bodies in Benchmarks-Game units";
+    }
+    if bid == "spectral" {
+        return "Array traversals and division, 10 power iterations on AtA";
+    }
+    if bid == "matmul" {
+        return "Integer arrays, nested loops, bounds checks";
+    }
+    if bid == "binary_trees" {
+        return "Recursive tree allocation and destruction, struct-of-arrays";
+    }
+    if bid == "json_stress" {
+        return "Payload parsing and dynamic map insertion, 5 parse+serialize rounds";
+    }
+    return "";
+}
+
+fn benchFloat(bid: String): Bool {
+    return bid == "nbody" || bid == "spectral";
+}
+
+fn benchCflags(bid: String): Array<String> {
+    if bid == "mandelbrot" {
+        return ["-ffp-contract=off"];
+    }
+    if bid == "nbody" {
+        return ["-ffp-contract=off"];
+    }
+    if bid == "spectral" {
+        return ["-ffp-contract=off"];
+    }
+    return [];
+}
+
+fn javaName(bid: String): String {
+    if bid == "fib" {
+        return "Fib.java";
+    }
+    if bid == "mandelbrot" {
+        return "Mandelbrot.java";
+    }
+    if bid == "nbody" {
+        return "Nbody.java";
+    }
+    if bid == "spectral" {
+        return "Spectral.java";
+    }
+    if bid == "matmul" {
+        return "Matmul.java";
+    }
+    if bid == "binary_trees" {
+        return "BinaryTrees.java";
+    }
+    if bid == "json_stress" {
+        return "JsonStress.java";
+    }
+    return bid + ".java";
+}
+
+fn srcFileName(bid: String, lang: String): String {
+    if lang == "rnx" {
+        return "main.rnx";
+    }
+    if lang == "c" {
+        return bid + ".c";
+    }
+    if lang == "rust" {
+        return bid + ".rs";
+    }
+    if lang == "go" {
+        return bid + ".go";
+    }
+    if lang == "node" {
+        return bid + ".js";
+    }
+    if lang == "java" {
+        return javaName(bid);
+    }
+    if lang == "dart" {
+        return bid + ".dart";
+    }
+    return "";
+}
+
+fn hasExpected(bid: String, key: String): Bool {
+    if key == "checksum" {
+        return containsStr(benchIds(), bid);
+    }
+    if bid == "json_stress" && (key == "doclen" || key == "out") {
+        return true;
+    }
+    return false;
+}
+
+fn expectedKeys(bid: String): Array<String> {
+    if bid == "json_stress" {
+        return ["doclen", "checksum", "out"];
+    }
+    if containsStr(benchIds(), bid) {
+        return ["checksum"];
+    }
+    return [];
+}
+
+fn expectedValue(bid: String, key: String, expectedOut: String): String {
+    if bid == "fib" && key == "checksum" {
+        return "9227465";
+    }
+    if bid == "mandelbrot" && key == "checksum" {
+        return "27482318";
+    }
+    if bid == "nbody" && key == "checksum" {
+        return "-0.16907985946428";
+    }
+    if bid == "spectral" && key == "checksum" {
+        return "1.274223985629771";
+    }
+    if bid == "matmul" && key == "checksum" {
+        return "15854469120";
+    }
+    if bid == "binary_trees" && key == "checksum" {
+        return "642";
+    }
+    if bid == "json_stress" && key == "doclen" {
+        return "1360001";
+    }
+    if bid == "json_stress" && key == "checksum" {
+        return "491500700";
+    }
+    if bid == "json_stress" && key == "out" {
+        return expectedOut;
+    }
+    return "";
+}
+
+fn buildExpectedOut(): String {
+    let obj = "\{\"id\":7,\"name\":\"name-7\",\"ok\":true,\"score\":1.5,\"tags\":[\"a\",\"b\",\"c\"]}";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 20000 {
+        parts.push(obj);
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+fn buildDesc(lang: String, mode: String): String {
+    let tag = lang + " " + mode;
+    if tag == "rnx dev" {
+        return "rnx build --debug (LLVM AOT: unoptimized object, debug info, dynamic runtime)";
+    }
+    if tag == "rnx rel" {
+        return "rnx build (LLVM AOT: program default<O3> host-cpu, static runtime archive)";
+    }
+    if tag == "c dev" {
+        return "clang -O0";
+    }
+    if tag == "c rel" {
+        return "clang -O3 -march=native";
+    }
+    if tag == "rust dev" {
+        return "rustc (unoptimized, no LTO)";
+    }
+    if tag == "rust rel" {
+        return "rustc -C opt-level=3 -C codegen-units=1";
+    }
+    if tag == "go rel" {
+        return "go build (only mode: Go always compiles optimized, no dev build exists)";
+    }
+    if tag == "node rel" {
+        return "node --check (interpreted, V8 JIT: no compile step exists)";
+    }
+    if tag == "java rel" {
+        return "javac (only mode: javac has no -O; HotSpot tiers its own JIT)";
+    }
+    if tag == "dart dev" {
+        return "dart compile kernel (portable Kernel AST; VM JIT paid in the run)";
+    }
+    if tag == "dart rel" {
+        return "dart compile exe (AOT native)";
+    }
+    return "";
+}
+
+fn runDesc(lang: String, mode: String): String {
+    let tag = lang + " " + mode;
+    if tag == "node rel" {
+        return "node <file>";
+    }
+    if tag == "dart dev" {
+        return "dart run <kernel module>";
+    }
+    if tag == "java rel" {
+        return "java -cp <classes> <Class>";
+    }
+    return "linked artifact from the build step";
+}
+
+fn noopFileName(lang: String): String {
+    if lang == "rnx" {
+        return "noop.rnx";
+    }
+    if lang == "c" {
+        return "noop.c";
+    }
+    if lang == "rust" {
+        return "noop.rs";
+    }
+    if lang == "go" {
+        return "noop.go";
+    }
+    if lang == "node" {
+        return "noop.js";
+    }
+    if lang == "java" {
+        return "Noop.java";
+    }
+    if lang == "dart" {
+        return "noop.dart";
+    }
+    return "";
+}
+
+fn noopContent(lang: String): String {
+    if lang == "rnx" {
+        return "fn Main(): Int \{ return 0; }\n";
+    }
+    if lang == "c" {
+        return "int main(void) \{ return 0; }\n";
+    }
+    if lang == "rust" {
+        return "fn main() \{}\n";
+    }
+    if lang == "go" {
+        return "package main\n\nfunc main() \{}\n";
+    }
+    if lang == "node" {
+        return "\n";
+    }
+    if lang == "java" {
+        return "public class Noop \{ public static void main(String[] args) \{} }\n";
+    }
+    if lang == "dart" {
+        return "void main() \{}\n";
+    }
+    return "";
+}
+
+fn parseResults(stdout: String): ResultVals {
+    let vals = new ResultVals();
+    let lines = stdout.split("\n");
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li].trim();
+        li = li + 1;
+        if !line.startsWith("RESULT") {
+            continue;
+        }
+        let chars = line.split("");
+        let idx = 0;
+        let parts: Array<String> = [];
+        let partCount = 0;
+        while partCount < 2 {
+            while idx < chars.length() && isSpaceCode(chars[idx].charCodeAt(0)) {
+                idx = idx + 1;
+            }
+            if idx >= chars.length() {
+                break;
+            }
+            let startTok = idx;
+            while idx < chars.length() && !isSpaceCode(chars[idx].charCodeAt(0)) {
+                idx = idx + 1;
+            }
+            parts.push(line.slice(startTok, idx));
+            partCount = partCount + 1;
+        }
+        if parts.length() < 2 {
+            continue;
+        }
+        while idx < chars.length() && isSpaceCode(chars[idx].charCodeAt(0)) {
+            idx = idx + 1;
+        }
+        if idx >= chars.length() {
+            continue;
+        }
+        let value = line.slice(idx, line.length());
+        let key = parts[1];
+        let at = indexOfStr(vals.keys, key);
+        if at == -1 {
+            vals.keys.push(key);
+            let arr: Array<String> = [value];
+            vals.vals.push(arr);
+        } else {
+            vals.vals[at].push(value);
+        }
+    }
+    return vals;
+}
+
+fn checkAgrees(ref: String, got: String, isFloat: Bool): Bool {
+    if !isFloat {
+        return ref == got;
+    }
+    let pa = parseNumberLoose(ref);
+    let pb = parseNumberLoose(got);
+    if !pa.ok || !pb.ok {
+        return ref == got;
+    }
+    let a = pa.value;
+    let b = pb.value;
+    if a == b {
+        return true;
+    }
+    let diff = Math.abs(a - b);
+    if diff <= 0.000000000001 {
+        return true;
+    }
+    let m = Math.max(Math.abs(a), Math.abs(b));
+    return diff <= 0.000000000001 * m;
+}
+
+fn pythonListRepr(xs: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        let esc = xs[i].replaceAll("\\", "\\\\");
+        esc = esc.replaceAll("'", "\\'");
+        parts.push("'" + esc + "'");
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn validateResults(bid: String, isFloatBench: Bool, vals: ResultVals, refs: Map<String, String>, expectedOut: String): Array<String> {
+    let errors: Array<String> = [];
+    let required: Array<String> = [];
+    let expKeys = expectedKeys(bid);
+    let ei = 0;
+    while ei < expKeys.length() {
+        if !containsStr(required, expKeys[ei]) {
+            required.push(expKeys[ei]);
+        }
+        ei = ei + 1;
+    }
+    if bid == "json_stress" {
+        let extra: Array<String> = ["checksum", "doclen", "out"];
+        let xi = 0;
+        while xi < extra.length() {
+            if !containsStr(required, extra[xi]) {
+                required.push(extra[xi]);
+            }
+            xi = xi + 1;
+        }
+    }
+    if !containsStr(required, "checksum") {
+        required.push("checksum");
+    }
+    let sortedRequired = sortStrs(required);
+    let ri = 0;
+    while ri < sortedRequired.length() {
+        let key = sortedRequired[ri];
+        let at = indexOfStr(vals.keys, key);
+        if at == -1 || vals.vals[at].length() == 0 {
+            errors.push("missing RESULT " + key);
+        }
+        ri = ri + 1;
+    }
+    let vi = 0;
+    while vi < vals.keys.length() {
+        let key = vals.keys[vi];
+        let got = vals.vals[vi];
+        let isFloat = key == "checksum" && isFloatBench;
+        if hasExpected(bid, key) {
+            let exp = expectedValue(bid, key, expectedOut);
+            let allOk = true;
+            let gi = 0;
+            while gi < got.length() {
+                if !checkAgrees(exp, got[gi], isFloat) {
+                    allOk = false;
+                }
+                gi = gi + 1;
+            }
+            if !allOk {
+                errors.push(key + " " + pythonListRepr(got) + " != expected " + exp);
+                vi = vi + 1;
+                continue;
+            }
+        }
+        if !refs.has(key) {
+            refs.set(key, got[0]);
+        } else {
+            let ref = refs.get(key) ?? "";
+            let allOk2 = true;
+            let gj = 0;
+            while gj < got.length() {
+                if !checkAgrees(ref, got[gj], isFloat) {
+                    allOk2 = false;
+                }
+                gj = gj + 1;
+            }
+            if !allOk2 {
+                errors.push(key + " " + pythonListRepr(got) + " != ref " + ref);
+            }
+        }
+        vi = vi + 1;
+    }
+    return errors;
+}
+
+fn artifactPath(workdir: String, lang: String, mode: String): String {
+    let name = "bench_" + lang + "_" + mode;
+    if lang == "dart" && mode == "dev" {
+        name = name + ".dill";
+    }
+    return Path.join(workdir, name);
+}
+
+fn buildArgv(tc: Toolchains, lang: String, mode: String, benchId: String, srcPath: String, workdir: String): BuildPlan {
+    if lang == "node" {
+        return new BuildPlan(["node", "--check", srcPath], false, true);
+    }
+    if lang == "rnx" {
+        let argv: Array<String> = [tc.rnx, "build"];
+        if mode != "rel" {
+            argv.push("--debug");
+        }
+        argv.push(srcPath);
+        return new BuildPlan(argv, true, true);
+    }
+    if lang == "c" {
+        let argv: Array<String> = [tc.cc];
+        if mode == "rel" {
+            argv.push("-O3");
+            argv.push("-march=native");
+        } else {
+            argv.push("-O0");
+        }
+        let cflags = benchCflags(benchId);
+        let ci = 0;
+        while ci < cflags.length() {
+            argv.push(cflags[ci]);
+            ci = ci + 1;
+        }
+        argv.push(srcPath);
+        argv.push("-o");
+        argv.push(artifactPath(workdir, lang, mode));
+        argv.push("-lm");
+        return new BuildPlan(argv, true, true);
+    }
+    if lang == "rust" {
+        let argv: Array<String> = ["rustc", "--edition", "2021"];
+        if mode == "rel" {
+            argv.push("-C");
+            argv.push("opt-level=3");
+            argv.push("-C");
+            argv.push("codegen-units=1");
+        }
+        argv.push(srcPath);
+        argv.push("-o");
+        argv.push(artifactPath(workdir, lang, mode));
+        return new BuildPlan(argv, true, true);
+    }
+    if lang == "go" {
+        return new BuildPlan(["go", "build", "-o", artifactPath(workdir, lang, mode), srcPath], true, true);
+    }
+    if lang == "java" {
+        if which("javac") {
+            return new BuildPlan(["javac", "-d", workdir, srcPath], true, true);
+        }
+        return new BuildPlan([], false, false);
+    }
+    if lang == "dart" {
+        let sub = mode == "rel" ? "exe" : "kernel";
+        return new BuildPlan(["dart", "compile", sub, srcPath, "-o", artifactPath(workdir, lang, mode)], true, true);
+    }
+    return new BuildPlan([], false, false);
+}
+
+fn runArgv(lang: String, mode: String, srcPath: String, workdir: String): Array<String> {
+    if lang == "dart" && mode == "dev" {
+        return ["dart", "run", artifactPath(workdir, lang, mode)];
+    }
+    if lang == "node" {
+        return ["node", srcPath];
+    }
+    if lang == "java" {
+        let base = Path.base(srcPath);
+        let ext = Path.ext(base);
+        let cls = base.slice(0, base.length() - ext.length());
+        if which("javac") {
+            return ["java", "-cp", workdir, cls];
+        }
+        return ["java", srcPath];
+    }
+    return [artifactPath(workdir, lang, mode)];
+}
+
+fn scanArtifactLine(out: String): String {
+    let real = "";
+    let lines = out.split("\n");
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i].trim();
+        if line.startsWith("artifact: ") {
+            real = removeSuffix(line.slice(10, line.length()).trim(), " (fresh)").trim();
+        }
+        i = i + 1;
+    }
+    return real;
+}
+
+fn startupBaseline(tc: Toolchains, repo: String, harnessDir: String, lang: String, mode: String, runs: Int, cache: StartupCache): SimpleRes {
+    let ci = 0;
+    while ci < cache.langs.length() {
+        if cache.langs[ci] == lang && cache.modes[ci] == mode {
+            return new SimpleRes(cache.has[ci] ? 1 : 0, "", cache.vals[ci]);
+        }
+        ci = ci + 1;
+    }
+    let hasResult = false;
+    let result = 0.0;
+    let filename = noopFileName(lang);
+    let content = noopContent(lang);
+    let workdir = Path.join(Path.join(Path.join(tc.tmp, "startup"), lang), mode);
+    let ignoredMk = fs.mkdirAll(workdir).isOk();
+    if ignoredMk && workdir.length() == -1 {
+        outLine("unreachable");
+    }
+    let src = Path.join(workdir, filename);
+    let ignoredWr = fs.writeText(src, content, WriteMode.Overwrite).isOk();
+    if ignoredWr && src.length() == -1 {
+        outLine("unreachable");
+    }
+    let argv: Array<String> = [];
+    let hasArgv = false;
+    if lang == "node" {
+        argv = ["node", src];
+        hasArgv = true;
+    } else {
+        let plan = buildArgv(tc, lang, mode, "", src, workdir);
+        if plan.hasCfg {
+            let built = runSimple(plan.argv, repo);
+            if built.rc == 0 {
+                if lang == "rnx" {
+                    let real = scanArtifactLine(built.out);
+                    if real.length() > 0 && fs.isFile(real) {
+                        let copied = fs.copy(real, artifactPath(workdir, lang, mode), CopyMode.Overwrite).isOk();
+                        if copied && real.length() == -1 {
+                            outLine("unreachable");
+                        }
+                        argv = runArgv(lang, mode, src, workdir);
+                        hasArgv = true;
+                    }
+                } else {
+                    argv = runArgv(lang, mode, src, workdir);
+                    hasArgv = true;
+                }
+            }
+        }
+    }
+    if hasArgv {
+        let walls: Array<Float> = [];
+        let ok = true;
+        let i = 0;
+        while i < runs + 1 {
+            let timed = runTimed(harnessDir, argv, repo);
+            if timed.rc != 0 {
+                ok = false;
+                break;
+            }
+            if i > 0 {
+                walls.push(timed.wall);
+            }
+            i = i + 1;
+        }
+        if ok && walls.length() > 0 {
+            hasResult = true;
+            result = medianOf(walls);
+        }
+    }
+    cache.langs.push(lang);
+    cache.modes.push(mode);
+    cache.vals.push(result);
+    cache.has.push(hasResult);
+    let tag = lang + " " + mode;
+    if !hasResult {
+        outLine("  startup baseline " + tag + ": unavailable (corrected column falls back to raw)");
+    } else {
+        outLine("  startup baseline " + tag + ": " + formatFixed(result, 1) + " ms (no-op, median of " + runs + ")");
+    }
+    return new SimpleRes(hasResult ? 1 : 0, "", result);
+}
+
+fn artifactReady(lang: String, mode: String, src: String, workdir: String): Bool {
+    if lang == "node" {
+        return true;
+    }
+    if lang == "java" && !which("javac") {
+        return true;
+    }
+    if lang == "java" {
+        let base = Path.base(src);
+        let ext = Path.ext(base);
+        let cls = base.slice(0, base.length() - ext.length()) + ".class";
+        return fs.isFile(Path.join(workdir, cls));
+    }
+    return fs.isFile(artifactPath(workdir, lang, mode));
+}
+
+fn buildCleanup(lang: String, mode: String, src: String, workdir: String, cacheIndex: Int): CleanupRes {
+    let paths: Array<String> = [];
+    if lang == "rnx" {
+        paths.push(Path.join(Path.dir(src), ".rnx-cache"));
+    }
+    if lang == "java" && which("javac") {
+        let gl = fs.glob(Path.join(workdir, "*.class"));
+        if gl.isOk() {
+            let found = gl.unwrapOr([]);
+            let gi = 0;
+            while gi < found.length() {
+                paths.push(found[gi]);
+                gi = gi + 1;
+            }
+        }
+    }
+    if lang != "node" {
+        paths.push(artifactPath(workdir, lang, mode));
+    }
+    let env = new Map<String, String>();
+    let hasEnv = false;
+    if lang == "go" {
+        let all = Process.allEnv();
+        let keys = all.keys();
+        let ki = 0;
+        while ki < keys.length() {
+            env.set(keys[ki], all.get(keys[ki]) ?? "");
+            ki = ki + 1;
+        }
+        let cacheDir = Path.join(workdir, "gocache-" + cacheIndex);
+        env.set("GOCACHE", cacheDir);
+        removePathBestEffort(cacheDir);
+        hasEnv = true;
+    }
+    return new CleanupRes(paths, env, hasEnv);
+}
+
+fn timeBuild(argv: Array<String>, cwd: String, runs: Int, lang: String, mode: String, src: String, workdir: String): BuildTimeRes {
+    let warm = runSimple(argv, cwd);
+    if warm.rc != 0 {
+        return new BuildTimeRes(false, 0.0, lastN(warm.out, 1500), warm.out);
+    }
+    let walls: Array<Float> = [];
+    let lastOut = warm.out;
+    let i = 0;
+    while i < runs {
+        let cleanup = buildCleanup(lang, mode, src, workdir, i);
+        let pi = 0;
+        while pi < cleanup.paths.length() {
+            removePathBestEffort(cleanup.paths[pi]);
+            pi = pi + 1;
+        }
+        let res: SimpleRes = new SimpleRes(0, "", 0.0);
+        if cleanup.hasEnv {
+            res = runSimpleEnv(argv, cwd, cleanup.env);
+        } else {
+            res = runSimple(argv, cwd);
+        }
+        lastOut = res.out;
+        if res.rc != 0 {
+            return new BuildTimeRes(false, 0.0, lastN(res.out, 1500), lastOut);
+        }
+        walls.push(res.ms);
+        i = i + 1;
+    }
+    return new BuildTimeRes(true, medianOf(walls), "", lastOut);
+}
+
+fn okCmd(tcRepo: String, argv: Array<String>, what: String, okMap: Map<String, Bool>, msgMap: Map<String, String>, langKey: String) {
+    if !which(argv[0]) {
+        okMap.set(langKey, false);
+        msgMap.set(langKey, what + ": " + argv[0] + " not on PATH");
+        return;
+    }
+    let res = runSimple(argv, tcRepo);
+    if res.rc == 0 {
+        okMap.set(langKey, true);
+        msgMap.set(langKey, what + ": " + sliceStr(firstLineOf(res.out), 0, 80));
+        return;
+    }
+    okMap.set(langKey, false);
+    msgMap.set(langKey, what + ": " + argv[0] + " failed to run");
+}
+
+fn detectJava(tc: Toolchains, repo: String) {
+    if which("javac") {
+        let res = runSimple(["javac", "--version"], repo);
+        if res.rc == 0 {
+            tc.okMap.set("java", true);
+            tc.msgMap.set("java", "javac: " + sliceStr(res.out.trim(), 0, 80));
+            return;
+        }
+    }
+    if which("java") {
+        let hello = Path.join(tc.tmp, "Probe.java");
+        let content = "public class Probe \{ public static void main(String[] a) \{ System.out.println(\"hi\"); } }\n";
+        let ignored = fs.writeText(hello, content, WriteMode.Overwrite).isOk();
+        if ignored && hello.length() == -1 {
+            outLine("unreachable");
+        }
+        let res2 = runSimple(["java", hello], repo);
+        if res2.rc == 0 && res2.out.contains("hi") {
+            tc.okMap.set("java", true);
+            tc.msgMap.set("java", "java single-file mode (no javac)");
+            return;
+        }
+        tc.okMap.set("java", false);
+        tc.msgMap.set("java", "java runtime present but broken (single-file probe failed)");
+        return;
+    }
+    tc.okMap.set("java", false);
+    tc.msgMap.set("java", "no java/javac on PATH");
+}
+
+fn detectToolchains(tc: Toolchains, repo: String) {
+    okCmd(repo, [tc.rnx, "--version"], "rnx", tc.okMap, tc.msgMap, "rnx");
+    okCmd(repo, [tc.cc, "--version"], "c compiler", tc.okMap, tc.msgMap, "c");
+    okCmd(repo, ["rustc", "--version"], "rustc", tc.okMap, tc.msgMap, "rust");
+    okCmd(repo, ["go", "version"], "go", tc.okMap, tc.msgMap, "go");
+    okCmd(repo, ["node", "--version"], "node", tc.okMap, tc.msgMap, "node");
+    detectJava(tc, repo);
+    okCmd(repo, ["dart", "--version"], "dart", tc.okMap, tc.msgMap, "dart");
+}
+
+fn tcAvailable(tc: Toolchains, lang: String): Bool {
+    return tc.okMap.get(lang) ?? false;
+}
+
+fn tcVersionLine(tc: Toolchains, lang: String): String {
+    if tcAvailable(tc, lang) {
+        return tc.msgMap.get(lang) ?? "unknown";
+    }
+    return "unavailable";
+}
+
+fn usageLines(prog: String): Array<String> {
+    let tokens: Array<String> = ["[-h]", "[--dry-run]", "[--benches BENCHES]", "[--langs LANGS]", "[--runs RUNS]", "[--build-runs BUILD_RUNS]", "[--out OUT]", "[--rnx RNX]", "[--cc CC]", "[--no-rebuild]"];
+    let indent = "";
+    let ii = 0;
+    while ii < prog.length() + 7 {
+        indent = indent + " ";
+        ii = ii + 1;
+    }
+    let lines: Array<String> = [];
+    let cur = "usage: " + prog;
+    let i = 0;
+    while i < tokens.length() {
+        let tok = tokens[i];
+        if cur.length() + 1 + tok.length() <= 78 {
+            cur = cur + " " + tok;
+        } else {
+            lines.push(cur);
+            cur = indent + tok;
+        }
+        i = i + 1;
+    }
+    lines.push(cur);
+    return lines;
+}
+
+fn printUsageError(prog: String, message: String): Int {
+    let lines = usageLines(prog);
+    let i = 0;
+    while i < lines.length() {
+        eprintln!(lines[i]);
+        i = i + 1;
+    }
+    eprintln!(prog + ": error: " + message);
+    return 2;
+}
+
+fn printHelp(prog: String) {
+    let lines = usageLines(prog);
+    let i = 0;
+    while i < lines.length() {
+        outLine(lines[i]);
+        i = i + 1;
+    }
+    outLine("");
+    outLine("Unified multi-language benchmark runner");
+    outLine("");
+    outLine("options:");
+    outLine("  -h, --help            show this help message and exit");
+    outLine("  --dry-run             print plan and exit");
+    outLine("  --benches BENCHES");
+    outLine("  --langs LANGS");
+    outLine("  --runs RUNS           timed runs per config (plus 1 warm-up)");
+    outLine("  --build-runs BUILD_RUNS");
+    outLine("                        timed builds per config (plus 1 warm-up)");
+    outLine("  --out OUT");
+    outLine("  --rnx RNX");
+    outLine("  --cc CC");
+    outLine("  --no-rebuild          reuse artifacts already in workdirs; skip build timing");
+}
+
+fn isNegativeNumberToken(s: String): Bool {
+    if s.length() < 2 {
+        return false;
+    }
+    let chars = s.split("");
+    if chars[0].charCodeAt(0) != 45 {
+        return false;
+    }
+    let i = 1;
+    let digits = 0;
+    let dots = 0;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if isDigitCode(c) {
+            digits = digits + 1;
+        } else if c == 46 {
+            dots = dots + 1;
+        } else if c == 95 {
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return digits > 0 && dots <= 1;
+}
+
+fn isOptionLike(s: String): Bool {
+    if s.length() < 2 {
+        return false;
+    }
+    if s.charCodeAt(0) != 45 {
+        return false;
+    }
+    return !isNegativeNumberToken(s);
+}
+
+fn knownOptions(): Array<String> {
+    return ["--help", "--dry-run", "--benches", "--langs", "--runs", "--build-runs", "--out", "--rnx", "--cc", "--no-rebuild"];
+}
+
+fn optionMatches(namePart: String): Array<String> {
+    let known = knownOptions();
+    let found: Array<String> = [];
+    let i = 0;
+    while i < known.length() {
+        if known[i].startsWith(namePart) {
+            found.push(known[i]);
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn resolveLong(namePart: String): String {
+    let known = knownOptions();
+    if containsStr(known, namePart) {
+        return namePart;
+    }
+    let found = optionMatches(namePart);
+    if found.length() == 1 {
+        return found[0];
+    }
+    return "";
+}
+
+fn isStoreTrue(canon: String): Bool {
+    return canon == "--dry-run" || canon == "--no-rebuild";
+}
+
+fn isIntOption(canon: String): Bool {
+    return canon == "--runs" || canon == "--build-runs";
+}
+
+fn todayString(): String {
+    if !which("date") {
+        return "";
+    }
+    let res = runSimple(["date", "+%Y-%m-%d"], Env.cwd());
+    if res.rc == 0 {
+        return res.out.trim();
+    }
+    return "";
+}
+
+fn cpuString(): String {
+    let res = fs.readText("/proc/cpuinfo");
+    if res.isOk() {
+        let text = res.unwrapOr("");
+        let lines = text.split("\n");
+        let i = 0;
+        while i < lines.length() {
+            let line = lines[i];
+            if line.contains("model name") {
+                let colon = line.indexOf(":");
+                if colon != -1 {
+                    return line.slice(colon + 1, line.length()).trim();
+                }
+                return line.trim();
+            }
+            i = i + 1;
+        }
+        return "unknown";
+    }
+    return "unknown";
+}
+
+fn osString(): String {
+    let p = OS.platform();
+    if p == "linux" {
+        return "Linux";
+    }
+    if p == "macos" || p == "darwin" {
+        return "Darwin";
+    }
+    if p == "windows" {
+        return "Windows";
+    }
+    return p;
+}
+
+fn jsonNum(v: Float): String {
+    return formatFixed(v, 1);
+}
+
+fn buildBenchmarksJson(cpu: String, osName: String, date: String, langs: Array<String>, tc: Toolchains, rnxCompiler: String, startupCache: StartupCache, startupOrder: Array<Int>, benches: Array<BenchOut>): String {
+    let out = "\{\n";
+    out = out + "  \"system\": \{\n";
+    out = out + "    \"cpu\": " + jsonQuote(cpu) + ",\n";
+    out = out + "    \"os\": " + jsonQuote(osName) + ",\n";
+    out = out + "    \"date\": " + jsonQuote(date) + "\n";
+    out = out + "  },\n";
+    if langs.length() == 0 {
+        out = out + "  \"versions\": \{},\n";
+    } else {
+        out = out + "  \"versions\": \{\n";
+        let vi = 0;
+        while vi < langs.length() {
+            out = out + "    " + jsonQuote(langs[vi]) + ": " + jsonQuote(tcVersionLine(tc, langs[vi]));
+            if vi + 1 < langs.length() {
+                out = out + ",";
+            }
+            out = out + "\n";
+            vi = vi + 1;
+        }
+        out = out + "  },\n";
+    }
+    out = out + "  \"rnx_compiler\": " + jsonQuote(rnxCompiler) + ",\n";
+    if startupOrder.length() == 0 {
+        out = out + "  \"startup_baseline_ms\": \{},\n";
+    } else {
+        out = out + "  \"startup_baseline_ms\": \{\n";
+        let si = 0;
+        while si < startupOrder.length() {
+            let entryIdx = startupOrder[si];
+            let key = startupCache.langs[entryIdx] + " " + startupCache.modes[entryIdx];
+            let has = startupCache.has[entryIdx];
+            let valText = "null";
+            if has {
+                valText = jsonNum(startupCache.vals[entryIdx]);
+            }
+            out = out + "    " + jsonQuote(key) + ": " + valText;
+            if si + 1 < startupOrder.length() {
+                out = out + ",";
+            }
+            out = out + "\n";
+            si = si + 1;
+        }
+        out = out + "  },\n";
+    }
+    if benches.length() == 0 {
+        out = out + "  \"benchmarks\": \{}\n";
+    } else {
+        out = out + "  \"benchmarks\": \{\n";
+        let bi = 0;
+        while bi < benches.length() {
+            let bench = benches[bi];
+            out = out + "    " + jsonQuote(bench.bid) + ": \{\n";
+            out = out + "      \"name\": " + jsonQuote(bench.name) + ",\n";
+            out = out + "      \"category\": " + jsonQuote(bench.category) + ",\n";
+            out = out + "      \"description\": " + jsonQuote(bench.desc) + ",\n";
+            if bench.rows.length() == 0 {
+                out = out + "      \"results\": []\n";
+            } else {
+                out = out + "      \"results\": [\n";
+                let ri = 0;
+                while ri < bench.rows.length() {
+                    let row = bench.rows[ri];
+                    out = out + "        \{\n";
+                    out = out + "          \"lang\": " + jsonQuote(row.lang) + ",\n";
+                    out = out + "          \"mode\": " + jsonQuote(row.mode) + ",\n";
+                    out = out + "          \"label\": " + jsonQuote(row.label) + ",\n";
+                    out = out + "          \"runtime_ms\": " + jsonNum(row.runtimeMs) + ",\n";
+                    let startupText = "null";
+                    if row.hasStartup {
+                        startupText = jsonNum(row.startupMs);
+                    }
+                    out = out + "          \"startup_ms\": " + startupText + ",\n";
+                    out = out + "          \"runtime_corrected_ms\": " + jsonNum(row.correctedMs) + ",\n";
+                    out = out + "          \"user_ms\": " + jsonNum(row.userMs) + ",\n";
+                    out = out + "          \"sys_ms\": " + jsonNum(row.sysMs) + ",\n";
+                    out = out + "          \"min_ms\": " + jsonNum(row.minMs) + ",\n";
+                    out = out + "          \"max_ms\": " + jsonNum(row.maxMs) + ",\n";
+                    out = out + "          \"runs\": " + row.runs + ",\n";
+                    out = out + "          \"peak_rss_mb\": " + jsonNum(row.peakMb) + ",\n";
+                    out = out + "          \"build_ms\": " + jsonNum(row.buildMs) + ",\n";
+                    out = out + "          \"build\": " + jsonQuote(row.buildDesc) + ",\n";
+                    out = out + "          \"run\": " + jsonQuote(row.runDesc) + ",\n";
+                    if row.artifact {
+                        out = out + "          \"artifact\": true\n";
+                    } else {
+                        out = out + "          \"artifact\": false\n";
+                    }
+                    if ri + 1 < bench.rows.length() {
+                        out = out + "        },\n";
+                    } else {
+                        out = out + "        }\n";
+                    }
+                    ri = ri + 1;
+                }
+                out = out + "      ]\n";
+            }
+            if bi + 1 < benches.length() {
+                out = out + "    },\n";
+            } else {
+                out = out + "    }\n";
+            }
+            bi = bi + 1;
+        }
+        out = out + "  }\n";
+    }
+    out = out + "}\n";
+    return out;
+}
+
+fn Main(): Int {
+    let prog = progName();
+    let repo = normalizePath(Env.cwd());
+    let argv0 = Env.args();
+    if argv0.length() > 0 && argv0[0].length() > 0 {
+        repo = repoRoot();
+    }
+    let benchesDir = Path.join(repo, "benches");
+    let harnessDir = Path.join(benchesDir, "harness");
+    let defaultOut = Path.join(Path.join(benchesDir, "data"), "benchmarks.json");
+    let releaseRnx = Path.join(Path.join(repo, "target/release"), "rnx");
+    let defaultRnx = releaseRnx;
+    if !isExecutableFile(releaseRnx) {
+        defaultRnx = Path.join(Path.join(repo, "target/debug"), "rnx");
+    }
+    let defaultCc = "gcc";
+    if which("clang") {
+        defaultCc = "clang";
+    }
+    let args = new Args(false, joinComma(benchIds(), ","), joinComma(allLangs(), ","), 5, 3, defaultOut, defaultRnx, defaultCc, false);
+    let userArgs = Env.args();
+    let unrecognized: Array<String> = [];
+    let endOfOptions = false;
+    let i = 1;
+    while i < userArgs.length() {
+        let a = userArgs[i];
+        if endOfOptions {
+            unrecognized.push(a);
+            i = i + 1;
+            continue;
+        }
+        if a == "--" {
+            endOfOptions = true;
+            if i + 1 < userArgs.length() {
+                unrecognized.push("--");
+            }
+            i = i + 1;
+            continue;
+        }
+        if a == "-h" {
+            printHelp(prog);
+            return 0;
+        }
+        if a.length() >= 2 && a.charCodeAt(0) == 45 && a.charCodeAt(1) == 45 && a.length() > 2 {
+            let eq = a.indexOf("=");
+            let namePart = a;
+            let eqValue = "";
+            let hasEq = false;
+            if eq != -1 {
+                namePart = a.slice(0, eq);
+                eqValue = a.slice(eq + 1, a.length());
+                hasEq = true;
+            }
+            let matches = optionMatches(namePart);
+            let canon = "";
+            if containsStr(knownOptions(), namePart) {
+                canon = namePart;
+            } else if matches.length() == 1 {
+                canon = matches[0];
+            } else if matches.length() > 1 {
+                return printUsageError(prog, "ambiguous option: " + namePart + " could match " + matches.join(", "));
+            } else {
+                unrecognized.push(a);
+                i = i + 1;
+                continue;
+            }
+            if canon == "--help" {
+                if hasEq {
+                    return printUsageError(prog, "argument -h/--help: ignored explicit argument '" + eqValue + "'");
+                }
+                printHelp(prog);
+                return 0;
+            }
+            if isStoreTrue(canon) {
+                if hasEq {
+                    return printUsageError(prog, "argument " + canon + ": ignored explicit argument '" + eqValue + "'");
+                }
+                if canon == "--dry-run" {
+                    args.dryRun = true;
+                } else {
+                    args.noRebuild = true;
+                }
+                i = i + 1;
+                continue;
+            }
+            let value = "";
+            if hasEq {
+                value = eqValue;
+                i = i + 1;
+            } else if i + 1 < userArgs.length() && !isOptionLike(userArgs[i + 1]) {
+                value = userArgs[i + 1];
+                i = i + 2;
+            } else {
+                return printUsageError(prog, "argument " + canon + ": expected one argument");
+            }
+            if canon == "--benches" {
+                args.benchesStr = value;
+            } else if canon == "--langs" {
+                args.langsStr = value;
+            } else if canon == "--out" {
+                args.out = value;
+            } else if canon == "--rnx" {
+                args.rnx = value;
+            } else if canon == "--cc" {
+                args.cc = value;
+            } else if canon == "--runs" {
+                let parsed = parseIntStrict(value);
+                if !parsed.ok {
+                    return printUsageError(prog, "argument --runs: invalid int value: '" + value + "'");
+                }
+                args.runs = Int(parsed.value);
+            } else if canon == "--build-runs" {
+                let parsed2 = parseIntStrict(value);
+                if !parsed2.ok {
+                    return printUsageError(prog, "argument --build-runs: invalid int value: '" + value + "'");
+                }
+                args.buildRuns = Int(parsed2.value);
+            }
+            continue;
+        }
+        unrecognized.push(a);
+        i = i + 1;
+    }
+    if unrecognized.length() > 0 {
+        return printUsageError(prog, "unrecognized arguments: " + unrecognized.join(" "));
+    }
+
+    let wantedBenchIds = args.benchesStr.split(",");
+    let benches: Array<String> = [];
+    let allIds = benchIds();
+    let bi0 = 0;
+    while bi0 < allIds.length() {
+        if containsStr(wantedBenchIds, allIds[bi0]) {
+            benches.push(allIds[bi0]);
+        }
+        bi0 = bi0 + 1;
+    }
+    let wantedLangs = args.langsStr.split(",");
+    let langs: Array<String> = [];
+    let wi = 0;
+    while wi < wantedLangs.length() {
+        if containsStr(allLangs(), wantedLangs[wi]) {
+            langs.push(wantedLangs[wi]);
+        }
+        wi = wi + 1;
+    }
+
+    let tmpDir = makeTempDir("rnx-bench-");
+    let tc = new Toolchains(args.rnx, args.cc, tmpDir);
+    detectToolchains(tc, repo);
+
+    outLine("# Benchmark plan");
+    outLine("# repo: " + repo);
+    let allLangList = allLangs();
+    let li0 = 0;
+    while li0 < allLangList.length() {
+        let lang0 = allLangList[li0];
+        let ok0 = tcAvailable(tc, lang0);
+        let bracket = ok0 ? "OK " : "SKIP";
+        outLine("#   [" + bracket + "] " + lang0 + ": " + (tc.msgMap.get(lang0) ?? "unknown"));
+        li0 = li0 + 1;
+    }
+    let missing: Array<String> = [];
+    let mb = 0;
+    while mb < benches.length() {
+        let ml = 0;
+        while ml < langs.length() {
+            if tcAvailable(tc, langs[ml]) {
+                let srcP = Path.join(Path.join(benchesDir, benchDirOf(benches[mb])), srcFileName(benches[mb], langs[ml]));
+                if !fs.isFile(srcP) {
+                    missing.push(srcP);
+                }
+            }
+            ml = ml + 1;
+        }
+        mb = mb + 1;
+    }
+    if missing.length() > 0 {
+        outLine("# MISSING sources:");
+        let mi2 = 0;
+        while mi2 < missing.length() {
+            outLine("#   " + missing[mi2]);
+            mi2 = mi2 + 1;
+        }
+        return 2;
+    }
+    outLine("# benches: " + benches.join(", "));
+    let runnable: Array<String> = [];
+    let rri = 0;
+    while rri < langs.length() {
+        if tcAvailable(tc, langs[rri]) {
+            runnable.push(langs[rri]);
+        }
+        rri = rri + 1;
+    }
+    outLine("# langs: " + langs.join(", ") + " (runnable: " + runnable.join(", ") + ")");
+    if args.dryRun {
+        outLine("# dry-run: plan valid, no builds executed.");
+        return 0;
+    }
+
+    let cpu = cpuString();
+    let osName = osString();
+    let dateStr = todayString();
+    let failures: Array<String> = [];
+    let startupCache = new StartupCache();
+    let benchOuts: Array<BenchOut> = [];
+    let expectedOut = "";
+    if containsStr(benches, "json_stress") {
+        expectedOut = buildExpectedOut();
+    }
+
+    let bIdx = 0;
+    while bIdx < benches.length() {
+        let bid = benches[bIdx];
+        outLine("");
+        outLine("## " + bid);
+        let configs: Array<Cfg> = [];
+        let refs = new Map<String, String>();
+        let lIdx = 0;
+        while lIdx < langs.length() {
+            let lang = langs[lIdx];
+            if !tcAvailable(tc, lang) {
+                outLine("  " + lang + ": skipped (" + (tc.msgMap.get(lang) ?? "unknown") + ")");
+                lIdx = lIdx + 1;
+                continue;
+            }
+            let src = Path.join(Path.join(benchesDir, benchDirOf(bid)), srcFileName(bid, lang));
+            let workdir = Path.join(Path.join(tc.tmp, bid), lang);
+            let ignoredMk2 = fs.mkdirAll(workdir).isOk();
+            if ignoredMk2 && workdir.length() == -1 {
+                outLine("unreachable");
+            }
+            let modes = modesFor(lang);
+            let mIdx = 0;
+            while mIdx < modes.length() {
+                let mode = modes[mIdx];
+                let tag = lang + " " + mode;
+                let plan = buildArgv(tc, lang, mode, bid, src, workdir);
+                let buildMs = 0.0;
+                let skipMode = false;
+                if plan.hasCfg {
+                    if args.noRebuild {
+                        if !artifactReady(lang, mode, src, workdir) {
+                            failures.push(bid + "/" + tag + ": --no-rebuild but artifact is missing");
+                            outLine("  " + tag + ": ARTIFACT MISSING (--no-rebuild)");
+                            skipMode = true;
+                        } else {
+                            outLine("  " + tag + ": reuse existing artifact (--no-rebuild)");
+                        }
+                    } else {
+                        let timedBuild = timeBuild(plan.argv, repo, args.buildRuns, lang, mode, src, workdir);
+                        if !timedBuild.ok {
+                            failures.push(bid + "/" + tag + ": " + timedBuild.err);
+                            outLine("  " + tag + ": BUILD FAIL");
+                            skipMode = true;
+                        } else {
+                            buildMs = timedBuild.ms;
+                            if lang == "rnx" {
+                                let real = scanArtifactLine(timedBuild.lastOut);
+                                if real.length() == 0 || !fs.isFile(real) {
+                                    failures.push(bid + "/" + tag + ": artifact resolve failed");
+                                    outLine("  " + tag + ": BUILD FAIL");
+                                    skipMode = true;
+                                } else {
+                                    let copied2 = fs.copy(real, artifactPath(workdir, lang, mode), CopyMode.Overwrite).isOk();
+                                    if copied2 && real.length() == -1 {
+                                        outLine("unreachable");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !skipMode {
+                    configs.push(new Cfg(lang, mode, tag, runArgv(lang, mode, src, workdir), src, workdir, buildMs, plan.artifact));
+                }
+                mIdx = mIdx + 1;
+            }
+            lIdx = lIdx + 1;
+        }
+
+        let ci2 = 0;
+        while ci2 < configs.length() {
+            let cfg0 = configs[ci2];
+            let sb = startupBaseline(tc, repo, harnessDir, cfg0.lang, cfg0.mode, args.runs, startupCache);
+            cfg0.hasStartup = sb.rc != 0;
+            cfg0.startupMs = sb.ms;
+            ci2 = ci2 + 1;
+        }
+
+        let runIdx = 0;
+        while runIdx < args.runs + 1 {
+            let cj = 0;
+            while cj < configs.length() {
+                let cfg = configs[cj];
+                if !cfg.bad {
+                    let fullTag = bid + "/" + cfg.tag;
+                    let timed = runTimed(harnessDir, cfg.argv, repo);
+                    if timed.rc != 0 {
+                        failures.push(fullTag + ": exit " + timed.rc + "\n" + lastN(timed.out, 1000));
+                        outLine("  " + cfg.tag + ": RUN FAIL (exit " + timed.rc + ")");
+                        cfg.bad = true;
+                    } else {
+                        let errors = validateResults(bid, benchFloat(bid), parseResults(timed.out), refs, expectedOut);
+                        if errors.length() > 0 {
+                            let ek = 0;
+                            while ek < errors.length() {
+                                failures.push(fullTag + ": " + errors[ek]);
+                                ek = ek + 1;
+                            }
+                            outLine("  " + cfg.tag + ": RESULT MISMATCH (" + errors[0] + ")");
+                            cfg.bad = true;
+                        } else if runIdx > 0 {
+                            cfg.walls.push(timed.wall);
+                            cfg.users.push(timed.user);
+                            cfg.syses.push(timed.sys);
+                            cfg.peaks.push(timed.peakKb);
+                        }
+                    }
+                }
+                cj = cj + 1;
+            }
+            runIdx = runIdx + 1;
+        }
+
+        let benchOut = new BenchOut(bid, benchName(bid), benchCategory(bid), benchDesc(bid));
+        let ck = 0;
+        while ck < configs.length() {
+            let cfg2 = configs[ck];
+            if !cfg2.bad && cfg2.walls.length() > 0 {
+                let runtimeVal = medianOf(cfg2.walls);
+                let peakFloats: Array<Float> = [];
+                let pk = 0;
+                while pk < cfg2.peaks.length() {
+                    peakFloats.push(Float(cfg2.peaks[pk]));
+                    pk = pk + 1;
+                }
+                let peakMb = medianOf(peakFloats) / 1024.0;
+                let corrected = runtimeVal;
+                if cfg2.hasStartup {
+                    corrected = Math.max(runtimeVal - cfg2.startupMs, 0.0);
+                }
+                if !cfg2.hasStartup {
+                    outLine("  " + cfg2.tag + ": " + formatFixed(runtimeVal, 1) + " ms / " + formatFixed(peakMb, 1) + " MB / build " + formatFixed(cfg2.buildMs, 1) + " ms (startup baseline unavailable; corrected = raw)");
+                } else {
+                    outLine("  " + cfg2.tag + ": " + formatFixed(runtimeVal, 1) + " ms (startup-corrected " + formatFixed(corrected, 1) + " ms, startup " + formatFixed(cfg2.startupMs, 1) + " ms) / " + formatFixed(peakMb, 1) + " MB / build " + formatFixed(cfg2.buildMs, 1) + " ms");
+                }
+                let desc = buildDesc(cfg2.lang, cfg2.mode);
+                if cfg2.lang == "c" {
+                    let cfl = benchCflags(bid);
+                    if cfl.length() > 0 {
+                        desc = desc + " " + cfl.join(" ");
+                    }
+                }
+                let rowStartup = 0.0;
+                if cfg2.hasStartup {
+                    rowStartup = round1(cfg2.startupMs);
+                }
+                benchOut.rows.push(new Row(cfg2.lang, cfg2.mode, cfg2.tag, round1(runtimeVal), cfg2.hasStartup, rowStartup, round1(corrected), round1(medianOf(cfg2.users)), round1(medianOf(cfg2.syses)), round1(minOf(cfg2.walls)), round1(maxOf(cfg2.walls)), cfg2.walls.length(), round1(peakMb), round1(cfg2.buildMs), desc, runDesc(cfg2.lang, cfg2.mode), cfg2.artifact));
+            }
+            ck = ck + 1;
+        }
+        benchOuts.push(benchOut);
+        bIdx = bIdx + 1;
+    }
+
+    let startupOrder: Array<Int> = [];
+    let so0 = 0;
+    while so0 < startupCache.langs.length() {
+        startupOrder.push(so0);
+        so0 = so0 + 1;
+    }
+    let soA = 1;
+    while soA < startupOrder.length() {
+        let keyIdx = startupOrder[soA];
+        let keyLang = startupCache.langs[keyIdx];
+        let keyMode = startupCache.modes[keyIdx];
+        let soJ = soA - 1;
+        while soJ >= 0 {
+            let otherIdx = startupOrder[soJ];
+            let otherLang = startupCache.langs[otherIdx];
+            let otherMode = startupCache.modes[otherIdx];
+            let greater = otherLang > keyLang || (otherLang == keyLang && otherMode > keyMode);
+            if !greater {
+                break;
+            }
+            startupOrder[soJ + 1] = otherIdx;
+            soJ = soJ - 1;
+        }
+        startupOrder[soJ + 1] = keyIdx;
+        soA = soA + 1;
+    }
+
+    let rnxCompiler = "debug";
+    if args.rnx.contains("/release/") {
+        rnxCompiler = "release";
+    }
+    let doc = buildBenchmarksJson(cpu, osName, dateStr, langs, tc, rnxCompiler, startupCache, startupOrder, benchOuts);
+    let outDir = Path.dir(args.out);
+    if args.out.contains("/") && outDir.length() > 0 && outDir != "." {
+        let ignoredMk3 = fs.mkdirAll(outDir).isOk();
+        if ignoredMk3 && outDir.length() == -1 {
+            outLine("unreachable");
+        }
+    }
+    let writeRes = fs.writeText(args.out, doc, WriteMode.Overwrite);
+    if writeRes.isErr() {
+        eprintln!("error: cannot write " + args.out);
+        return 1;
+    }
+    outLine("");
+    outLine("wrote " + args.out);
+
+    let okAll = true;
+    let vb = 0;
+    while vb < benchOuts.length() {
+        let bench2 = benchOuts[vb];
+        let seen: Array<String> = [];
+        let vr = 0;
+        while vr < bench2.rows.length() {
+            let row2 = bench2.rows[vr];
+            let tag2 = bench2.bid + "/" + row2.label;
+            let numericVals: Array<Float> = [row2.runtimeMs, row2.userMs, row2.sysMs, row2.minMs, row2.maxMs, row2.peakMb, row2.buildMs];
+            let numericNames: Array<String> = ["runtime_ms", "user_ms", "sys_ms", "min_ms", "max_ms", "peak_rss_mb", "build_ms"];
+            let ni = 0;
+            while ni < numericVals.length() {
+                let v = numericVals[ni];
+                if !isFinite(v) || v < 0.0 {
+                    failures.push(tag2 + ": invalid " + numericNames[ni] + "=" + floatRepr(v));
+                    okAll = false;
+                }
+                ni = ni + 1;
+            }
+            if row2.runs < 1 {
+                failures.push(tag2 + ": invalid runs=" + row2.runs);
+                okAll = false;
+            }
+            if !(row2.minMs <= row2.runtimeMs && row2.runtimeMs <= row2.maxMs) {
+                failures.push(tag2 + ": median outside min/max");
+                okAll = false;
+            }
+            if row2.hasStartup {
+                let sv = row2.startupMs;
+                if !isFinite(sv) || sv < 0.0 {
+                    failures.push(tag2 + ": invalid startup_ms=" + floatRepr(sv));
+                    okAll = false;
+                }
+            }
+            let cv = row2.correctedMs;
+            if !isFinite(cv) || cv < 0.0 || cv > row2.runtimeMs + 0.000000001 {
+                failures.push(tag2 + ": invalid runtime_corrected_ms=" + floatRepr(cv));
+                okAll = false;
+            }
+            if row2.mode != "dev" && row2.mode != "rel" {
+                failures.push(tag2 + ": mode must be dev or rel");
+                okAll = false;
+            }
+            if containsStr(seen, row2.label) {
+                failures.push(tag2 + ": duplicate label");
+                okAll = false;
+            }
+            seen.push(row2.label);
+            if row2.buildDesc.length() == 0 {
+                failures.push(tag2 + ": missing build provenance");
+                okAll = false;
+            }
+            if row2.runDesc.length() == 0 {
+                failures.push(tag2 + ": missing run provenance");
+                okAll = false;
+            }
+            if row2.buildMs == 0.0 && row2.artifact && !args.noRebuild {
+                failures.push(tag2 + ": build_ms 0 for a config that builds an artifact");
+                okAll = false;
+            }
+            vr = vr + 1;
+        }
+        vb = vb + 1;
+    }
+    if failures.length() > 0 {
+        outLine("");
+        outLine("## FAILURES");
+        let fi3 = 0;
+        while fi3 < failures.length() {
+            outLine("- " + failures[fi3]);
+            fi3 = fi3 + 1;
+        }
+        return 1;
+    }
+    if !okAll {
+        return 1;
+    }
+    outLine("all RESULT values and numeric fields validated.");
+    return 0;
+}
