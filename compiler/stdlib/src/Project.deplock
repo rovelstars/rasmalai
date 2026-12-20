@@ -191,7 +191,7 @@ export default {
             name: "@std/prelude",
             version: "0.5.1",
             source: "path:prelude",
-            checksum: "b4fa4db86535c6f82f2a94410bdb4e51b936af97c6a6bcda94337d0e95dfaead",
+            checksum: "54bd513a0ba07727448f593dd94a8a839bd9b471143d1df57fcba5006d87b329",
             license: "unknown",
             link: "static",
             dependencies: ["@std/async 0.5.1", "@std/env 0.5.1", "@std/foundation 0.5.1", "@std/io 0.5.1", "@std/log 0.5.1", "@std/time 0.5.1"],
