@@ -67,6 +67,7 @@ pub(super) fn run_doctor(repair_std: bool, registry: Option<String>, quiet: bool
             }
         }
     };
+    print_stdlib_resolution();
     print_product_status();
     let linker_report = print_linker_status();
     let mut failed = stdlib_missing;
@@ -81,6 +82,164 @@ pub(super) fn run_doctor(repair_std: bool, registry: Option<String>, quiet: bool
     if failed {
         std::process::exit(1);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StdSource {
+    Deplock,
+    ProjectCachePin,
+    GlobalPin,
+    Unpinned,
+}
+
+impl StdSource {
+    fn label(self) -> &'static str {
+        match self {
+            StdSource::Deplock => "deplock",
+            StdSource::ProjectCachePin => "project cache pin",
+            StdSource::GlobalPin => "global pin",
+            StdSource::Unpinned => "unpinned",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct EffectiveStdPackage {
+    name: String,
+    version: String,
+    source: StdSource,
+}
+
+fn effective_std_packages(
+    deplock: &std::collections::BTreeMap<String, String>,
+    project_pin: Option<&frontend::stdlib_seed::StdPin>,
+    global_pin: Option<&frontend::stdlib_seed::StdPin>,
+    unpinned_version: &dyn Fn(&str) -> String,
+) -> Vec<EffectiveStdPackage> {
+    let mut names: std::collections::BTreeSet<String> =
+        frontend::stdlib_seed::std_package_names().into_iter().collect();
+    for name in deplock.keys() {
+        if name.starts_with("@std/") {
+            names.insert(name.clone());
+        }
+    }
+    for pin in [project_pin, global_pin].into_iter().flatten() {
+        for name in pin.packages.keys() {
+            if name.starts_with("@std/") {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            if let Some(version) = deplock.get(&name) {
+                EffectiveStdPackage {
+                    name,
+                    version: version.clone(),
+                    source: StdSource::Deplock,
+                }
+            } else if let Some(version) =
+                project_pin.and_then(|pin| pin.packages.get(&name))
+            {
+                EffectiveStdPackage {
+                    name,
+                    version: version.clone(),
+                    source: StdSource::ProjectCachePin,
+                }
+            } else if let Some(version) =
+                global_pin.and_then(|pin| pin.packages.get(&name))
+            {
+                EffectiveStdPackage {
+                    name,
+                    version: version.clone(),
+                    source: StdSource::GlobalPin,
+                }
+            } else {
+                let version = unpinned_version(&name);
+                EffectiveStdPackage {
+                    name,
+                    version,
+                    source: StdSource::Unpinned,
+                }
+            }
+        })
+        .collect()
+}
+
+fn deplock_std_versions(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(Some(lock)) = frontend::deplock::ProjectDepLock::load(root) {
+        for pkg in &lock.packages {
+            if pkg.name.starts_with("@std/") && !pkg.version.is_empty() {
+                out.insert(pkg.name.clone(), pkg.version.clone());
+            }
+        }
+    }
+    out
+}
+
+fn selected_prelude_for(
+    scope_root: &std::path::Path,
+    cfg: Option<&frontend::project::ProjectConfig>,
+) -> (String, &'static str) {
+    if let Some(cfg) = cfg
+        && let Some(frontend::project::DependencySpec::Alias { package, .. }) =
+            cfg.dependencies.get(frontend::modules::PRELUDE_SPEC)
+    {
+        return match frontend::modules::resolve_alias_spec(
+            scope_root,
+            cfg,
+            frontend::modules::PRELUDE_SPEC,
+            &mut Vec::new(),
+        ) {
+            Ok((name, _)) => (name, "manifest alias"),
+            Err(_) => (package.clone(), "manifest alias"),
+        };
+    }
+    let spec = frontend::modules::prelude_spec(cfg);
+    if spec == frontend::modules::PRELUDE_SPEC {
+        (spec, "default")
+    } else {
+        (spec, "target default")
+    }
+}
+
+fn print_stdlib_resolution() {
+    let theme = AuraTheme::active();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let root = frontend::project::find_project_root(&cwd).unwrap_or(cwd);
+    let scope_root = frontend::fetch::cache_anchor(&root);
+    let deplock = deplock_std_versions(&scope_root);
+    let project_pin = frontend::stdlib_seed::read_project_pin(&scope_root);
+    let global_pin = frontend::stdlib_seed::read_std_pin();
+    let packages = effective_std_packages(
+        &deplock,
+        project_pin.as_ref(),
+        global_pin.as_ref(),
+        &|pkg| frontend::stdlib_seed::unpinned_std_version(pkg),
+    );
+    println!("Standard library");
+    for pkg in &packages {
+        println!(
+            "  {}@{} ({})",
+            theme.paint(AuraColor::Cyan, &pkg.name),
+            theme.paint(AuraColor::Muted, &pkg.version),
+            pkg.source.label()
+        );
+    }
+    let cfg = frontend::project::ProjectConfig::load_from_dir(&root)
+        .ok()
+        .flatten();
+    let (prelude, prelude_source) =
+        selected_prelude_for(&scope_root, cfg.as_deref());
+    println!(
+        "  prelude: {} ({})",
+        theme.paint(AuraColor::Cyan, &prelude),
+        prelude_source
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -368,7 +527,76 @@ fn print_product_status() {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_on_path, registry_host_port, store_writable};
+    use super::{
+        StdSource, effective_std_packages, find_on_path, registry_host_port,
+        selected_prelude_for, store_writable,
+    };
+
+    fn pin(packages: &[(&str, &str)]) -> frontend::stdlib_seed::StdPin {
+        frontend::stdlib_seed::StdPin {
+            date_secs: 0,
+            registry: String::new(),
+            packages: packages
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn effective_std_packages_follow_deplock_project_global_unpinned() {
+        let deplock: std::collections::BTreeMap<String, String> = [(
+            "@std/io".to_string(),
+            "9.9.9".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let project = pin(&[("@std/io", "7.7.7"), ("@std/fs", "7.7.7")]);
+        let global = pin(&[("@std/io", "1.0.0"), ("@std/json", "1.0.0")]);
+        let packages = effective_std_packages(
+            &deplock,
+            Some(&project),
+            Some(&global),
+            &|_| "0.0.0".to_string(),
+        );
+        let by_name = |name: &str| {
+            packages
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("{name} listed"))
+        };
+        let io = by_name("@std/io");
+        assert_eq!(io.version, "9.9.9");
+        assert_eq!(io.source, StdSource::Deplock);
+        let fs = by_name("@std/fs");
+        assert_eq!(fs.version, "7.7.7");
+        assert_eq!(fs.source, StdSource::ProjectCachePin);
+        let json = by_name("@std/json");
+        assert_eq!(json.version, "1.0.0");
+        assert_eq!(json.source, StdSource::GlobalPin);
+        let other = packages
+            .iter()
+            .find(|p| p.source == StdSource::Unpinned)
+            .expect("some package falls back to unpinned");
+        assert_eq!(other.version, "0.0.0");
+    }
+
+    #[test]
+    fn selected_prelude_reports_manifest_alias() {
+        let dir = crate::scratch::dir("doctor-prelude-alias");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Project.config"),
+            "export default {\n    project: { name: \"app\", version: \"0.1.0\" },\n    dependencies: {\n        \"@std/prelude\": { alias: \"@local/prelude\" },\n        \"@local/prelude\": { path: \"deps/prelude\" }\n    }\n}\n",
+        )
+        .unwrap();
+        let cfg = frontend::project::ProjectConfig::load_from_dir(&dir)
+            .unwrap()
+            .expect("manifest loads");
+        let (spec, source) = selected_prelude_for(&dir, Some(&cfg));
+        assert_eq!(spec, "@local/prelude");
+        assert_eq!(source, "manifest alias");
+    }
 
     #[test]
     fn registry_host_port_parses_schemes_ports_and_userinfo() {

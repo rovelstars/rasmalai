@@ -324,3 +324,71 @@ fn doctor_prints_new_checks() {
         "{text}"
     );
 }
+
+fn run_doctor(root: &std::path::Path, cache: &std::path::Path) -> String {
+    let mut cmd = Command::new(rnx());
+    cmd.arg("doctor")
+        .current_dir(root)
+        .env("RNX_CACHE_HOME", cache)
+        .env("RNX_REGISTRY", "http://127.0.0.1:9")
+        .stdin(Stdio::null());
+    clear_env(&mut cmd);
+    cmd.env("RNX_REGISTRY", "http://127.0.0.1:9");
+    let out = cmd.output().unwrap();
+    combined(&out)
+}
+
+fn write_project_pin(root: &std::path::Path, name: &str, version: &str) {
+    let pin_dir = root.join(".rnx-cache");
+    std::fs::create_dir_all(&pin_dir).unwrap();
+    std::fs::write(
+        pin_dir.join("std-pin.json"),
+        format!(
+            "{{\"version\": 1, \"date\": 0, \"registry\": \"http://127.0.0.1:9\", \"packages\": {{\"{name}\": \"{version}\"}}}}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn doctor_project_cache_pin_names_package_with_project_cache_source() {
+    let (_dir, root, cache) = tiny_project("doctor-project-pin");
+    write_project_pin(&root, "@std/io", "7.7.7");
+    let text = run_doctor(&root, &cache);
+    assert!(text.contains("Standard library"), "{text}");
+    assert!(text.contains("@std/io"), "{text}");
+    assert!(text.contains("7.7.7"), "{text}");
+    assert!(text.contains("project cache pin"), "{text}");
+}
+
+#[test]
+fn doctor_deplock_std_entry_wins_over_project_cache_pin() {
+    let (_dir, root, cache) = tiny_project("doctor-deplock-pin");
+    write_project_pin(&root, "@std/io", "7.7.7");
+    std::fs::write(
+        root.join("Project.deplock"),
+        "export default {\n    version: 4,\n    grants: [],\n    packages: [\n        {\n            name: \"@std/io\",\n            version: \"9.9.9\",\n            source: \"registry:@std/io@9.9.9\",\n            checksum: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\n            dependencies: [],\n            tier: \"pure\",\n            requires: [],\n            effectiveRequires: []\n        }\n    ],\n    sysroots: {}\n}\n",
+    )
+    .unwrap();
+    let text = run_doctor(&root, &cache);
+    assert!(text.contains("Standard library"), "{text}");
+    assert!(text.contains("@std/io"), "{text}");
+    assert!(text.contains("9.9.9"), "{text}");
+    assert!(text.contains("deplock"), "{text}");
+    assert!(!text.contains("7.7.7"), "{text}");
+}
+
+#[test]
+fn doctor_reports_prelude_manifest_alias() {
+    let (_dir, root, cache) = tiny_project("doctor-prelude-alias");
+    std::fs::write(
+        root.join("Project.config"),
+        "export default {\n    project: { name: \"app\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" },\n    dependencies: {\n        \"@std/prelude\": { alias: \"@local/prelude\" },\n        \"@local/prelude\": { path: \"deps/prelude\" }\n    }\n}\n",
+    )
+    .unwrap();
+    let text = run_doctor(&root, &cache);
+    assert!(text.contains("Standard library"), "{text}");
+    assert!(text.contains("prelude:"), "{text}");
+    assert!(text.contains("@local/prelude"), "{text}");
+    assert!(text.contains("manifest alias"), "{text}");
+}
