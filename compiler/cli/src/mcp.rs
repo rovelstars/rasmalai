@@ -48,132 +48,24 @@ fn job_timeout() -> Duration {
         .unwrap_or(JOB_TIMEOUT)
 }
 
-const INSTRUCTIONS: &str = "You are an expert compiler and software engineer specializing in Rasmalai. \
-Rasmalai is a high-performance systems language with the ergonomics of a modern web language.\n\n\
-Core Invariants:\n\
-1. Unified 64-bit Numerics: Only `Int` and `Float` exist. There are NO sized integers (no `u8`, `i32`, `u64`).\n\
-2. Bindings: Variables declared with `let` are mutable by default. There is NO `mut` keyword.\n\
-3. Constructors: Classes use `new`: `new Meter(20)` allocates the object and runs `init` (calling a class directly, `Meter(20)`, is E204). Structs and records use direct calls: `Point(1.0, 2.0)` (`new` on a struct is an error).\n\
-4. Control Flow: Single-statement `if` and `else` bodies are valid, but lexical declarations (`let`) inside single-statement bodies are forbidden (E108). Lone semicolons `;` are valid empty statements.\n\
-5. Memory and Cycles: Memory is managed via deterministic scope-based ARC with write-dominance cleanup on loop back-edges. Cyclical data structures MUST NOT use raw pointer loops; use GenRefs (`GenRef.of(obj)`, stale `.get()` returns null).\n\n\
+const INSTRUCTIONS: &str = "You are working with Rasmalai code through the rnx MCP tools.\n\n\
+Read `rasmalai://spec/grammar` before writing Rasmalai code, `rasmalai://spec/architecture` for the memory model, `rasmalai://spec/manifest` before touching Project.config, and `rasmalai://spec/packages` before touching locks, downloads, or the cache. `Float` is `f64`; `Float32` and `Float64` are distinct types. The entry point is `fn Main(): Int`.\n\n\
 Tool Protocol:\n\
-6. Default to `rasmalai_lookup_symbol` for `@std/*` APIs. Never read the full `rasmalai://stdlib/api.json` catalog first (300 KB+); per-module `rasmalai://stdlib/<module>.json` resources exist for browsing one module.\n\
-7. Validate with `get_diagnostics` (structured JSON, machine-first) or `check` (same verdicts, `pretty: true` for readable output). `path` inputs are project-aware: relative imports resolve against the file, so prefer `path` for multi-file projects. `source` snippets are self-contained.\n\
-8. `eval_code` persists JIT session state; the first eval pays JIT warmup. Use `:type <expr>` for static types, `:reset` (or `reset: true`) to clear state.\n\
-9. `run` caps output (`max_output_bytes`) and enforces a 30 s limit; a timed-out worker blocks further `run`/`build` calls until it exits. `build` and `test` cap output the same way; `build --release` runs LLVM and is slow.\n\
-10. Publishing, dependency mutation, and dev-watcher spawning are intentionally unavailable over MCP; use the `rnx` CLI for those.\n\n\
-Entry point is `fn Main(): Int`. Read `rasmalai://spec/packages` before touching manifests, locks, or the cache.";
+1. Default to `rasmalai_lookup_symbol` for `@std/*` APIs; call it before guessing any signature. Never read the full `rasmalai://stdlib/api.json` catalog first (300 KB+); per-module `rasmalai://stdlib/<module>.json` resources exist for browsing one module.\n\
+2. For a downloaded package's guides, use `rasmalai_read_package_docs`: call it without `path` to list the package's markdown docs, then with a relative `path` to read one. The same files are served at `rasmalai://pkg/<name>/docs/<path>`.\n\
+3. Validate with `get_diagnostics` (structured JSON, machine-first) or `check` (same verdicts, `pretty: true` for readable output), and always run one of them on generated code before answering. `path` inputs are project-aware: relative imports resolve against the file, so prefer `path` for multi-file projects. `source` snippets are self-contained.\n\
+4. `eval_code` persists JIT session state; the first eval pays JIT warmup. Use `:type <expr>` for static types, `:reset` (or `reset: true`) to clear state.\n\
+5. `run` caps output (`max_output_bytes`) and enforces a 30 s limit; a timed-out worker blocks further `run`/`build` calls until it exits. `build` and `test` cap output the same way; `build` with `release: true` runs LLVM and is slow.\n\
+6. Publishing, dependency mutation, cache writes, and dev-watcher spawning are intentionally unavailable over MCP; use the `rnx` CLI for those.";
 
-const GRAMMAR_SPEC: &str = "# Rasmalai Grammar\n\n\
-## Numerics\n\n\
-Only two numeric types exist: `Int` (64-bit signed) and `Float` (IEEE-754 double). \
-There are no sized integers (`u8`, `i32`, `u64` do not exist). Integer literals are `Int`; \
-a literal with a decimal point or exponent (`1.0`, `2e3`) is `Float`. Integer lanes read from \
-byte buffers widen into 64-bit `Int`; float lanes widen into `Float`.\n\n\
-## Strings\n\n\
-Double-quoted strings support `${...}` interpolation: `\"hello ${name}\"`. \
-Adjacent string literals do not concatenate implicitly.\n\n\
-## Operators\n\n\
-Arithmetic `+ - * / %`, comparison `== != < <= > >=`, logical `&& || !`, nullish `??`, \
-optional access `?.` (must directly touch its operand: `a?.b`), ranges via `..`. \
-User types overload operators with `op_add`, `op_sub`, `op_index`, `op_index_set`, and siblings.\n\n\
-## Functions\n\n\
-```\nfn greet(name: String = \"world\"): String {\n    return \"hi ${name}\";\n}\n```\n\n\
-Parameters carry explicit types and may declare defaults. A trailing `throws` marks a \
-throwing signature; unmarked functions are pure with respect to errors. The program entry \
-is `fn Main(): Int`.\n\n\
-## Types\n\n\
-- `struct`: value type with methods (e.g. `struct Point { let x: Float; let y: Float; }`). \
-Constructed by direct call: `Point(1.0, 2.0)` (`new` on a struct is an error).\n\
-- `record`: positional, immutable value type: `record Point(x: Float, y: Float)`, also built by direct call.\n\
-- `class`: heap reference type managed by ARC. Constructed with `new`: `new Meter(20)` allocates \
-and runs `init`; calling a class directly (`Meter(20)`) is E204.\n\
-- `trait`: shared behavior composed into classes with `with`: \
-`class C extends Base with TraitA, TraitB { ... }`.\n\
-- `interface`: dynamic dispatch surface.\n\
-- Bindings use `let` and are mutable by default; no `mut` keyword exists.\n\n\
-## Modules and imports\n\n\
-Each file is its own namespace; `public` items import freely between project files in any direction. \
-Relative imports probe `<path>.rnx`, `<path>/mod.rnx`, `<path>/index.rnx` in order:\n\n\
-```\nimport { helper } from \"./util\";\nimport math from \"@std/math\";\n```\n\n\
-`@std/*` modules need no manifest entry and no version pin. Bare and scoped specifiers name registry \
-or path dependencies from the nearest `Project.config`.\n\n\
-## Control flow\n\n\
-Single-statement `if` and `else` bodies are valid, but a lexical declaration (`let`) inside a \
-single-statement body is rejected (E108): wrap the body in braces. A lone `;` is an empty statement.";
-
-const ARCHITECTURE_SPEC: &str = "# Rasmalai Architecture\n\n\
-## Scope-based deterministic ARC\n\n\
-Every heap value is reference-counted with retains and releases placed at lexical scope exits: \
-containers, copies, loads, and call arguments retain; scope end, destructors, and returns release. \
-There is no tracing garbage collector and therefore no GC pauses. Releasing the old value on \
-reassignment only fires when the destination is provably owned and the write dominates the read.\n\n\
-## Write-dominance on loop back-edges\n\n\
-Loop back-edges gate temporary cleanup: a value created inside a loop body is released only on \
-paths dominated by its defining write. This keeps loop-carried values alive across iterations \
-while still freeing per-iteration temporaries deterministically.\n\n\
-## Generational references (GenRefs)\n\n\
-Rule: ARC owns, `GenRef` points back. Cyclical structures (parents, observers, scene-graph edges) \
-must use `GenRef<T>` from the prelude instead of strong reference cycles: `let parent: GenRef<Window>` \
-with `GenRef.of(parent)` to create one. A `GenRef` is a slot handle plus an expected generation; \
-when the owner frees the slot its generation bumps, so a stale `.get()` returns null instead of \
-dangling. Mutually strong fields (`A` contains `B`, `B` contains `A`) raise W108 and should convert \
-one side to `GenRef` (or carry an explicit opt-out for manually broken cycles).\n\n\
-## Relation to other systems languages\n\n\
-- Rust: no lifetime annotations and no borrow-checker wrestling; safety comes from deterministic \
-ARC over lexical scopes plus `GenRef` back-edges.\n\
-- Go: no runtime-scheduled green threads and no GC pauses; concurrency comes from explicit \
-threadpools, mutexes, and barriers in `@std/sync`.\n\
-- C++: no undefined behavior in safe code and no manual `new`/`delete`; ARC is the default and \
-raw hardware interop stays behind C-ABI FFI boundaries.";
-
-const MANIFEST_SPEC: &str = "# Project.config Manifest\n\n\
-Every project carries a `Project.config` manifest written as an `.rnx` module exporting a default object (sibling `Project.deplock` pins resolved deps).\n\n\
-```rnx\nexport default {\n    project: {\n        name: \"my-service\",\n        version: \"0.1.0\",\n        engine: \">=0.4.0\"\n    },\n    entries: {\n        main: \"src/main.rnx\"\n    },\n    dependencies: {\n        locallib: \"libs/local-lib\",\n        httpkit: \"^3.45.0\",\n        uikit: \"~1.2.0\"\n    }\n}\n```\n\n\
-## Sections\n\n\
-- `project`: `name` and `version` are required; \
-`engine` is the minimum toolchain requirement (e.g. `\">=0.4.0\"`).\n\
-- `entries` (optional): `main` defaults to `src/main.rnx`; `lib` names the library file, `docs` the guides folder, `bins` extra tool shims.\n\
-- `dependencies`: one entry per dependency; only one source kind per entry.\n\
-- `registry` (optional): registry endpoints for published packages.\n\
-- `permissions` (optional): capability strings or `{ perm, reason }` tables forming the security ceiling.\n\
-- `workspace` (optional): `{ members: [...] }` monorepo member list.\n\n\
-## Dependency sources\n\n\
-- SemVer requirement as a bare string: `\"^1.2.0\"` (compatible), `\"~1.2.0\"` (patch-level), \
-exact `\"1.5.5\"`, or ranges combined per SemVer 2.0 comparators.\n\
-- Path: `\"libs/x\"` or `{ path: \"...\" }`.\n\
-- Git: `{ git: \"<url>\", rev/tag/branch = \"...\" }` (exactly one of `rev`, `tag`, `branch`).\n\
-- Tarball: `{ version: \"...\", url = \"...\", checksum = \"...\" }`.\n\
-- Native: `{ native: \"z\", system: true }` for system C libraries.\n\n\
-## Config logic\n\n\
-Manifests are evaluated by a sandboxed const evaluator: top-level `const`, object/array spreads (`...deps`), \
-ternaries, `switch` on the ambient `target` object (`target.os`, `target.arch`, `target.env`), and member access. \
-Functions, loops, imports, and I/O are rejected.\n\n\
-## Standard modules\n\n\
-`@std/*` modules are built in and need no manifest entry: \
-`import { ByteBuffer } from \"@std/bytes\";` resolves without a `dependencies` line. \
-Use `rnx lock` to write `Project.deplock` and `rnx vendor` to copy sources into `.vendor/`.";
-
-const PACKAGES_SPEC: &str = "# Package management lifecycle\n\n\
-## The loop\n\n\
-`rnx add <name>[@range]` records a dependency (`^<version>` by default) after capability approval. \
-`rnx lock` resolves the transitive graph, checksums every package directory, and writes a sorted \
-deterministic `Project.deplock` carrying per-package tier, capabilities, license, and link choice. \
-`rnx fetch` downloads scope dependencies and precompiles their products; `rnx download` seeds the \
-registry cache (`@std/*` when named without args); `rnx vendor` stages local sources. \
-`rnx doctor` reports cache health; `rnx cache status` reports pool sizes. Builds verify pins: \
-`rnx run --locked` and `rnx build --locked` re-verify every checksum before executing.\n\n\
-## Offline-first rules (E113 family)\n\n\
-Pinned versions never touch the network when a verified copy is cached; floating ranges need the \
-registry. With an empty cache and no network, `@std/*` and registry imports fail as E108/E113 naming \
-the registry instead of falling back silently. The binary carries no stdlib bytes: seed with \
-`rnx download`, point `RNX_VENDOR_DIR` at a staged tree, or (for distributors) pre-seed `RNX_CACHE_HOME`. \
-Over MCP, use `package_resolve` to check cache state, `doctor` for stdlib health, and `cache_status` \
-for pool sizes; the E113 hint naming `rnx download` is a CLI step because cache writes stay out of MCP.\n\n\
-## Security and publishing\n\n\
-`rnx audit` prints the tier badge, capability list, call traces, lockfile drift, licenses, and the \
-registry advisory verdict (fail-soft: an unreachable feed warns, a bad signature fails closed). \
-Publishing (`rnx publish`) is a human-gated CLI step and is intentionally unavailable over MCP.";
+const GRAMMAR_SPEC: &str =
+    include_str!("../../../website/src/content/manual/01-lexicon-and-structure.md");
+const ARCHITECTURE_SPEC: &str =
+    include_str!("../../../website/src/content/manual/11-memory-and-arc.md");
+const MANIFEST_SPEC: &str =
+    include_str!("../../../website/src/content/manual/16-project-and-toolchain.md");
+const PACKAGES_SPEC: &str =
+    include_str!("../../../website/src/content/manual/18-packages-and-registries.md");
 
 const RESOURCE_GRAMMAR: &str = "rasmalai://spec/grammar";
 const RESOURCE_ARCHITECTURE: &str = "rasmalai://spec/architecture";
@@ -182,6 +74,7 @@ const RESOURCE_PACKAGES: &str = "rasmalai://spec/packages";
 const RESOURCE_STDLIB_API: &str = "rasmalai://stdlib/api.json";
 const RESOURCE_STDLIB_PREFIX: &str = "rasmalai://stdlib/";
 const RESOURCE_STDLIB_SUFFIX: &str = ".json";
+const RESOURCE_PKG_PREFIX: &str = "rasmalai://pkg/";
 
 static STDLIB_API: OnceLock<Result<serde_json::Value, String>> = OnceLock::new();
 
@@ -1061,6 +954,14 @@ struct PackageInput {
     name: String,
     /// Version requirement (e.g. `^3.45.0`, `*`). Defaults to `*`.
     range: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PackageDocsInput {
+    /// Package specifier (e.g. `@std/bytes` or a plain registry name like `httpkit`).
+    package: String,
+    /// Relative `.md` path inside the package (e.g. `README.md`, `docs/guides/setup.md`). Omit to list the available docs.
+    path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2305,6 +2206,197 @@ impl RnxMcp {
         })
         .to_string())
     }
+
+    #[tool(
+        name = "rasmalai_read_package_docs",
+        description = "List or read the markdown docs of a downloaded/resolved package. Without `path`, lists the package's README.md and docs/**/*.md with byte sizes. With a relative `.md` `path`, returns that file's text. Resolves `@std/*` from the stdlib source tree or seeded cache, and other packages from RNX_VENDOR_DIR, the project `.vendor` dir, or the global cache store; never touches the network. The same files are served at `rasmalai://pkg/<name>/docs/<path>`."
+    )]
+    async fn rasmalai_read_package_docs(
+        &self,
+        params: Parameters<PackageDocsInput>,
+    ) -> Result<String, String> {
+        let package = params.0.package.trim().to_string();
+        let root = resolve_package_root(&package)?;
+        let rel = params
+            .0
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        match rel {
+            None => {
+                let docs: Vec<serde_json::Value> = list_package_docs(&root)
+                    .into_iter()
+                    .map(|(path, bytes)| serde_json::json!({ "path": path, "bytes": bytes }))
+                    .collect();
+                Ok(serde_json::json!({
+                    "status": "ok",
+                    "package": package,
+                    "root": root.display().to_string(),
+                    "docs": docs,
+                })
+                .to_string())
+            }
+            Some(rel) => {
+                let text = read_package_doc(&root, &package, rel)?;
+                Ok(serde_json::json!({
+                    "status": "ok",
+                    "package": package,
+                    "path": validate_doc_path(rel)?.to_string_lossy().into_owned(),
+                    "bytes": text.len(),
+                    "text": text,
+                })
+                .to_string())
+            }
+        }
+    }
+}
+
+fn version_key(version: &str) -> (u64, u64, u64, String) {
+    let (core, pre) = match version.trim().split_once('-') {
+        Some((c, p)) => (c, p.to_string()),
+        None => (version.trim(), String::new()),
+    };
+    let mut nums = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+        pre,
+    )
+}
+
+fn resolve_package_root(spec: &str) -> Result<PathBuf, String> {
+    let pkg = spec.trim();
+    if pkg.is_empty() {
+        return Err("pass a package specifier (e.g. `@std/bytes` or `httpkit`)".to_string());
+    }
+    for seg in pkg.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            return Err(format!("bad package specifier `{pkg}`"));
+        }
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
+    let anchor = frontend::fetch::cache_anchor(&cwd);
+    if let Some(dir) = frontend::fetch::local_override_dir(pkg, &anchor) {
+        return Ok(dir);
+    }
+    if pkg.starts_with("@std/")
+        && let Some(dir) = frontend::stdvfs::seeded_std_package_dir(pkg)
+    {
+        return Ok(dir);
+    }
+    let mut best: Option<((u64, u64, u64, String), PathBuf)> = None;
+    for entry in frontend::fetch::store_have().iter() {
+        if entry.full != pkg {
+            continue;
+        }
+        let Some(dir) = frontend::fetch::store_pkg_dir(&entry.integrity) else {
+            continue;
+        };
+        if !dir.join("Project.config").is_file() {
+            continue;
+        }
+        let key = version_key(&entry.version);
+        if best.as_ref().is_none_or(|(bk, _)| key > *bk) {
+            best = Some((key, dir));
+        }
+    }
+    if let Some((_, dir)) = best {
+        return Ok(dir);
+    }
+    Err(format!(
+        "cannot resolve package `{pkg}`: not found under RNX_VENDOR_DIR, the project `.vendor` dir, \
+         or the global cache store; run `rnx download` to seed it"
+    ))
+}
+
+fn validate_doc_path(rel: &str) -> Result<PathBuf, String> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return Err("pass a relative `.md` path inside the package (e.g. `README.md`)".to_string());
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\\') {
+        return Err(format!("bad doc path `{rel}`: absolute paths are not allowed"));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!("bad doc path `{rel}`: `..` escapes are not allowed"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("bad doc path `{rel}`"));
+    }
+    let is_md = clean
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    if !is_md {
+        return Err(format!("bad doc path `{rel}`: only `.md` files are served"));
+    }
+    Ok(clean)
+}
+
+fn read_package_doc(root: &Path, package: &str, rel: &str) -> Result<String, String> {
+    let clean = validate_doc_path(rel)?;
+    let full = root.join(&clean);
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve package `{package}` root: {e}"))?;
+    let canon = full
+        .canonicalize()
+        .map_err(|e| format!("no doc `{rel}` in package `{package}`: {e}"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err(format!("bad doc path `{rel}`: escapes the package root"));
+    }
+    if !canon.is_file() {
+        return Err(format!("no doc `{rel}` in package `{package}`"));
+    }
+    std::fs::read_to_string(&canon).map_err(|e| format!("cannot read doc `{rel}`: {e}"))
+}
+
+fn collect_md_docs(dir: &Path, root: &Path, out: &mut Vec<(String, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_md_docs(&path, root, out);
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            out.push((rel.to_string_lossy().replace('\\', "/"), bytes));
+        }
+    }
+}
+
+fn list_package_docs(root: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let readme = root.join("README.md");
+    if readme.is_file() {
+        let bytes = std::fs::metadata(&readme).map(|m| m.len()).unwrap_or(0);
+        out.push(("README.md".to_string(), bytes));
+    }
+    collect_md_docs(&root.join("docs"), root, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn resource_entries() -> Vec<Resource> {
@@ -2367,6 +2459,26 @@ fn read_resource_text(uri: &str) -> Result<(String, String), McpError> {
             Ok((text, "application/json".to_string()))
         }
         _ => {
+            if let Some(rest) = uri.strip_prefix(RESOURCE_PKG_PREFIX) {
+                let Some((pkg, rel)) = rest.split_once("/docs/") else {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "package doc URI must look like rasmalai://pkg/<name>/docs/<path>, got `{uri}`"
+                        ),
+                        None,
+                    ));
+                };
+                if let Err(e) = validate_doc_path(rel) {
+                    return Err(McpError::invalid_params(e, None));
+                }
+                let root = resolve_package_root(pkg).map_err(|e| {
+                    McpError::resource_not_found(e, None)
+                })?;
+                let text = read_package_doc(&root, pkg, rel).map_err(|e| {
+                    McpError::resource_not_found(e, None)
+                })?;
+                return Ok((text, "text/markdown".to_string()));
+            }
             if let Some(rest) = uri.strip_prefix(RESOURCE_STDLIB_PREFIX)
                 && let Some(module) = rest.strip_suffix(RESOURCE_STDLIB_SUFFIX)
             {
@@ -2393,43 +2505,35 @@ fn read_resource_text(uri: &str) -> Result<(String, String), McpError> {
 
 fn expert_prompt_text() -> String {
     format!(
-        "You are a Rasmalai expert. Core invariants: only `Int` and `Float` exist (no sized integers); \
-`let` bindings are mutable by default (no `mut`); classes are built with `new` like `new Meter(20)` \
-(a direct class call is E204) while structs and records use direct calls like `Point(1.0, 2.0)`; single-statement \
-`if`/`else` bodies are valid but `let` inside them is E108; lone `;` is an \
-empty statement; memory is deterministic scope-based ARC and cycles must use `GenRef` back-edges.\n\n\
+        "You are a Rasmalai expert working through the rnx MCP tools.\n\n\
+Read `{RESOURCE_GRAMMAR}` before writing Rasmalai code, `{RESOURCE_ARCHITECTURE}` for the memory \
+model, `{RESOURCE_MANIFEST}` before touching Project.config, and `{RESOURCE_PACKAGES}` before \
+touching locks, downloads, or the cache. `Float` is `f64`; `Float32` and `Float64` are distinct types. Classes are built with `new` (`new Meter(20)`); calling a class directly is E204, while structs and records use direct calls.\n\n\
 Modules: each file is a namespace; `public` items import freely between project files. A minimal \
 multi-file project looks like this (`src/main.rnx` plus `src/math.rnx`, entry defaults to `src/main.rnx`):\n\n\
 ```rnx\n// src/math.rnx\nfn double(x: Int): Int {{\n    return x * 2;\n}}\n```\n\n\
 ```rnx\n// src/main.rnx\nimport {{ double }} from \"./math\";\nimport {{ ByteBuffer }} from \"@std/bytes\";\n\nfn Main(): Int {{\n    return double(21);\n}}\n```\n\n\
-Standard library: `@std/*` modules need no manifest entry and no version pin. Never guess an `@std/*` \
-signature: call `rasmalai_lookup_symbol` first (it is cheaper than reading any catalog resource), and \
-browse one module at a time with `rasmalai://stdlib/<module>.json` (for example \
-`rasmalai://stdlib/bytes.json`) instead of the full 300 KB+ `rasmalai://stdlib/api.json` catalog.\n\n\
-Projects: `Project.config` declares identity and deps; `rnx lock` writes `Project.deplock`; `--locked` \
-builds verify pins. Read `rasmalai://spec/packages` before touching manifests, locks, or the cache: \
-the cache is offline-first (E113 on a cold miss), and `package_resolve`, `doctor`, and `cache_status` \
-diagnose without network while `rnx download` stays a CLI step.\n\n\
+Standard library: never guess an `@std/*` signature: call `rasmalai_lookup_symbol` first (it is \
+cheaper than reading any catalog resource), and browse one module at a time with \
+`rasmalai://stdlib/<module>.json` instead of the full 300 KB+ `rasmalai://stdlib/api.json` catalog. \
+For a downloaded package's guides, use `rasmalai_read_package_docs` (list first, then read a relative \
+`path`; the same files are at `rasmalai://pkg/<name>/docs/<path>`).\n\n\
 Loop: validate with `get_diagnostics` (structured JSON, machine-first) or `check` (`pretty: true` for \
 readable output), execute with `run`, lint with `lint`, test with `test`, lower with `build`. \
 Prefer `path` inputs for project files so relative imports resolve; `source` snippets must be \
 self-contained. Always run `check` on generated code before answering. In `eval_code`, `:type <expr>` \
-prints the static type and `:reset` (or `reset: true`) clears the session.\n\n\
-Read these resources for full context: `{RESOURCE_GRAMMAR}` for syntax, `{RESOURCE_ARCHITECTURE}` \
-for the memory model, `{RESOURCE_MANIFEST}` for manifests, and `{RESOURCE_PACKAGES}` for the \
-package lifecycle."
+prints the static type and `:reset` (or `reset: true`) clears the session."
     )
 }
 
 fn convert_prompt_text(source_language: &str, code: &str) -> String {
     format!(
         "Translate the following {source_language} code into idiomatic Rasmalai.\n\n\
-Rosetta rules: map dynamic objects to Rasmalai records or structs; erase Rust lifetimes into \
-lexical ARC ownership (shared back-edges become `GenRef`); replace Go channels and goroutines with \
-`@std/sync` threadpools, mutexes, or barriers; replace sized integers with `Int`/`Float`; map \
-constructors to `new Class(...)` for classes and direct calls for structs and records; keep `fn Main(): Int` as the entry point when producing a \
-runnable program. Confirm every `@std/*` signature with `rasmalai_lookup_symbol` instead of guessing, \
-then verify the result with the `check` tool before answering.\n\n\
+Read `{RESOURCE_GRAMMAR}` before writing Rasmalai code and `{RESOURCE_ARCHITECTURE}` for the memory \
+model. Construct classes with `new Class(...)` (a direct class call is E204); structs and records use direct calls. Map the source language's concurrency to `@std/sync` threadpool, mutex, or barrier APIs after \
+confirming signatures with `rasmalai_lookup_symbol`; keep `fn Main(): Int` as the entry point when \
+producing a runnable program. Confirm every `@std/*` signature with `rasmalai_lookup_symbol` instead \
+of guessing, then verify the result with the `check` tool before answering.\n\n\
 ```{source_language}\n{code}\n```"
     )
 }

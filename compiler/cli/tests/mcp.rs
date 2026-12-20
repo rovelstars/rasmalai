@@ -91,10 +91,10 @@ fn handshake(s: &mut Session) {
     assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(resp["result"]["serverInfo"]["name"], "rnx-mcp");
     let instructions = resp["result"]["instructions"].as_str().unwrap_or("");
-    assert!(instructions.contains("Unified 64-bit Numerics"), "{instructions:?}");
-    assert!(instructions.contains("NO `mut` keyword"), "{instructions:?}");
-    assert!(instructions.contains("`new Meter(20)`"), "{instructions:?}");
-    assert!(instructions.contains("E204"), "{instructions:?}");
+    assert!(instructions.contains("rasmalai://spec/grammar"), "{instructions:?}");
+    assert!(instructions.contains("rasmalai_lookup_symbol"), "{instructions:?}");
+    assert!(instructions.contains("rasmalai_read_package_docs"), "{instructions:?}");
+    assert!(instructions.contains("Float64"), "{instructions:?}");
     let caps = &resp["result"]["capabilities"];
     assert!(caps.get("tools").is_some(), "{caps:?}");
     assert!(caps.get("resources").is_some(), "{caps:?}");
@@ -118,6 +118,7 @@ fn mcp_lists_expected_tools() {
         "check", "run", "fmt", "explain", "version", "rasmalai_lookup_symbol",
         "inspect_package_capabilities", "eval_code", "hot_reload", "get_diagnostics",
         "build", "test", "lint", "doc", "doctor", "cache_status", "package_resolve", "ui_drive",
+        "rasmalai_read_package_docs",
     ]
     .iter()
     .map(|n| n.to_string())
@@ -242,7 +243,7 @@ fn mcp_resources_list_and_read() {
         serde_json::json!({ "uri": "rasmalai://spec/architecture" }),
     );
     let arch_text = arch["result"]["contents"][0]["text"].as_str().unwrap_or("");
-    assert!(arch_text.contains("GenRef"), "{arch_text:?}");
+    assert!(arch_text.contains("ARC"), "{arch_text:?}");
     let manifest = s.request(
         "resources/read",
         serde_json::json!({ "uri": "rasmalai://spec/manifest" }),
@@ -354,4 +355,58 @@ fn mcp_lookup_symbol() {
         serde_json::json!({ "query": "NoSuchSymbolZZZ" }),
     );
     assert!(Session::content_text(&miss).contains("no symbols matching"), "{miss:?}");
+}
+
+#[test]
+fn mcp_read_package_docs_lists_and_reads_std_bytes() {
+    let mut s = Session::start();
+    handshake(&mut s);
+    let list = s.call("rasmalai_read_package_docs", serde_json::json!({ "package": "@std/bytes" }));
+    let list_text = Session::content_text(&list);
+    let listed: serde_json::Value = serde_json::from_str(&list_text).expect("docs list returns JSON");
+    assert_eq!(listed["status"], "ok", "{list_text:?}");
+    let docs = listed["docs"].as_array().expect("docs array");
+    assert!(!docs.is_empty(), "{list_text:?}");
+    let paths: Vec<&str> = docs.iter().filter_map(|d| d["path"].as_str()).collect();
+    assert!(paths.contains(&"README.md"), "{list_text:?}");
+    assert!(paths.iter().any(|p| p.starts_with("docs/")), "{list_text:?}");
+    assert!(docs.iter().all(|d| d["bytes"].as_u64().unwrap_or(0) > 0), "{list_text:?}");
+
+    let read = s.call(
+        "rasmalai_read_package_docs",
+        serde_json::json!({ "package": "@std/bytes", "path": "README.md" }),
+    );
+    let read_text = Session::content_text(&read);
+    let read_json: serde_json::Value = serde_json::from_str(&read_text).expect("doc read returns JSON");
+    assert_eq!(read_json["status"], "ok", "{read_text:?}");
+    assert!(read_json["text"].as_str().unwrap_or("").contains("@std/bytes"), "{read_text:?}");
+
+    let via_resource = s.request(
+        "resources/read",
+        serde_json::json!({ "uri": "rasmalai://pkg/@std/bytes/docs/README.md" }),
+    );
+    let resource_text = via_resource["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(resource_text.contains("@std/bytes"), "{via_resource:?}");
+    assert_eq!(via_resource["result"]["contents"][0]["mimeType"], "text/markdown", "{via_resource:?}");
+
+    let traversal = s.call(
+        "rasmalai_read_package_docs",
+        serde_json::json!({ "package": "@std/bytes", "path": "../Project.config" }),
+    );
+    assert!(traversal["result"]["isError"] == true, "{traversal:?}");
+    let absolute = s.call(
+        "rasmalai_read_package_docs",
+        serde_json::json!({ "package": "@std/bytes", "path": "/etc/passwd.md" }),
+    );
+    assert!(absolute["result"]["isError"] == true, "{absolute:?}");
+    let non_md = s.call(
+        "rasmalai_read_package_docs",
+        serde_json::json!({ "package": "@std/bytes", "path": "lib.rnx" }),
+    );
+    assert!(non_md["result"]["isError"] == true, "{non_md:?}");
+    let bad_resource = s.request(
+        "resources/read",
+        serde_json::json!({ "uri": "rasmalai://pkg/@std/bytes/docs/../../Project.config" }),
+    );
+    assert!(bad_resource.get("error").is_some(), "{bad_resource:?}");
 }

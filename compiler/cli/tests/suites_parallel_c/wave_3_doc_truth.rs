@@ -111,6 +111,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "fmt",
     "explain",
     "rasmalai_lookup_symbol",
+    "rasmalai_read_package_docs",
     "eval_code",
     "hot_reload",
     "get_diagnostics",
