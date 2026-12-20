@@ -39,6 +39,15 @@ jobs:
           sudo apt-get install -y llvm-23-dev libpolly-23-dev binutils
           echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
+      # @std/app's lock step verifies its system natives (ffmpeg family,
+      # ALSA, fontconfig) via pkg-config; the stock runner image lacks the
+      # -dev packages, which aborted the 0.5.1 publish at @std/app.
+      - name: Install @std/app system natives
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libavcodec-dev libavformat-dev \
+            libavutil-dev libswscale-dev libswresample-dev libfontconfig-dev pkg-config
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
