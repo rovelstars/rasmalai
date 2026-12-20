@@ -213,13 +213,6 @@ fn run_action(
     let target = sysroot::target::Target::parse(&action.target_triple)
         .map_err(|e| format!("unsupported target `{}`: {e}", action.target_triple))?;
     sysroot::target::set_active_target(target);
-    let active = sysroot::target::active_target();
-    if active.triple != action.target_triple {
-        return Err(format!(
-            "cannot force target `{}`: process active target is locked to `{}`",
-            action.target_triple, active.triple
-        ));
-    }
     let _eval_guard = EvalTargetGuard {
         prev: frontend::config::evaluation_target(),
     };
@@ -364,17 +357,57 @@ mod tests {
     }
 
     fn sample_action(id: u64, files: Vec<FileInput>) -> Action {
-        let target_triple = local_host_triple();
+        sample_action_for(id, files, &local_host_triple())
+    }
+
+    fn sample_action_for(id: u64, files: Vec<FileInput>, target_triple: &str) -> Action {
         Action {
             id,
-            toolchain_digest: toolchain_digest_for(&target_triple),
-            target_triple,
+            toolchain_digest: toolchain_digest_for(target_triple),
+            target_triple: target_triple.to_string(),
             manifest: app_manifest(),
             entry_rel: "src/main.rnx".to_string(),
             vendor_rel: Some("vendor".to_string()),
             target_pkg: "@acme/widget".to_string(),
             files,
         }
+    }
+
+    fn execute_sample_action(cas: &RamCas, id: u64, triple: &str) -> Vec<OutputFile> {
+        let owned: Vec<(&str, &str)> = sample_files()
+            .into_iter()
+            .map(|(rel, text)| {
+                let leaked: &'static str = Box::leak(text.into_boxed_str());
+                (rel, leaked)
+            })
+            .collect();
+        let files = store_files(cas, &owned);
+        let action = sample_action_for(id, files, triple);
+        let outputs = execute_action(&action, cas)
+            .unwrap_or_else(|e| panic!("sample action for `{triple}` executes: {e}"));
+        assert!(!outputs.is_empty(), "expected at least one output file for `{triple}`");
+        assert!(
+            outputs
+                .iter()
+                .any(|o| o.rel_path.contains("widget")),
+            "rel_path must contain target pkg name: {:?}",
+            outputs.iter().map(|o| &o.rel_path).collect::<Vec<_>>()
+        );
+        for output in &outputs {
+            let bytes = reassemble(cas, output);
+            assert_eq!(bytes.len() as u64, output.size);
+            assert!(!bytes.is_empty());
+            assert!(
+                bytes.starts_with(b"RNXDEP01"),
+                "product bundle magic mismatch: {:?}",
+                &bytes[..bytes.len().min(16)]
+            );
+        }
+        assert!(
+            scratch_dirs_for(id).is_empty(),
+            "scratch root must be removed after success"
+        );
+        outputs
     }
 
     fn reassemble(cas: &RamCas, output: &OutputFile) -> Vec<u8> {
@@ -412,39 +445,23 @@ mod tests {
     #[test]
     fn mesh_worker_executes_vendor_action() {
         let cas = RamCas::new(64 * 1024 * 1024);
-        let owned: Vec<(&str, &str)> = sample_files()
-            .into_iter()
-            .map(|(rel, text)| {
-                let leaked: &'static str = Box::leak(text.into_boxed_str());
-                (rel, leaked)
-            })
-            .collect();
-        let files = store_files(&cas, &owned);
-        let action = sample_action(910_001, files);
+        execute_sample_action(&cas, 910_001, &local_host_triple());
+    }
 
-        let outputs = execute_action(&action, &cas).expect("vendor action executes");
-        assert!(!outputs.is_empty(), "expected at least one output file");
-        assert!(
-            outputs
-                .iter()
-                .any(|o| o.rel_path.contains("widget")),
-            "rel_path must contain target pkg name: {:?}",
-            outputs.iter().map(|o| &o.rel_path).collect::<Vec<_>>()
-        );
-        for output in &outputs {
-            let bytes = reassemble(&cas, output);
-            assert_eq!(bytes.len() as u64, output.size);
-            assert!(!bytes.is_empty());
-            assert!(
-                bytes.starts_with(b"RNXDEP01"),
-                "product bundle magic mismatch: {:?}",
-                &bytes[..bytes.len().min(16)]
-            );
-        }
-        assert!(
-            scratch_dirs_for(910_001).is_empty(),
-            "scratch root must be removed after success"
-        );
+    #[test]
+    fn mesh_worker_switches_targets_in_one_process() {
+        let cas = RamCas::new(64 * 1024 * 1024);
+        let host = local_host_triple();
+        let other = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+            .into_iter()
+            .find(|triple| *triple != host)
+            .expect("a non-host linux triple");
+        execute_sample_action(&cas, 910_006, &host);
+        assert_eq!(sysroot::target::active_target().triple, host);
+        execute_sample_action(&cas, 910_007, other);
+        assert_eq!(sysroot::target::active_target().triple, other);
+        execute_sample_action(&cas, 910_008, &host);
+        assert_eq!(sysroot::target::active_target().triple, host);
     }
 
     #[test]
