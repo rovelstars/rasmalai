@@ -9040,7 +9040,7 @@ private fn fetchDispatch(useTls: Bool, host: String, port: Int, reqBytes: Array<
 * }
 * println!("sendPrepared resolves to the HTTP status code");
 */
-fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise<Response> throws {
+fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise < Response > throws {
     let u = new URL(url);
     let port = fetchPort(u);
     let host = u.hostname();

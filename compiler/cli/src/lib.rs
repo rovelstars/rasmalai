@@ -6999,7 +6999,7 @@ mod tests {
         std::fs::write(probe.join("src/lib.rnx"), "export fn f(): Int {\n    return 1;\n}\n").unwrap();
         std::fs::write(
             prelude.join("Project.config"),
-            "export default {\n    project: { name: \"@std/prelude\", version: \"0.5.1\" },\n    entries: { main: \"src/lib.rnx\" }\n}\n",
+            "export default {\n    project: { name: \"@std/prelude\", version: \"0.5.0\" },\n    entries: { main: \"src/lib.rnx\" }\n}\n",
         )
         .unwrap();
         std::fs::write(
