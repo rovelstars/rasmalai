@@ -1,6 +1,6 @@
 id = "rasmalai"
 name = "Rasmalai"
-version = "0.5.0"
+version = "0.5.1"
 schema_version = 1
 authors = ["Rasmalai contributors"]
 repository = "https://github.com/rovelstars/rasmalai"
