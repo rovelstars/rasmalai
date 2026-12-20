@@ -142,8 +142,13 @@ fn expectEqLineDiff(expected: String, actual: String): String {
  * @example
  * import { expectEq } from "@std/testing";
  *
- * test fn textRoundTrips() {
+ * fn readBack(): String {
+ *     return "hello";
+ * }
+ *
+ * fn Main(): String {
  *     expectEq(readBack(), "hello", "text round-trips");
+ *     return "ok";
  * }
  */
 pub fn expectEq(actual: Any, expected: Any, label: String) {
@@ -196,7 +201,7 @@ pub fn expectEq(actual: Any, expected: Any, label: String) {
  *     return path;
  * }
  *
- * test fn blankPathRejected() {
+ * fn Main(): String {
  *     expectThrow(() => {
  *         try {
  *             mustPath("");
@@ -205,6 +210,7 @@ pub fn expectEq(actual: Any, expected: Any, label: String) {
  *         }
  *         return "";
  *     }, "empty path", "blank path rejected");
+ *     return "ok";
  * }
  */
 pub fn expectThrow(body: fn(): Any, needle: String, label: String) {
@@ -260,7 +266,7 @@ pub fn expectThrow(body: fn(): Any, needle: String, label: String) {
  * @example
  * import { Spy, expectEq } from "@std/testing";
  *
- * test fn spyRecordsCalls() {
+ * fn Main(): String {
  *     let hits: Array<String> = [];
  *     let spy = new Spy<String>(() => {
  *         hits.push("hit");
@@ -271,6 +277,7 @@ pub fn expectThrow(body: fn(): Any, needle: String, label: String) {
  *     expectEq(first, "done", "spy forwards the target result");
  *     expectEq(spy.calls(), 2, "spy recorded both calls");
  *     expectEq(hits.length(), 2, "target ran twice");
+ *     return "ok";
  * }
  */
 pub class Spy<T> {

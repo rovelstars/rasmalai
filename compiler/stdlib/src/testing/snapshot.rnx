@@ -24,6 +24,7 @@ import { expectEq } from "@std/testing";
  *
  * @returns a created, uniquely named empty directory path.
  * @example
+ * host-example: writes to the filesystem, so it runs only under `rnx test` on a host
  * import { tempDir } from "@std/testing/snapshot";
  *
  * test fn scratchExists() {
@@ -95,6 +96,7 @@ fn serializeSnapshotValue(value: Any): String {
  * @param name snapshot name; becomes the `.snap` file name.
  * @param value the value to compare, serialized as text.
  * @example
+ * host-example: compares against a golden file, so it runs only under `rnx test` on a host
  * import { assertSnapshot } from "@std/testing/snapshot";
  *
  * test fn listingMatchesSnapshot() {
@@ -136,6 +138,7 @@ pub fn assertSnapshot(name: String, value: Any) {
  * @param path golden file path, relative to the package root.
  * @param bytes the bytes the file must hold.
  * @example
+ * host-example: compares against a golden file, so it runs only under `rnx test` on a host
  * import { assertFileSnapshot } from "@std/testing/snapshot";
  * import { ByteBuffer } from "@std/bytes";
  *
@@ -197,6 +200,7 @@ const INLINE_SNAPSHOT_MISSING: String = "\u{1}__rnx_missing_inline_snapshot__";
  *
  * @param value the value to compare against the inline literal.
  * @example
+ * host-example: the runner rewrites this call, so it runs only under `rnx test` on a host
  * import { assertInlineSnapshot } from "@std/testing/snapshot";
  *
  * test fn listingMatchesInlineSnapshot() {
