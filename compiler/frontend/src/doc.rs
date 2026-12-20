@@ -15,6 +15,7 @@ pub struct DocFn {
     pub name: Arc<str>,
     pub sig: String,
     pub docs: Arc<str>,
+    pub origin: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,7 @@ pub struct DocMethod {
 pub struct DocClass {
     pub name: Arc<str>,
     pub docs: Arc<str>,
+    pub origin: Option<Arc<str>>,
     pub fields: Vec<DocField>,
     pub init: Option<String>,
     pub methods: Vec<DocMethod>,
@@ -44,6 +46,7 @@ pub struct DocClass {
 pub struct DocEnum {
     pub name: Arc<str>,
     pub docs: Arc<str>,
+    pub origin: Option<Arc<str>>,
     pub variants: Vec<DocVariant>,
 }
 
@@ -59,6 +62,7 @@ pub struct DocConst {
     pub name: Arc<str>,
     pub ty: String,
     pub docs: Arc<str>,
+    pub origin: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -156,7 +160,7 @@ fn collect_module_mode(name: &str, module: &A::Module, mode: CollectMode) -> Doc
                 if f.is_test || !mode.includes(&f.access) {
                     continue;
                 }
-                doc.fns.push(DocFn { name: f.name.clone(), sig: fn_sig(&f.name, f), docs: f.docs.clone() });
+                doc.fns.push(DocFn { name: f.name.clone(), sig: fn_sig(&f.name, f), docs: f.docs.clone(), origin: None });
             }
             A::Decl::Class { access, name, members, docs, .. } => {
                 if !mode.includes(access) {
@@ -177,14 +181,14 @@ fn collect_module_mode(name: &str, module: &A::Module, mode: CollectMode) -> Doc
                     })
                     .collect();
                 variants.sort_by(|a, b| a.name.cmp(&b.name));
-                doc.enums.push(DocEnum { name: name.clone(), docs: docs.clone(), variants });
+                doc.enums.push(DocEnum { name: name.clone(), docs: docs.clone(), variants, origin: None });
             }
             A::Decl::Const { access, name, ty, docs, .. } => {
                 if !mode.includes(access) {
                     continue;
                 }
                 let ty = ty.as_ref().map(ty_name).unwrap_or_else(|| "Any".to_string());
-                doc.consts.push(DocConst { name: name.clone(), ty, docs: docs.clone() });
+                doc.consts.push(DocConst { name: name.clone(), ty, docs: docs.clone(), origin: None });
             }
             A::Decl::Extension { target, members, .. } => {
                 extensions.push((target, members));
@@ -211,6 +215,7 @@ fn collect_module_mode(name: &str, module: &A::Module, mode: CollectMode) -> Doc
                                     name: spec.alias.clone().unwrap_or_else(|| spec.name.clone()),
                                     sig: fn_sig(public, f),
                                     docs: f.docs.clone(),
+                                    origin: None,
                                 });
                                 found = true;
                             }
@@ -225,6 +230,7 @@ fn collect_module_mode(name: &str, module: &A::Module, mode: CollectMode) -> Doc
                                     name: spec.alias.clone().unwrap_or_else(|| spec.name.clone()),
                                     ty,
                                     docs: docs.clone(),
+                                    origin: None,
                                 });
                                 found = true;
                             }
@@ -261,6 +267,7 @@ fn collect_module_mode(name: &str, module: &A::Module, mode: CollectMode) -> Doc
                                     name: spec.alias.clone().unwrap_or_else(|| spec.name.clone()),
                                     docs: docs.clone(),
                                     variants,
+                                    origin: None,
                                 });
                                 found = true;
                             }
@@ -346,7 +353,7 @@ fn collect_class(
     }
     fields.sort_by(|a, b| a.name.cmp(&b.name));
     methods.sort_by(|a, b| a.name.cmp(&b.name));
-    DocClass { name: name.clone(), docs: docs.clone(), fields, init, methods }
+    DocClass { name: name.clone(), docs: docs.clone(), fields, init, methods, origin: None }
 }
 
 fn esc(s: &str) -> String {
@@ -783,6 +790,11 @@ impl DocFn {
         escape_json_into(out, &self.sig);
         out.push_str("\",\"docs\":");
         jsdoc_json_into(out, &self.docs);
+        if let Some(origin) = &self.origin {
+            out.push_str(",\"origin\":\"");
+            escape_json_into(out, origin);
+            out.push('"');
+        }
         out.push('}');
     }
 
@@ -838,6 +850,11 @@ impl DocClass {
         escape_json_into(out, &self.name);
         out.push_str("\",\"docs\":");
         jsdoc_json_into(out, &self.docs);
+        if let Some(origin) = &self.origin {
+            out.push_str(",\"origin\":\"");
+            escape_json_into(out, origin);
+            out.push('"');
+        }
         out.push_str(",\"init\":");
         match &self.init {
             Some(init) => {
@@ -902,6 +919,11 @@ impl DocEnum {
         escape_json_into(out, &self.name);
         out.push_str("\",\"docs\":");
         jsdoc_json_into(out, &self.docs);
+        if let Some(origin) = &self.origin {
+            out.push_str(",\"origin\":\"");
+            escape_json_into(out, origin);
+            out.push('"');
+        }
         out.push_str(",\"variants\":[");
         for (i, v) in self.variants.iter().enumerate() {
             if i > 0 {
@@ -927,6 +949,11 @@ impl DocConst {
         escape_json_into(out, &self.ty);
         out.push_str("\",\"docs\":");
         jsdoc_json_into(out, &self.docs);
+        if let Some(origin) = &self.origin {
+            out.push_str(",\"origin\":\"");
+            escape_json_into(out, origin);
+            out.push('"');
+        }
         out.push('}');
     }
 
@@ -1145,6 +1172,7 @@ mod tests {
                 name: Arc::from("quote"),
                 sig: "fn quote(base: Float): Float".to_string(),
                 docs: Arc::from("Quote ore.\n@param base price per unit.\n@returns scaled \"quote\"."),
+                origin: None,
             }],
             classes: Vec::new(),
             enums: Vec::new(),
@@ -1152,6 +1180,7 @@ mod tests {
                 name: Arc::from("RATE"),
                 ty: "Float".to_string(),
                 docs: Arc::from(""),
+                origin: None,
             }],
         };
         let json = m.to_json();

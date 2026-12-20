@@ -13,6 +13,7 @@ export interface DocFn {
 	name: string;
 	sig: string;
 	docs: JsDoc;
+	origin?: string;
 }
 
 export interface DocField {
@@ -30,6 +31,7 @@ export interface DocMethod {
 export interface DocClass {
 	name: string;
 	docs: JsDoc;
+	origin?: string;
 	init: string | null;
 	fields: DocField[];
 	methods: DocMethod[];
@@ -44,6 +46,7 @@ export interface DocVariant {
 export interface DocEnum {
 	name: string;
 	docs: JsDoc;
+	origin?: string;
 	variants: DocVariant[];
 }
 
@@ -51,6 +54,7 @@ export interface DocConst {
 	name: string;
 	ty: string;
 	docs: JsDoc;
+	origin?: string;
 }
 
 export interface DocModule {

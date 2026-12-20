@@ -3,7 +3,13 @@
 	import AuraCode from '$lib/components/AuraCode.svelte';
 	import type { DocModule, JsDoc } from '$lib/docs/api';
 	import { renderMarkdown } from '$lib/docs/markdown';
-import { buildSymbolIndex, linkifyProseHtml, linkifyTypeText } from '$lib/docs/symbollinks';
+import {
+		buildSymbolIndex,
+		linkifyProseHtml,
+		linkifyTypeText,
+		anchorFor,
+		defaultStdHref
+	} from '$lib/docs/symbollinks';
 import { stdApiModules } from '$lib/docs/stdlib';
 	import { encodeSnippet } from '$lib/playground/share';
 
@@ -55,6 +61,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 				class="font-mono text-sm font-semibold">{c.name}</span
 			>
 		</div>
+		{#if c.origin}<div class="px-4 pt-2 font-mono text-xs text-aura-muted">Re-exported from <a class="text-aura-cyan hover:underline" href={symbolHref ? symbolHref(c.origin, anchorFor('class', c.name)) : defaultStdHref(c.origin, anchorFor('class', c.name))}>@std/{c.origin}</a></div>{/if}
 		<div class="p-4">
 			{#if c.docs.description}<div class="text-sm [&>p]:m-0">{@html md(c.docs.description, c.name)}</div>{/if}
 			{#if c.init}
@@ -111,6 +118,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 				class="font-mono text-sm font-semibold">{e.name}</span
 			>
 		</div>
+		{#if e.origin}<div class="px-4 pt-2 font-mono text-xs text-aura-muted">Re-exported from <a class="text-aura-cyan hover:underline" href={symbolHref ? symbolHref(e.origin, anchorFor('enum', e.name)) : defaultStdHref(e.origin, anchorFor('enum', e.name))}>@std/{e.origin}</a></div>{/if}
 		<ul class="space-y-1 p-4 font-mono text-[13px]">
 			{#each e.variants as v}
 				<li>
@@ -128,6 +136,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 	{#each mod.functions as f}
 		<section id="{idPrefix}fn-{f.name}" class="api-sym mt-4">
 			<div class="api-sym-body">
+				{#if f.origin}<div class="font-mono text-xs text-aura-muted">Re-exported from <a class="text-aura-cyan hover:underline" href={symbolHref ? symbolHref(f.origin, anchorFor('fn', f.name)) : defaultStdHref(f.origin, anchorFor('fn', f.name))}>@std/{f.origin}</a></div>{/if}
 				<div class="api-sig"><AuraCode source={f.sig} links={resolvedTypeLinks} /></div>
 				{#if f.docs.description}<div class="mt-2 text-sm [&>p]:m-0">{@html md(f.docs.description, f.name)}</div>{/if}
 				{#each paramsOf(f.docs) as p}
@@ -161,7 +170,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 	<ul class="mt-2 space-y-1 font-mono text-[13px]">
 		{#each mod.constants as c}
 			<li id="{idPrefix}const-{c.name}">
-				<span class="text-aura-text">{c.name}</span><span class="text-aura-pink">: {c.ty}</span>
+				<span class="text-aura-text">{c.name}</span><span class="text-aura-pink">: {c.ty}</span>{#if c.origin}<span class="text-aura-muted"> — from </span><a class="text-aura-cyan hover:underline" href={symbolHref ? symbolHref(c.origin, anchorFor('const', c.name)) : defaultStdHref(c.origin, anchorFor('const', c.name))}>@std/{c.origin}</a>{/if}
 			</li>
 		{/each}
 	</ul>

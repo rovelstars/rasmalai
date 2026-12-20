@@ -121,7 +121,152 @@ pub fn collect_stdlib_docs(
     for result in results {
         all.push(result?);
     }
-    Ok(all)
+    let mut owned: Vec<frontend::doc::DocModuleDoc> =
+        all.iter().map(|d| (**d).clone()).collect();
+    apply_reexports(&mut owned)?;
+    Ok(owned.into_iter().map(std::sync::Arc::new).collect())
+}
+
+// Resolve cross-module `export { X } from "@std/<mod>"` (and `export *`)
+// re-exports: collect_module only sees same-module declarations, so a
+// re-exported symbol (e.g. Date on @std/prelude, declared in @std/time)
+// would otherwise be missing from the re-exporting module's docs — and
+// from search anchors into its API page.
+fn apply_reexports(
+    docs: &mut Vec<frontend::doc::DocModuleDoc>,
+) -> Result<(), diagnostics::Diagnostic> {
+    use frontend::ast::{Decl, ExportClause, ImportSource};
+    let index: std::collections::BTreeMap<String, usize> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.name.to_string(), i))
+        .collect();
+    type Additions = (
+        Vec<frontend::doc::DocClass>,
+        Vec<frontend::doc::DocFn>,
+        Vec<frontend::doc::DocEnum>,
+        Vec<frontend::doc::DocConst>,
+    );
+    let mut additions: Vec<(usize, Additions)> = Vec::new();
+    for (i, doc) in docs.iter().enumerate() {
+        let name: &'static str = match stdlib::MODULES.iter().find(|m| **m == &*doc.name) {
+            Some(m) => m,
+            None => continue,
+        };
+        let src = frontend::modules::load_std_module_source_ungated(name)?;
+        let module = frontend::parser::Parser::parse_module(&src).map_err(|mut e| {
+            e.message = format!("@std/{name}: {}", e.message);
+            e
+        })?;
+        let (mut classes, mut fns, mut enums, mut consts): Additions =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for decl in module.decls.iter() {
+            let Decl::ExportFrom(from) = &decl.node else {
+                continue;
+            };
+            let ImportSource::Module(spec) = &from.source else {
+                continue;
+            };
+            let Some(target_name) = spec.strip_prefix("@std/") else {
+                continue;
+            };
+            let Some(&ti) = index.get(target_name) else {
+                continue;
+            };
+            let target = &docs[ti];
+            let origin: std::sync::Arc<str> = std::sync::Arc::from(target_name);
+            let mut take = |spec_name: &str,
+                            alias: Option<&str>,
+                            classes: &mut Vec<frontend::doc::DocClass>,
+                            fns: &mut Vec<frontend::doc::DocFn>,
+                            enums: &mut Vec<frontend::doc::DocEnum>,
+                            consts: &mut Vec<frontend::doc::DocConst>| {
+                let public = alias.unwrap_or(spec_name);
+                if let Some(c) = target.classes.iter().find(|c| &*c.name == spec_name) {
+                    if !doc.classes.iter().any(|d| &*d.name == public)
+                        && !classes.iter().any(|d| &*d.name == public)
+                    {
+                        let mut c = c.clone();
+                        c.name = std::sync::Arc::from(public);
+                        c.origin = Some(origin.clone());
+                        classes.push(c);
+                    }
+                    return;
+                }
+                if let Some(f) = target.fns.iter().find(|f| &*f.name == spec_name) {
+                    if !doc.fns.iter().any(|d| &*d.name == public)
+                        && !fns.iter().any(|d| &*d.name == public)
+                    {
+                        let mut f = f.clone();
+                        f.name = std::sync::Arc::from(public);
+                        f.origin = Some(origin.clone());
+                        fns.push(f);
+                    }
+                    return;
+                }
+                if let Some(e) = target.enums.iter().find(|e| &*e.name == spec_name) {
+                    if !doc.enums.iter().any(|d| &*d.name == public)
+                        && !enums.iter().any(|d| &*d.name == public)
+                    {
+                        let mut e = e.clone();
+                        e.name = std::sync::Arc::from(public);
+                        e.origin = Some(origin.clone());
+                        enums.push(e);
+                    }
+                    return;
+                }
+                if let Some(k) = target.consts.iter().find(|k| &*k.name == spec_name) {
+                    if !doc.consts.iter().any(|d| &*d.name == public)
+                        && !consts.iter().any(|d| &*d.name == public)
+                    {
+                        let mut k = k.clone();
+                        k.name = std::sync::Arc::from(public);
+                        k.origin = Some(origin.clone());
+                        consts.push(k);
+                    }
+                }
+            };
+            match &from.clause {
+                ExportClause::Named(specs) => {
+                    for spec in specs {
+                        take(
+                            &spec.name,
+                            spec.alias.as_deref(),
+                            &mut classes,
+                            &mut fns,
+                            &mut enums,
+                            &mut consts,
+                        );
+                    }
+                }
+                ExportClause::All { .. } => {
+                    for c in &target.classes {
+                        take(&c.name, None, &mut classes, &mut fns, &mut enums, &mut consts);
+                    }
+                    for f in &target.fns {
+                        take(&f.name, None, &mut classes, &mut fns, &mut enums, &mut consts);
+                    }
+                    for e in &target.enums {
+                        take(&e.name, None, &mut classes, &mut fns, &mut enums, &mut consts);
+                    }
+                    for k in &target.consts {
+                        take(&k.name, None, &mut classes, &mut fns, &mut enums, &mut consts);
+                    }
+                }
+                ExportClause::Native(_) => {}
+            }
+        }
+        if !classes.is_empty() || !fns.is_empty() || !enums.is_empty() || !consts.is_empty() {
+            additions.push((i, (classes, fns, enums, consts)));
+        }
+    }
+    for (i, (classes, fns, enums, consts)) in additions {
+        docs[i].classes.extend(classes);
+        docs[i].fns.extend(fns);
+        docs[i].enums.extend(enums);
+        docs[i].consts.extend(consts);
+    }
+    Ok(())
 }
 
 pub fn generate_stdlib_docs_json_local(
@@ -582,6 +727,35 @@ mod tests {
             fs.fns.iter().any(|f| &*f.name == "readText"),
             "importable fn readText missing from @std/fs docs"
         );
+    }
+
+    #[test]
+    fn reexports_surface_on_the_reexporting_module() {
+        let (_guard, _dir) = isolate("reexports");
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../stdlib/src");
+        let vendor = crate::scratch::dir("docgen-reexport-vendor");
+        frontend::stdlib_seed::stage_std_checkout_tree(&src, vendor.path())
+            .expect("stage checkout stdlib");
+        unsafe {
+            std::env::set_var(frontend::fetch::LOCAL_VENDOR_ENV, vendor.path());
+        }
+        let docs = crate::collect_stdlib_docs().expect("stdlib docs collect");
+        let prelude = docs
+            .iter()
+            .find(|m| &*m.name == "prelude")
+            .expect("@std/prelude docs present");
+        let date = prelude
+            .classes
+            .iter()
+            .find(|c| &*c.name == "Date")
+            .expect("re-exported Date surfaces on @std/prelude");
+        assert_eq!(date.origin.as_deref(), Some("time"));
+        let promise = prelude
+            .classes
+            .iter()
+            .find(|c| &*c.name == "Promise")
+            .expect("re-exported Promise surfaces on @std/prelude");
+        assert_eq!(promise.origin.as_deref(), Some("async"));
     }
 
     #[test]
