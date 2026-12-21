@@ -1,0 +1,270 @@
+//! Ported lint behavior tests. `compiler/frontend/src/lint.rs` carries
+//! no `#[cfg(test)]` block; these cases come from the lint-facing
+//! integration tests in `compiler/cli/tests/suites_parallel_b/lint_test.rs`
+//! (library-level subset: no CLI rendering, `--fix`, `--sarif`, or
+//! `--deny-warnings` behavior), plus rule-coverage cases that match the
+//! Rust oracle corpus used for the byte-equivalence check.
+import fs from "@std/fs";
+import {
+    lintSource,
+    lintPackage,
+    LintDiagnostic,
+    LintSeverity
+} from "../lib";
+
+fn countCode(diags: Array<LintDiagnostic>, code: String): Int {
+    let n = 0;
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code == code {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn hintOf(d: LintDiagnostic): String {
+    if d.fixHint != null {
+        return d.fixHint as String;
+    }
+    return "";
+}
+
+fn fileOf(d: LintDiagnostic): String {
+    if d.file != null {
+        return d.file as String;
+    }
+    return "";
+}
+
+test fn unusedVariableFlaggedAndUnderscoreIgnored() {
+    let src = "fn Main(): Int \{\n    let x = 10;\n    let _y = 20;\n    return 0;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L001", "wrong code: " + d.code);
+    assert(d.message == "unused variable `x`", "wrong message: " + d.message);
+    assert(d.severity == LintSeverity.Warning, "wrong severity");
+    assert(d.span.start == 21 && d.span.end == 37, "wrong span");
+    assert(hintOf(d) == "prefix `x` with `_` to silence", "wrong fix hint");
+    assert(d.message.indexOf("_y") < 0, "underscore binding must stay silent");
+}
+
+test fn unusedParameterFlagged() {
+    let src = "fn helper(a: Int, b: Int): Int \{\n    return a;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L002", "wrong code: " + d.code);
+    assert(d.message == "unused parameter `b`", "wrong message: " + d.message);
+    assert(d.span.start == 0 && d.span.end == 49, "wrong span");
+    assert(hintOf(d) == "prefix `b` with `_` to silence", "wrong fix hint");
+}
+
+test fn unreachableAfterReturnFlagged() {
+    let src = "fn demo(): Int \{\n    return 42;\n    let dead = 1;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L003", "wrong code: " + d.code);
+    assert(d.message == "unreachable statement", "wrong message: " + d.message);
+    assert(d.span.start == 36 && d.span.end == 50, "wrong span");
+    assert(d.fixHint == null, "no fix hint expected");
+}
+
+test fn unreachableAfterThrowFlagsEachStatement() {
+    let src = "fn demo(): Int \{\n    throw 0;\n    let dead = 1;\n    return 2;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 2, "expected two diagnostics");
+    assert(diags[0].code == "L003" && diags[1].code == "L003", "wrong codes");
+    assert(diags[0].span.start == 34 && diags[0].span.end == 52, "first wrong span");
+    assert(diags[1].span.start == 52 && diags[1].span.end == 62, "second wrong span");
+}
+
+test fn missingDocOnPublicFunctionFlagged() {
+    let src = "pub fn exportMe(): Void \{}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L004", "wrong code: " + d.code);
+    assert(d.message == "public function `exportMe` is missing a doc comment", "wrong message: " + d.message);
+    assert(d.span.start == 0 && d.span.end == 27, "wrong span");
+    assert(hintOf(d) == "add a `/** */` doc comment above the item", "wrong fix hint");
+}
+
+test fn docCommentSilencesMissingDocCheck() {
+    let src = "/** Documentation. */\npub fn exportMe(): Void \{}\n";
+    let diags = lintSource(src);
+    assert(countCode(diags, "L004") == 0, "documented public item must not warn");
+    assert(diags.length() == 0, "expected no diagnostics");
+}
+
+test fn emptyBlockFlagged() {
+    let src = "fn Main(): Int \{\n    if true \{\n    }\n    return 0;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L005", "wrong code: " + d.code);
+    assert(d.message == "empty block", "wrong message: " + d.message);
+    assert(d.span.start == 21 && d.span.end == 41, "wrong span");
+    assert(hintOf(d) == "remove the block or add a `pass` statement", "wrong fix hint");
+}
+
+test fn shadowedBindingsResolveInnermost() {
+    let shadow = "fn Main(): Int \{\n    let rock = 1;\n    println!(rock);\n    while true \{\n        let rock = 2;\n        println!(rock);\n    }\n    return rock;\n}\n";
+    let diags = lintSource(shadow);
+    assert(diags.length() == 0, "read shadowed bindings must stay silent");
+
+    let shadowUnused = "fn Main(): Int \{\n    let rock = 1;\n    while true \{\n        let rock = 2;\n        println!(rock);\n    }\n    return 0;\n}\n";
+    let diags2 = lintSource(shadowUnused);
+    assert(diags2.length() == 1, "expected exactly one diagnostic");
+    let d = diags2[0];
+    assert(d.code == "L001", "wrong code: " + d.code);
+    assert(d.message == "unused variable `rock`", "wrong message: " + d.message);
+    assert(d.span.start == 21 && d.span.end == 39, "outer binding must carry the span");
+}
+
+test fn redeclaredReadBindingStaysSilent() {
+    let src = "fn Main(): Int \{\n    let k = 0;\n    while k < 2 \{\n        let t0 = 1;\n        let m1 = t0 + 1;\n        let t0 = 2;\n        let m2 = t0 + 1;\n        println!(m1 + m2);\n        k = k + 1;\n    }\n    return 0;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 0, "read redeclarations must stay silent");
+}
+
+test fn redeclaredUnusedWithholdsFixHint() {
+    let src = "fn Main(): Int \{\n    let t0 = 1;\n    println!(t0);\n    let t0 = 2;\n    return 0;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L001", "wrong code: " + d.code);
+    assert(d.message == "unused variable `t0`", "wrong message: " + d.message);
+    assert(d.span.start == 55 && d.span.end == 71, "wrong span");
+    assert(d.fixHint == null, "shadowed finding must not be auto-fixable");
+}
+
+test fn duplicateUnusedWithholdsFixHint() {
+    let src = "fn Main(): Int \{\n    let t = 1;\n    let t = 2;\n    return 0;\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 2, "expected two diagnostics");
+    assert(diags[0].span.start == 21 && diags[0].span.end == 36, "first wrong span");
+    assert(diags[1].span.start == 36 && diags[1].span.end == 51, "second wrong span");
+    assert(diags[0].fixHint == null, "first duplicate must not be auto-fixable");
+    assert(diags[1].fixHint == null, "second duplicate must not be auto-fixable");
+}
+
+test fn unparseableSourceYieldsErrorDiagnostic() {
+    let src = "fn broken(): Int => 1;\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.severity == LintSeverity.Error, "parse failure must be an error");
+    assert(d.code == "E105", "wrong code: " + d.code);
+    assert(d.span.start == 17 && d.span.end == 19, "wrong span");
+    assert(d.message.indexOf("cannot lint: ") == 0, "wrong message prefix: " + d.message);
+    assert(d.message.endsWith(". Run `rnx check` for details"), "wrong message suffix: " + d.message);
+    assert(d.fixHint == null, "no fix hint expected");
+}
+
+test fn abstractMethodParamsNotFlagged() {
+    let traitSrc = "trait Calc \{\n    fn compute(x: Int): Int \{\n    }\n}\n";
+    let diags = lintSource(traitSrc);
+    assert(diags.length() == 0, "trait abstract method params must stay silent");
+
+    let ifaceSrc = "interface Calc \{\n    fn compute(x: Int): Int;\n}\n";
+    let diags2 = lintSource(ifaceSrc);
+    assert(diags2.length() == 0, "interface abstract method params must stay silent");
+}
+
+test fn initParamUnusedFlagged() {
+    let src = "class Point \{\n    let x: Int;\n    init(y: Int) \{\n        this.x = 0;\n    }\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L002", "wrong code: " + d.code);
+    assert(d.message == "unused parameter `y`", "wrong message: " + d.message);
+    assert(d.span.start == 34 && d.span.end == 75, "wrong span");
+    assert(hintOf(d) == "prefix `y` with `_` to silence", "wrong fix hint");
+}
+
+test fn closureParamUnusedFlagged() {
+    let src = "fn Main(): Int \{\n    let g = (a: Int) => 5;\n    return g(2);\n}\n";
+    let diags = lintSource(src);
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    let d = diags[0];
+    assert(d.code == "L002", "wrong code: " + d.code);
+    assert(d.message == "unused parameter `a`", "wrong message: " + d.message);
+    assert(d.span.start == 29 && d.span.end == 42, "wrong span");
+}
+
+test fn destructuredUnusedNamesFlagged() {
+    let tupleSrc = "fn Main(): Int \{\n    let pair = (1, 2);\n    let (a, b) = pair;\n    return a;\n}\n";
+    let diags = lintSource(tupleSrc);
+    assert(diags.length() == 1, "tuple: expected exactly one diagnostic");
+    assert(diags[0].code == "L001" && diags[0].message == "unused variable `b`", "tuple: wrong finding");
+    assert(diags[0].span.start == 44 && diags[0].span.end == 67, "tuple: wrong span");
+
+    let arraySrc = "fn Main(): Int \{\n    let xs = [1, 2, 3, 4];\n    let [first, ...rest] = xs;\n    return first;\n}\n";
+    let diags2 = lintSource(arraySrc);
+    assert(diags2.length() == 1, "array: expected exactly one diagnostic");
+    assert(diags2[0].code == "L001" && diags2[0].message == "unused variable `rest`", "array: wrong finding");
+    assert(diags2[0].span.start == 48 && diags2[0].span.end == 79, "array: wrong span");
+
+    let recordSrc = "fn Main(): Int \{\n    let user = \{ id: 1, name: \"Al\" };\n    let \{ id, ...meta } = user;\n    return id;\n}\n";
+    let diags3 = lintSource(recordSrc);
+    assert(diags3.length() == 1, "record: expected exactly one diagnostic");
+    assert(diags3[0].code == "L001" && diags3[0].message == "unused variable `meta`", "record: wrong finding");
+    assert(diags3[0].span.start == 59 && diags3[0].span.end == 91, "record: wrong span");
+}
+
+test fn cleanSourcesYieldNoDiagnostics() {
+    let srcs: Array<String> = [
+        "fn Main(): Int \{\n    let x = 41;\n    let y = x + 1;\n    return y;\n}\n",
+        "fn Main(): Int \{\n    let rock = 1;\n    println!(rock);\n    while true \{\n        let rock = 2;\n        println!(rock);\n    }\n    return rock;\n}\n",
+        "struct Point \{\n    let x: Int;\n    let y: Int;\n    init(x: Int, y: Int) \{\n        this.x = x;\n        this.y = y;\n    }\n}\nfn Main(): Int \{\n    let p = new Point(1, 2);\n    let \{x} = p;\n    return x;\n}\n",
+        "fn Main(): Int \{\n    let n = 2;\n    let v = switch n \{\n        case 1: 10,\n        case 2: 20,\n        default: 0,\n    };\n    return v;\n}\n",
+        "fn level(score: Int): String \{\n    switch score \{\n        case 0..=10: return \"low\";\n        default: return \"high\";\n    }\n}\n",
+        "fn pick(flag: Bool): Int \{\n    let v: Int? = flag ? 1 : null;\n    guard let y = v else \{ return -1; }\n    return 0;\n}\n",
+        "fn Main(): Int \{\n    try \{\n        println!(\"t\");\n    } catch (err) \{\n        println!(err);\n    } finally \{\n        println!(\"done\");\n    }\n    return 0;\n}\n",
+        "fn Main(): Int \{\n    let xs: Array<Int> = [1, 2, 3];\n    for x in xs \{\n        println!(x);\n    }\n    return 0;\n}\n",
+        "fn Main(): Int \{\n    let pairs = [(1, 2), (3, 4)];\n    for (a, b) in pairs \{\n        println!(a);\n    }\n    return 0;\n}\n",
+        "fn Main(): Int \{\n    let g = (a: Int) => \{\n        return a + 1;\n    };\n    return g(2);\n}\n",
+        "fn Main(): Int \{\n    unsafe \{\n        println!(1);\n    }\n    return 0;\n}\n",
+        "fn Main(): Int \{\n    defer \{\n        println!(\"d\");\n    }\n    return 0;\n}\n",
+        "trait Calc \{\n    fn compute(x: Int): Int \{\n    }\n}\n",
+        "interface Calc \{\n    fn compute(x: Int): Int;\n}\n",
+        "/** Documentation. */\npub fn exportMe(): Void \{}\n"];
+        let i = 0;
+        while i < srcs.length() {
+            let diags = lintSource(srcs[i]);
+            assert(diags.length() == 0, "clean source #" + i.toString() + " produced diagnostics");
+            i = i + 1;
+        }
+}
+
+test fn lintPackageWalksTreeSortedAndSkipsIgnoredDirs() {
+    fs.writeText("a.rnx", "fn Main(): Int \{\n    let x = 1;\n    return 0;\n}\n", .Overwrite);
+    fs.mkdirAll("sub");
+    fs.writeText("sub/b.rnx", "pub fn helper(p: Int): Int \{\n    return 2;\n}\n", .Overwrite);
+    fs.mkdirAll("target");
+    fs.writeText("target/c.rnx", "fn Main(): Int \{\n    let y = 1;\n    return y;\n}\n", .Overwrite);
+    fs.mkdirAll(".hid");
+    fs.writeText(".hid/d.rnx", "fn Main(): Int \{\n    let z = 1;\n    return z;\n}\n", .Overwrite);
+    fs.writeText("notes.txt", "hello", .Overwrite);
+
+    let diags = lintPackage(".");
+    assert(diags.length() == 3, "expected three diagnostics");
+    assert(diags[0].code == "L001" && diags[0].message == "unused variable `x`", "first wrong finding");
+    assert(fileOf(diags[0]) == "./a.rnx", "first wrong file");
+    assert(diags[1].code == "L002" && diags[1].message == "unused parameter `p`", "second wrong finding");
+    assert(fileOf(diags[1]) == "./sub/b.rnx", "second wrong file");
+    assert(diags[2].code == "L004" && diags[2].message.indexOf("helper") >= 0, "third wrong finding");
+    assert(fileOf(diags[2]) == "./sub/b.rnx", "third wrong file");
+}
+
+test fn lintPackageAcceptsSingleFileRoot() {
+    fs.writeText("solo.rnx", "fn Main(): Int \{\n    let x = 1;\n    return 0;\n}\n", .Overwrite);
+    let diags = lintPackage("solo.rnx");
+    assert(diags.length() == 1, "expected exactly one diagnostic");
+    assert(diags[0].code == "L001" && diags[0].message == "unused variable `x`", "wrong finding");
+    assert(fileOf(diags[0]) == "solo.rnx", "wrong file");
+}

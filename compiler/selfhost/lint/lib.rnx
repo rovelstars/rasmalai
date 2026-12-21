@@ -1,0 +1,15 @@
+//! Source lints L001-L005, ported from `compiler/frontend/src/lint.rs`.
+//!
+//! Built on the sibling selfhost `lexer` (AST types), `parser`
+//! (`parseModule`), and `diagnostics` packages through relative
+//! imports, and on `@std/fs` and `@std/collections` through
+//! `RNX_VENDOR_DIR`. The walker, rules, codes, messages, spans, and
+//! ordering live in `core.rnx`. This tree is compiler-internal code.
+export {
+    LintSeverity,
+    LintDiagnostic,
+    lintSource,
+    lintParseError,
+    lintParsedModule,
+    lintPackage
+} from "./core";
