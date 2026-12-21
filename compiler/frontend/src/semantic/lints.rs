@@ -242,7 +242,17 @@ fn stmt_uses_this(s: &Stmt) -> bool {
 fn expr_uses_this(e: &Expr) -> bool {
     match e {
         Expr::This | Expr::Super => true,
-        Expr::Ident(_) | Expr::Bool(_) | Expr::Null | Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) => false,
+        Expr::Ident(_) | Expr::Bool(_) | Expr::Null | Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) | Expr::RegexLit { .. } => false,
+        Expr::Markup(m) => {
+            m.attrs
+                .iter()
+                .any(|a| a.value.as_ref().is_some_and(|v| expr_uses_this(&v.node)))
+                || m.children.iter().any(|c| match c {
+                    MarkupChild::Text { .. } => false,
+                    MarkupChild::Expr(x) => expr_uses_this(&x.node),
+                    MarkupChild::Element(x) => expr_uses_this(&x.node),
+                })
+        }
         Expr::Binary { lhs, rhs, .. } => expr_uses_this(&lhs.node) || expr_uses_this(&rhs.node),
         Expr::Is { base, .. } => expr_uses_this(&base.node),
         Expr::Unary { rhs, .. } => expr_uses_this(&rhs.node),
@@ -435,6 +445,22 @@ fn default_news_expr(e: &Expr, out: &mut Vec<Arc<str>>) {
             }
         }
         Expr::Closure { .. } => {}
+        Expr::Markup(m) => {
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    default_news_expr(&v.node, out);
+                }
+            }
+            for child in &m.children {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => {
+                        default_news_expr(&x.node, out)
+                    }
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+        }
+        Expr::RegexLit { .. } => {}
         Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {

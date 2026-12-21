@@ -1077,7 +1077,8 @@ fn run_scope_check_with<'m>(
                                 checker.deny_removed_ty(t, m.span);
                             }
                             if let Some(v) = &fd.value {
-                                checker.walk_expr(v);
+                                let hint = fd.ty.as_ref().and_then(ty_name);
+                                checker.walk_with_hint(hint, v);
                             }
                         }
                         ClassMember::Init { params, body } => {
@@ -1102,7 +1103,8 @@ fn run_scope_check_with<'m>(
                 if let Some(t) = ty {
                     checker.deny_removed_ty(t, decl.span);
                 }
-                checker.walk_expr(value);
+                let hint = ty.as_ref().and_then(ty_name);
+                checker.walk_with_hint(hint, value);
             }
             Decl::Record { fields, attrs, .. } => {
                 checker.check_rootasm_attrs_non_fn(attrs);

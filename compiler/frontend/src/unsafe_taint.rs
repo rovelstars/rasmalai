@@ -1,6 +1,7 @@
 use crate::ast::{
     ArrayElem, AssignOp, BinOp, Block, CallArg, ClassMember, Decl, Else, Expr, FnBody,
-    ForBinding, IfCond, ImportSource, InterpPart, MapEntry, Module, Param, Pattern, RecordEntry,
+    ForBinding, IfCond, ImportSource, InterpPart, MapEntry, MarkupChild, Module, Param, Pattern,
+    RecordEntry,
     Spanned, Stmt, SwitchCase, SwitchExprBody, SwitchExprCase, Type, UnOp,
 };
 use crate::modules::native_import_locals;
@@ -463,6 +464,58 @@ fn hash_expr(h: &mut FnvHasher, expr: &Expr) {
         Expr::UInt(v) => {
             6u8.hash(h);
             v.hash(h);
+        }
+        Expr::RegexLit { pattern, flags, .. } => {
+            36u8.hash(h);
+            pattern.hash(h);
+            flags.hash(h);
+        }
+        Expr::Markup(m) => {
+            37u8.hash(h);
+            match &m.callee {
+                Some(c) => {
+                    1u8.hash(h);
+                    hash_spanned_expr(h, c);
+                }
+                None => {
+                    0u8.hash(h);
+                }
+            }
+            m.type_args.len().hash(h);
+            for t in &m.type_args {
+                format!("{t:?}").hash(h);
+            }
+            m.self_closing.hash(h);
+            m.attrs.len().hash(h);
+            for attr in &m.attrs {
+                hash_arc_str(h, &attr.name);
+                match &attr.value {
+                    Some(v) => {
+                        1u8.hash(h);
+                        hash_spanned_expr(h, v);
+                    }
+                    None => {
+                        0u8.hash(h);
+                    }
+                }
+            }
+            m.children.len().hash(h);
+            for child in &m.children {
+                match child {
+                    MarkupChild::Text { text, .. } => {
+                        0u8.hash(h);
+                        text.hash(h);
+                    }
+                    MarkupChild::Expr(x) => {
+                        1u8.hash(h);
+                        hash_spanned_expr(h, x);
+                    }
+                    MarkupChild::Element(x) => {
+                        2u8.hash(h);
+                        hash_spanned_expr(h, x);
+                    }
+                }
+            }
         }
         Expr::Bytes(v) => {
             7u8.hash(h);
@@ -1026,6 +1079,25 @@ fn walk_expr(
     depth: &mut Vec<usize>,
 ) {
     match &expr.node {
+        Expr::RegexLit { .. } => {}
+        Expr::Markup(m) => {
+            if let Some(callee) = &m.callee {
+                walk_expr(facts, uses, owner, callee, depth);
+            }
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    walk_expr(facts, uses, owner, v, depth);
+                }
+            }
+            for child in &m.children {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => {
+                        walk_expr(facts, uses, owner, x, depth)
+                    }
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         Expr::Ident(n) if &**n == "Pointer" || &**n == "Address" => {
             record_raw(uses, owner, depth);
         }

@@ -683,6 +683,84 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    pub(super) fn walk_with_hint(&mut self, hint: Option<String>, e: &Spanned<Expr>) {
+        let outer = self.enum_hint.take();
+        self.enum_hint = hint;
+        self.walk_expr(e);
+        self.enum_hint = outer;
+    }
+
+    fn variant_payload_hints(&self, exp: &str, vname: &str, nargs: usize) -> Vec<Option<String>> {
+        let exp_short = crate::prelude::short_name(exp);
+        let mut exp_args: Vec<String> = Vec::new();
+        if let Some(start) = exp.find('<') {
+            if let Some(end) = exp.rfind('>') {
+                if end > start + 1 {
+                    let inner = &exp[start + 1..end];
+                    let mut depth = 0i32;
+                    let mut seg_start = 0usize;
+                    for (i, ch) in inner.char_indices() {
+                        match ch {
+                            '<' => depth += 1,
+                            '>' => depth -= 1,
+                            ',' if depth == 0 => {
+                                exp_args.push(inner[seg_start..i].trim().to_string());
+                                seg_start = i + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let last = inner[seg_start..].trim();
+                    if !last.is_empty() {
+                        exp_args.push(last.to_string());
+                    }
+                }
+            }
+        }
+        let mut payloads: Vec<Option<String>> = vec![None; nargs];
+        let mut fill = |types: &[Option<String>]| {
+            for (i, t) in types.iter().enumerate() {
+                if i < nargs {
+                    payloads[i] = t.clone();
+                }
+            }
+        };
+        for decl in self.module.decls.iter() {
+            if let Decl::Enum { name, members: ms, type_params, .. } = &decl.node {
+                if crate::prelude::short_name(&**name) != exp_short {
+                    continue;
+                }
+                if let Some(m) = ms.iter().find(|m| crate::prelude::short_name(&m.name) == crate::prelude::short_name(vname)) {
+                    let types: Vec<Option<String>> = m
+                        .payload
+                        .iter()
+                        .map(|t| {
+                            let n = ty_name(t);
+                            match &n {
+                                Some(s) => match type_params.iter().position(|p| &**p == s.as_str()) {
+                                    Some(i) => exp_args.get(i).cloned(),
+                                    None => n,
+                                },
+                                None => None,
+                            }
+                        })
+                        .collect();
+                    fill(&types);
+                    return payloads;
+                }
+                return payloads;
+            }
+        }
+        if exp_short == "Result" {
+            match vname {
+                "Ok" => fill(&[exp_args.first().cloned()]),
+                "Err" => fill(&[exp_args.get(1).cloned()]),
+                _ => {}
+            }
+        }
+        payloads
+    }
+
     fn check_implicit_member(&mut self, path: &[std::sync::Arc<str>], span: Span) {
         let Some(vname) = path.last() else {
             return;
@@ -1262,6 +1340,48 @@ impl<'a> ScopeCheck<'a> {
             Expr::Float(_) => Some(Cow::Borrowed("Float")),
             Expr::Bool(_) => Some(Cow::Borrowed("Bool")),
             Expr::Interp(_) => Some(Cow::Borrowed("String")),
+            Expr::RegexLit { .. } => Some(Cow::Borrowed("Pattern")),
+            Expr::Markup(m) => {
+                let Some(callee) = &m.callee else {
+                    return Some(Cow::Borrowed("Array"));
+                };
+                match &callee.node {
+                    Expr::Ident(n) => {
+                        if self.scopes.iter().rev().any(|s| s.contains_key(&**n)) {
+                            None
+                        } else if let Some(ret) = self.fn_rets.get(&**n) {
+                            Self::promise_call_ret(ret.as_deref(), self.async_fns.contains(&**n))
+                        } else {
+                            let short = crate::prelude::short_name(n);
+                            if let Some(ret) = self.fn_rets.get(short) {
+                                Self::promise_call_ret(ret.as_deref(), self.async_fns.contains(short))
+                            } else if self.globals.contains(&**n) {
+                                Some(Cow::Owned(n.to_string()))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    Expr::Member { base, field } => {
+                        if let Some(path) = dotted_ident_path(&base.node) {
+                            let root = path.rsplit('.').next().unwrap_or(path.as_str());
+                            if self.scopes.iter().rev().any(|s| s.contains_key(root)) {
+                                return None;
+                            }
+                            let short = crate::prelude::short_name(root);
+                            let qualified = format!("{short}.{field}");
+                            if let Some(ret) = self.fn_rets.get(qualified.as_str()) {
+                                return Self::promise_call_ret(
+                                    ret.as_deref(),
+                                    self.async_fns.contains(qualified.as_str()),
+                                );
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
             Expr::Null => None,
             Expr::Array(_) | Expr::Bytes(_) => Some(Cow::Borrowed("Array")),
             Expr::MapLiteral(_) => Some(Cow::Borrowed("Map")),
@@ -1324,6 +1444,14 @@ impl<'a> ScopeCheck<'a> {
                     Expr::Ident(n) => {
                         if &**n == "typeOf" {
                             return Some(Cow::Borrowed("String"));
+                        }
+                        // A local/parameter callee shadows any top-level fn of the same
+                        // name: fn_rets describes the top-level fn, so consulting it here
+                        // attributes its return type to the local (e.g. invokeAny's `f`
+                        // param picking up a user's fn f). Local types are not tracked
+                        // for fn values, so the call type stays unknown.
+                        if self.scopes.iter().rev().any(|s| s.contains_key(&**n)) {
+                            return None;
                         }
                         if self.runtime_any.contains(&**n) {
                             return None;
@@ -1874,6 +2002,237 @@ impl<'a> ScopeCheck<'a> {
         );
     }
 
+    fn check_markup(&mut self, m: &MarkupExpr, callee_span: Span) {
+        fn tag_parts(e: &Expr) -> Option<(String, String, String)> {
+            fn go(e: &Expr, parts: &mut Vec<String>) -> bool {
+                match e {
+                    Expr::Ident(n) => {
+                        parts.push(n.to_string());
+                        true
+                    }
+                    Expr::Member { base, field } => {
+                        go(&base.node, parts) && {
+                            parts.push(field.to_string());
+                            true
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            let mut parts = Vec::new();
+            if go(e, &mut parts) && !parts.is_empty() {
+                let root = parts.first().unwrap().clone();
+                let last = parts.last().unwrap().clone();
+                Some((parts.join("."), last, root))
+            } else {
+                None
+            }
+        }
+        let (texts, elems): (Vec<&MarkupChild>, Vec<&MarkupChild>) = (
+            m.children
+                .iter()
+                .filter(|c| matches!(c, MarkupChild::Text { .. }))
+                .collect(),
+            m.children
+                .iter()
+                .filter(|c| !matches!(c, MarkupChild::Text { .. }))
+                .collect(),
+        );
+        let Some(callee) = &m.callee else {
+            for child in &m.children {
+                match child {
+                    MarkupChild::Text { span, .. } => {
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                "text content in a fragment has no `text` parameter; wrap it in <Text>...</Text>",
+                            )
+                            .with_span(self.span(*span)),
+                        );
+                    }
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => self.walk_expr(x),
+                }
+            }
+            return;
+        };
+        let Some((full, short, root)) = tag_parts(&callee.node) else {
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    self.walk_expr(v);
+                }
+            }
+            for child in &elems {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => self.walk_expr(x),
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+            return;
+        };
+        let shadowed = self.shadowed_local(&root);
+        let params: Option<Vec<(Arc<str>, Option<String>)>> = if shadowed {
+            None
+        } else {
+            self.fn_params
+                .get(full.as_str())
+                .or_else(|| self.fn_params.get(short.as_str()))
+                .cloned()
+        };
+        let is_class = !shadowed
+            && (self.classes.contains(full.as_str()) || self.classes.contains(short.as_str()));
+        let known_elsewhere = !shadowed
+            && (self.globals.contains(full.as_str())
+                || self.globals.contains(short.as_str())
+                || self.globals.contains(root.as_str()));
+        if shadowed {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    format!("markup tag `<{short}>` is shadowed by a local named `{root}`; tags must be declared or imported functions"),
+                )
+                .with_span(self.span(callee_span)),
+            );
+        } else if is_class {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    format!("`{short}` is a class; markup tags must be functions (use `new {short}(...)` to construct it)"),
+                )
+                .with_span(self.span(callee_span)),
+            );
+        } else if params.is_none() && !known_elsewhere {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    format!("unknown markup tag `<{short}>`; declare or import a function named `{short}`"),
+                )
+                .with_span(self.span(callee_span))
+                .with_hint(format!("add `fn {short}(...)` in this file or `import {{ {short} }} from \"...\"`")),
+            );
+        }
+        for attr in &m.attrs {
+            if let Some(v) = &attr.value {
+                let hint = params.as_ref().and_then(|ps| {
+                    ps.iter()
+                        .find(|(n, _)| &**n == &*attr.name)
+                        .and_then(|(_, t)| t.clone())
+                });
+                self.walk_with_hint(hint, v);
+            }
+        }
+        let children_hint = params.as_ref().and_then(|ps| {
+            ps.iter()
+                .find(|(n, _)| &**n == "children")
+                .and_then(|(_, t)| t.clone())
+        });
+        let elem_hint = children_hint
+            .as_deref()
+            .and_then(array_element)
+            .map(|s| s.to_string());
+        for child in &elems {
+            match child {
+                MarkupChild::Element(x) => self.walk_with_hint(elem_hint.clone(), x),
+                MarkupChild::Expr(x) => self.walk_with_hint(children_hint.clone(), x),
+                MarkupChild::Text { .. } => {}
+            }
+        }
+        let Some(params) = params else {
+            return;
+        };
+        let valid: Vec<&str> = params.iter().map(|(n, _)| &**n).collect();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for attr in &m.attrs {
+            if !seen.insert(attr.name.to_string()) {
+                self.diags.push(
+                    Diagnostic::new(
+                        Code::E108,
+                        format!("duplicate attribute `{}` on `<{short}>`", attr.name),
+                    )
+                    .with_span(self.span(attr.name_span)),
+                );
+            } else if !params.iter().any(|(n, _)| n == &attr.name) {
+                self.diags.push(
+                    Diagnostic::new(
+                        Code::E108,
+                        format!(
+                            "unknown attribute `{}` on `<{short}>`; valid attributes are: {}",
+                            attr.name,
+                            valid.join(", ")
+                        ),
+                    )
+                    .with_span(self.span(attr.name_span)),
+                );
+            }
+        }
+        if !texts.is_empty() {
+            if let MarkupChild::Text { span: text_span, .. } = texts[0] {
+                let text_span = *text_span;
+                if m.attrs.iter().any(|a| &*a.name == "text") {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            format!("`text` on `<{short}>` is already set by an attribute; remove the text content or the attribute"),
+                        )
+                        .with_span(self.span(text_span)),
+                    );
+                } else if !params.iter().any(|(n, _)| &**n == "text") {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            format!("`<{short}>` has no `text` parameter; wrap the text in <Text>...</Text> or add a `text` parameter"),
+                        )
+                        .with_span(self.span(text_span)),
+                    );
+                } else if let Some((_, Some(tt))) = params.iter().find(|(n, _)| &**n == "text") {
+                    let tshort = crate::prelude::short_name(tt);
+                    if !matches!(tshort, "String" | "Char" | "Any") {
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                format!("`text` parameter of `<{short}>` is `{tshort}`, not `String`"),
+                            )
+                            .with_span(self.span(text_span)),
+                        );
+                    }
+                }
+                if texts.len() > 1 {
+                    if let MarkupChild::Text { span: second, .. } = texts[1] {
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                format!("duplicate text content in `<{short}>`; wrap a <Text> element around interrupting content"),
+                            )
+                            .with_span(self.span(*second)),
+                        );
+                    }
+                }
+                if !elems.is_empty() {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            format!("text content cannot be mixed with element or expression children in `<{short}>`; wrap the text in <Text>...</Text>"),
+                        )
+                        .with_span(self.span(text_span)),
+                    );
+                }
+            }
+        }
+        if !elems.is_empty() && !params.iter().any(|(n, _)| &**n == "children") {
+            let child_span = match &elems[0] {
+                MarkupChild::Element(e) => e.span,
+                MarkupChild::Expr(e) => e.span,
+                MarkupChild::Text { span, .. } => *span,
+            };
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    format!("`<{short}>` has no `children` parameter and cannot contain elements; add a trailing `children` parameter or remove the children"),
+                )
+                .with_span(self.span(child_span)),
+            );
+        }
+    }
+
     fn check_spread(&mut self, it: &ArrayElem) {
         let is_array = self
             .infer(&it.expr.node)
@@ -1916,6 +2275,12 @@ impl<'a> ScopeCheck<'a> {
         ty
     }
 
+    fn walk_expr_typed_hint(&mut self, e: &Spanned<Expr>, hint: Option<String>) -> Option<Cow<'static, str>> {
+        let ty = self.infer(&e.node);
+        self.walk_with_hint(hint, e);
+        ty
+    }
+
     pub(super) fn walk_expr(&mut self, e: &Spanned<Expr>) {
         let Some(_depth) = enter_walk() else {
             self.diags.push(
@@ -1936,6 +2301,18 @@ impl<'a> ScopeCheck<'a> {
             }            Expr::This => self.check_ident_use("this", e.span),
             Expr::Super => self.check_ident_use("super", e.span),
             Expr::Bool(_) | Expr::Null | Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) => {}
+            Expr::RegexLit { pattern, span, .. } => {
+                if let Err(e) = regex_syntax::Parser::new().parse(pattern) {
+                    self.diags.push(
+                        Diagnostic::new(Code::E125, format!("invalid regex: {e}"))
+                            .with_span(self.span(*span)),
+                    );
+                }
+            }
+            Expr::Markup(m) => {
+                let callee_span = m.callee.as_ref().map_or(e.span, |c| c.span);
+                self.check_markup(m, callee_span);
+            }
             Expr::Interp(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(inner) = p {
@@ -1945,11 +2322,24 @@ impl<'a> ScopeCheck<'a> {
             }
             Expr::Bytes(_) => {}
             Expr::Array(items) => {
+                let elem_hint = self
+                    .enum_hint
+                    .as_deref()
+                    .and_then(array_element)
+                    .or_else(|| {
+                        items
+                            .iter()
+                            .find(|it| !it.spread)
+                            .and_then(|it| self.infer(&it.expr.node))
+                            .map(|c| c.into_owned())
+                    });
                 for it in items {
                     if it.spread {
                         self.check_spread(it);
+                        self.walk_with_hint(None, &it.expr);
+                    } else {
+                        self.walk_with_hint(elem_hint.clone(), &it.expr);
                     }
-                    self.walk_expr(&it.expr);
                 }
             }
             Expr::Tuple(items) => {
@@ -1968,9 +2358,16 @@ impl<'a> ScopeCheck<'a> {
                     self.walk_expr(e.value());
                 }
             }
-            Expr::Binary { lhs, rhs, .. } => {
-                self.walk_expr(lhs);
-                self.walk_expr(rhs);
+            Expr::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                    let lt = self.infer(&lhs.node).map(|c| c.into_owned());
+                    let rt = self.infer(&rhs.node).map(|c| c.into_owned());
+                    self.walk_with_hint(rt, lhs);
+                    self.walk_with_hint(lt, rhs);
+                } else {
+                    self.walk_with_hint(None, lhs);
+                    self.walk_with_hint(None, rhs);
+                }
             }
             Expr::Unary { op, rhs } => {
                 self.walk_expr(rhs);
@@ -1983,9 +2380,14 @@ impl<'a> ScopeCheck<'a> {
                 self.check_incdec_target(&expr.node, expr.span, "increment");
             }
             Expr::Ternary { cond, then, otherwise } => {
-                self.walk_expr(cond);
-                self.walk_expr(then);
-                self.walk_expr(otherwise);
+                self.walk_with_hint(None, cond);
+                let branch = self
+                    .enum_hint
+                    .clone()
+                    .or_else(|| self.infer(&then.node).map(|c| c.into_owned()))
+                    .or_else(|| self.infer(&otherwise.node).map(|c| c.into_owned()));
+                self.walk_with_hint(branch.clone(), then);
+                self.walk_with_hint(branch, otherwise);
             }
             Expr::Range { lo, hi, .. } => {
                 self.walk_expr(lo);
@@ -1995,12 +2397,24 @@ impl<'a> ScopeCheck<'a> {
                 if let Expr::ImplicitMember(path) = &callee.node {
                     let cspan = callee.span;
                     self.check_implicit_member(path, cspan);
-                    let outer = self.enum_hint.take();
-                    self.enum_hint = None;
-                    for a in args.iter() {
-                        self.walk_expr(&a.value);
+                    let hints = match (self.enum_hint.as_deref(), path.last()) {
+                        (Some(exp), Some(vname)) => {
+                            Some(self.variant_payload_hints(exp, vname, args.len()))
+                        }
+                        _ => None,
+                    };
+                    match hints {
+                        Some(hints) => {
+                            for (a, h) in args.iter().zip(hints) {
+                                self.walk_with_hint(h, &a.value);
+                            }
+                        }
+                        None => {
+                            for a in args.iter() {
+                                self.walk_with_hint(None, &a.value);
+                            }
+                        }
                     }
-                    self.enum_hint = outer;
                     if let Some(b) = trailing {
                         self.walk_block(b);
                     }
@@ -2316,8 +2730,11 @@ impl<'a> ScopeCheck<'a> {
                 }
             }
             Expr::Coalesce { lhs, rhs } => {
-                self.walk_expr(lhs);
-                self.walk_expr(rhs);
+                self.walk_with_hint(None, lhs);
+                let hint = self
+                    .infer(&lhs.node)
+                    .map(|c| c.trim_end_matches('?').to_string());
+                self.walk_with_hint(hint, rhs);
             }
             Expr::OptChain { base, field } => {
                 self.walk_expr(base);
@@ -2348,7 +2765,8 @@ impl<'a> ScopeCheck<'a> {
             Expr::Cast { ty, expr } => {
                 self.note_ty(ty);
                 self.deny_removed_ty(ty, e.span);
-                self.walk_expr(expr);
+                let hint = ty_name(ty);
+                self.walk_with_hint(hint, expr);
             }
             Expr::Is { base, target } => {
                 self.note_ty(target);
@@ -2386,7 +2804,7 @@ impl<'a> ScopeCheck<'a> {
                 match body {
                     FnBody::Block(b) => self.walk_block(b),
                     FnBody::Expr(inner) => {
-                        let got = self.walk_expr_typed(inner);
+                        let got = self.walk_expr_typed_hint(inner, self.expected.clone());
                         let exp = self.expected.take();
                         self.check_return(&exp, inner, got);
                         self.expected = exp;
@@ -2572,7 +2990,7 @@ impl<'a> ScopeCheck<'a> {
         match body {
             FnBody::Block(b) => self.walk_block(b),
             FnBody::Expr(e) => {
-                let got = self.walk_expr_typed(e);
+                let got = self.walk_expr_typed_hint(e, self.expected.clone());
                 let exp = self.expected.take();
                 self.check_return(&exp, e, got);
                 self.expected = exp;
@@ -2645,7 +3063,12 @@ impl<'a> ScopeCheck<'a> {
                 }
             }
             Stmt::Assign { target, value, op, .. } => {
-                self.walk_expr(value);
+                if matches!(op, AssignOp::Eq) {
+                    let hint = self.member_receiver_ty(&target.node).map(|c| c.into_owned());
+                    self.walk_with_hint(hint, value);
+                } else {
+                    self.walk_with_hint(None, value);
+                }
                 self.walk_expr(target);
                 if let Expr::Ident(n) = &target.node {
                     if self.binding_mutable(n) == Some(false) || self.consts.contains(&**n) {
@@ -2775,7 +3198,7 @@ impl<'a> ScopeCheck<'a> {
             }
             Stmt::Return(opt) => {
                 if let Some(e) = opt {
-                    let got = self.walk_expr_typed(e);
+                    let got = self.walk_expr_typed_hint(e, self.expected.clone());
                     let exp = self.expected.take();
                     self.check_return(&exp, e, got);
                     self.expected = exp;

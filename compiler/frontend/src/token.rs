@@ -9,6 +9,8 @@ pub enum TokenKind {
     Float(f64),
     StrOpen,
     StrText(String),
+    RegexLit(String),
+    MarkupText(String),
     DocComment(String),
     DocModule(String),
     InterpOpen,

@@ -401,7 +401,25 @@ pub(super) fn free_expr(
         }
         A::Expr::This => {}
         A::Expr::Super => {}
-        A::Expr::Bool(_) | A::Expr::Null | A::Expr::Int(_) | A::Expr::UInt(_) | A::Expr::Float(_) => {}
+        A::Expr::Bool(_) | A::Expr::Null | A::Expr::Int(_) | A::Expr::UInt(_) | A::Expr::Float(_) | A::Expr::RegexLit { .. } => {}
+        A::Expr::Markup(m) => {
+            if let Some(callee) = &m.callee {
+                free_expr(&callee.node, bound, journal, used);
+            }
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    free_expr(&v.node, bound, journal, used);
+                }
+            }
+            for child in &m.children {
+                match child {
+                    A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => {
+                        free_expr(&x.node, bound, journal, used)
+                    }
+                    A::MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         A::Expr::Interp(parts) => {
             for p in parts {
                 if let A::InterpPart::Expr(inner) = p {

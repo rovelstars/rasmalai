@@ -592,6 +592,37 @@ pub enum Expr {
         cases: Vec<SwitchExprCase>,
         default: Option<SwitchExprBody>,
     },
+    RegexLit {
+        pattern: String,
+        flags: String,
+        span: Span,
+    },
+    Markup(Box<MarkupExpr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct MarkupExpr {
+    pub callee: Option<Box<Spanned<Expr>>>,
+    pub type_args: Vec<Type>,
+    pub attrs: Vec<MarkupAttr>,
+    pub children: Vec<MarkupChild>,
+    pub self_closing: bool,
+    pub close_span: Option<Span>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MarkupAttr {
+    pub name: Arc<str>,
+    pub name_span: Span,
+    pub value: Option<Spanned<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum MarkupChild {
+    Text { text: String, span: Span },
+    Expr(Spanned<Expr>),
+    Element(Spanned<Expr>),
 }
 
 const _: () = assert!(std::mem::size_of::<Expr>() <= 104);

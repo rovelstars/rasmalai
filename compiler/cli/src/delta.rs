@@ -477,6 +477,54 @@ fn hash_expr(h: &mut BodyHasher, e: &A::Expr) {
             h.tag(7);
             h.u64v(*v);
         }
+        A::Expr::RegexLit { pattern, flags, .. } => {
+            h.tag(37);
+            h.text(pattern);
+            h.text(flags);
+        }
+        A::Expr::Markup(m) => {
+            h.tag(38);
+            match &m.callee {
+                Some(c) => {
+                    h.tag(1);
+                    hash_expr(h, &c.node);
+                }
+                None => h.tag(0),
+            }
+            h.usizev(m.type_args.len());
+            for t in &m.type_args {
+                h.text(&format!("{t:?}"));
+            }
+            h.boolv(m.self_closing);
+            h.usizev(m.attrs.len());
+            for attr in &m.attrs {
+                h.text(&attr.name);
+                match &attr.value {
+                    Some(v) => {
+                        h.tag(1);
+                        hash_expr(h, &v.node);
+                    }
+                    None => h.tag(0),
+                }
+            }
+            h.usizev(m.children.len());
+            for child in &m.children {
+                match child {
+                    A::MarkupChild::Text { text, .. } => {
+                        h.tag(0);
+                        h.text(text);
+                    }
+                    A::MarkupChild::Expr(x) => {
+                        h.tag(1);
+                        hash_expr(h, &x.node);
+                    }
+                    A::MarkupChild::Element(x) => {
+                        h.tag(2);
+                        hash_expr(h, &x.node);
+                    }
+                }
+            }
+        }
         A::Expr::Bytes(bs) => {
             h.tag(8);
             h.usizev(bs.len());

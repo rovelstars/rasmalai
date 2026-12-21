@@ -23,6 +23,115 @@ enum Frame {
     Code,
     Interp(usize),
     Str,
+    Markup(Span),
+    MarkupHeader { close: bool, generic: i32, open: Span },
+    MarkupExpr(usize),
+}
+
+fn regex_operand_expected(prev: Option<&TokenKind>) -> bool {
+    let Some(kind) = prev else {
+        return true;
+    };
+    !matches!(
+        kind,
+        TokenKind::Ident(_)
+            | TokenKind::Int(_)
+            | TokenKind::UInt(_)
+            | TokenKind::Float(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Null
+            | TokenKind::This
+            | TokenKind::Super
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::StrClose
+            | TokenKind::InterpClose
+            | TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+            | TokenKind::RegexLit(_)
+            | TokenKind::MarkupText(_)
+            | TokenKind::Dot
+            | TokenKind::Eof
+    )
+}
+
+fn markup_operand_start(prev: Option<&TokenKind>) -> bool {
+    match prev {
+        None => true,
+        Some(k) => matches!(
+            k,
+            TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Comma
+                | TokenKind::Semi
+                | TokenKind::Colon
+                | TokenKind::Question
+                | TokenKind::QuestionQuestion
+                | TokenKind::DotDot
+                | TokenKind::DotDotEq
+                | TokenKind::Ellipsis
+                | TokenKind::Eq
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::ShlEq
+                | TokenKind::ShrEq
+                | TokenKind::ZshrEq
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::Bang
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::Pipe
+                | TokenKind::PipePipe
+                | TokenKind::Caret
+                | TokenKind::Tilde
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::Shl
+                | TokenKind::Shr
+                | TokenKind::Zshr
+                | TokenKind::Arrow
+                | TokenKind::FatArrow
+                | TokenKind::InterpOpen
+                | TokenKind::Return
+                | TokenKind::If
+                | TokenKind::While
+                | TokenKind::For
+                | TokenKind::In
+                | TokenKind::Throw
+                | TokenKind::Case
+                | TokenKind::Await
+                | TokenKind::Let
+                | TokenKind::Const
+                | TokenKind::Else
+                | TokenKind::Do
+                | TokenKind::Guard
+                | TokenKind::Switch
+                | TokenKind::Unsafe
+                | TokenKind::Async
+        ),
+    }
+}
+
+fn prev_significant<'a>(toks: &'a [Token]) -> Option<&'a TokenKind> {
+    toks.iter()
+        .rev()
+        .find(|t| !matches!(t.kind, TokenKind::DocComment(_) | TokenKind::DocModule(_)))
+        .map(|t| &t.kind)
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
@@ -172,6 +281,96 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             continue;
         }
+        let markup_open = match frames.last() {
+            Some(Frame::Markup(o)) => Some(*o),
+            _ => None,
+        };
+        if let Some(open) = markup_open {
+            let start = i;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'{' {
+                    break;
+                }
+                if b == b'<' {
+                    let next = bytes.get(i + 1).copied();
+                    if matches!(next, Some(b'/') | Some(b'>'))
+                        || next.is_some_and(|n| matches!(n, b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+                    {
+                        break;
+                    }
+                }
+                i += src[i..].chars().next().map_or(1, |ch| ch.len_utf8());
+            }
+            if i >= bytes.len() {
+                return Err(Diagnostic::new(Code::E108, "unterminated markup element")
+                    .with_span(open)
+                    .with_hint("close the element with its matching `</Tag>`"));
+            }
+            let raw = &src[start..i];
+            if !raw.trim().is_empty() {
+                push(&mut toks, TokenKind::MarkupText(raw.to_string()), start, i);
+            }
+            if bytes[i] == b'{' {
+                frames.push(Frame::MarkupExpr(0));
+                push(&mut toks, TokenKind::LBrace, i, i + 1);
+                i += 1;
+            } else {
+                let close = bytes.get(i + 1) == Some(&b'/');
+                frames.push(Frame::MarkupHeader { close, generic: 0, open: span(i, i + 1) });
+                push(&mut toks, TokenKind::Lt, i, i + 1);
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(frames.last(), Some(Frame::MarkupHeader { .. })) {
+            match c {
+                '>' => {
+                    let (close, generic, open) = match frames.last() {
+                        Some(Frame::MarkupHeader { close, generic, open }) => (*close, *generic, *open),
+                        _ => unreachable!(),
+                    };
+                    let self_closing = matches!(prev_significant(&toks), Some(TokenKind::Slash));
+                    push(&mut toks, TokenKind::Gt, i, i + 1);
+                    i += 1;
+                    if generic > 0 {
+                        if let Some(Frame::MarkupHeader { generic: g, .. }) = frames.last_mut() {
+                            *g -= 1;
+                        }
+                    } else {
+                        frames.pop();
+                        if close {
+                            if matches!(frames.last(), Some(Frame::Markup(_))) {
+                                frames.pop();
+                            }
+                        } else if !self_closing {
+                            frames.push(Frame::Markup(open));
+                        }
+                    }
+                    continue;
+                }
+                '<' => {
+                    if let Some(Frame::MarkupHeader { generic: g, .. }) = frames.last_mut() {
+                        *g += 1;
+                    }
+                    push(&mut toks, TokenKind::Lt, i, i + 1);
+                    i += 1;
+                    continue;
+                }
+                '/' => {
+                    push(&mut toks, TokenKind::Slash, i, i + 1);
+                    i += 1;
+                    continue;
+                }
+                '{' => {
+                    frames.push(Frame::MarkupExpr(0));
+                    push(&mut toks, TokenKind::LBrace, i, i + 1);
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match c {
             ' ' | '\t' | '\r' | '\n' => {
                 i += 1;
@@ -256,8 +455,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 i += 1;
             }
             '{' => {
-                if let Some(Frame::Interp(d)) = frames.last_mut() {
-                    *d += 1;
+                match frames.last_mut() {
+                    Some(Frame::Interp(d)) | Some(Frame::MarkupExpr(d)) => {
+                        *d += 1;
+                    }
+                    _ => {}
                 }
                 push(&mut toks, TokenKind::LBrace, i, i + 1);
                 i += 1;
@@ -268,7 +470,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         frames.pop();
                         push(&mut toks, TokenKind::InterpClose, i, i + 1);
                     }
-                    Some(Frame::Interp(d)) => {
+                    Some(Frame::MarkupExpr(0)) => {
+                        frames.pop();
+                        push(&mut toks, TokenKind::RBrace, i, i + 1);
+                    }
+                    Some(Frame::Interp(d)) | Some(Frame::MarkupExpr(d)) => {
                         *d -= 1;
                         push(&mut toks, TokenKind::RBrace, i, i + 1);
                     }
@@ -367,7 +573,19 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
             }
             '<' => {
-                if bytes.get(i + 1) == Some(&b'<') {
+                let markup_entry = markup_operand_start(prev_significant(&toks))
+                    && !matches!(frames.last(), Some(Frame::MarkupHeader { .. }))
+                    && (matches!(bytes.get(i + 1), Some(b'>'))
+                        || bytes.get(i + 1).is_some_and(|n| matches!(n, b'A'..=b'Z' | b'a'..=b'z' | b'_')));
+                if markup_entry {
+                    frames.push(Frame::MarkupHeader {
+                        close: false,
+                        generic: 0,
+                        open: span(i, i + 1),
+                    });
+                    push(&mut toks, TokenKind::Lt, i, i + 1);
+                    i += 1;
+                } else if bytes.get(i + 1) == Some(&b'<') {
                     if bytes.get(i + 2) == Some(&b'=') {
                         push(&mut toks, TokenKind::ShlEq, i, i + 3);
                         i += 3;
@@ -448,6 +666,134 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 if bytes.get(i + 1) == Some(&b'=') {
                     push(&mut toks, TokenKind::SlashEq, i, i + 2);
                     i += 2;
+                } else if regex_operand_expected(prev_significant(&toks)) {
+                    let start = i;
+                    let mut j = i + 1;
+                    let mut pattern = String::new();
+                    let mut in_class = false;
+                    let mut class_first = 0usize;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        let b = bytes[j];
+                        if b == b'\n' || b == b'\r' {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "unterminated regex literal",
+                            )
+                            .with_span(span(start, j))
+                            .with_hint("close the literal with `/` on the same line"));
+                        }
+                        if b == b'\\' {
+                            let Some(&next) = bytes.get(j + 1) else {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "unterminated regex literal",
+                                )
+                                .with_span(span(start, j + 1))
+                                .with_hint("close the literal with `/` on the same line"));
+                            };
+                            if next == b'\n' || next == b'\r' {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "unterminated regex literal",
+                                )
+                                .with_span(span(start, j + 1))
+                                .with_hint("close the literal with `/` on the same line"));
+                            }
+                            if next == b'/' {
+                                pattern.push('/');
+                            } else {
+                                pattern.push('\\');
+                                let ch = src[j + 1..].chars().next().unwrap();
+                                pattern.push(ch);
+                                j += ch.len_utf8() - 1;
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        if b == b'/' && !in_class {
+                            closed = true;
+                            break;
+                        }
+                        let ch = src[j..].chars().next().unwrap();
+                        match ch {
+                            '[' if !in_class => {
+                                in_class = true;
+                                class_first = j + 1;
+                                if bytes.get(class_first) == Some(&b'^') {
+                                    class_first += 1;
+                                }
+                            }
+                            ']' if in_class && j > class_first => {
+                                in_class = false;
+                            }
+                            _ => {}
+                        }
+                        pattern.push(ch);
+                        j += ch.len_utf8();
+                    }
+                    if !closed {
+                        return Err(Diagnostic::new(Code::E108, "unterminated regex literal")
+                            .with_span(span(start, bytes.len()))
+                            .with_hint("close the literal with `/` on the same line"));
+                    }
+                    if pattern.is_empty() {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "empty regex literal is not supported; `//` starts a comment",
+                        )
+                        .with_span(span(start, j + 1))
+                        .with_hint("write `/(?:)/` for an empty pattern"));
+                    }
+                    let flag_start = j + 1;
+                    let mut k = flag_start;
+                    while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                        k += 1;
+                    }
+                    let flags = &src[flag_start..k];
+                    let mut seen = String::new();
+                    for f in flags.chars() {
+                        let hint = match f {
+                            'i' | 'm' | 's' | 'x' => None,
+                            'g' => Some(
+                                "the `g` flag needs stateful last-index matching, which `Pattern` does not have; use `findMatches` or `replaceAllMatches` instead",
+                            ),
+                            'y' => Some(
+                                "the `y` sticky flag is not supported; anchor with `^` in the pattern instead",
+                            ),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    format!("invalid regex flag `{other}`"),
+                                )
+                                .with_span(span(flag_start, k))
+                                .with_hint("supported flags are `i`, `m`, `s`, and `x`"));
+                            }
+                        };
+                        if let Some(hint) = hint {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                format!("regex flag `{f}` is not supported"),
+                            )
+                            .with_span(span(flag_start, k))
+                            .with_hint(hint));
+                        }
+                        if seen.contains(f) {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                format!("duplicate regex flag `{f}`"),
+                            )
+                            .with_span(span(flag_start, k)));
+                        }
+                        seen.push(f);
+                    }
+                    push(
+                        &mut toks,
+                        TokenKind::RegexLit(format!("{pattern}\0{flags}")),
+                        start,
+                        k,
+                    );
+                    i = k;
                 } else {
                     push(&mut toks, TokenKind::Slash, i, i + 1);
                     i += 1;
@@ -626,9 +972,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             }
         }
     }
-    if !matches!(frames.last(), Some(Frame::Code)) {
-        return Err(Diagnostic::new(Code::E108, "unterminated string")
-            .with_span(span(src.len().saturating_sub(1), src.len())));
+    match frames.last() {
+        Some(Frame::Code) => {}
+        Some(Frame::Markup(open)) | Some(Frame::MarkupHeader { open, .. }) => {
+            return Err(Diagnostic::new(Code::E108, "unterminated markup element")
+                .with_span(*open)
+                .with_hint("close the element with its matching `</Tag>`"));
+        }
+        _ => {
+            return Err(Diagnostic::new(Code::E108, "unterminated string")
+                .with_span(span(src.len().saturating_sub(1), src.len())));
+        }
     }
     push(&mut toks, TokenKind::Eof, src.len(), src.len());
     Ok(toks)

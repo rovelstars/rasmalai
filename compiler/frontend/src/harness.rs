@@ -62,6 +62,7 @@ pub struct TestInfo {
     pub name: String,
     pub ignored: Option<String>,
     pub serial: bool,
+    pub concurrent: bool,
     pub should_throw: Option<Option<String>>,
 }
 
@@ -195,6 +196,7 @@ fn parse_test_info(f: &A::FnDecl, span: Span) -> Result<TestInfo, Diagnostic> {
         name: f.name.to_string(),
         ignored: None,
         serial: false,
+        concurrent: false,
         should_throw: None,
     };
     if let Some(attr) = attr_of(f, "Ignore") {
@@ -209,6 +211,7 @@ fn parse_test_info(f: &A::FnDecl, span: Span) -> Result<TestInfo, Diagnostic> {
     }
     if let Some(attr) = attr_of(f, "Concurrent") {
         attr_no_args(attr, "#[Concurrent]")?;
+        info.concurrent = true;
     }
     let _ = span;
     Ok(info)
@@ -534,6 +537,19 @@ fn walk_expr(expr: &mut A::Spanned<A::Expr>, display: &str, checked: &str) {
                 walk_expr(&mut arg.value, display, checked);
             }
         }
+        A::Expr::Markup(m) => {
+            for attr in m.attrs.iter_mut() {
+                if let Some(v) = &mut attr.value {
+                    walk_expr(v, display, checked);
+                }
+            }
+            for child in m.children.iter_mut() {
+                match child {
+                    A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => walk_expr(x, display, checked),
+                    A::MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         A::Expr::UnsafeBlock(block) => walk_block(block, display, checked),
         _ => {}
     }
@@ -559,6 +575,8 @@ pub fn display_for(files: &[(String, String)], name: &str) -> String {
 }
 
 pub const COVERAGE_ENV: &str = "RNX_TEST_COVERAGE";
+
+pub const SUPPRESS_SETUP_ENV: &str = "RNX_TEST_SUPPRESS_SETUP";
 
 pub fn coverage_enabled() -> bool {
     std::env::var(COVERAGE_ENV).is_ok_and(|value| value == "1")
@@ -792,6 +810,21 @@ fn instrument_expr(
                 instrument_expr(arg, display, fn_name, points);
             }
         }
+        A::Expr::Markup(m) => {
+            for attr in m.attrs.iter_mut() {
+                if let Some(v) = &mut attr.value {
+                    instrument_expr(v, display, fn_name, points);
+                }
+            }
+            for child in m.children.iter_mut() {
+                match child {
+                    A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => {
+                        instrument_expr(x, display, fn_name, points)
+                    }
+                    A::MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         A::Expr::New { args, .. } => {
             for arg in args.iter_mut() {
                 instrument_expr(&mut arg.value, display, fn_name, points);
@@ -947,7 +980,11 @@ pub fn generate_test_harness_ordered(
         infos = ranked;
     }
     let hooks = collect_hooks(module, files);
-    let setup_fn = find_setup_fn(module, files);
+    let setup_fn = if std::env::var(SUPPRESS_SETUP_ENV).is_ok_and(|v| v == "1") {
+        None
+    } else {
+        find_setup_fn(module, files)
+    };
     rewrite_inline_snapshots(module, files);
     for idx in 0..module.decls.len() {
         let mark = match &module.decls[idx].node {
@@ -1875,7 +1912,9 @@ mod tests {
         );
         assert_eq!(by_name["test_throws_any"].should_throw, Some(None));
         assert!(by_name["test_serial"].serial);
+        assert!(!by_name["test_serial"].concurrent);
         assert!(!by_name["test_concurrent"].serial);
+        assert!(by_name["test_concurrent"].concurrent);
         assert_eq!(by_name["test_concurrent"].ignored, None);
     }
 
@@ -1885,6 +1924,7 @@ mod tests {
             "#[Ignore(42)]\ntest fn test_x() { return; }\n",
             "#[ShouldThrow(\"a\", \"b\")]\ntest fn test_x() { return; }\n",
             "#[Serial(1)]\ntest fn test_x() { return; }\n",
+            "#[Concurrent(1)]\ntest fn test_x() { return; }\n",
             "#[BeforeEach]\nfn hook(x: Int) { return; }\ntest fn test_x() { return; }\n",
             "#[BeforeEach]\ntest fn test_x() { return; }\n",
             "#[BeforeEach]\nfn hook_a() { return; }\n#[BeforeEach]\nfn hook_b() { return; }\ntest fn test_x() { return; }\n",

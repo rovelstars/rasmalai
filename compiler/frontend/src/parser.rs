@@ -508,6 +508,9 @@ impl Parser {
             TokenKind::Private => "private",
             TokenKind::Const => "const",
             TokenKind::Static => "static",
+            TokenKind::Try => "try",
+            TokenKind::Catch => "catch",
+            TokenKind::Finally => "finally",
             _ => {
                 return Err(Diagnostic::new(
                     Code::E108,
@@ -554,6 +557,18 @@ impl Parser {
             )
             .with_span(self.peek_span())),
         }
+    }
+
+    fn member_decl_name(&mut self) -> PR<(Arc<str>, Span)> {
+        let w = match self.peek() {
+            TokenKind::Try => "try",
+            TokenKind::Catch => "catch",
+            TokenKind::Finally => "finally",
+            _ => return self.ident(),
+        };
+        let sp = self.peek_span();
+        self.bump();
+        Ok((Arc::from(w), sp))
     }
 
     fn doc_prefix(&mut self) -> String {
@@ -969,7 +984,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     match self.peek() {
                         TokenKind::Fn => {
                             self.bump();
-                            let (mname, _) = self.ident()?;
+                            let (mname, _) = self.member_decl_name()?;
                             let mtype_params = self.type_params()?;
                             let params = self.params()?;
                             let ret = if self.eat(&TokenKind::Colon) {
@@ -1865,7 +1880,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 Ok(ClassMember::OnReload { params, body })
             }
             TokenKind::Fn => {
-                let mut f = self.fn_decl(Access::Internal, attrs)?;
+                let mut f = self.fn_decl_member(Access::Internal, attrs, true)?;
                 if access != Access::Internal {
                     f.access = access;
                 }
@@ -1878,7 +1893,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         .with_span(self.peek_span()));
                 }
                 self.bump();
-                let mut f = self.fn_decl(Access::Internal, attrs)?;
+                let mut f = self.fn_decl_member(Access::Internal, attrs, true)?;
                 if access != Access::Internal {
                     f.access = access;
                 }
@@ -1897,8 +1912,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 f.attrs = attrs;
                 Ok(ClassMember::Field(f))
             }
-            TokenKind::Ident(_) => {
-                let (name, name_span) = self.ident()?;
+            TokenKind::Ident(_) | TokenKind::Try | TokenKind::Catch | TokenKind::Finally => {
+                let (name, name_span) = self.member_decl_name()?;
                 if &*name == "constructor"
                     && self.kind_at_offset(0) == Some(&TokenKind::LParen)
                 {
@@ -1991,8 +2006,21 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn fn_decl(&mut self, access: Access, attrs: Vec<Attr>) -> PR<FnDecl> {
+        self.fn_decl_member(access, attrs, false)
+    }
+
+    fn fn_decl_member(
+        &mut self,
+        access: Access,
+        attrs: Vec<Attr>,
+        member: bool,
+    ) -> PR<FnDecl> {
         self.expect(&TokenKind::Fn, "`fn`")?;
-        let (name, _) = self.ident()?;
+        let (name, _) = if member {
+            self.member_decl_name()?
+        } else {
+            self.ident()?
+        };
         let type_params = self.type_params()?;
         let params = self.params()?;
         let ret = if self.eat(&TokenKind::Colon) {
@@ -4102,6 +4130,186 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         Ok(Expr::Switch { scrutinee: Box::new(scrutinee), cases, default })
     }
 
+    fn markup_element(&mut self) -> PR<Expr> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(Diagnostic::new(Code::E108, "markup nesting is too deep")
+                .with_span(self.peek_span()));
+        }
+        self.depth += 1;
+        let out = self.markup_element_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn markup_element_inner(&mut self) -> PR<Expr> {
+        let open_span = self.peek_span();
+        self.expect(&TokenKind::Lt, "`<`")?;
+        let mut callee: Option<Box<Spanned<Expr>>> = None;
+        let mut type_args: Vec<Type> = Vec::new();
+        let mut expected_close: Option<String> = None;
+        if !self.at(&TokenKind::Gt) {
+            let (first, first_span) = self.ident()?;
+            let mut path = vec![(first, first_span)];
+            while self.at(&TokenKind::Dot) {
+                self.bump();
+                let seg_span = self.peek_span();
+                let n = self.member_name()?;
+                let seg_span = Span { start: seg_span.start, end: self.peek_span().start };
+                path.push((n, seg_span));
+            }
+            expected_close = Some(path.iter().map(|(n, _)| n.as_ref()).collect::<Vec<_>>().join("."));
+            let callee_span = Span { start: first_span.start, end: self.peek_span().start };
+            callee = Some(Box::new(sp(path_to_expr(path), callee_span)));
+            if self.eat(&TokenKind::Lt) {
+                loop {
+                    type_args.push(self.ty()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.close_angle()?;
+            }
+        }
+        let mut attrs: Vec<MarkupAttr> = Vec::new();
+        let self_closing = loop {
+            if self.at(&TokenKind::Gt) {
+                self.bump();
+                break false;
+            }
+            if self.at(&TokenKind::Slash) {
+                self.bump();
+                self.expect(&TokenKind::Gt, "`>`")?;
+                break true;
+            }
+            if self.at(&TokenKind::Eof) {
+                return Err(Diagnostic::new(Code::E108, "unterminated markup element")
+                    .with_span(open_span));
+            }
+            let attr_start = self.peek_span().start;
+            let name_span = self.peek_span();
+            let name = self.member_name()?;
+            let value = if self.eat(&TokenKind::Eq) {
+                if self.at(&TokenKind::LBrace) {
+                    self.bump();
+                    let s = self.peek_span().start;
+                    let v = self.expr()?;
+                    let e = self.peek_span().start;
+                    self.expect(&TokenKind::RBrace, "`}`")?;
+                    Some(sp(v, Span { start: s, end: e }))
+                } else if self.at(&TokenKind::StrOpen) {
+                    let s = self.peek_span().start;
+                    let v = self.primary()?;
+                    let e = self.peek_span().start;
+                    Some(sp(v, Span { start: s, end: e }))
+                } else {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "attribute value must be `{expr}` or `\"string\"`",
+                    )
+                    .with_span(self.peek_span()));
+                }
+            } else {
+                None
+            };
+            let attr_end = self.peek_span().start;
+            attrs.push(MarkupAttr {
+                name,
+                name_span,
+                value,
+                span: Span { start: attr_start, end: attr_end },
+            });
+        };
+        let mut children: Vec<MarkupChild> = Vec::new();
+        let mut close_span: Option<Span> = None;
+        if !self_closing {
+            loop {
+                if self.at(&TokenKind::Eof) {
+                    let what = expected_close.as_deref().unwrap_or("");
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        format!("unclosed markup element `<{what}>`"),
+                    )
+                    .with_span(open_span)
+                    .with_hint(format!("close it with `</{what}>`")));
+                }
+                match self.peek().clone() {
+                    TokenKind::MarkupText(t) => {
+                        let tok_span = self.peek_span();
+                        self.bump();
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            let lead = t.len() - t.trim_start().len();
+                            children.push(MarkupChild::Text {
+                                text: trimmed.to_string(),
+                                span: Span {
+                                    start: tok_span.start + lead as u32,
+                                    end: tok_span.start + (lead + trimmed.len()) as u32,
+                                },
+                            });
+                        }
+                    }
+                    TokenKind::LBrace => {
+                        self.bump();
+                        let s = self.peek_span().start;
+                        let v = self.expr()?;
+                        let e = self.peek_span().start;
+                        self.expect(&TokenKind::RBrace, "`}`")?;
+                        children.push(MarkupChild::Expr(sp(v, Span { start: s, end: e })));
+                    }
+                    TokenKind::Lt => {
+                        if matches!(self.kind_at_offset(1), Some(TokenKind::Slash)) {
+                            let close_start = self.peek_span().start;
+                            self.bump();
+                            self.bump();
+                            let close_name: Option<String> = if self.at(&TokenKind::Gt) {
+                                None
+                            } else {
+                                let (first, _) = self.ident()?;
+                                let mut parts = vec![first.to_string()];
+                                while self.at(&TokenKind::Dot) {
+                                    self.bump();
+                                    parts.push(self.member_name()?.to_string());
+                                }
+                                Some(parts.join("."))
+                            };
+                            self.expect(&TokenKind::Gt, "`>`")?;
+                            close_span = Some(Span { start: close_start, end: self.peek_span().start });
+                            if close_name != expected_close {
+                                let want = expected_close.as_deref().unwrap_or("");
+                                let got = close_name.as_deref().unwrap_or("");
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    format!("mismatched closing tag `</{got}>`; expected `</{want}>` (opened at byte {})", open_span.start),
+                                )
+                                .with_span(close_span.unwrap()));
+                            }
+                            break;
+                        }
+                        let s = self.peek_span().start;
+                        let child = self.markup_element()?;
+                        let e = self.peek_span().start;
+                        children.push(MarkupChild::Element(sp(child, Span { start: s, end: e })));
+                    }
+                    other => {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            format!("unexpected {} in markup children", describe(&other)),
+                        )
+                        .with_span(self.peek_span()));
+                    }
+                }
+            }
+        }
+        Ok(Expr::Markup(Box::new(MarkupExpr {
+            callee,
+            type_args,
+            attrs,
+            children,
+            self_closing,
+            close_span,
+        })))
+    }
+
     fn primary(&mut self) -> PR<Expr> {
         if self.at(&TokenKind::LBrace) {
             if self.map_ahead() {
@@ -4140,6 +4348,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             return Ok(Expr::UnsafeBlock(body));
         }
         match self.peek() {
+            TokenKind::Lt => self.markup_element(),
             TokenKind::Import => {
                 return Err(Diagnostic::new(
                     Code::E108,
@@ -4256,6 +4465,19 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 let v = *v;
                 self.bump();
                 Ok(Expr::Float(v))
+            }
+            TokenKind::RegexLit(raw) => {
+                let (pattern, flags) = raw
+                    .rsplit_once('\0')
+                    .map(|(p, f)| (p.to_string(), f.to_string()))
+                    .unwrap_or_else(|| (raw.clone(), String::new()));
+                let span = self.peek_span();
+                self.bump();
+                Ok(Expr::RegexLit {
+                    pattern,
+                    flags,
+                    span,
+                })
             }
             TokenKind::StrOpen => {
                 self.bump();

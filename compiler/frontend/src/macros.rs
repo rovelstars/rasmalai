@@ -714,6 +714,54 @@ fn hash_expr(h: &mut Sha256, e: &A::Expr) {
             h.update(&(bytes.len() as u64).to_le_bytes());
             h.update(bytes);
         }
+        RegexLit { pattern, flags, .. } => {
+            hash_tag(h, 36);
+            hash_len_str(h, pattern);
+            hash_len_str(h, flags);
+        }
+        Markup(m) => {
+            hash_tag(h, 37);
+            match &m.callee {
+                Some(c) => {
+                    hash_tag(h, 1);
+                    hash_spanned(h, c);
+                }
+                None => hash_tag(h, 0),
+            }
+            h.update(&(m.type_args.len() as u64).to_le_bytes());
+            for t in &m.type_args {
+                hash_debug(h, t);
+            }
+            h.update([u8::from(m.self_closing)]);
+            h.update(&(m.attrs.len() as u64).to_le_bytes());
+            for attr in &m.attrs {
+                hash_len_str(h, &attr.name);
+                match &attr.value {
+                    Some(v) => {
+                        hash_tag(h, 1);
+                        hash_spanned(h, v);
+                    }
+                    None => hash_tag(h, 0),
+                }
+            }
+            h.update(&(m.children.len() as u64).to_le_bytes());
+            for child in &m.children {
+                match child {
+                    A::MarkupChild::Text { text, .. } => {
+                        hash_tag(h, 0);
+                        hash_len_str(h, text);
+                    }
+                    A::MarkupChild::Expr(x) => {
+                        hash_tag(h, 1);
+                        hash_spanned(h, x);
+                    }
+                    A::MarkupChild::Element(x) => {
+                        hash_tag(h, 2);
+                        hash_spanned(h, x);
+                    }
+                }
+            }
+        }
         Switch { scrutinee, cases, default } => {
             hash_tag(h, 33);
             hash_spanned(h, scrutinee);
@@ -845,6 +893,14 @@ pub fn expand_syntax(
             return true;
         }
         let children = match &e.node {
+            A::Expr::Markup(m) => {
+                m.attrs.iter().any(|a| a.value.as_ref().is_some_and(|v| expr_hit_a(v, fns, shorts, check_calls)))
+                    || m.children.iter().any(|c| match c {
+                        A::MarkupChild::Text { .. } => false,
+                        A::MarkupChild::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+                        A::MarkupChild::Element(x) => expr_hit_a(x, fns, shorts, check_calls),
+                    })
+            }
             A::Expr::Array(items) => items.iter().any(|i| expr_hit_a(&i.expr, fns, shorts, check_calls)),
             A::Expr::Call { callee, args, trailing, .. } => {
                 expr_hit_a(callee, fns, shorts, check_calls)
@@ -1432,6 +1488,21 @@ fn recurse_expr_a(expr: &mut A::Expr, ctx: &mut PassCtx) {
             rewrite_expr_a(&mut base.node, base.span, ctx);
             for a in args {
                 rewrite_expr_a(&mut a.value.node, a.value.span, ctx);
+            }
+        }
+        A::Expr::Markup(m) => {
+            for attr in m.attrs.iter_mut() {
+                if let Some(v) = &mut attr.value {
+                    rewrite_expr_a(&mut v.node, v.span, ctx);
+                }
+            }
+            for child in m.children.iter_mut() {
+                match child {
+                    A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => {
+                        rewrite_expr_a(&mut x.node, x.span, ctx)
+                    }
+                    A::MarkupChild::Text { .. } => {}
+                }
             }
         }
         A::Expr::Await(e) | A::Expr::Propagate(e) => rewrite_expr_a(&mut e.node, e.span, ctx),
@@ -2301,6 +2372,14 @@ pub fn expand_comptime(
             }
         }
         match &e.node {
+            A::Expr::Markup(m) => {
+                m.attrs.iter().any(|a| a.value.as_ref().is_some_and(|v| expr_hit_b(v)))
+                    || m.children.iter().any(|c| match c {
+                        A::MarkupChild::Text { .. } => false,
+                        A::MarkupChild::Expr(x) => expr_hit_b(x),
+                        A::MarkupChild::Element(x) => expr_hit_b(x),
+                    })
+            }
             A::Expr::Array(items) => items.iter().any(|i| expr_hit_b(&i.expr)),
             A::Expr::Call { callee, args, .. } => {
                 expr_hit_b(callee) || args.iter().any(|a| expr_hit_b(&a.value))
@@ -2788,6 +2867,23 @@ impl PhaseBCtx<'_> {
                 let (ls, rs) = (lhs.span, rhs.span);
                 self.rewrite_expr(&mut lhs.node, ls);
                 self.rewrite_expr(&mut rhs.node, rs);
+            }
+            A::Expr::Markup(m) => {
+                for attr in m.attrs.iter_mut() {
+                    if let Some(v) = &mut attr.value {
+                        let s = v.span;
+                        self.rewrite_expr(&mut v.node, s);
+                    }
+                }
+                for child in m.children.iter_mut() {
+                    match child {
+                        A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => {
+                            let s = x.span;
+                            self.rewrite_expr(&mut x.node, s)
+                        }
+                        A::MarkupChild::Text { .. } => {}
+                    }
+                }
             }
             A::Expr::Macro { args, .. } => {
                 for a in args.iter_mut() {
@@ -3909,6 +4005,14 @@ fn expr_mentions_target(expr: &A::Expr) -> bool {
         }
         A::Expr::Cast { expr, .. } => expr_mentions_target(&expr.node),
         A::Expr::Is { base, .. } => expr_mentions_target(&base.node),
+        A::Expr::Markup(m) => {
+            m.attrs.iter().any(|a| a.value.as_ref().is_some_and(|v| expr_mentions_target(&v.node)))
+                || m.children.iter().any(|c| match c {
+                    A::MarkupChild::Text { .. } => false,
+                    A::MarkupChild::Expr(x) => expr_mentions_target(&x.node),
+                    A::MarkupChild::Element(x) => expr_mentions_target(&x.node),
+                })
+        }
         A::Expr::Array(items) => items.iter().any(|i| expr_mentions_target(&i.expr.node)),
         A::Expr::Macro { args, .. } => args.iter().any(|a| expr_mentions_target(&a.node)),
         A::Expr::Interp(parts) => parts

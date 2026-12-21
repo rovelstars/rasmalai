@@ -375,6 +375,24 @@ impl<'a> Collector<'a> {
 
     fn collect_expr(&mut self, expr: &A::Spanned<A::Expr>) {
         match &expr.node {
+            A::Expr::Markup(m) => {
+                if let Some(callee) = &m.callee {
+                    self.collect_expr(callee);
+                }
+                for attr in &m.attrs {
+                    if let Some(v) = &attr.value {
+                        self.collect_expr(v);
+                    }
+                }
+                for child in &m.children {
+                    match child {
+                        A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => {
+                            self.collect_expr(x)
+                        }
+                        A::MarkupChild::Text { .. } => {}
+                    }
+                }
+            }
             A::Expr::Ident(name) => self.add_use(name),
             A::Expr::Interp(parts) => {
                 for part in parts {

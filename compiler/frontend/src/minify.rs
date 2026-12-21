@@ -6,6 +6,79 @@ enum Frame {
     Code,
     Str,
     Interp,
+    Markup,
+    MarkupHeader { close: bool, generic: i32 },
+    MarkupExpr(usize),
+}
+
+fn markup_operand_expected(prev: Option<&TokenKind>) -> bool {
+    match prev {
+        None => true,
+        Some(k) => matches!(
+            k,
+            TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Comma
+                | TokenKind::Semi
+                | TokenKind::Colon
+                | TokenKind::Question
+                | TokenKind::QuestionQuestion
+                | TokenKind::DotDot
+                | TokenKind::DotDotEq
+                | TokenKind::Ellipsis
+                | TokenKind::Eq
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::ShlEq
+                | TokenKind::ShrEq
+                | TokenKind::ZshrEq
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::Bang
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::Pipe
+                | TokenKind::PipePipe
+                | TokenKind::Caret
+                | TokenKind::Tilde
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::Shl
+                | TokenKind::Shr
+                | TokenKind::Zshr
+                | TokenKind::Arrow
+                | TokenKind::FatArrow
+                | TokenKind::InterpOpen
+                | TokenKind::Return
+                | TokenKind::If
+                | TokenKind::While
+                | TokenKind::For
+                | TokenKind::In
+                | TokenKind::Throw
+                | TokenKind::Case
+                | TokenKind::Await
+                | TokenKind::Let
+                | TokenKind::Const
+                | TokenKind::Else
+                | TokenKind::Do
+                | TokenKind::Guard
+                | TokenKind::Switch
+                | TokenKind::Unsafe
+                | TokenKind::Async
+        ),
+    }
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -55,24 +128,143 @@ pub fn minify_source(src: &str) -> Result<String, Diagnostic> {
 fn minify_tokens(src: &str, toks: &[crate::token::Token]) -> Result<String, Diagnostic> {
     let mut out = String::new();
     let mut frames: Vec<Frame> = vec![Frame::Code];
-    for tok in toks {
+    let mut prev_was_regex = false;
+    let mut prev_kind: Option<&TokenKind> = None;
+    for (idx, tok) in toks.iter().enumerate() {
         match &tok.kind {
             TokenKind::Eof | TokenKind::DocComment(_) | TokenKind::DocModule(_) => continue,
             _ => {}
         }
-        let in_str_text = matches!(frames.last(), Some(Frame::Str));
+        let in_str_text = matches!(frames.last(), Some(Frame::Str))
+            || matches!(tok.kind, TokenKind::MarkupText(_));
+        let in_markup_children = matches!(frames.last(), Some(Frame::Markup));
+        let in_markup_header = matches!(frames.last(), Some(Frame::MarkupHeader { .. }));
         let text = lexeme(src, tok.span.start, tok.span.end)?;
         if text.is_empty() {
             return Err(Diagnostic::new(Code::E108, "minify hit an empty token"));
         }
         if !out.is_empty()
             && !in_str_text
+            && !in_markup_children
+            && !(prev_was_regex && text.starts_with('.'))
             && let (Some(&prev), Some(&next)) = (out.as_bytes().last(), text.as_bytes().first())
             && needs_space(prev, next)
+            && (!in_markup_header || (is_word_byte(prev) && is_word_byte(next)))
         {
             out.push(' ');
         }
+        prev_was_regex = matches!(tok.kind, TokenKind::RegexLit(_));
         out.push_str(text);
+        let next_kind = toks[idx + 1..]
+            .iter()
+            .find(|t| {
+                !matches!(
+                    t.kind,
+                    TokenKind::Eof | TokenKind::DocComment(_) | TokenKind::DocModule(_)
+                )
+            })
+            .map(|t| &t.kind);
+        let markup_entry = matches!(tok.kind, TokenKind::Lt)
+            && matches!(frames.last(), Some(Frame::Code) | Some(Frame::MarkupExpr(_)))
+            && markup_operand_expected(prev_kind)
+            && matches!(next_kind, Some(TokenKind::Ident(_)) | Some(TokenKind::Gt));
+        enum MarkupAction {
+            None,
+            PushHeader(bool),
+            PushExpr,
+            GenericUp,
+            GenericDown,
+            HeaderEnd(bool),
+            ExprUp,
+            ExprDownOrPop,
+        }
+        let action = match frames.last() {
+            Some(Frame::Markup) => {
+                if matches!(tok.kind, TokenKind::Lt) {
+                    if matches!(next_kind, Some(TokenKind::Slash)) {
+                        MarkupAction::PushHeader(true)
+                    } else if matches!(next_kind, Some(TokenKind::Ident(_)) | Some(TokenKind::Gt)) {
+                        MarkupAction::PushHeader(false)
+                    } else {
+                        MarkupAction::None
+                    }
+                } else if matches!(tok.kind, TokenKind::LBrace) {
+                    MarkupAction::PushExpr
+                } else {
+                    MarkupAction::None
+                }
+            }
+            Some(Frame::MarkupHeader { close, generic }) => match tok.kind {
+                TokenKind::Lt => MarkupAction::GenericUp,
+                TokenKind::Gt => {
+                    if *generic > 0 {
+                        MarkupAction::GenericDown
+                    } else {
+                        MarkupAction::HeaderEnd(*close)
+                    }
+                }
+                TokenKind::LBrace => MarkupAction::PushExpr,
+                _ => MarkupAction::None,
+            },
+            Some(Frame::MarkupExpr(_)) => match tok.kind {
+                TokenKind::LBrace => MarkupAction::ExprUp,
+                TokenKind::RBrace => MarkupAction::ExprDownOrPop,
+                _ => {
+                    if markup_entry {
+                        MarkupAction::PushHeader(false)
+                    } else {
+                        MarkupAction::None
+                    }
+                }
+            },
+            _ => {
+                if markup_entry {
+                    MarkupAction::PushHeader(false)
+                } else {
+                    MarkupAction::None
+                }
+            }
+        };
+        match action {
+            MarkupAction::None => {}
+            MarkupAction::PushHeader(close) => {
+                frames.push(Frame::MarkupHeader { close, generic: 0 })
+            }
+            MarkupAction::PushExpr => frames.push(Frame::MarkupExpr(0)),
+            MarkupAction::GenericUp => {
+                if let Some(Frame::MarkupHeader { generic, .. }) = frames.last_mut() {
+                    *generic += 1;
+                }
+            }
+            MarkupAction::GenericDown => {
+                if let Some(Frame::MarkupHeader { generic, .. }) = frames.last_mut() {
+                    *generic -= 1;
+                }
+            }
+            MarkupAction::HeaderEnd(close) => {
+                frames.pop();
+                if close {
+                    if matches!(frames.last(), Some(Frame::Markup)) {
+                        frames.pop();
+                    }
+                } else if !matches!(prev_kind, Some(TokenKind::Slash)) {
+                    frames.push(Frame::Markup);
+                }
+            }
+            MarkupAction::ExprUp => {
+                if let Some(Frame::MarkupExpr(d)) = frames.last_mut() {
+                    *d += 1;
+                }
+            }
+            MarkupAction::ExprDownOrPop => {
+                let pop = matches!(frames.last(), Some(Frame::MarkupExpr(0)));
+                if pop {
+                    frames.pop();
+                } else if let Some(Frame::MarkupExpr(d)) = frames.last_mut() {
+                    *d -= 1;
+                }
+            }
+        }
         match tok.kind {
             TokenKind::StrOpen => frames.push(Frame::Str),
             TokenKind::StrClose => {
@@ -84,6 +276,7 @@ fn minify_tokens(src: &str, toks: &[crate::token::Token]) -> Result<String, Diag
             }
             _ => {}
         }
+        prev_kind = Some(&tok.kind);
     }
     Ok(out)
 }

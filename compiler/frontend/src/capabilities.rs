@@ -1,6 +1,7 @@
 use crate::ast::{
     Access, BinOp, Block, CallArg, ClassMember, Decl, Else, Expr, FnBody, FnDecl,
-    IfCond, ImportSource, InterpPart, Module, Param, Spanned, Stmt, SwitchExprBody, Type, UnOp,
+    IfCond, ImportSource, InterpPart, MarkupChild, Module, Param, Spanned, Stmt, SwitchExprBody,
+    Type, UnOp,
 };
 use diagnostics::{Code, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2006,8 +2007,13 @@ fn resolve_callee(an: &Analyzer, f: usize, dotted: &str, scratch: &mut String) -
     Callee::Sink
 }
 
+fn is_std_fs_display(disp: &str) -> bool {
+    disp == "@std/fs" || disp.ends_with("/fs/lib.rnx")
+}
+
 fn taint_of(
     an: &mut Analyzer,
+    f: usize,
     expr: &Spanned<Expr>,
     env: &[(String, Taint)],
     params: &[String],
@@ -2031,7 +2037,7 @@ fn taint_of(
             for p in parts {
                 match p {
                     InterpPart::Text(t) => out.push_str(t),
-                    InterpPart::Expr(e) => match taint_of(an, e, env, params)? {
+                    InterpPart::Expr(e) => match taint_of(an, f, e, env, params)? {
                         Taint::Literal(s) => out.push_str(&s),
                         Taint::Param | Taint::Derived => derived = true,
                         Taint::Ambient => return Ok(Taint::Ambient),
@@ -2046,8 +2052,8 @@ fn taint_of(
         Expr::Binary { op, lhs, rhs } => {
             if matches!(op, BinOp::Add) {
                 match (
-                    taint_of(an, lhs, env, params)?,
-                    taint_of(an, rhs, env, params)?,
+                    taint_of(an, f, lhs, env, params)?,
+                    taint_of(an, f, rhs, env, params)?,
                 ) {
                     (Taint::Literal(a), Taint::Literal(b)) => Taint::Literal(a + &b),
                     (a, b) if is_delegated_taint(&a) || is_delegated_taint(&b) => {
@@ -2059,18 +2065,36 @@ fn taint_of(
                 Taint::Ambient
             }
         }
+        Expr::Call { callee, args, .. } => {
+            // @std/fs runs every path through private resolveSandboxPath (RNX_TEST_SANDBOX
+            // redirection). Its result is composed from the env root and segments, so
+            // generic taint loses the caller's literal path and charges fs:read:*.
+            // Treat that one funnel as transparent: charge the wrapped argument.
+            let mut dotted = String::new();
+            let transparent = dotted_name_into(&callee.node, &mut dotted)
+                && dotted.rsplit('.').next() == Some("resolveSandboxPath")
+                && args.first().is_some_and(|a| a.name.is_none())
+                && resolve_local(an, f, &dotted)
+                    .is_some_and(|(tf, _)| is_std_fs_display(&an.files[tf].display));
+            if transparent {
+                taint_of(an, f, &args[0].value, env, params)?
+            } else {
+                Taint::Ambient
+            }
+        }
         _ => Taint::Ambient,
     })
 }
 
 fn arg_taints(
     an: &mut Analyzer,
+    f: usize,
     args: &[CallArg],
     env: &[(String, Taint)],
     params: &[String],
 ) -> Result<Vec<Taint>, SecurityDiagnostic> {
     args.iter()
-        .map(|a| taint_of(an, &a.value, env, params))
+        .map(|a| taint_of(an, f, &a.value, env, params))
         .collect::<Result<Vec<_>, _>>()
 }
 
@@ -2099,6 +2123,7 @@ fn classify_sink(
         let v: i64 = lit(i)?.parse().ok()?;
         (1..=65535).contains(&v).then(|| v.to_string())
     };
+    let sink_file_is_std_fs = is_std_fs_display(&an.files[f].display);
     let mut chain = |cap: Capability, is_delegated: bool, is_dynamic: bool| {
         let mut full = nodes.to_vec();
         let trace = an.trace.clone();
@@ -2247,7 +2272,15 @@ fn classify_sink(
             }
         }
         Sink::EnvReadArg(i) => {
-            if mutated(i) {
+            // @std/fs reads RNX_TEST_SANDBOX itself to redirect relative paths under
+            // `rnx test`; that read is compiler machinery, not user env access, so
+            // it must not charge every fs caller an env grant. User code reading
+            // the same variable outside @std/fs is still charged normally.
+            let internal_sandbox_read = sink_file_is_std_fs
+                && matches!(taints.get(i), Some(Taint::Literal(s)) if s == "RNX_TEST_SANDBOX");
+            if internal_sandbox_read {
+                // no charge
+            } else if mutated(i) {
                 return Err(s201("env:read", symbol, call_span));
             } else if let Some(s) = lit(i) {
                 chain(Capability::EnvRead(s), false, false);
@@ -2398,12 +2431,13 @@ fn walk_block(
 
 fn bind_let(
     an: &mut Analyzer,
+    f: usize,
     name: &str,
     value: &Spanned<Expr>,
     env: &mut Vec<(String, Taint)>,
     params: &[String],
 ) -> Result<(), SecurityDiagnostic> {
-    let t = taint_of(an, value, env, params)?;
+    let t = taint_of(an, f, value, env, params)?;
     if let Some(slot) = env.iter_mut().rev().find(|(k, _)| k == name) {
         slot.1 = t;
     } else {
@@ -2425,7 +2459,7 @@ fn walk_stmt(
     match &stmt.node {
         Stmt::Var { name, value, .. } => {
             walk_expr(an, f, value, params, env, nodes, stack)?;
-            bind_let(an, name, value, env, params)?;
+            bind_let(an, f, name, value, env, params)?;
         }
         Stmt::DestructureTuple { value, .. }
         | Stmt::DestructureRecord { value, .. }
@@ -2436,7 +2470,7 @@ fn walk_stmt(
             walk_expr(an, f, target, params, env, nodes, stack)?;
             walk_expr(an, f, value, params, env, nodes, stack)?;
             if let Expr::Ident(n) = &target.node {
-                let t = match taint_of(an, value, env, params)? {
+                let t = match taint_of(an, f, value, env, params)? {
                     Taint::Param => Taint::Param,
                     Taint::Derived => Taint::Derived,
                     _ => Taint::Ambient,
@@ -2555,6 +2589,25 @@ fn walk_expr(
 ) -> Result<(), SecurityDiagnostic> {
     an.burn()?;
     match &expr.node {
+        Expr::RegexLit { .. } => an.burn()?,
+        Expr::Markup(m) => {
+            if let Some(callee) = &m.callee {
+                walk_expr(an, f, callee, params, env, nodes, stack)?;
+            }
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    walk_expr(an, f, v, params, env, nodes, stack)?;
+                }
+            }
+            for child in &m.children {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => {
+                        walk_expr(an, f, x, params, env, nodes, stack)?;
+                    }
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         Expr::Ident(n) if &**n == "Pointer" || &**n == "Address" => {
             let mut full = nodes.to_vec();
             full.push(an.node(f, n, expr.span));
@@ -2777,7 +2830,7 @@ fn visit_call(
     match resolve_callee(an, f, dotted, scratch) {
         Callee::Runtime { sym, file } => {
             if let Some(decl) = crate::runtime::lookup(&sym) {
-                let taints = arg_taints(an, args, env, params)?;
+                let taints = arg_taints(an, f, args, env, params)?;
                 for sink in decl.sinks {
                     classify_sink(an, file, *sink, call_span, args, &taints, nodes, &sym)?;
                 }
@@ -2790,7 +2843,7 @@ fn visit_call(
                 return Ok(());
             }
             let fn_id = an.fn_info(tf, &tname).map(|info| info.id);
-            let taints = arg_taints(an, args, env, params)?;
+            let taints = arg_taints(an, f, args, env, params)?;
             an.note_attempt(tf, &tname);
             an.trace.push((f, tname.clone(), call_span));
             stack.push((tf, tname.clone()));
@@ -2803,7 +2856,7 @@ fn visit_call(
         Callee::Sink => {}
     }
     if let Some(sink) = sink_for(dotted) {
-        let taints = arg_taints(an, args, env, params)?;
+        let taints = arg_taints(an, f, args, env, params)?;
         return classify_sink(an, f, sink, call_span, args, &taints, nodes, dotted);
     }
     let (target, fn_id) = match resolve_local(an, f, dotted) {
@@ -2814,7 +2867,7 @@ fn visit_call(
         an.note_attempt(target.0, &target.1);
         return Ok(());
     }
-    let taints = arg_taints(an, args, env, params)?;
+    let taints = arg_taints(an, f, args, env, params)?;
     an.note_attempt(target.0, &target.1);
     an.trace.push((f, target.1.clone(), call_span));
     stack.push(target.clone());

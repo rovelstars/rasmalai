@@ -239,6 +239,23 @@ fn expr_nodes(expr: &Expr) -> usize {
                 }
             }
         }
+        Expr::RegexLit { .. } => {}
+        Expr::Markup(m) => {
+            if let Some(callee) = &m.callee {
+                n += expr_nodes(&callee.node);
+            }
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    n += expr_nodes(&v.node);
+                }
+            }
+            for child in &m.children {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => n += expr_nodes(&x.node),
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
@@ -391,6 +408,22 @@ fn visit_expr(out: &mut Vec<Span>, expr: &Expr) {
             }
         }
         Expr::Macro { args, .. } => visit_exprs(out, args),
+        Expr::Markup(m) => {
+            if let Some(callee) = &m.callee {
+                visit_expr(out, &callee.node);
+            }
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    visit_expr(out, &v.node);
+                }
+            }
+            for child in &m.children {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => visit_expr(out, &x.node),
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         Expr::UnsafeBlock(b) => visit_block(out, b),
         Expr::Await(e) => visit_expr(out, &e.node),
         _ => {}

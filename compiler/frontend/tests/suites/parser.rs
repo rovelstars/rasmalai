@@ -76,6 +76,54 @@ fn parses_unsafe_method() {
 }
 
 #[test]
+fn parses_keyword_method_decls_and_calls() {
+    let src = r#"
+class P {
+  fn catch<U>(h: fn(String): U): U { return h("x") }
+  fn finally(cb: fn(): Void): Int { cb(); return 1 }
+  static fn try<T>(f: fn(): T): T { return f() }
+  fn m(p: P): Int {
+    let a: Int = p.catch<Int>((e: String): Int => 7);
+    let b: Int = p.finally(() => println!("done"));
+    let c: String = P.try<String>((): String => "ok");
+    let d: Int = p.catch2;
+    return a + b + d + c.length();
+  }
+  let catch2: Int = 3;
+}
+fn useIt(p: P): Int { return p.finally(() => println!("x")) }
+"#;
+    Parser::parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn parses_keyword_members_in_trait_interface_extension() {
+    Parser::parse_module("trait T { fn catch(): Int { return 1 } }")
+        .unwrap_or_else(|e| panic!("{e}"));
+    Parser::parse_module("interface I { fn finally(): Int; fn try(f: fn(): Int): Int; }")
+        .unwrap_or_else(|e| panic!("{e}"));
+    Parser::parse_module("extension Int { fn catch(): Int { return this } }")
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn keyword_member_property_access_parses() {
+    Parser::parse_module("fn F(o: Int): Int { let a = o.finally; let b = o.try; let c = o.catch; return 0 }")
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn keyword_names_stay_reserved_outside_member_positions() {
+    for src in [
+        "fn catch(): Int { return 1 }",
+        "fn F(): Int { let catch = 1; return catch }",
+        "fn F(): Int { let x: catch = 1; return 0 }",
+    ] {
+        assert!(Parser::parse_module(src).is_err(), "{src} must reject");
+    }
+}
+
+#[test]
 fn parses_unsafe_expr() {
     Parser::parse_module("fn F() { let x = unsafe { 1 } }").unwrap_or_else(|e| panic!("{e}"));
 }

@@ -812,6 +812,26 @@ impl RefScan {
 
     fn expr(&mut self, e: &A::Spanned<A::Expr>) {
         match &e.node {
+            A::Expr::RegexLit { .. } => {}
+            A::Expr::Markup(m) => {
+                if let Some(callee) = &m.callee {
+                    self.expr(callee);
+                }
+                for t in &m.type_args {
+                    self.ty(t);
+                }
+                for attr in &m.attrs {
+                    if let Some(v) = &attr.value {
+                        self.expr(v);
+                    }
+                }
+                for child in &m.children {
+                    match child {
+                        A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => self.expr(x),
+                        A::MarkupChild::Text { .. } => {}
+                    }
+                }
+            }
             A::Expr::Ident(n) => {
                 if !self.in_locals(n) {
                     self.add_arc(n);
@@ -3216,6 +3236,26 @@ impl IsoCheck<'_> {
 
     fn expr(&mut self, e: &A::Spanned<A::Expr>) {
         match &e.node {
+            A::Expr::RegexLit { .. } => {}
+            A::Expr::Markup(m) => {
+                if let Some(callee) = &m.callee {
+                    self.expr(callee);
+                }
+                for t in &m.type_args {
+                    self.ty(t, e.span);
+                }
+                for attr in &m.attrs {
+                    if let Some(v) = &attr.value {
+                        self.expr(v);
+                    }
+                }
+                for child in &m.children {
+                    match child {
+                        A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => self.expr(x),
+                        A::MarkupChild::Text { .. } => {}
+                    }
+                }
+            }
             A::Expr::Ident(n) => {
                 if &**n == "this" || &**n == "super" {
                     return;
@@ -7002,6 +7042,27 @@ impl Rewriter<'_> {
                 for part in parts.iter_mut() {
                     if let A::InterpPart::Expr(x) = part {
                         self.expr(&mut x.node);
+                    }
+                }
+            }
+            A::Expr::Markup(m) => {
+                if let Some(callee) = &mut m.callee {
+                    self.expr(&mut callee.node);
+                }
+                for t in m.type_args.iter_mut() {
+                    self.ty(t);
+                }
+                for attr in m.attrs.iter_mut() {
+                    if let Some(v) = &mut attr.value {
+                        self.expr(&mut v.node);
+                    }
+                }
+                for child in m.children.iter_mut() {
+                    match child {
+                        A::MarkupChild::Expr(x) | A::MarkupChild::Element(x) => {
+                            self.expr(&mut x.node)
+                        }
+                        A::MarkupChild::Text { .. } => {}
                     }
                 }
             }

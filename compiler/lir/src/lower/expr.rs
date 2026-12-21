@@ -73,6 +73,16 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             A::Expr::Ident(n) => self.lower_expr_ident(n, span),
             A::Expr::This => self.lower_expr_this(span),
             A::Expr::Super => self.lower_expr_super(span),
+            A::Expr::RegexLit { span: lit_span, .. } => self.fail(self.err(
+                Code::E108,
+                "regex literal reached lowering without desugaring to `Pattern.compile`",
+                *lit_span,
+            )),
+            A::Expr::Markup(_) => self.fail(self.err(
+                Code::E108,
+                "markup reached lowering without desugaring to a call",
+                span,
+            )),
             A::Expr::Bool(v) => self.lower_expr_bool(v, span),
             A::Expr::Null => self.lower_expr_null(span),
             A::Expr::Int(v) => self.lower_expr_int(v, span),

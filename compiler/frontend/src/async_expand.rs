@@ -39,6 +39,14 @@ fn call(callee: Spanned<Expr>, args: Vec<Spanned<Expr>>) -> Spanned<Expr> {
 fn expr_has_await(e: &Expr) -> bool {
     match e {
         Expr::Await(_) => true,
+        Expr::Markup(m) => {
+            m.attrs.iter().any(|a| a.value.as_ref().is_some_and(|v| expr_has_await(&v.node)))
+                || m.children.iter().any(|c| match c {
+                    MarkupChild::Text { .. } => false,
+                    MarkupChild::Expr(x) => expr_has_await(&x.node),
+                    MarkupChild::Element(x) => expr_has_await(&x.node),
+                })
+        }
         Expr::Binary { lhs, rhs, .. } => expr_has_await(&lhs.node) || expr_has_await(&rhs.node),
         Expr::Is { base, .. } => expr_has_await(&base.node),
         Expr::Unary { rhs, .. } => expr_has_await(&rhs.node),
@@ -242,6 +250,19 @@ fn check_await_positions_stmt(s: &Spanned<Stmt>, diags: &mut Vec<Diagnostic>) ->
 fn direct_awaits(e: &Expr, out: &mut Vec<Spanned<Expr>>) {
     match e {
         Expr::Await(inner) => out.push((**inner).clone()),
+        Expr::Markup(m) => {
+            for attr in &m.attrs {
+                if let Some(v) = &attr.value {
+                    direct_awaits(&v.node, out);
+                }
+            }
+            for child in &m.children {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => direct_awaits(&x.node, out),
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+        }
         Expr::Binary { lhs, rhs, .. } => {
             direct_awaits(&lhs.node, out);
             direct_awaits(&rhs.node, out);
@@ -318,6 +339,26 @@ fn subst_direct_awaits(e: Spanned<Expr>, tmps: &mut Vec<String>) -> Spanned<Expr
             let t = format!("__aw{}", tmps.len());
             tmps.push(t.clone());
             sp(Expr::Ident(t.into()), span)
+        }
+        Expr::Markup(mut m) => {
+            for attr in m.attrs.iter_mut() {
+                if let Some(v) = &mut attr.value {
+                    let span = v.span;
+                    let v2 = subst_direct_awaits(std::mem::replace(v, sp(Expr::Null, span)), tmps);
+                    *v = v2;
+                }
+            }
+            for child in m.children.iter_mut() {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => {
+                        let span = x.span;
+                        let x2 = subst_direct_awaits(std::mem::replace(x, sp(Expr::Null, span)), tmps);
+                        *x = x2;
+                    }
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+            sp(Expr::Markup(m), span)
         }
         Expr::Binary { op, lhs, rhs } => {
             let lhs = subst_direct_awaits(*lhs, tmps);
@@ -715,6 +756,26 @@ fn await_tmps_to_unwrap(e: Spanned<Expr>, tmps: &[String]) -> Spanned<Expr> {
     let span = e.span;
     match e.node {
         Expr::Ident(n) if tmps.iter().any(|t| t.as_str() == &*n) => unwrap_call(ex(Expr::Ident(n))),
+        Expr::Markup(mut m) => {
+            for attr in m.attrs.iter_mut() {
+                if let Some(v) = &mut attr.value {
+                    let span = v.span;
+                    let v2 = await_tmps_to_unwrap(std::mem::replace(v, sp(Expr::Null, span)), tmps);
+                    *v = v2;
+                }
+            }
+            for child in m.children.iter_mut() {
+                match child {
+                    MarkupChild::Expr(x) | MarkupChild::Element(x) => {
+                        let span = x.span;
+                        let x2 = await_tmps_to_unwrap(std::mem::replace(x, sp(Expr::Null, span)), tmps);
+                        *x = x2;
+                    }
+                    MarkupChild::Text { .. } => {}
+                }
+            }
+            sp(Expr::Markup(m), span)
+        }
         Expr::Binary { op, lhs, rhs } => {
             let lhs = Box::new(await_tmps_to_unwrap(*lhs, tmps));
             let rhs = Box::new(await_tmps_to_unwrap(*rhs, tmps));
@@ -1149,6 +1210,27 @@ fn infer_expr_type(e: &Expr, locals: &TypeMap, fns: &FnSignatures) -> Option<Typ
             }
             _ => None,
         },
+        Expr::Markup(m) => {
+            let callee = m.callee.as_ref()?;
+            match &callee.node {
+                Expr::Ident(n) => fns.get(&**n).or_else(|| {
+                    let short = n.rsplit('.').next().unwrap_or(n);
+                    fns.get(short)
+                }).map(|(ret, is_async)| {
+                    if *is_async { ty_promise(resolved_async_ret(ret)) } else { ret.clone() }
+                }),
+                Expr::Member { base, field } => {
+                    let root = match &base.node {
+                        Expr::Ident(n) => Some(n.rsplit('.').next().unwrap_or(n).to_string()),
+                        _ => None,
+                    }?;
+                    fns.get(format!("{root}.{field}").as_str()).map(|(ret, is_async)| {
+                        if *is_async { ty_promise(resolved_async_ret(ret)) } else { ret.clone() }
+                    })
+                }
+                _ => None,
+            }
+        }
         Expr::Binary { op, lhs, .. } => {
             if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq | BinOp::And | BinOp::Or) {
                 Some(Type::named("Bool"))
@@ -1318,6 +1400,19 @@ impl<'a> AwaitPlacement<'a> {
     fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Await(inner) => self.expr(&inner.node),
+            Expr::Markup(m) => {
+                for attr in &m.attrs {
+                    if let Some(v) = &attr.value {
+                        self.expr(&v.node);
+                    }
+                }
+                for child in &m.children {
+                    match child {
+                        MarkupChild::Expr(x) | MarkupChild::Element(x) => self.expr(&x.node),
+                        MarkupChild::Text { .. } => {}
+                    }
+                }
+            }
             Expr::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::And | BinOp::Or)
                     && (expr_has_await(&lhs.node) || expr_has_await(&rhs.node))
@@ -3637,6 +3732,22 @@ impl FreeVars {
                     self.used.insert(name.clone());
                 }
             }
+            Expr::Markup(m) => {
+                if let Some(callee) = &m.callee {
+                    self.walk_expr(&callee.node);
+                }
+                for attr in &m.attrs {
+                    if let Some(v) = &attr.value {
+                        self.walk_expr(&v.node);
+                    }
+                }
+                for child in &m.children {
+                    match child {
+                        MarkupChild::Expr(x) | MarkupChild::Element(x) => self.walk_expr(&x.node),
+                        MarkupChild::Text { .. } => {}
+                    }
+                }
+            }
             Expr::Binary { lhs, rhs, .. } => {
                 self.walk_expr(&lhs.node);
                 self.walk_expr(&rhs.node);
@@ -3792,6 +3903,14 @@ impl ClosureLifter {
                 }
                 Expr::Index { base, index } => expr_hit_c(&base.node) || expr_hit_c(&index.node),
                 Expr::Member { base, .. } => expr_hit_c(&base.node),
+                Expr::Markup(m) => {
+                    m.attrs.iter().any(|a| a.value.as_ref().is_some_and(|v| expr_hit_c(&v.node)))
+                        || m.children.iter().any(|c| match c {
+                            MarkupChild::Text { .. } => false,
+                            MarkupChild::Expr(x) => expr_hit_c(&x.node),
+                            MarkupChild::Element(x) => expr_hit_c(&x.node),
+                        })
+                }
                 Expr::Interp(parts) => parts.iter().any(|p| match p {
                     InterpPart::Expr(x) => expr_hit_c(&x.node),
                     InterpPart::Text(_) => false,
@@ -4028,6 +4147,22 @@ impl ClosureLifter {
             return;
         }
         match e {
+            Expr::Markup(m) => {
+                if let Some(callee) = &mut m.callee {
+                    self.lift_expr(&mut callee.node);
+                }
+                for attr in m.attrs.iter_mut() {
+                    if let Some(v) = &mut attr.value {
+                        self.lift_expr(&mut v.node);
+                    }
+                }
+                for child in m.children.iter_mut() {
+                    match child {
+                        MarkupChild::Expr(x) | MarkupChild::Element(x) => self.lift_expr(&mut x.node),
+                        MarkupChild::Text { .. } => {}
+                    }
+                }
+            }
             Expr::Binary { lhs, rhs, .. } => {
                 self.lift_expr(&mut lhs.node);
                 self.lift_expr(&mut rhs.node);
@@ -4333,6 +4468,14 @@ pub fn check_await_outside_async(module: &Module, files: &DeclFiles) -> Vec<Diag
 
 fn expr_has_sync_wait(e: &Expr) -> bool {
     match e {
+        Expr::Markup(m) => {
+            m.attrs.iter().any(|a| a.value.as_ref().is_some_and(|v| expr_has_sync_wait(&v.node)))
+                || m.children.iter().any(|c| match c {
+                    MarkupChild::Text { .. } => false,
+                    MarkupChild::Expr(x) => expr_has_sync_wait(&x.node),
+                    MarkupChild::Element(x) => expr_has_sync_wait(&x.node),
+                })
+        }
         Expr::Call { callee, args, trailing, .. } => {
             if args.is_empty() && trailing.is_none() {
                 if let Expr::Member { field, .. } = &callee.node {

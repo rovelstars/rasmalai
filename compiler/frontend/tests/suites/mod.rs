@@ -18,6 +18,7 @@ mod implicit_members;
 mod lexer;
 mod macro_isolation_regression;
 mod macros;
+mod markup;
 mod modules;
 mod package_alias;
 mod parser;

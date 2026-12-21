@@ -3,6 +3,8 @@ enum Fk {
     Word,
     Num,
     Str,
+    Regex,
+    Markup,
     Line,
     Block,
     Newline,
@@ -41,16 +43,158 @@ fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn fmt_regex_operand_expected(toks: &[Ft]) -> bool {
+    let Some(prev) = toks.iter().rev().find(|t| !is_trivia(t.kind)) else {
+        return true;
+    };
+    match prev.kind {
+        Fk::Word => {
+            matches!(
+                prev.text.as_str(),
+                "return" | "if" | "while" | "for" | "in" | "throw" | "case" | "await"
+                    | "let" | "const" | "else" | "do" | "guard" | "switch" | "new"
+            )
+        }
+        Fk::Num | Fk::Str | Fk::Regex | Fk::Markup | Fk::RParen | Fk::RBrack | Fk::RBrace
+        | Fk::Dot | Fk::QuestionDot => false,
+        _ => true,
+    }
+}
+
+fn fmt_skip_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                depth += 1;
+                i += 2;
+            }
+            b'{' if depth > 0 => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 0 => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn fmt_skip_braces(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = fmt_skip_string(bytes, i),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn scan_markup(src: &str, start: usize) -> Result<usize, String> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut stack: Vec<()> = Vec::new();
+    loop {
+        if i >= bytes.len() {
+            return Err(format!("unterminated markup element at byte {start}"));
+        }
+        match bytes[i] {
+            b'"' => {
+                i = fmt_skip_string(bytes, i);
+            }
+            b'{' => {
+                i = fmt_skip_braces(bytes, i);
+            }
+            b'<' => {
+                let next = bytes.get(i + 1).copied();
+                let is_close = next == Some(b'/');
+                let tag_like = is_close
+                    || next == Some(b'>')
+                    || next.is_some_and(|n| matches!(n, b'A'..=b'Z' | b'a'..=b'z' | b'_'));
+                if !tag_like {
+                    i += 1;
+                    continue;
+                }
+                let mut generic = 0usize;
+                let mut j = i + 1;
+                let mut self_closing = false;
+                loop {
+                    if j >= bytes.len() {
+                        return Err(format!("unterminated markup element at byte {start}"));
+                    }
+                    match bytes[j] {
+                        b'"' => j = fmt_skip_string(bytes, j),
+                        b'{' => j = fmt_skip_braces(bytes, j),
+                        b'<' => {
+                            generic += 1;
+                            j += 1;
+                        }
+                        b'>' => {
+                            if generic > 0 {
+                                generic -= 1;
+                                j += 1;
+                            } else {
+                                self_closing = bytes[j - 1] == b'/';
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => j += 1,
+                    }
+                }
+                i = j;
+                if is_close {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(i);
+                    }
+                } else if !self_closing {
+                    stack.push(());
+                } else if stack.is_empty() {
+                    return Ok(i);
+                }
+            }
+            _ => {
+                i += src[i..].chars().next().map_or(1, |ch| ch.len_utf8());
+            }
+        }
+    }
+}
+
 fn tokenize(src: &str) -> Result<Vec<Ft>, String> {
     let bytes = src.as_bytes();
     let mut toks = Vec::new();
     let mut i = 0usize;
-    let mut push = |kind: Fk, text: String, n: usize| {
-        toks.push(Ft { kind, text, n });
-    };
     let slice = |s: usize, e: usize| src[s..e].to_string();
     while i < bytes.len() {
         let c = bytes[i];
+        let operand_expected = fmt_regex_operand_expected(&toks);
+        let markup_ahead = operand_expected
+            && (bytes.get(i + 1) == Some(&b'>')
+                || bytes
+                    .get(i + 1)
+                    .is_some_and(|n| matches!(n, b'A'..=b'Z' | b'a'..=b'z' | b'_')));
+        let mut push = |kind: Fk, text: String, n: usize| {
+            toks.push(Ft { kind, text, n });
+        };
         match c {
             b' ' | b'\t' | b'\r' => {
                 i += 1;
@@ -64,6 +208,51 @@ fn tokenize(src: &str) -> Result<Vec<Ft>, String> {
                     i += 1;
                 }
                 push(Fk::Newline, String::new(), n);
+            }
+            b'/' if operand_expected
+                && !matches!(bytes.get(i + 1), Some(&b'/') | Some(&b'*') | Some(&b'=')) =>
+            {
+                let s = i;
+                let mut j = i + 1;
+                let mut in_class = false;
+                let mut class_first = 0usize;
+                let mut closed = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'\n' || b == b'\r' {
+                        return Err(format!("unterminated regex literal at byte {s}"));
+                    }
+                    if b == b'\\' {
+                        if j + 1 >= bytes.len() || bytes[j + 1] == b'\n' {
+                            return Err(format!("unterminated regex literal at byte {s}"));
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if b == b'/' && !in_class {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    if b == b'[' && !in_class {
+                        in_class = true;
+                        class_first = j + 1;
+                        if bytes.get(class_first) == Some(&b'^') {
+                            class_first += 1;
+                        }
+                    } else if b == b']' && in_class && j > class_first {
+                        in_class = false;
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return Err(format!("unterminated regex literal at byte {s}"));
+                }
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                push(Fk::Regex, slice(s, j), 0);
+                i = j;
             }
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 let s = i;
@@ -120,6 +309,9 @@ fn tokenize(src: &str) -> Result<Vec<Ft>, String> {
                     } else if d == b'$' && bytes.get(i + 1) == Some(&b'{') {
                         depth += 1;
                         i += 2;
+                    } else if d == b'{' && depth > 0 {
+                        depth += 1;
+                        i += 1;
                     } else if d == b'}' && depth > 0 {
                         depth -= 1;
                         i += 1;
@@ -271,6 +463,12 @@ fn tokenize(src: &str) -> Result<Vec<Ft>, String> {
             b'!' if bytes.get(i + 1) == Some(&b'=') => {
                 push(Fk::Op, slice(i, i + 2), 0);
                 i += 2;
+            }
+            b'<' if markup_ahead => {
+                let s = i;
+                let e = scan_markup(src, s)?;
+                push(Fk::Markup, slice(s, e), 0);
+                i = e;
             }
             b'<' if bytes.get(i + 1) == Some(&b'<') => {
                 if bytes.get(i + 2) == Some(&b'=') {
@@ -627,7 +825,7 @@ impl<'a> Emitter<'a> {
                 "else" | "catch" | "finally" | "while" | "from" | "as" | "is"
             ),
             Some((Fk::Hash, _)) | Some((Fk::LBrace, _)) | Some((Fk::Num, _))
-            | Some((Fk::Str, _)) | None => true,
+            | Some((Fk::Str, _)) | Some((Fk::Regex, _)) | Some((Fk::Markup, _)) | None => true,
             _ => false,
         }
     }
@@ -688,8 +886,10 @@ impl<'a> Emitter<'a> {
         if !self.start {
             let after_block = i > 0 && self.toks[i - 1].kind == Fk::Block;
             match self.prev_sig(i).map(|j| self.toks[j].kind) {
-                Some(Fk::Word) | Some(Fk::Num) | Some(Fk::Str) | Some(Fk::RParen)
-                | Some(Fk::RBrack) | Some(Fk::RBrace) | Some(Fk::Block) => self.sp(),
+                Some(Fk::Word) | Some(Fk::Num) | Some(Fk::Str) | Some(Fk::Regex) | Some(Fk::Markup)
+                | Some(Fk::RParen) | Some(Fk::RBrack) | Some(Fk::RBrace) | Some(Fk::Block) => {
+                    self.sp()
+                }
                 _ => {
                     if after_block {
                         self.sp();
@@ -867,6 +1067,7 @@ impl<'a> Emitter<'a> {
                                         | Fk::Word
                                         | Fk::Num
                                         | Fk::Str
+                                        | Fk::Regex
                                         | Fk::RParen
                                         | Fk::RBrack
                                         | Fk::RBrace
@@ -1003,6 +1204,7 @@ impl<'a> Emitter<'a> {
                             Some(Fk::Word)
                                 | Some(Fk::Num)
                                 | Some(Fk::Str)
+                                | Some(Fk::Regex)
                                 | Some(Fk::RParen)
                                 | Some(Fk::RBrack)
                                 | Some(Fk::RBrace)
@@ -1021,7 +1223,7 @@ impl<'a> Emitter<'a> {
                     let prev_is_operand = match self.prev_sig(i) {
                         Some(j) => match self.toks[j].kind {
                             Fk::Word => !is_control_keyword(self.toks[j].text.as_str()),
-                            Fk::Num | Fk::Str | Fk::RParen | Fk::RBrack | Fk::RBrace => true,
+                            Fk::Num | Fk::Str | Fk::Regex | Fk::Markup | Fk::RParen | Fk::RBrack | Fk::RBrace => true,
                             _ => false,
                         },
                         None => false,
@@ -1064,7 +1266,7 @@ impl<'a> Emitter<'a> {
                     }
                     i += 1;
                 }
-                Fk::Word | Fk::Num | Fk::Str => {
+                Fk::Word | Fk::Num | Fk::Str | Fk::Regex | Fk::Markup => {
                     self.emit_wordlike(i);
                     if self.import_source_breaks(i) {
                         self.br();
