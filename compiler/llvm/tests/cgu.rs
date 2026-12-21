@@ -362,7 +362,9 @@ fn unit_hash_ignores_function_position() {
 #[test]
 fn heavy_bodies_below_fn_threshold_still_split() {
     let mut src = String::new();
-    for i in 0..19 {
+    // 8 heavies keeps the merged module (ambient prelude functions included)
+    // below the old 64-function threshold this fixture must sit under.
+    for i in 0..8 {
         src.push_str(&format!("fn Heavy{i}(x: Int): Int {{ let a = x let k = 0 while k < 40 {{ "));
         for _ in 0..30 {
             src.push_str("a = a + k a = a * 3 + 1 ");
