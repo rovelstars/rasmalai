@@ -1,0 +1,377 @@
+//! Macro expansion, type categorization, function classification, and
+//! the rnx type mapping table that decides what emits.
+import {
+    Map,
+    Set
+} from "@std/collections";
+
+import {
+    CFunc,
+    Cty,
+    ctyIsVoid,
+    resolveNamed,
+} from "./decls";
+
+import {
+    CaseMode,
+    convertCase,
+    isRnxKeyword,
+    sanitizeIdent,
+} from "./text";
+
+enum Cat {
+    Scalar,
+    Str,
+    PodPtr,
+    ByValue,
+    Opaque,
+    VoidPtr,
+    Callback,
+    Complex
+}
+
+export enum Class {
+    Proxyable,
+    Marshalable,
+    Handletable,
+    NotProxyable(String)
+}
+
+fn categorize(ty: Cty, typedefs: Map<String, Cty>, defined: Set<String>): Cat {
+    let r = resolveNamed(ty, typedefs);
+    switch r {
+        case.Cty.Void:
+        return Cat.Scalar;
+        case.Cty.Bool:
+        return Cat.Scalar;
+        case.Cty.Byte:
+        return Cat.Scalar;
+        case.Cty.Int:
+        return Cat.Scalar;
+        case.Cty.Float:
+        return Cat.Scalar;
+        case.Cty.VaList:
+        return Cat.PodPtr;
+        case.Cty.EnumTy(_):
+        return Cat.Scalar;
+        case.Cty.Fun:
+        return Cat.Callback;
+        case.Cty.Rec(_):
+        return Cat.ByValue;
+        case.Cty.Union(_):
+        return Cat.ByValue;
+        case.Cty.Unknown(_):
+        return Cat.Complex;
+        case.Cty.Named(_):
+        return Cat.Complex;
+        case.Cty.Ptr(inner):
+        return categorizePtr(inner, typedefs, defined);
+    }
+}
+
+fn categorizePtr(inner: Cty, typedefs: Map<String, Cty>, defined: Set<String>): Cat {
+    let r = resolveNamed(inner, typedefs);
+    switch r {
+        case.Cty.Void:
+        return Cat.VoidPtr;
+        case.Cty.Fun:
+        return Cat.Callback;
+        case.Cty.VaList:
+        return Cat.Complex;
+        case.Cty.Bool:
+        return Cat.PodPtr;
+        case.Cty.Int:
+        return Cat.PodPtr;
+        case.Cty.Float:
+        return Cat.PodPtr;
+        case.Cty.EnumTy(_):
+        return Cat.PodPtr;
+        case.Cty.Byte:
+        return Cat.Str;
+        case.Cty.Rec(n):
+        if defined.has(n) {
+            return Cat.PodPtr;
+        }
+        return Cat.Opaque;
+        case.Cty.Union(_):
+        return Cat.Opaque;
+        case.Cty.Ptr(_):
+        return Cat.Complex;
+        case.Cty.Unknown(_):
+        return Cat.Complex;
+        case.Cty.Named(_):
+        return Cat.Complex;
+    }
+}
+
+fn catListHas(cats: Array<Cat>, target: Cat): Bool {
+    let i = 0;
+    while i < cats.length() {
+        if catEq(cats[i], target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn catEq(a: Cat, b: Cat): Bool {
+    return catKey(a) == catKey(b);
+}
+
+fn catKey(c: Cat): Int {
+    switch c {
+        case.Cat.Scalar:
+        return 0;
+        case.Cat.Str:
+        return 1;
+        case.Cat.PodPtr:
+        return 2;
+        case.Cat.ByValue:
+        return 3;
+        case.Cat.Opaque:
+        return 4;
+        case.Cat.VoidPtr:
+        return 5;
+        case.Cat.Callback:
+        return 6;
+        case.Cat.Complex:
+        return 7;
+    }
+}
+
+fn allProxyish(cats: Array<Cat>): Bool {
+    let i = 0;
+    while i < cats.length() {
+        let k = catKey(cats[i]);
+        if k != 0 && k != 1 && k != 2 && k != 3 && k != 4 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn firstHardCat(cats: Array<Cat>): Cat? {
+    let i = 0;
+    while i < cats.length() {
+        let k = catKey(cats[i]);
+        if k == 4 || k == 5 || k == 7 {
+            return cats[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn anyMarshalish(cats: Array<Cat>): Bool {
+    let i = 0;
+    while i < cats.length() {
+        let k = catKey(cats[i]);
+        if k == 1 || k == 2 || k == 3 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn classifyFunc(f: CFunc, typedefs: Map<String, Cty>, defined: Set<String>): Class {
+    if f.variadic {
+        return Class.NotProxyable("variadic");
+    }
+    let cats: Array<Cat> = [categorize(f.ret, typedefs, defined)];
+    let i = 0;
+    while i < f.params.length() {
+        cats.push(categorize(f.params[i].ty, typedefs, defined));
+        i = i + 1;
+    }
+    if catListHas(cats, Cat.Callback) {
+        return Class.NotProxyable("callback");
+    }
+    if allProxyish(cats) && catListHas(cats, Cat.Opaque) {
+        return Class.Handletable;
+    }
+    let hit = firstHardCat(cats);
+    if hit != null {
+        let k = catKey(hit as Cat);
+        if k == 4 {
+            return Class.NotProxyable("opaque");
+        }
+        if k == 5 {
+            return Class.NotProxyable("voidptr");
+        }
+        return Class.NotProxyable("complex");
+    }
+    if anyMarshalish(cats) {
+        return Class.Marshalable;
+    }
+    return Class.Proxyable;
+}
+
+fn rnxScalar(ty: Cty): String? {
+    switch ty {
+        case.Cty.Bool:
+        return "Bool";
+        case.Cty.Byte:
+        return "Byte";
+        case.Cty.Int:
+        return "Int";
+        case.Cty.EnumTy(_):
+        return "Int";
+        case.Cty.Float:
+        return "Float";
+        default:
+        return null;
+    }
+}
+
+fn mapTypeOrFail(ty: Cty, typedefs: Map<String, Cty>, defined: Set<String>): String? throws {
+    let r = resolveNamed(ty, typedefs);
+    switch r {
+        case.Cty.Void:
+        return null;
+        case.Cty.Fun:
+        return null;
+        case.Cty.Rec(_):
+        return null;
+        case.Cty.Union(_):
+        return null;
+        case.Cty.VaList:
+        return null;
+        case.Cty.Bool:
+        return "Bool";
+        case.Cty.Byte:
+        return "Byte";
+        case.Cty.Int:
+        return "Int";
+        case.Cty.Float:
+        return "Float";
+        case.Cty.EnumTy(_):
+        return "Int";
+        case.Cty.Named(n):
+        throw "unknown C type `" + n + "` (add a typedef or skip the function)";
+        case.Cty.Unknown(n):
+        throw "unknown C type `" + n + "` (add a typedef or skip the function)";
+        case.Cty.Ptr(inner):
+        return mapTypePtr(inner, typedefs, defined);
+    }
+}
+
+fn mapTypePtr(inner: Cty, typedefs: Map<String, Cty>, defined: Set<String>): String? throws {
+    let d = resolveNamed(inner, typedefs);
+    switch d {
+        case.Cty.Void:
+        return null;
+        case.Cty.Fun:
+        return null;
+        case.Cty.VaList:
+        return null;
+        case.Cty.Rec(_):
+        return "Pointer<Byte>";
+        case.Cty.Union(_):
+        return "Pointer<Byte>";
+        case.Cty.Bool:
+        return "Pointer<Bool>";
+        case.Cty.Byte:
+        return "Pointer<Byte>";
+        case.Cty.Int:
+        return "Pointer<Int>";
+        case.Cty.Float:
+        return "Pointer<Float>";
+        case.Cty.EnumTy(_):
+        return "Pointer<Int>";
+        case.Cty.Ptr(deep):
+        let dd = resolveNamed(deep, typedefs);
+        switch dd {
+            case.Cty.Rec(n):
+            if defined.has(n) {
+                return null;
+            }
+            return "Pointer<Byte>";
+            default:
+            return null;
+        }
+        pass;
+        case.Cty.Unknown(n):
+        throw "unknown C type `" + n + "` (add a typedef or skip the function)";
+        case.Cty.Named(n):
+        throw "unknown C type `" + n + "` (add a typedef or skip the function)";
+    }
+}
+
+class EmitShape {
+    let params: String;
+    let args: String;
+    let ret: String;
+
+    init(params: String, args: String, ret: String) {
+        this.params = params;
+        this.args = args;
+        this.ret = ret;
+    }
+}
+
+fn paramName(raw: String, idx: Int, mode: CaseMode, taken: Set<String>): String {
+    let rawBase: String;
+    if raw == "" {
+        rawBase = "arg" + idx.toString();
+    } else {
+        rawBase = sanitizeIdent(raw);
+    }
+    let base = convertCase(mode, rawBase);
+    let guarded: String;
+    if isRnxKeyword(base) {
+        guarded = base + "_";
+    } else {
+        guarded = base;
+    }
+    let cand = guarded;
+    let n = 2;
+    while taken.has(cand) {
+        cand = guarded + n.toString();
+        n = n + 1;
+    }
+    taken.add(cand);
+    return cand;
+}
+
+fn emitShape(f: CFunc, typedefs: Map<String, Cty>, defined: Set<String>, mode: CaseMode): EmitShape? throws {
+    if f.variadic {
+        return null;
+    }
+    let params: Array<String> = [];
+    let args: Array<String> = [];
+    let taken = new Set<String>();
+    let i = 0;
+    while i < f.params.length() {
+        let p = f.params[i];
+        let t = mapTypeOrFail(p.ty, typedefs, defined);
+        if t == null {
+            return null;
+        }
+        let ts = t as String;
+        if ts == "Void" {
+            return null;
+        }
+        let aname = paramName(p.name, i, mode, taken);
+        params.push(aname + ": " + ts);
+        args.push(aname);
+        i = i + 1;
+    }
+    let ret: String;
+    if ctyIsVoid(f.ret) {
+        ret = "Void";
+    } else {
+        let t = mapTypeOrFail(f.ret, typedefs, defined);
+        if t == null {
+            return null;
+        }
+        let ts = t as String;
+        if ts == "Void" {
+            return null;
+        }
+        ret = ts;
+    }
+    return new EmitShape(params.join(", "), args.join(", "), ret);
+}

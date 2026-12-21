@@ -1,0 +1,485 @@
+//! Ported bindgen behavior tests, 1:1 from the `#[cfg(test)]` block in
+//! `compiler/frontend/src/bindgen.rs`. Scratch directories replace the
+//! Rust testkit's `scratch::dir`; every assertion mirrors the Rust one.
+import fs from "@std/fs";
+import { Map } from "@std/collections";
+import {
+    generate,
+    BindgenOptions,
+    BindgenOutput,
+    CaseMode,
+    parseCaseMode,
+    parseRename,
+    convertCase,
+    verifyAnnotations
+} from "../lib";
+import { RenamePair } from "../text";
+
+fn testOpts(headers: Array<String>): BindgenOptions {
+    return new BindgenOptions(
+        headers,
+        [],
+        "test",
+        "test",
+        "x86_64-unknown-linux-gnu",
+        [],
+        [],
+        CaseMode.Keep,
+        [],
+        null,
+        null);
+}
+
+fn writeHeader(dir: String, src: String): Void {
+    fs.removeAll(dir);
+    let mk = fs.mkdirAll(dir);
+    assert(mk.isOk(), "scratch mkdir");
+    let w = fs.writeText(dir + "/t.h", src, .Overwrite);
+    assert(w.isOk(), "scratch write");
+}
+
+fn genSrc(dir: String, src: String): Result<BindgenOutput, String> {
+    writeHeader(dir, src);
+    let opts = testOpts([dir + "/t.h"]);
+    return generate(opts);
+}
+
+fn genSrcCase(dir: String, src: String, mode: CaseMode, renames: Array<RenamePair>): Result<BindgenOutput, String> {
+    writeHeader(dir, src);
+    let opts = new BindgenOptions(
+        [dir + "/t.h"],
+        [],
+        "test",
+        "test",
+        "x86_64-unknown-linux-gnu",
+        [],
+        [],
+        mode,
+        renames,
+        null,
+        null);
+        return generate(opts);
+}
+
+fn genOpts(dir: String, src: String, prefixes: Array<String>, skips: Array<String>): Result<BindgenOutput, String> {
+    writeHeader(dir, src);
+    let opts = new BindgenOptions(
+        [dir + "/t.h"],
+        [],
+        "test",
+        "test",
+        "x86_64-unknown-linux-gnu",
+        prefixes,
+        skips,
+        CaseMode.Keep,
+        [],
+        null,
+        null);
+        return generate(opts);
+}
+
+fn errText(r: Result<BindgenOutput, String>): String {
+    switch r {
+        case.Err(e):
+        return e;
+        case.Ok(_):
+        return "";
+    }
+}
+
+fn annotationsOk(ann: Map<String, String>): Bool {
+    try {
+        verifyAnnotations(ann);
+    } catch (err) {
+        return false;
+    }
+    return true;
+}
+
+fn normLines(s: String): String {
+    let parts: Array<String> = [];
+    let lines = s.split("\n");
+    let i = 0;
+    while i < lines.length() {
+        if !lines[i].contains("upstream=") {
+            parts.push(lines[i]);
+        }
+        i = i + 1;
+    }
+    return parts.join("\n");
+}
+
+fn skipReason(out: BindgenOutput, name: String): String {
+    let i = 0;
+    while i < out.skipped.length() {
+        if out.skipped[i].name == name {
+            return out.skipped[i].reason;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn skippedHasPair(out: BindgenOutput, name: String, reason: String): Bool {
+    let i = 0;
+    while i < out.skipped.length() {
+        if out.skipped[i].name == name && out.skipped[i].reason == reason {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn bannerCommentConvertsToDocBlock() {
+    let out = genSrc(
+        "bindgen-unit-banner",
+        "/*\n** CAPI3REF: Open A Database.\n**\n** Open the file and return a handle.\n*/\nint sqlite3_open(const char *name, int flags);\n").unwrap();
+        assert(
+            out.rnx.contains("/**\n * Open A Database.\n *\n * Open the file and return a handle.\n */\nunsafe fn sqlite3_open("),
+            out.rnx);
+}
+
+test fn capi3refIntroConvertsMarkupToPlainProse() {
+    let out = genSrc(
+        "bindgen-unit-capi3ref",
+        "/*\n** CAPI3REF: Open A Database.\n** CONSTRUCTOR: sqlite3\n**\n** Open the file and return a handle.\n** ^Normative sentence with [brackets] and <b>bold</b>.\n** See Also: [Using Things].\n** Pipe link [MINI_OK | MINI_DONE] takes the display text.\n*/\nint sqlite3_open(const char *name, int flags);\n").unwrap();
+        assert(
+            out.rnx.contains("/**\n * Open A Database.\n *\n * Open the file and return a handle.\n * Normative sentence with brackets and bold.\n * See Also: Using Things.\n * Pipe link MINI_OK takes the display text.\n */\nunsafe fn sqlite3_open("),
+            out.rnx);
+}
+
+test fn doxygenBlockConvertsToJsdocTags() {
+    let out = genSrc(
+        "bindgen-unit-doxygen",
+        "/** @brief Add two numbers.\n * @param a first operand.\n * @param b second operand.\n * @return the sum.\n * Uses <code>add</code> and \\c fast paths.\n */\nint add(int a, int b);\n").unwrap();
+        assert(
+            out.rnx.contains("/**\n * Add two numbers.\n * @param a first operand.\n * @param b second operand.\n * @returns the sum.\n * Uses `add` and `fast` paths.\n */\nunsafe fn add("),
+            out.rnx);
+}
+
+test fn kerneldocDashParamsBecomeTags() {
+    let out = genSrc(
+        "bindgen-unit-kerneldoc",
+        "/**\n * my_func() - do things.\n * - @arg: the thing.\n * - @return: zero on success.\n */\nint my_func(int arg);\n").unwrap();
+        assert(
+            out.rnx.contains("/**\n * my_func() - do things.\n * @param arg the thing.\n * @returns zero on success.\n */\nunsafe fn my_func("),
+            out.rnx);
+}
+
+test fn htmlListsBecomeBulletsAndCaretsStripped() {
+    let out = genSrc(
+        "bindgen-unit-html",
+        "/*\n** CAPI3REF: Backup.\n**\n** ^(To copy:\n** <ol>\n** <li><b>init()</b> once,\n** <li><b>step()</b> often.\n** </ol>)^\n** Done.\n*/\nint go(void);\n").unwrap();
+        assert(
+            out.rnx.contains("/**\n * Backup.\n *\n * To copy:\n *\n * - init() once,\n * - step() often.\n *\n * Done.\n */\nunsafe fn go("),
+            out.rnx);
+}
+
+test fn capiSectionAnchorsRouteToTheirSymbols() {
+    let out = genSrc(
+        "bindgen-unit-anchors",
+        "/*\n** CAPI3REF: Thing API.\n**\n** Lead prose.\n**\n** [[foo_init()]] <b>foo_init()</b>\n**\n** ^Init docs with [link].\n**\n** [[foo_step()]] <b>foo_step()</b>\n**\n** Step docs.\n*/\nint foo_init(int x);\nint foo_step(int x);\n").unwrap();
+        let initStart = out.rnx.indexOf("unsafe fn foo_init(");
+        assert(initStart != -1, out.rnx);
+        let initDoc = out.rnx.slice(0, initStart);
+        assert(initDoc.contains("Thing API."), out.rnx);
+        assert(initDoc.contains("Lead prose."), out.rnx);
+        assert(initDoc.contains("Init docs with link."), out.rnx);
+        assert(!initDoc.contains("Step docs."), out.rnx);
+        assert(!initDoc.contains("[["), out.rnx);
+        let stepStart = out.rnx.indexOf("unsafe fn foo_step(");
+        assert(stepStart != -1, out.rnx);
+        let stepDoc = out.rnx.slice(initStart, stepStart);
+        assert(stepDoc.contains("Step docs."), out.rnx);
+        assert(!stepDoc.contains("Lead prose."), out.rnx);
+        assert(!stepDoc.contains("Init docs"), out.rnx);
+}
+
+test fn firstStarSlashTerminatesDocProse() {
+    let out = genSrc("bindgen-unit-firststar", "/* First. */ trailing /* Second. */\nint frob(int x);\n").unwrap();
+    assert(out.rnx.contains("/** First. */\nunsafe fn frob("), out.rnx);
+    assert(!out.rnx.contains("Second"), out.rnx);
+}
+
+test fn emptyDocCommentsNeverEmit() {
+    let out = genSrc("bindgen-unit-emptydoc", "/**/\nint a(int x);\n/** */\nint b(int x);\n/***/\nint c(int x);\n").unwrap();
+    assert(!out.rnx.contains("/**"), out.rnx);
+    assert(out.rnx.contains("unsafe fn a("), out.rnx);
+    assert(out.rnx.contains("unsafe fn c("), out.rnx);
+}
+
+test fn docAttachesAboveWrapperWithModuleHeader() {
+    let out = genSrc("bindgen-unit-attach", "// Open a database file.\nint sqlite3_open(const char *name);\n").unwrap();
+    assert(out.rnx.contains("//! Generated by rnx-bindgen "), out.rnx);
+    assert(out.rnx.contains("(upstream="), out.rnx);
+    assert(
+        out.rnx.contains("/** Open a database file. */\nunsafe fn sqlite3_open("),
+        out.rnx);
+        assert(!out.rnx.contains("/** Open a database file. */\nimport"), out.rnx);
+}
+
+test fn defineBlockDocumentsConst() {
+    let out = genSrc(
+        "bindgen-unit-defdoc",
+        "/*\n** KEYWORDS: result codes.\n**\n** Success or failure.\n*/\n#define SQLITE_OK 0\n#define SQLITE_ERROR 1\n").unwrap();
+        assert(
+            out.rnx.contains("/**\n * KEYWORDS: result codes.\n *\n * Success or failure.\n */\nexport const SQLITE_OK: Int = 0"),
+            out.rnx);
+            assert(out.rnx.contains("export const SQLITE_ERROR: Int = 1"), out.rnx);
+}
+
+test fn strayCommentsDoNotLeakAcrossBlankLines() {
+    let out = genSrc(
+        "bindgen-unit-stray",
+        "/* License banner for the whole file. */\n#ifndef GUARD_H\n#define GUARD_H\n#endif\n\nint bare(int x);\nint lonely(int y); /* trailing never leaks forward */\n// Doc for next.\nint next(int z);\n").unwrap();
+        assert(!out.rnx.contains("License banner"), out.rnx);
+        assert(!out.rnx.contains("trailing never leaks"), out.rnx);
+        assert(out.rnx.contains("/** Doc for next. */\nunsafe fn next("), out.rnx);
+        let barePos = out.rnx.indexOf("unsafe fn bare(");
+        assert(barePos != -1, out.rnx);
+        assert(!out.rnx.slice(0, barePos).contains("/**"), out.rnx);
+        let lonelyPos = out.rnx.indexOf("unsafe fn lonely(");
+        assert(lonelyPos != -1, out.rnx);
+        assert(!out.rnx.slice(barePos, lonelyPos).contains("/**"), out.rnx);
+}
+
+test fn starSlashInsideLineCommentIsSanitized() {
+    let out = genSrc("bindgen-unit-starslash", "// see a */ b\nint guarded(int x);\n").unwrap();
+    assert(out.rnx.contains("/** see a * / b */\nunsafe fn guarded("), out.rnx);
+}
+
+test fn boolMapsToBoolNotPointer() {
+    let out = genSrc("bindgen-unit-bool", "typedef unsigned char Bool;\n_Bool flag(int x);\n").unwrap();
+    assert(out.rnx.contains("fn flag(x: Int): Bool as __ffi_flag"), out.rnx);
+}
+
+test fn unknownTypeErrors() {
+    let err = errText(genSrc("bindgen-unit-unknown", "Mystery foo(int x);\n"));
+    assert(err.contains("unknown C type"), err);
+}
+
+test fn callbackVoidptrVariadicWarnNotEmit() {
+    let out = genSrc(
+        "bindgen-unit-classify",
+        "typedef void *Handle;\nint cb(int (*f)(int));\nvoid *alloc(int n);\nint flex(const char *fmt, ...);\nint add(int a, int b);\n").unwrap();
+        assert(out.rnx.contains("unsafe fn add"), out.rnx);
+        assert(!out.rnx.contains("unsafe fn cb"), out.rnx);
+        assert(!out.rnx.contains("unsafe fn alloc"), out.rnx);
+        assert(!out.rnx.contains("unsafe fn flex"), out.rnx);
+        assert(skipReason(out, "cb") == "callback", "cb reason");
+        assert(skipReason(out, "alloc") == "voidptr", "alloc reason");
+        assert(skipReason(out, "flex") == "variadic", "flex reason");
+}
+
+test fn emptyPrefixMeansEverythingAndSkipIsExact() {
+    let src = "int foo_one(int x);\nint foo_two(int x);\nint bar_two(int x);\n";
+    let out = genOpts("bindgen-prefix", src, ["foo_"], ["foo_two"]).unwrap();
+    assert(out.rnx.contains("unsafe fn foo_one"), out.rnx);
+    assert(!out.rnx.contains("unsafe fn foo_two"), out.rnx);
+    assert(!out.rnx.contains("unsafe fn bar_two"), out.rnx);
+    assert(skippedHasPair(out, "foo_two", "skip"), "skip pair");
+}
+
+test fn opaqueHandleDoublePtrEmits() {
+    let out = genSrc(
+        "bindgen-unit-opaque",
+        "typedef struct sqlite3 sqlite3;\nint open(const char *name, sqlite3 **db);\n").unwrap();
+        assert(out.rnx.contains("unsafe fn open"), out.rnx);
+        assert(out.rnx.contains("Pointer<Byte>"), out.rnx);
+}
+
+test fn pointerReturnAliasLineStaysTight() {
+    let out = genSrc("bindgen-unit-ptrret", "char *column_text(const char *name, int col);\n").unwrap();
+    assert(
+        out.rnx.contains("fn column_text(name: Pointer<Byte>, col: Int): Pointer<Byte> as __ffi_column_text"),
+        out.rnx);
+}
+
+test fn goldenSmallHeader() {
+    let out = genSrc(
+        "bindgen-unit-golden",
+        "#define MAGIC 42\ntypedef unsigned char Byte;\nunsigned long size(int n);\nvoid done(void);\n").unwrap();
+        assert(out.rnx.contains("// @generated rnx-bindgen "), out.rnx);
+        assert(out.rnx.contains("export const MAGIC: Int = 42"), out.rnx);
+        assert(out.rnx.contains("unsafe fn size(n: Int): Int"), out.rnx);
+        assert(out.rnx.contains("unsafe fn done()"), out.rnx);
+        assert(out.rnx.contains("fn done() as __ffi_done"), out.rnx);
+        assert(annotationsOk(out.annotations), "annotations invalid");
+        let kind = out.annotations.get("run.rasmalai.kind");
+        assert(kind != null && (kind as String) == "bindings", "kind");
+        let role = out.annotations.get("run.rasmalai.role");
+        assert(role != null && (role as String) == "bindgen", "role");
+}
+
+test fn cachedMacroTablesExpandAcrossManyLinesAndRedefinitions() {
+    let parts: Array<String> = [
+        "#define RET void\n#define MY_INT int\n#define CHAINED MY_INT\n#define WRAP(t) t\n"];
+        let i = 0;
+        while i < 120 {
+            parts.push("WRAP(CHAINED) macro_fn_" + i.toString() + "(MY_INT x);\n");
+            i = i + 1;
+        }
+    parts.push("#undef MY_INT\n#define MY_INT long\nRET macro_before(void);\n");
+    parts.push("#undef RET\n#define RET int\nRET macro_after(void);\n");
+    parts.push("CHAINED macro_chained(long y);\n");
+    let out = genSrc("bindgen-unit-macrocache", parts.join("")).unwrap();
+    let checks: Array<Int> = [0, 57, 119];
+    let ci = 0;
+    while ci < checks.length() {
+        let idx = checks[ci];
+        assert(
+            out.rnx.contains("unsafe fn macro_fn_" + idx.toString() + "(x: Int): Int"),
+            out.rnx);
+            ci = ci + 1;
+    }
+    assert(out.rnx.contains("unsafe fn macro_before()"), out.rnx);
+    assert(out.rnx.contains("unsafe fn macro_after(): Int"), out.rnx);
+    assert(out.rnx.contains("unsafe fn macro_chained(y: Int): Int"), out.rnx);
+    assert(out.emitted == 123, "emitted count");
+}
+
+test fn determinismSameBytesTwice() {
+    let src = "int zeta(int a);\nint alpha(int b);\n#define Z 1\n#define A 2\n";
+    let first = genSrc("bindgen-unit-determinism", src).unwrap();
+    let second = genSrc("bindgen-unit-determinism", src).unwrap();
+    assert(normLines(first.rnx) == normLines(second.rnx), "normalized output differs");
+    let posAlpha = first.rnx.indexOf("unsafe fn alpha");
+    let posZeta = first.rnx.indexOf("unsafe fn zeta");
+    assert(posAlpha != -1 && posZeta != -1 && posAlpha < posZeta, first.rnx);
+}
+
+test fn profileReportsClassifierRefusalsAsAdvisory() {
+    let out = genSrc(
+        "bindgen-unit-profile",
+        "typedef void *Handle;\nint cb(int (*f)(int));\nvoid *alloc(int n);\nint flex(const char *fmt, ...);\ntypedef struct sqlite3 sqlite3;\nint open(const char *name, sqlite3 **db);\nint add(int a, int b);\n").unwrap();
+        assert(skippedHasPair(out, "cb", "callback"), "cb skip");
+        assert(skippedHasPair(out, "alloc", "voidptr"), "alloc skip");
+        assert(skippedHasPair(out, "flex", "variadic"), "flex skip");
+        assert(out.ociJson.contains("\"profile\""), out.ociJson);
+        assert(out.ociJson.contains("\"reason\": \"callback\""), out.ociJson);
+}
+
+test fn caseModeParsesKnownWordsOnly() {
+    let keep = parseCaseMode("keep");
+    assert(keep.isOk() && keep.unwrap() == CaseMode.Keep, "keep");
+    let camel = parseCaseMode("camel");
+    assert(camel.isOk() && camel.unwrap() == CaseMode.Camel, "camel");
+    let pascal = parseCaseMode("pascal");
+    assert(pascal.isOk() && pascal.unwrap() == CaseMode.Pascal, "pascal");
+    assert(parseCaseMode("snake").isErr(), "snake rejected");
+}
+
+test fn parseRenameAcceptsOldEqualsNewOnly() {
+    let ok = parseRename("sqlite3_open=openDb").unwrap();
+    assert(ok.oldName == "sqlite3_open" && ok.newName == "openDb", "pair");
+    assert(parseRename("no-equals").isErr(), "no equals");
+    assert(parseRename("=new").isErr(), "empty old");
+    assert(parseRename("old=").isErr(), "empty new");
+    assert(parseRename("old=9bad").isErr(), "bad target");
+}
+
+test fn caseConversionShapes() {
+    assert(convertCase(CaseMode.Camel, "sqlite3_open") == "sqlite3Open", "camel1");
+    assert(convertCase(CaseMode.Camel, "prepare_v2") == "prepareV2", "camel2");
+    assert(convertCase(CaseMode.Camel, "fooBar") == "fooBar", "camel3");
+    assert(convertCase(CaseMode.Camel, "done") == "done", "camel4");
+    assert(convertCase(CaseMode.Pascal, "sqlite3_open") == "Sqlite3Open", "pascal1");
+    assert(convertCase(CaseMode.Keep, "sqlite3_open") == "sqlite3_open", "keep1");
+}
+
+test fn camelCaseRenamesWrappersButKeepsCSymbols() {
+    let out = genSrcCase(
+        "bindgen-unit-camel",
+        "int sqlite3_open(const char *path, int flags);\nvoid sqlite3_close(int db);\n",
+        CaseMode.Camel,
+        []).unwrap();
+        assert(out.rnx.contains("unsafe fn sqlite3Open("), out.rnx);
+        assert(out.rnx.contains("unsafe fn sqlite3Close("), out.rnx);
+        assert(
+            out.rnx.contains("fn sqlite3_open(path: Pointer<Byte>, flags: Int): Int as __ffi_sqlite3_open"),
+            out.rnx);
+            assert(out.rnx.contains("return __ffi_sqlite3_open(path, flags);"), out.rnx);
+            assert(out.rnx.contains("    __ffi_sqlite3_close(db);"), out.rnx);
+            assert(out.rnx.contains("    sqlite3Close,\n    sqlite3Open"), out.rnx);
+            assert(!out.rnx.contains("unsafe fn sqlite3_open"), out.rnx);
+}
+
+test fn explicitRenameOverridesCaseAndValidates() {
+    let out = genSrcCase(
+        "bindgen-unit-rename",
+        "int sqlite3_open(const char *path);\n",
+        CaseMode.Camel,
+        [new RenamePair("sqlite3_open", "openDb")]).unwrap();
+        assert(out.rnx.contains("unsafe fn openDb("), out.rnx);
+        assert(
+            out.rnx.contains("fn sqlite3_open(path: Pointer<Byte>): Int as __ffi_sqlite3_open"),
+            out.rnx);
+            assert(out.rnx.contains("return __ffi_sqlite3_open(path);"), out.rnx);
+            let err = errText(genSrcCase("bindgen-unit-rename-miss", "int a(int x);\n", CaseMode.Keep, [new RenamePair("missing", "other")]));
+            assert(err.contains("unknown rename source `missing`"), err);
+}
+
+test fn renameCollisionsDisambiguateWithDigitSuffixes() {
+    let out = genSrcCase(
+        "bindgen-unit-collide",
+        "int foo_bar(int x);\nint fooBar(int x);\n",
+        CaseMode.Camel,
+        []).unwrap();
+        assert(out.rnx.contains("unsafe fn fooBar("), out.rnx);
+        assert(out.rnx.contains("unsafe fn fooBar2("), out.rnx);
+        assert(out.rnx.contains("fn foo_bar(x: Int): Int as __ffi_foo_bar"), out.rnx);
+        assert(out.rnx.contains("fn fooBar(x: Int): Int as __ffi_fooBar"), out.rnx);
+}
+
+test fn paramsCamelcaseAndDedupePerFunction() {
+    let out = genSrcCase(
+        "bindgen-unit-params",
+        "int add(int foo_bar, int n);\nint dup(int foo_bar, int fooBar);\n",
+        CaseMode.Camel,
+        []).unwrap();
+        assert(out.rnx.contains("fn add(fooBar: Int, n: Int)"), out.rnx);
+        assert(out.rnx.contains("fn dup(fooBar: Int, fooBar2: Int)"), out.rnx);
+}
+
+test fn typeParamStaysCompilingIdentifier() {
+    let out = genSrcCase("bindgen-unit-typeparam", "int f(int type);\n", CaseMode.Camel, []).unwrap();
+    assert(out.rnx.contains("fn f(type: Int): Int as __ffi_f"), out.rnx);
+    assert(out.rnx.contains("unsafe fn f(type: Int): Int"), out.rnx);
+}
+
+test fn keepModeStaysVerbatim() {
+    let out = genSrcCase(
+        "bindgen-unit-keep",
+        "int sqlite3_open(const char *db_path, int flags);\n",
+        CaseMode.Keep,
+        []).unwrap();
+        assert(
+            out.rnx.contains("unsafe fn sqlite3_open(db_path: Pointer<Byte>, flags: Int)"),
+            out.rnx);
+}
+test fn variadicParamListTerminates() {
+    let out = genSrc("bindgen-unit-variadic", "int flex(int a, ...);\nint plain(int b);\n").unwrap();
+    assert(skipReason(out, "flex") == "variadic", "flex reason");
+    assert(out.rnx.contains("unsafe fn plain(b: Int): Int"), out.rnx);
+    assert(!out.rnx.contains("unsafe fn flex"), out.rnx);
+}
+
+test fn nestedMacroArgumentsExpandAcrossDeclarations() {
+    let out = genSrc(
+        "bindgen-unit-nestedmacro",
+        "#define TY int\n#define WRAP(t) t\nint use_chain(TY x);\nWRAP(TY) wrap_fn(int z);\n").unwrap();
+        assert(out.rnx.contains("unsafe fn use_chain(x: Int): Int"), out.rnx);
+        assert(out.rnx.contains("unsafe fn wrap_fn(z: Int): Int"), out.rnx);
+        assert(out.emitted == 2, "emitted");
+}
+
+test fn defineIntConstantsEmitExactValues() {
+    let out = genSrc(
+        "bindgen-unit-defconsts",
+        "#define FOO 7\n#define BAR 0x2A\n#define CHAINED FOO\n#define NEG -3\n").unwrap();
+        assert(out.rnx.contains("export const FOO: Int = 7"), out.rnx);
+        assert(out.rnx.contains("export const BAR: Int = 42"), out.rnx);
+        assert(out.rnx.contains("export const CHAINED: Int = 7"), out.rnx);
+        assert(out.rnx.contains("export const NEG: Int = -3"), out.rnx);
+}

@@ -1,0 +1,35 @@
+import fs from "@std/fs";
+import {
+    generate,
+    BindgenOptions,
+    CaseMode
+} from "../lib";
+
+fn optsFor(headers: Array<String>): BindgenOptions {
+    return new BindgenOptions(
+        headers,
+        [],
+        "test",
+        "test",
+        "x86_64-unknown-linux-gnu",
+        [],
+        [],
+        CaseMode.Keep,
+        [],
+        null,
+        null);
+}
+
+test fn smokeGenerateRuns() {
+    let dir = "bindgen-smoke-scratch";
+    fs.removeAll(dir);
+    let mk = fs.mkdirAll(dir);
+    assert(mk.isOk(), "scratch mkdir");
+    let w = fs.writeText(dir + "/t.h", "int add(int a, int b);\n", .Overwrite);
+    assert(w.isOk(), "scratch write");
+    let r = generate(optsFor([dir + "/t.h"]));
+    assert(r.isOk(), "generate failed");
+    let out = r.unwrap();
+    assert(out.rnx.contains("unsafe fn add("), "wrapper missing");
+    fs.removeAll(dir);
+}

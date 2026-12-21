@@ -1,0 +1,481 @@
+//! Shared character, string, and naming helpers for the bindgen port.
+//! Case conversion, sanitization, trimming, comparison, hex and UTF-8
+//! helpers, and the small path/word splitters the other modules use.
+export enum CaseMode {
+    Keep,
+    Camel,
+    Pascal
+}
+
+fn parseCaseMode(s: String): Result<CaseMode, String> {
+    try {
+        return Result.Ok<CaseMode, String>(caseModeOrThrow(s));
+    } catch (err) {
+        return Result.Err<CaseMode, String>(err as String);
+    }
+}
+
+fn caseModeOrThrow(s: String): CaseMode throws {
+    if s == "keep" {
+        return CaseMode.Keep;
+    }
+    if s == "camel" {
+        return CaseMode.Camel;
+    }
+    if s == "pascal" {
+        return CaseMode.Pascal;
+    }
+    throw "bad case mode `" + s + "` (expected `keep`, `camel`, or `pascal`)";
+}
+
+class RenamePair {
+    let oldName: String;
+    let newName: String;
+
+    init(oldName: String, newName: String) {
+        this.oldName = oldName;
+        this.newName = newName;
+    }
+}
+
+fn parseRename(s: String): Result<RenamePair, String> {
+    try {
+        return Result.Ok<RenamePair, String>(parseRenameOrThrow(s));
+    } catch (err) {
+        return Result.Err<RenamePair, String>(err as String);
+    }
+}
+
+fn parseRenameOrThrow(s: String): RenamePair throws {
+    let eq = s.indexOf("=");
+    if eq == -1 {
+        throw "bad rename `" + s + "` (expected `old=new` with a C name and an ASCII identifier)";
+    }
+    let oldName = s.slice(0, eq);
+    let newName = s.slice(eq + 1, s.length());
+    if oldName == "" || newName == "" {
+        throw "bad rename `" + s + "` (expected `old=new` with a C name and an ASCII identifier)";
+    }
+    if !isIdentLegal(newName) {
+        throw "bad rename target `" + newName + "` (expected an ASCII identifier)";
+    }
+    return new RenamePair(oldName, newName);
+}
+
+fn isIdentLegal(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    let first = name.charCodeAt(0);
+    if !isAsciiAlphaCode(first) && first != 95 {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if !isAsciiAlphaNumCode(c) && c != 95 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn convertCase(mode: CaseMode, name: String): String {
+    let clean = sanitizeIdent(name);
+    switch mode {
+        case.CaseMode.Keep:
+        return clean;
+        case.CaseMode.Camel:
+        return toCamelCase(clean);
+        case.CaseMode.Pascal:
+        return toPascalCase(clean);
+    }
+}
+
+fn toCamelCase(name: String): String {
+    let parts: Array<String> = [];
+    let upperNext = false;
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if c == 95 {
+            if parts.length() > 0 {
+                upperNext = true;
+            }
+            i = i + 1;
+            continue;
+        }
+        if parts.length() == 0 {
+            if c >= 65 && c <= 90 {
+                parts.push(LOWER_ALPHABET.slice(c - 65, c - 64));
+            } else {
+                parts.push(name.slice(i, i + 1));
+            }
+        } else if upperNext {
+            if c >= 97 && c <= 122 {
+                parts.push(UPPER_ALPHABET.slice(c - 97, c - 96));
+            } else {
+                parts.push(name.slice(i, i + 1));
+            }
+            upperNext = false;
+        } else {
+            parts.push(name.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    if parts.length() == 0 {
+        return "arg";
+    }
+    return parts.join("");
+}
+
+fn toPascalCase(name: String): String {
+    let parts: Array<String> = [];
+    let upperNext = true;
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if c == 95 {
+            if parts.length() > 0 {
+                upperNext = true;
+            }
+            i = i + 1;
+            continue;
+        }
+        if upperNext {
+            if c >= 97 && c <= 122 {
+                parts.push(UPPER_ALPHABET.slice(c - 97, c - 96));
+            } else {
+                parts.push(name.slice(i, i + 1));
+            }
+            upperNext = false;
+        } else {
+            parts.push(name.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    if parts.length() == 0 {
+        return "Arg";
+    }
+    return parts.join("");
+}
+
+const LOWER_ALPHABET: String = "abcdefghijklmnopqrstuvwxyz";
+const UPPER_ALPHABET: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn sanitizeIdent(name: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if isAsciiAlphaNumCode(c) || c == 95 {
+            parts.push(name.slice(i, i + 1));
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out.length() > 0 && isAsciiDigitCode(out.charCodeAt(0)) {
+        out = "_" + out;
+    }
+    if out == "" {
+        out = "arg";
+    }
+    return out;
+}
+
+fn isRnxKeyword(name: String): Bool {
+    let kws: Array<String> = [
+        "fn", "let", "const", "class", "struct", "enum", "record", "trait",
+        "interface", "return", "if", "else", "for", "while", "do",
+        "switch", "break", "continue", "new", "this", "super",
+        "import", "export", "from", "as", "unsafe", "async",
+        "await", "try", "catch", "throw", "defer", "init",
+        "deinit", "true", "false", "null", "is", "in"];
+        let i = 0;
+        while i < kws.length() {
+            if kws[i] == name {
+                return true;
+            }
+            i = i + 1;
+        }
+    return false;
+}
+
+fn isAsciiAlphaCode(c: Int): Bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+}
+
+fn isAsciiDigitCode(c: Int): Bool {
+    return c >= 48 && c <= 57;
+}
+
+fn isAsciiAlphaNumCode(c: Int): Bool {
+    return isAsciiAlphaCode(c) || isAsciiDigitCode(c);
+}
+
+fn isAsciiWsCode(c: Int): Bool {
+    return c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32;
+}
+
+fn trimStartS(s: String): String {
+    let n = s.length();
+    let i = 0;
+    while i < n && isAsciiWsCode(s.charCodeAt(i)) {
+        i = i + 1;
+    }
+    return s.slice(i, n);
+}
+
+fn trimEndS(s: String): String {
+    let n = s.length();
+    let i = n;
+    while i > 0 && isAsciiWsCode(s.charCodeAt(i - 1)) {
+        i = i - 1;
+    }
+    return s.slice(0, i);
+}
+
+fn trimS(s: String): String {
+    return trimEndS(trimStartS(s));
+}
+
+fn trimStartChars(s: String, set: String): String {
+    let n = s.length();
+    let i = 0;
+    while i < n && containsCode(set, s.charCodeAt(i)) {
+        i = i + 1;
+    }
+    return s.slice(i, n);
+}
+
+fn containsCode(set: String, c: Int): Bool {
+    let i = 0;
+    while i < set.length() {
+        if set.charCodeAt(i) == c {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn trimEndChars(s: String, set: String): String {
+    let n = s.length();
+    let i = n;
+    while i > 0 && containsCode(set, s.charCodeAt(i - 1)) {
+        i = i - 1;
+    }
+    return s.slice(0, i);
+}
+
+fn trimEndMatchesColon(s: String): String {
+    let n = s.length();
+    let i = n;
+    while i > 0 && s.charCodeAt(i - 1) == 58 {
+        i = i - 1;
+    }
+    return s.slice(0, i);
+}
+
+fn cmpStrings(a: String, b: String): Int {
+    let i = 0;
+    let al = a.length();
+    let bl = b.length();
+    let n = al;
+    if bl < n {
+        n = bl;
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if al == bl {
+        return 0;
+    }
+    if al < bl {
+        return -1;
+    }
+    return 1;
+}
+
+fn allIdentChars(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !isAsciiAlphaNumCode(c) && c != 95 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn containsStr(list: Array<String>, s: String): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn utf8Bytes(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        let c = text.charCodeAt(i);
+        if c < 128 {
+            out.push(c);
+        } else if c < 2048 {
+            out.push(192 + (c >> 6));
+            out.push(128 + (c & 63));
+        } else if c < 65536 {
+            out.push(224 + (c >> 12));
+            out.push(128 + ((c >> 6) & 63));
+            out.push(128 + (c & 63));
+        } else {
+            out.push(240 + (c >> 18));
+            out.push(128 + ((c >> 12) & 63));
+            out.push(128 + ((c >> 6) & 63));
+            out.push(128 + (c & 63));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hexLower(n: Int): String {
+    if n == 0 {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let v = n;
+    while v > 0 {
+        parts.push(digits.slice(v & 15, (v & 15) + 1));
+        v = v >> 4;
+    }
+    let out: Array<String> = [];
+    let i = parts.length() - 1;
+    while i >= 0 {
+        out.push(parts[i]);
+        i = i - 1;
+    }
+    return out.join("");
+}
+fn splitFirstWs(s: String): Array<String> {
+    let n = s.length();
+    let i = 0;
+    while i < n {
+        if isAsciiWsCode(s.charCodeAt(i)) {
+            let out: Array<String> = [s.slice(0, i), s.slice(i + 1, n)];
+            return out;
+        }
+        i = i + 1;
+    }
+    let out: Array<String> = [s];
+    return out;
+}
+fn lastIndexOfChar(s: String, c: Int): Int {
+    let i = s.length() - 1;
+    while i >= 0 {
+        if s.charCodeAt(i) == c {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn parentDir(path: String): String {
+    let idx = lastIndexOfChar(path, 47);
+    if idx == -1 {
+        return "";
+    }
+    if idx == 0 {
+        return "/";
+    }
+    return path.slice(0, idx);
+}
+
+fn joinChild(dir: String, name: String): String {
+    if dir == "" {
+        return name;
+    }
+    if dir == "/" {
+        return "/" + name;
+    }
+    return dir + "/" + name;
+}
+
+fn copyStrings(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fileNameOf(path: String): String {
+    let idx = lastIndexOfChar(path, 47);
+    if idx == -1 {
+        return path;
+    }
+    let name = path.slice(idx + 1, path.length());
+    if name == "" {
+        return path;
+    }
+    return name;
+}
+
+fn nameCharsOk(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        let b = s.charCodeAt(i);
+        if !isAsciiAlphaNumCode(b) && b != 46 && b != 95 && b != 45 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return s.length() > 0;
+}
+
+fn escapeStr(text: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c < 32 {
+            parts.push("\\u\{" + hexLower(c) + "}");
+        } else {
+            parts.push(text.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}

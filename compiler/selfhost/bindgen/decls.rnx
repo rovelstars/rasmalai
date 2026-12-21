@@ -1,0 +1,1096 @@
+//! The declaration parser: C types, declarators, typedefs, enum bodies,
+//! and the typedef/name resolution table.
+import {
+    Map,
+    Set
+} from "@std/collections";
+
+import {
+    FunLikeMacro,
+    ifEval
+} from "./preprocess";
+
+import { containsStr } from "./text";
+
+import {
+    Ctok,
+    tokChr,
+    tokIdent,
+    tokIsPunct,
+    tokIsStr,
+    tokNum,
+    tokPunct,
+} from "./tokens";
+
+export enum Cty {
+    Void,
+    Bool,
+    Byte,
+    Int,
+    Float,
+    Ptr(Cty),
+    Rec(String),
+    Union(String),
+    EnumTy(String),
+    Fun,
+    VaList,
+    Named(String),
+    Unknown(String)
+}
+
+fn ctyIsNamed(t: Cty): Bool {
+    switch t {
+        case.Cty.Named(_):
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn ctyNamedName(t: Cty): String? {
+    switch t {
+        case.Cty.Named(n):
+        return n;
+        default:
+        return null;
+    }
+}
+
+fn ctyPtrInner(t: Cty): Cty? {
+    switch t {
+        case.Cty.Ptr(inner):
+        return inner;
+        default:
+        return null;
+    }
+}
+
+fn ctyIsVoid(t: Cty): Bool {
+    switch t {
+        case.Cty.Void:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn ctyIsVaList(t: Cty): Bool {
+    switch t {
+        case.Cty.VaList:
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn mapKnownName(n: String): Cty {
+    if n == "bool" {
+        return Cty.Bool;
+    }
+    if n == "va_list" || n == "__builtin_va_list" || n == "__gnuc_va_list" {
+        return Cty.VaList;
+    }
+    if n == "FILE" || n == "fpos_t" {
+        return Cty.Rec(n);
+    }
+    if n == "size_t" || n == "ssize_t" || n == "ptrdiff_t" || n == "intptr_t" || n == "uintptr_t" || n == "wchar_t"
+    || n == "char16_t" || n == "char32_t" || n == "int16_t" || n == "uint16_t" || n == "int32_t"
+    || n == "uint32_t" || n == "int64_t" || n == "uint64_t" || n == "int_least16_t" || n == "int_least32_t"
+    || n == "int_least64_t" || n == "uint_least16_t" || n == "uint_least32_t" || n == "uint_least64_t"
+    || n == "int_fast16_t" || n == "int_fast32_t" || n == "int_fast64_t" || n == "uint_fast16_t"
+    || n == "uint_fast32_t" || n == "uint_fast64_t" || n == "intmax_t" || n == "uintmax_t" || n == "off_t"
+    || n == "time_t" {
+        return Cty.Int;
+    }
+    if n == "int8_t" || n == "uint8_t" {
+        return Cty.Byte;
+    }
+    return Cty.Named(n);
+}
+
+fn resolveNamed(ty: Cty, typedefs: Map<String, Cty>): Cty {
+    let cur = ty;
+    let seen = new Set<String>();
+    while true {
+        let nm = ctyNamedName(cur);
+        if nm != null {
+            let n = nm as String;
+            if seen.has(n) {
+                return Cty.Unknown(n);
+            }
+            seen.add(n);
+            let t = typedefs.get(n);
+            if t != null {
+                cur = t as Cty;
+                continue;
+            }
+            let mapped = mapKnownName(n);
+            if ctyIsNamed(mapped) {
+                return mapped;
+            }
+            cur = mapped;
+            continue;
+        }
+        let inner = ctyPtrInner(cur);
+        if inner != null {
+            return Cty.Ptr(resolveNamed(inner as Cty, typedefs));
+        }
+        return cur;
+    }
+    return cur;
+}
+
+fn isKnownTypeName(s: String): Bool {
+    let names: Array<String> = [
+        "bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+        "wchar_t", "char16_t", "char32_t", "int8_t", "uint8_t",
+        "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t",
+        "uint64_t", "int_least8_t", "int_least16_t", "int_least32_t",
+        "int_least64_t", "uint_least8_t", "uint_least16_t",
+        "uint_least32_t", "uint_least64_t", "int_fast8_t",
+        "int_fast16_t", "int_fast32_t", "int_fast64_t",
+        "uint_fast8_t", "uint_fast16_t", "uint_fast32_t",
+        "uint_fast64_t", "intmax_t", "uintmax_t", "off_t",
+        "time_t", "FILE", "va_list", "fpos_t", "div_t", "ldiv_t"];
+        return containsStr(names, s);
+}
+
+class RawParam {
+    let ty: Cty;
+    let name: String;
+    let isEllipsis: Bool;
+    let isVoidAlone: Bool;
+
+    init(ty: Cty, name: String, isEllipsis: Bool, isVoidAlone: Bool) {
+        this.ty = ty;
+        this.name = name;
+        this.isEllipsis = isEllipsis;
+        this.isVoidAlone = isVoidAlone;
+    }
+}
+
+class Declarator {
+    let name: String?;
+    let ptrDepth: Int;
+    let isFunptr: Bool;
+    let isFun: Bool;
+    let funParams: Array<RawParam>;
+
+    init() {
+        this.name = null;
+        this.ptrDepth = 0;
+        this.isFunptr = false;
+        this.isFun = false;
+        this.funParams = [];
+    }
+}
+
+class DeclSpecs {
+    let isTypedef: Bool;
+    let hasBase: Bool;
+    let base: Cty;
+
+    init() {
+        this.isTypedef = false;
+        this.hasBase = false;
+        this.base = Cty.Void;
+    }
+}
+
+class ParamEntry {
+    let name: String;
+    let ty: Cty;
+
+    init(name: String, ty: Cty) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+class CFunc {
+    let name: String;
+    let ret: Cty;
+    let params: Array<ParamEntry>;
+    let variadic: Bool;
+    let docs: String;
+
+    init(name: String, ret: Cty, params: Array<ParamEntry>, variadic: Bool, docs: String) {
+        this.name = name;
+        this.ret = ret;
+        this.params = params;
+        this.variadic = variadic;
+        this.docs = docs;
+    }
+}
+
+export enum ConstLit {
+    IntLit(Int),
+    StrLit(String)
+}
+
+class ConstPair {
+    let name: String;
+    let lit: ConstLit;
+
+    init(name: String, lit: ConstLit) {
+        this.name = name;
+        this.lit = lit;
+    }
+}
+
+class DeclParser {
+    let toks: Array<Ctok>;
+    let tokPrimary: Array<Bool>;
+    let pos: Int;
+    let docMarkPos: Array<Int>;
+    let docMarkText: Array<String>;
+    let markCursor: Int;
+    let funLike: Map<String, FunLikeMacro>;
+    let typedefs: Map<String, Cty>;
+    let definedRecs: Set<String>;
+    let unions: Set<String>;
+    let funcs: Array<CFunc>;
+    let consts: Array<ConstPair>;
+    let constDocs: Map<String, String>;
+    let intConsts: Map<String, Int>;
+    let warnings: Array<String>;
+    let defines: Map<String, String>;
+
+    init(toks: Array<Ctok>, tokPrimary: Array<Bool>, docMarkPos: Array<Int>, docMarkText: Array<String>, funLike: Map<String, FunLikeMacro>, defines: Map<String, String>) {
+        this.toks = toks;
+        this.tokPrimary = tokPrimary;
+        this.pos = 0;
+        this.docMarkPos = docMarkPos;
+        this.docMarkText = docMarkText;
+        this.markCursor = 0;
+        this.funLike = funLike;
+        this.typedefs = new Map<String, Cty>();
+        this.definedRecs = new Set<String>();
+        this.unions = new Set<String>();
+        this.funcs = [];
+        this.consts = [];
+        this.constDocs = new Map<String, String>();
+        this.intConsts = new Map<String, Int>();
+        this.warnings = [];
+        this.defines = defines;
+    }
+
+    fn peek(): Ctok? {
+        if this.pos < this.toks.length() {
+            return this.toks[this.pos];
+        }
+        return null;
+    }
+
+    fn tokAt(idx: Int): Ctok? {
+        if idx >= 0 && idx < this.toks.length() {
+            return this.toks[idx];
+        }
+        return null;
+    }
+
+    fn atPrimary(): Bool {
+        if this.pos < this.toks.length() {
+            return this.tokPrimary[this.pos];
+        }
+        return false;
+    }
+
+    fn takeDoc(start: Int): String {
+        let out = "";
+        while this.markCursor < this.docMarkPos.length() && this.docMarkPos[this.markCursor] <= start {
+            out = this.docMarkText[this.markCursor];
+            this.markCursor = this.markCursor + 1;
+        }
+        return out;
+    }
+
+    fn next(): Ctok? {
+        if this.pos < this.toks.length() {
+            let t = this.toks[this.pos];
+            this.pos = this.pos + 1;
+            return t;
+        }
+        return null;
+    }
+
+    fn eat(p: String): Bool {
+        let t = this.peek();
+        if t != null && tokIsPunct(t as Ctok, p) {
+            this.pos = this.pos + 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn skipBalanced(): Void {
+        let depth = 0;
+        while true {
+            let t = this.next();
+            if t == null {
+                break;
+            }
+            let p = tokPunct(t as Ctok);
+            if p == null {
+                continue;
+            }
+            let ps = p as String;
+            if ps == "(" {
+                depth = depth + 1;
+            } else if ps == ")" {
+                if depth == 0 {
+                    break;
+                }
+                depth = depth - 1;
+            }
+        }
+    }
+
+    fn skipBraces(): Void {
+        let depth = 1;
+        while true {
+            let t = this.next();
+            if t == null {
+                break;
+            }
+            let p = tokPunct(t as Ctok);
+            if p == null {
+                continue;
+            }
+            let ps = p as String;
+            if ps == "\{" {
+                depth = depth + 1;
+            } else if ps == "}" {
+                depth = depth - 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn skipToSemi(): Void {
+        let pdepth = 0;
+        let bdepth = 0;
+        while true {
+            let t = this.next();
+            if t == null {
+                break;
+            }
+            let p = tokPunct(t as Ctok);
+            if p == null {
+                continue;
+            }
+            let ps = p as String;
+            if ps == "(" {
+                pdepth = pdepth + 1;
+            } else if ps == ")" {
+                if pdepth > 0 {
+                    pdepth = pdepth - 1;
+                }
+            } else if ps == "\{" {
+                bdepth = bdepth + 1;
+            } else if ps == "}" {
+                if bdepth == 0 {
+                    break;
+                }
+                bdepth = bdepth - 1;
+            } else if ps == ";" && pdepth == 0 && bdepth == 0 {
+                break;
+            }
+        }
+    }
+
+    fn warn(msg: String): Void {
+        if this.atPrimary() {
+            this.warnings.push(msg);
+        }
+    }
+
+    fn parseUnit(): Void {
+        while this.pos < this.toks.length() {
+            if this.eat(";") {
+                continue;
+            }
+            if !this.parseDecl() {
+                this.skipToSemi();
+            }
+        }
+    }
+
+    fn parseDecl(): Bool {
+        let t = this.peek();
+        if t != null && tokIsPunct(t as Ctok, "}") {
+            return false;
+        }
+        let id = t != null? tokIdent(t as Ctok): null;
+        if id != null && (id as String) == "extern" {
+            let save = this.pos;
+            this.pos = this.pos + 1;
+            let t2 = this.peek();
+            if t2 != null && tokIsStr(t2 as Ctok) {
+                this.pos = this.pos + 1;
+            }
+            if this.eat("\{") {
+                while this.pos < this.toks.length() {
+                    if this.eat("}") {
+                        return true;
+                    }
+                    if !this.parseDecl() {
+                        this.skipToSemi();
+                    }
+                }
+                return true;
+            }
+            this.pos = save;
+        }
+        let primary = this.atPrimary();
+        let save = this.pos;
+        let specs = this.parseDeclSpecs();
+        if specs == null {
+            this.pos = save;
+            return false;
+        }
+        let sp = specs as DeclSpecs;
+        if sp.isTypedef {
+            this.parseTypedefDecl(sp);
+            return true;
+        }
+        if !sp.hasBase {
+            this.pos = save;
+            return false;
+        }
+        let base = sp.base;
+        if this.eat(";") {
+            return true;
+        }
+        let decl = this.parseDeclarator();
+        let macros = this.skipFunLikeApps();
+        if decl.name == null {
+            if this.eat("\{") {
+                this.skipBraces();
+                this.eat(";");
+                return true;
+            }
+            this.skipToSemi();
+            return true;
+        }
+        if !decl.isFun {
+            let t3 = this.peek();
+            if t3 != null && tokIsPunct(t3 as Ctok, "(") {
+                this.pos = this.pos + 1;
+                decl.isFun = true;
+                decl.funParams = this.parseRawParams();
+                if !this.eat(")") {
+                    this.skipToSemi();
+                    return true;
+                }
+            }
+        }
+        if macros > 0 && !decl.isFun {
+            this.warn("skipping declarator wrapped in a function-like macro");
+            this.skipToSemi();
+            return true;
+        }
+        if decl.isFun {
+            this.skipFunLikeApps();
+            let name = decl.name == null? "": decl.name as String;
+            let fp = this.funParamTypes(decl.funParams);
+            if this.eat("\{") {
+                this.skipBraces();
+            } else if !this.eat(";") {
+                this.skipToSemi();
+            }
+            if decl.isFunptr {
+                return true;
+            }
+            if name != "" && primary {
+                let ret = base;
+                let k = 0;
+                while k < decl.ptrDepth {
+                    ret = Cty.Ptr(ret);
+                    k = k + 1;
+                }
+                let docs = this.takeDoc(save);
+                this.funcs.push(new CFunc(name, ret, fp.params, fp.variadic, docs));
+            }
+            return true;
+        }
+        if this.eat("\{") {
+            this.skipBraces();
+            this.eat(";");
+            return true;
+        }
+        this.skipToSemi();
+        return true;
+    }
+
+    fn skipFunLikeApps(): Int {
+        let skipped = 0;
+        while true {
+            let t = this.peek();
+            let id = t != null? tokIdent(t as Ctok): null;
+            if id == null || !this.funLike.has(id as String) {
+                break;
+            }
+            let after = this.tokAt(this.pos + 1);
+            if after == null || !tokIsPunct(after as Ctok, "(") {
+                break;
+            }
+            this.pos = this.pos + 2;
+            let depth = 1;
+            while true {
+                let nt = this.next();
+                if nt == null {
+                    break;
+                }
+                let p = tokPunct(nt as Ctok);
+                if p == null {
+                    continue;
+                }
+                let ps = p as String;
+                if ps == "(" {
+                    depth = depth + 1;
+                } else if ps == ")" {
+                    depth = depth - 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            skipped = skipped + 1;
+        }
+        return skipped;
+    }
+
+    fn funParamTypes(pre: Array<RawParam>): ParamList {
+        let empty: Array<ParamEntry> = [];
+        if pre.length() == 1 && pre[0].isVoidAlone {
+            return new ParamList(empty, false);
+        }
+        let out: Array<ParamEntry> = [];
+        let variadic = false;
+        let i = 0;
+        while i < pre.length() {
+            let p = pre[i];
+            i = i + 1;
+            if p.isEllipsis {
+                variadic = true;
+                continue;
+            }
+            out.push(new ParamEntry(p.name, p.ty));
+        }
+        return new ParamList(out, variadic);
+    }
+
+    fn parseTypedefDecl(specs: DeclSpecs): Void {
+        while true {
+            let save = this.pos;
+            let decl = this.parseDeclarator();
+            if decl.name == null {
+                this.pos = save;
+                this.skipToSemi();
+                return;
+            }
+            let name = decl.name as String;
+            let ty: Cty;
+            if specs.hasBase {
+                ty = specs.base;
+            } else {
+                ty = Cty.Unknown(name);
+            }
+            if decl.isFunptr || decl.isFun {
+                ty = Cty.Fun;
+            } else {
+                let k = 0;
+                while k < decl.ptrDepth {
+                    ty = Cty.Ptr(ty);
+                    k = k + 1;
+                }
+            }
+            this.typedefs.set(name, ty);
+            if !this.eat(",") {
+                break;
+            }
+        }
+        if this.eat("\{") {
+            this.skipBraces();
+        }
+        this.eat(";");
+    }
+
+    fn parseDeclSpecs(): DeclSpecs? {
+        let specs = new DeclSpecs();
+        let seenType = false;
+        let unsigned = false;
+        let short = false;
+        let longCount = 0;
+        let kind: String? = null;
+        while true {
+            let t = this.peek();
+            if t == null {
+                break;
+            }
+            let tk = t as Ctok;
+            let id = tokIdent(tk);
+            if id == null {
+                break;
+            }
+            let s = id as String;
+            if s == "typedef" {
+                specs.isTypedef = true;
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if s == "extern" || s == "static" || s == "auto" || s == "register" {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if s == "const" || s == "volatile" || s == "restrict" {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if s == "inline" || s == "__inline" || s == "__inline__" {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if s == "__cdecl" || s == "__stdcall" || s == "__fastcall"
+            || s == "__thiscall" || s == "SQLITE_CDECL"
+            || s == "SQLITE_STDCALL" {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if s == "__attribute__" {
+                this.pos = this.pos + 1;
+                if this.eat("(") {
+                    this.skipBalanced();
+                }
+                continue;
+            }
+            if s == "__declspec" {
+                this.pos = this.pos + 1;
+                if this.eat("(") {
+                    this.skipBalanced();
+                }
+                continue;
+            }
+            if s == "void" || s == "char" || s == "short" || s == "int"
+            || s == "long" || s == "float" || s == "double"
+            || s == "signed" || s == "unsigned" || s == "_Bool" {
+                this.pos = this.pos + 1;
+                seenType = true;
+                if s == "unsigned" {
+                    unsigned = true;
+                } else if s == "short" {
+                    short = true;
+                } else if s == "long" {
+                    longCount = longCount + 1;
+                } else {
+                    kind = s;
+                }
+                continue;
+            }
+            if s == "struct" || s == "union" || s == "enum" {
+                this.pos = this.pos + 1;
+                let isUnion = s == "union";
+                let isEnum = s == "enum";
+                let name: String? = null;
+                let nt = this.peek();
+                if nt != null {
+                    let nid = tokIdent(nt as Ctok);
+                    if nid != null {
+                        name = nid;
+                        this.pos = this.pos + 1;
+                    }
+                }
+                if this.eat("\{") {
+                    if isEnum {
+                        this.parseEnumBody();
+                    } else {
+                        this.skipBraces();
+                    }
+                    if name != null {
+                        let nm = name as String;
+                        if isUnion {
+                            this.unions.add(nm);
+                        } else {
+                            this.definedRecs.add(nm);
+                        }
+                    }
+                    let nm2 = name == null? "": name as String;
+                    if isEnum {
+                        specs.hasBase = true;
+                        specs.base = Cty.EnumTy(nm2);
+                    } else if isUnion {
+                        specs.hasBase = true;
+                        specs.base = Cty.Union(nm2);
+                    } else {
+                        specs.hasBase = true;
+                        specs.base = Cty.Rec(nm2);
+                    }
+                    seenType = true;
+                } else if name != null {
+                    let nm = name as String;
+                    if isEnum {
+                        specs.hasBase = true;
+                        specs.base = Cty.EnumTy(nm);
+                    } else if isUnion {
+                        specs.hasBase = true;
+                        specs.base = Cty.Union(nm);
+                    } else {
+                        specs.hasBase = true;
+                        specs.base = Cty.Rec(nm);
+                    }
+                    seenType = true;
+                } else {
+                    return null;
+                }
+                continue;
+            }
+            if s == "_Complex" || s == "_Imaginary" {
+                this.pos = this.pos + 1;
+                kind = "double";
+                seenType = true;
+                continue;
+            }
+            if seenType {
+                break;
+            }
+            if this.typedefs.has(s) || isKnownTypeName(s) {
+                this.pos = this.pos + 1;
+                specs.hasBase = true;
+                specs.base = Cty.Named(s);
+                seenType = true;
+                continue;
+            }
+            if this.peekAheadIsTypeStart() {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            this.pos = this.pos + 1;
+            specs.hasBase = true;
+            specs.base = Cty.Named(s);
+            seenType = true;
+            continue;
+        }
+        if !seenType && !specs.hasBase {
+            return null;
+        }
+        if !specs.hasBase {
+            specs.hasBase = true;
+            specs.base = combineSpecs(kind, unsigned, short, longCount);
+        }
+        return specs;
+    }
+
+    fn peekAheadIsTypeStart(): Bool {
+        let nt = this.tokAt(this.pos + 1);
+        if nt == null {
+            return false;
+        }
+        let tk = nt as Ctok;
+        let id = tokIdent(tk);
+        if id != null {
+            let s = id as String;
+            return s == "void" || s == "char" || s == "short" || s == "int" || s == "long" || s == "float" || s == "double"
+            || s == "signed" || s == "unsigned" || s == "const" || s == "volatile" || s == "restrict"
+            || s == "struct" || s == "union" || s == "enum" || s == "bool" || s == "size_t"
+            || this.typedefs.has(s) || isKnownTypeName(s);
+        }
+        let p = tokPunct(tk);
+        if p != null {
+            return (p as String) == "*" || (p as String) == "(";
+        }
+        return false;
+    }
+
+    fn parseDeclarator(): Declarator {
+        let d = new Declarator();
+        while this.eat("*") {
+            d.ptrDepth = d.ptrDepth + 1;
+            while true {
+                let t = this.peek();
+                if t == null {
+                    break;
+                }
+                let id = tokIdent(t as Ctok);
+                if id == null {
+                    break;
+                }
+                let s = id as String;
+                if s == "const" || s == "volatile" || s == "restrict" {
+                    this.pos = this.pos + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        return this.parseDirectDeclarator(d);
+    }
+
+    fn parseDirectDeclarator(d: Declarator): Declarator {
+        let t = this.peek();
+        if t != null {
+            let tk = t as Ctok;
+            let id = tokIdent(tk);
+            if id != null {
+                let name = id as String;
+                this.pos = this.pos + 1;
+                if d.name == null {
+                    d.name = name;
+                }
+                return this.parseSuffixes(d);
+            }
+            let p = tokPunct(tk);
+            if p != null && (p as String) == "(" {
+                this.pos = this.pos + 1;
+                let inner = this.parseDeclarator();
+                if !this.eat(")") {
+                    return d;
+                }
+                if inner.ptrDepth > 0 || inner.name != null {
+                    d.name = inner.name;
+                    d.ptrDepth = d.ptrDepth + inner.ptrDepth;
+                    let d2 = this.parseSuffixes(d);
+                    if d2.isFun {
+                        d2.isFunptr = true;
+                    }
+                    return d2;
+                }
+                return this.parseSuffixes(d);
+            }
+        }
+        return d;
+    }
+
+    fn parseSuffixes(d: Declarator): Declarator {
+        while true {
+            if this.eat("[") {
+                let pdepth = 0;
+                while true {
+                    let t = this.next();
+                    if t == null {
+                        break;
+                    }
+                    let p = tokPunct(t as Ctok);
+                    if p == null {
+                        continue;
+                    }
+                    let ps = p as String;
+                    if ps == "[" {
+                        pdepth = pdepth + 1;
+                    } else if ps == "]" {
+                        if pdepth == 0 {
+                            break;
+                        }
+                        pdepth = pdepth - 1;
+                    }
+                }
+                d.ptrDepth = d.ptrDepth + 1;
+            } else if this.peek() != null && tokIsPunct(this.peek() as Ctok, "(") {
+                this.pos = this.pos + 1;
+                d.isFun = true;
+                d.funParams = this.parseRawParams();
+                if !this.eat(")") {
+                    return d;
+                }
+            } else {
+                return d;
+            }
+        }
+        return d;
+    }
+
+    fn parseRawParams(): Array<RawParam> {
+        let out: Array<RawParam> = [];
+        if this.eat(")") {
+            this.pos = this.pos - 1;
+            return out;
+        }
+        let t = this.peek();
+        let id = t != null? tokIdent(t as Ctok): null;
+        if id != null && (id as String) == "void" {
+            let after = this.tokAt(this.pos + 1);
+            if after != null && tokIsPunct(after as Ctok, ")") {
+                this.pos = this.pos + 1;
+                out.push(new RawParam(Cty.Void, "", false, true));
+                return out;
+            }
+        }
+        while true {
+            if this.eat("...") {
+                out.push(new RawParam(Cty.Void, "", true, false));
+                break;
+            }
+            let save = this.pos;
+            let specs = this.parseDeclSpecs();
+            if specs == null {
+                this.pos = save;
+                break;
+            }
+            let sp = specs as DeclSpecs;
+            let base: Cty;
+            if sp.hasBase {
+                base = sp.base;
+            } else {
+                base = Cty.Unknown("?");
+            }
+            let decl = this.parseDeclarator();
+            let pname = decl.name == null? "": decl.name as String;
+            let ty = base;
+            if decl.isFunptr || decl.isFun {
+                ty = Cty.Fun;
+            } else {
+                let k = 0;
+                while k < decl.ptrDepth {
+                    ty = Cty.Ptr(ty);
+                    k = k + 1;
+                }
+            }
+            out.push(new RawParam(ty, pname, false, false));
+            if !this.eat(",") {
+                break;
+            }
+            if this.eat("...") {
+                out.push(new RawParam(Cty.Void, "", true, false));
+                break;
+            }
+        }
+        return out;
+    }
+
+    fn parseEnumBody(): Void {
+        let value = -1;
+        while true {
+            if this.eat("}") {
+                break;
+            }
+            let estart = this.pos;
+            let t = this.next();
+            let id = t != null? tokIdent(t as Ctok): null;
+            if id == null {
+                this.skipToBraceOrComma();
+                continue;
+            }
+            let enumerator = id as String;
+            if this.eat("=") {
+                let parts: Array<String> = [];
+                let pdepth = 0;
+                while true {
+                    let pt = this.peek();
+                    if pt == null {
+                        break;
+                    }
+                    let tk = pt as Ctok;
+                    let p = tokPunct(tk);
+                    if p != null {
+                        let ps = p as String;
+                        if (ps == "," || ps == "}") && pdepth == 0 {
+                            break;
+                        }
+                        if ps == "(" {
+                            pdepth = pdepth + 1;
+                            parts.push("(");
+                            this.pos = this.pos + 1;
+                            continue;
+                        }
+                        if ps == ")" {
+                            if pdepth > 0 {
+                                pdepth = pdepth - 1;
+                            }
+                            parts.push(")");
+                            this.pos = this.pos + 1;
+                            continue;
+                        }
+                        this.pos = this.pos + 1;
+                        continue;
+                    }
+                    let i2 = tokIdent(tk);
+                    if i2 != null {
+                        parts.push(i2 as String);
+                        parts.push(" ");
+                        this.pos = this.pos + 1;
+                        continue;
+                    }
+                    let num = tokNum(tk);
+                    if num != null {
+                        parts.push(num as String);
+                        parts.push(" ");
+                        this.pos = this.pos + 1;
+                        continue;
+                    }
+                    let chr = tokChr(tk);
+                    if chr != null {
+                        parts.push("'");
+                        parts.push(chr as String);
+                        parts.push("'");
+                        this.pos = this.pos + 1;
+                        continue;
+                    }
+                    this.pos = this.pos + 1;
+                }
+                value = ifEval(parts.join(""), this.defines, this.intConsts);
+            } else {
+                value = value + 1;
+            }
+            if this.atPrimary() {
+                this.consts.push(new ConstPair(enumerator, ConstLit.IntLit(value)));
+                let docs = this.takeDoc(estart);
+                if docs != "" && !this.constDocs.has(enumerator) {
+                    this.constDocs.set(enumerator, docs);
+                }
+            }
+            this.intConsts.set(enumerator, value);
+            if !this.eat(",") {
+                this.eat("}");
+                break;
+            }
+        }
+    }
+
+    fn skipToBraceOrComma(): Void {
+        while true {
+            let t = this.peek();
+            if t == null {
+                break;
+            }
+            let p = tokPunct(t as Ctok);
+            if p != null {
+                let ps = p as String;
+                if ps == "," || ps == "}" {
+                    break;
+                }
+            }
+            this.pos = this.pos + 1;
+        }
+    }
+}
+
+class ParamList {
+    let params: Array<ParamEntry>;
+    let variadic: Bool;
+
+    init(params: Array<ParamEntry>, variadic: Bool) {
+        this.params = params;
+        this.variadic = variadic;
+    }
+}
+
+fn combineSpecs(kind: String?, unsigned: Bool, short: Bool, longCount: Int): Cty {
+    if kind != null {
+        let k = kind as String;
+        if k == "void" {
+            return Cty.Void;
+        }
+        if k == "_Bool" {
+            return Cty.Bool;
+        }
+        if k == "float" || k == "double" {
+            return Cty.Float;
+        }
+        if k == "char" {
+            return Cty.Byte;
+        }
+    }
+    return Cty.Int;
+}

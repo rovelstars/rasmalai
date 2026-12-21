@@ -1,0 +1,671 @@
+//! Doc-comment conversion: CAPI3REF/Doxygen/Kerneldoc markup to rnx doc
+//! blocks, CAPI section anchors routing, and the kept-function pairing.
+import {
+    allIdentChars,
+    containsStr,
+    isAsciiAlphaCode,
+    isAsciiAlphaNumCode,
+    splitFirstWs,
+    trimEndMatchesColon,
+    trimEndS,
+    trimS,
+    trimStartChars,
+    trimStartS,
+} from "./text";
+
+fn cleanCDoc(body: String, lineStyle: Bool): String? {
+    let kept: Array<String> = [];
+    if lineStyle {
+        let t = body;
+        if t.startsWith("/") || t.startsWith("!") {
+            t = t.slice(1, t.length());
+        }
+        if t.startsWith(" ") {
+            t = t.slice(1, t.length());
+        }
+        kept.push(trimEndS(t));
+    } else {
+        let raws = body.split("\n");
+        let ri = 0;
+        while ri < raws.length() {
+            let s = trimS(raws[ri]);
+            let s2 = trimStartChars(s, "*");
+            if s2.startsWith(" ") {
+                kept.push(s2.slice(1, s2.length()));
+            } else {
+                kept.push(s2);
+            }
+            ri = ri + 1;
+        }
+    }
+    let start = 0;
+    while start < kept.length() && kept[start] == "" {
+        start = start + 1;
+    }
+    let end = kept.length();
+    while end > start && kept[end - 1] == "" {
+        end = end - 1;
+    }
+    let sub: Array<String> = [];
+    let i = start;
+    while i < end {
+        sub.push(kept[i]);
+        i = i + 1;
+    }
+    let allEmpty = true;
+    let si = 0;
+    while si < sub.length() {
+        if sub[si] != "" {
+            allEmpty = false;
+        }
+        si = si + 1;
+    }
+    if allEmpty {
+        return null;
+    }
+    let text = sub.join("\n");
+    while text.contains("*/") {
+        text = text.replaceAll("*/", "* /");
+    }
+    if trimS(text) == "" {
+        return null;
+    }
+    return text;
+}
+
+fn formatDocComment(text: String): String {
+    if !text.contains("\n") {
+        return "/** " + text + " */\n";
+    }
+    let parts: Array<String> = ["/**\n"];
+    let lines = text.split("\n");
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line == "" {
+            parts.push(" *\n");
+        } else {
+            parts.push(" * " + line + "\n");
+        }
+        i = i + 1;
+    }
+    parts.push(" */\n");
+    return parts.join("");
+}
+
+fn capiKeywords(): Array<String> {
+    return["CAPI3REF:", "CONSTRUCTOR:", "DESTRUCTOR:", "METHOD:"];
+}
+
+fn capiKeywordTitle(line: String): String? {
+    let ki = 0;
+    let kws = capiKeywords();
+    while ki < kws.length() {
+        let kw = kws[ki];
+        if line.startsWith(kw) {
+            let rest = line.slice(kw.length(), line.length());
+            if rest == "" || rest.startsWith(" ") || rest.startsWith("\t") {
+                return trimS(rest);
+            }
+        }
+        ki = ki + 1;
+    }
+    return null;
+}
+
+fn isBareTaxonomy(line: String): Bool {
+    let ki = 0;
+    let kws = capiKeywords();
+    while ki < kws.length() {
+        let kw = kws[ki];
+        if line.startsWith(kw) {
+            let rest = line.slice(kw.length(), line.length());
+            if rest == "" || rest.startsWith(" ") || rest.startsWith("\t") {
+                let tail = trimS(rest);
+                if tail != "" && allIdentChars(tail) {
+                    return true;
+                }
+            }
+        }
+        ki = ki + 1;
+    }
+    return false;
+}
+
+fn stripCapiMarkers(line: String): String {
+    let n = line.length();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < n {
+        let c = line.charCodeAt(i);
+        if c == 94 {
+            let prev = i > 0? line.charCodeAt(i - 1): -1;
+            let opens = i == 0 || prev == 32 || prev == 9 || prev == 40;
+            if i + 1 < n && line.charCodeAt(i + 1) == 40 && opens {
+                i = i + 2;
+                continue;
+            }
+            if opens {
+                i = i + 1;
+                continue;
+            }
+            parts.push("^");
+            i = i + 1;
+            continue;
+        }
+        if c == 41 && i + 1 < n && line.charCodeAt(i + 1) == 94 {
+            let after = i + 2;
+            if after >= n || line.charCodeAt(after) == 32 || line.charCodeAt(after) == 9 {
+                i = i + 2;
+                continue;
+            }
+        }
+        parts.push(line.slice(i, i + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn swapCommand(line: String, fromCmd: String, toCmd: String): String? {
+    if !line.startsWith(fromCmd) {
+        return null;
+    }
+    let rest = line.slice(fromCmd.length(), line.length());
+    if rest == "" || rest.startsWith(" ") || rest.startsWith("\t") || rest.startsWith("[") {
+        return toCmd + rest;
+    }
+    return null;
+}
+
+fn stripCommand(line: String, cmd: String): String? {
+    if !line.startsWith(cmd) {
+        return null;
+    }
+    let rest = line.slice(cmd.length(), line.length());
+    if rest == "" || rest.startsWith(" ") || rest.startsWith("\t") {
+        return trimS(rest);
+    }
+    return null;
+}
+
+fn convertDashParam(tail: String): String? {
+    if tail.startsWith("@param") {
+        let rest = tail.slice(6, tail.length());
+        if rest != "" && !rest.startsWith(" ") && !rest.startsWith("\t") {
+            return null;
+        }
+        let r = trimStartChars(trimS(rest), ":");
+        let r = trimS(r);
+        if r == "" {
+            return null;
+        }
+        let ws = splitFirstWs(r);
+        let name = trimEndMatchesColon(ws[0]);
+        let desc = "";
+        if ws.length() > 1 {
+            desc = trimStartChars(trimS(ws[1]), ":");
+            desc = trimS(desc);
+        }
+        if name == "" || !allIdentChars(name) {
+            return null;
+        }
+        if desc == "" {
+            return "@param " + name;
+        }
+        return "@param " + name + " " + desc;
+    }
+    if !tail.startsWith("@") {
+        return null;
+    }
+    let body = tail.slice(1, tail.length());
+    let colon = body.indexOf(":");
+    if colon == -1 {
+        return null;
+    }
+    let word = trimS(body.slice(0, colon));
+    let desc = trimS(body.slice(colon + 1, body.length()));
+    if word == "" || !allIdentChars(word) || desc == "" {
+        return null;
+    }
+    if word == "return" || word == "returns" {
+        return "@returns " + desc;
+    }
+    return "@param " + word + " " + desc;
+}
+
+fn convertCCommand(line: String): String {
+    let n = line.length();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < n {
+        let isC = line.charCodeAt(i) == 92
+        && i + 1 < n && line.charCodeAt(i + 1) == 99
+        && i + 2 < n && (line.charCodeAt(i + 2) == 32 || line.charCodeAt(i + 2) == 9);
+        if !isC {
+            parts.push(line.slice(i, i + 1));
+            i = i + 1;
+            continue;
+        }
+        let j = i + 2;
+        while j < n && (line.charCodeAt(j) == 32 || line.charCodeAt(j) == 9) {
+            j = j + 1;
+        }
+        let start = j;
+        while j < n && line.charCodeAt(j) != 32 && line.charCodeAt(j) != 9 {
+            j = j + 1;
+        }
+        if start == j {
+            parts.push(line.slice(i, j));
+            i = i + 1;
+            continue;
+        }
+        let word = line.slice(start, j);
+        let trailParts: Array<String> = [];
+        while word.length() > 0 && isTrailPunct(word.charCodeAt(word.length() - 1)) {
+            trailParts.push(word.slice(word.length() - 1, word.length()));
+            word = word.slice(0, word.length() - 1);
+        }
+        if word == "" {
+            parts.push(line.slice(i, j));
+        } else {
+            parts.push("`" + word + "`");
+            let ti = trailParts.length() - 1;
+            while ti >= 0 {
+                parts.push(trailParts[ti]);
+                ti = ti - 1;
+            }
+        }
+        i = j;
+    }
+    return parts.join("");
+}
+
+fn isTrailPunct(c: Int): Bool {
+    return c == 44 || c == 46 || c == 59 || c == 58 || c == 33 || c == 63 || c == 41 || c == 93;
+}
+
+fn convertDocCommand(line: String): String {
+    if line.startsWith("-") {
+        let rest = trimStartS(line.slice(1, line.length()));
+        if rest.startsWith("@") {
+            let mapped = convertDashParam(rest);
+            if mapped != null {
+                return mapped as String;
+            }
+        }
+    }
+    let m1 = swapCommand(line, "\\param", "@param");
+    if m1 != null {
+        return convertCCommand(m1 as String);
+    }
+    let m2 = swapCommand(line, "\\returns", "@returns");
+    if m2 != null {
+        return convertCCommand(m2 as String);
+    }
+    let m3 = swapCommand(line, "\\return", "@returns");
+    if m3 != null {
+        return convertCCommand(m3 as String);
+    }
+    let b1 = stripCommand(line, "\\brief");
+    if b1 != null {
+        return convertCCommand(b1 as String);
+    }
+    let b2 = stripCommand(line, "@brief");
+    if b2 != null {
+        return convertCCommand(b2 as String);
+    }
+    if line == "\\code" || line == "\\endcode" {
+        return "";
+    }
+    let m4 = swapCommand(line, "@return", "@returns");
+    if m4 != null {
+        return convertCCommand(m4 as String);
+    }
+    return convertCCommand(line);
+}
+
+fn stripListItem(line: String): String? {
+    let tags: Array<String> = ["<li>", "<LI>", "<li/>", "<LI/>"];
+    let ti = 0;
+    while ti < tags.length() {
+        let tag = tags[ti];
+        if line.startsWith(tag) {
+            return trimStartS(line.slice(tag.length(), line.length()));
+        }
+        ti = ti + 1;
+    }
+    return null;
+}
+
+fn isBlockWrapper(line: String): Bool {
+    let wrappers: Array<String> = [
+        "<ol>", "</ol>", "<ul>", "</ul>", "<ol>)", "</ol>)",
+        "<ul>)", "</ul>)", "<p>", "</p>", "<br>", "<br/>",
+        "<br />", "<hr>", "<hr/>"];
+        return containsStr(wrappers, line.toLowerCase());
+}
+
+fn stripCTags(line: String): String {
+    let n = line.length();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < n {
+        let c = line.charCodeAt(i);
+        if c != 60 {
+            parts.push(line.slice(i, i + 1));
+            i = i + 1;
+            continue;
+        }
+        let j = i + 1;
+        if j < n && line.charCodeAt(j) == 47 {
+            j = j + 1;
+        }
+        let nameStart = j;
+        while j < n && isAsciiAlphaNumCode(line.charCodeAt(j)) {
+            j = j + 1;
+        }
+        if nameStart == j || !isAsciiAlphaCode(line.charCodeAt(nameStart)) {
+            parts.push("<");
+            i = i + 1;
+            continue;
+        }
+        while j < n && line.charCodeAt(j) != 62 && line.charCodeAt(j) != 60 {
+            j = j + 1;
+        }
+        if j < n && line.charCodeAt(j) == 62 {
+            i = j + 1;
+        } else {
+            parts.push("<");
+            i = i + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn convertInlineTags(line: String): String {
+    let text = line;
+    let tags: Array<String> = ["<code>", "</code>", "<tt>", "</tt>"];
+    let ti = 0;
+    while ti < tags.length() {
+        let tag = tags[ti];
+        text = text.replaceAll(tag, "`");
+        text = text.replaceAll(tag.toUpperCase(), "`");
+        ti = ti + 1;
+    }
+    let brs: Array<String> = ["<br/>", "<br />", "<br>"];
+    let bi = 0;
+    while bi < brs.length() {
+        let br = brs[bi];
+        text = text.replaceAll(br, " ");
+        text = text.replaceAll(br.toUpperCase(), " ");
+        bi = bi + 1;
+    }
+    return stripCTags(text);
+}
+
+fn bracketHead(inner: String): String {
+    let parts = inner.split("|");
+    let head = trimS(parts[0]);
+    if head == "" {
+        return trimS(inner);
+    }
+    return head;
+}
+
+fn convertBrackets(line: String): String {
+    let n = line.length();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < n {
+        if line.charCodeAt(i) != 91 {
+            parts.push(line.slice(i, i + 1));
+            i = i + 1;
+            continue;
+        }
+        let glued = i > 0
+        && (isAsciiAlphaNumCode(line.charCodeAt(i - 1))
+            || line.charCodeAt(i - 1) == 95
+            || line.charCodeAt(i - 1) == 93
+            || line.charCodeAt(i - 1) == 41);
+            if glued {
+                parts.push("[");
+                i = i + 1;
+                continue;
+            }
+        if i + 1 < n && line.charCodeAt(i + 1) == 91 {
+            let j = i + 2;
+            while j + 1 < n && !(line.charCodeAt(j) == 93 && line.charCodeAt(j + 1) == 93) {
+                j = j + 1;
+            }
+            if j + 1 < n {
+                let inner = line.slice(i + 2, j);
+                parts.push(bracketHead(inner));
+                i = j + 2;
+            } else {
+                parts.push("[");
+                i = i + 1;
+            }
+            continue;
+        }
+        let j = i + 1;
+        while j < n && line.charCodeAt(j) != 93 {
+            j = j + 1;
+        }
+        if j < n {
+            let inner = line.slice(i + 1, j);
+            if trimS(inner) == "" {
+                parts.push("[]");
+            } else {
+                parts.push(bracketHead(inner));
+            }
+            i = j + 1;
+        } else {
+            parts.push("[");
+            i = i + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn convertInline(line: String): String {
+    return convertBrackets(convertInlineTags(line));
+}
+
+fn convertCLine(line: String): String {
+    let marked = stripCapiMarkers(trimS(line));
+    let text = trimS(marked);
+    if text == "" {
+        return text;
+    }
+    if isBareTaxonomy(text) {
+        return "";
+    }
+    text = convertDocCommand(text);
+    let item = stripListItem(text);
+    if item != null {
+        let converted = trimS(convertInline(item as String));
+        if converted == "" {
+            return "";
+        }
+        return "- " + converted;
+    }
+    if isBlockWrapper(trimS(text)) {
+        return "";
+    }
+    return trimS(convertInline(text));
+}
+
+fn convertCDoc(raw: String): String {
+    let lines: Array<String> = [];
+    let rawLines = raw.split("\n");
+    let i = 0;
+    while i < rawLines.length() {
+        lines.push(convertCLine(rawLines[i]));
+        i = i + 1;
+    }
+    let fi = 0;
+    while fi < lines.length() && lines[fi] == "" {
+        fi = fi + 1;
+    }
+    if fi < lines.length() {
+        let title = capiKeywordTitle(lines[fi]);
+        if title != null {
+            lines[fi] = title as String;
+        }
+    }
+    let kept: Array<String> = [];
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        if line == "" {
+            if kept.length() > 0 && kept[kept.length() - 1] == "" {
+                li = li + 1;
+                continue;
+            }
+            kept.push("");
+        } else {
+            kept.push(line);
+        }
+        li = li + 1;
+    }
+    let start = 0;
+    while start < kept.length() && kept[start] == "" {
+        start = start + 1;
+    }
+    let end = kept.length();
+    while end > start && kept[end - 1] == "" {
+        end = end - 1;
+    }
+    let sub: Array<String> = [];
+    let si = start;
+    while si < end {
+        sub.push(kept[si]);
+        si = si + 1;
+    }
+    let text = sub.join("\n");
+    while text.contains("*/") {
+        text = text.replaceAll("*/", "* /");
+    }
+    while text.contains("/**") {
+        text = text.replaceAll("/**", "/* *");
+    }
+    return text;
+}
+
+fn capiAnchors(line: String): Array<String> {
+    if !trimStartS(line).startsWith("[[") {
+        return[];
+    }
+    let out: Array<String> = [];
+    let rest = line;
+    while true {
+        let start = rest.indexOf("[[");
+        if start == -1 {
+            break;
+        }
+        let after = rest.slice(start + 2, rest.length());
+        let end = after.indexOf("]]");
+        if end == -1 {
+            break;
+        }
+        let inner = trimS(after.slice(0, end));
+        let paren = inner.indexOf("(");
+        let name = trimS(paren != -1? inner.slice(0, paren): inner);
+        if name != "" && allIdentChars(name) {
+            out.push(name);
+        }
+        rest = after.slice(end + 2, after.length());
+    }
+    return out;
+}
+
+class DocSection {
+    let name: String;
+    let lines: Array<String>;
+
+    init(name: String, lines: Array<String>) {
+        this.name = name;
+        this.lines = lines;
+    }
+}
+
+class SectionSplit {
+    let lead: String;
+    let sections: Array<DocSection>;
+
+    init(lead: String, sections: Array<DocSection>) {
+        this.lead = lead;
+        this.sections = sections;
+    }
+}
+
+fn splitCapiSections(raw: String): SectionSplit {
+    let leadParts: Array<String> = [];
+    let sections: Array<DocSection> = [];
+    let open: Array<Int> = [];
+    let rawLines = raw.split("\n");
+    let li = 0;
+    while li < rawLines.length() {
+        let line = rawLines[li];
+        let anchors = capiAnchors(line);
+        if anchors.length() == 0 {
+            if open.length() == 0 {
+                leadParts.push(line);
+            } else {
+                let oi = 0;
+                while oi < open.length() {
+                    sections[open[oi]].lines.push(line);
+                    oi = oi + 1;
+                }
+            }
+            li = li + 1;
+            continue;
+        }
+        open = [];
+        let rest = line;
+        while true {
+            let start = rest.indexOf("[[");
+            if start == -1 {
+                break;
+            }
+            let after = start + 2;
+            let rel = rest.slice(after, rest.length()).indexOf("]]");
+            if rel == -1 {
+                break;
+            }
+            rest = rest.slice(0, start) + " " + rest.slice(after + rel + 2, rest.length());
+        }
+        rest = trimS(rest);
+        let ai = 0;
+        while ai < anchors.length() {
+            let empty: Array<String> = [];
+            sections.push(new DocSection(anchors[ai], empty));
+            open.push(sections.length() - 1);
+            ai = ai + 1;
+        }
+        if rest != "" {
+            let oi = 0;
+            while oi < open.length() {
+                sections[open[oi]].lines.push(rest);
+                oi = oi + 1;
+            }
+        }
+        li = li + 1;
+    }
+    return new SectionSplit(leadParts.join("\n"), sections);
+}
+
+fn anchorHeadingRedundant(first: String, name: String): Bool {
+    let text = trimS(convertInline(stripCapiMarkers(trimS(first))));
+    return text == name || text == name + "()";
+}
+
+fn pushRawSection(docs: String, body: String): String {
+    if trimS(body) == "" {
+        return docs;
+    }
+    if trimS(docs) == "" {
+        return body;
+    }
+    return docs + "\n\n" + body;
+}

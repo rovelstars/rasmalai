@@ -1,0 +1,32 @@
+//! C header parsing and rnx foreign-declaration generation, ported from
+//! `compiler/frontend/src/bindgen.rs`. `generate` runs the full pipeline
+//! (preprocess, declarator parse, classify, emit) and returns the rnx
+//! bindings text, the OCI annotation set, the classifier tally, the skip
+//! list, and the warnings, matching the Rust `bindgen::generate` output
+//! byte for byte. The pipeline stages live in `text.rnx`, `tokens.rnx`,
+//! `docs.rnx`, `preprocess.rnx`, `decls.rnx`, `classify.rnx`, and
+//! `core.rnx`. This tree is compiler-internal code.
+export {
+    CaseMode,
+    parseCaseMode,
+    parseRename,
+    convertCase
+} from "./text";
+export { Ctok } from "./tokens";
+export {
+    Cty,
+    ConstLit
+} from "./decls";
+export { Class } from "./classify";
+export {
+    TITLE,
+    KIND,
+    ROLE,
+    generatorString,
+    BindgenOptions,
+    BindgenOutput,
+    ClassTally,
+    annotationSet,
+    verifyAnnotations,
+    generate
+} from "./core";

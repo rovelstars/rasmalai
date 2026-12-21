@@ -1,0 +1,1163 @@
+//! The C preprocessor: conditional stack, object and function-like macro
+//! tables, `#if` expression evaluation, predefines, and header inclusion.
+import {
+    Map,
+    Set
+} from "@std/collections";
+
+import fs from "@std/fs";
+
+import { cleanCDoc } from "./docs";
+
+import {
+    containsCode,
+    containsStr,
+    isAsciiDigitCode,
+    isAsciiWsCode,
+    joinChild,
+    parentDir,
+    splitFirstWs,
+    trimEndChars,
+    trimS,
+    trimStartS,
+} from "./text";
+
+import {
+    Ctok,
+    ScannedLine,
+    arrayTokEq,
+    cLines,
+    joinContinuations,
+    lexC,
+    scanCLines,
+    stripBlockComments,
+    tokChr,
+    tokIdent,
+    tokIsPunct,
+    tokNum,
+    tokPunct,
+} from "./tokens";
+
+class FunLikeMacro {
+    let params: Array<String>;
+    let body: Array<Ctok>;
+
+    init(params: Array<String>, body: Array<Ctok>) {
+        this.params = params;
+        this.body = body;
+    }
+}
+
+class BoolStack {
+    let store: Array<Bool>;
+    let top: Int;
+
+    init() {
+        this.store = [];
+        this.top = 0;
+    }
+
+    fn isEmpty(): Bool {
+        return this.top == 0;
+    }
+
+    fn push(v: Bool): Void {
+        if this.top >= this.store.length() {
+            let grown: Array<Bool> = [];
+            let i = 0;
+            while i < this.top {
+                grown.push(this.store[i]);
+                i = i + 1;
+            }
+            let need = this.top + 1;
+            while grown.length() < need {
+                grown.push(false);
+            }
+            this.store = grown;
+        }
+        this.store[this.top] = v;
+        this.top = this.top + 1;
+    }
+
+    fn pop(): Bool {
+        this.top = this.top - 1;
+        return this.store[this.top];
+    }
+
+    fn allTrue(): Bool {
+        let i = 0;
+        while i < this.top {
+            if !this.store[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+class PpState {
+    let defines: Map<String, String>;
+    let lexedDefines: Map<String, Array<Ctok>>;
+    let funLike: Map<String, FunLikeMacro>;
+    let primaryDefines: Set<String>;
+    let active: BoolStack;
+    let taken: BoolStack;
+
+    init(defines: Map<String, String>, lexedDefines: Map<String, Array<Ctok>>, funLike: Map<String, FunLikeMacro>) {
+        this.defines = defines;
+        this.lexedDefines = lexedDefines;
+        this.funLike = funLike;
+        this.primaryDefines = new Set<String>();
+        this.active = new BoolStack();
+        this.taken = new BoolStack();
+    }
+
+    fn isActive(): Bool {
+        return this.active.allTrue();
+    }
+}
+
+// Nullable scalar returns are miscompiled by the current rnx codegen (an
+// `Int?` return of a non-null value yields garbage), so numeric parsers
+// return this enum instead. Map<String, Int>.get is unaffected.
+export enum NumOpt {
+    Val(Int),
+    None
+}
+
+fn numOrZero(v: NumOpt): Int {
+    switch v {
+        case.NumOpt.Val(n):
+        return n;
+        case.NumOpt.None:
+        return 0;
+    }
+}
+
+fn parseRadixDigits(s: String, radix: Int, neg: Bool): NumOpt {
+    if s.length() == 0 {
+        return NumOpt.None;
+    }
+    let q: Int;
+    let r: Int;
+    if neg {
+        if radix == 10 {
+            q = 922337203685477580;
+            r = 8;
+        } else if radix == 8 {
+            q = 1152921504606846976;
+            r = 0;
+        } else {
+            q = 576460752303423488;
+            r = 0;
+        }
+    } else {
+        if radix == 10 {
+            q = 922337203685477580;
+            r = 7;
+        } else if radix == 8 {
+            q = 1152921504606846975;
+            r = 7;
+        } else {
+            q = 576460752303423487;
+            r = 15;
+        }
+    }
+    let acc: Int = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let d: Int;
+        if isAsciiDigitCode(c) {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        } else {
+            return NumOpt.None;
+        }
+        if d >= radix {
+            return NumOpt.None;
+        }
+        if acc > q || (acc == q && d > r) {
+            return NumOpt.None;
+        }
+        acc = acc * radix + d;
+        i = i + 1;
+    }
+    if neg {
+        return NumOpt.Val(-acc);
+    }
+    return NumOpt.Val(acc);
+}
+
+fn allDigits(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        if !isAsciiDigitCode(s.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return s.length() > 0;
+}
+
+fn parseNumValue(text: String): NumOpt {
+    let t = trimS(text);
+    t = t.replaceAll("'", "");
+    t = trimEndChars(t, "uUlLzZ");
+    if t == "" {
+        return NumOpt.None;
+    }
+    if t.startsWith("0x") {
+        return parseRadixDigits(t.slice(2, t.length()), 16, false);
+    }
+    if t.startsWith("0X") {
+        return parseRadixDigits(t.slice(2, t.length()), 16, false);
+    }
+    if t.length() > 1 && t.startsWith("0") && allDigits(t) {
+        return parseRadixDigits(t, 8, false);
+    }
+    let neg = false;
+    let i = 0;
+    if i < t.length() && (t.charCodeAt(i) == 45 || t.charCodeAt(i) == 43) {
+        neg = t.charCodeAt(i) == 45;
+        i = i + 1;
+    }
+    if i >= t.length() {
+        return NumOpt.None;
+    }
+    while i < t.length() && !isAsciiDigitCode(t.charCodeAt(i)) {
+        return NumOpt.None;
+    }
+    return parseRadixDigits(t.slice(i, t.length()), 10, neg);
+}
+
+fn charLitValue(text: String): NumOpt {
+    if text.length() == 0 {
+        return NumOpt.None;
+    }
+    let first = text.charCodeAt(0);
+    if first == 92 {
+        if text.length() < 2 {
+            return NumOpt.None;
+        }
+        let c = text.charCodeAt(1);
+        if c == 110 {
+            return NumOpt.Val(10);
+        }
+        if c == 116 {
+            return NumOpt.Val(9);
+        }
+        if c == 114 {
+            return NumOpt.Val(13);
+        }
+        if c == 48 {
+            return NumOpt.Val(0);
+        }
+        if c == 39 {
+            return NumOpt.Val(39);
+        }
+        if c == 92 {
+            return NumOpt.Val(92);
+        }
+        return NumOpt.None;
+    }
+    if text.length() == 1 {
+        return NumOpt.Val(first);
+    }
+    return NumOpt.None;
+}
+
+fn containsOpChar(t: String): Bool {
+    let ops = "+-*/%<>|&^~('";
+    let i = 0;
+    while i < t.length() {
+        if containsCode(ops, t.charCodeAt(i)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn constExprValue(text: String, defines: Map<String, String>, consts: Map<String, Int>): NumOpt {
+    let t = trimS(text);
+    if t == "" || t.startsWith("\"") {
+        return NumOpt.None;
+    }
+    if (t.startsWith("(") && t.endsWith(")")) || containsOpChar(t) {
+        return NumOpt.Val(ifEval(t, defines, consts));
+    }
+    let v = parseNumValue(t);
+    switch v {
+        case.NumOpt.Val(n):
+        return NumOpt.Val(n);
+        case.NumOpt.None:
+        pass;
+    }
+    let c = consts.get(t);
+    if c != null {
+        return NumOpt.Val(c as Int);
+    }
+    let body = defines.get(t);
+    if body != null {
+        let b = trimS(body as String);
+        if b == "" || b == t {
+            return NumOpt.None;
+        }
+        return constExprValue(b, defines, consts);
+    }
+    return NumOpt.None;
+}
+
+fn ifEval(text: String, defines: Map<String, String>, consts: Map<String, Int>): Int {
+    let e = new IfEval(lexC(text), defines, consts);
+    return e.parseOr();
+}
+
+class IfEval {
+    let toks: Array<Ctok>;
+    let pos: Int;
+    let defines: Map<String, String>;
+    let consts: Map<String, Int>;
+
+    init(toks: Array<Ctok>, defines: Map<String, String>, consts: Map<String, Int>) {
+        this.toks = toks;
+        this.pos = 0;
+        this.defines = defines;
+        this.consts = consts;
+    }
+
+    fn peek(): Ctok? {
+        if this.pos < this.toks.length() {
+            return this.toks[this.pos];
+        }
+        return null;
+    }
+
+    fn next(): Ctok? {
+        if this.pos < this.toks.length() {
+            let t = this.toks[this.pos];
+            this.pos = this.pos + 1;
+            return t;
+        }
+        return null;
+    }
+
+    fn eat(p: String): Bool {
+        let t = this.peek();
+        if t != null && tokIsPunct(t as Ctok, p) {
+            this.pos = this.pos + 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn parseOr(): Int {
+        let v = this.parseAnd();
+        while this.eat("||") {
+            let r = this.parseAnd();
+            if v != 0 || r != 0 {
+                v = 1;
+            } else {
+                v = 0;
+            }
+        }
+        return v;
+    }
+
+    fn parseAnd(): Int {
+        let v = this.parseBor();
+        while this.eat("&&") {
+            let r = this.parseBor();
+            if v != 0 && r != 0 {
+                v = 1;
+            } else {
+                v = 0;
+            }
+        }
+        return v;
+    }
+
+    fn parseBor(): Int {
+        let v = this.parseBxor();
+        while this.eat("|") {
+            let t = this.peek();
+            if t != null && tokIsPunct(t as Ctok, "|") {
+                break;
+            }
+            let r = this.parseBxor();
+            v = v | r;
+        }
+        return v;
+    }
+
+    fn parseBxor(): Int {
+        let v = this.parseBand();
+        while this.eat("^") {
+            let r = this.parseBand();
+            v = v ^ r;
+        }
+        return v;
+    }
+
+    fn parseBand(): Int {
+        let v = this.parseEq();
+        while this.eat("&") {
+            let t = this.peek();
+            if t != null && tokIsPunct(t as Ctok, "&") {
+                break;
+            }
+            let r = this.parseEq();
+            v = v & r;
+        }
+        return v;
+    }
+
+    fn parseEq(): Int {
+        let v = this.parseRel();
+        while true {
+            if this.eat("==") {
+                let r = this.parseRel();
+                if v == r {
+                    v = 1;
+                } else {
+                    v = 0;
+                }
+            } else if this.eat("!=") {
+                let r = this.parseRel();
+                if v != r {
+                    v = 1;
+                } else {
+                    v = 0;
+                }
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    fn parseRel(): Int {
+        let v = this.parseShift();
+        while true {
+            if this.eat("<=") {
+                let r = this.parseShift();
+                if v <= r {
+                    v = 1;
+                } else {
+                    v = 0;
+                }
+            } else if this.eat(">=") {
+                let r = this.parseShift();
+                if v >= r {
+                    v = 1;
+                } else {
+                    v = 0;
+                }
+            } else if this.eat("<") {
+                let r = this.parseShift();
+                if v < r {
+                    v = 1;
+                } else {
+                    v = 0;
+                }
+            } else if this.eat(">") {
+                let r = this.parseShift();
+                if v > r {
+                    v = 1;
+                } else {
+                    v = 0;
+                }
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    fn parseShift(): Int {
+        let v = this.parseAdd();
+        while true {
+            if this.eat("<<") {
+                let r = this.parseAdd();
+                v = v << (r & 63);
+            } else if this.eat(">>") {
+                let r = this.parseAdd();
+                v = v >> (r & 63);
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    fn parseAdd(): Int {
+        let v = this.parseMul();
+        while true {
+            if this.eat("+") {
+                let r = this.parseMul();
+                v = v + r;
+            } else if this.eat("-") {
+                let r = this.parseMul();
+                v = v - r;
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    fn parseMul(): Int {
+        let v = this.parseUnary();
+        while true {
+            if this.eat("*") {
+                let r = this.parseUnary();
+                v = v * r;
+            } else if this.eat("/") {
+                let r = this.parseUnary();
+                if r == 0 {
+                    v = 0;
+                } else {
+                    v = v / r;
+                }
+            } else if this.eat("%") {
+                let r = this.parseUnary();
+                if r == 0 {
+                    v = 0;
+                } else {
+                    v = v % r;
+                }
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    fn parseUnary(): Int {
+        if this.eat("!") {
+            let v = this.parseUnary();
+            if v == 0 {
+                return 1;
+            }
+            return 0;
+        }
+        if this.eat("~") {
+            return ~this.parseUnary();
+        }
+        if this.eat("-") {
+            return -this.parseUnary();
+        }
+        if this.eat("+") {
+            return this.parseUnary();
+        }
+        return this.parsePrimary();
+    }
+
+    fn parsePrimary(): Int {
+        let t = this.next();
+        if t == null {
+            return 0;
+        }
+        let tk = t as Ctok;
+        let num = tokNum(tk);
+        if num != null {
+            return numOrZero(parseNumValue(num as String));
+        }
+        let chr = tokChr(tk);
+        if chr != null {
+            return numOrZero(charLitValue(chr as String));
+        }
+        let id = tokIdent(tk);
+        if id != null {
+            let name = id as String;
+            if name == "defined" {
+                let inParen = this.eat("(");
+                let target = "";
+                let nt = this.next();
+                if nt != null {
+                    let nid = tokIdent(nt as Ctok);
+                    if nid != null {
+                        target = nid as String;
+                    }
+                }
+                if inParen {
+                    this.eat(")");
+                }
+                if this.defines.has(target) {
+                    return 1;
+                }
+                return 0;
+            }
+            let c = this.consts.get(name);
+            if c != null {
+                return c;
+            }
+            let body = this.defines.get(name);
+            if body != null {
+                let b = trimS(body as String);
+                if b == "" {
+                    return 0;
+                }
+                return ifEval(b, this.defines, this.consts);
+            }
+            return 0;
+        }
+        let p = tokPunct(tk);
+        if p != null && (p as String) == "(" {
+            let v = this.parseOr();
+            this.eat(")");
+            return v;
+        }
+        return 0;
+    }
+}
+
+fn predefines(target: String): Map < String, String > throws {
+    let out = new Map<String, String>();
+    out.set("__STDC__", "1");
+    if target == "x86_64-unknown-linux-gnu" {
+        setAll(out, ["__x86_64__", "__linux__", "__unix__", "__LP64__", "__ELF__"]);
+    } else if target == "aarch64-unknown-linux-gnu" {
+        setAll(out, ["__aarch64__", "__linux__", "__unix__", "__LP64__", "__ELF__"]);
+    } else if target == "x86_64-pc-windows-msvc" {
+        setAll(out, ["_WIN32", "_WIN64", "__x86_64__"]);
+        out.set("_MSC_VER", "1930");
+    } else if target == "aarch64-apple-darwin" {
+        setAll(out, ["__aarch64__", "__APPLE__", "__LP64__", "__MACH__"]);
+    } else if target == "wasm32-unknown-unknown" {
+        setAll(out, ["__wasm32__"]);
+    } else {
+        throw "unsupported bindgen target `" + target + "` (expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin, or wasm32-unknown-unknown)";
+    }
+    return out;
+}
+
+fn setAll(m: Map<String, String>, names: Array<String>): Void {
+    let i = 0;
+    while i < names.length() {
+        m.set(names[i], "1");
+        i = i + 1;
+    }
+}
+
+class Pp {
+    let includeDirs: Array<String>;
+    let primary: Bool;
+    let toks: Array<Ctok>;
+    let tokPrimary: Array<Bool>;
+    let docMarkPos: Array<Int>;
+    let docMarkText: Array<String>;
+    let defineDocs: Map<String, String>;
+    let state: PpState;
+    let consts: Map<String, Int>;
+    let visited: Set<String>;
+
+    init(includeDirs: Array<String>, state: PpState) {
+        this.includeDirs = includeDirs;
+        this.primary = true;
+        this.toks = [];
+        this.tokPrimary = [];
+        this.docMarkPos = [];
+        this.docMarkText = [];
+        this.defineDocs = new Map<String, String>();
+        this.state = state;
+        this.consts = new Map<String, Int>();
+        this.visited = new Set<String>();
+    }
+
+    fn processFile(path: String, depth: Int) throws {
+        if depth > 16 {
+            throw "include nesting too deep at `" + path + "`";
+        }
+        let cres = fs.canonicalize(path);
+        let canon = cres.isOk()? cres.unwrap(): path;
+        if this.visited.has(canon) {
+            return;
+        }
+        this.visited.add(canon);
+        let r = fs.readText(path);
+        if r.isErr() {
+            throw "cannot read `" + path + "`";
+        }
+        this.processText(r.unwrap(), path, depth);
+    }
+
+    fn processText(text: String, path: String, depth: Int) throws {
+        let joinedRaw = joinContinuations(text);
+        let scanned = scanCLines(joinedRaw);
+        let joined = stripBlockComments(joinedRaw);
+        let primary = this.primary;
+        let pending: Array<String> = [];
+        let lines = cLines(joined);
+        let idx = 0;
+        while idx < lines.length() {
+            let raw = lines[idx];
+            if primary && idx < scanned.length() {
+                let sl = scanned[idx];
+                let ci = 0;
+                while ci < sl.comments.length() {
+                    let c = sl.comments[ci];
+                    if c.leading {
+                        let t = cleanCDoc(c.body, c.lineStyle);
+                        if t != null {
+                            pending.push(t);
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
+            let line = trimStartS(raw);
+            if !line.startsWith("#") {
+                let sl = idx < scanned.length()? scanned[idx]: null;
+                let blank = trimS(raw) == "" && !(sl != null && (sl as ScannedLine).inBlock);
+                if blank {
+                    pending = [];
+                    idx = idx + 1;
+                    continue;
+                }
+                if !this.state.isActive() {
+                    pending = [];
+                    idx = idx + 1;
+                    continue;
+                }
+                let lexed = lexC(raw);
+                let lexedEmpty = lexed.length() == 0;
+                let needsExpand = false;
+                let ti = 0;
+                while ti < lexed.length() {
+                    let id = tokIdent(lexed[ti]);
+                    if id != null && (this.state.lexedDefines.has(id as String) || this.state.funLike.has(id as String)) {
+                        needsExpand = true;
+                    }
+                    ti = ti + 1;
+                }
+                let expanded: Array<Ctok>;
+                if needsExpand {
+                    let stage = expandDefines(lexed, this.state.lexedDefines);
+                    expanded = expandFunLike(stage, this.state.funLike);
+                } else {
+                    expanded = lexed;
+                }
+                if primary && pending.length() > 0 && !lexedEmpty {
+                    this.docMarkPos.push(this.toks.length());
+                    this.docMarkText.push(pending.join("\n\n"));
+                    pending = [];
+                }
+                let ei = 0;
+                while ei < expanded.length() {
+                    this.toks.push(expanded[ei]);
+                    this.tokPrimary.push(primary);
+                    ei = ei + 1;
+                }
+                idx = idx + 1;
+                continue;
+            }
+            let body = trimStartS(line.slice(1, line.length()));
+            let wordParts = splitFirstWs(body);
+            let word = wordParts[0];
+            let rest = wordParts.length() > 1? trimStartS(wordParts[1]): "";
+            if word == "define" {
+                if this.handleDefine(rest, primary, pending) {
+                    pending = [];
+                }
+                idx = idx + 1;
+                continue;
+            }
+            if word == "undef" {
+                if this.state.isActive() {
+                    let name = firstWord(rest);
+                    this.state.defines.delete(name);
+                    this.state.lexedDefines.delete(name);
+                    this.state.primaryDefines.delete(name);
+                    this.consts.delete(name);
+                }
+                idx = idx + 1;
+                continue;
+            }
+            if word == "ifdef" {
+                let parent = this.state.isActive();
+                let name = firstWord(rest);
+                let cond = this.state.defines.has(name);
+                this.state.active.push(parent && cond);
+                this.state.taken.push(parent && cond);
+                idx = idx + 1;
+                continue;
+            }
+            if word == "ifndef" {
+                let parent = this.state.isActive();
+                let name = firstWord(rest);
+                let cond = !this.state.defines.has(name);
+                this.state.active.push(parent && cond);
+                this.state.taken.push(parent && cond);
+                idx = idx + 1;
+                continue;
+            }
+            if word == "if" {
+                let parent = this.state.isActive();
+                let cond = parent && ifEval(rest, this.state.defines, this.consts) != 0;
+                this.state.active.push(cond);
+                this.state.taken.push(cond);
+                idx = idx + 1;
+                continue;
+            }
+            if word == "elif" {
+                if this.state.active.isEmpty() {
+                    throw "stray `#elif` in `" + path + "`";
+                }
+                this.state.active.pop();
+                let parent = this.state.isActive();
+                let takenV = this.state.taken.isEmpty()? false: this.state.taken.pop();
+                let cond = parent && !takenV && ifEval(rest, this.state.defines, this.consts) != 0;
+                this.state.active.push(cond);
+                this.state.taken.push(takenV || cond);
+                idx = idx + 1;
+                continue;
+            }
+            if word == "else" {
+                if this.state.active.isEmpty() {
+                    throw "stray `#else` in `" + path + "`";
+                }
+                this.state.active.pop();
+                let parent = this.state.isActive();
+                let takenV = this.state.taken.isEmpty()? false: this.state.taken.pop();
+                let cond = parent && !takenV;
+                this.state.active.push(cond);
+                this.state.taken.push(true);
+                idx = idx + 1;
+                continue;
+            }
+            if word == "endif" {
+                if this.state.active.isEmpty() {
+                    throw "stray `#endif` in `" + path + "`";
+                }
+                this.state.active.pop();
+                if !this.state.taken.isEmpty() {
+                    this.state.taken.pop();
+                }
+                idx = idx + 1;
+                continue;
+            }
+            if word == "include" {
+                if !this.state.isActive() {
+                    idx = idx + 1;
+                    continue;
+                }
+                let arg = trimS(rest);
+                if arg.startsWith("\"") {
+                    let q = arg.slice(1, arg.length());
+                    let end = q.indexOf("\"");
+                    if end != -1 {
+                        let name = q.slice(0, end);
+                        let cand = joinChild(parentDir(path), name);
+                        if !fs.isFile(cand) {
+                            let di = 0;
+                            while di < this.includeDirs.length() {
+                                let alt = joinChild(this.includeDirs[di], name);
+                                if fs.isFile(alt) {
+                                    cand = alt;
+                                    break;
+                                }
+                                di = di + 1;
+                            }
+                        }
+                        if fs.isFile(cand) {
+                            let was = this.primary;
+                            this.primary = false;
+                            try {
+                                this.processFile(cand, depth + 1);
+                            } catch (err) {
+                                this.primary = was;
+                                throw (err as String);
+                            }
+                            this.primary = was;
+                        }
+                    }
+                }
+                idx = idx + 1;
+                continue;
+            }
+            idx = idx + 1;
+        }
+    }
+
+    fn handleDefine(rest: String, primary: Bool, pending: Array<String>): Bool {
+        if !this.state.isActive() {
+            return false;
+        }
+        let name = firstChunkWsOrParen(rest);
+        if name == "" {
+            return false;
+        }
+        let after = rest.slice(name.length(), rest.length());
+        if after.startsWith("(") {
+            let inner = after.slice(1, after.length());
+            let end = inner.indexOf(")");
+            if end != -1 {
+                let paramParts = inner.slice(0, end).split(",");
+                let params: Array<String> = [];
+                let pi = 0;
+                while pi < paramParts.length() {
+                    let t = trimS(paramParts[pi]);
+                    if t != "" {
+                        params.push(t);
+                    }
+                    pi = pi + 1;
+                }
+                let fbody = trimStartS(inner.slice(end + 1, inner.length()));
+                if !containsStr(params, "...") && !fbody.contains("#") {
+                    this.state.funLike.set(name, new FunLikeMacro(params, lexC(fbody)));
+                }
+            }
+            return true;
+        }
+        if primary && pending.length() > 0 {
+            if !this.defineDocs.has(name) {
+                this.defineDocs.set(name, pending.join("\n\n"));
+            }
+        }
+        let value = trimStartS(after);
+        if primary {
+            this.state.primaryDefines.add(name);
+        }
+        this.state.defines.set(name, value);
+        this.state.lexedDefines.set(name, lexC(value));
+        if value != "" && !value.startsWith("\"") {
+            let v = constExprValue(value, this.state.defines, this.consts);
+            switch v {
+                case.NumOpt.Val(n):
+                this.consts.set(name, n);
+                pass;
+                case.NumOpt.None:
+                pass;
+            }
+        }
+        return true;
+    }
+}
+
+fn firstWord(s: String): String {
+    let t = trimStartS(s);
+    let i = 0;
+    while i < t.length() && !isAsciiWsCode(t.charCodeAt(i)) {
+        i = i + 1;
+    }
+    return t.slice(0, i);
+}
+
+fn firstChunkWsOrParen(s: String): String {
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if isAsciiWsCode(c) || c == 40 {
+            return s.slice(0, i);
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+// Tokens stored in define tables are long-lived; expansion arrays must own
+// fresh instances, because sharing the table's objects across arrays leaves
+// dangling references once a table entry is replaced or freed (runtime ARC
+// defect: segfault in rnx_retain on re-expanded names like `#define TY int`
+// feeding `WRAP(TY) f();`).
+fn cloneTok(t: Ctok): Ctok {
+    switch t {
+        case.Ctok.Ident(s):
+        return Ctok.Ident(s);
+        case.Ctok.Num(s):
+        return Ctok.Num(s);
+        case.Ctok.Str(s):
+        return Ctok.Str(s);
+        case.Ctok.Chr(s):
+        return Ctok.Chr(s);
+        case.Ctok.Punct(s):
+        return Ctok.Punct(s);
+    }
+}
+
+fn expandDefines(toks: Array<Ctok>, obj: Map<String, Array<Ctok>>): Array<Ctok> {
+    let cur = toks;
+    let round = 0;
+    while round < 8 {
+        let next = expandOnce(cur, obj);
+        if next == null {
+            break;
+        }
+
+        let unchanged = arrayTokEq(next, cur);
+        cur = next;
+        if unchanged {
+            break;
+        }
+        round = round + 1;
+    }
+    return cur;
+}
+
+fn expandOnce(toks: Array<Ctok>, obj: Map<String, Array<Ctok>>): Array<Ctok>? {
+    let has = false;
+    let i = 0;
+    while i < toks.length() {
+        let id = tokIdent(toks[i]);
+        if id != null && obj.has(id as String) {
+            has = true;
+        }
+        i = i + 1;
+    }
+    if !has {
+        return null;
+    }
+    let out: Array<Ctok> = [];
+    let ti = 0;
+    while ti < toks.length() {
+        let t = toks[ti];
+        let id = tokIdent(t);
+        if id != null {
+            let rep = obj.get(id as String);
+            if rep != null {
+                let r = rep as Array<Ctok>;
+                let ri = 0;
+                while ri < r.length() {
+                    out.push(cloneTok(r[ri]));
+                    ri = ri + 1;
+                }
+            } else {
+                out.push(t);
+            }
+        } else {
+            out.push(t);
+        }
+        ti = ti + 1;
+    }
+    return out;
+}
+
+fn indexOfParam(params: Array<String>, p: String): Int {
+    let i = 0;
+    while i < params.length() {
+        if params[i] == p {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn expandFunLike(toks: Array<Ctok>, funLike: Map<String, FunLikeMacro>): Array<Ctok> {
+    let out: Array<Ctok> = [];
+    let n = toks.length();
+    let i = 0;
+    let expansions = 0;
+    while i < n {
+        let t = toks[i];
+        let id = tokIdent(t);
+        let entry: FunLikeMacro? = null;
+        if id != null {
+            let nm = id as String;
+            if funLike.has(nm) {
+                entry = funLike.get(nm);
+            }
+        }
+        if entry == null {
+            out.push(t);
+            i = i + 1;
+            continue;
+        }
+        let fl = entry as FunLikeMacro;
+        if expansions > 10000 {
+            out.push(t);
+            i = i + 1;
+            continue;
+        }
+        let nextIsParen = i + 1 < n && tokIsPunct(toks[i + 1], "(");
+        if !nextIsParen {
+            out.push(t);
+            i = i + 1;
+            continue;
+        }
+        let depth = 0;
+        let args: Array<Array<Ctok>> = [[]];
+        let j0 = i + 1;
+        let ok = true;
+        let j = j0;
+        while j < n {
+            let tj = toks[j];
+            let p = tokPunct(tj);
+            if p == null {
+                args[args.length() - 1].push(tj);
+                j = j + 1;
+                continue;
+            }
+            let ps = p as String;
+            if ps == "(" {
+                depth = depth + 1;
+                if depth > 1 {
+                    args[args.length() - 1].push(tj);
+                }
+                j = j + 1;
+            } else if ps == ")" {
+                if depth == 0 {
+                    ok = false;
+                    break;
+                }
+                depth = depth - 1;
+                if depth == 0 {
+                    j = j + 1;
+                    break;
+                }
+                args[args.length() - 1].push(tj);
+                j = j + 1;
+            } else if ps == "," && depth == 1 {
+                args.push([]);
+                j = j + 1;
+            } else {
+                args[args.length() - 1].push(tj);
+                j = j + 1;
+            }
+        }
+        if !ok || depth != 0 {
+            out.push(t);
+            i = i + 1;
+            continue;
+        }
+        if args.length() != fl.params.length
+        || (args.length() == 1 && fl.params.length() == 0 && args[0].length() > 0) {
+            out.push(t);
+            i = i + 1;
+            continue;
+        }
+        if fl.params.length() == 0 && args.length() == 1 && args[0].length() == 0 {
+            args = [];
+        }
+        let bi = 0;
+        while bi < fl.body.length() {
+            let b = fl.body[bi];
+            let bid = tokIdent(b);
+            if bid != null {
+                let idx = indexOfParam(fl.params, bid as String);
+                if idx != -1 {
+                    let a = args[idx];
+                    let ai = 0;
+                    while ai < a.length() {
+                        out.push(cloneTok(a[ai]));
+                        ai = ai + 1;
+                    }
+                } else {
+                    out.push(cloneTok(b));
+                }
+            } else {
+                out.push(cloneTok(b));
+            }
+            bi = bi + 1;
+        }
+        expansions = expansions + 1;
+        i = j;
+    }
+    return out;
+}

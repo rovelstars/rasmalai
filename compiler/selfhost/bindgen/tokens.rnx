@@ -1,0 +1,426 @@
+//! The C tokenizer and line scanner: tokens, comment-preserving line
+//! scan, block-comment stripping, line continuations, and the Rust
+//! `str::lines` emulation.
+import {
+    isAsciiAlphaCode,
+    isAsciiAlphaNumCode,
+    isAsciiDigitCode,
+    isAsciiWsCode,
+} from "./text";
+
+export enum Ctok {
+    Ident(String),
+    Num(String),
+    Str(String),
+    Chr(String),
+    Punct(String)
+}
+
+fn tokIdent(t: Ctok): String? {
+    switch t {
+        case.Ctok.Ident(s):
+        return s;
+        default:
+        return null;
+    }
+}
+
+fn tokNum(t: Ctok): String? {
+    switch t {
+        case.Ctok.Num(s):
+        return s;
+        default:
+        return null;
+    }
+}
+
+fn tokChr(t: Ctok): String? {
+    switch t {
+        case.Ctok.Chr(s):
+        return s;
+        default:
+        return null;
+    }
+}
+
+fn tokPunct(t: Ctok): String? {
+    switch t {
+        case.Ctok.Punct(s):
+        return s;
+        default:
+        return null;
+    }
+}
+
+fn tokIsStr(t: Ctok): Bool {
+    switch t {
+        case.Ctok.Str(_):
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn tokIsPunct(t: Ctok, p: String): Bool {
+    switch t {
+        case.Ctok.Punct(q):
+        return q == p;
+        default:
+        return false;
+    }
+}
+
+fn lexC(text: String): Array<Ctok> {
+    let out: Array<Ctok> = [];
+    let n = text.length();
+    let i = 0;
+    while i < n {
+        let b = text.charCodeAt(i);
+        if isAsciiWsCode(b) {
+            i = i + 1;
+            continue;
+        }
+        if b == 47 && i + 1 < n && text.charCodeAt(i + 1) == 47 {
+            while i < n && text.charCodeAt(i) != 10 {
+                i = i + 1;
+            }
+            continue;
+        }
+        if b == 47 && i + 1 < n && text.charCodeAt(i + 1) == 42 {
+            i = i + 2;
+            while i + 1 < n && !(text.charCodeAt(i) == 42 && text.charCodeAt(i + 1) == 47) {
+                i = i + 1;
+            }
+            i = minInt(i + 2, n);
+            continue;
+        }
+        if b == 34 {
+            let parts: Array<String> = [];
+            i = i + 1;
+            while i < n && text.charCodeAt(i) != 34 {
+                if text.charCodeAt(i) == 92 && i + 1 < n {
+                    parts.push(text.slice(i, i + 2));
+                    i = i + 2;
+                } else {
+                    parts.push(text.slice(i, i + 1));
+                    i = i + 1;
+                }
+            }
+            i = minInt(i + 1, n);
+            out.push(Ctok.Str(parts.join("")));
+            continue;
+        }
+        if b == 39 {
+            let parts: Array<String> = [];
+            i = i + 1;
+            while i < n && text.charCodeAt(i) != 39 {
+                if text.charCodeAt(i) == 92 && i + 1 < n {
+                    parts.push(text.slice(i, i + 2));
+                    i = i + 2;
+                } else {
+                    parts.push(text.slice(i, i + 1));
+                    i = i + 1;
+                }
+            }
+            i = minInt(i + 1, n);
+            out.push(Ctok.Chr(parts.join("")));
+            continue;
+        }
+        if isIdentStartCode(b) {
+            let start = i;
+            while i < n && isIdentCharCode(text.charCodeAt(i)) {
+                i = i + 1;
+            }
+            out.push(Ctok.Ident(text.slice(start, i)));
+            continue;
+        }
+        if isAsciiDigitCode(b) || (b == 46 && i + 1 < n && isAsciiDigitCode(text.charCodeAt(i + 1))) {
+            let start = i;
+            while i < n && (isAsciiAlphaNumCode(text.charCodeAt(i)) || text.charCodeAt(i) == 46 || text.charCodeAt(i) == 95 || text.charCodeAt(i) == 39) {
+                i = i + 1;
+            }
+            out.push(Ctok.Num(text.slice(start, i)));
+            continue;
+        }
+        let three = i + 3 <= n? text.slice(i, i + 3): "";
+        let two = i + 2 <= n? text.slice(i, i + 2): "";
+        if three == "..." || three == "<<=" || three == ">>=" {
+            out.push(Ctok.Punct(three));
+            i = i + 3;
+            continue;
+        }
+        if two == "->" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&"
+        || two == "||" || two == "<<" || two == ">>" || two == "+=" || two == "-="
+        || two == "*=" || two == "/=" || two == "%=" || two == "&=" || two == "|="
+        || two == "^=" || two == "##" {
+            out.push(Ctok.Punct(two));
+            i = i + 2;
+            continue;
+        }
+        out.push(Ctok.Punct(text.slice(i, i + 1)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn isIdentStartCode(b: Int): Bool {
+    return isAsciiAlphaCode(b) || b == 95;
+}
+
+fn isIdentCharCode(b: Int): Bool {
+    return isAsciiAlphaNumCode(b) || b == 95;
+}
+
+fn minInt(a: Int, b: Int): Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+class ScannedComment {
+    let body: String;
+    let lineStyle: Bool;
+    let leading: Bool;
+
+    init(body: String, lineStyle: Bool, leading: Bool) {
+        this.body = body;
+        this.lineStyle = lineStyle;
+        this.leading = leading;
+    }
+}
+
+class ScannedLine {
+    let comments: Array<ScannedComment>;
+    let inBlock: Bool;
+
+    init(comments: Array<ScannedComment>, inBlock: Bool) {
+        this.comments = comments;
+        this.inBlock = inBlock;
+    }
+}
+
+fn scanCLines(text: String): Array<ScannedLine> {
+    let n = text.length();
+    let lines: Array<ScannedLine> = [];
+    let comments: Array<ScannedComment> = [];
+    let lineInBlock = false;
+    let seenCode = false;
+    let i = 0;
+    while i < n {
+        let b = text.charCodeAt(i);
+        if b == 10 {
+            lines.push(new ScannedLine(comments, lineInBlock));
+            comments = [];
+            lineInBlock = false;
+            seenCode = false;
+            i = i + 1;
+            continue;
+        }
+        if b == 34 || b == 39 {
+            seenCode = true;
+            let q = b;
+            i = i + 1;
+            while i < n && text.charCodeAt(i) != q && text.charCodeAt(i) != 10 {
+                if text.charCodeAt(i) == 92 {
+                    i = i + 1;
+                }
+                i = i + 1;
+            }
+            if i < n && text.charCodeAt(i) == q {
+                i = i + 1;
+            }
+            continue;
+        }
+        if b == 47 && i + 1 < n && text.charCodeAt(i + 1) == 47 {
+            let j = i + 2;
+            while j < n && text.charCodeAt(j) != 10 {
+                j = j + 1;
+            }
+            comments.push(new ScannedComment(text.slice(i + 2, j), true, !seenCode));
+            i = j;
+            continue;
+        }
+        if b == 47 && i + 1 < n && text.charCodeAt(i + 1) == 42 {
+            let leading = !seenCode;
+            lineInBlock = true;
+            let inner = i + 2;
+            let j = inner;
+            while j + 1 < n && !(text.charCodeAt(j) == 42 && text.charCodeAt(j + 1) == 47) {
+                if text.charCodeAt(j) == 10 {
+                    lines.push(new ScannedLine(comments, true));
+                    comments = [];
+                    seenCode = false;
+                }
+                j = j + 1;
+            }
+            let end = minInt(j, n);
+            if leading {
+                comments.push(new ScannedComment(text.slice(inner, end), false, true));
+            }
+            i = minInt(j + 2, n);
+            continue;
+        }
+        if !isAsciiWsCode(b) {
+            seenCode = true;
+        }
+        i = i + 1;
+    }
+    lines.push(new ScannedLine(comments, lineInBlock));
+    return lines;
+}
+
+fn stripBlockComments(text: String): String {
+    let n = text.length();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < n {
+        let b = text.charCodeAt(i);
+        if b == 34 {
+            parts.push("\"");
+            i = i + 1;
+            while i < n && text.charCodeAt(i) != 34 {
+                let c = text.charCodeAt(i);
+                if c == 10 {
+                    parts.push("\n");
+                    i = i + 1;
+                } else if c == 92 && i + 1 < n {
+                    parts.push(text.slice(i, i + 2));
+                    i = i + 2;
+                } else {
+                    parts.push(text.slice(i, i + 1));
+                    i = i + 1;
+                }
+            }
+            if i < n {
+                parts.push("\"");
+                i = i + 1;
+            }
+            continue;
+        }
+        if b == 39 {
+            parts.push("'");
+            i = i + 1;
+            while i < n && text.charCodeAt(i) != 39 {
+                let c = text.charCodeAt(i);
+                if c == 10 {
+                    parts.push("\n");
+                    i = i + 1;
+                } else if c == 92 && i + 1 < n {
+                    parts.push(text.slice(i, i + 2));
+                    i = i + 2;
+                } else {
+                    parts.push(text.slice(i, i + 1));
+                    i = i + 1;
+                }
+            }
+            if i < n {
+                parts.push("'");
+                i = i + 1;
+            }
+            continue;
+        }
+        if b == 47 && i + 1 < n && text.charCodeAt(i + 1) == 42 {
+            i = i + 2;
+            while i + 1 < n && !(text.charCodeAt(i) == 42 && text.charCodeAt(i + 1) == 47) {
+                if text.charCodeAt(i) == 10 {
+                    parts.push("\n");
+                }
+                i = i + 1;
+            }
+            i = minInt(i + 2, n);
+            parts.push(" ");
+            continue;
+        }
+        parts.push(text.slice(i, i + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn joinContinuations(text: String): String {
+    let n = text.length();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < n {
+        if text.charCodeAt(i) == 92 && i + 1 < n && text.charCodeAt(i + 1) == 10 {
+            parts.push(" ");
+            i = i + 2;
+        } else {
+            parts.push(text.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn cLines(text: String): Array<String> {
+    if text == "" {
+        return[];
+    }
+    let parts = text.split("\n");
+    let n = parts.length();
+    let drop = text.endsWith("\n")? 1: 0;
+    let out: Array<String> = [];
+    let i = 0;
+    while i < n - drop {
+        let l = parts[i];
+        if l.endsWith("\u{d}") {
+            out.push(l.slice(0, l.length() - 1));
+        } else {
+            out.push(l);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn arrayTokEq(a: Array<Ctok>, b: Array<Ctok>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if !tokEq(a[i], b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tokKindKey(t: Ctok): Int {
+    switch t {
+        case.Ctok.Ident(_):
+        return 0;
+        case.Ctok.Num(_):
+        return 1;
+        case.Ctok.Str(_):
+        return 2;
+        case.Ctok.Chr(_):
+        return 3;
+        case.Ctok.Punct(_):
+        return 4;
+    }
+}
+
+fn tokPayload(t: Ctok): String {
+    switch t {
+        case.Ctok.Ident(s):
+        return s;
+        case.Ctok.Num(s):
+        return s;
+        case.Ctok.Str(s):
+        return s;
+        case.Ctok.Chr(s):
+        return s;
+        case.Ctok.Punct(s):
+        return s;
+    }
+}
+
+fn tokEq(a: Ctok, b: Ctok): Bool {
+    if tokKindKey(a) != tokKindKey(b) {
+        return false;
+    }
+    return tokPayload(a) == tokPayload(b);
+}
