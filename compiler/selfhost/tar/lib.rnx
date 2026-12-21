@@ -1,0 +1,154 @@
+//! POSIX ustar TarWriter, ported from compiler/frontend/src/tar.rs.
+//!
+//! The 512-byte header layout, octal field framing, checksum framing,
+//! typeflag, magic, uname/gname, and body padding reproduce the Rust
+//! bytes exactly. Two ports are deliberate: the sink is the caller's
+//! byte array instead of a generic `Write` (the JIT subset rejects
+//! interface-typed values, and both Rust call sites pass a `Vec<u8>`),
+//! and failures throw instead of returning `Result<(), Diagnostic>`
+//! because this package may only depend on `@std/*`. Message text is
+//! preserved. Parent directory records are not synthesized here: in
+//! Rust `frontend::pack::assemble_tar` owns that walk, so the port
+//! stops at TarWriter and the helpers it calls.
+import { ByteBuffer } from "@std/bytes";
+
+fn stringBytes(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn containsZero(bytes: Array<Int>): Bool {
+    let i = 0;
+    while i < bytes.length() {
+        if bytes[i] == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn octalDigits(value: Int): String {
+    if value == 0 {
+        return "0";
+    }
+    let digits = "01234567";
+    let out = "";
+    let v = value;
+    while v > 0 {
+        out = digits.slice(v & 7, (v & 7) + 1) + out;
+        v = v >> 3;
+    }
+    return out;
+}
+
+fn octalPadded(value: Int, width: Int): String {
+    let text = octalDigits(value);
+    let out = "";
+    while out.length() + text.length() < width {
+        out = out + "0";
+    }
+    return out + text;
+}
+
+fn octalInto(buf: Array<Int>, off: Int, len: Int, value: Int): Void {
+    let digits = stringBytes(octalDigits(value));
+    let pad = len - 1 - digits.length();
+    let i = 0;
+    while i < pad {
+        buf[off + i] = 48;
+        i = i + 1;
+    }
+    let j = 0;
+    while j < digits.length() {
+        buf[off + pad + j] = digits[j];
+        j = j + 1;
+    }
+    buf[off + len - 1] = 0;
+}
+
+fn copyBytes(dst: Array<Int>, off: Int, src: Array<Int>): Void {
+    let i = 0;
+    while i < src.length() {
+        dst[off + i] = src[i];
+        i = i + 1;
+    }
+}
+
+fn appendBytes(out: Array<Int>, bytes: Array<Int>): Void {
+    let i = 0;
+    while i < bytes.length() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn appendZeros(out: Array<Int>, count: Int): Void {
+    let i = 0;
+    while i < count {
+        out.push(0);
+        i = i + 1;
+    }
+}
+
+export class TarWriter {
+    let writer: Array<Int>;
+
+    init(writer: Array<Int>) {
+        this.writer = writer;
+    }
+
+    fn header(rel: String, size: Int, dir: Bool): Void throws {
+        let bytes = stringBytes(rel);
+        if bytes.length() > 100 || containsZero(bytes) {
+            throw "tar entry name too long: `" + rel + "`";
+        }
+        let head: Array<Int> = [];
+        appendZeros(head, 512);
+        copyBytes(head, 0, bytes);
+        let mode = dir? 493: 420;
+        octalInto(head, 100, 8, mode);
+        octalInto(head, 108, 8, 0);
+        octalInto(head, 116, 8, 0);
+        octalInto(head, 124, 12, size);
+        octalInto(head, 136, 12, 0);
+        let i = 148;
+        while i < 156 {
+            head[i] = 32;
+            i = i + 1;
+        }
+        head[156] = dir? 53: 48;
+        copyBytes(head, 257, stringBytes("ustar"));
+        head[262] = 0;
+        copyBytes(head, 263, stringBytes("00"));
+        copyBytes(head, 265, stringBytes("rnx"));
+        copyBytes(head, 297, stringBytes("rnx"));
+        let sum = 0;
+        i = 0;
+        while i < 512 {
+            sum = sum + head[i];
+            i = i + 1;
+        }
+        copyBytes(head, 148, stringBytes(octalPadded(sum, 6)));
+        head[154] = 0;
+        head[155] = 32;
+        appendBytes(this.writer, head);
+    }
+
+    fn addDir(relPath: String): Void throws {
+        let name = relPath.endsWith("/")? relPath: relPath + "/";
+        this.header(name, 0, true);
+    }
+
+    fn addFile(relPath: String, content: Array<Int>): Void throws {
+        this.header(relPath, content.length(), false);
+        appendBytes(this.writer, content);
+        let pad = (512 - content.length() % 512) % 512;
+        if pad > 0 {
+            appendZeros(this.writer, pad);
+        }
+    }
+
+    fn finish(): Void throws {
+        appendZeros(this.writer, 1024);
+    }
+}

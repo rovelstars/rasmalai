@@ -1,0 +1,249 @@
+import { TarWriter } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+import {
+    Hasher,
+    HashAlgorithm
+} from "@std/crypto";
+
+const GOLDEN_SHA256 = "301ec9c426fa7b3ac0b675ce45fa155577a4e8b7c8a3b313b670889281ee0cd9";
+
+fn bytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hexOfBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+        out = out + digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sha256Hex(bytes: Array<Int>): String {
+    let h = new Hasher(HashAlgorithm.Sha256);
+    h.update(ByteBuffer.fromArray(bytes));
+    return hexOfBytes(h.finish().toArray());
+}
+
+fn fixtureBytes(): Array < Int > throws {
+    let out: Array<Int> = [];
+    let tar = new TarWriter(out);
+    tar.addFile("a.txt", bytesOf("hello\n"));
+    tar.addDir("sub");
+    tar.addFile("sub/b.txt", bytesOf("world\n"));
+    tar.finish();
+    return out;
+}
+
+fn assertBytesAt(label: String, bytes: Array<Int>, off: Int, expected: Array<Int>) {
+    let i = 0;
+    while i < expected.length() {
+        assert(bytes[off + i] == expected[i], label);
+        i = i + 1;
+    }
+}
+
+fn assertTextAt(label: String, bytes: Array<Int>, off: Int, text: String) {
+    assertBytesAt(label, bytes, off, bytesOf(text));
+}
+
+fn octalDigitsOf(value: Int): String {
+    if value == 0 {
+        return "0";
+    }
+    let digits = "01234567";
+    let out = "";
+    let v = value;
+    while v > 0 {
+        out = digits.slice(v & 7, (v & 7) + 1) + out;
+        v = v >> 3;
+    }
+    return out;
+}
+
+fn paddedOctal(value: Int, width: Int): String {
+    let text = octalDigitsOf(value);
+    let out = "";
+    while out.length() + text.length() < width {
+        out = out + "0";
+    }
+    return out + text;
+}
+
+fn chksumOf(head: Array<Int>): String {
+    let sum = 0;
+    let i = 0;
+    while i < 512 {
+        let b = head[i];
+        if i >= 148 && i < 156 {
+            b = 32;
+        }
+        sum = sum + b;
+        i = i + 1;
+    }
+    return paddedOctal(sum, 6);
+}
+
+fn assertZeroRange(label: String, bytes: Array<Int>, off: Int, len: Int) {
+    let i = 0;
+    while i < len {
+        assert(bytes[off + i] == 0, label);
+        i = i + 1;
+    }
+}
+
+test fn headerFieldsMatchRustLayout() throws {
+    let out = fixtureBytes();
+    assert(out.length() == 3584, "total tar length");
+    assertTextAt("file name", out, 0, "a.txt");
+    assertTextAt("file mode", out, 100, "0000644");
+    assert(out[107] == 0, "mode nul");
+    assertTextAt("file uid", out, 108, "0000000");
+    assert(out[115] == 0, "uid nul");
+    assertTextAt("file gid", out, 116, "0000000");
+    assert(out[123] == 0, "gid nul");
+    assertTextAt("file size", out, 124, "00000000006");
+    assert(out[135] == 0, "size nul");
+    assertTextAt("file mtime", out, 136, "00000000000");
+    assert(out[147] == 0, "mtime nul");
+    assertTextAt("file chksum", out, 148, chksumOf(out));
+    assert(out[154] == 0, "chksum nul");
+    assert(out[155] == 32, "chksum space");
+    assert(out[156] == 48, "file typeflag");
+    assertZeroRange("file linkname", out, 157, 100);
+    assertTextAt("magic", out, 257, "ustar");
+    assert(out[262] == 0, "magic nul");
+    assertTextAt("version", out, 263, "00");
+    assertTextAt("uname", out, 265, "rnx");
+    assertTextAt("gname", out, 297, "rnx");
+    assertZeroRange("devmajor devminor", out, 329, 16);
+    assertZeroRange("prefix", out, 345, 155);
+    assertTextAt("dir name", out, 1024, "sub/");
+    assertTextAt("dir mode", out, 1124, "0000755");
+    assert(out[1131] == 0, "dir mode nul");
+    assertTextAt("dir size", out, 1148, "00000000000");
+    assert(out[1159] == 0, "dir size nul");
+    assert(out[1180] == 53, "dir typeflag");
+    assertZeroRange("trailer", out, out.length() - 1024, 1024);
+}
+
+test fn bytesMatchRustOracle() throws {
+    let out = fixtureBytes();
+    assert(out.length() == 3584, "oracle length");
+    assert(sha256Hex(out) == GOLDEN_SHA256, "oracle sha256");
+}
+
+test fn addDirKeepsSingleTrailingSlash() throws {
+    let a: Array<Int> = [];
+    let t1 = new TarWriter(a);
+    t1.addDir("sub/");
+    t1.finish();
+    let b: Array<Int> = [];
+    let t2 = new TarWriter(b);
+    t2.addDir("sub");
+    t2.finish();
+    assert(a.length() == b.length(), "slash lengths");
+    assert(sha256Hex(a) == sha256Hex(b), "slash bytes");
+    assertTextAt("dir name", a, 0, "sub/");
+}
+
+fn fillBytes(value: Int, count: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < count {
+        out.push(value);
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn padsBodiesToBlockMultiples() throws {
+    let full: Array<Int> = [];
+    let t1 = new TarWriter(full);
+    t1.addFile("big.bin", fillBytes(65, 512));
+    t1.finish();
+    assert(full.length() == 2048, "exact block length");
+    let over: Array<Int> = [];
+    let t2 = new TarWriter(over);
+    t2.addFile("over.bin", fillBytes(66, 513));
+    t2.finish();
+    assert(over.length() == 2560, "padded block length");
+}
+
+#[ShouldThrow("tar entry name too long")]
+test fn rejectsNamesTooLong() throws {
+    let out: Array<Int> = [];
+    let tar = new TarWriter(out);
+    tar.addFile("a".repeat(101), [1]);
+}
+
+test fn roundTripsThroughSystemTar() throws {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    let work = root + "/tar-roundtrip";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let out = fixtureBytes();
+    let tarPath = work + "/fixture.tar";
+    let written = fs.writeBytes(tarPath, ByteBuffer.fromArray(out), .Overwrite);
+    assert(written.isOk(), "write tar");
+    let list = Process.run("tar", ["-tvf", tarPath]);
+    assert(list.exitCode == 0, "tar -tvf exit");
+    let lines = list.stdoutText().split("\n");
+    let aLine = -1;
+    let dLine = -1;
+    let bLine = -1;
+    let l = 0;
+    while l < lines.length() {
+        let line = lines[l];
+        if line.endsWith("a.txt") {
+            aLine = l;
+        }
+        if line.endsWith("sub/") {
+            dLine = l;
+        }
+        if line.endsWith("sub/b.txt") {
+            bLine = l;
+        }
+        l = l + 1;
+    }
+    assert(aLine >= 0, "a.txt listed");
+    assert(dLine >= 0, "sub/ listed");
+    assert(bLine >= 0, "sub/b.txt listed");
+    assert(lines[aLine].startsWith("-rw"), "a.txt mode");
+    assert(lines[aLine].contains(" 6 "), "a.txt size");
+    assert(lines[dLine].startsWith("d"), "sub/ type");
+    assert(lines[bLine].startsWith("-rw"), "b.txt mode");
+    assert(lines[bLine].contains(" 6 "), "b.txt size");
+    let extract = work + "/extract";
+    assert(fs.mkdirAll(extract).isOk(), "mkdir extract");
+    let xf = Process.run("tar", ["-xf", tarPath, "-C", extract]);
+    assert(xf.exitCode == 0, "tar -xf exit");
+    assert(fs.isFile(extract + "/a.txt"), "extracted a.txt");
+    let aText = fs.readText(extract + "/a.txt");
+    assert(aText.isOk() && aText.unwrap() == "hello\n", "a.txt content");
+    assert(fs.isFile(extract + "/sub/b.txt"), "extracted sub/b.txt");
+    let bText = fs.readText(extract + "/sub/b.txt");
+    assert(bText.isOk() && bText.unwrap() == "world\n", "sub/b.txt content");
+    assert(fs.isDir(extract + "/sub"), "extracted sub dir");
+    fs.removeAll(work);
+}
