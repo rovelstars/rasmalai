@@ -185,7 +185,9 @@ export {
     ModConst,
     ParamTy,
     StaticAlloc,
-    StaticSlot
+    StaticSlot,
+    Capture,
+    PendingClosure
 } from "./state";
 export {
     Builder,
@@ -193,7 +195,8 @@ export {
     OptLirList,
     OptLocal,
     ScopeEntry,
-    LoopCtx
+    LoopCtx,
+    CatchCtx
 } from "./builder";
 export {
     lowerModule,

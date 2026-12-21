@@ -78,7 +78,8 @@ import {
 import {
     LowerState,
     ModConst,
-    VariantPair
+    VariantPair,
+    PendingClosure
 } from "./state";
 import {
     Simple,
@@ -99,6 +100,7 @@ import {
     lowerFnBody,
     lowerInitBody,
     lowerBareBody,
+    lowerClosureBody,
     ExprRes
 } from "./walker";
 import {
@@ -930,6 +932,8 @@ fn bodies(state: LowerState, m: AstModule): Bool {
         pass;
         di = di + 1;
     }
+    let pendingById: Map<Int, PendingClosure> = new Map<Int, PendingClosure>();
+    let closureMarked: Map<Int, Bool> = new Map<Int, Bool>();
     let ji = 0;
     while ji < jobs.length() {
         let job = jobs[ji];
@@ -956,6 +960,12 @@ fn bodies(state: LowerState, m: AstModule): Bool {
             }
             b.fnTparams = tps;
         }
+        if job.kind == 3 {
+            let pc = pendingById.get(job.id) as PendingClosure;
+            b.closurePrefix = pc.prefix;
+            b.enclosing = pc.enclosing;
+            b.hasEnclosing = pc.hasEnclosing;
+        }
         if implicitSuper.has(job.id) {
             b.implicitSuper = implicitSuper.get(job.id) as Int;
         }
@@ -963,6 +973,8 @@ fn bodies(state: LowerState, m: AstModule): Bool {
             lowerFnBody(b, job.fnDecl);
         } else if job.kind == 1 {
             lowerInitBody(b, job.params, job.body);
+        } else if job.kind == 3 {
+            lowerClosureBody(b, pendingById.get(job.id) as PendingClosure);
         } else {
             lowerBareBody(b, job.params, job.body);
         }
@@ -982,9 +994,96 @@ fn bodies(state: LowerState, m: AstModule): Bool {
             }
             return false;
         }
+        if job.kind == 3 {
+            state.out.functions[job.id].isClosure = true;
+        }
+        let pi = 0;
+        while pi < b.pending.length() {
+            let p = b.pending[pi];
+            let cid = state.out.functions.length();
+            state.out.functions.push(closureFunction(state, p));
+            state.out.fnIndex.set(p.name, cid);
+            pendingById.set(cid, p);
+            jobs.push(new BodyJob(cid, 3, dummyFnDecl(), p.params, dummyBlock()));
+            pi = pi + 1;
+        }
+        let pai = 0;
+        while pai < b.patchBb.length() {
+            if !applyClosurePatch(state, job.id, b.patchBb[pai], b.patchIx[pai], b.patchName[pai], b.patchSpan[pai], b.patchDst[pai], b.patchCaps[pai], b.patchDecay[pai], b.patchDecayThis[pai]) {
+                return false;
+            }
+            let pcid = state.out.fnIndex.get(b.patchName[pai]) as Int;
+            closureMarked.set(pcid, true);
+            pai = pai + 1;
+        }
         ji = ji + 1;
     }
+    markDirectClosureTargets(state, closureMarked);
     return true;
+}
+
+fn closureFunction(state: LowerState, p: PendingClosure): Function {
+    let params: Array<LirType> = [];
+    let i = 0;
+    while i < p.params.length() {
+        if p.params[i].ty != null {
+            params.push(resolveTy(state.out, p.params[i].ty as Type));
+        } else {
+            params.push(LirType.Any);
+        }
+        i = i + 1;
+    }
+    let ci = 0;
+    while ci < p.captures.length() {
+        params.push(p.captures[ci].ty);
+        ci = ci + 1;
+    }
+    let ret: LirType = LirType.Any;
+    if p.eraseRet {
+        ret = LirType.Any;
+    } else if p.retPresent {
+        ret = resolveTy(state.out, p.ret);
+    }
+    let noFeatures: Array<String> = [];
+    let noBlocks: Array<LirBlock> = [];
+    let sigParams: Array<LirType> = [];
+    let localsCopy: Array<LirType> = [];
+    let cpi = 0;
+    while cpi < params.length() {
+        sigParams.push(params[cpi]);
+        localsCopy.push(params[cpi]);
+        cpi = cpi + 1;
+    }
+    return new Function(p.name, params, sigParams, ret, p.throwsFlag, false, false, false, false, noFeatures, false, "", 0, null, localsCopy, noBlocks);
+}
+
+fn applyClosurePatch(state: LowerState, funcId: Int, bb: Int, ix: Int, name: String, span: Span, dst: Int, caps: Array<Int>, dec: Bool, decThis: Bool): Bool {
+    let cid = -1;
+    if state.out.fnIndex.has(name) {
+        cid = state.out.fnIndex.get(name) as Int;
+    }
+    if cid < 0 {
+        state.stageDiag = new Diagnostic(Code.E108, "closure target lost");
+        state.hasStageDiag = true;
+        return false;
+    }
+    let func = state.out.functions[funcId];
+    if instrTag(func.blocks[bb].instrs[ix]) != 37 {
+        state.stageDiag = new Diagnostic(Code.E108, "closure patch lost");
+        state.hasStageDiag = true;
+        return false;
+    }
+    func.blocks[bb].instrs[ix] = Instr.ClosureNew(span, dst, cid, caps, dec, decThis);
+    return true;
+}
+
+fn markDirectClosureTargets(state: LowerState, marked: Map<Int, Bool>): Void {
+    let keys = marked.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        state.out.functions[keys[ki]].isClosure = true;
+        ki = ki + 1;
+    }
 }
 
 fn containsStrL(xs: Array<String>, s: String): Bool {
@@ -1609,6 +1708,9 @@ fn arenaRewriteInstr(state: LowerState, ins: Instr): Instr {
                     while di2 < cd.dsts.length() {
                         dstsCopy.push(cd.dsts[di2]);
                         di2 = di2 + 1;
+                    }
+                    if cd.errSentinel >= 0 {
+                        return Instr.Call(CallData.withErr(cd.span, dstsCopy, cd.errSentinel, CallTarget.Fn(did), argsCopy));
                     }
                     return Instr.Call(new CallData(cd.span, dstsCopy, cd.err, CallTarget.Fn(did), argsCopy));
                 }

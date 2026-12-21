@@ -511,3 +511,196 @@ through small helpers that take `Expr` parameters. `fn` cannot
 be a local variable name, `Span` is a struct constructed as
 `Span(...)` not `new Span(...)`, and `MethodRef` must be
 imported to cast map values.
+
+## Survey of closures, generic solving, and statement forms (phase 8d, recorded before coding)
+
+- `lower/closure.rs` (794 lines): `infer_closure_ret`/`infer_simple`
+  (return-type inference for expression closures, used only for
+  generic seeds), the free-variable analysis (`closure_free_vars`,
+  `free_stmt`, `free_expr`, pattern binds/uses; journal-disciplined
+  scope tracking over a bound set seeded with the closure params),
+  and `body_uses_this`/`stmt_uses_this`/`expr_uses_this` plus the
+  `block_uses_super` family (the super variant already existed in
+  the 8b port as a deep search; see the 8b deviation note).
+- `lower/closures.rs` (308 lines): `lower_closure` (capture
+  collection in scope order, `this` capture, `ClosureNew` emission
+  with a patch recorded for the body-scheduling pass, `PendingClosure`
+  queueing), `ext_hint_target`/`ext_closure_hint`/
+  `erases_generic_ret`/`closure_hint_for` (closure parameter hints
+  and generic-erasure flags for `resolve_call_args`), and
+  `lower_closure_body` (param unboxing for boxed scalar params,
+  capture binding, expression-body return coercion with a retain
+  for captured heap values returned directly).
+- Generic solving lives in `lower/calls/intrinsics.rs`
+  (`closure_ret_seed`, `solve_generic`, `resolve_explicit`, about
+  190 lines) and `lower/calls/mod.rs` (`unify_generic`, about 60
+  lines). `solve_generic` runs at the head of `call_fn_ex` in Rust;
+  the 8c port deferred generic calls at exactly that point, so 8d
+  replaces the deferral with the solving pass and leaves the rest
+  of `call_fn_ex` untouched. The seed map normally comes from
+  `resolve_call_args` (closure arguments contribute via
+  `closure_ret_seed`); the 8c port's restructured argument lowering
+  has no seed channel, so 8d solves with an empty seed and records
+  that as a deviation below.
+- Statement forms in `lower/stmt.rs`: `lower_stmt_defer` (body
+  lowered into a scratch block, instrs lifted into an `Instr::Defer`
+  in the enclosing block), `lower_stmt_guard` (null compare plus
+  diverge check), `lower_stmt_try` (catch trampoline through the
+  `catch_stack`; arena exits on the trampoline are a no-op here
+  because arena blocks are deferred), `lower_stmt_throw` (catch
+  stack lookup, `allows_uncaught_throw` gate), `lower_for` plus
+  `lower_for_iter` (range/array indexed loop with a step block for
+  `continue`, and the `iterator()`/`next()` object protocol via
+  synthetic member calls), `lower_switch` with `lower_pattern`,
+  `retype_enum_scrutinee`, exhaustiveness checking, guard
+  fallthrough to the next case, and `fallthrough` state on the
+  builder, and the three destructure forms. `lower_stmt_try` in
+  Rust ignores the `finally` field (desugar handles it upstream);
+  the port mirrors that.
+- Method tables in `lower/calls/intrinsics.rs`:
+  `lower_string_method` ( seven builtins), `lower_array_method`
+  (`length`/`len`, `isEmpty`, `pop`, `map`/`filter` with a
+  closure-parameter hint of the element type pushed by
+  `lower_call_member` before argument lowering). The remaining
+  tables (`lower_prelude_enum_method`, `lower_vec_static`,
+  `lower_float_static`, `lower_vec_new` is already in,
+  `lower_json_parse_typed`, thread/pool/CPU/hardware, channel
+  send) stay deferred whole in 8d: they did not fit after items
+  1-3 below, and each needs fixtures the single-file harness
+  cannot express (prelude `Result` values, JSON types) or handles
+  the brief lists as out of scope.
+
+## Phase 8d results (generic solving, closures, statement remainder, string/array methods)
+
+Landed, in land order (items 1-3 from the brief, then item 4's
+string and array tables):
+
+1. Generic solving: `solveGeneric`, `unifyGeneric`, and
+   `resolveExplicit` in `walker.rnx`, called from `callFnEx`
+   exactly where Rust calls `solve_generic`. This retires
+   `e13_deferred_generic`, which now lowers byte-identically.
+   The array-element conversions generic returns need
+   (`erase_any_array`, `box_any_array`, `convert_float_array`
+   from `views.rs`) are ported as builder methods and wired into
+   `coerceToSlot`, replacing three 8b-era deferrals; the union
+   array wrap in the same function stays deferred. Nullable
+   primitive parameters, deferred since 8b, now just take the
+   `nubMark` Rust takes in `bind_params`.
+2. Closures: the free-variable analysis, `lowerClosure`,
+   `lowerExprClosure`, and `lowerClosureBody` in `walker.rnx`;
+   `Capture`/`PendingClosure` holders in `state.rnx`; builder
+   state for the closure sequence, pending queue, patch records,
+   hint/erase stacks, `closureRet`, `closureCaptures`, and
+   `closureThrows`. `lower.rnx` `bodies` drains each builder's
+   pending closures into the job queue (mirroring the Rust
+   `VecDeque` order), builds closure shells with `resolveTy`
+   (separate param/sig/locals arrays, as in Rust), applies
+   `ClosureNew` patches after the owning body finishes, and marks
+   direct closure targets at the end. Closure hints are pushed
+   from `lowerValueArg` when the declared parameter type has a
+   function signature, and the array `map`/`filter` element hint
+   is pushed in `lowerCallMember` before argument lowering, as
+   in Rust. This retires `e11_deferred_closure`. Trailing-block
+   calls stay deferred whole: they need `collect_target`/
+   `lower_collect_block` and the child-sink machinery, which is
+   a separate collection-block slice.
+3. Statement remainder: `switch` (int/range/enum/Is patterns,
+   exhaustiveness, guards, `fallthrough` builder state, enum
+   payload binding with the `Result` precise-type override,
+   scrutinee retyping), `for` (array and range indexed loops
+   including tuple bindings, plus the object `iterator()`/
+   `next()` protocol through synthetic member calls), `try`/
+   `catch`, `defer`, `guard`, `throw` (including bare rethrow),
+   `unsafe` blocks, and record/array destructuring including
+   `...rest` (array rest uses the ported `emit_array_extend`).
+   Range expressions landed with `for` because the range loop
+   reads the builder's range tuple; the tuple fields travel in
+   dedicated maps and `emitCopy` copies them alongside the
+   existing single-entry `ranges` mirror. Throwing calls fell
+   out of the try/throw work: `emitCheckedCall` is ported in
+   full (catch-target, throws-function, and uncaught-entry
+   paths) and `callFnEx` routes through it, with `try` fixtures
+   covering the catch-target and throws-function paths. Tuple destructuring stays deferred
+   whole: no landed form produces a `tuples` map entry (tuple
+   values and tuple/range signatures are still deferred), so the
+   form is unreachable in this port.
+4. Method tables: `lowerStringMethod` (retires
+   `e12_deferred_strmethod`) and `lowerArrayMethod` (`length`,
+   `len`, `isEmpty`, `pop`, `map`, `filter`), dispatched from the
+   existing string/array branches after the extension check, as
+   in Rust. Prelude-enum, vector, float-static, and JSON tables
+   stay deferred whole (see the survey note).
+
+Still deferred whole, failing loud with named E108 diagnostics:
+views array conversions remainder (union array wrap), thread/
+pool/CPU/hardware/asm intrinsics, channel send, operator hooks,
+range index and `stride`, array spread in literals (note
+`emit_array_extend` itself is now ported for destructure rest),
+arena construction, asm labels, macros, statics, tuple/range
+signatures and values, tuple destructuring, trailing-block
+calls, switch expressions, and incremental reuse. The
+GenRef-invalidation reachability gate from 8b is unchanged: it
+did not port cleanly in this slice (it needs the cross-function
+reachability scan over lowered bodies), so modules that need it
+still fail loud before dtor synthesis.
+
+Equivalence: fixtures f22_generic, f23_closure, f24_strmethod,
+f26_trydefer, f27_for, f28_destructure, f29_switch,
+f30_arraymethod, and the graduated e11/e12/e13 are
+byte-identical against the Rust oracle, as are all 8b/8c
+fixtures (f01-f21, e01-e10, and the generated `biggen`). Oracle
+dumps are under `/tmp/opencode/8d-rust`, rnx dumps under
+`/tmp/opencode/8d-rnx-final`, fixture sources under
+`/tmp/opencode/8d-fixtures`. The oracle binary from 8b was
+reused unchanged (same path-dependency build); no oracle rebuild
+was needed. One Rust test from `compiler/lir/tests/lower.rs`
+(`while_and_for`, and the `switch_try_defer` shape) is covered
+by f27/f29/f26 in dump form rather than as a ported unit test;
+the dump comparison is strictly stronger for these shapes.
+
+Perf (lower plus dump, 10 iterations, identical 1,666,910-byte
+dumps on both sides): Rust oracle 24 ms, rnx (JIT, gated
+`perfEvidence` test) 390 ms, about 16x slower, in line with the
+8c baseline (about 14x); the delta is run-to-run noise on this
+machine, not a new regression (the 8d changes add no per-instruction
+work to the arithmetic-heavy perf fixture).
+
+Deviations specific to 8d: `solveGeneric` starts from an empty
+seed (the `resolve_call_args` seed channel and
+`closure_ret_seed` integration are not wired; `closureRetSeed`
+is ported in `walker.rnx` but not wired to any caller, so
+generic calls whose type parameter is inferable only from a
+closure argument's return still fail loud with the Rust
+"cannot infer type parameter" diagnostic instead of lowering).
+Closure erase-ret hints are always false (the
+`erases_generic_ret` computation needs the seed channel).
+`CatchCtx` drops the arena fields (arena blocks are deferred,
+so the depths are always zero and the try trampoline emits no
+arena exits). `throw` outside try in a non-throwing entry
+function follows the Rust `allows_uncaught_throw` gate.
+`CallData.err` gained an `errSentinel` mirror field (default
+-1) set through a new `CallData.withErr` factory, because a
+non-null `Int?` local reads back garbage in the JIT; dump and
+verify read the sentinel first and fall back to the nullable
+field, so all 8a-8c dumps are unchanged. Closure patching
+records the `ClosureNew` fields in parallel builder arrays at
+emit time and rewrites the instruction wholesale during the
+patch pass, instead of switching on the extracted instruction.
+
+New stage-0 findings: a `switch` over a case payload extracted
+from another enum (the `If` condition inside `freeStmt`, the
+`Pattern` payloads inside `lowerSwitchStmt`) fails with
+"payload of non-enum" exactly like the `Spanned<T>` case from
+8c; the affected dispatches go through helpers that take the
+enum as a parameter (`freeIf`, `patternEnumData`,
+`patternLiteralExpr`, and friends). `from` cannot be a local
+variable name. A `Map<Int, Bool>` `sortedKeys()` call is fine,
+but the earlier 8c run from inside the package directory
+reported every `sortedKeys` as unknown; that was a wrong-working-directory
+artifact (the harness must run from `compiler/selfhost` with
+`--project lir`), not a checker change. The 8a `termTargets`
+`BrErr` pattern bound the catch-bind local as the catch block
+(six-field pattern with the block in the fourth slot); try
+fixtures exposed it because it made the merge block falsely
+reachable and tripped the finish reachability ICE. Fixed in
+`builder.rnx`.

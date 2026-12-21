@@ -29,6 +29,7 @@ import {
     ArithOp,
     CmpOp,
     NumKind,
+    NumKind,
     ConvertKind,
     VecKind,
     FloatKind,
@@ -67,7 +68,9 @@ import {
 } from "./instr";
 import {
     LowerState,
-    ModConst
+    ModConst,
+    PendingClosure,
+    Capture
 } from "./state";
 import {
     Simple,
@@ -124,6 +127,18 @@ export class ScopeEntry {
     }
 }
 
+export class CatchCtx {
+    let catchBb: Int;
+    let errLocal: Int;
+    let deferDepth: Int;
+
+    init(catchBb: Int, errLocal: Int, deferDepth: Int) {
+        this.catchBb = catchBb;
+        this.errLocal = errLocal;
+        this.deferDepth = deferDepth;
+    }
+}
+
 export class LoopCtx {
     let breakBb: Int;
     let contBb: Int;
@@ -172,7 +187,7 @@ fn termTargets(t: Terminator): Array<Int> {
         out.push(thenBb);
         out.push(elseBb);
         return out;
-        case.BrErr(_, _, _, catchBb, nextBb, _):
+        case.BrErr(_, _, catchBb, _, nextBb, _):
         out.push(catchBb);
         out.push(nextBb);
         return out;
@@ -241,6 +256,25 @@ export class Builder {
     let isInit: Bool;
     let implicitSuper: Int;
     let loopStack: Array<LoopCtx>;
+    let fallTargets: Array<Int>;
+    let fallPos: Int;
+    let hasFall: Bool;
+    let catchStack: Array<CatchCtx>;
+    let closureSeq: Int;
+    let pending: Array<PendingClosure>;
+    let patchBb: Array<Int>;
+    let patchIx: Array<Int>;
+    let patchName: Array<String>;
+    let patchSpan: Array<Span>;
+    let patchDst: Array<Int>;
+    let patchCaps: Array<Array<Int>>;
+    let patchDecay: Array<Bool>;
+    let patchDecayThis: Array<Bool>;
+    let closureHints: Array<Array<LirType>>;
+    let closureEraseRet: Array<Bool>;
+    let closureRet: Map<Int, LirType>;
+    let closureCaptures: Map<Int, Bool>;
+    let closureThrows: Map<Int, Bool>;
     let nub: Map<Int, Bool>;
     let precise: Map<Int, LirType>;
     let preciseErr: Map<Int, LirType>;
@@ -253,6 +287,11 @@ export class Builder {
     let records: Map<Int, Array<String>>;
     let recordLocals: Map<String, Int>;
     let ranges: Map<Int, Int>;
+    let rangeLo: Map<Int, Int>;
+    let rangeHi: Map<Int, Int>;
+    let rangeIncl: Map<Int, Int>;
+    let rangeStep: Map<Int, Int>;
+    let synthSeq: Int;
     let enclosing: String;
     let hasEnclosing: Bool;
     let fnTparams: Array<String>;
@@ -298,6 +337,25 @@ export class Builder {
         this.isInit = false;
         this.implicitSuper = -1;
         this.loopStack = [];
+        this.fallTargets = [];
+        this.fallPos = 0;
+        this.hasFall = false;
+        this.catchStack = [];
+        this.closureSeq = 0;
+        this.pending = [];
+        this.patchBb = [];
+        this.patchIx = [];
+        this.patchName = [];
+        this.patchSpan = [];
+        this.patchDst = [];
+        this.patchCaps = [];
+        this.patchDecay = [];
+        this.patchDecayThis = [];
+        this.closureHints = [];
+        this.closureEraseRet = [];
+        this.closureRet = new Map<Int, LirType>();
+        this.closureCaptures = new Map<Int, Bool>();
+        this.closureThrows = new Map<Int, Bool>();
         this.nub = new Map<Int, Bool>();
         this.precise = new Map<Int, LirType>();
         this.preciseErr = new Map<Int, LirType>();
@@ -310,6 +368,11 @@ export class Builder {
         this.records = new Map<Int, Array<String>>();
         this.recordLocals = new Map<String, Int>();
         this.ranges = new Map<Int, Int>();
+        this.rangeLo = new Map<Int, Int>();
+        this.rangeHi = new Map<Int, Int>();
+        this.rangeIncl = new Map<Int, Int>();
+        this.rangeStep = new Map<Int, Int>();
+        this.synthSeq = 0;
         this.fnTparams = [];
         this.deferCount = 0;
         this.unsafeDepth = 0;
@@ -334,7 +397,7 @@ export class Builder {
     }
 
     fn deferred(what: String, span: Span): Void {
-        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8c)", span));
+        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8d)", span));
     }
 
     fn iceNote(msg: String, hasSpan: Bool, span: Span): Void {
@@ -837,6 +900,12 @@ export class Builder {
         }
         if this.ranges.has(src) {
             this.ranges.set(dst, this.ranges.get(src) as Int);
+            if this.rangeLo.has(src) {
+                this.rangeLo.set(dst, this.rangeLo.get(src) as Int);
+                this.rangeHi.set(dst, this.rangeHi.get(src) as Int);
+                this.rangeIncl.set(dst, this.rangeIncl.get(src) as Int);
+                this.rangeStep.set(dst, this.rangeStep.get(src) as Int);
+            }
             return;
         }
         if dst != src {
@@ -934,8 +1003,7 @@ export class Builder {
                     return v;
                 }
                 if arrayBoxedElem(want) {
-                    this.deferred("array element erase in coerce_to_slot", span);
-                    return v;
+                    return this.eraseAnyArray(v, want, span);
                 }
             }
             let floatPair = (lirTypeTag(have) == 3 && lirTypeTag(want) == 4) || (lirTypeTag(have) == 4 && lirTypeTag(want) == 3);
@@ -944,16 +1012,14 @@ export class Builder {
                     this.func.locals[v] = slot;
                     return v;
                 }
-                this.deferred("float array conversion in coerce_to_slot", span);
-                return v;
+                return this.convertFloatArray(v, have, want, span);
             }
             if !hAny && wAny && arrayBoxedElem(have) {
                 if this.emptyArrays.has(v) {
                     this.func.locals[v] = slot;
                     return v;
                 }
-                this.deferred("array element box in coerce_to_slot", span);
-                return v;
+                return this.boxAnyArray(v, have, span);
             }
             if stag == TAG_ARRAY && lirTypeTag(want) == TAG_ENUM {
                 this.deferred("union array wrap in coerce_to_slot", span);
@@ -1017,6 +1083,130 @@ export class Builder {
             return dst;
         }
         return v;
+    }
+
+    fn eraseAnyArray(src: Int, elem: LirType, span: Span): Int {
+        let out = this.localOf(LirType.Array(elem));
+        let es = elemSize(elem);
+        this.emit(Instr.ArrayNew(span, out, 0, es));
+        let len = this.localOf(LirType.I64);
+        this.emit(Instr.ArrayLen(span, len, src));
+        let idx0 = this.localOf(LirType.I64);
+        this.emit(Instr.Const(span, idx0, Lit.Int(0)));
+        let head = this.newBlock();
+        let body = this.newBlock();
+        let exit = this.newBlock();
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(head);
+        let cond = this.localOf(LirType.Bool);
+        this.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cond, idx0, len));
+        this.setTerm(Terminator.BrIf(span, cond, body, exit));
+        this.setCurrent(body);
+        let slot = this.localOf(LirType.I64);
+        this.emit(Instr.ArrayGet(span, slot, src, idx0, 8, true));
+        let raw = this.localOf(elem);
+        this.emitAnyUnbox(raw, slot, span);
+        this.emit(Instr.ArrayPush(span, out, raw, es));
+        let one = this.constInt(1, span);
+        let next = this.localOf(LirType.I64);
+        this.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, next, idx0, one));
+        this.emitCopy(idx0, next, span);
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(exit);
+        return out;
+    }
+
+    fn boxAnyArray(src: Int, elem: LirType, span: Span): Int {
+        let out = this.localOf(LirType.Array(LirType.Any));
+        this.emit(Instr.ArrayNew(span, out, 0, 8));
+        let len = this.localOf(LirType.I64);
+        this.emit(Instr.ArrayLen(span, len, src));
+        let idx0 = this.localOf(LirType.I64);
+        this.emit(Instr.Const(span, idx0, Lit.Int(0)));
+        let head = this.newBlock();
+        let body = this.newBlock();
+        let exit = this.newBlock();
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(head);
+        let cond = this.localOf(LirType.Bool);
+        this.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cond, idx0, len));
+        this.setTerm(Terminator.BrIf(span, cond, body, exit));
+        this.setCurrent(body);
+        let raw = this.localOf(elem);
+        this.emit(Instr.ArrayGet(span, raw, src, idx0, elemSize(elem), true));
+        let boxed = this.localOf(LirType.Any);
+        let tag = this.anyBoxTag(elem);
+        if tag < 0 {
+            tag = 0;
+        }
+        this.emitAnyBox(boxed, tag, raw, span);
+        this.emit(Instr.ArrayPush(span, out, boxed, 8));
+        this.nubRelease(boxed, span);
+        let one = this.constInt(1, span);
+        let next = this.localOf(LirType.I64);
+        this.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, next, idx0, one));
+        this.emitCopy(idx0, next, span);
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(exit);
+        return out;
+    }
+
+    fn convertFloatArray(src: Int, have: LirType, want: LirType, span: Span): Int {
+        let out = this.localOf(LirType.Array(want));
+        let esWant = elemSize(want);
+        this.emit(Instr.ArrayNew(span, out, 0, esWant));
+        let len = this.localOf(LirType.I64);
+        this.emit(Instr.ArrayLen(span, len, src));
+        let idx0 = this.localOf(LirType.I64);
+        this.emit(Instr.Const(span, idx0, Lit.Int(0)));
+        let head = this.newBlock();
+        let body = this.newBlock();
+        let exit = this.newBlock();
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(head);
+        let cond = this.localOf(LirType.Bool);
+        this.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cond, idx0, len));
+        this.setTerm(Terminator.BrIf(span, cond, body, exit));
+        this.setCurrent(body);
+        let raw = this.localOf(have);
+        this.emit(Instr.ArrayGet(span, raw, src, idx0, elemSize(have), true));
+        let converted = this.coerceToSlot(raw, want, span);
+        this.emit(Instr.ArrayPush(span, out, converted, esWant));
+        let one = this.constInt(1, span);
+        let next = this.localOf(LirType.I64);
+        this.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, next, idx0, one));
+        this.emitCopy(idx0, next, span);
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(exit);
+        return out;
+    }
+
+    fn emitArrayExtend(dst: Int, src: Int, elemTy: LirType, start: Int, span: Span): Void {
+        let esGet = this.elemSizeOf(src);
+        let esPush = elemSize(elemTy);
+        let len = this.localOf(LirType.I64);
+        this.emit(Instr.ArrayLen(span, len, src));
+        let idx0 = this.localOf(LirType.I64);
+        this.emitCopy(idx0, start, span);
+        let head = this.newBlock();
+        let body = this.newBlock();
+        let exit = this.newBlock();
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(head);
+        let cond = this.localOf(LirType.Bool);
+        this.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cond, idx0, len));
+        this.setTerm(Terminator.BrIf(span, cond, body, exit));
+        this.setCurrent(body);
+        let item = this.localOf(LirType.Any);
+        this.emit(Instr.ArrayGet(span, item, src, idx0, esGet, true));
+        let item2 = this.coerceToSlot(item, elemTy, span);
+        this.emit(Instr.ArrayPush(span, dst, item2, esPush));
+        let one = this.constInt(1, span);
+        let next = this.localOf(LirType.I64);
+        this.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, next, idx0, one));
+        this.emitCopy(idx0, next, span);
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(exit);
     }
 
     fn implementors(ii: Int): Array<Int> {

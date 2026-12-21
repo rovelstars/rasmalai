@@ -15,7 +15,9 @@ import {
     Module as AstModule,
     Decl,
     Expr,
-    Type
+    Type,
+    Param,
+    FnBody
 } from "../lexer/lib";
 import {
     Module as LirModule,
@@ -45,6 +47,58 @@ export class GenericSig {
         this.tparams = tparams;
         this.params = params;
         this.ret = ret;
+    }
+}
+
+export class Capture {
+    let name: String;
+    let hasName: Bool;
+    let ty: LirType;
+    let src: Int;
+    let isThis: Bool;
+    let retPresent: Bool;
+    let ret: LirType;
+
+    init(name: String, hasName: Bool, ty: LirType, src: Int, isThis: Bool, retPresent: Bool, ret: LirType) {
+        this.name = name;
+        this.hasName = hasName;
+        this.ty = ty;
+        this.src = src;
+        this.isThis = isThis;
+        this.retPresent = retPresent;
+        this.ret = ret;
+    }
+}
+
+export class PendingClosure {
+    let name: String;
+    let params: Array<Param>;
+    let paramHints: Array<LirType>;
+    let retPresent: Bool;
+    let ret: Type;
+    let eraseRet: Bool;
+    let throwsFlag: Bool;
+    let body: FnBody;
+    let captures: Array<Capture>;
+    let decayThis: Bool;
+    let prefix: String;
+    let enclosing: String;
+    let hasEnclosing: Bool;
+
+    init(name: String, params: Array<Param>, paramHints: Array<LirType>, retPresent: Bool, ret: Type, eraseRet: Bool, throwsFlag: Bool, body: FnBody, captures: Array<Capture>, decayThis: Bool, prefix: String, enclosing: String, hasEnclosing: Bool) {
+        this.name = name;
+        this.params = params;
+        this.paramHints = paramHints;
+        this.retPresent = retPresent;
+        this.ret = ret;
+        this.eraseRet = eraseRet;
+        this.throwsFlag = throwsFlag;
+        this.body = body;
+        this.captures = captures;
+        this.decayThis = decayThis;
+        this.prefix = prefix;
+        this.enclosing = enclosing;
+        this.hasEnclosing = hasEnclosing;
     }
 }
 

@@ -27,7 +27,18 @@ import {
     CallArg,
     ArrayElem,
     RecordEntry,
-    MapEntry
+    MapEntry,
+    Pattern,
+    SwitchExprCase,
+    SwitchExprBody,
+    CatchClause,
+    ForBinding,
+    DestructureField,
+    MarkupChild,
+    recordEntryValue,
+    mapEntryValue,
+    FnType,
+    SwitchCase as AstSwitchCase
 } from "../lexer/lib";
 import {
     LirType,
@@ -84,6 +95,11 @@ import {
     SwitchCase,
     SwitchPat,
     MethodRef,
+    CatchBinding,
+    tupleItemsOf,
+    lirTypeEq,
+    unionVariantFor,
+    typeKey,
 } from "./instr";
 import {
     LowerState,
@@ -91,7 +107,10 @@ import {
     ParamInfoEntry,
     ParamTy,
     DefaultEntry,
-    ModConst
+    ModConst,
+    Capture,
+    PendingClosure,
+    GenericSig
 } from "./state";
 import {
     Simple,
@@ -102,12 +121,15 @@ import {
     unsignedWidth,
     typeResolved,
     resolveTy,
+    mapTy,
     OptType
 } from "./types";
 import {
     Builder,
     LoopCtx,
+    CatchCtx,
     OptLocal,
+    OptLirList,
     ScopeEntry
 } from "./builder";
 import { identOfExpr } from "./signatures";
@@ -382,9 +404,8 @@ fn lowerExpr(b: Builder, e: Expr, span: Span): ExprRes {
         case.OptCall(_, _, _):
         b.deferred("optional call", span);
         return new ExprRes(-1, Simple.Other);
-        case.Range(_, _, _):
-        b.deferred("range expression", span);
-        return new ExprRes(-1, Simple.Other);
+        case.Range(rangeLoE, rangeHiE, rangeIncl):
+        return lowerRangeExpr(b, rangeLoE, rangeHiE, rangeIncl, span);
         case.Call(callee, targs, callArgs, trailing):
         return lowerCallExpr(b, callee, targs, callArgs, trailing, span);
         case.New(target, newTargs, newArgs):
@@ -407,9 +428,13 @@ fn lowerExpr(b: Builder, e: Expr, span: Span): ExprRes {
         case.Macro(_, _, _):
         b.deferred("macro expression", span);
         return new ExprRes(-1, Simple.Other);
-        case.Closure(_, _, _, _, _, _):
-        b.deferred("closure expression", span);
-        return new ExprRes(-1, Simple.Other);
+        case.Closure(decayC, asyncC, paramsC, retOptC, throwsC, bodyC):
+        let retPresentC = retOptC != null;
+        let retC = Type.named("Any");
+        if retPresentC {
+            retC = retOptC as Type;
+        }
+        return lowerExprClosure(b, decayC, asyncC, paramsC, retPresentC, retC, throwsC, bodyC, span);
         case.Postfix(_, _):
         b.deferred("postfix expression", span);
         return new ExprRes(-1, Simple.Other);
@@ -1799,11 +1824,21 @@ fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
         case.DestructureTuple(_, _, _):
         b.deferred("tuple destructure statement", span);
         pass;
-        case.DestructureRecord(_, _, _):
-        b.deferred("record destructure statement", span);
+        case.DestructureRecord(recFields, recRest, recValue):
+        let recRestPresent = recRest != null;
+        let recRestName = "";
+        if recRestPresent {
+            recRestName = recRest as String;
+        }
+        lowerDestructureRecord(b, recFields, recRestPresent, recRestName, recValue);
         pass;
-        case.DestructureArray(_, _, _):
-        b.deferred("array destructure statement", span);
+        case.DestructureArray(arrNames, arrRest, arrValue):
+        let arrRestPresent = arrRest != null;
+        let arrRestName = "";
+        if arrRestPresent {
+            arrRestName = arrRest as String;
+        }
+        lowerDestructureArray(b, arrNames, arrRestPresent, arrRestName, arrValue);
         pass;
         case.Assign(target, op, value):
         lowerAssign(b, target, op, value, span);
@@ -1823,11 +1858,16 @@ fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
         case.DoWhile(body, cond):
         lowerDoWhile(b, body, cond, span);
         pass;
-        case.For(_, _, _):
-        b.deferred("for statement", span);
+        case.For(forBinding, forIter, forBody):
+        lowerForStmt(b, forBinding, forIter, forBody, span);
         pass;
-        case.Switch(_, _, _):
-        b.deferred("switch statement", span);
+        case.Switch(scrutS, casesS, defS):
+        let defPresentS = defS != null;
+        let defListS: Array<Spanned<Stmt>> = [];
+        if defPresentS {
+            defListS = defS as Array<Spanned<Stmt>>;
+        }
+        lowerSwitchStmt(b, scrutS, casesS, defPresentS, defListS);
         pass;
         case.Return(v):
         lowerReturn(b, v, span);
@@ -1841,25 +1881,33 @@ fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
         case.Pass: pass;
         case.Empty: pass;
         case.Fallthrough:
-        b.deferred("fallthrough statement", span);
+        lowerFallthroughStmt(b, span);
         pass;
-        case.Defer(_):
-        b.deferred("defer statement", span);
+        case.Defer(blk):
+        lowerDeferStmt(b, blk, span);
         pass;
-        case.Guard(_, _, _):
-        b.deferred("guard statement", span);
+        case.Guard(gname, gvalue, gotherwise):
+        lowerGuardStmt(b, gname, gvalue, gotherwise, span);
         pass;
-        case.Try(_, _, _):
-        b.deferred("try statement", span);
+        case.Try(tbody, tcatch, _):
+        let catchPresent = tcatch != null;
+        let catchName = "";
+        let catchBody = tbody;
+        if catchPresent {
+            let cc = tcatch as CatchClause;
+            catchName = cc.name;
+            catchBody = cc.body;
+        }
+        lowerTryStmt(b, tbody, catchPresent, catchName, catchBody);
         pass;
-        case.UnsafeBlock(_):
-        b.deferred("unsafe statement", span);
+        case.UnsafeBlock(blk2):
+        lowerUnsafeStmt(b, blk2);
         pass;
         case.ArenaBlock(_, _):
         b.deferred("arena statement", span);
         pass;
-        case.Throw(_):
-        b.deferred("throw statement", span);
+        case.Throw(tv):
+        lowerThrowStmt(b, tv, span);
         pass;
         case.Slot(_, _):
         b.failDiag(b.err(Code.E108, "a slot is only valid directly inside a collection block", span));
@@ -2994,8 +3042,16 @@ fn bindParams(b: Builder, params: Array<Param>): Void {
                 b.payloadChain.set(idx, chain);
             }
             if nubTy(tyType) {
-                b.deferred("nullable primitive parameter", p.span);
-                return;
+                b.nubMark(idx);
+            }
+            if tyType.fnSig != null {
+                let psig = tyType.fnSig as FnType;
+                if psig.ret != null {
+                    let pret = b.resolveHere(psig.ret as Type);
+                    if b.anyBoxTag(pret) >= 0 {
+                        b.closureRet.set(idx, pret);
+                    }
+                }
             }
         }
         idx = idx + 1;
@@ -3427,6 +3483,37 @@ fn arrayBoxedElem2(elem: LirType): Bool {
 }
 
 fn lowerValueArg(b: Builder, hasDecl: Bool, decl: Type, value: Spanned<Expr>): ExprRes {
+    if hasDecl && decl.fnSig != null {
+        let fsig = decl.fnSig as FnType;
+        let hint: Array<LirType> = [];
+        let hi = 0;
+        while hi < fsig.params.length() {
+            hint.push(b.resolveHere(fsig.params[hi]));
+            hi = hi + 1;
+        }
+        b.closureHints.push(hint);
+        b.closureEraseRet.push(false);
+        let inner = lowerValueArgInner(b, hasDecl, decl, value);
+        let keptHints: Array<Array<LirType>> = [];
+        let khi = 0;
+        while khi < b.closureHints.length() - 1 {
+            keptHints.push(b.closureHints[khi]);
+            khi = khi + 1;
+        }
+        b.closureHints = keptHints;
+        let keptErase: Array<Bool> = [];
+        let kei = 0;
+        while kei < b.closureEraseRet.length() - 1 {
+            keptErase.push(b.closureEraseRet[kei]);
+            kei = kei + 1;
+        }
+        b.closureEraseRet = keptErase;
+        return inner;
+    }
+    return lowerValueArgInner(b, hasDecl, decl, value);
+}
+
+fn lowerValueArgInner(b: Builder, hasDecl: Bool, decl: Type, value: Spanned<Expr>): ExprRes {
     if hasDecl {
         let slot = b.resolveHere(decl);
         if lirTypeTag(slot) == TAG_ENUM {
@@ -3833,8 +3920,7 @@ fn resultPayloadType(t: Type): OptType {
 fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: Int, hasSelfArg: Bool, span: Span): ExprRes {
     let funcRec = b.state.out.functions[id];
     let fname = funcRec.name;
-    if targs.length() > 0 || b.state.genericFns.has(fname) {
-        b.deferred("generic function call", span);
+    if !solveGeneric(b, id, targs, argv, span) {
         return new ExprRes(-1, Simple.Other);
     }
     if funcRec.isUnsafe && b.unsafeDepth == 0 {
@@ -3923,13 +4009,11 @@ fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: 
         outArgs.push(r);
         oi = oi + 1;
     }
-    if funcRec.throwsFlag {
-        b.deferred("throwing call", span);
-        return new ExprRes(-1, Simple.Other);
-    }
     let noErr: Int? = null;
     if lirTypeTag(funcRec.ret) == TAG_VOID {
-        b.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Fn(id), outArgs)));
+        if !emitCheckedCall(b, id, [], outArgs, span) {
+            return new ExprRes(-1, Simple.Other);
+        }
         emitArraySyncs(b, syncOrigs, syncCopies, syncElems, span);
         let dstV = b.localOf(LirType.Null);
         b.emit(Instr.Const(span, dstV, Lit.Null));
@@ -3947,7 +4031,9 @@ fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: 
             b.nubMark(dst);
         }
     }
-    b.emit(Instr.Call(new CallData(span, dsts, noErr, CallTarget.Fn(id), outArgs)));
+    if !emitCheckedCall(b, id, dsts, outArgs, span) {
+        return new ExprRes(-1, Simple.Other);
+    }
     emitArraySyncs(b, syncOrigs, syncCopies, syncElems, span);
     let rtPresent = false;
     let rt = Type.named("Any");
@@ -3987,14 +4073,86 @@ fn callFnPlain(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, span: 
     return callFnEx(b, id, targs, argv, -1, false, span);
 }
 
+export class CatchTarget {
+    let present: Bool;
+    let bb: Int;
+    let bindLocal: Int;
+    let depth: Int;
+
+    init(present: Bool, bb: Int, bindLocal: Int, depth: Int) {
+        this.present = present;
+        this.bb = bb;
+        this.bindLocal = bindLocal;
+        this.depth = depth;
+    }
+}
+
+fn catchTargetOf(b: Builder): CatchTarget {
+    let i = b.catchStack.length() - 1;
+    while i >= 0 {
+        let c = b.catchStack[i];
+        if c.catchBb >= 0 {
+            return new CatchTarget(true, c.catchBb, c.errLocal, c.deferDepth);
+        }
+        i = i - 1;
+    }
+    return new CatchTarget(false, -1, -1, 0);
+}
+
+fn setThrowTerm(b: Builder, span: Span, src: Int, target: CatchTarget): Void {
+    let binding: CatchBinding? = null;
+    if target.present {
+        binding = new CatchBinding(target.bb, target.bindLocal, target.depth);
+    }
+    b.setTerm(Terminator.Throw(span, src, binding));
+}
+
 fn emitCheckedCall(b: Builder, id: Int, dsts: Array<Int>, argv: Array<Int>, span: Span): Bool {
     let funcRec = b.state.out.functions[id];
-    if funcRec.throwsFlag {
-        b.deferred("throwing call", span);
+    if !funcRec.throwsFlag {
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, dsts, noErr, CallTarget.Fn(id), argv)));
+        return true;
+    }
+    let err = b.localOf(LirType.Error);
+    let target = catchTargetOf(b);
+    if target.present {
+        let next = b.newBlock();
+        b.emit(Instr.Call(CallData.withErr(span, dsts, err, CallTarget.Fn(id), argv)));
+        b.emitRunDefers(target.depth);
+        b.setTerm(Terminator.BrErr(span, err, target.bb, target.bindLocal, next, target.depth));
+        b.setCurrent(next);
+        return true;
+    }
+    if b.throwsFn {
+        let next = b.newBlock();
+        let prop = b.newBlock();
+        b.emit(Instr.Call(CallData.withErr(span, dsts, err, CallTarget.Fn(id), argv)));
+        let bind = b.localOf(LirType.Error);
+        b.setTerm(Terminator.BrErr(span, err, prop, bind, next, b.deferCount));
+        b.setCurrent(prop);
+        b.emitRunDefers(0);
+        setThrowTerm(b, span, bind, new CatchTarget(false, -1, -1, 0));
+        b.setCurrent(next);
+        return true;
+    }
+    if !b.allowsUncaughtThrow() {
+        let fname = funcRec.name;
+        let short = shortName(fname);
+        let d = b.err(Code.E108, "call to throwing function `" + short + "` outside `try` needs a `throws` function signature", span);
+        d.withHint("wrap the call in `try`/`catch` or add `throws` to the enclosing function");
+        b.failDiag(d);
         return false;
     }
-    let noErr: Int? = null;
-    b.emit(Instr.Call(new CallData(span, dsts, noErr, CallTarget.Fn(id), argv)));
+    b.emit(Instr.Call(CallData.withErr(span, dsts, err, CallTarget.Fn(id), argv)));
+    let merge = b.newBlock();
+    let trap = b.newBlock();
+    let bind2 = b.localOf(LirType.Error);
+    b.setTerm(Terminator.BrErr(span, err, trap, bind2, merge, b.deferCount));
+    b.setCurrent(trap);
+    b.emitRunDefers(0);
+    setThrowTerm(b, span, bind2, new CatchTarget(false, -1, -1, 0));
+    b.setCurrent(merge);
     return true;
 }
 
@@ -5639,6 +5797,12 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
             }
         }
     }
+    let pushedHof = false;
+    if ttag == TAG_ARRAY && (field == "map" || field == "filter") && args.length() == 1 && closureAllUntyped(args[0].value.node) {
+        let hofHint: Array<LirType> = [innerOf(ty)];
+        b.closureHints.push(hofHint);
+        pushedHof = true;
+    }
     let argv: Array<Int> = [];
     let ai2 = 0;
     while ai2 < args.length() {
@@ -5653,6 +5817,15 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
         }
         argv.push(rr.local);
         ai2 = ai2 + 1;
+    }
+    if pushedHof {
+        let keptHints2: Array<Array<LirType>> = [];
+        let khi2 = 0;
+        while khi2 < b.closureHints.length() - 1 {
+            keptHints2.push(b.closureHints[khi2]);
+            khi2 = khi2 + 1;
+        }
+        b.closureHints = keptHints2;
     }
     if ttag == TAG_OBJ && shortName(objNameOf(ty)) == "Channel" && field == "send" {
         b.deferred("channel send", span);
@@ -5789,16 +5962,14 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
         if eid >= 0 {
             return lowerExtCall(b, eid, obj, args, argv, targs, span);
         }
-        b.deferred("string method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerStringMethod(b, obj, field, argv, span);
     }
     if ttag == TAG_ARRAY {
         let eid = findExtensionOf(b, ty, field);
         if eid >= 0 {
             return lowerExtCall(b, eid, obj, args, argv, targs, span);
         }
-        b.deferred("array method", span);
-        return new ExprRes(-1, Simple.Other);
+        return lowerArrayMethod(b, obj, innerOf(ty), field, args, argv, span);
     }
     if ttag == TAG_I64 || ttag == TAG_U64 || ttag == TAG_F64 || ttag == TAG_F32 || ttag == TAG_BOOL {
         let eid = findExtensionOf(b, ty, field);
@@ -6666,4 +6837,3387 @@ fn lowerAssignIndex(b: Builder, base: Spanned<Expr>, index: Spanned<Expr>, op: A
     b.emit(Instr.Arith(span, arith, kind, nv, curu, vu));
     let nv2 = b.coerceToSlot(nv, slot2, span);
     b.emit(Instr.ArraySet(span, arr, ix3, nv2, es2, false));
+}
+
+// Phase 8d: generic solving, closures, string methods, and the
+// defer/guard/try/throw/unsafe statement forms. Ported from
+// `lower/calls/intrinsics.rs` (`solve_generic`, `resolve_explicit`,
+// `lower_string_method`), `lower/calls/mod.rs` (`unify_generic`,
+// `emit_checked_call`), `lower/closure.rs` (free-variable analysis,
+// closure return inference), `lower/closures.rs` (`lower_closure`,
+// `lower_closure_body`), and `lower/stmt.rs` (defer, guard, try,
+// throw, unsafe). Forms listed as deferred in README.md fail loud
+// through `Builder.deferred` instead of emitting approximate IR.
+
+export class ExplicitRes {
+    let present: Bool;
+    let ty: LirType;
+
+    init(present: Bool, ty: LirType) {
+        this.present = present;
+        this.ty = ty;
+    }
+}
+
+fn resolveExplicit(b: Builder, t: Type, span: Span): ExplicitRes {
+    if t.tuple.length() > 0 {
+        let items: Array<LirType> = [];
+        let i = 0;
+        while i < t.tuple.length() {
+            let r = resolveExplicit(b, t.tuple[i], span);
+            if !r.present {
+                return new ExplicitRes(false, LirType.Any);
+            }
+            items.push(r.ty);
+            i = i + 1;
+        }
+        return new ExplicitRes(true, LirType.Tuple(items));
+    }
+    if t.fnSig != null {
+        return new ExplicitRes(true, LirType.Closure);
+    }
+    if t.path.length() == 1 {
+        let n = t.path[0];
+        let short = shortName(n);
+        let knownPrim = short == "Int" || short == "Int64" || short == "Int32" || short == "Int16" || short == "Int8" || short == "UInt" || short == "UInt64" || short == "UInt32" || short == "UInt16" || short == "UInt8" || short == "Byte" || short == "Short" || short == "Float" || short == "Float32" || short == "FastFloat" || short == "FastFloat32" || short == "Bool" || short == "String" || short == "Char" || short == "Array" || short == "Range" || short == "Any" || short == "Pointer" || short == "Address" || short == "Void" || short == "Vec4f" || short == "Vec4i";
+        let known = knownPrim || b.state.out.classIndex.has(n) || b.state.out.enumIndex.has(n) || b.state.out.interfaceIndex.has(n);
+        if !known {
+            let ti = 0;
+            while ti < b.fnTparams.length() {
+                if b.fnTparams[ti] == n || b.fnTparams[ti] == short {
+                    known = true;
+                }
+                ti = ti + 1;
+            }
+        }
+        if !known && t.args.length() == 0 {
+            let found = false;
+            let keys = b.state.out.classIndex.sortedKeys();
+            let ki = 0;
+            while ki < keys.length() {
+                if shortName(keys[ki]) == short {
+                    found = true;
+                }
+                ki = ki + 1;
+            }
+            if !found {
+                b.failDiag(b.err(Code.E108, "unknown type `" + n + "` in type arguments", span));
+                return new ExplicitRes(false, LirType.Any);
+            }
+        }
+    }
+    if t.path.length() > 0 {
+        let first = t.path[0];
+        if first == "Array" || endsWithStr(first, ".Array") {
+            if t.args.length() > 0 {
+                let inner = resolveExplicit(b, t.args[0], span);
+                if !inner.present {
+                    return new ExplicitRes(false, LirType.Any);
+                }
+                return new ExplicitRes(true, LirType.Array(inner.ty));
+            }
+        }
+    }
+    return new ExplicitRes(true, resolveTy(b.state.out, t));
+}
+
+fn unifyGeneric(b: Builder, tparams: Array<String>, decl: Type, actual: LirType, subst: Map<String, LirType>): String {
+    if decl.fnSig == null && decl.args.length() == 0 && decl.tuple.length() == 0 && decl.path.length() == 1 {
+        let n = decl.path[0];
+        let ti = 0;
+        while ti < tparams.length() {
+            if tparams[ti] == n {
+                if subst.has(n) {
+                    let prev = subst.get(n) as LirType;
+                    if !lirTypeEq(prev, actual) {
+                        let atag = lirTypeTag(actual);
+                        if atag == TAG_ANY || atag == TAG_NULL {
+                            return "";
+                        }
+                        if lirTypeTag(prev) == TAG_NULL {
+                            subst.set(n, actual);
+                            return "";
+                        }
+                        return "conflicting types for `" + n + "`";
+                    }
+                    return "";
+                }
+                subst.set(n, actual);
+                return "";
+            }
+            ti = ti + 1;
+        }
+    }
+    if decl.tuple.length() > 0 {
+        if lirTypeTag(actual) == TAG_TUPLE {
+            let tys = tupleItemsOf(actual);
+            if tys.length() != decl.tuple.length() {
+                return "tuple arity does not match";
+            }
+            let i = 0;
+            while i < decl.tuple.length() {
+                let e = unifyGeneric(b, tparams, decl.tuple[i], tys[i], subst);
+                if e.length() > 0 {
+                    return e;
+                }
+                i = i + 1;
+            }
+        }
+        return "";
+    }
+    if decl.path.length() > 0 {
+        let first = decl.path[0];
+        if (first == "Array" || endsWithStr(first, ".Array")) && decl.args.length() > 0 {
+            if lirTypeTag(actual) == TAG_ARRAY {
+                return unifyGeneric(b, tparams, decl.args[0], innerOf(actual), subst);
+            }
+            return "";
+        }
+    }
+    let d = resolveTy(b.state.out, decl);
+    if lirTypeEq(d, actual) || lirTypeTag(actual) == TAG_ANY {
+        return "";
+    }
+    return "argument type does not match parameter type";
+}
+
+fn solveGeneric(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, span: Span): Bool {
+    let fname = b.state.out.functions[id].name;
+    if !b.state.genericFns.has(fname) {
+        if targs.length() > 0 {
+            b.failDiag(b.err(Code.E108, "`" + fname + "` is not generic and takes no type arguments", span));
+            return false;
+        }
+        return true;
+    }
+    let g = b.state.genericFns.get(fname) as GenericSig;
+    let subst: Map<String, LirType> = new Map<String, LirType>();
+    if targs.length() > 0 {
+        if targs.length() != g.tparams.length() {
+            b.failDiag(b.err(Code.E108, "`" + fname + "` takes " + g.tparams.length().toString() + " type arguments but " + targs.length().toString() + " were given", span));
+            return false;
+        }
+        let i = 0;
+        while i < g.tparams.length() {
+            let rt = resolveExplicit(b, targs[i], span);
+            if !rt.present {
+                return false;
+            }
+            subst.set(g.tparams[i], rt.ty);
+            i = i + 1;
+        }
+    }
+    let off = 0;
+    if b.state.out.functions[id].methodSelf && argv.length() == g.params.length() + 1 {
+        off = 1;
+    }
+    let i2 = 0;
+    while i2 < g.params.length() {
+        let ai = i2 + off;
+        if ai < argv.length() {
+            let actual = b.localTy(argv[ai]);
+            let msg = unifyGeneric(b, g.tparams, g.params[i2].ty, actual, subst);
+            if msg.length() > 0 {
+                b.failDiag(b.err(Code.E108, msg, span));
+                return false;
+            }
+        }
+        i2 = i2 + 1;
+    }
+    let i3 = 0;
+    while i3 < g.tparams.length() {
+        if !subst.has(g.tparams[i3]) {
+            b.failDiag(b.err(Code.E108, "cannot infer type parameter `" + g.tparams[i3] + "` for `" + fname + "`; pass explicit type arguments", span));
+            return false;
+        }
+        i3 = i3 + 1;
+    }
+    return true;
+}
+
+fn lowerStringMethod(b: Builder, obj: Int, field: String, argv: Array<Int>, span: Span): ExprRes {
+    if field == "length" || field == "len" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst = b.localOf(LirType.I64);
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("__rnx_string_len"), [obj])));
+        return new ExprRes(dst, Simple.Int);
+    }
+    if field == "slice" {
+        if argv.length() != 2 {
+            b.failDiag(b.err(Code.E108, "`slice` takes 2 args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let i = 0;
+        while i < argv.length() {
+            if lirTypeTag(b.localTy(argv[i])) != TAG_I64 {
+                b.failDiag(b.err(Code.E108, "`slice` needs Int bounds", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            i = i + 1;
+        }
+        let dst = b.localOf(LirType.Str);
+        let noErr2: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst], noErr2, CallTarget.Builtin("__rnx_string_slice"), [obj, argv[0], argv[1]])));
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field == "indexOf" {
+        if argv.length() != 1 && argv.length() != 2 {
+            b.failDiag(b.err(Code.E108, "`indexOf` takes 1..2 args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_STR {
+            b.failDiag(b.err(Code.E108, "`indexOf` needs a String needle", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if argv.length() == 2 {
+            if lirTypeTag(b.localTy(argv[1])) != TAG_I64 {
+                b.failDiag(b.err(Code.E108, "`indexOf` needs an Int start index", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst2 = b.localOf(LirType.I64);
+            let noErr3: Int? = null;
+            b.emit(Instr.Call(new CallData(span, [dst2], noErr3, CallTarget.Builtin("__rnx_string_index_of_from"), [obj, argv[0], argv[1]])));
+            return new ExprRes(dst2, Simple.Int);
+        }
+        let dst3 = b.localOf(LirType.I64);
+        let noErr4: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst3], noErr4, CallTarget.Builtin("__rnx_string_index_of"), [obj, argv[0]])));
+        return new ExprRes(dst3, Simple.Int);
+    }
+    if field == "trim" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`trim` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst4 = b.localOf(LirType.Str);
+        let noErr5: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst4], noErr5, CallTarget.Builtin("__rnx_string_trim"), [obj])));
+        return new ExprRes(dst4, Simple.Other);
+    }
+    if field == "concat" {
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`concat` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_STR {
+            b.failDiag(b.err(Code.E108, "`concat` needs a String argument", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst5 = b.localOf(LirType.Str);
+        let noErr6: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst5], noErr6, CallTarget.Builtin("__rnx_string_concat"), [obj, argv[0]])));
+        return new ExprRes(dst5, Simple.Other);
+    }
+    if field == "charCodeAt" {
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`charCodeAt` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_I64 {
+            b.failDiag(b.err(Code.E108, "`charCodeAt` needs an Int index", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst6 = b.localOf(LirType.I64);
+        let noErr7: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst6], noErr7, CallTarget.Builtin("__rnx_string_char_code_at"), [obj, argv[0]])));
+        return new ExprRes(dst6, Simple.Int);
+    }
+    b.failDiag(b.err(Code.E108, "unknown method `" + field + "` on `String`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+export class FreeState {
+    let bound: Map<String, Bool>;
+    let journal: Array<String>;
+    let used: Map<String, Bool>;
+
+    init() {
+        this.bound = new Map<String, Bool>();
+        this.journal = [];
+        this.used = new Map<String, Bool>();
+    }
+}
+
+fn freeBind(fs: FreeState, name: String): Void {
+    if !fs.bound.has(name) {
+        fs.bound.set(name, true);
+        fs.journal.push(name);
+    }
+}
+
+fn freeDrain(fs: FreeState, mark: Int): Void {
+    let i = mark;
+    while i < fs.journal.length() {
+        fs.bound.delete(fs.journal[i]);
+        i = i + 1;
+    }
+    let kept: Array<String> = [];
+    let j = 0;
+    while j < mark {
+        kept.push(fs.journal[j]);
+        j = j + 1;
+    }
+    fs.journal = kept;
+}
+
+fn freeScopedBlock(fs: FreeState, blk: Block): Void {
+    let mark = fs.journal.length();
+    freeBlock(fs, blk);
+    freeDrain(fs, mark);
+}
+
+fn freeBlock(fs: FreeState, blk: Block): Void {
+    let i = 0;
+    while i < blk.stmts.length() {
+        let st = blk.stmts[i];
+        freeStmt(fs, st.node);
+        i = i + 1;
+    }
+}
+
+fn freeElse(fs: FreeState, e: Else): Void {
+    switch e {
+        case.Block(blk):
+        freeScopedBlock(fs, blk);
+        pass;
+        case.If(st):
+        freeStmt(fs, st.node);
+        pass;
+    }
+    pass;
+}
+
+fn freePatternBinds(pat: Pattern, out: Array<String>): Void {
+    switch pat {
+        case.Literal(e):
+        let idr = identNameOfNode(e.node);
+        if idr.present {
+            out.push(idr.text);
+        }
+        pass;
+        case.Range(_, _, _):
+        pass;
+        case.Is(_):
+        pass;
+        case.Wildcard:
+        pass;
+        case.Enum(_, args):
+        let i = 0;
+        while i < args.length() {
+            freePatternBinds(args[i], out);
+            i = i + 1;
+        }
+        pass;
+    }
+    pass;
+}
+
+fn freePatternUses(fs: FreeState, pat: Pattern): Void {
+    switch pat {
+        case.Literal(e):
+        if !exprIsIdentNode(e.node) {
+            freeExpr(fs, e.node);
+        }
+        pass;
+        case.Range(lo, hi, _):
+        freeExpr(fs, lo.node);
+        freeExpr(fs, hi.node);
+        pass;
+        case.Is(_):
+        pass;
+        case.Wildcard:
+        pass;
+        case.Enum(_, args):
+        let i = 0;
+        while i < args.length() {
+            freePatternUses(fs, args[i]);
+            i = i + 1;
+        }
+        pass;
+    }
+    pass;
+}
+
+fn exprIsIdentNode(e: Expr): Bool {
+    switch e {
+        case.Ident(_): return true;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn freeStmt(fs: FreeState, s: Stmt): Void {
+    switch s {
+        case.Var(_, _, name, _, value):
+        freeExpr(fs, value.node);
+        freeBind(fs, name);
+        pass;
+        case.DestructureTuple(names, _, value):
+        freeExpr(fs, value.node);
+        let i = 0;
+        while i < names.length() {
+            freeBind(fs, names[i]);
+            i = i + 1;
+        }
+        pass;
+        case.DestructureRecord(fields, rest, value):
+        freeExpr(fs, value.node);
+        let i2 = 0;
+        while i2 < fields.length() {
+            freeBind(fs, fields[i2].target);
+            i2 = i2 + 1;
+        }
+        if rest != null {
+            freeBind(fs, rest as String);
+        }
+        pass;
+        case.DestructureArray(names2, rest2, value2):
+        freeExpr(fs, value2.node);
+        let i3 = 0;
+        while i3 < names2.length() {
+            freeBind(fs, names2[i3]);
+            i3 = i3 + 1;
+        }
+        if rest2 != null {
+            freeBind(fs, rest2 as String);
+        }
+        pass;
+        case.Assign(target, _, value3):
+        freeExpr(fs, target.node);
+        freeExpr(fs, value3.node);
+        pass;
+        case.Expr(e):
+        freeExpr(fs, e.node);
+        pass;
+        case.Assert(e2):
+        freeExpr(fs, e2.node);
+        pass;
+        case.If(cond, thenBlock, otherwise):
+        freeIf(fs, cond, thenBlock, otherwise);
+        pass;
+        case.For(binding, iter, body):
+        freeExpr(fs, iter.node);
+        let mark2 = fs.journal.length();
+        freeForBinding(fs, binding);
+        freeBlock(fs, body);
+        freeDrain(fs, mark2);
+        pass;
+        case.While(cond2, body2):
+        freeExpr(fs, cond2.node);
+        freeScopedBlock(fs, body2);
+        pass;
+        case.DoWhile(body3, cond3):
+        freeScopedBlock(fs, body3);
+        freeExpr(fs, cond3.node);
+        pass;
+        case.Switch(scrut, cases, defStmts):
+        freeExpr(fs, scrut.node);
+        let ci = 0;
+        while ci < cases.length() {
+            let c = cases[ci];
+            let binds: Array<String> = [];
+            freePatternBinds(c.pattern, binds);
+            freePatternUses(fs, c.pattern);
+            let mark3 = fs.journal.length();
+            let bi = 0;
+            while bi < binds.length() {
+                freeBind(fs, binds[bi]);
+                bi = bi + 1;
+            }
+            if c.guardExpr != null {
+                freeExpr(fs, (c.guardExpr as Spanned<Expr>).node);
+            }
+            let si = 0;
+            while si < c.body.length() {
+                freeStmt(fs, c.body[si].node);
+                si = si + 1;
+            }
+            freeDrain(fs, mark3);
+            ci = ci + 1;
+        }
+        if defStmts != null {
+            let dstmts = defStmts as Array<Spanned<Stmt>>;
+            let mark4 = fs.journal.length();
+            let di = 0;
+            while di < dstmts.length() {
+                freeStmt(fs, dstmts[di].node);
+                di = di + 1;
+            }
+            freeDrain(fs, mark4);
+        }
+        pass;
+        case.Return(v):
+        if v != null {
+            freeExpr(fs, (v as Spanned<Expr>).node);
+        }
+        pass;
+        case.Defer(blk):
+        freeScopedBlock(fs, blk);
+        pass;
+        case.UnsafeBlock(blk2):
+        freeScopedBlock(fs, blk2);
+        pass;
+        case.ArenaBlock(arenaE, arenaBody):
+        freeExpr(fs, arenaE.node);
+        freeScopedBlock(fs, arenaBody);
+        pass;
+        case.Guard(gname, gvalue, gotherwise):
+        freeExpr(fs, gvalue.node);
+        let gmark = fs.journal.length();
+        freeBind(fs, gname);
+        freeBlock(fs, gotherwise);
+        freeDrain(fs, gmark);
+        freeBind(fs, gname);
+        pass;
+        case.Try(tbody, tcatch, tfinally):
+        freeScopedBlock(fs, tbody);
+        if tcatch != null {
+            let cc = tcatch as CatchClause;
+            let cmark = fs.journal.length();
+            freeBind(fs, cc.name);
+            freeBlock(fs, cc.body);
+            freeDrain(fs, cmark);
+        }
+        if tfinally != null {
+            freeScopedBlock(fs, tfinally as Block);
+        }
+        pass;
+        case.Throw(tv):
+        if tv != null {
+            freeExpr(fs, (tv as Spanned<Expr>).node);
+        }
+        pass;
+        case.Slot(_, sbody):
+        freeBlock(fs, sbody);
+        pass;
+        case.Spread(svalue):
+        freeExpr(fs, svalue.node);
+        pass;
+        case.Break: pass;
+        case.Continue: pass;
+        case.Fallthrough: pass;
+        case.Pass: pass;
+        case.Empty: pass;
+    }
+    pass;
+}
+
+fn freeSwitchExprBody(fs: FreeState, body: SwitchExprBody): Void {
+    switch body {
+        case.Expr(e):
+        freeExpr(fs, e.node);
+        pass;
+        case.Block(blk):
+        freeScopedBlock(fs, blk);
+        pass;
+    }
+    pass;
+}
+
+fn freeExpr(fs: FreeState, e: Expr): Void {
+    switch e {
+        case.Is(base, _):
+        freeExpr(fs, base.node);
+        pass;
+        case.Ident(n):
+        if !fs.bound.has(n) {
+            fs.used.set(n, true);
+        }
+        pass;
+        case.This: pass;
+        case.Super: pass;
+        case.Bool(_): pass;
+        case.Null: pass;
+        case.Int(_): pass;
+        case.UInt(_): pass;
+        case.Float(_): pass;
+        case.RegexLit(_, _, _): pass;
+        case.Markup(m):
+        if m.callee != null {
+            freeExpr(fs, (m.callee as Spanned<Expr>).node);
+        }
+        let ai = 0;
+        while ai < m.attrs.length() {
+            if m.attrs[ai].value != null {
+                freeExpr(fs, (m.attrs[ai].value as Spanned<Expr>).node);
+            }
+            ai = ai + 1;
+        }
+        let chi = 0;
+        while chi < m.children.length() {
+            freeMarkupChild(fs, m.children[chi]);
+            chi = chi + 1;
+        }
+        pass;
+        case.Interp(parts):
+        let pi = 0;
+        while pi < parts.length() {
+            freeInterpPart(fs, parts[pi]);
+            pi = pi + 1;
+        }
+        pass;
+        case.Bytes(_): pass;
+        case.Array(items):
+        let ii = 0;
+        while ii < items.length() {
+            freeExpr(fs, items[ii].expr.node);
+            ii = ii + 1;
+        }
+        pass;
+        case.Record(entries):
+        let ri = 0;
+        while ri < entries.length() {
+            freeExpr(fs, recordEntryValue(entries[ri]).node);
+            ri = ri + 1;
+        }
+        pass;
+        case.MapLiteral(entries2):
+        let mi = 0;
+        while mi < entries2.length() {
+            freeExpr(fs, mapEntryValue(entries2[mi]).node);
+            mi = mi + 1;
+        }
+        pass;
+        case.Binary(_, lhs, rhs):
+        freeExpr(fs, lhs.node);
+        freeExpr(fs, rhs.node);
+        pass;
+        case.Unary(_, rhs2):
+        freeExpr(fs, rhs2.node);
+        pass;
+        case.Postfix(_, inner2):
+        freeExpr(fs, inner2.node);
+        pass;
+        case.Await(inner3):
+        freeExpr(fs, inner3.node);
+        pass;
+        case.Propagate(inner4):
+        freeExpr(fs, inner4.node);
+        pass;
+        case.Tuple(items2):
+        let ti = 0;
+        while ti < items2.length() {
+            freeExpr(fs, items2[ti].node);
+            ti = ti + 1;
+        }
+        pass;
+        case.TupleGet(base2, _):
+        freeExpr(fs, base2.node);
+        pass;
+        case.Switch(scrut2, cases2, def2):
+        freeExpr(fs, scrut2.node);
+        let ci2 = 0;
+        while ci2 < cases2.length() {
+            let c2 = cases2[ci2];
+            if c2.guardExpr != null {
+                freeExpr(fs, (c2.guardExpr as Spanned<Expr>).node);
+            }
+            freeSwitchExprBody(fs, c2.body);
+            ci2 = ci2 + 1;
+        }
+        if def2 != null {
+            freeSwitchExprBody(fs, def2 as SwitchExprBody);
+        }
+        pass;
+        case.Ternary(cond, thenE2, elseE2):
+        freeExpr(fs, cond.node);
+        freeExpr(fs, thenE2.node);
+        freeExpr(fs, elseE2.node);
+        pass;
+        case.Range(lo2, hi2, _):
+        freeExpr(fs, lo2.node);
+        freeExpr(fs, hi2.node);
+        pass;
+        case.Call(callee, _, callArgs, trailing):
+        freeExpr(fs, callee.node);
+        let ai2 = 0;
+        while ai2 < callArgs.length() {
+            freeExpr(fs, callArgs[ai2].value.node);
+            ai2 = ai2 + 1;
+        }
+        if trailing != null {
+            freeScopedBlock(fs, trailing as Block);
+        }
+        pass;
+        case.New(_, _, newArgs):
+        let ai3 = 0;
+        while ai3 < newArgs.length() {
+            freeExpr(fs, newArgs[ai3].value.node);
+            ai3 = ai3 + 1;
+        }
+        pass;
+        case.Index(base3, index3):
+        freeExpr(fs, base3.node);
+        freeExpr(fs, index3.node);
+        pass;
+        case.Member(base4, _):
+        freeExpr(fs, base4.node);
+        pass;
+        case.Coalesce(lhs2, rhs3):
+        freeExpr(fs, lhs2.node);
+        freeExpr(fs, rhs3.node);
+        pass;
+        case.OptChain(base5, _):
+        freeExpr(fs, base5.node);
+        pass;
+        case.OptCall(base6, _, optArgs):
+        freeExpr(fs, base6.node);
+        let ai4 = 0;
+        while ai4 < optArgs.length() {
+            freeExpr(fs, optArgs[ai4].value.node);
+            ai4 = ai4 + 1;
+        }
+        pass;
+        case.Macro(_, macroArgs, _):
+        let ai5 = 0;
+        while ai5 < macroArgs.length() {
+            freeExpr(fs, macroArgs[ai5].node);
+            ai5 = ai5 + 1;
+        }
+        pass;
+        case.Closure(_, _, cparams, _, _, cbody):
+        let cmark2 = fs.journal.length();
+        let cpi = 0;
+        while cpi < cparams.length() {
+            if cparams[cpi].defaultValue != null {
+                freeExpr(fs, (cparams[cpi].defaultValue as Spanned<Expr>).node);
+            }
+            cpi = cpi + 1;
+        }
+        let cpi2 = 0;
+        while cpi2 < cparams.length() {
+            freeBind(fs, cparams[cpi2].name);
+            cpi2 = cpi2 + 1;
+        }
+        switch cbody {
+            case.Block(blk):
+            freeBlock(fs, blk);
+            pass;
+            case.Expr(x3):
+            freeExpr(fs, x3.node);
+            pass;
+        }
+        freeDrain(fs, cmark2);
+        pass;
+        case.UnsafeBlock(ublk):
+        freeScopedBlock(fs, ublk);
+        pass;
+        case.Cast(castE2, _):
+        freeExpr(fs, castE2.node);
+        pass;
+        case.ImplicitMember(_): pass;
+    }
+    pass;
+}
+
+fn freeMarkupChild(fs: FreeState, child: MarkupChild): Void {
+    switch child {
+        case.Text(_, _): pass;
+        case.Expr(x):
+        freeExpr(fs, x.node);
+        pass;
+        case.Element(x2):
+        freeExpr(fs, x2.node);
+        pass;
+    }
+    pass;
+}
+
+fn freeInterpPart(fs: FreeState, part: InterpPart): Void {
+    switch part {
+        case.Text(_): pass;
+        case.Expr(inner):
+        freeExpr(fs, inner.node);
+        pass;
+    }
+    pass;
+}
+
+fn interpPartUsesThis(part: InterpPart): Bool {
+    switch part {
+        case.Text(_): return false;
+        case.Expr(x):
+        return exprUsesThisNode(x.node);
+    }
+    return false;
+}
+
+fn freeIf(fs: FreeState, cond: IfCond, thenBlock: Block, otherwise: Else?): Void {
+    switch cond {
+        case.Expr(ce):
+        freeExpr(fs, ce.node);
+        freeScopedBlock(fs, thenBlock);
+        if otherwise != null {
+            freeElse(fs, otherwise as Else);
+        }
+        pass;
+        case.Let(lname, lvalue):
+        freeExpr(fs, lvalue.node);
+        let mark = fs.journal.length();
+        freeBind(fs, lname);
+        freeBlock(fs, thenBlock);
+        freeDrain(fs, mark);
+        if otherwise != null {
+            freeElse(fs, otherwise as Else);
+        }
+        pass;
+    }
+    pass;
+}
+
+fn freeForBinding(fs: FreeState, binding: ForBinding): Void {
+    switch binding {
+        case.One(n):
+        freeBind(fs, n);
+        pass;
+        case.Many(ns):
+        let i = 0;
+        while i < ns.length() {
+            freeBind(fs, ns[i]);
+            i = i + 1;
+        }
+        pass;
+    }
+    pass;
+}
+
+fn closureFreeVars(body: FnBody, params: Array<Param>): Array<String> {
+    let fs = new FreeState();
+    let i = 0;
+    while i < params.length() {
+        fs.bound.set(params[i].name, true);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < params.length() {
+        if params[j].defaultValue != null {
+            freeExpr(fs, (params[j].defaultValue as Spanned<Expr>).node);
+        }
+        j = j + 1;
+    }
+    switch body {
+        case.Block(blk):
+        freeBlock(fs, blk);
+        pass;
+        case.Expr(e):
+        freeExpr(fs, e.node);
+        pass;
+    }
+    pass;
+    let k = 0;
+    while k < params.length() {
+        fs.used.delete(params[k].name);
+        k = k + 1;
+    }
+    return fs.used.sortedKeys();
+}
+
+fn exprUsesThisNode(e: Expr): Bool {
+    switch e {
+        case.This: return true;
+        case.Binary(_, lhs, rhs):
+        if exprUsesThisNode(lhs.node) {
+            return true;
+        }
+        return exprUsesThisNode(rhs.node);
+        case.Unary(_, rhs):
+        return exprUsesThisNode(rhs.node);
+        case.Postfix(_, inner):
+        return exprUsesThisNode(inner.node);
+        case.Await(inner2):
+        return exprUsesThisNode(inner2.node);
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            if exprUsesThisNode(items[i].node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.TupleGet(base, _):
+        return exprUsesThisNode(base.node);
+        case.Switch(scrut, cases, defBody):
+        if exprUsesThisNode(scrut.node) {
+            return true;
+        }
+        let ci = 0;
+        while ci < cases.length() {
+            let c = cases[ci];
+            if c.guardExpr != null && exprUsesThisNode((c.guardExpr as Spanned<Expr>).node) {
+                return true;
+            }
+            if switchExprBodyUsesThis(c.body) {
+                return true;
+            }
+            ci = ci + 1;
+        }
+        if defBody != null && switchExprBodyUsesThis(defBody as SwitchExprBody) {
+            return true;
+        }
+        return false;
+        case.Ternary(cond, thenE, elseE):
+        if exprUsesThisNode(cond.node) {
+            return true;
+        }
+        if exprUsesThisNode(thenE.node) {
+            return true;
+        }
+        return exprUsesThisNode(elseE.node);
+        case.Range(lo, hi, _):
+        if exprUsesThisNode(lo.node) {
+            return true;
+        }
+        return exprUsesThisNode(hi.node);
+        case.Call(callee, _, callArgs, _):
+        if exprUsesThisNode(callee.node) {
+            return true;
+        }
+        let ai = 0;
+        while ai < callArgs.length() {
+            if exprUsesThisNode(callArgs[ai].value.node) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+        return false;
+        case.Index(base, index):
+        if exprUsesThisNode(base.node) {
+            return true;
+        }
+        return exprUsesThisNode(index.node);
+        case.Member(base2, _):
+        return exprUsesThisNode(base2.node);
+        case.Cast(castE, _):
+        return exprUsesThisNode(castE.node);
+        case.Interp(parts):
+        let pi = 0;
+        while pi < parts.length() {
+            if interpPartUsesThis(parts[pi]) {
+                return true;
+            }
+            pi = pi + 1;
+        }
+        return false;
+        case.Bytes(_): return false;
+        case.Array(items2):
+        let ii = 0;
+        while ii < items2.length() {
+            if exprUsesThisNode(items2[ii].expr.node) {
+                return true;
+            }
+            ii = ii + 1;
+        }
+        return false;
+        case.Record(entries):
+        let ri = 0;
+        while ri < entries.length() {
+            if exprUsesThisNode(recordEntryValue(entries[ri]).node) {
+                return true;
+            }
+            ri = ri + 1;
+        }
+        return false;
+        case.MapLiteral(entries2):
+        let mi = 0;
+        while mi < entries2.length() {
+            if exprUsesThisNode(mapEntryValue(entries2[mi]).node) {
+                return true;
+            }
+            mi = mi + 1;
+        }
+        return false;
+        case.Macro(_, macroArgs, _):
+        let mai = 0;
+        while mai < macroArgs.length() {
+            if exprUsesThisNode(macroArgs[mai].node) {
+                return true;
+            }
+            mai = mai + 1;
+        }
+        return false;
+        case.Ident(_): return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Float(_): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Propagate(_): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn ifCondUsesThis(cond: IfCond): Bool {
+    switch cond {
+        case.Expr(ce):
+        return exprUsesThisNode(ce.node);
+        case.Let(_, lv):
+        return exprUsesThisNode(lv.node);
+    }
+    return false;
+}
+
+fn switchExprBodyUsesThis(body: SwitchExprBody): Bool {
+    switch body {
+        case.Expr(e):
+        return exprUsesThisNode(e.node);
+        case.Block(blk):
+        let i = 0;
+        while i < blk.stmts.length() {
+            if stmtUsesThisNode(blk.stmts[i].node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn stmtUsesThisNode(s: Stmt): Bool {
+    switch s {
+        case.Pass: return false;
+        case.Empty: return false;
+        case.Var(_, _, _, _, value):
+        return exprUsesThisNode(value.node);
+        case.DestructureTuple(_, _, value2):
+        return exprUsesThisNode(value2.node);
+        case.DestructureRecord(_, _, value3):
+        return exprUsesThisNode(value3.node);
+        case.DestructureArray(_, _, value4):
+        return exprUsesThisNode(value4.node);
+        case.Assign(target, _, value5):
+        if exprUsesThisNode(target.node) {
+            return true;
+        }
+        return exprUsesThisNode(value5.node);
+        case.Expr(e):
+        return exprUsesThisNode(e.node);
+        case.Assert(e2):
+        return exprUsesThisNode(e2.node);
+        case.Return(v):
+        if v != null {
+            return exprUsesThisNode((v as Spanned<Expr>).node);
+        }
+        return false;
+        case.Throw(tv):
+        if tv != null {
+            return exprUsesThisNode((tv as Spanned<Expr>).node);
+        }
+        return false;
+        case.Break: return false;
+        case.Continue: return false;
+        case.Fallthrough: return false;
+        case.If(cond, thenBlock, _):
+        if ifCondUsesThis(cond) {
+            return true;
+        }
+        let ii = 0;
+        while ii < thenBlock.stmts.length() {
+            if stmtUsesThisNode(thenBlock.stmts[ii].node) {
+                return true;
+            }
+            ii = ii + 1;
+        }
+        return false;
+        case.While(cond2, body):
+        if exprUsesThisNode(cond2.node) {
+            return true;
+        }
+        let wi = 0;
+        while wi < body.stmts.length() {
+            if stmtUsesThisNode(body.stmts[wi].node) {
+                return true;
+            }
+            wi = wi + 1;
+        }
+        return false;
+        case.DoWhile(body2, cond3):
+        let di = 0;
+        while di < body2.stmts.length() {
+            if stmtUsesThisNode(body2.stmts[di].node) {
+                return true;
+            }
+            di = di + 1;
+        }
+        return exprUsesThisNode(cond3.node);
+        case.For(_, iter, body3):
+        if exprUsesThisNode(iter.node) {
+            return true;
+        }
+        let fi = 0;
+        while fi < body3.stmts.length() {
+            if stmtUsesThisNode(body3.stmts[fi].node) {
+                return true;
+            }
+            fi = fi + 1;
+        }
+        return false;
+        case.Switch(scrut, _, _):
+        return exprUsesThisNode(scrut.node);
+        case.ArenaBlock(arenaE, arenaBody):
+        if exprUsesThisNode(arenaE.node) {
+            return true;
+        }
+        let ai = 0;
+        while ai < arenaBody.stmts.length() {
+            if stmtUsesThisNode(arenaBody.stmts[ai].node) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+        return false;
+        case.Defer(blk):
+        let dfi = 0;
+        while dfi < blk.stmts.length() {
+            if stmtUsesThisNode(blk.stmts[dfi].node) {
+                return true;
+            }
+            dfi = dfi + 1;
+        }
+        return false;
+        case.UnsafeBlock(blk2):
+        let ui = 0;
+        while ui < blk2.stmts.length() {
+            if stmtUsesThisNode(blk2.stmts[ui].node) {
+                return true;
+            }
+            ui = ui + 1;
+        }
+        return false;
+        case.Guard(_, _, gotherwise):
+        let gi = 0;
+        while gi < gotherwise.stmts.length() {
+            if stmtUsesThisNode(gotherwise.stmts[gi].node) {
+                return true;
+            }
+            gi = gi + 1;
+        }
+        return false;
+        case.Try(tbody, _, _):
+        let tri = 0;
+        while tri < tbody.stmts.length() {
+            if stmtUsesThisNode(tbody.stmts[tri].node) {
+                return true;
+            }
+            tri = tri + 1;
+        }
+        return false;
+        case.Slot(_, sbody):
+        let sli = 0;
+        while sli < sbody.stmts.length() {
+            if stmtUsesThisNode(sbody.stmts[sli].node) {
+                return true;
+            }
+            sli = sli + 1;
+        }
+        return false;
+        case.Spread(svalue):
+        return exprUsesThisNode(svalue.node);
+    }
+    return false;
+}
+
+fn bodyUsesThis(body: FnBody): Bool {
+    switch body {
+        case.Block(blk):
+        let i = 0;
+        while i < blk.stmts.length() {
+            if stmtUsesThisNode(blk.stmts[i].node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.Expr(e):
+        return exprUsesThisNode(e.node);
+    }
+    return false;
+}
+
+fn heapType8d(t: LirType): Bool {
+    let tag = lirTypeTag(t);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == 20 || tag == 17;
+}
+
+fn lowerClosure(b: Builder, decay: Bool, params: Array<Param>, retPresent: Bool, ret: Type, throwsFlag: Bool, body: FnBody, span: Span): ExprRes {
+    let seq = b.closureSeq;
+    b.closureSeq = b.closureSeq + 1;
+    let fname = b.closurePrefix + "closure#" + seq.toString();
+    let own: Array<String> = [];
+    let oi = 0;
+    while oi < params.length() {
+        own.push(params[oi].name);
+        oi = oi + 1;
+    }
+    let free = closureFreeVars(body, params);
+    let freeSet: Map<String, Bool> = new Map<String, Bool>();
+    let fi = 0;
+    while fi < free.length() {
+        freeSet.set(free[fi], true);
+        fi = fi + 1;
+    }
+    let caps: Array<Capture> = [];
+    let si = 0;
+    while si < b.scopes.length() {
+        let scope = b.scopes[si];
+        let keys = scope.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let n = keys[ki];
+            let entry = scope.get(n) as ScopeEntry;
+            let skip = false;
+            let owni = 0;
+            while owni < own.length() {
+                if own[owni] == n {
+                    skip = true;
+                }
+                owni = owni + 1;
+            }
+            if !skip && freeSet.has(n) {
+                let dup = false;
+                let ci = 0;
+                while ci < caps.length() {
+                    if caps[ci].hasName && caps[ci].name == n {
+                        dup = true;
+                    }
+                    ci = ci + 1;
+                }
+                if !dup {
+                    let retP = b.closureRet.has(entry.local);
+                    let retT: LirType = LirType.Any;
+                    if retP {
+                        retT = b.closureRet.get(entry.local) as LirType;
+                    }
+                    caps.push(new Capture(n, true, entry.ty, entry.local, false, retP, retT));
+                }
+            }
+            ki = ki + 1;
+        }
+        si = si + 1;
+    }
+    let decayThis = false;
+    if bodyUsesThis(body) {
+        let slf = -1;
+        if b.hasSelfLocal {
+            slf = b.selfLocal;
+        } else if b.thisAlias >= 0 {
+            slf = b.thisAlias;
+        }
+        if slf >= 0 {
+            let sty = b.localTy(slf);
+            caps.push(new Capture("", false, sty, slf, true, false, LirType.Any));
+            decayThis = decay;
+        }
+    }
+    let argv: Array<Int> = [];
+    let ci2 = 0;
+    while ci2 < caps.length() {
+        argv.push(caps[ci2].src);
+        ci2 = ci2 + 1;
+    }
+    let dst = b.localOf(LirType.Closure);
+    let eraseRet = false;
+    if b.closureEraseRet.length() > 0 {
+        eraseRet = b.closureEraseRet[b.closureEraseRet.length() - 1];
+    }
+    let retTy: LirType = LirType.Any;
+    if retPresent {
+        retTy = b.resolveHere(ret);
+    }
+    if !eraseRet && b.anyBoxTag(retTy) >= 0 {
+        b.closureRet.set(dst, retTy);
+    }
+    let ix = b.blocks[b.current].length();
+    b.emit(Instr.ClosureNew(span, dst, -1, argv, decay, decayThis));
+    b.patchBb.push(b.current);
+    b.patchIx.push(ix);
+    b.patchName.push(fname);
+    b.patchSpan.push(span);
+    b.patchDst.push(dst);
+    b.patchCaps.push(argv);
+    b.patchDecay.push(decay);
+    b.patchDecayThis.push(decayThis);
+    let hints: Array<LirType> = [];
+    if b.closureHints.length() > 0 {
+        hints = b.closureHints[b.closureHints.length() - 1];
+    }
+    let enclosing = "";
+    if b.hasEnclosing {
+        enclosing = b.enclosing;
+    }
+    let pfx = b.closurePrefix + "closure#" + seq.toString() + "::";
+    b.pending.push(new PendingClosure(fname, params, hints, retPresent, ret, eraseRet, throwsFlag, body, caps, decayThis, pfx, enclosing, b.hasEnclosing));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerExprClosure(b: Builder, decay: Bool, isAsync: Bool, params: Array<Param>, retPresent: Bool, ret: Type, throwsFlag: Bool, body: FnBody, span: Span): ExprRes {
+    if isAsync {
+        b.failDiag(b.err(Code.E108, "async closure reached lowering unexpanded", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let r = lowerClosure(b, decay, params, retPresent, ret, throwsFlag, body, span);
+    b.closureThrows.set(r.local, throwsFlag);
+    return r;
+}
+
+fn lowerClosureBody(b: Builder, p: PendingClosure): Void {
+    if !denyTupleSig(b) {
+        return;
+    }
+    b.throwsFn = p.throwsFlag;
+    let i = 0;
+    while i < p.params.length() {
+        let param = p.params[i];
+        let hint: LirType = LirType.Any;
+        if i < p.paramHints.length() {
+            hint = p.paramHints[i];
+        }
+        let ty: LirType = hint;
+        if param.ty != null {
+            let resolved = b.resolveHere(param.ty as Type);
+            if lirTypeTag(resolved) != TAG_ANY {
+                ty = resolved;
+            }
+        }
+        b.def(param.name, i, simpleOf(ty), ty);
+        if param.ty != null {
+            let pty = param.ty as Type;
+            if pty.fnSig != null {
+                let fsig = pty.fnSig as FnType;
+                if fsig.ret != null {
+                    let rty = b.resolveHere(fsig.ret as Type);
+                    if b.anyBoxTag(rty) >= 0 {
+                        b.closureRet.set(i, rty);
+                    }
+                }
+            }
+        }
+        let ttag = lirTypeTag(ty);
+        if ttag == TAG_I64 || ttag == TAG_BOOL || ttag == TAG_F64 || ttag == TAG_F32 || ttag == TAG_I8 || ttag == TAG_STR {
+            let tmp = b.localOf(ty);
+            b.emitAnyUnbox(tmp, i, Span(0, 0));
+            b.def(param.name, tmp, simpleOf(ty), ty);
+        }
+        i = i + 1;
+    }
+    pass;
+    let j = 0;
+    while j < p.captures.length() {
+        let cap = p.captures[j];
+        let local = p.params.length() + j;
+        if cap.isThis {
+            b.thisAlias = local;
+            b.closureCaptures.set(local, true);
+        } else if cap.hasName {
+            b.def(cap.name, local, simpleOf(cap.ty), cap.ty);
+            if cap.retPresent && b.anyBoxTag(cap.ret) >= 0 {
+                b.closureRet.set(local, cap.ret);
+            }
+            if heapType8d(cap.ty) {
+                b.closureCaptures.set(local, true);
+            }
+        }
+        j = j + 1;
+    }
+    pass;
+    let bodyCopy = p.body;
+    switch bodyCopy {
+        case.Block(blk):
+        lowerBlock(b, blk);
+        pass;
+        case.Expr(e):
+        let r = lowerExprSpanned(b, e);
+        if b.failed {
+            return;
+        }
+        if !b.denyTuple(r.local, "in a return value", e.span) {
+            return;
+        }
+        let rt = b.func.ret;
+        let rvt = b.localTy(r.local);
+        let fresh = isArrayOrBytesNode(e);
+        if !b.checkArrayView(rvt, rt, fresh, e.span, "return value") {
+            return;
+        }
+        let raw = r.local;
+        let v = b.coerceToSlot(raw, rt, e.span);
+        if v == raw && b.closureCaptures.has(raw) && heapType8d(rvt) {
+            b.emit(Instr.Retain(e.span, raw, false));
+        }
+        b.emitRunDefers(0);
+        let vals: Array<Int> = [v];
+        b.setTerm(Terminator.Ret(vals));
+        pass;
+    }
+    pass;
+}
+
+export class OptLirRes {
+    let present: Bool;
+    let ty: LirType;
+
+    init(present: Bool, ty: LirType) {
+        this.present = present;
+        this.ty = ty;
+    }
+}
+
+fn inferSimple(b: Builder, e: Expr, params: Array<Param>, hints: Array<LirType>): OptLirRes {
+    switch e {
+        case.Int(_): return new OptLirRes(true, LirType.I64);
+        case.UInt(_): return new OptLirRes(true, LirType.U64);
+        case.Float(_): return new OptLirRes(true, LirType.F64(FloatKind.Strict));
+        case.Bool(_): return new OptLirRes(true, LirType.Bool);
+        case.Interp(_): return new OptLirRes(true, LirType.Str);
+        case.Null: return new OptLirRes(false, LirType.Any);
+        case.Array(_): return new OptLirRes(true, LirType.Array(LirType.Any));
+        case.Bytes(_): return new OptLirRes(true, LirType.Array(LirType.Any));
+        case.Ident(n):
+        let pos = -1;
+        let pi = 0;
+        while pi < params.length() {
+            if params[pi].name == n {
+                pos = pi;
+            }
+            pi = pi + 1;
+        }
+        if pos >= 0 {
+            let found = new OptLirRes(false, LirType.Any);
+            if params[pos].ty != null {
+                found = new OptLirRes(true, mapTyOf(b, params[pos].ty as Type));
+            } else if pos < hints.length() {
+                found = new OptLirRes(true, hints[pos]);
+            }
+            if found.present && lirTypeTag(found.ty) != TAG_ANY {
+                return found;
+            }
+            if found.present {
+                let entry2 = b.lookup(n);
+                if entry2.found {
+                    return new OptLirRes(true, entry2.ty);
+                }
+                return new OptLirRes(false, LirType.Any);
+            }
+        }
+        let entry = b.lookup(n);
+        if entry.found {
+            return new OptLirRes(true, entry.ty);
+        }
+        return new OptLirRes(false, LirType.Any);
+        case.Binary(op, lhs, rhs):
+        if binOpIsCmpResult(op) {
+            return new OptLirRes(true, LirType.Bool);
+        }
+        let lt = inferSimple(b, lhs.node, params, hints);
+        let rt2 = inferSimple(b, rhs.node, params, hints);
+        if lt.present && rt2.present {
+            if lirTypeTag(lt.ty) == 4 && lirTypeTag(rt2.ty) == 4 {
+                return new OptLirRes(true, LirType.F32(FloatKind.Strict));
+            }
+            if lirTypeTag(lt.ty) == TAG_F64 || lirTypeTag(rt2.ty) == TAG_F64 {
+                return new OptLirRes(true, LirType.F64(FloatKind.Strict));
+            }
+            if lirTypeTag(lt.ty) == TAG_I64 && lirTypeTag(rt2.ty) == TAG_I64 {
+                return new OptLirRes(true, LirType.I64);
+            }
+            if lirTypeTag(lt.ty) == TAG_BOOL && lirTypeTag(rt2.ty) == TAG_BOOL {
+                return new OptLirRes(true, LirType.Bool);
+            }
+            if lirTypeTag(lt.ty) == TAG_STR && lirTypeTag(rt2.ty) == TAG_STR {
+                return new OptLirRes(true, LirType.Str);
+            }
+        }
+        return new OptLirRes(false, LirType.Any);
+        case.Unary(_, rhs3):
+        return inferSimple(b, rhs3.node, params, hints);
+        case.Postfix(_, inner):
+        return inferSimple(b, inner.node, params, hints);
+        case.Ternary(_, thenE, _):
+        return inferSimple(b, thenE.node, params, hints);
+        case.Cast(_, ty):
+        return new OptLirRes(true, mapTyOf(b, ty));
+        case.Call(callee, _, _, _):
+        return inferCallSimple(b, callee.node, params, hints);
+        case.This: return new OptLirRes(false, LirType.Any);
+        case.Super: return new OptLirRes(false, LirType.Any);
+        case.Record(_): return new OptLirRes(false, LirType.Any);
+        case.MapLiteral(_): return new OptLirRes(false, LirType.Any);
+        case.Coalesce(_, _): return new OptLirRes(false, LirType.Any);
+        case.OptChain(_, _): return new OptLirRes(false, LirType.Any);
+        case.OptCall(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Range(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.New(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Index(_, _): return new OptLirRes(false, LirType.Any);
+        case.Member(_, _): return new OptLirRes(false, LirType.Any);
+        case.Is(_, _): return new OptLirRes(false, LirType.Any);
+        case.ImplicitMember(_): return new OptLirRes(false, LirType.Any);
+        case.Macro(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Closure(_, _, _, _, _, _): return new OptLirRes(false, LirType.Any);
+        case.UnsafeBlock(_): return new OptLirRes(false, LirType.Any);
+        case.Await(_): return new OptLirRes(false, LirType.Any);
+        case.Propagate(_): return new OptLirRes(false, LirType.Any);
+        case.Tuple(_): return new OptLirRes(false, LirType.Any);
+        case.TupleGet(_, _): return new OptLirRes(false, LirType.Any);
+        case.Switch(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.RegexLit(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Markup(_): return new OptLirRes(false, LirType.Any);
+    }
+    return new OptLirRes(false, LirType.Any);
+}
+
+fn mapTyOf(b: Builder, t: Type): LirType {
+    return mapTy(t);
+}
+
+fn binOpIsCmpResult(op: BinOp): Bool {
+    switch op {
+        case.Eq: return true;
+        case.NotEq: return true;
+        case.Lt: return true;
+        case.LtEq: return true;
+        case.Gt: return true;
+        case.GtEq: return true;
+        case.And: return true;
+        case.Or: return true;
+        case.Add: return false;
+        case.Sub: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+    }
+    return false;
+}
+
+fn inferCallSimple(b: Builder, callee: Expr, params: Array<Param>, hints: Array<LirType>): OptLirRes {
+    switch callee {
+        case.Member(base, field):
+        let baseTy = inferSimple(b, base.node, params, hints);
+        if !baseTy.present {
+            return new OptLirRes(false, LirType.Any);
+        }
+        let bt = lirTypeTag(baseTy.ty);
+        if (bt == TAG_I64 || bt == TAG_F64 || bt == 4 || bt == TAG_BOOL) && field == "toString" {
+            return new OptLirRes(true, LirType.Str);
+        }
+        let wantStr = bt == TAG_STR;
+        let wantArr = bt == TAG_ARRAY;
+        if wantStr {
+            if field == "length" || field == "len" || field == "indexOf" || field == "charCodeAt" {
+                return new OptLirRes(true, LirType.I64);
+            }
+            if field == "trim" || field == "concat" || field == "slice" {
+                return new OptLirRes(true, LirType.Str);
+            }
+            return new OptLirRes(false, LirType.Any);
+        }
+        if wantArr {
+            if field == "length" || field == "len" {
+                return new OptLirRes(true, LirType.I64);
+            }
+            return new OptLirRes(false, LirType.Any);
+        }
+        return new OptLirRes(false, LirType.Any);
+        case.Ident(_): return new OptLirRes(false, LirType.Any);
+        case.This: return new OptLirRes(false, LirType.Any);
+        case.Super: return new OptLirRes(false, LirType.Any);
+        case.Bool(_): return new OptLirRes(false, LirType.Any);
+        case.Null: return new OptLirRes(false, LirType.Any);
+        case.Int(_): return new OptLirRes(false, LirType.Any);
+        case.UInt(_): return new OptLirRes(false, LirType.Any);
+        case.Bytes(_): return new OptLirRes(false, LirType.Any);
+        case.Float(_): return new OptLirRes(false, LirType.Any);
+        case.Interp(_): return new OptLirRes(false, LirType.Any);
+        case.Array(_): return new OptLirRes(false, LirType.Any);
+        case.Record(_): return new OptLirRes(false, LirType.Any);
+        case.MapLiteral(_): return new OptLirRes(false, LirType.Any);
+        case.Binary(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Unary(_, _): return new OptLirRes(false, LirType.Any);
+        case.Postfix(_, _): return new OptLirRes(false, LirType.Any);
+        case.Ternary(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Coalesce(_, _): return new OptLirRes(false, LirType.Any);
+        case.OptChain(_, _): return new OptLirRes(false, LirType.Any);
+        case.OptCall(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Range(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Call(_, _, _, _): return new OptLirRes(false, LirType.Any);
+        case.New(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Index(_, _): return new OptLirRes(false, LirType.Any);
+        case.Cast(_, _): return new OptLirRes(false, LirType.Any);
+        case.Is(_, _): return new OptLirRes(false, LirType.Any);
+        case.ImplicitMember(_): return new OptLirRes(false, LirType.Any);
+        case.Macro(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Closure(_, _, _, _, _, _): return new OptLirRes(false, LirType.Any);
+        case.UnsafeBlock(_): return new OptLirRes(false, LirType.Any);
+        case.Await(_): return new OptLirRes(false, LirType.Any);
+        case.Propagate(_): return new OptLirRes(false, LirType.Any);
+        case.Tuple(_): return new OptLirRes(false, LirType.Any);
+        case.TupleGet(_, _): return new OptLirRes(false, LirType.Any);
+        case.Switch(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.RegexLit(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Markup(_): return new OptLirRes(false, LirType.Any);
+    }
+    return new OptLirRes(false, LirType.Any);
+}
+
+fn inferClosureRet(b: Builder, body: FnBody, params: Array<Param>, hints: Array<LirType>): OptLirRes {
+    switch body {
+        case.Block(_):
+        return new OptLirRes(false, LirType.Any);
+        case.Expr(e):
+        return inferSimple(b, e.node, params, hints);
+    }
+    return new OptLirRes(false, LirType.Any);
+}
+
+fn closureRetSeed(b: Builder, fname: String, params: Array<Param>, body: FnBody, hints: Array<LirType>, prefixDecls: Array<Type>, prefixActuals: Array<LirType>): Map<String, LirType> {
+    let seed: Map<String, LirType> = new Map<String, LirType>();
+    if !b.state.genericFns.has(fname) {
+        return seed;
+    }
+    let g = b.state.genericFns.get(fname) as GenericSig;
+    if g.tparams.length() == 0 {
+        return seed;
+    }
+    let pi = 0;
+    while pi < prefixDecls.length() {
+        unifyGeneric(b, g.tparams, prefixDecls[pi], prefixActuals[pi], seed);
+        pi = pi + 1;
+    }
+    let r = inferClosureRet(b, body, params, hints);
+    if !r.present {
+        return seed;
+    }
+    unifyGeneric(b, g.tparams, g.ret, r.ty, seed);
+    let rt = g.ret;
+    if rt.args.length() == 1 && rt.fnSig == null && rt.tuple.length() == 0 && rt.path.length() == 1 {
+        let a0 = rt.args[0];
+        if a0.fnSig == null && a0.args.length() == 0 && a0.tuple.length() == 0 && a0.path.length() == 1 {
+            let aname = a0.path[0];
+            let isTp = false;
+            let ti = 0;
+            while ti < g.tparams.length() {
+                if g.tparams[ti] == aname {
+                    isTp = true;
+                }
+                ti = ti + 1;
+            }
+            let rtag = lirTypeTag(r.ty);
+            if isTp && rtag != TAG_ANY && rtag != TAG_ARRAY && rtag != TAG_TUPLE && rtag != TAG_ENUM && !seed.has(aname) {
+                seed.set(aname, r.ty);
+            }
+        }
+    }
+    return seed;
+}
+
+fn popCatch(b: Builder): CatchCtx {
+    let top = b.catchStack[b.catchStack.length() - 1];
+    let kept: Array<CatchCtx> = [];
+    let i = 0;
+    while i < b.catchStack.length() - 1 {
+        kept.push(b.catchStack[i]);
+        i = i + 1;
+    }
+    b.catchStack = kept;
+    return top;
+}
+
+fn lastCatchDepth(b: Builder): Int {
+    if b.catchStack.length() == 0 {
+        return 0;
+    }
+    return b.catchStack[b.catchStack.length() - 1].deferDepth;
+}
+
+fn catchTargetExcludingLast(b: Builder): CatchTarget {
+    let i = b.catchStack.length() - 2;
+    while i >= 0 {
+        let c = b.catchStack[i];
+        if c.catchBb >= 0 {
+            return new CatchTarget(true, c.catchBb, c.errLocal, c.deferDepth);
+        }
+        i = i - 1;
+    }
+    return new CatchTarget(false, -1, -1, 0);
+}
+
+fn lowerDeferStmt(b: Builder, blk: Block, span: Span): Void {
+    let saveCur = b.current;
+    let saveTerm = b.terminated;
+    let tmp = b.newBlock();
+    b.setCurrent(tmp);
+    b.terminated = false;
+    b.pushScope();
+    let i = 0;
+    while i < blk.stmts.length() {
+        let st = blk.stmts[i];
+        lowerStmt(b, st.node, st.span);
+        if b.failed {
+            return;
+        }
+        i = i + 1;
+    }
+    b.popScope();
+    if b.terminated {
+        b.failDiag(b.err(Code.E108, "return/throw/branch inside `defer` pending", span));
+        return;
+    }
+    let body = b.blocks[tmp];
+    let keptBlocks: Array<Array<Instr>> = [];
+    let bi = 0;
+    while bi < b.blocks.length() - 1 {
+        keptBlocks.push(b.blocks[bi]);
+        bi = bi + 1;
+    }
+    b.blocks = keptBlocks;
+    let keptTerms: Array<Terminator> = [];
+    let ti = 0;
+    while ti < b.terms.length() - 1 {
+        keptTerms.push(b.terms[ti]);
+        ti = ti + 1;
+    }
+    b.terms = keptTerms;
+    let keptHas: Array<Bool> = [];
+    let hi = 0;
+    while hi < b.hasTerm.length() - 1 {
+        keptHas.push(b.hasTerm[hi]);
+        hi = hi + 1;
+    }
+    b.hasTerm = keptHas;
+    b.setCurrent(saveCur);
+    b.terminated = saveTerm;
+    b.emit(Instr.Defer(span, body));
+    b.deferCount = b.deferCount + 1;
+}
+
+fn lowerGuardStmt(b: Builder, name: String, value: Spanned<Expr>, otherwise: Block, span: Span): Void {
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return;
+    }
+    let v = r.local;
+    let isSome = b.localOf(LirType.Bool);
+    let nullLocal = b.localOf(LirType.Null);
+    b.emit(Instr.Const(span, nullLocal, Lit.Null));
+    b.emit(Instr.Cmp(span, CmpOp.NotEq, NumKind.Int, isSome, v, nullLocal));
+    let cont = b.newBlock();
+    let elseBb = b.newBlock();
+    b.setTerm(Terminator.BrIf(span, isSome, cont, elseBb));
+    b.setCurrent(elseBb);
+    lowerBlock(b, otherwise);
+    if b.failed {
+        return;
+    }
+    if !b.terminated {
+        let errSpan = span;
+        if otherwise.stmts.length() > 0 {
+            errSpan = otherwise.stmts[otherwise.stmts.length() - 1].span;
+        }
+        b.failDiag(b.err(Code.E108, "`guard else` must diverge", errSpan));
+        return;
+    }
+    b.setCurrent(cont);
+    let t = b.localTy(v);
+    b.def(name, v, simpleOf(t), t);
+}
+
+fn lowerTryStmt(b: Builder, body: Block, catchPresent: Bool, catchName: String, catchBody: Block): Void {
+    let merge = b.newBlock();
+    if !catchPresent {
+        lowerBlock(b, body);
+        if b.failed {
+            return;
+        }
+        if !b.terminated {
+            b.setTerm(Terminator.Br(merge));
+        }
+        b.setCurrent(merge);
+        return;
+    }
+    let tramp = b.newBlock();
+    let catchBb = b.newBlock();
+    let errLocal = b.localOf(LirType.Error);
+    let depth = b.deferCount;
+    b.catchStack.push(new CatchCtx(tramp, errLocal, depth));
+    lowerBlock(b, body);
+    if b.failed {
+        return;
+    }
+    if !b.terminated {
+        b.setTerm(Terminator.Br(merge));
+    }
+    popCatch(b);
+    b.setCurrent(tramp);
+    b.setTerm(Terminator.Br(catchBb));
+    b.setCurrent(catchBb);
+    b.pushScope();
+    b.def(catchName, errLocal, Simple.Other, LirType.Error);
+    b.catchStack.push(new CatchCtx(-1, errLocal, depth));
+    lowerBlock(b, catchBody);
+    if b.failed {
+        return;
+    }
+    popCatch(b);
+    b.popScope();
+    if !b.terminated {
+        b.setTerm(Terminator.Br(merge));
+    }
+    b.setCurrent(merge);
+}
+
+fn lowerThrowStmt(b: Builder, v: Spanned<Expr>?, span: Span): Void {
+    if v != null {
+        let e = v as Spanned<Expr>;
+        let r = lowerExprSpanned(b, e);
+        if b.failed {
+            return;
+        }
+        let errLocal = r.local;
+        let target = catchTargetOf(b);
+        if !target.present && !b.allowsUncaughtThrow() {
+            let d = b.err(Code.E108, "`throw` outside `try` needs a `throws` function signature", span);
+            d.withHint("add `throws` to the function signature or handle the error in `try`/`catch`");
+            b.failDiag(d);
+            return;
+        }
+        let depth = lastCatchDepth(b);
+        b.emitRunDefers(depth);
+        setThrowTerm(b, span, errLocal, target);
+        return;
+    }
+    if b.catchStack.length() == 0 {
+        b.failDiag(b.err(Code.E108, "bare `throw` only inside `catch`", span));
+        return;
+    }
+    let top = b.catchStack[b.catchStack.length() - 1];
+    if top.catchBb >= 0 {
+        b.failDiag(b.err(Code.E108, "bare `throw` only inside `catch`", span));
+        return;
+    }
+    let errLocal2 = top.errLocal;
+    let depth2 = top.deferDepth;
+    let target2 = catchTargetExcludingLast(b);
+    if !target2.present && !b.allowsUncaughtThrow() {
+        let d2 = b.err(Code.E108, "rethrow outside `try` needs a `throws` function signature", span);
+        d2.withHint("add `throws` to the function signature or handle the error in an outer `try`/`catch`");
+        b.failDiag(d2);
+        return;
+    }
+    b.emitRunDefers(depth2);
+    setThrowTerm(b, span, errLocal2, target2);
+}
+
+fn lowerUnsafeStmt(b: Builder, blk: Block): Void {
+    b.unsafeDepth = b.unsafeDepth + 1;
+    lowerBlock(b, blk);
+    b.unsafeDepth = b.unsafeDepth - 1;
+}
+
+fn lowerRangeExpr(b: Builder, loE: Spanned<Expr>, hiE: Spanned<Expr>, inclusive: Bool, span: Span): ExprRes {
+    let ra = lowerExprSpanned(b, loE);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(ra.local, "as a range bound", loE.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let rb = lowerExprSpanned(b, hiE);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(rb.local, "as a range bound", hiE.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let taTag = lirTypeTag(b.localTy(ra.local));
+    let ai = ra.local;
+    if taTag == TAG_ANY {
+        ai = b.localOf(LirType.I64);
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(loE.span, [ai], noErr, CallTarget.Builtin("__rnx_any_unbox"), [ra.local])));
+    } else if taTag != TAG_I64 {
+        b.failDiag(b.err(Code.E108, "range bounds must be ints", loE.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let tbTag = lirTypeTag(b.localTy(rb.local));
+    let bi = rb.local;
+    if tbTag == TAG_ANY {
+        bi = b.localOf(LirType.I64);
+        let noErr2: Int? = null;
+        b.emit(Instr.Call(new CallData(hiE.span, [bi], noErr2, CallTarget.Builtin("__rnx_any_unbox"), [rb.local])));
+    } else if tbTag != TAG_I64 {
+        b.failDiag(b.err(Code.E108, "range bounds must be ints", hiE.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let incl = b.localOf(LirType.Bool);
+    b.emit(Instr.Const(span, incl, Lit.Bool(inclusive)));
+    let step = b.constInt(1, span);
+    let marker = b.localOf(LirType.Range);
+    b.ranges.set(marker, ai);
+    b.rangeLo.set(marker, ai);
+    b.rangeHi.set(marker, bi);
+    b.rangeIncl.set(marker, incl);
+    b.rangeStep.set(marker, step);
+    return new ExprRes(marker, Simple.Other);
+}
+
+fn forBindingNames(binding: ForBinding, out: Array<String>): Void {
+    switch binding {
+        case.One(n):
+        out.push(n);
+        pass;
+        case.Many(ns):
+        let i = 0;
+        while i < ns.length() {
+            out.push(ns[i]);
+            i = i + 1;
+        }
+        pass;
+    }
+    pass;
+}
+
+fn lowerForIter(b: Builder, bound: String, it: Int, itTy: LirType, body: Block, iterSpan: Span): Void {
+    let objName = objNameOf(itTy);
+    let hasIterator = false;
+    if b.state.out.classIndex.has(objName) {
+        let ci = b.state.out.classIndex.get(objName) as Int;
+        if b.state.out.classes[ci].methods.has("iterator") {
+            hasIterator = true;
+        }
+    }
+    if findExtensionOf(b, itTy, "iterator") >= 0 {
+        hasIterator = true;
+    }
+    let hasNext = false;
+    if b.state.out.classIndex.has(objName) {
+        let ci2 = b.state.out.classIndex.get(objName) as Int;
+        if b.state.out.classes[ci2].methods.has("next") {
+            hasNext = true;
+        }
+    }
+    if findExtensionOf(b, itTy, "next") >= 0 {
+        hasNext = true;
+    }
+    if !hasIterator && !hasNext {
+        b.failDiag(b.err(Code.E108, "`for` target of type `" + objName + "` must implement `Iterable` (missing `.iterator()`)`", iterSpan));
+        return;
+    }
+    let seq = b.synthSeq;
+    b.synthSeq = b.synthSeq + 1;
+    let iterVar = "$for_iter" + seq.toString();
+    let nextVar = "$for_next" + seq.toString();
+    let zspan = Span(0, 0);
+    b.def(iterVar, it, simpleOf(itTy), itTy);
+    let iterL = it;
+    if hasIterator {
+        let noTargs: Array<Type> = [];
+        let noArgs: Array<CallArg> = [];
+        let base = new Spanned<Expr>(Expr.Ident(iterVar), zspan);
+        let r = lowerCallMember(b, base, zspan, "iterator", noTargs, noArgs, zspan);
+        if b.failed {
+            return;
+        }
+        iterL = r.local;
+    }
+    let iterLty = b.localTy(iterL);
+    if lirTypeTag(iterLty) != TAG_OBJ {
+        b.failDiag(b.err(Code.E108, "`for` target `.iterator()` must return an object", iterSpan));
+        return;
+    }
+    b.def(iterVar, iterL, simpleOf(iterLty), iterLty);
+    let merge = b.newBlock();
+    let header = b.newBlock();
+    b.setTerm(Terminator.Br(header));
+    b.setCurrent(header);
+    let depth = b.deferCount;
+    b.loopStack.push(new LoopCtx(merge, header, depth, 0));
+    let noTargs2: Array<Type> = [];
+    let noArgs2: Array<CallArg> = [];
+    let base2 = new Spanned<Expr>(Expr.Ident(iterVar), zspan);
+    let nxRes = lowerCallMember(b, base2, zspan, "next", noTargs2, noArgs2, zspan);
+    if b.failed {
+        return;
+    }
+    let nx = nxRes.local;
+    let nxTy = b.localTy(nx);
+    b.def(nextVar, nx, simpleOf(nxTy), nxTy);
+    let nullLocal = b.localOf(LirType.Null);
+    b.emit(Instr.Const(zspan, nullLocal, Lit.Null));
+    let isDone = b.localOf(LirType.Bool);
+    b.emit(Instr.Cmp(zspan, CmpOp.Eq, NumKind.Int, isDone, nx, nullLocal));
+    let bodyBb = b.newBlock();
+    b.setTerm(Terminator.BrIf(zspan, isDone, merge, bodyBb));
+    b.setCurrent(bodyBb);
+    let boundTy = b.localTy(nx);
+    b.def(bound, nx, simpleOf(boundTy), boundTy);
+    let si = 0;
+    while si < body.stmts.length() {
+        lowerStmt(b, body.stmts[si].node, body.stmts[si].span);
+        if b.failed {
+            return;
+        }
+        if b.terminated {
+            si = body.stmts.length();
+        }
+        si = si + 1;
+    }
+    if !b.terminated {
+        b.setTerm(Terminator.Br(header));
+    }
+    popLoop(b);
+    b.setCurrent(merge);
+}
+
+fn lowerForStmt(b: Builder, binding: ForBinding, iter: Spanned<Expr>, body: Block, span: Span): Void {
+    let itRes = lowerExprSpanned(b, iter);
+    if b.failed {
+        return;
+    }
+    let it = itRes.local;
+    let itTy = b.localTy(it);
+    let itTag = lirTypeTag(itTy);
+    let boundNames: Array<String> = [];
+    forBindingNames(binding, boundNames);
+    let isMany = boundNames.length() != 1;
+    let emptyMany = false;
+    switch binding {
+        case.One(_):
+        pass;
+        case.Many(ns):
+        if ns.length() == 0 {
+            emptyMany = true;
+        }
+        pass;
+    }
+    pass;
+    if emptyMany {
+        b.failDiag(b.err(Code.E108, "`for ()` binds nothing", span));
+        return;
+    }
+    let isTuple = boundNames.length() > 1;
+    if itTag == TAG_OBJ {
+        if isTuple {
+            b.failDiag(b.err(Code.E108, "`for (a, b)` over an iterable binds a single item", span));
+            return;
+        }
+        lowerForIter(b, boundNames[0], it, itTy, body, iter.span);
+        return;
+    }
+    if itTag != TAG_RANGE && itTag != TAG_ARRAY && itTag != TAG_ANY {
+        b.failDiag(b.err(Code.E108, "`for` needs a range, array, or iterable", iter.span));
+        return;
+    }
+    if isTuple && itTag != TAG_ARRAY && itTag != TAG_ANY {
+        b.failDiag(b.err(Code.E108, "`for (a, b)` needs an array of pairs or records", iter.span));
+        return;
+    }
+    let isRange = itTag != TAG_ARRAY;
+    let lo = b.localOf(LirType.I64);
+    let hi = b.localOf(LirType.I64);
+    let step = b.localOf(LirType.I64);
+    if isRange {
+        if b.ranges.has(it) && b.rangeLo.has(it) {
+            let rlo = b.rangeLo.get(it) as Int;
+            let rhi = b.rangeHi.get(it) as Int;
+            let rincl = b.rangeIncl.get(it) as Int;
+            let rstep = b.rangeStep.get(it) as Int;
+            b.emitCopy(lo, rlo, span);
+            let one = b.constInt(1, span);
+            let hiPlus = b.localOf(LirType.I64);
+            b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, hiPlus, rhi, one));
+            let hiPlain = b.localOf(LirType.I64);
+            b.emitCopy(hiPlain, rhi, span);
+            let inclSet = b.localOf(LirType.Bool);
+            b.emitCopy(inclSet, rincl, span);
+            let inclBb = b.newBlock();
+            let exclBb = b.newBlock();
+            let joinBb = b.newBlock();
+            b.setTerm(Terminator.BrIf(span, inclSet, inclBb, exclBb));
+            b.setCurrent(inclBb);
+            b.emitCopy(hi, hiPlus, span);
+            b.setTerm(Terminator.Br(joinBb));
+            b.setCurrent(exclBb);
+            b.emitCopy(hi, hiPlain, span);
+            b.setTerm(Terminator.Br(joinBb));
+            b.setCurrent(joinBb);
+            b.emitCopy(step, rstep, span);
+        } else {
+            b.emit(Instr.RangeLo(span, lo, it));
+            b.emit(Instr.RangeHi(span, hi, it));
+            b.emit(Instr.RangeStep(span, step, it));
+        }
+    } else {
+        let zero = b.localOf(LirType.I64);
+        let one2 = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, zero, Lit.Int(0)));
+        b.emit(Instr.Const(span, one2, Lit.Int(1)));
+        b.emitCopy(lo, zero, span);
+        b.emit(Instr.ArrayLen(span, hi, it));
+        b.emitCopy(step, one2, span);
+    }
+    let idx = b.localOf(LirType.I64);
+    b.emitCopy(idx, lo, span);
+    let header = b.newBlock();
+    let lbody = b.newBlock();
+    let merge = b.newBlock();
+    b.setTerm(Terminator.Br(header));
+    b.setCurrent(header);
+    let cmpLocal = b.localOf(LirType.Bool);
+    b.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cmpLocal, idx, hi));
+    b.setTerm(Terminator.BrIf(span, cmpLocal, lbody, merge));
+    let depth2 = b.deferCount;
+    b.loopStack.push(new LoopCtx(merge, header, depth2, 0));
+    let stepBb = b.newBlock();
+    let topCtx = b.loopStack[b.loopStack.length() - 1];
+    topCtx.contBb = stepBb;
+    b.setCurrent(lbody);
+    b.pushScope();
+    let elemTy: LirType = LirType.Any;
+    if itTag == TAG_ARRAY {
+        elemTy = innerOf(itTy);
+    } else if itTag == TAG_RANGE {
+        elemTy = LirType.I64;
+    }
+    let bindLocal = b.localOf(elemTy);
+    if isRange {
+        b.emitCopy(bindLocal, idx, span);
+    } else {
+        let es = b.elemSizeOf(it);
+        b.emit(Instr.ArrayGet(span, bindLocal, it, idx, es, false));
+    }
+    if isTuple {
+        let ti = 0;
+        while ti < boundNames.length() {
+            let dst = b.localOf(LirType.Any);
+            b.emit(Instr.Extract(span, dst, bindLocal, ti, boundNames[ti]));
+            b.def(boundNames[ti], dst, Simple.Other, LirType.Any);
+            ti = ti + 1;
+        }
+    } else {
+        let bt = b.localTy(bindLocal);
+        b.def(boundNames[0], bindLocal, Simple.Other, bt);
+    }
+    lowerBlock(b, body);
+    if b.failed {
+        return;
+    }
+    b.popScope();
+    if !b.terminated {
+        b.setTerm(Terminator.Br(stepBb));
+    }
+    b.setCurrent(stepBb);
+    b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, idx, idx, step));
+    b.setTerm(Terminator.Br(header));
+    popLoop(b);
+    b.setCurrent(merge);
+}
+
+fn lowerDestructureRecord(b: Builder, fields: Array<DestructureField>, restPresent: Bool, rest: String, value: Spanned<Expr>): Void {
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return;
+    }
+    let v = r.local;
+    if b.records.has(v) {
+        let names = b.records.get(v) as Array<String>;
+        let fi = 0;
+        while fi < fields.length() {
+            let field = fields[fi];
+            let rkey = v.toString() + "\u{1}" + field.source;
+            if !b.recordLocals.has(rkey) {
+                b.failDiag(b.err(Code.E108, "unknown field `" + field.source + "`", value.span));
+                return;
+            }
+            let src = b.recordLocals.get(rkey) as Int;
+            let fty = b.localTy(src);
+            let dst = b.localOf(fty);
+            b.emitCopy(dst, src, value.span);
+            b.def(field.target, dst, simpleOf(fty), fty);
+            fi = fi + 1;
+        }
+        if restPresent {
+            let tys: Array<LirType> = [];
+            let namedNames: Array<String> = [];
+            let namedLocals: Array<Int> = [];
+            let ni = 0;
+            while ni < names.length() {
+                let taken = false;
+                let ti = 0;
+                while ti < fields.length() {
+                    if fields[ti].source == names[ni] {
+                        taken = true;
+                    }
+                    ti = ti + 1;
+                }
+                if !taken {
+                    let skey = v.toString() + "\u{1}" + names[ni];
+                    let src2 = b.recordLocals.get(skey) as Int;
+                    tys.push(b.localTy(src2));
+                    namedNames.push(names[ni]);
+                    namedLocals.push(src2);
+                }
+                ni = ni + 1;
+            }
+            let rty = LirType.Tuple(tys);
+            let marker = b.localOf(rty);
+            b.records.set(marker, namedNames);
+            let mi = 0;
+            while mi < namedNames.length() {
+                b.recordLocals.set(marker.toString() + "\u{1}" + namedNames[mi], namedLocals[mi]);
+                mi = mi + 1;
+            }
+            b.def(rest, marker, Simple.Other, rty);
+        }
+        return;
+    }
+    if !b.denyTuple(v, "as a record", value.span) {
+        return;
+    }
+    let vty = b.localTy(v);
+    if lirTypeTag(vty) != TAG_OBJ {
+        b.failDiag(b.err(Code.E108, "cannot destructure non-object value", value.span));
+        return;
+    }
+    let className = objNameOf(vty);
+    if !b.state.out.classIndex.has(className) {
+        b.failDiag(b.err(Code.E108, "unknown class `" + className + "`", value.span));
+        return;
+    }
+    let ci = b.state.out.classIndex.get(className) as Int;
+    let desc = b.state.out.classes[ci];
+    let fi2 = 0;
+    while fi2 < fields.length() {
+        let field2 = fields[fi2];
+        if !desc.fieldIndex.has(field2.source) {
+            b.failDiag(b.err(Code.E108, "unknown field `" + field2.source + "` on `" + className + "`", value.span));
+            return;
+        }
+        let cidx = b.checkField(ci, field2.source, value.span);
+        if b.failed {
+            return;
+        }
+        let fty2 = desc.fields[cidx].ty;
+        let dst2 = b.localOf(fty2);
+        b.emit(Instr.GetField(value.span, dst2, v, cidx));
+        b.def(field2.target, dst2, simpleOf(fty2), fty2);
+        fi2 = fi2 + 1;
+    }
+    if restPresent {
+        let tys2: Array<LirType> = [];
+        let namedNames2: Array<String> = [];
+        let namedLocals2: Array<Int> = [];
+        let di = 0;
+        while di < desc.fields.length() {
+            let fd = desc.fields[di];
+            let taken2 = false;
+            let ti2 = 0;
+            while ti2 < fields.length() {
+                if fields[ti2].source == fd.name {
+                    taken2 = true;
+                }
+                ti2 = ti2 + 1;
+            }
+            if !taken2 {
+                let cidx2 = b.checkField(ci, fd.name, value.span);
+                if b.failed {
+                    return;
+                }
+                let dst3 = b.localOf(fd.ty);
+                b.emit(Instr.GetField(value.span, dst3, v, cidx2));
+                tys2.push(fd.ty);
+                namedNames2.push(fd.name);
+                namedLocals2.push(dst3);
+            }
+            di = di + 1;
+        }
+        let rty2 = LirType.Tuple(tys2);
+        let marker2 = b.localOf(rty2);
+        b.records.set(marker2, namedNames2);
+        let mi2 = 0;
+        while mi2 < namedNames2.length() {
+            b.recordLocals.set(marker2.toString() + "\u{1}" + namedNames2[mi2], namedLocals2[mi2]);
+            mi2 = mi2 + 1;
+        }
+        b.def(rest, marker2, Simple.Other, rty2);
+    }
+}
+
+fn lowerDestructureArray(b: Builder, names: Array<String>, restPresent: Bool, rest: String, value: Spanned<Expr>): Void {
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return;
+    }
+    let v = r.local;
+    if !b.denyTuple(v, "as an array", value.span) {
+        return;
+    }
+    let vty = b.localTy(v);
+    if lirTypeTag(vty) != TAG_ARRAY {
+        b.failDiag(b.err(Code.E108, "cannot destructure non-array value", value.span));
+        return;
+    }
+    let elemTy = innerOf(vty);
+    let es = b.elemSizeOf(v);
+    let len = b.localOf(LirType.I64);
+    b.emit(Instr.ArrayLen(value.span, len, v));
+    let i = 0;
+    while i < names.length() {
+        let idx = b.constInt(i, value.span);
+        let inb = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(value.span, CmpOp.Lt, NumKind.Int, inb, idx, len));
+        let getBb = b.newBlock();
+        let elseBb = b.newBlock();
+        let merge = b.newBlock();
+        b.setTerm(Terminator.BrIf(value.span, inb, getBb, elseBb));
+        let dst = b.localOf(elemTy);
+        b.setCurrent(getBb);
+        b.emit(Instr.ArrayGet(value.span, dst, v, idx, es, false));
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(elseBb);
+        let etag = lirTypeTag(elemTy);
+        let nullLit: Lit = Lit.Null;
+        if etag == TAG_I64 {
+            nullLit = Lit.Int(0);
+        } else if etag == TAG_BOOL {
+            nullLit = Lit.Bool(false);
+        } else if etag == TAG_F64 {
+            let fk = FloatKind.Strict;
+            if floatKindTextOf(elemTy) == "Fast" {
+                fk = FloatKind.Fast;
+            }
+            nullLit = Lit.Float(0.0, fk);
+        } else if etag == TAG_STR {
+            nullLit = Lit.Str("");
+        }
+        b.emit(Instr.Const(value.span, dst, nullLit));
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(merge);
+        b.def(names[i], dst, simpleOf(elemTy), elemTy);
+        i = i + 1;
+    }
+    if restPresent {
+        let rdst = b.localOf(LirType.Array(elemTy));
+        let res = elemSize(elemTy);
+        b.emit(Instr.ArrayNew(value.span, rdst, 0, res));
+        let fromIdx = b.constInt(names.length(), value.span);
+        b.emitArrayExtend(rdst, v, elemTy, fromIdx, value.span);
+        b.def(rest, rdst, Simple.Other, LirType.Array(elemTy));
+    }
+}
+
+export class PatRes {
+    let present: Bool;
+    let pat: SwitchPat;
+
+    init(present: Bool, pat: SwitchPat) {
+        this.present = present;
+        this.pat = pat;
+    }
+}
+
+export class IntRes {
+    let present: Bool;
+    let val: Int;
+    let overflow: Bool;
+
+    init(present: Bool, val: Int, overflow: Bool) {
+        this.present = present;
+        this.val = val;
+        this.overflow = overflow;
+    }
+}
+
+export class EnumPatRes {
+    let present: Bool;
+    let path: Array<String>;
+    let args: Array<Pattern>;
+
+    init(present: Bool, path: Array<String>, args: Array<Pattern>) {
+        this.present = present;
+        this.path = path;
+        this.args = args;
+    }
+}
+
+export class RetypeRes {
+    let present: Bool;
+    let local: Int;
+    let ty: LirType;
+
+    init(present: Bool, local: Int, ty: LirType) {
+        this.present = present;
+        this.local = local;
+        this.ty = ty;
+    }
+}
+
+fn intLitVal(e: Expr): IntRes {
+    switch e {
+        case.Int(v):
+        return new IntRes(true, v, false);
+        case.UInt(v):
+        if v < 0 {
+            return new IntRes(false, 0, true);
+        }
+        return new IntRes(true, v, false);
+        case.Ident(_): return new IntRes(false, 0, false);
+        case.This: return new IntRes(false, 0, false);
+        case.Super: return new IntRes(false, 0, false);
+        case.Bool(_): return new IntRes(false, 0, false);
+        case.Null: return new IntRes(false, 0, false);
+        case.Bytes(_): return new IntRes(false, 0, false);
+        case.Float(_): return new IntRes(false, 0, false);
+        case.Interp(_): return new IntRes(false, 0, false);
+        case.Array(_): return new IntRes(false, 0, false);
+        case.Record(_): return new IntRes(false, 0, false);
+        case.MapLiteral(_): return new IntRes(false, 0, false);
+        case.Binary(_, _, _): return new IntRes(false, 0, false);
+        case.Unary(_, _): return new IntRes(false, 0, false);
+        case.Postfix(_, _): return new IntRes(false, 0, false);
+        case.Ternary(_, _, _): return new IntRes(false, 0, false);
+        case.Coalesce(_, _): return new IntRes(false, 0, false);
+        case.OptChain(_, _): return new IntRes(false, 0, false);
+        case.OptCall(_, _, _): return new IntRes(false, 0, false);
+        case.Range(_, _, _): return new IntRes(false, 0, false);
+        case.Call(_, _, _, _): return new IntRes(false, 0, false);
+        case.New(_, _, _): return new IntRes(false, 0, false);
+        case.Index(_, _): return new IntRes(false, 0, false);
+        case.Member(_, _): return new IntRes(false, 0, false);
+        case.Cast(_, _): return new IntRes(false, 0, false);
+        case.Is(_, _): return new IntRes(false, 0, false);
+        case.ImplicitMember(_): return new IntRes(false, 0, false);
+        case.Macro(_, _, _): return new IntRes(false, 0, false);
+        case.Closure(_, _, _, _, _, _): return new IntRes(false, 0, false);
+        case.UnsafeBlock(_): return new IntRes(false, 0, false);
+        case.Await(_): return new IntRes(false, 0, false);
+        case.Propagate(_): return new IntRes(false, 0, false);
+        case.Tuple(_): return new IntRes(false, 0, false);
+        case.TupleGet(_, _): return new IntRes(false, 0, false);
+        case.Switch(_, _, _): return new IntRes(false, 0, false);
+        case.RegexLit(_, _, _): return new IntRes(false, 0, false);
+        case.Markup(_): return new IntRes(false, 0, false);
+    }
+    return new IntRes(false, 0, false);
+}
+
+fn variantOfPathRes(b: Builder, path: Array<String>): PairRes {
+    if path.length() == 0 {
+        return new PairRes(false, -1, -1);
+    }
+    let vname = path[path.length() - 1];
+    if !b.state.variantAll.has(vname) {
+        return new PairRes(false, -1, -1);
+    }
+    let pairs = b.state.variantAll.get(vname) as Array<VariantPair>;
+    let i = 0;
+    while i < pairs.length() {
+        let pr = pairs[i];
+        if path.length() > 1 && shortName(b.state.out.enums[pr.enu].name) != shortName(path[path.length() - 2]) {
+            i = i + 1;
+            continue;
+        }
+        return new PairRes(true, pr.enu, pr.variant);
+    }
+    return new PairRes(false, -1, -1);
+}
+
+fn variantOfPathTypedRes(b: Builder, path: Array<String>, ty: LirType): PairRes {
+    if path.length() == 1 && lirTypeTag(ty) == TAG_ENUM {
+        let enu = enumIdOf(ty);
+        let desc = b.state.out.enums[enu];
+        if desc.variantIndex.has(path[0]) {
+            let vi = desc.variantIndex.get(path[0]) as Int;
+            return new PairRes(true, enu, vi);
+        }
+    }
+    return variantOfPathRes(b, path);
+}
+
+fn variantOfPathArityRes(b: Builder, path: Array<String>, arity: Int): PairRes {
+    if path.length() == 0 {
+        return new PairRes(false, -1, -1);
+    }
+    let vname = path[path.length() - 1];
+    if !b.state.variantAll.has(vname) {
+        return new PairRes(false, -1, -1);
+    }
+    let pairs = b.state.variantAll.get(vname) as Array<VariantPair>;
+    let i = 0;
+    while i < pairs.length() {
+        let pr = pairs[i];
+        let edesc = b.state.out.enums[pr.enu];
+        if path.length() > 1 && shortName(edesc.name) != shortName(path[path.length() - 2]) {
+            i = i + 1;
+            continue;
+        }
+        if edesc.variants[pr.variant].payload.length() == arity {
+            return new PairRes(true, pr.enu, pr.variant);
+        }
+        i = i + 1;
+    }
+    return new PairRes(false, -1, -1);
+}
+
+fn patternIsType(pat: Pattern): OptType {
+    switch pat {
+        case.Is(t):
+        return new OptType(true, t);
+        case.Literal(_): return new OptType(false, Type.named("Any"));
+        case.Range(_, _, _): return new OptType(false, Type.named("Any"));
+        case.Enum(_, _): return new OptType(false, Type.named("Any"));
+        case.Wildcard: return new OptType(false, Type.named("Any"));
+    }
+    return new OptType(false, Type.named("Any"));
+}
+
+fn patternEnumData(pat: Pattern): EnumPatRes {
+    switch pat {
+        case.Enum(path, args):
+        return new EnumPatRes(true, path, args);
+        case.Literal(_): return new EnumPatRes(false, [], []);
+        case.Range(_, _, _): return new EnumPatRes(false, [], []);
+        case.Is(_): return new EnumPatRes(false, [], []);
+        case.Wildcard: return new EnumPatRes(false, [], []);
+    }
+    return new EnumPatRes(false, [], []);
+}
+
+fn patternLiteralIdent(pat: Pattern): StrRes {
+    switch pat {
+        case.Literal(e):
+        return identNameOfNode(e.node);
+        case.Range(_, _, _): return new StrRes(false, "");
+        case.Is(_): return new StrRes(false, "");
+        case.Enum(_, _): return new StrRes(false, "");
+        case.Wildcard: return new StrRes(false, "");
+    }
+    return new StrRes(false, "");
+}
+
+export class OptSpannedRes {
+    let present: Bool;
+    let expr: Spanned<Expr>;
+
+    init(present: Bool, expr: Spanned<Expr>) {
+        this.present = present;
+        this.expr = expr;
+    }
+}
+
+fn patternLiteralExpr(pat: Pattern): OptSpannedRes {
+    switch pat {
+        case.Literal(e):
+        return new OptSpannedRes(true, e);
+        case.Range(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Is(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Enum(_, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Wildcard: return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+    }
+    return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+}
+
+fn lowerPattern(b: Builder, pat: Pattern, scrutSource: Int, scrutTy: LirType): PatRes {
+    switch pat {
+        case.Literal(e):
+        let ir = intLitVal(e.node);
+        if ir.present {
+            return new PatRes(true, SwitchPat.Int(ir.val));
+        }
+        if ir.overflow {
+            b.failDiag(b.err(Code.E306, "case pattern exceeds signed 64-bit range", e.span));
+            return new PatRes(false, SwitchPat.Int(0));
+        }
+        b.failDiag(b.err(Code.E108, "non-int `case` patterns pending", e.span));
+        return new PatRes(false, SwitchPat.Int(0));
+        case.Range(lo, hi, incl):
+        let a = intLitVal(lo.node);
+        let bb2 = intLitVal(hi.node);
+        if a.present && bb2.present {
+            return new PatRes(true, SwitchPat.Range(a.val, bb2.val, incl));
+        }
+        let loInt = a.present || a.overflow;
+        let hiInt = bb2.present || bb2.overflow;
+        if loInt && hiInt {
+            b.failDiag(b.err(Code.E306, "range case bounds exceed signed 64-bit range", lo.span));
+            return new PatRes(false, SwitchPat.Int(0));
+        }
+        b.failDiag(b.err(Code.E108, "range `case` needs int bounds", lo.span));
+        return new PatRes(false, SwitchPat.Int(0));
+        case.Is(t):
+        let tag = "";
+        if t.path.length() > 0 {
+            tag = shortName(t.path[t.path.length() - 1]);
+        }
+        let tt = resolveTy(b.state.out, Type.named(tag));
+        let res = resolveIs(b.state.out, scrutTy, tt);
+        switch res {
+            case.Ok(decision):
+            return new PatRes(true, SwitchPat.Is(tag, scrutSource, decision));
+            case.Err(msg):
+            b.failDiag(b.err(Code.E108, msg, Span(0, 0)));
+            return new PatRes(false, SwitchPat.Int(0));
+        }
+        pass;
+        case.Enum(path, args):
+        if path.length() == 0 {
+            b.failDiag(b.err(Code.E108, "empty enum pattern", Span(0, 0)));
+            return new PatRes(false, SwitchPat.Int(0));
+        }
+        let vname = path[path.length() - 1];
+        let typed = variantOfPathTypedRes(b, path, scrutTy);
+        let resolved = typed;
+        if !(resolved.present && b.state.out.enums[resolved.first].variants[resolved.second].payload.length() == args.length()) {
+            let byArity = variantOfPathArityRes(b, path, args.length());
+            if byArity.present {
+                resolved = byArity;
+            }
+        }
+        if !resolved.present {
+            if path.length() > 1 {
+                let vo = variantOfName(b, vname);
+                if vo.present {
+                    let owner = shortName(b.state.out.enums[vo.first].name);
+                    b.failDiag(b.err(Code.E108, "variant `" + vname + "` belongs to `" + owner + "`, not `" + shortName(path[path.length() - 2]) + "`", Span(0, 0)));
+                    return new PatRes(false, SwitchPat.Int(0));
+                }
+            }
+            b.failDiag(b.unknownVariant(vname, Span(0, 0)));
+            return new PatRes(false, SwitchPat.Int(0));
+        }
+        let want = b.state.out.enums[resolved.first].variants[resolved.second].payload.length();
+        if args.length() != want {
+            b.failDiag(b.err(Code.E108, "variant `" + vname + "` binds " + want.toString() + " payloads, got " + args.length().toString(), Span(0, 0)));
+            return new PatRes(false, SwitchPat.Int(0));
+        }
+        let ai = 0;
+        while ai < args.length() {
+            let argRes = patternLiteralExpr(args[ai]);
+            if argRes.present {
+                if !exprIsIdentNode(argRes.expr.node) {
+                    b.failDiag(b.err(Code.E108, "nested enum patterns pending", argRes.expr.span));
+                    return new PatRes(false, SwitchPat.Int(0));
+                }
+            } else {
+                b.failDiag(b.err(Code.E108, "nested enum patterns pending", Span(0, 0)));
+                return new PatRes(false, SwitchPat.Int(0));
+            }
+            ai = ai + 1;
+        }
+        pass;
+        return new PatRes(true, SwitchPat.Enum(resolved.first, resolved.second));
+        case.Wildcard:
+        b.failDiag(b.err(Code.E108, "wildcard patterns pending", Span(0, 0)));
+        return new PatRes(false, SwitchPat.Int(0));
+    }
+    return new PatRes(false, SwitchPat.Int(0));
+}
+
+fn retypeEnumScrutinee(b: Builder, origSv: Int, scrutTy: LirType, pats: Array<SwitchPat>, span: Span): RetypeRes {
+    let erasedObj = false;
+    let ttag = lirTypeTag(scrutTy);
+    if ttag == TAG_ANY {
+        erasedObj = false;
+    } else if ttag == TAG_OBJ {
+        let nm = objNameOf(scrutTy);
+        if b.state.out.classIndex.has(nm) || b.state.out.interfaceIndex.has(nm) {
+            return new RetypeRes(false, -1, LirType.Any);
+        }
+        erasedObj = true;
+    } else {
+        return new RetypeRes(false, -1, LirType.Any);
+    }
+    let found = -1;
+    let i = 0;
+    while i < pats.length() {
+        let pr = patEnumOf(pats[i]);
+        if !pr.present {
+            return new RetypeRes(false, -1, LirType.Any);
+        }
+        if found < 0 {
+            found = pr.first;
+        } else if found != pr.first {
+            return new RetypeRes(false, -1, LirType.Any);
+        }
+        i = i + 1;
+    }
+    if found < 0 {
+        return new RetypeRes(false, -1, LirType.Any);
+    }
+    let ty = LirType.Enum(found);
+    let dst = b.localOf(ty);
+    if erasedObj {
+        b.emitCast(dst, origSv, span);
+    } else {
+        b.emitCopy(dst, origSv, span);
+    }
+    return new RetypeRes(true, dst, ty);
+}
+
+fn patEnumOf(p: SwitchPat): PairRes {
+    switch p {
+        case.Enum(enu, variant):
+        return new PairRes(true, enu, variant);
+        case.Int(_): return new PairRes(false, -1, -1);
+        case.Is(_, _, _): return new PairRes(false, -1, -1);
+        case.Range(_, _, _): return new PairRes(false, -1, -1);
+    }
+    return new PairRes(false, -1, -1);
+}
+
+fn patEnumVarOf(p: SwitchPat): PairRes {
+    switch p {
+        case.Is(_, _, decision):
+        switch decision {
+            case.EnumVar(enu, variant):
+            return new PairRes(true, enu, variant);
+            case.Const(_): return new PairRes(false, -1, -1);
+            case.Tag(_): return new PairRes(false, -1, -1);
+            case.Class(_): return new PairRes(false, -1, -1);
+            case.Iface(_): return new PairRes(false, -1, -1);
+        }
+        pass;
+        return new PairRes(false, -1, -1);
+        case.Int(_): return new PairRes(false, -1, -1);
+        case.Range(_, _, _): return new PairRes(false, -1, -1);
+        case.Enum(_, _): return new PairRes(false, -1, -1);
+    }
+    return new PairRes(false, -1, -1);
+}
+
+fn narrowForIs(b: Builder, base: Expr, target: Type, span: Span): Void {
+    let idr = identNameOfNode(base);
+    if !idr.present {
+        return;
+    }
+    let entry = b.lookup(idr.text);
+    if !entry.found {
+        return;
+    }
+    let l = entry.local;
+    let cur = entry.ty;
+    let tt = resolveTy(b.state.out, target);
+    let curTag = lirTypeTag(cur);
+    let ttTag = lirTypeTag(tt);
+    if curTag == TAG_ANY && ttTag != TAG_ANY {
+        let nl = b.coerceToSlot(l, tt, span);
+        b.def(idr.text, nl, simpleOf(tt), tt);
+        if ttTag == TAG_OBJ {
+            let nm = objNameOf(tt);
+            if b.state.out.interfaceIndex.has(nm) {
+                b.emit(Instr.Retain(span, nl, false));
+            }
+        }
+        return;
+    }
+    if curTag == 20 && ttTag == TAG_OBJ {
+        let nl2 = b.localOf(tt);
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [nl2], noErr, CallTarget.Builtin("__rnx_error_unbox"), [l])));
+        b.emit(Instr.Retain(span, nl2, false));
+        b.def(idr.text, nl2, simpleOf(tt), tt);
+        return;
+    }
+    if curTag == TAG_OBJ && ttTag == TAG_OBJ {
+        b.def(idr.text, l, simpleOf(tt), tt);
+        let nm2 = objNameOf(tt);
+        if b.state.out.interfaceIndex.has(nm2) {
+            b.emit(Instr.Retain(span, l, false));
+        }
+        return;
+    }
+    if curTag == TAG_ENUM {
+        let enu = enumIdOf(cur);
+        let variant = unionVariantFor(b.state.out, enu, tt);
+        if variant >= 0 {
+            let payloadTy = b.state.out.enums[enu].variants[variant].payload[0];
+            let nl3 = b.localOf(tt);
+            b.emit(Instr.EnumPayload(span, nl3, l, 0));
+            b.def(idr.text, nl3, simpleOf(payloadTy), tt);
+        }
+    }
+}
+
+fn lowerSwitchStmt(b: Builder, scrut: Spanned<Expr>, cases: Array<AstSwitchCase>, defPresent: Bool, defStmts: Array<Spanned<Stmt>>): Void {
+    let sr = lowerExprSpanned(b, scrut);
+    if b.failed {
+        return;
+    }
+    let sv0 = sr.local;
+    if !b.denyTuple(sv0, "as a switch scrutinee", scrut.span) {
+        return;
+    }
+    let scrutTy = b.localTy(sv0);
+    let origSv = sv0;
+    let sv = sv0;
+    if lirTypeTag(scrutTy) == TAG_ANY {
+        sv = b.unboxOperand(sv0, scrut.span);
+    }
+    let caseBbs: Array<Int> = [];
+    let pats: Array<SwitchPat> = [];
+    let ci = 0;
+    while ci < cases.length() {
+        caseBbs.push(b.newBlock());
+        let pr = lowerPattern(b, cases[ci].pattern, origSv, scrutTy);
+        if b.failed {
+            return;
+        }
+        pats.push(pr.pat);
+        ci = ci + 1;
+    }
+    let retyped = retypeEnumScrutinee(b, origSv, scrutTy, pats, scrut.span);
+    if retyped.present {
+        sv = retyped.local;
+        scrutTy = retyped.ty;
+        while pats.length() > 0 {
+            let keptPats: Array<SwitchPat> = [];
+            let ki2 = 0;
+            while ki2 < pats.length() - 1 {
+                keptPats.push(pats[ki2]);
+                ki2 = ki2 + 1;
+            }
+            pats = keptPats;
+        }
+        let ci2 = 0;
+        while ci2 < cases.length() {
+            let pr2 = lowerPattern(b, cases[ci2].pattern, origSv, scrutTy);
+            if b.failed {
+                return;
+            }
+            pats.push(pr2.pat);
+            ci2 = ci2 + 1;
+        }
+    }
+    let defaultDead = false;
+    if !defPresent && lirTypeTag(scrutTy) == TAG_ENUM {
+        let enu = enumIdOf(scrutTy);
+        let ename = b.state.out.enums[enu].name;
+        let covered: Array<Bool> = [];
+        let wi = 0;
+        while wi < b.state.out.enums[enu].variants.length() {
+            covered.push(false);
+            wi = wi + 1;
+        }
+        let ci3 = 0;
+        while ci3 < cases.length() {
+            if cases[ci3].guardExpr == null {
+                let pe = patEnumOf(pats[ci3]);
+                if pe.present && pe.first == enu {
+                    covered[pe.second] = true;
+                }
+                let pv = patEnumVarOf(pats[ci3]);
+                if pv.present && pv.first == enu {
+                    covered[pv.second] = true;
+                }
+            }
+            ci3 = ci3 + 1;
+        }
+        let missing: Array<String> = [];
+        let mi = 0;
+        while mi < covered.length() {
+            if !covered[mi] {
+                missing.push(b.state.out.enums[enu].variants[mi].name);
+            }
+            mi = mi + 1;
+        }
+        if missing.length() > 0 {
+            b.failDiag(b.err(Code.E108, "non-exhaustive switch over `" + ename + "`; missing: " + missing.join(", "), scrut.span));
+            return;
+        }
+        if cases.length() == 0 || cases[cases.length() - 1].guardExpr == null {
+            defaultDead = true;
+        }
+    }
+    let merge = b.newBlock();
+    let defaultBb = b.newBlock();
+    let lirCases: Array<SwitchCase> = [];
+    let zi = 0;
+    while zi < cases.length() {
+        lirCases.push(new SwitchCase(pats[zi], caseBbs[zi]));
+        zi = zi + 1;
+    }
+    b.setTerm(Terminator.Switch(scrut.span, sv, lirCases, defaultBb));
+    let savedTargets = b.fallTargets;
+    let savedPos = b.fallPos;
+    let savedHas = b.hasFall;
+    b.fallTargets = caseBbs;
+    b.fallPos = 0;
+    b.hasFall = true;
+    let i = 0;
+    while i < cases.length() {
+        b.fallPos = i;
+        b.setCurrent(caseBbs[i]);
+        b.pushScope();
+        let patInfo = cases[i].pattern;
+        let isPat = patternIsType(patInfo);
+        if isPat.present && exprIsIdentNode(scrut.node) {
+            narrowForIs(b, scrut.node, isPat.ty, scrut.span);
+        }
+        let enumPat = patternEnumData(patInfo);
+        if enumPat.present {
+            let resolved = variantOfPathTypedRes(b, enumPat.path, scrutTy);
+            let payloadTys: Array<LirType> = [];
+            if resolved.present {
+                let edi = 0;
+                let plist = b.state.out.enums[resolved.first].variants[resolved.second].payload;
+                while edi < plist.length() {
+                    payloadTys.push(plist[edi]);
+                    edi = edi + 1;
+                }
+            }
+            let overrideRes = new OptLirRes(false, LirType.Any);
+            if resolved.present && b.state.out.enums[resolved.first].name == "std.prelude.Result" {
+                let vname2 = b.state.out.enums[resolved.first].variants[resolved.second].name;
+                if vname2 == "Ok" {
+                    if b.precise.has(origSv) {
+                        overrideRes = new OptLirRes(true, b.precise.get(origSv) as LirType);
+                    } else if b.localTargs.has(origSv) {
+                        let targs2 = b.localTargs.get(origSv) as Array<LirType>;
+                        if targs2.length() > 0 {
+                            overrideRes = new OptLirRes(true, targs2[0]);
+                        }
+                    }
+                } else if vname2 == "Err" {
+                    if b.preciseErr.has(origSv) {
+                        overrideRes = new OptLirRes(true, b.preciseErr.get(origSv) as LirType);
+                    } else if b.localTargs.has(origSv) {
+                        let targs3 = b.localTargs.get(origSv) as Array<LirType>;
+                        if targs3.length() > 1 {
+                            overrideRes = new OptLirRes(true, targs3[1]);
+                        }
+                    }
+                }
+            }
+            let ai = 0;
+            while ai < enumPat.args.length() {
+                let idName = patternLiteralIdent(enumPat.args[ai]);
+                if idName.present {
+                    let slot: LirType = LirType.Any;
+                    if ai < payloadTys.length() {
+                        slot = payloadTys[ai];
+                    }
+                    let ty2: LirType = slot;
+                    if ai == 0 && overrideRes.present {
+                        ty2 = overrideRes.ty;
+                    }
+                    let dst = b.localOf(ty2);
+                    let tyTag2 = lirTypeTag(ty2);
+                    let primTy = tyTag2 == TAG_I64 || tyTag2 == TAG_BOOL || tyTag2 == TAG_F64 || tyTag2 == TAG_F32 || tyTag2 == TAG_STR;
+                    if !lirTypeEq(ty2, slot) && primTy {
+                        let raw = b.localOf(slot);
+                        b.emit(Instr.EnumPayload(scrut.span, raw, sv, ai));
+                        b.emitAnyUnbox(dst, raw, scrut.span);
+                    } else {
+                        b.emit(Instr.EnumPayload(scrut.span, dst, sv, ai));
+                    }
+                    b.def(idName.text, dst, simpleOf(ty2), ty2);
+                }
+                ai = ai + 1;
+            }
+        }
+        if cases[i].guardExpr != null {
+            let gexpr = cases[i].guardExpr as Spanned<Expr>;
+            let gr = lowerExprSpanned(b, gexpr);
+            if b.failed {
+                return;
+            }
+            let gbody = b.newBlock();
+            let failBb = b.newBlock();
+            let gnext = defaultBb;
+            if i + 1 < caseBbs.length() {
+                gnext = caseBbs[i + 1];
+            }
+            b.setTerm(Terminator.BrIf(gexpr.span, gr.local, gbody, failBb));
+            b.setCurrent(failBb);
+            b.emitScopeReleases();
+            b.setTerm(Terminator.Br(gnext));
+            b.setCurrent(gbody);
+        }
+        let si = 0;
+        while si < cases[i].body.length() {
+            if b.terminated {
+                si = cases[i].body.length();
+            } else {
+                lowerStmt(b, cases[i].body[si].node, cases[i].body[si].span);
+                if b.failed {
+                    return;
+                }
+                si = si + 1;
+            }
+        }
+        b.popScope();
+        if !b.terminated {
+            b.setTerm(Terminator.Br(merge));
+        }
+        i = i + 1;
+    }
+    b.fallTargets = savedTargets;
+    b.fallPos = savedPos;
+    b.hasFall = savedHas;
+    b.setCurrent(defaultBb);
+    if defPresent {
+        b.pushScope();
+        let di = 0;
+        while di < defStmts.length() {
+            if b.terminated {
+                di = defStmts.length();
+            } else {
+                lowerStmt(b, defStmts[di].node, defStmts[di].span);
+                if b.failed {
+                    return;
+                }
+                di = di + 1;
+            }
+        }
+        b.popScope();
+    }
+    if !b.terminated {
+        if defaultDead {
+            let noVals: Array<Int> = [];
+            b.setTerm(Terminator.Ret(noVals));
+        } else {
+            b.setTerm(Terminator.Br(merge));
+        }
+    }
+    b.setCurrent(merge);
+}
+
+fn lowerFallthroughStmt(b: Builder, span: Span): Void {
+    if !b.hasFall {
+        b.failDiag(b.err(Code.E108, "`fallthrough` outside `switch`", span));
+        return;
+    }
+    if b.fallPos + 1 >= b.fallTargets.length() {
+        b.failDiag(b.err(Code.E108, "`fallthrough` on last case", span));
+        return;
+    }
+    b.setTerm(Terminator.Br(b.fallTargets[b.fallPos + 1]));
+}
+
+fn closureAllUntyped(e: Expr): Bool {
+    switch e {
+        case.Closure(_, _, params, _, _, _):
+        let i = 0;
+        while i < params.length() {
+            if params[i].ty != null {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn mapOutElem(b: Builder, e: Expr, elem: LirType): OptLirRes {
+    switch e {
+        case.Closure(_, _, params, retOpt, _, body):
+        if retOpt != null {
+            return new OptLirRes(true, resolveTy(b.state.out, retOpt as Type));
+        }
+        let hint: Array<LirType> = [];
+        let allUntyped = true;
+        let i = 0;
+        while i < params.length() {
+            if params[i].ty != null {
+                allUntyped = false;
+            }
+            i = i + 1;
+        }
+        if allUntyped {
+            hint.push(elem);
+        }
+        let inferred = inferClosureRet(b, body, params, hint);
+        if inferred.present {
+            return inferred;
+        }
+        return new OptLirRes(true, LirType.Any);
+        case.Ident(_): return new OptLirRes(true, LirType.Any);
+        case.This: return new OptLirRes(true, LirType.Any);
+        case.Super: return new OptLirRes(true, LirType.Any);
+        case.Bool(_): return new OptLirRes(true, LirType.Any);
+        case.Null: return new OptLirRes(true, LirType.Any);
+        case.Int(_): return new OptLirRes(true, LirType.Any);
+        case.UInt(_): return new OptLirRes(true, LirType.Any);
+        case.Bytes(_): return new OptLirRes(true, LirType.Any);
+        case.Float(_): return new OptLirRes(true, LirType.Any);
+        case.Interp(_): return new OptLirRes(true, LirType.Any);
+        case.Array(_): return new OptLirRes(true, LirType.Any);
+        case.Record(_): return new OptLirRes(true, LirType.Any);
+        case.MapLiteral(_): return new OptLirRes(true, LirType.Any);
+        case.Binary(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.Unary(_, _): return new OptLirRes(true, LirType.Any);
+        case.Postfix(_, _): return new OptLirRes(true, LirType.Any);
+        case.Ternary(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.Coalesce(_, _): return new OptLirRes(true, LirType.Any);
+        case.OptChain(_, _): return new OptLirRes(true, LirType.Any);
+        case.OptCall(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.Range(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.Call(_, _, _, _): return new OptLirRes(true, LirType.Any);
+        case.New(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.Index(_, _): return new OptLirRes(true, LirType.Any);
+        case.Member(_, _): return new OptLirRes(true, LirType.Any);
+        case.Cast(_, _): return new OptLirRes(true, LirType.Any);
+        case.Is(_, _): return new OptLirRes(true, LirType.Any);
+        case.ImplicitMember(_): return new OptLirRes(true, LirType.Any);
+        case.Macro(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.UnsafeBlock(_): return new OptLirRes(true, LirType.Any);
+        case.Await(_): return new OptLirRes(true, LirType.Any);
+        case.Propagate(_): return new OptLirRes(true, LirType.Any);
+        case.Tuple(_): return new OptLirRes(true, LirType.Any);
+        case.TupleGet(_, _): return new OptLirRes(true, LirType.Any);
+        case.Switch(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.RegexLit(_, _, _): return new OptLirRes(true, LirType.Any);
+        case.Markup(_): return new OptLirRes(true, LirType.Any);
+    }
+    return new OptLirRes(true, LirType.Any);
+}
+
+fn lowerArrayMethod(b: Builder, obj: Int, elem: LirType, field: String, args: Array<CallArg>, argv: Array<Int>, span: Span): ExprRes {
+    if field == "length" || field == "len" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let dst = b.localOf(LirType.I64);
+        b.emit(Instr.ArrayLen(span, dst, obj));
+        return new ExprRes(dst, Simple.Int);
+    }
+    if field == "isEmpty" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`isEmpty` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let len = b.localOf(LirType.I64);
+        b.emit(Instr.ArrayLen(span, len, obj));
+        let zero = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, zero, Lit.Int(0)));
+        let dst = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, dst, len, zero));
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field == "pop" {
+        if argv.length() != 0 {
+            b.failDiag(b.err(Code.E108, "`pop` takes no args", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let es = b.elemSizeOf(obj);
+        let len = b.localOf(LirType.I64);
+        b.emit(Instr.ArrayLen(span, len, obj));
+        let zero = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, zero, Lit.Int(0)));
+        let empty = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Eq, NumKind.Int, empty, len, zero));
+        let emptyBb = b.newBlock();
+        let fullBb = b.newBlock();
+        let merge = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, empty, emptyBb, fullBb));
+        let dst = b.localOf(elem);
+        let elemTag = lirTypeTag(elem);
+        if elemTag == TAG_I64 || elemTag == TAG_BOOL || elemTag == TAG_F64 {
+            b.nubMark(dst);
+        }
+        b.setCurrent(emptyBb);
+        let nullLocal = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, nullLocal, Lit.Null));
+        b.emitCopy(dst, nullLocal, span);
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(fullBb);
+        let esc = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, esc, Lit.Int(es)));
+        let got = b.localOf(LirType.Any);
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [got], noErr, CallTarget.Builtin("__rnx_array_pop"), [obj, esc])));
+        let boxTag = b.anyBoxTag(elem);
+        if boxTag >= 0 {
+            if elemTag == TAG_I64 || elemTag == TAG_BOOL || elemTag == TAG_F64 {
+                b.emitAnyBox(dst, boxTag, got, span);
+                b.nubMark(dst);
+            } else {
+                let boxed = b.localOf(LirType.Any);
+                b.emitAnyBox(boxed, boxTag, got, span);
+                b.emitCopy(dst, boxed, span);
+            }
+        } else {
+            b.emitCopy(dst, got, span);
+        }
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(merge);
+        return new ExprRes(dst, Simple.Other);
+    }
+    if field == "map" || field == "filter" {
+        if argv.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`" + field + "` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        if lirTypeTag(b.localTy(argv[0])) != TAG_CLOSURE {
+            b.failDiag(b.err(Code.E108, "`Array." + field + "` needs a closure", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let isMap = field == "map";
+        let outElem: LirType = elem;
+        if isMap {
+            let firstNode: Expr = Expr.Null;
+            if args.length() > 0 {
+                firstNode = args[0].value.node;
+            }
+            outElem = mapOutElem(b, firstNode, elem).ty;
+        }
+        let esIn = elemSize(elem);
+        let esOut = elemSize(outElem);
+        let len = b.localOf(LirType.I64);
+        b.emit(Instr.ArrayLen(span, len, obj));
+        let out = b.localOf(LirType.Array(outElem));
+        b.emit(Instr.ArrayNew(span, out, 0, esOut));
+        let idx = b.localOf(LirType.I64);
+        let zero2 = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, zero2, Lit.Int(0)));
+        b.emitCopy(idx, zero2, span);
+        let one = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, one, Lit.Int(1)));
+        let header = b.newBlock();
+        let lbody = b.newBlock();
+        let merge2 = b.newBlock();
+        b.setTerm(Terminator.Br(header));
+        b.setCurrent(header);
+        let cmpLocal = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cmpLocal, idx, len));
+        b.setTerm(Terminator.BrIf(span, cmpLocal, lbody, merge2));
+        b.setCurrent(lbody);
+        let item = b.localOf(elem);
+        b.emit(Instr.ArrayGet(span, item, obj, idx, esIn, true));
+        if isMap {
+            let res = b.localOf(outElem);
+            let outTag = lirTypeTag(outElem);
+            if outTag == TAG_I64 || outTag == TAG_BOOL || outTag == TAG_F64 || outTag == TAG_STR {
+                let tmp = b.localOf(LirType.Any);
+                let noErr2: Int? = null;
+                b.emit(Instr.Call(new CallData(span, [tmp], noErr2, CallTarget.Value(argv[0]), [item])));
+                b.emitAnyUnbox(res, tmp, span);
+            } else if b.closureRet.has(argv[0]) {
+                let st = b.closureRet.get(argv[0]) as LirType;
+                let tmp2 = b.localOf(st);
+                let noErr3: Int? = null;
+                b.emit(Instr.Call(new CallData(span, [tmp2], noErr3, CallTarget.Value(argv[0]), [item])));
+                let boxed2 = b.coerceToSlot(tmp2, outElem, span);
+                b.emitCopy(res, boxed2, span);
+            } else {
+                let noErr4: Int? = null;
+                b.emit(Instr.Call(new CallData(span, [res], noErr4, CallTarget.Value(argv[0]), [item])));
+            }
+            b.emit(Instr.ArrayPush(span, out, res, esOut));
+        } else {
+            let keep = b.localOf(LirType.Bool);
+            let tmp3 = b.localOf(LirType.Any);
+            let noErr5: Int? = null;
+            b.emit(Instr.Call(new CallData(span, [tmp3], noErr5, CallTarget.Value(argv[0]), [item])));
+            b.emitAnyUnbox(keep, tmp3, span);
+            let pushBb = b.newBlock();
+            let nextBb = b.newBlock();
+            b.setTerm(Terminator.BrIf(span, keep, pushBb, nextBb));
+            b.setCurrent(pushBb);
+            b.emit(Instr.ArrayPush(span, out, item, esOut));
+            b.setTerm(Terminator.Br(nextBb));
+            b.setCurrent(nextBb);
+        }
+        b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, idx, idx, one));
+        b.setTerm(Terminator.Br(header));
+        b.setCurrent(merge2);
+        return new ExprRes(out, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "unknown method `" + field + "` on `Array`", span));
+    return new ExprRes(-1, Simple.Other);
 }

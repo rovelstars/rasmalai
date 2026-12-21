@@ -433,7 +433,9 @@ fn checkCall(module: Module, call: CallData, nlocals: Int, fname: String, diags:
         localOk(nlocals, dsts[i], "", fname, diags);
         i = i + 1;
     }
-    if call.err != null {
+    if call.errSentinel >= 0 {
+        localOk(nlocals, call.errSentinel, "", fname, diags);
+    } else if call.err != null {
         localOk(nlocals, call.err as Int, "", fname, diags);
     }
     checkCallTarget(module, target, nlocals, fname, diags);

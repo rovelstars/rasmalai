@@ -176,6 +176,7 @@ export class CallData {
     let span: Span;
     let dsts: Array<Int>;
     let err: Int?;
+    let errSentinel: Int;
     let target: CallTarget;
     let args: Array<Int>;
 
@@ -183,8 +184,16 @@ export class CallData {
         this.span = span;
         this.dsts = dsts;
         this.err = err;
+        this.errSentinel = -1;
         this.target = target;
         this.args = args;
+    }
+
+    static fn withErr(span: Span, dsts: Array<Int>, errValue: Int, target: CallTarget, args: Array<Int>): CallData {
+        let noErr: Int? = null;
+        let cd = new CallData(span, dsts, noErr, target, args);
+        cd.errSentinel = errValue;
+        return cd;
     }
 }
 

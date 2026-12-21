@@ -206,7 +206,9 @@ fn callTargetDump(target: CallTarget): String {
 
 fn callDump(call: CallData): String {
     let errText = "-";
-    if call.err != null {
+    if call.errSentinel >= 0 {
+        errText = "%" + call.errSentinel.toString();
+    } else if call.err != null {
         errText = "%" + (call.err as Int).toString();
     }
     return "Call span=" + spanText(call.span) + " dsts=" + locList(call.dsts) + " err=" + errText + " target=" + callTargetDump(call.target) + " args=" + locList(call.args);
