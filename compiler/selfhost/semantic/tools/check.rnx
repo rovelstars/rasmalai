@@ -1,0 +1,410 @@
+//! Corpus harness: parses each argument file, runs the
+//! strip-target + desugar pipeline (expand stages skipped:
+//! the macros module transitively imports the checksum
+//! package, which does not build under stage-0 in this tree;
+//! see README), then the semantic check
+//! (including the runtime-import frame rejection for paths
+//! outside the allowed stdlib tree), and writes the sorted
+//! diagnostic list. Modes: `check` (default), `analyze`
+//! (capability analysis on the parsed module, plus a
+//! post-desugar pass), `lint` (standalone linter).
+//! Usage: check [--mode <mode>] --out <out-file> <src>...
+import {
+    escapeTokenString,
+    Module,
+    Span,
+    Code,
+    Diagnostic
+} from "../lib";
+import {
+    parseModule,
+    parseModuleAll
+} from "../../parser/lib";
+import { desugarModule } from "../../desugar/desugar";
+import {
+    stripTarget,
+    currentTargetFacts
+} from "../../desugar/target";
+import {
+    check,
+    analyzeCapabilities,
+    Capability,
+    CapabilityTier,
+    capabilityTierName,
+    capabilityToString,
+    SecurityDiagnostic,
+    securityDiagnosticMessage,
+    collectRuntimeImports,
+    runtimeFrameRejection,
+    runtimeImportAllowed,
+    lintSource,
+    LintDiagnostic
+} from "../lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+
+class OutSink {
+    let outPath: String;
+    let parts: Array<String>;
+
+    init(outPath: String) {
+        this.outPath = outPath;
+        this.parts = [];
+    }
+
+    fn line(text: String): Void {
+        this.parts.push(text);
+        if this.parts.length() >= 512 {
+            this.flush();
+        }
+    }
+
+    fn flush(): Void {
+        if this.parts.length() == 0 {
+            return;
+        }
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < this.parts.length() {
+            let lb = ByteBuffer.fromString(this.parts[i]).toArray();
+            let k = 0;
+            while k < lb.length() {
+                bytes.push(lb[k]);
+                k = k + 1;
+            }
+            bytes.push(10);
+            i = i + 1;
+        }
+        let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+        let r = fs.writeText(this.outPath, text, .Append);
+        if r.isErr() {
+            println!("check write failed");
+        }
+        this.parts = [];
+    }
+}
+
+fn diagLine(d: Diagnostic): String {
+    let spanText = "-";
+    let spMaybe: Span? = d.span;
+    if spMaybe != null {
+        let spn = spMaybe as Span;
+        spanText = spn.start.toString() + ".." + spn.end.toString();
+    }
+    let hintText = "-";
+    let hintMaybe: String? = d.hint;
+    if hintMaybe != null {
+        hintText = "\"" + escapeTokenString(hintMaybe as String) + "\"";
+    }
+    let fileText = "-";
+    let fileMaybe: String? = d.file;
+    if fileMaybe != null {
+        fileText = "\"" + escapeTokenString(fileMaybe as String) + "\"";
+    }
+    return "DIAG " + d.code.asStr() + " " + spanText + " \"" + escapeTokenString(d.message) + "\" hint=" + hintText + " file=" + fileText;
+}
+
+fn errDiagsOf(r: Result<Module, Array<Diagnostic>>): Array<Diagnostic> {
+    switch r {
+        case.Err(ds): return ds;
+        case.Ok(m): return[];
+    }
+}
+
+fn errText(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(t): return "";
+    }
+}
+
+fn baseDirOf(path: String): String {
+    let bs = ByteBuffer.fromString(path).toArray();
+    let idx = -1;
+    let i = 0;
+    while i < bs.length() {
+        if bs[i] == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx < 0 {
+        return ".";
+    }
+    if idx == 0 {
+        return "/";
+    }
+    return ByteBuffer.fromArray(bs).readString(0, idx);
+}
+
+fn diagCmpText(a: Diagnostic, b: Diagnostic): Int {
+    let ca = a.code.asStr();
+    let cb = b.code.asStr();
+    if ca != cb {
+        if ca < cb {
+            return -1;
+        }
+        return 1;
+    }
+    if a.message == b.message {
+        return 0;
+    }
+    if a.message < b.message {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortDiagsStable(diags: Array<Diagnostic>): Void {
+    let i = 1;
+    while i < diags.length() {
+        let cur = diags[i];
+        let j = i - 1;
+        while j >= 0 && diagCmpText(diags[j], cur) > 0 {
+            diags[j + 1] = diags[j];
+            j = j - 1;
+        }
+        diags[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn hasNonWarning(diags: Array<Diagnostic>): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if !diags[i].code.isWarning() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn checkMode(sink: OutSink, path: String, src: String): Void {
+    let r = parseModuleAll(src);
+    if r.isErr() {
+        let diags: Array<Diagnostic> = errDiagsOf(r);
+        sink.line("DIAGCOUNT " + diags.length().toString());
+        let di = 0;
+        while di < diags.length() {
+            sink.line(diagLine(diags[di]));
+            di = di + 1;
+        }
+        return;
+    }
+    let m = r.unwrap();
+    let diags: Array<Diagnostic> = [];
+    let wi = 0;
+    while wi < m.warnings.length() {
+        diags.push(m.warnings[wi]);
+        wi = wi + 1;
+    }
+    let dStrip = stripTarget(m, currentTargetFacts());
+    let si2 = 0;
+    while si2 < dStrip.length() {
+        diags.push(dStrip[si2]);
+        si2 = si2 + 1;
+    }
+    let dDesugar = desugarModule(m);
+    let si3 = 0;
+    while si3 < dDesugar.length() {
+        diags.push(dDesugar[si3]);
+        si3 = si3 + 1;
+    }
+    let semDiags = check(m);
+    let si4 = 0;
+    while si4 < semDiags.length() {
+        diags.push(semDiags[si4]);
+        si4 = si4 + 1;
+    }
+    if !runtimeImportAllowed(path) {
+        let refs = collectRuntimeImports(m);
+        let ri = 0;
+        while ri < refs.length() {
+            let rr = refs[ri];
+            diags.push(runtimeFrameRejection(rr.module, rr.symbol, rr.span));
+            ri = ri + 1;
+        }
+    }
+    sortDiagsStable(diags);
+    sink.line("DIAGCOUNT " + diags.length().toString());
+    let di2 = 0;
+    while di2 < diags.length() {
+        sink.line(diagLine(diags[di2]));
+        di2 = di2 + 1;
+    }
+}
+
+fn analyzeMode(sink: OutSink, path: String, src: String): Void {
+    let r = parseModule(src);
+    switch r {
+        case.Err(d):
+        sink.line("PARSE-ERR " + d.code.asStr() + " \"" + escapeTokenString(d.message) + "\"");
+        return;
+        case.Ok(m):
+        let reportRes = analyzeCapabilities(m, src, "pkg.rnx");
+        switch reportRes {
+            case.Err(e):
+            sink.line("ANALYZE-ERR " + e.kind + " \"" + escapeTokenString(securityMsgOf(e)) + "\"");
+            pass;
+            case.Ok(report):
+            sink.line("TIER " + tierNameOf(report.tier));
+            let capsSorted = sortedCapStrings(report.capabilities);
+            let ci = 0;
+            while ci < capsSorted.length() {
+                sink.line("CAP " + escapeTokenString(capsSorted[ci]));
+                ci = ci + 1;
+            }
+            let ti = 0;
+            while ti < report.traces.length() {
+                let trace = report.traces[ti];
+                sink.line("TRACE " + escapeTokenString(capStrOf(trace.capability)) + " deleg=" + trace.isDelegated.toString() + " dyn=" + trace.isDynamic.toString());
+                let ni = 0;
+                while ni < trace.nodes.length() {
+                    let node = trace.nodes[ni];
+                    sink.line("NODE " + escapeTokenString(node.file) + ":" + node.line.toString() + ":" + node.col.toString() + " \"" + escapeTokenString(node.symbol) + "\" \"" + escapeTokenString(node.expressionSnippet) + "\"");
+                    ni = ni + 1;
+                }
+                ti = ti + 1;
+            }
+            pass;
+        }
+        pass;
+    }
+    let r2 = parseModuleAll(src);
+    if r2.isOk() {
+        let m2 = r2.unwrap();
+        let pipeDiags = desugarModule(m2);
+        let _pd = pipeDiags;
+        let reportRes2 = analyzeCapabilities(m2, src, "pkg.rnx");
+        switch reportRes2 {
+            case.Err(e2):
+            sink.line("DESUGARED-ERR " + e2.kind + " \"" + escapeTokenString(securityMsgOf(e2)) + "\"");
+            pass;
+            case.Ok(report2):
+            sink.line("DESUGARED");
+            let caps2 = sortedCapStrings(report2.capabilities);
+            let ci2 = 0;
+            while ci2 < caps2.length() {
+                sink.line("CAP " + escapeTokenString(caps2[ci2]));
+                ci2 = ci2 + 1;
+            }
+            pass;
+        }
+    }
+}
+
+fn lintMode(sink: OutSink, src: String): Void {
+    let diags = lintSource(src);
+    sink.line("LINTCOUNT " + diags.length().toString());
+    let i = 0;
+    while i < diags.length() {
+        let d = diags[i];
+        let sevText = "Warning";
+        switch d.severity {
+            case.Warning:
+            sevText = "Warning";
+            pass;
+            case.Error:
+            sevText = "Error";
+            pass;
+        }
+        let hintText = "-";
+        let h: String? = d.fixHint;
+        if h != null {
+            hintText = "\"" + escapeTokenString(h as String) + "\"";
+        }
+        sink.line("LINT " + d.code + " " + sevText + " " + d.span.start.toString() + ".." + d.span.end.toString() + " \"" + escapeTokenString(d.message) + "\" sev=" + sevText + " hint=" + hintText);
+        i = i + 1;
+    }
+}
+
+fn securityMsgOf(e: SecurityDiagnostic): String {
+    return securityDiagnosticMessage(e);
+}
+
+fn tierNameOf(t: CapabilityTier): String {
+    return capabilityTierName(t);
+}
+
+fn capStrOf(c: Capability): String {
+    return capabilityToString(c);
+}
+
+fn sortedCapStrings(caps: Array<Capability>): Array<String> {
+    let strs: Array<String> = [];
+    let i = 0;
+    while i < caps.length() {
+        strs.push(capabilityToString(caps[i]));
+        i = i + 1;
+    }
+    let a = 1;
+    while a < strs.length() {
+        let cur = strs[a];
+        let j = a - 1;
+        while j >= 0 && strs[j] > cur {
+            strs[j + 1] = strs[j];
+            j = j - 1;
+        }
+        strs[j + 1] = cur;
+        a = a + 1;
+    }
+    return strs;
+}
+
+fn Main(): Int {
+    let allArgs = Env.args();
+    let mode = "check";
+    let args: Array<String> = [];
+    let i = 0;
+    let seenOut = false;
+    while i < allArgs.length() {
+        let a = allArgs[i];
+        if a == "--mode" && i + 1 < allArgs.length() {
+            mode = allArgs[i + 1];
+            i = i + 2;
+            continue;
+        }
+        if a == "--out" {
+            seenOut = true;
+        } else if seenOut || args.length() > 0 {
+            args.push(a);
+        }
+        i = i + 1;
+    }
+    if args.length() < 2 {
+        println!("usage: check [--mode <mode>] --out <out-file> <src>...");
+        return 2;
+    }
+    if args[0].endsWith(".rnx") {
+        println!("refusing a .rnx output path");
+        return 3;
+    }
+    let sink = new OutSink(args[0]);
+    fs.remove(args[0]);
+    let fi = 1;
+    while fi < args.length() {
+        let path = args[fi];
+        sink.line("===FILE " + path);
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            let readErr = errText(readRes);
+            sink.line("READERR " + escapeTokenString(readErr));
+            fi = fi + 1;
+            continue;
+        }
+        let src = readRes.unwrap();
+        if mode == "analyze" {
+            analyzeMode(sink, path, src);
+        } else if mode == "lint" {
+            lintMode(sink, src);
+        } else {
+            checkMode(sink, path, src);
+        }
+        fi = fi + 1;
+        sink.flush();
+    }
+    sink.flush();
+    return 0;
+}

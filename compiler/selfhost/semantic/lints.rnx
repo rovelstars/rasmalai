@@ -1,0 +1,1175 @@
+//! Semantic lints, ported from
+//! `compiler/frontend/src/semantic/lints.rs`: W104
+//! self-capturing closures, W109 allowed-but-never-cleared
+//! cycles, W108 mutual strong fields, cyclic default
+//! construction, and the `#[Deprecated]` / `#[MustUse]`
+//! attribute readers the walker indexes.
+import {
+    Span,
+    Code,
+    Diagnostic,
+    DeclFiles,
+    declFile,
+    tagNew
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Attr,
+    Decl,
+    ClassMember,
+    FnBody,
+    Block,
+    Stmt,
+    IfCond,
+    Else,
+    Expr,
+    InterpPart,
+    MarkupChild,
+    RecordEntry,
+    MapEntry,
+    SwitchExprBody,
+    Type,
+    CatchClause,
+    recordEntryValue,
+    mapEntryValue
+} from "../lexer/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    shortName,
+    lastSegment,
+    markupChildExprOfH,
+    interpPartExprOfH
+} from "./helpers";
+
+fn interpPartTextOf(part: InterpPart): String? {
+    switch part {
+        case.Text(t): return t;
+        default: return null;
+    }
+}
+
+fn interpTextOnly(e: Expr): String? {
+    switch e {
+        case.Interp(parts):
+        let text = "";
+        let i = 0;
+        while i < parts.length() {
+            let txt = interpPartTextOf(parts[i]);
+            if txt == null {
+                return null;
+            }
+            text = text + (txt as String);
+            i = i + 1;
+        }
+        return text;
+        default: return null;
+    }
+}
+
+fn deprecatedMessage(attrs: Array<Attr>): String? {
+    let i = 0;
+    while i < attrs.length() {
+        let a = attrs[i];
+        if a.name == "Deprecated" {
+            let j = 0;
+            while j < a.args.length() {
+                let txt = interpTextOnly(a.args[j].node);
+                if txt != null {
+                    return txt;
+                }
+                j = j + 1;
+            }
+            return "";
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn hasMustUse(attrs: Array<Attr>): Bool {
+    let i = 0;
+    while i < attrs.length() {
+        if attrs[i].name == "MustUse" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isThisMember(e: Expr): Bool {
+    switch e {
+        case.Member(base, field):
+        switch base.node {
+            case.This: return true;
+            default: return false;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn switchBodyUsesThis(body: SwitchExprBody): Bool {
+    switch body {
+        case.Expr(e): return exprUsesThis(e.node);
+        case.Block(b): return blockUsesThis(b);
+    }
+}
+
+fn exprUsesThis(e: Expr): Bool {
+    switch e {
+        case.This: return true;
+        case.Super: return true;
+        case.Markup(m):
+        let ai = 0;
+        while ai < m.attrs.length() {
+            let v: Spanned<Expr>? = m.attrs[ai].value;
+            if v != null && exprUsesThis((v as Spanned<Expr>).node) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+        let ci = 0;
+        while ci < m.children.length() {
+            let childExprL = markupChildExprOfH(m.children[ci]);
+            if childExprL != null && exprUsesThis((childExprL as Spanned<Expr>).node) {
+                return true;
+            }
+            ci = ci + 1;
+        }
+        return false;
+        case.Binary(op, lhs, rhs): return exprUsesThis(lhs.node) || exprUsesThis(rhs.node);
+        case.Is(base, target): return exprUsesThis(base.node);
+        case.Unary(op, rhs): return exprUsesThis(rhs.node);
+        case.Postfix(op, ex): return exprUsesThis(ex.node);
+        case.Await(inner): return exprUsesThis(inner.node);
+        case.Propagate(inner): return exprUsesThis(inner.node);
+        case.Tuple(items):
+        let ti = 0;
+        while ti < items.length() {
+            if exprUsesThis(items[ti].node) {
+                return true;
+            }
+            ti = ti + 1;
+        }
+        return false;
+        case.TupleGet(base, idx): return exprUsesThis(base.node);
+        case.Switch(scrutinee, cases, defaultBody):
+        if exprUsesThis(scrutinee.node) {
+            return true;
+        }
+        let si = 0;
+        while si < cases.length() {
+            let c = cases[si];
+            let g: Spanned<Expr>? = c.guardExpr;
+            if g != null && exprUsesThis((g as Spanned<Expr>).node) {
+                return true;
+            }
+            if switchBodyUsesThis(c.body) {
+                return true;
+            }
+            si = si + 1;
+        }
+        if defaultBody != null {
+            if switchBodyUsesThis(defaultBody as SwitchExprBody) {
+                return true;
+            }
+        }
+        return false;
+        case.Ternary(cond, thenE, otherwise): return exprUsesThis(cond.node) || exprUsesThis(thenE.node) || exprUsesThis(otherwise.node);
+        case.Range(lo, hi, inclusive): return exprUsesThis(lo.node) || exprUsesThis(hi.node);
+        case.Call(callee, typeArgs, args, trailing):
+        if exprUsesThis(callee.node) {
+            return true;
+        }
+        let ai2 = 0;
+        while ai2 < args.length() {
+            if exprUsesThis(args[ai2].value.node) {
+                return true;
+            }
+            ai2 = ai2 + 1;
+        }
+        return false;
+        case.New(target, typeArgs, args):
+        let ai3 = 0;
+        while ai3 < args.length() {
+            if exprUsesThis(args[ai3].value.node) {
+                return true;
+            }
+            ai3 = ai3 + 1;
+        }
+        return false;
+        case.Index(base, index): return exprUsesThis(base.node) || exprUsesThis(index.node);
+        case.Member(base, field): return exprUsesThis(base.node);
+        case.Coalesce(lhs, rhs): return exprUsesThis(lhs.node) || exprUsesThis(rhs.node);
+        case.OptChain(base, field): return exprUsesThis(base.node);
+        case.OptCall(base, field, args):
+        if exprUsesThis(base.node) {
+            return true;
+        }
+        let ai4 = 0;
+        while ai4 < args.length() {
+            if exprUsesThis(args[ai4].value.node) {
+                return true;
+            }
+            ai4 = ai4 + 1;
+        }
+        return false;
+        case.Cast(inner, ty): return exprUsesThis(inner.node);
+        case.Interp(parts):
+        let pi = 0;
+        while pi < parts.length() {
+            let pexprL = interpPartExprOfH(parts[pi]);
+            if pexprL != null && exprUsesThis((pexprL as Spanned<Expr>).node) {
+                return true;
+            }
+            pi = pi + 1;
+        }
+        return false;
+        case.Array(items):
+        let ai5 = 0;
+        while ai5 < items.length() {
+            if exprUsesThis(items[ai5].expr.node) {
+                return true;
+            }
+            ai5 = ai5 + 1;
+        }
+        return false;
+        case.Record(entries):
+        let ri = 0;
+        while ri < entries.length() {
+            if exprUsesThis(recordEntryValue(entries[ri]).node) {
+                return true;
+            }
+            ri = ri + 1;
+        }
+        return false;
+        case.MapLiteral(entries):
+        let mi = 0;
+        while mi < entries.length() {
+            if exprUsesThis(mapEntryValue(entries[mi]).node) {
+                return true;
+            }
+            mi = mi + 1;
+        }
+        return false;
+        case.Macro(name, args, bracket):
+        let mi2 = 0;
+        while mi2 < args.length() {
+            if exprUsesThis(args[mi2].node) {
+                return true;
+            }
+            mi2 = mi2 + 1;
+        }
+        return false;
+        case.UnsafeBlock(b):
+        let bi = 0;
+        while bi < b.stmts.length() {
+            if stmtUsesThis(b.stmts[bi].node) {
+                return true;
+            }
+            bi = bi + 1;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn blockUsesThis(b: Block): Bool {
+    let i = 0;
+    while i < b.stmts.length() {
+        if stmtUsesThis(b.stmts[i].node) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ifCondValue(cond: IfCond): Spanned<Expr> {
+    switch cond {
+        case.Expr(e): return e;
+        case.Let(n, v): return v;
+    }
+}
+
+fn tryCatchBody(cc: CatchClause?): Block? {
+    if cc == null {
+        return null;
+    }
+    let c = cc as CatchClause;
+    return c.body;
+}
+
+fn stmtUsesThis(s: Stmt): Bool {
+    switch s {
+        case.Var(mutable1, static1, name, ty, value): return exprUsesThis(value.node);
+        case.DestructureTuple(names, ty, value): return exprUsesThis(value.node);
+        case.DestructureRecord(fields, rest, value): return exprUsesThis(value.node);
+        case.DestructureArray(names, rest, value): return exprUsesThis(value.node);
+        case.Assign(target, op, value): return exprUsesThis(target.node) || exprUsesThis(value.node);
+        case.Expr(e): return exprUsesThis(e.node);
+        case.Assert(e): return exprUsesThis(e.node);
+        case.If(cond, thenBlock, otherwise):
+        if exprUsesThis(ifCondValue(cond).node) {
+            return true;
+        }
+        return blockUsesThis(thenBlock);
+        case.Return(retExpr):
+        if retExpr != null {
+            return exprUsesThis((retExpr as Spanned<Expr>).node);
+        }
+        return false;
+        case.Throw(thrown):
+        if thrown != null {
+            return exprUsesThis((thrown as Spanned<Expr>).node);
+        }
+        return false;
+        case.While(cond, body): return exprUsesThis(cond.node) || blockUsesThis(body);
+        case.DoWhile(body, cond): return blockUsesThis(body) || exprUsesThis(cond.node);
+        case.For(binding, iter, body): return exprUsesThis(iter.node) || blockUsesThis(body);
+        case.Switch(scrutinee, cases, defaultBody):
+        if exprUsesThis(scrutinee.node) {
+            return true;
+        }
+        let ci = 0;
+        while ci < cases.length() {
+            let c2 = cases[ci];
+            let g2: Spanned<Expr>? = c2.guardExpr;
+            if g2 != null && exprUsesThis((g2 as Spanned<Expr>).node) {
+                return true;
+            }
+            let si2 = 0;
+            while si2 < c2.body.length() {
+                if stmtUsesThis(c2.body[si2].node) {
+                    return true;
+                }
+                si2 = si2 + 1;
+            }
+            ci = ci + 1;
+        }
+        return false;
+        case.Defer(b): return blockUsesThis(b);
+        case.UnsafeBlock(b): return blockUsesThis(b);
+        case.ArenaBlock(arena, body): return exprUsesThis(arena.node) || blockUsesThis(body);
+        case.Slot(name, body): return blockUsesThis(body);
+        case.Spread(value): return exprUsesThis(value.node);
+        case.Guard(name, value, otherwise): return exprUsesThis(value.node);
+        case.Try(body, catchClause, finallyBlock):
+        if blockUsesThis(body) {
+            return true;
+        }
+        let catchBody = tryCatchBody(catchClause);
+        if catchBody != null {
+            return blockUsesThis(catchBody as Block);
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn findUnsafeThisClosures(s: Stmt, out: Array<Span>): Void {
+    switch s {
+        case.Var(mutable1, static1, name, ty, value):
+        findThisClosures(value.node, value.span, out);
+        pass;
+        case.Assign(target, op, value):
+        findThisClosures(value.node, value.span, out);
+        pass;
+        case.Expr(e):
+        findThisClosures(e.node, e.span, out);
+        pass;
+        case.Assert(e):
+        findThisClosures(e.node, e.span, out);
+        pass;
+        case.Return(retExpr):
+        if retExpr != null {
+            let e = retExpr as Spanned<Expr>;
+            findThisClosures(e.node, e.span, out);
+        }
+        pass;
+        case.Throw(thrown):
+        if thrown != null {
+            let e2 = thrown as Spanned<Expr>;
+            findThisClosures(e2.node, e2.span, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn findThisClosures(e: Expr, span: Span, out: Array<Span>): Void {
+    let _sw1 = switch e {
+        case.Closure(decay, isAsync, params, ret, throwsFlag, body): {
+            if !decay {
+                let uses = false;
+                switch body {
+                    case.Block(b):
+                    uses = blockUsesThis(b);
+                    pass;
+                    case.Expr(bodyExpr):
+                    uses = exprUsesThis(bodyExpr.node);
+                    pass;
+                }
+                if uses {
+                    out.push(span);
+                }
+            }
+            0
+        }
+        case.Binary(op, lhs, rhs): {
+            findThisClosures(lhs.node, lhs.span, out);
+            findThisClosures(rhs.node, rhs.span, out);
+            0
+        }
+        case.Unary(op, rhs): {
+            findThisClosures(rhs.node, rhs.span, out);
+            0
+        }
+        case.Await(inner): {
+            findThisClosures(inner.node, inner.span, out);
+            0
+        }
+        case.Propagate(inner): {
+            findThisClosures(inner.node, inner.span, out);
+            0
+        }
+        case.Ternary(cond, thenE, otherwise): {
+            findThisClosures(cond.node, cond.span, out);
+            findThisClosures(thenE.node, thenE.span, out);
+            findThisClosures(otherwise.node, otherwise.span, out);
+            0
+        }
+        case.Range(lo, hi, inclusive): {
+            findThisClosures(lo.node, lo.span, out);
+            findThisClosures(hi.node, hi.span, out);
+            0
+        }
+        case.Call(callee, typeArgs, args, trailing): {
+            findThisClosures(callee.node, callee.span, out);
+            let ai = 0;
+            while ai < args.length() {
+                findThisClosures(args[ai].value.node, args[ai].value.span, out);
+                ai = ai + 1;
+            }
+            0
+        }
+        case.Index(base, index): {
+            findThisClosures(base.node, base.span, out);
+            findThisClosures(index.node, index.span, out);
+            0
+        }
+        case.Member(base, field): {
+            findThisClosures(base.node, base.span, out);
+            0
+        }
+        case.Coalesce(lhs, rhs): {
+            findThisClosures(lhs.node, lhs.span, out);
+            findThisClosures(rhs.node, rhs.span, out);
+            0
+        }
+        case.OptChain(base, field): {
+            findThisClosures(base.node, base.span, out);
+            0
+        }
+        case.OptCall(base, field, args): {
+            findThisClosures(base.node, base.span, out);
+            let ai2 = 0;
+            while ai2 < args.length() {
+                findThisClosures(args[ai2].value.node, args[ai2].value.span, out);
+                ai2 = ai2 + 1;
+            }
+            0
+        }
+        case.Interp(parts): {
+            let pi = 0;
+            while pi < parts.length() {
+                let pexprL2 = interpPartExprOfH(parts[pi]);
+                if pexprL2 != null {
+                    findThisClosures((pexprL2 as Spanned<Expr>).node, (pexprL2 as Spanned<Expr>).span, out);
+                }
+                pi = pi + 1;
+            }
+            0
+        }
+        case.Array(items): {
+            let ai3 = 0;
+            while ai3 < items.length() {
+                findThisClosures(items[ai3].expr.node, items[ai3].expr.span, out);
+                ai3 = ai3 + 1;
+            }
+            0
+        }
+        case.Record(entries): {
+            let ri = 0;
+            while ri < entries.length() {
+                let v = recordEntryValue(entries[ri]);
+                findThisClosures(v.node, v.span, out);
+                ri = ri + 1;
+            }
+            0
+        }
+        case.MapLiteral(entries): {
+            let mi = 0;
+            while mi < entries.length() {
+                let v2 = mapEntryValue(entries[mi]);
+                findThisClosures(v2.node, v2.span, out);
+                mi = mi + 1;
+            }
+            0
+        }
+        case.Macro(name, args, bracket): {
+            let mi2 = 0;
+            while mi2 < args.length() {
+                findThisClosures(args[mi2].node, args[mi2].span, out);
+                mi2 = mi2 + 1;
+            }
+            0
+        }
+        case.UnsafeBlock(b): {
+            let si = 0;
+            while si < b.stmts.length() {
+                findUnsafeThisClosures(b.stmts[si].node, out);
+                si = si + 1;
+            }
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}
+
+fn checkW104(className: String, members: Array<Spanned<ClassMember>>, diags: Array<Diagnostic>): Void {
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        let body: Block? = null;
+        let skip = false;
+        switch m.node {
+            case.Method(f):
+            switch f.body {
+                case.Block(b):
+                body = b;
+                pass;
+                case.Expr(e):
+                skip = true;
+                pass;
+            }
+            pass;
+            case.Init(params, b):
+            body = b;
+            pass;
+            default:
+            skip = true;
+            pass;
+        }
+        if !skip && body != null {
+            let blk = body as Block;
+            let si = 0;
+            while si < blk.stmts.length() {
+                let st = blk.stmts[si];
+                switch st.node {
+                    case.Assign(target, op, value):
+                    if isThisMember(target.node) {
+                        let spans: Array<Span> = [];
+                        findThisClosures(value.node, value.span, spans);
+                        let spi = 0;
+                        while spi < spans.length() {
+                            diags.push(new Diagnostic(Code.W104, "self-capturing closure stored on `" + className + "`").withSpan(spans[spi]).withHint("use `fn decay(this)` so the closure expires with the owner"));
+                            spi = spi + 1;
+                        }
+                    }
+                    pass;
+                    default: pass;
+                }
+                si = si + 1;
+            }
+        }
+        mi = mi + 1;
+    }
+}
+
+export class AllowedField {
+    let name: String;
+    let span: Span;
+
+    init(name: String, span: Span) {
+        this.name = name;
+        this.span = span;
+    }
+}
+
+fn checkW109(className: String, members: Array<Spanned<ClassMember>>, diags: Array<Diagnostic>): Void {
+    let allowed: Array<AllowedField> = [];
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Field(fd):
+            let hasAllow = false;
+            let ai = 0;
+            while ai < fd.attrs.length() {
+                if fd.attrs[ai].name == "Allow" {
+                    hasAllow = true;
+                }
+                ai = ai + 1;
+            }
+            if hasAllow {
+                allowed.push(new AllowedField(fd.name, m.span));
+            }
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+    if allowed.length() == 0 {
+        return;
+    }
+    let mi2 = 0;
+    while mi2 < members.length() {
+        let m2 = members[mi2];
+        let isCleanup = false;
+        let body: Block? = null;
+        switch m2.node {
+            case.Deinit(b):
+            isCleanup = true;
+            body = b;
+            pass;
+            case.Method(f):
+            if startsWithStr2(f.name, "clear") || startsWithStr2(f.name, "close") || startsWithStr2(f.name, "reset") {
+                isCleanup = true;
+                switch f.body {
+                    case.Block(b):
+                    body = b;
+                    pass;
+                    case.Expr(e):
+                    pass;
+                }
+            }
+            pass;
+            default: pass;
+        }
+        if isCleanup && body != null {
+            let blk = body as Block;
+            let si = 0;
+            while si < blk.stmts.length() {
+                let st = blk.stmts[si];
+                switch st.node {
+                    case.Assign(target, op, value):
+                    switch value.node {
+                        case.Null:
+                        switch target.node {
+                            case.Member(base, field):
+                            switch base.node {
+                                case.This:
+                                retainAllowed(allowed, field);
+                                pass;
+                                case.Super:
+                                retainAllowed(allowed, field);
+                                pass;
+                                default: pass;
+                            }
+                            pass;
+                            default: pass;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    pass;
+                    default: pass;
+                }
+                si = si + 1;
+            }
+        }
+        mi2 = mi2 + 1;
+    }
+    let ai2 = 0;
+    while ai2 < allowed.length() {
+        let af = allowed[ai2];
+        diags.push(new Diagnostic(Code.W109, "`" + className + "." + af.name + "` allows cycles but is never cleared").withSpan(af.span).withHint("set it to `null` in `deinit` or a `clear*`/`close*`/`reset*` method"));
+        ai2 = ai2 + 1;
+    }
+}
+
+fn startsWithStr2(s: String, prefix: String): Bool {
+    if prefix.length() > s.length() {
+        return false;
+    }
+    return s.slice(0, prefix.length()) == prefix;
+}
+
+fn retainAllowed(allowed: Array<AllowedField>, dropName: String): Void {
+    let i = 0;
+    while i < allowed.length() {
+        if allowed[i].name == dropName {
+            removeAllowedAt(allowed, i);
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn removeAllowedAt(allowed: Array<AllowedField>, idx: Int): Void {
+    let n = allowed.length();
+    let i = idx;
+    while i < n - 1 {
+        allowed[i] = allowed[i + 1];
+        i = i + 1;
+    }
+    allowed.pop();
+}
+
+export class W108Edge {
+    let span: Span;
+    let file: String?;
+
+    init(span: Span, file: String?) {
+        this.span = span;
+        this.file = file;
+    }
+}
+
+fn checkW108(module: Module, diags: Array<Diagnostic>, files: DeclFiles): Void {
+    let edges = new Map<String, Map<String, W108Edge>>();
+    let di = 0;
+    while di < module.decls.length() {
+        checkW108Decl(module.decls[di], files, edges);
+        di = di + 1;
+    }
+    let aKeys = edges.sortedKeys();
+    let ai = 0;
+    while ai < aKeys.length() {
+        let a = aKeys[ai];
+        let targets = edges.get(a) as Map<String, W108Edge>;
+        let bKeys = targets.sortedKeys();
+        let bi = 0;
+        while bi < bKeys.length() {
+            let b = bKeys[bi];
+            let ba = false;
+            if a < b {
+                let bMap = edges.get(b);
+                if bMap != null && (bMap as Map<String, W108Edge>).has(a) {
+                    ba = true;
+                }
+            }
+            if ba {
+                let edge = targets.get(b) as W108Edge;
+                let d = new Diagnostic(Code.W108, "mutual strong fields `" + a + "` <-> `" + b + "`").withSpan(edge.span).withHint("make one side `GenRef` or add `#[Allow(CyclicReference)]`");
+                let f: String? = edge.file;
+                if f != null {
+                    d.file = f;
+                }
+                diags.push(d);
+            }
+            bi = bi + 1;
+        }
+        ai = ai + 1;
+    }
+}
+
+fn checkW108Decl(decl: Spanned<Decl>, files: DeclFiles, edges: Map<String, Map<String, W108Edge>>): Void {
+    switch decl.node {
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        let file = declFile(files, decl.span);
+        let mi = 0;
+        while mi < members.length() {
+            checkW108Member(name, members[mi], file, edges);
+            mi = mi + 1;
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn checkW108Member(className: String, m: Spanned<ClassMember>, file: String?, edges: Map<String, Map<String, W108Edge>>): Void {
+    switch m.node {
+        case.Field(fd):
+        let tyMaybe: Type? = fd.ty;
+        if tyMaybe != null {
+            let t = tyMaybe as Type;
+            let skip = (t.path.length() > 0 && t.path[0] == "GenRef") || t.args.length() > 0 || t.fnSig != null;
+            if !skip && t.path.length() > 0 {
+                let last = t.path[t.path.length() - 1];
+                let inner = edges.get(className);
+                if inner == null {
+                    let fresh = new Map<String, W108Edge>();
+                    fresh.set(last, new W108Edge(m.span, file));
+                    edges.set(className, fresh);
+                } else {
+                    (inner as Map<String, W108Edge>).set(last, new W108Edge(m.span, file));
+                }
+            }
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn defaultNewsExpr(e: Expr, out: Array<String>): Void {
+    let _sw1 = switch e {
+        case.New(target, typeArgs, args): {
+            out.push(shortName(target));
+            let ai = 0;
+            while ai < args.length() {
+                defaultNewsExpr(args[ai].value.node, out);
+                ai = ai + 1;
+            }
+            0
+        }
+        case.Markup(m): {
+            let ai2 = 0;
+            while ai2 < m.attrs.length() {
+                let v: Spanned<Expr>? = m.attrs[ai2].value;
+                if v != null {
+                    defaultNewsExpr((v as Spanned<Expr>).node, out);
+                }
+                ai2 = ai2 + 1;
+            }
+            let ci = 0;
+            while ci < m.children.length() {
+                let childExprL2 = markupChildExprOfH(m.children[ci]);
+                if childExprL2 != null {
+                    defaultNewsExpr((childExprL2 as Spanned<Expr>).node, out);
+                }
+                ci = ci + 1;
+            }
+            0
+        }
+        case.Array(items): {
+            let ai3 = 0;
+            while ai3 < items.length() {
+                defaultNewsExpr(items[ai3].expr.node, out);
+                ai3 = ai3 + 1;
+            }
+            0
+        }
+        case.Record(entries): {
+            let ri = 0;
+            while ri < entries.length() {
+                defaultNewsExpr(recordEntryValue(entries[ri]).node, out);
+                ri = ri + 1;
+            }
+            0
+        }
+        case.MapLiteral(entries): {
+            let mi = 0;
+            while mi < entries.length() {
+                defaultNewsExpr(mapEntryValue(entries[mi]).node, out);
+                mi = mi + 1;
+            }
+            0
+        }
+        case.Binary(op, lhs, rhs): {
+            defaultNewsExpr(lhs.node, out);
+            defaultNewsExpr(rhs.node, out);
+            0
+        }
+        case.Unary(op, rhs): {
+            defaultNewsExpr(rhs.node, out);
+            0
+        }
+        case.Postfix(op, ex): {
+            defaultNewsExpr(ex.node, out);
+            0
+        }
+        case.Ternary(cond, thenE, otherwise): {
+            defaultNewsExpr(cond.node, out);
+            0
+        }
+        case.Coalesce(lhs, rhs): {
+            defaultNewsExpr(lhs.node, out);
+            0
+        }
+        case.OptChain(base, field): {
+            defaultNewsExpr(base.node, out);
+            0
+        }
+        case.OptCall(base, field, args): {
+            defaultNewsExpr(base.node, out);
+            0
+        }
+        case.Range(lo, hi, inclusive): {
+            defaultNewsExpr(lo.node, out);
+            defaultNewsExpr(hi.node, out);
+            0
+        }
+        case.Call(callee, typeArgs, args, trailing): {
+            defaultNewsExpr(callee.node, out);
+            let ai4 = 0;
+            while ai4 < args.length() {
+                defaultNewsExpr(args[ai4].value.node, out);
+                ai4 = ai4 + 1;
+            }
+            0
+        }
+        case.Index(base, index): {
+            defaultNewsExpr(base.node, out);
+            defaultNewsExpr(index.node, out);
+            0
+        }
+        case.Member(base, field): {
+            defaultNewsExpr(base.node, out);
+            0
+        }
+        case.Cast(inner, ty): {
+            defaultNewsExpr(inner.node, out);
+            0
+        }
+        case.Is(base, target): {
+            defaultNewsExpr(base.node, out);
+            0
+        }
+        case.Macro(name, args, bracket): {
+            let mi2 = 0;
+            while mi2 < args.length() {
+                defaultNewsExpr(args[mi2].node, out);
+                mi2 = mi2 + 1;
+            }
+            0
+        }
+        case.Tuple(items): {
+            let ti = 0;
+            while ti < items.length() {
+                defaultNewsExpr(items[ti].node, out);
+                ti = ti + 1;
+            }
+            0
+        }
+        case.TupleGet(base, idx): {
+            defaultNewsExpr(base.node, out);
+            0
+        }
+        case.Interp(parts): {
+            let pi = 0;
+            while pi < parts.length() {
+                let pexprL3 = interpPartExprOfH(parts[pi]);
+                if pexprL3 != null {
+                    defaultNewsExpr((pexprL3 as Spanned<Expr>).node, out);
+                }
+                pi = pi + 1;
+            }
+            0
+        }
+        case.UnsafeBlock(b): {
+            defaultNewsBlock(b, out);
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            defaultNewsExpr(scrutinee.node, out);
+            0
+        }
+        case.Await(inner): {
+            defaultNewsExpr(inner.node, out);
+            0
+        }
+        case.Propagate(inner): {
+            defaultNewsExpr(inner.node, out);
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}
+
+fn defaultNewsBlock(b: Block, out: Array<String>): Void {
+    let si = 0;
+    while si < b.stmts.length() {
+        defaultNewsStmt(b.stmts[si].node, out);
+        si = si + 1;
+    }
+}
+
+fn defaultNewsStmt(node: Stmt, out: Array<String>): Void {
+    switch node {
+        case.Var(mutable1, static1, name, ty, value):
+        defaultNewsExpr(value.node, out);
+        pass;
+        case.DestructureTuple(names, ty, value):
+        defaultNewsExpr(value.node, out);
+        pass;
+        case.DestructureRecord(fields, rest, value):
+        defaultNewsExpr(value.node, out);
+        pass;
+        case.DestructureArray(names, rest, value):
+        defaultNewsExpr(value.node, out);
+        pass;
+        case.Assign(target, op, value):
+        defaultNewsExpr(value.node, out);
+        pass;
+        case.Expr(e):
+        defaultNewsExpr(e.node, out);
+        pass;
+        case.Return(retExpr):
+        if retExpr != null {
+            defaultNewsExpr((retExpr as Spanned<Expr>).node, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+export class CyclicEdge {
+    let to: String;
+    let span: Span;
+    let file: String?;
+
+    init(to: String, span: Span, file: String?) {
+        this.to = to;
+        this.span = span;
+        this.file = file;
+    }
+}
+
+fn checkCyclicDefaults(module: Module, diags: Array<Diagnostic>, files: DeclFiles): Void {
+    let known = new Set<String>();
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        switch decl.node {
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            known.add(name);
+            pass;
+            case.Struct(access2, name2, typeParams2, members2, attrs2, docs2):
+            known.add(name2);
+            pass;
+            default: pass;
+        }
+        di = di + 1;
+    }
+    let edges = new Map<String, Array<CyclicEdge>>();
+    let di2 = 0;
+    while di2 < module.decls.length() {
+        let decl2 = module.decls[di2];
+        let cname = "";
+        let members: Array<Spanned<ClassMember>> = [];
+        let isClassLike = false;
+        switch decl2.node {
+            case.Class(access, name, typeParams, extendsTy, withList, mems, attrs, docs):
+            cname = name;
+            members = mems;
+            isClassLike = true;
+            pass;
+            case.Struct(access2, name2, typeParams2, mems2, attrs2, docs2):
+            cname = name2;
+            members = mems2;
+            isClassLike = true;
+            pass;
+            default: pass;
+        }
+        if isClassLike {
+            let file = declFile(files, decl2.span);
+            let mi = 0;
+            while mi < members.length() {
+                let m = members[mi];
+                switch m.node {
+                    case.Field(fd):
+                    let v: Spanned<Expr>? = fd.value;
+                    if v != null {
+                        let news: Array<String> = [];
+                        defaultNewsExpr((v as Spanned<Expr>).node, news);
+                        let ni = 0;
+                        while ni < news.length() {
+                            if known.has(news[ni]) {
+                                let list = edges.get(cname);
+                                if list == null {
+                                    edges.set(cname, [new CyclicEdge(news[ni], m.span, file)]);
+                                } else {
+                                    (list as Array<CyclicEdge>).push(new CyclicEdge(news[ni], m.span, file));
+                                }
+                            }
+                            ni = ni + 1;
+                        }
+                    }
+                    pass;
+                    default: pass;
+                }
+                mi = mi + 1;
+            }
+        }
+        di2 = di2 + 1;
+    }
+    let reported = new Set<String>();
+    let black = new Set<String>();
+    let starts = edges.sortedKeys();
+    let si = 0;
+    while si < starts.length() {
+        let start = starts[si];
+        if !black.has(start) {
+            let stackNames: Array<String> = [start];
+            let stackIdx: Array<Int> = [0];
+            let gray = new Set<String>();
+            gray.add(start);
+            while stackNames.length() > 0 {
+                let topPos = stackNames.length() - 1;
+                let top = stackNames[topPos];
+                let idx = stackIdx[topPos];
+                let nexts = edges.get(top);
+                let hasNext = nexts != null && idx < (nexts as Array<CyclicEdge>).length();
+                if hasNext {
+                    let edge = (nexts as Array<CyclicEdge>)[idx];
+                    stackIdx[topPos] = idx + 1;
+                    if gray.has(edge.to) {
+                        let pos = 0;
+                        let pi = 0;
+                        while pi < stackNames.length() {
+                            if stackNames[pi] == edge.to {
+                                pos = pi;
+                                break;
+                            }
+                            pi = pi + 1;
+                        }
+                        let cycle: Array<String> = [];
+                        let ci = pos;
+                        while ci < stackNames.length() {
+                            cycle.push(stackNames[ci]);
+                            ci = ci + 1;
+                        }
+                        cycle.push(edge.to);
+                        let key = joinCycle(cycle, "->");
+                        if !reported.has(key) {
+                            reported.add(key);
+                            let d = new Diagnostic(Code.E108, "cyclic default construction `" + joinCycle(cycle, " -> ") + "` never terminates").withSpan(edge.span).withHint("use a nullable field without a default and assign it in the constructor");
+                            let f: String? = edge.file;
+                            if f != null {
+                                d.file = f;
+                            }
+                            diags.push(d);
+                        }
+                    } else if !black.has(edge.to) {
+                        gray.add(edge.to);
+                        stackNames.push(edge.to);
+                        stackIdx.push(0);
+                    }
+                } else {
+                    let done = stackNames[topPos];
+                    stackNames.pop();
+                    stackIdx.pop();
+                    gray.delete(done);
+                    black.add(done);
+                }
+            }
+        }
+        si = si + 1;
+    }
+}
+
+fn joinCycle(cycle: Array<String>, sep: String): String {
+    let out = "";
+    let i = 0;
+    while i < cycle.length() {
+        if i > 0 {
+            out = out + sep;
+        }
+        out = out + cycle[i];
+        i = i + 1;
+    }
+    return out;
+}

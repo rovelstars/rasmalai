@@ -1,0 +1,474 @@
+//! Ported capability cases from
+//! `compiler/frontend/src/capabilities.rs` tests: grammar,
+//! grant covering, tiers, wrapper attribution, S201, memoised
+//! recursion, and multi-file fuel behavior.
+import { parseModule } from "../../parser/lib";
+import {
+    Capability,
+    CapabilityTier,
+    capabilityFromStr,
+    capabilityToString,
+    capabilityTierName,
+    capabilityEquals,
+    grantCovers,
+    GrantIndex,
+    analyzeCapabilities,
+    analyzeFileGraph,
+    CapabilityAnalysisReport,
+    CallChain,
+    tierOfCaps,
+    GraphInput,
+    securityDiagnosticMessage
+} from "../lib";
+import { Module } from "../../lexer/lib";
+
+fn dummyModuleOf(): Module {
+    let r2 = parseModule("fn Dummy(): Int \{\n    return 0;\n}\n");
+    return r2.unwrap();
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn capOf(s: String): Capability {
+    let r = capabilityFromStr(s);
+    if r.isErr() {
+        assert(false, "cap parse failed: " + s);
+        return Capability.Clock;
+    }
+    return r.unwrap();
+}
+
+fn capErrContains(s: String, needle: String): Void {
+    let r = capabilityFromStr(s);
+    assert(r.isErr(), "expected err for " + s);
+    if r.isErr() {
+        let e = "";
+        switch r {
+            case.Err(msg):
+            e = msg;
+            pass;
+            case.Ok(c):
+            pass;
+        }
+        assert(containsText(e, needle), "err for " + s + " contains " + needle + ", got: " + e);
+    }
+}
+
+fn containsText(s: String, needle: String): Bool {
+    if needle.length() == 0 {
+        return true;
+    }
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sortedStrs(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let cur = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > cur {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn capsOf(src: String): Array<String> {
+    let m = parseOk(src);
+    let r = analyzeCapabilities(m, src, "pkg.rnx");
+    if r.isErr() {
+        assert(false, "analyze failed");
+        return[];
+    }
+    let report = r.unwrap();
+    let strs: Array<String> = [];
+    let i = 0;
+    while i < report.capabilities.length() {
+        strs.push(capabilityToString(report.capabilities[i]));
+        i = i + 1;
+    }
+    return sortedStrs(strs);
+}
+
+fn assertCaps(src: String, want: Array<String>): Void {
+    let got = capsOf(src);
+    let wantSorted = sortedStrs(want);
+    assert(got.length() == wantSorted.length(), "caps count for: " + src + " got " + got.length().toString() + " want " + wantSorted.length().toString());
+    let i = 0;
+    while i < got.length() && i < wantSorted.length() {
+        assert(got[i] == wantSorted[i], "cap[" + i.toString() + "] got " + got[i] + " want " + wantSorted[i]);
+        i = i + 1;
+    }
+}
+
+fn analyzeErrKind(src: String): String {
+    let m = parseOk(src);
+    let r = analyzeCapabilities(m, src, "pkg.rnx");
+    if r.isOk() {
+        return "";
+    }
+    let e = "";
+    switch r {
+        case.Err(d):
+        e = d.kind;
+        pass;
+        case.Ok(rep):
+        pass;
+    }
+    return e;
+}
+
+test fn grammarMapping(): Void {
+    assert(capabilityToString(capOf("fs:read:/tmp/chain.txt")) == "fs:read:/tmp/chain.txt", "fs read");
+    assert(capabilityToString(capOf("fs:read:/tmp/**")) == "fs:read:/tmp/**", "fs dir");
+    assert(capabilityToString(capOf("fs:read:*")) == "fs:read:*", "fs star");
+    capErrContains("fs:read:/tmp/*.txt", "exact file");
+    capErrContains("fs:read:/tmp/*.txt", "/**");
+    capErrContains("fs:write:/var/*/out.txt", "exact file");
+    assert(capabilityEquals(capOf("fs:delegated"), Capability.FsDelegated), "fs delegated");
+    assert(capabilityToString(capOf("net:http:https://discord.com/api/v10/*")) == "net:http:https://discord.com/api/v10/*", "http");
+    assert(capabilityToString(capOf("net:ws:wss://gateway.discord.gg/*")) == "net:ws:wss://gateway.discord.gg/*", "ws");
+    capErrContains("net:http:example.com", "scheme://host");
+    assert(capabilityEquals(capOf("net:delegated"), Capability.NetDelegated), "net delegated");
+    capErrContains("net", "net:http:");
+    capErrContains("net", "net:connect:");
+    assert(capabilityToString(capOf("process:spawn:git")) == "process:spawn:git", "spawn");
+    capErrContains("sys:exec:git", "process:spawn:git");
+    capErrContains("sys:exec", "process:spawn:<binary>");
+    assert(capabilityToString(capOf("env:read:*")) == "env:read:*", "env star");
+    capErrContains("env:dump", "env:read:*");
+    assert(capabilityEquals(capOf("term:read"), Capability.TermRead), "term read");
+    assert(capabilityToString(capOf("c-ffi:c")) == "c-ffi:c", "cffi");
+    capErrContains("unsafe:ffi", "c-ffi:<library>");
+    capErrContains("c-ffi:", "c-ffi:");
+    capErrContains("unsafe:raw_memory", "raw-pointers");
+    assert(capabilityEquals(capOf("clock"), Capability.Clock), "clock");
+    assert(capabilityEquals(capOf("random"), Capability.Random), "random");
+    assert(capabilityEquals(capOf("native-host"), Capability.NativeHost), "native host");
+    assert(capabilityEquals(capOf("net:resolve"), Capability.NetResolve), "resolve");
+    assert(capabilityToString(capOf("net:connect:api.example.com:443")) == "net:connect:api.example.com:443", "connect");
+}
+
+test fn grammarRejects(): Void {
+    capErrContains("fs:read:/tmp/../etc/passwd", "..");
+    capErrContains("fs:read:", "missing path scope");
+    capErrContains("net:http:https://exam ple.com/*", "whitespace");
+    capErrContains("net:listen:example.com", "requires a host and a port");
+    capErrContains("env:read:9BAD", "env names match");
+    capErrContains("process:spawn:/usr/bin/git", "basename");
+    capErrContains("clock:now", "takes no scope");
+    capErrContains("unknown:thing:x", "unknown capability");
+}
+
+test fn coverageMatrix(): Void {
+    let exact = capOf("fs:read:/tmp/chain.txt");
+    assert(grantCovers(exact, exact), "exact covers exact");
+    assert(!grantCovers(exact, capOf("fs:read:/tmp/other.txt")), "exact not other");
+    let dir = capOf("fs:read:/tmp/**");
+    assert(grantCovers(dir, exact), "dir covers exact");
+    assert(grantCovers(dir, capOf("fs:read:/tmp/sub/deep.txt")), "dir deep");
+    assert(grantCovers(dir, capOf("fs:read:/tmp/sub/**")), "dir subdir");
+    assert(!grantCovers(dir, capOf("fs:read:/var/data.txt")), "dir not var");
+    assert(grantCovers(capOf("fs:read:*"), exact), "star covers");
+    assert(!grantCovers(capOf("fs:read:*"), capOf("fs:write:/tmp/chain.txt")), "read not write");
+    assert(grantCovers(capOf("fs:delegated"), capOf("fs:delegated")), "delegated self");
+    assert(!grantCovers(capOf("fs:read:*"), capOf("fs:delegated")), "read star not delegated");
+    assert(!grantCovers(capOf("fs:delegated"), exact), "delegated not exact");
+    let grant = capOf("net:http:https://api.example.com/v1/*");
+    assert(grantCovers(grant, capOf("net:http:https://api.example.com/v1/users")), "url prefix");
+    assert(!grantCovers(grant, capOf("net:http:https://api.example.com/v2/users")), "url prefix no");
+    assert(!grantCovers(grant, capOf("net:ws:https://api.example.com/v1/users")), "http not ws");
+    let suffix = capOf("net:connect:*.example.com:443");
+    assert(grantCovers(suffix, capOf("net:connect:sub.example.com:443")), "host suffix");
+    assert(grantCovers(suffix, capOf("net:connect:deep.sub.example.com:443")), "host deep suffix");
+    assert(!grantCovers(suffix, capOf("net:connect:example.com:443")), "host apex no");
+    assert(!grantCovers(suffix, capOf("net:connect:sub.example.com:80")), "host port no");
+    assert(grantCovers(capOf("net:connect:api.example.com"), capOf("net:connect:api.example.com:8443")), "no port grant");
+    assert(grantCovers(capOf("net:connect:api.example.com:8000-9000"), capOf("net:connect:api.example.com:8080")), "port range");
+    assert(!grantCovers(capOf("net:connect:api.example.com:8000-9000"), capOf("net:connect:api.example.com:80")), "port range no");
+    assert(grantCovers(capOf("env:read:RNX_*"), capOf("env:read:RNX_DEV")), "env prefix");
+    assert(!grantCovers(capOf("env:read:RNX_*"), capOf("env:read:PATH")), "env prefix no");
+    assert(grantCovers(capOf("process:spawn:git*"), capOf("process:spawn:git-lfs")), "spawn prefix");
+    assert(!grantCovers(capOf("process:spawn:git"), capOf("process:spawn:git-lfs")), "spawn exact no");
+    assert(grantCovers(capOf("c-ffi:*"), capOf("c-ffi:sqlite3")), "cffi star");
+    assert(!grantCovers(capOf("c-ffi:c"), capOf("c-ffi:sqlite3")), "cffi exact no");
+    assert(grantCovers(capOf("clock"), capOf("clock")), "clock self");
+    assert(!grantCovers(capOf("clock"), capOf("random")), "clock not random");
+}
+
+test fn tierMatrix(): Void {
+    assert(capabilityTierName(tierOfOne("fs:delegated")) == "delegated", "fs del tier");
+    assert(capabilityTierName(tierOfOne("net:delegated")) == "delegated", "net del tier");
+    assert(capabilityTierName(tierOfOne("fs:read:*")) == "hazard", "fs star hazard");
+    assert(capabilityTierName(tierOfOne("net:http:*")) == "hazard", "http star hazard");
+    assert(capabilityTierName(tierOfOne("process:spawn:*")) == "hazard", "spawn star hazard");
+    assert(capabilityTierName(tierOfOne("process:spawn:git")) == "ambient", "spawn ambient");
+    assert(capabilityTierName(tierOfOne("c-ffi:c")) == "hazard", "cffi hazard");
+    assert(capabilityTierName(tierOfOne("raw-pointers")) == "hazard", "raw hazard");
+    assert(capabilityTierName(tierOfOne("net:listen:*:8080")) == "hazard", "listen hazard");
+    assert(capabilityTierName(tierOfOne("net:listen:127.0.0.1:8080")) == "ambient", "listen ambient");
+    assert(capabilityTierName(tierOfOne("env:read:PATH")) == "ambient", "env ambient");
+    assert(capabilityTierName(tierOfOne("clock")) == "ambient", "clock ambient");
+}
+
+fn tierOfOne(s: String): CapabilityTier {
+    let r = capabilityFromStr(s);
+    if r.isErr() {
+        return CapabilityTier.Pure;
+    }
+    return tierOfCaps([r.unwrap()]);
+}
+
+test fn exactLiteralNotWidened(): Void {
+    assertCaps("fn Main(): Int \{\n    File.readText(\"/tmp/a.txt\");\n    return 0;\n}\n", ["fs:read:/tmp/a.txt"]);
+    assertCaps("fn Main(): Int \{\n    File.open(\"/tmp/a.txt\", FileMode.Read);\n    return 0;\n}\n", ["fs:read:/tmp/a.txt"]);
+    assertCaps("fn Main(): Int \{\n    File.open(\"/tmp/a.txt\", FileMode.Write);\n    return 0;\n}\n", ["fs:write:/tmp/a.txt"]);
+}
+
+test fn parentDirFallsBackWildcard(): Void {
+    let caps = capsOf("fn Main(): Int \{\n    File.readText(\"/tmp/../etc/passwd\");\n    return 0;\n}\n");
+    assert(caps.length() == 1 && caps[0] == "fs:read:*", "dotdot wildcard");
+}
+
+test fn readDirRecordsDirScope(): Void {
+    assertCaps("fn Main(): Int \{\n    fs.readDir(\"/tmp\");\n    return 0;\n}\n", ["fs:read:/tmp/**"]);
+}
+
+test fn nativeImportRecordsCffi(): Void {
+    assertCaps("import \{ fn compressBound(sourceLen: Int): Int } from native \"zlib\"\nfn Main(): Int \{\n    return compressBound(100);\n}\n", ["c-ffi:zlib"]);
+}
+
+test fn delegatedAndDynamic(): Void {
+    assertCaps("fn load(path: String): Int \{\n    File.readText(path);\n    return 0;\n}\n", ["fs:delegated"]);
+    let dynSrc = "fn Main(): Int \{\n    File.readText(unknownPath);\n    return 0;\n}\n";
+    let m = parseOk(dynSrc);
+    let r = analyzeCapabilities(m, dynSrc, "pkg.rnx");
+    assert(r.isOk(), "dynamic analyze ok");
+    if r.isOk() {
+        let report = r.unwrap();
+        assert(report.capabilities.length() == 1, "one dynamic cap");
+        assert(report.traces.length() == 1 && report.traces[0].isDynamic, "trace dynamic");
+        assert(!report.traces[0].isDelegated, "trace not delegated");
+    }
+    let litSrc = "fn Main(): Int \{\n    File.readText(\"/tmp/a.txt\");\n    return 0;\n}\n";
+    let m2 = parseOk(litSrc);
+    let r2 = analyzeCapabilities(m2, litSrc, "pkg.rnx");
+    if r2.isOk() {
+        let rep2 = r2.unwrap();
+        assert(rep2.traces.length() == 1 && !rep2.traces[0].isDynamic, "literal not dynamic");
+    }
+}
+
+test fn mutatedArgIsS201(): Void {
+    let kind = analyzeErrKind("fn load(path: String): Int \{\n    File.readText(path + \"/x\");\n    return 0;\n}\nfn Main(): Int \{\n    load(\"/tmp\");\n    return 0;\n}\n");
+    assert(kind == "S201", "mutated delegated is S201, got " + kind);
+}
+
+test fn deepTailSink(): Void {
+    assertCaps("class Holder \{\n    fn run(): Int \{\n        File.readText(\"/tmp/tail.txt\");\n        return 0;\n    }\n}\nfn Main(): Int \{\n    anything.deep.run();\n    return 0;\n}\n", ["fs:read:/tmp/tail.txt"]);
+}
+
+test fn pointerRawPointers(): Void {
+    assertCaps("fn Main(): Int \{\n    Pointer.foo.bar();\n    return 0;\n}\n", ["raw-pointers"]);
+}
+
+test fn memoRepeatedWrapper(): Void {
+    let src = "private fn read(path: String): Int \{\n    File.readText(path);\n    return 0;\n}\nfn Main(): Int \{\n    read(\"/tmp/a.txt\");\n    read(\"/tmp/b.txt\");\n    read(\"/tmp/a.txt\");\n    read(unknownPath);\n    return 0;\n}\n";
+    let m = parseOk(src);
+    let r = analyzeCapabilities(m, src, "pkg.rnx");
+    assert(r.isOk(), "memo wrapper ok");
+    if r.isOk() {
+        let report = r.unwrap();
+        let aTraces = tracesFor(report, "fs:read:/tmp/a.txt");
+        assert(aTraces.length() == 1, "one a trace");
+        if aTraces.length() > 0 {
+            let symbols = traceSymbols(aTraces[0]);
+            assert(symbols.length() == 3, "a trace node count");
+            if symbols.length() == 3 {
+                assert(symbols[0] == "Main" && symbols[1] == "read" && symbols[2] == "File.readText", "a trace symbols");
+            }
+        }
+        let bTraces = tracesFor(report, "fs:read:/tmp/b.txt");
+        assert(bTraces.length() == 1, "one b trace");
+    }
+}
+
+fn tracesFor(report: CapabilityAnalysisReport, capStr: String): Array<CallChain> {
+    let out: Array<CallChain> = [];
+    let i = 0;
+    while i < report.traces.length() {
+        if capabilityToString(report.traces[i].capability) == capStr {
+            out.push(report.traces[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn traceSymbols(chain: CallChain): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < chain.nodes.length() {
+        out.push(chain.nodes[i].symbol);
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn memoDelegatedVsLiteral(): Void {
+    let delegatedSrc = "fn read(path: String): Int \{\n    File.readText(path);\n    return 0;\n}\n";
+    assertCaps(delegatedSrc, ["fs:delegated"]);
+    let kind = analyzeErrKind("private fn read(path: String): Int \{\n    let p = path + \"/x\";\n    File.readText(p);\n    return 0;\n}\nfn Main(p: String): Int \{\n    read(\"/tmp/lit.txt\");\n    read(p);\n    return 0;\n}\n");
+    assert(kind == "S201", "mutated after literal call is S201");
+}
+
+test fn memoRecursionTerminates(): Void {
+    let selfSrc = "private fn f(path: String, n: Int): Int \{\n    File.readText(path);\n    return f(path, n);\n}\nfn Main(): Int \{\n    f(\"/tmp/one.txt\", 1);\n    f(\"/tmp/two.txt\", 2);\n    f(\"/tmp/one.txt\", 3);\n    return 0;\n}\n";
+    assertCaps(selfSrc, ["fs:read:/tmp/one.txt", "fs:read:/tmp/two.txt"]);
+    let mutualSrc = "private fn a(): Int \{\n    File.readText(\"/tmp/a.txt\");\n    b();\n    return 0;\n}\nprivate fn b(): Int \{\n    File.readText(\"/tmp/b.txt\");\n    a();\n    return 0;\n}\nfn Main(): Int \{\n    a();\n    b();\n    return 0;\n}\n";
+    assertCaps(mutualSrc, ["fs:read:/tmp/a.txt", "fs:read:/tmp/b.txt"]);
+}
+
+test fn memoRecursionBlockedSummary(): Void {
+    let src = "private fn a(p: String): Int \{\n    File.readText(p);\n    b();\n    return 0;\n}\nprivate fn b(): Int \{\n    File.readText(\"/tmp/b.txt\");\n    a(\"/tmp/b-a.txt\");\n    return 0;\n}\nfn Main(): Int \{\n    a(\"/tmp/main-a.txt\");\n    b();\n    return 0;\n}\n";
+    assertCaps(src, ["fs:read:/tmp/b-a.txt", "fs:read:/tmp/b.txt", "fs:read:/tmp/main-a.txt"]);
+}
+
+test fn memoMemberTailAndUnsafe(): Void {
+    let memberSrc = "class Holder \{\n    fn run(): Int \{\n        File.readText(\"/tmp/m.txt\");\n        return 0;\n    }\n}\nfn Main(): Int \{\n    anything.deep.run();\n    anything.deep.run();\n    return 0;\n}\n";
+    assertCaps(memberSrc, ["fs:read:/tmp/m.txt"]);
+    let unsafeSrc = "private fn touch(): Int \{\n    unsafe \{\n        return 1;\n    }\n}\nfn Main(): Int \{\n    touch();\n    touch();\n    return 0;\n}\n";
+    assertCaps(unsafeSrc, ["raw-pointers"]);
+}
+
+fn graphInputOf(path: String, src: String): GraphInput {
+    return new GraphInput(path, parseOk(src), src);
+}
+
+fn graphCaps(inputs: Array<GraphInput>): Array<String> {
+    let r = analyzeFileGraph(inputs, 8000000);
+    if r.isErr() {
+        assert(false, "graph analyze failed");
+        return[];
+    }
+    let report = r.unwrap();
+    let strs: Array<String> = [];
+    let i = 0;
+    while i < report.capabilities.length() {
+        strs.push(capabilityToString(report.capabilities[i]));
+        i = i + 1;
+    }
+    return sortedStrs(strs);
+}
+
+test fn graphDeterministicAndFuel(): Void {
+    let aSrc = "export fn entryA(): Int \{\n    File.readText(\"/tmp/a.txt\");\n    return 0;\n}\n";
+    let bSrc = "export fn entryB(): Int \{\n    File.readText(\"/tmp/b.txt\");\n    return 0;\n}\nfn helperB(): Int \{\n    Env.get(\"HOME\");\n    return 0;\n}\n";
+    let cSrc = "File.readText(\"/tmp/top.txt\");\nexport fn entryC(): Int \{\n    helperB();\n    return 0;\n}\n";
+    let inputs = [graphInputOf("pkg/a.rnx", aSrc), graphInputOf("pkg/b.rnx", bSrc), graphInputOf("pkg/c.rnx", cSrc)];
+    let caps = graphCaps(inputs);
+    assert(caps.length() == 4, "graph caps count");
+    if caps.length() == 4 {
+        assert(caps[0] == "env:read:HOME", "graph cap env");
+        assert(caps[1] == "fs:read:/tmp/a.txt", "graph cap a");
+        assert(caps[2] == "fs:read:/tmp/b.txt", "graph cap b");
+        assert(caps[3] == "fs:read:/tmp/top.txt", "graph cap top");
+    }
+    let again = graphCaps(inputs);
+    assert(again.length() == caps.length(), "deterministic count");
+    let lowFuel = analyzeFileGraph(inputs, 1);
+    assert(lowFuel.isErr(), "fuel 1 exhausted");
+    if lowFuel.isErr() {
+        let e = "";
+        switch lowFuel {
+            case.Err(d):
+            e = d.kind;
+            pass;
+            case.Ok(rep):
+            pass;
+        }
+        assert(e == "S501", "fuel 1 is S501");
+    }
+}
+
+test fn graphErrorPrecedence(): Void {
+    let fsSrc = "fn readA(path: String): Int \{\n    let p = path + \"/x\";\n    File.readText(p);\n    return 0;\n}\n";
+    let envSrc = "fn readB(name: String): Int \{\n    let n = name + \"x\";\n    Env.get(n);\n    return 0;\n}\n";
+    let inputs = [graphInputOf("pkg/a.rnx", fsSrc), graphInputOf("pkg/b.rnx", envSrc)];
+    let r = analyzeFileGraph(inputs, 8000000);
+    assert(r.isErr(), "graph S201 err");
+    if r.isErr() {
+        let msg = "";
+        switch r {
+            case.Err(d):
+            msg = securityDiagnosticMessage(d);
+            pass;
+            case.Ok(rep):
+            pass;
+        }
+        assert(containsText(msg, "fs:read"), "fs first wins: " + msg);
+    }
+    let inputsRev = [graphInputOf("pkg/b.rnx", envSrc), graphInputOf("pkg/a.rnx", fsSrc)];
+    let r2 = analyzeFileGraph(inputsRev, 8000000);
+    assert(r2.isErr(), "graph S201 err rev");
+    if r2.isErr() {
+        let msg2 = "";
+        switch r2 {
+            case.Err(d):
+            msg2 = securityDiagnosticMessage(d);
+            pass;
+            case.Ok(rep):
+            pass;
+        }
+        assert(containsText(msg2, "env:read"), "env first wins: " + msg2);
+    }
+}
+
+test fn grantIndexMatchesLinear(): Void {
+    let grantStrs = ["fs:read:/tmp/**", "fs:write:/var/**", "env:read:RNX_*", "net:http:https://api.example.com/v1/*", "net:connect:*.example.com:443", "c-ffi:*", "clock", "fs:delegated"];
+    let grants: Array<Capability> = [];
+    let gi = 0;
+    while gi < grantStrs.length() {
+        grants.push(capOf(grantStrs[gi]));
+        gi = gi + 1;
+    }
+    let idx = new GrantIndex(grants);
+    let reqStrs = ["fs:read:/tmp/x.txt", "fs:read:/var/x.txt", "fs:write:/var/y.txt", "env:read:RNX_HOME", "env:read:PATH", "net:http:https://api.example.com/v1/users", "net:http:https://other.example.com/v1/users", "net:connect:a.example.com:443", "net:connect:a.example.com:80", "c-ffi:sqlite3", "clock", "random", "fs:delegated", "net:delegated"];
+    let ri = 0;
+    while ri < reqStrs.length() {
+        let req = capOf(reqStrs[ri]);
+        let linear = false;
+        let gi2 = 0;
+        while gi2 < grants.length() {
+            if grantCovers(grants[gi2], req) {
+                linear = true;
+            }
+            gi2 = gi2 + 1;
+        }
+        assert(idx.covers(req) == linear, "index matches linear for " + reqStrs[ri]);
+        ri = ri + 1;
+    }
+}

@@ -1,0 +1,82 @@
+//! Phase 5b selfhost package: semantic checking (scope, types,
+//! lints), unsafe taint, capability and security analysis, and
+//! the standalone linter, ported from
+//! `compiler/frontend/src/semantic/`, `unsafe_taint.rs`,
+//! `capabilities.rs`, `security.rs`, and `lint.rs`.
+export {
+    check,
+    checkWithFiles,
+    checkWithFilesAndSurface,
+    preludeUses
+} from "./entry";
+export {
+    checkTaintModule,
+    checkTaintModuleCached,
+    boundaryMap,
+    Boundary,
+    TaintCache
+} from "./unsafe_taint";
+export {
+    Capability,
+    CapabilityTier,
+    capabilityTierName,
+    capabilityToString,
+    capabilityFromStr,
+    parseCapability,
+    grantCovers,
+    capabilityEquals,
+    GrantIndex,
+    SecurityDiagnostic,
+    securityDiagnosticCode,
+    securityDiagnosticMessage,
+    CallTraceNode,
+    CallChain,
+    CapabilityAnalysisReport,
+    analyzeCapabilities,
+    analyzeCapabilitiesWithFuel,
+    analyzeFileGraph,
+    GraphInput,
+    Sink,
+    sinkKindOf,
+    tierRankOf,
+    tierOfCaps
+} from "./capabilities";
+export {
+    checkRuntimeSig,
+    collectRuntimeImports,
+    RuntimeImportRef,
+    runtimeFrameRejection,
+    publishPrecheckReports,
+    scanPublishSources,
+    PublishSource,
+    rollupEffectiveCapabilities,
+    CapSets,
+    DepGraph,
+    entryScanDiags,
+    LockedPackageInfo,
+    declaredDepAnalysis,
+    DepAnalysisInfo,
+    PermissionInfo,
+    traceLoc,
+    firstTrace,
+    isStdPackageName,
+    runtimeImportAllowed,
+    ownerHint
+} from "./security";
+export {
+    LintDiagnostic,
+    LintSeverity,
+    lintSource,
+    lintParseError,
+    lintParsedModule,
+    lintPackage
+} from "./lint";
+export {
+    escapeTokenString,
+    Module
+} from "../lexer/lib";
+export {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";

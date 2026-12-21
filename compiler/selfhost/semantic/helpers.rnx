@@ -1,0 +1,720 @@
+//! Shared helpers ported from the Rust frontend support modules:
+//! `prelude::short_name` / `prelude::provides` (`prelude.rs`),
+//! `modules::import_local_name` and import-local lists
+//! (`modules.rs`), the CPU feature table (`runtime.rs`), the ASM
+//! catalog arity lookup (`asm_names.rs`, via the desugar
+//! package copy), and small string utilities the semantic passes
+//! build on. The prelude name catalog is the stock prelude's
+//! `names_of` set (`compiler/stdlib/src/prelude/lib.rnx` decl
+//! names plus its named re-export aliases), embedded because the
+//! modules/prelude loader is a later selfhost phase.
+import {
+    Type,
+    ImportSpecifier,
+    ImportClause,
+    NativeFnSig,
+    Stmt,
+    CatchClause,
+    Block,
+    Spanned,
+    IfCond,
+    Else,
+    MarkupChild,
+    InterpPart,
+    Expr,
+    SwitchExprBody,
+    BinOp,
+    UnOp,
+    AssignOp
+} from "../lexer/lib";
+import { ByteBuffer } from "@std/bytes";
+import { Span } from "../diagnostics/lib";
+import { asmCatalogs } from "../desugar/asmnames";
+
+fn byteAt(s: String, i: Int): Int {
+    let bs = ByteBuffer.fromString(s).toArray();
+    return bs[i];
+}
+
+fn bytesOf(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn strFromBytes(bs: Array<Int>): String {
+    return ByteBuffer.fromArray(bs).readString(0, bs.length());
+}
+
+fn joinParts(parts: Array<String>, sep: String): String {
+    let out = "";
+    let i = 0;
+    while i < parts.length() {
+        if i > 0 {
+            out = out + sep;
+        }
+        out = out + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn containsSub(s: String, needle: String): Bool {
+    if needle.length() == 0 {
+        return true;
+    }
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn startsWithStr(s: String, prefix: String): Bool {
+    if prefix.length() > s.length() {
+        return false;
+    }
+    return s.slice(0, prefix.length()) == prefix;
+}
+
+fn endsWithStr(s: String, suffix: String): Bool {
+    if suffix.length() > s.length() {
+        return false;
+    }
+    return s.slice(s.length() - suffix.length(), s.length()) == suffix;
+}
+
+fn indexOfSub(s: String, needle: String): Int {
+    if needle.length() == 0 {
+        return 0;
+    }
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn lastIndexOfChar(s: String, ch: String): Int {
+    let i = s.length() - 1;
+    while i >= 0 {
+        if s.slice(i, i + 1) == ch {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn splitChar(s: String, ch: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < s.length() {
+        if s.slice(i, i + 1) == ch {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(s.slice(start, s.length()));
+    return out;
+}
+
+fn trimStr(s: String): String {
+    let a = 0;
+    let b = s.length();
+    while a < b && (s.slice(a, a + 1) == " " || s.slice(a, a + 1) == "\t" || s.slice(a, a + 1) == "\n" || s.slice(a, a + 1).charCodeAt(0) == 13) {
+        a = a + 1;
+    }
+    while b > a && (s.slice(b - 1, b) == " " || s.slice(b - 1, b) == "\t" || s.slice(b - 1, b) == "\n" || s.slice(b - 1, b).charCodeAt(0) == 13) {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+
+fn trimEndChar(s: String, ch: String): String {
+    let b = s.length();
+    while b > 0 && s.slice(b - 1, b) == ch {
+        b = b - 1;
+    }
+    return s.slice(0, b);
+}
+
+fn trimEndMatches(s: String, suffix: String): String {
+    if suffix.length() > 0 && endsWithStr(s, suffix) {
+        return s.slice(0, s.length() - suffix.length());
+    }
+    return s;
+}
+
+fn stripPrefixStr(s: String, prefix: String): String? {
+    if startsWithStr(s, prefix) {
+        return s.slice(prefix.length(), s.length());
+    }
+    return null;
+}
+
+fn stripSuffixStr(s: String, suffix: String): String? {
+    if endsWithStr(s, suffix) {
+        return s.slice(0, s.length() - suffix.length());
+    }
+    return null;
+}
+
+fn isAsciiDigitStr(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn parseUintStr(s: String): Int {
+    if !isAsciiDigitStr(s) {
+        return -1;
+    }
+    let v = 0;
+    let i = 0;
+    while i < s.length() {
+        v = v * 10 + (s.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn isAsciiAlphaNum(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn isIdentStart(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn isIdentPart(c: Int): Bool {
+    return isIdentStart(c) || (c >= 48 && c <= 57);
+}
+
+fn isValidIdent(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    if !isIdentStart(s.charCodeAt(0)) {
+        return false;
+    }
+    let i = 1;
+    while i < s.length() {
+        if !isIdentPart(s.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isWhitespaceIn(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn asciiLower(s: String): String {
+    let bs = bytesOf(s);
+    let i = 0;
+    while i < bs.length() {
+        if bs[i] >= 65 && bs[i] <= 90 {
+            bs[i] = bs[i] + 32;
+        }
+        i = i + 1;
+    }
+    return strFromBytes(bs);
+}
+
+fn eqIgnoreAsciiCase(a: String, b: String): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        let ca = a.charCodeAt(i);
+        let cb = b.charCodeAt(i);
+        if ca >= 65 && ca <= 90 {
+            ca = ca + 32;
+        }
+        if cb >= 65 && cb <= 90 {
+            cb = cb + 32;
+        }
+        if ca != cb {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    let n = s.length();
+    while i < n {
+        while i < n && (s.slice(i, i + 1) == " " || s.slice(i, i + 1) == "\t" || s.slice(i, i + 1) == "\n" || s.slice(i, i + 1).charCodeAt(0) == 13) {
+            i = i + 1;
+        }
+        if i >= n {
+            break;
+        }
+        let start = i;
+        while i < n && !(s.slice(i, i + 1) == " " || s.slice(i, i + 1) == "\t" || s.slice(i, i + 1) == "\n" || s.slice(i, i + 1).charCodeAt(0) == 13) {
+            i = i + 1;
+        }
+        out.push(s.slice(start, i));
+    }
+    return out;
+}
+
+fn flattenWs(s: String): String {
+    return joinParts(splitWhitespace(s), " ");
+}
+
+fn utf8LenOf(cp: Int): Int {
+    if cp < 128 {
+        return 1;
+    }
+    if cp < 2048 {
+        return 2;
+    }
+    if cp < 65536 {
+        return 3;
+    }
+    return 4;
+}
+
+fn charIndexAtByte(src: String, byteOff: Int): Int {
+    let i = 0;
+    let pos = 0;
+    while i < src.length() {
+        if pos >= byteOff {
+            return i;
+        }
+        pos = pos + utf8LenOf(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return src.length();
+}
+
+fn byteOffsetOfChar(src: String, charIdx: Int): Int {
+    let pos = 0;
+    let i = 0;
+    while i < charIdx && i < src.length() {
+        pos = pos + utf8LenOf(src.charCodeAt(i));
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn byteLenOf(s: String): Int {
+    return bytesOf(s).length;
+}
+
+fn preludeNames(): Array<String> {
+    return[
+        "Int", "Float", "FastFloat", "Float64", "Float32", "FastFloat64",
+        "FastFloat32", "Bool", "String", "Char", "Array", "Map", "Set",
+        "Error", "Any", "Void", "GenRef", "Result", "Iterator", "Iterable",
+        "ArrayIter", "Arch", "OS", "CPU", "Target", "Date", "Promise",
+        "PromiseWithResolvers", "PromiseResult", "RnxHost", "print",
+        "println", "eprint", "eprintln", "log", "debug", "info", "warn",
+        "error", "IO", "Thread", "ThreadPool"];
+}
+
+fn preludeProvides(name: String): Bool {
+    let names = preludeNames();
+    let i = 0;
+    while i < names.length() {
+        if names[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    let dot = lastIndexOfChar(name, ".");
+    if dot >= 0 {
+        let short = name.slice(dot + 1, name.length());
+        let j = 0;
+        while j < names.length() {
+            if names[j] == short {
+                return true;
+            }
+            j = j + 1;
+        }
+    }
+    return false;
+}
+
+fn shortName(name: String): String {
+    let lt = indexOfSub(name, "<");
+    let base = name;
+    if lt >= 0 {
+        base = name.slice(0, lt);
+    }
+    let dot = lastIndexOfChar(base, ".");
+    if dot >= 0 {
+        return base.slice(dot + 1, base.length());
+    }
+    return base;
+}
+
+fn importLocalName(spec: ImportSpecifier): String {
+    let sigMaybe: NativeFnSig? = spec.nativeFn;
+    if sigMaybe != null {
+        let sig = sigMaybe as NativeFnSig;
+        let a: String? = sig.alias;
+        if a != null {
+            return a as String;
+        }
+        return sig.name;
+    }
+    let b: String? = spec.alias;
+    if b != null {
+        return b as String;
+    }
+    return spec.name;
+}
+
+fn optStrOr(v: String?, fallback: String): String {
+    if v != null {
+        return v as String;
+    }
+    return fallback;
+}
+
+fn nativeImportLocals(clause: ImportClause): Array<String> {
+    let out: Array<String> = [];
+    let sw = clause;
+    switch sw {
+        case.Named(specs):
+        let i = 0;
+        while i < specs.length() {
+            out.push(specLocal(specs[i]));
+            i = i + 1;
+        }
+        return out;
+        case.DefaultAndNamed(d, specs):
+        let i2 = 0;
+        while i2 < specs.length() {
+            out.push(specLocal(specs[i2]));
+            i2 = i2 + 1;
+        }
+        return out;
+        default: return out;
+    }
+}
+
+fn runtimeImportLocals(clause: ImportClause): Array<String> {
+    let out: Array<String> = [];
+    switch clause {
+        case.Named(specs):
+        let i = 0;
+        while i < specs.length() {
+            out.push(specLocal(specs[i]));
+            i = i + 1;
+        }
+        return out;
+        default: return out;
+    }
+}
+
+fn specLocal(spec: ImportSpecifier): String {
+    return importLocalName(spec);
+}
+
+fn cpuFeatures(): Array<String> {
+    return[
+        "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt",
+        "cmpxchg16b", "sahf", "avx", "avx-os", "xsave-os", "fma", "f16c",
+        "movbe", "lzcnt", "bmi1", "bmi2", "avx2", "avx512f", "avx512dq",
+        "avx512cd", "avx512bw", "avx512vl", "avx512vbmi", "avx512vbmi2",
+        "avx512vnni", "avx512bitalg", "avx512ifma", "fma", "aes", "sha",
+        "tsc", "neon", "sve", "sve2", "fp", "crc", "lse", "sme"];
+}
+
+fn cpuFeatureKnown(name: String): Bool {
+    let xs = cpuFeatures();
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn asmArities(catalog: String, method: String): Array<Int> {
+    let out: Array<Int> = [];
+    let cats = asmCatalogs();
+    let i = 0;
+    while i < cats.length() {
+        if cats[i].catalog == catalog {
+            let j = 0;
+            while j < cats[i].methods.length() {
+                if cats[i].methods[j].name == method {
+                    let n = cats[i].methods[j].kinds.length();
+                    let seen = false;
+                    let k = 0;
+                    while k < out.length() {
+                        if out[k] == n {
+                            seen = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !seen {
+                        out.push(n);
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let a = 0;
+    while a < out.length() {
+        let b = a + 1;
+        while b < out.length() {
+            if out[b] < out[a] {
+                let tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn tyNameInto(t: Type, parts: Array<String>): Bool {
+    if t.union.length() > 0 {
+        let i = 0;
+        while i < t.union.length() {
+            if i > 0 {
+                parts.push(" | ");
+            }
+            if !tyNameInto(t.union[i], parts) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    let hasFn: Bool = t.fnSig != null;
+    if hasFn || t.tuple.length() > 0 {
+        return false;
+    }
+    if t.path.length() == 0 {
+        return false;
+    }
+    parts.push(shortName(t.path[t.path.length() - 1]));
+    if t.args.length() == 0 {
+        return true;
+    }
+    parts.push("<");
+    let i2 = 0;
+    while i2 < t.args.length() {
+        if i2 > 0 {
+            parts.push(", ");
+        }
+        if !tyNameInto(t.args[i2], parts) {
+            return false;
+        }
+        i2 = i2 + 1;
+    }
+    parts.push(">");
+    return true;
+}
+
+fn tyName(t: Type): String? {
+    let parts: Array<String> = [];
+    if tyNameInto(t, parts) {
+        return joinParts(parts, "");
+    }
+    return null;
+}
+
+fn canonTy(name: String): String {
+    let s = shortName(name);
+    if s == "Char" {
+        return "String";
+    }
+    if s == "Float64" {
+        return "Float";
+    }
+    if s == "FastFloat64" {
+        return "FastFloat";
+    }
+    return s;
+}
+
+fn startsUppercase(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    let c = name.charCodeAt(0);
+    return c >= 65 && c <= 90;
+}
+
+fn lastSegment(name: String): String {
+    let dot = lastIndexOfChar(name, ".");
+    if dot >= 0 {
+        return name.slice(dot + 1, name.length());
+    }
+    return name;
+}
+
+fn firstSegment(name: String): String {
+    let dot = indexOfSub(name, ".");
+    if dot >= 0 {
+        return name.slice(0, dot);
+    }
+    return name;
+}
+
+fn tryCatchBody(cc: CatchClause?): Block? {
+    if cc == null {
+        return null;
+    }
+    let c = cc as CatchClause;
+    return c.body;
+}
+
+fn stmtSwitchDefault(s: Stmt): Array<Spanned<Stmt>>? {
+    switch s {
+        case.Switch(scrutinee, cases, defaultBody): return defaultBody;
+        default: return null;
+    }
+}
+
+fn tryCatchName(cc: CatchClause?): String? {
+    if cc == null {
+        return null;
+    }
+    let c = cc as CatchClause;
+    return c.name;
+}
+
+fn ifCondValueOf(cond: IfCond): Spanned<Expr> {
+    switch cond {
+        case.Expr(e): return e;
+        case.Let(n, v): return v;
+    }
+}
+
+fn elseBlockOf(el: Else): Block? {
+    switch el {
+        case.Block(b): return b;
+        case.If(s): return null;
+    }
+}
+
+fn elseStmtOf(el: Else): Spanned<Stmt>? {
+    switch el {
+        case.Block(b): return null;
+        case.If(s): return s;
+    }
+}
+
+fn blockCast(b: Block?): Block? {
+    return b;
+}
+
+fn spannedCast(e: Spanned<Expr>?): Spanned<Expr>? {
+    return e;
+}
+
+fn ifCondLetNameOf(cond: IfCond): String? {
+    switch cond {
+        case.Expr(e): return null;
+        case.Let(n, v): return n;
+    }
+}
+
+fn markupChildIsTextH(child: MarkupChild): Bool {
+    switch child {
+        case.Text(txt, sp): return true;
+        default: return false;
+    }
+}
+
+fn markupChildIsElementH(child: MarkupChild): Bool {
+    switch child {
+        case.Element(x): return true;
+        default: return false;
+    }
+}
+
+fn markupChildExprOfH(child: MarkupChild): Spanned<Expr>? {
+    switch child {
+        case.Expr(x): return x;
+        case.Element(x): return x;
+        default: return null;
+    }
+}
+
+fn markupChildSpanOfH(child: MarkupChild): Span {
+    switch child {
+        case.Text(txt, sp): return sp;
+        case.Expr(x): return x.span;
+        case.Element(x): return x.span;
+    }
+}
+
+fn interpPartExprOfH(part: InterpPart): Spanned<Expr>? {
+    switch part {
+        case.Expr(ex): return ex;
+        default: return null;
+    }
+}
+
+fn switchExprDefaultOf(e: Expr): SwitchExprBody? {
+    switch e {
+        case.Switch(scrutinee, cases, defaultBody): return defaultBody;
+        default: return null;
+    }
+}
+
+fn binOpOfExpr(e: Expr): BinOp? {
+    switch e {
+        case.Binary(op, lhs, rhs): return op;
+        default: return null;
+    }
+}
+
+fn unOpOfExpr(e: Expr): UnOp? {
+    switch e {
+        case.Unary(op, rhs): return op;
+        default: return null;
+    }
+}
+
+fn assignOpOfStmt(s: Stmt): AssignOp? {
+    switch s {
+        case.Assign(target, op, value): return op;
+        default: return null;
+    }
+}

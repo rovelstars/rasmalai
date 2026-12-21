@@ -1,0 +1,1026 @@
+//! Standalone linter, ported from
+//! `compiler/frontend/src/lint.rs`: unused variables and
+//! parameters (L001/L002), unreachable statements (L003),
+//! missing public docs (L004), and empty blocks (L005) over a
+//! parsed module.
+import {
+    Span,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    Stmt,
+    IfCond,
+    Else,
+    ForBinding,
+    Pattern,
+    Expr,
+    InterpPart,
+    MarkupChild,
+    Visibility,
+    recordEntryValue,
+    mapEntryValue,
+    CatchClause,
+    SwitchExprBody
+} from "../lexer/lib";
+import { parseModule } from "../parser/lib";
+import fs from "@std/fs";
+import {
+    startsWithStr,
+    endsWithStr,
+    tryCatchBody,
+    stmtSwitchDefault,
+    tryCatchName,
+    ifCondValueOf,
+    elseBlockOf,
+    elseStmtOf,
+    blockCast,
+    spannedCast,
+    markupChildExprOfH,
+    interpPartExprOfH,
+    switchExprDefaultOf,
+    ifCondLetNameOf
+} from "./helpers";
+
+export enum LintSeverity {
+    Warning,
+    Error
+}
+
+export class LintDiagnostic {
+    let code: String;
+    let message: String;
+    let span: Span;
+    let file: String?;
+    let severity: LintSeverity;
+    let fixHint: String?;
+
+    init(code: String, message: String, span: Span, file: String?, severity: LintSeverity, fixHint: String?) {
+        this.code = code;
+        this.message = message;
+        this.span = span;
+        this.file = file;
+        this.severity = severity;
+        this.fixHint = fixHint;
+    }
+}
+
+fn lintWarn(code: String, message: String, span: Span, file: String?, fixHint: String?): LintDiagnostic {
+    return new LintDiagnostic(code, message, span, file, LintSeverity.Warning, fixHint);
+}
+
+export class Binding {
+    let name: String;
+    let span: Span;
+    let kind: Int;
+    let read: Bool;
+
+    init(name: String, span: Span, kind: Int, read: Bool) {
+        this.name = name;
+        this.span = span;
+        this.kind = kind;
+        this.read = read;
+    }
+}
+
+export class LintWalker {
+    let file: String?;
+    let out: Array<LintDiagnostic>;
+    let frames: Array<Array<Binding>>;
+
+    init(file: String?) {
+        this.file = file;
+        this.out = [];
+        this.frames = [];
+    }
+
+    fn declare(name: String, span: Span, kind: Int): Void {
+        if this.frames.length() > 0 {
+            let frame = this.frames[this.frames.length() - 1];
+            frame.push(new Binding(name, span, kind, false));
+        }
+    }
+
+    fn markRead(name: String): Void {
+        let fi = this.frames.length() - 1;
+        while fi >= 0 {
+            let frame = this.frames[fi];
+            let bi = frame.length() - 1;
+            while bi >= 0 {
+                if frame[bi].name == name {
+                    frame[bi] = new Binding(frame[bi].name, frame[bi].span, frame[bi].kind, true);
+                    return;
+                }
+                bi = bi - 1;
+            }
+            fi = fi - 1;
+        }
+    }
+
+    fn popFrame(): Void {
+        if this.frames.length() == 0 {
+            return;
+        }
+        let frame = this.frames[this.frames.length() - 1];
+        this.frames.pop();
+        let bi = 0;
+        while bi < frame.length() {
+            let binding = frame[bi];
+            if !binding.read && !startsWithStr(binding.name, "_") {
+                let dupeCount = 0;
+                let di = 0;
+                while di < frame.length() {
+                    if frame[di].name == binding.name {
+                        dupeCount = dupeCount + 1;
+                    }
+                    di = di + 1;
+                }
+                let dupes = dupeCount > 1;
+                let outer = this.shadowedDecl(binding.name);
+                let code = "L001";
+                let message = "unused variable `" + binding.name + "`";
+                if binding.kind == 1 {
+                    code = "L002";
+                    message = "unused parameter `" + binding.name + "`";
+                }
+                let hint: String? = null;
+                if !dupes && !outer {
+                    hint = "prefix `" + binding.name + "` with `_` to silence";
+                }
+                this.out.push(lintWarn(code, message, binding.span, this.file, hint));
+            }
+            bi = bi + 1;
+        }
+    }
+
+    fn shadowedDecl(name: String): Bool {
+        let count = 0;
+        let fi = 0;
+        while fi < this.frames.length() {
+            let frame = this.frames[fi];
+            let bi = 0;
+            while bi < frame.length() {
+                if frame[bi].name == name {
+                    count = count + 1;
+                    if count > 1 {
+                        return true;
+                    }
+                }
+                bi = bi + 1;
+            }
+            fi = fi + 1;
+        }
+        return count > 1;
+    }
+
+    fn checkEmpty(block: Block, span: Span): Void {
+        if block.stmts.length() == 0 {
+            this.out.push(lintWarn("L005", "empty block", span, this.file, "remove the block or add a `pass` statement"));
+        }
+    }
+
+    fn checkPubDocs(access: Visibility, docs: String, kind: String, name: String, span: Span): Void {
+        if access == Visibility.Export && docs.length() == 0 {
+            this.out.push(lintWarn("L004", "public " + kind + " `" + name + "` is missing a doc comment", span, this.file, "add a `/** */` doc comment above the item"));
+        }
+    }
+}
+
+fn lintSource(src: String): Array<LintDiagnostic> {
+    return lintModuleSource(src, null);
+}
+
+fn lintParseError(e: Diagnostic, file: String?): LintDiagnostic {
+    let sp = Span(0, 0);
+    if e.span != null {
+        sp = e.span as Span;
+    }
+    return new LintDiagnostic(e.code.asStr(), "cannot lint: " + e.message + ". Run `rnx check` for details", sp, file, LintSeverity.Error, null);
+}
+
+fn lintParsedModule(module: Module, file: String?): Array<LintDiagnostic> {
+    let walker = new LintWalker(file);
+    walkLintModule(walker, module);
+    sortLintDiags(walker.out);
+    return walker.out;
+}
+
+fn lintModuleSource(src: String, file: String?): Array<LintDiagnostic> {
+    let parsed = parseModule(src);
+    switch parsed {
+        case.Ok(m): return lintParsedModule(m, file);
+        case.Err(d): return[lintParseError(d, file)];
+    }
+}
+
+fn sortLintDiags(diags: Array<LintDiagnostic>): Void {
+    let i = 1;
+    while i < diags.length() {
+        let cur = diags[i];
+        let j = i - 1;
+        while j >= 0 && lintDiagCompare(diags[j], cur) > 0 {
+            diags[j + 1] = diags[j];
+            j = j - 1;
+        }
+        diags[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn lintDiagCompare(a: LintDiagnostic, b: LintDiagnostic): Int {
+    if a.span.start != b.span.start {
+        if a.span.start < b.span.start {
+            return -1;
+        }
+        return 1;
+    }
+    if a.code == b.code {
+        return 0;
+    }
+    if a.code < b.code {
+        return -1;
+    }
+    return 1;
+}
+
+fn discoverRnx(root: String): Array<String> {
+    let out: Array<String> = [];
+    if fs.isFile(root) {
+        if endsWithStr(root, ".rnx") {
+            out.push(root);
+        }
+        return out;
+    }
+    let stack: Array<String> = [root];
+    while stack.length() > 0 {
+        let dir = stack[stack.length() - 1];
+        stack.pop();
+        let entriesRes = fs.readDir(dir);
+        switch entriesRes {
+            case.Ok(names):
+            let ni = 0;
+            while ni < names.length() {
+                let name = names[ni];
+                let path = joinPath(dir, name);
+                if fs.isDir(path) {
+                    if name == "target" || name == ".git" || name == ".rnx" || startsWithStr(name, ".") {} else {
+                        stack.push(path);
+                    }
+                    pass;
+                } else if endsWithStr(path, ".rnx") {
+                    out.push(path);
+                }
+                pass;
+                ni = ni + 1;
+            }
+            pass;
+            case.Err(e):
+            pass;
+        }
+    }
+    sortStringsPath(out);
+    return out;
+}
+
+fn sortStringsPath(xs: Array<String>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let cur = xs[i];
+        let j = i - 1;
+        while j >= 0 && xs[j] > cur {
+            xs[j + 1] = xs[j];
+            j = j - 1;
+        }
+        xs[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn joinPath(dir: String, name: String): String {
+    if endsWithStr(dir, "/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
+fn lintPackage(root: String): Array<LintDiagnostic> {
+    let out: Array<LintDiagnostic> = [];
+    let paths = discoverRnx(root);
+    let pi = 0;
+    while pi < paths.length() {
+        let path = paths[pi];
+        let readRes = fs.readText(path);
+        switch readRes {
+            case.Ok(src):
+            let diags = lintModuleSource(src, path);
+            let di = 0;
+            while di < diags.length() {
+                out.push(diags[di]);
+                di = di + 1;
+            }
+            pass;
+            case.Err(e):
+            pass;
+        }
+        pi = pi + 1;
+    }
+    sortLintPackageDiags(out);
+    return out;
+}
+
+fn sortLintPackageDiags(diags: Array<LintDiagnostic>): Void {
+    let i = 1;
+    while i < diags.length() {
+        let cur = diags[i];
+        let j = i - 1;
+        while j >= 0 && lintPackageCompare(diags[j], cur) > 0 {
+            diags[j + 1] = diags[j];
+            j = j - 1;
+        }
+        diags[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn lintPackageCompare(a: LintDiagnostic, b: LintDiagnostic): Int {
+    let fa = a.file;
+    let fb = b.file;
+    if fa == null && fb == null {} else if fa == null {
+        return -1;
+    } else if fb == null {
+        return 1;
+    } else if (fa as String) != (fb as String) {
+        if (fa as String) < (fb as String) {
+            return -1;
+        }
+        return 1;
+    }
+    return lintDiagCompare(a, b);
+}
+
+fn walkLintModule(w: LintWalker, module: Module): Void {
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        walkLintDecl(w, decl);
+        di = di + 1;
+    }
+}
+
+fn walkLintDecl(w: LintWalker, decl: Spanned<Decl>): Void {
+    walkLintDeclInner(w, decl, decl.node);
+}
+
+fn walkLintDeclInner(w: LintWalker, decl: Spanned<Decl>, node: Decl): Void {
+    switch node {
+        case.Fn(f):
+        w.checkPubDocs(f.access, f.docs, "function", f.name, decl.span);
+        walkLintFn(w, f, false, decl.span);
+        pass;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        w.checkPubDocs(access, docs, "class", name, decl.span);
+        walkLintMembers(w, members, false);
+        pass;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        w.checkPubDocs(access, docs, "struct", name, decl.span);
+        walkLintMembers(w, members, false);
+        pass;
+        case.Trait(access, name, members, docs):
+        w.checkPubDocs(access, docs, "trait", name, decl.span);
+        walkLintTraitMembers(w, members);
+        pass;
+        case.Interface(access, name, typeParams, members, docs):
+        w.checkPubDocs(access, docs, "interface", name, decl.span);
+        walkLintTraitMembers(w, members);
+        pass;
+        case.Extension(access, target, members, docs):
+        walkLintMembers(w, members, false);
+        pass;
+        case.Enum(access, name, typeParams, members, attrs, docs):
+        w.checkPubDocs(access, docs, "enum", name, decl.span);
+        pass;
+        case.Const(access, name, ty, value, docs):
+        walkLintExpr(w, value);
+        pass;
+        case.Stmt(s):
+        walkLintStmt(w, s, false);
+        pass;
+        default: pass;
+    }
+}
+
+fn walkLintTraitMembers(w: LintWalker, members: Array<Spanned<ClassMember>>): Void {
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        let abstractMethod = false;
+        switch m.node {
+            case.Method(f):
+            switch f.body {
+                case.Block(b):
+                abstractMethod = b.stmts.length() == 0;
+                pass;
+                case.Expr(e):
+                pass;
+            }
+            pass;
+            default: pass;
+        }
+        walkLintMember(w, m, abstractMethod);
+        mi = mi + 1;
+    }
+}
+
+fn walkLintMembers(w: LintWalker, members: Array<Spanned<ClassMember>>, abstractTrait: Bool): Void {
+    let mi = 0;
+    while mi < members.length() {
+        walkLintMember(w, members[mi], abstractTrait);
+        mi = mi + 1;
+    }
+}
+
+fn walkLintMember(w: LintWalker, member: Spanned<ClassMember>, abstractTrait: Bool): Void {
+    switch member.node {
+        case.Field(fd):
+        let v: Spanned<Expr>? = fd.value;
+        if v != null {
+            walkLintExpr(w, v as Spanned<Expr>);
+        }
+        pass;
+        case.Method(f):
+        walkLintFn(w, f, abstractTrait, member.span);
+        pass;
+        case.Init(params, body):
+        w.frames.push([]);
+        let pi = 0;
+        while pi < params.length() {
+            w.declare(params[pi].name, member.span, 1);
+            pi = pi + 1;
+        }
+        walkLintBlock(w, body, false);
+        w.popFrame();
+        pass;
+        case.Deinit(body):
+        w.frames.push([]);
+        walkLintBlock(w, body, false);
+        w.popFrame();
+        pass;
+        case.OnReload(params, body):
+        w.frames.push([]);
+        let pi2 = 0;
+        while pi2 < params.length() {
+            w.declare(params[pi2].name, member.span, 1);
+            pi2 = pi2 + 1;
+        }
+        walkLintBlock(w, body, false);
+        w.popFrame();
+        pass;
+    }
+}
+
+fn walkLintFn(w: LintWalker, f: FnDecl, abstractTrait: Bool, fallback: Span): Void {
+    walkLintFnLike(w, f.params, f.body, abstractTrait, fallback);
+}
+
+fn walkLintFnLike(w: LintWalker, params: Array<Param>, body: FnBody, abstractTrait: Bool, fallback: Span): Void {
+    w.frames.push([]);
+    let pi = 0;
+    while pi < params.length() {
+        let p = params[pi];
+        let dflt: Spanned<Expr>? = p.defaultValue;
+        if dflt != null {
+            walkLintExpr(w, dflt as Spanned<Expr>);
+        }
+        if !abstractTrait {
+            w.declare(p.name, fallback, 1);
+        }
+        pi = pi + 1;
+    }
+    switch body {
+        case.Block(b):
+        walkLintBlock(w, b, false);
+        pass;
+        case.Expr(e):
+        walkLintExpr(w, e);
+        pass;
+    }
+    w.popFrame();
+}
+
+fn walkLintBlock(w: LintWalker, block: Block, dead: Bool): Void {
+    w.frames.push([]);
+    let unreachable = dead;
+    let si = 0;
+    while si < block.stmts.length() {
+        let stmt = block.stmts[si];
+        if unreachable {
+            w.out.push(lintWarn("L003", "unreachable statement", stmt.span, w.file, null));
+        }
+        walkLintStmt(w, stmt, unreachable);
+        switch stmt.node {
+            case.Return(retExpr):
+            unreachable = true;
+            pass;
+            case.Throw(thrown):
+            unreachable = true;
+            pass;
+            case.Break:
+            unreachable = true;
+            pass;
+            case.Continue:
+            unreachable = true;
+            pass;
+            default: pass;
+        }
+        si = si + 1;
+    }
+    w.popFrame();
+}
+
+fn walkLintCaseBody(w: LintWalker, stmts: Array<Spanned<Stmt>>, dead: Bool): Void {
+    let unreachable = dead;
+    let si = 0;
+    while si < stmts.length() {
+        let stmt = stmts[si];
+        if unreachable {
+            w.out.push(lintWarn("L003", "unreachable statement", stmt.span, w.file, null));
+        }
+        walkLintStmt(w, stmt, unreachable);
+        switch stmt.node {
+            case.Return(retExpr):
+            unreachable = true;
+            pass;
+            case.Throw(thrown):
+            unreachable = true;
+            pass;
+            case.Break:
+            unreachable = true;
+            pass;
+            case.Continue:
+            unreachable = true;
+            pass;
+            default: pass;
+        }
+        si = si + 1;
+    }
+}
+
+fn walkLintStmt(w: LintWalker, stmt: Spanned<Stmt>, dead: Bool): Void {
+    walkLintStmtInner(w, stmt, stmt.node, dead);
+}
+
+fn walkLintStmtInner(w: LintWalker, stmt: Spanned<Stmt>, node: Stmt, dead: Bool): Void {
+    let _sw1 = switch node {
+        case.Var(mutable1, static1, name, ty, value): {
+            walkLintExpr(w, value);
+            if !dead && !startsWithStr(name, "_") {
+                w.declare(name, stmt.span, 0);
+            }
+            0
+        }
+        case.DestructureTuple(names, ty, value): {
+            walkLintExpr(w, value);
+            if !dead {
+                let ni = 0;
+                while ni < names.length() {
+                    if !startsWithStr(names[ni], "_") {
+                        w.declare(names[ni], stmt.span, 0);
+                    }
+                    ni = ni + 1;
+                }
+            }
+            0
+        }
+        case.DestructureRecord(fields, rest, value): {
+            walkLintExpr(w, value);
+            if !dead {
+                let fi = 0;
+                while fi < fields.length() {
+                    if !startsWithStr(fields[fi].target, "_") {
+                        w.declare(fields[fi].target, stmt.span, 0);
+                    }
+                    fi = fi + 1;
+                }
+                if rest != null && !startsWithStr(rest as String, "_") {
+                    w.declare(rest as String, stmt.span, 0);
+                }
+            }
+            0
+        }
+        case.DestructureArray(names, rest, value): {
+            walkLintExpr(w, value);
+            if !dead {
+                let ni2 = 0;
+                while ni2 < names.length() {
+                    if !startsWithStr(names[ni2], "_") {
+                        w.declare(names[ni2], stmt.span, 0);
+                    }
+                    ni2 = ni2 + 1;
+                }
+                if rest != null && !startsWithStr(rest as String, "_") {
+                    w.declare(rest as String, stmt.span, 0);
+                }
+            }
+            0
+        }
+        case.Assign(target, op, value): {
+            walkLintExpr(w, target);
+            walkLintExpr(w, value);
+            0
+        }
+        case.Expr(e): {
+            walkLintExpr(w, e);
+            0
+        }
+        case.Assert(e): {
+            walkLintExpr(w, e);
+            0
+        }
+        case.If(cond, thenBlock, otherwise): {
+            walkLintExpr(w, ifCondValueOf(cond));
+            let letNameLint = ifCondLetNameOf(cond);
+            if letNameLint != null {
+                w.markRead(letNameLint as String);
+            }
+            w.checkEmpty(thenBlock, stmt.span);
+            walkLintBlock(w, thenBlock, dead);
+            if otherwise != null {
+                let el = otherwise as Else;
+                let ebLint = elseBlockOf(el);
+                if ebLint != null {
+                    w.checkEmpty(ebLint as Block, stmt.span);
+                    walkLintBlock(w, ebLint as Block, dead);
+                } else {
+                    let esLint = elseStmtOf(el);
+                    if esLint != null {
+                        walkLintStmt(w, esLint as Spanned<Stmt>, dead);
+                    }
+                }
+            }
+            0
+        }
+        case.For(binding, iter, body): {
+            walkLintExpr(w, iter);
+            switch binding {
+                case.One(n):
+                w.markRead(n);
+                pass;
+                case.Many(ns):
+                let ni3 = 0;
+                while ni3 < ns.length() {
+                    w.markRead(ns[ni3]);
+                    ni3 = ni3 + 1;
+                }
+                pass;
+            }
+            w.checkEmpty(body, stmt.span);
+            walkLintBlock(w, body, dead);
+            0
+        }
+        case.While(cond, body): {
+            walkLintExpr(w, cond);
+            w.checkEmpty(body, stmt.span);
+            walkLintBlock(w, body, dead);
+            0
+        }
+        case.DoWhile(body, cond): {
+            walkLintExpr(w, cond);
+            w.checkEmpty(body, stmt.span);
+            walkLintBlock(w, body, dead);
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            walkLintExpr(w, scrutinee);
+            let ci = 0;
+            while ci < cases.length() {
+                let c = cases[ci];
+                walkLintPattern(w, c.pattern);
+                let g: Spanned<Expr>? = c.guardExpr;
+                if g != null {
+                    walkLintExpr(w, g as Spanned<Expr>);
+                }
+                walkLintCaseBody(w, c.body, dead);
+                ci = ci + 1;
+            }
+            if defaultBody != null {
+                walkLintCaseBody(w, stmtSwitchDefault(stmt.node) as Array<Spanned<Stmt>>, dead);
+            }
+            0
+        }
+        case.Return(retExpr): {
+            if retExpr != null {
+                walkLintExpr(w, spannedCast(retExpr) as Spanned<Expr>);
+            }
+            0
+        }
+        case.Throw(thrown): {
+            if thrown != null {
+                walkLintExpr(w, spannedCast(thrown) as Spanned<Expr>);
+            }
+            0
+        }
+        case.Defer(b): {
+            w.checkEmpty(b, stmt.span);
+            walkLintBlock(w, b, dead);
+            0
+        }
+        case.Guard(name, value, otherwise): {
+            walkLintExpr(w, value);
+            w.markRead(name);
+            w.checkEmpty(otherwise, stmt.span);
+            walkLintBlock(w, otherwise, dead);
+            0
+        }
+        case.Try(body, catchClause, finallyBlock): {
+            w.checkEmpty(body, stmt.span);
+            walkLintBlock(w, body, dead);
+            if catchClause != null {
+                w.markRead(tryCatchName(catchClause) as String);
+                w.checkEmpty(tryCatchBody(catchClause) as Block, stmt.span);
+                walkLintBlock(w, tryCatchBody(catchClause) as Block, dead);
+            }
+            if finallyBlock != null {
+                let fb = finallyBlock as Block;
+                w.checkEmpty(fb, stmt.span);
+                walkLintBlock(w, fb, dead);
+            }
+            0
+        }
+        case.UnsafeBlock(b): {
+            w.checkEmpty(b, stmt.span);
+            walkLintBlock(w, b, dead);
+            0
+        }
+        case.ArenaBlock(arena, body): {
+            walkLintExpr(w, arena);
+            w.checkEmpty(body, stmt.span);
+            walkLintBlock(w, body, dead);
+            0
+        }
+        case.Slot(name, body): {
+            w.checkEmpty(body, stmt.span);
+            walkLintBlock(w, body, dead);
+            0
+        }
+        case.Spread(value): {
+            walkLintExpr(w, value);
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}
+
+fn walkLintPattern(w: LintWalker, pat: Pattern): Void {
+    switch pat {
+        case.Literal(e):
+        walkLintExpr(w, e);
+        pass;
+        case.Range(lo, hi, inclusive):
+        walkLintExpr(w, lo);
+        walkLintExpr(w, hi);
+        pass;
+        case.Enum(path, args):
+        let ai = 0;
+        while ai < args.length() {
+            let a = args[ai];
+            switch a {
+                case.Literal(e):
+                walkLintExpr(w, e);
+                pass;
+                default: pass;
+            }
+            ai = ai + 1;
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn walkLintExpr(w: LintWalker, expr: Spanned<Expr>): Void {
+    walkLintExprInner(w, expr, expr.node);
+}
+
+fn walkSwitchBodyLint(w: LintWalker, body: SwitchExprBody): Void {
+    switch body {
+        case.Expr(e):
+        walkLintExpr(w, e);
+        pass;
+        case.Block(b):
+        walkLintBlock(w, b, false);
+        pass;
+    }
+}
+
+fn walkLintExprInner(w: LintWalker, expr: Spanned<Expr>, node: Expr): Void {
+    let _sw1 = switch node {
+        case.Markup(m): {
+            if m.callee != null {
+                walkLintExpr(w, m.callee as Spanned<Expr>);
+            }
+            let ai = 0;
+            while ai < m.attrs.length() {
+                let v: Spanned<Expr>? = m.attrs[ai].value;
+                if v != null {
+                    walkLintExpr(w, v as Spanned<Expr>);
+                }
+                ai = ai + 1;
+            }
+            let ci = 0;
+            while ci < m.children.length() {
+                let childExpr = markupChildExprOfH(m.children[ci]);
+                if childExpr != null {
+                    walkLintExpr(w, childExpr as Spanned<Expr>);
+                }
+                ci = ci + 1;
+            }
+            0
+        }
+        case.Ident(name): {
+            w.markRead(name);
+            0
+        }
+        case.Is(base, target): {
+            walkLintExpr(w, base);
+            0
+        }
+        case.Interp(parts): {
+            let pi = 0;
+            while pi < parts.length() {
+                let pexpr = interpPartExprOfH(parts[pi]);
+                if pexpr != null {
+                    walkLintExpr(w, pexpr as Spanned<Expr>);
+                }
+                pi = pi + 1;
+            }
+            0
+        }
+        case.Array(items): {
+            let ai2 = 0;
+            while ai2 < items.length() {
+                walkLintExpr(w, items[ai2].expr);
+                ai2 = ai2 + 1;
+            }
+            0
+        }
+        case.Record(entries): {
+            let ri = 0;
+            while ri < entries.length() {
+                walkLintExpr(w, recordEntryValue(entries[ri]));
+                ri = ri + 1;
+            }
+            0
+        }
+        case.MapLiteral(entries): {
+            let mi = 0;
+            while mi < entries.length() {
+                walkLintExpr(w, mapEntryValue(entries[mi]));
+                mi = mi + 1;
+            }
+            0
+        }
+        case.Binary(op, lhs, rhs): {
+            walkLintExpr(w, lhs);
+            walkLintExpr(w, rhs);
+            0
+        }
+        case.Range(lo, hi, inclusive): {
+            walkLintExpr(w, lo);
+            walkLintExpr(w, hi);
+            0
+        }
+        case.Coalesce(lhs, rhs): {
+            walkLintExpr(w, lhs);
+            walkLintExpr(w, rhs);
+            0
+        }
+        case.OptChain(base, field): {
+            walkLintExpr(w, base);
+            0
+        }
+        case.OptCall(base, field, args): {
+            walkLintExpr(w, base);
+            let ai3 = 0;
+            while ai3 < args.length() {
+                walkLintExpr(w, args[ai3].value);
+                ai3 = ai3 + 1;
+            }
+            0
+        }
+        case.Unary(op, rhs): {
+            walkLintExpr(w, rhs);
+            0
+        }
+        case.Postfix(op, ex): {
+            walkLintExpr(w, ex);
+            0
+        }
+        case.Await(inner): {
+            walkLintExpr(w, inner);
+            0
+        }
+        case.Propagate(inner): {
+            walkLintExpr(w, inner);
+            0
+        }
+        case.Cast(inner, ty): {
+            walkLintExpr(w, inner);
+            0
+        }
+        case.Tuple(items): {
+            let ti = 0;
+            while ti < items.length() {
+                walkLintExpr(w, items[ti]);
+                ti = ti + 1;
+            }
+            0
+        }
+        case.TupleGet(base, idx): {
+            walkLintExpr(w, base);
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            walkLintExpr(w, scrutinee);
+            let ci2 = 0;
+            while ci2 < cases.length() {
+                let c = cases[ci2];
+                let g: Spanned<Expr>? = c.guardExpr;
+                if g != null {
+                    walkLintExpr(w, g as Spanned<Expr>);
+                }
+                walkSwitchBodyLint(w, c.body);
+                ci2 = ci2 + 1;
+            }
+            let defBodyLint = switchExprDefaultOf(node);
+            if defBodyLint != null {
+                walkSwitchBodyLint(w, defBodyLint as SwitchExprBody);
+            }
+            0
+        }
+        case.Ternary(cond, thenE, otherwise): {
+            walkLintExpr(w, cond);
+            walkLintExpr(w, thenE);
+            walkLintExpr(w, otherwise);
+            0
+        }
+        case.Call(callee, typeArgs, args, trailing): {
+            walkLintExpr(w, callee);
+            let ai4 = 0;
+            while ai4 < args.length() {
+                walkLintExpr(w, args[ai4].value);
+                ai4 = ai4 + 1;
+            }
+            if trailing != null {
+                walkLintBlock(w, trailing as Block, false);
+            }
+            0
+        }
+        case.New(target, typeArgs, args): {
+            let ai5 = 0;
+            while ai5 < args.length() {
+                walkLintExpr(w, args[ai5].value);
+                ai5 = ai5 + 1;
+            }
+            0
+        }
+        case.Index(base, index): {
+            walkLintExpr(w, base);
+            walkLintExpr(w, index);
+            0
+        }
+        case.Member(base, field): {
+            walkLintExpr(w, base);
+            0
+        }
+        case.Macro(name, args, bracket): {
+            let ai6 = 0;
+            while ai6 < args.length() {
+                walkLintExpr(w, args[ai6]);
+                ai6 = ai6 + 1;
+            }
+            0
+        }
+        case.Closure(decay, isAsync, params, ret, throwsFlag, body): {
+            walkLintFnLike(w, params, body, false, expr.span);
+            0
+        }
+        case.UnsafeBlock(b): {
+            w.checkEmpty(b, expr.span);
+            walkLintBlock(w, b, false);
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}

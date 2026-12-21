@@ -1,0 +1,252 @@
+//! Ported security cases from
+//! `compiler/frontend/src/security.rs` tests: rollup,
+//! entry scan, declared analysis, publish precheck, and
+//! runtime signature checks through `check()`.
+import { parseModule } from "../../parser/lib";
+import {
+    check,
+    capabilityFromStr,
+    capabilityToString,
+    rollupEffectiveCapabilities,
+    CapSets,
+    DepGraph,
+    entryScanDiags,
+    LockedPackageInfo,
+    declaredDepAnalysis,
+    PermissionInfo,
+    scanPublishSources,
+    PublishSource,
+    checkRuntimeSig,
+    Capability
+} from "../lib";
+import {
+    Module,
+    NativeFnSig,
+    Param,
+    Type
+} from "../../lexer/lib";
+import {
+    Span,
+    Diagnostic
+} from "../../diagnostics/lib";
+
+fn dummyModuleOf(): Module {
+    let r2 = parseModule("fn Dummy(): Int \{\n    return 0;\n}\n");
+    return r2.unwrap();
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn capOf(s: String): Capability {
+    let r = capabilityFromStr(s);
+    if r.isErr() {
+        assert(false, "cap parse failed: " + s);
+        return Capability.Clock;
+    }
+    return r.unwrap();
+}
+
+fn ownSets(pairs: Array<String>): CapSets {
+    let names: Array<String> = [];
+    let sets: Array<Array<Capability>> = [];
+    let i = 0;
+    while i + 1 < pairs.length() {
+        names.push(pairs[i]);
+        let capStr = pairs[i + 1];
+        if capStr.length() == 0 {
+            sets.push([]);
+        } else {
+            sets.push([capOf(capStr)]);
+        }
+        i = i + 2;
+    }
+    return new CapSets(names, sets);
+}
+
+fn depGraphOf(edges: Array<String>): DepGraph {
+    let names: Array<String> = [];
+    let eds: Array<Array<String>> = [];
+    let i = 0;
+    while i < edges.length() {
+        names.push(edges[i]);
+        let spec = edges[i + 1];
+        if spec.length() == 0 {
+            eds.push([]);
+        } else {
+            eds.push([spec]);
+        }
+        i = i + 2;
+    }
+    return new DepGraph(names, eds);
+}
+
+fn rolledHas(rolled: CapSets, name: String, capStr: String): Bool {
+    let set = rolled.get(name);
+    if set == null {
+        return false;
+    }
+    let want = capOf(capStr);
+    let i = 0;
+    while i < (set as Array<Capability>).length() {
+        if capabilityToString((set as Array<Capability>)[i]) == capabilityToString(want) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn rollupChain(): Void {
+    let own = ownSets(["app", "", "mid", "", "leaf", "fs:read:/tmp/**"]);
+    let deps = depGraphOf(["app", "mid", "mid", "leaf", "leaf", ""]);
+    let r = rollupEffectiveCapabilities(own, deps);
+    assert(r.isOk(), "rollup chain ok");
+    if r.isOk() {
+        let out = r.unwrap();
+        assert(rolledHas(out, "leaf", "fs:read:/tmp/**"), "leaf own");
+        assert(rolledHas(out, "mid", "fs:read:/tmp/**"), "mid inherits");
+        assert(rolledHas(out, "app", "fs:read:/tmp/**"), "app inherits");
+    }
+}
+
+test fn rollupDiamond(): Void {
+    let own = ownSets(["app", "", "left", "term:write", "right", "", "shared", "fs:read:/tmp/**"]);
+    let deps = new DepGraph(["app", "left", "right", "shared"], [["left", "right"], ["shared"], ["shared"], []]);
+    let r = rollupEffectiveCapabilities(own, deps);
+    assert(r.isOk(), "rollup diamond ok");
+    if r.isOk() {
+        let out = r.unwrap();
+        assert(rolledHas(out, "left", "term:write"), "left term");
+        assert(rolledHas(out, "left", "fs:read:/tmp/**"), "left fs");
+        assert(rolledHas(out, "app", "fs:read:/tmp/**"), "app fs");
+        assert(rolledHas(out, "app", "term:write"), "app term");
+        let appSet = out.get("app") as Array<Capability>;
+        assert(appSet.length() == 2, "diamond counts once");
+    }
+}
+
+test fn rollupCycleFails(): Void {
+    let own = ownSets(["a", "", "b", "fs:read:/tmp/**"]);
+    let deps = depGraphOf(["a", "b", "b", "a"]);
+    let r = rollupEffectiveCapabilities(own, deps);
+    assert(r.isErr(), "cycle err");
+    if r.isErr() {
+        let msg = "";
+        switch r {
+            case.Err(d):
+            msg = d.message;
+            pass;
+            case.Ok(s):
+            pass;
+        }
+        assert(containsText2(msg, "dependency cycle detected"), "cycle message");
+    }
+    let own2 = ownSets(["a", "term:write"]);
+    let deps2 = depGraphOf(["a", "a"]);
+    let r2 = rollupEffectiveCapabilities(own2, deps2);
+    assert(r2.isErr(), "self cycle err");
+}
+
+fn containsText2(s: String, needle: String): Bool {
+    if needle.length() == 0 {
+        return true;
+    }
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn entryScanCases(): Void {
+    let entry = new LockedPackageInfo("leaf", "ambient", ["fs:read:/tmp/**"]);
+    let clean = entryScanDiags("leaf", [capOf("fs:read:/tmp/chain.txt")], entry, "loc");
+    assert(clean.length() == 0, "widened grant covers");
+    let dirty = entryScanDiags("leaf", [capOf("fs:write:/tmp/chain.txt")], entry, "loc");
+    assert(dirty.length() == 1, "one excess diag");
+    if dirty.length() > 0 {
+        assert(dirty[0].code.asStr() == "S101", "S101 code");
+        assert(containsText2(dirty[0].message, "requires unapproved capability `fs:write:/tmp/chain.txt`"), "excess message");
+    }
+    let urlEntry = new LockedPackageInfo("leaf", "ambient", ["net:http:https://api.example.com/*"]);
+    let urlClean = entryScanDiags("leaf", [capOf("net:http:https://api.example.com/v1/users")], urlEntry, "loc");
+    assert(urlClean.length() == 0, "url prefix covers");
+    let delEntry = new LockedPackageInfo("leaf", "delegated", ["fs:read:*"]);
+    let delDirty = entryScanDiags("leaf", [capOf("fs:delegated")], delEntry, "loc");
+    assert(delDirty.length() == 1, "delegated not covered by read star");
+}
+
+test fn declaredStarNotDynamic(): Void {
+    let r = declaredDepAnalysis("dep", "1.0.0", [new PermissionInfo("fs:read:*")]);
+    assert(r.isOk(), "declared ok");
+    if r.isOk() {
+        let a = r.unwrap();
+        assert(a.capabilityNames.length() == 1 && a.capabilityNames[0] == "fs:read:*", "declared caps");
+        assert(a.dynamicCapabilities.length() == 0, "declared not dynamic");
+        assert(a.tierText == "hazard", "declared tier hazard");
+    }
+}
+
+test fn publishPrecheckCases(): Void {
+    let srcOk = "import \{ ArrayIter, Iterable, Iterator } from \"@std/prelude\";\n\nexport class Bag<T> with Iterable<T> \{\n    let items: Array<T>;\n    init(items: Array<T>) \{\n        this.items = items;\n    }\n    fn iterator(): Iterator<T> \{\n        return new ArrayIter<T>(this.items);\n    }\n}\n";
+    let hits = scanPublishSources([new PublishSource("src/lib.rnx", srcOk)], true);
+    assert(hits.isOk() && hits.unwrap().length() == 0, "prelude conformance accepted");
+    let hits2 = scanPublishSources([new PublishSource("src/lib.rnx", "export fn hasPrefix(s: String, prefix: String): Bool \{\n    return s.startsWith(prefix);\n}\n")], true);
+    assert(hits2.isOk() && hits2.unwrap().length() == 0, "prelude method accepted");
+    let hits3 = scanPublishSources([new PublishSource("src/main.rnx", "fn Main(): Int \{\n    return __rnx_clock_mono();\n}\n")], false);
+    assert(hits3.isOk(), "bare rnx scan ok");
+    if hits3.isOk() {
+        let hs = hits3.unwrap();
+        assert(hs.length() == 1, "one bare rnx hit");
+        if hs.length() > 0 {
+            assert(hs[0].code.asStr() == "E303", "bare rnx E303");
+        }
+    }
+    let hits4 = scanPublishSources([new PublishSource("src/main.rnx", "import \{ fn __rnx_clock_mono(): Int } from runtime \"time\";\nfn Main(): Int \{\n    return __rnx_clock_mono();\n}\n")], false);
+    assert(hits4.isOk(), "runtime import scan ok");
+    if hits4.isOk() {
+        let hs2 = hits4.unwrap();
+        assert(hs2.length() == 1, "one runtime hit");
+        if hs2.length() > 0 {
+            assert(hs2[0].code.asStr() == "E108", "runtime import E108");
+            assert(containsText2(hs2[0].message, "__rnx_clock_mono"), "runtime symbol in message");
+        }
+    }
+    let hits5 = scanPublishSources([new PublishSource("src/lib.rnx", "import \{ fn probe(): Int } from runtime \"bogus\";\nfn Main(): Int \{\n    return probe();\n}\n")], true);
+    assert(hits5.isOk(), "bogus runtime scan ok");
+    if hits5.isOk() {
+        let hs3 = hits5.unwrap();
+        assert(hs3.length() == 1, "one bogus hit");
+        if hs3.length() > 0 {
+            assert(containsText2(hs3[0].message, "runtime"), "bogus message mentions runtime");
+        }
+    }
+}
+
+test fn runtimeSigChecks(): Void {
+    let good = new NativeFnSig("__rnx_clock_mono", [], Type.named("Int"), null, null, null);
+    assert(checkRuntimeSig("time", good, Span(0, 1)) == null, "good sig");
+    let wrongModule = checkRuntimeSig("core", good, Span(0, 1));
+    assert(wrongModule != null, "wrong module rejected");
+    let unknownModule = checkRuntimeSig("bogus", good, Span(0, 1));
+    assert(unknownModule != null, "unknown module rejected");
+    let unknownSym = new NativeFnSig("__rnx_nope", [], null, null, null, null);
+    let unknownDiag = checkRuntimeSig("core", unknownSym, Span(0, 1));
+    assert(unknownDiag != null, "unknown symbol rejected");
+    if unknownDiag != null {
+        assert(containsText2((unknownDiag as Diagnostic).message, "unknown runtime symbol"), "unknown symbol message");
+    }
+    let badArity = new NativeFnSig("__rnx_clock_mono", [new Param("x", Span(0, 1), Type.named("Int"), null, false, false, false)], Type.named("Int"), null, null, null);
+    let arityDiag = checkRuntimeSig("time", badArity, Span(0, 1));
+    assert(arityDiag != null, "arity rejected");
+}

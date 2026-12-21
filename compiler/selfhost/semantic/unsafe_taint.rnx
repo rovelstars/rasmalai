@@ -1,0 +1,1073 @@
+//! Unsafe taint analysis, ported from
+//! `compiler/frontend/src/unsafe_taint.rs`: foreign (native)
+//! call coverage in `unsafe` blocks (E201), unneeded `unsafe`
+//! block lint (W202), and the tainted-boundary map. The Rust
+//! incremental `TaintCache` fingerprint reuse is not ported:
+//! the cached entry point recomputes, which is result-identical
+//! (the Rust cache tests assert cached == plain results).
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember,
+    FnBody,
+    Block,
+    Stmt,
+    IfCond,
+    Else,
+    Expr,
+    BinOp,
+    UnOp,
+    AssignOp,
+    InterpPart,
+    MarkupChild,
+    ImportSource,
+    SwitchExprBody,
+    CatchClause,
+    recordEntryValue,
+    mapEntryValue
+} from "../lexer/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    nativeImportLocals,
+    lastSegment,
+    containsSub,
+    tryCatchBody,
+    stmtSwitchDefault,
+    ifCondValueOf,
+    elseBlockOf,
+    elseStmtOf,
+    blockCast,
+    spannedCast,
+    markupChildExprOfH,
+    interpPartExprOfH,
+    binOpOfExpr,
+    unOpOfExpr
+} from "./helpers";
+
+export class Boundary {
+    let name: String;
+    let span: Span;
+    let directSeeds: Int;
+    let contained: Bool;
+
+    init(name: String, span: Span, directSeeds: Int, contained: Bool) {
+        this.name = name;
+        this.span = span;
+        this.directSeeds = directSeeds;
+        this.contained = contained;
+    }
+}
+
+export class FnEntry {
+    let span: Span;
+    let isUnsafe: Bool;
+    let kind: Int;
+    let body: FnBody?;
+    let block: Block?;
+
+    init(span: Span, isUnsafe: Bool, kind: Int, body: FnBody?, block: Block?) {
+        this.span = span;
+        this.isUnsafe = isUnsafe;
+        this.kind = kind;
+        this.body = body;
+        this.block = block;
+    }
+}
+
+export class BlockUse {
+    let span: Span;
+    let ffi: Int;
+    let raw: Int;
+    let unsafeCalls: Int;
+    let arith: Bool;
+    let unknown: Bool;
+    let calls: Set<String>;
+
+    init(span: Span, ffi: Int, raw: Int, unsafeCalls: Int, arith: Bool, unknown: Bool, calls: Set<String>) {
+        this.span = span;
+        this.ffi = ffi;
+        this.raw = raw;
+        this.unsafeCalls = unsafeCalls;
+        this.arith = arith;
+        this.unknown = unknown;
+        this.calls = calls;
+    }
+}
+
+export class UncoveredFfi {
+    let name: String;
+    let span: Span;
+
+    init(name: String, span: Span) {
+        this.name = name;
+        this.span = span;
+    }
+}
+
+export class FnUse {
+    let span: Span;
+    let fingerprint: Int;
+    let inUnsafeFn: Bool;
+    let ffi: Int;
+    let raw: Int;
+    let unsafeCalls: Int;
+    let arith: Bool;
+    let calls: Set<String>;
+    let uncoveredFfi: Array<UncoveredFfi>;
+    let blocks: Array<BlockUse>;
+
+    init(span: Span, fingerprint: Int, inUnsafeFn: Bool, ffi: Int, raw: Int, unsafeCalls: Int, arith: Bool, calls: Set<String>, uncoveredFfi: Array<UncoveredFfi>, blocks: Array<BlockUse>) {
+        this.span = span;
+        this.fingerprint = fingerprint;
+        this.inUnsafeFn = inUnsafeFn;
+        this.ffi = ffi;
+        this.raw = raw;
+        this.unsafeCalls = unsafeCalls;
+        this.arith = arith;
+        this.calls = calls;
+        this.uncoveredFfi = uncoveredFfi;
+        this.blocks = blocks;
+    }
+
+    fn directSeeds(): Int {
+        return this.ffi + this.raw;
+    }
+}
+
+fn fnUseBlank(span: Span, fingerprint: Int, inUnsafeFn: Bool): FnUse {
+    return new FnUse(span, fingerprint, inUnsafeFn, 0, 0, 0, false, new Set<String>(), [], []);
+}
+
+export class Facts {
+    let fns: Map<String, FnEntry>;
+    let nativeNames: Set<String>;
+    let unsafeFns: Set<String>;
+    let tailHit: Map<String, String>;
+    let tailAmbig: Set<String>;
+
+    init(fns: Map<String, FnEntry>, nativeNames: Set<String>, unsafeFns: Set<String>, tailHit: Map<String, String>, tailAmbig: Set<String>) {
+        this.fns = fns;
+        this.nativeNames = nativeNames;
+        this.unsafeFns = unsafeFns;
+        this.tailHit = tailHit;
+        this.tailAmbig = tailAmbig;
+    }
+}
+
+fn insertFn(facts: Facts, name: String, entry: FnEntry): Void {
+    if !facts.fns.has(name) {
+        let tail = lastSegment(name);
+        if facts.tailAmbig.has(tail) {} else if facts.tailHit.has(tail) {
+            facts.tailHit.delete(tail);
+            facts.tailAmbig.add(tail);
+        } else {
+            facts.tailHit.set(tail, name);
+        }
+    }
+    facts.fns.set(name, entry);
+}
+
+export class TaintCache {
+    let uses: Map<String, FnUse>;
+
+    init() {
+        this.uses = new Map<String, FnUse>();
+    }
+}
+
+fn resolveLoose(facts: Facts, name: String): String? {
+    if facts.fns.has(name) {
+        return name;
+    }
+    if !containsSub(name, ".") {
+        return null;
+    }
+    let tail = lastSegment(name);
+    return facts.tailHit.get(tail);
+}
+
+fn dottedOf(e: Expr): String? {
+    switch e {
+        case.Ident(n): return n;
+        case.This: return "this";
+        case.Super: return "super";
+        case.Member(base, field):
+        let b = dottedOf(base.node);
+        if b == null {
+            return null;
+        }
+        return (b as String) + "." + field;
+        default: return null;
+    }
+}
+
+fn isPointerBase(e: Expr): Bool {
+    switch e {
+        case.Ident(n): return n == "Pointer" || n == "Address";
+        case.Member(base, field): return isPointerBase(base.node);
+        default: return false;
+    }
+}
+
+fn isPointerCallee(e: Expr): Bool {
+    switch e {
+        case.Ident(n): return n == "Pointer" || n == "Address";
+        case.Member(base, field): return isPointerBase(base.node);
+        default: return false;
+    }
+}
+
+fn usesOf(uses: Map<String, FnUse>, owner: String): FnUse {
+    let u = uses.get(owner);
+    return u as FnUse;
+}
+
+fn recordCall(facts: Facts, uses: Map<String, FnUse>, owner: String, depth: Array<Int>, name: String, span: Span): Void {
+    let target = resolveLoose(facts, name);
+    let exact: String? = null;
+    if facts.fns.has(name) {
+        exact = name;
+    }
+    let isNative = (target != null && facts.nativeNames.has(target as String)) || facts.nativeNames.has(name);
+    let isUnsafeTarget = target != null && facts.unsafeFns.has(target as String);
+    let u = usesOf(uses, owner);
+    if isNative {
+        u.ffi = u.ffi + 1;
+    }
+    if isUnsafeTarget {
+        u.unsafeCalls = u.unsafeCalls + 1;
+    }
+    if target != null {
+        u.calls.add(target as String);
+    } else {
+        u.calls.add("~" + name);
+    }
+    if depth.length() > 0 {
+        let b = u.blocks[depth[depth.length() - 1]];
+        if isNative {
+            b.ffi = b.ffi + 1;
+        }
+        if isUnsafeTarget {
+            b.unsafeCalls = b.unsafeCalls + 1;
+        }
+        if exact != null {
+            b.calls.add(exact as String);
+        } else {
+            b.unknown = true;
+        }
+    }
+    if isNative && depth.length() == 0 && !u.inUnsafeFn {
+        u.uncoveredFfi.push(new UncoveredFfi(name, span));
+    }
+}
+
+fn recordRaw(uses: Map<String, FnUse>, owner: String, depth: Array<Int>): Void {
+    let u = usesOf(uses, owner);
+    u.raw = u.raw + 1;
+    if depth.length() > 0 {
+        let b = u.blocks[depth[depth.length() - 1]];
+        b.raw = b.raw + 1;
+    }
+}
+
+fn recordArith(uses: Map<String, FnUse>, owner: String, depth: Array<Int>): Void {
+    let u = usesOf(uses, owner);
+    u.arith = true;
+    if depth.length() > 0 {
+        let b = u.blocks[depth[depth.length() - 1]];
+        b.arith = true;
+    }
+}
+
+fn pushBlock(uses: Map<String, FnUse>, owner: String, span: Span): Int {
+    let u = usesOf(uses, owner);
+    u.blocks.push(new BlockUse(span, 0, 0, 0, false, false, new Set<String>()));
+    return u.blocks.length() - 1;
+}
+
+fn walkTaintBlock(facts: Facts, uses: Map<String, FnUse>, owner: String, block: Block, depth: Array<Int>): Void {
+    let i = 0;
+    while i < block.stmts.length() {
+        walkTaintStmt(facts, uses, owner, block.stmts[i], depth);
+        i = i + 1;
+    }
+}
+
+fn walkTaintBody(facts: Facts, uses: Map<String, FnUse>, owner: String, body: FnBody, depth: Array<Int>): Void {
+    switch body {
+        case.Block(b):
+        walkTaintBlock(facts, uses, owner, b, depth);
+        pass;
+        case.Expr(e):
+        walkTaintExpr(facts, uses, owner, e, depth);
+        pass;
+    }
+}
+
+fn walkTaintStmt(facts: Facts, uses: Map<String, FnUse>, owner: String, stmt: Spanned<Stmt>, depth: Array<Int>): Void {
+    walkTaintStmtInner(facts, uses, owner, stmt, stmt.node, stmt.span, depth);
+}
+
+fn walkTaintStmtInner(facts: Facts, uses: Map<String, FnUse>, owner: String, stmt: Spanned<Stmt>, node: Stmt, stmtSpan: Span, depth: Array<Int>): Void {
+    let _sw1 = switch node {
+        case.Var(mutable1, static1, name, ty, value): {
+            walkTaintExpr(facts, uses, owner, value, depth);
+            0
+        }
+        case.DestructureTuple(names, ty, value): {
+            walkTaintExpr(facts, uses, owner, value, depth);
+            0
+        }
+        case.DestructureRecord(fields, rest, value): {
+            walkTaintExpr(facts, uses, owner, value, depth);
+            0
+        }
+        case.DestructureArray(names, rest, value): {
+            walkTaintExpr(facts, uses, owner, value, depth);
+            0
+        }
+        case.Assign(target, op, value): {
+            walkTaintExpr(facts, uses, owner, target, depth);
+            walkTaintExpr(facts, uses, owner, value, depth);
+            if op != AssignOp.Eq {
+                recordArith(uses, owner, depth);
+            }
+            0
+        }
+        case.Expr(e): {
+            walkTaintExpr(facts, uses, owner, e, depth);
+            0
+        }
+        case.If(cond, thenBlock, otherwise): {
+            walkTaintExpr(facts, uses, owner, ifCondValueOf(cond), depth);
+            walkTaintBlock(facts, uses, owner, thenBlock, depth);
+            if otherwise != null {
+                let el = otherwise as Else;
+                let eb = elseBlockOf(el);
+                if eb != null {
+                    walkTaintBlock(facts, uses, owner, eb as Block, depth);
+                } else {
+                    let es = elseStmtOf(el);
+                    if es != null {
+                        walkTaintStmt(facts, uses, owner, es as Spanned<Stmt>, depth);
+                    }
+                }
+            }
+            0
+        }
+        case.For(binding, iter, body): {
+            walkTaintExpr(facts, uses, owner, iter, depth);
+            walkTaintBlock(facts, uses, owner, body, depth);
+            0
+        }
+        case.While(cond, body): {
+            walkTaintExpr(facts, uses, owner, cond, depth);
+            walkTaintBlock(facts, uses, owner, body, depth);
+            0
+        }
+        case.DoWhile(body, cond): {
+            walkTaintExpr(facts, uses, owner, cond, depth);
+            walkTaintBlock(facts, uses, owner, body, depth);
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            walkTaintExpr(facts, uses, owner, scrutinee, depth);
+            let ci = 0;
+            while ci < cases.length() {
+                let c = cases[ci];
+                let g: Spanned<Expr>? = c.guardExpr;
+                if g != null {
+                    walkTaintExpr(facts, uses, owner, g as Spanned<Expr>, depth);
+                }
+                let si = 0;
+                while si < c.body.length() {
+                    walkTaintStmt(facts, uses, owner, c.body[si], depth);
+                    si = si + 1;
+                }
+                ci = ci + 1;
+            }
+            if defaultBody != null {
+                let defs = stmtSwitchDefault(node) as Array<Spanned<Stmt>>;
+                let di = 0;
+                while di < defs.length() {
+                    walkTaintStmt(facts, uses, owner, defs[di], depth);
+                    di = di + 1;
+                }
+            }
+            0
+        }
+        case.Return(retExpr): {
+            if retExpr != null {
+                walkTaintExpr(facts, uses, owner, spannedCast(retExpr) as Spanned<Expr>, depth);
+            }
+            0
+        }
+        case.Assert(e): {
+            walkTaintExpr(facts, uses, owner, e, depth);
+            0
+        }
+        case.Defer(b): {
+            walkTaintBlock(facts, uses, owner, b, depth);
+            0
+        }
+        case.Guard(name, value, otherwise): {
+            walkTaintExpr(facts, uses, owner, value, depth);
+            walkTaintBlock(facts, uses, owner, otherwise, depth);
+            0
+        }
+        case.Try(body, catchClause, finallyBlock): {
+            walkTaintBlock(facts, uses, owner, body, depth);
+            if catchClause != null {
+                walkTaintBlock(facts, uses, owner, tryCatchBody(catchClause) as Block, depth);
+            }
+            if finallyBlock != null {
+                walkTaintBlock(facts, uses, owner, blockCast(finallyBlock) as Block, depth);
+            }
+            0
+        }
+        case.Throw(thrown): {
+            if thrown != null {
+                walkTaintExpr(facts, uses, owner, spannedCast(thrown) as Spanned<Expr>, depth);
+            }
+            0
+        }
+        case.ArenaBlock(arena, body): {
+            walkTaintExpr(facts, uses, owner, arena, depth);
+            walkTaintBlock(facts, uses, owner, body, depth);
+            0
+        }
+        case.UnsafeBlock(b): {
+            let idx = pushBlock(uses, owner, stmtSpan);
+            depth.push(idx);
+            walkTaintBlock(facts, uses, owner, b, depth);
+            depth.pop();
+            0
+        }
+        case.Slot(name, body): {
+            walkTaintBlock(facts, uses, owner, body, depth);
+            0
+        }
+        case.Spread(value): {
+            walkTaintExpr(facts, uses, owner, value, depth);
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}
+
+fn walkTaintExpr(facts: Facts, uses: Map<String, FnUse>, owner: String, expr: Spanned<Expr>, depth: Array<Int>): Void {
+    walkTaintExprInner(facts, uses, owner, expr, expr.node, depth);
+}
+
+fn walkTaintSwitchBody(facts: Facts, uses: Map<String, FnUse>, owner: String, body: SwitchExprBody, depth: Array<Int>): Void {
+    switch body {
+        case.Expr(e):
+        walkTaintExpr(facts, uses, owner, e, depth);
+        pass;
+        case.Block(b):
+        walkTaintBlock(facts, uses, owner, b, depth);
+        pass;
+    }
+}
+
+fn walkTaintClosureBody(facts: Facts, uses: Map<String, FnUse>, owner: String, body: FnBody, depth: Array<Int>): Void {
+    switch body {
+        case.Block(b):
+        walkTaintBlock(facts, uses, owner, b, depth);
+        pass;
+        case.Expr(e):
+        walkTaintExpr(facts, uses, owner, e, depth);
+        pass;
+    }
+}
+
+fn walkTaintExprInner(facts: Facts, uses: Map<String, FnUse>, owner: String, expr: Spanned<Expr>, node: Expr, depth: Array<Int>): Void {
+    let _sw1 = switch node {
+        case.Markup(m): {
+            if m.callee != null {
+                walkTaintExpr(facts, uses, owner, m.callee as Spanned<Expr>, depth);
+            }
+            let ai = 0;
+            while ai < m.attrs.length() {
+                let v: Spanned<Expr>? = m.attrs[ai].value;
+                if v != null {
+                    walkTaintExpr(facts, uses, owner, v as Spanned<Expr>, depth);
+                }
+                ai = ai + 1;
+            }
+            let ci = 0;
+            while ci < m.children.length() {
+                let childExprT = markupChildExprOfH(m.children[ci]);
+                if childExprT != null {
+                    walkTaintExpr(facts, uses, owner, childExprT as Spanned<Expr>, depth);
+                }
+                ci = ci + 1;
+            }
+            0
+        }
+        case.Ident(n): {
+            if n == "Pointer" || n == "Address" {
+                recordRaw(uses, owner, depth);
+            }
+            0
+        }
+        case.Member(base, field): {
+            if isPointerBase(base.node) {
+                recordRaw(uses, owner, depth);
+                walkTaintExpr(facts, uses, owner, base, depth);
+            } else {
+                walkTaintExpr(facts, uses, owner, base, depth);
+            }
+            0
+        }
+        case.Call(callee, typeArgs, args, trailing): {
+            if isPointerCallee(callee.node) {
+                recordRaw(uses, owner, depth);
+            }
+            let dotted = dottedOf(callee.node);
+            if dotted != null {
+                recordCall(facts, uses, owner, depth, dotted as String, expr.span);
+            }
+            walkTaintExpr(facts, uses, owner, callee, depth);
+            let ai2 = 0;
+            while ai2 < args.length() {
+                walkTaintExpr(facts, uses, owner, args[ai2].value, depth);
+                ai2 = ai2 + 1;
+            }
+            if trailing != null {
+                walkTaintBlock(facts, uses, owner, trailing as Block, depth);
+            }
+            0
+        }
+        case.New(target, typeArgs, args): {
+            let ai3 = 0;
+            while ai3 < args.length() {
+                walkTaintExpr(facts, uses, owner, args[ai3].value, depth);
+                ai3 = ai3 + 1;
+            }
+            0
+        }
+        case.OptCall(base, field, args): {
+            walkTaintExpr(facts, uses, owner, base, depth);
+            let ai4 = 0;
+            while ai4 < args.length() {
+                walkTaintExpr(facts, uses, owner, args[ai4].value, depth);
+                ai4 = ai4 + 1;
+            }
+            0
+        }
+        case.Unary(op, rhs): {
+            if unOpOfExpr(node) == UnOp.AddrOf || unOpOfExpr(node) == UnOp.Deref {
+                recordRaw(uses, owner, depth);
+            }
+            walkTaintExpr(facts, uses, owner, rhs, depth);
+            0
+        }
+        case.Postfix(op, inner): {
+            recordArith(uses, owner, depth);
+            walkTaintExpr(facts, uses, owner, inner, depth);
+            0
+        }
+        case.Binary(op, lhs, rhs): {
+            if binOpOfExpr(node) == BinOp.Add || binOpOfExpr(node) == BinOp.Sub {
+                recordArith(uses, owner, depth);
+            }
+            walkTaintExpr(facts, uses, owner, lhs, depth);
+            walkTaintExpr(facts, uses, owner, rhs, depth);
+            0
+        }
+        case.Interp(parts): {
+            let pi = 0;
+            while pi < parts.length() {
+                let pexprT = interpPartExprOfH(parts[pi]);
+                if pexprT != null {
+                    walkTaintExpr(facts, uses, owner, pexprT as Spanned<Expr>, depth);
+                }
+                pi = pi + 1;
+            }
+            0
+        }
+        case.Array(elems): {
+            let ei = 0;
+            while ei < elems.length() {
+                walkTaintExpr(facts, uses, owner, elems[ei].expr, depth);
+                ei = ei + 1;
+            }
+            0
+        }
+        case.Record(entries): {
+            let ri = 0;
+            while ri < entries.length() {
+                walkTaintExpr(facts, uses, owner, recordEntryValue(entries[ri]), depth);
+                ri = ri + 1;
+            }
+            0
+        }
+        case.MapLiteral(entries): {
+            let mi = 0;
+            while mi < entries.length() {
+                walkTaintExpr(facts, uses, owner, mapEntryValue(entries[mi]), depth);
+                mi = mi + 1;
+            }
+            0
+        }
+        case.Ternary(cond, thenE, otherwise): {
+            walkTaintExpr(facts, uses, owner, cond, depth);
+            walkTaintExpr(facts, uses, owner, thenE, depth);
+            walkTaintExpr(facts, uses, owner, otherwise, depth);
+            0
+        }
+        case.Coalesce(lhs, rhs): {
+            walkTaintExpr(facts, uses, owner, lhs, depth);
+            walkTaintExpr(facts, uses, owner, rhs, depth);
+            0
+        }
+        case.OptChain(base, field): {
+            walkTaintExpr(facts, uses, owner, base, depth);
+            0
+        }
+        case.Range(lo, hi, inclusive): {
+            walkTaintExpr(facts, uses, owner, lo, depth);
+            walkTaintExpr(facts, uses, owner, hi, depth);
+            0
+        }
+        case.Index(base, index): {
+            walkTaintExpr(facts, uses, owner, base, depth);
+            walkTaintExpr(facts, uses, owner, index, depth);
+            0
+        }
+        case.Cast(inner, ty): {
+            walkTaintExpr(facts, uses, owner, inner, depth);
+            0
+        }
+        case.Is(base, target): {
+            walkTaintExpr(facts, uses, owner, base, depth);
+            0
+        }
+        case.Macro(name, args, bracket): {
+            let mi2 = 0;
+            while mi2 < args.length() {
+                walkTaintExpr(facts, uses, owner, args[mi2], depth);
+                mi2 = mi2 + 1;
+            }
+            0
+        }
+        case.Closure(decay, isAsync, params, ret, throwsFlag, body): {
+            walkTaintClosureBody(facts, uses, owner, body, depth);
+            0
+        }
+        case.UnsafeBlock(b): {
+            let idx2 = pushBlock(uses, owner, expr.span);
+            depth.push(idx2);
+            walkTaintBlock(facts, uses, owner, b, depth);
+            depth.pop();
+            0
+        }
+        case.Await(inner): {
+            walkTaintExpr(facts, uses, owner, inner, depth);
+            0
+        }
+        case.Propagate(inner): {
+            walkTaintExpr(facts, uses, owner, inner, depth);
+            0
+        }
+        case.Tuple(elems): {
+            let ti = 0;
+            while ti < elems.length() {
+                walkTaintExpr(facts, uses, owner, elems[ti], depth);
+                ti = ti + 1;
+            }
+            0
+        }
+        case.TupleGet(base, idx): {
+            walkTaintExpr(facts, uses, owner, base, depth);
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            walkTaintExpr(facts, uses, owner, scrutinee, depth);
+            let ci2 = 0;
+            while ci2 < cases.length() {
+                let c = cases[ci2];
+                let g: Spanned<Expr>? = c.guardExpr;
+                if g != null {
+                    walkTaintExpr(facts, uses, owner, g as Spanned<Expr>, depth);
+                }
+                walkTaintSwitchBody(facts, uses, owner, c.body, depth);
+                ci2 = ci2 + 1;
+            }
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}
+
+fn collectFacts(module: Module): Facts {
+    let facts = new Facts(new Map<String, FnEntry>(), new Set<String>(), new Set<String>(), new Map<String, String>(), new Set<String>());
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        if !collectDeclFacts(facts, decl) {
+            return facts;
+        }
+        di = di + 1;
+    }
+    return facts;
+}
+
+fn collectDeclFacts(facts: Facts, decl: Spanned<Decl>): Bool {
+    return collectDeclFactsInner(facts, decl, decl.node);
+}
+
+fn collectDeclFactsInner(facts: Facts, decl: Spanned<Decl>, node: Decl): Bool {
+    switch node {
+        case.Fn(f):
+        if f.isUnsafe {
+            facts.unsafeFns.add(f.name);
+        }
+        insertFn(facts, f.name, new FnEntry(decl.span, f.isUnsafe, 0, f.body, null));
+        return true;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        collectMembers(facts, name, members);
+        return true;
+        case.Extension(access, target, members, docs):
+        let owner = "";
+        if target.path.length() > 0 {
+            owner = target.path[target.path.length() - 1];
+        }
+        collectMembersExt(facts, owner, members);
+        return true;
+        case.Import(d):
+        switch d.source {
+            case.Native(lib):
+            let locals = nativeImportLocals(d.clause);
+            let li = 0;
+            while li < locals.length() {
+                facts.nativeNames.add(locals[li]);
+                li = li + 1;
+            }
+            pass;
+            default: pass;
+        }
+        pass;
+        return true;
+        case.ExportFrom(d2):
+        switch d2.source {
+            case.Native(lib2):
+            switch d2.clause {
+                case.Native(sigs):
+                let si = 0;
+                while si < sigs.length() {
+                    let sig = sigs[si];
+                    let a: String? = sig.alias;
+                    if a != null {
+                        facts.nativeNames.add(a as String);
+                    } else {
+                        facts.nativeNames.add(sig.name);
+                    }
+                    si = si + 1;
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+        pass;
+        return true;
+        default: return true;
+    }
+}
+
+fn collectMembers(facts: Facts, owner: String, members: Array<Spanned<ClassMember>>): Void {
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Method(f):
+            let full = owner + "." + f.name;
+            if f.isUnsafe {
+                facts.unsafeFns.add(full);
+            }
+            insertFn(facts, full, new FnEntry(m.span, f.isUnsafe, 0, f.body, null));
+            pass;
+            case.Init(params, body):
+            insertFn(facts, owner + ".init", new FnEntry(m.span, false, 1, null, body));
+            pass;
+            case.Deinit(body):
+            insertFn(facts, owner + ".deinit", new FnEntry(m.span, false, 1, null, body));
+            pass;
+            case.OnReload(params, body):
+            insertFn(facts, owner + ".onReload", new FnEntry(m.span, false, 1, null, body));
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+}
+
+fn collectMembersExt(facts: Facts, owner: String, members: Array<Spanned<ClassMember>>): Void {
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Method(f):
+            let full = owner + "." + f.name;
+            if f.isUnsafe {
+                facts.unsafeFns.add(full);
+            }
+            insertFn(facts, full, new FnEntry(m.span, f.isUnsafe, 0, f.body, null));
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+}
+
+fn walkAllTaint(facts: Facts, uses: Map<String, FnUse>, module: Module): Void {
+    let names = facts.fns.sortedKeys();
+    let ni = 0;
+    while ni < names.length() {
+        let name = names[ni];
+        let entry = facts.fns.get(name) as FnEntry;
+        uses.set(name, fnUseBlank(entry.span, 0, entry.isUnsafe));
+        ni = ni + 1;
+    }
+    let ni2 = 0;
+    while ni2 < names.length() {
+        let name2 = names[ni2];
+        let entry2 = facts.fns.get(name2) as FnEntry;
+        let depth: Array<Int> = [];
+        if entry2.kind == 0 {
+            walkTaintBody(facts, uses, name2, entry2.body as FnBody, depth);
+        } else {
+            walkTaintBlock(facts, uses, name2, entry2.block as Block, depth);
+        }
+        ni2 = ni2 + 1;
+    }
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        switch decl.node {
+            case.Const(access, name, ty, value, docs):
+            uses.set("<const>", fnUseBlank(decl.span, 0, false));
+            let depth2: Array<Int> = [];
+            walkTaintExpr(facts, uses, "<const>", value, depth2);
+            pass;
+            case.Stmt(s):
+            uses.set("<top-level>", fnUseBlank(decl.span, 0, false));
+            let depth3: Array<Int> = [];
+            walkTaintStmt(facts, uses, "<top-level>", s, depth3);
+            pass;
+            default: pass;
+        }
+        di = di + 1;
+    }
+}
+
+fn taintedSetOf(facts: Facts, uses: Map<String, FnUse>): Map<String, Bool> {
+    let tainted = new Map<String, Bool>();
+    let names = facts.fns.sortedKeys();
+    let ni = 0;
+    while ni < names.length() {
+        let u = uses.get(names[ni]) as FnUse;
+        tainted.set(names[ni], u.directSeeds() > 0);
+        ni = ni + 1;
+    }
+    let callers = new Map<String, Array<String>>();
+    let ni2 = 0;
+    while ni2 < names.length() {
+        let name = names[ni2];
+        let u2 = uses.get(name) as FnUse;
+        let callees = u2.calls.values();
+        let ci = 0;
+        while ci < callees.length() {
+            let callee = callees[ci];
+            let parents = callers.get(callee);
+            if parents == null {
+                callers.set(callee, [name]);
+            } else {
+                (parents as Array<String>).push(name);
+            }
+            ci = ci + 1;
+        }
+        ni2 = ni2 + 1;
+    }
+    let queue: Array<String> = [];
+    let qi = 0;
+    while qi < names.length() {
+        if tainted.get(names[qi]) == true {
+            queue.push(names[qi]);
+        }
+        qi = qi + 1;
+    }
+    let head = 0;
+    while head < queue.length() {
+        let cur = queue[head];
+        head = head + 1;
+        let parents2 = callers.get(cur);
+        if parents2 == null {
+            continue;
+        }
+        let pi = 0;
+        while pi < (parents2 as Array<String>).length() {
+            let parent = (parents2 as Array<String>)[pi];
+            let slot = tainted.get(parent);
+            if slot != null && slot == false {
+                tainted.set(parent, true);
+                queue.push(parent);
+            }
+            pi = pi + 1;
+        }
+    }
+    return tainted;
+}
+
+fn blockLintable(facts: Facts, block: BlockUse, tainted: Map<String, Bool>): Bool {
+    if block.ffi > 0 || block.raw > 0 || block.unsafeCalls > 0 || block.arith || block.unknown {
+        return false;
+    }
+    let calls = block.calls.values();
+    let i = 0;
+    while i < calls.length() {
+        let c = calls[i];
+        if !facts.fns.has(c) {
+            return false;
+        }
+        let t = tainted.get(c);
+        if t == null || t == true {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lintBlocks(facts: Facts, uses: Map<String, FnUse>, owner: String, tainted: Map<String, Bool>, diags: Array<Diagnostic>): Void {
+    let u = uses.get(owner);
+    if u == null {
+        return;
+    }
+    let uu = u as FnUse;
+    let bi = 0;
+    while bi < uu.blocks.length() {
+        let b = uu.blocks[bi];
+        if b.span.start == 0 && b.span.end == 0 {
+            bi = bi + 1;
+            continue;
+        }
+        if blockLintable(facts, b, tainted) {
+            diags.push(new Diagnostic(Code.W202, "unneeded `unsafe` block").withSpan(b.span).withHint("remove the `unsafe` block or move a foreign call into it"));
+        }
+        bi = bi + 1;
+    }
+}
+
+fn sortDiagsByCodeMsg(diags: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < diags.length() {
+        let j = i + 1;
+        while j < diags.length() {
+            let cmp = diagCompare(diags[j], diags[i]);
+            if cmp < 0 {
+                let tmp = diags[i];
+                diags[i] = diags[j];
+                diags[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn diagCompare(a: Diagnostic, b: Diagnostic): Int {
+    let ca = a.code.asStr();
+    let cb = b.code.asStr();
+    if ca != cb {
+        if ca < cb {
+            return -1;
+        }
+        return 1;
+    }
+    if a.message == b.message {
+        return 0;
+    }
+    if a.message < b.message {
+        return -1;
+    }
+    return 1;
+}
+
+fn checkTaintInner(module: Module): Array<Diagnostic> {
+    let facts = collectFacts(module);
+    let uses = new Map<String, FnUse>();
+    walkAllTaint(facts, uses, module);
+    let tainted = taintedSetOf(facts, uses);
+    let diags: Array<Diagnostic> = [];
+    let owners = facts.fns.sortedKeys();
+    if uses.has("<const>") {
+        owners.push("<const>");
+    }
+    if uses.has("<top-level>") {
+        owners.push("<top-level>");
+    }
+    let oi = 0;
+    while oi < owners.length() {
+        let owner = owners[oi];
+        let u = uses.get(owner);
+        if u != null {
+            let uu = u as FnUse;
+            let fi = 0;
+            while fi < uu.uncoveredFfi.length() {
+                let uf = uu.uncoveredFfi[fi];
+                diags.push(new Diagnostic(Code.E201, "foreign call to `" + uf.name + "` needs `unsafe`").withSpan(uf.span).withHint("wrap the call in `unsafe \{ ... }`"));
+                fi = fi + 1;
+            }
+            lintBlocks(facts, uses, owner, tainted, diags);
+        }
+        oi = oi + 1;
+    }
+    sortDiagsByCodeMsg(diags);
+    return diags;
+}
+
+fn checkTaintModule(module: Module): Array<Diagnostic> {
+    return checkTaintInner(module);
+}
+
+fn checkTaintModuleCached(module: Module, cache: TaintCache, changed: Array<String>?): Array<Diagnostic> {
+    return checkTaintInner(module);
+}
+
+fn boundaryMap(module: Module): Array<Boundary> {
+    let facts = collectFacts(module);
+    let uses = new Map<String, FnUse>();
+    walkAllTaint(facts, uses, module);
+    let tainted = taintedSetOf(facts, uses);
+    let out: Array<Boundary> = [];
+    let names = facts.fns.sortedKeys();
+    let ni = 0;
+    while ni < names.length() {
+        let name = names[ni];
+        if tainted.get(name) == true {
+            let u = uses.get(name) as FnUse;
+            out.push(new Boundary(name, u.span, u.directSeeds(), u.uncoveredFfi.length() == 0));
+        }
+        ni = ni + 1;
+    }
+    return out;
+}

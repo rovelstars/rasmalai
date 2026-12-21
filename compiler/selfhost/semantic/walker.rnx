@@ -1,0 +1,4389 @@
+//! Scope and type walker, ported from
+//! `compiler/frontend/src/semantic/walker.rs`: name resolution,
+//! `infer`, return/assignment checks, enum-hint threading,
+//! builtin/catalog/hardware static checks, removed-type rules,
+//! RootASM and target-feature attribute checks, and markup
+//! checking. The Rust thread-local walk-depth budget is a field
+//! on the checker here, guarded by wrappers around `walkExpr`
+//! and `infer` with identical accounting.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Attr,
+    Decl,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    Stmt,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    ArrayElem,
+    Expr,
+    BinOp,
+    AssignOp,
+    UnOp,
+    Type,
+    FnType,
+    ImportSource,
+    ImportClause,
+    Visibility,
+    InterpPart,
+    MarkupChild,
+    MarkupExpr,
+    CallArg,
+    RecordEntry,
+    MapEntry,
+    CatchClause,
+    recordEntryValue,
+    mapEntryValue
+} from "../lexer/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    shortName,
+    tyName,
+    canonTy,
+    startsUppercase,
+    lastSegment,
+    firstSegment,
+    containsSub,
+    startsWithStr,
+    endsWithStr,
+    indexOfSub,
+    lastIndexOfChar,
+    splitChar,
+    trimStr,
+    trimEndChar,
+    joinParts,
+    isAsciiDigitStr,
+    preludeProvides,
+    asmArities,
+    cpuFeatures,
+    cpuFeatureKnown,
+    trimEndMatches,
+    tryCatchBody,
+    stmtSwitchDefault,
+    tryCatchName,
+    ifCondValueOf,
+    elseBlockOf,
+    elseStmtOf,
+    blockCast,
+    spannedCast,
+    ifCondLetNameOf,
+    binOpOfExpr,
+    unOpOfExpr,
+    assignOpOfStmt
+} from "./helpers";
+import {
+    regexErrorOf
+} from "./regexcheck";
+
+export class VarInfo {
+    let ty: String?;
+    let elem: String?;
+    let mutable: Bool;
+
+    init(ty: String?, elem: String?, mutable: Bool) {
+        this.ty = ty;
+        this.elem = elem;
+        this.mutable = mutable;
+    }
+}
+
+export class ParamInfo {
+    let name: String;
+    let ty: String?;
+
+    init(name: String, ty: String?) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+export class ArityInfo {
+    let mandatory: Int;
+    let total: Int;
+
+    init(mandatory: Int, total: Int) {
+        this.mandatory = mandatory;
+        this.total = total;
+    }
+}
+
+export class ScopeTables {
+    let globals: Set<String>;
+    let consts: Set<String>;
+    let letNames: Set<String>;
+    let classes: Set<String>;
+    let structs: Set<String>;
+    let methods: Map<String, Map<String, ArityInfo>>;
+    let statics: Map<String, Set<String>>;
+    let fields: Map<String, Set<String>>;
+    let fieldTypes: Map<String, Map<String, String>>;
+    let knownTypes: Set<String>;
+    let fnRets: Map<String, String? >;
+    let runtimeAny: Set<String>;
+    let fnArity: Map<String, ArityInfo>;
+    let ctors: Map<String, ArityInfo>;
+    let fnParams: Map<String, Array<ParamInfo>>;
+    let methodParams: Map<String, Map<String, Array<ParamInfo>>>;
+    let ctorParams: Map<String, Array<ParamInfo>>;
+    let extParams: Map<String, Map<String, Array<ParamInfo>>>;
+    let extensions: Map<String, Map<String, ArityInfo>>;
+    let conforms: Map<String, Array<String>>;
+    let variants: Map<String, String>;
+    let unionMembers: Map<String, Array<String>>;
+    let asyncFns: Set<String>;
+    let asyncMethods: Map<String, Set<String>>;
+    let deprecatedFns: Map<String, String>;
+    let deprecatedTypes: Map<String, String>;
+    let deprecatedMethods: Map<String, String>;
+    let deprecatedFields: Map<String, String>;
+    let mustUseFns: Set<String>;
+    let mustUseMethods: Set<String>;
+    let frameArenaLocals: Set<String>;
+
+    init(globals: Set<String>, consts: Set<String>, letNames: Set<String>, classes: Set<String>, structs: Set<String>, methods: Map<String, Map<String, ArityInfo>>, statics: Map<String, Set<String>>, fields: Map<String, Set<String>>, fieldTypes: Map<String, Map<String, String>>, knownTypes: Set<String>, fnRets: Map<String, String? >, runtimeAny: Set<String>, fnArity: Map<String, ArityInfo>, ctors: Map<String, ArityInfo>, fnParams: Map<String, Array<ParamInfo>>, methodParams: Map<String, Map<String, Array<ParamInfo>>>, ctorParams: Map<String, Array<ParamInfo>>, extParams: Map<String, Map<String, Array<ParamInfo>>>, extensions: Map<String, Map<String, ArityInfo>>, conforms: Map<String, Array<String>>, variants: Map<String, String>, unionMembers: Map<String, Array<String>>, asyncFns: Set<String>, asyncMethods: Map<String, Set<String>>, deprecatedFns: Map<String, String>, deprecatedTypes: Map<String, String>, deprecatedMethods: Map<String, String>, deprecatedFields: Map<String, String>, mustUseFns: Set<String>, mustUseMethods: Set<String>, frameArenaLocals: Set<String>) {
+        this.globals = globals;
+        this.consts = consts;
+        this.letNames = letNames;
+        this.classes = classes;
+        this.structs = structs;
+        this.methods = methods;
+        this.statics = statics;
+        this.fields = fields;
+        this.fieldTypes = fieldTypes;
+        this.knownTypes = knownTypes;
+        this.fnRets = fnRets;
+        this.runtimeAny = runtimeAny;
+        this.fnArity = fnArity;
+        this.ctors = ctors;
+        this.fnParams = fnParams;
+        this.methodParams = methodParams;
+        this.ctorParams = ctorParams;
+        this.extParams = extParams;
+        this.extensions = extensions;
+        this.conforms = conforms;
+        this.variants = variants;
+        this.unionMembers = unionMembers;
+        this.asyncFns = asyncFns;
+        this.asyncMethods = asyncMethods;
+        this.deprecatedFns = deprecatedFns;
+        this.deprecatedTypes = deprecatedTypes;
+        this.deprecatedMethods = deprecatedMethods;
+        this.deprecatedFields = deprecatedFields;
+        this.mustUseFns = mustUseFns;
+        this.mustUseMethods = mustUseMethods;
+        this.frameArenaLocals = frameArenaLocals;
+    }
+
+    static fn empty(): ScopeTables {
+        return new ScopeTables(new Set<String>(), new Set<String>(), new Set<String>(), new Set<String>(), new Set<String>(), new Map<String, Map<String, ArityInfo>>(), new Map<String, Set<String>>(), new Map<String, Set<String>>(), new Map<String, Map<String, String>>(), new Set<String>(), new Map<String, String? >(), new Set<String>(), new Map<String, ArityInfo>(), new Map<String, ArityInfo>(), new Map<String, Array<ParamInfo>>(), new Map<String, Map<String, Array<ParamInfo>>>(), new Map<String, Array<ParamInfo>>(), new Map<String, Map<String, Array<ParamInfo>>>(), new Map<String, Map<String, ArityInfo>>(), new Map<String, Array<String>>(), new Map<String, String>(), new Map<String, Array<String>>(), new Set<String>(), new Map<String, Set<String>>(), new Map<String, String>(), new Map<String, String>(), new Map<String, String>(), new Map<String, String>(), new Set<String>(), new Set<String>(), new Set<String>());
+    }
+}
+
+fn scopeBuiltins(): Array<String> {
+    return["assert", "typeOf", "Pointer", "Address", "CPU", "__testCheck"];
+}
+
+fn scopeBuiltin(name: String): Bool {
+    let xs = scopeBuiltins();
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    if name == "IO" || name == "Thread" || name == "ThreadPool" {
+        return preludeProvides(name);
+    }
+    return false;
+}
+
+fn canonicalUnsigned(name: String): String {
+    let s = shortName(name);
+    if s == "UInt64" {
+        return "UInt";
+    }
+    if s == "Byte" {
+        return "UInt8";
+    }
+    return s;
+}
+
+fn unsignedWidth(name: String): Int? {
+    let s = shortName(name);
+    if s == "Byte" || s == "UInt8" {
+        return 8;
+    }
+    if s == "UInt16" {
+        return 16;
+    }
+    if s == "UInt32" {
+        return 32;
+    }
+    if s == "UInt" || s == "UInt64" {
+        return 64;
+    }
+    return null;
+}
+
+fn shortTyName(t: Type): String? {
+    let n = tyName(t);
+    if n == null {
+        return null;
+    }
+    let s = n as String;
+    let sh = shortName(s);
+    if sh.length() == s.length() {
+        return s;
+    }
+    return sh;
+}
+
+fn dottedIdentPath(e: Expr): String? {
+    let parts: Array<String> = [];
+    let cur: Expr = e;
+    while true {
+        switch cur {
+            case.Ident(n):
+            parts.push(n);
+            return joinPartsReversed(parts);
+            case.Member(base, field):
+            parts.push(field);
+            cur = base.node;
+            pass;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+fn joinPartsReversed(parts: Array<String>): String {
+    let rev: Array<String> = [];
+    let i = parts.length() - 1;
+    while i >= 0 {
+        rev.push(parts[i]);
+        i = i - 1;
+    }
+    return joinParts(rev, ".");
+}
+
+fn intLiteralValue(e: Expr): Int? {
+    let cur: Expr = e;
+    let neg = false;
+    while true {
+        switch cur {
+            case.Int(v):
+            if neg {
+                return -v;
+            }
+            return v;
+            case.UInt(v):
+            if neg {
+                return -v;
+            }
+            return v;
+            case.Unary(op, rhs):
+            if unOpOfExpr(cur) == UnOp.Neg {
+                neg = !neg;
+                cur = rhs.node;
+                pass;
+            } else {
+                return null;
+            }
+            pass;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+fn interpPartTextW(part: InterpPart): String? {
+    switch part {
+        case.Text(txt): return txt;
+        default: return null;
+    }
+}
+
+fn strLiteralValue(e: Expr): String? {
+    switch e {
+        case.Interp(parts):
+        let text = "";
+        let i = 0;
+        while i < parts.length() {
+            let txt = interpPartTextW(parts[i]);
+            if txt == null {
+                return null;
+            }
+            text = text + (txt as String);
+            i = i + 1;
+        }
+        return text;
+        default: return null;
+    }
+}
+
+fn identNameOf(e: Expr): String? {
+    switch e {
+        case.Ident(n): return n;
+        default: return null;
+    }
+}
+
+fn interpPartExprOfW(part: InterpPart): Spanned<Expr>? {
+    switch part {
+        case.Expr(ex): return ex;
+        default: return null;
+    }
+}
+
+fn markupChildIsText(child: MarkupChild): Bool {
+    switch child {
+        case.Text(txt, sp): return true;
+        default: return false;
+    }
+}
+
+fn markupChildIsElement(child: MarkupChild): Bool {
+    switch child {
+        case.Element(x): return true;
+        default: return false;
+    }
+}
+
+fn markupChildExprOf(child: MarkupChild): Spanned<Expr>? {
+    switch child {
+        case.Expr(x): return x;
+        case.Element(x): return x;
+        default: return null;
+    }
+}
+
+fn markupChildSpanOf(child: MarkupChild): Span {
+    switch child {
+        case.Text(txt, sp): return sp;
+        case.Expr(x): return x.span;
+        case.Element(x): return x.span;
+    }
+}
+
+fn isRangeExpr(e: Expr): Bool {
+    switch e {
+        case.Range(lo, hi, inclusive): return true;
+        default: return false;
+    }
+}
+
+fn newTargetOf(e: Expr): String? {
+    switch e {
+        case.New(target, typeArgs, args): return target;
+        default: return null;
+    }
+}
+
+fn isMemberExpr(e: Expr): Bool {
+    switch e {
+        case.Member(base, field): return true;
+        default: return false;
+    }
+}
+
+fn callCalleeOf(e: Expr): Expr? {
+    switch e {
+        case.Call(callee, typeArgs, args, trailing): return callee.node;
+        default: return null;
+    }
+}
+
+fn isTargetTypeOf(e: Expr): Type? {
+    switch e {
+        case.Is(base, target): return target;
+        default: return null;
+    }
+}
+
+fn switchDefaultBodyOf(e: Expr): SwitchExprBody? {
+    switch e {
+        case.Switch(scrutinee, cases, defaultBody): return defaultBody;
+        default: return null;
+    }
+}
+
+fn patternLiteralOf(pat: Pattern): Spanned<Expr>? {
+    switch pat {
+        case.Literal(e): return e;
+        default: return null;
+    }
+}
+
+fn patternIsTypeOf(pat: Pattern): Type? {
+    switch pat {
+        case.Is(ty): return ty;
+        default: return null;
+    }
+}
+
+fn isBaseOf(e: Expr): Expr? {
+    switch e {
+        case.Is(base, target): return base.node;
+        default: return null;
+    }
+}
+
+export class ClosureParts {
+    let params: Array<Param>;
+    let ret: Type?;
+    let body: FnBody;
+
+    init(params: Array<Param>, ret: Type?, body: FnBody) {
+        this.params = params;
+        this.ret = ret;
+        this.body = body;
+    }
+}
+
+fn closurePartsOf(e: Expr): ClosureParts? {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, throwsFlag, body): return new ClosureParts(params, ret, body);
+        default: return null;
+    }
+}
+
+fn implicitMemberPathOf(e: Expr): Array<String>? {
+    switch e {
+        case.ImplicitMember(path): return path;
+        default: return null;
+    }
+}
+
+fn memberPartsOf(e: Expr): Array<String>? {
+    switch e {
+        case.Member(base, field):
+        let path = dottedIdentPath(base.node);
+        if path == null {
+            return null;
+        }
+        return[path as String, field];
+        default: return null;
+    }
+}
+
+export class RootasmCallee {
+    let root: String;
+    let member: String;
+    let memberForm: Bool;
+
+    init(root: String, member: String, memberForm: Bool) {
+        this.root = root;
+        this.member = member;
+        this.memberForm = memberForm;
+    }
+}
+
+fn rootasmCallee(e: Expr): RootasmCallee? {
+    switch e {
+        case.Call(callee, typeArgs, args, trailing):
+        let parts = memberPartsOf(callee.node);
+        if parts != null {
+            let pp = parts as Array<String>;
+            return new RootasmCallee(lastSegment(pp[0]), pp[1], true);
+        }
+        let idName = identNameOf(callee.node);
+        if idName != null {
+            let last2 = lastSegment(idName as String);
+            return new RootasmCallee(last2, last2, false);
+        }
+        return null;
+        default: return null;
+    }
+}
+
+fn rootasmCallAllowed(e: Expr): Bool {
+    let c = rootasmCallee(e);
+    if c == null {
+        return false;
+    }
+    let cc = c as RootasmCallee;
+    if cc.memberForm {
+        return cc.root == "X86Asm" || cc.root == "A64Asm" || cc.root == "Ports" || cc.root == "Msrs" || cc.root == "Cpuid" || cc.root == "Paging" || cc.root == "SysRegs" || cc.root == "Cache" || cc.root == "Interrupts";
+    }
+    return cc.root == "mem" || cc.root == "read" || cc.root == "sym" || cc.root == "label";
+}
+
+fn activeArch(): String {
+    return "x86_64";
+}
+
+fn targetFeatureAllowlist(arch: String): Array<String> {
+    if arch == "x86_64" {
+        return["sse", "sse2", "ssse3", "sse4.1", "sse4.2", "avx", "avx2", "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512ifma", "fma", "f16c", "bmi", "bmi2", "aes", "sha", "pclmul", "vaes", "vpclmulqdq", "gfni", "popcnt", "lzcnt", "movbe", "rdrand", "rdseed", "adx", "xsave", "xsaveopt", "avx512fp16", "amx-tile", "amx-bf16", "amx-int8"];
+    }
+    if arch == "aarch64" {
+        return["aes", "sha2", "sha3", "sm4", "fp16", "dotprod", "sve", "sve2", "sme", "rng", "lse", "crc"];
+    }
+    return["simd128", "relaxed-simd"];
+}
+
+fn isRemovedPollBase(e: Expr): Bool {
+    switch e {
+        case.Ident(n): return n == "Poll";
+        default: return false;
+    }
+}
+
+fn firstGenericArg(ty: String): String? {
+    let start = indexOfSub(ty, "<");
+    if start < 0 {
+        return null;
+    }
+    let end = lastIndexOfChar(ty, ">");
+    if end <= start + 1 {
+        return null;
+    }
+    let inner = ty.slice(start + 1, end);
+    let depth = 0;
+    let segStart = 0;
+    let first: String? = null;
+    let i = 0;
+    while i < inner.length() {
+        let c = inner.slice(i, i + 1);
+        if c == "<" {
+            depth = depth + 1;
+        } else if c == ">" {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        } else if c == "," && depth == 0 {
+            let seg = trimStr(inner.slice(segStart, i));
+            if seg.length() == 0 {
+                return null;
+            }
+            if first == null {
+                first = seg;
+            }
+            segStart = i + 1;
+        }
+        i = i + 1;
+    }
+    let seg2 = trimStr(inner.slice(segStart, inner.length()));
+    if seg2.length() == 0 {
+        return null;
+    }
+    if first != null {
+        return first;
+    }
+    return seg2;
+}
+
+fn arrayElementOf(ty: String): String? {
+    if shortName(ty) != "Array" {
+        return null;
+    }
+    return firstGenericArg(ty);
+}
+
+fn resultPayloadOf(ty: String): String? {
+    if shortName(ty) != "Result" {
+        return null;
+    }
+    return firstGenericArg(ty);
+}
+
+fn promiseInner(ty: String): String? {
+    if shortName(ty) != "Promise" {
+        return null;
+    }
+    let start = indexOfSub(ty, "<");
+    if start < 0 {
+        return null;
+    }
+    let end = lastIndexOfChar(ty, ">");
+    if end <= start + 1 {
+        return null;
+    }
+    let inner = trimStr(ty.slice(start + 1, end));
+    if inner.length() == 0 {
+        return null;
+    }
+    return inner;
+}
+
+fn bodyReturnType(ret: Type?, isAsync: Bool): String? {
+    if ret == null {
+        return null;
+    }
+    let ty = tyName(ret as Type);
+    if ty == null {
+        return null;
+    }
+    let t = ty as String;
+    if isAsync {
+        let inner = promiseInner(t);
+        if inner != null {
+            return inner;
+        }
+        return t;
+    }
+    return t;
+}
+
+export class BuiltinSig {
+    let arity: Int;
+    let params: Array<String>;
+    let ret: String?;
+
+    init(arity: Int, params: Array<String>, ret: String?) {
+        this.arity = arity;
+        this.params = params;
+        this.ret = ret;
+    }
+}
+
+fn builtinMethodSig(baseTy: String, method: String): BuiltinSig? {
+    let base = shortName(baseTy);
+    if base == "String" && method == "length" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "String" && method == "len" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "String" && method == "slice" {
+        return new BuiltinSig(2, ["Int", "Int"], "String");
+    }
+    if base == "String" && method == "indexOf" {
+        return new BuiltinSig(1, ["String"], "Int");
+    }
+    if base == "String" && method == "trim" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "String" && method == "concat" {
+        return new BuiltinSig(1, ["String"], "String");
+    }
+    if base == "String" && method == "charCodeAt" {
+        return new BuiltinSig(1, ["Int"], "Int");
+    }
+    if base == "Int" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "Float" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "Float" && method == "toBits" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "Float" && method == "asFast" {
+        return new BuiltinSig(0, [], "FastFloat");
+    }
+    if base == "Float" && method == "asStrict" {
+        return new BuiltinSig(0, [], "Float");
+    }
+    if base == "Float64" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "Float64" && method == "toBits" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "Float64" && method == "asFast" {
+        return new BuiltinSig(0, [], "FastFloat");
+    }
+    if base == "Float64" && method == "asStrict" {
+        return new BuiltinSig(0, [], "Float");
+    }
+    if base == "FastFloat" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "FastFloat" && method == "toBits" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "FastFloat" && method == "asFast" {
+        return new BuiltinSig(0, [], "FastFloat");
+    }
+    if base == "FastFloat" && method == "asStrict" {
+        return new BuiltinSig(0, [], "Float");
+    }
+    if base == "FastFloat64" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "FastFloat64" && method == "toBits" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "FastFloat64" && method == "asFast" {
+        return new BuiltinSig(0, [], "FastFloat");
+    }
+    if base == "FastFloat64" && method == "asStrict" {
+        return new BuiltinSig(0, [], "Float");
+    }
+    if base == "Float32" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "Float32" && method == "toBits" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "Float32" && method == "asFast" {
+        return new BuiltinSig(0, [], "FastFloat32");
+    }
+    if base == "Float32" && method == "asStrict" {
+        return new BuiltinSig(0, [], "Float32");
+    }
+    if base == "FastFloat32" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "FastFloat32" && method == "toBits" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "FastFloat32" && method == "asFast" {
+        return new BuiltinSig(0, [], "FastFloat32");
+    }
+    if base == "FastFloat32" && method == "asStrict" {
+        return new BuiltinSig(0, [], "Float32");
+    }
+    if base == "Bool" && method == "toString" {
+        return new BuiltinSig(0, [], "String");
+    }
+    if base == "Array" && method == "length" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "Array" && method == "len" {
+        return new BuiltinSig(0, [], "Int");
+    }
+    if base == "Array" && method == "isEmpty" {
+        return new BuiltinSig(0, [], "Bool");
+    }
+    if base == "Array" && method == "push" {
+        return new BuiltinSig(1, [], null);
+    }
+    if base == "Array" && method == "pop" {
+        return new BuiltinSig(0, [], null);
+    }
+    if base == "Result" && method == "isOk" {
+        return new BuiltinSig(0, [], "Bool");
+    }
+    if base == "Result" && method == "isErr" {
+        return new BuiltinSig(0, [], "Bool");
+    }
+    if base == "Result" && method == "unwrap" {
+        return new BuiltinSig(0, [], resultPayloadOf(baseTy));
+    }
+    if base == "Result" && method == "unwrapOr" {
+        let payload = resultPayloadOf(baseTy);
+        if payload != null {
+            let p = payload as String;
+            return new BuiltinSig(1, [p], p);
+        }
+        return new BuiltinSig(1, [], null);
+    }
+    return null;
+}
+
+fn isHigherOrder(base: String, method: String): Bool {
+    return ((base == "Array" || base == "Result") && method == "map") || (base == "Array" && method == "filter");
+}
+
+fn removedReplacement(name: String): String? {
+    if name == "Str" {
+        return "String";
+    }
+    if name == "Poll" {
+        return "Promise";
+    }
+    return null;
+}
+
+fn arrayElemOfType(t: Type): String? {
+    if t.path.length() == 0 {
+        return null;
+    }
+    let last = t.path[t.path.length() - 1];
+    if shortName(last) != "Array" {
+        return null;
+    }
+    if t.args.length() == 0 {
+        return null;
+    }
+    return tyName(t.args[0]);
+}
+
+export class BeginFnResult {
+    let outer: Bool;
+    let outerExp: String?;
+
+    init(outer: Bool, outerExp: String?) {
+        this.outer = outer;
+        this.outerExp = outerExp;
+    }
+}
+
+export class ScopeCheck {
+    let module: Module;
+    let t: ScopeTables;
+    let scopes: Array<Map<String, VarInfo>>;
+    let usedPrelude: Set<String>;
+    let allowThis: Bool;
+    let inRootasm: Bool;
+    let expected: String?;
+    let enumHint: String?;
+    let stmtSpan: Span;
+    let diags: Array<Diagnostic>;
+    let currentClass: String?;
+    let walkDepth: Int;
+
+    init(module: Module, t: ScopeTables, diags: Array<Diagnostic>) {
+        this.module = module;
+        this.t = t;
+        this.scopes = [];
+        this.usedPrelude = new Set<String>();
+        this.allowThis = false;
+        this.inRootasm = false;
+        this.expected = null;
+        this.enumHint = null;
+        this.stmtSpan = Span(0, 0);
+        this.diags = diags;
+        this.currentClass = null;
+        this.walkDepth = 0;
+    }
+
+    fn pushScope(): Void {
+        this.scopes.push(new Map<String, VarInfo>());
+    }
+
+    fn popScope(): Void {
+        this.scopes.pop();
+    }
+
+    fn lookup(name: String): Array<String? > {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            let scope = this.scopes[i];
+            if scope.has(name) {
+                let info = scope.get(name) as VarInfo;
+                return[info.ty];
+            }
+            i = i - 1;
+        }
+        if this.t.globals.has(name) || scopeBuiltin(name) {
+            return[null];
+        }
+        if preludeProvides(name) {
+            return[null];
+        }
+        return[];
+    }
+
+    fn lookupHas(name: String): Bool {
+        return this.lookup(name).length() > 0;
+    }
+
+    fn lookupTy(name: String): String? {
+        let r = this.lookup(name);
+        if r.length() == 0 {
+            return null;
+        }
+        return r[0];
+    }
+
+    fn inScope(name: String): Bool {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            if this.scopes[i].has(name) {
+                return true;
+            }
+            i = i - 1;
+        }
+        return false;
+    }
+
+    fn lookupElem(name: String): String? {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            let scope = this.scopes[i];
+            if scope.has(name) {
+                let info = scope.get(name) as VarInfo;
+                return info.elem;
+            }
+            i = i - 1;
+        }
+        return null;
+    }
+
+    fn useName(name: String): Bool {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            if this.scopes[i].has(name) {
+                return true;
+            }
+            i = i - 1;
+        }
+        if this.t.globals.has(name) || scopeBuiltin(name) {
+            return true;
+        }
+        if preludeProvides(name) {
+            let short = shortName(name);
+            if !this.usedPrelude.has(short) {
+                this.usedPrelude.add(short);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn shadowed(name: String): Bool {
+        return this.inScope(name) || this.t.globals.has(name) || scopeBuiltin(name);
+    }
+
+    fn shadowedLocal(name: String): Bool {
+        return this.inScope(name);
+    }
+
+    fn denyRemovedValue(name: String, span: Span): Bool {
+        let short = shortName(name);
+        let what = "";
+        let hint = "";
+        if short == "Option" {
+            what = "`Option<T>` has been removed";
+            hint = "use `T?` and `null` instead";
+        } else if short == "Some" {
+            what = "`Option.Some` has been removed";
+            hint = "use the value directly with a nullable type (`T?`)";
+        } else if short == "None" {
+            what = "`Option.None` has been removed";
+            hint = "use `null` instead";
+        } else {
+            return false;
+        }
+        if this.shadowed(short) || (short != name && this.shadowed(name)) {
+            return false;
+        }
+        this.diags.push(new Diagnostic(Code.E303, what).withSpan(this.spanOf(span)).withHint(hint));
+        return true;
+    }
+
+    fn denyRemovedTy(t: Type, span: Span): Void {
+        if t.path.length() > 0 {
+            let last = t.path[t.path.length() - 1];
+            let short = shortName(last);
+            let msg: String? = null;
+            if t.path.length() > 1 {
+                let joined = joinParts(t.path, ".");
+                msg = this.t.deprecatedTypes.get(joined);
+                if msg == null {
+                    msg = this.t.deprecatedTypes.get(short);
+                }
+            } else {
+                msg = this.t.deprecatedTypes.get(short);
+            }
+            if msg != null {
+                this.deprecatedDiag(short, msg as String, span);
+            }
+        }
+        if t.path.length() > 0 {
+            let head = t.path[0];
+            if head == "Option" && !this.shadowed(head) {
+                this.diags.push(new Diagnostic(Code.E303, "`Option<T>` has been removed").withSpan(this.spanOf(span)).withHint("use `T?` and `null` instead"));
+            } else {
+                let repl = removedReplacement(head);
+                if repl != null && !this.shadowed(head) {
+                    this.diags.push(new Diagnostic(Code.E303, "unresolved identifier `" + head + "`").withSpan(this.spanOf(span)).withHint("`" + head + "` was removed; use `" + (repl as String) + "`"));
+                }
+            }
+        }
+        let i = 0;
+        while i < t.args.length() {
+            this.denyRemovedTy(t.args[i], span);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < t.tuple.length() {
+            this.denyRemovedTy(t.tuple[j], span);
+            j = j + 1;
+        }
+        let k = 0;
+        while k < t.union.length() {
+            this.denyRemovedTy(t.union[k], span);
+            k = k + 1;
+        }
+        let sigMaybe: FnType? = t.fnSig;
+        if sigMaybe != null {
+            let sig = sigMaybe as FnType;
+            let n = 0;
+            while n < sig.params.length() {
+                this.denyRemovedTy(sig.params[n], span);
+                n = n + 1;
+            }
+            let r: Type? = sig.ret;
+            if r != null {
+                this.denyRemovedTy(r as Type, span);
+            }
+        }
+    }
+
+    fn noteTy(t: Type): Void {
+        if t.path.length() > 0 {
+            this.useName(t.path[0]);
+        }
+        let i = 0;
+        while i < t.args.length() {
+            this.noteTy(t.args[i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < t.tuple.length() {
+            this.noteTy(t.tuple[j]);
+            j = j + 1;
+        }
+        let k = 0;
+        while k < t.union.length() {
+            this.noteTy(t.union[k]);
+            k = k + 1;
+        }
+        let sigMaybe: FnType? = t.fnSig;
+        if sigMaybe != null {
+            let sig = sigMaybe as FnType;
+            let n = 0;
+            while n < sig.params.length() {
+                this.noteTy(sig.params[n]);
+                n = n + 1;
+            }
+            let r: Type? = sig.ret;
+            if r != null {
+                this.noteTy(r as Type);
+            }
+        }
+    }
+
+    fn declare(name: String, ty: String?, mutable: Bool): Void {
+        if this.scopes.length() > 0 {
+            let scope = this.scopes[this.scopes.length() - 1];
+            scope.set(name, new VarInfo(ty, null, mutable));
+        }
+    }
+
+    fn declareElem(name: String, elem: String?): Void {
+        if elem == null {
+            return;
+        }
+        let e = elem as String;
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            let scope = this.scopes[i];
+            if scope.has(name) {
+                let info = scope.get(name) as VarInfo;
+                scope.set(name, new VarInfo(info.ty, e, info.mutable));
+                return;
+            }
+            i = i - 1;
+        }
+    }
+
+    fn bindingMutable(name: String): Bool? {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            let scope = this.scopes[i];
+            if scope.has(name) {
+                let info = scope.get(name) as VarInfo;
+                return info.mutable;
+            }
+            i = i - 1;
+        }
+        return null;
+    }
+
+    fn undefine(name: String): Void {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            let scope = this.scopes[i];
+            if scope.has(name) {
+                let info = scope.get(name) as VarInfo;
+                scope.set(name, new VarInfo(null, null, info.mutable));
+                return;
+            }
+            i = i - 1;
+        }
+    }
+
+    fn spanOf(s: Span): Span {
+        if s.start == 0 && s.end == 0 {
+            return this.stmtSpan;
+        }
+        return s;
+    }
+
+    fn errUndefined(name: String, span: Span): Void {
+        if this.inRootasm {
+            return;
+        }
+        let sp = this.spanOf(span);
+        let hint = "";
+        if startsWithStr(name, "__rnx_") {
+            hint = "runtime internals are declared per module with `import \{ fn name(params): Ret } from runtime \"mod\"` inside registry-verified `@std/*` only; user code must call the owning `@std/*` wrapper";
+        } else if this.t.letNames.has(name) {
+            hint = "a `let` in another function (or at the top level) stays local to it; share the value with `const` or pass it as a parameter";
+        } else {
+            hint = "declare the variable with `let` or check the spelling";
+        }
+        this.diags.push(new Diagnostic(Code.E303, "undefined variable `" + name + "`").withSpan(sp).withHint(hint));
+    }
+}
+
+extension ScopeCheck {
+    fn checkBuiltinMethod(baseTy: String, method: String, args: Array<CallArg>, span: Span): Void {
+        let base = shortName(baseTy);
+        if isHigherOrder(base, method) {
+            if args.length() != 1 {
+                this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` takes 1 arg").withSpan(this.spanOf(span)));
+                return;
+            }
+            this.checkClosureArg(base, method, args, span, base == "Array" && method == "filter");
+            return;
+        }
+        let sig = builtinMethodSig(baseTy, method);
+        if sig == null {
+            let ea = this.extArity(base, method);
+            if ea != null {
+                let arity = ea as ArityInfo;
+                if args.length() < arity.mandatory || args.length() > arity.total {
+                    this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` takes " + arity.mandatory.toString() + ".." + arity.total.toString() + " args").withSpan(this.spanOf(span)));
+                }
+                return;
+            }
+            this.diags.push(new Diagnostic(Code.E108, "unknown method `" + method + "` on `" + base + "`").withSpan(this.spanOf(span)));
+            return;
+        }
+        let bs = sig as BuiltinSig;
+        if base == "String" && method == "indexOf" {
+            if args.length() != 1 && args.length() != 2 {
+                this.diags.push(new Diagnostic(Code.E108, "`String.indexOf` takes 1..2 args").withSpan(this.spanOf(span)));
+                return;
+            }
+            let wants: Array<String> = ["String"];
+            if args.length() == 2 {
+                wants = ["String", "Int"];
+            }
+            let wi = 0;
+            while wi < args.length() {
+                let got = this.infer(args[wi].value.node);
+                if got != null && canonTy(got as String) != canonTy(wants[wi]) {
+                    this.diags.push(new Diagnostic(Code.E108, "`String.indexOf` needs a `" + wants[wi] + "` argument, got `" + (got as String) + "`").withSpan(this.spanOf(args[wi].value.span)));
+                }
+                wi = wi + 1;
+            }
+            return;
+        }
+        if args.length() != bs.arity {
+            this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` takes " + bs.arity.toString() + " args").withSpan(this.spanOf(span)));
+            return;
+        }
+        let ai = 0;
+        while ai < args.length() && ai < bs.params.length() {
+            let got2 = this.infer(args[ai].value.node);
+            if got2 != null && canonTy(got2 as String) != canonTy(bs.params[ai]) {
+                this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` needs a `" + bs.params[ai] + "` argument, got `" + (got2 as String) + "`").withSpan(this.spanOf(args[ai].value.span)));
+            }
+            ai = ai + 1;
+        }
+    }
+
+    fn blockFillsArray(params: Array<ParamInfo>?): Bool {
+        if params == null {
+            return false;
+        }
+        let ps = params as Array<ParamInfo>;
+        if ps.length() == 0 {
+            return false;
+        }
+        let lastTy: String? = ps[ps.length() - 1].ty;
+        if lastTy == null {
+            return false;
+        }
+        return containsSub(lastTy as String, "Array");
+    }
+
+    fn methodArity(base: String, method: String): ArityInfo? {
+        let inner = this.t.methods.get(base);
+        if inner == null {
+            return null;
+        }
+        return (inner as Map<String, ArityInfo>).get(method);
+    }
+
+    fn extArity(base: String, method: String): ArityInfo? {
+        let inner = this.t.extensions.get(base);
+        if inner == null {
+            return null;
+        }
+        return (inner as Map<String, ArityInfo>).get(method);
+    }
+
+    fn methodOrExtHints(base: String, method: String, args: Array<CallArg>): Array<String? >? {
+        let mp = this.t.methodParams.get(base);
+        let found: Array<ParamInfo>? = null;
+        if mp != null {
+            found = (mp as Map<String, Array<ParamInfo>>).get(method);
+        }
+        if found == null {
+            let ep = this.t.extParams.get(base);
+            if ep != null {
+                found = (ep as Map<String, Array<ParamInfo>>).get(method);
+            }
+        }
+        if found == null {
+            return null;
+        }
+        return argHints(found as Array<ParamInfo>, args);
+    }
+
+    fn checkClassMethod(baseTy: String, method: String, args: Array<CallArg>, span: Span, hasBlock: Bool): Void {
+        let base = shortName(baseTy);
+        if base == "Any" {
+            return;
+        }
+        let ma = this.methodArity(base, method);
+        if ma != null {
+            let arity = ma as ArityInfo;
+            let extra = 0;
+            if hasBlock {
+                let mp = this.t.methodParams.get(base);
+                let found: Array<ParamInfo>? = null;
+                if mp != null {
+                    found = (mp as Map<String, Array<ParamInfo>>).get(method);
+                }
+                if this.blockFillsArray(found) {
+                    extra = 1;
+                }
+            }
+            let given = args.length() + extra;
+            if given < arity.mandatory || given > arity.total {
+                let what = "";
+                if arity.mandatory == arity.total {
+                    what = "`" + base + "." + method + "` takes " + arity.mandatory.toString() + " args";
+                } else {
+                    what = "`" + base + "." + method + "` takes " + arity.mandatory.toString() + ".." + arity.total.toString() + " args";
+                }
+                this.diags.push(new Diagnostic(Code.E108, what).withSpan(this.spanOf(span)));
+            }
+            return;
+        }
+        let ea = this.extArity(base, method);
+        if ea != null {
+            let arity2 = ea as ArityInfo;
+            let extra2 = 0;
+            if hasBlock {
+                let ep = this.t.extParams.get(base);
+                let found2: Array<ParamInfo>? = null;
+                if ep != null {
+                    found2 = (ep as Map<String, Array<ParamInfo>>).get(method);
+                }
+                if this.blockFillsArray(found2) {
+                    extra2 = 1;
+                }
+            }
+            let given2 = args.length() + extra2;
+            if given2 < arity2.mandatory || given2 > arity2.total {
+                this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` takes " + arity2.mandatory.toString() + ".." + arity2.total.toString() + " args").withSpan(this.spanOf(span)));
+            }
+            return;
+        }
+        if this.t.knownTypes.has(base) {
+            let fieldsOf = this.t.fields.get(base);
+            if fieldsOf != null && (fieldsOf as Set<String>).has(method) {
+                return;
+            }
+            this.diags.push(new Diagnostic(Code.E108, "unknown method `" + method + "` on `" + base + "`").withSpan(this.spanOf(span)));
+        }
+    }
+
+    fn checkFnArity(name: String, args: Array<CallArg>, span: Span, hasBlock: Bool): Void {
+        let arityMaybe = this.t.fnArity.get(name);
+        if arityMaybe == null {
+            return;
+        }
+        let arity = arityMaybe as ArityInfo;
+        let extra = 0;
+        if hasBlock && this.blockFillsArray(this.t.fnParams.get(name)) {
+            extra = 1;
+        }
+        let given = args.length() + extra;
+        if given >= arity.mandatory && given <= arity.total {
+            return;
+        }
+        let what = "";
+        if arity.mandatory == arity.total {
+            what = "`" + name + "` takes " + arity.mandatory.toString() + " args";
+        } else {
+            what = "`" + name + "` takes " + arity.mandatory.toString() + ".." + arity.total.toString() + " args";
+        }
+        this.diags.push(new Diagnostic(Code.E108, what).withSpan(this.spanOf(span)));
+    }
+
+    fn checkCatalogStubNew(target: String, span: Span): Void {
+        let short = shortName(target);
+        let hint = "";
+        if short == "Int" {
+            hint = "use an integer literal or the conversion `Int(x)`";
+        } else if short == "Float" || short == "Float64" {
+            hint = "use a float literal or the conversion `Float(x)`";
+        } else if short == "Float32" {
+            hint = "use a float literal or the conversion `Float32(x)`";
+        } else if short == "FastFloat" || short == "FastFloat64" {
+            hint = "use a plain `Float` value and convert with `asFast()`";
+        } else if short == "FastFloat32" {
+            hint = "use a plain `Float32` value and convert with `asFast()`";
+        } else if short == "Bool" {
+            hint = "use `true` or `false`";
+        } else if short == "String" || short == "Char" {
+            hint = "use a string literal";
+        } else if short == "Array" {
+            hint = "use an array literal such as `[1, 2, 3]`";
+        } else if short == "Map" || short == "Set" {
+            hint = "import the working collection from `@std/collections`";
+        } else if short == "Error" {
+            hint = "throw a `String` message instead";
+        } else if short == "Any" || short == "Void" {
+            hint = "`Any` and `Void` values are never constructed";
+        } else if short == "GenRef" {
+            hint = "use `GenRef.of(x)` or `GenRef.empty()`";
+        } else if short == "CPU" {
+            hint = "use `CPU.has(name)` for feature checks";
+        } else if short == "Target" {
+            hint = "read the comptime facts such as `Target.arch` and `Target.os`";
+        } else if short == "IO" {
+            hint = "call the static methods on the type, e.g. `IO.println(\"hi\")`";
+        } else if short == "Thread" {
+            hint = "use `Thread.spawn(fn)`";
+        } else if short == "ThreadPool" {
+            hint = "use `ThreadPool.new(workers)`";
+        } else {
+            return;
+        }
+        if this.t.ctors.has(short) || this.t.ctors.has(target) {
+            return;
+        }
+        this.diags.push(new Diagnostic(Code.E108, "`" + short + "` is a catalog stub type and cannot be instantiated with `new`").withSpan(this.spanOf(span)).withHint(hint));
+    }
+
+    fn checkCtorArity(target: String, args: Array<CallArg>, span: Span): Void {
+        let short = shortName(target);
+        let arityMaybe = this.t.ctors.get(target);
+        if arityMaybe == null {
+            arityMaybe = this.t.ctors.get(short);
+        }
+        if arityMaybe == null {
+            return;
+        }
+        let arity = arityMaybe as ArityInfo;
+        if args.length() >= arity.mandatory && args.length() <= arity.total {
+            return;
+        }
+        let what = "";
+        if arity.mandatory == arity.total {
+            what = "`" + short + ".init` takes " + arity.mandatory.toString() + " args";
+        } else {
+            what = "`" + short + ".init` takes " + arity.mandatory.toString() + ".." + arity.total.toString() + " args";
+        }
+        this.diags.push(new Diagnostic(Code.E108, what).withSpan(this.spanOf(span)));
+    }
+
+    fn walkArgsWith(hints: Array<String? >?, args: Array<CallArg>): Void {
+        if hints != null {
+            let hs = hints as Array<String? >;
+            let i = 0;
+            while i < args.length() {
+                let outer = this.enumHint;
+                if i < hs.length() {
+                    this.enumHint = hs[i];
+                } else {
+                    this.enumHint = null;
+                }
+                this.walkExpr(args[i].value);
+                this.enumHint = outer;
+                i = i + 1;
+            }
+        } else {
+            let i2 = 0;
+            while i2 < args.length() {
+                this.walkExpr(args[i2].value);
+                i2 = i2 + 1;
+            }
+        }
+    }
+
+    fn walkWithHint(hint: String?, e: Spanned<Expr>): Void {
+        let outer = this.enumHint;
+        this.enumHint = hint;
+        this.walkExpr(e);
+        this.enumHint = outer;
+    }
+
+    fn variantPayloadHints(exp: String, vname: String, nargs: Int): Array<String? > {
+        let expShort = shortName(exp);
+        let expArgs: Array<String> = [];
+        let start = indexOfSub(exp, "<");
+        if start >= 0 {
+            let end = lastIndexOfChar(exp, ">");
+            if end > start + 1 {
+                let inner = exp.slice(start + 1, end);
+                let depth = 0;
+                let segStart = 0;
+                let i = 0;
+                while i < inner.length() {
+                    let c = inner.slice(i, i + 1);
+                    if c == "<" {
+                        depth = depth + 1;
+                    } else if c == ">" {
+                        depth = depth - 1;
+                    } else if c == "," && depth == 0 {
+                        expArgs.push(trimStr(inner.slice(segStart, i)));
+                        segStart = i + 1;
+                    }
+                    i = i + 1;
+                }
+                let lastSeg = trimStr(inner.slice(segStart, inner.length()));
+                if lastSeg.length() > 0 {
+                    expArgs.push(lastSeg);
+                }
+            }
+        }
+        let payloads: Array<String? > = [];
+        let pi = 0;
+        while pi < nargs {
+            payloads.push(null);
+            pi = pi + 1;
+        }
+        let di = 0;
+        while di < this.module.decls.length() {
+            let decl = this.module.decls[di];
+            switch decl.node {
+                case.Enum(access, name, typeParams, members, attrs, docs):
+                if shortName(name) == expShort {
+                    let mi = 0;
+                    while mi < members.length() {
+                        if shortName(members[mi].name) == shortName(vname) {
+                            let m = members[mi];
+                            let ti = 0;
+                            while ti < m.payload.length() && ti < nargs {
+                                let n = tyName(m.payload[ti]);
+                                if n != null {
+                                    let ns = n as String;
+                                    let tpPos = -1;
+                                    let tpi = 0;
+                                    while tpi < typeParams.length() {
+                                        if typeParams[tpi] == ns {
+                                            tpPos = tpi;
+                                        }
+                                        tpi = tpi + 1;
+                                    }
+                                    if tpPos >= 0 {
+                                        if tpPos < expArgs.length() {
+                                            payloads[ti] = expArgs[tpPos];
+                                        } else {
+                                            payloads[ti] = null;
+                                        }
+                                    } else {
+                                        payloads[ti] = ns;
+                                    }
+                                }
+                                ti = ti + 1;
+                            }
+                            return payloads;
+                        }
+                        mi = mi + 1;
+                    }
+                    return payloads;
+                }
+                pass;
+                default: pass;
+            }
+            di = di + 1;
+        }
+        if expShort == "Result" {
+            if vname == "Ok" {
+                if expArgs.length() > 0 && nargs > 0 {
+                    payloads[0] = expArgs[0];
+                }
+            } else if vname == "Err" {
+                if expArgs.length() > 1 && nargs > 0 {
+                    payloads[0] = expArgs[1];
+                }
+            }
+        }
+        return payloads;
+    }
+
+    fn checkImplicitMember(path: Array<String>, span: Span): Void {
+        if path.length() == 0 {
+            return;
+        }
+        let vname = path[path.length() - 1];
+        let expMaybe: String? = this.enumHint;
+        if expMaybe == null {
+            return;
+        }
+        let exp = expMaybe as String;
+        let expShort = shortName(exp);
+        let vshort = shortName(vname);
+        let found = false;
+        let di = 0;
+        while di < this.module.decls.length() {
+            let decl = this.module.decls[di];
+            switch decl.node {
+                case.Enum(access, name, typeParams, members, attrs, docs):
+                if shortName(name) == expShort {
+                    found = true;
+                    let mi = 0;
+                    while mi < members.length() {
+                        if shortName(members[mi].name) == vshort {
+                            return;
+                        }
+                        mi = mi + 1;
+                    }
+                    di = this.module.decls.length();
+                    pass;
+                }
+                pass;
+                default: pass;
+            }
+            di = di + 1;
+        }
+        if !found {
+            return;
+        }
+        this.diags.push(new Diagnostic(Code.E108, "unknown variant `." + vname + "` for enum `" + expShort + "`").withSpan(this.spanOf(span)).withHint("`" + expShort + "` has no variant `." + vname + "`"));
+    }
+
+    fn checkFloatStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        let arity = -1;
+        if method == "isNaN" {
+            arity = 1;
+        } else if method == "nan" {
+            arity = 0;
+        } else if method == "fma" {
+            arity = 3;
+        } else if method == "fromBits" {
+            arity = 1;
+        } else {
+            this.diags.push(new Diagnostic(Code.E108, "unknown static `Float." + method + "`").withSpan(this.spanOf(span)));
+            return;
+        }
+        if args.length() != arity {
+            this.diags.push(new Diagnostic(Code.E108, "`Float." + method + "` takes " + arity.toString() + " args").withSpan(this.spanOf(span)));
+        }
+    }
+
+    fn checkCpuStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if method == "has" {
+            if args.length() != 1 {
+                this.diags.push(new Diagnostic(Code.E108, "`CPU.has` takes 1 arg").withSpan(this.spanOf(span)));
+                return;
+            }
+            let arg = args[0];
+            let nameVal = strLiteralValue(arg.value.node);
+            if nameVal != null {
+                let nm = nameVal as String;
+                if !cpuFeatureKnown(nm) {
+                    let known = cpuFeatures();
+                    this.diags.push(new Diagnostic(Code.E108, "unknown CPU feature `" + nm + "`").withSpan(this.spanOf(arg.value.span)).withHint("known features: " + joinParts(known, ", ")));
+                }
+            } else {
+                this.diags.push(new Diagnostic(Code.E108, "`CPU.has` needs a string literal feature name").withSpan(this.spanOf(arg.value.span)));
+            }
+        } else {
+            this.diags.push(new Diagnostic(Code.E108, "unknown static `CPU." + method + "`").withSpan(this.spanOf(span)));
+        }
+    }
+
+    fn checkHwArity(cat: String, method: String, args: Array<CallArg>, arity: Int, span: Span): Bool {
+        if args.length() == arity {
+            return true;
+        }
+        this.diags.push(new Diagnostic(Code.E108, "`" + cat + "." + method + "` takes " + arity.toString() + " args").withSpan(this.spanOf(span)));
+        return false;
+    }
+
+    fn checkHwIntLiteral(cat: String, method: String, arg: CallArg, max: Int): Void {
+        let v = intLiteralValue(arg.value.node);
+        if v == null {
+            return;
+        }
+        let vv = v as Int;
+        if vv < 0 || vv > max {
+            this.diags.push(new Diagnostic(Code.E108, "`" + cat + "." + method + "` needs an integer literal in 0..=" + max.toString() + ", got `" + vv.toString() + "`").withSpan(this.spanOf(arg.value.span)));
+        }
+    }
+
+    fn checkHwRegisterHandler(arg: CallArg): Void {
+        let phase1 = dottedIdentPath(arg.value.node);
+        let ok = false;
+        if phase1 != null {
+            let fullP = phase1 as String;
+            let last = lastSegment(fullP);
+            if !this.shadowedLocal(last) && !this.shadowedLocal(fullP) {
+                let di = 0;
+                while di < this.module.decls.length() {
+                    let decl = this.module.decls[di];
+                    switch decl.node {
+                        case.Fn(f):
+                        if (f.name == fullP || lastSegment(f.name) == last) && f.params.length() == 0 {
+                            let retOk = true;
+                            let r: Type? = f.ret;
+                            if r != null {
+                                let rn = tyName(r as Type);
+                                retOk = rn != null && (rn as String) == "Void";
+                            }
+                            if retOk {
+                                ok = true;
+                            }
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    di = di + 1;
+                }
+            }
+        }
+        if !ok {
+            this.diags.push(new Diagnostic(Code.E108, "`register` handler must be a plain fn name with signature fn name(): Void").withSpan(this.spanOf(arg.value.span)));
+        }
+    }
+
+    fn checkHwUnknown(cat: String, method: String, span: Span): Void {
+        this.diags.push(new Diagnostic(Code.E108, "unknown static `" + cat + "." + method + "`").withSpan(this.spanOf(span)));
+    }
+
+    fn archNot(cat: String, required: String, label: String, span: Span): Bool {
+        if activeArch() != required {
+            this.diags.push(new Diagnostic(Code.E108, "`" + cat + "` is only available on " + label + " targets").withSpan(this.spanOf(span)));
+            return true;
+        }
+        return false;
+    }
+
+    fn checkInterruptsStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if method == "register" {
+            if this.checkHwArity("Interrupts", method, args, 2, span) {
+                this.checkHwIntLiteral("Interrupts", method, args[0], 255);
+                this.checkHwRegisterHandler(args[1]);
+            }
+        } else if method == "enable" || method == "disable" || method == "enabled" {
+            this.checkHwArity("Interrupts", method, args, 0, span);
+        } else if method == "end" {
+            if this.checkHwArity("Interrupts", method, args, 1, span) {
+                this.checkHwIntLiteral("Interrupts", method, args[0], 255);
+            }
+        } else {
+            this.checkHwUnknown("Interrupts", method, span);
+        }
+    }
+
+    fn checkAsmStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if method == "waitForInterrupt" || method == "pause" || method == "memoryBarrier" || method == "rdtsc" || method == "dsb" || method == "dmb" || method == "isb" {
+            this.checkHwArity("Asm", method, args, 0, span);
+        } else {
+            this.checkHwUnknown("Asm", method, span);
+        }
+    }
+
+    fn checkPortsStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if this.archNot("Ports", "x86_64", "x86_64", span) {
+            return;
+        }
+        if method == "in" {
+            if this.checkHwArity("Ports", method, args, 1, span) {
+                this.checkHwIntLiteral("Ports", method, args[0], 65535);
+            }
+        } else if method == "out" {
+            if this.checkHwArity("Ports", method, args, 2, span) {
+                this.checkHwIntLiteral("Ports", method, args[0], 65535);
+                this.checkHwIntLiteral("Ports", method, args[1], 255);
+            }
+        } else {
+            this.checkHwUnknown("Ports", method, span);
+        }
+    }
+
+    fn checkSysregsStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if this.archNot("SysRegs", "aarch64", "aarch64", span) {
+            return;
+        }
+        if method == "read" {
+            this.checkHwArity("SysRegs", method, args, 1, span);
+        } else if method == "write" {
+            this.checkHwArity("SysRegs", method, args, 2, span);
+        } else {
+            this.checkHwUnknown("SysRegs", method, span);
+        }
+    }
+
+    fn checkMsrsStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if this.archNot("Msrs", "x86_64", "x86_64", span) {
+            return;
+        }
+        if method == "read" {
+            this.checkHwArity("Msrs", method, args, 1, span);
+        } else if method == "write" {
+            this.checkHwArity("Msrs", method, args, 2, span);
+        } else {
+            this.checkHwUnknown("Msrs", method, span);
+        }
+    }
+
+    fn checkCpuidStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if this.archNot("Cpuid", "x86_64", "x86_64", span) {
+            return;
+        }
+        if method == "eax" || method == "ebx" || method == "ecx" || method == "edx" {
+            this.checkHwArity("Cpuid", method, args, 2, span);
+        } else {
+            this.checkHwUnknown("Cpuid", method, span);
+        }
+    }
+
+    fn checkPagingStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if this.archNot("Paging", "x86_64", "x86_64", span) {
+            return;
+        }
+        if method == "cr3Read" {
+            this.checkHwArity("Paging", method, args, 0, span);
+        } else if method == "cr3Write" || method == "invlpg" {
+            this.checkHwArity("Paging", method, args, 1, span);
+        } else {
+            this.checkHwUnknown("Paging", method, span);
+        }
+    }
+
+    fn checkCacheStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        if this.archNot("Cache", "aarch64", "aarch64", span) {
+            return;
+        }
+        if method == "dcCvac" || method == "icIvau" {
+            this.checkHwArity("Cache", method, args, 1, span);
+        } else {
+            this.checkHwUnknown("Cache", method, span);
+        }
+    }
+
+    fn checkAsmCatalogStatic(catalog: String, method: String, args: Array<CallArg>, span: Span): Void {
+        let required = "";
+        let label = "";
+        if catalog == "X86Asm" {
+            required = "x86_64";
+            label = "x86_64";
+        } else if catalog == "A64Asm" {
+            required = "aarch64";
+            label = "aarch64";
+        } else {
+            return;
+        }
+        if activeArch() != required {
+            this.diags.push(new Diagnostic(Code.E108, "`" + catalog + "` is only available on " + label + " targets").withSpan(this.spanOf(span)));
+            return;
+        }
+        if method == "mem" {
+            if args.length() < 3 || args.length() > 4 {
+                this.diags.push(new Diagnostic(Code.E108, "`" + catalog + ".mem` takes 3 or 4 args").withSpan(this.spanOf(span)));
+            }
+            return;
+        }
+        if method == "read" {
+            this.checkHwArity(catalog, method, args, 1, span);
+            return;
+        }
+        if method == "sym" {
+            this.checkHwArity(catalog, method, args, 1, span);
+            return;
+        }
+        let arities = asmArities(catalog, method);
+        if arities.length() == 0 {
+            this.checkHwUnknown(catalog, method, span);
+            return;
+        }
+        let found = false;
+        let ai = 0;
+        while ai < arities.length() {
+            if arities[ai] == args.length() {
+                found = true;
+            }
+            ai = ai + 1;
+        }
+        if !found {
+            let parts: Array<String> = [];
+            let pi = 0;
+            while pi < arities.length() {
+                parts.push(arities[pi].toString());
+                pi = pi + 1;
+            }
+            this.diags.push(new Diagnostic(Code.E108, "`" + catalog + "." + method + "` takes " + joinParts(parts, " or ") + " args").withSpan(this.spanOf(span)));
+        }
+    }
+
+    fn checkX86asmStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        this.checkAsmCatalogStatic("X86Asm", method, args, span);
+    }
+
+    fn checkA64asmStatic(method: String, args: Array<CallArg>, span: Span): Void {
+        this.checkAsmCatalogStatic("A64Asm", method, args, span);
+    }
+
+    fn deprecatedDiag(display: String, msg: String, span: Span): Void {
+        let message = "";
+        if msg.length() == 0 {
+            message = "`" + display + "` is deprecated";
+        } else {
+            message = "`" + display + "` is deprecated: " + msg;
+        }
+        this.diags.push(new Diagnostic(Code.W207, message).withSpan(this.spanOf(span)));
+    }
+
+    fn checkDeprecatedFn(name: String, span: Span): Void {
+        let msg = this.t.deprecatedFns.get(name);
+        if msg != null {
+            this.deprecatedDiag(name, msg as String, span);
+        }
+    }
+
+    fn checkDeprecatedType(name: String, span: Span): Void {
+        let short = shortName(name);
+        let msg = this.t.deprecatedTypes.get(name);
+        if msg == null {
+            msg = this.t.deprecatedTypes.get(short);
+        }
+        if msg != null {
+            this.deprecatedDiag(short, msg as String, span);
+        }
+    }
+
+    fn checkDeprecatedMember(ty: String, member: String, span: Span): Void {
+        let key = ty + "." + member;
+        let msg = this.t.deprecatedMethods.get(key);
+        if msg == null {
+            msg = this.t.deprecatedFields.get(key);
+        }
+        if msg != null {
+            this.deprecatedDiag(key, msg as String, span);
+        }
+    }
+
+    fn checkDeprecatedMemberRef(base: Expr, member: String, span: Span): Void {
+        let ty = this.memberReceiverTy(base);
+        if ty != null {
+            let short = shortName(ty as String);
+            this.checkDeprecatedMember(short, member, span);
+            return;
+        }
+        switch base {
+            case.Ident(root):
+            if !this.shadowedLocal(root) {
+                let short2 = shortName(root);
+                this.checkDeprecatedMember(short2, member, span);
+            }
+            pass;
+            default: pass;
+        }
+    }
+
+    fn checkMustUseCall(callee: Expr, span: Span): Void {
+        let display = "";
+        let isDisplay = false;
+        switch callee {
+            case.Ident(n):
+            if this.shadowedLocal(n) || !this.t.mustUseFns.has(n) {
+                return;
+            }
+            display = n;
+            isDisplay = true;
+            pass;
+            case.Member(base, field):
+            let ty = "";
+            let rootMust = identNameOf(base.node);
+            if rootMust != null && !this.shadowedLocal(rootMust as String) {
+                ty = shortName(rootMust as String);
+            } else {
+                let mrt2 = this.memberReceiverTy(base.node);
+                if mrt2 == null {
+                    return;
+                }
+                ty = shortName(mrt2 as String);
+            }
+            let key = ty + "." + field;
+            if !this.t.mustUseMethods.has(key) && !this.t.mustUseFns.has(key) {
+                return;
+            }
+            display = key;
+            isDisplay = true;
+            pass;
+            default: return;
+        }
+        if !isDisplay {
+            return;
+        }
+        this.diags.push(new Diagnostic(Code.W208, "result of `" + display + "` is unused; `" + display + "` is marked #[MustUse]").withSpan(this.spanOf(span)).withHint("assign, return, or otherwise use the result"));
+    }
+
+    fn checkClosureArg(base: String, method: String, args: Array<CallArg>, span: Span, expectBool: Bool): Void {
+        if args.length() == 0 {
+            return;
+        }
+        let first = args[0];
+        let parts = closurePartsOf(first.value.node);
+        if parts != null {
+            let cp = parts as ClosureParts;
+            if cp.params.length() != 1 {
+                this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` needs a one-parameter closure").withSpan(this.spanOf(first.value.span)));
+                return;
+            }
+            if expectBool {
+                let retTy: String? = null;
+                let r: Type? = cp.ret;
+                if r != null {
+                    retTy = tyName(r as Type);
+                }
+                if retTy == null {
+                    switch cp.body {
+                        case.Block(b):
+                        pass;
+                        case.Expr(e):
+                        retTy = this.infer(e.node);
+                        pass;
+                    }
+                }
+                if retTy != null && canonTy(retTy as String) != "Bool" {
+                    this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` needs a `Bool` callback, got `" + (retTy as String) + "`").withSpan(this.spanOf(first.value.span)));
+                }
+            }
+            return;
+        }
+        if identNameOf(first.value.node) != null {
+            return;
+        }
+        this.diags.push(new Diagnostic(Code.E108, "`" + base + "." + method + "` needs a closure").withSpan(this.spanOf(first.value.span)));
+    }
+
+    fn checkIdentUse(name: String, span: Span): Void {
+        if name == "this" || name == "super" {
+            if !this.allowThis {
+                let sp = this.spanOf(span);
+                this.diags.push(new Diagnostic(Code.E108, "`" + name + "` used outside of a class method").withSpan(sp).withHint("move it into a method or `init` body"));
+            }
+            return;
+        }
+        if !this.shadowedLocal(name) {
+            this.checkDeprecatedFn(name, span);
+            if startsUppercase(name) {
+                this.checkDeprecatedType(name, span);
+            }
+        }
+        if startsUppercase(name) {
+            this.useName(name);
+            return;
+        }
+        if !this.useName(name) {
+            this.errUndefined(name, span);
+        }
+    }
+
+    fn memberReceiverTy(e: Expr): String? {
+        switch e {
+            case.This:
+            return this.currentClass;
+            case.Member(base, field):
+            let baseTy = this.memberReceiverTy(base.node);
+            if baseTy == null {
+                return null;
+            }
+            let short = shortName(baseTy as String);
+            let fieldsOf = this.t.fieldTypes.get(short);
+            if fieldsOf == null {
+                return null;
+            }
+            return (fieldsOf as Map<String, String>).get(field);
+            default:
+            return this.infer(e);
+        }
+    }
+}
+
+fn promiseCallRet(declared: String?, isAsync: Bool): String? {
+    if !isAsync {
+        return declared;
+    }
+    if declared == null {
+        return "Promise<Int>";
+    }
+    let t = declared as String;
+    if shortName(t) == "Promise" {
+        return t;
+    }
+    return "Promise<" + t + ">";
+}
+
+fn argHints(params: Array<ParamInfo>, args: Array<CallArg>): Array<String? > {
+    let filled: Array<Bool> = [];
+    let pi = 0;
+    while pi < params.length() {
+        filled.push(false);
+        pi = pi + 1;
+    }
+    let out: Array<String? > = [];
+    let ai = 0;
+    while ai < args.length() {
+        let nm: String? = args[ai].name;
+        if nm != null {
+            let pos = -1;
+            let ppi = 0;
+            while ppi < params.length() {
+                if params[ppi].name == (nm as String) {
+                    pos = ppi;
+                }
+                ppi = ppi + 1;
+            }
+            if pos >= 0 {
+                filled[pos] = true;
+                out.push(params[pos].ty);
+            } else {
+                out.push(null);
+            }
+        } else {
+            let pos2 = -1;
+            let fi = 0;
+            while fi < filled.length() {
+                if !filled[fi] && pos2 < 0 {
+                    pos2 = fi;
+                }
+                fi = fi + 1;
+            }
+            if pos2 >= 0 {
+                filled[pos2] = true;
+                out.push(params[pos2].ty);
+            } else {
+                out.push(null);
+            }
+        }
+        ai = ai + 1;
+    }
+    return out;
+}
+
+extension ScopeCheck {
+    fn infer(e: Expr): String? {
+        if this.walkDepth >= 64 {
+            return null;
+        }
+        this.walkDepth = this.walkDepth + 1;
+        let r = this.inferInner(e);
+        this.walkDepth = this.walkDepth - 1;
+        return r;
+    }
+
+    fn lookupFnRet(name: String, isAsyncCheck: Bool): String? {
+        return null;
+    }
+
+    fn inferInner(e: Expr): String? {
+        switch e {
+            case.Int(v): return "Int";
+            case.UInt(v): return "UInt";
+            case.Float(v): return "Float";
+            case.Bool(v): return "Bool";
+            case.Interp(parts): return "String";
+            case.RegexLit(pattern, flags, span): return "Pattern";
+            case.Markup(m):
+            if m.callee == null {
+                return "Array";
+            }
+            let callee = m.callee as Spanned<Expr>;
+            let calleeIdent = identNameOf(callee.node);
+            if calleeIdent != null {
+                let nI = calleeIdent as String;
+                if this.inScope(nI) {
+                    return null;
+                }
+                if this.t.fnRets.has(nI) {
+                    let retI: String? = this.t.fnRets.get(nI);
+                    return promiseCallRet(retI, this.t.asyncFns.has(nI));
+                }
+                let shortI = shortName(nI);
+                if this.t.fnRets.has(shortI) {
+                    let retI2: String? = this.t.fnRets.get(shortI);
+                    return promiseCallRet(retI2, this.t.asyncFns.has(shortI));
+                }
+                if this.t.globals.has(nI) {
+                    return nI;
+                }
+                return null;
+            }
+            let memParts = memberPartsOf(callee.node);
+            if memParts != null {
+                let mp = memParts as Array<String>;
+                let rootPath = mp[0];
+                let fieldName = mp[1];
+                let rootSeg = lastSegment(rootPath);
+                if this.inScope(rootSeg) {
+                    return null;
+                }
+                let shortR = shortName(rootSeg);
+                let qualified = shortR + "." + fieldName;
+                if this.t.fnRets.has(qualified) {
+                    let retR: String? = this.t.fnRets.get(qualified);
+                    return promiseCallRet(retR, this.t.asyncFns.has(qualified));
+                }
+            }
+            return null;
+            case.Null: return null;
+            case.Array(items): return "Array";
+            case.Bytes(data): return "Array";
+            case.MapLiteral(entries): return "Map";
+            case.Tuple(items): return null;
+            case.TupleGet(base, idx): return null;
+            case.Ident(n):
+            let lk = this.lookup(n);
+            if lk.length() == 0 {
+                return null;
+            }
+            return lk[0];
+            case.Index(base, index):
+            let baseTy = this.infer(base.node);
+            if baseTy != null {
+                let elem = arrayElementOf(baseTy as String);
+                if elem != null {
+                    return elem;
+                }
+            }
+            switch base.node {
+                case.Ident(n):
+                return this.lookupElem(n);
+                default: return null;
+            }
+            return null;
+            case.Binary(op, lhs, rhs):
+            let binOpX = binOpOfExpr(e);
+            switch binOpX {
+                case.Eq: return "Bool";
+                case.NotEq: return "Bool";
+                case.Lt: return "Bool";
+                case.LtEq: return "Bool";
+                case.Gt: return "Bool";
+                case.GtEq: return "Bool";
+                case.And: return "Bool";
+                case.Or: return "Bool";
+                default: pass;
+            }
+            let lt = this.infer(lhs.node);
+            let rt = this.infer(rhs.node);
+            let lIsFloatLit = isFloatLit(lhs.node);
+            let rIsFloatLit = isFloatLit(rhs.node);
+            if lt == "Vec4f" && rt == "Vec4f" {
+                return "Vec4f";
+            }
+            if lt == "Vec4i" && rt == "Vec4i" {
+                return "Vec4i";
+            }
+            if lt == "Float32" && rt == "Float32" {
+                return "Float32";
+            }
+            if lt == "FastFloat32" && rt == "FastFloat32" {
+                return "FastFloat32";
+            }
+            if lt == "Float32" && rt == "Float" && rIsFloatLit {
+                return "Float32";
+            }
+            if lt == "Float" && rt == "Float32" && lIsFloatLit {
+                return "Float32";
+            }
+            if (lt == "Float32" && rt == "Int") || (lt == "Int" && rt == "Float32") {
+                return "Float32";
+            }
+            if lt == "Float" || rt == "Float" {
+                return "Float";
+            }
+            if lt == "Int" && rt == "Int" {
+                return "Int";
+            }
+            return null;
+            case.Unary(unOpX, rhs):
+            let unOpInfer = unOpOfExpr(e);
+            switch unOpInfer {
+                case.Not: return "Bool";
+                case.BitNot: return this.infer(rhs.node);
+                case.Neg: return this.infer(rhs.node);
+                case.PreInc: return this.infer(rhs.node);
+                case.PreDec: return this.infer(rhs.node);
+                default: return null;
+            }
+            return null;
+            case.Postfix(postOpX, ex): return this.infer(ex.node);
+            case.Ternary(cond, thenE, otherwise): return this.infer(thenE.node);
+            case.Coalesce(lhs, rhs): return this.infer(rhs.node);
+            case.OptChain(base, field): return null;
+            case.OptCall(base, field, args): return null;
+            case.Call(callee, typeArgs, args, trailing):
+            if trailing != null {
+                return null;
+            }
+            return this.inferCall(callee.node);
+            case.Cast(inner, ty): return tyName(ty);
+            case.Is(base, target): return "Bool";
+            case.New(target, typeArgs, args): return shortName(target);
+            case.Await(inner):
+            let innerTy = this.infer(inner.node);
+            if innerTy == null {
+                return null;
+            }
+            return promiseInner(innerTy as String);
+            default: return null;
+        }
+    }
+
+    fn inferCall(callee: Expr): String? {
+        switch callee {
+            case.Ident(n):
+            if n == "typeOf" {
+                return "String";
+            }
+            if this.inScope(n) {
+                return null;
+            }
+            if this.t.runtimeAny.has(n) {
+                return null;
+            }
+            if this.t.fnRets.has(n) {
+                let ret: String? = this.t.fnRets.get(n);
+                return promiseCallRet(ret, this.t.asyncFns.has(n));
+            }
+            if this.t.globals.has(n) {
+                return n;
+            }
+            let short = shortName(n);
+            if short == "Int" {
+                return "Int";
+            }
+            if short == "Float" || short == "Float64" {
+                return "Float";
+            }
+            if short == "Float32" {
+                return "Float32";
+            }
+            if short == "FastFloat" || short == "FastFloat64" {
+                return "FastFloat";
+            }
+            if short == "FastFloat32" {
+                return "FastFloat32";
+            }
+            if short == "Bool" {
+                return "Bool";
+            }
+            if short == "String" {
+                return "String";
+            }
+            return null;
+            case.Member(base, field):
+            if field == "enabled" || field == "register" {
+                let path0 = dottedIdentPath(base.node);
+                if path0 != null && lastSegment(path0 as String) == "Interrupts" {
+                    return "Bool";
+                }
+            }
+            let path = dottedIdentPath(base.node);
+            if path != null {
+                let root = lastSegment(path as String);
+                if isIntReturningStatic(root, field) {
+                    return "Int";
+                }
+                if isVoidReturningStatic(root, field) {
+                    return "Void";
+                }
+            }
+            let baseTy = this.infer(base.node);
+            if baseTy != null {
+                let sig = builtinMethodSig(baseTy as String, field);
+                if sig != null {
+                    return (sig as BuiltinSig).ret;
+                }
+                if field == "wait" {
+                    let inner2 = promiseInner(baseTy as String);
+                    if inner2 != null {
+                        return "Result<" + (inner2 as String) + ", String>";
+                    }
+                }
+            }
+            let rootInfer = identNameOf(base.node);
+            if rootInfer != null {
+                let root = rootInfer as String;
+                let short3 = shortName(root);
+                let qualified2 = short3 + "." + field;
+                if this.t.fnRets.has(qualified2) {
+                    let ret2: String? = this.t.fnRets.get(qualified2);
+                    return promiseCallRet(ret2, this.t.asyncFns.has(qualified2));
+                }
+                if this.t.fnRets.has(field) {
+                    let ret3: String? = this.t.fnRets.get(field);
+                    return promiseCallRet(ret3, this.t.asyncFns.has(field));
+                }
+                let asyncOf = this.t.asyncMethods.get(short3);
+                if asyncOf != null && (asyncOf as Set<String>).has(field) {
+                    return promiseCallRet(null, true);
+                }
+                return null;
+            }
+            return null;
+            default: return null;
+        }
+    }
+
+    fn assignable(targetTy: String, valTy: String): Bool {
+        if canonTy(targetTy) == "Any" {
+            return true;
+        }
+        let target = canonTy(targetTy);
+        let val = canonTy(valTy);
+        if target == val {
+            return true;
+        }
+        let tw = unsignedWidth(target);
+        let vw = unsignedWidth(val);
+        if tw != null && vw != null && canonicalUnsigned(target) == canonicalUnsigned(val) {
+            return true;
+        }
+        if target == "Float" && val == "Int" {
+            return true;
+        }
+        if target == "Float32" && (val == "Int" || val == "Float") {
+            return true;
+        }
+        let targetShort = shortName(target);
+        let valShort = shortName(val);
+        if targetShort == valShort {
+            return true;
+        }
+        let conf = this.t.conforms.get(valShort);
+        if conf != null {
+            let ci = 0;
+            while ci < (conf as Array<String>).length() {
+                if (conf as Array<String>)[ci] == targetShort {
+                    return true;
+                }
+                ci = ci + 1;
+            }
+        }
+        let variantOf = this.t.variants.get(valShort);
+        if variantOf != null && (variantOf as String) == targetShort {
+            return true;
+        }
+        return this.unionAccepts(target, val);
+    }
+
+    fn unionAccepts(target: String, val: String): Bool {
+        let targetShort = shortName(target);
+        let members = this.t.unionMembers.get(targetShort);
+        if members != null {
+            let ms = members as Array<String>;
+            let i = 0;
+            while i < ms.length() {
+                if unionMemberAccepts(ms[i], val) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            return false;
+        }
+        if containsSub(target, " | ") {
+            let parts = splitStrLit(target, " | ");
+            let i2 = 0;
+            while i2 < parts.length() {
+                if unionMemberAccepts(trimStr(parts[i2]), val) {
+                    return true;
+                }
+                i2 = i2 + 1;
+            }
+        }
+        return false;
+    }
+
+    fn checkUnsignedLiteral(targetTy: String, value: Spanned<Expr>): Bool {
+        return this.checkUnsignedLiteralInner(targetTy, value, value.node);
+    }
+
+    fn checkUnsignedLiteralInner(targetTy: String, value: Spanned<Expr>, valueNode: Expr): Bool {
+        let widthMaybe = unsignedWidth(targetTy);
+        if widthMaybe == null {
+            return false;
+        }
+        let width = widthMaybe as Int;
+        let maxStr = "";
+        let maxVal = 0;
+        if width == 64 {
+            maxStr = "18446744073709551615";
+            maxVal = 0;
+        } else {
+            maxVal = (1 << width) - 1;
+            maxStr = maxVal.toString();
+        }
+        let outOfRange = false;
+        let isLit = false;
+        switch valueNode {
+            case.Int(v):
+            isLit = true;
+            if width == 64 {
+                outOfRange = v < 0;
+            } else {
+                outOfRange = v < 0 || v > maxVal;
+            }
+            pass;
+            case.UInt(v):
+            isLit = true;
+            if width == 64 {
+                outOfRange = false;
+            } else {
+                outOfRange = v > maxVal;
+            }
+            pass;
+            default: pass;
+        }
+        if !isLit {
+            return false;
+        }
+        if outOfRange {
+            let shown = shortName(targetTy);
+            this.diags.push(new Diagnostic(Code.E306, "integer literal out of range for `" + shown + "`").withSpan(this.spanOf(value.span)).withHint("the range is 0.." + maxStr));
+        }
+        return true;
+    }
+
+    fn checkTargetFeatureAttrs(attrs: Array<Attr>): Void {
+        let arch = activeArch();
+        let allowlist = targetFeatureAllowlist(arch);
+        let ai = 0;
+        while ai < attrs.length() {
+            let attr = attrs[ai];
+            if attr.name == "TargetFeature" {
+                if attr.args.length() == 0 {
+                    this.diags.push(new Diagnostic(Code.E108, "`#[TargetFeature]` needs at least one feature name").withSpan(this.spanOf(attr.span)));
+                    ai = ai + 1;
+                    continue;
+                }
+                let gi = 0;
+                while gi < attr.args.length() {
+                    let arg = attr.args[gi];
+                    let feature = strLiteralValue(arg.node);
+                    if feature != null {
+                        let feat = feature as String;
+                        let known = false;
+                        let li = 0;
+                        while li < allowlist.length() {
+                            if allowlist[li] == feat {
+                                known = true;
+                            }
+                            li = li + 1;
+                        }
+                        if !known {
+                            this.diags.push(new Diagnostic(Code.E108, "unknown target feature `" + feat + "` for " + arch).withSpan(this.spanOf(arg.span)));
+                        }
+                    } else {
+                        this.diags.push(new Diagnostic(Code.E108, "`#[TargetFeature]` arguments must be string literals").withSpan(this.spanOf(arg.span)));
+                    }
+                    gi = gi + 1;
+                }
+            }
+            ai = ai + 1;
+        }
+    }
+
+    fn checkRootasmAttrsNonFn(attrs: Array<Attr>): Void {
+        this.inRootasm = false;
+        let hasRootasm = false;
+        let ai = 0;
+        while ai < attrs.length() {
+            if attrs[ai].name == "RootASM" {
+                hasRootasm = true;
+            }
+            ai = ai + 1;
+        }
+        let ai2 = 0;
+        while ai2 < attrs.length() {
+            let attr = attrs[ai2];
+            if attr.name == "RootASM" {
+                this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` is only allowed on functions").withSpan(this.spanOf(attr.span)));
+            } else if (attr.name == "Section" || attr.name == "Align" || attr.name == "Export") && !hasRootasm {
+                this.diags.push(new Diagnostic(Code.E108, "`#[" + attr.name + "]` requires `#[RootASM]`").withSpan(this.spanOf(attr.span)));
+            }
+            ai2 = ai2 + 1;
+        }
+    }
+
+    fn checkRootasmSection(attr: Attr): Void {
+        if attr.args.length() != 1 {
+            this.diags.push(new Diagnostic(Code.E108, "`#[Section]` takes exactly one argument").withSpan(this.spanOf(attr.span)));
+            return;
+        }
+        let arg = attr.args[0];
+        let nameVal = strLiteralValue(arg.node);
+        if nameVal != null {
+            let nm = nameVal as String;
+            if !(startsWithStr(nm, ".text") || startsWithStr(nm, ".rodata") || startsWithStr(nm, ".data")) {
+                this.diags.push(new Diagnostic(Code.E108, "section name must start with `.text`, `.rodata`, or `.data`").withSpan(this.spanOf(arg.span)));
+            }
+        } else {
+            this.diags.push(new Diagnostic(Code.E108, "`#[Section]` argument must be a string literal").withSpan(this.spanOf(arg.span)));
+        }
+    }
+
+    fn checkRootasmAlign(attr: Attr): Void {
+        if attr.args.length() != 1 {
+            this.diags.push(new Diagnostic(Code.E108, "`#[Align]` takes exactly one argument").withSpan(this.spanOf(attr.span)));
+            return;
+        }
+        let arg = attr.args[0];
+        let v = intLiteralValue(arg.node);
+        if v != null {
+            let vv = v as Int;
+            if vv < 1 || vv > 4096 || (vv & (vv - 1)) != 0 {
+                this.diags.push(new Diagnostic(Code.E108, "`#[Align]` must be a power of two between 1 and 4096").withSpan(this.spanOf(arg.span)));
+            }
+        } else {
+            this.diags.push(new Diagnostic(Code.E108, "`#[Align]` argument must be an integer literal").withSpan(this.spanOf(arg.span)));
+        }
+    }
+
+    fn checkRootasmExport(attr: Attr): Void {
+        if attr.args.length() > 1 {
+            this.diags.push(new Diagnostic(Code.E108, "`#[Export]` takes zero or one argument").withSpan(this.spanOf(attr.span)));
+            return;
+        }
+        if attr.args.length() == 0 {
+            return;
+        }
+        let arg = attr.args[0];
+        let nameVal = strLiteralValue(arg.node);
+        if nameVal != null {
+            let nm = nameVal as String;
+            if !isValidIdentText(nm) {
+                this.diags.push(new Diagnostic(Code.E108, "`#[Export]` name `" + nm + "` is not a valid identifier").withSpan(this.spanOf(arg.span)));
+            }
+        } else {
+            this.diags.push(new Diagnostic(Code.E108, "`#[Export]` argument must be a string literal").withSpan(this.spanOf(arg.span)));
+        }
+    }
+
+    fn rootasmTerminatorDiag(member: String?, span: Span): Void {
+        let ok = false;
+        if member != null {
+            let mm = member as String;
+            ok = mm == "ret" || mm == "iretq" || mm == "sysret" || mm == "eret" || mm == "jmp";
+        }
+        if !ok {
+            this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` function must end with a terminator instruction such as `ret`, `iretq`, or `jmp`").withSpan(this.spanOf(span)));
+        }
+    }
+
+    fn checkRootasmAttrs(f: FnDecl, span: Span): Void {
+        let rootasm: Array<Attr> = [];
+        let ai = 0;
+        while ai < f.attrs.length() {
+            if f.attrs[ai].name == "RootASM" {
+                rootasm.push(f.attrs[ai]);
+            }
+            ai = ai + 1;
+        }
+        this.inRootasm = rootasm.length() > 0;
+        if rootasm.length() == 0 {
+            let ai2 = 0;
+            while ai2 < f.attrs.length() {
+                let attr = f.attrs[ai2];
+                if attr.name == "Section" || attr.name == "Align" || attr.name == "Export" {
+                    this.diags.push(new Diagnostic(Code.E108, "`#[" + attr.name + "]` requires `#[RootASM]`").withSpan(this.spanOf(attr.span)));
+                }
+                ai2 = ai2 + 1;
+            }
+            return;
+        }
+        let ri = 0;
+        while ri < rootasm.length() {
+            if rootasm[ri].args.length() > 0 {
+                this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` takes no arguments").withSpan(this.spanOf(rootasm[ri].span)));
+            }
+            ri = ri + 1;
+        }
+        if !f.isUnsafe {
+            this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` function must be declared `unsafe`").withSpan(this.spanOf(rootasm[0].span)));
+        }
+        let ti = 0;
+        while ti < f.attrs.length() {
+            if f.attrs[ti].name == "TargetFeature" {
+                this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` cannot be combined with `#[TargetFeature]`").withSpan(this.spanOf(f.attrs[ti].span)));
+            }
+            ti = ti + 1;
+        }
+        let ai3 = 0;
+        while ai3 < f.attrs.length() {
+            let attr2 = f.attrs[ai3];
+            if attr2.name == "Section" {
+                this.checkRootasmSection(attr2);
+            } else if attr2.name == "Align" {
+                this.checkRootasmAlign(attr2);
+            } else if attr2.name == "Export" {
+                this.checkRootasmExport(attr2);
+            }
+            ai3 = ai3 + 1;
+        }
+        switch f.body {
+            case.Block(block):
+            if block.stmts.length() == 0 {
+                this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` body may only contain asm instruction calls").withSpan(this.spanOf(span)));
+                return;
+            }
+            let allAllowed = true;
+            let si = 0;
+            while si < block.stmts.length() {
+                let stmt = block.stmts[si];
+                let allowed = false;
+                switch stmt.node {
+                    case.Expr(e):
+                    allowed = rootasmCallAllowed(e.node);
+                    pass;
+                    default: pass;
+                }
+                if !allowed {
+                    allAllowed = false;
+                    this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` body may only contain asm instruction calls").withSpan(this.spanOf(stmt.span)));
+                }
+                si = si + 1;
+            }
+            let termIdx = block.stmts.length() - 1;
+            let si2 = block.stmts.length() - 1;
+            while si2 >= 0 {
+                let stmt2 = block.stmts[si2];
+                let isLabel = false;
+                switch stmt2.node {
+                    case.Expr(e):
+                    let rc = rootasmCallee(e.node);
+                    if rc != null && !(rc as RootasmCallee).memberForm && (rc as RootasmCallee).root == "label" {
+                        isLabel = true;
+                    }
+                    pass;
+                    default: pass;
+                }
+                if !isLabel {
+                    termIdx = si2;
+                    break;
+                }
+                si2 = si2 - 1;
+            }
+            if allAllowed {
+                let last = block.stmts[termIdx];
+                let member: String? = null;
+                switch last.node {
+                    case.Expr(e):
+                    let rc2 = rootasmCallee(e.node);
+                    if rc2 != null {
+                        member = (rc2 as RootasmCallee).member;
+                    }
+                    pass;
+                    default: pass;
+                }
+                this.rootasmTerminatorDiag(member, last.span);
+            }
+            pass;
+            case.Expr(e):
+            if rootasmCallAllowed(e.node) {
+                let rc3 = rootasmCallee(e.node);
+                let member2: String? = null;
+                if rc3 != null {
+                    member2 = (rc3 as RootasmCallee).member;
+                }
+                this.rootasmTerminatorDiag(member2, e.span);
+            } else {
+                this.diags.push(new Diagnostic(Code.E108, "`#[RootASM]` body may only contain asm instruction calls").withSpan(this.spanOf(e.span)));
+            }
+            pass;
+        }
+    }
+
+    fn checkRegexLiteral(value: Spanned<Expr>): Void {
+        let text = strLiteralValue(value.node);
+        if text == null {
+            return;
+        }
+        let err = regexErrorOf(text as String);
+        if err != null {
+            this.diags.push(new Diagnostic(Code.E125, "invalid regex: " + (err as String)).withSpan(this.spanOf(value.span)));
+        }
+    }
+
+    fn errAssignMismatch(name: String, targetTy: String, valTy: String, span: Span): Void {
+        let targetShow = canonTy(targetTy);
+        let valShow = canonTy(valTy);
+        this.diags.push(new Diagnostic(Code.E205, "type mismatch: cannot assign value of type `" + valShow + "` to variable `" + name + "` of type `" + targetShow + "`").withSpan(this.spanOf(span)).withHint("expected `" + targetShow + "`, found `" + valShow + "`"));
+    }
+
+    fn checkReturn(expected: String?, value: Spanned<Expr>, gotTy: String?): Void {
+        if expected == null {
+            return;
+        }
+        let expRaw = expected as String;
+        if expRaw == "Void" {
+            return;
+        }
+        if gotTy == null {
+            return;
+        }
+        let exp = canonTy(expRaw);
+        let got = canonTy(gotTy as String);
+        if got == exp {
+            return;
+        }
+        if this.checkUnsignedLiteral(exp, value) {
+            return;
+        }
+        if exp == "Float" && got == "Int" {
+            return;
+        }
+        if exp == "Float32" && got == "Int" {
+            return;
+        }
+        if exp == "Float32" && got == "Float" {
+            return;
+        }
+        let gotShort = shortName(got);
+        let expShort = shortName(exp);
+        if gotShort != expShort {
+            let conf = this.t.conforms.get(gotShort);
+            if conf != null {
+                let ci = 0;
+                while ci < (conf as Array<String>).length() {
+                    if (conf as Array<String>)[ci] == expShort {
+                        return;
+                    }
+                    ci = ci + 1;
+                }
+            }
+        }
+        let variantOf = this.t.variants.get(gotShort);
+        if variantOf != null && (variantOf as String) == expShort {
+            return;
+        }
+        if this.unionAccepts(exp, got) {
+            return;
+        }
+        this.diags.push(new Diagnostic(Code.E304, "type mismatch in return statement: expected `" + exp + "`, got `" + got + "`").withSpan(this.spanOf(value.span)).withHint("return a value matching the declared return type"));
+    }
+}
+
+fn isFloatLit(e: Expr): Bool {
+    switch e {
+        case.Float(v): return true;
+        default: return false;
+    }
+}
+
+fn isIntReturningStatic(root: String, field: String): Bool {
+    return (root == "Msrs" && field == "read") || (root == "Cpuid" && (field == "eax" || field == "ebx" || field == "ecx" || field == "edx")) || (root == "Paging" && field == "cr3Read") || (root == "Asm" && field == "rdtsc") || (root == "X86Asm" && field == "read") || (root == "A64Asm" && field == "read");
+}
+
+fn isVoidReturningStatic(root: String, field: String): Bool {
+    return (root == "Msrs" && field == "write") || (root == "Paging" && (field == "cr3Write" || field == "invlpg")) || (root == "Cache" && (field == "dcCvac" || field == "icIvau")) || (root == "Asm" && (field == "dsb" || field == "dmb" || field == "isb"));
+}
+
+fn unionMemberAccepts(member: String, val: String): Bool {
+    if canonTy(member) == val {
+        return true;
+    }
+    if shortName(member) == shortName(val) {
+        return true;
+    }
+    return shortName(member) == "Float" && shortName(val) == "Int";
+}
+
+fn splitStrLit(s: String, sep: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i + sep.length() <= s.length() {
+        if s.slice(i, i + sep.length()) == sep {
+            out.push(s.slice(start, i));
+            i = i + sep.length();
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    out.push(s.slice(start, s.length()));
+    return out;
+}
+
+fn isValidIdentText(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let c0 = s.charCodeAt(0);
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) {
+        return false;
+    }
+    let i = 1;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+extension ScopeCheck {
+    fn walkExprTyped(e: Spanned<Expr>): String? {
+        let ty = this.infer(e.node);
+        this.walkExpr(e);
+        return ty;
+    }
+
+    fn walkExprTypedHint(e: Spanned<Expr>, hint: String?): String? {
+        let ty = this.infer(e.node);
+        this.walkWithHint(hint, e);
+        return ty;
+    }
+
+    fn walkExpr(e: Spanned<Expr>): Void {
+        if this.walkDepth >= 64 {
+            this.diags.push(new Diagnostic(Code.E108, "expression nesting is too deep").withSpan(this.spanOf(e.span)));
+            return;
+        }
+        this.walkDepth = this.walkDepth + 1;
+        this.walkExprInner(e, e.node);
+        this.walkDepth = this.walkDepth - 1;
+    }
+
+    fn walkExprInner(e: Spanned<Expr>, node: Expr): Void {
+        let _sw1 = switch node {
+            case.Ident(n): {
+                if n == "Some" || n == "None" {
+                    if !this.denyRemovedValue(n, e.span) {
+                        this.checkIdentUse(n, e.span);
+                    }
+                    return;
+                }
+                this.checkIdentUse(n, e.span);
+                0
+            }
+            case.This: {
+                this.checkIdentUse("this", e.span);
+                0
+            }
+            case.Super: {
+                this.checkIdentUse("super", e.span);
+                0
+            }
+            case.RegexLit(pattern, flags, span): {
+                let err = regexErrorOf(pattern);
+                if err != null {
+                    this.diags.push(new Diagnostic(Code.E125, "invalid regex: " + (err as String)).withSpan(this.spanOf(span)));
+                }
+                0
+            }
+            case.Markup(m): {
+                let calleeSpan = e.span;
+                if m.callee != null {
+                    calleeSpan = (m.callee as Spanned<Expr>).span;
+                }
+                this.checkMarkup(m, calleeSpan);
+                0
+            }
+            case.Interp(parts): {
+                let pi = 0;
+                while pi < parts.length() {
+                    let pexpr = interpPartExprOfW(parts[pi]);
+                    if pexpr != null {
+                        this.walkExpr(pexpr as Spanned<Expr>);
+                    }
+                    pi = pi + 1;
+                }
+                0
+            }
+            case.Array(items): {
+                let elemHint: String? = null;
+                if this.enumHint != null {
+                    elemHint = arrayElementOf(this.enumHint as String);
+                }
+                if elemHint == null {
+                    let fi = 0;
+                    while fi < items.length() {
+                        if !items[fi].spread {
+                            elemHint = this.infer(items[fi].expr.node);
+                            break;
+                        }
+                        fi = fi + 1;
+                    }
+                }
+                let ii = 0;
+                while ii < items.length() {
+                    let it = items[ii];
+                    if it.spread {
+                        this.checkSpread(it);
+                        this.walkWithHint(null, it.expr);
+                    } else {
+                        this.walkWithHint(elemHint, it.expr);
+                    }
+                    ii = ii + 1;
+                }
+                0
+            }
+            case.Tuple(items): {
+                let ti = 0;
+                while ti < items.length() {
+                    this.walkExpr(items[ti]);
+                    ti = ti + 1;
+                }
+                0
+            }
+            case.TupleGet(base, idx): {
+                this.walkExpr(base);
+                0
+            }
+            case.Record(entries): {
+                let ri = 0;
+                while ri < entries.length() {
+                    this.walkExpr(recordEntryValue(entries[ri]));
+                    ri = ri + 1;
+                }
+                0
+            }
+            case.MapLiteral(entries): {
+                let mi = 0;
+                while mi < entries.length() {
+                    this.walkExpr(mapEntryValue(entries[mi]));
+                    mi = mi + 1;
+                }
+                0
+            }
+            case.Binary(op, lhs, rhs): {
+                let binOpWalk = binOpOfExpr(node);
+                if binOpWalk == BinOp.Eq || binOpWalk == BinOp.NotEq {
+                    let lt = this.infer(lhs.node);
+                    let rt = this.infer(rhs.node);
+                    this.walkWithHint(rt, lhs);
+                    this.walkWithHint(lt, rhs);
+                } else {
+                    this.walkWithHint(null, lhs);
+                    this.walkWithHint(null, rhs);
+                }
+                0
+            }
+            case.Unary(op, rhs): {
+                this.walkExpr(rhs);
+                let unOpWalk = unOpOfExpr(node);
+                if unOpWalk == UnOp.PreInc || unOpWalk == UnOp.PreDec {
+                    this.checkIncdecTarget(rhs.node, rhs.span, "increment");
+                }
+                0
+            }
+            case.Postfix(op, ex): {
+                this.walkExpr(ex);
+                this.checkIncdecTarget(ex.node, ex.span, "increment");
+                0
+            }
+            case.Ternary(cond, thenE, otherwise): {
+                this.walkWithHint(null, cond);
+                let branch: String? = this.enumHint;
+                if branch == null {
+                    branch = this.infer(thenE.node);
+                }
+                if branch == null {
+                    branch = this.infer(otherwise.node);
+                }
+                this.walkWithHint(branch, thenE);
+                this.walkWithHint(branch, otherwise);
+                0
+            }
+            case.Range(lo, hi, inclusive): {
+                this.walkExpr(lo);
+                this.walkExpr(hi);
+                0
+            }
+            case.Call(callee, typeArgs, args, trailing): {
+                this.walkCall(e, callee, args, trailing);
+                0
+            }
+            case.New(target, typeArgs, args): {
+                if shortName(target) == "Option" {
+                    this.denyRemovedValue(target, e.span);
+                }
+                if !this.shadowedLocal(target) {
+                    this.checkCatalogStubNew(target, e.span);
+                }
+                if startsUppercase(target) {
+                    this.useName(target);
+                }
+                if !this.shadowedLocal(target) {
+                    this.checkDeprecatedType(target, e.span);
+                }
+                this.checkCtorArity(target, args, e.span);
+                let short = shortName(target);
+                let ctorParamsFor = this.t.ctorParams.get(target);
+                if ctorParamsFor == null {
+                    ctorParamsFor = this.t.ctorParams.get(short);
+                }
+                let hints: Array<String? >? = null;
+                if ctorParamsFor != null {
+                    hints = argHints(ctorParamsFor as Array<ParamInfo>, args);
+                }
+                this.walkArgsWith(hints, args);
+                0
+            }
+            case.Index(base, index): {
+                this.walkExpr(base);
+                this.walkExpr(index);
+                let isRange = isRangeExpr(index.node);
+                if isRange {
+                    let baseTy = this.infer(base.node);
+                    let isSliceable = true;
+                    if baseTy != null {
+                        let bs2 = shortName(baseTy as String);
+                        isSliceable = bs2 == "Array" || bs2 == "String";
+                    }
+                    if !isSliceable {
+                        this.diags.push(new Diagnostic(Code.E108, "range index needs an Array or String target").withSpan(this.spanOf(index.span)));
+                    }
+                }
+                0
+            }
+            case.Member(base, field): {
+                let removedRoot = false;
+                let rootNameM = identNameOf(base.node);
+                if rootNameM != null && this.denyRemovedValue(rootNameM as String, base.span) {
+                    removedRoot = true;
+                }
+                if removedRoot {
+                    return;
+                }
+                if isRemovedPollBase(base.node) && !this.shadowed("Poll") {
+                    this.diags.push(new Diagnostic(Code.E303, "unresolved identifier `Poll`").withSpan(this.spanOf(base.span)).withHint("`Poll` was removed; use `Promise`"));
+                    return;
+                }
+                this.walkExpr(base);
+                this.checkDeprecatedMemberRef(base.node, field, e.span);
+                if field == "length" || field == "len" {
+                    let baseTy2 = this.infer(base.node);
+                    if baseTy2 != null {
+                        let bs3 = shortName(baseTy2 as String);
+                        if bs3 == "String" || bs3 == "Array" {
+                            if !this.usedPrelude.has(bs3) {
+                                this.usedPrelude.add(bs3);
+                            }
+                        }
+                    }
+                }
+                0
+            }
+            case.Coalesce(lhs, rhs): {
+                this.walkWithHint(null, lhs);
+                let lhsTy = this.infer(lhs.node);
+                let hint: String? = null;
+                if lhsTy != null {
+                    hint = trimEndChar(lhsTy as String, "?");
+                }
+                this.walkWithHint(hint, rhs);
+                0
+            }
+            case.OptChain(base, field): {
+                this.walkExpr(base);
+                this.checkDeprecatedMemberRef(base.node, field, e.span);
+                0
+            }
+            case.OptCall(base, field, args): {
+                if field == "poll" {
+                    this.diags.push(new Diagnostic(Code.E111, "'poll()' is an internal runtime intrinsic and cannot be invoked directly. Use 'await' or 'promise.wait()' instead.").withSpan(this.spanOf(e.span)));
+                    return;
+                }
+                this.walkExpr(base);
+                this.checkDeprecatedMemberRef(base.node, field, e.span);
+                let oparams: Array<String? >? = null;
+                let baseTy3 = this.memberReceiverTy(base.node);
+                if baseTy3 != null {
+                    let bs4 = shortName(baseTy3 as String);
+                    if bs4 == "String" || bs4 == "Array" {
+                        this.checkBuiltinMethod(baseTy3 as String, field, args, e.span);
+                    } else {
+                        this.checkClassMethod(baseTy3 as String, field, args, e.span, false);
+                        oparams = this.methodOrExtHints(bs4, field, args);
+                    }
+                }
+                this.walkArgsWith(oparams, args);
+                0
+            }
+            case.Cast(inner, ty): {
+                this.noteTy(ty);
+                this.denyRemovedTy(ty, e.span);
+                let hint2 = tyName(ty);
+                this.walkWithHint(hint2, inner);
+                0
+            }
+            case.Is(base, target): {
+                this.noteTy(target);
+                this.denyRemovedTy(target, e.span);
+                this.walkExpr(base);
+                0
+            }
+            case.ImplicitMember(path): {
+                this.checkImplicitMember(path, e.span);
+                0
+            }
+            case.Macro(name, args, bracket): {
+                let mi2 = 0;
+                while mi2 < args.length() {
+                    this.walkExpr(args[mi2]);
+                    mi2 = mi2 + 1;
+                }
+                0
+            }
+            case.Closure(decay, isAsync, params, ret, throwsFlag, body): {
+                let outerThis = this.allowThis;
+                let outerExp = this.expected;
+                this.expected = null;
+                let outerHint = this.enumHint;
+                this.enumHint = null;
+                if decay {
+                    this.allowThis = true;
+                }
+                let pi2 = 0;
+                while pi2 < params.length() {
+                    let pt: Type? = params[pi2].ty;
+                    if pt != null {
+                        this.denyRemovedTy(pt as Type, e.span);
+                    }
+                    pi2 = pi2 + 1;
+                }
+                let retT: Type? = ret;
+                if retT != null {
+                    this.denyRemovedTy(retT as Type, e.span);
+                }
+                this.expected = bodyReturnType(retT, isAsync);
+                this.pushScope();
+                let pi3 = 0;
+                while pi3 < params.length() {
+                    let p = params[pi3];
+                    let pty: Type? = p.ty;
+                    let ptyName: String? = null;
+                    if pty != null {
+                        ptyName = tyName(pty as Type);
+                    }
+                    this.declare(p.name, ptyName, true);
+                    let pElem: String? = null;
+                    if pty != null {
+                        pElem = arrayElemOfType(pty as Type);
+                    }
+                    this.declareElem(p.name, pElem);
+                    pi3 = pi3 + 1;
+                }
+                this.walkClosureBody(body);
+                this.popScope();
+                this.allowThis = outerThis;
+                this.expected = outerExp;
+                this.enumHint = outerHint;
+                0
+            }
+            case.UnsafeBlock(b): {
+                this.walkBlock(b);
+                0
+            }
+            case.Await(inner): {
+                this.walkExpr(inner);
+                0
+            }
+            case.Propagate(inner): {
+                this.walkExpr(inner);
+                0
+            }
+            case.Switch(scrutinee, cases, defaultBody): {
+                this.walkExpr(scrutinee);
+                let scrutTy = this.infer(scrutinee.node);
+                let ci = 0;
+                while ci < cases.length() {
+                    let c = cases[ci];
+                    let binds: Array<ParamInfo> = [];
+                    this.patternBinds(c.pattern, scrutTy, binds);
+                    let isTy = patternIsTypeOf(c.pattern);
+                    if isTy != null {
+                        let scrutName = identNameOf(scrutinee.node);
+                        if scrutName != null {
+                            binds.push(new ParamInfo(scrutName as String, shortTyName(isTy as Type)));
+                        }
+                    }
+                    this.pushScope();
+                    let bi = 0;
+                    while bi < binds.length() {
+                        this.declare(binds[bi].name, binds[bi].ty, true);
+                        bi = bi + 1;
+                    }
+                    let g: Spanned<Expr>? = c.guardExpr;
+                    if g != null {
+                        this.walkExpr(g as Spanned<Expr>);
+                    }
+                    this.walkSwitchExprBody(c.body);
+                    this.popScope();
+                    ci = ci + 1;
+                }
+                let defBody = switchDefaultBodyOf(node);
+                if defBody != null {
+                    this.walkSwitchExprBody(defBody as SwitchExprBody);
+                }
+                0
+            }
+            default: {
+                0
+            }
+        }
+        let _swEnd = _sw1;
+    }
+}
+
+extension ScopeCheck {
+    fn walkCall(e: Spanned<Expr>, callee: Spanned<Expr>, args: Array<CallArg>, trailing: Block?): Void {
+        this.walkCallInner(e, callee, callee.node, args, trailing);
+    }
+
+    fn walkCallInner(e: Spanned<Expr>, callee: Spanned<Expr>, calleeNode: Expr, args: Array<CallArg>, trailing: Block?): Void {
+        let implicitPathWide = implicitMemberPathOf(calleeNode);
+        let isImplicit = implicitPathWide != null;
+        let implicitPath: Array<String> = [];
+        if implicitPathWide != null {
+            implicitPath = implicitPathWide as Array<String>;
+        }
+        if isImplicit {
+            let cspan = callee.span;
+            this.checkImplicitMember(implicitPath, cspan);
+            let hints: Array<String? >? = null;
+            if this.enumHint != null && implicitPath.length() > 0 {
+                hints = this.variantPayloadHints(this.enumHint as String, implicitPath[implicitPath.length() - 1], args.length());
+            }
+            if hints != null {
+                let hs = hints as Array<String? >;
+                let ai = 0;
+                while ai < args.length() {
+                    let h: String? = null;
+                    if ai < hs.length() {
+                        h = hs[ai];
+                    }
+                    this.walkWithHint(h, args[ai].value);
+                    ai = ai + 1;
+                }
+            } else {
+                let ai2 = 0;
+                while ai2 < args.length() {
+                    this.walkWithHint(null, args[ai2].value);
+                    ai2 = ai2 + 1;
+                }
+            }
+            if trailing != null {
+                this.walkBlock(trailing as Block);
+            }
+            return;
+        }
+        let params: Array<String? >? = null;
+        switch calleeNode {
+            case.Ident(n):
+            if n == "print" && !this.shadowedLocal(n) && !this.t.globals.has(n) {
+                this.diags.push(new Diagnostic(Code.E108, "`print` is not a function; use the `print!` macro").withSpan(this.spanOf(callee.span)).withHint("write `print!(...)`; use `println!` when you need a newline"));
+                let ai3 = 0;
+                while ai3 < args.length() {
+                    this.walkExpr(args[ai3].value);
+                    ai3 = ai3 + 1;
+                }
+                if trailing != null {
+                    this.walkBlock(trailing as Block);
+                }
+                return;
+            }
+            if n == "Some" || n == "None" {
+                this.denyRemovedValue(n, callee.span);
+            }
+            if startsUppercase(n) {
+                this.useName(n);
+            } else if (n == "mem" || n == "read" || n == "sym") && !this.shadowedLocal(n) && !this.t.globals.has(n) {} else if !this.useName(n) {
+                this.errUndefined(n, callee.span);
+            }
+            if !this.shadowedLocal(n) {
+                this.checkDeprecatedFn(n, callee.span);
+                if startsUppercase(n) {
+                    this.checkDeprecatedType(n, callee.span);
+                }
+            }
+            if this.t.classes.has(n) && !this.t.structs.has(n) && !this.shadowedLocal(n) {
+                let short = shortName(n);
+                let primitiveStub = false;
+                if startsWithStr(n, "std.prelude.") {
+                    primitiveStub = short == "Int" || short == "Float" || short == "Float64" || short == "Float32" || short == "FastFloat" || short == "FastFloat64" || short == "FastFloat32" || short == "Bool" || short == "String" || short == "Char" || short == "Array" || short == "GenRef";
+                }
+                if !primitiveStub {
+                    this.diags.push(new Diagnostic(Code.E204, "class `" + n + "` cannot be invoked without `new`").withSpan(this.spanOf(callee.span)).withHint("use `new " + n + "(...)` to instantiate it"));
+                }
+            }
+            if trailing == null && !this.shadowedLocal(n) && !this.t.classes.has(n) {
+                this.checkFnArity(n, args, e.span, trailing != null);
+            }
+            if !this.shadowedLocal(n) {
+                let fp = this.t.fnParams.get(n);
+                if fp != null {
+                    params = argHints(fp as Array<ParamInfo>, args);
+                }
+            }
+            pass;
+            case.Member(base, field):
+            if field == "poll" {
+                this.diags.push(new Diagnostic(Code.E111, "'poll()' is an internal runtime intrinsic and cannot be invoked directly. Use 'await' or 'promise.wait()' instead.").withSpan(this.spanOf(callee.span)));
+                return;
+            }
+            let removedRoot2 = false;
+            let rootNameD = identNameOf(base.node);
+            if rootNameD != null && this.denyRemovedValue(rootNameD as String, base.span) {
+                removedRoot2 = true;
+            }
+            if removedRoot2 {
+                let ai4 = 0;
+                while ai4 < args.length() {
+                    this.walkExpr(args[ai4].value);
+                    ai4 = ai4 + 1;
+                }
+                if trailing != null {
+                    this.walkBlock(trailing as Block);
+                }
+                return;
+            }
+            if isRemovedPollBase(base.node) && !this.shadowed("Poll") {
+                this.diags.push(new Diagnostic(Code.E303, "unresolved identifier `Poll`").withSpan(this.spanOf(base.span)).withHint("`Poll` was removed; use `Promise`"));
+                return;
+            }
+            this.walkExpr(base);
+            let rootNameS = identNameOf(base.node);
+            if rootNameS != null {
+                let root = rootNameS as String;
+                if root == "Float" || endsWithStr(root, ".Float") || root == "Float64" || endsWithStr(root, ".Float64") || root == "Float32" || endsWithStr(root, ".Float32") || root == "FastFloat" || endsWithStr(root, ".FastFloat") || root == "FastFloat32" || endsWithStr(root, ".FastFloat32") {
+                    this.checkFloatStatic(field, args, callee.span);
+                }
+                if root == "CPU" || endsWithStr(root, ".CPU") {
+                    this.checkCpuStatic(field, args, callee.span);
+                }
+                if root == "Interrupts" || endsWithStr(root, ".Interrupts") {
+                    this.checkInterruptsStatic(field, args, callee.span);
+                }
+                if root == "Asm" || endsWithStr(root, ".Asm") {
+                    this.checkAsmStatic(field, args, callee.span);
+                }
+                if root == "Ports" || endsWithStr(root, ".Ports") {
+                    this.checkPortsStatic(field, args, callee.span);
+                }
+                if root == "SysRegs" || endsWithStr(root, ".SysRegs") {
+                    this.checkSysregsStatic(field, args, callee.span);
+                }
+                if root == "Msrs" || endsWithStr(root, ".Msrs") {
+                    this.checkMsrsStatic(field, args, callee.span);
+                }
+                if root == "Cpuid" || endsWithStr(root, ".Cpuid") {
+                    this.checkCpuidStatic(field, args, callee.span);
+                }
+                if root == "Paging" || endsWithStr(root, ".Paging") {
+                    this.checkPagingStatic(field, args, callee.span);
+                }
+                if root == "Cache" || endsWithStr(root, ".Cache") {
+                    this.checkCacheStatic(field, args, callee.span);
+                }
+                if root == "X86Asm" || endsWithStr(root, ".X86Asm") {
+                    this.checkX86asmStatic(field, args, callee.span);
+                }
+                if root == "A64Asm" || endsWithStr(root, ".A64Asm") {
+                    this.checkA64asmStatic(field, args, callee.span);
+                }
+                if shortName(root) == "Pattern" && (field == "compile" || field == "tryCompile") && !this.shadowedLocal(root) && args.length() > 0 {
+                    this.checkRegexLiteral(args[0].value);
+                }
+            }
+            let baseIsMember = isMemberExpr(base.node);
+            if baseIsMember {
+                let path2 = dottedIdentPath(base.node);
+                if path2 != null {
+                    let tailSeg = lastSegment(path2 as String);
+                    if tailSeg == "Interrupts" {
+                        this.checkInterruptsStatic(field, args, callee.span);
+                    } else if tailSeg == "Asm" {
+                        this.checkAsmStatic(field, args, callee.span);
+                    } else if tailSeg == "Ports" {
+                        this.checkPortsStatic(field, args, callee.span);
+                    } else if tailSeg == "SysRegs" {
+                        this.checkSysregsStatic(field, args, callee.span);
+                    } else if tailSeg == "Msrs" {
+                        this.checkMsrsStatic(field, args, callee.span);
+                    } else if tailSeg == "Cpuid" {
+                        this.checkCpuidStatic(field, args, callee.span);
+                    } else if tailSeg == "Paging" {
+                        this.checkPagingStatic(field, args, callee.span);
+                    } else if tailSeg == "Cache" {
+                        this.checkCacheStatic(field, args, callee.span);
+                    } else if tailSeg == "X86Asm" {
+                        this.checkX86asmStatic(field, args, callee.span);
+                    } else if tailSeg == "A64Asm" {
+                        this.checkA64asmStatic(field, args, callee.span);
+                    }
+                }
+            }
+            this.checkDeprecatedMemberRef(base.node, field, callee.span);
+            let baseTy = this.memberReceiverTy(base.node);
+            if baseTy != null {
+                let short3 = shortName(baseTy as String);
+                if short3 == "String" || short3 == "Array" || short3 == "Option" || short3 == "Result" || short3 == "Float" || short3 == "Float64" || short3 == "Float32" || short3 == "FastFloat" || short3 == "FastFloat64" || short3 == "FastFloat32" {
+                    if !this.usedPrelude.has(short3) {
+                        this.usedPrelude.add(short3);
+                    }
+                    this.checkBuiltinMethod(baseTy as String, field, args, callee.span);
+                } else {
+                    this.checkClassMethod(baseTy as String, field, args, callee.span, trailing != null);
+                    params = this.methodOrExtHints(short3, field, args);
+                }
+            } else {
+                let rootNameE = identNameOf(base.node);
+                if rootNameE != null {
+                    let root = rootNameE as String;
+                    let short4 = shortName(root);
+                    if this.t.classes.has(root) || this.t.classes.has(short4) || this.t.globals.has(root) {
+                        let q = short4 + "." + field;
+                        let staticsOf = this.t.statics.get(short4);
+                        let isStatic = false;
+                        if staticsOf != null && (staticsOf as Set<String>).has(field) {
+                            isStatic = true;
+                        }
+                        if isStatic || this.t.fnArity.has(q) {
+                            if !this.shadowedLocal(root) {
+                                this.checkFnArity(q, args, e.span, trailing != null);
+                            }
+                            let mp2 = this.t.methodParams.get(short4);
+                            let foundP: Array<ParamInfo>? = null;
+                            if mp2 != null {
+                                foundP = (mp2 as Map<String, Array<ParamInfo>>).get(field);
+                            }
+                            if foundP != null {
+                                params = argHints(foundP as Array<ParamInfo>, args);
+                            } else {
+                                let fp2 = this.t.fnParams.get(q);
+                                if fp2 != null {
+                                    params = argHints(fp2 as Array<ParamInfo>, args);
+                                }
+                            }
+                        } else if this.methodArity(short4, field) != null || this.extArity(short4, field) != null {
+                            if !this.shadowedLocal(root) {
+                                this.diags.push(new Diagnostic(Code.E108, "`" + q + "` is an instance method and cannot be called on the type").withSpan(this.spanOf(e.span)).withHint("call it on an instance, e.g. `new " + short4 + "(..)." + field + "(..)`"));
+                            }
+                            params = this.methodOrExtHints(short4, field, args);
+                        }
+                    }
+                }
+            }
+            pass;
+            default:
+            this.walkExpr(callee);
+            pass;
+        }
+        this.walkArgsWith(params, args);
+        if trailing != null {
+            this.walkBlock(trailing as Block);
+        }
+    }
+}
+
+extension ScopeCheck {
+    fn walkSwitchExprBody(body: SwitchExprBody): Void {
+        switch body {
+            case.Expr(e2):
+            this.walkExpr(e2);
+            pass;
+            case.Block(b):
+            this.walkBlock(b);
+            pass;
+        }
+    }
+
+    fn walkClosureBody(body: FnBody): Void {
+        switch body {
+            case.Block(b):
+            this.walkBlock(b);
+            pass;
+            case.Expr(inner):
+            let got = this.walkExprTypedHint(inner, this.expected);
+            let expNow = this.expected;
+            this.expected = null;
+            this.checkReturn(expNow, inner, got);
+            this.expected = expNow;
+            pass;
+        }
+    }
+
+    fn checkMarkup(m: MarkupExpr, calleeSpan: Span): Void {
+        let texts: Array<MarkupChild> = [];
+        let elems: Array<MarkupChild> = [];
+        let ci = 0;
+        while ci < m.children.length() {
+            let child = m.children[ci];
+            if markupChildIsText(child) {
+                texts.push(child);
+            } else {
+                elems.push(child);
+            }
+            ci = ci + 1;
+        }
+        if m.callee == null {
+            let ci2 = 0;
+            while ci2 < m.children.length() {
+                let child2 = m.children[ci2];
+                if markupChildIsText(child2) {
+                    this.diags.push(new Diagnostic(Code.E108, "text content in a fragment has no `text` parameter; wrap it in <Text>...</Text>").withSpan(this.spanOf(markupChildSpanOf(child2))));
+                } else {
+                    this.walkExpr(markupChildExprOf(child2) as Spanned<Expr>);
+                }
+                ci2 = ci2 + 1;
+            }
+            return;
+        }
+        let callee = m.callee as Spanned<Expr>;
+        let tagParts = tagPartsOf(callee.node);
+        if tagParts == null {
+            let ai = 0;
+            while ai < m.attrs.length() {
+                let v: Spanned<Expr>? = m.attrs[ai].value;
+                if v != null {
+                    this.walkExpr(v as Spanned<Expr>);
+                }
+                ai = ai + 1;
+            }
+            let ei = 0;
+            while ei < elems.length() {
+                let childExpr3 = markupChildExprOf(elems[ei]);
+                if childExpr3 != null {
+                    this.walkExpr(childExpr3 as Spanned<Expr>);
+                }
+                ei = ei + 1;
+            }
+            return;
+        }
+        let tp = tagParts as Array<String>;
+        let full = tp[0];
+        let short = tp[1];
+        let root = tp[2];
+        let shadowed = this.shadowedLocal(root);
+        let params: Array<ParamInfo>? = null;
+        if !shadowed {
+            params = this.t.fnParams.get(full);
+            if params == null {
+                params = this.t.fnParams.get(short);
+            }
+        }
+        let isClass = !shadowed && (this.t.classes.has(full) || this.t.classes.has(short));
+        let knownElsewhere = !shadowed && (this.t.globals.has(full) || this.t.globals.has(short) || this.t.globals.has(root));
+        if shadowed {
+            this.diags.push(new Diagnostic(Code.E108, "markup tag `<" + short + ">` is shadowed by a local named `" + root + "`; tags must be declared or imported functions").withSpan(this.spanOf(calleeSpan)));
+        } else if isClass {
+            this.diags.push(new Diagnostic(Code.E108, "`" + short + "` is a class; markup tags must be functions (use `new " + short + "(...)` to construct it)").withSpan(this.spanOf(calleeSpan)));
+        } else if params == null && !knownElsewhere {
+            this.diags.push(new Diagnostic(Code.E108, "unknown markup tag `<" + short + ">`; declare or import a function named `" + short + "`").withSpan(this.spanOf(calleeSpan)).withHint("add `fn " + short + "(...)` in this file or `import \{ " + short + " } from \"...\"`"));
+        }
+        let ai2 = 0;
+        while ai2 < m.attrs.length() {
+            let attr = m.attrs[ai2];
+            let v2: Spanned<Expr>? = attr.value;
+            if v2 != null {
+                let hint: String? = null;
+                if params != null {
+                    let pi = 0;
+                    while pi < (params as Array<ParamInfo>).length() {
+                        if (params as Array<ParamInfo>)[pi].name == attr.name {
+                            hint = (params as Array<ParamInfo>)[pi].ty;
+                        }
+                        pi = pi + 1;
+                    }
+                }
+                this.walkWithHint(hint, v2 as Spanned<Expr>);
+            }
+            ai2 = ai2 + 1;
+        }
+        let childrenHint: String? = null;
+        if params != null {
+            let pi2 = 0;
+            while pi2 < (params as Array<ParamInfo>).length() {
+                if (params as Array<ParamInfo>)[pi2].name == "children" {
+                    childrenHint = (params as Array<ParamInfo>)[pi2].ty;
+                }
+                pi2 = pi2 + 1;
+            }
+        }
+        let elemHint: String? = null;
+        if childrenHint != null {
+            elemHint = arrayElementOf(childrenHint as String);
+        }
+        let ei2 = 0;
+        while ei2 < elems.length() {
+            let child4 = elems[ei2];
+            let childExpr4 = markupChildExprOf(child4) as Spanned<Expr>;
+            if markupChildIsElement(child4) {
+                this.walkWithHint(elemHint, childExpr4);
+            } else {
+                this.walkWithHint(childrenHint, childExpr4);
+            }
+            ei2 = ei2 + 1;
+        }
+        if params == null {
+            return;
+        }
+        let ps = params as Array<ParamInfo>;
+        let validNames: Array<String> = [];
+        let vni = 0;
+        while vni < ps.length() {
+            validNames.push(ps[vni].name);
+            vni = vni + 1;
+        }
+        let seenAttrs = new Set<String>();
+        let ai3 = 0;
+        while ai3 < m.attrs.length() {
+            let attr2 = m.attrs[ai3];
+            if seenAttrs.has(attr2.name) {
+                this.diags.push(new Diagnostic(Code.E108, "duplicate attribute `" + attr2.name + "` on `<" + short + ">`").withSpan(this.spanOf(attr2.nameSpan)));
+            } else {
+                seenAttrs.add(attr2.name);
+                let hasParam = false;
+                let ppi = 0;
+                while ppi < ps.length() {
+                    if ps[ppi].name == attr2.name {
+                        hasParam = true;
+                    }
+                    ppi = ppi + 1;
+                }
+                if !hasParam {
+                    this.diags.push(new Diagnostic(Code.E108, "unknown attribute `" + attr2.name + "` on `<" + short + ">`; valid attributes are: " + joinParts(validNames, ", ")).withSpan(this.spanOf(attr2.nameSpan)));
+                }
+            }
+            ai3 = ai3 + 1;
+        }
+        if texts.length() > 0 {
+            let firstText = texts[0];
+            let textSpan = markupChildSpanOf(firstText);
+            let hasTextAttr = false;
+            let tai = 0;
+            while tai < m.attrs.length() {
+                if m.attrs[tai].name == "text" {
+                    hasTextAttr = true;
+                }
+                tai = tai + 1;
+            }
+            let hasTextParam = false;
+            let textParamTy: String? = null;
+            let tpi = 0;
+            while tpi < ps.length() {
+                if ps[tpi].name == "text" {
+                    hasTextParam = true;
+                    textParamTy = ps[tpi].ty;
+                }
+                tpi = tpi + 1;
+            }
+            if hasTextAttr {
+                this.diags.push(new Diagnostic(Code.E108, "`text` on `<" + short + ">` is already set by an attribute; remove the text content or the attribute").withSpan(this.spanOf(textSpan)));
+            } else if !hasTextParam {
+                this.diags.push(new Diagnostic(Code.E108, "`<" + short + ">` has no `text` parameter; wrap the text in <Text>...</Text> or add a `text` parameter").withSpan(this.spanOf(textSpan)));
+            } else if textParamTy != null {
+                let tshort = shortName(textParamTy as String);
+                if tshort != "String" && tshort != "Char" && tshort != "Any" {
+                    this.diags.push(new Diagnostic(Code.E108, "`text` parameter of `<" + short + ">` is `" + tshort + "`, not `String`").withSpan(this.spanOf(textSpan)));
+                }
+            }
+            if texts.length() > 1 {
+                let secondSpan = markupChildSpanOf(texts[1]);
+                this.diags.push(new Diagnostic(Code.E108, "duplicate text content in `<" + short + ">`; wrap a <Text> element around interrupting content").withSpan(this.spanOf(secondSpan)));
+            }
+            if elems.length() > 0 {
+                this.diags.push(new Diagnostic(Code.E108, "text content cannot be mixed with element or expression children in `<" + short + ">`; wrap the text in <Text>...</Text>").withSpan(this.spanOf(textSpan)));
+            }
+        }
+        if elems.length() > 0 {
+            let hasChildren = false;
+            let hci = 0;
+            while hci < ps.length() {
+                if ps[hci].name == "children" {
+                    hasChildren = true;
+                }
+                hci = hci + 1;
+            }
+            if !hasChildren {
+                let firstChild = elems[0];
+                let childSpan = markupChildSpanOf(firstChild);
+                this.diags.push(new Diagnostic(Code.E108, "`<" + short + ">` has no `children` parameter and cannot contain elements; add a trailing `children` parameter or remove the children").withSpan(this.spanOf(childSpan)));
+            }
+        }
+    }
+
+    fn checkSpread(it: ArrayElem): Void {
+        let ty = this.infer(it.expr.node);
+        let isArray = false;
+        if ty != null {
+            let t = ty as String;
+            let baseSeg = lastSegment(t);
+            let lt = indexOfSub(baseSeg, "<");
+            let head = baseSeg;
+            if lt >= 0 {
+                head = baseSeg.slice(0, lt);
+            }
+            isArray = head == "Array";
+        }
+        if !isArray {
+            this.diags.push(new Diagnostic(Code.E108, "spread `...` needs an Array value").withSpan(this.spanOf(it.expr.span)));
+        }
+    }
+
+    fn checkIncdecTarget(target: Expr, span: Span, what: String): Void {
+        switch target {
+            case.Ident(n):
+            let bm = this.bindingMutable(n);
+            if (bm != null && (bm as Bool) == false) || this.t.consts.has(n) {
+                this.diags.push(new Diagnostic(Code.E108, "cannot mutate `const` variable `" + n + "` with `" + what + "`").withSpan(this.spanOf(span)).withHint("declare it with `let` to allow reassignment"));
+            }
+            pass;
+            case.Member(base, field):
+            pass;
+            case.Index(base, index):
+            pass;
+            case.Unary(op, rhs):
+            if op == UnOp.Deref {
+                pass;
+            } else {
+                this.diags.push(new Diagnostic(Code.E108, "invalid target for " + what + " operator").withSpan(this.spanOf(span)));
+            }
+            pass;
+            default:
+            this.diags.push(new Diagnostic(Code.E108, "invalid target for " + what + " operator").withSpan(this.spanOf(span)));
+            pass;
+        }
+    }
+
+    fn patternBinds(pat: Pattern, scrutineeTy: String?, out: Array<ParamInfo>): Void {
+        switch pat {
+            case.Enum(path, args):
+            let payloads: Array<String? > = [];
+            if path.length() > 0 {
+                let vname = path[path.length() - 1];
+                let qual: String? = null;
+                if path.length() > 1 {
+                    qual = path[path.length() - 2];
+                }
+                let scrutShort: String? = null;
+                if scrutineeTy != null {
+                    let st = scrutineeTy as String;
+                    let seg = st;
+                    let cc = indexOfSub(st, "::");
+                    if cc >= 0 {
+                        seg = st.slice(cc + 2, st.length());
+                    }
+                    scrutShort = shortName(seg);
+                }
+                let matchedScrutinee = false;
+                let di = 0;
+                while di < this.module.decls.length() && !matchedScrutinee {
+                    let decl = this.module.decls[di];
+                    switch decl.node {
+                        case.Enum(access, name, typeParams, members, attrs, docs):
+                        let skipDecl = false;
+                        if qual != null {
+                            if shortName(name) != (qual as String) {
+                                skipDecl = true;
+                            }
+                        } else if scrutShort != null {
+                            if shortName(name) != (scrutShort as String) {
+                                skipDecl = true;
+                            }
+                        }
+                        if !skipDecl {
+                            let mi = 0;
+                            while mi < members.length() {
+                                if members[mi].name == vname {
+                                    payloads = [];
+                                    let m = members[mi];
+                                    let tpi = 0;
+                                    while tpi < m.payload.length() {
+                                        let n = tyName(m.payload[tpi]);
+                                        if n != null {
+                                            let isTypeParam = false;
+                                            let tii = 0;
+                                            while tii < typeParams.length() {
+                                                if typeParams[tii] == (n as String) {
+                                                    isTypeParam = true;
+                                                }
+                                                tii = tii + 1;
+                                            }
+                                            if isTypeParam {
+                                                payloads.push(null);
+                                            } else {
+                                                payloads.push(n);
+                                            }
+                                        } else {
+                                            payloads.push(null);
+                                        }
+                                        tpi = tpi + 1;
+                                    }
+                                    matchedScrutinee = qual == null && scrutShort != null;
+                                }
+                                mi = mi + 1;
+                            }
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    di = di + 1;
+                }
+            }
+            let ai = 0;
+            while ai < args.length() {
+                let a = args[ai];
+                let litExpr = patternLiteralOf(a);
+                if litExpr != null {
+                    let litName = identNameOf((litExpr as Spanned<Expr>).node);
+                    if litName != null {
+                        let taken: String? = null;
+                        if ai < payloads.length() {
+                            taken = payloads[ai];
+                            payloads[ai] = null;
+                        }
+                        out.push(new ParamInfo(litName as String, taken));
+                    }
+                } else {
+                    let payloadTy: String? = null;
+                    if ai < payloads.length() {
+                        payloadTy = payloads[ai];
+                    }
+                    this.patternBinds(a, payloadTy, out);
+                }
+                ai = ai + 1;
+            }
+            pass;
+            case.Literal(e):
+            if identNameOf(e.node) == null {
+                this.patternUses(pat, []);
+            }
+            pass;
+            case.Range(lo, hi, inclusive):
+            this.walkExpr(lo);
+            this.walkExpr(hi);
+            pass;
+            default: pass;
+        }
+    }
+
+    fn patternUses(pat: Pattern, bound: Array<String>): Void {
+        switch pat {
+            case.Literal(e):
+            let litName2 = identNameOf(e.node);
+            if litName2 == null {
+                this.walkExpr(e);
+            } else {
+                let isBound = false;
+                let bi = 0;
+                while bi < bound.length() {
+                    if bound[bi] == (litName2 as String) {
+                        isBound = true;
+                    }
+                    bi = bi + 1;
+                }
+                if !isBound {
+                    this.walkExpr(e);
+                }
+            }
+            pass;
+            case.Range(lo, hi, inclusive):
+            this.walkExpr(lo);
+            this.walkExpr(hi);
+            pass;
+            case.Enum(path, args):
+            let ai = 0;
+            while ai < args.length() {
+                this.patternUses(args[ai], bound);
+                ai = ai + 1;
+            }
+            pass;
+            default: pass;
+        }
+    }
+
+    fn walkBlock(b: Block): Void {
+        this.pushScope();
+        let si = 0;
+        while si < b.stmts.length() {
+            this.walkStmt(b.stmts[si].node, b.stmts[si].span);
+            si = si + 1;
+        }
+        this.popScope();
+    }
+
+    fn beginFn(params: Array<Param>, ret: Type?, allowThis: Bool, isAsync: Bool, sigSpan: Span): BeginFnResult {
+        let outer = this.allowThis;
+        let outerExp = this.expected;
+        this.expected = null;
+        this.allowThis = allowThis;
+        let pi = 0;
+        while pi < params.length() {
+            let pt: Type? = params[pi].ty;
+            if pt != null {
+                this.noteTy(pt as Type);
+                this.denyRemovedTy(pt as Type, params[pi].span);
+            }
+            pi = pi + 1;
+        }
+        if ret != null {
+            this.noteTy(ret as Type);
+            this.denyRemovedTy(ret as Type, sigSpan);
+        }
+        this.expected = bodyReturnType(ret, isAsync);
+        this.pushScope();
+        let pi2 = 0;
+        while pi2 < params.length() {
+            let p = params[pi2];
+            let pty: Type? = p.ty;
+            let ptyName: String? = null;
+            if pty != null {
+                ptyName = tyName(pty as Type);
+            }
+            this.declare(p.name, ptyName, true);
+            let pElem: String? = null;
+            if pty != null {
+                pElem = arrayElemOfType(pty as Type);
+            }
+            this.declareElem(p.name, pElem);
+            pi2 = pi2 + 1;
+        }
+        return new BeginFnResult(outer, outerExp);
+    }
+
+    fn endFn(outer: Bool, outerExp: String?): Void {
+        this.popScope();
+        this.allowThis = outer;
+        this.expected = outerExp;
+    }
+
+    fn walkBlockBody(params: Array<Param>, ret: Type?, block: Block, allowThis: Bool, isAsync: Bool, sigSpan: Span): Void {
+        let begun = this.beginFn(params, ret, allowThis, isAsync, sigSpan);
+        this.walkBlock(block);
+        this.endFn(begun.outer, begun.outerExp);
+    }
+
+    fn walkFnBody(params: Array<Param>, ret: Type?, body: FnBody, allowThis: Bool, isAsync: Bool, sigSpan: Span): Void {
+        let begun = this.beginFn(params, ret, allowThis, isAsync, sigSpan);
+        switch body {
+            case.Block(b):
+            this.walkBlock(b);
+            pass;
+            case.Expr(e):
+            let got = this.walkExprTypedHint(e, this.expected);
+            let expNow = this.expected;
+            this.expected = null;
+            this.checkReturn(expNow, e, got);
+            this.expected = expNow;
+            pass;
+        }
+        this.endFn(begun.outer, begun.outerExp);
+    }
+
+    fn walkStmt(s: Stmt, span: Span): Void {
+        let outerSpan = this.stmtSpan;
+        if span.start != 0 || span.end != 0 {
+            this.stmtSpan = span;
+        }
+        this.walkStmtInner(s);
+        this.stmtSpan = outerSpan;
+    }
+}
+
+fn tagPartsOf(e: Expr): Array<String>? {
+    let parts: Array<String> = [];
+    if tagPartsGo(e, parts) && parts.length() > 0 {
+        return[joinParts(parts, "."), parts[parts.length() - 1], parts[0]];
+    }
+    return null;
+}
+
+fn tagPartsGo(e: Expr, parts: Array<String>): Bool {
+    switch e {
+        case.Ident(n):
+        parts.push(n);
+        return true;
+        case.Member(base, field):
+        if tagPartsGo(base.node, parts) {
+            parts.push(field);
+            return true;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+extension ScopeCheck {
+    fn walkElse(el: Else): Void {
+        switch el {
+            case.Block(b):
+            this.walkBlock(b);
+            pass;
+            case.If(st):
+            this.walkStmt(st.node, st.span);
+            pass;
+        }
+    }
+
+    fn walkStmtInner(s: Stmt): Void {
+        let _sw1 = switch s {
+            case.Var(mutable1, static1, name, ty, value): {
+                let tyT: Type? = ty;
+                if tyT != null {
+                    this.noteTy(tyT as Type);
+                    let span = this.stmtSpan;
+                    this.denyRemovedTy(tyT as Type, span);
+                }
+                let outerHint = this.enumHint;
+                if tyT != null {
+                    this.enumHint = tyName(tyT as Type);
+                } else {
+                    this.enumHint = null;
+                }
+                this.walkExpr(value);
+                this.enumHint = outerHint;
+                let declared: String? = null;
+                if tyT != null {
+                    declared = tyName(tyT as Type);
+                }
+                let valueTy = this.infer(value.node);
+                if declared != null {
+                    let literalOk = this.checkUnsignedLiteral(declared as String, value);
+                    if !literalOk {
+                        if valueTy != null && !this.assignable(declared as String, valueTy as String) {
+                            this.errAssignMismatch(name, declared as String, valueTy as String, value.span);
+                        }
+                    }
+                }
+                let inferred: String? = declared;
+                if inferred == null {
+                    inferred = valueTy;
+                }
+                this.declare(name, inferred, mutable1);
+                let elemTy: String? = null;
+                if tyT != null {
+                    elemTy = arrayElemOfType(tyT as Type);
+                }
+                this.declareElem(name, elemTy);
+                0
+            }
+            case.DestructureTuple(names, ty, value): {
+                let tyT: Type? = ty;
+                if tyT != null {
+                    this.noteTy(tyT as Type);
+                    let span2 = this.stmtSpan;
+                    this.denyRemovedTy(tyT as Type, span2);
+                }
+                this.walkExpr(value);
+                let ni = 0;
+                while ni < names.length() {
+                    this.declare(names[ni], null, true);
+                    ni = ni + 1;
+                }
+                0
+            }
+            case.DestructureRecord(fields, rest, value): {
+                this.walkExpr(value);
+                let fi = 0;
+                while fi < fields.length() {
+                    this.declare(fields[fi].target, null, true);
+                    fi = fi + 1;
+                }
+                if rest != null {
+                    this.declare(rest as String, null, true);
+                }
+                0
+            }
+            case.DestructureArray(names, rest, value): {
+                this.walkExpr(value);
+                let ni2 = 0;
+                while ni2 < names.length() {
+                    this.declare(names[ni2], null, true);
+                    ni2 = ni2 + 1;
+                }
+                if rest != null {
+                    this.declare(rest as String, null, true);
+                }
+                0
+            }
+            case.Assign(target, op, value): {
+                let assignOpX = assignOpOfStmt(s);
+                if assignOpX == AssignOp.Eq {
+                    let hint = this.memberReceiverTy(target.node);
+                    this.walkWithHint(hint, value);
+                } else {
+                    this.walkWithHint(null, value);
+                }
+                this.walkExpr(target);
+                let targetNameA = identNameOf(target.node);
+                if targetNameA != null {
+                    let n = targetNameA as String;
+                    let bm = this.bindingMutable(n);
+                    if (bm != null && (bm as Bool) == false) || this.t.consts.has(n) {
+                        this.diags.push(new Diagnostic(Code.E108, "cannot assign to `const` variable `" + n + "`").withSpan(this.spanOf(target.span)).withHint("declare it with `let` to allow reassignment"));
+                        return;
+                    }
+                    if assignOpX == AssignOp.Eq {
+                        let targetTy = this.lookupTy(n);
+                        let valTy = this.infer(value.node);
+                        if targetTy != null && valTy != null && this.checkUnsignedLiteral(targetTy as String, value) {} else if targetTy != null && valTy != null {
+                            if !this.assignable(targetTy as String, valTy as String) {
+                                this.errAssignMismatch(n, targetTy as String, valTy as String, value.span);
+                            }
+                        } else {
+                            this.undefine(n);
+                        }
+                    } else {
+                        this.undefine(n);
+                    }
+                }
+                0
+            }
+            case.Expr(e): {
+                let calleeNode = callCalleeOf(e.node);
+                if calleeNode != null {
+                    this.checkMustUseCall(calleeNode as Expr, e.span);
+                }
+                this.walkExpr(e);
+                0
+            }
+            case.If(cond, thenBlock, otherwise): {
+                let condExpr = ifCondValueOf(cond);
+                this.walkExpr(condExpr);
+                let isTargetTy = isTargetTypeOf(condExpr.node);
+                let isBaseName: String? = null;
+                if isTargetTy != null {
+                    let isBase = isBaseOf(condExpr.node);
+                    if isBase != null {
+                        isBaseName = identNameOf(isBase as Expr);
+                    }
+                }
+                let handled = false;
+                if isTargetTy != null && isBaseName != null {
+                    this.pushScope();
+                    this.declare(isBaseName as String, shortTyName(isTargetTy as Type), true);
+                    this.walkBlock(thenBlock);
+                    this.popScope();
+                    if otherwise != null {
+                        this.walkElse(otherwise as Else);
+                    }
+                    handled = true;
+                }
+                if !handled {
+                    let letName = ifCondLetNameOf(cond);
+                    if letName != null {
+                        this.pushScope();
+                        let letTy = this.infer(condExpr.node);
+                        this.declare(letName as String, letTy, true);
+                        this.walkBlock(thenBlock);
+                        this.popScope();
+                        if otherwise != null {
+                            this.walkElse(otherwise as Else);
+                        }
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    this.walkBlock(thenBlock);
+                    if otherwise != null {
+                        this.walkElse(otherwise as Else);
+                    }
+                }
+                0
+            }
+            case.For(binding, iter, body): {
+                this.walkExpr(iter);
+                this.pushScope();
+                let rangeElem = isRangeExpr(iter.node);
+                switch binding {
+                    case.One(n):
+                    let bty: String? = null;
+                    if rangeElem {
+                        bty = "Int";
+                    }
+                    this.declare(n, bty, true);
+                    pass;
+                    case.Many(ns):
+                    let ni = 0;
+                    while ni < ns.length() {
+                        this.declare(ns[ni], null, true);
+                        ni = ni + 1;
+                    }
+                    pass;
+                }
+                this.walkBlock(body);
+                this.popScope();
+                0
+            }
+            case.While(cond, body): {
+                this.walkExpr(cond);
+                this.walkBlock(body);
+                0
+            }
+            case.DoWhile(body, cond): {
+                this.walkBlock(body);
+                this.walkExpr(cond);
+                0
+            }
+            case.Switch(scrutinee, cases, defaultBody): {
+                this.walkExpr(scrutinee);
+                let scrutTy = this.infer(scrutinee.node);
+                let ci = 0;
+                while ci < cases.length() {
+                    let c = cases[ci];
+                    let binds: Array<ParamInfo> = [];
+                    this.patternBinds(c.pattern, scrutTy, binds);
+                    let isTy = patternIsTypeOf(c.pattern);
+                    if isTy != null {
+                        let scrutName = identNameOf(scrutinee.node);
+                        if scrutName != null {
+                            binds.push(new ParamInfo(scrutName as String, shortTyName(isTy as Type)));
+                        }
+                    }
+                    let namesOnly: Array<String> = [];
+                    let bi = 0;
+                    while bi < binds.length() {
+                        namesOnly.push(binds[bi].name);
+                        bi = bi + 1;
+                    }
+                    this.pushScope();
+                    let bi2 = 0;
+                    while bi2 < binds.length() {
+                        this.declare(binds[bi2].name, binds[bi2].ty, true);
+                        bi2 = bi2 + 1;
+                    }
+                    this.patternUses(c.pattern, namesOnly);
+                    let g: Spanned<Expr>? = c.guardExpr;
+                    if g != null {
+                        this.walkExpr(g as Spanned<Expr>);
+                    }
+                    let si = 0;
+                    while si < c.body.length() {
+                        this.walkStmt(c.body[si].node, c.body[si].span);
+                        si = si + 1;
+                    }
+                    this.popScope();
+                    ci = ci + 1;
+                }
+                if defaultBody != null {
+                    let defs = stmtSwitchDefault(s) as Array<Spanned<Stmt>>;
+                    this.pushScope();
+                    let di = 0;
+                    while di < defs.length() {
+                        this.walkStmt(defs[di].node, defs[di].span);
+                        di = di + 1;
+                    }
+                    this.popScope();
+                }
+                0
+            }
+            case.Return(retExpr): {
+                if retExpr != null {
+                    let e2 = retExpr as Spanned<Expr>;
+                    let got = this.walkExprTypedHint(e2, this.expected);
+                    let expNow = this.expected;
+                    this.expected = null;
+                    this.checkReturn(expNow, e2, got);
+                    this.expected = expNow;
+                }
+                0
+            }
+            case.Assert(e): {
+                this.walkExpr(e);
+                0
+            }
+            case.Defer(b): {
+                this.walkBlock(b);
+                0
+            }
+            case.Guard(name, value, otherwise): {
+                this.walkExpr(value);
+                let gty = this.infer(value.node);
+                this.declare(name, gty, true);
+                this.walkBlock(otherwise);
+                0
+            }
+            case.Try(body, catchClause, finallyBlock): {
+                this.walkBlock(body);
+                if catchClause != null {
+                    this.pushScope();
+                    this.declare(tryCatchName(catchClause) as String, null, true);
+                    this.walkBlock(tryCatchBody(catchClause) as Block);
+                    this.popScope();
+                }
+                if finallyBlock != null {
+                    this.walkBlock(finallyBlock as Block);
+                }
+                0
+            }
+            case.Throw(thrown): {
+                if thrown != null {
+                    this.walkExpr(thrown as Spanned<Expr>);
+                }
+                0
+            }
+            case.UnsafeBlock(b): {
+                this.walkBlock(b);
+                0
+            }
+            case.ArenaBlock(arena, body): {
+                this.walkExpr(arena);
+                let arenaTy = this.memberReceiverTy(arena.node);
+                let resolved = false;
+                if arenaTy != null {
+                    let at = arenaTy as String;
+                    let ashort = shortName(at);
+                    if this.t.frameArenaLocals.has(at) || this.t.frameArenaLocals.has(ashort) {
+                        resolved = true;
+                    }
+                }
+                if !resolved {
+                    let newTarget = newTargetOf(arena.node);
+                    if newTarget != null && this.t.frameArenaLocals.has(newTarget as String) {
+                        resolved = true;
+                    }
+                }
+                if !resolved {
+                    let message = "";
+                    if arenaTy != null && shortName(arenaTy as String) == "FrameArena" {
+                        message = "arena block needs a `FrameArena` from `@std/alloc`, got an unresolved `FrameArena`";
+                    } else if arenaTy != null {
+                        message = "arena block needs a `FrameArena` from `@std/alloc`, got `" + shortName(arenaTy as String) + "`";
+                    } else {
+                        message = "arena block needs a `FrameArena` from `@std/alloc`";
+                    }
+                    this.diags.push(new Diagnostic(Code.E108, message).withSpan(this.spanOf(arena.span)).withHint("import \{ FrameArena } from \"@std/alloc\" and pass a FrameArena: `arena new FrameArena(4096) \{ ... }`"));
+                }
+                this.walkBlock(body);
+                0
+            }
+            case.Slot(name, body): {
+                this.walkBlock(body);
+                0
+            }
+            case.Spread(value): {
+                this.walkExpr(value);
+                0
+            }
+            default: {
+                0
+            }
+        }
+        let _swEnd = _sw1;
+    }
+}

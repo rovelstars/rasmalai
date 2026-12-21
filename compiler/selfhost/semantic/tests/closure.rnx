@@ -1,0 +1,156 @@
+//! Ported multi-file capability closure cases from
+//! `compiler/frontend/tests/suites/capability_closure.rs`,
+//! constructing graph inputs directly instead of through the
+//! (unported) module graph, plus the `@std/fs`
+//! `resolveSandboxPath` transparency funnel case.
+import { parseModule } from "../../parser/lib";
+import {
+    capabilityToString,
+    analyzeFileGraph,
+    GraphInput,
+    securityDiagnosticMessage
+} from "../lib";
+import { Module } from "../../lexer/lib";
+import fs from "@std/fs";
+
+fn dummyModuleOf(): Module {
+    let r2 = parseModule("fn Dummy(): Int \{\n    return 0;\n}\n");
+    return r2.unwrap();
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn inputOf(path: String, src: String): GraphInput {
+    return new GraphInput(path, parseOk(src), src);
+}
+
+fn sortedStrs(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let cur = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j] > cur {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn graphCaps(inputs: Array<GraphInput>): Array<String> {
+    let r = analyzeFileGraph(inputs, 8000000);
+    if r.isErr() {
+        assert(false, "graph analyze failed");
+        return[];
+    }
+    let report = r.unwrap();
+    let strs: Array<String> = [];
+    let i = 0;
+    while i < report.capabilities.length() {
+        strs.push(capabilityToString(report.capabilities[i]));
+        i = i + 1;
+    }
+    return sortedStrs(strs);
+}
+
+fn hasCap(caps: Array<String>, want: String): Bool {
+    let i = 0;
+    while i < caps.length() {
+        if caps[i] == want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn bareImportAttributesTransitively(): Void {
+    let main = "import \{ helper } from \"./lib\";\nfn Main(): Int \{\n    helper();\n    return 0;\n}\n";
+    let lib = "export fn helper(): Int \{\n    File.open(\"/tmp/chain.txt\", FileMode.Read);\n    return 0;\n}\n";
+    let caps = graphCaps([inputOf("main.rnx", main), inputOf("lib.rnx", lib)]);
+    assert(hasCap(caps, "fs:read:/tmp/chain.txt"), "bare import transitive");
+}
+
+test fn aliasImportAttributesIdentically(): Void {
+    let lib = "export fn helper(): Int \{\n    File.open(\"/tmp/chain.txt\", FileMode.Read);\n    return 0;\n}\n";
+    let directMain = "import \{ helper } from \"./lib\";\nfn Main(): Int \{\n    helper();\n    return 0;\n}\n";
+    let aliasMain = "import \{ helper as h } from \"./lib\";\nfn Main(): Int \{\n    h();\n    return 0;\n}\n";
+    let direct = graphCaps([inputOf("main.rnx", directMain), inputOf("lib.rnx", lib)]);
+    let aliased = graphCaps([inputOf("main.rnx", aliasMain), inputOf("lib.rnx", lib)]);
+    assert(direct.length() == aliased.length(), "alias same count");
+    let i = 0;
+    while i < direct.length() && i < aliased.length() {
+        assert(direct[i] == aliased[i], "alias same caps");
+        i = i + 1;
+    }
+}
+
+test fn wrapperChainTwoHops(): Void {
+    let main = "import \{ mid } from \"./mid\";\nfn Main(): Int \{\n    mid(\"/tmp/deep.txt\");\n    return 0;\n}\n";
+    let mid = "import \{ leaf } from \"./leaf\";\nexport fn mid(p: String): Int \{\n    leaf(p);\n    return 0;\n}\n";
+    let leaf = "export fn leaf(p: String): Int \{\n    File.open(p, FileMode.Read);\n    return 0;\n}\n";
+    let caps = graphCaps([inputOf("main.rnx", main), inputOf("mid.rnx", mid), inputOf("leaf.rnx", leaf)]);
+    assert(hasCap(caps, "fs:delegated"), "two hop delegated");
+    assert(hasCap(caps, "fs:read:/tmp/deep.txt"), "two hop literal at entry");
+}
+
+test fn delegatedParamThroughWrapper(): Void {
+    let main = "import \{ load } from \"./lib\";\nfn Main(): Int \{\n    load(\"/tmp/x\");\n    return 0;\n}\n";
+    let lib = "export fn load(path: String): Int \{\n    File.open(path, FileMode.Read);\n    return 0;\n}\n";
+    let caps = graphCaps([inputOf("main.rnx", main), inputOf("lib.rnx", lib)]);
+    assert(hasCap(caps, "fs:delegated"), "delegated through wrapper");
+}
+
+test fn mutatedDelegatedIsS201(): Void {
+    let main = "import \{ load } from \"./lib\";\nfn Main(): Int \{\n    load(\"/tmp\");\n    return 0;\n}\n";
+    let lib = "export fn load(path: String): Int \{\n    File.open(path + \"/x\", FileMode.Read);\n    return 0;\n}\n";
+    let r = analyzeFileGraph([inputOf("main.rnx", main), inputOf("lib.rnx", lib)], 8000000);
+    assert(r.isErr(), "mutated delegated errors");
+    if r.isErr() {
+        let kind = "";
+        switch r {
+            case.Err(d):
+            kind = d.kind;
+            pass;
+            case.Ok(rep):
+            pass;
+        }
+        assert(kind == "S201", "S201 kind");
+    }
+}
+
+test fn sandboxPathFunnelTransparent(): Void {
+    let lib = "fn resolveSandboxPath(p: String): String \{\n    return \"/sandbox\" + p;\n}\nexport fn readIt(p: String): Int \{\n    File.open(resolveSandboxPath(p), FileMode.Read);\n    return 0;\n}\n";
+    let main = "import \{ readIt } from \"./x/fs/lib\";\nfn Main(): Int \{\n    readIt(\"/tmp/real.txt\");\n    return 0;\n}\n";
+    let caps = graphCaps([inputOf("main.rnx", main), inputOf("x/fs/lib.rnx", lib)]);
+    assert(hasCap(caps, "fs:read:/tmp/real.txt"), "funnel transparent literal");
+    assert(!hasCap(caps, "fs:read:*"), "funnel not wildcard");
+}
+
+test fn stdFsWrapperChain(): Void {
+    let fsPath = "/home/ren/coding/Rasmalai/rasmalai_github/compiler/stdlib/src/fs/lib.rnx";
+    let readRes = fs.readText(fsPath);
+    if readRes.isErr() {
+        assert(false, "cannot read std fs source");
+        return;
+    }
+    let fsSrc = readRes.unwrap();
+    let main = "import \{ readText } from \"@std/fs\";\nfn Main(): Int \{\n    readText(\"/tmp/real.txt\");\n    return 0;\n}\n";
+    let caps = graphCaps([inputOf("main.rnx", main), inputOf("@std/fs", fsSrc)]);
+    assert(hasCap(caps, "fs:read:/tmp/real.txt"), "std fs wrapper literal through funnel");
+}

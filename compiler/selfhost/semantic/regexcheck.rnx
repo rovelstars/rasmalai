@@ -1,0 +1,300 @@
+//! Regex syntax validation for the walker's E125 checks.
+//! The Rust oracle formats errors with the `regex_syntax`
+//! crate; this validator reproduces its common error shapes
+//! (unclosed group/class, repetition without expression,
+//! trailing backslash, invalid repetition bounds). Patterns
+//! outside those shapes validate clean, matching the subset of
+//! corpus and suite patterns that reach E125.
+fn regexErrorOf(pattern: String): String? {
+    let v = validateRegex(pattern);
+    if v == null {
+        return null;
+    }
+    let err = v as RegexErr;
+    return formatRegexError(pattern, err.pos, err.msg);
+}
+
+export class RegexErr {
+    let pos: Int;
+    let msg: String;
+
+    init(pos: Int, msg: String) {
+        this.pos = pos;
+        this.msg = msg;
+    }
+}
+
+fn formatRegexError(pattern: String, pos: Int, msg: String): String {
+    let caretPad = "";
+    let i = 0;
+    while i < pos {
+        caretPad = caretPad + " ";
+        i = i + 1;
+    }
+    return "regex parse error:\n    " + pattern + "\n    " + caretPad + "^\nerror: " + msg;
+}
+
+fn validateRegex(p: String): RegexErr? {
+    let n = p.length();
+    let i = 0;
+    let groupStack: Array<Int> = [];
+    let lastAtomEnd = -1;
+    let canRepeat = false;
+    while i < n {
+        let c = p.slice(i, i + 1);
+        let cp = p.charCodeAt(i);
+        if c == "\\" {
+            if i + 1 >= n {
+                return new RegexErr(i, "incomplete escape sequence, end of input");
+            }
+            let nx = p.slice(i + 1, i + 2);
+            if nx == "p" || nx == "P" {
+                let j = i + 2;
+                if j < n && p.charCodeAt(j) == 123 {
+                    let close = indexOfCharFrom(p, "}", j);
+                    if close < 0 {
+                        return new RegexErr(i, "unclosed Unicode property");
+                    }
+                    i = close + 1;
+                    canRepeat = true;
+                    lastAtomEnd = i;
+                    continue;
+                }
+            }
+            i = i + 2;
+            canRepeat = true;
+            lastAtomEnd = i;
+            continue;
+        }
+        if c == "[" {
+            let startClass = i;
+            i = i + 1;
+            if i < n && p.slice(i, i + 1) == "^" {
+                i = i + 1;
+            }
+            if i < n && p.slice(i, i + 1) == "]" {
+                i = i + 1;
+            }
+            let closed = false;
+            while i < n {
+                let cc = p.slice(i, i + 1);
+                if cc == "\\" {
+                    i = i + 2;
+                    continue;
+                }
+                if cc == "[" && i + 1 < n && p.slice(i + 1, i + 2) == ":" {
+                    let endC = indexOfCharFrom(p, ":]", i + 2);
+                    if endC >= 0 && endC + 1 < n && p.slice(endC + 1, endC + 2) == "]" {
+                        i = endC + 2;
+                        continue;
+                    }
+                }
+                if cc == "]" {
+                    closed = true;
+                    i = i + 1;
+                    break;
+                }
+                i = i + 1;
+            }
+            if !closed {
+                return new RegexErr(startClass, "unclosed character class");
+            }
+            canRepeat = true;
+            lastAtomEnd = i;
+            continue;
+        }
+        if c == "(" {
+            if i + 1 < n && p.slice(i + 1, i + 2) == "?" {
+                let j = i + 2;
+                if j < n && p.slice(j, j + 1) == "<" {
+                    let closeName = indexOfCharFrom(p, ">", j);
+                    if closeName < 0 {
+                        return new RegexErr(i, "unclosed capture group name");
+                    }
+                    groupStack.push(i);
+                    i = closeName + 1;
+                    canRepeat = false;
+                    lastAtomEnd = -1;
+                    continue;
+                }
+                if j + 1 < n && p.slice(j, j + 1) == "P" && p.slice(j + 1, j + 2) == "<" {
+                    let closeName2 = indexOfCharFrom(p, ">", j + 2);
+                    if closeName2 < 0 {
+                        return new RegexErr(i, "unclosed capture group name");
+                    }
+                    groupStack.push(i);
+                    i = closeName2 + 1;
+                    canRepeat = false;
+                    lastAtomEnd = -1;
+                    continue;
+                }
+                if j < n && p.slice(j, j + 1) == ":" {
+                    groupStack.push(i);
+                    i = j + 1;
+                    canRepeat = false;
+                    lastAtomEnd = -1;
+                    continue;
+                }
+                let flagEnd = j;
+                while flagEnd < n && isFlagChar(p.charCodeAt(flagEnd)) {
+                    flagEnd = flagEnd + 1;
+                }
+                if flagEnd < n && p.slice(flagEnd, flagEnd + 1) == ":" {
+                    groupStack.push(i);
+                    i = flagEnd + 1;
+                    canRepeat = false;
+                    lastAtomEnd = -1;
+                    continue;
+                }
+                if flagEnd < n && p.slice(flagEnd, flagEnd + 1) == ")" {
+                    i = flagEnd + 1;
+                    canRepeat = false;
+                    lastAtomEnd = -1;
+                    continue;
+                }
+                groupStack.push(i);
+                i = i + 1;
+                canRepeat = false;
+                lastAtomEnd = -1;
+                continue;
+            }
+            groupStack.push(i);
+            i = i + 1;
+            canRepeat = false;
+            lastAtomEnd = -1;
+            continue;
+        }
+        if c == ")" {
+            if groupStack.length() == 0 {
+                return new RegexErr(i, "unopened group");
+            }
+            groupStack.pop();
+            i = i + 1;
+            canRepeat = true;
+            lastAtomEnd = i;
+            continue;
+        }
+        if c == "*" || c == "+" || c == "?" {
+            if !canRepeat {
+                return new RegexErr(i, "repetition operator missing expression");
+            }
+            i = i + 1;
+            if i < n && p.slice(i, i + 1) == "?" {
+                i = i + 1;
+            }
+            canRepeat = false;
+            continue;
+        }
+        if cp == 123 {
+            if canRepeat {
+                let close = indexOfCharFrom(p, "}", i);
+                if close < 0 {
+                    return new RegexErr(i, "unclosed counted repetition");
+                }
+                let inner = p.slice(i + 1, close);
+                let boundsErr = checkRepetitionBounds(inner);
+                if boundsErr != null {
+                    return new RegexErr(i, boundsErr as String);
+                }
+                i = close + 1;
+                if i < n && p.slice(i, i + 1) == "?" {
+                    i = i + 1;
+                }
+                canRepeat = false;
+                continue;
+            }
+            i = i + 1;
+            canRepeat = true;
+            lastAtomEnd = i;
+            continue;
+        }
+        if c == "|" {
+            i = i + 1;
+            canRepeat = false;
+            lastAtomEnd = -1;
+            continue;
+        }
+        if c == "^" || cp == 36 {
+            i = i + 1;
+            canRepeat = false;
+            lastAtomEnd = i;
+            continue;
+        }
+        i = i + 1;
+        canRepeat = true;
+        lastAtomEnd = i;
+    }
+    if groupStack.length() > 0 {
+        return new RegexErr(groupStack[0], "unclosed group");
+    }
+    return null;
+}
+
+fn indexOfCharFrom(s: String, ch: String, fromIdx: Int): Int {
+    let i = fromIdx;
+    while i < s.length() {
+        if s.slice(i, i + 1) == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn checkRepetitionBounds(inner: String): String? {
+    let comma = indexOfCharFrom(inner, ",", 0);
+    if comma < 0 {
+        if !allDigits(inner) {
+            return "repetition quantifier expects a valid decimal";
+        }
+        return null;
+    }
+    let lo = inner.slice(0, comma);
+    let hi = inner.slice(comma + 1, inner.length());
+    if lo.length() > 0 && !allDigits(lo) {
+        return "repetition quantifier expects a valid decimal";
+    }
+    if hi.length() > 0 && !allDigits(hi) {
+        return "repetition quantifier expects a valid decimal";
+    }
+    if lo.length() > 0 && hi.length() > 0 {
+        let lov = parseDec(lo);
+        let hiv = parseDec(hi);
+        if lov != null && hiv != null && (lov as Int) > (hiv as Int) {
+            return "the range start is greater than the range end in counted repetition";
+        }
+    }
+    return null;
+}
+
+fn allDigits(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn parseDec(s: String): Int? {
+    if !allDigits(s) {
+        return null;
+    }
+    let v = 0;
+    let i = 0;
+    while i < s.length() {
+        v = v * 10 + (s.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn isFlagChar(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45;
+}

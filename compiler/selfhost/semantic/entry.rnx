@@ -1,0 +1,1578 @@
+//! Semantic check entry points, ported from
+//! `compiler/frontend/src/semantic/mod.rs`: the check driver
+//! (W104/W109/W108 lints, scope check, C-ABI surface check,
+//! unsafe taint), decl indexing for the scope tables, and
+//! inheritance propagation. The Rust scope/taint caches are
+//! accepted and ignored (results are identical; see
+//! `unsafe_taint.rnx`).
+import {
+    Span,
+    Code,
+    Diagnostic,
+    DeclFiles,
+    declFile,
+    tagNew
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Attr,
+    Decl,
+    ClassMember,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    Stmt,
+    Expr,
+    Type,
+    Visibility,
+    ImportSource,
+    ImportClause,
+    NativeFnSig,
+    ImportDecl,
+    CatchClause,
+    Else
+} from "../lexer/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { Env } from "@std/env";
+import {
+    shortName,
+    tyName,
+    lastSegment,
+    startsWithStr,
+    endsWithStr,
+    containsSub,
+    trimStr,
+    joinParts,
+    importLocalName,
+    nativeImportLocals,
+    runtimeImportLocals,
+    tryCatchBody,
+    stmtSwitchDefault,
+    tryCatchName
+} from "./helpers";
+import {
+    VarInfo,
+    ParamInfo,
+    ArityInfo,
+    ScopeTables,
+    ScopeCheck
+} from "./walker";
+import {
+    deprecatedMessage,
+    hasMustUse,
+    checkW104,
+    checkW109,
+    checkW108,
+    checkCyclicDefaults
+} from "./lints";
+import {
+    checkTaintModule,
+    TaintCache
+} from "./unsafe_taint";
+import {
+    checkRuntimeSig,
+    runtimeImportAllowed,
+    collectRuntimeImports,
+    runtimeFrameRejection
+} from "./security";
+import {
+    lookupRuntime,
+    ownerHint,
+    RuntimeDecl
+} from "./runtime";
+
+export class ScopeCache {
+    let diags: Map<String, Array<Diagnostic>>;
+
+    init() {
+        this.diags = new Map<String, Array<Diagnostic>>();
+    }
+}
+
+fn check(module: Module): Array<Diagnostic> {
+    return checkWithFilesAndSurface(module, DeclFiles.empty(), null);
+}
+
+fn checkWithFiles(module: Module, files: DeclFiles): Array<Diagnostic> {
+    return checkWithFilesAndSurface(module, files, null);
+}
+
+fn checkWithFilesAndSurface(module: Module, files: DeclFiles, cabiSurface: String?): Array<Diagnostic> {
+    return checkWithFilesSurfaceMisuse(module, files, cabiSurface, false);
+}
+
+fn checkWithFilesSurfaceMisuse(module: Module, files: DeclFiles, cabiSurface: String?, surfaceMisuse: Bool): Array<Diagnostic> {
+    return checkInner(module, files, cabiSurface, surfaceMisuse);
+}
+
+fn checkWithFilesAndSurfaceCached(module: Module, files: DeclFiles, cabiSurface: String?, taint: TaintCache, scope: ScopeCache, changed: Array<String>?): Array<Diagnostic> {
+    return checkInner(module, files, cabiSurface, false);
+}
+
+fn checkInner(module: Module, files: DeclFiles, cabiSurface: String?, surfaceMisuse: Bool): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        switch decl.node {
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            let from0 = diags.length();
+            checkW104(name, members, diags);
+            checkW109(name, members, diags);
+            tagNew(diags, from0, declFile(files, decl.span));
+            pass;
+            default: pass;
+        }
+        di = di + 1;
+    }
+    checkW108(module, diags, files);
+    checkCyclicDefaults(module, diags, files);
+    checkScopes(module, diags, files);
+    checkExportCabi(module, diags, files, cabiSurface, surfaceMisuse);
+    let taintFrom = diags.length();
+    let taintDiags = checkTaintModule(module);
+    let ti = 0;
+    while ti < taintDiags.length() {
+        diags.push(taintDiags[ti]);
+        ti = ti + 1;
+    }
+    let gi = taintFrom;
+    while gi < diags.length() {
+        let d = diags[gi];
+        if d.file == null && d.span != null {
+            let tagged = declFile(files, d.span as Span);
+            if tagged != null {
+                d.file = tagged;
+            }
+        }
+        gi = gi + 1;
+    }
+    sortDiagsStable(diags);
+    return diags;
+}
+
+fn checkScopes(module: Module, diags: Array<Diagnostic>, files: DeclFiles): Void {
+    let checker = runScopeCheckWith(module, files);
+    let i = 0;
+    while i < checker.diags.length() {
+        diags.push(checker.diags[i]);
+        i = i + 1;
+    }
+    sortDiagsStable(diags);
+}
+
+fn sortDiagsStable(diags: Array<Diagnostic>): Void {
+    let i = 1;
+    while i < diags.length() {
+        let cur = diags[i];
+        let j = i - 1;
+        while j >= 0 && diagCmp(diags[j], cur) > 0 {
+            diags[j + 1] = diags[j];
+            j = j - 1;
+        }
+        diags[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn diagCmp(a: Diagnostic, b: Diagnostic): Int {
+    let ca = a.code.asStr();
+    let cb = b.code.asStr();
+    if ca != cb {
+        if ca < cb {
+            return -1;
+        }
+        return 1;
+    }
+    if a.message == b.message {
+        return 0;
+    }
+    if a.message < b.message {
+        return -1;
+    }
+    return 1;
+}
+
+fn hasMustUseText(attrs: Array<Attr>): Bool {
+    return hasMustUse(attrs);
+}
+
+fn paramInfosOf(params: Array<Param>): Array<ParamInfo> {
+    let out: Array<ParamInfo> = [];
+    let i = 0;
+    while i < params.length() {
+        let p = params[i];
+        let ty: Type? = p.ty;
+        let tyNameVal: String? = null;
+        if ty != null {
+            tyNameVal = tyName(ty as Type);
+        }
+        out.push(new ParamInfo(p.name, tyNameVal));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mandatoryCount(params: Array<Param>): Int {
+    let n = 0;
+    let i = 0;
+    while i < params.length() {
+        if params[i].defaultValue == null {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn indexFnAttrs(t: ScopeTables, name: String, attrs: Array<Attr>): Void {
+    let short = lastSegment(name);
+    let msg = deprecatedMessage(attrs);
+    if msg != null {
+        t.deprecatedFns.set(name, msg as String);
+        t.deprecatedFns.set(short, msg as String);
+    }
+    if hasMustUse(attrs) {
+        t.mustUseFns.add(name);
+        t.mustUseFns.add(short);
+    }
+}
+
+fn indexTypeAttrs(t: ScopeTables, name: String, attrs: Array<Attr>): Void {
+    let short = shortName(name);
+    let msg = deprecatedMessage(attrs);
+    if msg != null {
+        t.deprecatedTypes.set(name, msg as String);
+        t.deprecatedTypes.set(short, msg as String);
+    }
+}
+
+fn indexMethodAttrs(t: ScopeTables, typeShort: String, f: FnDecl): Void {
+    let short = lastSegment(f.name);
+    let key = typeShort + "." + short;
+    let msg = deprecatedMessage(f.attrs);
+    if msg != null {
+        t.deprecatedMethods.set(key, msg as String);
+    }
+    if hasMustUse(f.attrs) {
+        t.mustUseMethods.add(key);
+    }
+}
+
+export class LinkPair {
+    let child: String;
+    let parent: String;
+
+    init(child: String, parent: String) {
+        this.child = child;
+        this.parent = parent;
+    }
+}
+
+fn linkKey(l: LinkPair): String {
+    return l.child + "\n" + l.parent;
+}
+
+fn runScopeCheckWith(module: Module, files: DeclFiles): ScopeCheck {
+    let t = ScopeTables.empty();
+    let runtimeIssues: Array<Diagnostic> = [];
+    let links: Array<LinkPair> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        indexDecl(t, decl, files, runtimeIssues, links);
+        indexDeclMembers(t, decl);
+        indexDeclExtension(t, decl);
+        letNamesDecl(decl.node, t.letNames);
+        di = di + 1;
+    }
+    propagateLinks(t, links);
+    let knownTypes = new Set<String>();
+    copySetInto(t.classes, knownTypes);
+    copyMapKeys(t.methods, knownTypes);
+    copyMapKeysStr(t.fields, knownTypes);
+    t.knownTypes = knownTypes;
+    let checker = new ScopeCheck(module, t, []);
+    let ri = 0;
+    while ri < runtimeIssues.length() {
+        checker.diags.push(runtimeIssues[ri]);
+        ri = ri + 1;
+    }
+    let di2 = 0;
+    while di2 < module.decls.length() {
+        let decl2 = module.decls[di2];
+        let fromIdx = checker.diags.length();
+        let file = declFile(files, decl2.span);
+        walkDecl(checker, decl2);
+        tagNew(checker.diags, fromIdx, file);
+        di2 = di2 + 1;
+    }
+    return checker;
+}
+
+fn copySetInto(fromSet: Set<String>, into: Set<String>): Void {
+    let vals = fromSet.values();
+    let i = 0;
+    while i < vals.length() {
+        into.add(vals[i]);
+        i = i + 1;
+    }
+}
+
+fn copyMapKeys(fromMap: Map<String, ArityInfo>, into: Set<String>): Void {
+    let vals = fromMap.keys();
+    let i = 0;
+    while i < vals.length() {
+        into.add(vals[i]);
+        i = i + 1;
+    }
+}
+
+fn copyMapKeysStr(fromMap: Map<String, Set<String>>, into: Set<String>): Void {
+    let vals = fromMap.keys();
+    let i = 0;
+    while i < vals.length() {
+        into.add(vals[i]);
+        i = i + 1;
+    }
+}
+
+fn propagateLinks(t: ScopeTables, links: Array<LinkPair>): Void {
+    sortLinks(links);
+    dedupLinks(links);
+    let childrenOf = new Map<String, Array<String>>();
+    let li = 0;
+    while li < links.length() {
+        let link = links[li];
+        if link.child != link.parent {
+            let kids = childrenOf.get(link.parent);
+            if kids == null {
+                childrenOf.set(link.parent, [link.child]);
+            } else {
+                (kids as Array<String>).push(link.child);
+            }
+        }
+        li = li + 1;
+    }
+    let queue: Array<LinkPair> = [];
+    let qi0 = 0;
+    while qi0 < links.length() {
+        if links[qi0].child != links[qi0].parent {
+            queue.push(links[qi0]);
+        }
+        qi0 = qi0 + 1;
+    }
+    let head = 0;
+    while head < queue.length() {
+        let cur = queue[head];
+        head = head + 1;
+        let changed = false;
+        let parentMethods = t.methods.get(cur.parent);
+        if parentMethods != null {
+            let pm = parentMethods as Map<String, ArityInfo>;
+            let childMapExisting = t.methods.get(cur.child);
+            let additions: Array<LinkPair> = [];
+            let addArities: Array<ArityInfo> = [];
+            let mNames = pm.keys();
+            let mi = 0;
+            while mi < mNames.length() {
+                let mName = mNames[mi];
+                let hasInChild = childMapExisting != null && (childMapExisting as Map<String, ArityInfo>).has(mName);
+                if !hasInChild {
+                    additions.push(new LinkPair(mName, ""));
+                    addArities.push(pm.get(mName) as ArityInfo);
+                }
+                mi = mi + 1;
+            }
+            if additions.length() > 0 {
+                let childMap = t.methods.get(cur.child);
+                if childMap == null {
+                    let fresh = new Map<String, ArityInfo>();
+                    t.methods.set(cur.child, fresh);
+                    childMap = fresh;
+                }
+                let ai = 0;
+                while ai < additions.length() {
+                    let cm = childMap as Map<String, ArityInfo>;
+                    if !cm.has(additions[ai].child) {
+                        cm.set(additions[ai].child, addArities[ai]);
+                    }
+                    ai = ai + 1;
+                }
+                changed = true;
+            }
+        }
+        let parentFields = t.fields.get(cur.parent);
+        if parentFields != null {
+            let pf = parentFields as Set<String>;
+            let childSetExisting = t.fields.get(cur.child);
+            let fieldAdds: Array<String> = [];
+            let fvals = pf.values();
+            let fi = 0;
+            while fi < fvals.length() {
+                let hasF = childSetExisting != null && (childSetExisting as Set<String>).has(fvals[fi]);
+                if !hasF {
+                    fieldAdds.push(fvals[fi]);
+                }
+                fi = fi + 1;
+            }
+            if fieldAdds.length() > 0 {
+                let childSet = t.fields.get(cur.child);
+                if childSet == null {
+                    let freshSet = new Set<String>();
+                    t.fields.set(cur.child, freshSet);
+                    childSet = freshSet;
+                }
+                let fi2 = 0;
+                while fi2 < fieldAdds.length() {
+                    (childSet as Set<String>).add(fieldAdds[fi2]);
+                    fi2 = fi2 + 1;
+                }
+                changed = true;
+            }
+        }
+        let parentFieldTypes = t.fieldTypes.get(cur.parent);
+        if parentFieldTypes != null {
+            let pft = parentFieldTypes as Map<String, String>;
+            let childFtExisting = t.fieldTypes.get(cur.child);
+            let ftNames: Array<String> = [];
+            let ftVals: Array<String> = [];
+            let fkeys = pft.keys();
+            let fi3 = 0;
+            while fi3 < fkeys.length() {
+                let hasFt = childFtExisting != null && (childFtExisting as Map<String, String>).has(fkeys[fi3]);
+                if !hasFt {
+                    ftNames.push(fkeys[fi3]);
+                    ftVals.push(pft.get(fkeys[fi3]) as String);
+                }
+                fi3 = fi3 + 1;
+            }
+            if ftNames.length() > 0 {
+                let childFt = t.fieldTypes.get(cur.child);
+                if childFt == null {
+                    let freshFt = new Map<String, String>();
+                    t.fieldTypes.set(cur.child, freshFt);
+                    childFt = freshFt;
+                }
+                let fi4 = 0;
+                while fi4 < ftNames.length() {
+                    let cft = childFt as Map<String, String>;
+                    if !cft.has(ftNames[fi4]) {
+                        cft.set(ftNames[fi4], ftVals[fi4]);
+                    }
+                    fi4 = fi4 + 1;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            let kids = childrenOf.get(cur.child);
+            if kids != null {
+                let ki = 0;
+                while ki < (kids as Array<String>).length() {
+                    queue.push(new LinkPair((kids as Array<String>)[ki], cur.child));
+                    ki = ki + 1;
+                }
+            }
+        }
+    }
+}
+
+fn sortLinks(links: Array<LinkPair>): Void {
+    let i = 1;
+    while i < links.length() {
+        let cur = links[i];
+        let j = i - 1;
+        while j >= 0 && linkCompare(links[j], cur) > 0 {
+            links[j + 1] = links[j];
+            j = j - 1;
+        }
+        links[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn linkCompare(a: LinkPair, b: LinkPair): Int {
+    if a.child != b.child {
+        if a.child < b.child {
+            return -1;
+        }
+        return 1;
+    }
+    if a.parent == b.parent {
+        return 0;
+    }
+    if a.parent < b.parent {
+        return -1;
+    }
+    return 1;
+}
+
+fn dedupLinks(links: Array<LinkPair>): Void {
+    let write = 0;
+    let read = 0;
+    while read < links.length() {
+        if write == 0 || linkCompare(links[write - 1], links[read]) != 0 {
+            links[write] = links[read];
+            write = write + 1;
+        }
+        read = read + 1;
+    }
+    while links.length() > write {
+        links.pop();
+    }
+}
+
+fn indexDecl(t: ScopeTables, decl: Spanned<Decl>, files: DeclFiles, runtimeIssues: Array<Diagnostic>, links: Array<LinkPair>): Void {
+    switch decl.node {
+        case.Fn(f):
+        t.globals.add(f.name);
+        let fret: Type? = f.ret;
+        let fretName: String? = null;
+        if fret != null {
+            fretName = tyName(fret as Type);
+        }
+        t.fnRets.set(f.name, fretName);
+        t.fnArity.set(f.name, new ArityInfo(mandatoryCount(f.params), f.params.length()));
+        t.fnParams.set(f.name, paramInfosOf(f.params));
+        if f.isAsync {
+            t.asyncFns.add(f.name);
+        }
+        indexFnAttrs(t, f.name, f.attrs);
+        pass;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        indexTypeAttrs(t, name, attrs);
+        if shortName(name) == "FrameArena" {
+            let isStdAlloc = name == "std.alloc.FrameArena";
+            if !isStdAlloc {
+                let df = declFile(files, decl.span);
+                if df != null {
+                    let ds = df as String;
+                    isStdAlloc = startsWithStr(ds, "@std/alloc") || containsSub(ds, "/alloc/lib.rnx");
+                }
+            }
+            if isStdAlloc {
+                t.frameArenaLocals.add(name);
+                t.frameArenaLocals.add("FrameArena");
+            }
+        }
+        t.globals.add(name);
+        t.classes.add(name);
+        let cshort = shortName(name);
+        let wi = 0;
+        while wi < withList.length() {
+            let wt = withList[wi];
+            if wt.path.length() > 0 {
+                let lastSeg = wt.path[wt.path.length() - 1];
+                let ishort = lastSegment(lastSeg);
+                let conf = t.conforms.get(cshort);
+                if conf == null {
+                    t.conforms.set(cshort, [ishort]);
+                } else {
+                    (conf as Array<String>).push(ishort);
+                }
+            }
+            wi = wi + 1;
+        }
+        if extendsTy != null {
+            let et = extendsTy as Type;
+            if et.path.length() > 0 {
+                let lastSeg2 = et.path[et.path.length() - 1];
+                links.push(new LinkPair(cshort, shortName(lastSeg2)));
+            }
+        }
+        let wi2 = 0;
+        while wi2 < withList.length() {
+            let wt2 = withList[wi2];
+            if wt2.path.length() > 0 {
+                let lastSeg3 = wt2.path[wt2.path.length() - 1];
+                links.push(new LinkPair(cshort, shortName(lastSeg3)));
+            }
+            wi2 = wi2 + 1;
+        }
+        pass;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        t.globals.add(name);
+        t.structs.add(name);
+        indexTypeAttrs(t, name, attrs);
+        pass;
+        case.Enum(access, name, typeParams, members, attrs, docs):
+        indexTypeAttrs(t, name, attrs);
+        t.globals.add(name);
+        let eshort = shortName(name);
+        if startsWithStr(eshort, "__rnx_union_") {
+            let payloads: Array<String> = [];
+            let mi = 0;
+            while mi < members.length() {
+                if members[mi].payload.length() > 0 {
+                    let pn = tyName(members[mi].payload[0]);
+                    if pn != null {
+                        payloads.push(pn as String);
+                    }
+                }
+                mi = mi + 1;
+            }
+            t.unionMembers.set(eshort, payloads);
+        }
+        let mi2 = 0;
+        while mi2 < members.length() {
+            t.globals.add(members[mi2].name);
+            t.variants.set(shortName(members[mi2].name), eshort);
+            mi2 = mi2 + 1;
+        }
+        pass;
+        case.Record(access, name, typeParams, fields, attrs, docs):
+        t.globals.add(name);
+        indexTypeAttrs(t, name, attrs);
+        pass;
+        case.Const(access, name, ty, value, docs):
+        t.globals.add(name);
+        t.consts.add(name);
+        pass;
+        case.Import(d):
+        indexImport(t, d, runtimeIssues);
+        pass;
+        case.ExportFrom(d2):
+        switch d2.source {
+            case.Native(lib):
+            switch d2.clause {
+                case.Native(sigs):
+                let si = 0;
+                while si < sigs.length() {
+                    let sig = sigs[si];
+                    let local = sigLocalName(sig);
+                    t.globals.add(local);
+                    let sret: Type? = sig.ret;
+                    let sretName: String? = null;
+                    if sret != null {
+                        sretName = tyName(sret as Type);
+                    }
+                    t.fnRets.set(local, sretName);
+                    si = si + 1;
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            case.Runtime(mod):
+            runtimeIssues.push(new Diagnostic(Code.E108, "runtime functions cannot be re-exported; import them where they are used").withSpan(d2.sourceSpan).withHint("use `import \{ fn name(params): Ret } from runtime \"" + mod + "\"`"));
+            pass;
+            default: pass;
+        }
+        pass;
+        case.ExportList(specs):
+        let si2 = 0;
+        while si2 < specs.length() {
+            let spec = specs[si2];
+            let a: String? = spec.alias;
+            if a != null {
+                t.globals.add(a as String);
+            } else {
+                t.globals.add(spec.name);
+            }
+            si2 = si2 + 1;
+        }
+        pass;
+        case.ExportDefault(dd):
+        t.globals.add("__default_export");
+        t.consts.add("__default_export");
+        pass;
+        default: pass;
+    }
+}
+
+fn sigLocalName(sig: NativeFnSig): String {
+    let a: String? = sig.alias;
+    if a != null {
+        return a as String;
+    }
+    return sig.name;
+}
+
+fn indexImport(t: ScopeTables, d: ImportDecl, runtimeIssues: Array<Diagnostic>): Void {
+    switch d.clause {
+        case.Named(specs):
+        let si = 0;
+        while si < specs.length() {
+            let spec = specs[si];
+            t.globals.add(importLocalName(spec));
+            let sigMaybe: NativeFnSig? = spec.nativeFn;
+            if sigMaybe != null {
+                let sig = sigMaybe as NativeFnSig;
+                let local = sigLocalName(sig);
+                let sret: Type? = sig.ret;
+                let sretName: String? = null;
+                if sret != null {
+                    sretName = tyName(sret as Type);
+                }
+                t.fnRets.set(local, sretName);
+            }
+            si = si + 1;
+        }
+        pass;
+        case.DefaultAndNamed(defName, specs):
+        let si2 = 0;
+        while si2 < specs.length() {
+            let spec2 = specs[si2];
+            t.globals.add(importLocalName(spec2));
+            let sigMaybe2: NativeFnSig? = spec2.nativeFn;
+            if sigMaybe2 != null {
+                let sig2 = sigMaybe2 as NativeFnSig;
+                let local2 = sigLocalName(sig2);
+                let sret2: Type? = sig2.ret;
+                let sretName2: String? = null;
+                if sret2 != null {
+                    sretName2 = tyName(sret2 as Type);
+                }
+                t.fnRets.set(local2, sretName2);
+            }
+            si2 = si2 + 1;
+        }
+        pass;
+        default: pass;
+    }
+    switch d.clause {
+        case.Namespace(ns):
+        t.globals.add(ns);
+        pass;
+        case.Default(defName):
+        t.globals.add(defName);
+        pass;
+        case.DefaultAndNamed(defName, specs):
+        t.globals.add(defName);
+        pass;
+        default: pass;
+    }
+    switch d.source {
+        case.Native(lib):
+        let locals = nativeImportLocals(d.clause);
+        let li = 0;
+        while li < locals.length() {
+            t.globals.add(locals[li]);
+            li = li + 1;
+        }
+        pass;
+        case.Runtime(mod):
+        let rlocals = runtimeImportLocals(d.clause);
+        let ri = 0;
+        while ri < rlocals.length() {
+            t.globals.add(rlocals[ri]);
+            ri = ri + 1;
+        }
+        switch d.clause {
+            case.Named(specs):
+            let si3 = 0;
+            while si3 < specs.length() {
+                let spec3 = specs[si3];
+                let sigMaybe3: NativeFnSig? = spec3.nativeFn;
+                if sigMaybe3 != null {
+                    let sig3 = sigMaybe3 as NativeFnSig;
+                    let local3 = sigLocalName(sig3);
+                    let sret3: Type? = sig3.ret;
+                    let sretName3: String? = null;
+                    if sret3 != null {
+                        sretName3 = tyName(sret3 as Type);
+                    }
+                    t.fnRets.set(local3, sretName3);
+                    t.fnArity.set(local3, new ArityInfo(mandatoryCount(sig3.params), sig3.params.length()));
+                    t.fnParams.set(local3, paramInfosOf(sig3.params));
+                    let decl3 = lookupRuntime(sig3.name);
+                    if decl3 != null && (decl3 as RuntimeDecl).ret == "Any" {
+                        t.runtimeAny.add(local3);
+                    }
+                    let issue = checkRuntimeSig(mod, sig3, d.sourceSpan);
+                    if issue != null {
+                        runtimeIssues.push(issue as Diagnostic);
+                    }
+                }
+                si3 = si3 + 1;
+            }
+            pass;
+            default: pass;
+        }
+        pass;
+        case.Module(source):
+        if source == "@std/alloc" {
+            switch d.clause {
+                case.Named(specs):
+                let si4 = 0;
+                while si4 < specs.length() {
+                    if specs[si4].name == "FrameArena" {
+                        t.frameArenaLocals.add(importLocalName(specs[si4]));
+                    }
+                    si4 = si4 + 1;
+                }
+                pass;
+                case.DefaultAndNamed(defName, specs):
+                let si5 = 0;
+                while si5 < specs.length() {
+                    if specs[si5].name == "FrameArena" {
+                        t.frameArenaLocals.add(importLocalName(specs[si5]));
+                    }
+                    si5 = si5 + 1;
+                }
+                pass;
+                case.Namespace(ns):
+                t.frameArenaLocals.add(ns + ".FrameArena");
+                pass;
+                case.Default(defName):
+                t.frameArenaLocals.add(defName + ".FrameArena");
+                pass;
+                default: pass;
+            }
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn indexDeclMembers(t: ScopeTables, decl: Spanned<Decl>): Void {
+    switch decl.node {
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        indexMembers(t, name, members);
+        pass;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        indexMembers(t, name, members);
+        pass;
+        case.Trait(access, name, members, docs):
+        indexMembers(t, name, members);
+        pass;
+        case.Interface(access, name, typeParams, members, docs):
+        indexMembers(t, name, members);
+        pass;
+        default: pass;
+    }
+}
+
+fn indexMembers(t: ScopeTables, name: String, members: Array<Spanned<ClassMember>>): Void {
+    let cshort = shortName(name);
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Method(f):
+            let total = f.params.length();
+            let mandatory = mandatoryCount(f.params);
+            if f.isStatic {
+                let staticsOf = t.statics.get(cshort);
+                if staticsOf == null {
+                    let freshStatic = new Set<String>();
+                    freshStatic.add(f.name);
+                    t.statics.set(cshort, freshStatic);
+                } else {
+                    (staticsOf as Set<String>).add(f.name);
+                }
+            }
+            let methodsOf = t.methods.get(cshort);
+            if methodsOf == null {
+                let freshM = new Map<String, ArityInfo>();
+                freshM.set(f.name, new ArityInfo(mandatory, total));
+                t.methods.set(cshort, freshM);
+            } else {
+                (methodsOf as Map<String, ArityInfo>).set(f.name, new ArityInfo(mandatory, total));
+            }
+            let mpOf = t.methodParams.get(cshort);
+            if mpOf == null {
+                let freshMp = new Map<String, Array<ParamInfo>>();
+                freshMp.set(f.name, paramInfosOf(f.params));
+                t.methodParams.set(cshort, freshMp);
+            } else {
+                (mpOf as Map<String, Array<ParamInfo>>).set(f.name, paramInfosOf(f.params));
+            }
+            if f.isAsync {
+                let asyncOf = t.asyncMethods.get(cshort);
+                if asyncOf == null {
+                    let freshAm = new Set<String>();
+                    freshAm.add(f.name);
+                    t.asyncMethods.set(cshort, freshAm);
+                } else {
+                    (asyncOf as Set<String>).add(f.name);
+                }
+            }
+            indexMethodAttrs(t, cshort, f);
+            pass;
+            case.Field(fd):
+            let dmsg = deprecatedMessage(fd.attrs);
+            if dmsg != null {
+                t.deprecatedFields.set(cshort + "." + fd.name, dmsg as String);
+            }
+            let fieldsOf = t.fields.get(cshort);
+            if fieldsOf == null {
+                let freshF = new Set<String>();
+                freshF.add(fd.name);
+                t.fields.set(cshort, freshF);
+            } else {
+                (fieldsOf as Set<String>).add(fd.name);
+            }
+            let fty: Type? = fd.ty;
+            if fty != null {
+                let ftyName = tyName(fty as Type);
+                if ftyName != null {
+                    let ftOf = t.fieldTypes.get(cshort);
+                    if ftOf == null {
+                        let freshFt = new Map<String, String>();
+                        freshFt.set(fd.name, ftyName as String);
+                        t.fieldTypes.set(cshort, freshFt);
+                    } else {
+                        (ftOf as Map<String, String>).set(fd.name, ftyName as String);
+                    }
+                }
+            }
+            pass;
+            case.Init(params, body):
+            let total2 = params.length();
+            let mandatory2 = mandatoryCount(params);
+            let tys = paramInfosOf(params);
+            t.ctors.set(name, new ArityInfo(mandatory2, total2));
+            t.ctorParams.set(name, tys);
+            t.ctors.set(cshort, new ArityInfo(mandatory2, total2));
+            t.ctorParams.set(cshort, tys);
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+}
+
+fn indexDeclExtension(t: ScopeTables, decl: Spanned<Decl>): Void {
+    switch decl.node {
+        case.Extension(access, target, members, docs):
+        let tname = "";
+        if target.path.length() > 0 {
+            tname = lastSegment(target.path[target.path.length() - 1]);
+        }
+        let mi = 0;
+        while mi < members.length() {
+            let m = members[mi];
+            switch m.node {
+                case.Method(f):
+                let total = f.params.length();
+                let mandatory = mandatoryCount(f.params);
+                let extOf = t.extensions.get(tname);
+                if extOf == null {
+                    let freshE = new Map<String, ArityInfo>();
+                    freshE.set(f.name, new ArityInfo(mandatory, total));
+                    t.extensions.set(tname, freshE);
+                } else {
+                    (extOf as Map<String, ArityInfo>).set(f.name, new ArityInfo(mandatory, total));
+                }
+                let epOf = t.extParams.get(tname);
+                if epOf == null {
+                    let freshEp = new Map<String, Array<ParamInfo>>();
+                    freshEp.set(f.name, paramInfosOf(f.params));
+                    t.extParams.set(tname, freshEp);
+                } else {
+                    (epOf as Map<String, Array<ParamInfo>>).set(f.name, paramInfosOf(f.params));
+                }
+                indexMethodAttrs(t, tname, f);
+                pass;
+                default: pass;
+            }
+            mi = mi + 1;
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn letNamesDecl(decl: Decl, out: Set<String>): Void {
+    switch decl {
+        case.Fn(f):
+        letNamesBody(f.body, out);
+        pass;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        letNamesMembers(members, out);
+        pass;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        letNamesMembers(members, out);
+        pass;
+        case.Stmt(s):
+        letNamesStmt(s.node, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn letNamesMembers(members: Array<Spanned<ClassMember>>, out: Set<String>): Void {
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Method(f):
+            letNamesBody(f.body, out);
+            pass;
+            case.Init(params, body):
+            letNamesBlock(body, out);
+            pass;
+            case.Deinit(body):
+            letNamesBlock(body, out);
+            pass;
+            case.OnReload(params, body):
+            letNamesBlock(body, out);
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+}
+
+fn letNamesBlock(b: Block, out: Set<String>): Void {
+    let si = 0;
+    while si < b.stmts.length() {
+        letNamesStmt(b.stmts[si].node, out);
+        si = si + 1;
+    }
+}
+
+fn letNamesBody(b: FnBody, out: Set<String>): Void {
+    switch b {
+        case.Block(blk):
+        letNamesBlock(blk, out);
+        pass;
+        case.Expr(e):
+        pass;
+    }
+}
+
+fn letNamesStmt(s: Stmt, out: Set<String>): Void {
+    let _sw1 = switch s {
+        case.Var(mutable1, static1, name, ty, value): {
+            out.add(name);
+            0
+        }
+        case.DestructureTuple(names, ty, value): {
+            let ni = 0;
+            while ni < names.length() {
+                out.add(names[ni]);
+                ni = ni + 1;
+            }
+            0
+        }
+        case.DestructureArray(names, rest, value): {
+            let ni2 = 0;
+            while ni2 < names.length() {
+                out.add(names[ni2]);
+                ni2 = ni2 + 1;
+            }
+            if rest != null {
+                out.add(rest as String);
+            }
+            0
+        }
+        case.DestructureRecord(fields, rest, value): {
+            let fi = 0;
+            while fi < fields.length() {
+                out.add(fields[fi].target);
+                fi = fi + 1;
+            }
+            if rest != null {
+                out.add(rest as String);
+            }
+            0
+        }
+        case.If(cond, thenBlock, otherwise): {
+            letNamesBlock(thenBlock, out);
+            if otherwise != null {
+                let el = otherwise as Else;
+                switch el {
+                    case.Block(b):
+                    letNamesBlock(b, out);
+                    pass;
+                    case.If(s2):
+                    letNamesStmt(s2.node, out);
+                    pass;
+                }
+            }
+            0
+        }
+        case.For(binding, iter, body): {
+            switch binding {
+                case.One(n):
+                out.add(n);
+                pass;
+                case.Many(ns):
+                let ni3 = 0;
+                while ni3 < ns.length() {
+                    out.add(ns[ni3]);
+                    ni3 = ni3 + 1;
+                }
+                pass;
+            }
+            letNamesBlock(body, out);
+            0
+        }
+        case.While(cond, body): {
+            letNamesBlock(body, out);
+            0
+        }
+        case.DoWhile(body, cond): {
+            letNamesBlock(body, out);
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            let ci = 0;
+            while ci < cases.length() {
+                let si = 0;
+                while si < cases[ci].body.length() {
+                    letNamesStmt(cases[ci].body[si].node, out);
+                    si = si + 1;
+                }
+                ci = ci + 1;
+            }
+            if defaultBody != null {
+                let defs = stmtSwitchDefault(s) as Array<Spanned<Stmt>>;
+                let di = 0;
+                while di < defs.length() {
+                    letNamesStmt(defs[di].node, out);
+                    di = di + 1;
+                }
+            }
+            0
+        }
+        case.Defer(b): {
+            letNamesBlock(b, out);
+            0
+        }
+        case.UnsafeBlock(b): {
+            letNamesBlock(b, out);
+            0
+        }
+        case.ArenaBlock(arena, body): {
+            letNamesBlock(body, out);
+            0
+        }
+        case.Guard(name, value, otherwise): {
+            out.add(name);
+            letNamesBlock(otherwise, out);
+            0
+        }
+        case.Try(body, catchClause, finallyBlock): {
+            letNamesBlock(body, out);
+            if catchClause != null {
+                out.add(tryCatchName(catchClause) as String);
+                letNamesBlock(tryCatchBody(catchClause) as Block, out);
+            }
+            if finallyBlock != null {
+                letNamesBlock(finallyBlock as Block, out);
+            }
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+}
+
+fn walkDecl(checker: ScopeCheck, decl: Spanned<Decl>): Void {
+    switch decl.node {
+        case.Fn(f):
+        checker.checkTargetFeatureAttrs(f.attrs);
+        checker.checkRootasmAttrs(f, decl.span);
+        checker.walkFnBody(f.params, f.ret, f.body, false, f.isAsync, decl.span);
+        pass;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        walkClassLike(checker, decl, name, members, attrs);
+        pass;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        walkClassLike(checker, decl, name, members, attrs);
+        pass;
+        case.Const(access, name, ty, value, docs):
+        let tyT: Type? = ty;
+        if tyT != null {
+            checker.denyRemovedTy(tyT as Type, decl.span);
+        }
+        let hint: String? = null;
+        if tyT != null {
+            hint = tyName(tyT as Type);
+        }
+        checker.walkWithHint(hint, value);
+        pass;
+        case.Record(access, name, typeParams, fields, attrs, docs):
+        checker.checkRootasmAttrsNonFn(attrs);
+        let fi = 0;
+        while fi < fields.length() {
+            checker.denyRemovedTy(fields[fi].ty, decl.span);
+            fi = fi + 1;
+        }
+        pass;
+        case.Enum(access, name, typeParams, members, attrs, docs):
+        checker.checkRootasmAttrsNonFn(attrs);
+        let mi = 0;
+        while mi < members.length() {
+            let pi = 0;
+            while pi < members[mi].payload.length() {
+                checker.denyRemovedTy(members[mi].payload[pi], decl.span);
+                pi = pi + 1;
+            }
+            mi = mi + 1;
+        }
+        pass;
+        case.Trait(access, name, members, docs):
+        walkTraitLike(checker, members);
+        pass;
+        case.Interface(access, name, typeParams, members, docs):
+        walkTraitLike(checker, members);
+        pass;
+        case.Extension(access, target, members, docs):
+        walkTraitLike(checker, members);
+        pass;
+        default: pass;
+    }
+}
+
+fn walkClassLike(checker: ScopeCheck, decl: Spanned<Decl>, name: String, members: Array<Spanned<ClassMember>>, attrs: Array<Attr>): Void {
+    checker.checkRootasmAttrsNonFn(attrs);
+    let outerClass = checker.currentClass;
+    checker.currentClass = shortName(name);
+    let ctorCount = 0;
+    let ci = 0;
+    while ci < members.length() {
+        switch members[ci].node {
+            case.Init(params, body):
+            ctorCount = ctorCount + 1;
+            pass;
+            default: pass;
+        }
+        ci = ci + 1;
+    }
+    if ctorCount > 1 {
+        checker.diags.push(new Diagnostic(Code.E108, "a class declares at most one constructor").withSpan(checker.spanOf(decl.span)).withHint("keep only one `init`, not both"));
+    }
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Method(f):
+            checker.checkTargetFeatureAttrs(f.attrs);
+            checker.checkRootasmAttrs(f, m.span);
+            checker.walkFnBody(f.params, f.ret, f.body, true, f.isAsync, m.span);
+            pass;
+            case.Field(fd):
+            checker.checkRootasmAttrsNonFn(fd.attrs);
+            let fty: Type? = fd.ty;
+            if fty != null {
+                checker.denyRemovedTy(fty as Type, m.span);
+            }
+            let fv: Spanned<Expr>? = fd.value;
+            if fv != null {
+                let hint: String? = null;
+                if fty != null {
+                    hint = tyName(fty as Type);
+                }
+                checker.walkWithHint(hint, fv as Spanned<Expr>);
+            }
+            pass;
+            case.Init(params, body):
+            let noRet: Type? = null;
+            checker.walkBlockBody(params, noRet, body, true, false, m.span);
+            pass;
+            case.Deinit(body):
+            checker.pushScope();
+            let outerAllow = checker.allowThis;
+            checker.allowThis = true;
+            checker.walkBlock(body);
+            checker.allowThis = outerAllow;
+            checker.popScope();
+            pass;
+            case.OnReload(params, body):
+            let noRet2: Type? = null;
+            checker.walkBlockBody(params, noRet2, body, true, false, m.span);
+            pass;
+        }
+        mi = mi + 1;
+    }
+    checker.currentClass = outerClass;
+}
+
+fn walkTraitLike(checker: ScopeCheck, members: Array<Spanned<ClassMember>>): Void {
+    let mi = 0;
+    while mi < members.length() {
+        let m = members[mi];
+        switch m.node {
+            case.Method(f):
+            checker.checkTargetFeatureAttrs(f.attrs);
+            checker.checkRootasmAttrs(f, m.span);
+            pass;
+            case.Field(fd):
+            checker.checkRootasmAttrsNonFn(fd.attrs);
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+}
+
+fn preludeUses(module: Module): Array<String> {
+    let checker = runScopeCheckWith(module, DeclFiles.empty());
+    return checker.usedPrelude.sortedValues();
+}
+
+fn isByteTy(ty: Type): Bool {
+    if ty.fnSig != null {
+        return false;
+    }
+    if ty.args.length() > 0 {
+        return false;
+    }
+    if ty.path.length() == 0 {
+        return false;
+    }
+    return lastSegment(ty.path[0]) == "Byte";
+}
+
+fn cabiOfAst(ty: Type): Int {
+    if ty.fnSig != null {
+        return 0;
+    }
+    if ty.path.length() == 0 {
+        return 0;
+    }
+    let head = lastSegment(ty.path[0]);
+    if head == "Pointer" || head == "Address" {
+        if ty.args.length() > 0 && isByteTy(ty.args[0]) {
+            return 7;
+        }
+        return 0;
+    }
+    if head == "Int" || head == "Int64" || head == "Int32" || head == "Int16" || head == "Int8" || head == "UInt" || head == "UInt64" || head == "UInt32" || head == "UInt16" || head == "UInt8" || head == "Byte" || head == "Short" {
+        return 1;
+    }
+    if head == "Float32" || head == "FastFloat32" {
+        return 3;
+    }
+    if head == "Float" || head == "Float64" || head == "FastFloat" || head == "FastFloat64" {
+        return 2;
+    }
+    if head == "Bool" {
+        return 4;
+    }
+    if head == "String" || head == "Char" {
+        return 6;
+    }
+    if head == "Void" {
+        return 5;
+    }
+    return 0;
+}
+
+fn cabiSignatureHint(): String {
+    return "change the signature to a C-representable one (Int, Float, Byte, Bool, String params, Pointer<Byte> with a `_len: Int` sibling, Int/Float/Bool/Void returns), pass the value as a `Pointer<Byte>` handle, or move this declaration out of the cabi file. `export struct`, `export class`, and `export enum` in the cabi file are package API and never become symbols.";
+}
+
+fn checkExportCabi(module: Module, diags: Array<Diagnostic>, files: DeclFiles, cabiSurface: String?, surfaceMisuse: Bool): Void {
+    let vendorRoot: String? = null;
+    let vendorEnv = Env.get("RNX_VENDOR_DIR");
+    if vendorEnv.length() > 0 && trimStr(vendorEnv).length() > 0 {
+        vendorRoot = trimEndSlash(vendorEnv) + "/";
+    }
+    let seen = new Set<String>();
+    let surfaceFns = 0;
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        let file = declFile(files, decl.span);
+        let inSurface = false;
+        if cabiSurface != null && file != null {
+            inSurface = normalizeTextPath(file as String) == normalizeTextPath(cabiSurface as String);
+        }
+        let isExportFrom = false;
+        switch decl.node {
+            case.ExportFrom(d):
+            isExportFrom = true;
+            pass;
+            default: pass;
+        }
+        if isExportFrom {
+            if inSurface {
+                diags.push(new Diagnostic(Code.E108, "an `export \{ ... } from` re-export writes no C symbol").withSpan(decl.span).withHint("declare a wrapper with a C-representable signature in the cabi file; the surface is declarations, not re-exports"));
+            }
+            di = di + 1;
+            continue;
+        }
+        let fDecl: FnDecl? = null;
+        switch decl.node {
+            case.Fn(f):
+            fDecl = f;
+            pass;
+            default: pass;
+        }
+        if fDecl == null {
+            di = di + 1;
+            continue;
+        }
+        let f = fDecl as FnDecl;
+        if f.access != Visibility.Export || f.isTest {
+            di = di + 1;
+            continue;
+        }
+        if f.isMacro {
+            di = di + 1;
+            continue;
+        }
+        if startsWithStr(f.name, "std.") {
+            di = di + 1;
+            continue;
+        }
+        if inSurface {
+            surfaceFns = surfaceFns + 1;
+        }
+        if file != null {
+            let fp = file as String;
+            let skipStd = startsWithStr(fp, "@std/");
+            if vendorRoot != null && startsWithStr(fp, vendorRoot as String) {
+                skipStd = true;
+            }
+            if skipStd {
+                di = di + 1;
+                continue;
+            }
+        }
+        if cabiSurface != null && !inSurface {
+            di = di + 1;
+            continue;
+        }
+        let fromIdx = diags.length();
+        let short = lastSegment(f.name);
+        if seen.has(short) {
+            diags.push(new Diagnostic(Code.E108, "duplicate C export `" + short + "`").withSpan(decl.span));
+        } else {
+            seen.add(short);
+        }
+        if f.isAsync {
+            diags.push(new Diagnostic(Code.E108, "export fn `" + short + "` is async and has no C ABI").withSpan(decl.span));
+        } else if f.isThrows {
+            diags.push(new Diagnostic(Code.E108, "export fn `" + short + "` cannot throw across the C boundary").withSpan(decl.span).withHint("return a status code or sentinel and report details with rnx_last_error()"));
+        } else {
+            let ok = true;
+            let pi = 0;
+            while pi < f.params.length() {
+                let p = f.params[pi];
+                let pty: Type? = p.ty;
+                if pty == null {
+                    diags.push(new Diagnostic(Code.E108, "export fn `" + short + "` param `" + p.name + "` needs a C-ABI type annotation").withSpan(decl.span));
+                    ok = false;
+                    pi = pi + 1;
+                    continue;
+                }
+                let cabiKind = cabiOfAst(pty as Type);
+                if cabiKind == 5 || cabiKind == 0 {
+                    let shownTy = tyName(pty as Type);
+                    let shown = "unknown";
+                    if shownTy != null {
+                        shown = shownTy as String;
+                    }
+                    let d = new Diagnostic(Code.E108, "export fn `" + short + "` param `" + p.name + "` has non-C-ABI type `" + shown + "`; use Int, Float, Byte, Bool, String, or Pointer<Byte>").withSpan(decl.span);
+                    if cabiSurface != null {
+                        d = d.withHint(cabiSignatureHint());
+                    }
+                    diags.push(d);
+                    ok = false;
+                }
+                pi = pi + 1;
+            }
+            if ok {
+                let pi2 = 0;
+                while pi2 < f.params.length() {
+                    let p2 = f.params[pi2];
+                    let pty2: Type? = p2.ty;
+                    let isPtr = false;
+                    if pty2 != null && cabiOfAst(pty2 as Type) == 7 {
+                        isPtr = true;
+                    }
+                    if isPtr {
+                        let hasLen = false;
+                        let qi = 0;
+                        while qi < f.params.length() {
+                            let q = f.params[qi];
+                            let qty: Type? = q.ty;
+                            if q.name.length() == p2.name.length() + 4 && startsWithStr(q.name, p2.name) && endsWithStr(q.name, "_len") && qty != null && cabiOfAst(qty as Type) == 1 {
+                                hasLen = true;
+                            }
+                            qi = qi + 1;
+                        }
+                        if !hasLen {
+                            let want = p2.name + "_len";
+                            diags.push(new Diagnostic(Code.E108, "export fn `" + short + "` param `" + p2.name + "` is Pointer<Byte> without an explicit length; add `" + want + ": Int`").withSpan(decl.span));
+                        }
+                    }
+                    pi2 = pi2 + 1;
+                }
+            }
+            let fret: Type? = f.ret;
+            if fret == null {
+                diags.push(new Diagnostic(Code.E108, "export fn `" + short + "` needs a C-ABI return type annotation").withSpan(decl.span));
+            } else {
+                let rk = cabiOfAst(fret as Type);
+                if rk != 1 && rk != 2 && rk != 3 && rk != 4 && rk != 5 {
+                    let shownTy2 = tyName(fret as Type);
+                    let shown2 = "unknown";
+                    if shownTy2 != null {
+                        shown2 = shownTy2 as String;
+                    }
+                    let d2 = new Diagnostic(Code.E108, "export fn `" + short + "` has non-C-ABI return type `" + shown2 + "`; use Int, Float, Byte, Bool, or Void").withSpan(decl.span);
+                    if cabiSurface != null {
+                        d2 = d2.withHint(cabiSignatureHint());
+                    }
+                    diags.push(d2);
+                }
+            }
+        }
+        tagNew(diags, fromIdx, file);
+        di = di + 1;
+    }
+    if cabiSurface != null && surfaceFns == 0 && !surfaceMisuse {
+        diags.push(new Diagnostic(Code.E108, (cabiSurface as String) + ": the cabi surface declares no `export fn`").withHint("add a wrapper with a C-representable signature, or remove `entries.cabi` from the manifest"));
+    }
+}
+
+fn trimEndSlash(s: String): String {
+    let end = s.length();
+    while end > 0 && s.slice(end - 1, end) == "/" {
+        end = end - 1;
+    }
+    return s.slice(0, end);
+}
+
+fn normalizeTextPath(p: String): String {
+    let absolute = startsWithStr(p, "/");
+    let segs = splitPathSegs(p);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if seg == "" || seg == "." {} else if seg == ".." {
+            if out.length() > 0 {
+                out.pop();
+            }
+        } else {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = joinParts(out, "/");
+    if absolute {
+        return "/" + joined;
+    }
+    return joined;
+}
+
+fn splitPathSegs(p: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < p.length() {
+        if p.slice(i, i + 1) == "/" {
+            out.push(p.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(p.slice(start, p.length()));
+    return out;
+}

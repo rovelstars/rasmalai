@@ -1,0 +1,902 @@
+//! Security checks, ported from the cohesive subset of
+//! `compiler/frontend/src/security.rs` that does not need the
+//! module graph, project manifests, or the deplock: runtime
+//! signature verification, runtime-import collection and frame
+//! rejection, publish precheck scans, capability rollup over a
+//! package graph given as name sets, locked-entry scan
+//! diagnostics, and declared-dependency analysis.
+//! `verify_entry`, `verify_runtime_imports` (graph form),
+//! `analyze_dep_dir`/`analyze_dep_own`, and std-package byte
+//! verification need `modules`/`project`/`deplock` and are
+//! deferred to those selfhost phases.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ImportClause,
+    ImportSource,
+    NativeFnSig,
+    Type
+} from "../lexer/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    containsSub,
+    startsWithStr,
+    endsWithStr,
+    indexOfSub,
+    lastIndexOfChar,
+    splitChar,
+    trimStr,
+    asciiLower,
+    eqIgnoreAsciiCase,
+    joinParts,
+    importLocalName
+} from "./helpers";
+import {
+    Capability,
+    CapabilityTier,
+    CallChain,
+    capabilityFromStr,
+    capabilityToString,
+    capabilityTierName,
+    capabilityEquals,
+    capabilityCompare,
+    tierOfCaps,
+    GrantIndex
+} from "./capabilities";
+import {
+    lookupRuntime,
+    isRuntimeModule,
+    ownerHint as runtimeOwnerHint,
+    RuntimeDecl
+} from "./runtime";
+import { parseModule } from "../parser/lib";
+import { check as semanticCheckEntry } from "./entry";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn tierRankText(tier: String): Int? {
+    if tier == "pure" {
+        return 0;
+    }
+    if tier == "delegated" {
+        return 1;
+    }
+    if tier == "ambient" {
+        return 2;
+    }
+    if tier == "hazard" {
+        return 3;
+    }
+    return null;
+}
+
+fn traceLoc(chain: CallChain): String {
+    if chain.nodes.length() == 0 {
+        return "unknown location";
+    }
+    let n = chain.nodes[chain.nodes.length() - 1];
+    return n.file + ":" + n.line.toString() + ":" + n.col.toString() + ": " + n.expressionSnippet;
+}
+
+fn firstTrace(traces: Array<CallChain>, cap: Capability): CallChain? {
+    let i = 0;
+    while i < traces.length() {
+        if capabilityEquals(traces[i].capability, cap) {
+            return traces[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn parseCap(s: String): Result<Capability, Diagnostic> {
+    let r = capabilityFromStr(s);
+    switch r {
+        case.Ok(c): return Result.Ok(c);
+        case.Err(e):
+        if startsWithStr(e, "unknown capability") {
+            return Result.Err(new Diagnostic(Code.E108, "unrecognized capability `" + s + "` in manifest"));
+        }
+        return Result.Err(new Diagnostic(Code.S102, "malformed capability `" + s + "` in manifest: " + e));
+    }
+}
+
+fn isStdPackageName(name: String): Bool {
+    return startsWithStr(name, "@std/");
+}
+
+fn sigTyName(ty: Type): String {
+    let out = joinParts(ty.path, ".");
+    if ty.args.length() > 0 {
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < ty.args.length() {
+            parts.push(sigTyName(ty.args[i]));
+            i = i + 1;
+        }
+        out = out + "<" + joinParts(parts, ", ") + ">";
+    }
+    if out.length() == 0 {
+        out = "?";
+    }
+    return out;
+}
+
+fn stripAllWs(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.slice(i, i + 1);
+        if c != " " && c != "\t" && c != "\n" {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sigTyEq(declared: String, manifest: String): Bool {
+    let normD = stripAllWs(declared);
+    let normM = stripAllWs(manifest);
+    if normD == normM {
+        return true;
+    }
+    return sigShortOf(normD) == sigShortOf(normM);
+}
+
+fn sigShortOf(s: String): String {
+    let stripped = s;
+    if startsWithStr(s, "std.prelude.") {
+        stripped = s.slice("std.prelude.".length(), s.length());
+    }
+    let lt = indexOfSub(stripped, "<");
+    let head = stripped;
+    if lt >= 0 {
+        head = stripped.slice(0, lt);
+    }
+    let mapped = lastSegmentOf(head);
+    if mapped == "Char" {
+        return "String";
+    }
+    return mapped;
+}
+
+fn lastSegmentOf(s: String): String {
+    let dot = lastIndexOfChar(s, ".");
+    if dot >= 0 {
+        return s.slice(dot + 1, s.length());
+    }
+    return s;
+}
+
+fn checkRuntimeSig(module: String, sig: NativeFnSig, span: Span): Diagnostic? {
+    if !isRuntimeModule(module) {
+        return new Diagnostic(Code.E108, "unknown runtime module `" + module + "`").withSpan(span).withHint("runtime modules are: bytes, core, dev, env, fs, io, json, math, net, os, process, random, sync, testing, time");
+    }
+    let decl = lookupRuntime(sig.name);
+    if decl == null {
+        return new Diagnostic(Code.E108, "unknown runtime symbol `" + sig.name + "` in module `" + module + "`").withSpan(span).withHint("call " + runtimeOwnerHint(module) + " instead of the `__rnx_*` internal");
+    }
+    let rd = decl as RuntimeDecl;
+    if rd.module != module {
+        return new Diagnostic(Code.E108, "`" + sig.name + "` lives in runtime `" + rd.module + "` rather than `" + module + "`").withSpan(span).withHint("import it with `import \{ fn " + sig.name + "(..): .. } from runtime \"" + rd.module + "\"`");
+    }
+    if sig.params.length() != rd.params.length() {
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < rd.params.length() {
+            parts.push("p" + i.toString() + ": " + rd.params[i]);
+            i = i + 1;
+        }
+        return new Diagnostic(Code.E108, "`" + sig.name + "` takes " + rd.params.length().toString() + " args, declared with " + sig.params.length().toString()).withSpan(span).withHint("declare it as `fn " + sig.name + "(" + joinParts(parts, ", ") + "): " + rd.ret + "`");
+    }
+    let pi = 0;
+    while pi < sig.params.length() {
+        let param = sig.params[pi];
+        let got: String? = null;
+        let pty: Type? = param.ty;
+        if pty != null {
+            got = sigTyName(pty as Type);
+        } else {
+            got = "?";
+        }
+        let gotStr = got as String;
+        if gotStr != "?" && !sigTyEq(gotStr, rd.params[pi]) {
+            return new Diagnostic(Code.E108, "`" + sig.name + "` param `" + param.name + "` must be `" + rd.params[pi] + "`, declared `" + gotStr + "`").withSpan(param.span).withHint("match the runtime manifest signature");
+        }
+        pi = pi + 1;
+    }
+    let sret: Type? = sig.ret;
+    if sret != null {
+        let gotRet = sigTyName(sret as Type);
+        if !sigTyEq(gotRet, rd.ret) {
+            return new Diagnostic(Code.E108, "`" + sig.name + "` must return `" + rd.ret + "`, declared `" + gotRet + "`").withSpan(span).withHint("match the runtime manifest signature");
+        }
+    }
+    return null;
+}
+
+export class RuntimeImportRef {
+    let module: String;
+    let symbol: String;
+    let local: String;
+    let span: Span;
+
+    init(module: String, symbol: String, local: String, span: Span) {
+        this.module = module;
+        this.symbol = symbol;
+        this.local = local;
+        this.span = span;
+    }
+}
+
+fn collectRuntimeImports(module: Module): Array<RuntimeImportRef> {
+    let out: Array<RuntimeImportRef> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        switch decl.node {
+            case.Import(d):
+            switch d.source {
+                case.Runtime(modName):
+                switch d.clause {
+                    case.Named(specs):
+                    let si = 0;
+                    while si < specs.length() {
+                        let spec = specs[si];
+                        let sigMaybe: NativeFnSig? = spec.nativeFn;
+                        if sigMaybe != null {
+                            let sig = sigMaybe as NativeFnSig;
+                            let a: String? = sig.alias;
+                            let local = sig.name;
+                            if a != null {
+                                local = a as String;
+                            }
+                            out.push(new RuntimeImportRef(modName, sig.name, local, d.sourceSpan));
+                        }
+                        si = si + 1;
+                    }
+                    pass;
+                    default: pass;
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+        di = di + 1;
+    }
+    return out;
+}
+
+fn ownerHint(module: String): String {
+    return runtimeOwnerHint(module);
+}
+
+fn runtimeFrameRejection(module: String, symbol: String, span: Span): Diagnostic {
+    let hint = "call " + runtimeOwnerHint(module) + " instead of the `__rnx_*` internal";
+    return new Diagnostic(Code.E108, "cannot import `" + symbol + "` from runtime `" + module + "` outside registry-verified `@std/*`; call " + runtimeOwnerHint(module) + " instead of the `__rnx_*` internal").withSpan(span).withHint(hint);
+}
+
+fn runtimeImportAllowed(path: String): Bool {
+    if startsWithStr(path, "@std/") {
+        return true;
+    }
+    let normalized = normalizeAbs(path);
+    let vendor = Env.get("RNX_VENDOR_DIR");
+    if vendor.length() > 0 && trimStr(vendor).length() > 0 {
+        let vroot = normalizeAbs(vendor);
+        if normalized == vroot || startsWithStr(normalized, vroot + "/") {
+            return true;
+        }
+    }
+    let segs = splitChar(path, "/");
+    let si = 0;
+    while si < segs.length() {
+        if segs[si] == "bridge-builds" || segs[si] == "rust-bridge" {
+            return true;
+        }
+        si = si + 1;
+    }
+    let dir = owningPackageDir(path);
+    if dir == null {
+        return false;
+    }
+    return false;
+}
+
+fn owningPackageDir(path: String): String? {
+    let dir = path;
+    if fs.isFile(path) {
+        dir = dirOfPath(path);
+    }
+    while true {
+        let candidate = dir + "/Project.config";
+        if fs.isFile(candidate) {
+            return dir;
+        }
+        let parent = dirOfPath(dir);
+        if parent == dir {
+            return null;
+        }
+        dir = parent;
+    }
+    return null;
+}
+
+fn dirOfPath(p: String): String {
+    let ix = lastIndexOfChar(p, "/");
+    if ix < 0 {
+        return ".";
+    }
+    if ix == 0 {
+        return "/";
+    }
+    return p.slice(0, ix);
+}
+
+fn normalizeAbs(p: String): String {
+    let absolute = startsWithStr(p, "/");
+    let segs = splitChar(p, "/");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if seg == "" || seg == "." {} else if seg == ".." {
+            if out.length() > 0 {
+                out.pop();
+            }
+        } else {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = joinParts(out, "/");
+    if absolute {
+        return "/" + joined;
+    }
+    if joined.length() == 0 {
+        return ".";
+    }
+    return joined;
+}
+
+fn publishPrecheckReports(diag: Diagnostic): Bool {
+    if diag.code == Code.E303 {
+        return containsSub(diag.message, "__rnx_");
+    }
+    if diag.code == Code.E108 {
+        return containsSub(diag.message, "runtime");
+    }
+    return false;
+}
+
+export class PublishSource {
+    let path: String;
+    let source: String;
+
+    init(path: String, source: String) {
+        this.path = path;
+        this.source = source;
+    }
+}
+
+export class CapSets {
+    let names: Array<String>;
+    let sets: Array<Array<Capability>>;
+
+    init(names: Array<String>, sets: Array<Array<Capability>>) {
+        this.names = names;
+        this.sets = sets;
+    }
+
+    fn get(name: String): Array<Capability>? {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return this.sets[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn has(name: String): Bool {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn capsUnion(a: Array<Capability>, b: Array<Capability>): Array<Capability> {
+    let out: Array<Capability> = [];
+    let i = 0;
+    while i < a.length() {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < b.length() {
+        let seen = false;
+        let k = 0;
+        while k < out.length() {
+            if capabilityEquals(out[k], b[j]) {
+                seen = true;
+            }
+            k = k + 1;
+        }
+        if !seen {
+            out.push(b[j]);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+export class DepGraph {
+    let names: Array<String>;
+    let edges: Array<Array<String>>;
+
+    init(names: Array<String>, edges: Array<Array<String>>) {
+        this.names = names;
+        this.edges = edges;
+    }
+
+    fn get(name: String): Array<String>? {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return this.edges[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn has(name: String): Bool {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn rollupVisit(name: String, own: CapSets, deps: DepGraph, done: Map<String, Array<Capability>>, stack: Array<String>): Result<Array<Capability>, Diagnostic> {
+    let hit = done.get(name);
+    if hit != null {
+        return Result.Ok(hit as Array<Capability>);
+    }
+    let pos = -1;
+    let si = 0;
+    while si < stack.length() {
+        if stack[si] == name && pos < 0 {
+            pos = si;
+        }
+        si = si + 1;
+    }
+    if pos >= 0 {
+        let chain: Array<String> = [];
+        let ci = pos;
+        while ci < stack.length() {
+            chain.push(stack[ci]);
+            ci = ci + 1;
+        }
+        chain.push(name);
+        return Result.Err(new Diagnostic(Code.E108, "dependency cycle detected: " + joinParts(chain, " -> ")));
+    }
+    stack.push(name);
+    let edgesRaw = deps.get(name);
+    let edges: Array<String> = [];
+    if edgesRaw != null {
+        let i = 0;
+        while i < (edgesRaw as Array<String>).length() {
+            edges.push((edgesRaw as Array<String>)[i]);
+            i = i + 1;
+        }
+    }
+    sortStrings(edges);
+    dedupStringsInPlace(edges);
+    let subs: Array<Array<Capability>> = [];
+    let ei = 0;
+    while ei < edges.length() {
+        let dep = edges[ei];
+        if !own.has(dep) && !deps.has(dep) {
+            stack.pop();
+            return Result.Err(new Diagnostic(Code.E108, "package `" + name + "` depends on unknown package `" + dep + "`"));
+        }
+        let sub = rollupVisit(dep, own, deps, done, stack);
+        switch sub {
+            case.Ok(caps):
+            subs.push(caps);
+            pass;
+            case.Err(d):
+            return Result.Err(d);
+        }
+        ei = ei + 1;
+    }
+    stack.pop();
+    let ownSet = own.get(name);
+    let ownNonempty = ownSet != null && (ownSet as Array<Capability>).length > 0;
+    let effective: Array<Capability> = [];
+    if !ownNonempty && subs.length() == 1 {
+        effective = subs[0];
+    } else if subs.length() == 0 {
+        if ownSet != null {
+            effective = ownSet as Array<Capability>;
+        }
+    } else {
+        if ownSet != null {
+            effective = ownSet as Array<Capability>;
+        }
+        let si2 = 0;
+        while si2 < subs.length() {
+            effective = capsUnion(effective, subs[si2]);
+            si2 = si2 + 1;
+        }
+    }
+    done.set(name, effective);
+    return Result.Ok(effective);
+}
+
+fn sortStrings(xs: Array<String>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let cur = xs[i];
+        let j = i - 1;
+        while j >= 0 && xs[j] > cur {
+            xs[j + 1] = xs[j];
+            j = j - 1;
+        }
+        xs[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn dedupStringsInPlace(xs: Array<String>): Void {
+    let write = 0;
+    let read = 0;
+    while read < xs.length() {
+        if write == 0 || xs[write - 1] != xs[read] {
+            xs[write] = xs[read];
+            write = write + 1;
+        }
+        read = read + 1;
+    }
+    while xs.length() > write {
+        xs.pop();
+    }
+}
+
+fn rollupEffectiveCapabilities(own: CapSets, deps: DepGraph): Result<CapSets, Diagnostic> {
+    let all = new Set<String>();
+    let i = 0;
+    while i < own.names.length() {
+        all.add(own.names[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < deps.names.length() {
+        all.add(deps.names[j]);
+        j = j + 1;
+    }
+    let done = new Map<String, Array<Capability>>();
+    let stack: Array<String> = [];
+    let sortedNames = all.sortedValues();
+    let ni = 0;
+    while ni < sortedNames.length() {
+        let r = rollupVisit(sortedNames[ni], own, deps, done, stack);
+        switch r {
+            case.Ok(c):
+            pass;
+            case.Err(d):
+            return Result.Err(d);
+        }
+        ni = ni + 1;
+    }
+    let outNames = done.sortedKeys();
+    let outSets: Array<Array<Capability>> = [];
+    let oi = 0;
+    while oi < outNames.length() {
+        outSets.push(done.get(outNames[oi]) as Array<Capability>);
+        oi = oi + 1;
+    }
+    return Result.Ok(new CapSets(outNames, outSets));
+}
+
+export class LockedPackageInfo {
+    let name: String;
+    let tier: String;
+    let effectiveRequires: Array<String>;
+
+    init(name: String, tier: String, effectiveRequires: Array<String>) {
+        this.name = name;
+        this.tier = tier;
+        this.effectiveRequires = effectiveRequires;
+    }
+}
+
+fn entryScanDiags(name: String, deduced: Array<Capability>, entry: LockedPackageInfo, locText: String): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let approved: Array<Capability> = [];
+    let ri = 0;
+    while ri < entry.effectiveRequires.length() {
+        let parsed = parseCap(entry.effectiveRequires[ri]);
+        switch parsed {
+            case.Ok(c):
+            approved.push(c);
+            pass;
+            case.Err(d):
+            diags.push(d);
+            pass;
+        }
+        ri = ri + 1;
+    }
+    let approvedIndex = new GrantIndex(approved);
+    let excess: Array<Capability> = [];
+    let di2 = 0;
+    while di2 < deduced.length() {
+        if !approvedIndex.covers(deduced[di2]) {
+            excess.push(deduced[di2]);
+        }
+        di2 = di2 + 1;
+    }
+    sortCapsByCompare(excess);
+    let ei = 0;
+    while ei < excess.length() {
+        diags.push(new Diagnostic(Code.S101, "package `" + name + "` requires unapproved capability `" + capabilityToString(excess[ei]) + "` (locked: [" + joinParts(entry.effectiveRequires, ", ") + "]) at " + locText));
+        ei = ei + 1;
+    }
+    let deducedTier = tierOfCaps(deduced);
+    let lockedRank = tierRankText(entry.tier);
+    let deducedRank = tierRankOfTier(deducedTier);
+    if lockedRank != null && deducedRank != null && (deducedRank as Int) > (lockedRank as Int) {
+        diags.push(new Diagnostic(Code.S101, "package `" + name + "` escalated to tier `" + capabilityTierName(deducedTier) + "` (locked: `" + entry.tier + "`)"));
+    } else if lockedRank == null {
+        diags.push(new Diagnostic(Code.E108, "locked package `" + name + "` has unknown tier `" + entry.tier + "`"));
+    }
+    return diags;
+}
+
+fn tierRankOfTier(t: CapabilityTier): Int? {
+    return tierRankText(capabilityTierName(t));
+}
+
+fn sortCapsByCompare(caps: Array<Capability>): Void {
+    let i = 1;
+    while i < caps.length() {
+        let cur = caps[i];
+        let j = i - 1;
+        while j >= 0 && capabilityCompare(caps[j], cur) > 0 {
+            caps[j + 1] = caps[j];
+            j = j - 1;
+        }
+        caps[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+export class PermissionInfo {
+    let perm: String;
+
+    init(perm: String) {
+        this.perm = perm;
+    }
+}
+
+export class DepAnalysisInfo {
+    let name: String;
+    let version: String;
+    let tierText: String;
+    let capabilityNames: Array<String>;
+    let dynamicCapabilities: Array<String>;
+
+    init(name: String, version: String, tierText: String, capsList: Array<String>, dynamicCapabilities: Array<String>) {
+        this.name = name;
+        this.version = version;
+        this.tierText = tierText;
+        this.capabilityNames = capsList;
+        this.dynamicCapabilities = dynamicCapabilities;
+    }
+}
+
+fn declaredDepAnalysis(name: String, version: String, permissions: Array<PermissionInfo>): Result<DepAnalysisInfo, Diagnostic> {
+    let caps: Array<Capability> = [];
+    let pi = 0;
+    while pi < permissions.length() {
+        let parsed = parseCap(permissions[pi].perm);
+        switch parsed {
+            case.Ok(c):
+            let seenCap = false;
+            let ci = 0;
+            while ci < caps.length() {
+                if capabilityEquals(caps[ci], c) {
+                    seenCap = true;
+                }
+                ci = ci + 1;
+            }
+            if !seenCap {
+                caps.push(c);
+            }
+            pass;
+            case.Err(d):
+            return Result.Err(d);
+        }
+        pi = pi + 1;
+    }
+    let tier = tierOfCaps(caps);
+    let capStrs: Array<String> = [];
+    let ci2 = 0;
+    while ci2 < caps.length() {
+        capStrs.push(capabilityToString(caps[ci2]));
+        ci2 = ci2 + 1;
+    }
+    return Result.Ok(new DepAnalysisInfo(name, version, capabilityTierName(tier), capStrs, []));
+}
+
+fn scanPublishSources(sources: Array<PublishSource>, isStd: Bool): Result<Array<Diagnostic>, Diagnostic> {
+    return scanPublishSourcesWith(sources, isStd);
+}
+
+fn scanPublishSourcesWith(sources: Array<PublishSource>, isStd: Bool): Result<Array<Diagnostic>, Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let sorted = copySourcesSorted(sources);
+    let si = 0;
+    while si < sorted.length() {
+        let entry = sorted[si];
+        let parsed = parseModule(entry.source);
+        let module: Module? = null;
+        switch parsed {
+            case.Ok(m):
+            module = m;
+            pass;
+            case.Err(d):
+            return Result.Err(new Diagnostic(Code.E108, "cannot parse `" + entry.path + "`: " + d.message));
+        }
+        let mod = module as Module;
+        let semDiags = semanticCheckEntry(mod);
+        let sdi = 0;
+        while sdi < semDiags.length() {
+            let d0 = semDiags[sdi];
+            if !d0.code.isWarning() && publishPrecheckReports(d0) {
+                if d0.file == null {
+                    d0.file = entry.path;
+                }
+                out.push(d0);
+            }
+            sdi = sdi + 1;
+        }
+        if !isStd {
+            let refs = collectRuntimeImports(mod);
+            sortRuntimeRefs(refs);
+            let rfi = 0;
+            while rfi < refs.length() {
+                let r = refs[rfi];
+                let dd = runtimeFrameRejection(r.module, r.symbol, r.span);
+                dd.file = entry.path;
+                out.push(dd);
+                rfi = rfi + 1;
+            }
+        }
+        si = si + 1;
+    }
+    sortDiagsByFileSpan(out);
+    return Result.Ok(out);
+}
+
+fn copySourcesSorted(sources: Array<PublishSource>): Array<PublishSource> {
+    let out: Array<PublishSource> = [];
+    let i = 0;
+    while i < sources.length() {
+        out.push(sources[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let cur = out[a];
+        let j = a - 1;
+        while j >= 0 && out[j].path > cur.path {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sortRuntimeRefs(refs: Array<RuntimeImportRef>): Void {
+    let i = 1;
+    while i < refs.length() {
+        let cur = refs[i];
+        let j = i - 1;
+        while j >= 0 && runtimeRefCompare(refs[j], cur) > 0 {
+            refs[j + 1] = refs[j];
+            j = j - 1;
+        }
+        refs[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn runtimeRefCompare(a: RuntimeImportRef, b: RuntimeImportRef): Int {
+    if a.symbol != b.symbol {
+        if a.symbol < b.symbol {
+            return -1;
+        }
+        return 1;
+    }
+    if a.span.start == b.span.start {
+        return 0;
+    }
+    if a.span.start < b.span.start {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortDiagsByFileSpan(diags: Array<Diagnostic>): Void {
+    let i = 1;
+    while i < diags.length() {
+        let cur = diags[i];
+        let j = i - 1;
+        while j >= 0 && diagFileSpanCompare(diags[j], cur) > 0 {
+            diags[j + 1] = diags[j];
+            j = j - 1;
+        }
+        diags[j + 1] = cur;
+        i = i + 1;
+    }
+}
+
+fn diagFileSpanCompare(a: Diagnostic, b: Diagnostic): Int {
+    let fa = a.file;
+    let fb = b.file;
+    let faStr = "";
+    let fbStr = "";
+    if fa != null {
+        faStr = fa as String;
+    }
+    if fb != null {
+        fbStr = fb as String;
+    }
+    if faStr != fbStr {
+        if faStr < fbStr {
+            return -1;
+        }
+        return 1;
+    }
+    let sa = 0;
+    let sb = 0;
+    if a.span != null {
+        sa = (a.span as Span).start;
+    }
+    if b.span != null {
+        sb = (b.span as Span).start;
+    }
+    if sa == sb {
+        return 0;
+    }
+    if sa < sb {
+        return -1;
+    }
+    return 1;
+}

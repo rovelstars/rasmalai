@@ -1,0 +1,4314 @@
+//! Capability analysis, ported from
+//! `compiler/frontend/src/capabilities.rs`: capability grammar and
+//! grant covering, the taint-tracking analyzer over the module
+//! graph (wrapper-chain attribution, S201 mutated-delegation
+//! detection, memoised function summaries, fuel), including the
+//! `@std/fs` `resolveSandboxPath` transparency funnel and the
+//! `RNX_TEST_SANDBOX` env-read exemption in that file.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ClassMember,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    Stmt,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchExprBody,
+    Pattern,
+    Expr,
+    BinOp,
+    UnOp,
+    Type,
+    FnType,
+    ImportSource,
+    ImportClause,
+    Visibility,
+    InterpPart,
+    MarkupChild,
+    CallArg,
+    CatchClause,
+    RecordEntry,
+    MapEntry,
+    recordEntryValue,
+    mapEntryValue
+} from "../lexer/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    containsSub,
+    startsWithStr,
+    endsWithStr,
+    indexOfSub,
+    lastIndexOfChar,
+    splitChar,
+    trimStr,
+    trimEndChar,
+    stripPrefixStr,
+    stripSuffixStr,
+    isAsciiDigitStr,
+    parseUintStr,
+    isWhitespaceIn,
+    asciiLower,
+    eqIgnoreAsciiCase,
+    splitWhitespace,
+    flattenWs,
+    charIndexAtByte,
+    byteOffsetOfChar,
+    byteLenOf,
+    importLocalName,
+    nativeImportLocals,
+    runtimeImportLocals,
+    lastSegment,
+    joinParts,
+    tryCatchBody,
+    stmtSwitchDefault,
+    tryCatchName,
+    ifCondValueOf,
+    elseBlockOf,
+    elseStmtOf,
+    blockCast,
+    spannedCast,
+    markupChildExprOfH,
+    interpPartExprOfH,
+    switchExprDefaultOf,
+    binOpOfExpr,
+    unOpOfExpr
+} from "./helpers";
+import {
+    RuntimeDecl,
+    lookupRuntime
+} from "./runtime";
+
+export enum CapabilityTier {
+    Pure,
+    Delegated,
+    Ambient,
+    Hazard
+}
+
+fn capabilityTierName(t: CapabilityTier): String {
+    switch t {
+        case.Pure: return "pure";
+        case.Delegated: return "delegated";
+        case.Ambient: return "ambient";
+        case.Hazard: return "hazard";
+    }
+}
+
+fn tierRankOf(tier: String): Int? {
+    if tier == "pure" {
+        return 0;
+    }
+    if tier == "delegated" {
+        return 1;
+    }
+    if tier == "ambient" {
+        return 2;
+    }
+    if tier == "hazard" {
+        return 3;
+    }
+    return null;
+}
+
+fn tierRank(t: CapabilityTier): Int {
+    switch t {
+        case.Pure: return 0;
+        case.Delegated: return 1;
+        case.Ambient: return 2;
+        case.Hazard: return 3;
+    }
+}
+
+export enum Capability {
+    Clock,
+    Random,
+    FsRead(String),
+    FsWrite(String),
+    FsDelegated,
+    NetHttp(String),
+    NetWs(String),
+    NetConnect(String),
+    NetListen(String),
+    NetResolve,
+    NetDelegated,
+    EnvRead(String),
+    ProcessSpawn(String),
+    TermWrite,
+    TermRead,
+    TermRaw,
+    Cffi(String),
+    RawPointers,
+    NativeHost
+}
+
+fn capabilityRank(c: Capability): Int {
+    switch c {
+        case.Clock: return 0;
+        case.Random: return 1;
+        case.FsRead(s): return 2;
+        case.FsWrite(s): return 3;
+        case.FsDelegated: return 4;
+        case.NetHttp(s): return 5;
+        case.NetWs(s): return 6;
+        case.NetConnect(s): return 7;
+        case.NetListen(s): return 8;
+        case.NetResolve: return 9;
+        case.NetDelegated: return 10;
+        case.EnvRead(s): return 11;
+        case.ProcessSpawn(s): return 12;
+        case.TermWrite: return 13;
+        case.TermRead: return 14;
+        case.TermRaw: return 15;
+        case.Cffi(s): return 16;
+        case.RawPointers: return 17;
+        case.NativeHost: return 18;
+    }
+}
+
+fn capabilityPayload(c: Capability): String {
+    switch c {
+        case.FsRead(s): return s;
+        case.FsWrite(s): return s;
+        case.NetHttp(s): return s;
+        case.NetWs(s): return s;
+        case.NetConnect(s): return s;
+        case.NetListen(s): return s;
+        case.EnvRead(s): return s;
+        case.ProcessSpawn(s): return s;
+        case.Cffi(s): return s;
+        default: return "";
+    }
+}
+
+fn capabilityEquals(a: Capability, b: Capability): Bool {
+    return capabilityRank(a) == capabilityRank(b) && capabilityPayload(a) == capabilityPayload(b);
+}
+
+fn capabilityCompare(a: Capability, b: Capability): Int {
+    let ra = capabilityRank(a);
+    let rb = capabilityRank(b);
+    if ra != rb {
+        if ra < rb {
+            return -1;
+        }
+        return 1;
+    }
+    let pa = capabilityPayload(a);
+    let pb = capabilityPayload(b);
+    if pa == pb {
+        return 0;
+    }
+    if pa < pb {
+        return -1;
+    }
+    return 1;
+}
+
+fn capabilityToString(c: Capability): String {
+    switch c {
+        case.Clock: return "clock";
+        case.Random: return "random";
+        case.FsRead(p): return "fs:read:" + p;
+        case.FsWrite(p): return "fs:write:" + p;
+        case.FsDelegated: return "fs:delegated";
+        case.NetHttp(p): return "net:http:" + p;
+        case.NetWs(p): return "net:ws:" + p;
+        case.NetConnect(p): return "net:connect:" + p;
+        case.NetListen(p): return "net:listen:" + p;
+        case.NetResolve: return "net:resolve";
+        case.NetDelegated: return "net:delegated";
+        case.EnvRead(v): return "env:read:" + v;
+        case.ProcessSpawn(b): return "process:spawn:" + b;
+        case.TermWrite: return "term:write";
+        case.TermRead: return "term:read";
+        case.TermRaw: return "term:raw";
+        case.Cffi(lib): return "c-ffi:" + lib;
+        case.RawPointers: return "raw-pointers";
+        case.NativeHost: return "native-host";
+    }
+}
+
+fn splitHostPort(scope: String): Array<String? > {
+    if startsWithStr(scope, "[") {
+        let close = indexOfSub(scope, "]");
+        if close >= 0 {
+            let host = scope.slice(0, close + 1);
+            let after = scope.slice(close + 1, scope.length());
+            let ps = stripPrefixStr(after, ":");
+            if ps != null {
+                return[host, ps as String];
+            }
+            return[host, null];
+        }
+        return[scope, null];
+    }
+    let colon = lastIndexOfChar(scope, ":");
+    if colon >= 0 {
+        let host = scope.slice(0, colon);
+        let port = scope.slice(colon + 1, scope.length());
+        if port == "*" || isAsciiDigitStr(port) || isPortRangeText(port) {
+            return[host, port];
+        }
+    }
+    return[scope, null];
+}
+
+fn isPortRangeText(port: String): Bool {
+    let dash = indexOfSub(port, "-");
+    if dash < 1 {
+        return false;
+    }
+    let lo = port.slice(0, dash);
+    let hi = port.slice(dash + 1, port.length());
+    return isAsciiDigitStr(lo) && isAsciiDigitStr(hi);
+}
+
+fn hostPart(scope: String): String {
+    if startsWithStr(scope, "[") {
+        let close = indexOfSub(scope, "]");
+        if close >= 0 {
+            return scope.slice(0, close + 1);
+        }
+        return scope;
+    }
+    let colon = lastIndexOfChar(scope, ":");
+    if colon >= 0 {
+        let port = scope.slice(colon + 1, scope.length());
+        if port == "*" || isAsciiDigitStr(port) || isPortRangeText(port) {
+            return scope.slice(0, colon);
+        }
+    }
+    return scope;
+}
+
+fn portPart(scope: String): String {
+    if startsWithStr(scope, "[") {
+        let close = indexOfSub(scope, "]");
+        if close >= 0 {
+            let after = scope.slice(close + 1, scope.length());
+            let ps = stripPrefixStr(after, ":");
+            if ps != null {
+                return ps as String;
+            }
+            return "";
+        }
+        return "";
+    }
+    let colon = lastIndexOfChar(scope, ":");
+    if colon >= 0 {
+        let port = scope.slice(colon + 1, scope.length());
+        if port == "*" || isAsciiDigitStr(port) || isPortRangeText(port) {
+            return port;
+        }
+    }
+    return "";
+}
+
+fn isWildcardHost(host: String): Bool {
+    return host == "*" || startsWithStr(host, "*.");
+}
+
+fn capabilityTier(c: Capability): CapabilityTier {
+    switch c {
+        case.FsDelegated: return CapabilityTier.Delegated;
+        case.NetDelegated: return CapabilityTier.Delegated;
+        case.Cffi(s): return CapabilityTier.Hazard;
+        case.RawPointers: return CapabilityTier.Hazard;
+        case.NativeHost: return CapabilityTier.Hazard;
+        case.FsRead(s):
+        if s == "*" {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        case.FsWrite(s):
+        if s == "*" {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        case.NetHttp(s):
+        if s == "*" {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        case.NetWs(s):
+        if s == "*" {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        case.NetConnect(s):
+        if isWildcardHost(hostPart(s)) {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        case.NetListen(s):
+        if isWildcardHost(hostPart(s)) {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        case.ProcessSpawn(s):
+        if s == "*" {
+            return CapabilityTier.Hazard;
+        }
+        return CapabilityTier.Ambient;
+        default: return CapabilityTier.Ambient;
+    }
+}
+
+fn capabilityIsDelegated(c: Capability): Bool {
+    switch c {
+        case.FsDelegated: return true;
+        case.NetDelegated: return true;
+        default: return false;
+    }
+}
+
+export class PortBoundsBox {
+    let lo: Int;
+    let hi: Int;
+    let ok: Bool;
+
+    init(lo: Int, hi: Int, ok: Bool) {
+        this.lo = lo;
+        this.hi = hi;
+        this.ok = ok;
+    }
+}
+
+fn portBoundsBox(p: String): PortBoundsBox {
+    let dash = indexOfSub(p, "-");
+    if dash >= 0 {
+        let lo = parseUintStr(p.slice(0, dash));
+        let hi = parseUintStr(p.slice(dash + 1, p.length()));
+        if lo < 0 || hi < 0 {
+            return new PortBoundsBox(0, 0, false);
+        }
+        return new PortBoundsBox(lo, hi, true);
+    }
+    let vv = parseUintStr(p);
+    if vv < 0 {
+        return new PortBoundsBox(0, 0, false);
+    }
+    return new PortBoundsBox(vv, vv, true);
+}
+
+fn portCovers(grant: String, req: String): Bool {
+    if grant.length() == 0 {
+        return true;
+    }
+    let g = grant;
+    if g == "*" {
+        return true;
+    }
+    if req.length() == 0 {
+        return false;
+    }
+    let r = req;
+    if r == "*" {
+        return false;
+    }
+    let boundsG = portBoundsBox(g);
+    let boundsR = portBoundsBox(r);
+    if boundsG.ok && boundsR.ok {
+        return boundsG.lo <= boundsR.lo && boundsR.hi <= boundsG.hi;
+    }
+    return g == r;
+}
+
+fn hostCovers(grant: String, req: String): Bool {
+    if grant == "*" {
+        return true;
+    }
+    if startsWithStr(grant, "*.") {
+        let suffix = grant.slice(2, grant.length());
+        if req.length() <= suffix.length() + 1 {
+            return false;
+        }
+        let d = req.length() - suffix.length() - 1;
+        if req.slice(d, d + 1) != "." {
+            return false;
+        }
+        return eqIgnoreAsciiCase(req.slice(req.length() - suffix.length(), req.length()), suffix);
+    }
+    return eqIgnoreAsciiCase(grant, req);
+}
+
+fn hostScopeCovers(grant: String, req: String): Bool {
+    return hostCovers(hostPart(grant), hostPart(req)) && portCovers(portPart(grant), portPart(req));
+}
+
+fn namePatternCovers(grant: String, req: String): Bool {
+    if grant == "*" {
+        return true;
+    }
+    if endsWithStr(grant, "*") {
+        return startsWithStr(req, grant.slice(0, grant.length() - 1));
+    }
+    return grant == req;
+}
+
+fn fsScopeCovers(grant: String, req: String): Bool {
+    if grant == "*" {
+        return true;
+    }
+    if endsWithStr(grant, "/**") {
+        let dir = grant.slice(0, grant.length() - 3);
+        let reqPath = stripSuffixStr(req, "/**");
+        let rp = req;
+        if reqPath != null {
+            rp = reqPath as String;
+        }
+        if rp == dir {
+            return true;
+        }
+        if dir.length() == 0 && startsWithStr(rp, "/") {
+            return true;
+        }
+        return rp.length() > dir.length() && startsWithStr(rp, dir) && rp.slice(dir.length(), dir.length() + 1) == "/";
+    }
+    return grant == req;
+}
+
+fn urlScopeCovers(grant: String, req: String): Bool {
+    if grant == "*" {
+        return true;
+    }
+    if endsWithStr(grant, "*") {
+        let prefix = grant.slice(0, grant.length() - 1);
+        let trimmed = trimEndChar(prefix, "/");
+        if req.length() >= prefix.length() && eqIgnoreAsciiCase(req.slice(0, prefix.length()), prefix) {
+            return true;
+        }
+        return req.length() == trimmed.length() && eqIgnoreAsciiCase(req, trimmed);
+    }
+    return eqIgnoreAsciiCase(grant, req);
+}
+
+fn grantCovers(grant: Capability, requirement: Capability): Bool {
+    if capabilityEquals(grant, requirement) {
+        return true;
+    }
+    let gr = capabilityRank(grant);
+    let rr = capabilityRank(requirement);
+    if gr != rr {
+        return false;
+    }
+    let g = capabilityPayload(grant);
+    let r = capabilityPayload(requirement);
+    if gr == 2 || gr == 3 {
+        return fsScopeCovers(g, r);
+    }
+    if gr == 5 || gr == 6 {
+        return urlScopeCovers(g, r);
+    }
+    if gr == 7 || gr == 8 {
+        return hostScopeCovers(g, r);
+    }
+    if gr == 11 || gr == 12 {
+        return namePatternCovers(g, r);
+    }
+    if gr == 16 {
+        return g == "*" || g == r;
+    }
+    return false;
+}
+
+export class UrlGrants {
+    let any: Bool;
+    let prefixes: Set<String>;
+    let trimmedOk: Set<String>;
+    let exact: Set<String>;
+    let prefixLens: Array<Int>;
+
+    init() {
+        this.any = false;
+        this.prefixes = new Set<String>();
+        this.trimmedOk = new Set<String>();
+        this.exact = new Set<String>();
+        this.prefixLens = [];
+    }
+
+    fn add(scope: String): Void {
+        if scope == "*" {
+            this.any = true;
+        } else if endsWithStr(scope, "*") {
+            let prefix = scope.slice(0, scope.length() - 1);
+            let seen = false;
+            let i = 0;
+            while i < this.prefixLens.length() {
+                if this.prefixLens[i] == prefix.length() {
+                    seen = true;
+                }
+                i = i + 1;
+            }
+            if !seen {
+                this.prefixLens.push(prefix.length());
+            }
+            this.prefixes.add(asciiLower(prefix));
+            this.trimmedOk.add(asciiLower(trimEndChar(prefix, "/")));
+        } else {
+            this.exact.add(asciiLower(scope));
+        }
+    }
+
+    fn covers(req: String): Bool {
+        if this.any {
+            return true;
+        }
+        let i = 0;
+        while i < this.prefixLens.length() {
+            let len = this.prefixLens[i];
+            if len <= req.length() && this.prefixes.has(asciiLower(req.slice(0, len))) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if this.exact.len() == 0 && this.trimmedOk.len() == 0 {
+            return false;
+        }
+        let lower = asciiLower(req);
+        return this.exact.has(lower) || this.trimmedOk.has(lower);
+    }
+}
+
+export class HostGrants {
+    let anyHostPorts: Array<String>;
+    let suffix: Map<String, Array<String>>;
+    let exact: Map<String, Array<String>>;
+
+    init() {
+        this.anyHostPorts = [];
+        this.suffix = new Map<String, Array<String? >>();
+        this.exact = new Map<String, Array<String? >>();
+    }
+
+    fn add(scope: String): Void {
+        let host = hostPart(scope);
+        let port = portPart(scope);
+        if host == "*" {
+            this.anyHostPorts.push(port);
+        } else if startsWithStr(host, "*.") {
+            let key = asciiLower(host.slice(2, host.length()));
+            let ports = this.suffix.get(key);
+            if ports == null {
+                let fresh: Array<String> = [port];
+                this.suffix.set(key, fresh);
+            } else {
+                (ports as Array<String>).push(port);
+            }
+        } else {
+            let key2 = asciiLower(host);
+            let ports2 = this.exact.get(key2);
+            if ports2 == null {
+                let fresh2: Array<String> = [port];
+                this.exact.set(key2, fresh2);
+            } else {
+                (ports2 as Array<String>).push(port);
+            }
+        }
+    }
+
+    fn covers(req: String): Bool {
+        let host = hostPart(req);
+        let port = portPart(req);
+        let i = 0;
+        while i < this.anyHostPorts.length() {
+            if portCovers(this.anyHostPorts[i], port) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let hostLower = asciiLower(host);
+        let exactPorts = this.exact.get(hostLower);
+        if exactPorts != null {
+            let j = 0;
+            while j < (exactPorts as Array<String>).length() {
+                if portCovers((exactPorts as Array<String>)[j], port) {
+                    return true;
+                }
+                j = j + 1;
+            }
+        }
+        let k = 0;
+        while k < hostLower.length() {
+            if hostLower.slice(k, k + 1) == "." && k > 0 {
+                let sfx = hostLower.slice(k + 1, hostLower.length());
+                let ports = this.suffix.get(sfx);
+                if ports != null {
+                    let j2 = 0;
+                    while j2 < (ports as Array<String>).length() {
+                        if portCovers((ports as Array<String>)[j2], port) {
+                            return true;
+                        }
+                        j2 = j2 + 1;
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+}
+
+fn fsDirsCover(dirs: Set<String>, req: String): Bool {
+    let stripped = stripSuffixStr(req, "/**");
+    let reqPath = req;
+    if stripped != null {
+        reqPath = stripped as String;
+    }
+    if dirs.has(reqPath) {
+        return true;
+    }
+    let i = 0;
+    while i < reqPath.length() {
+        if reqPath.slice(i, i + 1) == "/" && dirs.has(reqPath.slice(0, i)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class GrantIndex {
+    let grants: Array<Capability>;
+    let fsReadAny: Bool;
+    let fsReadDirs: Set<String>;
+    let fsWriteAny: Bool;
+    let fsWriteDirs: Set<String>;
+    let envAny: Bool;
+    let envPrefixes: Set<String>;
+    let envPrefixLens: Array<Int>;
+    let spawnAny: Bool;
+    let spawnPrefixes: Set<String>;
+    let spawnPrefixLens: Array<Int>;
+    let http: UrlGrants;
+    let ws: UrlGrants;
+    let connect: HostGrants;
+    let listen: HostGrants;
+    let cffiAny: Bool;
+
+    init(grants: Array<Capability>) {
+        this.grants = grants;
+        this.fsReadAny = false;
+        this.fsReadDirs = new Set<String>();
+        this.fsWriteAny = false;
+        this.fsWriteDirs = new Set<String>();
+        this.envAny = false;
+        this.envPrefixes = new Set<String>();
+        this.envPrefixLens = [];
+        this.spawnAny = false;
+        this.spawnPrefixes = new Set<String>();
+        this.spawnPrefixLens = [];
+        this.http = new UrlGrants();
+        this.ws = new UrlGrants();
+        this.connect = new HostGrants();
+        this.listen = new HostGrants();
+        this.cffiAny = false;
+        let i = 0;
+        while i < grants.length() {
+            let rk = capabilityRank(grants[i]);
+            let payload = capabilityPayload(grants[i]);
+            if rk == 2 {
+                this.addFsDir(payload, true);
+            } else if rk == 3 {
+                this.addFsDir(payload, false);
+            } else if rk == 11 {
+                this.addPattern(payload, 0);
+            } else if rk == 12 {
+                this.addPattern(payload, 1);
+            } else if rk == 5 {
+                this.http.add(payload);
+            } else if rk == 6 {
+                this.ws.add(payload);
+            } else if rk == 7 {
+                this.connect.add(payload);
+            } else if rk == 8 {
+                this.listen.add(payload);
+            } else if rk == 16 && payload == "*" {
+                this.cffiAny = true;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn addFsDir(scope: String, isRead: Bool): Void {
+        if scope == "*" {
+            if isRead {
+                this.fsReadAny = true;
+            } else {
+                this.fsWriteAny = true;
+            }
+        } else if endsWithStr(scope, "/**") {
+            let dir = scope.slice(0, scope.length() - 3);
+            if isRead {
+                this.fsReadDirs.add(dir);
+            } else {
+                this.fsWriteDirs.add(dir);
+            }
+        }
+    }
+
+    fn addPattern(scope: String, which: Int): Void {
+        if scope == "*" {
+            if which == 0 {
+                this.envAny = true;
+            } else {
+                this.spawnAny = true;
+            }
+        } else if endsWithStr(scope, "*") {
+            let prefix = scope.slice(0, scope.length() - 1);
+            if which == 0 {
+                this.envPrefixes.add(prefix);
+                this.addLen(this.envPrefixLens, prefix.length());
+            } else {
+                this.spawnPrefixes.add(prefix);
+                this.addLen(this.spawnPrefixLens, prefix.length());
+            }
+        }
+    }
+
+    fn addLen(xs: Array<Int>, n: Int): Void {
+        let i = 0;
+        while i < xs.length() {
+            if xs[i] == n {
+                return;
+            }
+            i = i + 1;
+        }
+        xs.push(n);
+    }
+
+    fn covers(requirement: Capability): Bool {
+        let i = 0;
+        while i < this.grants.length() {
+            if capabilityEquals(this.grants[i], requirement) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let rk = capabilityRank(requirement);
+        let payload = capabilityPayload(requirement);
+        if rk == 2 {
+            return this.fsReadAny || fsDirsCover(this.fsReadDirs, payload);
+        }
+        if rk == 3 {
+            return this.fsWriteAny || fsDirsCover(this.fsWriteDirs, payload);
+        }
+        if rk == 11 {
+            return this.envAny || this.prefixCovers(this.envPrefixLens, this.envPrefixes, payload);
+        }
+        if rk == 12 {
+            return this.spawnAny || this.prefixCovers(this.spawnPrefixLens, this.spawnPrefixes, payload);
+        }
+        if rk == 5 {
+            return this.http.covers(payload);
+        }
+        if rk == 6 {
+            return this.ws.covers(payload);
+        }
+        if rk == 7 {
+            return this.connect.covers(payload);
+        }
+        if rk == 8 {
+            return this.listen.covers(payload);
+        }
+        if rk == 16 {
+            return this.cffiAny;
+        }
+        return false;
+    }
+
+    fn prefixCovers(lens: Array<Int>, prefixes: Set<String>, s: String): Bool {
+        let i = 0;
+        while i < lens.length() {
+            let len = lens[i];
+            if len <= s.length() && prefixes.has(s.slice(0, len)) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn hasDotDotSegment(scope: String): Bool {
+    let segs = splitChar(scope, "/");
+    let i = 0;
+    while i < segs.length() {
+        if segs[i] == ".." {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn countChar(s: String, ch: String): Int {
+    let n = 0;
+    let i = 0;
+    while i < s.length() {
+        if s.slice(i, i + 1) == ch {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn checkFsScope(s: String, scope: String): String? {
+    if scope.length() == 0 {
+        return "bad capability `" + s + "`: missing path scope, use an exact file path or `<dir>/**`";
+    }
+    if hasDotDotSegment(scope) {
+        return "bad capability `" + s + "`: `..` is not allowed in a path scope, name the exact file or `<dir>/**`";
+    }
+    if scope == "*" {
+        return null;
+    }
+    if endsWithStr(scope, "/**") {
+        let dir = scope.slice(0, scope.length() - 3);
+        if containsSub(dir, "*") {
+            return "bad capability `" + s + "`: only a terminal `/**` is allowed, use an exact file path or `<dir>/**`";
+        }
+        return null;
+    }
+    if containsSub(scope, "*") {
+        return "bad capability `" + s + "`: mid-pattern globs are rejected, use an exact file path or `<dir>/**`";
+    }
+    return null;
+}
+
+fn isSchemeText(scheme: String): Bool {
+    if scheme.length() == 0 {
+        return false;
+    }
+    let c0 = scheme.charCodeAt(0);
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+        return false;
+    }
+    let i = 1;
+    while i < scheme.length() {
+        let c = scheme.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checkUrlScope(s: String, scope: String): String? {
+    if scope.length() == 0 {
+        return "bad capability `" + s + "`: missing URL prefix scope";
+    }
+    if scope == "*" {
+        return null;
+    }
+    if isWhitespaceIn(scope) {
+        return "bad capability `" + s + "`: URL prefix scope must not contain whitespace";
+    }
+    let ix = indexOfSub(scope, "://");
+    if ix < 0 {
+        return "bad capability `" + s + "`: not a URL prefix, use `scheme://host` plus an optional path prefix ending in `/*`";
+    }
+    let scheme = scope.slice(0, ix);
+    let rest = scope.slice(ix + 3, scope.length());
+    if !isSchemeText(scheme) {
+        return "bad capability `" + s + "`: invalid URL scheme";
+    }
+    let slash = indexOfSub(rest, "/");
+    let hostport = rest;
+    let pathPart: String? = null;
+    if slash >= 0 {
+        hostport = rest.slice(0, slash);
+        pathPart = rest.slice(slash + 1, rest.length());
+    }
+    if hostport.length() == 0 {
+        return "bad capability `" + s + "`: missing host in URL prefix";
+    }
+    if pathPart != null {
+        let p = pathPart as String;
+        if countChar(p, "*") > 1 || (containsSub(p, "*") && p != "*" && !endsWithStr(p, "/*")) {
+            return "bad capability `" + s + "`: a URL path prefix may only end in `/*`";
+        }
+        if hasDotDotSegment(p) {
+            return "bad capability `" + s + "`: `..` is not allowed in a URL prefix";
+        }
+    }
+    return null;
+}
+
+fn validPortText(p: String): Bool {
+    if !isAsciiDigitStr(p) {
+        return false;
+    }
+    let vv = parseUintStr(p);
+    if vv < 0 {
+        return false;
+    }
+    return vv >= 1 && vv <= 65535;
+}
+
+fn checkPort(s: String, port: String): String? {
+    if port == "*" {
+        return null;
+    }
+    let dash = indexOfSub(port, "-");
+    if dash >= 0 {
+        let lo = port.slice(0, dash);
+        let hi = port.slice(dash + 1, port.length());
+        if validPortText(lo) && validPortText(hi) && parseUintStr(lo) <= parseUintStr(hi) {
+            return null;
+        }
+        return "bad capability `" + s + "`: invalid port range `" + port + "`, use a port, `*`, or `low-high`";
+    }
+    if validPortText(port) {
+        return null;
+    }
+    return "bad capability `" + s + "`: invalid port `" + port + "`, use a port, `*`, or `low-high`";
+}
+
+fn hostCharsOk(host: String): Bool {
+    let i = 0;
+    while i < host.length() {
+        let c = host.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checkHostScope(s: String, scope: String, requirePort: String): String? {
+    if scope.length() == 0 {
+        return "bad capability `" + s + "`: missing host scope";
+    }
+    if containsSub(scope, "/") {
+        return "bad capability `" + s + "`: a host scope takes a hostname or IP literal with an optional port, no scheme or path";
+    }
+    if isWhitespaceIn(scope) {
+        return "bad capability `" + s + "`: host scope must not contain whitespace";
+    }
+    let host = hostPart(scope);
+    let port = portPart(scope);
+    if host.length() == 0 {
+        return "bad capability `" + s + "`: missing host";
+    }
+    if host == "*" {} else if startsWithStr(host, "*.") {
+        let suffix = host.slice(2, host.length());
+        if suffix.length() == 0 || containsSub(suffix, "*") || !hostCharsOk(suffix) {
+            return "bad capability `" + s + "`: invalid host suffix wildcard";
+        }
+    } else if containsSub(host, "*") {
+        return "bad capability `" + s + "`: `*` is only allowed as the whole host or as a `*.` suffix";
+    } else if startsWithStr(host, "[") {
+        if !endsWithStr(host, "]") {
+            return "bad capability `" + s + "`: invalid bracketed host";
+        }
+    } else if !hostCharsOk(host) {
+        return "bad capability `" + s + "`: invalid host pattern";
+    }
+    if port.length() > 0 {
+        return checkPort(s, port);
+    } else if requirePort.length() > 0 {
+        return "bad capability `" + s + "`: `" + requirePort + "` requires a host and a port, use `<host>:<port>`";
+    }
+    return null;
+}
+
+fn isIdentStartCh(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn identRestOk(name: String): Bool {
+    let i = 1;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if !isIdentStartCh(c) && !(c >= 48 && c <= 57) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checkEnvScope(s: String, scope: String): String? {
+    if scope.length() == 0 {
+        return "bad capability `" + s + "`: missing env name scope, use an exact name, a `PREFIX*` pattern, or `*`";
+    }
+    let name = scope;
+    if endsWithStr(scope, "*") {
+        name = scope.slice(0, scope.length() - 1);
+    }
+    let starsOk = scope == "*" || !containsSub(name, "*");
+    let nameOk = (name.length() == 0 && scope == "*") || (name.length() > 0 && isIdentStartCh(name.charCodeAt(0)) && identRestOk(name));
+    if !starsOk || !nameOk {
+        return "bad capability `" + s + "`: env names match `[A-Za-z_][A-Za-z0-9_]*`, a `PREFIX*` pattern, or `*`";
+    }
+    return null;
+}
+
+fn checkProcessScope(s: String, scope: String): String? {
+    if scope.length() == 0 {
+        return "bad capability `" + s + "`: missing binary name, use `process:spawn:<binary>`";
+    }
+    if containsSub(scope, "/") || containsSub(scope, "\\") {
+        return "bad capability `" + s + "`: `process:spawn:` takes a binary basename, not a path";
+    }
+    if isWhitespaceIn(scope) {
+        return "bad capability `" + s + "`: binary name must not contain whitespace";
+    }
+    let name = scope;
+    if endsWithStr(scope, "*") {
+        name = scope.slice(0, scope.length() - 1);
+    }
+    if containsSub(name, "*") || scope == ".." {
+        return "bad capability `" + s + "`: use an exact binary basename, a name prefix ending in `*`, or `*`";
+    }
+    return null;
+}
+
+fn checkCffiScope(s: String, scope: String): String? {
+    if scope.length() == 0 {
+        return "bad capability `" + s + "`: `c-ffi:` requires a library name, use `c-ffi:<library>` or `c-ffi:*`";
+    }
+    if scope == "*" {
+        return null;
+    }
+    if containsSub(scope, "*") || containsSub(scope, "/") || containsSub(scope, "\\") || containsSub(scope, ":") || isWhitespaceIn(scope) {
+        return "bad capability `" + s + "`: `c-ffi:` takes one library name (or `*`), use `c-ffi:<library>`";
+    }
+    return null;
+}
+
+fn splitN3(s: String): Array<String> {
+    let out: Array<String> = [];
+    let first = indexOfSub(s, ":");
+    if first < 0 {
+        return out;
+    }
+    let second0 = indexOfSub(s.slice(first + 1, s.length()), ":");
+    if second0 < 0 {
+        return out;
+    }
+    let second = first + 1 + second0;
+    out.push(s.slice(0, first));
+    out.push(s.slice(first + 1, second));
+    out.push(s.slice(second + 1, s.length()));
+    return out;
+}
+
+fn capabilityFromStr(s: String): Result<Capability, String> {
+    if s == "env:dump" {
+        return Result.Err("`env:dump` is retired: use `env:read:*` (`env:read:<pattern>`)");
+    }
+    if s == "unsafe:ffi" || startsWithStr(s, "unsafe:ffi:") {
+        return Result.Err("`unsafe:ffi` is retired: use `c-ffi:<library>` naming the library, for example `c-ffi:c`");
+    }
+    if s == "unsafe:raw_memory" || startsWithStr(s, "unsafe:raw_memory:") {
+        return Result.Err("`unsafe:raw_memory` is retired: use `raw-pointers`");
+    }
+    if startsWithStr(s, "unsafe:") {
+        return Result.Err("unknown capability `" + s + "`: `unsafe:` kinds are retired, use `c-ffi:<library>` or `raw-pointers`");
+    }
+    if s == "sys:exec" {
+        return Result.Err("`sys:exec` is retired: use `process:spawn:<binary>` naming the binary basename");
+    }
+    let sysExec = stripPrefixStr(s, "sys:exec:");
+    if sysExec != null {
+        return Result.Err("`sys:exec:" + (sysExec as String) + "` is retired: use `process:spawn:" + (sysExec as String) + "`");
+    }
+    if s == "net" {
+        return Result.Err("bare `net` is not a permission: use `net:http:<url-prefix>` for fetch or `net:connect:<host>` for raw sockets");
+    }
+    let bares = ["clock", "random", "raw-pointers", "native-host", "net:resolve", "fs:delegated", "net:delegated", "term:read", "term:write", "term:raw"];
+    let bi = 0;
+    while bi < bares.length() {
+        if startsWithStr(s, bares[bi] + ":") {
+            return Result.Err("bad capability `" + s + "`: `" + bares[bi] + "` takes no scope");
+        }
+        bi = bi + 1;
+    }
+    if s == "clock" {
+        return Result.Ok(Capability.Clock);
+    }
+    if s == "random" {
+        return Result.Ok(Capability.Random);
+    }
+    if s == "raw-pointers" {
+        return Result.Ok(Capability.RawPointers);
+    }
+    if s == "native-host" {
+        return Result.Ok(Capability.NativeHost);
+    }
+    if s == "net:resolve" {
+        return Result.Ok(Capability.NetResolve);
+    }
+    if s == "fs:delegated" {
+        return Result.Ok(Capability.FsDelegated);
+    }
+    if s == "net:delegated" {
+        return Result.Ok(Capability.NetDelegated);
+    }
+    if s == "term:write" {
+        return Result.Ok(Capability.TermWrite);
+    }
+    if s == "term:read" {
+        return Result.Ok(Capability.TermRead);
+    }
+    if s == "term:raw" {
+        return Result.Ok(Capability.TermRaw);
+    }
+    let cffi = stripPrefixStr(s, "c-ffi:");
+    if cffi != null {
+        let lib = cffi as String;
+        let e = checkCffiScope(s, lib);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.Cffi(lib));
+    }
+    let parts = splitN3(s);
+    if parts.length() < 3 {
+        return Result.Err("bad capability `" + s + "`");
+    }
+    let domain = parts[0];
+    let action = parts[1];
+    let scope = parts[2];
+    if domain == "fs" && action == "read" {
+        let e = checkFsScope(s, scope);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.FsRead(scope));
+    }
+    if domain == "fs" && action == "write" {
+        let e = checkFsScope(s, scope);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.FsWrite(scope));
+    }
+    if domain == "net" && action == "http" {
+        let e = checkUrlScope(s, scope);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.NetHttp(scope));
+    }
+    if domain == "net" && action == "ws" {
+        let e = checkUrlScope(s, scope);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.NetWs(scope));
+    }
+    if domain == "net" && action == "connect" {
+        let e = checkHostScope(s, scope, "");
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.NetConnect(scope));
+    }
+    if domain == "net" && action == "listen" {
+        let e = checkHostScope(s, scope, "net:listen:");
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.NetListen(scope));
+    }
+    if domain == "env" && action == "read" {
+        let e = checkEnvScope(s, scope);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.EnvRead(scope));
+    }
+    if domain == "process" && action == "spawn" {
+        let e = checkProcessScope(s, scope);
+        if e != null {
+            return Result.Err(e as String);
+        }
+        return Result.Ok(Capability.ProcessSpawn(scope));
+    }
+    return Result.Err("unknown capability `" + s + "`");
+}
+
+export class CallTraceNode {
+    let file: String;
+    let line: Int;
+    let col: Int;
+    let symbol: String;
+    let expressionSnippet: String;
+
+    init(file: String, line: Int, col: Int, symbol: String, expressionSnippet: String) {
+        this.file = file;
+        this.line = line;
+        this.col = col;
+        this.symbol = symbol;
+        this.expressionSnippet = expressionSnippet;
+    }
+}
+
+export class CallChain {
+    let capability: Capability;
+    let isDelegated: Bool;
+    let isDynamic: Bool;
+    let nodes: Array<CallTraceNode>;
+
+    init(capability: Capability, isDelegated: Bool, isDynamic: Bool, nodes: Array<CallTraceNode>) {
+        this.capability = capability;
+        this.isDelegated = isDelegated;
+        this.isDynamic = isDynamic;
+        this.nodes = nodes;
+    }
+}
+
+export class CapabilityAnalysisReport {
+    let tier: CapabilityTier;
+    let capabilities: Array<Capability>;
+    let traces: Array<CallChain>;
+
+    init(tier: CapabilityTier, capabilities: Array<Capability>, traces: Array<CallChain>) {
+        this.tier = tier;
+        this.capabilities = capabilities;
+        this.traces = traces;
+    }
+}
+
+export class SecurityDiagnostic {
+    let kind: String;
+    let text: String;
+    let span: Span?;
+    let fuelLimit: Int;
+
+    init(kind: String, text: String, span: Span?, fuelLimit: Int) {
+        this.kind = kind;
+        this.text = text;
+        this.span = span;
+        this.fuelLimit = fuelLimit;
+    }
+}
+
+fn secDiagS201(domain: String, symbol: String, span: Span): SecurityDiagnostic {
+    return new SecurityDiagnostic("S201", "untrusted path mutation: delegated argument modified before reaching `" + domain + "` sink `" + symbol + "`; pass it through untouched or request an ambient grant", span, 0);
+}
+
+fn secDiagS501(fuelLimit: Int): SecurityDiagnostic {
+    return new SecurityDiagnostic("S501", "", null, fuelLimit);
+}
+
+fn securityDiagnosticCode(d: SecurityDiagnostic): Code? {
+    if d.kind == "S101" {
+        return Code.S101;
+    }
+    if d.kind == "S102" {
+        return Code.S102;
+    }
+    if d.kind == "S201" {
+        return Code.S201;
+    }
+    if d.kind == "S301" {
+        return Code.S301;
+    }
+    if d.kind == "S401" {
+        return Code.S401;
+    }
+    if d.kind == "S501" {
+        return Code.S501;
+    }
+    return null;
+}
+
+fn securityDiagnosticMessage(d: SecurityDiagnostic): String {
+    if d.kind == "S501" {
+        return "capability analysis fuel exhausted (limit " + d.fuelLimit.toString() + ")";
+    }
+    return d.text;
+}
+
+fn securityDiagnosticToDiagnostic(d: SecurityDiagnostic, span: Span): Diagnostic {
+    let codeMaybe = securityDiagnosticCode(d);
+    let code = Code.S501;
+    if codeMaybe != null {
+        code = codeMaybe as Code;
+    }
+    let useSpan = span;
+    if d.kind == "S201" && d.span != null {
+        useSpan = d.span as Span;
+    }
+    return new Diagnostic(code, securityDiagnosticMessage(d)).withSpan(useSpan);
+}
+
+export enum Sink {
+    FsReadArg(Int),
+    FsReadDirArg(Int),
+    FsWriteArg(Int),
+    FsOpen,
+    NetHttpArg(Int),
+    NetWsArg(Int),
+    NetConnectArg(Int, Int),
+    NetListenArg(Int, Int),
+    NetResolveArg(Int),
+    Clock,
+    Random,
+    SysExecArg(Int),
+    EnvReadArg(Int),
+    EnvDump,
+    TermWrite,
+    TermRead,
+    TermRaw,
+    TermReadWrite
+}
+
+fn sinkKindOf(s: Sink): Int {
+    switch s {
+        case.FsReadArg(i): return 0;
+        case.FsReadDirArg(i): return 1;
+        case.FsWriteArg(i): return 2;
+        case.FsOpen: return 3;
+        case.NetHttpArg(i): return 4;
+        case.NetWsArg(i): return 5;
+        case.NetConnectArg(a, b): return 6;
+        case.NetListenArg(a, b): return 7;
+        case.NetResolveArg(i): return 8;
+        case.Clock: return 9;
+        case.Random: return 10;
+        case.SysExecArg(i): return 11;
+        case.EnvReadArg(i): return 12;
+        case.EnvDump: return 13;
+        case.TermWrite: return 14;
+        case.TermRead: return 15;
+        case.TermRaw: return 16;
+        case.TermReadWrite: return 17;
+    }
+}
+
+fn sinkArg0(s: Sink): Int {
+    switch s {
+        case.FsReadArg(i): return i;
+        case.FsReadDirArg(i): return i;
+        case.FsWriteArg(i): return i;
+        case.NetHttpArg(i): return i;
+        case.NetWsArg(i): return i;
+        case.NetResolveArg(i): return i;
+        case.SysExecArg(i): return i;
+        case.EnvReadArg(i): return i;
+        default: return 0;
+    }
+}
+
+fn sinkArg1(s: Sink): Int {
+    switch s {
+        case.NetConnectArg(a, b): return b;
+        case.NetListenArg(a, b): return b;
+        default: return 0;
+    }
+}
+
+fn sinkFor(dotted: String): Sink? {
+    if dotted == "File.open" || dotted == "fs.mmap" {
+        return Sink.FsOpen;
+    }
+    if dotted == "File.read" || dotted == "File.readText" || dotted == "File.readBytes" || dotted == "File.lines" || dotted == "File.exists" || dotted == "File.seek" || dotted == "File.tell" || dotted == "File.len" || dotted == "Path.exists" || dotted == "Path.isFile" || dotted == "Path.isDir" {
+        return Sink.FsReadArg(0);
+    }
+    if dotted == "fs.readDir" || dotted == "fs.glob" || dotted == "fs.readDirAsync" || dotted == "fs.globAsync" {
+        return Sink.FsReadDirArg(0);
+    }
+    if dotted == "fs.stat" || dotted == "fs.exists" || dotted == "fs.isFile" || dotted == "fs.isDir" || dotted == "fs.readLink" || dotted == "fs.readText" || dotted == "fs.readBytes" || dotted == "fs.readTextAsync" || dotted == "fs.readBytesAsync" || dotted == "fs.statAsync" {
+        return Sink.FsReadArg(0);
+    }
+    if dotted == "fs.mkdir" || dotted == "fs.mkdirAll" || dotted == "fs.remove" || dotted == "fs.removeAll" || dotted == "fs.copy" || dotted == "fs.move" || dotted == "fs.rename" || dotted == "fs.truncate" || dotted == "fs.chmod" || dotted == "fs.symlink" || dotted == "fs.fsync" || dotted == "fs.writeText" || dotted == "fs.writeBytes" || dotted == "fs.writeTextAsync" || dotted == "fs.writeBytesAsync" || dotted == "fs.copyAsync" || dotted == "fs.moveAsync" || dotted == "fs.renameAsync" {
+        return Sink.FsWriteArg(0);
+    }
+    if dotted == "File.write" || dotted == "File.writeText" || dotted == "File.writeBytes" || dotted == "File.append" || dotted == "File.create" || dotted == "File.remove" || dotted == "Path.remove" {
+        return Sink.FsWriteArg(0);
+    }
+    if dotted == "fetch" || dotted == "Request" {
+        return Sink.NetHttpArg(0);
+    }
+    if dotted == "WebSocket" {
+        return Sink.NetWsArg(0);
+    }
+    if dotted == "Process.spawn" || dotted == "Process.run" {
+        return Sink.SysExecArg(0);
+    }
+    if dotted == "Env.get" || dotted == "Env.has" || dotted == "env.get" || dotted == "env.has" {
+        return Sink.EnvReadArg(0);
+    }
+    if dotted == "Env.all" || dotted == "Env.allEnv" || dotted == "env.all" {
+        return Sink.EnvDump;
+    }
+    if dotted == "io.write" || dotted == "io.writeRaw" || dotted == "io.writeError" || dotted == "io.clear" || dotted == "io.stdout" || dotted == "io.stderr" || dotted == "__rnx_io_pretty" || dotted == "__rnx_io_warn_missing_arg" {
+        return Sink.TermWrite;
+    }
+    if dotted == "io.read" || dotted == "io.readLine" || dotted == "io.stdin" || dotted == "io.isTTY" || dotted == "io.width" || dotted == "io.height" || dotted == "io.colorProfile" {
+        return Sink.TermRead;
+    }
+    if dotted == "io.setRawMode" {
+        return Sink.TermRaw;
+    }
+    if dotted == "File.fromHandle" {
+        return Sink.TermReadWrite;
+    }
+    if !containsSub(dotted, ".") {
+        return null;
+    }
+    let tail = lastSegment(dotted);
+    if tail == "writeText" || tail == "writeBytes" {
+        return Sink.TermWrite;
+    }
+    if tail == "readText" || tail == "readBytes" {
+        return Sink.TermRead;
+    }
+    return null;
+}
+
+fn macroSink(name: String): Capability? {
+    let tail = lastSegment(name);
+    if tail == "print" || tail == "println" || tail == "eprint" || tail == "eprintln" {
+        return Capability.TermWrite;
+    }
+    return null;
+}
+
+fn exprIsBinary(e: Expr): Bool {
+    switch e {
+        case.Binary(op, lhs, rhs): return true;
+        default: return false;
+    }
+}
+
+fn isRawMemoryType(ty: Type): Bool {
+    let i = 0;
+    while i < ty.path.length() {
+        if ty.path[i] == "Pointer" || ty.path[i] == "Address" {
+            return true;
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < ty.args.length() {
+        if isRawMemoryType(ty.args[j]) {
+            return true;
+        }
+        j = j + 1;
+    }
+    let k = 0;
+    while k < ty.tuple.length() {
+        if isRawMemoryType(ty.tuple[k]) {
+            return true;
+        }
+        k = k + 1;
+    }
+    let m = 0;
+    while m < ty.union.length() {
+        if isRawMemoryType(ty.union[m]) {
+            return true;
+        }
+        m = m + 1;
+    }
+    let sigMaybe: FnType? = ty.fnSig;
+    if sigMaybe != null {
+        let sig = sigMaybe as FnType;
+        let n = 0;
+        while n < sig.params.length() {
+            if isRawMemoryType(sig.params[n]) {
+                return true;
+            }
+            n = n + 1;
+        }
+        let r: Type? = sig.ret;
+        if r != null && isRawMemoryType(r as Type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn interpPartText(part: InterpPart): String? {
+    switch part {
+        case.Text(t): return t;
+        default: return null;
+    }
+}
+
+fn interpPartExpr(part: InterpPart): Spanned<Expr>? {
+    switch part {
+        case.Expr(e): return e;
+        default: return null;
+    }
+}
+
+fn defaultFuel(): Int {
+    return 8000000;
+}
+
+export class Taint {
+    let kind: Int;
+    let lit: String;
+
+    init(kind: Int, lit: String) {
+        this.kind = kind;
+        this.lit = lit;
+    }
+}
+
+fn taintParam(): Taint {
+    return new Taint(0, "");
+}
+
+fn taintLiteral(s: String): Taint {
+    return new Taint(1, s);
+}
+
+fn taintDerived(): Taint {
+    return new Taint(2, "");
+}
+
+fn taintAmbient(): Taint {
+    return new Taint(3, "");
+}
+
+fn isDelegatedTaint(t: Taint): Bool {
+    return t.kind == 0 || t.kind == 2;
+}
+
+fn isDynamicTaint(t: Taint): Bool {
+    return t.kind == 3 || t.kind == 2;
+}
+
+fn taintKey(t: Taint): String {
+    return t.kind.toString() + ":" + t.lit.length().toString() + ":" + t.lit + ";";
+}
+
+export class EnvEntry {
+    let name: String;
+    let taint: Taint;
+
+    init(name: String, taint: Taint) {
+        this.name = name;
+        this.taint = taint;
+    }
+}
+
+export class FnInfo {
+    let id: Int;
+    let name: String;
+    let params: Array<String>;
+    let isEntry: Bool;
+    let declSpan: Span;
+    let body: FnBody;
+
+    init(id: Int, name: String, params: Array<String>, isEntry: Bool, declSpan: Span, body: FnBody) {
+        this.id = id;
+        this.name = name;
+        this.params = params;
+        this.isEntry = isEntry;
+        this.declSpan = declSpan;
+        this.body = body;
+    }
+}
+
+export class StackEntry {
+    let file: Int;
+    let name: String;
+
+    init(file: Int, name: String) {
+        this.file = file;
+        this.name = name;
+    }
+}
+
+export class TraceFrame {
+    let file: Int;
+    let symbol: String;
+    let span: Span;
+
+    init(file: Int, symbol: String, span: Span) {
+        this.file = file;
+        this.symbol = symbol;
+        this.span = span;
+    }
+}
+
+export class TraceKey {
+    let file: Int;
+    let cap: Capability;
+    let start: Int;
+
+    init(file: Int, cap: Capability, start: Int) {
+        this.file = file;
+        this.cap = cap;
+        this.start = start;
+    }
+}
+
+fn traceKeyEquals(a: TraceKey, b: TraceKey): Bool {
+    return a.file == b.file && a.start == b.start && capabilityEquals(a.cap, b.cap);
+}
+
+fn traceKeyIn(xs: Array<TraceKey>, k: TraceKey): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if traceKeyEquals(xs[i], k) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class MemoFinding {
+    let capability: Capability;
+    let isDelegated: Bool;
+    let isDynamic: Bool;
+    let file: Int;
+    let span: Span;
+    let kind: Int;
+    let directNode: CallTraceNode?;
+    let internalNodes: Array<CallTraceNode>;
+    let sinkNode: CallTraceNode?;
+
+    init(capability: Capability, isDelegated: Bool, isDynamic: Bool, file: Int, span: Span, kind: Int, directNode: CallTraceNode?, internalNodes: Array<CallTraceNode>, sinkNode: CallTraceNode?) {
+        this.capability = capability;
+        this.isDelegated = isDelegated;
+        this.isDynamic = isDynamic;
+        this.file = file;
+        this.span = span;
+        this.kind = kind;
+        this.directNode = directNode;
+        this.internalNodes = internalNodes;
+        this.sinkNode = sinkNode;
+    }
+}
+
+export class MemoSummary {
+    let findings: Array<MemoFinding>;
+    let attempted: Array<String>;
+    let above: Array<String>;
+    let burns: Int;
+
+    init(findings: Array<MemoFinding>, attempted: Array<String>, above: Array<String>, burns: Int) {
+        this.findings = findings;
+        this.attempted = attempted;
+        this.above = above;
+        this.burns = burns;
+    }
+}
+
+export class CaptureFrame {
+    let nodesLen: Int;
+    let traceLen: Int;
+    let findings: Array<MemoFinding>;
+    let attempted: Array<String>;
+    let valid: Bool;
+
+    init(nodesLen: Int, traceLen: Int, findings: Array<MemoFinding>, attempted: Array<String>, valid: Bool) {
+        this.nodesLen = nodesLen;
+        this.traceLen = traceLen;
+        this.findings = findings;
+        this.attempted = attempted;
+        this.valid = valid;
+    }
+}
+
+fn attemptKey(file: Int, name: String): String {
+    return file.toString() + "\n" + name;
+}
+
+fn strInList(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class ImportTarget {
+    let kind: Int;
+    let sym: String;
+    let file: Int;
+    let name: String;
+
+    init(kind: Int, sym: String, file: Int, name: String) {
+        this.kind = kind;
+        this.sym = sym;
+        this.file = file;
+        this.name = name;
+    }
+}
+
+export class FileCtx {
+    let display: String;
+    let source: String;
+    let lineStarts: Array<Int>;
+    let aliases: Map<String, ImportTarget>;
+    let namespaces: Map<String, Int>;
+    let stars: Array<Int>;
+
+    init(display: String, source: String, lineStarts: Array<Int>, aliases: Map<String, ImportTarget>, namespaces: Map<String, Int>, stars: Array<Int>) {
+        this.display = display;
+        this.source = source;
+        this.lineStarts = lineStarts;
+        this.aliases = aliases;
+        this.namespaces = namespaces;
+        this.stars = stars;
+    }
+}
+
+export class GraphInput {
+    let path: String;
+    let module: Module;
+    let source: String;
+
+    init(path: String, module: Module, source: String) {
+        this.path = path;
+        this.module = module;
+        this.source = source;
+    }
+}
+
+export class Analyzer {
+    let files: Array<FileCtx>;
+    let fns: Map<Int, Map<String, FnInfo>>;
+    let order: Array<StackEntry>;
+    let caps: Array<Capability>;
+    let traces: Array<CallChain>;
+    let traceKeys: Array<TraceKey>;
+    let trace: Array<TraceFrame>;
+    let tailNames: Map<Int, Map<String, String>>;
+    let tailAmbig: Map<Int, Set<String>>;
+    let seenBase: Array<TraceKey>;
+    let seenBaseOn: Bool;
+    let seenTrace: Array<TraceKey>;
+    let fuel: Int;
+    let fuelLimit: Int;
+    let nextFnId: Int;
+    let memo: Map<String, MemoSummary>;
+    let captures: Array<CaptureFrame>;
+    let failed: Bool;
+    let errDiag: SecurityDiagnostic?;
+    let lastBurns: Int;
+    let taskErrKind: String;
+
+    init(files: Array<FileCtx>, fns: Map<Int, Map<String, FnInfo>>, tailNames: Map<Int, Map<String, String>>, tailAmbig: Map<Int, Set<String>>, seenBase: Array<TraceKey>, seenBaseOn: Bool, fuel: Int, fuelLimit: Int, memo: Map<String, MemoSummary>) {
+        this.files = files;
+        this.fns = fns;
+        this.order = [];
+        this.caps = [];
+        this.traces = [];
+        this.traceKeys = [];
+        this.trace = [];
+        this.tailNames = tailNames;
+        this.tailAmbig = tailAmbig;
+        this.seenBase = seenBase;
+        this.seenBaseOn = seenBaseOn;
+        this.seenTrace = [];
+        this.fuel = fuel;
+        this.fuelLimit = fuelLimit;
+        this.nextFnId = 0;
+        this.memo = memo;
+        this.captures = [];
+        this.failed = false;
+        this.errDiag = null;
+        this.lastBurns = 0;
+        this.taskErrKind = "";
+    }
+
+    fn burn(): Bool {
+        if this.fuel == 0 {
+            this.failed = true;
+            this.errDiag = secDiagS501(this.fuelLimit);
+            return false;
+        }
+        this.fuel = this.fuel - 1;
+        return true;
+    }
+
+    fn failWith(d: SecurityDiagnostic): Bool {
+        this.failed = true;
+        this.errDiag = d;
+        return false;
+    }
+
+    fn fnInfo(f: Int, name: String): FnInfo? {
+        let byName = this.fns.get(f);
+        if byName == null {
+            return null;
+        }
+        return (byName as Map<String, FnInfo>).get(name);
+    }
+
+    fn nodeAt(f: Int, symbol: String, span: Span): CallTraceNode {
+        let ctx = this.files[f];
+        let lc = lineColOf(ctx.source, ctx.lineStarts, span.start);
+        return new CallTraceNode(ctx.display, lc[0], lc[1], symbol, snippetOf(ctx.source, span));
+    }
+
+    fn originNode(f: Int, symbol: String, span: Span): CallTraceNode {
+        let ctx = this.files[f];
+        let lc = lineColOf(ctx.source, ctx.lineStarts, span.start);
+        return new CallTraceNode(ctx.display, lc[0], lc[1], symbol, signatureOf(ctx.source, span));
+    }
+
+    fn recordFinding(f: Int, capability: Capability, isDelegated: Bool, isDynamic: Bool, nodes: Array<CallTraceNode>, span: Span, kind: Int): Void {
+        if this.captures.length() > 0 {
+            let frame = this.captures[this.captures.length() - 1];
+            let captured = true;
+            let finding: MemoFinding? = null;
+            if kind == 0 {
+                if nodes.length() == frame.nodesLen + 1 {
+                    finding = new MemoFinding(capability, isDelegated, isDynamic, f, span, 0, nodes[frame.nodesLen], [], null);
+                } else {
+                    captured = false;
+                }
+            } else {
+                let start = frame.nodesLen + frame.traceLen;
+                if nodes.length() > start {
+                    let internal: Array<CallTraceNode> = [];
+                    let i = start;
+                    while i < nodes.length() - 1 {
+                        internal.push(nodes[i]);
+                        i = i + 1;
+                    }
+                    finding = new MemoFinding(capability, isDelegated, isDynamic, f, span, 1, null, internal, nodes[nodes.length() - 1]);
+                } else {
+                    captured = false;
+                }
+            }
+            if captured && finding != null {
+                frame.findings.push(finding as MemoFinding);
+            } else {
+                frame.valid = false;
+            }
+        }
+        let key = new TraceKey(f, capability, span.start);
+        if traceKeyIn(this.seenTrace, key) {
+            return;
+        }
+        if this.seenBaseOn && traceKeyIn(this.seenBase, key) {
+            return;
+        }
+        this.seenTrace.push(key);
+        this.traceKeys.push(key);
+        this.caps.push(capability);
+        this.traces.push(new CallChain(capability, isDelegated, isDynamic, nodes));
+    }
+
+    fn noteAttempt(file: Int, name: String): Void {
+        if this.captures.length() > 0 {
+            let frame = this.captures[this.captures.length() - 1];
+            let k = attemptKey(file, name);
+            if !strInList(frame.attempted, k) {
+                frame.attempted.push(k);
+            }
+        }
+    }
+
+    fn mergeAttempted(attempted: Array<String>): Void {
+        if this.captures.length() > 0 {
+            let frame = this.captures[this.captures.length() - 1];
+            let i = 0;
+            while i < attempted.length() {
+                if !strInList(frame.attempted, attempted[i]) {
+                    frame.attempted.push(attempted[i]);
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    fn replayFinding(finding: MemoFinding, nodes: Array<CallTraceNode>): Void {
+        if finding.kind == 0 {
+            let full = copyNodes(nodes);
+            let dn = finding.directNode as CallTraceNode;
+            full.push(dn);
+            this.recordFinding(finding.file, finding.capability, finding.isDelegated, finding.isDynamic, full, finding.span, 0);
+        } else {
+            let full = copyNodes(nodes);
+            let i = 0;
+            while i < this.trace.length() {
+                let fr = this.trace[i];
+                full.push(this.nodeAt(fr.file, fr.symbol, fr.span));
+                i = i + 1;
+            }
+            let j = 0;
+            while j < finding.internalNodes.length() {
+                full.push(finding.internalNodes[j]);
+                j = j + 1;
+            }
+            full.push(finding.sinkNode as CallTraceNode);
+            this.recordFinding(finding.file, finding.capability, finding.isDelegated, finding.isDynamic, full, finding.span, 1);
+        }
+    }
+
+    fn buildTailIndex(): Void {
+        let namesOut = new Map<Int, Map<String, String>>();
+        let ambigOut = new Map<Int, Set<String>>();
+        let fileKeys = this.fns.keys();
+        let fi = 0;
+        while fi < fileKeys.length() {
+            let f = fileKeys[fi];
+            let byTail = new Map<String, String>();
+            let ambig = new Set<String>();
+            let byName = this.fns.get(f) as Map<String, FnInfo>;
+            let ks = byName.keys();
+            let ki = 0;
+            while ki < ks.length() {
+                let full = ks[ki];
+                let tail = lastSegment(full);
+                if ambig.has(tail) {} else if byTail.has(tail) {
+                    byTail.delete(tail);
+                    ambig.add(tail);
+                } else {
+                    byTail.set(tail, full);
+                }
+                ki = ki + 1;
+            }
+            namesOut.set(f, byTail);
+            ambigOut.set(f, ambig);
+            fi = fi + 1;
+        }
+        this.tailNames = namesOut;
+        this.tailAmbig = ambigOut;
+    }
+}
+
+fn copyNodes(nodes: Array<CallTraceNode>): Array<CallTraceNode> {
+    let out: Array<CallTraceNode> = [];
+    let i = 0;
+    while i < nodes.length() {
+        out.push(nodes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn capSigOf(sig: String): String {
+    let flat = flattenWs(sig);
+    if flat.length() > 96 {
+        return flat.slice(0, 93) + "...";
+    }
+    return flat;
+}
+
+fn lineStartsOf(source: String): Array<Int> {
+    let starts: Array<Int> = [0];
+    let pos = 0;
+    let i = 0;
+    while i < source.length() {
+        let cp = source.charCodeAt(i);
+        pos = pos + utf8Width(cp);
+        if cp == 10 {
+            starts.push(pos);
+        }
+        i = i + 1;
+    }
+    return starts;
+}
+
+fn utf8Width(cp: Int): Int {
+    if cp < 128 {
+        return 1;
+    }
+    if cp < 2048 {
+        return 2;
+    }
+    if cp < 65536 {
+        return 3;
+    }
+    return 4;
+}
+
+fn lineColOf(source: String, starts: Array<Int>, offset: Int): Array<Int> {
+    let total = byteLenOf(source);
+    let off = offset;
+    if off > total {
+        off = total;
+    }
+    if off < 0 {
+        off = 0;
+    }
+    let idx = 0;
+    let i = 0;
+    while i < starts.length() {
+        if starts[i] <= off {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    return[idx + 1, off - starts[idx] + 1];
+}
+
+fn snippetOf(source: String, span: Span): String {
+    let total = byteLenOf(source);
+    let startB = span.start;
+    if startB > total {
+        startB = total;
+    }
+    let endB = span.end;
+    if endB > total {
+        endB = total;
+    }
+    if endB < startB {
+        endB = startB;
+    }
+    let cs = charIndexAtByte(source, startB);
+    let ce = charIndexAtByte(source, endB);
+    let raw = source.slice(cs, ce);
+    let trimmed = raw;
+    if trimmed.length() > 80 {
+        trimmed = trimmed.slice(0, 80);
+    }
+    return flattenWs(trimmed);
+}
+
+fn signatureOf(source: String, span: Span): String {
+    let total = byteLenOf(source);
+    let startB = span.start;
+    if startB > total {
+        startB = total;
+    }
+    let endB = span.end;
+    if endB > total {
+        endB = total;
+    }
+    if endB < startB {
+        endB = startB;
+    }
+    let cs = charIndexAtByte(source, startB);
+    let ce = charIndexAtByte(source, endB);
+    let text = source.slice(cs, ce);
+    let open = indexOfSub(text, "(");
+    if open < 0 {
+        let lineEnd = indexOfSub(text, "\n");
+        let firstLine = text;
+        if lineEnd >= 0 {
+            firstLine = text.slice(0, lineEnd);
+        }
+        return capSigOf(trimStr(firstLine));
+    }
+    let n = text.length();
+    let depth = 0;
+    let close = -1;
+    let inStr = false;
+    let i = open;
+    while i < n {
+        let b = text.slice(i, i + 1);
+        if inStr {
+            if b == "\\" {
+                i = i + 1;
+            } else if b == "\"" {
+                inStr = false;
+            }
+        } else if b == "\"" {
+            inStr = true;
+        } else if b == "(" {
+            depth = depth + 1;
+        } else if b == ")" {
+            depth = depth - 1;
+            if depth == 0 {
+                close = i;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    let sigEnd0 = n;
+    if close >= 0 {
+        sigEnd0 = close + 1;
+    }
+    let angle = 0;
+    let square = 0;
+    let paren = 0;
+    let instr = false;
+    let j = sigEnd0;
+    let sigEnd = sigEnd0;
+    while j < n {
+        let b2 = text.slice(j, j + 1);
+        if instr {
+            if b2 == "\\" {
+                j = j + 1;
+            } else if b2 == "\"" {
+                instr = false;
+            }
+        } else if b2 == "\"" {
+            instr = true;
+        } else if b2 == "<" {
+            angle = angle + 1;
+        } else if b2 == ">" {
+            if angle > 0 {
+                angle = angle - 1;
+            }
+        } else if b2 == "[" {
+            square = square + 1;
+        } else if b2 == "]" {
+            if square > 0 {
+                square = square - 1;
+            }
+        } else if b2 == "(" {
+            paren = paren + 1;
+        } else if b2 == ")" {
+            if paren > 0 {
+                paren = paren - 1;
+            }
+        } else if b2.charCodeAt(0) == 123 && angle == 0 && square == 0 && paren == 0 {
+            sigEnd = j;
+            break;
+        }
+        j = j + 1;
+    }
+    let head = trimStr(text.slice(0, sigEnd));
+    if head.length() > 0 && head.charCodeAt(head.length() - 1) == 123 {
+        head = trimStr(head.slice(0, head.length() - 1));
+    }
+    return capSigOf(head);
+}
+
+fn urlExact(literal: String): String {
+    let hashIdx = indexOfSub(literal, "#");
+    let noFrag = literal;
+    if hashIdx >= 0 {
+        noFrag = literal.slice(0, hashIdx);
+    }
+    let qIdx = indexOfSub(noFrag, "?");
+    let noQuery = noFrag;
+    if qIdx >= 0 {
+        noQuery = noFrag.slice(0, qIdx);
+    }
+    let ix = indexOfSub(noQuery, "://");
+    if ix >= 0 {
+        let scheme = asciiLower(noQuery.slice(0, ix));
+        let rest = noQuery.slice(ix + 3, noQuery.length());
+        let slash = indexOfSub(rest, "/");
+        if slash >= 0 {
+            return scheme + "://" + asciiLower(rest.slice(0, slash)) + rest.slice(slash, rest.length());
+        }
+        return scheme + "://" + asciiLower(rest);
+    }
+    return noQuery;
+}
+
+fn fsScopePattern(scope: String): String {
+    if hasDotDotSegment(scope) {
+        return "*";
+    }
+    return scope;
+}
+
+fn fsDirPattern(literal: String): String {
+    let star = indexOfSub(literal, "*");
+    let base = literal;
+    if star >= 0 {
+        base = literal.slice(0, star);
+    }
+    let dir = trimEndChar(base, "/");
+    if dir.length() == 0 {
+        if startsWithStr(literal, "/") {
+            return "/**";
+        }
+        return "*";
+    }
+    return fsScopePattern(dir + "/**");
+}
+
+fn fsExact(literal: String): String {
+    if containsSub(literal, "*") {
+        return fsDirPattern(literal);
+    }
+    return fsScopePattern(literal);
+}
+
+fn binaryName(literal: String): String {
+    let slash = lastIndexOfChar(literal, "/");
+    let back = lastIndexOfChar(literal, "\\");
+    let cut = slash;
+    if back > cut {
+        cut = back;
+    }
+    if cut >= 0 {
+        return literal.slice(cut + 1, literal.length());
+    }
+    return literal;
+}
+
+fn dottedName(expr: Expr): String? {
+    switch expr {
+        case.Ident(n): return n;
+        case.This: return "this";
+        case.Super: return "super";
+        case.Member(base, field):
+        let b = dottedName(base.node);
+        if b == null {
+            return null;
+        }
+        return (b as String) + "." + field;
+        default: return null;
+    }
+}
+
+fn modeTail(expr: Expr): String? {
+    switch expr {
+        case.Ident(n): return lastSegment(n);
+        case.Member(base, field): return field;
+        default: return null;
+    }
+}
+
+fn sortCaps(caps: Array<Capability>): Void {
+    let i = 0;
+    while i < caps.length() {
+        let j = i + 1;
+        while j < caps.length() {
+            if capabilityCompare(caps[j], caps[i]) < 0 {
+                let tmp = caps[i];
+                caps[i] = caps[j];
+                caps[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn tierOfCaps(caps: Array<Capability>): CapabilityTier {
+    let best = CapabilityTier.Pure;
+    let i = 0;
+    while i < caps.length() {
+        let t = capabilityTier(caps[i]);
+        if tierRank(t) > tierRank(best) {
+            best = t;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn capsContain(caps: Array<Capability>, c: Capability): Bool {
+    let i = 0;
+    while i < caps.length() {
+        if capabilityEquals(caps[i], c) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class FnHit {
+    let file: Int;
+    let info: FnInfo;
+
+    init(file: Int, info: FnInfo) {
+        this.file = file;
+        this.info = info;
+    }
+}
+
+fn resolveLocal(an: Analyzer, f: Int, dotted: String): FnHit? {
+    let direct = an.fnInfo(f, dotted);
+    if direct != null {
+        return new FnHit(f, direct as FnInfo);
+    }
+    if !containsSub(dotted, ".") {
+        return null;
+    }
+    let tail = lastSegment(dotted);
+    let byTailMap = an.tailNames.get(f);
+    if byTailMap == null {
+        return null;
+    }
+    let hitName = (byTailMap as Map<String, String>).get(tail);
+    if hitName == null {
+        return null;
+    }
+    let info = an.fnInfo(f, hitName as String);
+    if info == null {
+        return null;
+    }
+    return new FnHit(f, info as FnInfo);
+}
+
+export class Callee {
+    let kind: Int;
+    let sym: String;
+    let file: Int;
+    let name: String;
+
+    init(kind: Int, sym: String, file: Int, name: String) {
+        this.kind = kind;
+        this.sym = sym;
+        this.file = file;
+        this.name = name;
+    }
+}
+
+fn resolveCallee(an: Analyzer, f: Int, dotted: String): Callee {
+    let dot = indexOfSub(dotted, ".");
+    let head = dotted;
+    let rest: String? = null;
+    if dot >= 0 {
+        head = dotted.slice(0, dot);
+        rest = dotted.slice(dot + 1, dotted.length());
+    }
+    let ctx = an.files[f];
+    let target = ctx.aliases.get(head);
+    if target != null {
+        let tg = target as ImportTarget;
+        if tg.kind == 0 {
+            if rest == null {
+                return new Callee(0, tg.sym, f, "");
+            }
+            return new Callee(3, "", 0, "");
+        }
+        if tg.kind == 1 {
+            let qualifiedHit = false;
+            let owned = tg.name;
+            if rest == null {
+                qualifiedHit = an.fnInfo(tg.file, tg.name) != null;
+            } else {
+                owned = tg.name + "." + (rest as String);
+                qualifiedHit = an.fnInfo(tg.file, owned) != null;
+            }
+            let _qh = qualifiedHit;
+            if _qh {
+                return new Callee(1, "", tg.file, owned);
+            }
+            return new Callee(3, "", 0, "");
+        }
+        if tg.kind == 2 {
+            return new Callee(2, "", 0, "");
+        }
+        return new Callee(3, "", 0, "");
+    }
+    let nsHit = ctx.namespaces.get(head);
+    if nsHit != null {
+        let t = nsHit as Int;
+        if rest != null && an.fnInfo(t, rest as String) != null {
+            return new Callee(1, "", t, rest as String);
+        }
+        return new Callee(3, "", 0, "");
+    }
+    if rest == null {
+        let i = 0;
+        while i < ctx.stars.length() {
+            let t2 = ctx.stars[i];
+            if an.fnInfo(t2, dotted) != null {
+                return new Callee(1, "", t2, dotted);
+            }
+            i = i + 1;
+        }
+    }
+    return new Callee(3, "", 0, "");
+}
+
+fn isStdFsDisplay(disp: String): Bool {
+    return disp == "@std/fs" || endsWithStr(disp, "/fs/lib.rnx");
+}
+
+fn envLookup(env: Array<EnvEntry>, name: String): Taint? {
+    let i = env.length() - 1;
+    while i >= 0 {
+        if env[i].name == name {
+            return env[i].taint;
+        }
+        i = i - 1;
+    }
+    return null;
+}
+
+fn paramHas(params: Array<String>, name: String): Bool {
+    let i = 0;
+    while i < params.length() {
+        if params[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn taintOf(an: Analyzer, f: Int, expr: Spanned<Expr>, env: Array<EnvEntry>, params: Array<String>): Taint {
+    if an.failed {
+        return taintAmbient();
+    }
+    if !an.burn() {
+        return taintAmbient();
+    }
+    return taintOfInner(an, f, expr, env, params);
+}
+
+fn taintOfInner(an: Analyzer, f: Int, expr: Spanned<Expr>, env: Array<EnvEntry>, params: Array<String>): Taint {
+    switch expr.node {
+        case.Ident(n):
+        let hit = envLookup(env, n);
+        if hit != null {
+            return hit as Taint;
+        }
+        if paramHas(params, n) {
+            return taintParam();
+        }
+        return taintAmbient();
+        case.Int(n): return taintLiteral(n.toString());
+        case.UInt(n): return taintLiteral(n.toString());
+        case.Interp(parts):
+        let out = "";
+        let derived = false;
+        let i = 0;
+        while i < parts.length() {
+            let part = parts[i];
+            let txt = interpPartText(part);
+            if txt != null {
+                out = out + (txt as String);
+            } else {
+                let maybeExpr = interpPartExpr(part);
+                if maybeExpr != null {
+                    let tt = taintOf(an, f, maybeExpr as Spanned<Expr>, env, params);
+                    if an.failed {
+                        return taintAmbient();
+                    }
+                    if tt.kind == 1 {
+                        out = out + tt.lit;
+                    } else if tt.kind == 0 || tt.kind == 2 {
+                        derived = true;
+                    } else {
+                        return taintAmbient();
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if derived {
+            return taintDerived();
+        }
+        return taintLiteral(out);
+        case.Binary(op, lhs, rhs):
+        if binOpOfExpr(expr.node) == BinOp.Add {
+            let a = taintOf(an, f, lhs, env, params);
+            if an.failed {
+                return taintAmbient();
+            }
+            let b = taintOf(an, f, rhs, env, params);
+            if an.failed {
+                return taintAmbient();
+            }
+            if a.kind == 1 && b.kind == 1 {
+                return taintLiteral(a.lit + b.lit);
+            }
+            if isDelegatedTaint(a) || isDelegatedTaint(b) {
+                return taintDerived();
+            }
+            return taintAmbient();
+        }
+        return taintAmbient();
+        case.Call(callee, typeArgs, args, trailing):
+        let dotted = dottedName(callee.node);
+        let transparent = false;
+        if dotted != null {
+            let dname = dotted as String;
+            if lastSegment(dname) == "resolveSandboxPath" && args.length() > 0 {
+                let firstName: String? = args[0].name;
+                if firstName == null {
+                    let hit2 = resolveLocal(an, f, dname);
+                    if hit2 != null && isStdFsDisplay(an.files[(hit2 as FnHit).file].display) {
+                        transparent = true;
+                    }
+                }
+            }
+        }
+        if transparent {
+            return taintOf(an, f, args[0].value, env, params);
+        }
+        return taintAmbient();
+        default: return taintAmbient();
+    }
+}
+
+fn argTaints(an: Analyzer, f: Int, args: Array<CallArg>, env: Array<EnvEntry>, params: Array<String>): Array<Taint> {
+    let out: Array<Taint> = [];
+    let i = 0;
+    while i < args.length() {
+        out.push(taintOf(an, f, args[i].value, env, params));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn litOf(taints: Array<Taint>, i: Int): String? {
+    if i < 0 || i >= taints.length() {
+        return null;
+    }
+    if taints[i].kind == 1 {
+        return taints[i].lit;
+    }
+    return null;
+}
+
+fn delegatedAt(taints: Array<Taint>, i: Int): Bool {
+    return i >= 0 && i < taints.length() && taints[i].kind == 0;
+}
+
+fn mutatedAt(taints: Array<Taint>, i: Int): Bool {
+    return i >= 0 && i < taints.length() && taints[i].kind == 2;
+}
+
+fn dynamicAt(taints: Array<Taint>, i: Int): Bool {
+    return i >= 0 && i < taints.length() && isDynamicTaint(taints[i]);
+}
+
+fn portLit(args: Array<CallArg>, taints: Array<Taint>, i: Int): String? {
+    if i >= 0 && i < args.length() {
+        if exprIsBinary(args[i].value.node) {
+            return null;
+        }
+    }
+    let lit = litOf(taints, i);
+    if lit == null {
+        return null;
+    }
+    let ls = lit as String;
+    let vv = parseIntLoose(ls);
+    if vv == -999999999 {
+        return null;
+    }
+    if vv >= 1 && vv <= 65535 {
+        return vv.toString();
+    }
+    return null;
+}
+
+fn parseIntLoose(s: String): Int {
+    if s.length() == 0 {
+        return -999999999;
+    }
+    let neg = false;
+    let start = 0;
+    if s.slice(0, 1) == "-" {
+        neg = true;
+        start = 1;
+    }
+    if start >= s.length() {
+        return -999999999;
+    }
+    let v = 0;
+    let i = start;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -999999999;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    if neg {
+        return -v;
+    }
+    return v;
+}
+
+fn chainRecord(an: Analyzer, f: Int, cap: Capability, isDelegated: Bool, isDynamic: Bool, nodes: Array<CallTraceNode>, symbol: String, callSpan: Span): Void {
+    let full = copyNodes(nodes);
+    let i = 0;
+    while i < an.trace.length() {
+        let fr = an.trace[i];
+        full.push(an.nodeAt(fr.file, fr.symbol, fr.span));
+        i = i + 1;
+    }
+    full.push(an.nodeAt(f, symbol, callSpan));
+    an.recordFinding(f, cap, isDelegated, isDynamic, full, callSpan, 1);
+}
+
+fn classifySink(an: Analyzer, f: Int, sink: Sink, callSpan: Span, args: Array<CallArg>, taints: Array<Taint>, nodes: Array<CallTraceNode>, symbol: String): Bool {
+    if !an.burn() {
+        return false;
+    }
+    let kind = sinkKindOf(sink);
+    let i0 = sinkArg0(sink);
+    let i1 = sinkArg1(sink);
+    let sinkFileIsStdFs = isStdFsDisplay(an.files[f].display);
+    if kind == 0 {
+        if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.FsDelegated, true, false, nodes, symbol, callSpan);
+        } else if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("fs:read", symbol, callSpan));
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.FsRead(fsExact(litOf(taints, i0) as String)), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.FsRead("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 1 {
+        if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.FsDelegated, true, false, nodes, symbol, callSpan);
+        } else if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("fs:read", symbol, callSpan));
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.FsRead(fsDirPattern(litOf(taints, i0) as String)), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.FsRead("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 2 {
+        if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.FsDelegated, true, false, nodes, symbol, callSpan);
+        } else if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("fs:write", symbol, callSpan));
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.FsWrite(fsExact(litOf(taints, i0) as String)), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.FsWrite("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 3 {
+        let mode: String? = null;
+        if args.length() > 1 {
+            mode = modeTail(args[1].value.node);
+        }
+        let read = mode != null && (mode as String) == "Read";
+        let write = mode != null && ((mode as String) == "Write" || (mode as String) == "Append");
+        let known = read || write;
+        if delegatedAt(taints, 0) {
+            chainRecord(an, f, Capability.FsDelegated, true, false, nodes, symbol, callSpan);
+        } else if mutatedAt(taints, 0) {
+            return an.failWith(secDiagS201("fs", symbol, callSpan));
+        } else if litOf(taints, 0) != null {
+            let pat = fsExact(litOf(taints, 0) as String);
+            if read || !known {
+                chainRecord(an, f, Capability.FsRead(pat), false, false, nodes, symbol, callSpan);
+            }
+            if write || !known {
+                chainRecord(an, f, Capability.FsWrite(pat), false, false, nodes, symbol, callSpan);
+            }
+        } else {
+            chainRecord(an, f, Capability.FsRead("*"), false, true, nodes, symbol, callSpan);
+            chainRecord(an, f, Capability.FsWrite("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 4 {
+        if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.NetDelegated, true, false, nodes, symbol, callSpan);
+        } else if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("net:http", symbol, callSpan));
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.NetHttp(urlExact(litOf(taints, i0) as String)), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.NetHttp("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 5 {
+        if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.NetDelegated, true, false, nodes, symbol, callSpan);
+        } else if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("net:ws", symbol, callSpan));
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.NetWs(urlExact(litOf(taints, i0) as String)), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.NetWs("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 6 {
+        if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("net:connect", symbol, callSpan));
+        } else if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.NetDelegated, true, false, nodes, symbol, callSpan);
+        } else if litOf(taints, i0) != null {
+            let host = litOf(taints, i0) as String;
+            let portDynamic = dynamicAt(taints, i1);
+            let port = portLit(args, taints, i1);
+            let cand = "net:connect:" + host;
+            if port != null {
+                cand = "net:connect:" + host + ":" + (port as String);
+            }
+            let parsed = capabilityFromStr(cand);
+            if parsed.isOk() {
+                chainRecord(an, f, parsed.unwrap(), false, portDynamic, nodes, symbol, callSpan);
+            } else {
+                chainRecord(an, f, Capability.NetConnect("*"), false, portDynamic, nodes, symbol, callSpan);
+            }
+        } else {
+            chainRecord(an, f, Capability.NetConnect("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 7 {
+        if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("net:listen", symbol, callSpan));
+        } else if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.NetDelegated, true, false, nodes, symbol, callSpan);
+        } else {
+            let hostDynamic = dynamicAt(taints, i0);
+            let portDynamic = dynamicAt(taints, i1);
+            let host = "*";
+            if litOf(taints, i0) != null {
+                host = litOf(taints, i0) as String;
+            }
+            let port = "*";
+            let pl = portLit(args, taints, i1);
+            if pl != null {
+                port = pl as String;
+            }
+            let cand2 = "net:listen:" + host + ":" + port;
+            let parsed2 = capabilityFromStr(cand2);
+            if parsed2.isOk() {
+                chainRecord(an, f, parsed2.unwrap(), false, hostDynamic || portDynamic, nodes, symbol, callSpan);
+            } else {
+                chainRecord(an, f, Capability.NetListen("*:*"), false, hostDynamic || portDynamic, nodes, symbol, callSpan);
+            }
+        }
+        return true;
+    }
+    if kind == 8 {
+        if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("net:resolve", symbol, callSpan));
+        }
+        chainRecord(an, f, Capability.NetResolve, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 9 {
+        chainRecord(an, f, Capability.Clock, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 10 {
+        chainRecord(an, f, Capability.Random, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 11 {
+        if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("process:spawn", symbol, callSpan));
+        } else if delegatedAt(taints, i0) {
+            chainRecord(an, f, Capability.ProcessSpawn("*"), false, false, nodes, symbol, callSpan);
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.ProcessSpawn(binaryName(litOf(taints, i0) as String)), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.ProcessSpawn("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 12 {
+        let internalSandboxRead = sinkFileIsStdFs && litOf(taints, i0) != null && (litOf(taints, i0) as String) == "RNX_TEST_SANDBOX";
+        if internalSandboxRead {} else if mutatedAt(taints, i0) {
+            return an.failWith(secDiagS201("env:read", symbol, callSpan));
+        } else if litOf(taints, i0) != null {
+            chainRecord(an, f, Capability.EnvRead(litOf(taints, i0) as String), false, false, nodes, symbol, callSpan);
+        } else {
+            chainRecord(an, f, Capability.EnvRead("*"), false, true, nodes, symbol, callSpan);
+        }
+        return true;
+    }
+    if kind == 13 {
+        chainRecord(an, f, Capability.EnvRead("*"), false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 14 {
+        chainRecord(an, f, Capability.TermWrite, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 15 {
+        chainRecord(an, f, Capability.TermRead, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 16 {
+        chainRecord(an, f, Capability.TermRaw, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    if kind == 17 {
+        chainRecord(an, f, Capability.TermRead, false, false, nodes, symbol, callSpan);
+        chainRecord(an, f, Capability.TermWrite, false, false, nodes, symbol, callSpan);
+        return true;
+    }
+    return true;
+}
+
+fn stackHas(stack: Array<StackEntry>, file: Int, name: String): Bool {
+    let i = 0;
+    while i < stack.length() {
+        if stack[i].file == file && stack[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn enterFn(an: Analyzer, targetFile: Int, name: String, argT: Array<Taint>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    if !an.burn() {
+        return false;
+    }
+    let infoMaybe = an.fnInfo(targetFile, name);
+    if infoMaybe == null {
+        return an.failWith(secDiagS501(an.fuelLimit));
+    }
+    let info = infoMaybe as FnInfo;
+    let env: Array<EnvEntry> = [];
+    let i = 0;
+    while i < info.params.length() {
+        let t = taintAmbient();
+        if i < argT.length() {
+            t = argT[i];
+        }
+        env.push(new EnvEntry(info.params[i], t));
+        i = i + 1;
+    }
+    switch info.body {
+        case.Block(b): return walkCapBlock(an, targetFile, b, info.params, env, nodes, stack);
+        case.Expr(e): return walkCapExpr(an, targetFile, e, info.params, env, nodes, stack);
+    }
+}
+
+fn enterFnMemoized(an: Analyzer, targetFile: Int, name: String, fnId: Int, argT: Array<Taint>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    if fnId < 0 {
+        return enterFn(an, targetFile, name, argT, nodes, stack);
+    }
+    let aboveLen = stack.length() - 1;
+    if aboveLen < 0 {
+        aboveLen = 0;
+    }
+    let keyParts = fnId.toString();
+    let ti = 0;
+    while ti < argT.length() {
+        keyParts = keyParts + "|" + taintKey(argT[ti]);
+        ti = ti + 1;
+    }
+    let cached = an.memo.get(keyParts);
+    if cached != null {
+        let summary = cached as MemoSummary;
+        let valid = true;
+        let i = 0;
+        while i < aboveLen {
+            let item = attemptKey(stack[i].file, stack[i].name);
+            if strInList(summary.attempted, item) != strInList(summary.above, item) {
+                valid = false;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < summary.above.length() {
+            let inStack = false;
+            let k = 0;
+            while k < aboveLen {
+                if attemptKey(stack[k].file, stack[k].name) == summary.above[j] {
+                    inStack = true;
+                }
+                k = k + 1;
+            }
+            if strInList(summary.attempted, summary.above[j]) != inStack {
+                valid = false;
+            }
+            j = j + 1;
+        }
+        if valid {
+            if summary.burns > an.fuel {
+                an.fuel = 0;
+                return an.failWith(secDiagS501(an.fuelLimit));
+            }
+            an.fuel = an.fuel - summary.burns;
+            if an.captures.length() > 0 {
+                an.mergeAttempted(summary.attempted);
+            }
+            let fi2 = 0;
+            while fi2 < summary.findings.length() {
+                an.replayFinding(summary.findings[fi2], nodes);
+                fi2 = fi2 + 1;
+            }
+            return true;
+        }
+        return enterFn(an, targetFile, name, argT, nodes, stack);
+    }
+    let above: Array<String> = [];
+    let ai = 0;
+    while ai < aboveLen {
+        let ak = attemptKey(stack[ai].file, stack[ai].name);
+        if !strInList(above, ak) {
+            above.push(ak);
+        }
+        ai = ai + 1;
+    }
+    let fuelBefore = an.fuel;
+    an.captures.push(new CaptureFrame(nodes.length(), an.trace.length(), [], [], true));
+    let result = enterFn(an, targetFile, name, argT, nodes, stack);
+    let frame = an.captures[an.captures.length() - 1];
+    an.captures.pop();
+    if result && frame.valid {
+        let burns = fuelBefore - an.fuel;
+        if burns < 0 {
+            burns = 0;
+        }
+        an.memo.set(keyParts, new MemoSummary(frame.findings, frame.attempted, above, burns));
+    }
+    an.mergeAttempted(frame.attempted);
+    return result;
+}
+
+fn walkCapBlock(an: Analyzer, f: Int, block: Block, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    let i = 0;
+    while i < block.stmts.length() {
+        if !an.burn() {
+            return false;
+        }
+        if !walkCapStmt(an, f, block.stmts[i], params, env, nodes, stack) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bindLet(an: Analyzer, f: Int, name: String, value: Spanned<Expr>, env: Array<EnvEntry>, params: Array<String>): Bool {
+    let t = taintOf(an, f, value, env, params);
+    if an.failed {
+        return false;
+    }
+    let i = env.length() - 1;
+    while i >= 0 {
+        if env[i].name == name {
+            env[i] = new EnvEntry(name, t);
+            return true;
+        }
+        i = i - 1;
+    }
+    env.push(new EnvEntry(name, t));
+    return true;
+}
+
+fn walkCapStmt(an: Analyzer, f: Int, stmt: Spanned<Stmt>, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    if !an.burn() {
+        return false;
+    }
+    return walkCapStmtInner(an, f, stmt.node, stmt.span, params, env, nodes, stack);
+}
+
+fn walkCapStmtInner(an: Analyzer, f: Int, node: Stmt, stmtSpan: Span, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    let _sw1 = switch node {
+        case.Var(mutable1, static1, name, ty, value): {
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            if !bindLet(an, f, name, value, env, params) {
+                return false;
+            }
+            0
+        }
+        case.DestructureTuple(names, ty, value): {
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.DestructureRecord(fields, rest, value): {
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.DestructureArray(names, rest, value): {
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Assign(target, op, value): {
+            if !walkCapExpr(an, f, target, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            let isIdent = false;
+            let targetName = "";
+            switch target.node {
+                case.Ident(n):
+                isIdent = true;
+                targetName = n;
+                pass;
+                default: pass;
+            }
+            if isIdent {
+                let raw = taintOf(an, f, value, env, params);
+                if an.failed {
+                    return false;
+                }
+                let t = taintAmbient();
+                if raw.kind == 0 {
+                    t = taintParam();
+                } else if raw.kind == 2 {
+                    t = taintDerived();
+                }
+                let replaced = false;
+                let i = env.length() - 1;
+                while i >= 0 {
+                    if env[i].name == targetName {
+                        env[i] = new EnvEntry(targetName, t);
+                        replaced = true;
+                        break;
+                    }
+                    i = i - 1;
+                }
+                if !replaced {
+                    env.push(new EnvEntry(targetName, t));
+                }
+            }
+            0
+        }
+        case.Expr(e): {
+            if !walkCapExpr(an, f, e, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.If(cond, thenBlock, otherwise): {
+            if !walkCapExpr(an, f, ifCondValueOf(cond), params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapBlock(an, f, thenBlock, params, env, nodes, stack) {
+                return false;
+            }
+            if otherwise != null {
+                let el = otherwise as Else;
+                let ebCap = elseBlockOf(el);
+                if ebCap != null {
+                    if !walkCapBlock(an, f, ebCap as Block, params, env, nodes, stack) {
+                        return false;
+                    }
+                } else {
+                    let esCap = elseStmtOf(el);
+                    if esCap != null && !walkCapStmt(an, f, esCap as Spanned<Stmt>, params, env, nodes, stack) {
+                        return false;
+                    }
+                }
+            }
+            0
+        }
+        case.For(binding, iter, body): {
+            if !walkCapExpr(an, f, iter, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapBlock(an, f, body, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.While(cond, body): {
+            if !walkCapExpr(an, f, cond, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapBlock(an, f, body, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.DoWhile(body, cond): {
+            if !walkCapBlock(an, f, body, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, cond, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            if !walkCapExpr(an, f, scrutinee, params, env, nodes, stack) {
+                return false;
+            }
+            let ci = 0;
+            while ci < cases.length() {
+                if !an.burn() {
+                    return false;
+                }
+                let c = cases[ci];
+                let guardMaybe: Spanned<Expr>? = c.guardExpr;
+                if guardMaybe != null {
+                    if !walkCapExpr(an, f, guardMaybe as Spanned<Expr>, params, env, nodes, stack) {
+                        return false;
+                    }
+                }
+                let si = 0;
+                while si < c.body.length() {
+                    if !an.burn() {
+                        return false;
+                    }
+                    if !walkCapStmt(an, f, c.body[si], params, env, nodes, stack) {
+                        return false;
+                    }
+                    si = si + 1;
+                }
+                ci = ci + 1;
+            }
+            if defaultBody != null {
+                let defs = stmtSwitchDefault(node) as Array<Spanned<Stmt>>;
+                let di = 0;
+                while di < defs.length() {
+                    if !an.burn() {
+                        return false;
+                    }
+                    if !walkCapStmt(an, f, defs[di], params, env, nodes, stack) {
+                        return false;
+                    }
+                    di = di + 1;
+                }
+            }
+            0
+        }
+        case.Return(retExpr): {
+            if retExpr != null {
+                if !walkCapExpr(an, f, retExpr as Spanned<Expr>, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            0
+        }
+        case.Assert(e): {
+            if !walkCapExpr(an, f, e, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Defer(b): {
+            if !walkCapBlock(an, f, b, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Guard(name, value, otherwise): {
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapBlock(an, f, otherwise, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Try(body, catchClause, finallyBlock): {
+            if !walkCapBlock(an, f, body, params, env, nodes, stack) {
+                return false;
+            }
+            let catchBodyCap = tryCatchBody(catchClause);
+            if catchBodyCap != null {
+                if !walkCapBlock(an, f, catchBodyCap as Block, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            if finallyBlock != null {
+                if !walkCapBlock(an, f, finallyBlock as Block, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            0
+        }
+        case.Throw(thrown): {
+            if thrown != null {
+                if !walkCapExpr(an, f, thrown as Spanned<Expr>, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            0
+        }
+        case.UnsafeBlock(b): {
+            let full = copyNodes(nodes);
+            full.push(an.nodeAt(f, "unsafe", stmtSpan));
+            an.recordFinding(f, Capability.RawPointers, false, false, full, stmtSpan, 0);
+            if !walkCapBlock(an, f, b, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.ArenaBlock(arena, body): {
+            if !walkCapExpr(an, f, arena, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapBlock(an, f, body, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Slot(name, body): {
+            if !walkCapBlock(an, f, body, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Spread(value): {
+            if !walkCapExpr(an, f, value, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd = _sw1;
+    return true;
+}
+
+fn walkCapExpr(an: Analyzer, f: Int, expr: Spanned<Expr>, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    if !an.burn() {
+        return false;
+    }
+    return walkCapExprInner(an, f, expr, expr.node, params, env, nodes, stack);
+}
+
+fn walkCapSwitchBody(an: Analyzer, f: Int, body: SwitchExprBody, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    switch body {
+        case.Expr(e):
+        return walkCapExpr(an, f, e, params, env, nodes, stack);
+        case.Block(b):
+        return walkCapBlock(an, f, b, params, env, nodes, stack);
+    }
+}
+
+fn walkCapClosureBody(an: Analyzer, f: Int, body: FnBody, cnames: Array<String>, cenv: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    switch body {
+        case.Block(b):
+        return walkCapBlock(an, f, b, cnames, cenv, nodes, stack);
+        case.Expr(e):
+        return walkCapExpr(an, f, e, cnames, cenv, nodes, stack);
+    }
+}
+
+fn walkCapExprInner(an: Analyzer, f: Int, expr: Spanned<Expr>, node: Expr, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    let _sw1 = switch node {
+        case.RegexLit(pattern, flags, span): {
+            if !an.burn() {
+                return false;
+            }
+            0
+        }
+        case.Markup(m): {
+            if m.callee != null {
+                if !walkCapExpr(an, f, m.callee as Spanned<Expr>, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            let ai = 0;
+            while ai < m.attrs.length() {
+                let av: Spanned<Expr>? = m.attrs[ai].value;
+                if av != null {
+                    if !walkCapExpr(an, f, av as Spanned<Expr>, params, env, nodes, stack) {
+                        return false;
+                    }
+                }
+                ai = ai + 1;
+            }
+            let ci = 0;
+            while ci < m.children.length() {
+                let childExprCap = markupChildExprOfH(m.children[ci]);
+                if childExprCap != null && !walkCapExpr(an, f, childExprCap as Spanned<Expr>, params, env, nodes, stack) {
+                    return false;
+                }
+                ci = ci + 1;
+            }
+            0
+        }
+        case.Ident(n): {
+            if n == "Pointer" || n == "Address" {
+                let full = copyNodes(nodes);
+                full.push(an.nodeAt(f, n, expr.span));
+                an.recordFinding(f, Capability.RawPointers, false, false, full, expr.span, 0);
+            }
+            0
+        }
+        case.Member(base, field): {
+            let dotted = dottedName(base.node);
+            if dotted != null && ((dotted as String) == "Pointer" || (dotted as String) == "Address") {
+                let full2 = copyNodes(nodes);
+                full2.push(an.nodeAt(f, dotted as String, base.span));
+                an.recordFinding(f, Capability.RawPointers, false, false, full2, base.span, 0);
+            }
+            if !walkCapExpr(an, f, base, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Call(callee, typeArgs, args, trailing): {
+            if !walkCapExpr(an, f, callee, params, env, nodes, stack) {
+                return false;
+            }
+            let boxes = args;
+            let ai2 = 0;
+            while ai2 < args.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, args[ai2].value, params, env, nodes, stack) {
+                    return false;
+                }
+                ai2 = ai2 + 1;
+            }
+            if trailing != null {
+                if !walkCapBlock(an, f, trailing as Block, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            let dotted2 = dottedName(callee.node);
+            if dotted2 != null {
+                if !visitCall(an, f, dotted2 as String, expr.span, boxes, params, env, nodes, stack) {
+                    return false;
+                }
+            }
+            0
+        }
+        case.New(target, typeArgs, args): {
+            let ai3 = 0;
+            while ai3 < args.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, args[ai3].value, params, env, nodes, stack) {
+                    return false;
+                }
+                ai3 = ai3 + 1;
+            }
+            0
+        }
+        case.OptCall(base, field, args): {
+            if !walkCapExpr(an, f, base, params, env, nodes, stack) {
+                return false;
+            }
+            let ai4 = 0;
+            while ai4 < args.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, args[ai4].value, params, env, nodes, stack) {
+                    return false;
+                }
+                ai4 = ai4 + 1;
+            }
+            0
+        }
+        case.Interp(parts): {
+            let pi = 0;
+            while pi < parts.length() {
+                if !an.burn() {
+                    return false;
+                }
+                let pexprCap = interpPartExprOfH(parts[pi]);
+                if pexprCap != null && !walkCapExpr(an, f, pexprCap as Spanned<Expr>, params, env, nodes, stack) {
+                    return false;
+                }
+                pi = pi + 1;
+            }
+            0
+        }
+        case.Array(elems): {
+            let ei = 0;
+            while ei < elems.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, elems[ei].expr, params, env, nodes, stack) {
+                    return false;
+                }
+                ei = ei + 1;
+            }
+            0
+        }
+        case.Record(entries): {
+            let ei2 = 0;
+            while ei2 < entries.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, recordEntryValue(entries[ei2]), params, env, nodes, stack) {
+                    return false;
+                }
+                ei2 = ei2 + 1;
+            }
+            0
+        }
+        case.MapLiteral(entries): {
+            let ei3 = 0;
+            while ei3 < entries.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, mapEntryValue(entries[ei3]), params, env, nodes, stack) {
+                    return false;
+                }
+                ei3 = ei3 + 1;
+            }
+            0
+        }
+        case.Binary(op, lhs, rhs): {
+            if !walkCapExpr(an, f, lhs, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, rhs, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Unary(op, rhs): {
+            if unOpOfExpr(node) == UnOp.AddrOf {
+                let full3 = copyNodes(nodes);
+                full3.push(an.nodeAt(f, "addrof", expr.span));
+                an.recordFinding(f, Capability.RawPointers, false, false, full3, expr.span, 0);
+            }
+            if !walkCapExpr(an, f, rhs, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Postfix(op, inner): {
+            if !walkCapExpr(an, f, inner, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Ternary(cond, thenE, otherwise): {
+            if !walkCapExpr(an, f, cond, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, thenE, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, otherwise, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Coalesce(lhs, rhs): {
+            if !walkCapExpr(an, f, lhs, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, rhs, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.OptChain(base, field): {
+            if !walkCapExpr(an, f, base, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Range(lo, hi, inclusive): {
+            if !walkCapExpr(an, f, lo, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, hi, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Index(base, index): {
+            if !walkCapExpr(an, f, base, params, env, nodes, stack) {
+                return false;
+            }
+            if !walkCapExpr(an, f, index, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Cast(inner, ty): {
+            if !walkCapExpr(an, f, inner, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Is(base, target): {
+            if !walkCapExpr(an, f, base, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Macro(name, args, bracket): {
+            let mi = 0;
+            while mi < args.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, args[mi], params, env, nodes, stack) {
+                    return false;
+                }
+                mi = mi + 1;
+            }
+            let cap = macroSink(name);
+            if cap != null {
+                let full4 = copyNodes(nodes);
+                full4.push(an.nodeAt(f, name, expr.span));
+                an.recordFinding(f, cap as Capability, false, false, full4, expr.span, 0);
+            }
+            0
+        }
+        case.Closure(isDecay, isAsync, cparams, ret, throwsFlag, body): {
+            let cenv: Array<EnvEntry> = [];
+            let cnames: Array<String> = [];
+            let pi2 = 0;
+            while pi2 < cparams.length() {
+                cenv.push(new EnvEntry(cparams[pi2].name, taintAmbient()));
+                cnames.push(cparams[pi2].name);
+                pi2 = pi2 + 1;
+            }
+            if !walkCapClosureBody(an, f, body, cnames, cenv, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.UnsafeBlock(b): {
+            let full5 = copyNodes(nodes);
+            full5.push(an.nodeAt(f, "unsafe", expr.span));
+            an.recordFinding(f, Capability.RawPointers, false, false, full5, expr.span, 0);
+            if !walkCapBlock(an, f, b, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Await(inner): {
+            if !walkCapExpr(an, f, inner, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Propagate(inner): {
+            if !walkCapExpr(an, f, inner, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Tuple(elems): {
+            let ti2 = 0;
+            while ti2 < elems.length() {
+                if !an.burn() {
+                    return false;
+                }
+                if !walkCapExpr(an, f, elems[ti2], params, env, nodes, stack) {
+                    return false;
+                }
+                ti2 = ti2 + 1;
+            }
+            0
+        }
+        case.TupleGet(base, index): {
+            if !walkCapExpr(an, f, base, params, env, nodes, stack) {
+                return false;
+            }
+            0
+        }
+        case.Switch(scrutinee, cases, defaultBody): {
+            if !walkCapExpr(an, f, scrutinee, params, env, nodes, stack) {
+                return false;
+            }
+            let ci2 = 0;
+            while ci2 < cases.length() {
+                if !an.burn() {
+                    return false;
+                }
+                let c2 = cases[ci2];
+                let g2: Spanned<Expr>? = c2.guardExpr;
+                if g2 != null {
+                    if !walkCapExpr(an, f, g2 as Spanned<Expr>, params, env, nodes, stack) {
+                        return false;
+                    }
+                }
+                if !walkCapSwitchBody(an, f, c2.body, params, env, nodes, stack) {
+                    return false;
+                }
+                ci2 = ci2 + 1;
+            }
+            0
+        }
+        default: {
+            0
+        }
+    }
+    let _swEnd2 = _sw1;
+    return true;
+}
+
+fn visitCall(an: Analyzer, f: Int, dotted: String, callSpan: Span, args: Array<CallArg>, params: Array<String>, env: Array<EnvEntry>, nodes: Array<CallTraceNode>, stack: Array<StackEntry>): Bool {
+    if !an.burn() {
+        return false;
+    }
+    let callee = resolveCallee(an, f, dotted);
+    if callee.kind == 0 {
+        let decl = lookupRuntime(callee.sym);
+        if decl != null {
+            let rd = decl as RuntimeDecl;
+            let taints = argTaints(an, f, args, env, params);
+            if an.failed {
+                return false;
+            }
+            let si = 0;
+            while si < rd.sinks.length() {
+                if !classifySink(an, callee.file, rd.sinks[si], callSpan, args, taints, nodes, callee.sym) {
+                    return false;
+                }
+                si = si + 1;
+            }
+        }
+        return true;
+    }
+    if callee.kind == 1 {
+        if stackHas(stack, callee.file, callee.name) {
+            an.noteAttempt(callee.file, callee.name);
+            return true;
+        }
+        let info = an.fnInfo(callee.file, callee.name);
+        let fnId = -1;
+        if info != null {
+            fnId = (info as FnInfo).id;
+        }
+        let taints2 = argTaints(an, f, args, env, params);
+        if an.failed {
+            return false;
+        }
+        an.noteAttempt(callee.file, callee.name);
+        an.trace.push(new TraceFrame(f, callee.name, callSpan));
+        stack.push(new StackEntry(callee.file, callee.name));
+        let r = enterFnMemoized(an, callee.file, callee.name, fnId, taints2, nodes, stack);
+        popLastStack(stack);
+        popLastTrace(an);
+        return r;
+    }
+    if callee.kind == 2 {
+        return true;
+    }
+    let sink = sinkFor(dotted);
+    if sink != null {
+        let taints3 = argTaints(an, f, args, env, params);
+        if an.failed {
+            return false;
+        }
+        return classifySink(an, f, sink as Sink, callSpan, args, taints3, nodes, dotted);
+    }
+    let hit = resolveLocal(an, f, dotted);
+    if hit == null {
+        return true;
+    }
+    let hitInfo = hit as FnHit;
+    if stackHas(stack, hitInfo.file, hitInfo.info.name) {
+        an.noteAttempt(hitInfo.file, hitInfo.info.name);
+        return true;
+    }
+    let taints4 = argTaints(an, f, args, env, params);
+    if an.failed {
+        return false;
+    }
+    an.noteAttempt(hitInfo.file, hitInfo.info.name);
+    an.trace.push(new TraceFrame(f, hitInfo.info.name, callSpan));
+    stack.push(new StackEntry(hitInfo.file, hitInfo.info.name));
+    let r2 = enterFnMemoized(an, hitInfo.file, hitInfo.info.name, hitInfo.info.id, taints4, nodes, stack);
+    popLastStack(stack);
+    popLastTrace(an);
+    return r2;
+}
+
+fn popLastStack(stack: Array<StackEntry>): Void {
+    if stack.length() > 0 {
+        stack.pop();
+    }
+}
+
+fn popLastTrace(an: Analyzer): Void {
+    if an.trace.length() > 0 {
+        an.trace.pop();
+    }
+}
+
+fn registerFn(an: Analyzer, f: Int, func: FnDecl, full: String, span: Span): Bool {
+    let entry = func.access == Visibility.Internal || func.access == Visibility.Export;
+    if func.isUnsafe {
+        let node = an.nodeAt(f, full, span);
+        an.recordFinding(f, Capability.RawPointers, false, false, [node], span, 0);
+    }
+    if !checkParams(an, f, full, func.params) {
+        return false;
+    }
+    an.order.push(new StackEntry(f, full));
+    let id = an.nextFnId;
+    an.nextFnId = an.nextFnId + 1;
+    let byName = an.fns.get(f);
+    if byName == null {
+        let fresh = new Map<String, FnInfo>();
+        fresh.set(full, new FnInfo(id, full, paramNamesOf(func.params), entry, span, func.body));
+        an.fns.set(f, fresh);
+    } else {
+        (byName as Map<String, FnInfo>).set(full, new FnInfo(id, full, paramNamesOf(func.params), entry, span, func.body));
+    }
+    return true;
+}
+
+fn paramNamesOf(params: Array<Param>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < params.length() {
+        out.push(params[i].name);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn collectMethods(an: Analyzer, f: Int, owner: String, members: Array<Spanned<ClassMember>>): Bool {
+    let i = 0;
+    while i < members.length() {
+        if !an.burn() {
+            return false;
+        }
+        let m = members[i];
+        switch m.node {
+            case.Method(func):
+            if !registerFn(an, f, func, owner + "." + func.name, m.span) {
+                return false;
+            }
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checkParams(an: Analyzer, f: Int, owner: String, params: Array<Param>): Bool {
+    let i = 0;
+    while i < params.length() {
+        if !an.burn() {
+            return false;
+        }
+        let tyMaybe: Type? = params[i].ty;
+        if tyMaybe != null && isRawMemoryType(tyMaybe as Type) {
+            let node = an.nodeAt(f, owner, params[i].span);
+            an.recordFinding(f, Capability.RawPointers, false, false, [node], params[i].span, 0);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn collectFns(an: Analyzer, f: Int, module: Module): Bool {
+    let i = 0;
+    while i < module.decls.length() {
+        if !an.burn() {
+            return false;
+        }
+        let decl = module.decls[i];
+        if !collectDecl(an, f, decl) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn collectDecl(an: Analyzer, f: Int, decl: Spanned<Decl>): Bool {
+    return collectDeclInner(an, f, decl, decl.node);
+}
+
+fn collectDeclInner(an: Analyzer, f: Int, decl: Spanned<Decl>, node: Decl): Bool {
+    switch node {
+        case.Fn(func):
+        return registerFn(an, f, func, func.name, decl.span);
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        return collectMethods(an, f, name, members);
+        case.Extension(access, target, members, docs):
+        let owner = "";
+        if target.path.length() > 0 {
+            owner = target.path[target.path.length() - 1];
+        }
+        return collectMethods(an, f, owner, members);
+        case.Import(d):
+        switch d.source {
+            case.Native(lib):
+            let node = an.nodeAt(f, "native:" + lib, decl.span);
+            an.recordFinding(f, Capability.Cffi(lib), false, false, [node], decl.span, 0);
+            return true;
+            default: return true;
+        }
+        pass;
+        case.ExportFrom(d2):
+        switch d2.source {
+            case.Native(lib2):
+            let node2 = an.nodeAt(f, "native:" + lib2, decl.span);
+            an.recordFinding(f, Capability.Cffi(lib2), false, false, [node2], decl.span, 0);
+            return true;
+            default: return true;
+        }
+        pass;
+        case.Const(access, name, ty, value, docs):
+        let env: Array<EnvEntry> = [];
+        let stack: Array<StackEntry> = [new StackEntry(f, "")];
+        let nodes: Array<CallTraceNode> = [];
+        let params: Array<String> = [];
+        return walkCapExpr(an, f, value, params, env, nodes, stack);
+        default: return true;
+    }
+}
+
+fn markExternal(aliases: Map<String, ImportTarget>, clause: ImportClause): Void {
+    switch clause {
+        case.Named(specs):
+        let i = 0;
+        while i < specs.length() {
+            let local = importLocalName(specs[i]);
+            if !aliases.has(local) {
+                aliases.set(local, new ImportTarget(3, "", 0, ""));
+            }
+            i = i + 1;
+        }
+        pass;
+        case.DefaultAndNamed(defName, specs2):
+        let j = 0;
+        while j < specs2.length() {
+            let local2 = importLocalName(specs2[j]);
+            if !aliases.has(local2) {
+                aliases.set(local2, new ImportTarget(3, "", 0, ""));
+            }
+            j = j + 1;
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn isStdSpec(source: String): Bool {
+    return source == "@std" || startsWithStr(source, "@std/") || source == "std" || startsWithStr(source, "std/");
+}
+
+fn stdRest(source: String): String {
+    let a = stripPrefixStr(source, "@std/");
+    if a != null {
+        return a as String;
+    }
+    let b = stripPrefixStr(source, "std/");
+    if b != null {
+        return b as String;
+    }
+    return "";
+}
+
+fn normalizePath(p: String): String {
+    let absolute = startsWithStr(p, "/");
+    let segs = splitChar(p, "/");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if seg == "" || seg == "." {} else if seg == ".." {
+            if out.length() > 0 {
+                popLastStr(out);
+            }
+        } else {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = joinParts(out, "/");
+    if absolute {
+        return "/" + joined;
+    }
+    if joined.length() == 0 {
+        return ".";
+    }
+    return joined;
+}
+
+fn popLastStr(xs: Array<String>): Void {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() - 1 {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < out.length() {
+        xs[j] = out[j];
+        j = j + 1;
+    }
+}
+
+fn dirOf(p: String): String {
+    let ix = lastIndexOfChar(p, "/");
+    if ix < 0 {
+        return ".";
+    }
+    if ix == 0 {
+        return "/";
+    }
+    return p.slice(0, ix);
+}
+
+fn resolveImportTarget(fromPath: String, source: String): String? {
+    if containsSub(source, ":") {
+        return null;
+    }
+    if isStdSpec(source) {
+        let rest = stdRest(source);
+        if rest.length() == 0 {
+            return null;
+        }
+        return "@std/" + rest;
+    }
+    if startsWithStr(source, ".") {
+        let joined = normalizePath(dirOf(fromPath) + "/" + source);
+        let last = lastSegment(joined);
+        if containsSub(last, ".") {
+            return joined;
+        }
+        return joined + ".rnx";
+    }
+    return null;
+}
+
+fn buildAliasesFor(path: String, module: Module, index: Map<String, Int>): FileCtx {
+    let aliases = new Map<String, ImportTarget>();
+    let namespaces = new Map<String, Int>();
+    let stars: Array<Int> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        switch decl.node {
+            case.Import(d):
+            switch d.source {
+                case.Native(lib):
+                let locals = nativeImportLocals(d.clause);
+                let ni = 0;
+                while ni < locals.length() {
+                    if !aliases.has(locals[ni]) {
+                        aliases.set(locals[ni], new ImportTarget(2, "", 0, ""));
+                    }
+                    ni = ni + 1;
+                }
+                pass;
+                case.Runtime(mod):
+                let rlocals = runtimeImportLocals(d.clause);
+                let ri = 0;
+                while ri < rlocals.length() {
+                    let local = rlocals[ri];
+                    let symHit = local;
+                    switch d.clause {
+                        case.Named(specs):
+                        let si2 = 0;
+                        while si2 < specs.length() {
+                            if importLocalName(specs[si2]) == local {
+                                symHit = specs[si2].name;
+                                break;
+                            }
+                            si2 = si2 + 1;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    if !aliases.has(local) {
+                        aliases.set(local, new ImportTarget(0, symHit, 0, ""));
+                    }
+                    ri = ri + 1;
+                }
+                pass;
+                case.Json(jp):
+                pass;
+                case.Toml(tp):
+                pass;
+                case.Rust(rp):
+                pass;
+                case.Module(source):
+                let targetPath = resolveImportTarget(path, source);
+                let tIndex: Int? = null;
+                if targetPath != null {
+                    tIndex = index.get(targetPath as String);
+                }
+                if tIndex == null {
+                    markExternal(aliases, d.clause);
+                } else {
+                    let t = tIndex as Int;
+                    switch d.clause {
+                        case.Named(specs):
+                        let si3 = 0;
+                        while si3 < specs.length() {
+                            let local3 = importLocalName(specs[si3]);
+                            if !aliases.has(local3) {
+                                aliases.set(local3, new ImportTarget(1, "", t, specs[si3].name));
+                            }
+                            si3 = si3 + 1;
+                        }
+                        pass;
+                        case.DefaultAndNamed(defName, specs4):
+                        let si4 = 0;
+                        while si4 < specs4.length() {
+                            let local4 = importLocalName(specs4[si4]);
+                            if !aliases.has(local4) {
+                                aliases.set(local4, new ImportTarget(1, "", t, specs4[si4].name));
+                            }
+                            si4 = si4 + 1;
+                        }
+                        pass;
+                        default: pass;
+                    }
+                    switch d.clause {
+                        case.Default(defName2):
+                        if !namespaces.has(defName2) {
+                            namespaces.set(defName2, t);
+                        }
+                        pass;
+                        case.Namespace(ns):
+                        if !namespaces.has(ns) {
+                            namespaces.set(ns, t);
+                        }
+                        pass;
+                        case.DefaultAndNamed(defName3, specs5):
+                        if !namespaces.has(defName3) {
+                            namespaces.set(defName3, t);
+                        }
+                        pass;
+                        case.Star:
+                        let seenStar = false;
+                        let si5 = 0;
+                        while si5 < stars.length() {
+                            if stars[si5] == t {
+                                seenStar = true;
+                            }
+                            si5 = si5 + 1;
+                        }
+                        if !seenStar {
+                            stars.push(t);
+                        }
+                        pass;
+                        default: pass;
+                    }
+                }
+                pass;
+            }
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    let display = replaceChar(path, "\\", "/");
+    return new FileCtx(display, "", [], aliases, namespaces, stars);
+}
+
+fn replaceChar(s: String, fromCh: String, toCh: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.slice(i, i + 1);
+        if c == fromCh {
+            out = out + toCh;
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn makeCtx(input: GraphInput, index: Map<String, Int>): FileCtx {
+    let built = buildAliasesFor(input.path, input.module, index);
+    return new FileCtx(built.display, input.source, lineStartsOf(input.source), built.aliases, built.namespaces, built.stars);
+}
+
+fn walkCloneFor(an: Analyzer, fuelCap: Int, seenBase: Array<TraceKey>): Analyzer {
+    let clone = new Analyzer(an.files, an.fns, an.tailNames, an.tailAmbig, seenBase, true, fuelCap, fuelCap, an.memo);
+    return clone;
+}
+
+fn analyzeCapabilities(module: Module, source: String, file: String): Result<CapabilityAnalysisReport, SecurityDiagnostic> {
+    return analyzeCapabilitiesWithFuel(module, source, file, defaultFuel());
+}
+
+fn analyzeCapabilitiesWithFuel(module: Module, source: String, file: String, fuel: Int): Result<CapabilityAnalysisReport, SecurityDiagnostic> {
+    let input = new GraphInput(file, module, source);
+    return analyzeFileGraph([input], fuel);
+}
+
+fn analyzeFileGraph(files: Array<GraphInput>, fuel: Int): Result<CapabilityAnalysisReport, SecurityDiagnostic> {
+    let nfiles = files.length();
+    let totalFuel = fuel * (nfiles > 1? nfiles: 1);
+    let index = new Map<String, Int>();
+    let ii = 0;
+    while ii < nfiles {
+        index.set(files[ii].path, ii);
+        ii = ii + 1;
+    }
+    let ctxs: Array<FileCtx> = [];
+    let ci = 0;
+    while ci < nfiles {
+        ctxs.push(makeCtx(files[ci], index));
+        ci = ci + 1;
+    }
+    let an = new Analyzer(ctxs, new Map<Int, Map<String, FnInfo>>(), new Map<Int, Map<String, String>>(), new Map<Int, Set<String>>(), [], false, totalFuel, totalFuel, new Map<String, MemoSummary>());
+    let cfi = 0;
+    while cfi < nfiles {
+        if !collectFns(an, cfi, files[cfi].module) {
+            let d0 = an.errDiag as SecurityDiagnostic;
+            return Result.Err(d0);
+        }
+        cfi = cfi + 1;
+    }
+    an.buildTailIndex();
+    let remainingFuel = an.fuel;
+    let seenBase: Array<TraceKey> = [];
+    let sbi = 0;
+    while sbi < an.seenTrace.length() {
+        seenBase.push(an.seenTrace[sbi]);
+        sbi = sbi + 1;
+    }
+    let prefixBurns = 0;
+    let oi = 0;
+    while oi < an.order.length() {
+        let entryInfo = an.fnInfo(an.order[oi].file, an.order[oi].name);
+        if entryInfo != null && (entryInfo as FnInfo).isEntry {
+            runEntryTask(an, remainingFuel, seenBase, an.order[oi].file, an.order[oi].name, entryInfo as FnInfo);
+            prefixBurns = prefixBurns + an.lastBurns;
+            if prefixBurns > remainingFuel {
+                return Result.Err(secDiagS501(totalFuel));
+            }
+            if an.taskErrKind == "error" {
+                let dd = an.errDiag as SecurityDiagnostic;
+                return Result.Err(dd);
+            }
+        }
+        oi = oi + 1;
+    }
+    let ti = 0;
+    while ti < nfiles {
+        let hasStmt = false;
+        let di = 0;
+        while di < files[ti].module.decls.length() {
+            switch files[ti].module.decls[di].node {
+                case.Stmt(s):
+                hasStmt = true;
+                pass;
+                default: pass;
+            }
+            di = di + 1;
+        }
+        if hasStmt {
+            runTopTask(an, remainingFuel, seenBase, ti, files[ti].module);
+            prefixBurns = prefixBurns + an.lastBurns;
+            if prefixBurns > remainingFuel {
+                return Result.Err(secDiagS501(totalFuel));
+            }
+            if an.taskErrKind == "error" {
+                let dd2 = an.errDiag as SecurityDiagnostic;
+                return Result.Err(dd2);
+            }
+        }
+        ti = ti + 1;
+    }
+    let sorted = dedupCaps(an.caps);
+    sortCaps(sorted);
+    let tier = tierOfCaps(sorted);
+    return Result.Ok(new CapabilityAnalysisReport(tier, sorted, an.traces));
+}
+
+fn dedupCaps(caps: Array<Capability>): Array<Capability> {
+    let out: Array<Capability> = [];
+    let i = 0;
+    while i < caps.length() {
+        if !capsContain(out, caps[i]) {
+            out.push(caps[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn anTaskBurns(an: Analyzer): Int {
+    return an.lastBurns;
+}
+
+fn runEntryTask(an: Analyzer, remainingFuel: Int, seenBase: Array<TraceKey>, f: Int, name: String, info: FnInfo): Void {
+    let taskAn = walkCloneFor(an, remainingFuel, seenBase);
+    let origin = taskAn.originNode(f, name, info.declSpan);
+    let taints: Array<Taint> = [];
+    let pi = 0;
+    while pi < info.params.length() {
+        taints.push(taintParam());
+        pi = pi + 1;
+    }
+    let stack: Array<StackEntry> = [new StackEntry(f, name)];
+    let nodes: Array<CallTraceNode> = [origin];
+    let ok = enterFn(taskAn, f, name, taints, nodes, stack);
+    finishTask(an, taskAn, remainingFuel, ok);
+}
+
+fn runTopTask(an: Analyzer, remainingFuel: Int, seenBase: Array<TraceKey>, f: Int, module: Module): Void {
+    let taskAn = walkCloneFor(an, remainingFuel, seenBase);
+    let stack: Array<StackEntry> = [new StackEntry(f, "<top-level>")];
+    let env: Array<EnvEntry> = [];
+    let params: Array<String> = [];
+    let ok = true;
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        switch decl.node {
+            case.Stmt(s):
+            let origin = taskAn.originNode(f, "<top-level>", decl.span);
+            let nodes: Array<CallTraceNode> = [origin];
+            if !walkCapStmt(taskAn, f, s, params, env, nodes, stack) {
+                ok = false;
+            }
+            pass;
+            default: pass;
+        }
+        if !ok {
+            break;
+        }
+        di = di + 1;
+    }
+    finishTask(an, taskAn, remainingFuel, ok);
+}
+
+fn finishTask(an: Analyzer, taskAn: Analyzer, remainingFuel: Int, ok: Bool): Void {
+    let isS501 = !ok && taskAn.errDiag != null && (taskAn.errDiag as SecurityDiagnostic).kind == "S501";
+    let burns0 = remainingFuel - taskAn.fuel;
+    let burns = isS501? remainingFuel + 1: burns0;
+    an.lastBurns = burns < 0? 0: burns;
+    an.taskErrKind = "";
+    if !ok && !isS501 {
+        an.taskErrKind = "error";
+        an.errDiag = taskAn.errDiag;
+    }
+    mergeTaskTraces(an, taskAn);
+}
+
+fn mergeTaskTraces(an: Analyzer, taskAn: Analyzer): Void {
+    let i = 0;
+    while i < taskAn.traceKeys.length() {
+        let key = taskAn.traceKeys[i];
+        if !traceKeyIn(an.seenTrace, key) {
+            an.seenTrace.push(key);
+            an.caps.push(taskAn.traces[i].capability);
+            an.traces.push(taskAn.traces[i]);
+        }
+        i = i + 1;
+    }
+}
+
+fn parseCapability(s: String): Result<Capability, Diagnostic> {
+    let r = capabilityFromStr(s);
+    switch r {
+        case.Ok(c): return Result.Ok(c);
+        case.Err(e):
+        if startsWithStr(e, "unknown capability") {
+            return Result.Err(new Diagnostic(Code.E108, "unrecognized capability `" + s + "` in manifest"));
+        }
+        return Result.Err(new Diagnostic(Code.S102, "malformed capability `" + s + "` in manifest: " + e));
+    }
+}

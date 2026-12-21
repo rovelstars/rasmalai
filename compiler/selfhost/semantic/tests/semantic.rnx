@@ -1,0 +1,212 @@
+//! Ported semantic-check cases from
+//! `compiler/frontend/src/semantic/mod.rs` tests and the
+//! arity/implicit-member suites: pure diagnostic-list asserts
+//! over `check()` on parsed (plus desugared where the Rust
+//! test used the full checker) modules.
+import {
+    parseModule,
+    parseModuleAll
+} from "../../parser/lib";
+import { desugarModule } from "../../desugar/desugar";
+import {
+    stripTarget,
+    currentTargetFacts
+} from "../../desugar/target";
+import { check } from "../lib";
+import { Module } from "../../lexer/lib";
+import {
+    BinOp,
+    AssignOp,
+    UnOp,
+    binOpName,
+    Spanned,
+    Expr
+} from "../../lexer/lib";
+import {
+    binOpOfExpr,
+    assignOpOfStmt
+} from "../helpers";
+import { Code } from "../../diagnostics/lib";
+
+fn dummyModuleOf(): Module {
+    let r2 = parseModule("fn Dummy(): Int \{\n    return 0;\n}\n");
+    return r2.unwrap();
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn parseAllOk(src: String): Module {
+    let r = parseModuleAll(src);
+    if r.isErr() {
+        assert(false, "parseAll failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn desugared(src: String): Module {
+    let m = parseAllOk(src);
+    let ds = stripTarget(m, currentTargetFacts());
+    let dd = desugarModule(m);
+    let _x = ds.length() + dd.length();
+    return m;
+}
+
+fn hasCode(diags: Array<DiagnosticBox>, codeStr: String): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code.asStr() == codeStr {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class DiagnosticBox {
+    let codeStr: String;
+
+    init(codeStr: String) {
+        this.codeStr = codeStr;
+    }
+}
+
+fn countCode(module: Module, codeStr: String): Int {
+    let diags = check(module);
+    let n = 0;
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code.asStr() == codeStr {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn asyncWrappedReturnAcceptsInner(): Void {
+    let m = parseOk("async fn Twice(x: Int): Promise<Int> \{ return x * 2; }");
+    assert(countCode(m, "E304") == 0, "async Promise return");
+}
+
+test fn asyncBareReturnAcceptsInner(): Void {
+    let m = parseOk("async fn Twice(x: Int): Int \{ return x * 2; }");
+    assert(countCode(m, "E304") == 0, "async bare return");
+}
+
+test fn plainWrappedReturnRejectsInner(): Void {
+    let m = parseOk("fn Twice(x: Int): Promise<Int> \{ return x * 2; }");
+    assert(countCode(m, "E304") == 1, "plain fn Promise<Int> return mismatch");
+}
+
+test fn undefinedVariableIsE303(): Void {
+    let m = parseOk("fn Main(): Int \{\n    return missing;\n}\n");
+    let diags = check(m);
+    assert(diags.length() == 1, "one diag");
+    if diags.length() > 0 {
+        assert(diags[0].code.asStr() == "E303", "E303");
+        assert(diags[0].message == "undefined variable `missing`", "message");
+    }
+}
+
+test fn comparisonReturnsBool(): Void {
+    let m = parseOk("fn A(x: Int): Bool \{\n    return x >= 97 && x <= 122;\n}\nfn B(x: Int): Bool \{\n    return x == 1;\n}\n");
+    assert(countCode(m, "E304") == 0, "comparisons are Bool");
+}
+
+test fn assignMismatchIsE205(): Void {
+    let m = desugared("fn F(x: Int): Int \{\n    let y: String = x;\n    return 0;\n}\n");
+    assert(countCode(m, "E205") == 1, "one E205");
+}
+
+test fn enumEqualityWorks(): Void {
+    assert(BinOp.And == BinOp.And, "and eq");
+    assert(BinOp.Add != BinOp.And, "add ne and");
+    assert(AssignOp.Eq == AssignOp.Eq, "assign eq");
+    assert(UnOp.Neg == UnOp.Neg, "neg eq");
+}
+
+fn firstReturnExprOf(module: Module): Spanned<Expr>? {
+    let decl = module.decls[0];
+    let found: Spanned<Expr>? = null;
+    switch decl.node {
+        case.Fn(f):
+        switch f.body {
+            case.Block(b):
+            let stmt = b.stmts[0];
+            switch stmt.node {
+                case.Return(retExpr):
+                found = retExpr;
+                pass;
+                default: pass;
+            }
+            pass;
+            case.Expr(e):
+            pass;
+        }
+        pass;
+        default: pass;
+    }
+    return found;
+}
+
+test fn binOpExtraction(): Void {
+    let m = parseOk("fn A(x: Int): Bool \{\n    return x >= 97;\n}\n");
+    let re = firstReturnExprOf(m);
+    assert(re != null, "return expr");
+    if re == null {
+        return;
+    }
+    let op = binOpOfExpr((re as Spanned<Expr>).node);
+    assert(op != null, "op extracted");
+    if op != null {
+        assert(binOpName(op as BinOp) == "GtEq", "op is GtEq");
+        assert((op as BinOp) == BinOp.GtEq, "op equals GtEq");
+    }
+}
+
+test fn assignOpExtraction(): Void {
+    let m = parseOk("fn G(): Int \{\n    let x = 1;\n    x = 2;\n    return x;\n}\n");
+    let decl = m.decls[0];
+    let foundOp: AssignOp? = null;
+    switch decl.node {
+        case.Fn(f):
+        switch f.body {
+            case.Block(b):
+            let stmt = b.stmts[1];
+            foundOp = assignOpOfStmt(stmt.node);
+            pass;
+            case.Expr(e):
+            pass;
+        }
+        pass;
+        default: pass;
+    }
+    assert(foundOp != null, "op found");
+    if foundOp != null {
+        assert((foundOp as AssignOp) == AssignOp.Eq, "op is Eq");
+    }
+}
+
+test fn binOpAfterDesugar(): Void {
+    let m = desugared("fn A(x: Int): Bool \{\n    return x >= 97;\n}\n");
+    let re = firstReturnExprOf(m);
+    assert(re != null, "found return");
+    if re == null {
+        return;
+    }
+    let op = binOpOfExpr((re as Spanned<Expr>).node);
+    assert(op != null, "op extracted after desugar");
+    if op != null {
+        assert(binOpName(op as BinOp) == "GtEq", "still GtEq after desugar");
+    }
+    let diags = check(m);
+    assert(diags.length() == 0, "check clean after desugar");
+}

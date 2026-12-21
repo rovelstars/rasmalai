@@ -1,0 +1,131 @@
+//! Ported unsafe-taint cases from
+//! `compiler/frontend/src/unsafe_taint.rs` tests (cache tests
+//! assert cached == plain results; the port's cached entry
+//! point recomputes, so only the plain-result cases are
+//! listed).
+import { parseModule } from "../../parser/lib";
+import {
+    checkTaintModule,
+    checkTaintModuleCached,
+    boundaryMap,
+    TaintCache
+} from "../lib";
+import { Module } from "../../lexer/lib";
+
+fn dummyModuleOf(): Module {
+    let r2 = parseModule("fn Dummy(): Int \{\n    return 0;\n}\n");
+    return r2.unwrap();
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn codesOf(src: String): Array<String> {
+    let diags = checkTaintModule(parseOk(src));
+    let out: Array<String> = [];
+    let i = 0;
+    while i < diags.length() {
+        out.push(diags[i].code.asStr() + ":" + diags[i].message);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hasCode(codes: Array<String>, prefix: String): Bool {
+    let i = 0;
+    while i < codes.length() {
+        if codes[i].slice(0, prefix.length()) == prefix {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn ffiOutsideUnsafeIsE201(): Void {
+    let codes = codesOf("import \{ fn compressBound(sourceLen: Int): Int } from native \"z\"\nfn Main(): Int \{\n    return compressBound(100);\n}\n");
+    assert(hasCode(codes, "E201"), "E201 present");
+}
+
+test fn containedWrapperPasses(): Void {
+    let src = "import \{ fn compressBound(sourceLen: Int): Int } from native \"z\"\nfn bound(n: Int): Int \{\n    unsafe \{\n        return compressBound(n);\n    }\n}\nfn Main(): Int \{\n    return bound(100);\n}\n";
+    let codes = codesOf(src);
+    assert(codes.length() == 0, "contained wrapper clean");
+    let bounds = boundaryMap(parseOk(src));
+    assert(bounds.length() == 2, "two boundaries");
+    let foundBound = false;
+    let foundMain = false;
+    let i = 0;
+    while i < bounds.length() {
+        if bounds[i].name == "bound" && bounds[i].contained {
+            foundBound = true;
+        }
+        if bounds[i].name == "Main" && bounds[i].directSeeds == 0 {
+            foundMain = true;
+        }
+        i = i + 1;
+    }
+    assert(foundBound, "bound contained");
+    assert(foundMain, "Main zero seeds");
+}
+
+test fn emptyUnsafeBlockLints(): Void {
+    let codes = codesOf("fn Main(): Int \{\n    unsafe \{\n        return 1;\n    }\n}\n");
+    assert(hasCode(codes, "W202"), "W202 present");
+}
+
+test fn looseMemberResolvesUniqueTail(): Void {
+    let unique = "import \{ fn f(): Int } from native \"z\"\nclass Holder \{\n    fn go(): Int \{ return f(); }\n}\nfn Main(): Int \{ return a.b.go(); }";
+    let bounds = boundaryMap(parseOk(unique));
+    let hasHolder = false;
+    let hasMain = false;
+    let i = 0;
+    while i < bounds.length() {
+        if bounds[i].name == "Holder.go" {
+            hasHolder = true;
+        }
+        if bounds[i].name == "Main" {
+            hasMain = true;
+        }
+        i = i + 1;
+    }
+    assert(hasHolder, "Holder.go boundary");
+    assert(hasMain, "unique tail taints Main");
+    let ambiguous = "import \{ fn f(): Int } from native \"z\"\nclass Holder \{\n    fn go(): Int \{ return f(); }\n}\nclass Other \{\n    fn go(): Int \{ return 1; }\n}\nfn Main(): Int \{ return a.b.go(); }";
+    let bounds2 = boundaryMap(parseOk(ambiguous));
+    let hasMain2 = false;
+    let j = 0;
+    while j < bounds2.length() {
+        if bounds2[j].name == "Main" {
+            hasMain2 = true;
+        }
+        j = j + 1;
+    }
+    assert(!hasMain2, "ambiguous tail does not resolve");
+}
+
+test fn plainMatchesCached(): Void {
+    let src = "import \{ fn f(): Int } from native \"z\"\nfn A(): Int \{ return f(); }\nfn Main(): Int \{\n    unsafe \{\n        return 1;\n    }\n}";
+    let plain = codesOf(src);
+    let cached: Array<String> = [];
+    let diags = checkTaintModuleCached(parseOk(src), new TaintCache(), null);
+    let i = 0;
+    while i < diags.length() {
+        cached.push(diags[i].code.asStr() + ":" + diags[i].message);
+        i = i + 1;
+    }
+    assert(cached.length() == plain.length(), "cached matches plain count");
+    let k = 0;
+    while k < plain.length() && k < cached.length() {
+        assert(cached[k] == plain[k], "cached matches plain entry");
+        k = k + 1;
+    }
+    assert(hasCode(plain, "E201"), "plain has E201");
+    assert(hasCode(plain, "W202"), "plain has W202");
+}

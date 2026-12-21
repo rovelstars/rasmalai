@@ -1,0 +1,98 @@
+//! Ported linter cases from `compiler/frontend/src/lint.rs`
+//! behavior: L001 unused variable, L002 unused parameter,
+//! L003 unreachable, L004 missing pub docs, L005 empty block.
+import { parseModule } from "../../parser/lib";
+import {
+    lintSource,
+    lintParsedModule,
+    LintSeverity
+} from "../lib";
+import { Module } from "../../lexer/lib";
+
+fn dummyModuleOf(): Module {
+    let r2 = parseModule("fn Dummy(): Int \{\n    return 0;\n}\n");
+    return r2.unwrap();
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModuleOf();
+    }
+    return r.unwrap();
+}
+
+fn lintCodes(src: String): Array<String> {
+    let diags = lintSource(src);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < diags.length() {
+        out.push(diags[i].code);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hasLintCode(src: String, code: String): Bool {
+    let codes = lintCodes(src);
+    let i = 0;
+    while i < codes.length() {
+        if codes[i] == code {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn unusedVariableL001(): Void {
+    assert(hasLintCode("fn Main(): Int \{\n    let unused = 1;\n    return 0;\n}\n", "L001"), "L001 present");
+    assert(!hasLintCode("fn Main(): Int \{\n    let used = 1;\n    return used;\n}\n", "L001"), "used let clean");
+    assert(!hasLintCode("fn Main(): Int \{\n    let _unused = 1;\n    return 0;\n}\n", "L001"), "underscore clean");
+}
+
+test fn unusedParameterL002(): Void {
+    assert(hasLintCode("fn F(unusedParam: Int): Int \{\n    return 0;\n}\nfn Main(): Int \{\n    return F(1);\n}\n", "L002"), "L002 present");
+    assert(!hasLintCode("fn F(usedParam: Int): Int \{\n    return usedParam;\n}\nfn Main(): Int \{\n    return F(1);\n}\n", "L002"), "used param clean");
+}
+
+test fn unreachableL003(): Void {
+    assert(hasLintCode("fn Main(): Int \{\n    return 1;\n    return 2;\n}\n", "L003"), "L003 present");
+    assert(!hasLintCode("fn Main(): Int \{\n    return 1;\n}\n", "L003"), "reachable clean");
+}
+
+test fn missingDocsL004(): Void {
+    assert(hasLintCode("export fn F(): Int \{\n    return 1;\n}\n", "L004"), "L004 present");
+    assert(!hasLintCode("/** docs */\nexport fn F(): Int \{\n    return 1;\n}\n", "L004"), "documented clean");
+    assert(!hasLintCode("fn F(): Int \{\n    return 1;\n}\n", "L004"), "internal clean");
+}
+
+test fn emptyBlockL005(): Void {
+    assert(hasLintCode("fn Main(): Int \{\n    if true \{ } else \{ return 1; }\n    return 0;\n}\n", "L005"), "L005 present");
+    assert(!hasLintCode("fn Main(): Int \{\n    if true \{ return 1; } else \{ return 2; }\n}\n", "L005"), "nonempty clean");
+}
+
+test fn lintParsedMatchesSource(): Void {
+    let src = "fn Main(): Int \{\n    let unused = 1;\n    return 0;\n}\n";
+    let fromSource = lintSource(src);
+    let fromParsed = lintParsedModule(parseOk(src), null);
+    assert(fromSource.length() == fromParsed.length(), "same count");
+    if fromSource.length() > 0 && fromParsed.length() > 0 {
+        assert(fromSource[0].code == fromParsed[0].code, "same code");
+        assert(fromSource[0].message == fromParsed[0].message, "same message");
+        assert(fromSource[0].span.start == fromParsed[0].span.start, "same span");
+    }
+}
+
+test fn lintParseErrorShape(): Void {
+    let diags = lintSource("fn Main(: Int \{\n");
+    assert(diags.length() == 1, "one parse lint");
+    if diags.length() > 0 {
+        assert(diags[0].severity == LintSeverityShape(), "error severity");
+    }
+}
+
+fn LintSeverityShape(): LintSeverity {
+    return LintSeverity.Error;
+}
