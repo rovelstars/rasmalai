@@ -1,0 +1,11 @@
+//! Completion item computation for the language server, ported from
+//! `compiler/frontend/src/lsp_completion.rs`. Built on the sibling
+//! selfhost `lexer` (AST types), `lsp-nav` (position and ident render
+//! helpers), and `diagnostics` (JSON escaping) through relative imports.
+//! `CompletionItem`, `getCompletions`, and `completionsJson` live in
+//! `core.rnx`. This tree is compiler-internal code.
+export {
+    CompletionItem,
+    getCompletions,
+    completionsJson
+} from "./core";

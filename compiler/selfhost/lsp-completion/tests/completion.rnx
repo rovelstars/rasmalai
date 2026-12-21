@@ -1,0 +1,117 @@
+//! Ported completion tests. `compiler/frontend/src/lsp_completion.rs` carries
+//! five `#[cfg(test)]` cases, all ported here. The Rust helper derives the
+//! line text with `src.split('\n').nth(line)` and the cursor column as the
+//! character count of that line; this port derives the same values with a
+//! forward line walk and `length()` (the case sources are ASCII, so character
+//! and codepoint counts coincide). Each Rust assertion maps to the same fact:
+//! post-cursor locals stay out of the candidate list, member items come from
+//! every type with the receiver's name, bare dedup keeps the first item, and
+//! a receiver declared after the cursor yields no members.
+import { parseModule } from "../../parser/lib";
+import {
+    CompletionItem,
+    getCompletions
+} from "../lib";
+import { Module } from "../../lexer/lib";
+import { Diagnostic } from "../../diagnostics/lib";
+
+fn lineAt(src: String, line: Int): String {
+    let n = src.length();
+    let start = 0;
+    let cur = 0;
+    let i = 0;
+    while i <= n {
+        if i == n || src.charCodeAt(i) == 10 {
+            if cur == line {
+                return src.slice(start, i);
+            }
+            cur = cur + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn labelsAt(src: String, line: Int, col: Int): Array<String> {
+    let r: Result<Module, Diagnostic> = parseModule(src);
+    switch r {
+        case.Ok(m):
+        let labels: Array<String> = [];
+        let items = getCompletions(m, src, lineAt(src, line), line, col);
+        let i = 0;
+        while i < items.length() {
+            labels.push(items[i].label);
+            i = i + 1;
+        }
+        return labels;
+        case.Err(e):
+        assert(false, "parse failed: " + e.message);
+        return[];
+    }
+}
+
+fn has(labels: Array<String>, name: String): Bool {
+    let i = 0;
+    while i < labels.length() {
+        if labels[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn varsAfterCursorAreNotSuggested() {
+    let src = "fn demo(): Int \{\n    let before = 1;\n    let mid = before;\n    let after = 2;\n    return mid;\n}\n";
+    let line = 2;
+    let col = lineAt(src, line).length();
+    let labels = labelsAt(src, line, col);
+    assert(has(labels, "before"), "before suggested");
+    assert(!has(labels, "after"), "after not suggested");
+}
+
+test fn memberItemsComeFromNamedTypeIndex() {
+    let src = "class Widget \{\n    let size: Int;\n    fn grow(): Void \{}\n}\nfn demo(w: Widget): Void \{\n    w.grow();\n}\n";
+    let labels = labelsAt(src, 5, 6);
+    assert(has(labels, "size"), "size member");
+    assert(has(labels, "grow"), "grow member");
+}
+
+test fn duplicateTypeNamesConcatenateMembers() {
+    let src = "class Widget \{\n    let alpha_field: Int;\n}\nclass Widget \{\n    let beta_field: Int;\n}\nfn demo(w: Widget): Void \{\n    w.alpha_field;\n}\n";
+    let labels = labelsAt(src, 7, 6);
+    assert(has(labels, "alpha_field"), "alpha member");
+    assert(has(labels, "beta_field"), "beta member");
+}
+
+test fn bareCompletionDedupKeepsFirstItem() {
+    let src = "fn helper(): Int \{ return 1; }\nfn demo(): Int \{\n    let helper = 1;\n    return helper;\n}\n";
+    let line = 3;
+    let col = lineAt(src, line).length();
+    let r: Result<Module, Diagnostic> = parseModule(src);
+    switch r {
+        case.Ok(m):
+        let items = getCompletions(m, src, lineAt(src, line), line, col);
+        let helpers: Array<CompletionItem> = [];
+        let i = 0;
+        while i < items.length() {
+            if items[i].label == "helper" {
+                helpers.push(items[i]);
+            }
+            i = i + 1;
+        }
+        assert(helpers.length() == 1, "helper appears exactly once");
+        assert(helpers[0].detail == "Int", "helper keeps the variable item");
+        pass;
+        case.Err(e):
+        assert(false, "parse failed: " + e.message);
+        pass;
+    }
+}
+
+test fn receiverDeclaredAfterCursorHasNoMembers() {
+    let src = "fn demo(): Void \{\n    late.foo();\n    let late: Int = 1;\n}\n";
+    let labels = labelsAt(src, 1, 9);
+    assert(labels.length() == 0, "no members for a later-declared receiver");
+}
