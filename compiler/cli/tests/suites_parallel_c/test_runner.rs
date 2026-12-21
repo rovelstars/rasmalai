@@ -603,7 +603,7 @@ fn test_rnx_test_retry_flaky_accounting() {
             ("src/main.rnx", MAIN),
             (
                 "tests/flaky.rnx",
-                "import fs from \"@std/fs\";\ntest fn test_flaky_once() {\n    let base = \".rnx-test-flaky\";\n    let path = base + \"/counter.txt\";\n    let first = !fs.exists(path);\n    if !fs.exists(base) {\n        assert(fs.mkdirAll(base).isOk(), \"mkdir\");\n    }\n    assert(fs.writeText(path, \"1\", .Overwrite).isOk(), \"write counter\");\n    assert(!first, \"first attempt fails by design\");\n}\n",
+                "import fs from \"@std/fs\";\nimport { Env } from \"@std/env\";\ntest fn test_flaky_once() {\n    let base = Env.cwd() + \"/.rnx-test-flaky\";\n    let path = base + \"/counter.txt\";\n    let first = !fs.exists(path);\n    if !fs.exists(base) {\n        assert(fs.mkdirAll(base).isOk(), \"mkdir\");\n    }\n    assert(fs.writeText(path, \"1\", .Overwrite).isOk(), \"write counter\");\n    assert(!first, \"first attempt fails by design\");\n}\n",
             ),
         ],
     );
@@ -623,7 +623,7 @@ fn test_rnx_test_retry_flaky_accounting() {
             ("src/main.rnx", MAIN),
             (
                 "tests/flaky.rnx",
-                "import fs from \"@std/fs\";\ntest fn test_flaky_once() {\n    let base = \".rnx-test-flaky\";\n    let path = base + \"/counter.txt\";\n    let first = !fs.exists(path);\n    if !fs.exists(base) {\n        assert(fs.mkdirAll(base).isOk(), \"mkdir\");\n    }\n    assert(fs.writeText(path, \"1\", .Overwrite).isOk(), \"write counter\");\n    assert(!first, \"first attempt fails by design\");\n}\ntest fn test_always_passes() {\n    assert(true, \"no\");\n}\n",
+                "import fs from \"@std/fs\";\nimport { Env } from \"@std/env\";\ntest fn test_flaky_once() {\n    let base = Env.cwd() + \"/.rnx-test-flaky\";\n    let path = base + \"/counter.txt\";\n    let first = !fs.exists(path);\n    if !fs.exists(base) {\n        assert(fs.mkdirAll(base).isOk(), \"mkdir\");\n    }\n    assert(fs.writeText(path, \"1\", .Overwrite).isOk(), \"write counter\");\n    assert(!first, \"first attempt fails by design\");\n}\ntest fn test_always_passes() {\n    assert(true, \"no\");\n}\n",
             ),
         ],
     );
@@ -745,15 +745,15 @@ fn test_rnx_test_lifecycle_hooks_attrs_and_helpers() {
             ("src/main.rnx", MAIN),
             (
                 "tests/setup.rnx",
-                "import fs from \"@std/fs\";\nfn appendLog(text: String) {\n    fs.mkdirAll(\".rnx-test-life\");\n    let path = \".rnx-test-life/log.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\nfn setup() {\n    fs.removeAll(\".rnx-test-life\");\n    appendLog(\"setup;\");\n}\n",
+                "import fs from \"@std/fs\";\nimport { Env } from \"@std/env\";\nfn logDir(): String {\n    return Env.cwd() + \"/.rnx-test-life\";\n}\nfn appendLog(text: String) {\n    fs.mkdirAll(logDir());\n    let path = logDir() + \"/log.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\nfn setup() {\n    fs.removeAll(logDir());\n    appendLog(\"setup;\");\n}\n",
             ),
             (
                 "tests/life.rnx",
-                "import fs from \"@std/fs\";\nimport { Spy, expectEq, expectThrow } from \"@std/testing\";\nimport { tempDir } from \"@std/testing/snapshot\";\nfn appendLog(text: String) {\n    let path = \".rnx-test-life/log.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\nfn mustPath(path: String): String throws {\n    if path == \"\" {\n        throw \"empty path\";\n    }\n    return path;\n}\n#[BeforeAll]\nfn boot() {\n    appendLog(\"beforeAll;\");\n}\n#[BeforeEach]\nfn seed() {\n    appendLog(\"beforeEach;\");\n}\n#[AfterEach]\nfn sweep() {\n    appendLog(\"afterEach;\");\n}\n#[AfterAll]\nfn teardown() {\n    appendLog(\"afterAll;\");\n}\ntest fn a_first() {\n    appendLog(\"a;\");\n    assert(fs.exists(\".rnx-test-life/log.txt\"), \"log exists\");\n}\n#[Serial]\ntest fn b_serial() {\n    appendLog(\"b;\");\n    assert(true, \"serial runs\");\n}\n#[Concurrent]\ntest fn c_concurrent() {\n    assert(true, \"concurrent accepted as serial in-file\");\n}\n#[Ignore(\"needs a mounted volume; run manually\")]\ntest fn d_ignored() {\n    assert(false, \"never runs\");\n}\n#[ShouldThrow(\"empty path\")]\ntest fn e_shouldThrowMatches() {\n    mustPath(\"\");\n}\ntest fn f_helpers() {\n    expectThrow(() => {\n        try {\n            mustPath(\"\");\n        } catch (e) {\n            return \"${e}\";\n        }\n        return \"\";\n    }, \"empty path\", \"blank rejected\");\n    let hits: Array<String> = [];\n    let spy = new Spy<String>(() => {\n        hits.push(\"hit\");\n        return \"done\";\n    });\n    expectEq(spy.call(), \"done\", \"spy forwards\");\n    expectEq(spy.fnValue()(), \"done\", \"spy fnValue forwards\");\n    expectEq(spy.calls(), 2, \"spy counted\");\n    expectEq(spy.results().length(), 2, \"spy recorded results\");\n    assert(tempDir().length() > 0, \"tempDir returns a path\");\n}\ntest fn z_readsLog() {\n    let log = fs.readText(\".rnx-test-life/log.txt\").unwrapOr(\"\");\n    assert(log.contains(\"setup;beforeAll;\"), \"setup then beforeAll: \" + log);\n    assert(log.contains(\"beforeEach;a;afterEach;\"), \"hook order around a: \" + log);\n}\n",
+                "import fs from \"@std/fs\";\nimport { Spy, expectEq, expectThrow } from \"@std/testing\";\nimport { tempDir } from \"@std/testing/snapshot\";\nimport { Env } from \"@std/env\";\nfn logPath(): String {\n    return Env.cwd() + \"/.rnx-test-life/log.txt\";\n}\nfn appendLog(text: String) {\n    let path = logPath();\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\nfn mustPath(path: String): String throws {\n    if path == \"\" {\n        throw \"empty path\";\n    }\n    return path;\n}\n#[BeforeAll]\nfn boot() {\n    appendLog(\"beforeAll;\");\n}\n#[BeforeEach]\nfn seed() {\n    appendLog(\"beforeEach;\");\n}\n#[AfterEach]\nfn sweep() {\n    appendLog(\"afterEach;\");\n}\n#[AfterAll]\nfn teardown() {\n    appendLog(\"afterAll;\");\n}\ntest fn a_first() {\n    appendLog(\"a;\");\n    assert(fs.exists(logPath()), \"log exists\");\n}\n#[Serial]\ntest fn b_serial() {\n    appendLog(\"b;\");\n    assert(true, \"serial runs\");\n}\n#[Concurrent]\ntest fn c_concurrent() {\n    assert(true, \"concurrent runs in its own worker\");\n}\n#[Ignore(\"needs a mounted volume; run manually\")]\ntest fn d_ignored() {\n    assert(false, \"never runs\");\n}\n#[ShouldThrow(\"empty path\")]\ntest fn e_shouldThrowMatches() {\n    mustPath(\"\");\n}\ntest fn f_helpers() {\n    expectThrow(() => {\n        try {\n            mustPath(\"\");\n        } catch (e) {\n            return \"${e}\";\n        }\n        return \"\";\n    }, \"empty path\", \"blank rejected\");\n    let hits: Array<String> = [];\n    let spy = new Spy<String>(() => {\n        hits.push(\"hit\");\n        return \"done\";\n    });\n    expectEq(spy.call(), \"done\", \"spy forwards\");\n    expectEq(spy.fnValue()(), \"done\", \"spy fnValue forwards\");\n    expectEq(spy.calls(), 2, \"spy counted\");\n    expectEq(spy.results().length(), 2, \"spy recorded results\");\n    assert(tempDir().length() > 0, \"tempDir returns a path\");\n}\ntest fn z_readsLog() {\n    let log = fs.readText(logPath()).unwrapOr(\"\");\n    assert(log.contains(\"setup;beforeAll;\"), \"setup then beforeAll: \" + log);\n    assert(log.contains(\"beforeEach;a;afterEach;\"), \"hook order around a: \" + log);\n}\n",
             ),
         ],
     );
-    let (code, text) = rnx_test(&root, &[]);
+    let (code, text) = rnx_test(&root, &["--jobs", "1"]);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("✓ a_first"), "{text}");
     assert!(text.contains("✓ b_serial"), "{text}");
@@ -821,15 +821,15 @@ fn test_rnx_test_hook_failure_semantics() {
             ("src/main.rnx", MAIN),
             (
                 "tests/hooks.rnx",
-                "import fs from \"@std/fs\";\nfn appendLog(text: String) {\n    fs.mkdirAll(\".rnx-test-hookfail\");\n    let path = \".rnx-test-hookfail/log.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\n#[BeforeAll]\nfn boot() {\n    appendLog(\"beforeAll-fails;\");\n    assert(false, \"boot broken\");\n}\n#[BeforeEach]\nfn seed() {\n    appendLog(\"beforeEach;\");\n}\n#[AfterEach]\nfn sweep() {\n    appendLog(\"afterEach;\");\n}\n#[AfterAll]\nfn teardown() {\n    appendLog(\"afterAll;\");\n}\ntest fn a_one() {\n    appendLog(\"a;\");\n    assert(true, \"never reached\");\n}\ntest fn b_two() {\n    appendLog(\"b;\");\n    assert(true, \"never reached\");\n}\n",
+                "import fs from \"@std/fs\";\nimport { Env } from \"@std/env\";\nfn logDir(): String {\n    return Env.cwd() + \"/.rnx-test-hookfail\";\n}\nfn appendLog(text: String) {\n    fs.mkdirAll(logDir());\n    let path = logDir() + \"/log.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\n#[BeforeAll]\nfn boot() {\n    appendLog(\"beforeAll-fails;\");\n    assert(false, \"boot broken\");\n}\n#[BeforeEach]\nfn seed() {\n    appendLog(\"beforeEach;\");\n}\n#[AfterEach]\nfn sweep() {\n    appendLog(\"afterEach;\");\n}\n#[AfterAll]\nfn teardown() {\n    appendLog(\"afterAll;\");\n}\ntest fn a_one() {\n    appendLog(\"a;\");\n    assert(true, \"never reached\");\n}\ntest fn b_two() {\n    appendLog(\"b;\");\n    assert(true, \"never reached\");\n}\n",
             ),
             (
                 "tests/hooks2.rnx",
-                "import fs from \"@std/fs\";\nfn appendLog2(text: String) {\n    fs.mkdirAll(\".rnx-test-hookfail\");\n    let path = \".rnx-test-hookfail/log2.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\n#[BeforeEach]\nfn seedBad() {\n    appendLog2(\"beforeEach-throws;\");\n    throw \"seed exploded\";\n}\n#[AfterEach]\nfn sweep2() {\n    appendLog2(\"afterEach;\");\n}\n#[AfterAll]\nfn teardownBad() {\n    appendLog2(\"afterAll-throws;\");\n    assert(false, \"teardown broken\");\n}\ntest fn a_body() {\n    appendLog2(\"body;\");\n    assert(true, \"never reached\");\n}\n",
+                "import fs from \"@std/fs\";\nimport { Env } from \"@std/env\";\nfn logDir(): String {\n    return Env.cwd() + \"/.rnx-test-hookfail\";\n}\nfn appendLog2(text: String) {\n    fs.mkdirAll(logDir());\n    let path = logDir() + \"/log2.txt\";\n    let current = fs.readText(path).unwrapOr(\"\");\n    fs.writeText(path, current + text, .Overwrite);\n}\n#[BeforeEach]\nfn seedBad() {\n    appendLog2(\"beforeEach-throws;\");\n    throw \"seed exploded\";\n}\n#[AfterEach]\nfn sweep2() {\n    appendLog2(\"afterEach;\");\n}\n#[AfterAll]\nfn teardownBad() {\n    appendLog2(\"afterAll-throws;\");\n    assert(false, \"teardown broken\");\n}\ntest fn a_body() {\n    appendLog2(\"body;\");\n    assert(true, \"never reached\");\n}\n",
             ),
         ],
     );
-    let (code, text) = rnx_test(&root, &[]);
+    let (code, text) = rnx_test(&root, &["--jobs", "1"]);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("✗ a_one"), "{text}");
     assert!(text.contains("✗ b_two"), "{text}");
@@ -841,7 +841,11 @@ fn test_rnx_test_hook_failure_semantics() {
     assert!(text.contains("tests: 0 passed, 4 failed in "), "{text}");
     let log1 = std::fs::read_to_string(root.join(".rnx-test-hookfail").join("log.txt"))
         .expect("log1 written");
-    assert_eq!(log1, "beforeAll-fails;afterAll;", "{log1}");
+    assert_eq!(
+        log1,
+        "beforeAll-fails;afterAll;beforeAll-fails;afterAll;",
+        "{log1}"
+    );
     let log2 = std::fs::read_to_string(root.join(".rnx-test-hookfail").join("log2.txt"))
         .expect("log2 written");
     assert_eq!(log2, "beforeEach-throws;afterEach;afterAll-throws;", "{log2}");
@@ -1199,7 +1203,7 @@ fn test_rnx_test_coverage_numbers_and_threshold() {
 }
 
 #[test]
-fn test_rnx_test_concurrent_falls_back_to_serial_correctly() {
+fn test_rnx_test_concurrent_failure_attribution_in_order() {
     let (_g, root) = proj(
         "concserial",
         "calc",
@@ -1218,6 +1222,211 @@ fn test_rnx_test_concurrent_falls_back_to_serial_correctly() {
     assert!(text.contains("b broken"), "{text}");
     assert!(text.contains("✓ test_c_passes"), "{text}");
     assert!(text.contains("tests: 2 passed, 1 failed in "), "{text}");
+    let a_at = text.find("test_a_passes").expect("a listed");
+    let b_at = text.find("test_b_fails").expect("b listed");
+    let c_at = text.find("test_c_passes").expect("c listed");
+    assert!(a_at < b_at && b_at < c_at, "results keep file order: {text}");
+}
+
+#[test]
+fn test_rnx_test_concurrent_tests_actually_overlap() {
+    if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) < 2 {
+        eprintln!("skip: needs at least 2 cores");
+        return;
+    }
+    let body = |name: &str| {
+        format!(
+            "test fn {name}_waits() {{\n    let start = Date.now().getTime();\n    mark(\"{name}\");\n    assert(waitAll(), \"barrier timed out\");\n    sleep(new Duration(1500000000)).wait();\n    let end = Date.now().getTime();\n    fs.writeText(sharedDir() + \"/{name}-span\", \"${{start}}:${{end}}\", .Overwrite);\n    assert(end - start >= 1400, \"slept past the barrier\");\n}}\n"
+        )
+    };
+    let src = format!(
+        "import fs from \"@std/fs\";\nimport {{ Date, Duration, sleep }} from \"@std/time\";\nimport {{ Env }} from \"@std/env\";\nfn sharedDir(): String {{\n    return Env.cwd() + \"/.rnx-conc-mark\";\n}}\nfn mark(name: String) {{\n    fs.mkdirAll(sharedDir());\n    fs.writeText(sharedDir() + \"/\" + name, \"x\", .Overwrite);\n}}\nfn allMarked(): Bool {{\n    return fs.exists(sharedDir() + \"/a\") && fs.exists(sharedDir() + \"/b\") && fs.exists(sharedDir() + \"/c\") && fs.exists(sharedDir() + \"/d\");\n}}\nfn waitAll(): Bool {{\n    let deadline = Date.now().getTime() + 30000;\n    while Date.now().getTime() < deadline {{\n        if allMarked() {{\n            return true;\n        }}\n        sleep(new Duration(10000000)).wait();\n    }}\n    return false;\n}}\n{}{}{}{}",
+        body("a"),
+        body("b"),
+        body("c"),
+        body("d"),
+    );
+    let (_g, root) = proj(
+        "concbarrier",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/conc.rnx", &src)],
+    );
+    let (code, text) = rnx_test(&root, &["--jobs", "4"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 4 passed, 0 failed in "), "{text}");
+    let mut max_start = i64::MIN;
+    let mut min_end = i64::MAX;
+    for name in ["a", "b", "c", "d"] {
+        let span = std::fs::read_to_string(root.join(".rnx-conc-mark").join(format!("{name}-span")))
+            .expect("span written");
+        let (start, end) = span.trim().split_once(':').expect("span shape");
+        max_start = max_start.max(start.trim().parse().expect("start ms"));
+        min_end = min_end.min(end.trim().parse().expect("end ms"));
+    }
+    assert!(
+        max_start < min_end,
+        "all four intervals share an instant ({max_start} < {min_end})"
+    );
+}
+
+#[test]
+fn test_rnx_test_concurrent_wall_time_beats_serial() {
+    let bodies = |serial_group: bool| {
+        let mut src = String::from(
+            "import { Duration, sleep } from \"@std/time\";\n",
+        );
+        for name in ["a", "b", "c", "d"] {
+            if serial_group {
+                src.push_str("#[Serial]\n");
+            }
+            src.push_str(&format!(
+                "test fn {name}_sleeps() {{\n    sleep(new Duration(1200000000)).wait();\n    assert(true, \"no\");\n}}\n"
+            ));
+        }
+        src
+    };
+    let (_g1, serial_root) = proj(
+        "concserialwall",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/conc.rnx", &bodies(true))],
+    );
+    let (_g2, conc_root) = proj(
+        "concwall",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/conc.rnx", &bodies(false))],
+    );
+    let started = std::time::Instant::now();
+    let (code, text) = rnx_test(&serial_root, &["--jobs", "4"]);
+    let serial_elapsed = started.elapsed();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 4 passed, 0 failed in "), "{text}");
+
+    let started = std::time::Instant::now();
+    let (code, text) = rnx_test(&conc_root, &["--jobs", "4"]);
+    let conc_elapsed = started.elapsed();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 4 passed, 0 failed in "), "{text}");
+
+    if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) >= 2 {
+        assert!(
+            conc_elapsed + std::time::Duration::from_millis(1000) < serial_elapsed,
+            "concurrent wall {conc_elapsed:?} should beat serial wall {serial_elapsed:?} by over a second"
+        );
+    }
+}
+
+#[test]
+fn test_rnx_test_serial_group_shares_state_in_order() {
+    let src = "import fs from \"@std/fs\";\nimport { tempDir } from \"@std/testing/snapshot\";\nimport { Env } from \"@std/env\";\nfn groupDirRel(): String {\n    return Env.cwd() + \"/.rnx-group\";\n}\nfn groupDir(): String {\n    return fs.readText(groupDirRel() + \"/dir.txt\").unwrapOr(\"\");\n}\nfn appendLog(text: String) {\n    fs.mkdirAll(groupDirRel());\n    let current = fs.readText(groupDirRel() + \"/log.txt\").unwrapOr(\"\");\n    fs.writeText(groupDirRel() + \"/log.txt\", current + text, .Overwrite);\n}\n#[Serial]\ntest fn a_create() {\n    let dir = tempDir();\n    fs.mkdirAll(groupDirRel());\n    fs.writeText(groupDirRel() + \"/dir.txt\", dir, .Overwrite);\n    fs.writeText(dir + \"/note.txt\", \"created\", .Overwrite);\n    appendLog(\"a;\");\n    assert(fs.readText(dir + \"/note.txt\").unwrapOr(\"\") == \"created\", \"created\");\n}\n#[Serial]\ntest fn b_update() {\n    let dir = groupDir();\n    assert(dir != \"\", \"group dir recorded\");\n    appendLog(\"b;\");\n    assert(fs.readText(dir + \"/note.txt\").unwrapOr(\"\") == \"created\", \"update observes create\");\n    fs.writeText(dir + \"/note.txt\", \"updated\", .Overwrite);\n}\n#[Serial]\ntest fn c_delete() {\n    let dir = groupDir();\n    appendLog(\"c;\");\n    assert(fs.readText(dir + \"/note.txt\").unwrapOr(\"\") == \"updated\", \"delete observes update\");\n    fs.removeAll(dir);\n    assert(!fs.exists(dir + \"/note.txt\"), \"deleted\");\n}\ntest fn d_parallel_isolated() {\n    let dir = tempDir();\n    assert(!fs.exists(dir + \"/note.txt\"), \"fresh temp dir\");\n    assert(true, \"isolated\");\n}\n";
+    let (_g, root) = proj(
+        "serialgroup",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/group.rnx", src)],
+    );
+    let (code, text) = rnx_test(&root, &["--jobs", "4"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 4 passed, 0 failed in "), "{text}");
+    let log = std::fs::read_to_string(root.join(".rnx-group").join("log.txt"))
+        .expect("group log written");
+    assert_eq!(log, "a;b;c;", "{log}");
+    let dir = std::fs::read_to_string(root.join(".rnx-group").join("dir.txt"))
+        .expect("group dir recorded");
+    assert!(!std::path::Path::new(dir.trim()).join("note.txt").exists());
+}
+
+#[test]
+fn test_rnx_test_serial_group_overlaps_parallel_work() {
+    if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) < 2 {
+        eprintln!("skip: needs at least 2 cores");
+        return;
+    }
+    let grouped = "import { Duration, sleep } from \"@std/time\";\n#[Serial]\ntest fn a_group_one() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"one\");\n}\n#[Serial]\ntest fn b_group_two() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"two\");\n}\ntest fn c_parallel_sleep() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"parallel\");\n}\n";
+    let all_serial = "import { Duration, sleep } from \"@std/time\";\n#[Serial]\ntest fn a_group_one() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"one\");\n}\n#[Serial]\ntest fn b_group_two() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"two\");\n}\n#[Serial]\ntest fn c_parallel_sleep() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"parallel\");\n}\n";
+    let (_g1, grouped_root) = proj(
+        "groupoverlap",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/sleeps.rnx", grouped)],
+    );
+    let (_g2, serial_root) = proj(
+        "groupoverlapall",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/sleeps.rnx", all_serial)],
+    );
+    let started = std::time::Instant::now();
+    let (code, text) = rnx_test(&grouped_root, &["--jobs", "4"]);
+    let grouped_elapsed = started.elapsed();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 3 passed, 0 failed in "), "{text}");
+
+    let started = std::time::Instant::now();
+    let (code, text) = rnx_test(&serial_root, &["--jobs", "4"]);
+    let serial_elapsed = started.elapsed();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 3 passed, 0 failed in "), "{text}");
+
+    assert!(
+        grouped_elapsed + std::time::Duration::from_millis(700) < serial_elapsed,
+        "group wall {grouped_elapsed:?} should beat all-serial wall {serial_elapsed:?} by over 700 ms"
+    );
+}
+
+#[test]
+fn test_rnx_test_two_serial_groups_are_independent() {
+    let src = "import fs from \"@std/fs\";\nimport { tempDir } from \"@std/testing/snapshot\";\nimport { Env } from \"@std/env\";\nfn groupsDir(): String {\n    return Env.cwd() + \"/.rnx-two-groups\";\n}\nfn savePath(name: String, path: String) {\n    fs.mkdirAll(groupsDir());\n    fs.writeText(groupsDir() + \"/\" + name + \".txt\", path, .Overwrite);\n}\nfn loadPath(name: String): String {\n    return fs.readText(groupsDir() + \"/\" + name + \".txt\").unwrapOr(\"\");\n}\n#[Serial]\ntest fn a_first_group() {\n    let dir = tempDir();\n    savePath(\"g1\", dir);\n    fs.writeText(dir + \"/token.txt\", \"one\", .Overwrite);\n    assert(fs.readText(dir + \"/token.txt\").unwrapOr(\"\") == \"one\", \"first group token\");\n}\ntest fn b_between_parallel() {\n    let dir = tempDir();\n    assert(!fs.exists(dir + \"/token.txt\"), \"parallel test starts empty\");\n    assert(true, \"between\");\n}\n#[Serial]\ntest fn c_second_group() {\n    let dir = tempDir();\n    savePath(\"g2\", dir);\n    assert(!fs.exists(dir + \"/token.txt\"), \"second group starts empty\");\n    fs.writeText(dir + \"/token.txt\", \"two\", .Overwrite);\n}\n#[Serial]\ntest fn d_second_group_reads_own() {\n    let dir = loadPath(\"g2\");\n    assert(dir != \"\", \"second group dir recorded\");\n    assert(fs.readText(dir + \"/token.txt\").unwrapOr(\"\") == \"two\", \"second group sees its own token\");\n    assert(dir != loadPath(\"g1\"), \"groups use different dirs\");\n}\n";
+    let (_g, root) = proj(
+        "twogroups",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/groups.rnx", src)],
+    );
+    let (code, text) = rnx_test(&root, &["--jobs", "4"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 4 passed, 0 failed in "), "{text}");
+    let g1 = std::fs::read_to_string(root.join(".rnx-two-groups").join("g1.txt"))
+        .expect("first group dir recorded");
+    let g2 = std::fs::read_to_string(root.join(".rnx-two-groups").join("g2.txt"))
+        .expect("second group dir recorded");
+    assert_ne!(g1.trim(), g2.trim());
+}
+
+#[test]
+fn test_rnx_test_parallel_tests_get_isolated_sandboxes() {
+    let src = "import fs from \"@std/fs\";\nimport { Duration, sleep } from \"@std/time\";\nfn writeAndCheck(content: String) {\n    assert(fs.writeText(\"shared.txt\", content, .Overwrite).isOk(), \"write shared.txt\");\n    sleep(new Duration(300000000)).wait();\n    assert(fs.readText(\"shared.txt\").unwrap() == content, \"own content survives parallel writes\");\n}\ntest fn a_writes_alpha() {\n    writeAndCheck(\"alpha\");\n}\ntest fn b_writes_beta() {\n    writeAndCheck(\"beta\");\n}\n";
+    let (_g, root) = proj(
+        "sandboxparallel",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/sandbox.rnx", src)],
+    );
+    let (code, text) = rnx_test(&root, &["--jobs", "2"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 2 passed, 0 failed in "), "{text}");
+    assert!(
+        !root.join("shared.txt").exists(),
+        "relative writes stay in the sandbox, not the package root"
+    );
+}
+
+#[test]
+fn test_rnx_test_serial_group_shares_one_sandbox_and_cleans_up() {
+    let src = "import fs from \"@std/fs\";\nimport { Env } from \"@std/env\";\n#[Serial]\ntest fn a_writes_group_file() {\n    assert(Env.get(\"RNX_TEST_SANDBOX\") != \"\", \"sandbox env set for serial unit\");\n    fs.writeText(Env.cwd() + \"/sandbox-path.txt\", Env.get(\"RNX_TEST_SANDBOX\"), .Overwrite);\n    assert(fs.writeText(\"group.txt\", \"from-a\", .Overwrite).isOk(), \"write group.txt\");\n}\n#[Serial]\ntest fn b_reads_group_file() {\n    assert(fs.readText(\"group.txt\").unwrap() == \"from-a\", \"serial group shares one sandbox\");\n}\ntest fn c_parallel_starts_empty() {\n    assert(!fs.exists(\"group.txt\"), \"parallel unit has its own sandbox\");\n}\n";
+    let (_g, root) = proj(
+        "sandboxserial",
+        "calc",
+        &[("src/main.rnx", MAIN), ("tests/sandbox.rnx", src)],
+    );
+    let (code, text) = rnx_test(&root, &["--jobs", "2"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("tests: 3 passed, 0 failed in "), "{text}");
+    let sandbox = std::fs::read_to_string(root.join("sandbox-path.txt"))
+        .expect("serial test recorded its sandbox path");
+    assert!(
+        !std::path::Path::new(sandbox.trim()).exists(),
+        "sandbox directory removed after the unit completes: {}",
+        sandbox.trim()
+    );
+    assert!(
+        !root.join("group.txt").exists(),
+        "relative writes stay in the sandbox, not the package root"
+    );
 }
 
 #[test]

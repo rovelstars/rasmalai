@@ -11,6 +11,8 @@ pub const FILE_ENV: &str = "RNX_TEST_FILE";
 
 pub const ORDER_ENV: &str = "RNX_TEST_ORDER";
 
+pub const SANDBOX_ENV: &str = "RNX_TEST_SANDBOX";
+
 pub const EVENT_PREFIX: &str = "__RNX_TEST_EVENT__";
 
 pub fn is_worker() -> bool {
@@ -67,15 +69,80 @@ pub fn worker_config_fingerprint(
         .map(|resolved| resolved.fingerprint())
 }
 
-fn apply_worker_env(command: &mut Command, req: &RunRequest, file: &str, order: &[String]) {
+static SANDBOX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct SandboxDir {
+    path: Option<PathBuf>,
+}
+
+impl SandboxDir {
+    fn create() -> SandboxDir {
+        let base = match std::env::temp_dir() {
+            dir if dir.is_absolute() => dir,
+            dir => std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(dir),
+        };
+        for _ in 0..16 {
+            let n = SANDBOX_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut rng = SimpleRng::new(default_seed().wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            let candidate = base.join(format!(
+                "rnx-test-sandbox-{}-{}-{:016x}",
+                std::process::id(),
+                n,
+                rng.next_u64()
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return SandboxDir { path: Some(candidate) },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return SandboxDir { path: None },
+            }
+        }
+        SandboxDir { path: None }
+    }
+
+    fn as_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for SandboxDir {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn apply_worker_env(
+    command: &mut Command,
+    req: &RunRequest,
+    file: &str,
+    order: &[String],
+    suppress_setup: bool,
+    sandbox: Option<&Path>,
+) {
     command.env(WORKER_ENV, "1");
     command.env(CHILD_WORKER_ENV, "1");
     command.env_remove(CHILD_WORKER_CONFIG_ENV);
+    if suppress_setup {
+        command.env(frontend::harness::SUPPRESS_SETUP_ENV, "1");
+    } else {
+        command.env_remove(frontend::harness::SUPPRESS_SETUP_ENV);
+    }
     if let Some(fingerprint) = &req.config_fingerprint {
         command.env(CHILD_WORKER_CONFIG_ENV, fingerprint);
     }
     command.env(FILE_ENV, file);
     command.env(ORDER_ENV, order.join(","));
+    match sandbox {
+        Some(dir) => {
+            command.env(SANDBOX_ENV, dir);
+        }
+        None => {
+            command.env_remove(SANDBOX_ENV);
+        }
+    }
     if req.update_snapshots {
         command.env("RNX_TEST_UPDATE_SNAPSHOTS", "1");
     } else {
@@ -248,13 +315,23 @@ fn parse_event(line: &str) -> Option<Event> {
 }
 
 pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOutcome {
+    run_file_worker_opts(req, file, order, false)
+}
+
+fn run_file_worker_opts(
+    req: &RunRequest,
+    file: &str,
+    order: &[String],
+    suppress_setup: bool,
+) -> FileOutcome {
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     let exe = std::env::current_exe().unwrap_or_else(|_| Path::new("rnx").to_path_buf());
+    let sandbox = SandboxDir::create();
     let mut spawn = Command::new(&exe);
-    apply_worker_env(&mut spawn, req, file, order);
+    apply_worker_env(&mut spawn, req, file, order, suppress_setup, sandbox.as_path());
     let mut child = match spawn
         .args(child_args(req))
         .current_dir(&req.pkg_root)
@@ -441,6 +518,140 @@ pub fn run_file_worker(req: &RunRequest, file: &str, order: &[String]) -> FileOu
         coverage_index,
         coverage_hits,
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub names: Vec<String>,
+    pub serial: bool,
+}
+
+pub fn segment_plan(order: &[String], serial: &std::collections::BTreeMap<String, bool>) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    for name in order {
+        let is_serial = serial.get(name).copied().unwrap_or(false);
+        if is_serial {
+            match segments.last_mut() {
+                Some(seg) if seg.serial => seg.names.push(name.clone()),
+                _ => segments.push(Segment {
+                    names: vec![name.clone()],
+                    serial: true,
+                }),
+            }
+        } else {
+            segments.push(Segment {
+                names: vec![name.clone()],
+                serial: false,
+            });
+        }
+    }
+    segments
+}
+
+fn concurrent_jobs(req: &RunRequest, group: usize) -> usize {
+    let from_env = std::env::var("RNX_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0);
+    let jobs = req.jobs.or(from_env).unwrap_or_else(|| crate::resolve_jobs(None));
+    jobs.max(1).min(group.max(1))
+}
+
+fn ensure_named_result(outcome: &mut FileOutcome, req: &RunRequest, file: &str, name: &str) {
+    if outcome.results.iter().any(|r| r.name == name) {
+        return;
+    }
+    if let Some(synthetic) = outcome.results.iter_mut().find(|r| r.name == file) {
+        synthetic.name = name.to_string();
+        return;
+    }
+    let mut result = TestResult::new(&req.package, file, name, Status::Fail, 0.0);
+    result.message = format!("worker produced no result for {name}");
+    outcome.results.push(result);
+}
+
+fn ensure_group_results(outcome: &mut FileOutcome, req: &RunRequest, file: &str, names: &[String]) {
+    if let Some(first_missing) = names
+        .iter()
+        .find(|name| !outcome.results.iter().any(|r| &r.name == *name))
+    {
+        ensure_named_result(outcome, req, file, first_missing);
+    }
+}
+
+fn run_unit(
+    req: &RunRequest,
+    file: &str,
+    segment: &Segment,
+    suppress_setup: bool,
+) -> FileOutcome {
+    let mut outcome = run_file_worker_opts(req, file, &segment.names, suppress_setup);
+    ensure_group_results(&mut outcome, req, file, &segment.names);
+    outcome
+}
+
+fn empty_outcome(req: &RunRequest, file: &str, segment: &Segment) -> FileOutcome {
+    let name = segment.names.first().cloned().unwrap_or_default();
+    let mut result = TestResult::new(&req.package, file, &name, Status::Fail, 0.0);
+    result.message = format!("worker produced no result for {name}");
+    FileOutcome {
+        results: vec![result],
+        orphan_stdout: Vec::new(),
+        snapshots_written: 0,
+        inline_snapshots: Vec::new(),
+        coverage_index: Vec::new(),
+        coverage_hits: Vec::new(),
+    }
+}
+
+pub fn run_file_segments(
+    req: &RunRequest,
+    file: &str,
+    order: &[String],
+    serial: &std::collections::BTreeMap<String, bool>,
+) -> FileOutcome {
+    let segments = segment_plan(order, serial);
+    if segments.len() <= 1 {
+        return run_file_worker(req, file, order);
+    }
+    let jobs = concurrent_jobs(req, segments.len());
+    let mut outcomes: Vec<Option<FileOutcome>> = (0..segments.len()).map(|_| None).collect();
+    for (chunk_idx, chunk) in segments.chunks(jobs).enumerate() {
+        let base = chunk_idx * jobs;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(off, segment)| {
+                    let suppress_setup = base + off != 0;
+                    scope.spawn(move || {
+                        let outcome = run_unit(req, file, segment, suppress_setup);
+                        (off, outcome)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok((off, outcome)) = handle.join() {
+                    outcomes[base + off] = Some(outcome);
+                }
+            }
+        });
+    }
+    let mut merged = FileOutcome {
+        results: Vec::new(),
+        orphan_stdout: Vec::new(),
+        snapshots_written: 0,
+        inline_snapshots: Vec::new(),
+        coverage_index: Vec::new(),
+        coverage_hits: Vec::new(),
+    };
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        let outcome = outcome.unwrap_or_else(|| empty_outcome(req, file, &segments[idx]));
+        merged.snapshots_written += outcome.snapshots_written;
+        merged.inline_snapshots.extend(outcome.inline_snapshots);
+        merged.coverage_index.extend(outcome.coverage_index);
+        merged.coverage_hits.extend(outcome.coverage_hits);
+        merged.orphan_stdout.extend(outcome.orphan_stdout);
+        merged.results.extend(outcome.results);
+    }
+    merged
 }
 
 pub fn merge_attempt(base: &mut Vec<TestResult>, attempt: Vec<TestResult>) {
@@ -987,6 +1198,44 @@ mod tests {
         let mut sorted = a.clone();
         sorted.sort();
         assert_eq!(sorted, (0..12).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn segment_plan_groups_consecutive_serial_tests() {
+        let mut flags = std::collections::BTreeMap::new();
+        flags.insert("b".to_string(), true);
+        flags.insert("c".to_string(), true);
+        flags.insert("e".to_string(), true);
+        let order: Vec<String> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let segments = segment_plan(&order, &flags);
+        assert_eq!(
+            segments,
+            vec![
+                Segment { names: vec!["a".to_string()], serial: false },
+                Segment { names: vec!["b".to_string(), "c".to_string()], serial: true },
+                Segment { names: vec!["d".to_string()], serial: false },
+                Segment { names: vec!["e".to_string()], serial: true },
+                Segment { names: vec!["f".to_string()], serial: false },
+            ]
+        );
+        assert!(segment_plan(&[], &flags).is_empty());
+    }
+
+    #[test]
+    fn sandbox_dir_is_unique_and_removed_on_drop() {
+        let first = SandboxDir::create();
+        let second = SandboxDir::create();
+        let first_path = first.as_path().map(Path::to_path_buf);
+        let second_path = second.as_path().map(Path::to_path_buf);
+        assert!(first_path.is_some() && second_path.is_some());
+        assert_ne!(first_path, second_path);
+        let first_path = first_path.unwrap();
+        assert!(first_path.is_dir());
+        drop(first);
+        assert!(!first_path.exists());
     }
 
     #[test]

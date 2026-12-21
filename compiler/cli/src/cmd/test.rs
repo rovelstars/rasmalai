@@ -295,6 +295,7 @@ pub(super) fn run_test(
                                         span: diagnostics::Span { start: 0, end: 0 },
                                         ignored: false,
                                         serial: false,
+                                        concurrent: false,
                                         reason: String::new(),
                                     });
                                 }
@@ -310,17 +311,20 @@ pub(super) fn run_test(
                             }
                         } else if t.serial {
                             " [serial]".to_string()
+                        } else if t.concurrent {
+                            " [concurrent]".to_string()
                         } else {
                             String::new()
                         };
                         if json {
                             rows.push(format!(
-                                "{{\"package\":\"{}\",\"file\":\"{}\",\"name\":\"{}\",\"ignored\":{},\"serial\":{}}}",
+                                "{{\"package\":\"{}\",\"file\":\"{}\",\"name\":\"{}\",\"ignored\":{},\"serial\":{},\"concurrent\":{}}}",
                                 json_escape(&cfg.name),
                                 json_escape(&t.file),
                                 json_escape(&t.name),
                                 t.ignored,
-                                t.serial
+                                t.serial,
+                                t.concurrent
                             ));
                         } else if multi {
                             println!("{} {} > {}{suffix}", cfg.name, t.file, t.name);
@@ -490,6 +494,10 @@ pub(super) fn run_test(
                     }
                 };
                 let mut groups = group_by_file(&listed);
+                let serial_flags: std::collections::BTreeMap<String, bool> = listed
+                    .iter()
+                    .map(|t| (t.name.clone(), t.serial || t.ignored))
+                    .collect();
                 let mut cov_target = cli::test_runner::CoverageData::default();
                 if let Some(changed) = &changed_files {
                     let files: Vec<String> = groups.iter().map(|(file, _)| file.clone()).collect();
@@ -562,8 +570,12 @@ pub(super) fn run_test(
                     let mut file_results: Vec<cli::test_runner::TestResult> = Vec::new();
                     let mut attempts_done = 0usize;
                     loop {
-                        let mut outcome =
-                            cli::test_runner::run_file_worker(&req, file, &order_names);
+                        let mut outcome = cli::test_runner::run_file_segments(
+                            &req,
+                            file,
+                            &order_names,
+                            &serial_flags,
+                        );
                         if outcome.snapshots_written > 0 {
                             eprintln!(
                                 "snapshots updated: {} written",
@@ -580,10 +592,11 @@ pub(super) fn run_test(
                             );
                             if rewritten > 0 {
                                 eprintln!("inline snapshots updated: {rewritten} rewritten");
-                                outcome = cli::test_runner::run_file_worker(
+                                outcome = cli::test_runner::run_file_segments(
                                     &req,
                                     file,
                                     &order_names,
+                                    &serial_flags,
                                 );
                                 if outcome.snapshots_written > 0 {
                                     eprintln!(
@@ -751,6 +764,7 @@ pub(super) fn run_test(
                     cmd.env_remove(cli::test_runner::WORKER_ENV);
                     cmd.env_remove(cli::test_runner::FILE_ENV);
                     cmd.env_remove(cli::test_runner::ORDER_ENV);
+                    cmd.env_remove(frontend::harness::SUPPRESS_SETUP_ENV);
                     match cmd.status() {
                         Ok(status) if status.success() => {}
                         Ok(status) => {
@@ -949,6 +963,7 @@ fn run_watch_child(args: &WatchLoopArgs<'_>, state: &WatchState) -> i32 {
     cmd.env_remove(cli::test_runner::WORKER_ENV);
     cmd.env_remove(cli::test_runner::FILE_ENV);
     cmd.env_remove(cli::test_runner::ORDER_ENV);
+    cmd.env_remove(frontend::harness::SUPPRESS_SETUP_ENV);
     cmd.stdin(std::process::Stdio::null());
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),

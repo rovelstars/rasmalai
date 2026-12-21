@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::mesh_proto::{
-    Action, ChunkStore, OutputFile, CHUNK_BYTES, chunk_digests, sha256_hex,
-    toolchain_digest_for,
+    install_sysroot_pack, Action, ChunkStore, OutputFile, CHUNK_BYTES, chunk_digests,
+    sha256_hex, toolchain_digest_for,
 };
 
 static BUILD_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -124,12 +124,25 @@ fn run_action(
 ) -> Result<Vec<OutputFile>, String> {
     let expected = toolchain_digest_for(&action.target_triple);
     if action.toolchain_digest != expected {
-        return Err(format!(
+        let mismatch = format!(
             "toolchain mismatch for target `{}`: action {} != worker {}",
             action.target_triple,
             digest_prefix(&action.toolchain_digest),
             digest_prefix(&expected)
-        ));
+        );
+        let store = sysroot::store::Store::default_store();
+        match install_sysroot_pack(cas, &store, &action.target_triple, &action.toolchain_digest) {
+            Ok(_) => {
+                let after = toolchain_digest_for(&action.target_triple);
+                if after != action.toolchain_digest {
+                    return Err(format!(
+                        "{mismatch}; sysroot pack installed but toolchain still differs (worker {})",
+                        digest_prefix(&after)
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("{mismatch}; {e}")),
+        }
     }
 
     let digests: Vec<String> = action.files.iter().map(|f| f.digest.clone()).collect();
@@ -290,7 +303,11 @@ fn collect_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh_proto::{FileInput, RamCas, local_host_triple};
+    use crate::mesh_proto::{
+        install_sysroot_pack, seed_sysroot_pack, sysroot_pack_key, sysroot_pack_parts_from_dir,
+        FileInput, RamCas, local_host_triple,
+    };
+    use std::collections::BTreeMap;
 
     const WIDGET_MAIN: &str = "export fn hello(): Int { return 42; }\n";
     const PRELUDE_MAIN: &str = "export fn hello(): Int { return 1; }\n\
@@ -504,6 +521,169 @@ mod tests {
         let err = execute_action(&action, &cas).unwrap_err();
         assert!(err.contains("missing 1"), "{err}");
         assert!(err.contains(&missing_digest[..16]), "{err}");
+    }
+
+    fn dummy_pack_manifest(triple: &str) -> String {
+        let target = sysroot::target::Target::parse(triple).unwrap();
+        let capabilities: Vec<String> = target
+            .capabilities
+            .iter()
+            .map(|c| format!("\"{}\"", c.as_str()))
+            .collect();
+        let tier = match target.tier.as_str() {
+            "1" => 1,
+            "2" => 2,
+            _ => 3,
+        };
+        format!(
+            "{{\"version\": 2, \"target\": \"{triple}\", \"arch\": \"{}\", \"os\": \"{}\", \"env\": \"{}\", \"object\": \"{}\", \"libc\": \"{}\", \"pointer_width\": {}, \"endian\": \"{}\", \"tier\": {tier}, \"capabilities\": [{}], \"cpu\": {{\"model\": \"generic\", \"features\": \"\"}}, \"loader\": null, \"kernel_min\": null, \"glibc_baseline\": null, \"prelude\": \"@std/prelude\", \"link\": {{\"search\": [\"lib/rustlib/{triple}/lib\"], \"crt\": {{\"static\": [\"crt1.o\"]}}, \"crt_end\": {{}}, \"libs\": {{}}, \"builtins\": null, \"runtime\": \"libruntime_native.a\"}}, \"runtime\": {{\"abi\": 1, \"file\": \"libruntime_native.a\", \"sha256\": null}}, \"integrity\": {{\"algorithm\": \"sha256\", \"digest\": \"sha256:{}\"}}}}",
+            target.arch.as_str(),
+            target.os.as_str(),
+            target.env.as_str(),
+            target.object.as_str(),
+            target.libc.as_str(),
+            target.pointer_width,
+            target.endian.as_str(),
+            capabilities.join(", "),
+            "0".repeat(64),
+        )
+    }
+
+    fn dummy_pack_dir(tag: &str, triple: &str, runtime: &[u8]) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rnx-mesh-worker-pack-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib").join("rustlib").join(triple).join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("crt1.o"), b"crt1").unwrap();
+        std::fs::write(lib.join("libruntime_native.a"), runtime).unwrap();
+        std::fs::write(
+            dir.join(sysroot::pack::MANIFEST_FILE),
+            dummy_pack_manifest(triple),
+        )
+        .unwrap();
+        let digest = sysroot::pack::Pack::digest(&dir).unwrap();
+        let body = dummy_pack_manifest(triple).replace(&"0".repeat(64), &digest[7..]);
+        std::fs::write(dir.join(sysroot::pack::MANIFEST_FILE), body).unwrap();
+        dir
+    }
+
+    fn seed_dummy_pack(cas: &RamCas, triple: &str, toolchain: &str) -> String {
+        let dir = dummy_pack_dir("seed", triple, b"runtime-bytes");
+        let parts = sysroot_pack_parts_from_dir(&dir, toolchain).unwrap();
+        let manifest: crate::mesh_proto::SysrootPackManifest =
+            serde_json::from_slice(&parts.manifest).unwrap();
+        let digest = manifest.pack_digest.clone();
+        seed_sysroot_pack(cas, &parts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        digest
+    }
+
+    struct TamperCas {
+        inner: RamCas,
+        tampered: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl crate::mesh_proto::ChunkStore for TamperCas {
+        fn have(&self, digest: &str) -> bool {
+            self.inner.have(digest)
+        }
+        fn get(&self, digest: &str) -> Option<Vec<u8>> {
+            match self.tampered.get(digest) {
+                Some(bytes) => Some(bytes.clone()),
+                None => self.inner.get(digest),
+            }
+        }
+        fn put(&self, digest: &str, bytes: &[u8]) -> Result<(), String> {
+            self.inner.put(digest, bytes)
+        }
+        fn stats(&self) -> (u64, u64) {
+            self.inner.stats()
+        }
+    }
+
+    #[test]
+    fn mesh_worker_installs_sysroot_pack_on_demand() {
+        let triple = "x86_64-unknown-linux-musl";
+        let toolchain = "ab".repeat(32);
+        let cas = RamCas::new(64 * 1024 * 1024);
+        let pack_digest = seed_dummy_pack(&cas, triple, &toolchain);
+        assert!(cas.have(&sysroot_pack_key(triple, &toolchain)));
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let home = std::env::temp_dir().join(format!(
+            "rnx-mesh-worker-home-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let store = sysroot::store::Store::at(&home);
+        let installed = install_sysroot_pack(&cas, &store, triple, &toolchain)
+            .expect("pack installs from the chunk store");
+        assert_eq!(installed.digest, pack_digest);
+        assert_eq!(installed.triple, triple);
+        assert_eq!(store.current_digest(triple), Some(pack_digest.clone()));
+        store.verify(triple).expect("installed pack verifies");
+        let runtime = installed
+            .path
+            .join("lib/rustlib/x86_64-unknown-linux-musl/lib/libruntime_native.a");
+        assert_eq!(std::fs::read(&runtime).unwrap(), b"runtime-bytes");
+        assert!(installed
+            .path
+            .join(sysroot::pack::MANIFEST_FILE)
+            .is_file());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mesh_worker_rejects_tampered_pack_chunk() {
+        let triple = "x86_64-unknown-linux-musl";
+        let toolchain = "cd".repeat(32);
+        let dir = dummy_pack_dir("tamper", triple, b"runtime-bytes");
+        let parts = sysroot_pack_parts_from_dir(&dir, &toolchain).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let inner = RamCas::new(64 * 1024 * 1024);
+        seed_sysroot_pack(&inner, &parts).unwrap();
+        let victim = parts.chunks[0].0.clone();
+        let mut tampered = BTreeMap::new();
+        tampered.insert(victim.clone(), b"evil bytes".to_vec());
+        let cas = TamperCas {
+            inner,
+            tampered,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let home = std::env::temp_dir().join(format!(
+            "rnx-mesh-worker-tamper-home-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let store = sysroot::store::Store::at(&home);
+        let err = install_sysroot_pack(&cas, &store, triple, &toolchain).unwrap_err();
+        assert!(err.contains("integrity check"), "{err}");
+        assert!(err.contains(&victim), "{err}");
+        assert!(store.list().is_empty(), "tampered pack must not install");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mesh_worker_reports_missing_sysroot_pack() {
+        let cas = RamCas::new(64 * 1024 * 1024);
+        let toolchain = "ef".repeat(32);
+        let mut action = sample_action(910_009, Vec::new());
+        action.toolchain_digest = toolchain.clone();
+        let err = execute_action(&action, &cas).unwrap_err();
+        assert!(err.contains("toolchain mismatch"), "{err}");
+        assert!(err.contains("missing sysroot pack"), "{err}");
+        assert!(
+            err.contains(&sysroot_pack_key(&action.target_triple, &toolchain)),
+            "{err}"
+        );
     }
 
     #[test]

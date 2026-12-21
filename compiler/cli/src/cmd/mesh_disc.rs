@@ -19,6 +19,33 @@ pub fn broadcast_target() -> SocketAddr {
     SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT))
 }
 
+pub fn loopback_target() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], DISCOVERY_PORT))
+}
+
+pub fn probe_targets(targets: &[SocketAddr]) -> Vec<SocketAddr> {
+    let base: Vec<SocketAddr> = if targets.is_empty() {
+        vec![broadcast_target()]
+    } else {
+        targets.to_vec()
+    };
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for target in &base {
+        if !out.contains(target) {
+            out.push(*target);
+        }
+    }
+    // Broadcast does not reliably loop back to a local listener on every
+    // host, so also unicast the probe to loopback on each target port.
+    for target in &base {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], target.port()));
+        if !out.contains(&loopback) {
+            out.push(loopback);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct SeenNode {
     pub beacon: Beacon,
@@ -234,10 +261,9 @@ pub fn bind_discovery(addr: SocketAddr) -> io::Result<UdpSocket> {
 }
 
 fn bind_collect_socket(targets: &[SocketAddr]) -> io::Result<UdpSocket> {
-    let directed_loopback = !targets.is_empty()
-        && targets.iter().all(|t| t.ip().is_loopback());
-    if directed_loopback {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
+    let any_loopback = targets.iter().any(|t| t.ip().is_loopback());
+    if any_loopback {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_broadcast(true).ok();
         return Ok(socket);
     }
@@ -268,11 +294,7 @@ pub fn send_probe_query(socket: &UdpSocket, targets: &[SocketAddr], nonce: &str)
 }
 
 pub fn collect_seen(window: Duration, targets: &[SocketAddr]) -> Vec<SeenNode> {
-    let effective: Vec<SocketAddr> = if targets.is_empty() {
-        vec![broadcast_target()]
-    } else {
-        targets.to_vec()
-    };
+    let effective: Vec<SocketAddr> = probe_targets(targets);
     let Ok(socket) = bind_collect_socket(&effective) else {
         return Vec::new();
     };
@@ -335,8 +357,9 @@ pub fn collect_nodes_to(window: Duration, targets: &[SocketAddr]) -> Vec<Beacon>
 }
 
 pub fn query_node(addr: SocketAddr, timeout: Duration) -> Option<SeenNode> {
-    let socket = bind_collect_socket(&[addr]).ok()?;
-    send_probe_query(&socket, &[addr], &probe_nonce());
+    let targets = probe_targets(&[addr]);
+    let socket = bind_collect_socket(&targets).ok()?;
+    send_probe_query(&socket, &targets, &probe_nonce());
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 65536];
     loop {
@@ -385,6 +408,61 @@ mod tests {
             ts_ms: seen_ms,
             hmac: None,
         }
+    }
+
+    #[test]
+    fn probe_targets_always_include_loopback() {
+        assert_eq!(
+            probe_targets(&[]),
+            vec![broadcast_target(), loopback_target()]
+        );
+        let directed = SocketAddr::from(([10, 0, 0, 5], 1234));
+        assert_eq!(
+            probe_targets(&[directed]),
+            vec![directed, SocketAddr::from(([127, 0, 0, 1], 1234))]
+        );
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 1234));
+        assert_eq!(probe_targets(&[loopback]), vec![loopback]);
+    }
+
+    #[test]
+    fn collect_seen_finds_local_node_via_loopback_unicast() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let responder = bind_discovery(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let port = responder.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let socket = responder;
+            socket.set_read_timeout(Some(Duration::from_millis(50))).ok();
+            let payload = serde_json::to_vec(&beacon("loopback-node", now_ms())).unwrap();
+            let mut buf = [0u8; 65536];
+            while !thread_stop.load(Ordering::Relaxed) {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if parse_probe_query(&buf[..n]).is_some() {
+                            let _ = socket.send_to(&payload, src);
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let broadcast_only = SocketAddr::from(([255, 255, 255, 255], port));
+        let seen = collect_seen(Duration::from_millis(900), &[broadcast_only]);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(
+            seen.iter().any(|n| n.beacon.node_id == "loopback-node"),
+            "loopback unicast should find the local node: {:?}",
+            seen.iter().map(|n| &n.beacon.node_id).collect::<Vec<_>>()
+        );
     }
 
     #[test]

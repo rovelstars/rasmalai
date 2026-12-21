@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +60,243 @@ pub fn local_target_triples() -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+pub const SYSROOT_PACK_KEY_PREFIX: &str = "sysroot-pack/";
+pub const SYSROOT_PACK_MANIFEST_FORMAT: u32 = 1;
+pub const MISSING_PACK_PREFIX: &str = "missing sysroot pack";
+
+pub fn sysroot_pack_key(target_triple: &str, toolchain_digest: &str) -> String {
+    format!("{SYSROOT_PACK_KEY_PREFIX}{target_triple}/{toolchain_digest}")
+}
+
+pub fn sysroot_pack_key_for(target_triple: &str) -> String {
+    sysroot_pack_key(target_triple, &toolchain_digest_for(target_triple))
+}
+
+pub fn parse_sysroot_pack_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(SYSROOT_PACK_KEY_PREFIX)?;
+    let (target, digest) = rest.split_once('/')?;
+    if digest.contains('/')
+        || target.is_empty()
+        || !target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((target, digest))
+}
+
+pub fn is_sysroot_pack_key(key: &str) -> bool {
+    parse_sysroot_pack_key(key).is_some()
+}
+
+pub fn missing_pack_error(target_triple: &str, toolchain_digest: &str) -> String {
+    let prefix: String = toolchain_digest.chars().take(16).collect();
+    format!(
+        "{MISSING_PACK_PREFIX} for target `{target_triple}`: no pack manifest at `{}` in the chunk store (toolchain {prefix})",
+        sysroot_pack_key(target_triple, toolchain_digest)
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SysrootPackFile {
+    pub rel_path: String,
+    pub size: u64,
+    pub chunks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SysrootPackManifest {
+    pub format: u32,
+    pub target: String,
+    pub toolchain_digest: String,
+    pub pack_digest: String,
+    pub files: Vec<SysrootPackFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SysrootPackParts {
+    pub key: String,
+    pub manifest: Vec<u8>,
+    pub chunks: Vec<(String, Vec<u8>)>,
+}
+
+pub fn sysroot_pack_parts(target_triple: &str) -> Result<SysrootPackParts, String> {
+    let store = sysroot::store::Store::default_store();
+    sysroot_pack_parts_from_store(
+        &store,
+        target_triple,
+        &toolchain_digest_for(target_triple),
+    )
+}
+
+pub fn sysroot_pack_parts_from_store(
+    store: &sysroot::store::Store,
+    target_triple: &str,
+    toolchain_digest: &str,
+) -> Result<SysrootPackParts, String> {
+    let pack_digest = store
+        .current_digest(target_triple)
+        .ok_or_else(|| missing_pack_error(target_triple, toolchain_digest))?;
+    let dir = store
+        .path_for(target_triple, &pack_digest)
+        .ok_or_else(|| missing_pack_error(target_triple, toolchain_digest))?;
+    sysroot_pack_parts_from_dir(&dir, toolchain_digest)
+}
+
+pub fn sysroot_pack_parts_from_dir(
+    source: &Path,
+    toolchain_digest: &str,
+) -> Result<SysrootPackParts, String> {
+    let pack = sysroot::pack::Pack::load(source).map_err(|e| e.to_string())?;
+    let target = pack.manifest.target.clone();
+    let pack_digest = pack.manifest.integrity.digest.clone();
+    let rel_files = sysroot::pack::pack_files(source).map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    let mut chunks: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for rel in rel_files {
+        let bytes = std::fs::read(source.join(&rel))
+            .map_err(|e| format!("cannot read pack file `{rel}`: {e}"))?;
+        let digests = chunk_digests(&bytes);
+        for (index, digest) in digests.iter().enumerate() {
+            if seen.insert(digest.clone()) {
+                let start = index * CHUNK_BYTES;
+                let end = (start + CHUNK_BYTES).min(bytes.len());
+                chunks.push((digest.clone(), bytes[start..end].to_vec()));
+            }
+        }
+        files.push(SysrootPackFile {
+            rel_path: rel,
+            size: bytes.len() as u64,
+            chunks: digests,
+        });
+    }
+    let manifest = SysrootPackManifest {
+        format: SYSROOT_PACK_MANIFEST_FORMAT,
+        target: target.clone(),
+        toolchain_digest: toolchain_digest.to_string(),
+        pack_digest,
+        files,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| format!("cannot encode sysroot pack manifest: {e}"))?;
+    Ok(SysrootPackParts {
+        key: sysroot_pack_key(&target, toolchain_digest),
+        manifest: manifest_bytes,
+        chunks,
+    })
+}
+
+pub fn seed_sysroot_pack(cas: &dyn ChunkStore, parts: &SysrootPackParts) -> Result<(), String> {
+    for (digest, bytes) in &parts.chunks {
+        cas.put(digest, bytes)?;
+    }
+    cas.put(&parts.key, &parts.manifest)
+}
+
+pub fn install_sysroot_pack(
+    cas: &dyn ChunkStore,
+    store: &sysroot::store::Store,
+    target_triple: &str,
+    toolchain_digest: &str,
+) -> Result<sysroot::store::Installed, String> {
+    let key = sysroot_pack_key(target_triple, toolchain_digest);
+    let manifest_bytes = cas
+        .get(&key)
+        .ok_or_else(|| missing_pack_error(target_triple, toolchain_digest))?;
+    let manifest: SysrootPackManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        format!("sysroot pack manifest `{key}` is corrupt: {e}")
+    })?;
+    if manifest.format != SYSROOT_PACK_MANIFEST_FORMAT {
+        return Err(format!(
+            "sysroot pack manifest `{key}` has unsupported format {}",
+            manifest.format
+        ));
+    }
+    if manifest.target != target_triple {
+        return Err(format!(
+            "sysroot pack manifest `{key}` is for target `{}` not `{target_triple}`",
+            manifest.target
+        ));
+    }
+    if manifest.toolchain_digest != toolchain_digest {
+        return Err(format!(
+            "sysroot pack manifest `{key}` toolchain digest does not match the requested pack"
+        ));
+    }
+    if !sysroot::pack::is_digest(&manifest.pack_digest) {
+        return Err(format!(
+            "sysroot pack manifest `{key}` carries a bad pack digest `{}`",
+            manifest.pack_digest
+        ));
+    }
+    let stage = store.staging_dir().map_err(|e| e.to_string())?;
+    if let Err(e) = materialize_pack_files(cas, &key, &stage, &manifest) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    let installed = store.install_from_dir(&stage, Some(&manifest.pack_digest));
+    let _ = std::fs::remove_dir_all(&stage);
+    installed.map_err(|e| {
+        format!("sysroot pack `{key}` failed verification on install: {e}")
+    })
+}
+
+fn materialize_pack_files(
+    cas: &dyn ChunkStore,
+    key: &str,
+    stage: &Path,
+    manifest: &SysrootPackManifest,
+) -> Result<(), String> {
+    let mut seen_rels: BTreeSet<String> = BTreeSet::new();
+    for file in &manifest.files {
+        sysroot::pack::validate_rel_path(&file.rel_path)
+            .map_err(|e| format!("sysroot pack file `{}`: {e}", file.rel_path))?;
+        if !seen_rels.insert(file.rel_path.clone()) {
+            return Err(format!(
+                "sysroot pack `{key}` lists `{}` twice",
+                file.rel_path
+            ));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        for digest in &file.chunks {
+            let chunk = cas.get(digest).ok_or_else(|| {
+                format!(
+                    "missing chunk {digest} for sysroot pack file `{}` (pack `{key}`)",
+                    file.rel_path
+                )
+            })?;
+            if sha256_hex(&chunk) != *digest {
+                return Err(format!(
+                    "chunk {digest} for sysroot pack file `{}` failed its integrity check",
+                    file.rel_path
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != file.size {
+            return Err(format!(
+                "sysroot pack file `{}` reassembled to {} bytes, expected {}",
+                file.rel_path,
+                bytes.len(),
+                file.size
+            ));
+        }
+        let dest = stage.join(&file.rel_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("cannot write `{}`: {e}", dest.display()))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,7 +533,9 @@ impl ChunkStore for RamCas {
     }
 
     fn put(&self, digest: &str, bytes: &[u8]) -> Result<(), String> {
-        if sha256_hex(bytes) != digest {
+        // Pack manifest keys are addresses, not content hashes; the manifest
+        // is authenticated by the pack digest and toolchain check on install.
+        if !is_sysroot_pack_key(digest) && sha256_hex(bytes) != digest {
             return Err(format!("chunk {digest} failed its integrity check"));
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -347,27 +586,45 @@ impl DiskCas {
                 .join(digest.to_ascii_lowercase()),
         )
     }
+
+    fn pack_path(&self, key: &str) -> Option<PathBuf> {
+        let (target, digest) = parse_sysroot_pack_key(key)?;
+        Some(
+            self.root
+                .join(SYSROOT_PACK_KEY_PREFIX.trim_end_matches('/'))
+                .join(target)
+                .join(digest),
+        )
+    }
+
+    fn path_for(&self, digest: &str) -> Option<PathBuf> {
+        if is_sysroot_pack_key(digest) {
+            self.pack_path(digest)
+        } else {
+            self.blob_path(digest)
+        }
+    }
 }
 
 impl ChunkStore for DiskCas {
     fn have(&self, digest: &str) -> bool {
-        self.blob_path(digest).is_some_and(|p| p.is_file())
+        self.path_for(digest).is_some_and(|p| p.is_file())
     }
 
     fn get(&self, digest: &str) -> Option<Vec<u8>> {
-        let bytes = std::fs::read(self.blob_path(digest)?).ok()?;
-        if sha256_hex(&bytes) != digest {
+        let bytes = std::fs::read(self.path_for(digest)?).ok()?;
+        if !is_sysroot_pack_key(digest) && sha256_hex(&bytes) != digest {
             return None;
         }
         Some(bytes)
     }
 
     fn put(&self, digest: &str, bytes: &[u8]) -> Result<(), String> {
-        if sha256_hex(bytes) != digest {
+        if !is_sysroot_pack_key(digest) && sha256_hex(bytes) != digest {
             return Err(format!("chunk {digest} failed its integrity check"));
         }
         let path = self
-            .blob_path(digest)
+            .path_for(digest)
             .ok_or_else(|| format!("bad chunk digest `{digest}`"))?;
         if path.is_file() {
             return Ok(());
@@ -446,4 +703,97 @@ pub fn free_ram_mb() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rnx-mesh-proto-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sysroot_pack_key_roundtrips_and_rejects_bad_shapes() {
+        let digest = "ab".repeat(32);
+        let key = sysroot_pack_key("aarch64-unknown-linux-gnu", &digest);
+        assert_eq!(key, format!("sysroot-pack/aarch64-unknown-linux-gnu/{digest}"));
+        assert!(is_sysroot_pack_key(&key));
+        assert_eq!(
+            parse_sysroot_pack_key(&key),
+            Some(("aarch64-unknown-linux-gnu", digest.as_str()))
+        );
+        for bad in [
+            "sysroot-pack/aarch64-unknown-linux-gnu/not-hex",
+            "sysroot-pack/aarch64-unknown-linux-gnu/ab/cd",
+            "sysroot-pack/../evil/ab",
+            "sysroot-pack//ab",
+            "other/aarch64-unknown-linux-gnu/ab",
+        ] {
+            let candidate = if bad.ends_with("/ab") && bad.starts_with("sysroot-pack/") {
+                format!("{bad}{}", "c".repeat(62))
+            } else {
+                bad.to_string()
+            };
+            assert!(!is_sysroot_pack_key(&candidate), "{candidate}");
+        }
+        assert!(!is_sysroot_pack_key(&"ab".repeat(32)));
+    }
+
+    #[test]
+    fn ram_cas_stores_pack_manifest_under_its_key() {
+        let cas = RamCas::new(1024 * 1024);
+        let key = sysroot_pack_key("x86_64-unknown-linux-musl", &"cd".repeat(32));
+        let manifest = br#"{"format":1,"target":"x86_64-unknown-linux-musl"}"#;
+        assert!(!cas.have(&key));
+        cas.put(&key, manifest).expect("pack manifest put");
+        assert!(cas.have(&key));
+        assert_eq!(cas.missing(&[key.clone()]), Vec::<String>::new());
+        assert_eq!(cas.get(&key).unwrap(), manifest);
+
+        let bad = sha256_hex(b"different bytes");
+        assert!(cas.put(&bad, b"chunk bytes").is_err());
+    }
+
+    #[test]
+    fn disk_cas_stores_pack_manifest_under_its_key() {
+        let root = scratch_dir("disk-pack");
+        let cas = DiskCas::new(root.clone());
+        let key = sysroot_pack_key("x86_64-unknown-linux-musl", &"ef".repeat(32));
+        let manifest = br#"{"format":1}"#;
+        assert!(!cas.have(&key));
+        cas.put(&key, manifest).expect("pack manifest put");
+        assert!(cas.have(&key));
+        assert_eq!(cas.get(&key).unwrap(), manifest);
+        let on_disk = root
+            .join("sysroot-pack")
+            .join("x86_64-unknown-linux-musl")
+            .join("ef".repeat(32));
+        assert_eq!(std::fs::read(&on_disk).unwrap(), manifest);
+
+        let payload = b"regular chunk".to_vec();
+        let digest = sha256_hex(&payload);
+        cas.put(&digest, &payload).expect("chunk put");
+        assert_eq!(cas.get(&digest).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_pack_error_names_target_key_and_toolchain() {
+        let digest = "ab".repeat(32);
+        let err = missing_pack_error("aarch64-unknown-linux-gnu", &digest);
+        assert!(err.starts_with(MISSING_PACK_PREFIX), "{err}");
+        assert!(err.contains("aarch64-unknown-linux-gnu"), "{err}");
+        assert!(err.contains(&sysroot_pack_key("aarch64-unknown-linux-gnu", &digest)), "{err}");
+    }
 }

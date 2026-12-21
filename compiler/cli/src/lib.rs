@@ -6302,6 +6302,7 @@ pub struct ListedTest {
     pub span: diagnostics::Span,
     pub ignored: bool,
     pub serial: bool,
+    pub concurrent: bool,
     pub reason: String,
 }
 
@@ -6370,6 +6371,7 @@ pub fn list_tests(
             span,
             ignored: info.ignored.is_some(),
             serial: info.serial,
+            concurrent: info.concurrent,
             reason: info.ignored.clone().unwrap_or_default(),
         });
     }

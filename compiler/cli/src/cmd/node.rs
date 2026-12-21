@@ -714,9 +714,13 @@ fn run_daemon(opts: &NodeOptions) {
 
     let beacon_targets: Vec<SocketAddr> = {
         let mut targets = vec![SocketAddr::from(([255, 255, 255, 255], udp_addr.port()))];
+        // Broadcast may not loop back to a local collector on this host.
+        targets.push(SocketAddr::from(([127, 0, 0, 1], udp_addr.port())));
         if let Some(directed) = &opts.discovery_addr {
             if let Ok(addr) = resolve_socket_addr(directed) {
-                targets.push(addr);
+                if !targets.contains(&addr) {
+                    targets.push(addr);
+                }
             }
         }
         targets
@@ -855,6 +859,105 @@ fn run_daemon(opts: &NodeOptions) {
         );
     } else {
         eprintln!("scratch wiped \u{00b7} cache discarded (ram storage)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli::mesh_proto::sysroot_pack_key;
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_answers_pack_have_put_get() {
+        use std::os::unix::net::UnixStream;
+
+        let shared = Arc::new(Shared {
+            node_id: "test-node".to_string(),
+            name: "test".to_string(),
+            tcp_port: 0,
+            cert_fp: String::new(),
+            toolchain_digest: "tc".to_string(),
+            host_triple: local_host_triple(),
+            target_triples: vec![local_host_triple()],
+            slots_total: 1,
+            slots_in_use: AtomicU32::new(0),
+            storage_kind: "ram".to_string(),
+            cas: Arc::new(RamCas::new(1024 * 1024)),
+            token: None,
+            actions_served: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            cancelled: Mutex::new(BTreeSet::new()),
+        });
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            handle_conn(Box::new(server), shared);
+        });
+
+        let exchange = |client: &mut UnixStream, frame: &Frame, payload: &[u8]| {
+            write_frame(client, frame, payload).unwrap();
+            read_frame(client).unwrap()
+        };
+
+        let (frame, _) = exchange(&mut client, &Frame::Hello { token: None }, &[]);
+        assert!(matches!(frame, Frame::HelloAck { .. }), "{frame:?}");
+
+        let key = sysroot_pack_key("x86_64-unknown-linux-musl", &"ab".repeat(32));
+        let (frame, _) = exchange(
+            &mut client,
+            &Frame::Have {
+                digests: vec![key.clone()],
+            },
+            &[],
+        );
+        match frame {
+            Frame::HaveAck { missing } => assert_eq!(missing, vec![key.clone()]),
+            other => panic!("expected HaveAck, got {other:?}"),
+        }
+
+        let manifest = br#"{"format":1,"target":"x86_64-unknown-linux-musl"}"#;
+        let (frame, _) = exchange(
+            &mut client,
+            &Frame::Put {
+                digest: key.clone(),
+            },
+            manifest,
+        );
+        match frame {
+            Frame::PutAck { ok, error } => {
+                assert!(ok, "pack put refused: {error:?}");
+            }
+            other => panic!("expected PutAck, got {other:?}"),
+        }
+
+        let (frame, _) = exchange(
+            &mut client,
+            &Frame::Have {
+                digests: vec![key.clone()],
+            },
+            &[],
+        );
+        match frame {
+            Frame::HaveAck { missing } => assert!(missing.is_empty(), "{missing:?}"),
+            other => panic!("expected HaveAck, got {other:?}"),
+        }
+
+        let (frame, payload) = exchange(
+            &mut client,
+            &Frame::Get {
+                digest: key.clone(),
+            },
+            &[],
+        );
+        match frame {
+            Frame::GetAck { digest } => assert_eq!(digest, key),
+            other => panic!("expected GetAck, got {other:?}"),
+        }
+        assert_eq!(payload, manifest);
+
+        drop(client);
+        let _ = server_handle.join();
     }
 }
 

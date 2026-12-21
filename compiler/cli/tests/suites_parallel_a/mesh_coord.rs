@@ -300,6 +300,75 @@ fn mesh_build_dispatches_remote_and_installs_product() {
 }
 
 #[test]
+fn mesh_build_dispatches_path_dep_remote() {
+    let node = spawn_node("pathdep", &["--name", "pathdep-node"]);
+    let udp = node.udp_addr().to_string();
+    let dir = crate::scratch::dir("mesh-coord-pathdep-app");
+    let root = dir.join("app");
+    let widget = dir.join("widget");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(widget.join("src")).unwrap();
+    std::fs::write(
+        widget.join("Project.config"),
+        "export default {\n    project: {\n        name: \"@acme/widget\",\n        version: \"1.2.0\"\n    },\n    entries: {\n        main: \"src/main.rnx\"\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        widget.join("src/main.rnx"),
+        "export fn hello(): Int { return 42; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Project.config"),
+        "export default {\n    project: {\n        name: \"meshapp\",\n        version: \"0.1.0\"\n    },\n    entries: {\n        main: \"src/main.rnx\"\n    },\n    dependencies: {\n        \"@acme/widget\": { path: \"../widget\" }\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rnx"),
+        "import { hello } from \"@acme/widget\";\nfn Main(): Int { return hello(); }\n",
+    )
+    .unwrap();
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let fx = Fixture {
+        _dir: dir,
+        root,
+        cache,
+    };
+    write_pin(&fx.cache, &[]);
+
+    let out = run_build(
+        &fx,
+        &["--mesh", "--mesh-peer", &udp, "--verbose"],
+        None,
+        false,
+    );
+    assert!(
+        out.status.success(),
+        "path dep mesh build failed\n{}",
+        combined(&out)
+    );
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("1 remote"),
+        "expected the path dep action to dispatch remotely:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("\u{1b}["),
+        "live segment bytes on non-TTY stderr:\n{stderr}"
+    );
+    assert!(
+        any_product_under(&fx.cache, "@acme/widget"),
+        "no @acme/widget product installed under {}",
+        fx.cache.display()
+    );
+
+    let node_lines = node.stop();
+    let joined = node_lines.join("\n");
+    assert!(joined.contains("done in"), "node logs:\n{joined}");
+}
+
+#[test]
 fn mesh_build_without_nodes_falls_back_local() {
     let fx = fixture("nonodes");
     write_pin(&fx.cache, &["fs"]);
