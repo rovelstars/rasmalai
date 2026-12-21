@@ -129,11 +129,13 @@ export class NativeFnSig {
 
 export class ImportSpecifier {
     let name: String;
+    let alias: String?;
     let isExport: Bool;
     let nativeFn: NativeFnSig?;
 
-    init(name: String, isExport: Bool, nativeFn: NativeFnSig?) {
+    init(name: String, alias: String?, isExport: Bool, nativeFn: NativeFnSig?) {
         this.name = name;
+        this.alias = alias;
         this.isExport = isExport;
         this.nativeFn = nativeFn;
     }

@@ -1,0 +1,1582 @@
+//! Canonical AST dump rendering in Rust derived-Debug shape.
+//!
+//! The rendering mirrors `{:?}` output for the AST types: struct
+//! braces with named fields, tuple/enum payloads in parentheses,
+//! `Some`/`None`, quoted escaped strings. Two deliberate choices
+//! where rnx values differ from Rust: `Expr.Float` renders the
+//! IEEE bit pattern in decimal (the token dump choice), and
+//! `ImportSpecifier` has no alias field in the Phase 3 rnx type,
+//! so the rendering omits `alias` there.
+import {
+    Span,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Attr,
+    Visibility,
+    visibilityName,
+    Decl,
+    ImportSource,
+    NativeFnSig,
+    ImportSpecifier,
+    ImportClause,
+    ImportDecl,
+    ExportSpecifier,
+    ExportClause,
+    ExportFromDecl,
+    ExportDefaultDecl,
+    RecordField,
+    EnumMember,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    CatchClause,
+    Stmt,
+    DestructureField,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    AssignOp,
+    assignOpName,
+    ArrayElem,
+    RecordEntry,
+    MapEntry,
+    Expr,
+    MarkupExpr,
+    MarkupAttr,
+    MarkupChild,
+    InterpPart,
+    CallArg,
+    BinOp,
+    binOpName,
+    UnOp,
+    unOpName,
+    PostfixOp,
+    postfixOpName,
+    Type,
+    FnType,
+    unsignedDecimal,
+    escapeTokenString
+} from "../lexer/lib";
+import { ByteBuffer } from "@std/bytes";
+
+class B {
+    let parts: Array<String>;
+
+    init() {
+        this.parts = [];
+    }
+
+    fn add(s: String): Void {
+        this.parts.push(s);
+    }
+
+    fn text(): String {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.parts.length() {
+            let bs = ByteBuffer.fromString(this.parts[i]).toArray();
+            let k = 0;
+            while k < bs.length() {
+                out.push(bs[k]);
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        if out.length() == 0 {
+            return "";
+        }
+        return ByteBuffer.fromArray(out).readString(0, out.length());
+    }
+}
+
+fn q(b: B, s: String): Void {
+    b.add("\"" + escapeTokenString(s) + "\"");
+}
+
+fn boolStr(v: Bool): String {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+fn spanDump(b: B, spn: Span): Void {
+    b.add("Span \{ start: " + spn.start.toString() + ", end: " + spn.end.toString() + " }");
+}
+
+fn optSpanDump(b: B, spn: Span?): Void {
+    if spn == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    spanDump(b, spn as Span);
+    b.add(")");
+}
+
+fn optStrDump(b: B, s: String?): Void {
+    if s == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    q(b, s as String);
+    b.add(")");
+}
+
+fn diagDump(b: B, d: Diagnostic): Void {
+    b.add("Diagnostic \{ code: " + d.code.asStr() + ", message: ");
+    q(b, d.message);
+    b.add(", span: ");
+    optSpanDump(b, d.span);
+    b.add(", hint: ");
+    optStrDump(b, d.hint);
+    b.add(", file: ");
+    optStrDump(b, d.file);
+    b.add(" }");
+}
+
+fn strListDump(b: B, xs: Array<String>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        q(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn optTypeDump(b: B, t: Type?): Void {
+    if t == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    typeDump(b, t as Type);
+    b.add(")");
+}
+
+fn typeListDump(b: B, xs: Array<Type>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        typeDump(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn bytesDump(b: B, xs: Array<Int>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        b.add(xs[i].toString());
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn attrListDump(b: B, xs: Array<Attr>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        attrDump(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn attrDump(b: B, a: Attr): Void {
+    b.add("Attr \{ inner: " + boolStr(a.inner) + ", name: ");
+    q(b, a.name);
+    b.add(", args: [");
+    let i = 0;
+    while i < a.args.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        exprSpannedDump(b, a.args[i]);
+        i = i + 1;
+    }
+    b.add("], span: ");
+    spanDump(b, a.span);
+    b.add(" }");
+}
+
+fn moduleDump(m: Module): String {
+    let b = new B();
+    b.add("Module \{ inner_attrs: ");
+    attrListDump(b, m.innerAttrs);
+    b.add(", decls: [");
+    let i = 0;
+    while i < m.decls.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        declSpannedDump(b, m.decls[i]);
+        i = i + 1;
+    }
+    b.add("], docs: ");
+    q(b, m.docs);
+    b.add(", warnings: [");
+    let w = 0;
+    while w < m.warnings.length() {
+        if w > 0 {
+            b.add(", ");
+        }
+        diagDump(b, m.warnings[w]);
+        w = w + 1;
+    }
+    b.add("], explicit_std_collections: " + boolStr(m.explicitStdCollections) + " }");
+    return b.text();
+}
+
+fn declSpannedDump(b: B, s: Spanned<Decl>): Void {
+    b.add("Spanned \{ node: ");
+    declDump(b, s.node);
+    b.add(", span: ");
+    spanDump(b, s.span);
+    b.add(" }");
+}
+
+fn typeParamsField(b: B, xs: Array<String>): Void {
+    b.add(", type_params: ");
+    strListDump(b, xs);
+}
+
+fn declDump(b: B, d: Decl): Void {
+    switch d {
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        b.add("Class \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        typeParamsField(b, typeParams);
+        b.add(", extends: ");
+        optTypeDump(b, extendsTy);
+        b.add(", with: ");
+        typeListDump(b, withList);
+        b.add(", members: ");
+        classMemberSpannedListDump(b, members);
+        b.add(", attrs: ");
+        attrListDump(b, attrs);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        b.add("Struct \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        typeParamsField(b, typeParams);
+        b.add(", members: ");
+        classMemberSpannedListDump(b, members);
+        b.add(", attrs: ");
+        attrListDump(b, attrs);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Trait(access, name, members, docs):
+        b.add("Trait \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        b.add(", members: ");
+        classMemberSpannedListDump(b, members);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Interface(access, name, typeParams, members, docs):
+        b.add("Interface \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        typeParamsField(b, typeParams);
+        b.add(", members: ");
+        classMemberSpannedListDump(b, members);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Extension(access, target, members, docs):
+        b.add("Extension \{ access: " + visibilityName(access) + ", target: ");
+        typeDump(b, target);
+        b.add(", members: ");
+        classMemberSpannedListDump(b, members);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Enum(access, name, typeParams, members, attrs, docs):
+        b.add("Enum \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        typeParamsField(b, typeParams);
+        b.add(", members: [");
+        let i = 0;
+        while i < members.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            enumMemberDump(b, members[i]);
+            i = i + 1;
+        }
+        b.add("], attrs: ");
+        attrListDump(b, attrs);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Record(access, name, typeParams, fields, attrs, docs):
+        b.add("Record \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        typeParamsField(b, typeParams);
+        b.add(", fields: [");
+        let j = 0;
+        while j < fields.length() {
+            if j > 0 {
+                b.add(", ");
+            }
+            b.add("RecordField \{ name: ");
+            q(b, fields[j].name);
+            b.add(", ty: ");
+            typeDump(b, fields[j].ty);
+            b.add(" }");
+            j = j + 1;
+        }
+        b.add("], attrs: ");
+        attrListDump(b, attrs);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Fn(f):
+        b.add("Fn(");
+        fnDeclDump(b, f);
+        b.add(")");
+        return;
+        case.Const(access, name, ty, value, docs):
+        b.add("Const \{ access: " + visibilityName(access) + ", name: ");
+        q(b, name);
+        b.add(", ty: ");
+        optTypeDump(b, ty);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(", docs: ");
+        q(b, docs);
+        b.add(" }");
+        return;
+        case.Import(dd):
+        b.add("Import(");
+        importDeclDump(b, dd);
+        b.add(")");
+        return;
+        case.ExportFrom(dd):
+        b.add("ExportFrom(");
+        exportFromDeclDump(b, dd);
+        b.add(")");
+        return;
+        case.ExportList(specs):
+        b.add("ExportList([");
+        let k = 0;
+        while k < specs.length() {
+            if k > 0 {
+                b.add(", ");
+            }
+            exportSpecifierDump(b, specs[k]);
+            k = k + 1;
+        }
+        b.add("])");
+        return;
+        case.ExportDefault(dd):
+        b.add("ExportDefault(");
+        b.add("ExportDefaultDecl \{ expr: ");
+        exprSpannedDump(b, dd.expr);
+        b.add(", span: ");
+        spanDump(b, dd.span);
+        b.add(" })");
+        return;
+        case.Stmt(s):
+        b.add("Stmt(");
+        stmtSpannedDump(b, s);
+        b.add(")");
+        return;
+    }
+}
+
+fn exportSpecifierDump(b: B, s: ExportSpecifier): Void {
+    b.add("ExportSpecifier \{ name: ");
+    q(b, s.name);
+    b.add(", alias: ");
+    optStrDump(b, s.alias);
+    b.add(" }");
+}
+
+fn enumMemberDump(b: B, m: EnumMember): Void {
+    b.add("EnumMember \{ name: ");
+    q(b, m.name);
+    b.add(", payload: ");
+    typeListDump(b, m.payload);
+    b.add(", docs: ");
+    q(b, m.docs);
+    b.add(" }");
+}
+
+fn importSourceDump(b: B, s: ImportSource): Void {
+    switch s {
+        case.Module(p):
+        b.add("Module(");
+        q(b, p);
+        b.add(")");
+        return;
+        case.Native(p):
+        b.add("Native(");
+        q(b, p);
+        b.add(")");
+        return;
+        case.Runtime(p):
+        b.add("Runtime(");
+        q(b, p);
+        b.add(")");
+        return;
+        case.Json(p):
+        b.add("Json(");
+        q(b, p);
+        b.add(")");
+        return;
+        case.Toml(p):
+        b.add("Toml(");
+        q(b, p);
+        b.add(")");
+        return;
+        case.Rust(p):
+        b.add("Rust(");
+        q(b, p);
+        b.add(")");
+        return;
+    }
+}
+
+fn nativeFnSigDump(b: B, s: NativeFnSig): Void {
+    b.add("NativeFnSig \{ name: ");
+    q(b, s.name);
+    b.add(", params: ");
+    paramListDump(b, s.params);
+    b.add(", ret: ");
+    optTypeDump(b, s.ret);
+    b.add(", alias: ");
+    optStrDump(b, s.alias);
+    b.add(", receiver: ");
+    optStrDump(b, s.receiver);
+    b.add(", template: ");
+    optStrDump(b, s.template);
+    b.add(" }");
+}
+
+fn importSpecifierDump(b: B, s: ImportSpecifier): Void {
+    b.add("ImportSpecifier \{ name: ");
+    q(b, s.name);
+    b.add(", is_export: " + boolStr(s.isExport) + ", native_fn: ");
+    if s.nativeFn == null {
+        b.add("None");
+    } else {
+        b.add("Some(");
+        nativeFnSigDump(b, s.nativeFn as NativeFnSig);
+        b.add(")");
+    }
+    b.add(" }");
+}
+
+fn importSpecifierListDump(b: B, xs: Array<ImportSpecifier>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        importSpecifierDump(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn importClauseDump(b: B, c: ImportClause): Void {
+    switch c {
+        case.Named(specs):
+        b.add("Named(");
+        importSpecifierListDump(b, specs);
+        b.add(")");
+        return;
+        case.Default(n):
+        b.add("Default(");
+        q(b, n);
+        b.add(")");
+        return;
+        case.DefaultAndNamed(n, specs):
+        b.add("DefaultAndNamed(");
+        q(b, n);
+        b.add(", ");
+        importSpecifierListDump(b, specs);
+        b.add(")");
+        return;
+        case.Namespace(n):
+        b.add("Namespace(");
+        q(b, n);
+        b.add(")");
+        return;
+        case.Star:
+        b.add("Star");
+        return;
+        case.SideEffect:
+        b.add("SideEffect");
+        return;
+    }
+}
+
+fn importDeclDump(b: B, d: ImportDecl): Void {
+    b.add("ImportDecl \{ clause: ");
+    importClauseDump(b, d.clause);
+    b.add(", source: ");
+    importSourceDump(b, d.source);
+    b.add(", source_span: ");
+    spanDump(b, d.sourceSpan);
+    b.add(" }");
+}
+
+fn exportClauseDump(b: B, c: ExportClause): Void {
+    switch c {
+        case.Named(specs):
+        b.add("Named([");
+        let i = 0;
+        while i < specs.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            exportSpecifierDump(b, specs[i]);
+            i = i + 1;
+        }
+        b.add("])");
+        return;
+        case.All(alias):
+        b.add("All \{ alias: ");
+        optStrDump(b, alias);
+        b.add(" }");
+        return;
+        case.Native(sigs):
+        b.add("Native([");
+        let j = 0;
+        while j < sigs.length() {
+            if j > 0 {
+                b.add(", ");
+            }
+            nativeFnSigDump(b, sigs[j]);
+            j = j + 1;
+        }
+        b.add("])");
+        return;
+    }
+}
+
+fn exportFromDeclDump(b: B, d: ExportFromDecl): Void {
+    b.add("ExportFromDecl \{ clause: ");
+    exportClauseDump(b, d.clause);
+    b.add(", source: ");
+    importSourceDump(b, d.source);
+    b.add(", source_span: ");
+    spanDump(b, d.sourceSpan);
+    b.add(" }");
+}
+
+fn paramDump(b: B, p: Param): Void {
+    b.add("Param \{ name: ");
+    q(b, p.name);
+    b.add(", span: ");
+    spanDump(b, p.span);
+    b.add(", ty: ");
+    optTypeDump(b, p.ty);
+    b.add(", default: ");
+    if p.defaultValue == null {
+        b.add("None");
+    } else {
+        b.add("Some(");
+        exprSpannedDump(b, p.defaultValue as Spanned<Expr>);
+        b.add(")");
+    }
+    b.add(", promote: " + boolStr(p.promote) + ", by_ref: " + boolStr(p.byRef) + ", by_mut: " + boolStr(p.byMut) + " }");
+}
+
+fn paramListDump(b: B, xs: Array<Param>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        paramDump(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn blockDump(b: B, blk: Block): Void {
+    b.add("Block \{ attrs: ");
+    attrListDump(b, blk.attrs);
+    b.add(", stmts: ");
+    stmtSpannedListDump(b, blk.stmts);
+    b.add(" }");
+}
+
+fn optBlockDump(b: B, blk: Block?): Void {
+    if blk == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    blockDump(b, blk as Block);
+    b.add(")");
+}
+
+fn fnBodyDump(b: B, body: FnBody): Void {
+    switch body {
+        case.Block(blk):
+        b.add("Block(");
+        blockDump(b, blk);
+        b.add(")");
+        return;
+        case.Expr(e):
+        b.add("Expr(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+    }
+}
+
+fn fnDeclDump(b: B, f: FnDecl): Void {
+    b.add("FnDecl \{ access: " + visibilityName(f.access) + ", name: ");
+    q(b, f.name);
+    b.add(", type_params: ");
+    strListDump(b, f.typeParams);
+    b.add(", params: ");
+    paramListDump(b, f.params);
+    b.add(", ret: ");
+    optTypeDump(b, f.ret);
+    b.add(", throws: " + boolStr(f.isThrows));
+    b.add(", is_unsafe: " + boolStr(f.isUnsafe));
+    b.add(", is_async: " + boolStr(f.isAsync));
+    b.add(", is_static: " + boolStr(f.isStatic));
+    b.add(", is_test: " + boolStr(f.isTest));
+    b.add(", is_bench: " + boolStr(f.isBench));
+    b.add(", is_macro: " + boolStr(f.isMacro));
+    b.add(", body: ");
+    fnBodyDump(b, f.body);
+    b.add(", attrs: ");
+    attrListDump(b, f.attrs);
+    b.add(", docs: ");
+    q(b, f.docs);
+    b.add(" }");
+}
+
+fn fieldDeclDump(b: B, f: FieldDecl): Void {
+    b.add("FieldDecl \{ access: " + visibilityName(f.access) + ", mutable: " + boolStr(f.mutable) + ", name: ");
+    q(b, f.name);
+    b.add(", ty: ");
+    optTypeDump(b, f.ty);
+    b.add(", value: ");
+    if f.value == null {
+        b.add("None");
+    } else {
+        b.add("Some(");
+        exprSpannedDump(b, f.value as Spanned<Expr>);
+        b.add(")");
+    }
+    b.add(", attrs: ");
+    attrListDump(b, f.attrs);
+    b.add(", docs: ");
+    q(b, f.docs);
+    b.add(" }");
+}
+
+fn classMemberDump(b: B, m: ClassMember): Void {
+    switch m {
+        case.Field(f):
+        b.add("Field(");
+        fieldDeclDump(b, f);
+        b.add(")");
+        return;
+        case.Method(f):
+        b.add("Method(");
+        fnDeclDump(b, f);
+        b.add(")");
+        return;
+        case.Init(params, body):
+        b.add("Init \{ params: ");
+        paramListDump(b, params);
+        b.add(", body: ");
+        blockDump(b, body);
+        b.add(" }");
+        return;
+        case.Deinit(body):
+        b.add("Deinit(");
+        blockDump(b, body);
+        b.add(")");
+        return;
+        case.OnReload(params, body):
+        b.add("OnReload \{ params: ");
+        paramListDump(b, params);
+        b.add(", body: ");
+        blockDump(b, body);
+        b.add(" }");
+        return;
+    }
+}
+
+fn classMemberSpannedListDump(b: B, xs: Array<Spanned<ClassMember>>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        b.add("Spanned \{ node: ");
+        classMemberDump(b, xs[i].node);
+        b.add(", span: ");
+        spanDump(b, xs[i].span);
+        b.add(" }");
+        i = i + 1;
+    }
+    b.add("]");
+}
+fn stmtSpannedDump(b: B, s: Spanned<Stmt>): Void {
+    b.add("Spanned \{ node: ");
+    stmtDump(b, s.node);
+    b.add(", span: ");
+    spanDump(b, s.span);
+    b.add(" }");
+}
+
+fn stmtSpannedListDump(b: B, xs: Array<Spanned<Stmt>>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        stmtSpannedDump(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn optStmtListDump(b: B, xs: Array<Spanned<Stmt>>?): Void {
+    if xs == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    stmtSpannedListDump(b, xs as Array<Spanned<Stmt>>);
+    b.add(")");
+}
+
+fn exprSpannedDump(b: B, s: Spanned<Expr>): Void {
+    b.add("Spanned \{ node: ");
+    exprDump(b, s.node);
+    b.add(", span: ");
+    spanDump(b, s.span);
+    b.add(" }");
+}
+
+fn optExprSpannedDump(b: B, s: Spanned<Expr>?): Void {
+    if s == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    exprSpannedDump(b, s as Spanned<Expr>);
+    b.add(")");
+}
+
+fn ifCondDump(b: B, c: IfCond): Void {
+    switch c {
+        case.Expr(e):
+        b.add("Expr(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+        case.Let(name, value):
+        b.add("Let \{ name: ");
+        q(b, name);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+    }
+}
+
+fn elseDump(b: B, e: Else?): Void {
+    if e == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    let ev = e as Else;
+    switch ev {
+        case.Block(blk):
+        b.add("Block(");
+        blockDump(b, blk);
+        b.add("))");
+        return;
+        case.If(s):
+        b.add("If(");
+        stmtSpannedDump(b, s);
+        b.add("))");
+        return;
+    }
+}
+
+fn forBindingDump(b: B, fb: ForBinding): Void {
+    switch fb {
+        case.One(n):
+        b.add("One(");
+        q(b, n);
+        b.add(")");
+        return;
+        case.Many(ns):
+        b.add("Many(");
+        strListDump(b, ns);
+        b.add(")");
+        return;
+    }
+}
+
+fn patternDump(b: B, p: Pattern): Void {
+    switch p {
+        case.Literal(e):
+        b.add("Literal(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+        case.Range(lo, hi, inclusive):
+        b.add("Range \{ lo: ");
+        exprSpannedDump(b, lo);
+        b.add(", hi: ");
+        exprSpannedDump(b, hi);
+        b.add(", inclusive: " + boolStr(inclusive) + " }");
+        return;
+        case.Is(t):
+        b.add("Is(");
+        typeDump(b, t);
+        b.add(")");
+        return;
+        case.Enum(path, args):
+        b.add("Enum \{ path: ");
+        strListDump(b, path);
+        b.add(", args: [");
+        let i = 0;
+        while i < args.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            patternDump(b, args[i]);
+            i = i + 1;
+        }
+        b.add("] }");
+        return;
+        case.Wildcard:
+        b.add("Wildcard");
+        return;
+    }
+}
+
+fn switchCaseDump(b: B, c: SwitchCase): Void {
+    b.add("SwitchCase \{ pattern: ");
+    patternDump(b, c.pattern);
+    b.add(", guard: ");
+    optExprSpannedDump(b, c.guardExpr);
+    b.add(", body: ");
+    stmtSpannedListDump(b, c.body);
+    b.add(" }");
+}
+
+fn switchExprBodyDump(b: B, body: SwitchExprBody): Void {
+    switch body {
+        case.Expr(e):
+        b.add("Expr(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+        case.Block(blk):
+        b.add("Block(");
+        blockDump(b, blk);
+        b.add(")");
+        return;
+    }
+}
+
+fn optSwitchExprBodyDump(b: B, body: SwitchExprBody?): Void {
+    if body == null {
+        b.add("None");
+        return;
+    }
+    b.add("Some(");
+    switchExprBodyDump(b, body as SwitchExprBody);
+    b.add(")");
+}
+
+fn switchExprCaseDump(b: B, c: SwitchExprCase): Void {
+    b.add("SwitchExprCase \{ pattern: ");
+    patternDump(b, c.pattern);
+    b.add(", guard: ");
+    optExprSpannedDump(b, c.guardExpr);
+    b.add(", body: ");
+    switchExprBodyDump(b, c.body);
+    b.add(" }");
+}
+
+fn stmtDump(b: B, st: Stmt): Void {
+    switch st {
+        case.Var(mutable, isStatic, name, ty, value):
+        b.add("Var \{ mutable: " + boolStr(mutable) + ", is_static: " + boolStr(isStatic) + ", name: ");
+        q(b, name);
+        b.add(", ty: ");
+        optTypeDump(b, ty);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+        case.DestructureTuple(names, ty, value):
+        b.add("DestructureTuple \{ names: ");
+        strListDump(b, names);
+        b.add(", ty: ");
+        optTypeDump(b, ty);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+        case.DestructureRecord(fields, rest, value):
+        b.add("DestructureRecord \{ fields: [");
+        let i = 0;
+        while i < fields.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            b.add("(");
+            q(b, fields[i].source);
+            b.add(", ");
+            q(b, fields[i].target);
+            b.add(")");
+            i = i + 1;
+        }
+        b.add("], rest: ");
+        optStrDump(b, rest);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+        case.DestructureArray(names, rest, value):
+        b.add("DestructureArray \{ names: ");
+        strListDump(b, names);
+        b.add(", rest: ");
+        optStrDump(b, rest);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+        case.Assign(target, op, value):
+        b.add("Assign \{ target: ");
+        exprSpannedDump(b, target);
+        b.add(", op: " + assignOpName(op) + ", value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+        case.Expr(e):
+        b.add("Expr(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+        case.If(cond, thenBlock, otherwise):
+        b.add("If \{ cond: ");
+        ifCondDump(b, cond);
+        b.add(", then: ");
+        blockDump(b, thenBlock);
+        b.add(", otherwise: ");
+        elseDump(b, otherwise);
+        b.add(" }");
+        return;
+        case.For(binding, iter, body):
+        b.add("For \{ binding: ");
+        forBindingDump(b, binding);
+        b.add(", iter: ");
+        exprSpannedDump(b, iter);
+        b.add(", body: ");
+        blockDump(b, body);
+        b.add(" }");
+        return;
+        case.While(cond, body):
+        b.add("While \{ cond: ");
+        exprSpannedDump(b, cond);
+        b.add(", body: ");
+        blockDump(b, body);
+        b.add(" }");
+        return;
+        case.DoWhile(body, cond):
+        b.add("DoWhile \{ body: ");
+        blockDump(b, body);
+        b.add(", cond: ");
+        exprSpannedDump(b, cond);
+        b.add(" }");
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        b.add("Switch \{ scrutinee: ");
+        exprSpannedDump(b, scrutinee);
+        b.add(", cases: [");
+        let j = 0;
+        while j < cases.length() {
+            if j > 0 {
+                b.add(", ");
+            }
+            switchCaseDump(b, cases[j]);
+            j = j + 1;
+        }
+        b.add("], default: ");
+        optStmtListDump(b, defaultBody);
+        b.add(" }");
+        return;
+        case.Return(v):
+        b.add("Return(");
+        optExprSpannedDump(b, v);
+        b.add(")");
+        return;
+        case.Break:
+        b.add("Break");
+        return;
+        case.Continue:
+        b.add("Continue");
+        return;
+        case.Fallthrough:
+        b.add("Fallthrough");
+        return;
+        case.Pass:
+        b.add("Pass");
+        return;
+        case.Empty:
+        b.add("Empty");
+        return;
+        case.Assert(e):
+        b.add("Assert(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+        case.Defer(body):
+        b.add("Defer(");
+        blockDump(b, body);
+        b.add(")");
+        return;
+        case.Guard(name, value, otherwise):
+        b.add("Guard \{ name: ");
+        q(b, name);
+        b.add(", value: ");
+        exprSpannedDump(b, value);
+        b.add(", otherwise: ");
+        blockDump(b, otherwise);
+        b.add(" }");
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        b.add("Try \{ body: ");
+        blockDump(b, body);
+        b.add(", catch: ");
+        if catchClause == null {
+            b.add("None");
+        } else {
+            let cc = catchClause as CatchClause;
+            b.add("Some((");
+            q(b, cc.name);
+            b.add(", ");
+            blockDump(b, cc.body);
+            b.add("))");
+        }
+        b.add(", finally: ");
+        optBlockDump(b, finallyBlock);
+        b.add(" }");
+        return;
+        case.Throw(v):
+        b.add("Throw(");
+        optExprSpannedDump(b, v);
+        b.add(")");
+        return;
+        case.UnsafeBlock(body):
+        b.add("UnsafeBlock(");
+        blockDump(b, body);
+        b.add(")");
+        return;
+        case.ArenaBlock(arena, body):
+        b.add("ArenaBlock \{ arena: ");
+        exprSpannedDump(b, arena);
+        b.add(", body: ");
+        blockDump(b, body);
+        b.add(" }");
+        return;
+        case.Slot(name, body):
+        b.add("Slot \{ name: ");
+        q(b, name);
+        b.add(", body: ");
+        blockDump(b, body);
+        b.add(" }");
+        return;
+        case.Spread(value):
+        b.add("Spread \{ value: ");
+        exprSpannedDump(b, value);
+        b.add(" }");
+        return;
+    }
+}
+
+fn callArgDump(b: B, a: CallArg): Void {
+    b.add("CallArg \{ name: ");
+    optStrDump(b, a.name);
+    b.add(", value: ");
+    exprSpannedDump(b, a.value);
+    b.add(" }");
+}
+
+fn callArgListDump(b: B, xs: Array<CallArg>): Void {
+    b.add("[");
+    let i = 0;
+    while i < xs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        callArgDump(b, xs[i]);
+        i = i + 1;
+    }
+    b.add("]");
+}
+
+fn markupAttrDump(b: B, a: MarkupAttr): Void {
+    b.add("MarkupAttr \{ name: ");
+    q(b, a.name);
+    b.add(", name_span: ");
+    spanDump(b, a.nameSpan);
+    b.add(", value: ");
+    optExprSpannedDump(b, a.value);
+    b.add(", span: ");
+    spanDump(b, a.span);
+    b.add(" }");
+}
+
+fn markupChildDump(b: B, c: MarkupChild): Void {
+    switch c {
+        case.Text(text, span):
+        b.add("Text \{ text: ");
+        q(b, text);
+        b.add(", span: ");
+        spanDump(b, span);
+        b.add(" }");
+        return;
+        case.Expr(e):
+        b.add("Expr(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+        case.Element(e):
+        b.add("Element(");
+        exprSpannedDump(b, e);
+        b.add(")");
+        return;
+    }
+}
+
+fn markupDump(b: B, mk: MarkupExpr): Void {
+    b.add("MarkupExpr \{ callee: ");
+    optExprSpannedDump(b, mk.callee);
+    b.add(", type_args: ");
+    typeListDump(b, mk.typeArgs);
+    b.add(", attrs: [");
+    let i = 0;
+    while i < mk.attrs.length() {
+        if i > 0 {
+            b.add(", ");
+        }
+        markupAttrDump(b, mk.attrs[i]);
+        i = i + 1;
+    }
+    b.add("], children: [");
+    let j = 0;
+    while j < mk.children.length() {
+        if j > 0 {
+            b.add(", ");
+        }
+        markupChildDump(b, mk.children[j]);
+        j = j + 1;
+    }
+    b.add("], self_closing: " + boolStr(mk.selfClosing) + ", close_span: ");
+    optSpanDump(b, mk.closeSpan);
+    b.add(" }");
+}
+
+fn interpPartDump(b: B, part: InterpPart): Void {
+    switch part {
+        case.Text(t):
+        b.add("Text(");
+        q(b, t);
+        b.add(")");
+        return;
+        case.Expr(pe):
+        b.add("Expr(");
+        exprSpannedDump(b, pe);
+        b.add(")");
+        return;
+    }
+}
+
+fn recordEntryDump(b: B, entry: RecordEntry): Void {
+    switch entry {
+        case.Field(n, v):
+        b.add("Field(");
+        q(b, n);
+        b.add(", ");
+        exprSpannedDump(b, v);
+        b.add(")");
+        return;
+        case.Spread(v):
+        b.add("Spread(");
+        exprSpannedDump(b, v);
+        b.add(")");
+        return;
+    }
+}
+
+fn mapEntryDump(b: B, entry: MapEntry): Void {
+    switch entry {
+        case.Field(n, v):
+        b.add("Field(");
+        q(b, n);
+        b.add(", ");
+        exprSpannedDump(b, v);
+        b.add(")");
+        return;
+        case.Spread(v):
+        b.add("Spread(");
+        exprSpannedDump(b, v);
+        b.add(")");
+        return;
+    }
+}
+
+fn exprDump(b: B, e: Expr): Void {
+    switch e {
+        case.Ident(name):
+        b.add("Ident(");
+        q(b, name);
+        b.add(")");
+        return;
+        case.This:
+        b.add("This");
+        return;
+        case.Super:
+        b.add("Super");
+        return;
+        case.Bool(v):
+        b.add("Bool(" + boolStr(v) + ")");
+        return;
+        case.Null:
+        b.add("Null");
+        return;
+        case.Int(v):
+        b.add("Int(" + v.toString() + ")");
+        return;
+        case.UInt(v):
+        b.add("UInt(" + unsignedDecimal(v) + ")");
+        return;
+        case.Bytes(xs):
+        b.add("Bytes(");
+        bytesDump(b, xs);
+        b.add(")");
+        return;
+        case.Float(v):
+        b.add("Float(" + unsignedDecimal(v.toBits()) + ")");
+        return;
+        case.Interp(parts):
+        b.add("Interp([");
+        let i = 0;
+        while i < parts.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            interpPartDump(b, parts[i]);
+            i = i + 1;
+        }
+        b.add("])");
+        return;
+        case.Array(elems):
+        b.add("Array([");
+        let j = 0;
+        while j < elems.length() {
+            if j > 0 {
+                b.add(", ");
+            }
+            b.add("ArrayElem \{ spread: " + boolStr(elems[j].spread) + ", expr: ");
+            exprSpannedDump(b, elems[j].expr);
+            b.add(" }");
+            j = j + 1;
+        }
+        b.add("])");
+        return;
+        case.Record(entries):
+        b.add("Record([");
+        let k = 0;
+        while k < entries.length() {
+            if k > 0 {
+                b.add(", ");
+            }
+            recordEntryDump(b, entries[k]);
+            k = k + 1;
+        }
+        b.add("])");
+        return;
+        case.MapLiteral(entries2):
+        b.add("MapLiteral([");
+        let k2 = 0;
+        while k2 < entries2.length() {
+            if k2 > 0 {
+                b.add(", ");
+            }
+            mapEntryDump(b, entries2[k2]);
+            k2 = k2 + 1;
+        }
+        b.add("])");
+        return;
+        case.Binary(op, lhs, rhs):
+        b.add("Binary \{ op: " + binOpName(op) + ", lhs: ");
+        exprSpannedDump(b, lhs);
+        b.add(", rhs: ");
+        exprSpannedDump(b, rhs);
+        b.add(" }");
+        return;
+        case.Unary(op, rhs):
+        b.add("Unary \{ op: " + unOpName(op) + ", rhs: ");
+        exprSpannedDump(b, rhs);
+        b.add(" }");
+        return;
+        case.Postfix(op, ex):
+        b.add("Postfix \{ op: " + postfixOpName(op) + ", expr: ");
+        exprSpannedDump(b, ex);
+        b.add(" }");
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        b.add("Ternary \{ cond: ");
+        exprSpannedDump(b, cond);
+        b.add(", then: ");
+        exprSpannedDump(b, thenE);
+        b.add(", otherwise: ");
+        exprSpannedDump(b, otherwise);
+        b.add(" }");
+        return;
+        case.Coalesce(lhs, rhs):
+        b.add("Coalesce \{ lhs: ");
+        exprSpannedDump(b, lhs);
+        b.add(", rhs: ");
+        exprSpannedDump(b, rhs);
+        b.add(" }");
+        return;
+        case.OptChain(base, field):
+        b.add("OptChain \{ base: ");
+        exprSpannedDump(b, base);
+        b.add(", field: ");
+        q(b, field);
+        b.add(" }");
+        return;
+        case.OptCall(base, field, args):
+        b.add("OptCall \{ base: ");
+        exprSpannedDump(b, base);
+        b.add(", field: ");
+        q(b, field);
+        b.add(", args: ");
+        callArgListDump(b, args);
+        b.add(" }");
+        return;
+        case.Range(lo, hi, inclusive):
+        b.add("Range \{ lo: ");
+        exprSpannedDump(b, lo);
+        b.add(", hi: ");
+        exprSpannedDump(b, hi);
+        b.add(", inclusive: " + boolStr(inclusive) + " }");
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        b.add("Call \{ callee: ");
+        exprSpannedDump(b, callee);
+        b.add(", type_args: ");
+        typeListDump(b, typeArgs);
+        b.add(", args: ");
+        callArgListDump(b, args);
+        b.add(", trailing: ");
+        optBlockDump(b, trailing);
+        b.add(" }");
+        return;
+        case.New(target, typeArgs, args):
+        b.add("New \{ target: ");
+        q(b, target);
+        b.add(", type_args: ");
+        typeListDump(b, typeArgs);
+        b.add(", args: ");
+        callArgListDump(b, args);
+        b.add(" }");
+        return;
+        case.Index(base, index):
+        b.add("Index \{ base: ");
+        exprSpannedDump(b, base);
+        b.add(", index: ");
+        exprSpannedDump(b, index);
+        b.add(" }");
+        return;
+        case.Member(base, field):
+        b.add("Member \{ base: ");
+        exprSpannedDump(b, base);
+        b.add(", field: ");
+        q(b, field);
+        b.add(" }");
+        return;
+        case.Cast(ex, ty):
+        b.add("Cast \{ expr: ");
+        exprSpannedDump(b, ex);
+        b.add(", ty: ");
+        typeDump(b, ty);
+        b.add(" }");
+        return;
+        case.Is(base, target):
+        b.add("Is \{ base: ");
+        exprSpannedDump(b, base);
+        b.add(", target: ");
+        typeDump(b, target);
+        b.add(" }");
+        return;
+        case.ImplicitMember(path):
+        b.add("ImplicitMember(");
+        strListDump(b, path);
+        b.add(")");
+        return;
+        case.Macro(name, args, bracket):
+        b.add("Macro \{ name: ");
+        q(b, name);
+        b.add(", args: [");
+        let m2 = 0;
+        while m2 < args.length() {
+            if m2 > 0 {
+                b.add(", ");
+            }
+            exprSpannedDump(b, args[m2]);
+            m2 = m2 + 1;
+        }
+        b.add("], bracket: " + boolStr(bracket) + " }");
+        return;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        b.add("Closure \{ decay: " + boolStr(decay) + ", is_async: " + boolStr(isAsync) + ", params: ");
+        paramListDump(b, params);
+        b.add(", ret: ");
+        optTypeDump(b, ret);
+        b.add(", throws: " + boolStr(isThrows) + ", body: ");
+        fnBodyDump(b, body);
+        b.add(" }");
+        return;
+        case.UnsafeBlock(body):
+        b.add("UnsafeBlock(");
+        blockDump(b, body);
+        b.add(")");
+        return;
+        case.Await(inner):
+        b.add("Await(");
+        exprSpannedDump(b, inner);
+        b.add(")");
+        return;
+        case.Propagate(inner):
+        b.add("Propagate(");
+        exprSpannedDump(b, inner);
+        b.add(")");
+        return;
+        case.Tuple(items):
+        b.add("Tuple([");
+        let t2 = 0;
+        while t2 < items.length() {
+            if t2 > 0 {
+                b.add(", ");
+            }
+            exprSpannedDump(b, items[t2]);
+            t2 = t2 + 1;
+        }
+        b.add("])");
+        return;
+        case.TupleGet(base, idx):
+        b.add("TupleGet \{ base: ");
+        exprSpannedDump(b, base);
+        b.add(", index: " + idx.toString() + " }");
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        b.add("Switch \{ scrutinee: ");
+        exprSpannedDump(b, scrutinee);
+        b.add(", cases: [");
+        let s2 = 0;
+        while s2 < cases.length() {
+            if s2 > 0 {
+                b.add(", ");
+            }
+            switchExprCaseDump(b, cases[s2]);
+            s2 = s2 + 1;
+        }
+        b.add("], default: ");
+        optSwitchExprBodyDump(b, defaultBody);
+        b.add(" }");
+        return;
+        case.RegexLit(pattern, flags, span):
+        b.add("RegexLit \{ pattern: ");
+        q(b, pattern);
+        b.add(", flags: ");
+        q(b, flags);
+        b.add(", span: ");
+        spanDump(b, span);
+        b.add(" }");
+        return;
+        case.Markup(mk):
+        b.add("Markup(");
+        markupDump(b, mk);
+        b.add(")");
+        return;
+    }
+}
+
+fn typeDump(b: B, t: Type): Void {
+    b.add("Type \{ path: ");
+    strListDump(b, t.path);
+    b.add(", args: ");
+    typeListDump(b, t.args);
+    b.add(", nullable: " + boolStr(t.nullable) + ", fn_sig: ");
+    if t.fnSig == null {
+        b.add("None");
+    } else {
+        let ft = t.fnSig as FnType;
+        b.add("Some(FnType \{ params: ");
+        typeListDump(b, ft.params);
+        b.add(", ret: ");
+        optTypeDump(b, ft.ret);
+        b.add(" })");
+    }
+    b.add(", tuple: ");
+    typeListDump(b, t.tuple);
+    b.add(", union: ");
+    typeListDump(b, t.union);
+    b.add(" }");
+}

@@ -1,0 +1,585 @@
+import {
+    parseModule,
+    parseModuleAll
+} from "../lib";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import {
+    Module,
+    Decl,
+    FnDecl,
+    FnBody,
+    Block,
+    Stmt,
+    Expr,
+    ClassMember,
+    FieldDecl,
+    Visibility,
+    Spanned,
+    Type,
+    ImportClause
+} from "../../lexer/lib";
+
+fn dummyModule(): Module {
+    return new Module([], [], "", [], false);
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed for: " + src);
+        return dummyModule();
+    }
+    switch r {
+        case.Ok(m): return m;
+        case.Err(d): return dummyModule();
+    }
+}
+
+fn parseErrs(src: String): Array<Diagnostic> {
+    let r = parseModuleAll(src);
+    if r.isOk() {
+        assert(false, "expected parse errors for: " + src);
+        return[];
+    }
+    switch r {
+        case.Err(ds): return ds;
+        case.Ok(m): return[];
+    }
+}
+
+fn fnDeclOrNull(d: Decl): FnDecl? {
+    switch d {
+        case.Fn(f): return f;
+        default: return null;
+    }
+}
+
+fn firstFn(m: Module): FnDecl {
+    let i = 0;
+    while i < m.decls.length() {
+        let f: FnDecl? = fnDeclOrNull(m.decls[i].node);
+        if f != null {
+            return f as FnDecl;
+        }
+        i = i + 1;
+    }
+    assert(false, "no fn decl");
+    return new FnDecl(Visibility.Internal, "", [], [], null, false, false, false, false, false, false, false, FnBody.Block(new Block([], [])), [], "");
+}
+
+fn fnBlock(f: FnDecl): Block {
+    switch f.body {
+        case.Block(b): return b;
+        case.Expr(e): return new Block([], []);
+    }
+}
+
+fn varValue(st: Stmt): Spanned<Expr> {
+    switch st {
+        case.Var(mutable, isStatic, name, ty, value): return value;
+        default: return spNull();
+    }
+}
+
+fn spNull(): Spanned<Expr> {
+    return new Spanned<Expr>(Expr.Null, Span(0, 0));
+}
+
+fn closureOf(src: String): Expr {
+    let m = parseOk(src);
+    let f = firstFn(m);
+    let b = fnBlock(f);
+    if b.stmts.length() == 0 {
+        assert(false, "no stmts");
+        return Expr.Null;
+    }
+    return varValue(b.stmts[0].node).node;
+}
+
+fn isClosure(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return true;
+        default: return false;
+    }
+}
+
+fn closureParamCount(e: Expr): Int {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return params.length;
+        default: return -1;
+    }
+}
+
+fn closureDecay(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return decay;
+        default: return false;
+    }
+}
+
+fn closureRetIsNone(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return ret == null;
+        default: return false;
+    }
+}
+
+fn closureParamTyNone(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        let i = 0;
+        while i < params.length() {
+            let pl = params.length();
+            if params[i].ty != null {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+        default: return false;
+    }
+}
+
+fn closureParamTySome(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        let i = 0;
+        while i < params.length() {
+            if params[i].ty == null {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+        default: return false;
+    }
+}
+
+fn closureBodyIsExpr(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        switch body {
+            case.Expr(x): return true;
+            case.Block(b): return false;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn closureBodyIsBlock(e: Expr): Bool {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        switch body {
+            case.Expr(x): return false;
+            case.Block(b): return true;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn closureParamName(e: Expr): String {
+    switch e {
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        if params.length() == 0 {
+            return "";
+        }
+        return params[0].name;
+        default: return "";
+    }
+}
+
+test fn rejectsCStyleFor() {
+    let errs = parseErrs("fn F() \{ for (let i = 0; i < 3; i += 1) \{ } }");
+    assert(errs.length() > 0, "must reject");
+    if errs.length() > 0 {
+        assert(errs[0].code == Code.E110, "E110 expected");
+    }
+}
+
+test fn parsesForInForms() {
+    let sources = [
+        "fn F() \{ for i in 0..10 \{ } }",
+        "fn F() \{ for (k, v) in m.items() \{ } }",
+        "fn F() \{ for i in (0..10).stride(2) \{ } }"];
+        let i = 0;
+        while i < sources.length() {
+            parseOk(sources[i]);
+            i = i + 1;
+        }
+}
+
+test fn parsesSwitchTryDeferGuard() {
+    parseOk("fn F(x: Int): String \{\n  defer \{ IO.print(\"out\") }\n  guard let y = Opt(x) else \{ return \"none\" }\n  try \{\n    switch x \{\n      case 0..=10: return \"low\"\n      case is Foo if x > 1: return \"foo\"\n      default: return \"other\"\n    }\n  } catch (err) \{\n    throw err\n  } finally \{\n    IO.print(\"done\")\n  }\n}\n");
+}
+
+test fn parsesDecayClosureAndInterp() {
+    parseOk("class B extends Component \{\n  let onClick: fn()\n  init() \{ this.onClick = fn decay(this) \{ this.flush() } }\n  fn flush() \{ IO.print(\"hi \{this.count}\") }\n}");
+}
+
+test fn parsesRecordDecl() {
+    let m = parseOk("record Point(x: Float, y: Float)");
+    assert(m.decls.length() == 1, "one decl");
+}
+
+test fn parsesGenericEnum() {
+    let m = parseOk("enum Option<T> \{ None, Some(T) }");
+    assert(m.decls.length() == 1, "one decl");
+}
+
+test fn parsesUnsafeFnAndBlock() {
+    parseOk("unsafe fn Raw(): Int \{ return 1 } fn F(): Int \{ unsafe \{ println!(\"u\") } return Raw2() } unsafe fn Raw2(): Int \{ return 2 }");
+}
+
+test fn parsesUnsafeMethod() {
+    parseOk("class C \{ unsafe fn m(): Int \{ return 1 } }");
+}
+
+test fn parsesKeywordMethodDeclsAndCalls() {
+    parseOk("class P \{\n  fn catch<U>(h: fn(String): U): U \{ return h(\"x\") }\n  fn finally(cb: fn(): Void): Int \{ cb(); return 1 }\n  static fn try<T>(f: fn(): T): T \{ return f() }\n  fn m(p: P): Int \{\n    let a: Int = p.catch<Int>((e: String): Int => 7);\n    let b: Int = p.finally(() => println!(\"done\"));\n    let c: String = P.try<String>((): String => \"ok\");\n    let d: Int = p.catch2;\n    return a + b + d + c.length();\n  }\n  let catch2: Int = 3;\n}\nfn useIt(p: P): Int \{ return p.finally(() => println!(\"x\")) }\n");
+}
+
+test fn parsesKeywordMembersInTraitInterfaceExtension() {
+    parseOk("trait T \{ fn catch(): Int \{ return 1 } }");
+    parseOk("interface I \{ fn finally(): Int; fn try(f: fn(): Int): Int; }");
+    parseOk("extension Int \{ fn catch(): Int \{ return this } }");
+}
+
+test fn keywordMemberPropertyAccessParses() {
+    parseOk("fn F(o: Int): Int \{ let a = o.finally; let b = o.try; let c = o.catch; return 0 }");
+}
+
+test fn keywordNamesStayReservedOutsideMemberPositions() {
+    let sources = [
+        "fn catch(): Int \{ return 1 }",
+        "fn F(): Int \{ let catch = 1; return catch }",
+        "fn F(): Int \{ let x: catch = 1; return 0 }"];
+        let i = 0;
+        while i < sources.length() {
+            let r = parseModule(sources[i]);
+            assert(r.isErr(), "must reject: " + sources[i]);
+            i = i + 1;
+        }
+}
+
+test fn parsesUnsafeExpr() {
+    parseOk("fn F() \{ let x = unsafe \{ 1 } }");
+}
+
+test fn parsesEnumPattern() {
+    parseOk("fn F(x: Int): Int \{ switch x \{ case .Some(v): return v case .None: return 0 } }");
+}
+
+test fn parsesTupleFor() {
+    parseOk("fn F(p: Array): Int \{ for (a, b) in p \{ println!(\"x\") } return 0 }");
+}
+
+test fn parsesAccessModifiers() {
+    parseOk("public class A \{ public let x: Int; private let y: Int; let z: Int; public fn f(): Int \{ return 1 } }");
+}
+
+fn memberAccess(mem: ClassMember): Visibility {
+    switch mem {
+        case.Field(f): return f.access;
+        case.Method(f): return f.access;
+        default: return Visibility.Internal;
+    }
+}
+
+test fn defaultAccessNeedsNoKeyword() {
+    let m = parseOk("class A \{ let x: Int; fn f(): Int \{ return 1 } }");
+    assert(m.decls.length() == 1, "one decl");
+    if m.decls.length() == 0 {
+        return;
+    }
+    let d = m.decls[0].node;
+    switch d {
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        assert(access == Visibility.Internal, "class internal");
+        let i = 0;
+        while i < members.length() {
+            assert(memberAccess(members[i].node) == Visibility.Internal, "member internal");
+            i = i + 1;
+        }
+        return;
+        default:
+        assert(false, "expected class decl");
+        return;
+    }
+}
+
+test fn asyncFnAndAwaitParse() {
+    let m = parseOk("async fn f(x: Int): Int \{ return await g(x); }");
+    assert(m.decls.length() == 1, "one decl");
+}
+
+test fn awaitOutsideAsyncParses() {
+    parseOk("fn f(): Int \{ return await g(); }");
+}
+
+test fn arrowParenUntypedClosure() {
+    let e = closureOf("fn F() \{ let f = (x) => x * 2; }");
+    assert(isClosure(e), "closure");
+    assert(!closureDecay(e), "no decay");
+    assert(closureParamCount(e) == 1, "one param");
+    assert(closureParamName(e) == "x", "param x");
+    assert(closureParamTyNone(e), "param ty none");
+    assert(closureRetIsNone(e), "ret none");
+    assert(closureBodyIsExpr(e), "expr body");
+}
+
+test fn arrowSingleIdentClosure() {
+    let e = closureOf("fn F() \{ let f = x => x + 1; }");
+    assert(isClosure(e), "closure");
+    assert(closureParamCount(e) == 1, "one param");
+    assert(closureParamName(e) == "x", "param x");
+}
+
+test fn arrowTypedWithReturnType() {
+    let e = closureOf("fn F() \{ let f = (a: Integer, b: Integer): Integer => a + b; }");
+    assert(isClosure(e), "closure");
+    assert(closureParamCount(e) == 2, "two params");
+    assert(closureParamTySome(e), "param tys some");
+    assert(!closureRetIsNone(e), "ret some");
+}
+
+test fn arrowEmptyParamsBlockBody() {
+    let e = closureOf("fn F() \{ let f = () => \{ return 42; }; }");
+    assert(isClosure(e), "closure");
+    assert(closureParamCount(e) == 0, "no params");
+    assert(closureBodyIsBlock(e), "block body");
+}
+
+test fn rejectsFnParenArrowWithE105() {
+    let errs = parseErrs("fn F() \{ let f = fn(x) => x * 2; }");
+    assert(errs.length() > 0, "must reject");
+    if errs.length() > 0 {
+        assert(errs[0].code == Code.E105, "E105 expected");
+    }
+}
+
+test fn rejectsNamedCompactBodyWithE105() {
+    let errs = parseErrs("fn foo(x: Integer): Integer => x * 2;");
+    assert(errs.length() > 0, "must reject");
+    if errs.length() > 0 {
+        assert(errs[0].code == Code.E105, "E105 expected");
+    }
+}
+
+test fn rejectsDecayExprBodyWithE105() {
+    let errs = parseErrs("class B \{ let cb: fn() init() \{ this.cb = fn decay(this) => 1 } }");
+    assert(errs.length() > 0, "must reject");
+    if errs.length() > 0 {
+        assert(errs[0].code == Code.E105, "E105 expected");
+    }
+}
+
+test fn recoversAcrossBadDecls() {
+    let errs = parseErrs("fn a(): Int => 1;\nfn b(): Int => 2;\n");
+    assert(errs.length() == 2, "two errors");
+    if errs.length() == 2 {
+        assert(errs[0].code == Code.E105, "first E105");
+        assert(errs[1].code == Code.E105, "second E105");
+    }
+}
+
+test fn recoveryPointsAtEachSite() {
+    let src = "fn a(): Int => 1;\nfn Good(): Int \{ return 1; }\nfn c(): Int => 3;\n";
+    let errs = parseErrs(src);
+    assert(errs.length() == 2, "two errors");
+    if errs.length() == 2 {
+        let s0: Span? = errs[0].span;
+        let s1: Span? = errs[1].span;
+        if s0 != null && s1 != null {
+            let a0 = s0 as Span;
+            let a1 = s1 as Span;
+            assert(src.slice(a0.start, a0.start + 2) == "=>", "first at arrow");
+            assert(src.slice(a1.start, a1.start + 2) == "=>", "second at arrow");
+            assert(a1.start > a0.start, "ordered");
+        } else {
+            assert(false, "spans present");
+        }
+    }
+}
+
+test fn recoversInsideBlocks() {
+    let errs = parseErrs("fn F() \{ let x = ; let y = ; return 1; }\n");
+    assert(errs.length() == 2, "two errors");
+}
+
+test fn recoversInsideClass() {
+    let errs = parseErrs("class A \{ fn a(): Int => 1; fn b(): Int => 2; fn ok(): Int \{ return 0; } }\n");
+    assert(errs.length() == 2, "two errors");
+}
+
+test fn unterminatedBlockStillErrors() {
+    let errs = parseErrs("fn F() \{ let x = 1;\n");
+    assert(errs.length() > 0, "errors present");
+}
+
+fn assertE206NoDeclMask(src: String): Void {
+    let diags = parseErrs(src);
+    let has206 = false;
+    let hasMask = false;
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code == Code.E206 {
+            has206 = true;
+        }
+        if diags[i].message.contains("expected declaration") {
+            hasMask = true;
+        }
+        i = i + 1;
+    }
+    assert(has206, "E206 present for " + src);
+    assert(!hasMask, "no decl mask for " + src);
+}
+
+test fn uninitLetParsesClean() {
+    let r = parseModuleAll("let a;\n");
+    assert(r.isOk(), "uninit let ok");
+}
+
+test fn uninitTypedLetParsesClean() {
+    let r = parseModuleAll("let a: Int;\n");
+    assert(r.isOk(), "uninit typed let ok");
+}
+
+test fn uninitConstReportsE206() {
+    assertE206NoDeclMask("const b;\n");
+}
+
+test fn uninitTypedConstReportsE206() {
+    assertE206NoDeclMask("const b: Int;\n");
+}
+
+test fn uninitLetInBlockParsesClean() {
+    let r = parseModuleAll("fn Main(): Int \{ let a: Int; return 0; }\n");
+    assert(r.isOk(), "uninit let in block ok");
+}
+
+test fn uninitLetParsesFollowingLine() {
+    let r = parseModuleAll("let a;\nprintln!(a);\n");
+    assert(r.isOk(), "following line ok");
+}
+
+test fn uninitLetSyncReachesSecondBrokenDecl() {
+    let diags = parseErrs("let a;\nlet b =;\n");
+    assert(diags.length() == 1, "one diag");
+    if diags.length() == 1 {
+        assert(diags[0].code == Code.E108, "E108 expected");
+    }
+}
+
+test fn parsesNestedGenericCloseAngles() {
+    let sources = [
+        "fn F(x: Array<Array<Int>>): Int \{ return 0; }",
+        "fn F(x: Array<Array<Array<Int>>>): Int \{ return 0; }",
+        "fn F(x: A<B<C<D<Int>>>>): Int \{ return 0; }",
+        "fn F(x: Map<String, Array<Array<Int>>>): Int \{ return 0; }",
+        "fn F(x: Array<Array<Int>>?): Int \{ return 0; }",
+        "fn F(): Int \{ let m: Map<String, Array<Array<Int>>> = pick(); return 0; }",
+        "fn F(): Int \{ return foo<Array<Array<Int>>>(1); }",
+        "fn F(): Int \{ return foo<Array<Array<Array<Int>>>>(1); }",
+        "fn F(): Int \{ let b = new Box<Array<Array<Int>>>(); return 0; }",
+        "fn F(x: (Array<Array<Int>>, Int)): Int \{ return 0; }",
+        "fn F(): Array<Array<Int>> \{ return pick(); }"];
+        let i = 0;
+        while i < sources.length() {
+            parseOk(sources[i]);
+            i = i + 1;
+        }
+}
+
+test fn nestedGenericTypeShape() {
+    let m = parseOk("fn F(x: Array<Array<Int>>): Int \{ return 0; }");
+    let f = firstFn(m);
+    assert(f.params.length() == 1, "one param");
+    if f.params.length() == 0 {
+        return;
+    }
+    let tyMaybe: Type? = f.params[0].ty;
+    if tyMaybe == null {
+        assert(false, "param ty present");
+        return;
+    }
+    let ty = tyMaybe as Type;
+    assert(ty.path.length() == 1 && ty.path[0] == "Array", "outer Array");
+    assert(ty.args.length() == 1, "one arg");
+    if ty.args.length() == 1 {
+        assert(ty.args[0].path.length() == 1 && ty.args[0].path[0] == "Array", "inner Array");
+        assert(ty.args[0].args.length() == 1, "one inner arg");
+        if ty.args[0].args.length() == 1 {
+            assert(ty.args[0].args[0].path.length() == 1 && ty.args[0].args[0].path[0] == "Int", "Int");
+        }
+    }
+}
+
+test fn shiftOperatorsStillParseAsOperators() {
+    parseOk("fn F(a: Int, b: Int): Int \{ return a >> b; }");
+    parseOk("fn F(a: Int, b: Int): Int \{ let x = a >> b; return x; }");
+}
+
+test fn staticClassFieldIsRejectedLoudly() {
+    let errs = parseErrs("class Holder \{\n    static let value: Int = 1\n}\nfn Main(): Int \{ return 0 }\n");
+    let found = false;
+    let i = 0;
+    while i < errs.length() {
+        if errs[i].message.contains("static") && errs[i].message.contains("class fields") {
+            found = true;
+        }
+        i = i + 1;
+    }
+    assert(found, "static class field message");
+}
+
+test fn staticUnsafeFnIsRejectedLoudly() {
+    let errs = parseErrs("class Holder \{\n    static unsafe fn make(): Int \{ return 0 }\n}\nfn Main(): Int \{ return 0 }\n");
+    let found = false;
+    let i = 0;
+    while i < errs.length() {
+        if errs[i].message.contains("static unsafe fn") {
+            found = true;
+        }
+        i = i + 1;
+    }
+    assert(found, "static unsafe fn message");
+}
+
+test fn statementLevelStaticLetStillParses() {
+    let m = parseOk("fn Main(): Int \{\n    static let counter: Int = 1\n    return counter\n}\n");
+    assert(m.decls.length() > 0, "decls present");
+}
+
+test fn plainImportAliasIsPreserved() {
+    let m = parseOk("import \{ Alpha as Beta, Gamma } from \"./x\";\nfn Main(): Int \{ return 0 }\n");
+    let checked = false;
+    let di = 0;
+    while di < m.decls.length() {
+        let decl = m.decls[di].node;
+        di = di + 1;
+        switch decl {
+            case.Import(d):
+                switch d.clause {
+                    case.Named(specs):
+                        assert(specs.length() == 2, "two import specs");
+                        assert(specs[0].name == "Alpha", "first spec name");
+                        assert(specs[0].alias == "Beta", "plain import alias preserved");
+                        assert(specs[1].alias == null, "unaliased spec has no alias");
+                        checked = true;
+                        pass;
+                    default:
+                        pass;
+                }
+                pass;
+            default:
+                pass;
+        }
+    }
+    assert(checked, "import decl walked");
+}
