@@ -1,0 +1,755 @@
+//! AST data types, ported from `compiler/frontend/src/ast.rs`.
+//!
+//! The variant set is identical to the Rust enums. rnx enum payloads
+//! are positional, so Rust struct variants become positional payloads
+//! in the same field order; the field order is documented on each
+//! variant in the Rust source. Rust `Box<T>` recursion needs no port:
+//! rnx class references are the recursion. Rust `Option<T>` becomes
+//! `T?`. The Rust size assertions (`Expr <= 104` bytes, `Token <= 40`
+//! bytes) are layout budgets for the Rust representation only.
+//!
+//! This file is the data-type deliverable only. No parser is ported
+//! here; construction helpers beyond `Type.named` and the small
+//! equality helpers wait for the parser phase. One naming change:
+//! `Param.default` is `defaultValue` because `default` is a keyword.
+import {
+    Span,
+    Diagnostic
+} from "../diagnostics/lib";
+
+export class Spanned<T> {
+    let node: T;
+    let span: Span;
+
+    init(node: T, span: Span) {
+        this.node = node;
+        this.span = span;
+    }
+}
+
+fn sp<T>(node: T, span: Span): Spanned<T> {
+    return new Spanned<T>(node, span);
+}
+
+fn emptyDocs(): String {
+    return "";
+}
+
+export class Module {
+    let innerAttrs: Array<Attr>;
+    let decls: Array<Spanned<Decl>>;
+    let docs: String;
+    let warnings: Array<Diagnostic>;
+    let explicitStdCollections: Bool;
+
+    init(innerAttrs: Array<Attr>, decls: Array<Spanned<Decl>>, docs: String, warnings: Array<Diagnostic>, explicitStdCollections: Bool) {
+        this.innerAttrs = innerAttrs;
+        this.decls = decls;
+        this.docs = docs;
+        this.warnings = warnings;
+        this.explicitStdCollections = explicitStdCollections;
+    }
+
+    fn declAt(idx: Int): Spanned<Decl> {
+        return this.decls[idx];
+    }
+}
+
+export class Attr {
+    let inner: Bool;
+    let name: String;
+    let args: Array<Spanned<Expr>>;
+    let span: Span;
+
+    init(inner: Bool, name: String, args: Array<Spanned<Expr>>, span: Span) {
+        this.inner = inner;
+        this.name = name;
+        this.args = args;
+        this.span = span;
+    }
+}
+
+export enum Visibility {
+    Export,
+    Internal,
+    Private
+}
+
+fn visibilityName(v: Visibility): String {
+    switch v {
+        case.Export: return "Export";
+        case.Internal: return "Internal";
+        case.Private: return "Private";
+    }
+}
+
+export enum Decl {
+    Class(Visibility, String, Array<String>, Type?, Array<Type>, Array<Spanned<ClassMember>>, Array<Attr>, String),
+    Struct(Visibility, String, Array<String>, Array<Spanned<ClassMember>>, Array<Attr>, String),
+    Trait(Visibility, String, Array<Spanned<ClassMember>>, String),
+    Interface(Visibility, String, Array<String>, Array<Spanned<ClassMember>>, String),
+    Extension(Visibility, Type, Array<Spanned<ClassMember>>, String),
+    Enum(Visibility, String, Array<String>, Array<EnumMember>, Array<Attr>, String),
+    Record(Visibility, String, Array<String>, Array<RecordField>, Array<Attr>, String),
+    Fn(FnDecl),
+    Const(Visibility, String, Type?, Spanned<Expr>, String),
+    Import(ImportDecl),
+    ExportFrom(ExportFromDecl),
+    ExportList(Array<ExportSpecifier>),
+    ExportDefault(ExportDefaultDecl),
+    Stmt(Spanned<Stmt>)
+}
+
+export enum ImportSource {
+    Module(String),
+    Native(String),
+    Runtime(String),
+    Json(String),
+    Toml(String),
+    Rust(String)
+}
+
+export class NativeFnSig {
+    let name: String;
+    let params: Array<Param>;
+    let ret: Type?;
+    let alias: String?;
+    let receiver: String?;
+    let template: String?;
+
+    init(name: String, params: Array<Param>, ret: Type?, alias: String?, receiver: String?, template: String?) {
+        this.name = name;
+        this.params = params;
+        this.ret = ret;
+        this.alias = alias;
+        this.receiver = receiver;
+        this.template = template;
+    }
+}
+
+export class ImportSpecifier {
+    let name: String;
+    let isExport: Bool;
+    let nativeFn: NativeFnSig?;
+
+    init(name: String, isExport: Bool, nativeFn: NativeFnSig?) {
+        this.name = name;
+        this.isExport = isExport;
+        this.nativeFn = nativeFn;
+    }
+}
+
+export enum ImportClause {
+    Named(Array<ImportSpecifier>),
+    Default(String),
+    DefaultAndNamed(String, Array<ImportSpecifier>),
+    Namespace(String),
+    Star,
+    SideEffect
+}
+
+export class ImportDecl {
+    let clause: ImportClause;
+    let source: ImportSource;
+    let sourceSpan: Span;
+
+    init(clause: ImportClause, source: ImportSource, sourceSpan: Span) {
+        this.clause = clause;
+        this.source = source;
+        this.sourceSpan = sourceSpan;
+    }
+}
+
+export class ExportSpecifier {
+    let name: String;
+    let alias: String?;
+
+    init(name: String, alias: String?) {
+        this.name = name;
+        this.alias = alias;
+    }
+}
+
+export enum ExportClause {
+    Named(Array<ExportSpecifier>),
+    All(String?),
+    Native(Array<NativeFnSig>)
+}
+
+export class ExportFromDecl {
+    let clause: ExportClause;
+    let source: ImportSource;
+    let sourceSpan: Span;
+
+    init(clause: ExportClause, source: ImportSource, sourceSpan: Span) {
+        this.clause = clause;
+        this.source = source;
+        this.sourceSpan = sourceSpan;
+    }
+}
+
+export class ExportDefaultDecl {
+    let expr: Spanned<Expr>;
+    let span: Span;
+
+    init(expr: Spanned<Expr>, span: Span) {
+        this.expr = expr;
+        this.span = span;
+    }
+}
+
+export class RecordField {
+    let name: String;
+    let ty: Type;
+
+    init(name: String, ty: Type) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+export class EnumMember {
+    let name: String;
+    let payload: Array<Type>;
+    let docs: String;
+
+    init(name: String, payload: Array<Type>, docs: String) {
+        this.name = name;
+        this.payload = payload;
+        this.docs = docs;
+    }
+}
+
+export enum ClassMember {
+    Field(FieldDecl),
+    Method(FnDecl),
+    Init(Array<Param>, Block),
+    Deinit(Block),
+    OnReload(Array<Param>, Block)
+}
+
+export class FieldDecl {
+    let access: Visibility;
+    let mutable: Bool;
+    let name: String;
+    let ty: Type?;
+    let value: Spanned<Expr>?;
+    let attrs: Array<Attr>;
+    let docs: String;
+
+    init(access: Visibility, mutable: Bool, name: String, ty: Type?, value: Spanned<Expr>?, attrs: Array<Attr>, docs: String) {
+        this.access = access;
+        this.mutable = mutable;
+        this.name = name;
+        this.ty = ty;
+        this.value = value;
+        this.attrs = attrs;
+        this.docs = docs;
+    }
+}
+
+export class FnDecl {
+    let access: Visibility;
+    let name: String;
+    let typeParams: Array<String>;
+    let params: Array<Param>;
+    let ret: Type?;
+    let isThrows: Bool;
+    let isUnsafe: Bool;
+    let isAsync: Bool;
+    let isStatic: Bool;
+    let isTest: Bool;
+    let isBench: Bool;
+    let isMacro: Bool;
+    let body: FnBody;
+    let attrs: Array<Attr>;
+    let docs: String;
+
+    init(access: Visibility, name: String, typeParams: Array<String>, params: Array<Param>, ret: Type?, isThrows: Bool, isUnsafe: Bool, isAsync: Bool, isStatic: Bool, isTest: Bool, isBench: Bool, isMacro: Bool, body: FnBody, attrs: Array<Attr>, docs: String) {
+        this.access = access;
+        this.name = name;
+        this.typeParams = typeParams;
+        this.params = params;
+        this.ret = ret;
+        this.isThrows = isThrows;
+        this.isUnsafe = isUnsafe;
+        this.isAsync = isAsync;
+        this.isStatic = isStatic;
+        this.isTest = isTest;
+        this.isBench = isBench;
+        this.isMacro = isMacro;
+        this.body = body;
+        this.attrs = attrs;
+        this.docs = docs;
+    }
+}
+
+export enum FnBody {
+    Block(Block),
+    Expr(Spanned<Expr>)
+}
+
+export class Param {
+    let name: String;
+    let span: Span;
+    let ty: Type?;
+    let defaultValue: Spanned<Expr>?;
+    let promote: Bool;
+    let byRef: Bool;
+    let byMut: Bool;
+
+    init(name: String, span: Span, ty: Type?, defaultValue: Spanned<Expr>?, promote: Bool, byRef: Bool, byMut: Bool) {
+        this.name = name;
+        this.span = span;
+        this.ty = ty;
+        this.defaultValue = defaultValue;
+        this.promote = promote;
+        this.byRef = byRef;
+        this.byMut = byMut;
+    }
+}
+
+export class Block {
+    let attrs: Array<Attr>;
+    let stmts: Array<Spanned<Stmt>>;
+
+    init(attrs: Array<Attr>, stmts: Array<Spanned<Stmt>>) {
+        this.attrs = attrs;
+        this.stmts = stmts;
+    }
+}
+
+export class CatchClause {
+    let name: String;
+    let body: Block;
+
+    init(name: String, body: Block) {
+        this.name = name;
+        this.body = body;
+    }
+}
+
+export enum Stmt {
+    Var(Bool, Bool, String, Type?, Spanned<Expr>),
+    DestructureTuple(Array<String>, Type?, Spanned<Expr>),
+    DestructureRecord(Array<DestructureField>, String?, Spanned<Expr>),
+    DestructureArray(Array<String>, String?, Spanned<Expr>),
+    Assign(Spanned<Expr>, AssignOp, Spanned<Expr>),
+    Expr(Spanned<Expr>),
+    If(IfCond, Block, Else?),
+    For(ForBinding, Spanned<Expr>, Block),
+    While(Spanned<Expr>, Block),
+    DoWhile(Block, Spanned<Expr>),
+    Switch(Spanned<Expr>, Array<SwitchCase>, Array<Spanned<Stmt>>?),
+    Return(Spanned<Expr>?),
+    Break,
+    Continue,
+    Fallthrough,
+    Pass,
+    Empty,
+    Assert(Spanned<Expr>),
+    Defer(Block),
+    Guard(String, Spanned<Expr>, Block),
+    Try(Block, CatchClause?, Block?),
+    Throw(Spanned<Expr>?),
+    UnsafeBlock(Block),
+    ArenaBlock(Spanned<Expr>, Block),
+    Slot(String, Block),
+    Spread(Spanned<Expr>)
+}
+
+export class DestructureField {
+    let source: String;
+    let target: String;
+
+    init(source: String, target: String) {
+        this.source = source;
+        this.target = target;
+    }
+}
+
+export enum IfCond {
+    Expr(Spanned<Expr>),
+    Let(String, Spanned<Expr>)
+}
+
+export enum Else {
+    Block(Block),
+    If(Spanned<Stmt>)
+}
+
+export enum ForBinding {
+    One(String),
+    Many(Array<String>)
+}
+
+export class SwitchCase {
+    let pattern: Pattern;
+    let guardExpr: Spanned<Expr>?;
+    let body: Array<Spanned<Stmt>>;
+
+    init(pattern: Pattern, guardExpr: Spanned<Expr>?, body: Array<Spanned<Stmt>>) {
+        this.pattern = pattern;
+        this.guardExpr = guardExpr;
+        this.body = body;
+    }
+}
+
+export class SwitchExprCase {
+    let pattern: Pattern;
+    let guardExpr: Spanned<Expr>?;
+    let body: SwitchExprBody;
+
+    init(pattern: Pattern, guardExpr: Spanned<Expr>?, body: SwitchExprBody) {
+        this.pattern = pattern;
+        this.guardExpr = guardExpr;
+        this.body = body;
+    }
+}
+
+export enum SwitchExprBody {
+    Expr(Spanned<Expr>),
+    Block(Block)
+}
+
+export enum Pattern {
+    Literal(Spanned<Expr>),
+    Range(Spanned<Expr>, Spanned<Expr>, Bool),
+    Is(Type),
+    Enum(Array<String>, Array<Pattern>),
+    Wildcard
+}
+
+export enum AssignOp {
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    ShlEq,
+    ShrEq,
+    ZshrEq
+}
+
+fn assignOpName(op: AssignOp): String {
+    switch op {
+        case.Eq: return "Eq";
+        case.PlusEq: return "PlusEq";
+        case.MinusEq: return "MinusEq";
+        case.StarEq: return "StarEq";
+        case.SlashEq: return "SlashEq";
+        case.PercentEq: return "PercentEq";
+        case.ShlEq: return "ShlEq";
+        case.ShrEq: return "ShrEq";
+        case.ZshrEq: return "ZshrEq";
+    }
+}
+
+export class ArrayElem {
+    let spread: Bool;
+    let expr: Spanned<Expr>;
+
+    init(spread: Bool, expr: Spanned<Expr>) {
+        this.spread = spread;
+        this.expr = expr;
+    }
+}
+
+export enum RecordEntry {
+    Field(String, Spanned<Expr>),
+    Spread(Spanned<Expr>)
+}
+
+fn recordEntryValue(e: RecordEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+export enum MapEntry {
+    Field(String, Spanned<Expr>),
+    Spread(Spanned<Expr>)
+}
+
+fn mapEntryValue(e: MapEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+export enum Expr {
+    Ident(String),
+    This,
+    Super,
+    Bool(Bool),
+    Null,
+    Int(Int),
+    UInt(Int),
+    Bytes(Array<Int>),
+    Float(Float),
+    Interp(Array<InterpPart>),
+    Array(Array<ArrayElem>),
+    Record(Array<RecordEntry>),
+    MapLiteral(Array<MapEntry>),
+    Binary(BinOp, Spanned<Expr>, Spanned<Expr>),
+    Unary(UnOp, Spanned<Expr>),
+    Postfix(PostfixOp, Spanned<Expr>),
+    Ternary(Spanned<Expr>, Spanned<Expr>, Spanned<Expr>),
+    Coalesce(Spanned<Expr>, Spanned<Expr>),
+    OptChain(Spanned<Expr>, String),
+    OptCall(Spanned<Expr>, String, Array<CallArg>),
+    Range(Spanned<Expr>, Spanned<Expr>, Bool),
+    Call(Spanned<Expr>, Array<Type>, Array<CallArg>, Block?),
+    New(String, Array<Type>, Array<CallArg>),
+    Index(Spanned<Expr>, Spanned<Expr>),
+    Member(Spanned<Expr>, String),
+    Cast(Spanned<Expr>, Type),
+    Is(Spanned<Expr>, Type),
+    ImplicitMember(Array<String>),
+    Macro(String, Array<Spanned<Expr>>, Bool),
+    Closure(Bool, Bool, Array<Param>, Type?, Bool, FnBody),
+    UnsafeBlock(Block),
+    Await(Spanned<Expr>),
+    Propagate(Spanned<Expr>),
+    Tuple(Array<Spanned<Expr>>),
+    TupleGet(Spanned<Expr>, Int),
+    Switch(Spanned<Expr>, Array<SwitchExprCase>, SwitchExprBody?),
+    RegexLit(String, String, Span),
+    Markup(MarkupExpr)
+}
+
+export class MarkupExpr {
+    let callee: Spanned<Expr>?;
+    let typeArgs: Array<Type>;
+    let attrs: Array<MarkupAttr>;
+    let children: Array<MarkupChild>;
+    let selfClosing: Bool;
+    let closeSpan: Span?;
+
+    init(callee: Spanned<Expr>?, typeArgs: Array<Type>, attrs: Array<MarkupAttr>, children: Array<MarkupChild>, selfClosing: Bool, closeSpan: Span?) {
+        this.callee = callee;
+        this.typeArgs = typeArgs;
+        this.attrs = attrs;
+        this.children = children;
+        this.selfClosing = selfClosing;
+        this.closeSpan = closeSpan;
+    }
+}
+
+export class MarkupAttr {
+    let name: String;
+    let nameSpan: Span;
+    let value: Spanned<Expr>?;
+    let span: Span;
+
+    init(name: String, nameSpan: Span, value: Spanned<Expr>?, span: Span) {
+        this.name = name;
+        this.nameSpan = nameSpan;
+        this.value = value;
+        this.span = span;
+    }
+}
+
+export enum MarkupChild {
+    Text(String, Span),
+    Expr(Spanned<Expr>),
+    Element(Spanned<Expr>)
+}
+
+export enum InterpPart {
+    Text(String),
+    Expr(Spanned<Expr>)
+}
+
+export class CallArg {
+    let name: String?;
+    let value: Spanned<Expr>;
+
+    init(name: String?, value: Spanned<Expr>) {
+        this.name = name;
+        this.value = value;
+    }
+}
+
+export enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Zshr,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or
+}
+
+fn binOpName(op: BinOp): String {
+    switch op {
+        case.Add: return "Add";
+        case.Sub: return "Sub";
+        case.Mul: return "Mul";
+        case.Div: return "Div";
+        case.Mod: return "Mod";
+        case.BitAnd: return "BitAnd";
+        case.BitOr: return "BitOr";
+        case.BitXor: return "BitXor";
+        case.Shl: return "Shl";
+        case.Shr: return "Shr";
+        case.Zshr: return "Zshr";
+        case.Eq: return "Eq";
+        case.NotEq: return "NotEq";
+        case.Lt: return "Lt";
+        case.LtEq: return "LtEq";
+        case.Gt: return "Gt";
+        case.GtEq: return "GtEq";
+        case.And: return "And";
+        case.Or: return "Or";
+    }
+}
+
+export enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+    AddrOf,
+    Deref,
+    PreInc,
+    PreDec
+}
+
+fn unOpName(op: UnOp): String {
+    switch op {
+        case.Neg: return "Neg";
+        case.Not: return "Not";
+        case.BitNot: return "BitNot";
+        case.AddrOf: return "AddrOf";
+        case.Deref: return "Deref";
+        case.PreInc: return "PreInc";
+        case.PreDec: return "PreDec";
+    }
+}
+
+export enum PostfixOp {
+    PostInc,
+    PostDec
+}
+
+fn postfixOpName(op: PostfixOp): String {
+    switch op {
+        case.PostInc: return "PostInc";
+        case.PostDec: return "PostDec";
+    }
+}
+
+export class Type {
+    let path: Array<String>;
+    let args: Array<Type>;
+    let nullable: Bool;
+    let fnSig: FnType?;
+    let tuple: Array<Type>;
+    let union: Array<Type>;
+
+    init(path: Array<String>, args: Array<Type>, nullable: Bool, fnSig: FnType?, tuple: Array<Type>, union: Array<Type>) {
+        this.path = path;
+        this.args = args;
+        this.nullable = nullable;
+        this.fnSig = fnSig;
+        this.tuple = tuple;
+        this.union = union;
+    }
+
+    static fn named(name: String): Type {
+        return new Type([name], [], false, null, [], []);
+    }
+}
+
+export class FnType {
+    let params: Array<Type>;
+    let ret: Type?;
+
+    init(params: Array<Type>, ret: Type?) {
+        this.params = params;
+        this.ret = ret;
+    }
+}
+
+fn stringsEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn typeEquals(a: Type, b: Type): Bool {
+    if a.nullable != b.nullable {
+        return false;
+    }
+    if !stringsEqual(a.path, b.path) {
+        return false;
+    }
+    if !typesEqual(a.args, b.args) {
+        return false;
+    }
+    if !typesEqual(a.tuple, b.tuple) {
+        return false;
+    }
+    if !typesEqual(a.union, b.union) {
+        return false;
+    }
+    let af: FnType? = a.fnSig;
+    let bf: FnType? = b.fnSig;
+    if af == null && bf == null {
+        return true;
+    }
+    if af == null || bf == null {
+        return false;
+    }
+    let fa = af as FnType;
+    let fb = bf as FnType;
+    if !typesEqual(fa.params, fb.params) {
+        return false;
+    }
+    let ar: Type? = fa.ret;
+    let br: Type? = fb.ret;
+    if ar == null && br == null {
+        return true;
+    }
+    if ar == null || br == null {
+        return false;
+    }
+    return typeEquals(ar as Type, br as Type);
+}
+
+fn typesEqual(a: Array<Type>, b: Array<Type>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if !typeEquals(a[i], b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}

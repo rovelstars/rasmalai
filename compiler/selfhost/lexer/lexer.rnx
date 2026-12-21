@@ -1,0 +1,1488 @@
+//! Lexer, ported from `compiler/frontend/src/lexer.rs`.
+//!
+//! The scan mirrors the Rust control flow branch for branch,
+//! including its quirks: `text_start` is not advanced by escape
+//! sequences (so a string segment that begins with an escape after an
+//! interpolation keeps the older start offset), a `MarkupExpr` frame
+//! left open at EOF reports as an unterminated string, and
+//! `DocModule` spans are empty at the position after the last
+//! consumed line. Identifier interning is a Rust allocation detail
+//! and is not replicated; token equality is by value here.
+//!
+//! Float literals route through the JSON number parser for correct
+//! IEEE rounding; the decimal exponent is range-checked first so
+//! overflow yields infinity and underflow zero, matching Rust `f64`
+//! parsing.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import { ByteBuffer } from "@std/bytes";
+import { JSON } from "@std/json";
+import {
+    TokenKind,
+    Token,
+    keyword,
+    isDocKind
+} from "./token";
+
+const FR_CODE: Int = 0;
+const FR_INTERP: Int = 1;
+const FR_STR: Int = 2;
+const FR_MARKUP: Int = 3;
+const FR_HEADER: Int = 4;
+const FR_MARKUP_EXPR: Int = 5;
+
+fn isWsCp(cp: Int): Bool {
+    if cp >= 9 && cp <= 13 {
+        return true;
+    }
+    if cp == 32 || cp == 133 || cp == 160 || cp == 5760 || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 {
+        return true;
+    }
+    if cp >= 8192 && cp <= 8202 {
+        return true;
+    }
+    return false;
+}
+
+fn trimEndStr(s: String): String {
+    let e = s.length();
+    while e > 0 && isWsCp(s.charCodeAt(e - 1)) {
+        e = e - 1;
+    }
+    return s.slice(0, e);
+}
+
+fn trimStartStr(s: String): String {
+    let b = 0;
+    while b < s.length() && isWsCp(s.charCodeAt(b)) {
+        b = b + 1;
+    }
+    return s.slice(b, s.length());
+}
+
+fn isAllWs(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        if !isWsCp(s.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn stringOfBytes(bs: Array<Int>): String {
+    if bs.length() == 0 {
+        return "";
+    }
+    return ByteBuffer.fromArray(bs).readString(0, bs.length());
+}
+
+fn appendCp(out: Array<Int>, cp: Int): Void {
+    if cp < 128 {
+        out.push(cp);
+    } else if cp < 2048 {
+        out.push(192 + (cp >> 6));
+        out.push(128 + (cp & 63));
+    } else if cp < 65536 {
+        out.push(224 + (cp >> 12));
+        out.push(128 + ((cp >> 6) & 63));
+        out.push(128 + (cp & 63));
+    } else {
+        out.push(240 + (cp >> 18));
+        out.push(128 + ((cp >> 12) & 63));
+        out.push(128 + ((cp >> 6) & 63));
+        out.push(128 + (cp & 63));
+    }
+}
+
+fn docBlockText(raw: String): String {
+    let rawLines = raw.split("\n");
+    let lines: Array<String> = [];
+    let n = 0;
+    while n < rawLines.length() {
+        let trimmed = trimEndStr(rawLines[n]);
+        if !(n == 0 && isAllWs(trimmed)) {
+            let noStar = trimStartStr(trimmed);
+            let stripped = noStar;
+            if stripped.length() > 0 && stripped.charCodeAt(0) == 42 {
+                stripped = stripped.slice(1, stripped.length());
+            }
+            if stripped.length() > 0 && stripped.charCodeAt(0) == 32 {
+                stripped = stripped.slice(1, stripped.length());
+            }
+            lines.push(stripped);
+        }
+        n = n + 1;
+    }
+    while lines.length() > 0 && lines[lines.length() - 1] == "" {
+        lines.pop();
+    }
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < lines.length() {
+        if i > 0 {
+            out.push(10);
+        }
+        let lb = ByteBuffer.fromString(lines[i]).toArray();
+        let k = 0;
+        while k < lb.length() {
+            out.push(lb[k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return stringOfBytes(out);
+}
+
+fn strGreater(a: String, b: String): Bool {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            return ac > bc;
+        }
+        i = i + 1;
+    }
+    return a.length() > b.length();
+}
+
+fn sigDigitsOf(raw: String): String {
+    let i = 0;
+    while i < raw.length() && raw.charCodeAt(i) == 48 {
+        i = i + 1;
+    }
+    return raw.slice(i, raw.length());
+}
+
+fn accumulateDigits(raw: String, radix: Int): Int {
+    let v = 0;
+    let i = 0;
+    while i < raw.length() {
+        let c = raw.charCodeAt(i);
+        let d = 0;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        }
+        v = v * radix + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn infFloat(): Float {
+    return 1e308 * 10.0;
+}
+
+fn digitsBeyondMaxF64(sigD: Array<Int>): Bool {
+    let maxDigits = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+    let i = 0;
+    while i < 309 {
+        let da = 48;
+        if i < sigD.length() {
+            da = sigD[i];
+        }
+        let db = maxDigits.charCodeAt(i);
+        if da != db {
+            return da > db;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn parseFloatLiteral(raw: String): Float {
+    let bytesA = ByteBuffer.fromString(raw).toArray();
+    let ePos = -1;
+    let scan = 0;
+    while scan < bytesA.length() {
+        let b = bytesA[scan];
+        if b == 101 || b == 69 {
+            ePos = scan;
+            scan = bytesA.length();
+        } else {
+            scan = scan + 1;
+        }
+    }
+    let mantEnd = bytesA.length();
+    if ePos >= 0 {
+        mantEnd = ePos;
+    }
+    let expVal = 0;
+    if ePos >= 0 {
+        let p = ePos + 1;
+        let neg = false;
+        if p < bytesA.length() && bytesA[p] == 45 {
+            neg = true;
+            p = p + 1;
+        } else if p < bytesA.length() && bytesA[p] == 43 {
+            p = p + 1;
+        }
+        while p < bytesA.length() {
+            expVal = expVal * 10 + (bytesA[p] - 48);
+            if expVal > 1000000 {
+                expVal = 1000000;
+            }
+            p = p + 1;
+        }
+        if neg {
+            expVal = 0 - expVal;
+        }
+    }
+    let dot = -1;
+    let m = 0;
+    while m < mantEnd {
+        if bytesA[m] == 46 {
+            dot = m;
+            m = mantEnd;
+        } else {
+            m = m + 1;
+        }
+    }
+    let intEnd = mantEnd;
+    let fracStart = mantEnd;
+    if dot >= 0 {
+        intEnd = dot;
+        fracStart = dot + 1;
+    }
+    let fracLen = mantEnd - fracStart;
+    let allDigits: Array<Int> = [];
+    let a = 0;
+    while a < intEnd {
+        allDigits.push(bytesA[a]);
+        a = a + 1;
+    }
+    let b2 = fracStart;
+    while b2 < mantEnd {
+        allDigits.push(bytesA[b2]);
+        b2 = b2 + 1;
+    }
+    let firstSig = 0;
+    while firstSig < allDigits.length() && allDigits[firstSig] == 48 {
+        firstSig = firstSig + 1;
+    }
+    let sigD: Array<Int> = [];
+    let s2 = firstSig;
+    while s2 < allDigits.length() {
+        sigD.push(allDigits[s2]);
+        s2 = s2 + 1;
+    }
+    if sigD.length() == 0 {
+        return 0.0;
+    }
+    let sci = sigD.length() - 1 + expVal - fracLen;
+    if sci >= 309 {
+        return infFloat();
+    }
+    if sci == 308 && digitsBeyondMaxF64(sigD) {
+        return infFloat();
+    }
+    if sci < 0 - 10000 {
+        return 0.0;
+    }
+    let text: Array<Int> = [];
+    text.push(sigD[0]);
+    if sigD.length() > 1 {
+        text.push(46);
+        let t = 1;
+        while t < sigD.length() {
+            text.push(sigD[t]);
+            t = t + 1;
+        }
+    }
+    text.push(101);
+    if sci < 0 {
+        text.push(45);
+    }
+    let mag = sci;
+    if mag < 0 {
+        mag = 0 - mag;
+    }
+    let expText = ByteBuffer.fromString(mag.toString()).toArray();
+    let e2 = 0;
+    while e2 < expText.length() {
+        text.push(expText[e2]);
+        e2 = e2 + 1;
+    }
+    let v: Any = JSON.parse(stringOfBytes(text));
+    if v is Float {
+        return v as Float;
+    }
+    return 0.0;
+}
+
+class Lexer {
+    let buf: ByteBuffer;
+    let bytes: Array<Int>;
+    let len: Int;
+    let toks: Array<Token>;
+    let fKind: Array<Int>;
+    let fDepth: Array<Int>;
+    let fOpenS: Array<Int>;
+    let fOpenE: Array<Int>;
+    let fClose: Array<Bool>;
+    let fGeneric: Array<Int>;
+    let textBytes: Array<Int>;
+    let textStart: Int;
+    let i: Int;
+    let err: Diagnostic;
+    let errSet: Bool;
+
+    init(src: String) {
+        this.buf = ByteBuffer.fromString(src);
+        this.bytes = this.buf.toArray();
+        this.len = this.bytes.length();
+        this.toks = [];
+        this.fKind = [FR_CODE];
+        this.fDepth = [0];
+        this.fOpenS = [0];
+        this.fOpenE = [0];
+        this.fClose = [false];
+        this.fGeneric = [0];
+        this.textBytes = [];
+        this.textStart = 0;
+        this.i = 0;
+        this.err = new Diagnostic(Code.E108, "");
+        this.errSet = false;
+    }
+
+    fn byteAt(j: Int): Int {
+        if j < 0 || j >= this.len {
+            return -1;
+        }
+        return this.bytes[j];
+    }
+
+    fn sliceText(s: Int, e: Int): String {
+        let end = e;
+        if end > this.len {
+            end = this.len;
+        }
+        if end <= s {
+            return "";
+        }
+        return this.buf.slice(s, end).readString(0, end - s);
+    }
+
+    fn cpLenAt(j: Int): Int {
+        let b = this.byteAt(j);
+        if b < 128 {
+            return 1;
+        }
+        if b < 224 {
+            return 2;
+        }
+        if b < 240 {
+            return 3;
+        }
+        return 4;
+    }
+
+    fn cpAt(j: Int): Int {
+        let b0 = this.byteAt(j);
+        if b0 < 128 {
+            if b0 < 0 {
+                return 0;
+            }
+            return b0;
+        }
+        let b1 = this.byteAt(j + 1);
+        if b1 < 0 {
+            b1 = 0;
+        }
+        if b0 < 224 {
+            return ((b0 & 31) << 6) | (b1 & 63);
+        }
+        let b2 = this.byteAt(j + 2);
+        if b2 < 0 {
+            b2 = 0;
+        }
+        if b0 < 240 {
+            return ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+        }
+        let b3 = this.byteAt(j + 3);
+        if b3 < 0 {
+            b3 = 0;
+        }
+        return ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+    }
+
+    fn isHexB(b: Int): Bool {
+        return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+    }
+
+    fn isAlphaB(b: Int): Bool {
+        return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+    }
+
+    fn isAlphaUnderscoreB(b: Int): Bool {
+        return this.isAlphaB(b) || b == 95;
+    }
+
+    fn isDigitB(b: Int): Bool {
+        return b >= 48 && b <= 57;
+    }
+
+    fn push(kind: TokenKind, s: Int, e: Int): Void {
+        this.toks.push(new Token(kind, Span(s, e)));
+    }
+
+    fn pushFrame(kind: Int, depth: Int, openS: Int, openE: Int, close: Bool, generic: Int): Void {
+        this.fKind.push(kind);
+        this.fDepth.push(depth);
+        this.fOpenS.push(openS);
+        this.fOpenE.push(openE);
+        this.fClose.push(close);
+        this.fGeneric.push(generic);
+    }
+
+    fn popFrame(): Void {
+        this.fKind.pop();
+        this.fDepth.pop();
+        this.fOpenS.pop();
+        this.fOpenE.pop();
+        this.fClose.pop();
+        this.fGeneric.pop();
+    }
+
+    fn topIndex(): Int {
+        return this.fKind.length() - 1;
+    }
+
+    fn topKind(): Int {
+        return this.fKind[this.topIndex()];
+    }
+
+    fn flushText(): Void {
+        if this.textBytes.length() > 0 {
+            let t = stringOfBytes(this.textBytes);
+            this.toks.push(new Token(TokenKind.StrText(t), Span(this.textStart, this.i)));
+            this.textBytes = [];
+        }
+    }
+
+    fn fail(code: Code, msg: String, s: Int, e: Int): Bool {
+        this.err = new Diagnostic(code, msg).withSpan(Span(s, e));
+        this.errSet = true;
+        return false;
+    }
+
+    fn failH(code: Code, msg: String, s: Int, e: Int, hint: String): Bool {
+        this.err = new Diagnostic(code, msg).withSpan(Span(s, e)).withHint(hint);
+        this.errSet = true;
+        return false;
+    }
+
+    fn prevSigIndex(): Int {
+        let j = this.toks.length() - 1;
+        while j >= 0 {
+            if !isDocKind(this.toks[j].kind) {
+                return j;
+            }
+            j = j - 1;
+        }
+        return -1;
+    }
+
+    fn isSlashAt(idx: Int): Bool {
+        if idx < 0 {
+            return false;
+        }
+        switch this.toks[idx].kind {
+            case.Slash: return true;
+            default: return false;
+        }
+    }
+
+    fn regexOperandExpected(): Bool {
+        let idx = this.prevSigIndex();
+        if idx < 0 {
+            return true;
+        }
+        switch this.toks[idx].kind {
+            case.Ident(s): return false;
+            case.Int(v): return false;
+            case.UInt(v): return false;
+            case.Float(v): return false;
+            case.True: return false;
+            case.False: return false;
+            case.Null: return false;
+            case.This: return false;
+            case.Super: return false;
+            case.RParen: return false;
+            case.RBracket: return false;
+            case.RBrace: return false;
+            case.StrClose: return false;
+            case.InterpClose: return false;
+            case.PlusPlus: return false;
+            case.MinusMinus: return false;
+            case.RegexLit(s): return false;
+            case.MarkupText(s): return false;
+            case.Dot: return false;
+            case.Eof: return false;
+            default: return true;
+        }
+    }
+
+    fn markupOperandStart(): Bool {
+        let idx = this.prevSigIndex();
+        if idx < 0 {
+            return true;
+        }
+        switch this.toks[idx].kind {
+            case.LParen: return true;
+            case.LBracket: return true;
+            case.LBrace: return true;
+            case.RBrace: return true;
+            case.Comma: return true;
+            case.Semi: return true;
+            case.Colon: return true;
+            case.Question: return true;
+            case.QuestionQuestion: return true;
+            case.DotDot: return true;
+            case.DotDotEq: return true;
+            case.Ellipsis: return true;
+            case.Eq: return true;
+            case.PlusEq: return true;
+            case.MinusEq: return true;
+            case.StarEq: return true;
+            case.SlashEq: return true;
+            case.PercentEq: return true;
+            case.ShlEq: return true;
+            case.ShrEq: return true;
+            case.ZshrEq: return true;
+            case.EqEq: return true;
+            case.BangEq: return true;
+            case.Plus: return true;
+            case.Minus: return true;
+            case.Star: return true;
+            case.Slash: return true;
+            case.Percent: return true;
+            case.Bang: return true;
+            case.Amp: return true;
+            case.AmpAmp: return true;
+            case.Pipe: return true;
+            case.PipePipe: return true;
+            case.Caret: return true;
+            case.Tilde: return true;
+            case.Lt: return true;
+            case.LtEq: return true;
+            case.Gt: return true;
+            case.GtEq: return true;
+            case.Shl: return true;
+            case.Shr: return true;
+            case.Zshr: return true;
+            case.Arrow: return true;
+            case.FatArrow: return true;
+            case.InterpOpen: return true;
+            case.Return: return true;
+            case.If: return true;
+            case.While: return true;
+            case.For: return true;
+            case.In: return true;
+            case.Throw: return true;
+            case.Case: return true;
+            case.Await: return true;
+            case.Let: return true;
+            case.Const: return true;
+            case.Else: return true;
+            case.Do: return true;
+            case.Guard: return true;
+            case.Switch: return true;
+            case.Unsafe: return true;
+            case.Async: return true;
+            default: return false;
+        }
+    }
+
+    fn run(): Bool {
+        while this.i < this.len {
+            if this.topKind() == FR_STR {
+                if !this.lexStrStep() {
+                    return false;
+                }
+                continue;
+            }
+            if this.topKind() == FR_MARKUP {
+                if !this.lexMarkupText() {
+                    return false;
+                }
+                continue;
+            }
+            if this.topKind() == FR_HEADER {
+                let c = this.bytes[this.i];
+                if c == 62 {
+                    let ti = this.topIndex();
+                    let close = this.fClose[ti];
+                    let generic = this.fGeneric[ti];
+                    let openS = this.fOpenS[ti];
+                    let openE = this.fOpenE[ti];
+                    let selfClosing = this.isSlashAt(this.prevSigIndex());
+                    this.push(TokenKind.Gt, this.i, this.i + 1);
+                    this.i = this.i + 1;
+                    if generic > 0 {
+                        this.fGeneric[ti] = generic - 1;
+                    } else {
+                        this.popFrame();
+                        if close {
+                            if this.topKind() == FR_MARKUP {
+                                this.popFrame();
+                            }
+                        } else if !selfClosing {
+                            this.pushFrame(FR_MARKUP, 0, openS, openE, false, 0);
+                        }
+                    }
+                    continue;
+                }
+                if c == 60 {
+                    let ti2 = this.topIndex();
+                    this.fGeneric[ti2] = this.fGeneric[ti2] + 1;
+                    this.push(TokenKind.Lt, this.i, this.i + 1);
+                    this.i = this.i + 1;
+                    continue;
+                }
+                if c == 47 {
+                    this.push(TokenKind.Slash, this.i, this.i + 1);
+                    this.i = this.i + 1;
+                    continue;
+                }
+                if c == 123 {
+                    this.pushFrame(FR_MARKUP_EXPR, 0, 0, 0, false, 0);
+                    this.push(TokenKind.LBrace, this.i, this.i + 1);
+                    this.i = this.i + 1;
+                    continue;
+                }
+            }
+            if !this.lexCodeStep() {
+                return false;
+            }
+        }
+        let top = this.topKind();
+        if top == FR_CODE {
+            this.push(TokenKind.Eof, this.len, this.len);
+            return true;
+        }
+        if top == FR_MARKUP || top == FR_HEADER {
+            let ti3 = this.topIndex();
+            return this.failH(Code.E108, "unterminated markup element", this.fOpenS[ti3], this.fOpenE[ti3], "close the element with its matching `</Tag>`");
+        }
+        let s = this.len - 1;
+        if s < 0 {
+            s = 0;
+        }
+        return this.fail(Code.E108, "unterminated string", s, this.len);
+    }
+
+    fn lexStrStep(): Bool {
+        let i = this.i;
+        let cp = this.cpAt(i);
+        let chLen = this.cpLenAt(i);
+        if cp == 34 {
+            this.flushText();
+            this.push(TokenKind.StrClose, i, i + 1);
+            this.popFrame();
+            this.i = i + 1;
+            return true;
+        }
+        if cp == 123 {
+            let next = this.byteAt(i + 1);
+            if next == 123 || next == 125 {
+                if this.textBytes.length() == 0 {
+                    this.textStart = i;
+                }
+                this.textBytes.push(123);
+                this.textBytes.push(next);
+                this.i = i + 2;
+                return true;
+            }
+            this.flushText();
+            this.push(TokenKind.InterpOpen, i, i + 1);
+            this.pushFrame(FR_INTERP, 0, 0, 0, false, 0);
+            this.i = i + 1;
+            return true;
+        }
+        if cp == 36 {
+            if this.byteAt(i + 1) == 123 {
+                this.flushText();
+                this.push(TokenKind.InterpOpen, i, i + 2);
+                this.pushFrame(FR_INTERP, 0, 0, 0, false, 0);
+                this.i = i + 2;
+                return true;
+            }
+            if this.textBytes.length() == 0 {
+                this.textStart = i;
+            }
+            appendCp(this.textBytes, cp);
+            this.i = i + chLen;
+            return true;
+        }
+        if cp == 92 {
+            if i + 1 >= this.len {
+                return this.fail(Code.E108, "dangling backslash", i, i + 1);
+            }
+            let e = this.cpAt(i + 1);
+            let eLen = this.cpLenAt(i + 1);
+            if e == 110 {
+                this.textBytes.push(10);
+                this.i = i + 2;
+                return true;
+            }
+            if e == 116 {
+                this.textBytes.push(9);
+                this.i = i + 2;
+                return true;
+            }
+            if e == 34 {
+                this.textBytes.push(34);
+                this.i = i + 2;
+                return true;
+            }
+            if e == 92 {
+                this.textBytes.push(92);
+                this.i = i + 2;
+                return true;
+            }
+            if e == 123 {
+                this.textBytes.push(123);
+                this.i = i + 2;
+                return true;
+            }
+            if e == 117 {
+                let hexStart = i + 2;
+                if this.byteAt(hexStart) != 123 {
+                    return this.fail(Code.E108, "bad escape \\u (expected \\u\{...})", i, i + 2);
+                }
+                let j = hexStart + 1;
+                while j < this.len && this.isHexB(this.bytes[j]) {
+                    j = j + 1;
+                }
+                if j == hexStart + 1 || j - (hexStart + 1) > 6 || this.byteAt(j) != 125 {
+                    return this.fail(Code.E108, "bad unicode escape (expected \\u\{1-6 hex digits})", i, j + 1);
+                }
+                let cpv = 0;
+                let h = hexStart + 1;
+                while h < j {
+                    let hb = this.bytes[h];
+                    let hv = 0;
+                    if hb >= 48 && hb <= 57 {
+                        hv = hb - 48;
+                    } else if hb >= 65 && hb <= 70 {
+                        hv = hb - 55;
+                    } else {
+                        hv = hb - 87;
+                    }
+                    cpv = cpv * 16 + hv;
+                    h = h + 1;
+                }
+                if cpv > 1114111 || (cpv >= 55296 && cpv <= 57343) {
+                    return this.fail(Code.E108, "invalid unicode scalar", i, j + 1);
+                }
+                appendCp(this.textBytes, cpv);
+                this.i = j + 1;
+                return true;
+            }
+            let esc = ByteBuffer.fromArray([92]);
+            let chBs: Array<Int> = [];
+            appendCp(chBs, e);
+            return this.fail(Code.E108, "bad escape " + esc.readString(0, 1) + stringOfBytes(chBs), i, i + 1 + eLen);
+        }
+        if this.textBytes.length() == 0 {
+            this.textStart = i;
+        }
+        appendCp(this.textBytes, cp);
+        this.i = i + chLen;
+        return true;
+    }
+
+    fn lexMarkupText(): Bool {
+        let ti = this.topIndex();
+        let openS = this.fOpenS[ti];
+        let openE = this.fOpenE[ti];
+        let start = this.i;
+        while this.i < this.len {
+            let b = this.bytes[this.i];
+            if b == 123 {
+                break;
+            }
+            if b == 60 {
+                let nx = this.byteAt(this.i + 1);
+                if nx == 47 || nx == 62 || this.isAlphaUnderscoreB(nx) {
+                    break;
+                }
+            }
+            this.i = this.i + this.cpLenAt(this.i);
+        }
+        if this.i >= this.len {
+            return this.failH(Code.E108, "unterminated markup element", openS, openE, "close the element with its matching `</Tag>`");
+        }
+        let raw = this.sliceText(start, this.i);
+        if !isAllWs(raw) {
+            this.push(TokenKind.MarkupText(raw), start, this.i);
+        }
+        if this.bytes[this.i] == 123 {
+            this.pushFrame(FR_MARKUP_EXPR, 0, 0, 0, false, 0);
+            this.push(TokenKind.LBrace, this.i, this.i + 1);
+            this.i = this.i + 1;
+        } else {
+            let close = this.byteAt(this.i + 1) == 47;
+            this.pushFrame(FR_HEADER, 0, this.i, this.i + 1, close, 0);
+            this.push(TokenKind.Lt, this.i, this.i + 1);
+            this.i = this.i + 1;
+        }
+        return true;
+    }
+
+    fn lexBlockComment(): Bool {
+        let i = this.i;
+        let doc = this.byteAt(i + 2) == 42 && this.byteAt(i + 3) != 47;
+        let contentStart = i + 2;
+        if doc {
+            contentStart = i + 3;
+        }
+        let j = contentStart;
+        while j + 1 < this.len && !(this.bytes[j] == 42 && this.bytes[j + 1] == 47) {
+            j = j + 1;
+        }
+        if j + 1 >= this.len {
+            return this.fail(Code.E108, "unterminated block comment", i, this.len);
+        }
+        if doc {
+            let raw = this.sliceText(contentStart, j);
+            this.push(TokenKind.DocComment(docBlockText(raw)), i, j + 2);
+        }
+        this.i = j + 2;
+        return true;
+    }
+
+    fn lexLineComment(): Bool {
+        let i = this.i;
+        if this.byteAt(i + 2) == 33 {
+            let outBytes: Array<Int> = [];
+            let first = true;
+            while true {
+                let j0 = this.i + 3;
+                let mutJ = j0;
+                while mutJ < this.len && this.bytes[mutJ] != 10 {
+                    mutJ = mutJ + 1;
+                }
+                let j = mutJ;
+                let lineStart0 = this.i + 3;
+                let lineStart = lineStart0;
+                if this.byteAt(lineStart) == 32 {
+                    lineStart = lineStart + 1;
+                }
+                if !first {
+                    outBytes.push(10);
+                }
+                first = false;
+                let k0 = lineStart;
+                let k = k0;
+                while k < j {
+                    outBytes.push(this.bytes[k]);
+                    k = k + 1;
+                }
+                this.i = j;
+                if this.i < this.len && this.bytes[this.i] == 10 {
+                    this.i = this.i + 1;
+                }
+                if !(this.i + 2 < this.len && this.bytes[this.i] == 47 && this.bytes[this.i + 1] == 47 && this.bytes[this.i + 2] == 33) {
+                    break;
+                }
+            }
+            this.push(TokenKind.DocModule(stringOfBytes(outBytes)), this.i, this.i);
+            return true;
+        }
+        let n = this.i;
+        while n < this.len && this.bytes[n] != 10 {
+            n = n + 1;
+        }
+        this.i = n;
+        return true;
+    }
+
+    fn cleanedSlice(a: Int, b: Int): String {
+        let out: Array<Int> = [];
+        let k = a;
+        while k < b {
+            if this.bytes[k] != 95 {
+                out.push(this.bytes[k]);
+            }
+            k = k + 1;
+        }
+        return stringOfBytes(out);
+    }
+
+    fn pushIntToken(v: Int, s: Int, e: Int): Void {
+        if v >= 0 {
+            this.push(TokenKind.Int(v), s, e);
+        } else {
+            this.push(TokenKind.UInt(v), s, e);
+        }
+    }
+
+    fn lexNumber(): Bool {
+        let s = this.i;
+        let c = this.bytes[s];
+        if c == 48 && (this.byteAt(s + 1) == 120 || this.byteAt(s + 1) == 88) {
+            this.i = s + 2;
+            let d = this.i;
+            while this.i < this.len && (this.isHexB(this.bytes[this.i]) || this.bytes[this.i] == 95) {
+                this.i = this.i + 1;
+            }
+            let raw = this.cleanedSlice(d, this.i);
+            if raw.length() == 0 {
+                return this.fail(Code.E108, "bad hex literal", s, this.i);
+            }
+            let sig = sigDigitsOf(raw);
+            if sig.length() > 32 {
+                return this.fail(Code.E108, "bad hex literal", s, this.i);
+            }
+            if sig.length() > 16 {
+                return this.fail(Code.E306, "hex literal exceeds 64 bits", s, this.i);
+            }
+            this.pushIntToken(accumulateDigits(raw, 16), s, this.i);
+            return true;
+        }
+        if c == 48 && (this.byteAt(s + 1) == 98 || this.byteAt(s + 1) == 66) {
+            this.i = s + 2;
+            let d2 = this.i;
+            while this.i < this.len && (this.bytes[this.i] == 48 || this.bytes[this.i] == 49 || this.bytes[this.i] == 95) {
+                this.i = this.i + 1;
+            }
+            let raw2 = this.cleanedSlice(d2, this.i);
+            if raw2.length() == 0 {
+                return this.fail(Code.E108, "bad binary literal", s, this.i);
+            }
+            let sig2 = sigDigitsOf(raw2);
+            if sig2.length() > 128 {
+                return this.fail(Code.E108, "bad binary literal", s, this.i);
+            }
+            if sig2.length() > 64 {
+                return this.fail(Code.E306, "binary literal exceeds 64 bits", s, this.i);
+            }
+            this.pushIntToken(accumulateDigits(raw2, 2), s, this.i);
+            return true;
+        }
+        while this.i < this.len && (this.isDigitB(this.bytes[this.i]) || this.bytes[this.i] == 95) {
+            this.i = this.i + 1;
+        }
+        let isFloatDot = this.byteAt(this.i) == 46 && this.byteAt(this.i + 1) != 46 && this.isDigitB(this.byteAt(this.i + 1));
+        let j = this.i;
+        let fracEnd = this.i;
+        if isFloatDot {
+            j = j + 1;
+            while j < this.len && (this.isDigitB(this.bytes[j]) || this.bytes[j] == 95) {
+                j = j + 1;
+            }
+            fracEnd = j;
+        }
+        let expEnd = -1;
+        let ej = this.byteAt(j);
+        if ej == 101 || ej == 69 {
+            let k = j + 1;
+            let sk = this.byteAt(k);
+            if sk == 43 || sk == 45 {
+                k = k + 1;
+            }
+            let d3 = k;
+            while k < this.len && (this.isDigitB(this.bytes[k]) || this.bytes[k] == 95) {
+                k = k + 1;
+            }
+            if k > d3 {
+                expEnd = k;
+            }
+        }
+        if isFloatDot || expEnd >= 0 {
+            let end = fracEnd;
+            if expEnd >= 0 {
+                end = expEnd;
+            }
+            this.i = end;
+            let raw3 = this.cleanedSlice(s, this.i);
+            this.push(TokenKind.Float(parseFloatLiteral(raw3)), s, this.i);
+            return true;
+        }
+        let raw4 = this.cleanedSlice(s, this.i);
+        let sig4 = sigDigitsOf(raw4);
+        if sig4.length() > 39 {
+            return this.fail(Code.E108, "bad int literal", s, this.i);
+        }
+        if sig4.length() == 39 && strGreater(sig4, "170141183460469231731687303715884105727") {
+            return this.fail(Code.E108, "bad int literal", s, this.i);
+        }
+        if sig4.length() > 20 {
+            return this.fail(Code.E306, "integer literal exceeds 64 bits", s, this.i);
+        }
+        if sig4.length() == 20 && strGreater(sig4, "18446744073709551615") {
+            return this.fail(Code.E306, "integer literal exceeds 64 bits", s, this.i);
+        }
+        this.pushIntToken(accumulateDigits(raw4, 10), s, this.i);
+        return true;
+    }
+
+    fn lexRegex(): Bool {
+        let start = this.i;
+        let j = start + 1;
+        let pattern: Array<Int> = [];
+        let inClass = false;
+        let classFirst = 0;
+        let closed = false;
+        let hintClose = "close the literal with `/` on the same line";
+        while j < this.len {
+            let b = this.bytes[j];
+            if b == 10 || b == 13 {
+                return this.failH(Code.E108, "unterminated regex literal", start, j, hintClose);
+            }
+            if b == 92 {
+                let nx = this.byteAt(j + 1);
+                if nx < 0 {
+                    return this.failH(Code.E108, "unterminated regex literal", start, j + 1, hintClose);
+                }
+                if nx == 10 || nx == 13 {
+                    return this.failH(Code.E108, "unterminated regex literal", start, j + 1, hintClose);
+                }
+                if nx == 47 {
+                    pattern.push(47);
+                    j = j + 2;
+                } else {
+                    pattern.push(92);
+                    let cl = this.cpLenAt(j + 1);
+                    let t = j + 1;
+                    while t < j + 1 + cl {
+                        pattern.push(this.bytes[t]);
+                        t = t + 1;
+                    }
+                    j = j + cl + 1;
+                }
+                continue;
+            }
+            if b == 47 && !inClass {
+                closed = true;
+                break;
+            }
+            let cp = this.cpAt(j);
+            let cl2 = this.cpLenAt(j);
+            if cp == 91 && !inClass {
+                inClass = true;
+                classFirst = j + 1;
+                if this.byteAt(classFirst) == 94 {
+                    classFirst = classFirst + 1;
+                }
+            } else if cp == 93 && inClass && j > classFirst {
+                inClass = false;
+            }
+            let t2 = j;
+            while t2 < j + cl2 {
+                pattern.push(this.bytes[t2]);
+                t2 = t2 + 1;
+            }
+            j = j + cl2;
+        }
+        if !closed {
+            return this.failH(Code.E108, "unterminated regex literal", start, this.len, hintClose);
+        }
+        if pattern.length() == 0 {
+            return this.failH(Code.E108, "empty regex literal is not supported; `//` starts a comment", start, j + 1, "write `/(?:)/` for an empty pattern");
+        }
+        let flagStart = j + 1;
+        let k = flagStart;
+        while k < this.len && this.isAlphaB(this.bytes[k]) {
+            k = k + 1;
+        }
+        let flags = this.sliceText(flagStart, k);
+        let seen: Array<Int> = [];
+        let f = 0;
+        while f < flags.length() {
+            let fc = flags.charCodeAt(f);
+            let fcBs: Array<Int> = [];
+            appendCp(fcBs, fc);
+            let fcStr = stringOfBytes(fcBs);
+            if fc == 105 || fc == 109 || fc == 115 || fc == 120 {} else if fc == 103 {
+                return this.failH(Code.E108, "regex flag `" + fcStr + "` is not supported", flagStart, k, "the `g` flag needs stateful last-index matching, which `Pattern` does not have; use `findMatches` or `replaceAllMatches` instead");
+            } else if fc == 121 {
+                return this.failH(Code.E108, "regex flag `" + fcStr + "` is not supported", flagStart, k, "the `y` sticky flag is not supported; anchor with `^` in the pattern instead");
+            } else {
+                return this.failH(Code.E108, "invalid regex flag `" + fcStr + "`", flagStart, k, "supported flags are `i`, `m`, `s`, and `x`");
+            }
+            let dup = false;
+            let q = 0;
+            while q < seen.length() {
+                if seen[q] == fc {
+                    dup = true;
+                }
+                q = q + 1;
+            }
+            if dup {
+                return this.fail(Code.E108, "duplicate regex flag `" + fcStr + "`", flagStart, k);
+            }
+            seen.push(fc);
+            f = f + 1;
+        }
+        let packed: Array<Int> = [];
+        let p = 0;
+        while p < pattern.length() {
+            packed.push(pattern[p]);
+            p = p + 1;
+        }
+        packed.push(0);
+        let fb = flagStart;
+        while fb < k {
+            packed.push(this.bytes[fb]);
+            fb = fb + 1;
+        }
+        this.push(TokenKind.RegexLit(stringOfBytes(packed)), start, k);
+        this.i = k;
+        return true;
+    }
+
+    fn lexIdent(): Bool {
+        let s = this.i;
+        while this.i < this.len && (this.isAlphaB(this.bytes[this.i]) || this.isDigitB(this.bytes[this.i]) || this.bytes[this.i] == 95) {
+            this.i = this.i + 1;
+        }
+        let word = this.sliceText(s, this.i);
+        let kw: TokenKind? = keyword(word);
+        if kw != null {
+            this.push(kw as TokenKind, s, this.i);
+        } else {
+            this.push(TokenKind.Ident(word), s, this.i);
+        }
+        return true;
+    }
+
+    fn lexUnexpected(): Bool {
+        let inStr = false;
+        let q = 0;
+        while q < this.fKind.length() {
+            if this.fKind[q] == FR_STR {
+                inStr = true;
+            }
+            q = q + 1;
+        }
+        let cp = this.cpAt(this.i);
+        let cl = this.cpLenAt(this.i);
+        let chBs: Array<Int> = [];
+        appendCp(chBs, cp);
+        let chStr = stringOfBytes(chBs);
+        let msg = "unexpected character `" + chStr + "`";
+        if inStr {
+            msg = msg + " in `\{...}` interpolation";
+            return this.failH(Code.E108, msg, this.i, this.i + cl, "use `\\\{` for a literal brace, or $\{...} for interpolation");
+        }
+        return this.fail(Code.E108, msg, this.i, this.i + cl);
+    }
+
+    fn lexCodeStep(): Bool {
+        let i = this.i;
+        let c = this.bytes[i];
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            this.i = i + 1;
+            return true;
+        }
+        if c == 47 && this.byteAt(i + 1) == 42 {
+            return this.lexBlockComment();
+        }
+        if c == 47 && this.byteAt(i + 1) == 47 {
+            return this.lexLineComment();
+        }
+        if c == 34 {
+            this.push(TokenKind.StrOpen, i, i + 1);
+            this.pushFrame(FR_STR, 0, 0, 0, false, 0);
+            this.textBytes = [];
+            this.textStart = i + 1;
+            this.i = i + 1;
+            return true;
+        }
+        if c == 123 {
+            let tk = this.topKind();
+            if tk == FR_INTERP || tk == FR_MARKUP_EXPR {
+                let ti = this.topIndex();
+                this.fDepth[ti] = this.fDepth[ti] + 1;
+            }
+            this.push(TokenKind.LBrace, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 125 {
+            let tk2 = this.topKind();
+            if tk2 == FR_INTERP && this.fDepth[this.topIndex()] == 0 {
+                this.popFrame();
+                this.push(TokenKind.InterpClose, i, i + 1);
+            } else if tk2 == FR_MARKUP_EXPR && this.fDepth[this.topIndex()] == 0 {
+                this.popFrame();
+                this.push(TokenKind.RBrace, i, i + 1);
+            } else if tk2 == FR_INTERP || tk2 == FR_MARKUP_EXPR {
+                let ti2 = this.topIndex();
+                this.fDepth[ti2] = this.fDepth[ti2] - 1;
+                this.push(TokenKind.RBrace, i, i + 1);
+            } else {
+                this.push(TokenKind.RBrace, i, i + 1);
+            }
+            this.i = i + 1;
+            return true;
+        }
+        if c == 40 {
+            this.push(TokenKind.LParen, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 41 {
+            this.push(TokenKind.RParen, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 91 {
+            this.push(TokenKind.LBracket, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 93 {
+            this.push(TokenKind.RBracket, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 44 {
+            this.push(TokenKind.Comma, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 59 {
+            this.push(TokenKind.Semi, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 63 {
+            if this.byteAt(i + 1) == 63 {
+                this.push(TokenKind.QuestionQuestion, i, i + 2);
+                this.i = i + 2;
+            } else if this.byteAt(i + 1) == 46 {
+                this.push(TokenKind.QuestionDot, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Question, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 35 {
+            this.push(TokenKind.Hash, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 46 {
+            if this.byteAt(i + 1) == 46 {
+                if this.byteAt(i + 2) == 46 {
+                    this.push(TokenKind.Ellipsis, i, i + 3);
+                    this.i = i + 3;
+                } else if this.byteAt(i + 2) == 61 {
+                    this.push(TokenKind.DotDotEq, i, i + 3);
+                    this.i = i + 3;
+                } else {
+                    this.push(TokenKind.DotDot, i, i + 2);
+                    this.i = i + 2;
+                }
+            } else {
+                this.push(TokenKind.Dot, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 58 {
+            if this.byteAt(i + 1) == 58 {
+                return this.fail(Code.E005, "'::' is not valid syntax in Rasmalai; use '.' for namespacing and member access", i, i + 2);
+            }
+            this.push(TokenKind.Colon, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 61 {
+            if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.EqEq, i, i + 2);
+                this.i = i + 2;
+            } else if this.byteAt(i + 1) == 62 {
+                this.push(TokenKind.FatArrow, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Eq, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 33 {
+            if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.BangEq, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Bang, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 60 {
+            let nx = this.byteAt(i + 1);
+            let markupEntry = this.markupOperandStart() && this.topKind() != FR_HEADER && (nx == 62 || this.isAlphaUnderscoreB(nx));
+            if markupEntry {
+                this.pushFrame(FR_HEADER, 0, i, i + 1, false, 0);
+                this.push(TokenKind.Lt, i, i + 1);
+                this.i = i + 1;
+            } else if nx == 60 {
+                if this.byteAt(i + 2) == 61 {
+                    this.push(TokenKind.ShlEq, i, i + 3);
+                    this.i = i + 3;
+                } else {
+                    this.push(TokenKind.Shl, i, i + 2);
+                    this.i = i + 2;
+                }
+            } else if nx == 61 {
+                this.push(TokenKind.LtEq, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Lt, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 62 {
+            if this.byteAt(i + 1) == 62 {
+                if this.byteAt(i + 2) == 62 {
+                    if this.byteAt(i + 3) == 61 {
+                        this.push(TokenKind.ZshrEq, i, i + 4);
+                        this.i = i + 4;
+                    } else {
+                        this.push(TokenKind.Zshr, i, i + 3);
+                        this.i = i + 3;
+                    }
+                } else if this.byteAt(i + 2) == 61 {
+                    this.push(TokenKind.ShrEq, i, i + 3);
+                    this.i = i + 3;
+                } else {
+                    this.push(TokenKind.Shr, i, i + 2);
+                    this.i = i + 2;
+                }
+            } else if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.GtEq, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Gt, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 43 {
+            if this.byteAt(i + 1) == 43 {
+                this.push(TokenKind.PlusPlus, i, i + 2);
+                this.i = i + 2;
+            } else if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.PlusEq, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Plus, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 45 {
+            if this.byteAt(i + 1) == 45 {
+                this.push(TokenKind.MinusMinus, i, i + 2);
+                this.i = i + 2;
+            } else if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.MinusEq, i, i + 2);
+                this.i = i + 2;
+            } else if this.byteAt(i + 1) == 62 {
+                this.push(TokenKind.Arrow, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Minus, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 42 {
+            if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.StarEq, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Star, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 47 {
+            if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.SlashEq, i, i + 2);
+                this.i = i + 2;
+                return true;
+            }
+            if this.regexOperandExpected() {
+                return this.lexRegex();
+            }
+            this.push(TokenKind.Slash, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 37 {
+            if this.byteAt(i + 1) == 61 {
+                this.push(TokenKind.PercentEq, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Percent, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 38 {
+            if this.byteAt(i + 1) == 38 {
+                this.push(TokenKind.AmpAmp, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Amp, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 124 {
+            if this.byteAt(i + 1) == 124 {
+                this.push(TokenKind.PipePipe, i, i + 2);
+                this.i = i + 2;
+            } else {
+                this.push(TokenKind.Pipe, i, i + 1);
+                this.i = i + 1;
+            }
+            return true;
+        }
+        if c == 94 {
+            this.push(TokenKind.Caret, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c == 126 {
+            this.push(TokenKind.Tilde, i, i + 1);
+            this.i = i + 1;
+            return true;
+        }
+        if c >= 48 && c <= 57 {
+            return this.lexNumber();
+        }
+        if this.isAlphaUnderscoreB(c) {
+            return this.lexIdent();
+        }
+        return this.lexUnexpected();
+    }
+}
+
+fn lex(src: String): Result<Array<Token>, Diagnostic> {
+    let lx = new Lexer(src);
+    let ok = lx.run();
+    if ok {
+        return Result.Ok<Array<Token>, Diagnostic>(lx.toks);
+    }
+    return Result.Err<Array<Token>, Diagnostic>(lx.err);
+}

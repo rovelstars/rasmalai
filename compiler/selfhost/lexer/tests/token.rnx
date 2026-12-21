@@ -1,0 +1,32 @@
+import {
+    TokenKind,
+    keyword,
+    tokenKindDebug,
+    unsignedDecimal
+} from "../lib";
+
+test fn keywordTableMatches() {
+    let k: TokenKind? = keyword("class");
+    assert(k != null, "class is a keyword");
+    assert(tokenKindDebug(k as TokenKind) == "Class", "class kind");
+    assert(keyword("pub") == TokenKind.Public, "pub alias");
+    assert(keyword("public") == TokenKind.Public, "public");
+    assert(keyword("notakeyword") == null, "plain ident");
+    assert(keyword("test") == null, "test is a soft keyword, not a TokenKind");
+    assert(keyword("bench") == null, "bench is a soft keyword, not a TokenKind");
+}
+
+test fn unsignedDecimalEdges() {
+    assert(unsignedDecimal(0) == "0", "zero");
+    assert(unsignedDecimal(9223372036854775807) == "9223372036854775807", "i64 max");
+    assert(unsignedDecimal(0 - 1) == "18446744073709551615", "u64 max");
+    assert(unsignedDecimal(0 - 9223372036854775807 - 1) == "9223372036854775808", "i64 min bits");
+}
+
+test fn tokenKindDebugShapes() {
+    assert(tokenKindDebug(TokenKind.Int(0 - 42)) == "Int(-42)", "int debug");
+    assert(tokenKindDebug(TokenKind.UInt(0 - 1)) == "UInt(18446744073709551615)", "uint debug");
+    assert(tokenKindDebug(TokenKind.Float(1.5)) == "Float(4609434218613702656)", "float bits debug");
+    assert(tokenKindDebug(TokenKind.Ident("abc")) == "Ident(\"abc\")", "ident debug");
+    assert(tokenKindDebug(TokenKind.Eof) == "Eof", "eof debug");
+}

@@ -1,0 +1,138 @@
+//! Corpus dump harness: lexes each argument file and writes a
+//! canonical token-stream dump. Usage: dump --out <out-file> <src>...
+//! The Rust oracle produces byte-identical output for the same dump
+//! format (see README in the package root).
+import {
+    Token,
+    lex,
+    tokenDebug,
+    escapeTokenString
+} from "../lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+
+class Sink {
+    let outPath: String;
+    let parts: Array<String>;
+
+    init(outPath: String) {
+        this.outPath = outPath;
+        this.parts = [];
+    }
+
+    fn line(text: String): Void {
+        this.parts.push(text);
+        if this.parts.length() >= 512 {
+            this.flush();
+        }
+    }
+
+    fn flush(): Void {
+        if this.parts.length() == 0 {
+            return;
+        }
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < this.parts.length() {
+            let lb = ByteBuffer.fromString(this.parts[i]).toArray();
+            let k = 0;
+            while k < lb.length() {
+                bytes.push(lb[k]);
+                k = k + 1;
+            }
+            bytes.push(10);
+            i = i + 1;
+        }
+        let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+        let r = fs.writeText(this.outPath, text, .Append);
+        if r.isErr() {
+            println!("dump write failed");
+        }
+        this.parts = [];
+    }
+}
+
+fn errPayload(r: Result<Array<Token>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(d): return d;
+        case.Ok(t): return new Diagnostic(Code.E108, "lex unexpectedly succeeded");
+    }
+}
+
+fn errText(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(t): return "";
+    }
+}
+
+fn Main(): Int {
+    let allArgs = Env.args();
+    let args: Array<String> = [];
+    let ai = 0;
+    let seenOut = false;
+    while ai < allArgs.length() {
+        if allArgs[ai] == "--out" {
+            seenOut = true;
+        } else if seenOut || args.length() > 0 {
+            args.push(allArgs[ai]);
+        }
+        ai = ai + 1;
+    }
+    if args.length() < 2 {
+        println!("usage: dump --out <out-file> <src>...");
+        return 2;
+    }
+    if args[0].endsWith(".rnx") {
+        println!("refusing a .rnx output path");
+        return 3;
+    }
+    let sink = new Sink(args[0]);
+    fs.remove(args[0]);
+    let fi = 1;
+    while fi < args.length() {
+        let path = args[fi];
+        sink.line("===FILE " + path);
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            let readErr = errText(readRes);
+            sink.line("READERR " + escapeTokenString(readErr));
+            fi = fi + 1;
+            continue;
+        }
+        let src = readRes.unwrap();
+        let r = lex(src);
+        if r.isOk() {
+            let toks = r.unwrap();
+            sink.line("OK " + toks.length().toString());
+            let i = 0;
+            while i < toks.length() {
+                sink.line(tokenDebug(toks[i]));
+                i = i + 1;
+            }
+        } else {
+            let d = errPayload(r);
+            let spanText = "-";
+            let spMaybe: Span? = d.span;
+            if spMaybe != null {
+                let sp = spMaybe as Span;
+                spanText = sp.start.toString() + ".." + sp.end.toString();
+            }
+            let hintText = "-";
+            let hintMaybe: String? = d.hint;
+            if hintMaybe != null {
+                hintText = "\"" + escapeTokenString(hintMaybe as String) + "\"";
+            }
+            sink.line("ERR " + d.code.asStr() + " " + spanText + " \"" + escapeTokenString(d.message) + "\" hint=" + hintText);
+        }
+        fi = fi + 1;
+    }
+    sink.flush();
+    return 0;
+}

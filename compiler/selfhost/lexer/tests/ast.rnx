@@ -1,0 +1,80 @@
+import {
+    AssignOp,
+    BinOp,
+    CatchClause,
+    Decl,
+    DestructureField,
+    Expr,
+    FnBody,
+    FnDecl,
+    MarkupChild,
+    MarkupExpr,
+    Module,
+    PostfixOp,
+    Spanned,
+    Stmt,
+    Type,
+    UnOp,
+    Block,
+    Visibility,
+    assignOpName,
+    binOpName,
+    emptyDocs,
+    postfixOpName,
+    recordEntryValue,
+    RecordEntry,
+    sp,
+    typeEquals,
+    unOpName,
+    visibilityName
+} from "../lib";
+import { Span } from "../../diagnostics/lib";
+
+fn witnessShapes(): Int {
+    let span = Span(0, 1);
+    let intExpr = sp(Expr.Int(42), span);
+    let bin = sp(Expr.Binary(BinOp.Add, intExpr, sp(Expr.RegexLit("a+", "i", span), span)), span);
+    let mk = new MarkupExpr(null, [], [], [MarkupChild.Text("hi", span)], true, null);
+    let markup = sp(Expr.Markup(mk), span);
+    let stmt: Stmt = Stmt.Try(newBlock(), new CatchClause("e", newBlock()), null);
+    let decl = Decl.Stmt(sp(stmt, span));
+    let fields: Array<DestructureField> = [new DestructureField("a", "b")];
+    let destruct = Stmt.DestructureRecord(fields, null, bin);
+    let fnDecl = new FnDecl(Visibility.Export, "Main", [], [], Type.named("Int"), false, false, false, false, true, false, false, FnBody.Block(newBlock()), [], emptyDocs());
+    let top = Decl.Fn(fnDecl);
+    return fields.length() + (markup == null? 0: 1) + (top == null? 0: 1) + (destruct == null? 0: 1);
+}
+
+fn newBlock(): Block {
+    return new Block([], []);
+}
+
+test fn variantNamesMatchRustDebug() {
+    assert(visibilityName(Visibility.Internal) == "Internal", "visibility name");
+    assert(assignOpName(AssignOp.ZshrEq) == "ZshrEq", "assign op name");
+    assert(binOpName(BinOp.BitXor) == "BitXor", "binop name");
+    assert(unOpName(UnOp.AddrOf) == "AddrOf", "unop name");
+    assert(postfixOpName(PostfixOp.PostDec) == "PostDec", "postfix name");
+}
+
+test fn typeNamedAndEquals() {
+    let a = Type.named("Int");
+    let b = Type.named("Int");
+    let c = Type.named("String");
+    assert(typeEquals(a, b), "named equal");
+    assert(!typeEquals(a, c), "named unequal");
+    let nullable = new Type(["Int"], [], true, null, [], []);
+    assert(!typeEquals(a, nullable), "nullable differs");
+}
+
+test fn spannedAndRecordEntryValue() {
+    let span = Span(2, 5);
+    let s: Spanned<Expr> = sp(Expr.Bool(true), span);
+    assert(s.span.start == 2 && s.span.end == 5, "span carried");
+    let entry = RecordEntry.Spread(s);
+    assert(recordEntryValue(entry).span.start == 2, "spread value");
+}
+
+test fn shapeWitnessCompiles() {
+    assert(witnessShapes() >= 3, "all shapes construct");
+}

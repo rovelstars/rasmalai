@@ -1,0 +1,527 @@
+import {
+    TokenKind,
+    Token,
+    lex,
+    tokenKindDebug
+} from "../lib";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+
+fn lexOrFail(src: String): Array<Token> {
+    let r = lex(src);
+    if r.isErr() {
+        assert(false, "lex failed");
+        return[];
+    }
+    return r.unwrap();
+}
+
+fn errOf(src: String): Diagnostic {
+    let r = lex(src);
+    if r.isOk() {
+        assert(false, "expected lex error for: " + src);
+        return new Diagnostic(Code.E108, "");
+    }
+    switch r {
+        case.Err(d): return d;
+        case.Ok(t): return new Diagnostic(Code.E108, "");
+    }
+}
+
+fn isStrText(k: TokenKind): Bool {
+    switch k {
+        case.StrText(s): return true;
+        default: return false;
+    }
+}
+
+fn strTextVal(k: TokenKind): String {
+    switch k {
+        case.StrText(s): return s;
+        default: return "";
+    }
+}
+
+fn isDocText(k: TokenKind): Bool {
+    switch k {
+        case.DocComment(s): return true;
+        default: return false;
+    }
+}
+
+fn docTextVal(k: TokenKind): String {
+    switch k {
+        case.DocComment(s): return s;
+        default: return "";
+    }
+}
+
+fn isMarkupText(k: TokenKind): Bool {
+    switch k {
+        case.MarkupText(s): return true;
+        default: return false;
+    }
+}
+
+fn markupTextVal(k: TokenKind): String {
+    switch k {
+        case.MarkupText(s): return s;
+        default: return "";
+    }
+}
+
+fn isRegexLit(k: TokenKind): Bool {
+    switch k {
+        case.RegexLit(s): return true;
+        default: return false;
+    }
+}
+
+fn regexVal(k: TokenKind): String {
+    switch k {
+        case.RegexLit(s): return s;
+        default: return "";
+    }
+}
+
+fn isIdent(k: TokenKind): Bool {
+    switch k {
+        case.Ident(s): return true;
+        default: return false;
+    }
+}
+
+fn identVal(k: TokenKind): String {
+    switch k {
+        case.Ident(s): return s;
+        default: return "";
+    }
+}
+
+fn strTexts(src: String): Array<String> {
+    let toks = lexOrFail(src);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < toks.length() {
+        if isStrText(toks[i].kind) {
+            out.push(strTextVal(toks[i].kind));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lexStr(src: String): String {
+    let texts = strTexts(src);
+    assert(texts.length() == 1, "expected one StrText in " + src);
+    if texts.length() == 0 {
+        return "";
+    }
+    return texts[0];
+}
+
+fn docTexts(src: String): Array<String> {
+    let toks = lexOrFail(src);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < toks.length() {
+        if isDocText(toks[i].kind) {
+            out.push(docTextVal(toks[i].kind));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn markupTexts(src: String): Array<String> {
+    let toks = lexOrFail(src);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < toks.length() {
+        if isMarkupText(toks[i].kind) {
+            out.push(markupTextVal(toks[i].kind));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hasKind(toks: Array<Token>, name: String): Bool {
+    let i = 0;
+    while i < toks.length() {
+        if tokenKindDebug(toks[i].kind) == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasRegexLit(toks: Array<Token>): Bool {
+    let i = 0;
+    while i < toks.length() {
+        if isRegexLit(toks[i].kind) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn spanOf(d: Diagnostic): Span {
+    let sp: Span? = d.span;
+    assert(sp != null, "diagnostic must carry a span");
+    if sp == null {
+        return Span(0, 0);
+    }
+    return sp as Span;
+}
+
+fn floatBitsOf(src: String): Int {
+    let toks = lexOrFail(src);
+    assert(toks.length() == 2, "expected one token plus Eof in " + src);
+    if toks.length() == 0 {
+        return 0;
+    }
+    switch toks[0].kind {
+        case.Float(v): return v.toBits();
+        default:
+        assert(false, "expected Float in " + src + ", got " + tokenKindDebug(toks[0].kind));
+        return 0;
+    }
+}
+
+fn regexParts(src: String): Array<String> {
+    let toks = lexOrFail(src);
+    let found: Array<String> = [];
+    let i = 0;
+    while i < toks.length() {
+        if isRegexLit(toks[i].kind) {
+            found.push(regexVal(toks[i].kind));
+        }
+        i = i + 1;
+    }
+    assert(found.length() == 1, "expected one RegexLit in " + src);
+    if found.length() == 0 {
+        return["", ""];
+    }
+    let raw = found[0];
+    let cut = -1;
+    let j = 0;
+    while j < raw.length() {
+        if raw.charCodeAt(j) == 0 {
+            cut = j;
+        }
+        j = j + 1;
+    }
+    assert(cut >= 0, "packed regex carries the NUL separator");
+    return[raw.slice(0, cut), raw.slice(cut + 1, raw.length())];
+}
+
+test fn accentedLatinLiterals() {
+    assert(lexStr("\"café\"") == "café", "cafe");
+    assert(lexStr("\"naïve\"") == "naïve", "naive");
+    assert(lexStr("\"résumé\"") == "résumé", "resume");
+}
+
+test fn multibyteEastAsianAndDevanagari() {
+    assert(lexStr("\"日本語\"") == "日本語", "japanese");
+    assert(lexStr("\"Rasmalai: रसमलाई\"") == "Rasmalai: रसमलाई", "devanagari");
+}
+
+test fn fourByteEmojiLiterals() {
+    assert(lexStr("\"🚀\"") == "🚀", "rocket");
+    assert(lexStr("\"✨🎉\"") == "✨🎉", "sparkles");
+}
+
+test fn urlAndHeaderStrings() {
+    assert(lexStr("\"http://127.0.0.1:8080/api/v1/café\"") == "http://127.0.0.1:8080/api/v1/café", "url");
+    assert(lexStr("\"x-custom-header: 🚀\"") == "x-custom-header: 🚀", "header");
+}
+
+test fn asciiEscapesStillDecode() {
+    assert(lexStr("\"a\\nb\\tc\\\"d\\\\e\\\{f\"") == "a\nb\tc\"d\\e\{f", "ascii escapes");
+}
+
+test fn unicodeEscapesDecodeToScalars() {
+    assert(lexStr("\"\\u\{e9}\"") == "é", "e9 escape");
+    assert(lexStr("\"\\u\{1F680}\"") == "🚀", "rocket escape");
+    assert(lexStr("\"A\\u\{41}B\"") == "AAB", "A escape");
+}
+
+test fn badUnicodeEscapesRejected() {
+    let bad = ["\"\\u\{D800}\"", "\"\\u\{110000}\"", "\"\\u\{}\"", "\"\\u\{1234567}\"", "\"\\u\{e9\"", "\"\\ux\""];
+    let i = 0;
+    while i < bad.length() {
+        assert(lex(bad[i]).isErr(), "expected error for " + bad[i]);
+        i = i + 1;
+    }
+}
+
+test fn interpolationAroundUnicode() {
+    let toks = lexOrFail("\"café$\{x}!\"");
+    assert(toks.length() > 2, "enough tokens");
+    if toks.length() > 2 {
+        assert(tokenKindDebug(toks[0].kind) == "StrOpen", "str open first");
+        assert(tokenKindDebug(toks[1].kind) == "StrText(\"caf\\xc3\\xa9\")", "cafe text");
+        assert(tokenKindDebug(toks[2].kind) == "InterpOpen", "interp open third");
+    }
+}
+
+test fn scientificExponentLexesAsFloat() {
+    assert(floatBitsOf("1e6") == (1e6).toBits(), "1e6");
+    assert(floatBitsOf("1E+16") == (1e16).toBits(), "1E+16");
+    assert(floatBitsOf("1e16") == 10000000000000000.0.toBits(), "1e16");
+    assert(floatBitsOf("2E+8") == 200000000.0.toBits(), "2E+8");
+    assert(floatBitsOf("5e-3") == 0.005.toBits(), "5e-3");
+    assert(floatBitsOf("1.5e3") == 1500.0.toBits(), "1.5e3");
+    assert(floatBitsOf("1.5e-4") == 0.00015.toBits(), "1.5e-4");
+}
+
+test fn integerLiteralsCoverFullU64Range() {
+    let toks = lexOrFail("18446744073709551615");
+    assert(tokenKindDebug(toks[0].kind) == "UInt(18446744073709551615)", "decimal u64 max");
+    let toks2 = lexOrFail("0xFFFFFFFFFFFFFFFF");
+    assert(tokenKindDebug(toks2[0].kind) == "UInt(18446744073709551615)", "hex u64 max");
+    let toks3 = lexOrFail("0b1111111111111111111111111111111111111111111111111111111111111111");
+    assert(tokenKindDebug(toks3[0].kind) == "UInt(18446744073709551615)", "binary u64 max");
+}
+
+test fn integerLiteralsBeyondU64Rejected() {
+    let d = errOf("18446744073709551616");
+    assert(d.code == Code.E306, "decimal overflow is E306");
+    assert(d.message.contains("integer literal exceeds 64 bits"), "decimal overflow message");
+    let sp = spanOf(d);
+    assert(sp.start == 0 && sp.end == 20, "decimal overflow span");
+    let h = errOf("0x10000000000000000");
+    assert(h.code == Code.E306, "hex overflow is E306");
+    let berr = errOf("0b1" + "0000000000000000000000000000000000000000000000000000000000000000");
+    assert(berr.code == Code.E306, "binary overflow is E306");
+}
+
+test fn integerLiteralSplitAtI64Max() {
+    let toks = lexOrFail("9223372036854775807");
+    assert(tokenKindDebug(toks[0].kind) == "Int(9223372036854775807)", "i64 max stays Int");
+    let toks2 = lexOrFail("9223372036854775808");
+    assert(tokenKindDebug(toks2[0].kind) == "UInt(9223372036854775808)", "i64 max plus one is UInt");
+}
+
+test fn bareEWithoutDigitsStaysIntThenIdent() {
+    let toks = lexOrFail("1e");
+    assert(tokenKindDebug(toks[0].kind) == "Int(1)", "bare e keeps int");
+    assert(tokenKindDebug(toks[1].kind) == "Ident(\"e\")", "bare e is ident");
+}
+
+test fn repeatedIdentsShareValueAndSpans() {
+    let toks = lexOrFail("alpha beta alpha gamma beta alpha");
+    let names: Array<String> = [];
+    let i = 0;
+    while i < toks.length() {
+        if isIdent(toks[i].kind) {
+            names.push(identVal(toks[i].kind));
+        }
+        i = i + 1;
+    }
+    assert(names.length() == 6, "six idents named");
+    if names.length() > 5 {
+        assert(names[0] == "alpha" && names[2] == "alpha" && names[5] == "alpha", "alpha repeats by value");
+        assert(names[1] == "beta" && names[4] == "beta", "beta repeats by value");
+    }
+    assert(toks[3].span.start == 17 && toks[3].span.end == 22, "gamma span");
+}
+
+test fn divisionAfterValueStaysDivision() {
+    let src = "fn F(a: Int, b: Int, c: Int): Int \{\n    return a / b / c;\n}\n";
+    let toks = lexOrFail(src);
+    assert(!hasRegexLit(toks), "division source must not lex a regex");
+    assert(hasKind(toks, "Slash"), "division slash present");
+    let src2 = "fn F(x: Int): Int \{\n    return (x + 1) / 2;\n}\n";
+    let toks2 = lexOrFail(src2);
+    assert(!hasRegexLit(toks2), "paren division must not lex a regex");
+}
+
+test fn regexClassSlashAndEscapedSlash() {
+    assert(regexParts("let re = /[/]/;")[0] == "[/]", "slash in class");
+    assert(regexParts("let re = /a[/]b/;")[0] == "a[/]b", "slash in class mid");
+    assert(regexParts("let re = /a\\/b/;")[0] == "a/b", "escaped slash unescapes");
+    assert(regexParts("let re = /a\\\\b/;")[0] == "a\\\\b", "escaped backslash kept");
+}
+
+test fn regexFlagsMapThrough() {
+    assert(regexParts("let re = /ab/imsx;")[1] == "imsx", "all flags");
+    assert(regexParts("let re = /ab/;")[1] == "", "no flags");
+    assert(regexParts("let re = /ab/;")[0] == "ab", "pattern text");
+}
+
+test fn regexUnsupportedFlagsRejected() {
+    let cases = ["let re = /ab/g;", "let re = /ab/y;", "let re = /ab/gi;"];
+    let i = 0;
+    while i < cases.length() {
+        let e = errOf(cases[i]);
+        assert(e.code == Code.E108, "flag error is E108");
+        assert(e.message.contains("not supported"), "flag error message for " + cases[i]);
+        i = i + 1;
+    }
+    let q = errOf("let re = /ab/q;");
+    assert(q.message.contains("invalid regex flag"), "invalid flag message");
+    let qs = spanOf(q);
+    assert(qs.start == 13 && qs.end == 14, "invalid flag span is the flag run");
+    let dup = errOf("let re = /ab/ii;");
+    assert(dup.message.contains("duplicate regex flag"), "duplicate flag message");
+}
+
+test fn regexUnterminatedRejected() {
+    let src = "let re = /ab";
+    let e = errOf(src);
+    assert(e.code == Code.E108, "unterminated regex is E108");
+    assert(e.message.contains("unterminated regex literal"), "unterminated regex message");
+    let sp = spanOf(e);
+    assert(sp.start == 9 && sp.end == 12, "unterminated regex span to EOF");
+    let src2 = "let re = /ab\ncd/;";
+    let e2 = errOf(src2);
+    assert(e2.message.contains("unterminated regex literal"), "multiline regex message");
+    let sp2 = spanOf(e2);
+    assert(sp2.start == 9 && sp2.end == 12, "multiline regex span stops at newline");
+}
+
+test fn regexDoubleSlashStaysComment() {
+    let src = "fn Main(): Int \{\n    let x = 1; // not a regex /nope/\n    return x;\n}\n";
+    let toks = lexOrFail(src);
+    assert(!hasRegexLit(toks), "comment must not lex a regex");
+}
+
+test fn regexLiteralOperandPositions() {
+    assert(regexParts("let re = /^\\d+$/;")[0] == "^\\d+$", "anchored pattern");
+    let toks = lexOrFail("let a = [/a/, /b/i];");
+    assert(hasKind(toks, "RegexLit(\"a\\x00\")"), "array regex packed form");
+    let toks2 = lexOrFail("let x = true && /a/.isMatch(\"a\");");
+    assert(hasKind(toks2, "RegexLit(\"a\\x00\")"), "regex after && packed form");
+}
+
+test fn markupProseText() {
+    let src = "fn Text(text: String = \"\"): String \{ return text; }\n        fn Main(): String \{\n    return <Text>don't panic: it's a path/to/thing</Text>;\n}\n";
+    let texts = markupTexts(src);
+    assert(texts.length() == 1, "one markup text run");
+    if texts.length() > 0 {
+        assert(texts[0] == "don't panic: it's a path/to/thing", "prose kept verbatim");
+    }
+}
+
+test fn markupElementLexes() {
+    let src = "fn Main(): String \{\n    return <Box title=\"hi\" flag>hello world</Box>;\n}\n";
+    let texts = markupTexts(src);
+    assert(texts.length() == 1 && texts[0] == "hello world", "element children text");
+    let selfClosing = lexOrFail("fn Main(): String \{ return <Box><Leaf /><><Leaf /></></Box>; }\n");
+    assert(selfClosing.length() > 0, "self closing and fragment lex");
+    let generic = lexOrFail("fn Main(): String \{ return <Wrap<String> text=\{\"hi\"} />; }\n");
+    assert(generic.length() > 0, "generic tag lexes");
+    let inOperand = lexOrFail("fn Main(ok: Bool): String \{ let a = [ok ? <Box /> : a]; return a; }\n");
+    assert(inOperand.length() > 0, "markup in operand position lexes");
+}
+
+test fn markupComparisonUntouched() {
+    let toks = lexOrFail("fn F(a: Int, b: Int): Bool \{\n    return a < b;\n}\n");
+    assert(hasKind(toks, "Lt"), "comparison keeps Lt");
+    assert(markupTexts("fn F(a: Int, b: Int): Bool \{ return a < b; }\n").length() == 0, "comparison has no markup text");
+}
+
+test fn markupUnclosedIsLexError() {
+    let e = errOf("fn Main(): String \{\n    return <Box>;\n}\n");
+    assert(e.code == Code.E108, "unclosed markup is E108");
+    assert(e.message.contains("unterminated markup"), "unclosed markup message");
+    let sp = spanOf(e);
+    assert(sp.start == 31, "unclosed markup span is the opening bracket");
+}
+
+test fn blockCommentsSkipped() {
+    let src = "/* header */\nfn Main(): Int \{\n    /* inline */ let x = 1;\n    return x;\n}\n";
+    let toks = lexOrFail(src);
+    assert(!hasKind(toks, "Slash"), "block comment leaves no slash");
+    assert(!hasKind(toks, "Star"), "block comment leaves no star");
+    let multi = lexOrFail("/*\nline one\nline * two\n*/\nfn Main(): Int \{\n    return 0;\n}\n");
+    assert(multi.length() > 1, "multiline block comment lexes");
+}
+
+test fn unterminatedBlockCommentErrors() {
+    let e = errOf("/* never ends\nfn Main(): Int \{\n    return 0;\n}\n");
+    assert(e.code == Code.E108, "unterminated block comment is E108");
+    assert(e.message.contains("unterminated block comment"), "unterminated block comment message");
+    let sp = spanOf(e);
+    assert(sp.start == 0, "unterminated block comment starts at opener");
+}
+
+test fn jsdocBlockAttachesAsDoc() {
+    let docs = docTexts("/** Adds one. */\nfn inc(x: Int): Int \{\n    return x;\n}\n");
+    assert(docs.length() == 1 && docs[0] == "Adds one.", "single line jsdoc");
+}
+
+test fn jsdocMultilineStripsStars() {
+    let docs = docTexts("/**\n * Adds one.\n * Second line.\n */\nfn inc(x: Int): Int \{\n    return x;\n}\n");
+    assert(docs.length() == 1 && docs[0] == "Adds one.\nSecond line.", "multiline jsdoc");
+}
+
+test fn emptyBlockIsNotDoc() {
+    let docs = docTexts("/**/\nfn Main(): Int \{\n    return 0;\n}\n");
+    assert(docs.length() == 0, "empty block comment is not doc");
+}
+
+test fn tripleSlashIsPlainComment() {
+    let docs = docTexts("/// Subtracts one.\nfn dec(x: Int): Int \{\n    return x;\n}\n");
+    assert(docs.length() == 0, "triple slash is not a doc token");
+}
+
+test fn jsdocOnInterfaceAndMembersLexes() {
+    let docs = docTexts("/** Drawable shape. */\ninterface Shape \{\n    /** Draw it. */\n    fn draw(): Int;\n}\n");
+    assert(docs.length() == 2, "two doc tokens");
+    if docs.length() > 1 {
+        assert(docs[0] == "Drawable shape." && docs[1] == "Draw it.", "doc token texts in order");
+    }
+}
+
+test fn nonAsciiScalarReported() {
+    let e = errOf("let héllo");
+    assert(e.code == Code.E108, "non-ascii ident is E108");
+    assert(e.message.contains("é"), "message carries the real scalar");
+    assert(!e.message.contains("Ã"), "message is not double encoded");
+    let sp = spanOf(e);
+    assert(sp.start == 5 && sp.end == 7, "accented span is byte based");
+    let e2 = errOf("fn 😀");
+    assert(e2.message.contains("😀"), "message carries the emoji");
+    let sp2 = spanOf(e2);
+    assert(sp2.start == 3 && sp2.end == 7, "emoji span is byte based");
+}
+
+test fn asciiDiagnosticsKeepSingleByteSpans() {
+    let e = errOf("let x = @");
+    assert(e.code == Code.E108, "stray ascii is E108");
+    assert(e.message.contains("@"), "message carries the character");
+    let sp = spanOf(e);
+    assert(sp.start == 8 && sp.end == 9, "ascii span is one byte");
+}
+
+test fn doubleColonIsE005() {
+    let e = errOf("let x = a::b;");
+    assert(e.code == Code.E005, "double colon is E005");
+    let sp = spanOf(e);
+    assert(sp.start == 9 && sp.end == 11, "double colon span");
+}
+
+test fn unterminatedStringSpan() {
+    let e = errOf("let s = \"abc");
+    assert(e.code == Code.E108, "unterminated string is E108");
+    assert(e.message.contains("unterminated string"), "unterminated string message");
+    let sp = spanOf(e);
+    assert(sp.start == 11 && sp.end == 12, "unterminated string spans the last byte");
+}
+
+test fn stringEscapeErrorSpans() {
+    let dangling = errOf("\"abc\\");
+    assert(dangling.message.contains("dangling backslash"), "dangling backslash message");
+    let dsp = spanOf(dangling);
+    assert(dsp.start == 4 && dsp.end == 5, "dangling backslash span");
+    let bad = errOf("\"a\\qb\"");
+    assert(bad.message.contains("bad escape"), "bad escape message");
+}

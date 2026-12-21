@@ -1,0 +1,545 @@
+//! Token types, ported from `compiler/frontend/src/token.rs`.
+//!
+//! The Rust `Token` fits a 40-byte budget by packing `TokenKind`;
+//! that constraint is Rust-side only and is not replicated here. `UInt`
+//! carries the raw 64-bit pattern in an `Int` (values above
+//! `i64::MAX` read negative); `unsignedDecimal` renders the true
+//! unsigned value. `RegexLit` keeps the Rust packing: pattern, one
+//! NUL byte, then the flag letters.
+import {
+    Span
+} from "../diagnostics/lib";
+import { ByteBuffer } from "@std/bytes";
+
+export enum TokenKind {
+    Ident(String),
+    Int(Int),
+    UInt(Int),
+    Float(Float),
+    StrOpen,
+    StrText(String),
+    RegexLit(String),
+    MarkupText(String),
+    DocComment(String),
+    DocModule(String),
+    InterpOpen,
+    InterpClose,
+    StrClose,
+    True,
+    False,
+    Null,
+    This,
+    Super,
+    Class,
+    Struct,
+    Record,
+    Trait,
+    Interface,
+    Extension,
+    Enum,
+    Fn,
+    Init,
+    New,
+    Deinit,
+    OnReload,
+    Extends,
+    With,
+    Let,
+    Const,
+    Static,
+    If,
+    Else,
+    For,
+    While,
+    In,
+    Return,
+    Break,
+    Continue,
+    Try,
+    Catch,
+    Finally,
+    Throw,
+    Throws,
+    Defer,
+    Guard,
+    Switch,
+    Case,
+    Default,
+    Do,
+    Fallthrough,
+    Is,
+    Import,
+    Export,
+    From,
+    As,
+    Public,
+    Private,
+    Unsafe,
+    Comptime,
+    Native,
+    Runtime,
+    Async,
+    Await,
+    Pass,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    Colon,
+    Dot,
+    DotDot,
+    DotDotEq,
+    Ellipsis,
+    Arrow,
+    FatArrow,
+    Plus,
+    Minus,
+    PlusPlus,
+    MinusMinus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Shl,
+    Shr,
+    Zshr,
+    ShlEq,
+    ShrEq,
+    ZshrEq,
+    Bang,
+    Amp,
+    AmpAmp,
+    Pipe,
+    PipePipe,
+    Caret,
+    Tilde,
+    Question,
+    QuestionQuestion,
+    QuestionDot,
+    Hash,
+    Eof
+}
+
+export class Token {
+    let kind: TokenKind;
+    let span: Span;
+
+    init(kind: TokenKind, span: Span) {
+        this.kind = kind;
+        this.span = span;
+    }
+}
+
+fn keyword(word: String): TokenKind? {
+    if word == "true" {
+        return TokenKind.True;
+    }
+    if word == "false" {
+        return TokenKind.False;
+    }
+    if word == "null" {
+        return TokenKind.Null;
+    }
+    if word == "this" {
+        return TokenKind.This;
+    }
+    if word == "super" {
+        return TokenKind.Super;
+    }
+    if word == "class" {
+        return TokenKind.Class;
+    }
+    if word == "struct" {
+        return TokenKind.Struct;
+    }
+    if word == "record" {
+        return TokenKind.Record;
+    }
+    if word == "trait" {
+        return TokenKind.Trait;
+    }
+    if word == "interface" {
+        return TokenKind.Interface;
+    }
+    if word == "extension" {
+        return TokenKind.Extension;
+    }
+    if word == "enum" {
+        return TokenKind.Enum;
+    }
+    if word == "fn" {
+        return TokenKind.Fn;
+    }
+    if word == "init" {
+        return TokenKind.Init;
+    }
+    if word == "new" {
+        return TokenKind.New;
+    }
+    if word == "deinit" {
+        return TokenKind.Deinit;
+    }
+    if word == "onReload" {
+        return TokenKind.OnReload;
+    }
+    if word == "extends" {
+        return TokenKind.Extends;
+    }
+    if word == "with" {
+        return TokenKind.With;
+    }
+    if word == "let" {
+        return TokenKind.Let;
+    }
+    if word == "const" {
+        return TokenKind.Const;
+    }
+    if word == "static" {
+        return TokenKind.Static;
+    }
+    if word == "if" {
+        return TokenKind.If;
+    }
+    if word == "else" {
+        return TokenKind.Else;
+    }
+    if word == "for" {
+        return TokenKind.For;
+    }
+    if word == "while" {
+        return TokenKind.While;
+    }
+    if word == "in" {
+        return TokenKind.In;
+    }
+    if word == "return" {
+        return TokenKind.Return;
+    }
+    if word == "break" {
+        return TokenKind.Break;
+    }
+    if word == "continue" {
+        return TokenKind.Continue;
+    }
+    if word == "try" {
+        return TokenKind.Try;
+    }
+    if word == "catch" {
+        return TokenKind.Catch;
+    }
+    if word == "finally" {
+        return TokenKind.Finally;
+    }
+    if word == "throw" {
+        return TokenKind.Throw;
+    }
+    if word == "throws" {
+        return TokenKind.Throws;
+    }
+    if word == "defer" {
+        return TokenKind.Defer;
+    }
+    if word == "guard" {
+        return TokenKind.Guard;
+    }
+    if word == "switch" {
+        return TokenKind.Switch;
+    }
+    if word == "case" {
+        return TokenKind.Case;
+    }
+    if word == "default" {
+        return TokenKind.Default;
+    }
+    if word == "do" {
+        return TokenKind.Do;
+    }
+    if word == "fallthrough" {
+        return TokenKind.Fallthrough;
+    }
+    if word == "is" {
+        return TokenKind.Is;
+    }
+    if word == "import" {
+        return TokenKind.Import;
+    }
+    if word == "export" {
+        return TokenKind.Export;
+    }
+    if word == "from" {
+        return TokenKind.From;
+    }
+    if word == "as" {
+        return TokenKind.As;
+    }
+    if word == "public" || word == "pub" {
+        return TokenKind.Public;
+    }
+    if word == "private" {
+        return TokenKind.Private;
+    }
+    if word == "unsafe" {
+        return TokenKind.Unsafe;
+    }
+    if word == "comptime" {
+        return TokenKind.Comptime;
+    }
+    if word == "native" {
+        return TokenKind.Native;
+    }
+    if word == "runtime" {
+        return TokenKind.Runtime;
+    }
+    if word == "async" {
+        return TokenKind.Async;
+    }
+    if word == "await" {
+        return TokenKind.Await;
+    }
+    if word == "pass" {
+        return TokenKind.Pass;
+    }
+    return null;
+}
+
+fn isDocKind(k: TokenKind): Bool {
+    switch k {
+        case.DocComment(s): return true;
+        case.DocModule(s): return true;
+        default: return false;
+    }
+}
+
+fn uMod10(v: Int): Int {
+    let hi = (v >> 32) & 4294967295;
+    let lo = v & 4294967295;
+    return ((hi % 10) * 6 + (lo % 10)) % 10;
+}
+
+fn uDiv10(v: Int): Int {
+    let hi = (v >> 32) & 4294967295;
+    let lo = v & 4294967295;
+    let qHi = hi / 10;
+    let rem = hi % 10;
+    let mid = rem * 4294967296 + lo;
+    let qLo = mid / 10;
+    return qHi * 4294967296 + qLo;
+}
+
+fn unsignedDecimal(v: Int): String {
+    if v >= 0 {
+        return v.toString();
+    }
+    let digits: Array<Int> = [];
+    let cur = v;
+    let iter = 0;
+    while iter < 25 {
+        let r = uMod10(cur);
+        digits.push(48 + r);
+        cur = uDiv10(cur);
+        if cur == 0 {
+            iter = 25;
+        } else {
+            iter = iter + 1;
+        }
+    }
+    let rev: Array<Int> = [];
+    let j = digits.length() - 1;
+    while j >= 0 {
+        rev.push(digits[j]);
+        j = j - 1;
+    }
+    return ByteBuffer.fromArray(rev).readString(0, rev.length());
+}
+
+fn floatBitsDecimal(v: Float): String {
+    return unsignedDecimal(v.toBits());
+}
+
+fn escapeTokenString(s: String): String {
+    let bytes = ByteBuffer.fromString(s).toArray();
+    let out: Array<Int> = [];
+    let hexd = "0123456789abcdef";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b >= 32 && b < 127 {
+            out.push(b);
+        } else {
+            out.push(92);
+            out.push(120);
+            out.push(hexd.charCodeAt((b >> 4) & 15));
+            out.push(hexd.charCodeAt(b & 15));
+        }
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(out).readString(0, out.length());
+}
+
+fn tokenKindDebug(k: TokenKind): String {
+    switch k {
+        case.Ident(s): return "Ident(\"" + escapeTokenString(s) + "\")";
+        case.Int(v): return "Int(" + v.toString() + ")";
+        case.UInt(v): return "UInt(" + unsignedDecimal(v) + ")";
+        case.Float(v): return "Float(" + floatBitsDecimal(v) + ")";
+        case.StrOpen: return "StrOpen";
+        case.StrText(s): return "StrText(\"" + escapeTokenString(s) + "\")";
+        case.RegexLit(s): return "RegexLit(\"" + escapeTokenString(s) + "\")";
+        case.MarkupText(s): return "MarkupText(\"" + escapeTokenString(s) + "\")";
+        case.DocComment(s): return "DocComment(\"" + escapeTokenString(s) + "\")";
+        case.DocModule(s): return "DocModule(\"" + escapeTokenString(s) + "\")";
+        case.InterpOpen: return "InterpOpen";
+        case.InterpClose: return "InterpClose";
+        case.StrClose: return "StrClose";
+        case.True: return "True";
+        case.False: return "False";
+        case.Null: return "Null";
+        case.This: return "This";
+        case.Super: return "Super";
+        case.Class: return "Class";
+        case.Struct: return "Struct";
+        case.Record: return "Record";
+        case.Trait: return "Trait";
+        case.Interface: return "Interface";
+        case.Extension: return "Extension";
+        case.Enum: return "Enum";
+        case.Fn: return "Fn";
+        case.Init: return "Init";
+        case.New: return "New";
+        case.Deinit: return "Deinit";
+        case.OnReload: return "OnReload";
+        case.Extends: return "Extends";
+        case.With: return "With";
+        case.Let: return "Let";
+        case.Const: return "Const";
+        case.Static: return "Static";
+        case.If: return "If";
+        case.Else: return "Else";
+        case.For: return "For";
+        case.While: return "While";
+        case.In: return "In";
+        case.Return: return "Return";
+        case.Break: return "Break";
+        case.Continue: return "Continue";
+        case.Try: return "Try";
+        case.Catch: return "Catch";
+        case.Finally: return "Finally";
+        case.Throw: return "Throw";
+        case.Throws: return "Throws";
+        case.Defer: return "Defer";
+        case.Guard: return "Guard";
+        case.Switch: return "Switch";
+        case.Case: return "Case";
+        case.Default: return "Default";
+        case.Do: return "Do";
+        case.Fallthrough: return "Fallthrough";
+        case.Is: return "Is";
+        case.Import: return "Import";
+        case.Export: return "Export";
+        case.From: return "From";
+        case.As: return "As";
+        case.Public: return "Public";
+        case.Private: return "Private";
+        case.Unsafe: return "Unsafe";
+        case.Comptime: return "Comptime";
+        case.Native: return "Native";
+        case.Runtime: return "Runtime";
+        case.Async: return "Async";
+        case.Await: return "Await";
+        case.Pass: return "Pass";
+        case.LParen: return "LParen";
+        case.RParen: return "RParen";
+        case.LBrace: return "LBrace";
+        case.RBrace: return "RBrace";
+        case.LBracket: return "LBracket";
+        case.RBracket: return "RBracket";
+        case.Comma: return "Comma";
+        case.Semi: return "Semi";
+        case.Colon: return "Colon";
+        case.Dot: return "Dot";
+        case.DotDot: return "DotDot";
+        case.DotDotEq: return "DotDotEq";
+        case.Ellipsis: return "Ellipsis";
+        case.Arrow: return "Arrow";
+        case.FatArrow: return "FatArrow";
+        case.Plus: return "Plus";
+        case.Minus: return "Minus";
+        case.PlusPlus: return "PlusPlus";
+        case.MinusMinus: return "MinusMinus";
+        case.Star: return "Star";
+        case.Slash: return "Slash";
+        case.Percent: return "Percent";
+        case.Eq: return "Eq";
+        case.PlusEq: return "PlusEq";
+        case.MinusEq: return "MinusEq";
+        case.StarEq: return "StarEq";
+        case.SlashEq: return "SlashEq";
+        case.PercentEq: return "PercentEq";
+        case.EqEq: return "EqEq";
+        case.BangEq: return "BangEq";
+        case.Lt: return "Lt";
+        case.LtEq: return "LtEq";
+        case.Gt: return "Gt";
+        case.GtEq: return "GtEq";
+        case.Shl: return "Shl";
+        case.Shr: return "Shr";
+        case.Zshr: return "Zshr";
+        case.ShlEq: return "ShlEq";
+        case.ShrEq: return "ShrEq";
+        case.ZshrEq: return "ZshrEq";
+        case.Bang: return "Bang";
+        case.Amp: return "Amp";
+        case.AmpAmp: return "AmpAmp";
+        case.Pipe: return "Pipe";
+        case.PipePipe: return "PipePipe";
+        case.Caret: return "Caret";
+        case.Tilde: return "Tilde";
+        case.Question: return "Question";
+        case.QuestionQuestion: return "QuestionQuestion";
+        case.QuestionDot: return "QuestionDot";
+        case.Hash: return "Hash";
+        case.Eof: return "Eof";
+    }
+}
+
+fn tokenDebug(t: Token): String {
+    return tokenKindDebug(t.kind) + " " + t.span.start.toString() + ".." + t.span.end.toString();
+}
+
+fn tokenKindEquals(a: TokenKind, b: TokenKind): Bool {
+    return tokenKindDebug(a) == tokenKindDebug(b);
+}
+
+fn tokenEquals(a: Token, b: Token): Bool {
+    return a.span.start == b.span.start && a.span.end == b.span.end && tokenKindEquals(a.kind, b.kind);
+}
