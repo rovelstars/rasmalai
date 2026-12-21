@@ -384,6 +384,9 @@ export class ClassDesc {
     let dtor: Int?;
     let ifaces: Array<Int>;
     let parent: Int?;
+    let parentSentinel: Int;
+    let deinitSentinel: Int;
+    let dtorSentinel: Int;
 
     init(name: String, isStruct: Bool, typeParams: Array<String>, fields: Array<FieldDesc>, fieldIndex: Map<String, Int>, methods: Map<String, MethodRef>, deinitFn: Int?, dtor: Int?, ifaces: Array<Int>, parent: Int?) {
         this.name = name;
@@ -396,6 +399,30 @@ export class ClassDesc {
         this.dtor = dtor;
         this.ifaces = ifaces;
         this.parent = parent;
+        this.parentSentinel = -1;
+        this.deinitSentinel = -1;
+        this.dtorSentinel = -1;
+    }
+
+    fn parentIdx(): Int {
+        if this.parent == null {
+            return -1;
+        }
+        return this.parent as Int;
+    }
+
+    fn deinitIdx(): Int {
+        if this.deinitFn == null {
+            return -1;
+        }
+        return this.deinitFn as Int;
+    }
+
+    fn dtorIdx(): Int {
+        if this.dtor == null {
+            return -1;
+        }
+        return this.dtor as Int;
     }
 }
 
@@ -442,12 +469,21 @@ export class EnumDesc {
     let variants: Array<VariantDesc>;
     let variantIndex: Map<String, Int>;
     let dtor: Int?;
+    let dtorSentinel: Int;
 
     init(name: String, variants: Array<VariantDesc>, variantIndex: Map<String, Int>, dtor: Int?) {
         this.name = name;
         this.variants = variants;
         this.variantIndex = variantIndex;
         this.dtor = dtor;
+        this.dtorSentinel = -1;
+    }
+
+    fn dtorIdx(): Int {
+        if this.dtor == null {
+            return -1;
+        }
+        return this.dtor as Int;
     }
 }
 

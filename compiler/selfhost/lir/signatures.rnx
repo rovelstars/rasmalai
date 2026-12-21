@@ -1,0 +1,1407 @@
+//! Signature and class-shape plumbing, ported from
+//! `lower/signatures.rs` and `lower/classes.rs`, plus the `shell`
+//! function-constructor and attribute readers from `lower/mod.rs`.
+//! Diagnostics are pushed onto the `LowerState` in the same order the
+//! Rust code pushes them; functions return success flags instead of
+//! `Result`, and optional lookups return `-1` sentinels or holder
+//! classes so no nullable value crosses a call boundary.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module as AstModule,
+    Visibility,
+    Decl,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    Expr,
+    Param,
+    Block,
+    Attr,
+    Type,
+    EnumMember,
+    RecordField
+} from "../lexer/lib";
+import {
+    Module as LirModule,
+    LirType,
+    FloatKind,
+    Function,
+    ClassDesc,
+    FieldDesc,
+    MethodRef,
+    InterfaceDesc,
+    IfaceMethod,
+    EnumDesc,
+    VariantDesc,
+    flatSig,
+    shortName,
+    specKey,
+    classIdxByName,
+    ifaceIdxByName,
+    lirTypeTag,
+    objNameOf,
+    enumIdOf,
+    floatKindTextOf,
+    ancestorsOf,
+    TAG_OBJ,
+    TAG_ANY,
+    TAG_STR,
+    TAG_I64,
+    TAG_U64,
+    TAG_BOOL,
+    TAG_F64,
+    TAG_F32,
+    TAG_ARRAY,
+    TAG_ENUM
+} from "./instr";
+import {
+    LowerState,
+    GenericSig,
+    ParamTy,
+    ModConst,
+    DefaultEntry,
+    ParamInfoEntry
+} from "./state";
+import {
+    Simple,
+    OptType,
+    OptStr,
+    simpleOf,
+    mapTy,
+    resolveTy,
+    eraseTparams,
+    methTy,
+    isTypeParam,
+    nubTy,
+    optionArg,
+    canonicalSpecName,
+    joinPath,
+    targetFeatures,
+    hasRootAsm,
+    fnSection,
+    fnAlign,
+    fnExport,
+    blockCanThrow,
+    anySpannedExpr,
+    derr,
+    noType,
+    someType
+} from "./types";
+import { Map } from "@std/collections";
+
+fn mapGetInt(m: Map<String, Int>, key: String): Int {
+    if !m.has(key) {
+        return -1;
+    }
+    let v = m.get(key);
+    if v == null {
+        return -1;
+    }
+    return v as Int;
+}
+
+fn isPrivateVis(v: Visibility): Bool {
+    switch v {
+        case.Private: return true;
+        case.Export: return false;
+        case.Internal: return false;
+    }
+    return false;
+}
+
+fn isExportVis(v: Visibility): Bool {
+    switch v {
+        case.Export: return true;
+        case.Internal: return false;
+        case.Private: return false;
+    }
+    return false;
+}
+
+fn debugTy(ty: LirType): String {
+    switch ty {
+        case.I64: return "I64";
+        case.U64: return "U64";
+        case.I8: return "I8";
+        case.F64(k): return "F64(" + floatKindTextOf(ty) + ")";
+        case.F32(k): return "F32(" + floatKindTextOf(ty) + ")";
+        case.Bool: return "Bool";
+        case.Str: return "Str";
+        case.Null: return "Null";
+        case.Any: return "Any";
+        case.Obj(n): return "Obj(\"" + n + "\")";
+        case.Enum(id): return "Enum(" + id.toString() + ")";
+        case.Pointer(inner): return "Pointer(" + debugTy(inner) + ")";
+        case.Pool: return "Pool";
+        case.Vec4f: return "Vec4f";
+        case.Vec4i: return "Vec4i";
+        case.Array(inner): return "Array(" + debugTy(inner) + ")";
+        case.Tuple(items):
+        let tparts: Array<String> = [];
+        let ti = 0;
+        while ti < items.length() {
+            tparts.push(debugTy(items[ti]));
+            ti = ti + 1;
+        }
+        return "Tuple([" + tparts.join(", ") + "])";
+        case.Closure: return "Closure";
+        case.GenRef(c):
+        if c == null {
+            return "GenRef(None)";
+        }
+        return "GenRef(Some(\"" + (c as String) + "\"))";
+        case.Range: return "Range";
+        case.Error: return "Error";
+        case.Void: return "Void";
+    }
+    return "";
+}
+
+fn shellFn(module: LirModule, name: String, params: Array<Param>, hasRet: Bool, retTy: Type, throwsFlag: Bool, isUnsafeFlag: Bool, hasSelf: Bool, selfClass: String, fnTps: Array<String>, attrs: Array<Attr>, isPubInit: Bool): Function {
+    let locals: Array<LirType> = [];
+    let lparams: Array<LirType> = [];
+    let sigParams: Array<LirType> = [];
+    if hasSelf {
+        let t = LirType.Obj(selfClass);
+        locals.push(t);
+        lparams.push(t);
+        sigParams.push(t);
+    }
+    let i = 0;
+    while i < params.length() {
+        let p = params[i];
+        let t = LirType.Any;
+        if p.ty != null {
+            t = methTy(module, hasSelf, selfClass, fnTps, p.ty as Type);
+        }
+        sigParams.push(t);
+        let flat = flatSig(t);
+        let j = 0;
+        while j < flat.length() {
+            locals.push(flat[j]);
+            lparams.push(flat[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let ret = LirType.Any;
+    if hasRet {
+        ret = methTy(module, hasSelf, selfClass, fnTps, retTy);
+    }
+    let exp = fnExport(attrs, name);
+    let asmExport: String? = null;
+    if exp.present {
+        asmExport = exp.value;
+    }
+    return new Function(name, lparams, sigParams, ret, throwsFlag, isUnsafeFlag, hasSelf, isPubInit, false, targetFeatures(attrs), hasRootAsm(attrs), fnSection(attrs), fnAlign(attrs), asmExport, locals, []);
+}
+
+fn shellRet(f: FnDecl): OptType {
+    if f.ret != null {
+        return someType(f.ret as Type);
+    }
+    return noType();
+}
+
+fn pushDiag(state: LowerState, d: Diagnostic): Void {
+    state.diags.push(d);
+}
+
+fn recordParams(state: LowerState, qname: String, params: Array<Param>): Bool {
+    let info: Array<ParamInfoEntry> = [];
+    let seenDefault = false;
+    let i = 0;
+    while i < params.length() {
+        let p = params[i];
+        if p.defaultValue != null {
+            seenDefault = true;
+            let dv = p.defaultValue as Spanned<Expr>;
+            info.push(new ParamInfoEntry(p.name, true, dv));
+        } else {
+            if seenDefault {
+                pushDiag(state, derr(Code.E108, "mandatory parameter `" + p.name + "` follows a defaulted parameter", p.span));
+                return false;
+            }
+            info.push(new ParamInfoEntry(p.name, false, anySpannedExpr()));
+        }
+        i = i + 1;
+    }
+    state.paramInfo.set(qname, info);
+    let tys: Array<ParamTy> = [];
+    let j = 0;
+    while j < params.length() {
+        let p2 = params[j];
+        let t = Type.named("Any");
+        if p2.ty != null {
+            t = p2.ty as Type;
+        }
+        tys.push(new ParamTy(p2.name, t));
+        j = j + 1;
+    }
+    state.paramTys.set(qname, tys);
+    return true;
+}
+
+fn normIfaceTy(state: LowerState, t: Type): LirType {
+    let r = resolveTy(state.out, t);
+    if lirTypeTag(r) == TAG_OBJ {
+        let n = objNameOf(r);
+        let short = shortName(n);
+        let known = state.out.classIndex.has(n) || state.out.enumIndex.has(n) || state.out.interfaceIndex.has(n);
+        if !known {
+            let i = 0;
+            while i < state.out.classes.length() {
+                if shortName(state.out.classes[i].name) == short {
+                    known = true;
+                }
+                i = i + 1;
+            }
+            let j = 0;
+            while j < state.out.enums.length() {
+                if shortName(state.out.enums[j].name) == short {
+                    known = true;
+                }
+                j = j + 1;
+            }
+        }
+        if known {
+            return r;
+        }
+        return LirType.Any;
+    }
+    return r;
+}
+
+fn ifaceDesc(state: LowerState, name: String, typeParams: Array<String>, members: Array<Spanned<ClassMember>>, span: Span): Bool {
+    if state.out.interfaceIndex.has(name) {
+        pushDiag(state, derr(Code.E108, "duplicate interface `" + name + "`", span));
+        return false;
+    }
+    let desc = new InterfaceDesc(name, typeParams, [], new Map<String, Int>());
+    let i = 0;
+    while i < members.length() {
+        let mem = members[i];
+        let node = mem.node;
+        switch node {
+            case.Method(f):
+            if f.isStatic {
+                pushDiag(state, derr(Code.E108, "interface methods cannot be static", mem.span));
+                return false;
+            }
+            let params: Array<LirType> = [];
+            let j = 0;
+            while j < f.params.length() {
+                let p = f.params[j];
+                if p.ty != null {
+                    params.push(normIfaceTy(state, p.ty as Type));
+                } else {
+                    params.push(LirType.Any);
+                }
+                j = j + 1;
+            }
+            let ret = LirType.Any;
+            if f.ret != null {
+                ret = normIfaceTy(state, f.ret as Type);
+            }
+            desc.methodIndex.set(f.name, desc.methods.length());
+            desc.methods.push(new IfaceMethod(f.name, params, ret, f.isThrows));
+            pass;
+            case.Field(_):
+            pushDiag(state, derr(Code.E108, "interfaces hold method signatures only", mem.span));
+            return false;
+            case.Init(_, _):
+            pushDiag(state, derr(Code.E108, "interfaces hold method signatures only", mem.span));
+            return false;
+            case.Deinit(_):
+            pushDiag(state, derr(Code.E108, "interfaces hold method signatures only", mem.span));
+            return false;
+            case.OnReload(_, _):
+            pushDiag(state, derr(Code.E108, "interfaces hold method signatures only", mem.span));
+            return false;
+        }
+        pass;
+        i = i + 1;
+    }
+    state.out.interfaceIndex.set(name, state.out.interfaces.length());
+    state.out.interfaces.push(desc);
+    return true;
+}
+
+fn classDesc(state: LowerState, name: String, typeParams: Array<String>, members: Array<Spanned<ClassMember>>, isStruct: Bool): Bool {
+    let desc = new ClassDesc(name, isStruct, typeParams, [], new Map<String, Int>(), new Map<String, MethodRef>(), null, null, [], null);
+    let i = 0;
+    while i < members.length() {
+        let mem = members[i];
+        let node = mem.node;
+        switch node {
+            case.Field(f):
+            desc.fieldIndex.set(f.name, desc.fields.length());
+            let fty = LirType.Any;
+            if f.ty != null {
+                let ft = f.ty as Type;
+                if isTypeParam(typeParams, ft) {
+                    fty = LirType.Any;
+                } else {
+                    fty = eraseTparams(resolveTy(state.out, ft), typeParams, []);
+                }
+                if nubTy(ft) {
+                    state.nubFields.set(name + "." + f.name, true);
+                }
+                let oa = optionArg(ft);
+                if oa.present {
+                    let at = oa.ty;
+                    let pt = LirType.Any;
+                    if !isTypeParam(typeParams, at) {
+                        pt = resolveTy(state.out, at);
+                    }
+                    state.fieldOpt.set(name + "." + f.name, pt);
+                }
+            }
+            desc.fields.push(new FieldDesc(f.name, fty, isPrivateVis(f.access), name));
+            if f.ty != null {
+                let ft2 = f.ty as Type;
+                if ft2.args.length() > 0 && ft2.fnSig == null && ft2.tuple.length() == 0 {
+                    let args: Array<LirType> = [];
+                    let j = 0;
+                    while j < ft2.args.length() {
+                        let a = ft2.args[j];
+                        if isTypeParam(typeParams, a) {
+                            args.push(LirType.Any);
+                        } else {
+                            args.push(eraseTparams(resolveTy(state.out, a), typeParams, []));
+                        }
+                        j = j + 1;
+                    }
+                    state.fieldTargs.set(name + "." + f.name, args);
+                }
+            }
+            if f.value != null {
+                let v = f.value as Spanned<Expr>;
+                if !state.defaults.has(name) {
+                    state.defaults.set(name, []);
+                }
+                let arr = state.defaults.get(name) as Array<DefaultEntry>;
+                arr.push(new DefaultEntry(f.name, v));
+            }
+            pass;
+            case.Method(_): pass;
+            case.Init(_, _): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+    state.out.classIndex.set(name, state.out.classes.length());
+    state.out.classes.push(desc);
+    return true;
+}
+
+fn recordDesc(state: LowerState, name: String, fields: Array<RecordField>, span: Span): Bool {
+    if state.out.classIndex.has(name) || state.out.enumIndex.has(name) {
+        pushDiag(state, derr(Code.E108, "duplicate type `" + name + "`", span));
+        return false;
+    }
+    let desc = new ClassDesc(name, true, [], [], new Map<String, Int>(), new Map<String, MethodRef>(), null, null, [], null);
+    let i = 0;
+    while i < fields.length() {
+        let f = fields[i];
+        desc.fieldIndex.set(f.name, desc.fields.length());
+        desc.fields.push(new FieldDesc(f.name, resolveTy(state.out, f.ty), false, name));
+        i = i + 1;
+    }
+    state.out.classIndex.set(name, state.out.classes.length());
+    state.out.classes.push(desc);
+    return true;
+}
+
+fn enumDesc(state: LowerState, name: String, typeParams: Array<String>, members: Array<EnumMember>, span: Span): Bool {
+    if state.out.classIndex.has(name) || state.out.enumIndex.has(name) {
+        pushDiag(state, derr(Code.E108, "duplicate type `" + name + "`", span));
+        return false;
+    }
+    let desc = new EnumDesc(name, [], new Map<String, Int>(), null);
+    let i = 0;
+    while i < members.length() {
+        let m = members[i];
+        if desc.variantIndex.has(m.name) {
+            pushDiag(state, derr(Code.E108, "duplicate variant `" + name + "." + m.name + "`", span));
+            return false;
+        }
+        let payload: Array<LirType> = [];
+        let j = 0;
+        while j < m.payload.length() {
+            let t = m.payload[j];
+            if t.fnSig == null && t.args.length() == 0 && t.path.length() == 1 && containsStrArr(typeParams, t.path[0]) {
+                payload.push(LirType.Any);
+            } else {
+                payload.push(resolveTy(state.out, t));
+            }
+            j = j + 1;
+        }
+        desc.variantIndex.set(m.name, desc.variants.length());
+        desc.variants.push(new VariantDesc(m.name, payload));
+        i = i + 1;
+    }
+    state.out.enumIndex.set(name, state.out.enums.length());
+    state.out.enums.push(desc);
+    return true;
+}
+
+fn containsStrArr(xs: Array<String>, s: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class ExtNameRes {
+    let present: Bool;
+    let value: String;
+    let diag: Diagnostic;
+
+    init(present: Bool, value: String, diag: Diagnostic) {
+        this.present = present;
+        this.value = value;
+        this.diag = diag;
+    }
+}
+
+fn extTargetName(state: LowerState, target: Type, span: Span): ExtNameRes {
+    let targetTy = resolveTy(state.out, target);
+    let tag = lirTypeTag(targetTy);
+    if tag == TAG_STR {
+        return new ExtNameRes(true, "String", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_I64 {
+        return new ExtNameRes(true, "Int", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_U64 {
+        return new ExtNameRes(true, "UInt", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_BOOL {
+        return new ExtNameRes(true, "Bool", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_F64 {
+        if floatKindTextOf(targetTy) == "Strict" {
+            return new ExtNameRes(true, "Float", new Diagnostic(Code.E108, ""));
+        }
+        return new ExtNameRes(true, "FastFloat", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_F32 {
+        if floatKindTextOf(targetTy) == "Strict" {
+            return new ExtNameRes(true, "Float32", new Diagnostic(Code.E108, ""));
+        }
+        return new ExtNameRes(true, "FastFloat32", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_ARRAY {
+        return new ExtNameRes(true, "Array", new Diagnostic(Code.E108, ""));
+    }
+    if tag == TAG_OBJ {
+        let n = objNameOf(targetTy);
+        let r = classIdxByName(state.out, n);
+        if r.isOk() {
+            return new ExtNameRes(true, shortName(n), new Diagnostic(Code.E108, ""));
+        }
+        let short = shortName(n);
+        let isEnum = state.out.enumIndex.has(n);
+        if !isEnum {
+            let i = 0;
+            while i < state.out.enums.length() {
+                if shortName(state.out.enums[i].name) == short {
+                    isEnum = true;
+                }
+                i = i + 1;
+            }
+        }
+        if isEnum {
+            return new ExtNameRes(true, short, new Diagnostic(Code.E108, ""));
+        }
+        return new ExtNameRes(false, "", derr(Code.E108, "cannot extend unknown type `" + n + "`", span));
+    }
+    if tag == TAG_ENUM {
+        let ei = enumIdOf(targetTy);
+        if ei >= 0 && ei < state.out.enums.length() {
+            return new ExtNameRes(true, shortName(state.out.enums[ei].name), new Diagnostic(Code.E108, ""));
+        }
+        return new ExtNameRes(true, "", new Diagnostic(Code.E108, ""));
+    }
+    return new ExtNameRes(false, "", derr(Code.E108, "extensions support String, Int, Bool, Float, Array, enum, and class targets", span));
+}
+
+fn genericSigOf(f: FnDecl): GenericSig {
+    let params: Array<ParamTy> = [];
+    let i = 0;
+    while i < f.params.length() {
+        let p = f.params[i];
+        let t = Type.named("Any");
+        if p.ty != null {
+            t = p.ty as Type;
+        }
+        params.push(new ParamTy(p.name, t));
+        i = i + 1;
+    }
+    let ret = Type.named("Any");
+    if f.ret != null {
+        ret = f.ret as Type;
+    }
+    return new GenericSig(f.typeParams, params, ret);
+}
+
+fn retTypeOf(f: FnDecl): Type {
+    if f.ret != null {
+        return f.ret as Type;
+    }
+    return Type.named("Any");
+}
+
+fn prependTy(list: Array<LirType>, head: LirType): Array<LirType> {
+    let out: Array<LirType> = [];
+    out.push(head);
+    let i = 0;
+    while i < list.length() {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn registerExtension(state: LowerState, target: Type, members: Array<Spanned<ClassMember>>, span: Span): Bool {
+    let tnameOpt = extTargetName(state, target, span);
+    if !tnameOpt.present {
+        pushDiag(state, tnameOpt.diag);
+        return false;
+    }
+    let tname = tnameOpt.value;
+    let targetTy0 = resolveTy(state.out, target);
+    let targetTps: Array<String> = [];
+    let i0 = 0;
+    while i0 < target.args.length() {
+        let a = target.args[i0];
+        if a.fnSig == null && a.args.length() == 0 && a.path.length() == 1 && a.tuple.length() == 0 {
+            targetTps.push(a.path[0]);
+        }
+        i0 = i0 + 1;
+    }
+    let targetTy = eraseTparams(targetTy0, targetTps, []);
+    let i = 0;
+    while i < members.length() {
+        let mem = members[i];
+        let node = mem.node;
+        switch node {
+            case.Method(f):
+            if f.isStatic {
+                pushDiag(state, derr(Code.E108, "extension methods cannot be static", mem.span));
+                return false;
+            }
+            let q = "__ext_" + tname + "__" + f.name;
+            if state.out.fnIndex.has(q) {
+                pushDiag(state, derr(Code.E108, "duplicate extension method `" + tname + "." + f.name + "`", mem.span));
+                return false;
+            }
+            let allTps: Array<String> = [];
+            let a1 = 0;
+            while a1 < f.typeParams.length() {
+                allTps.push(f.typeParams[a1]);
+                a1 = a1 + 1;
+            }
+            let a2 = 0;
+            while a2 < targetTps.length() {
+                if !containsStrArr(allTps, targetTps[a2]) {
+                    allTps.push(targetTps[a2]);
+                }
+                a2 = a2 + 1;
+            }
+            let r = shellRet(f);
+            let base = shellFn(state.out, q, f.params, r.present, r.ty, f.isThrows, f.isUnsafe, false, "", allTps, f.attrs, false);
+            let asmExport: String? = base.asmExport;
+            let shellFn2 = new Function(base.name, prependTy(base.params, targetTy), prependTy(base.sigParams, targetTy), base.ret, base.throwsFlag, base.isUnsafe, true, base.isPub, base.isClosure, base.targetFeatures, base.naked, base.section, base.align, asmExport, prependTy(base.locals, targetTy), base.blocks);
+            let id = state.out.functions.length();
+            state.out.functions.push(shellFn2);
+            state.out.fnIndex.set(q, id);
+            state.retTys.set(q, retTypeOf(f));
+            if !recordParams(state, q, f.params) {
+                return false;
+            }
+            if f.typeParams.length() > 0 {
+                state.genericFns.set(q, genericSigOf(f));
+            }
+            state.extensions.set(specKey(tname, f.name), id);
+            state.extSelf.set(q, target);
+            pass;
+            case.Field(_):
+            pushDiag(state, derr(Code.E108, "extensions hold methods only", mem.span));
+            return false;
+            case.Init(_, _):
+            pushDiag(state, derr(Code.E108, "extensions hold methods only", mem.span));
+            return false;
+            case.Deinit(_):
+            pushDiag(state, derr(Code.E108, "extensions hold methods only", mem.span));
+            return false;
+            case.OnReload(_, _):
+            pushDiag(state, derr(Code.E108, "extensions hold methods only", mem.span));
+            return false;
+        }
+        pass;
+        i = i + 1;
+    }
+    return true;
+}
+
+fn conformanceMethod(state: LowerState, ci: Int, name: String): MethodRef {
+    let dummy = new MethodRef(-1, false, "");
+    let cur = ci;
+    while cur >= 0 {
+        let desc = state.out.classes[cur];
+        if desc.methods.has(name) {
+            return desc.methods.get(name) as MethodRef;
+        }
+        cur = state.parentOfIdx(cur);
+    }
+    return dummy;
+}
+
+fn retConforms(state: LowerState, have: LirType, want: LirType): Bool {
+    if lirTypeTag(have) != TAG_OBJ || lirTypeTag(want) != TAG_OBJ {
+        return false;
+    }
+    let hname = objNameOf(have);
+    let wname = objNameOf(want);
+    let hshort = shortName(hname);
+    let wshort = shortName(wname);
+    if hshort == wshort {
+        return true;
+    }
+    let hr = classIdxByName(state.out, hname);
+    if hr.isErr() {
+        return false;
+    }
+    let hci = hr.unwrap();
+    let wr = ifaceIdxByName(state.out, wshort);
+    if wr.isErr() {
+        return false;
+    }
+    let wii = wr.unwrap();
+    let ifaces = state.out.classes[hci].ifaces;
+    let i = 0;
+    while i < ifaces.length() {
+        if ifaces[i] == wii {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn checkConformance(state: LowerState, cname: String, ci: Int, withList: Array<Type>, span: Span): Bool {
+    let wi = 0;
+    while wi < withList.length() {
+        let t = withList[wi];
+        let iname = "";
+        if t.path.length() > 0 {
+            iname = t.path[t.path.length() - 1];
+        }
+        let short = shortName(iname);
+        let ir = ifaceIdxByName(state.out, short);
+        if ir.isErr() {
+            pushDiag(state, derr(Code.E108, "`" + cname + "` conforms to unknown interface `" + short + "`", span));
+            return false;
+        }
+        let ii = ir.unwrap();
+        let iface = state.out.interfaces[ii];
+        let mi = 0;
+        while mi < iface.methods.length() {
+            let m = iface.methods[mi];
+            let mr = conformanceMethod(state, ci, m.name);
+            if mr.id < 0 {
+                pushDiag(state, derr(Code.E108, "`" + cname + "` does not implement `" + m.name + "`", span));
+                return false;
+            }
+            let f = state.out.functions[mr.id];
+            let have: Array<LirType> = [];
+            let hi = 1;
+            while hi < f.sigParams.length() {
+                have.push(f.sigParams[hi]);
+                hi = hi + 1;
+            }
+            let mismatch = false;
+            if have.length() != m.params.length() {
+                mismatch = true;
+            } else {
+                let k = 0;
+                while k < have.length() {
+                    let a = have[k];
+                    let b = m.params[k];
+                    if !lirTypeEq2(a, b) && lirTypeTag(b) != TAG_ANY && !isGenericIfaceTy(state, ci, ii, b) {
+                        mismatch = true;
+                    }
+                    k = k + 1;
+                }
+            }
+            if !mismatch {
+                if !lirTypeEq2(f.ret, m.ret) && lirTypeTag(m.ret) != TAG_ANY && !isGenericIfaceTy(state, ci, ii, m.ret) && !isGenericIfaceTy(state, ci, ii, f.ret) && !retConforms(state, f.ret, m.ret) {
+                    mismatch = true;
+                }
+            }
+            if mismatch {
+                let haveParts: Array<String> = [];
+                let hp = 0;
+                while hp < have.length() {
+                    haveParts.push(debugTy(have[hp]));
+                    hp = hp + 1;
+                }
+                let wantParts: Array<String> = [];
+                let wp = 0;
+                while wp < m.params.length() {
+                    wantParts.push(debugTy(m.params[wp]));
+                    wp = wp + 1;
+                }
+                pushDiag(state, derr(Code.E108, "`" + cname + "." + m.name + "` signature does not match interface `" + iface.name + "`: have params [" + haveParts.join(", ") + "] ret " + debugTy(f.ret) + ", want params [" + wantParts.join(", ") + "] ret " + debugTy(m.ret), span));
+                return false;
+            }
+            mi = mi + 1;
+        }
+        let ifaces = state.out.classes[ci].ifaces;
+        if !containsIntArr(ifaces, ii) {
+            ifaces.push(ii);
+        }
+        wi = wi + 1;
+    }
+    return true;
+}
+
+fn isGenericIfaceTy(state: LowerState, ci: Int, ii: Int, t: LirType): Bool {
+    if lirTypeTag(t) != TAG_OBJ {
+        return false;
+    }
+    let n = objNameOf(t);
+    let i = 0;
+    let itps = state.out.interfaces[ii].typeParams;
+    while i < itps.length() {
+        if itps[i] == n {
+            return true;
+        }
+        i = i + 1;
+    }
+    let ctps = state.out.classes[ci].typeParams;
+    let j = 0;
+    while j < ctps.length() {
+        if ctps[j] == n {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+fn containsIntArr(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lirTypeEq2(a: LirType, b: LirType): Bool {
+    return debugTy(a) == debugTy(b);
+}
+
+fn recordspecialization(state: LowerState, name: String, attrs: Array<Attr>): Void {
+    let i = 0;
+    while i < attrs.length() {
+        let attr = attrs[i];
+        if attr.name == "RustSpecialization" && attr.args.length() == 2 {
+            let facadeOpt = identOfExpr(attr.args[0].node);
+            let nominalOpt = identOfExpr(attr.args[1].node);
+            if facadeOpt.present && nominalOpt.present {
+                let key = canonicalSpecName(nominalOpt.value);
+                if name.length() >= key.length() && name.slice(name.length() - key.length(), name.length()) == key {
+                    let baseName = name.slice(0, name.length() - key.length());
+                    if shortName(baseName) == facadeOpt.value {
+                        state.out.specializations.set(specKey(baseName, key), name);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn identOfExpr(e: Expr): OptStr {
+    switch e {
+        case.Ident(n): return new OptStr(true, n);
+        case.This: return new OptStr(false, "");
+        case.Super: return new OptStr(false, "");
+        case.Bool(_): return new OptStr(false, "");
+        case.Null: return new OptStr(false, "");
+        case.Int(_): return new OptStr(false, "");
+        case.UInt(_): return new OptStr(false, "");
+        case.Bytes(_): return new OptStr(false, "");
+        case.Float(_): return new OptStr(false, "");
+        case.Interp(_): return new OptStr(false, "");
+        case.Array(_): return new OptStr(false, "");
+        case.Record(_): return new OptStr(false, "");
+        case.MapLiteral(_): return new OptStr(false, "");
+        case.Binary(_, _, _): return new OptStr(false, "");
+        case.Unary(_, _): return new OptStr(false, "");
+        case.Postfix(_, _): return new OptStr(false, "");
+        case.Ternary(_, _, _): return new OptStr(false, "");
+        case.Coalesce(_, _): return new OptStr(false, "");
+        case.OptChain(_, _): return new OptStr(false, "");
+        case.OptCall(_, _, _): return new OptStr(false, "");
+        case.Range(_, _, _): return new OptStr(false, "");
+        case.Call(_, _, _, _): return new OptStr(false, "");
+        case.New(_, _, _): return new OptStr(false, "");
+        case.Index(_, _): return new OptStr(false, "");
+        case.Member(_, _): return new OptStr(false, "");
+        case.Cast(_, _): return new OptStr(false, "");
+        case.Is(_, _): return new OptStr(false, "");
+        case.ImplicitMember(_): return new OptStr(false, "");
+        case.Macro(_, _, _): return new OptStr(false, "");
+        case.Closure(_, _, _, _, _, _): return new OptStr(false, "");
+        case.UnsafeBlock(_): return new OptStr(false, "");
+        case.Await(_): return new OptStr(false, "");
+        case.Propagate(_): return new OptStr(false, "");
+        case.Tuple(_): return new OptStr(false, "");
+        case.TupleGet(_, _): return new OptStr(false, "");
+        case.Switch(_, _, _): return new OptStr(false, "");
+        case.RegexLit(_, _, _): return new OptStr(false, "");
+        case.Markup(_): return new OptStr(false, "");
+    }
+}
+
+fn signatures(state: LowerState, m: AstModule): Bool {
+    let di = 0;
+    while di < m.decls.length() {
+        let decl = m.decls[di];
+        let node = decl.node;
+        switch node {
+            case.Fn(f):
+            let id = state.out.functions.length();
+            let r = shellRet(f);
+            let isPub = isExportVis(f.access) && !f.isMacro;
+            state.out.functions.push(shellFn(state.out, f.name, f.params, r.present, r.ty, f.isThrows, f.isUnsafe, false, "", f.typeParams, f.attrs, isPub));
+            state.out.fnIndex.set(f.name, id);
+            state.retTys.set(f.name, retTypeOf(f));
+            recordParams(state, f.name, f.params);
+            if f.typeParams.length() > 0 {
+                state.genericFns.set(f.name, genericSigOf(f));
+            }
+            pass;
+            case.Class(_, name, _, _, withList, members, _, _):
+            sigClassMembers(state, name, members, false);
+            if withList.length() > 0 {
+                let ci = mapGetInt(state.out.classIndex, name);
+                if ci >= 0 {
+                    checkConformance(state, name, ci, withList, decl.span);
+                }
+            }
+            pass;
+            case.Struct(_, name, _, members, _, _):
+            sigClassMembers(state, name, members, true);
+            pass;
+            case.Extension(_, target, members, _):
+            registerExtension(state, target, members, decl.span);
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    return true;
+}
+
+fn sigClassMembers(state: LowerState, name: String, members: Array<Spanned<ClassMember>>, isStructDecl: Bool): Void {
+    let ci = mapGetInt(state.out.classIndex, name);
+    let i = 0;
+    while i < members.length() {
+        let mem = members[i];
+        let node = mem.node;
+        switch node {
+            case.Method(f):
+            let q = name + "." + f.name;
+            let id = state.out.functions.length();
+            let r = shellRet(f);
+            state.out.functions.push(shellFn(state.out, q, f.params, r.present, r.ty, f.isThrows, f.isUnsafe, true, name, f.typeParams, f.attrs, false));
+            state.out.fnIndex.set(q, id);
+            state.retTys.set(q, retTypeOf(f));
+            recordParams(state, q, f.params);
+            if f.typeParams.length() > 0 {
+                state.genericFns.set(q, genericSigOf(f));
+            }
+            if ci >= 0 {
+                state.out.classes[ci].methods.set(f.name, new MethodRef(id, isPrivateVis(f.access), name));
+            }
+            pass;
+            case.Init(params, body):
+            let q2 = name + ".init";
+            if state.out.fnIndex.has(q2) {
+                pushDiag(state, derr(Code.E108, "`" + name + "` declares more than one constructor", mem.span));
+                i = i + 1;
+                continue;
+            }
+            let id2 = state.out.functions.length();
+            let throwsInit = blockCanThrow(body);
+            state.out.functions.push(shellFn(state.out, q2, params, false, Type.named("Any"), throwsInit, false, true, name, [], [], false));
+            state.out.fnIndex.set(q2, id2);
+            recordParams(state, q2, params);
+            pass;
+            case.Deinit(_):
+            let q3 = name + ".deinit";
+            let id3 = state.out.functions.length();
+            let f3 = shellFn(state.out, q3, [], true, Type.named("Void"), false, false, true, name, [], [], false);
+            state.out.functions.push(f3);
+            state.out.fnIndex.set(q3, id3);
+            if ci >= 0 {
+                state.out.classes[ci].deinitFn = id3;
+                state.out.classes[ci].deinitSentinel = id3;
+            }
+            pass;
+            case.OnReload(params2, _):
+            let q4 = name + ".onReload";
+            let id4 = state.out.functions.length();
+            state.out.functions.push(shellFn(state.out, q4, params2, false, Type.named("Any"), false, false, true, name, [], [], false));
+            state.out.fnIndex.set(q4, id4);
+            pass;
+            case.Field(_): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+}
+
+fn methodSigsMatch(state: LowerState, haveId: Int, wantParams: Array<LirType>, wantRet: LirType): Bool {
+    let f = state.out.functions[haveId];
+    let have: Array<LirType> = [];
+    let i = 1;
+    while i < f.sigParams.length() {
+        have.push(f.sigParams[i]);
+        i = i + 1;
+    }
+    if have.length() != wantParams.length() {
+        return false;
+    }
+    let k = 0;
+    while k < have.length() {
+        if !lirTypeEq2(have[k], wantParams[k]) && lirTypeTag(wantParams[k]) != TAG_ANY {
+            return false;
+        }
+        k = k + 1;
+    }
+    if lirTypeEq2(f.ret, wantRet) || lirTypeTag(wantRet) == TAG_ANY {
+        return true;
+    }
+    return retConforms(state, f.ret, wantRet);
+}
+
+fn linkOneParent(state: LowerState, ci: Int, bi: Int, edgeSpan: Span): Void {
+    let childName = state.out.classes[ci].name;
+    let parentName = state.out.classes[bi].name;
+    let parentFields: Array<FieldDesc> = [];
+    let pf = state.out.classes[bi].fields;
+    let i0 = 0;
+    while i0 < pf.length() {
+        parentFields.push(pf[i0]);
+        i0 = i0 + 1;
+    }
+    let grown: Array<FieldDesc> = [];
+    let i = 0;
+    while i < parentFields.length() {
+        let f = parentFields[i];
+        if state.out.classes[ci].fieldIndex.has(f.name) {
+            pushDiag(state, derr(Code.E108, "`" + childName + "` redefines inherited field `" + f.name + "`", edgeSpan));
+            i = i + 1;
+            continue;
+        }
+        let pkey = parentName + "." + f.name;
+        let ckey = childName + "." + f.name;
+        if state.fieldOpt.has(pkey) {
+            state.fieldOpt.set(ckey, state.fieldOpt.get(pkey) as LirType);
+        }
+        let nubGet: Bool = false;
+        if state.nubFields.has(pkey) {
+            state.nubFields.set(ckey, true);
+        }
+        grown.push(f);
+        i = i + 1;
+    }
+    let own = state.out.classes[ci].fields;
+    let j = 0;
+    while j < own.length() {
+        grown.push(own[j]);
+        j = j + 1;
+    }
+    let newIndex = new Map<String, Int>();
+    let k = 0;
+    while k < grown.length() {
+        newIndex.set(grown[k].name, k);
+        k = k + 1;
+    }
+    state.out.classes[ci].fieldIndex = newIndex;
+    state.out.classes[ci].fields = grown;
+    let anc = ancestorChainOf(state, bi);
+    let chain: Array<Int> = [];
+    let ri = anc.length() - 1;
+    while ri >= 0 {
+        chain.push(anc[ri]);
+        ri = ri - 1;
+    }
+    chain.push(bi);
+    let merged: Array<DefaultEntry> = [];
+    let c2 = 0;
+    while c2 < chain.length() {
+        let aname = state.out.classes[chain[c2]].name;
+        if state.defaults.has(aname) {
+            let ds = state.defaults.get(aname) as Array<DefaultEntry>;
+            let d2 = 0;
+            while d2 < ds.length() {
+                merged.push(ds[d2]);
+                d2 = d2 + 1;
+            }
+        }
+        c2 = c2 + 1;
+    }
+    if state.defaults.has(childName) {
+        let own2 = state.defaults.get(childName) as Array<DefaultEntry>;
+        state.defaults.delete(childName);
+        let d3 = 0;
+        while d3 < own2.length() {
+            merged.push(own2[d3]);
+            d3 = d3 + 1;
+        }
+    }
+    if merged.length() > 0 {
+        state.defaults.set(childName, merged);
+    }
+    state.out.classes[ci].parent = bi;
+    state.out.classes[ci].parentSentinel = bi;
+    state.parentOf.set(ci, bi);
+}
+
+fn linkParents(state: LowerState, m: AstModule): Bool {
+    let edgeCi: Array<Int> = [];
+    let edgeBase: Array<String> = [];
+    let edgeSpan: Array<Span> = [];
+    let di = 0;
+    while di < m.decls.length() {
+        let decl = m.decls[di];
+        let node = decl.node;
+        switch node {
+            case.Class(_, name, _, extendsTy, _, _, _, _):
+            if extendsTy != null {
+                let ci = mapGetInt(state.out.classIndex, name);
+                if ci >= 0 {
+                    let t = extendsTy as Type;
+                    let base = "";
+                    if t.path.length() > 0 {
+                        base = shortName(t.path[t.path.length() - 1]);
+                    }
+                    edgeCi.push(ci);
+                    edgeBase.push(base);
+                    edgeSpan.push(decl.span);
+                }
+            }
+            pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Trait(_, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    if edgeCi.length() == 0 {
+        return true;
+    }
+    let parentOf = new Map<Int, Int>();
+    let ei = 0;
+    while ei < edgeCi.length() {
+        let ci = edgeCi[ei];
+        let base = edgeBase[ei];
+        let span = edgeSpan[ei];
+        let r = classIdxByName(state.out, base);
+        if r.isOk() {
+            let bi = r.unwrap();
+            if state.out.classes[bi].isStruct {
+                pushDiag(state, derr(Code.E108, "`" + state.out.classes[ci].name + "` cannot extend struct `" + base + "`", span));
+            } else if bi == ci {
+                pushDiag(state, derr(Code.E108, "`" + state.out.classes[ci].name + "` cannot extend itself", span));
+            } else {
+                parentOf.set(ci, bi);
+            }
+        } else {
+            pushDiag(state, derr(Code.E108, "unknown base class `" + base + "`", span));
+        }
+        ei = ei + 1;
+    }
+    let linked = new Map<Int, Bool>();
+    while true {
+        let pendingCi: Array<Int> = [];
+        let pendingBi: Array<Int> = [];
+        let keys = parentOf.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let ci2 = keys[ki];
+            let done: Bool = false;
+            if linked.has(ci2) {
+                let lv = linked.get(ci2);
+                if lv != null && (lv as Bool) {
+                    done = true;
+                }
+            }
+            if !done {
+                pendingCi.push(ci2);
+                pendingBi.push(parentOf.get(ci2) as Int);
+            }
+            ki = ki + 1;
+        }
+        if pendingCi.length() == 0 {
+            break;
+        }
+        let progress = false;
+        let pi = 0;
+        while pi < pendingCi.length() {
+            let ci3 = pendingCi[pi];
+            let bi3 = pendingBi[pi];
+            let parentPending = false;
+            if parentOf.has(bi3) && !linked.has(bi3) {
+                parentPending = true;
+            }
+            if parentPending {
+                pi = pi + 1;
+                continue;
+            }
+            let espan = Span(0, 0);
+            let ej = 0;
+            while ej < edgeCi.length() {
+                if edgeCi[ej] == ci3 {
+                    espan = edgeSpan[ej];
+                }
+                ej = ej + 1;
+            }
+            linkOneParent(state, ci3, bi3, espan);
+            linked.set(ci3, true);
+            progress = true;
+            pi = pi + 1;
+        }
+        if !progress {
+            let restKeys = parentOf.sortedKeys();
+            let ri = 0;
+            while ri < restKeys.length() {
+                let ci4 = restKeys[ri];
+                if linked.has(ci4) {
+                    ri = ri + 1;
+                    continue;
+                }
+                let espan2 = Span(0, 0);
+                let ej2 = 0;
+                while ej2 < edgeCi.length() {
+                    if edgeCi[ej2] == ci4 {
+                        espan2 = edgeSpan[ej2];
+                    }
+                    ej2 = ej2 + 1;
+                }
+                pushDiag(state, derr(Code.E108, "cyclic inheritance involving `" + state.out.classes[ci4].name + "`", espan2));
+                linked.set(ci4, true);
+                ri = ri + 1;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+fn linkMembers(state: LowerState, m: AstModule): Bool {
+    let memberSpans = new Map<String, Span>();
+    let di = 0;
+    while di < m.decls.length() {
+        let decl = m.decls[di];
+        let node = decl.node;
+        switch node {
+            case.Class(_, name, _, _, _, members, _, _):
+            collectMemberSpans(memberSpans, name, members);
+            pass;
+            case.Struct(_, name, _, members, _, _):
+            collectMemberSpans(memberSpans, name, members);
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    let order: Array<Int> = [];
+    let oi = 0;
+    while oi < state.out.classes.length() {
+        order.push(oi);
+        oi = oi + 1;
+    }
+    sortByAncestorLen(state, order);
+    let idx = 0;
+    while idx < order.length() {
+        let ci = order[idx];
+        if state.parentOfIdx(ci) < 0 {
+            idx = idx + 1;
+            continue;
+        }
+        let pi = state.parentOfIdx(ci);
+        let childName = state.out.classes[ci].name;
+        let parentMethods = state.out.classes[pi].methods;
+        let mkeys = parentMethods.sortedKeys();
+        let mk = 0;
+        while mk < mkeys.length() {
+            let mname = mkeys[mk];
+            let mr = parentMethods.get(mname) as MethodRef;
+            if mr.priv {
+                mk = mk + 1;
+                continue;
+            }
+            if state.out.classes[ci].methods.has(mname) {
+                let existing = state.out.classes[ci].methods.get(mname) as MethodRef;
+                let want = state.out.functions[mr.id];
+                let wantParams: Array<LirType> = [];
+                let wi2 = 1;
+                while wi2 < want.sigParams.length() {
+                    wantParams.push(want.sigParams[wi2]);
+                    wi2 = wi2 + 1;
+                }
+                if !methodSigsMatch(state, existing.id, wantParams, want.ret) {
+                    let key = specKey(childName, mname);
+                    let mspan = Span(0, 0);
+                    if memberSpans.has(key) {
+                        mspan = memberSpans.get(key) as Span;
+                    }
+                    pushDiag(state, derr(Code.E108, "`" + childName + "." + mname + "` signature does not match inherited method", mspan));
+                }
+            } else {
+                state.out.classes[ci].methods.set(mname, mr);
+            }
+            mk = mk + 1;
+        }
+        let pifaces = state.out.classes[pi].ifaces;
+        let fi = 0;
+        while fi < pifaces.length() {
+            if !containsIntArr(state.out.classes[ci].ifaces, pifaces[fi]) {
+                state.out.classes[ci].ifaces.push(pifaces[fi]);
+            }
+            fi = fi + 1;
+        }
+        if state.out.classes[ci].deinitSentinel < 0 && state.out.classes[pi].deinitSentinel >= 0 {
+            state.out.classes[ci].deinitFn = state.out.classes[pi].deinitFn;
+            state.out.classes[ci].deinitSentinel = state.out.classes[pi].deinitSentinel;
+        }
+        idx = idx + 1;
+    }
+    return true;
+}
+
+fn collectMemberSpans(spans: Map<String, Span>, cname: String, members: Array<Spanned<ClassMember>>): Void {
+    let i = 0;
+    while i < members.length() {
+        let mem = members[i];
+        let node = mem.node;
+        switch node {
+            case.Method(f):
+            spans.set(specKey(cname, f.name), mem.span);
+            pass;
+            case.Field(_): pass;
+            case.Init(_, _): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+}
+
+fn sortByAncestorLen(state: LowerState, order: Array<Int>): Void {
+    let n = order.length();
+    let i = 0;
+    while i < n {
+        let j = i + 1;
+        while j < n {
+            let ai = ancestorCountOf(state, order[i]);
+            let aj = ancestorCountOf(state, order[j]);
+            if aj < ai {
+                let tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn ancestorCountOf(state: LowerState, ci: Int): Int {
+    let count = 0;
+    let cur = state.parentOfIdx(ci);
+    let guardN = 0;
+    while cur >= 0 {
+        count = count + 1;
+        guardN = guardN + 1;
+        if guardN > state.out.classes.length() + 1 {
+            break;
+        }
+        cur = state.parentOfIdx(cur);
+    }
+    return count;
+}
+
+fn ancestorChainOf(state: LowerState, ci: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let cur = state.parentOfIdx(ci);
+    let guardN = 0;
+    while cur >= 0 {
+        if containsIntArr(out, cur) {
+            break;
+        }
+        out.push(cur);
+        guardN = guardN + 1;
+        if guardN > state.out.classes.length() + 1 {
+            break;
+        }
+        cur = state.parentOfIdx(cur);
+    }
+    return out;
+}

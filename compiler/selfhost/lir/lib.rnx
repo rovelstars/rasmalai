@@ -2,8 +2,11 @@
 //! `compiler/lir/src/instr.rs`, the verifier from
 //! `compiler/lir/src/verify.rs`, the read-set helpers extracted from
 //! `compiler/lir/src/opt.rs`, and the canonical dump that defines the
-//! byte-equivalence surface. AST lowering (`lower/`) and all
-//! optimization passes are deferred to later 8x slices; see `README.md`.
+//! byte-equivalence surface. Phase 8b adds AST lowering from
+//! `compiler/lir/src/lower/`: type/shape plumbing, signatures,
+//! classes, traits, the builder core, and a gated statement/expression
+//! walker subset. Unsupported forms fail loud with deferred
+//! diagnostics; see `README.md`.
 export { Span } from "../diagnostics/lib";
 export {
     UNKNOWN_SPAN_START,
@@ -157,6 +160,46 @@ export {
     verify,
     verifyParallel
 } from "./verify";
+export {
+    Simple,
+    OptType,
+    OptStr,
+    mapTy,
+    resolveTy,
+    eraseTparams,
+    methTy,
+    isTypeParam,
+    nubTy,
+    optionArg,
+    resultErrArg,
+    unsignedWidth,
+    simpleOf,
+    typeResolved,
+    blockCanThrow,
+    bodyCanThrow
+} from "./types";
+export {
+    LowerState,
+    GenericSig,
+    ModConst,
+    ParamTy,
+    StaticAlloc,
+    StaticSlot
+} from "./state";
+export {
+    Builder,
+    OptSpan,
+    OptLirList,
+    OptLocal,
+    ScopeEntry,
+    LoopCtx
+} from "./builder";
+export {
+    lowerModule,
+    lowerExpandedModule,
+    LowerResult,
+    OptLit
+} from "./lower";
 export {
     spanText,
     locText,

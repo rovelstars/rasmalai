@@ -1,0 +1,1062 @@
+//! Type mapping and AST-shape predicates for lowering, ported from
+//! the free functions in `compiler/lir/src/lower/mod.rs` (`map_ty`,
+//! `resolve_ty`, `erase_tparams`, `meth_ty`, `shell` attribute readers,
+//! `nub_ty`, `option_arg`, `result_err_arg`, `unsigned_width`,
+//! `simple_of`, `type_resolved`) and the can-throw predicates
+//! (`block_can_throw` and friends). Optional results travel in holder
+//! classes, never as bare nullable returns.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Decl,
+    ClassMember,
+    FnBody,
+    Stmt,
+    IfCond,
+    Else,
+    Expr,
+    InterpPart,
+    RecordEntry,
+    recordEntryValue,
+    MapEntry,
+    mapEntryValue,
+    SwitchExprBody,
+    Type,
+    Block,
+    Attr
+} from "../lexer/lib";
+import {
+    Module as LirModule,
+    LirType,
+    FloatKind,
+    shortName,
+    startsWithStr,
+    endsWithStr,
+    specKey,
+    lirTypeTag,
+    objNameOf,
+    innerOf,
+    tupleItemsOf,
+    genRefStateOf,
+    genRefNameOf,
+    TAG_OBJ,
+    TAG_ARRAY,
+    TAG_GENREF,
+} from "./instr";
+import { Map } from "@std/collections";
+
+export enum Simple {
+    Int,
+    UInt,
+    Strict,
+    Fast,
+    Strict32,
+    Fast32,
+    Other
+}
+
+export class OptType {
+    let present: Bool;
+    let ty: Type;
+
+    init(present: Bool, ty: Type) {
+        this.present = present;
+        this.ty = ty;
+    }
+}
+
+export class OptStr {
+    let present: Bool;
+    let value: String;
+
+    init(present: Bool, value: String) {
+        this.present = present;
+        this.value = value;
+    }
+}
+
+fn noType(): OptType {
+    return new OptType(false, Type.named("Any"));
+}
+
+fn someType(t: Type): OptType {
+    return new OptType(true, t);
+}
+
+fn derr(code: Code, msg: String, span: Span): Diagnostic {
+    let d = new Diagnostic(code, msg);
+    d.withSpan(span);
+    return d;
+}
+
+fn joinPath(path: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < path.length() {
+        if i > 0 {
+            out = out + ".";
+        }
+        out = out + path[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn simpleOf(ty: LirType): Simple {
+    switch ty {
+        case.I64: return Simple.Int;
+        case.I8: return Simple.Int;
+        case.U64: return Simple.UInt;
+        case.F64(k):
+        switch k {
+            case.Strict: return Simple.Strict;
+            case.Fast: return Simple.Fast;
+        }
+        pass;
+        return Simple.Other;
+        case.F32(k):
+        switch k {
+            case.Strict: return Simple.Strict32;
+            case.Fast: return Simple.Fast32;
+        }
+        pass;
+        return Simple.Other;
+        case.Bool: return Simple.Other;
+        case.Str: return Simple.Other;
+        case.Null: return Simple.Other;
+        case.Any: return Simple.Other;
+        case.Obj(_): return Simple.Other;
+        case.Enum(_): return Simple.Other;
+        case.Pointer(_): return Simple.Other;
+        case.Pool: return Simple.Other;
+        case.Vec4f: return Simple.Other;
+        case.Vec4i: return Simple.Other;
+        case.Array(_): return Simple.Other;
+        case.Tuple(_): return Simple.Other;
+        case.Closure: return Simple.Other;
+        case.GenRef(_): return Simple.Other;
+        case.Range: return Simple.Other;
+        case.Error: return Simple.Other;
+        case.Void: return Simple.Other;
+    }
+    return Simple.Other;
+}
+
+fn genrefTy(t: Type): LirType {
+    if t.fnSig == null && t.args.length() > 0 {
+        let a = t.args[0];
+        if a.path.length() > 0 {
+            return LirType.GenRef(joinPath(a.path));
+        }
+    }
+    return LirType.GenRef(null);
+}
+
+fn mapTy(t: Type): LirType {
+    if t.fnSig != null {
+        return LirType.Closure;
+    }
+    if t.tuple.length() > 0 {
+        let items: Array<LirType> = [];
+        let i = 0;
+        while i < t.tuple.length() {
+            items.push(mapTy(t.tuple[i]));
+            i = i + 1;
+        }
+        return LirType.Tuple(items);
+    }
+    if t.path.length() > 1 {
+        let last = t.path[t.path.length() - 1];
+        if last == "Vec4f" {
+            return LirType.Vec4f;
+        }
+        if last == "Vec4i" {
+            return LirType.Vec4i;
+        }
+    }
+    if t.path.length() > 0 {
+        let first = t.path[0];
+        if first == "Vec4f" || endsWithStr(first, ".Vec4f") {
+            return LirType.Vec4f;
+        }
+        if first == "Vec4i" || endsWithStr(first, ".Vec4i") {
+            return LirType.Vec4i;
+        }
+    }
+    let base = "Any";
+    if t.path.length() > 0 {
+        base = shortName(t.path[0]);
+    }
+    if base == "Int" || base == "Int64" || base == "Int32" || base == "Int16" || base == "Int8" || base == "Short" {
+        return LirType.I64;
+    }
+    if base == "UInt" || base == "UInt64" || base == "UInt32" || base == "UInt16" || base == "UInt8" {
+        return LirType.U64;
+    }
+    if base == "Byte" {
+        return LirType.I8;
+    }
+    if base == "Float" || base == "Float64" {
+        return LirType.F64(FloatKind.Strict);
+    }
+    if base == "Float32" {
+        return LirType.F32(FloatKind.Strict);
+    }
+    if base == "FastFloat" || base == "FastFloat64" {
+        return LirType.F64(FloatKind.Fast);
+    }
+    if base == "FastFloat32" {
+        return LirType.F32(FloatKind.Fast);
+    }
+    if base == "Bool" {
+        return LirType.Bool;
+    }
+    if base == "Vec4f" {
+        return LirType.Vec4f;
+    }
+    if base == "Vec4i" {
+        return LirType.Vec4i;
+    }
+    if base == "String" || base == "Char" {
+        return LirType.Str;
+    }
+    if base == "Array" {
+        return LirType.Array(LirType.Any);
+    }
+    if base == "Range" {
+        return LirType.Range;
+    }
+    if base == "Any" {
+        return LirType.Any;
+    }
+    if base == "GenRef" {
+        return genrefTy(t);
+    }
+    if base == "Pointer" || base == "Address" {
+        let inner = LirType.Any;
+        if t.args.length() > 0 {
+            inner = mapTy(t.args[0]);
+        }
+        return LirType.Pointer(inner);
+    }
+    if base == "Void" {
+        return LirType.Void;
+    }
+    if t.path.length() == 0 {
+        return LirType.Any;
+    }
+    return LirType.Obj(joinPath(t.path));
+}
+
+fn namedTy(module: LirModule, t: Type): LirType {
+    if t.fnSig == null && t.tuple.length() == 0 && t.args.length() == 0 && t.path.length() == 1 && shortName(t.path[0]) == "Thread" && !module.classIndex.has(t.path[0]) && !module.enumIndex.has(t.path[0]) {
+        return LirType.I64;
+    }
+    return mapTy(t);
+}
+
+fn arrayElemTy(module: LirModule, t: Type): LirType {
+    if t.args.length() == 0 {
+        return LirType.Any;
+    }
+    let a = t.args[0];
+    if a.fnSig != null || a.path.length() == 0 {
+        return LirType.Any;
+    }
+    let first = a.path[0];
+    if shortName(first) == "Array" {
+        return LirType.Array(arrayElemTy(module, a));
+    }
+    if module.enumIndex.has(first) {
+        let v = module.enumIndex.get(first);
+        if v != null {
+            return LirType.Enum(v as Int);
+        }
+    }
+    return namedTy(module, a);
+}
+
+fn resolveTy(module: LirModule, t: Type): LirType {
+    if t.fnSig != null {
+        return LirType.Closure;
+    }
+    if t.tuple.length() > 0 {
+        let items: Array<LirType> = [];
+        let i = 0;
+        while i < t.tuple.length() {
+            items.push(resolveTy(module, t.tuple[i]));
+            i = i + 1;
+        }
+        return LirType.Tuple(items);
+    }
+    if t.path.length() > 0 {
+        let first = t.path[0];
+        if module.enumIndex.has(first) {
+            let v = module.enumIndex.get(first);
+            if v != null {
+                return LirType.Enum(v as Int);
+            }
+        }
+        if t.path.length() == 1 {
+            let want = "." + first;
+            let hit = -1;
+            let ambiguous = false;
+            let keys = module.enumIndex.sortedKeys();
+            let i = 0;
+            while i < keys.length() {
+                let name = keys[i];
+                if name == first || endsWithStr(name, want) {
+                    if hit >= 0 {
+                        ambiguous = true;
+                    } else {
+                        let v = module.enumIndex.get(name);
+                        if v != null {
+                            hit = v as Int;
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            if !ambiguous && hit >= 0 {
+                return LirType.Enum(hit);
+            }
+        } else {
+            let joined = joinPath(t.path);
+            if module.enumIndex.has(joined) {
+                let v = module.enumIndex.get(joined);
+                if v != null {
+                    return LirType.Enum(v as Int);
+                }
+            }
+        }
+        if shortName(first) == "Array" {
+            return LirType.Array(arrayElemTy(module, t));
+        }
+    }
+    return namedTy(module, t);
+}
+
+fn isTypeParam(params: Array<String>, t: Type): Bool {
+    if t.fnSig != null || t.args.length() > 0 || t.path.length() != 1 {
+        return false;
+    }
+    let i = 0;
+    while i < params.length() {
+        if params[i] == t.path[0] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn classTypeParams(module: LirModule, hasSelf: Bool, selfClass: String): Array<String> {
+    let empty: Array<String> = [];
+    if !hasSelf {
+        return empty;
+    }
+    if !module.classIndex.has(selfClass) {
+        return empty;
+    }
+    let v = module.classIndex.get(selfClass);
+    if v == null {
+        return empty;
+    }
+    let idx = v as Int;
+    if idx < 0 || idx >= module.classes.length() {
+        return empty;
+    }
+    return module.classes[idx].typeParams;
+}
+
+fn eraseTparams(ty: LirType, classTps: Array<String>, fnTps: Array<String>): LirType {
+    switch ty {
+        case.Obj(n):
+        let short = shortName(n);
+        let i = 0;
+        while i < classTps.length() {
+            if classTps[i] == n || classTps[i] == short {
+                return LirType.Any;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < fnTps.length() {
+            if fnTps[j] == n || fnTps[j] == short {
+                return LirType.Any;
+            }
+            j = j + 1;
+        }
+        return LirType.Obj(n);
+        case.Array(inner):
+        return LirType.Array(eraseTparams(inner, classTps, fnTps));
+        case.Tuple(items):
+        let out: Array<LirType> = [];
+        let i = 0;
+        while i < items.length() {
+            out.push(eraseTparams(items[i], classTps, fnTps));
+            i = i + 1;
+        }
+        return LirType.Tuple(out);
+        case.I64: return ty;
+        case.U64: return ty;
+        case.I8: return ty;
+        case.F64(_): return ty;
+        case.F32(_): return ty;
+        case.Bool: return ty;
+        case.Str: return ty;
+        case.Null: return ty;
+        case.Any: return ty;
+        case.Enum(_): return ty;
+        case.Pointer(_): return ty;
+        case.Pool: return ty;
+        case.Vec4f: return ty;
+        case.Vec4i: return ty;
+        case.Closure: return ty;
+        case.GenRef(_): return ty;
+        case.Range: return ty;
+        case.Error: return ty;
+        case.Void: return ty;
+    }
+    return LirType.Any;
+}
+
+fn methTy(module: LirModule, hasSelf: Bool, selfClass: String, fnTps: Array<String>, t: Type): LirType {
+    let classTps = classTypeParams(module, hasSelf, selfClass);
+    if hasSelf && isTypeParam(classTps, t) {
+        return LirType.Any;
+    }
+    if isTypeParam(fnTps, t) {
+        return LirType.Any;
+    }
+    return eraseTparams(resolveTy(module, t), classTps, fnTps);
+}
+
+fn typeResolved(module: LirModule, ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_OBJ {
+        return module.classIndex.has(objNameOf(ty));
+    }
+    if tag == TAG_ARRAY {
+        return typeResolved(module, innerOf(ty));
+    }
+    if tag == 16 {
+        let items = tupleItemsOf(ty);
+        let i = 0;
+        while i < items.length() {
+            if !typeResolved(module, items[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if tag == TAG_GENREF {
+        if genRefStateOf(ty) == 1 {
+            return true;
+        }
+        return module.classIndex.has(genRefNameOf(ty));
+    }
+    return true;
+}
+
+fn nubTy(t: Type): Bool {
+    if !t.nullable {
+        return false;
+    }
+    if t.args.length() > 0 || t.fnSig != null || t.tuple.length() > 0 {
+        return false;
+    }
+    if t.path.length() == 0 {
+        return false;
+    }
+    let last = shortName(t.path[t.path.length() - 1]);
+    return last == "Int" || last == "Bool" || last == "Float";
+}
+
+fn isResultPath(t: Type): Bool {
+    if t.path.length() == 1 && shortName(t.path[0]) == "Result" {
+        return true;
+    }
+    return joinPath(t.path) == "std.prelude.Result";
+}
+
+fn optionArg(t: Type): OptType {
+    if isResultPath(t) && t.args.length() == 1 {
+        return someType(t.args[0]);
+    }
+    return noType();
+}
+
+fn resultErrArg(t: Type): OptType {
+    if isResultPath(t) && t.args.length() == 2 {
+        return someType(t.args[1]);
+    }
+    return noType();
+}
+
+fn unsignedWidth(t: Type): Int {
+    if t.path.length() == 0 {
+        return -1;
+    }
+    let s = shortName(t.path[0]);
+    if s == "UInt8" {
+        return 8;
+    }
+    if s == "UInt16" {
+        return 16;
+    }
+    if s == "UInt32" {
+        return 32;
+    }
+    if s == "UInt" || s == "UInt64" {
+        return 64;
+    }
+    return -1;
+}
+
+fn strLitOf(e: Expr): OptStr {
+    switch e {
+        case.Interp(parts):
+        if parts.length() == 1 {
+            let p = parts[0];
+            return interpTextOf(p);
+        }
+        return new OptStr(false, "");
+        case.Ident(_): return new OptStr(false, "");
+        case.This: return new OptStr(false, "");
+        case.Super: return new OptStr(false, "");
+        case.Bool(_): return new OptStr(false, "");
+        case.Null: return new OptStr(false, "");
+        case.Int(_): return new OptStr(false, "");
+        case.UInt(_): return new OptStr(false, "");
+        case.Bytes(_): return new OptStr(false, "");
+        case.Float(_): return new OptStr(false, "");
+        case.Array(_): return new OptStr(false, "");
+        case.Record(_): return new OptStr(false, "");
+        case.MapLiteral(_): return new OptStr(false, "");
+        case.Binary(_, _, _): return new OptStr(false, "");
+        case.Unary(_, _): return new OptStr(false, "");
+        case.Postfix(_, _): return new OptStr(false, "");
+        case.Ternary(_, _, _): return new OptStr(false, "");
+        case.Coalesce(_, _): return new OptStr(false, "");
+        case.OptChain(_, _): return new OptStr(false, "");
+        case.OptCall(_, _, _): return new OptStr(false, "");
+        case.Range(_, _, _): return new OptStr(false, "");
+        case.Call(_, _, _, _): return new OptStr(false, "");
+        case.New(_, _, _): return new OptStr(false, "");
+        case.Index(_, _): return new OptStr(false, "");
+        case.Member(_, _): return new OptStr(false, "");
+        case.Cast(_, _): return new OptStr(false, "");
+        case.Is(_, _): return new OptStr(false, "");
+        case.ImplicitMember(_): return new OptStr(false, "");
+        case.Macro(_, _, _): return new OptStr(false, "");
+        case.Closure(_, _, _, _, _, _): return new OptStr(false, "");
+        case.UnsafeBlock(_): return new OptStr(false, "");
+        case.Await(_): return new OptStr(false, "");
+        case.Propagate(_): return new OptStr(false, "");
+        case.Tuple(_): return new OptStr(false, "");
+        case.TupleGet(_, _): return new OptStr(false, "");
+        case.Switch(_, _, _): return new OptStr(false, "");
+        case.RegexLit(_, _, _): return new OptStr(false, "");
+        case.Markup(_): return new OptStr(false, "");
+    }
+    return new OptStr(false, "");
+}
+
+fn interpTextOf(part: InterpPart): OptStr {
+    switch part {
+        case.Text(s):
+        return new OptStr(true, s);
+        case.Expr(_):
+        return new OptStr(false, "");
+    }
+}
+
+fn targetFeatures(attrs: Array<Attr>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < attrs.length() {
+        let attr = attrs[i];
+        if attr.name == "TargetFeature" {
+            let j = 0;
+            while j < attr.args.length() {
+                let node = attr.args[j].node;
+                let s = strLitOf(node);
+                if s.present {
+                    out.push(s.value);
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hasRootAsm(attrs: Array<Attr>): Bool {
+    let i = 0;
+    while i < attrs.length() {
+        if attrs[i].name == "RootASM" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fnSection(attrs: Array<Attr>): String {
+    let i = 0;
+    while i < attrs.length() {
+        let attr = attrs[i];
+        if attr.name == "Section" {
+            let j = 0;
+            while j < attr.args.length() {
+                let node = attr.args[j].node;
+                let s = strLitOf(node);
+                if s.present {
+                    return s.value;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn fnAlign(attrs: Array<Attr>): Int {
+    let i = 0;
+    while i < attrs.length() {
+        let attr = attrs[i];
+        if attr.name == "Align" {
+            let j = 0;
+            while j < attr.args.length() {
+                let node = attr.args[j].node;
+                let v = intLitOf(node);
+                if v > 0 {
+                    return v;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn intLitOf(e: Expr): Int {
+    switch e {
+        case.Int(n): return n;
+        case.UInt(n): return n;
+        case.Ident(_): return -1;
+        case.This: return -1;
+        case.Super: return -1;
+        case.Bool(_): return -1;
+        case.Null: return -1;
+        case.Bytes(_): return -1;
+        case.Float(_): return -1;
+        case.Interp(_): return -1;
+        case.Array(_): return -1;
+        case.Record(_): return -1;
+        case.MapLiteral(_): return -1;
+        case.Binary(_, _, _): return -1;
+        case.Unary(_, _): return -1;
+        case.Postfix(_, _): return -1;
+        case.Ternary(_, _, _): return -1;
+        case.Coalesce(_, _): return -1;
+        case.OptChain(_, _): return -1;
+        case.OptCall(_, _, _): return -1;
+        case.Range(_, _, _): return -1;
+        case.Call(_, _, _, _): return -1;
+        case.New(_, _, _): return -1;
+        case.Index(_, _): return -1;
+        case.Member(_, _): return -1;
+        case.Cast(_, _): return -1;
+        case.Is(_, _): return -1;
+        case.ImplicitMember(_): return -1;
+        case.Macro(_, _, _): return -1;
+        case.Closure(_, _, _, _, _, _): return -1;
+        case.UnsafeBlock(_): return -1;
+        case.Await(_): return -1;
+        case.Propagate(_): return -1;
+        case.Tuple(_): return -1;
+        case.TupleGet(_, _): return -1;
+        case.Switch(_, _, _): return -1;
+        case.RegexLit(_, _, _): return -1;
+        case.Markup(_): return -1;
+    }
+}
+
+fn fnExport(attrs: Array<Attr>, name: String): OptStr {
+    let i = 0;
+    while i < attrs.length() {
+        let attr = attrs[i];
+        if attr.name == "Export" {
+            let j = 0;
+            while j < attr.args.length() {
+                let node = attr.args[j].node;
+                let s = strLitOf(node);
+                if s.present {
+                    return s;
+                }
+                j = j + 1;
+            }
+            return new OptStr(true, name);
+        }
+        i = i + 1;
+    }
+    return new OptStr(false, "");
+}
+
+fn canonicalSpecName(name: String): String {
+    let s = shortName(name);
+    if s == "Int" {
+        return "Int64";
+    }
+    if s == "UInt" {
+        return "UInt64";
+    }
+    return s;
+}
+
+fn anySpannedExpr(): Spanned<Expr> {
+    return new Spanned<Expr>(Expr.Null, Span(0, 0));
+}
+
+fn blockCanThrow(b: Block): Bool {
+    let i = 0;
+    while i < b.stmts.length() {
+        let node = b.stmts[i].node;
+        if stmtCanThrow(node) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bodyCanThrow(body: FnBody): Bool {
+    switch body {
+        case.Block(b):
+        return blockCanThrow(b);
+        case.Expr(e):
+        let node = e.node;
+        return exprCanThrow(node);
+    }
+    return false;
+}
+
+fn stmtCanThrow(s: Stmt): Bool {
+    switch s {
+        case.Throw(_): return true;
+        case.Break: return false;
+        case.Continue: return false;
+        case.Fallthrough: return false;
+        case.Pass: return false;
+        case.Empty: return false;
+        case.Var(_, _, _, _, value):
+        let node = value.node;
+        return exprCanThrow(node);
+        case.DestructureTuple(_, _, value):
+        let node2 = value.node;
+        return exprCanThrow(node2);
+        case.DestructureRecord(_, _, value):
+        let node3 = value.node;
+        return exprCanThrow(node3);
+        case.DestructureArray(_, _, value):
+        let node4 = value.node;
+        return exprCanThrow(node4);
+        case.Assign(target, _, value):
+        let tn = target.node;
+        let vn = value.node;
+        return exprCanThrow(tn) || exprCanThrow(vn);
+        case.Expr(e):
+        let node5 = e.node;
+        return exprCanThrow(node5);
+        case.Assert(e):
+        let node6 = e.node;
+        return exprCanThrow(node6);
+        case.Return(v):
+        if v == null {
+            return false;
+        }
+        let rv = v as Spanned<Expr>;
+        let rn = rv.node;
+        return exprCanThrow(rn);
+        case.If(cond, thenBlock, otherwise):
+        if ifCondExprCanThrow(cond) {
+            return true;
+        }
+        if blockCanThrow(thenBlock) {
+            return true;
+        }
+        if otherwise == null {
+            return false;
+        }
+        let ow = otherwise as Else;
+        return elseCanThrow(ow);
+        case.While(cond, body):
+        let wn = cond.node;
+        return exprCanThrow(wn) || blockCanThrow(body);
+        case.DoWhile(body, cond):
+        let dn = cond.node;
+        return blockCanThrow(body) || exprCanThrow(dn);
+        case.For(_, iter, body):
+        let fn2 = iter.node;
+        return exprCanThrow(fn2) || blockCanThrow(body);
+        case.Switch(scrut, cases, defaultStmts):
+        let sn2 = scrut.node;
+        if exprCanThrow(sn2) {
+            return true;
+        }
+        let i = 0;
+        while i < cases.length() {
+            let cGuard = cases[i].guardExpr;
+            if cGuard != null {
+                let gn = (cGuard as Spanned<Expr>).node;
+                if exprCanThrow(gn) {
+                    return true;
+                }
+            }
+            if blockStmtsCanThrow(cases[i].body) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if defaultStmts != null {
+            return blockStmtsCanThrow(defaultStmts as Array<Spanned<Stmt>>);
+        }
+        return false;
+        case.Defer(b): return blockCanThrow(b);
+        case.UnsafeBlock(b): return blockCanThrow(b);
+        case.Guard(_, _, b): return blockCanThrow(b);
+        case.Try(b, _, _): return blockCanThrow(b);
+        case.ArenaBlock(arena, body):
+        let an = arena.node;
+        return exprCanThrow(an) || blockCanThrow(body);
+        case.Slot(_, _): return false;
+        case.Spread(_): return false;
+    }
+    return false;
+}
+
+fn ifCondExprCanThrow(cond: IfCond): Bool {
+    switch cond {
+        case.Expr(e):
+        let n = e.node;
+        return exprCanThrow(n);
+        case.Let(_, e):
+        let n2 = e.node;
+        return exprCanThrow(n2);
+    }
+}
+
+fn elseCanThrow(ow: Else): Bool {
+    switch ow {
+        case.Block(b):
+        return blockCanThrow(b);
+        case.If(st):
+        let n = st.node;
+        return stmtCanThrow(n);
+    }
+}
+
+fn interpPartCanThrow(part: InterpPart): Bool {
+    switch part {
+        case.Text(_): return false;
+        case.Expr(x):
+        let n = x.node;
+        return exprCanThrow(n);
+    }
+}
+
+fn blockStmtsCanThrow(stmts: Array<Spanned<Stmt>>): Bool {
+    let i = 0;
+    while i < stmts.length() {
+        let node = stmts[i].node;
+        if stmtCanThrow(node) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn exprCanThrow(e: Expr): Bool {
+    switch e {
+        case.Propagate(_): return true;
+        case.Binary(_, lhs, rhs):
+        let ln = lhs.node;
+        let rn = rhs.node;
+        return exprCanThrow(ln) || exprCanThrow(rn);
+        case.Unary(_, rhs):
+        let un = rhs.node;
+        return exprCanThrow(un);
+        case.Postfix(_, inner):
+        let pn = inner.node;
+        return exprCanThrow(pn);
+        case.Await(inner):
+        let an = inner.node;
+        return exprCanThrow(an);
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            let n = items[i].node;
+            if exprCanThrow(n) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.TupleGet(base, _):
+        let bn = base.node;
+        return exprCanThrow(bn);
+        case.Ternary(cond, thenE, elseE):
+        let cn = cond.node;
+        let tn = thenE.node;
+        let en = elseE.node;
+        return exprCanThrow(cn) || exprCanThrow(tn) || exprCanThrow(en);
+        case.Range(lo, hi, _):
+        let ln2 = lo.node;
+        let hn = hi.node;
+        return exprCanThrow(ln2) || exprCanThrow(hn);
+        case.Call(callee, _, args, _):
+        let cn2 = callee.node;
+        if exprCanThrow(cn2) {
+            return true;
+        }
+        let j = 0;
+        while j < args.length() {
+            let av = args[j].value.node;
+            if exprCanThrow(av) {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+        case.Index(base, idx):
+        let bn2 = base.node;
+        let in2 = idx.node;
+        return exprCanThrow(bn2) || exprCanThrow(in2);
+        case.Member(base, _):
+        let bn3 = base.node;
+        return exprCanThrow(bn3);
+        case.Cast(inner, _):
+        let cn3 = inner.node;
+        return exprCanThrow(cn3);
+        case.Interp(parts):
+        let i2 = 0;
+        while i2 < parts.length() {
+            let part = parts[i2];
+            if interpPartCanThrow(part) {
+                return true;
+            }
+            i2 = i2 + 1;
+        }
+        return false;
+        case.Bytes(_): return false;
+        case.Array(items):
+        let i3 = 0;
+        while i3 < items.length() {
+            let en2 = items[i3].expr.node;
+            if exprCanThrow(en2) {
+                return true;
+            }
+            i3 = i3 + 1;
+        }
+        return false;
+        case.Record(entries):
+        let i4 = 0;
+        while i4 < entries.length() {
+            let sp = recordEntryValue(entries[i4]);
+            let en3 = sp.node;
+            if exprCanThrow(en3) {
+                return true;
+            }
+            i4 = i4 + 1;
+        }
+        return false;
+        case.MapLiteral(entries):
+        let i5 = 0;
+        while i5 < entries.length() {
+            let sp2 = mapEntryValue(entries[i5]);
+            let en4 = sp2.node;
+            if exprCanThrow(en4) {
+                return true;
+            }
+            i5 = i5 + 1;
+        }
+        return false;
+        case.Macro(_, args, _):
+        let i6 = 0;
+        while i6 < args.length() {
+            let an2 = args[i6].node;
+            if exprCanThrow(an2) {
+                return true;
+            }
+            i6 = i6 + 1;
+        }
+        return false;
+        case.Closure(_, _, _, _, _, body):
+        return bodyCanThrow(body);
+        case.UnsafeBlock(b):
+        return blockCanThrow(b);
+        case.Switch(scrut, cases, defaultBody):
+        let sn = scrut.node;
+        if exprCanThrow(sn) {
+            return true;
+        }
+        let i7 = 0;
+        while i7 < cases.length() {
+            let g2 = cases[i7].guardExpr;
+            if g2 != null {
+                let gn2 = (g2 as Spanned<Expr>).node;
+                if exprCanThrow(gn2) {
+                    return true;
+                }
+            }
+            if switchExprBodyCanThrow(cases[i7].body) {
+                return true;
+            }
+            i7 = i7 + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as SwitchExprBody;
+            return switchExprBodyCanThrow(db);
+        }
+        return false;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Float(_): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn switchExprBodyCanThrow(b: SwitchExprBody): Bool {
+    switch b {
+        case.Expr(x):
+        let xn = x.node;
+        return exprCanThrow(xn);
+        case.Block(blk):
+        return blockCanThrow(blk);
+    }
+    return false;
+}

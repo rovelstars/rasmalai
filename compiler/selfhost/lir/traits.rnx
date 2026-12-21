@@ -1,0 +1,1040 @@
+//! Trait interfaces and AST expansion, ported from
+//! `lower/traits.rs`: `trait_iface_desc`, `expand_traits`,
+//! `expand_inheritance`, `inherit_order`, `propagate_init_throws`,
+//! `plan_super`. Expansion mutates the caller's AST module in place
+//! (Rust clones it; the lowered result is the same). The
+//! `block_uses_super` predicate is ported from `lower/closure.rs`
+//! as a deep search; the Rust predicate skips else-branches and
+//! switch-case bodies, a difference that can only matter for an
+//! `init` whose only `super` mention sits in one of those spots
+//! (see README deviations).
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module as AstModule,
+    Visibility,
+    Decl,
+    ClassMember,
+    FnDecl,
+    Block,
+    FnBody,
+    IfCond,
+    RecordEntry,
+    MapEntry,
+    InterpPart,
+    Stmt,
+    Else,
+    SwitchExprBody,
+    Expr,
+    Type
+} from "../lexer/lib";
+import {
+    Module as LirModule,
+    LirType,
+    Function,
+    MethodRef,
+    InterfaceDesc,
+    IfaceMethod,
+    shortName
+} from "./instr";
+import { LowerState } from "./state";
+import {
+    resolveTy,
+    blockStmtsCanThrow,
+    derr
+} from "./types";
+import { Map } from "@std/collections";
+
+fn traitIfaceDesc(state: LowerState, name: String, members: Array<Spanned<ClassMember>>, span: Span): Bool {
+    if state.out.interfaceIndex.has(name) {
+        state.diags.push(derr(Code.E108, "duplicate interface `" + name + "`", span));
+        return false;
+    }
+    let desc = new InterfaceDesc(name, [], [], new Map<String, Int>());
+    let i = 0;
+    while i < members.length() {
+        let mem = members[i];
+        let node = mem.node;
+        switch node {
+            case.Method(f):
+            if !f.isStatic {
+                let params: Array<LirType> = [];
+                let j = 0;
+                while j < f.params.length() {
+                    let p = f.params[j];
+                    if p.ty != null {
+                        params.push(normTraitTy(state, p.ty as Type));
+                    } else {
+                        params.push(LirType.Any);
+                    }
+                    j = j + 1;
+                }
+                let ret = LirType.Any;
+                if f.ret != null {
+                    ret = normTraitTy(state, f.ret as Type);
+                }
+                desc.methodIndex.set(f.name, desc.methods.length());
+                desc.methods.push(new IfaceMethod(f.name, params, ret, f.isThrows));
+            }
+            pass;
+            case.Field(_): pass;
+            case.Init(_, _): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+    state.out.interfaceIndex.set(name, state.out.interfaces.length());
+    state.out.interfaces.push(desc);
+    return true;
+}
+
+fn normTraitTy(state: LowerState, t: Type): LirType {
+    let r = resolveTy(state.out, t);
+    switch r {
+        case.Obj(n):
+        let short = shortName(n);
+        let known = state.out.classIndex.has(n) || state.out.enumIndex.has(n) || state.out.interfaceIndex.has(n);
+        if !known {
+            let i = 0;
+            while i < state.out.classes.length() {
+                if shortName(state.out.classes[i].name) == short {
+                    known = true;
+                }
+                i = i + 1;
+            }
+            let j = 0;
+            while j < state.out.enums.length() {
+                if shortName(state.out.enums[j].name) == short {
+                    known = true;
+                }
+                j = j + 1;
+            }
+        }
+        if known {
+            return r;
+        }
+        return LirType.Any;
+        case.I64: return r;
+        case.U64: return r;
+        case.I8: return r;
+        case.F64(_): return r;
+        case.F32(_): return r;
+        case.Bool: return r;
+        case.Str: return r;
+        case.Null: return r;
+        case.Any: return r;
+        case.Enum(_): return r;
+        case.Pointer(_): return r;
+        case.Pool: return r;
+        case.Vec4f: return r;
+        case.Vec4i: return r;
+        case.Array(_): return r;
+        case.Tuple(_): return r;
+        case.Closure: return r;
+        case.GenRef(_): return r;
+        case.Range: return r;
+        case.Error: return r;
+        case.Void: return r;
+    }
+    return LirType.Any;
+}
+
+fn hasMemberField(members: Array<Spanned<ClassMember>>, fname: String): Bool {
+    let i = 0;
+    while i < members.length() {
+        let node = members[i].node;
+        switch node {
+            case.Field(f):
+            if f.name == fname {
+                return true;
+            }
+            pass;
+            case.Method(_): pass;
+            case.Init(_, _): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasMemberMethod(members: Array<Spanned<ClassMember>>, mname: String): Bool {
+    let i = 0;
+    while i < members.length() {
+        let node = members[i].node;
+        switch node {
+            case.Method(f):
+            if f.name == mname {
+                return true;
+            }
+            pass;
+            case.Field(_): pass;
+            case.Init(_, _): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasMemberInit(members: Array<Spanned<ClassMember>>): Bool {
+    let i = 0;
+    while i < members.length() {
+        let node = members[i].node;
+        switch node {
+            case.Init(_, _): return true;
+            case.Field(_): pass;
+            case.Method(_): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasMemberDeinit(members: Array<Spanned<ClassMember>>): Bool {
+    let i = 0;
+    while i < members.length() {
+        let node = members[i].node;
+        switch node {
+            case.Deinit(_): return true;
+            case.Field(_): pass;
+            case.Method(_): pass;
+            case.Init(_, _): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+    return false;
+}
+
+fn expandTraits(state: LowerState, m: AstModule): Void {
+    let traitNames = new Map<String, String>();
+    let traitMembers = new Map<String, Array<Spanned<ClassMember>>>();
+    let di = 0;
+    while di < m.decls.length() {
+        let decl = m.decls[di];
+        let node = decl.node;
+        switch node {
+            case.Trait(_, name, members, _):
+            let short = shortName(name);
+            if traitNames.has(short) {
+                let prev = traitNames.get(short) as String;
+                if prev != name {
+                    state.diags.push(derr(Code.E108, "ambiguous trait `" + short + "`", decl.span));
+                    di = di + 1;
+                    continue;
+                }
+            }
+            if !traitNames.has(short) {
+                traitNames.set(short, name);
+                traitMembers.set(short, members);
+            }
+            pass;
+            case.Class(_, _, _, _, _, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    if traitNames.len() == 0 {
+        return;
+    }
+    let ifaceNames = new Map<String, Bool>();
+    let dj = 0;
+    while dj < m.decls.length() {
+        let decl2 = m.decls[dj];
+        let node2 = decl2.node;
+        switch node2 {
+            case.Interface(_, name, _, _, _):
+            ifaceNames.set(shortName(name), true);
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Class(_, _, _, _, _, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        dj = dj + 1;
+    }
+    let dk = 0;
+    while dk < m.decls.length() {
+        let decl3 = m.decls[dk];
+        let node3 = decl3.node;
+        switch node3 {
+            case.Class(_, cname, _, _, withList, members, _, _):
+            let wi = 0;
+            while wi < withList.length() {
+                let t = withList[wi];
+                let tshort = "";
+                if t.path.length() > 0 {
+                    tshort = shortName(t.path[t.path.length() - 1]);
+                }
+                if ifaceNames.has(tshort) {
+                    wi = wi + 1;
+                    continue;
+                }
+                if !traitMembers.has(tshort) {
+                    wi = wi + 1;
+                    continue;
+                }
+                let tmembers = traitMembers.get(tshort) as Array<Spanned<ClassMember>>;
+                let ti = 0;
+                while ti < tmembers.length() {
+                    let tm = tmembers[ti];
+                    let tnode = tm.node;
+                    switch tnode {
+                        case.Field(f):
+                        if hasMemberField(members, f.name) {
+                            state.diags.push(derr(Code.E108, "`" + cname + "` redefines trait field `" + f.name + "`", decl3.span));
+                        } else {
+                            members.push(tm);
+                        }
+                        pass;
+                        case.Method(f2):
+                        if !hasMemberMethod(members, f2.name) {
+                            members.push(tm);
+                        }
+                        pass;
+                        case.Init(_, _):
+                        if !hasMemberInit(members) {
+                            members.push(tm);
+                        }
+                        pass;
+                        case.Deinit(_):
+                        if !hasMemberDeinit(members) {
+                            members.push(tm);
+                        }
+                        pass;
+                        case.OnReload(_, _):
+                        members.push(tm);
+                        pass;
+                    }
+                    pass;
+                    ti = ti + 1;
+                }
+                wi = wi + 1;
+            }
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        dk = dk + 1;
+    }
+}
+
+fn inheritOrder(name: String, extendsOf: Map<String, String>, order: Array<String>, done: Map<String, Bool>, active: Map<String, Bool>): Void {
+    if done.has(name) {
+        return;
+    }
+    if active.has(name) {
+        return;
+    }
+    active.set(name, true);
+    if extendsOf.has(name) {
+        let base = extendsOf.get(name) as String;
+        inheritOrder(base, extendsOf, order, done, active);
+    }
+    active.delete(name);
+    done.set(name, true);
+    order.push(name);
+}
+
+fn expandInheritance(state: LowerState, m: AstModule): Void {
+    let extendsOf = new Map<String, String>();
+    let owner = new Map<String, String>();
+    let ambiguous = new Map<String, Bool>();
+    let di = 0;
+    while di < m.decls.length() {
+        let decl = m.decls[di];
+        let node = decl.node;
+        switch node {
+            case.Class(_, name, _, extendsTy, _, _, _, _):
+            let short = shortName(name);
+            if owner.has(short) {
+                let prev = owner.get(short) as String;
+                if prev != name {
+                    ambiguous.set(short, true);
+                }
+            } else {
+                owner.set(short, name);
+            }
+            if extendsTy != null {
+                let t = extendsTy as Type;
+                let base = "";
+                if t.path.length() > 0 {
+                    base = shortName(t.path[t.path.length() - 1]);
+                }
+                extendsOf.set(short, base);
+            }
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    if extendsOf.len() == 0 {
+        return;
+    }
+    let order: Array<String> = [];
+    let done = new Map<String, Bool>();
+    let active = new Map<String, Bool>();
+    let names = owner.sortedKeys();
+    let ni = 0;
+    while ni < names.length() {
+        inheritOrder(names[ni], extendsOf, order, done, active);
+        ni = ni + 1;
+    }
+    let oi = 0;
+    while oi < order.length() {
+        let name = order[oi];
+        if !ambiguous.has(name) && extendsOf.has(name) {
+            let base = extendsOf.get(name) as String;
+            if !ambiguous.has(base) && name != base {
+                appendInheritedMethods(m, name, base);
+            }
+        }
+        oi = oi + 1;
+    }
+}
+
+fn appendInheritedMethods(m: AstModule, shortName_: String, baseShort: String): Void {
+    let baseMembers: Array<Spanned<ClassMember>> = [];
+    let targetMembers: Array<Spanned<ClassMember>> = [];
+    let haveTarget = false;
+    let di = 0;
+    while di < m.decls.length() {
+        let node = m.decls[di].node;
+        switch node {
+            case.Class(_, name, _, _, _, members, _, _):
+            if shortName(name) == baseShort {
+                baseMembers = members;
+            }
+            if shortName(name) == shortName_ {
+                targetMembers = members;
+                haveTarget = true;
+            }
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    if !haveTarget {
+        return;
+    }
+    let i = 0;
+    while i < baseMembers.length() {
+        let pm = baseMembers[i];
+        let node2 = pm.node;
+        switch node2 {
+            case.Method(f):
+            if !isPrivateVis2(f.access) && !hasMemberMethod(targetMembers, f.name) {
+                targetMembers.push(pm);
+            }
+            pass;
+            case.Field(_): pass;
+            case.Init(_, _): pass;
+            case.Deinit(_): pass;
+            case.OnReload(_, _): pass;
+        }
+        pass;
+        i = i + 1;
+    }
+}
+
+fn isPrivateVis2(v: Visibility): Bool {
+    switch v {
+        case.Private: return true;
+        case.Export: return false;
+        case.Internal: return false;
+    }
+    return false;
+}
+
+fn withThrows(f: Function): Function {
+    return new Function(f.name, f.params, f.sigParams, f.ret, true, f.isUnsafe, f.methodSelf, f.isPub, f.isClosure, f.targetFeatures, f.naked, f.section, f.align, f.asmExport, f.locals, f.blocks);
+}
+
+fn parentInitArity(state: LowerState, m: AstModule, pshort: String, pid: Int): Int {
+    let found = -1;
+    let di = 0;
+    while di < m.decls.length() {
+        let node = m.decls[di].node;
+        switch node {
+            case.Class(_, n, _, _, _, members, _, _):
+            if shortName(n) == pshort {
+                let i = 0;
+                while i < members.length() {
+                    let mn = members[i].node;
+                    switch mn {
+                        case.Init(params, _):
+                        found = params.length();
+                        pass;
+                        case.Field(_): pass;
+                        case.Method(_): pass;
+                        case.Deinit(_): pass;
+                        case.OnReload(_, _): pass;
+                    }
+                    pass;
+                    i = i + 1;
+                }
+            }
+            pass;
+            case.Trait(_, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Fn(_): pass;
+            case.Const(_, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+            case.Stmt(_): pass;
+        }
+        pass;
+        di = di + 1;
+    }
+    if found >= 0 {
+        return found;
+    }
+    let n = state.out.functions[pid].sigParams.length() - 1;
+    if n < 0 {
+        return 0;
+    }
+    return n;
+}
+
+fn propagateInitThrows(state: LowerState, m: AstModule): Void {
+    let changed = true;
+    while changed {
+        changed = false;
+        let di = 0;
+        while di < m.decls.length() {
+            let decl = m.decls[di];
+            let node = decl.node;
+            switch node {
+                case.Class(_, name, _, _, _, members, _, _):
+                let ci = mapGetInt2(state.out.classIndex, name);
+                if ci >= 0 && state.parentOfIdx(ci) >= 0 {
+                    let pi = state.parentOfIdx(ci);
+                    let pname = state.out.classes[pi].name;
+                    let pid = mapGetInt2(state.out.fnIndex, pname + ".init");
+                    if pid >= 0 && state.out.functions[pid].throwsFlag {
+                        let mi = 0;
+                        while mi < members.length() {
+                            let mem = members[mi];
+                            let mn = mem.node;
+                            switch mn {
+                                case.Init(_, body):
+                                let q = name + ".init";
+                                let id = mapGetInt2(state.out.fnIndex, q);
+                                if id >= 0 && !state.out.functions[id].throwsFlag {
+                                    let explicit = blockUsesSuper(body);
+                                    let n = parentInitArity(state, m, shortName(pname), pid);
+                                    if explicit || n == 0 {
+                                        state.out.functions[id] = withThrows(state.out.functions[id]);
+                                        changed = true;
+                                    }
+                                }
+                                pass;
+                                case.Field(_): pass;
+                                case.Method(_): pass;
+                                case.Deinit(_): pass;
+                                case.OnReload(_, _): pass;
+                            }
+                            pass;
+                            mi = mi + 1;
+                        }
+                    }
+                }
+                pass;
+                case.Trait(_, _, _, _): pass;
+                case.Struct(_, _, _, _, _, _): pass;
+                case.Interface(_, _, _, _, _): pass;
+                case.Extension(_, _, _, _): pass;
+                case.Enum(_, _, _, _, _, _): pass;
+                case.Record(_, _, _, _, _, _): pass;
+                case.Fn(_): pass;
+                case.Const(_, _, _, _, _): pass;
+                case.Import(_): pass;
+                case.ExportFrom(_): pass;
+                case.ExportList(_): pass;
+                case.ExportDefault(_): pass;
+                case.Stmt(_): pass;
+            }
+            pass;
+            di = di + 1;
+        }
+    }
+}
+
+fn mapGetInt2(m: Map<String, Int>, key: String): Int {
+    if !m.has(key) {
+        return -1;
+    }
+    let v = m.get(key);
+    if v == null {
+        return -1;
+    }
+    return v as Int;
+}
+
+fn planSuper(state: LowerState, m: AstModule, name: String, body: Block, span: Span, id: Int, implicitSuper: Map<Int, Int>): Void {
+    let ci = mapGetInt2(state.out.classIndex, name);
+    if ci < 0 {
+        return;
+    }
+    if state.parentOfIdx(ci) < 0 {
+        return;
+    }
+    if blockUsesSuper(body) {
+        return;
+    }
+    let pi = state.parentOfIdx(ci);
+    let pname = state.out.classes[pi].name;
+    let pid = mapGetInt2(state.out.fnIndex, pname + ".init");
+    if pid < 0 {
+        return;
+    }
+    let n = parentInitArity(state, m, shortName(pname), pid);
+    if n == 0 {
+        implicitSuper.set(id, pid);
+    } else {
+        state.diags.push(derr(Code.E108, "`" + name + ".init` must call `super(...)`: base `" + pname + ".init` requires arguments", span));
+    }
+}
+
+fn blockUsesSuper(b: Block): Bool {
+    let i = 0;
+    while i < b.stmts.length() {
+        let node = b.stmts[i].node;
+        if stmtUsesSuper(node) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ifCondUsesSuper(cond: IfCond): Bool {
+    switch cond {
+        case.Expr(e):
+        let n = e.node;
+        return exprUsesSuper(n);
+        case.Let(_, e):
+        let n2 = e.node;
+        return exprUsesSuper(n2);
+    }
+}
+
+fn elseUsesSuper(ow: Else): Bool {
+    switch ow {
+        case.Block(b):
+        return blockUsesSuper(b);
+        case.If(st):
+        let n = st.node;
+        return stmtUsesSuper(n);
+    }
+}
+
+fn interpPartUsesSuper(part: InterpPart): Bool {
+    switch part {
+        case.Text(_): return false;
+        case.Expr(x):
+        let n = x.node;
+        return exprUsesSuper(n);
+    }
+}
+
+fn switchBodyUsesSuper(bd: SwitchExprBody): Bool {
+    switch bd {
+        case.Expr(x):
+        let n = x.node;
+        return exprUsesSuper(n);
+        case.Block(b):
+        return blockUsesSuper(b);
+    }
+}
+
+fn recordEntryUsesSuper(e: RecordEntry): Bool {
+    switch e {
+        case.Field(_, v):
+        let n = v.node;
+        return exprUsesSuper(n);
+        case.Spread(v):
+        let n2 = v.node;
+        return exprUsesSuper(n2);
+    }
+}
+
+fn mapEntryUsesSuper(e: MapEntry): Bool {
+    switch e {
+        case.Field(_, v):
+        let n = v.node;
+        return exprUsesSuper(n);
+        case.Spread(v):
+        let n2 = v.node;
+        return exprUsesSuper(n2);
+    }
+}
+
+fn fnBodyUsesSuper(body: FnBody): Bool {
+    switch body {
+        case.Block(b):
+        return blockUsesSuper(b);
+        case.Expr(x):
+        let n = x.node;
+        return exprUsesSuper(n);
+    }
+}
+
+fn stmtUsesSuper(s: Stmt): Bool {
+    switch s {
+        case.Pass: return false;
+        case.Empty: return false;
+        case.Break: return false;
+        case.Continue: return false;
+        case.Fallthrough: return false;
+        case.Slot(_, _): return false;
+        case.Spread(_): return false;
+        case.Var(_, _, _, _, value):
+        let vn = value.node;
+        return exprUsesSuper(vn);
+        case.DestructureTuple(_, _, value):
+        let vn2 = value.node;
+        return exprUsesSuper(vn2);
+        case.DestructureRecord(_, _, value):
+        let vn3 = value.node;
+        return exprUsesSuper(vn3);
+        case.DestructureArray(_, _, value):
+        let vn4 = value.node;
+        return exprUsesSuper(vn4);
+        case.Assign(target, _, value):
+        let tn = target.node;
+        let vn5 = value.node;
+        return exprUsesSuper(tn) || exprUsesSuper(vn5);
+        case.Expr(e):
+        let en = e.node;
+        return exprUsesSuper(en);
+        case.Assert(e):
+        let en2 = e.node;
+        return exprUsesSuper(en2);
+        case.Return(v):
+        if v == null {
+            return false;
+        }
+        let rn = (v as Spanned<Expr>).node;
+        return exprUsesSuper(rn);
+        case.Throw(v2):
+        if v2 == null {
+            return false;
+        }
+        let tn2 = (v2 as Spanned<Expr>).node;
+        return exprUsesSuper(tn2);
+        case.If(cond, thenBlock, otherwise):
+        if ifCondUsesSuper(cond) {
+            return true;
+        }
+        if blockUsesSuper(thenBlock) {
+            return true;
+        }
+        if otherwise == null {
+            return false;
+        }
+        let ow = otherwise as Else;
+        return elseUsesSuper(ow);
+        case.While(cond, body):
+        let wn = cond.node;
+        return exprUsesSuper(wn) || blockUsesSuper(body);
+        case.DoWhile(body, cond):
+        let dn = cond.node;
+        return blockUsesSuper(body) || exprUsesSuper(dn);
+        case.For(_, iter, body):
+        let fn2 = iter.node;
+        return exprUsesSuper(fn2) || blockUsesSuper(body);
+        case.Switch(scrut, _, _):
+        let sn = scrut.node;
+        return exprUsesSuper(sn);
+        case.ArenaBlock(arena, body):
+        let an = arena.node;
+        return exprUsesSuper(an) || blockUsesSuper(body);
+        case.Defer(b): return blockUsesSuper(b);
+        case.UnsafeBlock(b): return blockUsesSuper(b);
+        case.Guard(_, _, b): return blockUsesSuper(b);
+        case.Try(b, _, _): return blockUsesSuper(b);
+    }
+    return false;
+}
+
+fn exprUsesSuper(e: Expr): Bool {
+    switch e {
+        case.Super: return true;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+        case.ImplicitMember(_): return false;
+        case.Binary(_, lhs, rhs):
+        let ln = lhs.node;
+        let rn = rhs.node;
+        return exprUsesSuper(ln) || exprUsesSuper(rn);
+        case.Unary(_, rhs):
+        let un = rhs.node;
+        return exprUsesSuper(un);
+        case.Postfix(_, inner):
+        let pn = inner.node;
+        return exprUsesSuper(pn);
+        case.Await(inner):
+        let an = inner.node;
+        return exprUsesSuper(an);
+        case.Propagate(inner):
+        let pn2 = inner.node;
+        return exprUsesSuper(pn2);
+        case.Coalesce(lhs, rhs):
+        let ln2 = lhs.node;
+        let rn2 = rhs.node;
+        return exprUsesSuper(ln2) || exprUsesSuper(rn2);
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            let n = items[i].node;
+            if exprUsesSuper(n) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.TupleGet(base, _):
+        let bn = base.node;
+        return exprUsesSuper(bn);
+        case.Ternary(cond, thenE, elseE):
+        let cn = cond.node;
+        let tn = thenE.node;
+        let en = elseE.node;
+        return exprUsesSuper(cn) || exprUsesSuper(tn) || exprUsesSuper(en);
+        case.Range(lo, hi, _):
+        let ln3 = lo.node;
+        let hn = hi.node;
+        return exprUsesSuper(ln3) || exprUsesSuper(hn);
+        case.Call(callee, _, args, _):
+        let cn2 = callee.node;
+        if exprUsesSuper(cn2) {
+            return true;
+        }
+        let j = 0;
+        while j < args.length() {
+            let av = args[j].value.node;
+            if exprUsesSuper(av) {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+        case.New(_, _, args):
+        let j2 = 0;
+        while j2 < args.length() {
+            let av2 = args[j2].value.node;
+            if exprUsesSuper(av2) {
+                return true;
+            }
+            j2 = j2 + 1;
+        }
+        return false;
+        case.Index(base, idx):
+        let bn2 = base.node;
+        let in2 = idx.node;
+        return exprUsesSuper(bn2) || exprUsesSuper(in2);
+        case.Member(base, _):
+        let bn3 = base.node;
+        return exprUsesSuper(bn3);
+        case.Cast(inner, _):
+        let cn3 = inner.node;
+        return exprUsesSuper(cn3);
+        case.Is(base, _):
+        let bn4 = base.node;
+        return exprUsesSuper(bn4);
+        case.OptChain(base, _):
+        let bn5 = base.node;
+        return exprUsesSuper(bn5);
+        case.OptCall(base, _, args):
+        let bn6 = base.node;
+        if exprUsesSuper(bn6) {
+            return true;
+        }
+        let j3 = 0;
+        while j3 < args.length() {
+            let av3 = args[j3].value.node;
+            if exprUsesSuper(av3) {
+                return true;
+            }
+            j3 = j3 + 1;
+        }
+        return false;
+        case.Interp(parts):
+        let i2 = 0;
+        while i2 < parts.length() {
+            let part = parts[i2];
+            if interpPartUsesSuper(part) {
+                return true;
+            }
+            pass;
+            i2 = i2 + 1;
+        }
+        return false;
+        case.Array(items):
+        let i3 = 0;
+        while i3 < items.length() {
+            let en2 = items[i3].expr.node;
+            if exprUsesSuper(en2) {
+                return true;
+            }
+            i3 = i3 + 1;
+        }
+        return false;
+        case.Record(entries):
+        let i4 = 0;
+        while i4 < entries.length() {
+            let sp = entries[i4];
+            if recordEntryUsesSuper(sp) {
+                return true;
+            }
+            pass;
+            i4 = i4 + 1;
+        }
+        return false;
+        case.MapLiteral(entries):
+        let i5 = 0;
+        while i5 < entries.length() {
+            let sp2 = entries[i5];
+            if mapEntryUsesSuper(sp2) {
+                return true;
+            }
+            pass;
+            i5 = i5 + 1;
+        }
+        return false;
+        case.Macro(_, args, _):
+        let i6 = 0;
+        while i6 < args.length() {
+            let an2 = args[i6].node;
+            if exprUsesSuper(an2) {
+                return true;
+            }
+            i6 = i6 + 1;
+        }
+        return false;
+        case.Closure(_, _, _, _, _, body):
+        return fnBodyUsesSuper(body);
+        case.UnsafeBlock(b):
+        return blockUsesSuper(b);
+        case.Switch(scrut, cases, defaultBody):
+        let sn = scrut.node;
+        if exprUsesSuper(sn) {
+            return true;
+        }
+        let i7 = 0;
+        while i7 < cases.length() {
+            let g2 = cases[i7].guardExpr;
+            if g2 != null {
+                let gn2 = (g2 as Spanned<Expr>).node;
+                if exprUsesSuper(gn2) {
+                    return true;
+                }
+            }
+            let bd = cases[i7].body;
+            if switchBodyUsesSuper(bd) {
+                return true;
+            }
+            pass;
+            i7 = i7 + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as SwitchExprBody;
+            if switchBodyUsesSuper(db) {
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    return false;
+}

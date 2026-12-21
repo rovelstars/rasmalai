@@ -173,6 +173,132 @@ test is a no-op. Fixtures cover every `Instr` variant, every
 parse round trips, the `resolve_is` decision table, and one verify
 diagnostic case per `verify.rs` check (same codes, messages and order).
 
+## Survey of `lower/` (phase 8b, recorded before coding)
+
+Rust tree at HEAD `97b4719`: `lower/mod.rs` 3971 lines, `stmt.rs` 3667,
+`expr.rs` 3454, `calls/mod.rs` 2742, `calls/intrinsics.rs` 3751,
+`views.rs` 1371, `closure.rs` 794, `signatures.rs` 543, `builder.rs` 533,
+`classes.rs` 459, `traits.rs` 434, `closures.rs` 308, `parallel.rs` 281
+(22,308 lines total). The task list omits `calls/` and `parallel.rs`;
+`calls/` is not separable from `expr.rs` (`lower_expr_call` delegates
+there), so call lowering is deferred whole in 8b (see below).
+
+Entry points (`mod.rs`): `lower` = `expand_traits` +
+`expand_inheritance` (both mutate a cloned AST, in `traits.rs`) then
+`lower_expanded_impl`: `classes` (enums first, then classes/structs/
+records/interfaces, then trait interfaces), `link_parents`,
+`signatures`, `collect_foreign`, `collect_consts`, `collect_namespaces`,
+`link_members`, `build_variant_index`, `bodies`, statics finish,
+`synthesize_dtors`, `resolve_arena_dtors`. `lower_expanded` skips the
+trait/inheritance expansion. Incremental variants reuse previous
+function bodies; deferred in 8b (no reuse source in the selfhost port).
+
+Input contract. Lowering consumes exactly one input: the frontend AST
+`Module` (post macro expansion and desugar). It does not consume
+semantic-checker output. Every extra fact is rebuilt inside
+`Lower::new`/`signatures`/`classes` from the AST itself:
+
+- `defaults`: per-class `(field name, value expr)` from field
+  initializers, merged along the ancestor chain in `link_one_parent`.
+- `param_info` / `param_tys`: per qualified function name, from
+  `record_params` in `classes.rs` (also validates that no mandatory
+  parameter follows a defaulted one).
+- `ret_tys`: qualified name to declared return `Type` (default `Any`).
+- `generic_fns`: `GenericSig { tparams, params, ret }` for functions
+  and methods with type parameters.
+- `extensions` / `ext_self`: `(target short name, method)` to function
+  id, and extension-self target types, from `register_extension`.
+- `mod_consts`: name to `(Lit, LirType, Simple)` from top-level
+  `const` declarations (`collect_consts`/`const_lit`, which can read
+  earlier consts by name).
+- `runtime_alias`: runtime-import local name to manifest name.
+- `field_opt` / `field_targs` / `nub_fields`: `Result<T, E>` field
+  payload types, field type arguments, and nullable Int/Bool/Float
+  fields, from `class_desc`.
+- `variant_all`: variant name to `(enum id, variant id)` pairs.
+- `macro_fns`: names of `#[Macro]` functions (from the AST decls).
+- Shape maps are not inputs: `Builder` builds `tuples`, `records`,
+  `ranges`, `precise`, `precise_err`, `payload_chain`, `local_targs`
+  during the walk (consumed by `emit_copy`, return lowering, and the
+  views helpers).
+- Monomorph substitutions are not an input either: desugar's
+  monomorph pass rewrites the AST before lowering; lowering only
+  resolves type arguments it finds on calls/`new` itself.
+
+What the selfhost ports already produce (verified against their
+`lib.rnx` exports and READMEs):
+
+- `lexer` (`lib.rnx`): the full AST data model. Type names used below
+  are the lexer package's: `Module`, `Decl`, `Expr`, `Stmt`, `Type`,
+  `FnDecl`, `Param` (its default field is `defaultValue`, not
+  `default`), `Spanned<T>` (fields `node`, `span`), `ClassMember`,
+  `FieldDecl`, `FnBody`, `Block`, `IfCond`, `Else`, `SwitchCase`
+  (AST), `Pattern`, `BinOp`/`UnOp`/`PostfixOp`/`AssignOp` value enums,
+  `Visibility`. `Decl.Class` payload order is
+  `(access, name, typeParams, extends, with, members, attrs, docs)`,
+  matching Rust field order.
+- `parser`: `parseModule(src): Result<Module, Diagnostic>` and
+  `parseModuleAll`. Single-file only; no module graph.
+- `desugar`: `desugarModule`, `expandSyntax`, `expandComptime`,
+  `stripTarget`, plus `runPipeline`/`expandAll`. Caveats from its
+  README: no comptime runner (`runner = None` paths only), host
+  `TargetFacts` hard-coded, `rnx build` hits S501 on large entries
+  (JIT/test evidence only).
+- `semantic`: `check` etc. exist but lowering does not consume them;
+  the checker is not run by the 8b lowering entry point. (The Rust
+  compiler runs semantic before lowering as a separate gate; that
+  ordering is a driver concern, not a lowering input.)
+
+Pipeline shape mirrored from `test_support.rs`
+(`resolve_for_lowering`): `ModuleGraph::from_source` (resolves the
+checkout prelude and imports), `expand_syntax`, `expand_comptime`
+(no runner), `desugar`. The selfhost equivalent used by the 8b
+evidence harness is `parseModule` + `desugarModule` on a single
+source string. Delta, recorded honestly: no import graph, so
+fixtures must be self-contained (no `@std/*` code, no prelude
+extension methods, no macro bodies that live in stdlib); macro
+expansion is skipped, so fixtures avoid macro calls. The oracle
+below uses the real Rust `resolve_for_lowering` pipeline on the same
+fixture sources, which coincides on self-contained inputs.
+
+Land order outcome (adjusted after survey): `calls/` (6.5k lines)
+makes a complete walker port disproportionate for one slice, and
+land-order step 3 as written ("the AST walkers - the bulk") cannot be
+byte-verified whole here. Per the brief's hard rule, 8b lands:
+
+1. Type/shape plumbing in full: `types.rnx` (`map_ty`, `resolve_ty`,
+   `erase_tparams`, `meth_ty`, `shell`, attribute readers, `Simple`,
+   `nub_ty`, `option_arg`/`result_err_arg` shapes),
+   `signatures.rnx` (`iface_desc`, `signatures`, extensions,
+   conformance), `classes.rnx` (descs, parents, members,
+   `record_params`), `traits.rnx` (trait interfaces, trait and
+   inheritance expansion, init-throws propagation, super planning),
+   plus `collect_foreign`/`collect_consts`/`collect_namespaces`/
+   `build_variant_index` in `lower.rnx`.
+2. Builder core in full: `builder.rnx` (scope stack, `emit`/`local`/
+   `def`/`lookup`, `emit_copy`/`emit_cast` including the any-boxing
+   crossings from `views.rs` that those two call, `finish` with
+   reachability and `term_targets`, diagnostics helpers), and the
+   `Lower` state + entry functions in `lower.rnx`.
+3. Walkers (`walker.rnx`): a gated subset ported faithfully and
+   byte-verified - function/init bodies, `bind_params` for
+   single-slot parameters, literals, identifiers (locals, module
+   consts, nullary variants), `this`/`super`, binary arithmetic/
+   comparison/bitwise/logic (including string `+`/compare and
+   enum-tag compare), unary neg/not/bitnot, ternary, interpolation,
+   var declarations (non-static), assignment to identifiers, expr
+   statements, assert, if (expr condition), while, do-while,
+   return, break, continue, pass/empty. Everything else (calls,
+   `new`, member/index access, arrays, records, maps, closures,
+   switch, for, try/defer/guard/throw, destructure, static lets,
+   tuple/range parameters and values, `is`/cast narrowing, async,
+   generic-specialization constructs, field assignment) fails loud
+   with an explicit deferred diagnostic instead of an approximate
+   emission. Dtor synthesis is ported for class/enum/array dtors
+   under a gate: modules needing the GenRef-invalidation reachability
+   scan (any `GenRef` type, foreign functions under an entry point,
+   naked functions, inline asm) fail loud before synthesis.
+
 Perf baseline: verify plus dump over the largest fixture (200 generated
 functions, 5 blocks of 20 arithmetic instructions each; 1,299,094-byte
 dump), 10 iterations on both sides. Rust oracle (release binary, in-process
@@ -181,3 +307,78 @@ timer): 75 ms. rnx (`Clock.mono()` inside the gated perf test, JIT):
 12,990,940), so the rnx port runs about 9.7x slower than the Rust
 oracle on this workload before any pass exists; later pass slices
 should re-measure against this baseline.
+
+## Phase 8b results (AST lowering)
+
+Landed, in land order: `types.rnx` (type mapping, `shell`, attribute
+readers, can-throw predicates), `state.rnx` (`LowerState`,
+`StaticAlloc`, holder/entry classes), `signatures.rnx` (signatures,
+extensions, conformance, class/record/enum/interface descriptors,
+parent and member linking), `traits.rnx` (trait interfaces, trait
+and inheritance expansion, init-throws propagation, super planning),
+`builder.rnx` (Builder core plus the `views.rs` helpers `emit_copy`
+and `emit_cast` call), `walker.rnx` (gated statement/expression
+subset, see the survey section), and `lower.rnx` (entry points,
+foreign/const/namespace collection, bodies scheduling, dtor
+synthesis, arena-dtor rewriting). `calls/`, `closures.rs`,
+`closure.rs` capture analysis, `parallel.rs`, incremental reuse,
+and most of `views.rs` array conversions remain deferred whole;
+unsupported forms fail loud with an E108 diagnostic reading
+"lowering of ... is deferred in the selfhost port (phase 8b)".
+
+Equivalence evidence (under `/tmp/opencode/`): the Rust oracle in
+`/tmp/opencode/lir8b-oracle` (path dependencies on `compiler/lir`
+and `compiler/frontend`) lowers the fixtures in
+`/tmp/opencode/8b-fixtures` through parse, macro expansion,
+desugar, and `lower::lower`, dumping with the 8a dump surface. The
+rnx side runs `tests/lowering_evidence.rnx` (parse, the one
+desugar step the fixtures need replicated in the harness, then
+`lowerModule`) and writes dumps to `RNX_8B_DUMP_DIR`. Byte-identical
+results: `f01_literals`, `f02_vars`, `f03_control`, `f04_binary`,
+`f05_strings`, `f06_classes`, `f07_consts`, `f08_typed`,
+`f09_extend`, `f10_inherit`, `f11_init`, `f12_this`, the generated
+200-function `biggen` fixture, and the error fixtures
+`e01_unknown`, `e02_break`, `e05_mixed_uint_int` (single-line
+`ERR ...` diagnostics, including spans). Expected divergences, by
+design: `e03_deferred_call` and `e04_deferred_member` lower cleanly
+in Rust and fail loud on the rnx side. An oracle A/B run with the
+desugar stage disabled (`RNX8B_NO_DESUGAR=1`) confirms desugar is
+the identity on every fixture except `f07_consts`, where it
+synthesizes the `Main` entry returning 0 for a const-bearing
+module; the evidence harness replicates exactly that step
+(`synthesizeConstMain`) because importing the desugar package into
+this package's test graph trips a stage-0 checker bug in
+`desugar/async_expand.rnx` (one E304, `FnDecl` bound as `Int`).
+
+Perf (lower plus dump, 10 iterations, 200 generated functions,
+identical 1,666,910-byte dumps on both sides): Rust oracle 22-24 ms,
+rnx (JIT) 343-356 ms, about 15x slower. Method: oracle `perfgen`
+mode and the gated `perfEvidence` test, each timing
+lowering plus dump in-process with the front half outside the
+timer.
+
+Representation deviations specific to 8b: nullable `parent`,
+`deinitFn`, and `dtor` descriptor fields are mirrored by sentinel
+`Int` fields (`parentSentinel`, `deinitSentinel`, `dtorSentinel`,
+default -1) because values written into nullable fields after
+construction read back garbage in the JIT (the known `Int?`
+corruption; constructor-initialized values read fine, which is why
+the dump falls back to the field when the sentinel is -1, keeping
+8a dumps unchanged). Parent lookups during lowering go through a
+`LowerState.parentOf` map with -1 sentinels instead of casting the
+nullable field. Several functions were reshaped to avoid stage-0
+JIT subset limits in this import graph (tag dispatch instead of
+enum switches returning copied payloads, param-typed helper
+functions instead of switches over payloads extracted from array
+elements, and inlined list building instead of `Array<LirType>`
+parameters); these changes are mechanical and do not alter output.
+`block_uses_super` is a deep search where Rust skips else branches
+and switch-case bodies, which can only matter for an `init` whose
+sole `super` mention sits in one of those spots. The
+GenRef-invalidation reachability scan is gated: modules with
+`GenRef` types, foreign functions under an entry point, or inline
+asm fail loud before dtor synthesis instead of approximating the
+mark set. Static variables, tuple/range parameters and values,
+closures, calls, member/index access, arrays, records, maps,
+switch, for, try/defer/guard/throw, destructuring, casts, and
+`is` narrowing are deferred whole as listed above.

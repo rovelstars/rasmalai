@@ -426,15 +426,21 @@ fn classDump(index: Int, c: ClassDesc): String {
         mi = mi + 1;
     }
     let deinitText = "-1";
-    if c.deinitFn != null {
+    if c.deinitSentinel >= 0 {
+        deinitText = c.deinitSentinel.toString();
+    } else if c.deinitFn != null {
         deinitText = (c.deinitFn as Int).toString();
     }
     let dtorText = "-1";
-    if c.dtor != null {
+    if c.dtorSentinel >= 0 {
+        dtorText = c.dtorSentinel.toString();
+    } else if c.dtor != null {
         dtorText = (c.dtor as Int).toString();
     }
     let parentText = "-1";
-    if c.parent != null {
+    if c.parentSentinel >= 0 {
+        parentText = c.parentSentinel.toString();
+    } else if c.parent != null {
         parentText = (c.parent as Int).toString();
     }
     return "class " + index.toString() + " name=" + c.name + " struct=" + boolText(c.isStruct) + " tparams=" + strList(c.typeParams) + " fields=[" + fields.join(",") + "] field_index=" + intMapText(c.fieldIndex) + " methods=\u{7b}" + methods.join(",") + "\u{7d} deinit=" + deinitText + " dtor=" + dtorText + " ifaces=" + intList(c.ifaces) + " parent=" + parentText;
@@ -469,7 +475,9 @@ fn enumDump(index: Int, e: EnumDesc): String {
         i = i + 1;
     }
     let dtorText2 = "-1";
-    if e.dtor != null {
+    if e.dtorSentinel >= 0 {
+        dtorText2 = e.dtorSentinel.toString();
+    } else if e.dtor != null {
         dtorText2 = (e.dtor as Int).toString();
     }
     return "enum " + index.toString() + " name=" + e.name + " variants=[" + vars.join(",") + "] variant_index=" + intMapText(e.variantIndex) + " dtor=" + dtorText2;

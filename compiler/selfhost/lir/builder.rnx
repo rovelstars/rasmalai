@@ -1,0 +1,1247 @@
+//! The per-function lowering builder, ported from
+//! `lower/builder.rs` plus the `views.rs` helpers `emit_copy` and
+//! `emit_cast` call (`emit_any_crossing`, any box/unbox, the `nub_*`
+//! family, `source_is_bound`, `emit_retain`, `coerce_to_slot`,
+//! `unbox_operand`, `check_array_view`, `emit_iface_release`).
+//! Array-element conversions inside `coerce_to_slot` and the
+//! array-boxing branches of `emit_copy` fail loud with a deferred
+//! diagnostic: the walkers that would produce those shapes (array
+//! literals, typed array parameters) are deferred whole in 8b.
+//!
+//! Rust `Option` returns become sentinel/holder returns: locals are
+//! `-1` for absent, spans travel in `OptSpan`, type lists in
+//! `OptLirList`. `failed` plus `diags` replaces `Result` plumbing,
+//! following the parser port's pattern.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Expr,
+    Type
+} from "../lexer/lib";
+import {
+    Module as LirModule,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    VecKind,
+    FloatKind,
+    Instr,
+    Terminator,
+    Block,
+    Function,
+    CallData,
+    CallTarget,
+    SwitchCase,
+    SwitchPat,
+    CatchBinding,
+    shortName,
+    lirTypeTag,
+    objNameOf,
+    enumIdOf,
+    innerOf,
+    floatKindTextOf,
+    instrSpan,
+    typeKey,
+    TAG_OBJ,
+    TAG_ARRAY,
+    TAG_ANY,
+    TAG_ENUM,
+    TAG_POINTER,
+    TAG_STR,
+    TAG_BOOL,
+    TAG_I64,
+    TAG_U64,
+} from "./instr";
+import {
+    LowerState,
+    ModConst
+} from "./state";
+import {
+    Simple,
+    simpleOf,
+    methTy,
+    typeResolved,
+    nubTy
+} from "./types";
+import { Map } from "@std/collections";
+
+export class OptSpan {
+    let present: Bool;
+    let span: Span;
+
+    init(present: Bool, span: Span) {
+        this.present = present;
+        this.span = span;
+    }
+}
+
+export class OptLirList {
+    let present: Bool;
+    let list: Array<LirType>;
+
+    init(present: Bool, list: Array<LirType>) {
+        this.present = present;
+        this.list = list;
+    }
+}
+
+export class OptLocal {
+    let present: Bool;
+    let local: Int;
+    let simple: Simple;
+
+    init(present: Bool, local: Int, simple: Simple) {
+        this.present = present;
+        this.local = local;
+        this.simple = simple;
+    }
+}
+
+export class ScopeEntry {
+    let local: Int;
+    let simple: Simple;
+    let ty: LirType;
+    let found: Bool;
+
+    init(local: Int, simple: Simple, ty: LirType, found: Bool) {
+        this.local = local;
+        this.simple = simple;
+        this.ty = ty;
+        this.found = found;
+    }
+}
+
+export class LoopCtx {
+    let breakBb: Int;
+    let contBb: Int;
+    let deferDepth: Int;
+    let arenaDepth: Int;
+
+    init(breakBb: Int, contBb: Int, deferDepth: Int, arenaDepth: Int) {
+        this.breakBb = breakBb;
+        this.contBb = contBb;
+        this.deferDepth = deferDepth;
+        this.arenaDepth = arenaDepth;
+    }
+}
+
+fn unknownSpanV(): Span {
+    return Span(0, 0);
+}
+
+fn spanIsUnknown(s: Span): Bool {
+    return s.start == 0 && s.end == 0;
+}
+
+fn removedOptionHint(n: String): String {
+    let s = shortName(n);
+    if s == "Option" {
+        return "`Option` was removed; use a nullable type (`T?`) and `null` for absent values";
+    }
+    if s == "Some" {
+        return "`Option.Some` was removed; use the value directly with a nullable type (`T?`)";
+    }
+    if s == "None" {
+        return "`Option.None` was removed; use `null` instead";
+    }
+    return "";
+}
+
+fn termTargets(t: Terminator): Array<Int> {
+    let out: Array<Int> = [];
+    switch t {
+        case.Ret(_): return out;
+        case.Unreachable(_): return out;
+        case.Br(bb):
+        out.push(bb);
+        return out;
+        case.BrIf(_, _, thenBb, elseBb):
+        out.push(thenBb);
+        out.push(elseBb);
+        return out;
+        case.BrErr(_, _, _, catchBb, nextBb, _):
+        out.push(catchBb);
+        out.push(nextBb);
+        return out;
+        case.Switch(_, _, cases, defaultBb):
+        let i = 0;
+        while i < cases.length() {
+            out.push(cases[i].bb);
+            i = i + 1;
+        }
+        out.push(defaultBb);
+        return out;
+        case.Throw(_, _, catchB):
+        if catchB != null {
+            let cb = catchB as CatchBinding;
+            out.push(cb.bb);
+        }
+        return out;
+        case.Rethrow(_, _, catchBb2, _):
+        out.push(catchBb2);
+        return out;
+    }
+    pass;
+}
+
+fn switchTyName(ty: LirType): String {
+    switch ty {
+        case.I64: return "Int";
+        case.F64(_): return "Float";
+        case.F32(_): return "Float32";
+        case.Bool: return "Bool";
+        case.Str: return "String";
+        case.Null: return "Null";
+        case.Any: return "Any";
+        case.Array(inner): return "Array<" + switchTyName(inner) + ">";
+        case.Obj(n): return n;
+        case.U64: return "UInt";
+        case.I8: return "Byte";
+        case.Enum(_): return typeKey(ty);
+        case.Pointer(_): return typeKey(ty);
+        case.Pool: return typeKey(ty);
+        case.Vec4f: return typeKey(ty);
+        case.Vec4i: return typeKey(ty);
+        case.Tuple(_): return typeKey(ty);
+        case.Closure: return typeKey(ty);
+        case.GenRef(_): return typeKey(ty);
+        case.Range: return typeKey(ty);
+        case.Error: return typeKey(ty);
+        case.Void: return typeKey(ty);
+    }
+    return "";
+}
+
+export class Builder {
+    let state: LowerState;
+    let func: Function;
+    let blocks: Array<Array<Instr>>;
+    let terms: Array<Terminator>;
+    let hasTerm: Array<Bool>;
+    let current: Int;
+    let terminated: Bool;
+    let scopes: Array<Map<String, ScopeEntry>>;
+    let selfLocal: Int;
+    let hasSelfLocal: Bool;
+    let thisAlias: Int;
+    let throwsFn: Bool;
+    let isInit: Bool;
+    let implicitSuper: Int;
+    let loopStack: Array<LoopCtx>;
+    let nub: Map<Int, Bool>;
+    let precise: Map<Int, LirType>;
+    let preciseErr: Map<Int, LirType>;
+    let payloadChain: Map<Int, Array<LirType>>;
+    let localTargs: Map<Int, Array<LirType>>;
+    let moved: Map<Int, Bool>;
+    let freshArrays: Map<Int, Bool>;
+    let emptyArrays: Map<Int, Bool>;
+    let tuples: Map<Int, Array<Int>>;
+    let records: Map<Int, Array<String>>;
+    let ranges: Map<Int, Int>;
+    let enclosing: String;
+    let hasEnclosing: Bool;
+    let fnTparams: Array<String>;
+    let deferCount: Int;
+    let unsafeDepth: Int;
+    let closurePrefix: String;
+    let diags: Array<Diagnostic>;
+    let failed: Bool;
+    let firstFailAt: Int;
+
+    init(state: LowerState, id: Int, prefix: String) {
+        this.state = state;
+        this.func = state.out.functions[id];
+        let hasSelf = this.func.methodSelf;
+        this.enclosing = "";
+        this.hasEnclosing = false;
+        if hasSelf {
+            let name = this.func.name;
+            let dot = -1;
+            let i = 0;
+            while i < name.length() {
+                if name.charCodeAt(i) == 46 {
+                    dot = i;
+                }
+                i = i + 1;
+            }
+            if dot >= 0 {
+                this.enclosing = name.slice(0, dot);
+                this.hasEnclosing = true;
+            }
+        }
+        this.blocks = [[]];
+        let noVals: Array<Int> = [];
+        this.terms = [Terminator.Ret(noVals)];
+        this.hasTerm = [false];
+        this.current = 0;
+        this.terminated = false;
+        this.scopes = [new Map<String, ScopeEntry>()];
+        this.selfLocal = 0;
+        this.hasSelfLocal = hasSelf;
+        this.thisAlias = -1;
+        this.throwsFn = false;
+        this.isInit = false;
+        this.implicitSuper = -1;
+        this.loopStack = [];
+        this.nub = new Map<Int, Bool>();
+        this.precise = new Map<Int, LirType>();
+        this.preciseErr = new Map<Int, LirType>();
+        this.payloadChain = new Map<Int, Array<LirType>>();
+        this.localTargs = new Map<Int, Array<LirType>>();
+        this.moved = new Map<Int, Bool>();
+        this.freshArrays = new Map<Int, Bool>();
+        this.emptyArrays = new Map<Int, Bool>();
+        this.tuples = new Map<Int, Array<Int>>();
+        this.records = new Map<Int, Array<String>>();
+        this.ranges = new Map<Int, Int>();
+        this.fnTparams = [];
+        this.deferCount = 0;
+        this.unsafeDepth = 0;
+        this.closurePrefix = prefix;
+        this.diags = [];
+        this.failed = false;
+        this.firstFailAt = -1;
+    }
+
+    fn err(code: Code, msg: String, span: Span): Diagnostic {
+        let d = new Diagnostic(code, msg);
+        d.withSpan(span);
+        return d;
+    }
+
+    fn failDiag(d: Diagnostic): Void {
+        if this.firstFailAt < 0 {
+            this.firstFailAt = this.diags.length();
+        }
+        this.diags.push(d);
+        this.failed = true;
+    }
+
+    fn deferred(what: String, span: Span): Void {
+        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8b)", span));
+    }
+
+    fn iceNote(msg: String, hasSpan: Bool, span: Span): Void {
+        let d = new Diagnostic(Code.E108, "internal compiler error: " + msg);
+        if hasSpan {
+            d.withSpan(span);
+        }
+        this.diags.push(d);
+        this.failed = true;
+    }
+
+    fn unknownName(n: String, span: Span): Diagnostic {
+        let d = new Diagnostic(Code.E108, "unknown `" + n + "`");
+        d.withSpan(span);
+        let hint = removedOptionHint(n);
+        if hint.length() > 0 {
+            d.withHint(hint);
+        }
+        return d;
+    }
+
+    fn unknownVariant(vname: String, span: Span): Diagnostic {
+        let d = new Diagnostic(Code.E108, "unknown variant `" + vname + "`");
+        d.withSpan(span);
+        let hint = removedOptionHint(vname);
+        if hint.length() > 0 {
+            d.withHint(hint);
+        }
+        return d;
+    }
+
+    fn isEntryFn(): Bool {
+        return shortName(this.func.name) == "Main";
+    }
+
+    fn allowsUncaughtThrow(): Bool {
+        if this.throwsFn || this.isEntryFn() {
+            return true;
+        }
+        return startsWithLocal(shortName(this.func.name), "__rnx_async_");
+    }
+
+    fn newBlock(): Int {
+        this.blocks.push([]);
+        let noVals: Array<Int> = [];
+        this.terms.push(Terminator.Ret(noVals));
+        this.hasTerm.push(false);
+        return this.blocks.length() - 1;
+    }
+
+    fn setCurrent(bb: Int): Void {
+        this.current = bb;
+        this.terminated = this.hasTerm[bb];
+    }
+
+    fn setTerm(t: Terminator): Void {
+        this.terms[this.current] = t;
+        this.hasTerm[this.current] = true;
+        this.terminated = true;
+    }
+
+    fn blockSpan(bb: Int): OptSpan {
+        if bb < 0 || bb >= this.blocks.length() {
+            return new OptSpan(false, unknownSpanV());
+        }
+        let instrs = this.blocks[bb];
+        let i = instrs.length() - 1;
+        while i >= 0 {
+            let s = instrSpan(instrs[i]);
+            if !spanIsUnknown(s) {
+                return new OptSpan(true, s);
+            }
+            i = i - 1;
+        }
+        return new OptSpan(false, unknownSpanV());
+    }
+
+    fn lastRealSpan(): OptSpan {
+        let bb = this.blocks.length();
+        while bb > 0 {
+            bb = bb - 1;
+            let s = this.blockSpan(bb);
+            if s.present {
+                return s;
+            }
+        }
+        return new OptSpan(false, unknownSpanV());
+    }
+
+    fn emit(ins: Instr): Void {
+        this.blocks[this.current].push(ins);
+    }
+
+    fn localOf(ty: LirType): Int {
+        let id = this.func.locals.length();
+        this.func.locals.push(ty);
+        return id;
+    }
+
+    fn localTy(at: Int): LirType {
+        if at >= 0 && at < this.func.locals.length() {
+            return this.func.locals[at];
+        }
+        return LirType.Any;
+    }
+
+    fn def(name: String, local: Int, simple: Simple, ty: LirType): Void {
+        if this.scopes.length() == 0 {
+            this.iceNote("block scope stack underflow", false, unknownSpanV());
+            return;
+        }
+        let scope = this.scopes[this.scopes.length() - 1];
+        scope.set(name, new ScopeEntry(local, simple, ty, true));
+    }
+
+    fn lookup(name: String): ScopeEntry {
+        let i = this.scopes.length() - 1;
+        while i >= 0 {
+            let scope = this.scopes[i];
+            if scope.has(name) {
+                return scope.get(name) as ScopeEntry;
+            }
+            i = i - 1;
+        }
+        return new ScopeEntry(-1, Simple.Other, LirType.Any, false);
+    }
+
+    fn pushScope(): Void {
+        this.scopes.push(new Map<String, ScopeEntry>());
+    }
+
+    fn scopeHasLocal(v: Int): Bool {
+        let i = 0;
+        while i < this.scopes.length() {
+            let scope = this.scopes[i];
+            let keys = scope.sortedKeys();
+            let j = 0;
+            while j < keys.length() {
+                let entry = scope.get(keys[j]) as ScopeEntry;
+                if entry.local == v {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn sourceIsBound(src: Int): Bool {
+        if this.moved.has(src) {
+            return false;
+        }
+        return this.scopeHasLocal(src);
+    }
+
+    fn popScope(): Void {
+        this.emitScopeReleases();
+        if this.scopes.length() > 0 {
+            this.scopes.pop();
+        }
+    }
+
+    fn emitScopeReleases(): Void {
+        if this.terminated {
+            return;
+        }
+        if this.scopes.length() == 0 {
+            return;
+        }
+        let scope = this.scopes[this.scopes.length() - 1];
+        let keys = scope.sortedKeys();
+        let locals: Array<Int> = [];
+        let ifaceIds: Array<Int> = [];
+        let i = 0;
+        while i < keys.length() {
+            let e = scope.get(keys[i]) as ScopeEntry;
+            let l = e.local;
+            let t = e.ty;
+            if !this.moved.has(l) {
+                if lirTypeTag(t) == TAG_OBJ {
+                    let nm = objNameOf(t);
+                    if this.state.out.classIndex.has(nm) {
+                        let ci = this.state.out.classIndex.get(nm) as Int;
+                        if !this.state.out.classes[ci].isStruct {
+                            locals.push(l);
+                            ifaceIds.push(-1);
+                        }
+                    } else if this.state.out.interfaceIndex.has(nm) {
+                        locals.push(l);
+                        ifaceIds.push(this.state.out.interfaceIndex.get(nm) as Int);
+                    }
+                } else if isReleasableTy(t) {
+                    locals.push(l);
+                    ifaceIds.push(-1);
+                }
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < locals.length() {
+            if ifaceIds[j] >= 0 {
+                this.emitIfaceRelease(locals[j], ifaceIds[j], unknownSpanV());
+            } else {
+                this.emit(Instr.Release(unknownSpanV(), locals[j], false));
+            }
+            j = j + 1;
+        }
+    }
+
+    fn emitRunDefers(keep: Int): Void {
+        if this.deferCount > keep {
+            this.emit(Instr.RunDefers(unknownSpanV(), keep));
+        }
+    }
+
+    fn resolveHere(t: Type): LirType {
+        return methTy(this.state.out, this.hasEnclosing, this.enclosing, this.fnTparams, t);
+    }
+
+    fn resultChain(t: Type): Array<LirType> {
+        let out: Array<LirType> = [];
+        let cur: Type = t;
+        while true {
+            let isRes = isResultTy2(cur);
+            if !isRes || cur.args.length() == 0 {
+                break;
+            }
+            let arg = cur.args[0];
+            let pt = this.resolveHere(arg);
+            if lirTypeTag(pt) == TAG_ANY || lirTypeTag(pt) == 7 {
+                break;
+            }
+            if !typeResolved(this.state.out, pt) {
+                break;
+            }
+            out.push(pt);
+            cur = arg;
+        }
+        return out;
+    }
+
+    fn typeTargs(t: Type): OptLirList {
+        let none = new OptLirList(false, []);
+        if t.fnSig != null || t.tuple.length() > 0 || t.args.length() == 0 || t.path.length() == 0 {
+            return none;
+        }
+        let targs: Array<LirType> = [];
+        let i = 0;
+        while i < t.args.length() {
+            targs.push(this.resolveHere(t.args[i]));
+            i = i + 1;
+        }
+        let j = 0;
+        while j < targs.length() {
+            if lirTypeTag(targs[j]) == TAG_OBJ {
+                let nm = objNameOf(targs[j]);
+                if !this.state.out.classIndex.has(nm) && !this.state.out.interfaceIndex.has(nm) {
+                    return none;
+                }
+            }
+            j = j + 1;
+        }
+        return new OptLirList(true, targs);
+    }
+
+    fn constInt(n: Int, span: Span): Int {
+        let dst = this.localOf(LirType.I64);
+        this.emit(Instr.Const(span, dst, Lit.Int(n)));
+        return dst;
+    }
+
+    fn denyTuple(v: Int, ctx: String, span: Span): Bool {
+        if this.tuples.has(v) {
+            this.failDiag(this.err(Code.E108, "tuple value cannot be used " + ctx, span));
+            return false;
+        }
+        if this.records.has(v) {
+            this.failDiag(this.err(Code.E108, "record value cannot be used " + ctx, span));
+            return false;
+        }
+        if this.ranges.has(v) {
+            this.failDiag(this.err(Code.E108, "range value cannot be used " + ctx, span));
+            return false;
+        }
+        return true;
+    }
+
+    fn checkArrayView(have: LirType, want: LirType, fresh: Bool, span: Span, ctx: String): Bool {
+        if fresh {
+            return true;
+        }
+        if lirTypeTag(have) == TAG_ARRAY && lirTypeTag(want) == TAG_ARRAY {
+            let a = innerOf(have);
+            let b = innerOf(want);
+            if lirTypeTag(a) != TAG_ANY && debugTyEq(a, b) == false {
+                let d = this.err(Code.E108, "array element type mismatch: " + ctx + " has `" + switchTyName(have) + "` but the target expects `" + switchTyName(want) + "`; annotate both sides with the same element type", span);
+                d.withHint("a bare `Array` stores boxed elements while `Array<Int>` stores raw values; widening a live array to a bare view corrupts typed reads");
+                this.failDiag(d);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn anyBoxTag(ty: LirType): Int {
+        switch ty {
+            case.I64: return 0;
+            case.I8: return 0;
+            case.U64: return 10;
+            case.Bool: return 1;
+            case.F64(_): return 2;
+            case.F32(_): return 2;
+            case.Str: return 3;
+            case.Null: return -1;
+            case.Any: return -1;
+            case.Obj(_): return -1;
+            case.Enum(_): return -1;
+            case.Pointer(_): return -1;
+            case.Pool: return -1;
+            case.Vec4f: return -1;
+            case.Vec4i: return -1;
+            case.Array(_): return -1;
+            case.Tuple(_): return -1;
+            case.Closure: return -1;
+            case.GenRef(_): return -1;
+            case.Range: return -1;
+            case.Error: return -1;
+            case.Void: return -1;
+        }
+        return 0;
+    }
+
+    fn emitAnyBox(dst: Int, tag: Int, src: Int, span: Span): Void {
+        let s = src;
+        if lirTypeTag(this.localTy(s)) == 4 {
+            let wide = this.localOf(LirType.F64(FloatKind.Strict));
+            this.emit(Instr.Convert(span, wide, s, ConvertKind.F32ToF64));
+            s = wide;
+        }
+        let tagLocal = this.localOf(LirType.I64);
+        this.emit(Instr.Const(span, tagLocal, Lit.Int(tag)));
+        let noErr: Int? = null;
+        this.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("__rnx_any_box"), [tagLocal, s])));
+    }
+
+    fn emitAnyUnbox(dst: Int, src: Int, span: Span): Void {
+        if lirTypeTag(this.localTy(dst)) == 4 {
+            let wide = this.localOf(LirType.F64(FloatKind.Strict));
+            this.emitAnyUnbox(wide, src, span);
+            this.emit(Instr.Convert(span, dst, wide, ConvertKind.F64ToF32));
+            return;
+        }
+        let target = "__rnx_any_unbox";
+        if lirTypeTag(this.localTy(dst)) == TAG_STR {
+            target = "__rnx_any_unbox_heap";
+        }
+        let noErr: Int? = null;
+        this.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin(target), [src])));
+    }
+
+    fn nubHas(v: Int): Bool {
+        return this.nub.has(v);
+    }
+
+    fn nubMark(v: Int): Void {
+        this.nub.set(v, true);
+    }
+
+    fn nubUnmark(v: Int): Void {
+        this.nub.delete(v);
+    }
+
+    fn nubRetain(v: Int, span: Span): Void {
+        let noErr: Int? = null;
+        this.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Builtin("__rnx_any_retain"), [v])));
+    }
+
+    fn nubRelease(v: Int, span: Span): Void {
+        let noErr: Int? = null;
+        this.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Builtin("__rnx_any_release_box"), [v])));
+    }
+
+    fn nubBox(dst: Int, src: Int, span: Span): Void {
+        let st = this.localTy(src);
+        let tag = this.anyBoxTag(st);
+        if tag < 0 {
+            tag = 0;
+        }
+        this.emitAnyBox(dst, tag, src, span);
+        this.nub.set(dst, true);
+    }
+
+    fn nubStore(dst: Int, src: Int, span: Span): Void {
+        if dst == src {
+            this.nubMark(dst);
+            return;
+        }
+        if this.scopeHasLocal(src) {
+            this.nubRetain(src, span);
+        } else {
+            this.nubUnmark(src);
+        }
+        this.emitCopy(dst, src, span);
+        this.nubMark(dst);
+    }
+
+    fn nubCond(v: Int, span: Span): Int {
+        if this.nubHas(v) {
+            let ty = this.localTy(v);
+            let dst = this.localOf(ty);
+            this.emitAnyUnbox(dst, v, span);
+            return dst;
+        }
+        return v;
+    }
+
+    fn nubUse(v: Int, span: Span): Int {
+        if this.nub.has(v) {
+            let ty = this.localTy(v);
+            let dst = this.localOf(ty);
+            this.emitAnyUnbox(dst, v, span);
+            return dst;
+        }
+        return v;
+    }
+
+    fn emitRetain(dst: Int, span: Span): Void {
+        let ty = this.localTy(dst);
+        let tag = lirTypeTag(ty);
+        if tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM {
+            this.emit(Instr.Retain(span, dst, false));
+            return;
+        }
+        if tag == TAG_OBJ {
+            let nm = objNameOf(ty);
+            if this.state.out.classIndex.has(nm) {
+                this.emit(Instr.Retain(span, dst, false));
+            } else {
+                let noErr: Int? = null;
+                this.emit(Instr.Call(new CallData(span, [], noErr, CallTarget.Builtin("__rnx_any_retain"), [dst])));
+            }
+            return;
+        }
+        if tag == TAG_ANY {
+            let noErr2: Int? = null;
+            this.emit(Instr.Call(new CallData(span, [], noErr2, CallTarget.Builtin("__rnx_any_retain"), [dst])));
+        }
+    }
+
+    fn emitAnyCrossing(dst: Int, src: Int, span: Span, keepSource: Bool): Bool {
+        if dst == src {
+            return false;
+        }
+        let st = this.localTy(src);
+        let dt = this.localTy(dst);
+        if lirTypeTag(dt) == TAG_ANY {
+            let tag = this.anyBoxTag(st);
+            if tag >= 0 {
+                this.emitAnyBox(dst, tag, src, span);
+                return true;
+            }
+            return false;
+        }
+        if lirTypeTag(st) == TAG_ANY {
+            let dtag = lirTypeTag(dt);
+            if dtag == TAG_I64 || dtag == TAG_BOOL || dtag == 3 || dtag == 4 || dtag == TAG_STR {
+                this.emitAnyUnbox(dst, src, span);
+                return true;
+            }
+            if dtag == TAG_ARRAY || dtag == TAG_OBJ || dtag == TAG_ENUM || dtag == 17 {
+                if keepSource {
+                    this.nubRetain(src, span);
+                }
+                return false;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    fn emitCopy(dst: Int, src: Int, span: Span): Void {
+        if this.tuples.has(src) {
+            this.tuples.set(dst, this.tuples.get(src) as Array<Int>);
+            return;
+        }
+        if this.records.has(src) {
+            this.records.set(dst, this.records.get(src) as Array<String>);
+            return;
+        }
+        if this.ranges.has(src) {
+            this.ranges.set(dst, this.ranges.get(src) as Int);
+            return;
+        }
+        if dst != src {
+            let have = this.localTy(src);
+            let want = this.localTy(dst);
+            if lirTypeTag(have) == TAG_ARRAY && lirTypeTag(want) == TAG_ARRAY {
+                let hIn = innerOf(have);
+                let wIn = innerOf(want);
+                if lirTypeTag(hIn) == TAG_ANY && lirTypeTag(wIn) != TAG_ANY {
+                    if this.emptyArrays.has(src) {
+                        this.func.locals[src] = LirType.Array(wIn);
+                    } else if arrayBoxedElem(wIn) {
+                        this.deferred("array element erase in emit_copy", span);
+                        return;
+                    }
+                } else if lirTypeTag(hIn) != TAG_ANY && lirTypeTag(wIn) == TAG_ANY && arrayBoxedElem(hIn) {
+                    if this.emptyArrays.has(src) {
+                        this.func.locals[src] = LirType.Array(wIn);
+                    } else {
+                        this.deferred("array element box in emit_copy", span);
+                        return;
+                    }
+                }
+            }
+        }
+        if dst != src {
+            if this.precise.has(src) {
+                this.precise.set(dst, this.precise.get(src) as LirType);
+            }
+            if this.preciseErr.has(src) {
+                this.preciseErr.set(dst, this.preciseErr.get(src) as LirType);
+            }
+            if this.payloadChain.has(src) {
+                this.payloadChain.set(dst, this.payloadChain.get(src) as Array<LirType>);
+            }
+            let dto = isObjStrArrayError(this.localTy(dst));
+            let sto = isObjStrArrayError(this.localTy(src));
+            if dto && sto {
+                this.moved.set(src, true);
+            }
+        }
+        let keepSource = lirTypeTag(this.localTy(src)) == TAG_ANY && this.sourceIsBound(src);
+        if this.emitAnyCrossing(dst, src, span, keepSource) {
+            return;
+        }
+        this.emit(Instr.Copy(span, dst, src));
+    }
+
+    fn emitCast(dst: Int, src: Int, span: Span): Void {
+        if dst != src {
+            let dtag = lirTypeTag(this.localTy(dst));
+            let dto = dtag == TAG_OBJ || dtag == TAG_STR || dtag == TAG_ARRAY || dtag == TAG_ENUM;
+            let narrowsAny = lirTypeTag(this.localTy(src)) == TAG_ANY && (dtag == TAG_OBJ || dtag == TAG_ARRAY || dtag == TAG_ENUM || dtag == 17);
+            let keepSource = narrowsAny && this.sourceIsBound(src);
+            if dto && !keepSource {
+                this.moved.set(src, true);
+            }
+        }
+        let srcIsError = lirTypeTag(this.localTy(src)) == 20;
+        let dtag2 = lirTypeTag(this.localTy(dst));
+        let dstIsObj = dtag2 == TAG_OBJ || dtag2 == TAG_ARRAY || dtag2 == TAG_ENUM;
+        if srcIsError && dstIsObj {
+            let noErr: Int? = null;
+            this.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("__rnx_error_unbox"), [src])));
+            return;
+        }
+        let keepSource2 = lirTypeTag(this.localTy(src)) == TAG_ANY && this.sourceIsBound(src);
+        if this.emitAnyCrossing(dst, src, span, keepSource2) {
+            return;
+        }
+        this.emit(Instr.Cast(span, dst, src));
+    }
+
+    fn unboxOperand(v: Int, span: Span): Int {
+        if lirTypeTag(this.localTy(v)) == TAG_ANY {
+            let dst = this.localOf(LirType.I64);
+            this.emitAnyUnbox(dst, v, span);
+            return dst;
+        }
+        return v;
+    }
+
+    fn coerceToSlot(v: Int, slot: LirType, span: Span): Int {
+        let vt = this.localTy(v);
+        let vtag = lirTypeTag(vt);
+        let stag = lirTypeTag(slot);
+        if vtag == TAG_ARRAY && stag == TAG_ARRAY {
+            let have = innerOf(vt);
+            let want = innerOf(slot);
+            let hAny = lirTypeTag(have) == TAG_ANY;
+            let wAny = lirTypeTag(want) == TAG_ANY;
+            if hAny && !wAny {
+                if this.emptyArrays.has(v) {
+                    this.func.locals[v] = slot;
+                    return v;
+                }
+                if arrayBoxedElem(want) {
+                    this.deferred("array element erase in coerce_to_slot", span);
+                    return v;
+                }
+            }
+            let floatPair = (lirTypeTag(have) == 3 && lirTypeTag(want) == 4) || (lirTypeTag(have) == 4 && lirTypeTag(want) == 3);
+            if floatPair {
+                if this.emptyArrays.has(v) {
+                    this.func.locals[v] = slot;
+                    return v;
+                }
+                this.deferred("float array conversion in coerce_to_slot", span);
+                return v;
+            }
+            if !hAny && wAny && arrayBoxedElem(have) {
+                if this.emptyArrays.has(v) {
+                    this.func.locals[v] = slot;
+                    return v;
+                }
+                this.deferred("array element box in coerce_to_slot", span);
+                return v;
+            }
+            if stag == TAG_ARRAY && lirTypeTag(want) == TAG_ENUM {
+                this.deferred("union array wrap in coerce_to_slot", span);
+                return v;
+            }
+        }
+        if vtag == 4 && stag == 3 {
+            let dst = this.localOf(slot);
+            this.emit(Instr.Convert(span, dst, v, ConvertKind.F32ToF64));
+            return dst;
+        }
+        if vtag == 3 && stag == 4 {
+            let dst = this.localOf(slot);
+            this.emit(Instr.Convert(span, dst, v, ConvertKind.F64ToF32));
+            return dst;
+        }
+        if stag == 4 && (vtag == TAG_I64 || vtag == TAG_U64) {
+            let dst = this.localOf(slot);
+            let kindText = floatKindTextOf(slot);
+            let fk = FloatKind.Strict;
+            if kindText == "Fast" {
+                fk = FloatKind.Fast;
+            }
+            this.emit(Instr.Convert(span, dst, v, ConvertKind.IntToFloat(fk)));
+            return dst;
+        }
+        if stag == TAG_ANY {
+            if this.anyBoxTag(vt) >= 0 {
+                let dst = this.localOf(LirType.Any);
+                this.emitAnyBox(dst, this.anyBoxTag(vt), v, span);
+                return dst;
+            }
+            return v;
+        }
+        if stag == TAG_ENUM {
+            if vtag != TAG_ENUM || enumIdOf(vt) != enumIdOf(slot) {
+                this.deferred("enum coercion in coerce_to_slot", span);
+                return v;
+            }
+            return v;
+        }
+        if stag == TAG_POINTER {
+            if vtag == TAG_POINTER && lirTypeTag(innerOf(slot)) != TAG_ANY {
+                let dst = this.localOf(slot);
+                this.emitCopy(dst, v, span);
+                return dst;
+            }
+            return v;
+        }
+        if vtag == TAG_ANY {
+            if stag == TAG_I64 || stag == TAG_U64 || stag == 2 || stag == TAG_BOOL || stag == 3 || stag == 4 || stag == TAG_STR {
+                let dst = this.localOf(slot);
+                this.emitAnyUnbox(dst, v, span);
+                return dst;
+            }
+            return v;
+        }
+        if stag == 2 && vtag == TAG_I64 {
+            let dst = this.localOf(slot);
+            this.emitCopy(dst, v, span);
+            return dst;
+        }
+        return v;
+    }
+
+    fn implementors(ii: Int): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.state.out.classes.length() {
+            let ifaces = this.state.out.classes[i].ifaces;
+            let j = 0;
+            while j < ifaces.length() {
+                if ifaces[j] == ii {
+                    out.push(i);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn emitIfaceRelease(obj: Int, ii: Int, span: Span): Void {
+        let cls = this.localOf(LirType.I64);
+        let noErr: Int? = null;
+        this.emit(Instr.Call(new CallData(span, [cls], noErr, CallTarget.Builtin("__rnx_obj_class"), [obj])));
+        let cis = this.implementors(ii);
+        let merge = this.newBlock();
+        let cases: Array<SwitchCase> = [];
+        let arms: Array<Int> = [];
+        let armCls: Array<Int> = [];
+        let i = 0;
+        while i < cis.length() {
+            let arm = this.newBlock();
+            cases.push(new SwitchCase(SwitchPat.Int(cis[i] + 1), arm));
+            arms.push(arm);
+            armCls.push(cis[i]);
+            i = i + 1;
+        }
+        let defBb = this.newBlock();
+        this.setTerm(Terminator.Switch(span, cls, cases, defBb));
+        let j = 0;
+        while j < arms.length() {
+            this.setCurrent(arms[j]);
+            this.emit(Instr.ReleaseAs(span, obj, armCls[j], false));
+            this.setTerm(Terminator.Br(merge));
+            j = j + 1;
+        }
+        this.setCurrent(defBb);
+        this.setTerm(Terminator.Br(merge));
+        this.setCurrent(merge);
+    }
+
+    fn modConstEmit(name: String, span: Span): OptLocal {
+        if !this.state.modConsts.has(name) {
+            return new OptLocal(false, -1, Simple.Other);
+        }
+        let mc = this.state.modConsts.get(name) as ModConst;
+        let dst = this.localOf(mc.ty);
+        this.emit(Instr.Const(span, dst, mc.lit));
+        return new OptLocal(true, dst, mc.simple);
+    }
+
+    fn finish(): Void {
+        let reachable: Array<Bool> = [];
+        let ri = 0;
+        while ri < this.blocks.length() {
+            reachable.push(false);
+            ri = ri + 1;
+        }
+        if reachable.length() > 0 {
+            reachable[0] = true;
+            let work: Array<Int> = [0];
+            let workHead = 0;
+            while workHead < work.length() {
+                let idx = work[workHead];
+                workHead = workHead + 1;
+                if this.hasTerm[idx] {
+                    let targets = termTargets(this.terms[idx]);
+                    let ti = 0;
+                    while ti < targets.length() {
+                        let bb = targets[ti];
+                        if bb >= 0 && bb < reachable.length() && !reachable[bb] {
+                            reachable[bb] = true;
+                            work.push(bb);
+                        }
+                        ti = ti + 1;
+                    }
+                }
+            }
+        }
+        if !this.terminated {
+            let bb = this.current;
+            let sp = this.blockSpan(bb);
+            if !sp.present {
+                sp = this.lastRealSpan();
+            }
+            let reach = true;
+            if bb >= 0 && bb < reachable.length() {
+                reach = reachable[bb];
+            }
+            if reach {
+                if implicitReturnOk(this.func.ret) || this.func.naked {
+                    this.setTerm(this.nakedRet(sp));
+                } else if sp.present {
+                    this.iceNote("function `" + this.func.name + "` can reach the end without returning a value", true, sp.span);
+                    this.setTerm(this.nakedRet(sp));
+                } else {
+                    this.setTerm(this.nakedRet(sp));
+                }
+            } else {
+                this.setTerm(this.nakedRet(sp));
+            }
+        }
+        let idx2 = 0;
+        while idx2 < this.terms.length() {
+            if !this.hasTerm[idx2] {
+                let sp2 = this.blockSpan(idx2);
+                if !sp2.present {
+                    sp2 = this.lastRealSpan();
+                }
+                let reach2 = true;
+                if idx2 < reachable.length() {
+                    reach2 = reachable[idx2];
+                }
+                if idx2 == 0 || reach2 {
+                    this.iceNote("unterminated block " + idx2.toString() + " in `" + this.func.name + "`", sp2.present, sp2.span);
+                }
+                this.terms[idx2] = this.nakedRet(sp2);
+                this.hasTerm[idx2] = true;
+            }
+            idx2 = idx2 + 1;
+        }
+        if this.func.naked {
+            let ni = 0;
+            while ni < this.terms.length() {
+                let isRet = false;
+                let tt = this.terms[ni];
+                switch tt {
+                    case.Ret(_): isRet = true;
+                    pass;
+                    case.Unreachable(_): isRet = false;
+                    pass;
+                    case.Br(_): isRet = false;
+                    pass;
+                    case.BrIf(_, _, _, _): isRet = false;
+                    pass;
+                    case.BrErr(_, _, _, _, _, _): isRet = false;
+                    pass;
+                    case.Switch(_, _, _, _): isRet = false;
+                    pass;
+                    case.Throw(_, _, _): isRet = false;
+                    pass;
+                    case.Rethrow(_, _, _, _): isRet = false;
+                    pass;
+                }
+                pass;
+                if isRet {
+                    let sp3 = this.blockSpan(ni);
+                    if !sp3.present {
+                        sp3 = this.lastRealSpan();
+                    }
+                    let useSpan = unknownSpanV();
+                    if sp3.present {
+                        useSpan = sp3.span;
+                    }
+                    this.terms[ni] = Terminator.Unreachable(useSpan);
+                }
+                ni = ni + 1;
+            }
+        }
+        let blocks: Array<Block> = [];
+        let bi = 0;
+        while bi < this.blocks.length() {
+            blocks.push(new Block(this.blocks[bi], this.terms[bi]));
+            bi = bi + 1;
+        }
+        this.func.blocks = blocks;
+    }
+
+    fn nakedRet(sp: OptSpan): Terminator {
+        if this.func.naked {
+            let s = unknownSpanV();
+            if sp.present {
+                s = sp.span;
+            }
+            return Terminator.Unreachable(s);
+        }
+        let noVals: Array<Int> = [];
+        return Terminator.Ret(noVals);
+    }
+}
+
+fn startsWithLocal(s: String, prefix: String): Bool {
+    if prefix.length() > s.length() {
+        return false;
+    }
+    return s.slice(0, prefix.length()) == prefix;
+}
+
+fn implicitReturnOk(ret: LirType): Bool {
+    let tag = lirTypeTag(ret);
+    return tag == 21 || tag == TAG_ANY || tag == 7;
+}
+
+fn isObjStrArrayError(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == 20;
+}
+
+fn isReleasableTy(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ANY || tag == 20;
+}
+
+fn arrayBoxedElem(elem: LirType): Bool {
+    let tag = lirTypeTag(elem);
+    return tag == TAG_I64 || tag == 2 || tag == TAG_BOOL || tag == 3 || tag == 4;
+}
+
+fn isResultTy2(t: Type): Bool {
+    if t.path.length() == 1 && shortName(t.path[0]) == "Result" {
+        return true;
+    }
+    let joined = joinPath2(t.path);
+    return joined == "std.prelude.Result";
+}
+
+fn joinPath2(path: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < path.length() {
+        if i > 0 {
+            out = out + ".";
+        }
+        out = out + path[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn debugTyEq(a: LirType, b: LirType): Bool {
+    return typeKey(a) == typeKey(b);
+}
+
+fn heapType(t: LirType): Bool {
+    let tag = lirTypeTag(t);
+    return tag == TAG_OBJ || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ENUM || tag == TAG_ANY || tag == 20 || tag == 17;
+}

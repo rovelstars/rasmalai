@@ -1,0 +1,2882 @@
+//! AST walkers for lowering, gated subset ported from
+//! `lower/stmt.rs` and `lower/expr.rs`. Forms outside the subset
+//! fail loud through `Builder.deferred` (an E108 diagnostic naming
+//! the deferred form) rather than emitting approximate IR. The
+//! subset is: function/init/bare bodies, single-slot parameter
+//! binding, literals, identifiers (locals, module consts, nullary
+//! variants), `this`/`super`, string interpolation, binary
+//! arithmetic/comparison/bitwise/logic (including string and enum
+//! comparisons and vector arithmetic), unary neg/not/bitnot,
+//! ternary, non-static var declarations, identifier assignment,
+//! expr statements, assert, if with an expr condition, while,
+//! do-while, return, break, continue, pass/empty.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Expr,
+    Stmt,
+    Block,
+    FnDecl,
+    FnBody,
+    Param,
+    Type,
+    BinOp,
+    UnOp,
+    AssignOp,
+    InterpPart,
+    IfCond,
+    Else
+} from "../lexer/lib";
+import {
+    LirType,
+    Lit,
+    Instr,
+    Terminator,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    VecKind,
+    VecOp,
+    FloatKind,
+    CallData,
+    CallTarget,
+    flatSig,
+    shortName,
+    lirTypeTag,
+    objNameOf,
+    enumIdOf,
+    floatKindTextOf,
+    innerOf,
+    TAG_OBJ,
+    TAG_ANY,
+    TAG_STR,
+    TAG_I64,
+    TAG_U64,
+    TAG_BOOL,
+    TAG_F64,
+    TAG_F32,
+    TAG_ARRAY,
+    TAG_ENUM,
+    TAG_VEC4F,
+    TAG_VEC4I,
+    TAG_POINTER,
+} from "./instr";
+import {
+    LowerState,
+    VariantPair
+} from "./state";
+import {
+    Simple,
+    simpleOf,
+    nubTy,
+    optionArg,
+    resultErrArg,
+    unsignedWidth,
+    typeResolved
+} from "./types";
+import {
+    Builder,
+    LoopCtx,
+    OptLocal,
+    ScopeEntry
+} from "./builder";
+import { identOfExpr } from "./signatures";
+import { Map } from "@std/collections";
+
+export class ExprRes {
+    let local: Int;
+    let simple: Simple;
+
+    init(local: Int, simple: Simple) {
+        this.local = local;
+        this.simple = simple;
+    }
+}
+
+fn effSpan(child: Span, parent: Span): Span {
+    if child.start == 0 && child.end == 0 {
+        return parent;
+    }
+    return child;
+}
+
+fn simpleIsOther(s: Simple): Bool {
+    switch s {
+        case.Other: return true;
+        case.Int: return false;
+        case.UInt: return false;
+        case.Strict: return false;
+        case.Fast: return false;
+        case.Strict32: return false;
+        case.Fast32: return false;
+    }
+    return false;
+}
+
+fn simpleEq(a: Simple, b: Simple): Bool {
+    switch a {
+        case.Int:
+        switch b {
+            case.Int: return true;
+            case.UInt: return false;
+            case.Strict: return false;
+            case.Fast: return false;
+            case.Strict32: return false;
+            case.Fast32: return false;
+            case.Other: return false;
+        }
+        pass;
+        pass;
+        case.UInt:
+        switch b {
+            case.Int: return false;
+            case.UInt: return true;
+            case.Strict: return false;
+            case.Fast: return false;
+            case.Strict32: return false;
+            case.Fast32: return false;
+            case.Other: return false;
+        }
+        pass;
+        pass;
+        case.Strict:
+        switch b {
+            case.Int: return false;
+            case.UInt: return false;
+            case.Strict: return true;
+            case.Fast: return false;
+            case.Strict32: return false;
+            case.Fast32: return false;
+            case.Other: return false;
+        }
+        pass;
+        pass;
+        case.Fast:
+        switch b {
+            case.Int: return false;
+            case.UInt: return false;
+            case.Strict: return false;
+            case.Fast: return true;
+            case.Strict32: return false;
+            case.Fast32: return false;
+            case.Other: return false;
+        }
+        pass;
+        pass;
+        case.Strict32:
+        switch b {
+            case.Int: return false;
+            case.UInt: return false;
+            case.Strict: return false;
+            case.Fast: return false;
+            case.Strict32: return true;
+            case.Fast32: return false;
+            case.Other: return false;
+        }
+        pass;
+        pass;
+        case.Fast32:
+        switch b {
+            case.Int: return false;
+            case.UInt: return false;
+            case.Strict: return false;
+            case.Fast: return false;
+            case.Strict32: return false;
+            case.Fast32: return true;
+            case.Other: return false;
+        }
+        pass;
+        pass;
+        case.Other:
+        switch b {
+            case.Int: return false;
+            case.UInt: return false;
+            case.Strict: return false;
+            case.Fast: return false;
+            case.Strict32: return false;
+            case.Fast32: return false;
+            case.Other: return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn isFloatSimple(s: Simple): Bool {
+    switch s {
+        case.Strict: return true;
+        case.Fast: return true;
+        case.Strict32: return true;
+        case.Fast32: return true;
+        case.Int: return false;
+        case.UInt: return false;
+        case.Other: return false;
+    }
+    return false;
+}
+
+fn simpleFloatKind(s: Simple): FloatKind {
+    switch s {
+        case.Fast: return FloatKind.Fast;
+        case.Fast32: return FloatKind.Fast;
+        case.Strict: return FloatKind.Strict;
+        case.Strict32: return FloatKind.Strict;
+        case.Int: return FloatKind.Strict;
+        case.UInt: return FloatKind.Strict;
+        case.Other: return FloatKind.Strict;
+    }
+    return FloatKind.Strict;
+}
+
+fn isCmpOp(op: BinOp): Bool {
+    switch op {
+        case.Add: return false;
+        case.Sub: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return true;
+        case.BitOr: return true;
+        case.BitXor: return true;
+        case.Shl: return true;
+        case.Shr: return true;
+        case.Zshr: return true;
+        case.Eq: return true;
+        case.NotEq: return true;
+        case.Lt: return true;
+        case.LtEq: return true;
+        case.Gt: return true;
+        case.GtEq: return true;
+        case.And: return true;
+        case.Or: return true;
+    }
+    return false;
+}
+
+fn lowerExprSpanned(b: Builder, se: Spanned<Expr>): ExprRes {
+    let node = se.node;
+    return lowerExpr(b, node, se.span);
+}
+
+fn lowerExpr(b: Builder, e: Expr, span: Span): ExprRes {
+    switch e {
+        case.Ident(n):
+        return lowerIdent(b, n, span);
+        case.This:
+        return lowerThis(b, span);
+        case.Super:
+        return lowerSuper(b, span);
+        case.Bool(v):
+        let dstB = b.localOf(LirType.Bool);
+        b.emit(Instr.Const(span, dstB, Lit.Bool(v)));
+        return new ExprRes(dstB, Simple.Other);
+        case.Null:
+        let dstN = b.localOf(LirType.Null);
+        b.emit(Instr.Const(span, dstN, Lit.Null));
+        return new ExprRes(dstN, Simple.Other);
+        case.Int(v):
+        let dstI = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, dstI, Lit.Int(v)));
+        return new ExprRes(dstI, Simple.Int);
+        case.UInt(v):
+        let dstU = b.localOf(LirType.U64);
+        b.emit(Instr.Const(span, dstU, Lit.UInt(v)));
+        return new ExprRes(dstU, Simple.UInt);
+        case.Float(v):
+        let dstF = b.localOf(LirType.F64(FloatKind.Strict));
+        b.emit(Instr.Const(span, dstF, Lit.Float(v, FloatKind.Strict)));
+        return new ExprRes(dstF, Simple.Strict);
+        case.Interp(parts):
+        let hasAcc = false;
+        let accLocal = -1;
+        let ipIdx = 0;
+        while ipIdx < parts.length() {
+            let part = parts[ipIdx];
+            let partStr = lowerInterpPart(b, part, span);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if !hasAcc {
+                hasAcc = true;
+                accLocal = partStr;
+            } else {
+                let dstT3 = b.localOf(LirType.Str);
+                b.emit(Instr.Concat(span, dstT3, accLocal, partStr));
+                accLocal = dstT3;
+            }
+            ipIdx = ipIdx + 1;
+        }
+        let dstFinal = b.localOf(LirType.Str);
+        if hasAcc {
+            b.emitCopy(dstFinal, accLocal, span);
+        } else {
+            b.emit(Instr.Const(span, dstFinal, Lit.Str("")));
+        }
+        return new ExprRes(dstFinal, Simple.Other);
+        case.Binary(op, lhs, rhs):
+        return lowerBinary(b, op, lhs, rhs, span);
+        case.Unary(op, rhs):
+        return lowerUnary(b, op, rhs, span);
+        case.Ternary(cond, thenE, elseE):
+        return lowerTernary(b, cond, thenE, elseE, span);
+        case.RegexLit(_, _, _):
+        b.deferred("regex literal", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Markup(_):
+        b.deferred("markup expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Bytes(_):
+        b.deferred("bytes literal", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Array(_):
+        b.deferred("array literal", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Record(_):
+        b.deferred("record literal", span);
+        return new ExprRes(-1, Simple.Other);
+        case.MapLiteral(_):
+        b.deferred("map literal", span);
+        return new ExprRes(-1, Simple.Other);
+        case.UnsafeBlock(_):
+        b.deferred("unsafe block expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Await(_):
+        b.deferred("await expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Propagate(_):
+        b.deferred("propagate expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Coalesce(_, _):
+        b.deferred("coalesce expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.OptChain(_, _):
+        b.deferred("optional chain", span);
+        return new ExprRes(-1, Simple.Other);
+        case.OptCall(_, _, _):
+        b.deferred("optional call", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Range(_, _, _):
+        b.deferred("range expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Call(_, _, _, _):
+        b.deferred("call expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.New(_, _, _):
+        b.deferred("construction expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Index(_, _):
+        b.deferred("index expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Member(_, _):
+        b.deferred("member expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Cast(_, _):
+        b.deferred("cast expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Is(_, _):
+        b.deferred("is expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.ImplicitMember(_):
+        b.deferred("implicit member expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Macro(_, _, _):
+        b.deferred("macro expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Closure(_, _, _, _, _, _):
+        b.deferred("closure expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Postfix(_, _):
+        b.deferred("postfix expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Tuple(_):
+        b.deferred("tuple expression", span);
+        return new ExprRes(-1, Simple.Other);
+        case.TupleGet(_, _):
+        b.deferred("tuple access", span);
+        return new ExprRes(-1, Simple.Other);
+        case.Switch(_, _, _):
+        b.deferred("switch expression", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerIdent(b: Builder, n: String, span: Span): ExprRes {
+    let entry = b.lookup(n);
+    if entry.found {
+        return new ExprRes(entry.local, entry.simple);
+    }
+    let mc = b.modConstEmit(n, span);
+    if mc.present {
+        return new ExprRes(mc.local, mc.simple);
+    }
+    if b.state.variantAll.has(n) {
+        let pairs = b.state.variantAll.get(n) as Array<VariantPair>;
+        if pairs.length() > 0 {
+            let pr = pairs[0];
+            let arity = b.state.out.enums[pr.enu].variants[pr.variant].payload.length();
+            if arity != 0 {
+                b.failDiag(b.err(Code.E108, "variant `" + n + "` takes " + arity.toString() + " payload args, use `" + n + "(...)`", span));
+                return new ExprRes(-1, Simple.Other);
+            }
+            let dst = b.localOf(LirType.Enum(pr.enu));
+            let noPayload: Array<Int> = [];
+            b.emit(Instr.EnumNew(span, dst, pr.enu, pr.variant, noPayload));
+            return new ExprRes(dst, Simple.Other);
+        }
+    }
+    b.failDiag(b.unknownName(n, span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerThis(b: Builder, span: Span): ExprRes {
+    let l = -1;
+    if b.hasSelfLocal {
+        l = b.selfLocal;
+    } else if b.thisAlias >= 0 {
+        l = b.thisAlias;
+    }
+    if l >= 0 {
+        return new ExprRes(l, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "`this` outside method", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn lowerSuper(b: Builder, span: Span): ExprRes {
+    let l = -1;
+    if b.hasSelfLocal {
+        l = b.selfLocal;
+    } else if b.thisAlias >= 0 {
+        l = b.thisAlias;
+    }
+    if l >= 0 {
+        return new ExprRes(l, Simple.Other);
+    }
+    b.failDiag(b.err(Code.E108, "`super` used outside of a class method", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+fn emitToStr(b: Builder, dst: Int, src: Int, span: Span): Void {
+    let sty = lirTypeTag(b.localTy(src));
+    if sty == TAG_STR {
+        b.emitCopy(dst, src, span);
+        return;
+    }
+    if sty == 20 {
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("__rnx_error_str"), [src])));
+        return;
+    }
+    if sty != TAG_BOOL {
+        b.emit(Instr.ToStr(span, dst, src));
+        return;
+    }
+    let tBb = b.newBlock();
+    let fBb = b.newBlock();
+    let merge = b.newBlock();
+    b.setTerm(Terminator.BrIf(span, src, tBb, fBb));
+    b.setCurrent(tBb);
+    let t = b.localOf(LirType.Str);
+    b.emit(Instr.Const(span, t, Lit.Str("true")));
+    b.emitCopy(dst, t, span);
+    b.setTerm(Terminator.Br(merge));
+    b.setCurrent(fBb);
+    let f = b.localOf(LirType.Str);
+    b.emit(Instr.Const(span, f, Lit.Str("false")));
+    b.emitCopy(dst, f, span);
+    b.setTerm(Terminator.Br(merge));
+    b.setCurrent(merge);
+}
+
+fn coerceLiteralUint(b: Builder, v: Int, se: Spanned<Expr>, span: Span): Int {
+    if lirTypeTag(b.localTy(v)) == TAG_U64 {
+        return v;
+    }
+    let node = se.node;
+    return coerceUintNode(b, v, node, span);
+}
+
+fn coerceUintNode(b: Builder, v: Int, node: Expr, span: Span): Int {
+    switch node {
+        case.Int(n):
+        if n < 0 {
+            b.failDiag(b.err(Code.E306, "integer literal out of range for `UInt`", span));
+            return v;
+        }
+        let dst = b.localOf(LirType.U64);
+        b.emit(Instr.Const(span, dst, Lit.UInt(n)));
+        return dst;
+        case.UInt(n):
+        let dst2 = b.localOf(LirType.U64);
+        b.emit(Instr.Const(span, dst2, Lit.UInt(n)));
+        return dst2;
+        case.Ident(_): return v;
+        case.This: return v;
+        case.Super: return v;
+        case.Bool(_): return v;
+        case.Null: return v;
+        case.Bytes(_): return v;
+        case.Float(_): return v;
+        case.Interp(_): return v;
+        case.Array(_): return v;
+        case.Record(_): return v;
+        case.MapLiteral(_): return v;
+        case.Binary(_, _, _): return v;
+        case.Unary(_, _): return v;
+        case.Postfix(_, _): return v;
+        case.Ternary(_, _, _): return v;
+        case.Coalesce(_, _): return v;
+        case.OptChain(_, _): return v;
+        case.OptCall(_, _, _): return v;
+        case.Range(_, _, _): return v;
+        case.Call(_, _, _, _): return v;
+        case.New(_, _, _): return v;
+        case.Index(_, _): return v;
+        case.Member(_, _): return v;
+        case.Cast(_, _): return v;
+        case.Is(_, _): return v;
+        case.ImplicitMember(_): return v;
+        case.Macro(_, _, _): return v;
+        case.Closure(_, _, _, _, _, _): return v;
+        case.UnsafeBlock(_): return v;
+        case.Await(_): return v;
+        case.Propagate(_): return v;
+        case.Tuple(_): return v;
+        case.TupleGet(_, _): return v;
+        case.Switch(_, _, _): return v;
+        case.RegexLit(_, _, _): return v;
+        case.Markup(_): return v;
+    }
+    return v;
+}
+
+fn lowerBinary(b: Builder, op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span): ExprRes {
+    switch op {
+        case.And:
+        return lowerBinaryLogic(b, op, lhs, rhs, span);
+        case.Or:
+        return lowerBinaryLogic(b, op, lhs, rhs, span);
+        case.BitAnd: return lowerBinaryBitwise(b, op, lhs, rhs, span);
+        case.BitOr: return lowerBinaryBitwise(b, op, lhs, rhs, span);
+        case.BitXor: return lowerBinaryBitwise(b, op, lhs, rhs, span);
+        case.Shl: return lowerBinaryBitwise(b, op, lhs, rhs, span);
+        case.Shr: return lowerBinaryBitwise(b, op, lhs, rhs, span);
+        case.Zshr: return lowerBinaryBitwise(b, op, lhs, rhs, span);
+        case.Add: pass;
+        case.Sub: pass;
+        case.Mul: pass;
+        case.Div: pass;
+        case.Mod: pass;
+        case.Eq: pass;
+        case.NotEq: pass;
+        case.Lt: pass;
+        case.LtEq: pass;
+        case.Gt: pass;
+        case.GtEq: pass;
+    }
+    pass;
+    let lr = lowerExprSpannedEff(b, lhs, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let rr = lowerExprSpannedEff(b, rhs, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let l = lr.local;
+    let r = rr.local;
+    let ls = lr.simple;
+    let rs = rr.simple;
+    let rWasUint = simpleEq(rs, Simple.UInt);
+    let lWasUint = simpleEq(ls, Simple.UInt);
+    if rWasUint {
+        let before = l;
+        l = coerceLiteralUint(b, l, lhs, span);
+        if l != before && lirTypeTag(b.localTy(l)) == TAG_U64 {
+            ls = Simple.UInt;
+        }
+    }
+    if lWasUint {
+        let before2 = r;
+        r = coerceLiteralUint(b, r, rhs, span);
+        if r != before2 && lirTypeTag(b.localTy(r)) == TAG_U64 {
+            rs = Simple.UInt;
+        }
+    }
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(l, "in a binary operation", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(r, "in a binary operation", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let lty = b.localTy(l);
+    let rty = b.localTy(r);
+    if simpleIsOther(ls) {
+        ls = simpleOf(lty);
+    }
+    if simpleIsOther(rs) {
+        rs = simpleOf(rty);
+    }
+    if lirTypeTag(lty) == TAG_POINTER || lirTypeTag(rty) == TAG_POINTER {
+        b.deferred("pointer binary operation", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    let cmp = isCmpOp(op);
+    let lIsFloat = isFloatSimple(ls);
+    let rIsFloat = isFloatSimple(rs);
+    if lIsFloat && rIsFloat {
+        let lk = simpleFloatKind(ls);
+        let rk = simpleFloatKind(rs);
+        let sameKind = floatKindEq2(lk, rk);
+        if !sameKind {
+            b.failDiag(b.err(Code.E305, "implicit Float/FastFloat mix; use `.asFast()`/`.asStrict()`", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+    }
+    if !b.denyTuple(l, "in a binary operation", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(r, "in a binary operation", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if lirTypeTag(lty) == TAG_VEC4F || lirTypeTag(lty) == TAG_VEC4I || lirTypeTag(rty) == TAG_VEC4F || lirTypeTag(rty) == TAG_VEC4I {
+        return lowerBinaryVec(b, op, l, r, lty, rty, span);
+    }
+    if !cmp && (lirTypeTag(lty) == TAG_STR || lirTypeTag(rty) == TAG_STR || lirTypeTag(lty) == 20 || lirTypeTag(rty) == 20) {
+        return lowerBinaryString(b, op, l, r, lty, rty, span);
+    }
+    if lirTypeTag(lty) == TAG_OBJ {
+        b.deferred("operator hook binary operation", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    let uintIntMix = (simpleEq(ls, Simple.UInt) && simpleEq(rs, Simple.Int)) || (simpleEq(ls, Simple.Int) && simpleEq(rs, Simple.UInt));
+    if uintIntMix {
+        b.failDiag(b.err(Code.E306, "implicit Int/UInt mix; convert explicitly with `UInt(x)` or `Int(x)`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let uintFloatMix = (simpleEq(ls, Simple.UInt) && isFloatSimple(rs)) || (isFloatSimple(ls) && simpleEq(rs, Simple.UInt));
+    if uintFloatMix {
+        b.failDiag(b.err(Code.E306, "implicit UInt/Float mix; convert explicitly with `Float(x)` or `UInt(x)`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let kind: NumKind = NumKind.Int;
+    if simpleEq(ls, Simple.UInt) || simpleEq(rs, Simple.UInt) {
+        kind = NumKind.UInt;
+    } else if simpleEq(ls, Simple.Fast) || simpleEq(ls, Simple.Fast32) || simpleEq(rs, Simple.Fast) || simpleEq(rs, Simple.Fast32) {
+        kind = NumKind.Float(FloatKind.Fast);
+    } else if isFloatSimple(ls) || isFloatSimple(rs) {
+        kind = NumKind.Float(FloatKind.Strict);
+    }
+    let isEqNe = binOpIsEqNe(op);
+    if cmp && isEqNe && ((lirTypeTag(lty) == TAG_STR && lirTypeTag(rty) == TAG_ANY) || (lirTypeTag(lty) == TAG_ANY && lirTypeTag(rty) == TAG_STR)) {
+        return lowerBinaryAnyStr(b, op, l, r, lty, span);
+    }
+    if cmp && isEqNe && lirTypeTag(lty) == TAG_ANY && lirTypeTag(rty) == TAG_ANY {
+        return lowerBinaryAnyAny(b, op, l, r, span);
+    }
+    let nullCmp = cmp && isEqNe && (lirTypeTag(lty) == 7 || lirTypeTag(rty) == 7);
+    let l2 = l;
+    let r2 = r;
+    if !nullCmp {
+        l2 = b.nubUse(b.unboxOperand(l, span), span);
+        r2 = b.nubUse(b.unboxOperand(r, span), span);
+    }
+    let promoted = promoteFloatPair(b, l2, r2, lty, rty, lhs, rhs, span);
+    l2 = promoted.lhs;
+    r2 = promoted.rhs;
+    lty = promoted.lty;
+    rty = promoted.rty;
+    if cmp {
+        return lowerBinaryCompare(b, op, l2, r2, lty, rty, kind, span);
+    }
+    let outTy: LirType = LirType.I64;
+    switch kind {
+        case.Int: outTy = LirType.I64;
+        pass;
+        case.UInt: outTy = LirType.U64;
+        pass;
+        case.Float(fk):
+        if lirTypeTag(lty) == TAG_F32 || lirTypeTag(rty) == TAG_F32 {
+            outTy = LirType.F32(fk);
+        } else {
+            outTy = LirType.F64(fk);
+        }
+        pass;
+    }
+    pass;
+    let dst = b.localOf(outTy);
+    let arith = arithOpOf(op);
+    switch arith {
+        case.Add: pass;
+        case.Sub: pass;
+        case.Mul: pass;
+        case.Div: pass;
+        case.Mod: pass;
+        case.BitAnd: pass;
+        case.BitOr: pass;
+        case.BitXor: pass;
+        case.Shl: pass;
+        case.Shr: pass;
+        case.Zshr: pass;
+    }
+    pass;
+    if !arithIsBasic(arith) {
+        b.iceNote("unhandled arithmetic operator", true, span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    b.emit(Instr.Arith(span, arith, kind, dst, l2, r2));
+    let s2 = Simple.Int;
+    switch kind {
+        case.Int: s2 = Simple.Int;
+        pass;
+        case.UInt: s2 = Simple.UInt;
+        pass;
+        case.Float(_): s2 = simpleOf(outTy);
+        pass;
+    }
+    pass;
+    return new ExprRes(dst, s2);
+}
+
+fn lowerInterpPart(b: Builder, part: InterpPart, span: Span): Int {
+    switch part {
+        case.Text(txt):
+        let dst = b.localOf(LirType.Str);
+        b.emit(Instr.Const(span, dst, Lit.Str(txt)));
+        return dst;
+        case.Expr(se):
+        let r = lowerExprSpanned(b, se);
+        if b.failed {
+            return -1;
+        }
+        if !b.denyTuple(r.local, "in string interpolation", se.span) {
+            return -1;
+        }
+        let dst2 = b.localOf(LirType.Str);
+        emitToStr(b, dst2, r.local, span);
+        return dst2;
+    }
+}
+
+fn lowerExprSpannedEff(b: Builder, se: Spanned<Expr>, parent: Span): ExprRes {
+    let node = se.node;
+    return lowerExpr(b, node, effSpan(se.span, parent));
+}
+
+fn floatKindEq2(a: FloatKind, b: FloatKind): Bool {
+    switch a {
+        case.Strict:
+        switch b {
+            case.Strict: return true;
+            case.Fast: return false;
+        }
+        pass;
+        pass;
+        case.Fast:
+        switch b {
+            case.Strict: return false;
+            case.Fast: return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn binOpIsEqNe(op: BinOp): Bool {
+    switch op {
+        case.Eq: return true;
+        case.NotEq: return true;
+        case.Add: return false;
+        case.Sub: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+        case.Lt: return false;
+        case.LtEq: return false;
+        case.Gt: return false;
+        case.GtEq: return false;
+        case.And: return false;
+        case.Or: return false;
+    }
+    return false;
+}
+
+fn arithOpOf(op: BinOp): ArithOp {
+    switch op {
+        case.Add: return ArithOp.Add;
+        case.Sub: return ArithOp.Sub;
+        case.Mul: return ArithOp.Mul;
+        case.Div: return ArithOp.Div;
+        case.Mod: return ArithOp.Mod;
+        case.BitAnd: return ArithOp.BitAnd;
+        case.BitOr: return ArithOp.BitOr;
+        case.BitXor: return ArithOp.BitXor;
+        case.Shl: return ArithOp.Shl;
+        case.Shr: return ArithOp.Shr;
+        case.Zshr: return ArithOp.Zshr;
+        case.Eq: return ArithOp.Add;
+        case.NotEq: return ArithOp.Add;
+        case.Lt: return ArithOp.Add;
+        case.LtEq: return ArithOp.Add;
+        case.Gt: return ArithOp.Add;
+        case.GtEq: return ArithOp.Add;
+        case.And: return ArithOp.Add;
+        case.Or: return ArithOp.Add;
+    }
+    return ArithOp.Add;
+}
+
+fn arithIsBasic(op: ArithOp): Bool {
+    switch op {
+        case.Add: return true;
+        case.Sub: return true;
+        case.Mul: return true;
+        case.Div: return true;
+        case.Mod: return true;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+    }
+    return false;
+}
+
+export class Promoted {
+    let lhs: Int;
+    let rhs: Int;
+    let lty: LirType;
+    let rty: LirType;
+
+    init(lhs: Int, rhs: Int, lty: LirType, rty: LirType) {
+        this.lhs = lhs;
+        this.rhs = rhs;
+        this.lty = lty;
+        this.rty = rty;
+    }
+}
+
+fn promoteFloatPair(b: Builder, l: Int, r: Int, lty: LirType, rty: LirType, lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span): Promoted {
+    let lTag = lirTypeTag(lty);
+    let rTag = lirTypeTag(rty);
+    let lIsFloat = lTag == TAG_F64 || lTag == TAG_F32;
+    let rIsFloat = rTag == TAG_F64 || rTag == TAG_F32;
+    if !lIsFloat || !rIsFloat {
+        return new Promoted(l, r, lty, rty);
+    }
+    let l32 = lTag == TAG_F32;
+    let r32 = rTag == TAG_F32;
+    if l32 == r32 {
+        return new Promoted(l, r, lty, rty);
+    }
+    let lkText = floatKindTextOf(lty);
+    let lk = FloatKind.Strict;
+    if lkText == "Fast" {
+        lk = FloatKind.Fast;
+    }
+    let lhsIsFloatLit = isFloatLitSpanned(lhs);
+    let rhsIsFloatLit = isFloatLitSpanned(rhs);
+    let target32 = false;
+    if lhsIsFloatLit {
+        target32 = r32;
+    } else if rhsIsFloatLit {
+        target32 = l32;
+    } else {
+        target32 = l32 && r32;
+    }
+    let target: LirType = LirType.F64(lk);
+    if target32 {
+        target = LirType.F32(lk);
+    }
+    let l2 = convertFloatTo(b, l, lty, target, span);
+    let r2 = convertFloatTo(b, r, rty, target, span);
+    return new Promoted(l2, r2, target, target);
+}
+
+fn isFloatLitSpanned(se: Spanned<Expr>): Bool {
+    let node = se.node;
+    return isFloatLit(node);
+}
+
+fn isFloatLit(node: Expr): Bool {
+    switch node {
+        case.Float(_): return true;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn convertFloatTo(b: Builder, v: Int, fromTy: LirType, target: LirType, span: Span): Int {
+    if lirTypeTag(fromTy) == lirTypeTag(target) && floatKindTextOf(fromTy) == floatKindTextOf(target) {
+        return v;
+    }
+    let dst = b.localOf(target);
+    let kind = ConvertKind.F64ToF32;
+    if lirTypeTag(fromTy) == TAG_F32 && lirTypeTag(target) == TAG_F64 {
+        kind = ConvertKind.F32ToF64;
+    }
+    b.emit(Instr.Convert(span, dst, v, kind));
+    return dst;
+}
+
+fn cmpOpOf(op: BinOp): CmpOp {
+    switch op {
+        case.Eq: return CmpOp.Eq;
+        case.NotEq: return CmpOp.NotEq;
+        case.Lt: return CmpOp.Lt;
+        case.LtEq: return CmpOp.LtEq;
+        case.Gt: return CmpOp.Gt;
+        case.GtEq: return CmpOp.GtEq;
+        case.Add: return CmpOp.Eq;
+        case.Sub: return CmpOp.Eq;
+        case.Mul: return CmpOp.Eq;
+        case.Div: return CmpOp.Eq;
+        case.Mod: return CmpOp.Eq;
+        case.BitAnd: return CmpOp.Eq;
+        case.BitOr: return CmpOp.Eq;
+        case.BitXor: return CmpOp.Eq;
+        case.Shl: return CmpOp.Eq;
+        case.Shr: return CmpOp.Eq;
+        case.Zshr: return CmpOp.Eq;
+        case.And: return CmpOp.Eq;
+        case.Or: return CmpOp.Eq;
+    }
+    return CmpOp.Eq;
+}
+
+fn lowerBinaryCompare(b: Builder, op: BinOp, l: Int, r: Int, lty: LirType, rty: LirType, kind: NumKind, span: Span): ExprRes {
+    let isEqNe = binOpIsEqNe(op);
+    if isEqNe && lirTypeTag(lty) == TAG_STR && lirTypeTag(rty) == TAG_STR {
+        let dst = b.localOf(LirType.Bool);
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("streq"), [l, r])));
+        switch op {
+            case.NotEq:
+            let tmp = b.localOf(LirType.Bool);
+            b.emitCopy(tmp, dst, span);
+            b.emit(Instr.Not(span, dst, tmp));
+            pass;
+            case.Eq: pass;
+            case.Add: pass;
+            case.Sub: pass;
+            case.Mul: pass;
+            case.Div: pass;
+            case.Mod: pass;
+            case.BitAnd: pass;
+            case.BitOr: pass;
+            case.BitXor: pass;
+            case.Shl: pass;
+            case.Shr: pass;
+            case.Zshr: pass;
+            case.Lt: pass;
+            case.LtEq: pass;
+            case.Gt: pass;
+            case.GtEq: pass;
+            case.And: pass;
+            case.Or: pass;
+        }
+        pass;
+        return new ExprRes(dst, Simple.Other);
+    }
+    let isOrder = binOpIsOrder(op);
+    if isOrder && lirTypeTag(lty) == TAG_STR && lirTypeTag(rty) == TAG_STR {
+        let cv = b.localOf(LirType.I64);
+        let noErr2: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [cv], noErr2, CallTarget.Builtin("strcmp"), [l, r])));
+        let zero = b.localOf(LirType.I64);
+        b.emit(Instr.Const(span, zero, Lit.Int(0)));
+        let dst2 = b.localOf(LirType.Bool);
+        b.emit(Instr.Cmp(span, cmpOpOf(op), NumKind.Int, dst2, cv, zero));
+        return new ExprRes(dst2, Simple.Other);
+    }
+    if isEqNe && lirTypeTag(lty) == TAG_ENUM && lirTypeTag(rty) == TAG_ENUM {
+        let same = enumIdOf(lty) == enumIdOf(rty);
+        let dst3 = b.localOf(LirType.Bool);
+        if same {
+            let lt = b.localOf(LirType.I64);
+            let rt = b.localOf(LirType.I64);
+            b.emit(Instr.EnumTag(span, lt, l));
+            b.emit(Instr.EnumTag(span, rt, r));
+            let cop = CmpOp.Eq;
+            switch op {
+                case.NotEq: cop = CmpOp.NotEq;
+                pass;
+                case.Eq: cop = CmpOp.Eq;
+                pass;
+                case.Add: pass;
+                case.Sub: pass;
+                case.Mul: pass;
+                case.Div: pass;
+                case.Mod: pass;
+                case.BitAnd: pass;
+                case.BitOr: pass;
+                case.BitXor: pass;
+                case.Shl: pass;
+                case.Shr: pass;
+                case.Zshr: pass;
+                case.Lt: pass;
+                case.LtEq: pass;
+                case.Gt: pass;
+                case.GtEq: pass;
+                case.And: pass;
+                case.Or: pass;
+            }
+            pass;
+            b.emit(Instr.Cmp(span, cop, NumKind.Int, dst3, lt, rt));
+        } else {
+            let c = b.localOf(LirType.Bool);
+            b.emit(Instr.Const(span, c, Lit.Bool(false)));
+            switch op {
+                case.Eq:
+                b.emitCopy(dst3, c, span);
+                pass;
+                case.NotEq:
+                b.emit(Instr.Not(span, dst3, c));
+                pass;
+                case.Add: pass;
+                case.Sub: pass;
+                case.Mul: pass;
+                case.Div: pass;
+                case.Mod: pass;
+                case.BitAnd: pass;
+                case.BitOr: pass;
+                case.BitXor: pass;
+                case.Shl: pass;
+                case.Shr: pass;
+                case.Zshr: pass;
+                case.Lt: pass;
+                case.LtEq: pass;
+                case.Gt: pass;
+                case.GtEq: pass;
+                case.And: pass;
+                case.Or: pass;
+            }
+            pass;
+        }
+        return new ExprRes(dst3, Simple.Other);
+    }
+    let dst4 = b.localOf(LirType.Bool);
+    if !binOpIsCmp16(op) {
+        b.iceNote("unhandled comparison operator", true, span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    b.emit(Instr.Cmp(span, cmpOpOf(op), kind, dst4, l, r));
+    return new ExprRes(dst4, Simple.Other);
+}
+
+fn binOpIsOrder(op: BinOp): Bool {
+    switch op {
+        case.Lt: return true;
+        case.LtEq: return true;
+        case.Gt: return true;
+        case.GtEq: return true;
+        case.Add: return false;
+        case.Sub: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+        case.Eq: return false;
+        case.NotEq: return false;
+        case.And: return false;
+        case.Or: return false;
+    }
+    return false;
+}
+
+fn binOpIsCmp16(op: BinOp): Bool {
+    switch op {
+        case.Eq: return true;
+        case.NotEq: return true;
+        case.Lt: return true;
+        case.LtEq: return true;
+        case.Gt: return true;
+        case.GtEq: return true;
+        case.Add: return false;
+        case.Sub: return false;
+        case.Mul: return false;
+        case.Div: return false;
+        case.Mod: return false;
+        case.BitAnd: return false;
+        case.BitOr: return false;
+        case.BitXor: return false;
+        case.Shl: return false;
+        case.Shr: return false;
+        case.Zshr: return false;
+        case.And: return false;
+        case.Or: return false;
+    }
+    return false;
+}
+
+fn lowerBinaryAnyAny(b: Builder, op: BinOp, l: Int, r: Int, span: Span): ExprRes {
+    let dst = b.localOf(LirType.Bool);
+    let noErr: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("__rnx_eq_any"), [l, r])));
+    switch op {
+        case.NotEq:
+        let tmp = b.localOf(LirType.Bool);
+        b.emitCopy(tmp, dst, span);
+        b.emit(Instr.Not(span, dst, tmp));
+        pass;
+        case.Eq: pass;
+        case.Add: pass;
+        case.Sub: pass;
+        case.Mul: pass;
+        case.Div: pass;
+        case.Mod: pass;
+        case.BitAnd: pass;
+        case.BitOr: pass;
+        case.BitXor: pass;
+        case.Shl: pass;
+        case.Shr: pass;
+        case.Zshr: pass;
+        case.Lt: pass;
+        case.LtEq: pass;
+        case.Gt: pass;
+        case.GtEq: pass;
+        case.And: pass;
+        case.Or: pass;
+    }
+    pass;
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerBinaryAnyStr(b: Builder, op: BinOp, l: Int, r: Int, lty: LirType, span: Span): ExprRes {
+    let anyv = l;
+    let strv = r;
+    if lirTypeTag(lty) != TAG_ANY {
+        anyv = r;
+        strv = l;
+    }
+    let dst = b.localOf(LirType.Bool);
+    let noErr: Int? = null;
+    b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Builtin("__rnx_eq_any_str"), [anyv, strv])));
+    switch op {
+        case.NotEq:
+        let tmp = b.localOf(LirType.Bool);
+        b.emitCopy(tmp, dst, span);
+        b.emit(Instr.Not(span, dst, tmp));
+        pass;
+        case.Eq: pass;
+        case.Add: pass;
+        case.Sub: pass;
+        case.Mul: pass;
+        case.Div: pass;
+        case.Mod: pass;
+        case.BitAnd: pass;
+        case.BitOr: pass;
+        case.BitXor: pass;
+        case.Shl: pass;
+        case.Shr: pass;
+        case.Zshr: pass;
+        case.Lt: pass;
+        case.LtEq: pass;
+        case.Gt: pass;
+        case.GtEq: pass;
+        case.And: pass;
+        case.Or: pass;
+    }
+    pass;
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerBinaryString(b: Builder, op: BinOp, l: Int, r: Int, lty: LirType, rty: LirType, span: Span): ExprRes {
+    let isAdd = false;
+    switch op {
+        case.Add: isAdd = true;
+        pass;
+        case.Sub: isAdd = false;
+        pass;
+        case.Mul: isAdd = false;
+        pass;
+        case.Div: isAdd = false;
+        pass;
+        case.Mod: isAdd = false;
+        pass;
+        case.BitAnd: isAdd = false;
+        pass;
+        case.BitOr: isAdd = false;
+        pass;
+        case.BitXor: isAdd = false;
+        pass;
+        case.Shl: isAdd = false;
+        pass;
+        case.Shr: isAdd = false;
+        pass;
+        case.Zshr: isAdd = false;
+        pass;
+        case.Eq: isAdd = false;
+        pass;
+        case.NotEq: isAdd = false;
+        pass;
+        case.Lt: isAdd = false;
+        pass;
+        case.LtEq: isAdd = false;
+        pass;
+        case.Gt: isAdd = false;
+        pass;
+        case.GtEq: isAdd = false;
+        pass;
+        case.And: isAdd = false;
+        pass;
+        case.Or: isAdd = false;
+        pass;
+    }
+    pass;
+    if !isAdd {
+        b.failDiag(b.err(Code.E108, "strings support `+` only", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let dst = b.localOf(LirType.Str);
+    let ll = l;
+    if lirTypeTag(lty) == TAG_STR {
+        ll = l;
+    } else if lirTypeTag(lty) == 20 {
+        let t = b.localOf(LirType.Str);
+        let noErr: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [t], noErr, CallTarget.Builtin("__rnx_error_str"), [l])));
+        ll = t;
+    } else {
+        let t2 = b.localOf(LirType.Str);
+        emitToStr(b, t2, l, span);
+        ll = t2;
+    }
+    let rr = r;
+    if lirTypeTag(rty) == TAG_STR {
+        rr = r;
+    } else if lirTypeTag(rty) == 20 {
+        let t3 = b.localOf(LirType.Str);
+        let noErr2: Int? = null;
+        b.emit(Instr.Call(new CallData(span, [t3], noErr2, CallTarget.Builtin("__rnx_error_str"), [r])));
+        rr = t3;
+    } else {
+        let t4 = b.localOf(LirType.Str);
+        emitToStr(b, t4, r, span);
+        rr = t4;
+    }
+    b.emit(Instr.Concat(span, dst, ll, rr));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerBinaryVec(b: Builder, op: BinOp, l: Int, r: Int, lty: LirType, rty: LirType, span: Span): ExprRes {
+    let lt = lirTypeTag(lty);
+    let rt = lirTypeTag(rty);
+    let kindF = false;
+    if lt == TAG_VEC4F && rt == TAG_VEC4F {
+        kindF = true;
+    } else if lt == TAG_VEC4I && rt == TAG_VEC4I {
+        kindF = false;
+    } else {
+        b.failDiag(b.err(Code.E108, "vector operands must both be Vec4f or both Vec4i", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let vop = VecOp.Add;
+    let ok = true;
+    switch op {
+        case.Add: vop = VecOp.Add;
+        pass;
+        case.Sub: vop = VecOp.Sub;
+        pass;
+        case.Mul: vop = VecOp.Mul;
+        pass;
+        case.Div: vop = VecOp.Div;
+        pass;
+        case.Mod: ok = false;
+        pass;
+        case.BitAnd: ok = false;
+        pass;
+        case.BitOr: ok = false;
+        pass;
+        case.BitXor: ok = false;
+        pass;
+        case.Shl: ok = false;
+        pass;
+        case.Shr: ok = false;
+        pass;
+        case.Zshr: ok = false;
+        pass;
+        case.Eq: ok = false;
+        pass;
+        case.NotEq: ok = false;
+        pass;
+        case.Lt: ok = false;
+        pass;
+        case.LtEq: ok = false;
+        pass;
+        case.Gt: ok = false;
+        pass;
+        case.GtEq: ok = false;
+        pass;
+        case.And: ok = false;
+        pass;
+        case.Or: ok = false;
+        pass;
+    }
+    pass;
+    if !ok {
+        b.failDiag(b.err(Code.E108, "vectors support `+`, `-`, `*`, `/` only", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let vk = VecKind.I;
+    let outTy: LirType = LirType.Vec4i;
+    if kindF {
+        vk = VecKind.F;
+        outTy = LirType.Vec4f;
+    }
+    let dst = b.localOf(outTy);
+    b.emit(Instr.VecArith(span, dst, vop, vk, l, r));
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerBinaryBitwise(b: Builder, op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span): ExprRes {
+    let lr = lowerExprSpannedEff(b, lhs, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let rr = lowerExprSpannedEff(b, rhs, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let l = lr.local;
+    let r = rr.local;
+    if lirTypeTag(b.localTy(r)) == TAG_U64 {
+        l = coerceLiteralUint(b, l, lhs, span);
+    }
+    if lirTypeTag(b.localTy(l)) == TAG_U64 {
+        r = coerceLiteralUint(b, r, rhs, span);
+    }
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(l, "in a bitwise operation", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(r, "in a bitwise operation", span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let lty = b.localTy(l);
+    let rty = b.localTy(r);
+    let lSigned = isSignedIntTy(lty);
+    let rSigned = isSignedIntTy(rty);
+    let lOk = lSigned || lirTypeTag(lty) == TAG_U64;
+    let rOk = rSigned || lirTypeTag(rty) == TAG_U64;
+    if !lOk || !rOk {
+        b.failDiag(b.err(Code.E108, "bitwise operations need `Int` operands", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    if (lirTypeTag(lty) == TAG_U64 && rSigned) || (lirTypeTag(rty) == TAG_U64 && lSigned) {
+        b.failDiag(b.err(Code.E306, "implicit Int/UInt mix in bitwise operation", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let unsigned = lirTypeTag(lty) == TAG_U64 || lirTypeTag(rty) == TAG_U64;
+    let arith = ArithOp.BitAnd;
+    switch op {
+        case.BitAnd: arith = ArithOp.BitAnd;
+        pass;
+        case.BitOr: arith = ArithOp.BitOr;
+        pass;
+        case.BitXor: arith = ArithOp.BitXor;
+        pass;
+        case.Shl: arith = ArithOp.Shl;
+        pass;
+        case.Shr:
+        if unsigned {
+            arith = ArithOp.Zshr;
+        } else {
+            arith = ArithOp.Shr;
+        }
+        pass;
+        case.Zshr: arith = ArithOp.Zshr;
+        pass;
+        case.Add: arith = ArithOp.Zshr;
+        pass;
+        case.Sub: arith = ArithOp.Zshr;
+        pass;
+        case.Mul: arith = ArithOp.Zshr;
+        pass;
+        case.Div: arith = ArithOp.Zshr;
+        pass;
+        case.Mod: arith = ArithOp.Zshr;
+        pass;
+        case.Eq: arith = ArithOp.Zshr;
+        pass;
+        case.NotEq: arith = ArithOp.Zshr;
+        pass;
+        case.Lt: arith = ArithOp.Zshr;
+        pass;
+        case.LtEq: arith = ArithOp.Zshr;
+        pass;
+        case.Gt: arith = ArithOp.Zshr;
+        pass;
+        case.GtEq: arith = ArithOp.Zshr;
+        pass;
+        case.And: arith = ArithOp.Zshr;
+        pass;
+        case.Or: arith = ArithOp.Zshr;
+        pass;
+    }
+    pass;
+    let kind = NumKind.Int;
+    let outTy: LirType = LirType.I64;
+    if unsigned {
+        kind = NumKind.UInt;
+        outTy = LirType.U64;
+    }
+    let dst = b.localOf(outTy);
+    b.emit(Instr.Arith(span, arith, kind, dst, l, r));
+    let s2 = Simple.Int;
+    if unsigned {
+        s2 = Simple.UInt;
+    }
+    return new ExprRes(dst, s2);
+}
+
+fn isSignedIntTy(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_I64 || tag == 2;
+}
+
+fn lowerBinaryLogic(b: Builder, op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span): ExprRes {
+    let lr = lowerExprSpannedEff(b, lhs, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let l = b.nubCond(lr.local, effSpan(lhs.span, span));
+    let dst = b.localOf(LirType.Bool);
+    let rhsBb = b.newBlock();
+    let merge = b.newBlock();
+    let isAnd = false;
+    switch op {
+        case.And: isAnd = true;
+        pass;
+        case.Or: isAnd = false;
+        pass;
+        case.Add: isAnd = false;
+        pass;
+        case.Sub: isAnd = false;
+        pass;
+        case.Mul: isAnd = false;
+        pass;
+        case.Div: isAnd = false;
+        pass;
+        case.Mod: isAnd = false;
+        pass;
+        case.BitAnd: isAnd = false;
+        pass;
+        case.BitOr: isAnd = false;
+        pass;
+        case.BitXor: isAnd = false;
+        pass;
+        case.Shl: isAnd = false;
+        pass;
+        case.Shr: isAnd = false;
+        pass;
+        case.Zshr: isAnd = false;
+        pass;
+        case.Eq: isAnd = false;
+        pass;
+        case.NotEq: isAnd = false;
+        pass;
+        case.Lt: isAnd = false;
+        pass;
+        case.LtEq: isAnd = false;
+        pass;
+        case.Gt: isAnd = false;
+        pass;
+        case.GtEq: isAnd = false;
+        pass;
+    }
+    pass;
+    if isAnd {
+        let skip = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, l, rhsBb, skip));
+        b.setCurrent(skip);
+        let f = b.localOf(LirType.Bool);
+        b.emit(Instr.Const(span, f, Lit.Bool(false)));
+        b.emitCopy(dst, f, span);
+        b.setTerm(Terminator.Br(merge));
+    } else {
+        let skip2 = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, l, skip2, rhsBb));
+        b.setCurrent(skip2);
+        let t = b.localOf(LirType.Bool);
+        b.emit(Instr.Const(span, t, Lit.Bool(true)));
+        b.emitCopy(dst, t, span);
+        b.setTerm(Terminator.Br(merge));
+    }
+    b.setCurrent(rhsBb);
+    let rr = lowerExprSpannedEff(b, rhs, span);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let r2 = b.nubUse(rr.local, effSpan(rhs.span, span));
+    b.emitCopy(dst, r2, span);
+    if !b.terminated {
+        b.setTerm(Terminator.Br(merge));
+    }
+    b.setCurrent(merge);
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerUnary(b: Builder, op: UnOp, rhs: Spanned<Expr>, span: Span): ExprRes {
+    let rr = lowerExprSpanned(b, rhs);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let v = rr.local;
+    let s2 = rr.simple;
+    if !b.denyTuple(v, "in a unary operation", rhs.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let isNeg = false;
+    let isNot = false;
+    let isBitNot = false;
+    let isAddrOf = false;
+    let isDeref = false;
+    let isPre = false;
+    switch op {
+        case.Neg: isNeg = true;
+        pass;
+        case.Not: isNot = true;
+        pass;
+        case.BitNot: isBitNot = true;
+        pass;
+        case.AddrOf: isAddrOf = true;
+        pass;
+        case.Deref: isDeref = true;
+        pass;
+        case.PreInc: isPre = true;
+        pass;
+        case.PreDec: isPre = true;
+        pass;
+    }
+    pass;
+    if isPre {
+        b.deferred("prefix inc/dec", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    if isNeg && lirTypeTag(b.localTy(v)) == TAG_OBJ {
+        b.deferred("operator hook unary operation", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    if isAddrOf {
+        if b.unsafeDepth == 0 {
+            b.failDiag(b.err(Code.E202, "address-of needs `unsafe`", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        b.deferred("address-of", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    if isDeref {
+        if b.unsafeDepth == 0 {
+            b.failDiag(b.err(Code.E202, "pointer dereference requires unsafe block", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        b.deferred("pointer dereference", span);
+        return new ExprRes(-1, Simple.Other);
+    }
+    let dst = b.localOf(b.localTy(v));
+    if isNeg {
+        let kind: NumKind = NumKind.Int;
+        switch s2 {
+            case.Int: kind = NumKind.Int;
+            pass;
+            case.UInt: kind = NumKind.UInt;
+            pass;
+            case.Strict: kind = NumKind.Float(FloatKind.Strict);
+            pass;
+            case.Strict32: kind = NumKind.Float(FloatKind.Strict);
+            pass;
+            case.Fast: kind = NumKind.Float(FloatKind.Fast);
+            pass;
+            case.Fast32: kind = NumKind.Float(FloatKind.Fast);
+            pass;
+            case.Other: kind = NumKind.Int;
+            pass;
+        }
+        pass;
+        b.emit(Instr.Neg(span, kind, dst, v));
+        return new ExprRes(dst, s2);
+    }
+    if isNot {
+        b.emit(Instr.Not(span, dst, v));
+        return new ExprRes(dst, s2);
+    }
+    if isBitNot {
+        let vty = b.localTy(v);
+        let vtag = lirTypeTag(vty);
+        if vtag != TAG_I64 && vtag != TAG_U64 {
+            b.failDiag(b.err(Code.E108, "bitwise `~` needs an `Int` operand", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let unsigned = vtag == TAG_U64;
+        let mask = b.localOf(vty);
+        if unsigned {
+            b.emit(Instr.Const(span, mask, Lit.UInt(-1)));
+        } else {
+            b.emit(Instr.Const(span, mask, Lit.Int(-1)));
+        }
+        let kind2 = NumKind.Int;
+        if unsigned {
+            kind2 = NumKind.UInt;
+        }
+        b.emit(Instr.Arith(span, ArithOp.BitXor, kind2, dst, v, mask));
+        return new ExprRes(dst, s2);
+    }
+    return new ExprRes(dst, s2);
+}
+
+fn lowerTernary(b: Builder, cond: Spanned<Expr>, thenE: Spanned<Expr>, elseE: Spanned<Expr>, span: Span): ExprRes {
+    let cr = lowerExprSpanned(b, cond);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(cr.local, "as a ternary condition", cond.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let tBb = b.newBlock();
+    let eBb = b.newBlock();
+    let merge = b.newBlock();
+    b.setTerm(Terminator.BrIf(span, cr.local, tBb, eBb));
+    b.setCurrent(tBb);
+    let tr = lowerExprSpanned(b, thenE);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(tr.local, "as a ternary branch", thenE.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let outTy = b.localTy(tr.local);
+    let dst = b.localOf(outTy);
+    b.emitCopy(dst, tr.local, span);
+    if !b.terminated {
+        b.setTerm(Terminator.Br(merge));
+    }
+    b.setCurrent(eBb);
+    let er = lowerExprSpanned(b, elseE);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    if !b.denyTuple(er.local, "as a ternary branch", elseE.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    b.emitCopy(dst, er.local, span);
+    if !b.terminated {
+        b.setTerm(Terminator.Br(merge));
+    }
+    b.setCurrent(merge);
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn lowerBlock(b: Builder, blk: Block): Void {
+    b.pushScope();
+    let i = 0;
+    while i < blk.stmts.length() {
+        let st = blk.stmts[i];
+        if b.terminated {
+            b.failDiag(b.err(Code.E108, "unreachable statement", st.span));
+            return;
+        }
+        let node = st.node;
+        lowerStmt(b, node, st.span);
+        if b.failed {
+            return;
+        }
+        i = i + 1;
+    }
+    b.popScope();
+}
+
+fn lowerBlockStmts(b: Builder, stmts: Array<Spanned<Stmt>>): Void {
+    let i = 0;
+    while i < stmts.length() {
+        let st = stmts[i];
+        if b.terminated {
+            b.failDiag(b.err(Code.E108, "unreachable statement", st.span));
+            return;
+        }
+        let node = st.node;
+        lowerStmt(b, node, st.span);
+        if b.failed {
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
+    switch st {
+        case.Var(_, isStatic, name, tyOpt, value):
+        if isStatic {
+            b.deferred("static variable", span);
+            return;
+        }
+        let hasTy = tyOpt != null;
+        let tyDummy = Type.named("Any");
+        if hasTy {
+            tyDummy = tyOpt as Type;
+        }
+        lowerVarInner(b, name, hasTy, tyDummy, value, span);
+        pass;
+        case.DestructureTuple(_, _, _):
+        b.deferred("tuple destructure statement", span);
+        pass;
+        case.DestructureRecord(_, _, _):
+        b.deferred("record destructure statement", span);
+        pass;
+        case.DestructureArray(_, _, _):
+        b.deferred("array destructure statement", span);
+        pass;
+        case.Assign(target, op, value):
+        lowerAssign(b, target, op, value, span);
+        pass;
+        case.Expr(e):
+        lowerExprSpanned(b, e);
+        pass;
+        case.Assert(e):
+        lowerAssert(b, e, span);
+        pass;
+        case.If(cond, thenBlock, otherwise):
+        lowerIf(b, cond, thenBlock, otherwise, span);
+        pass;
+        case.While(cond, body):
+        lowerWhile(b, cond, body, span);
+        pass;
+        case.DoWhile(body, cond):
+        lowerDoWhile(b, body, cond, span);
+        pass;
+        case.For(_, _, _):
+        b.deferred("for statement", span);
+        pass;
+        case.Switch(_, _, _):
+        b.deferred("switch statement", span);
+        pass;
+        case.Return(v):
+        lowerReturn(b, v, span);
+        pass;
+        case.Break:
+        lowerBreak(b, span);
+        pass;
+        case.Continue:
+        lowerContinue(b, span);
+        pass;
+        case.Pass: pass;
+        case.Empty: pass;
+        case.Fallthrough:
+        b.deferred("fallthrough statement", span);
+        pass;
+        case.Defer(_):
+        b.deferred("defer statement", span);
+        pass;
+        case.Guard(_, _, _):
+        b.deferred("guard statement", span);
+        pass;
+        case.Try(_, _, _):
+        b.deferred("try statement", span);
+        pass;
+        case.UnsafeBlock(_):
+        b.deferred("unsafe statement", span);
+        pass;
+        case.ArenaBlock(_, _):
+        b.deferred("arena statement", span);
+        pass;
+        case.Throw(_):
+        b.deferred("throw statement", span);
+        pass;
+        case.Slot(_, _):
+        b.failDiag(b.err(Code.E108, "a slot is only valid directly inside a collection block", span));
+        pass;
+        case.Spread(_):
+        b.deferred("spread statement", span);
+        pass;
+    }
+    pass;
+}
+
+fn lowerAssert(b: Builder, e: Spanned<Expr>, span: Span): Void {
+    let r = lowerExprSpanned(b, e);
+    if b.failed {
+        return;
+    }
+    if !b.denyTuple(r.local, "as an assertion", e.span) {
+        return;
+    }
+    let msg = b.localOf(LirType.Str);
+    b.emit(Instr.Const(span, msg, Lit.Str("assertion failed")));
+    b.emit(Instr.Assert(span, r.local, msg));
+}
+
+fn lowerIf(b: Builder, cond: IfCond, thenBlock: Block, otherwise: Else?, span: Span): Void {
+    let merge = b.newBlock();
+    switch cond {
+        case.Expr(e):
+        let cr = lowerExprSpanned(b, e);
+        if b.failed {
+            return;
+        }
+        if !b.denyTuple(cr.local, "as a condition", e.span) {
+            return;
+        }
+        let c = b.nubCond(cr.local, e.span);
+        let thenBb = b.newBlock();
+        let elseBb = b.newBlock();
+        b.setTerm(Terminator.BrIf(span, c, thenBb, elseBb));
+        b.setCurrent(thenBb);
+        lowerBlock(b, thenBlock);
+        if b.failed {
+            return;
+        }
+        if !b.terminated {
+            b.setTerm(Terminator.Br(merge));
+        }
+        b.setCurrent(elseBb);
+        lowerElse(b, otherwise, merge);
+        b.setCurrent(merge);
+        pass;
+        case.Let(_, _):
+        b.deferred("if-let condition", span);
+        pass;
+    }
+    pass;
+}
+
+fn lowerElse(b: Builder, otherwise: Else?, merge: Int): Void {
+    if otherwise == null {
+        b.setTerm(Terminator.Br(merge));
+        return;
+    }
+    let ow = otherwise as Else;
+    switch ow {
+        case.Block(blk):
+        lowerBlock(b, blk);
+        if b.failed {
+            return;
+        }
+        if !b.terminated {
+            b.setTerm(Terminator.Br(merge));
+        }
+        pass;
+        case.If(st):
+        let node = st.node;
+        lowerStmt(b, node, st.span);
+        if b.failed {
+            return;
+        }
+        if !b.terminated {
+            b.setTerm(Terminator.Br(merge));
+        }
+        pass;
+    }
+    pass;
+}
+
+fn lowerWhile(b: Builder, cond: Spanned<Expr>, body: Block, span: Span): Void {
+    let header = b.newBlock();
+    let lbody = b.newBlock();
+    let merge = b.newBlock();
+    b.setTerm(Terminator.Br(header));
+    b.setCurrent(header);
+    let cr = lowerExprSpanned(b, cond);
+    if b.failed {
+        return;
+    }
+    let c = b.nubCond(cr.local, cond.span);
+    b.setTerm(Terminator.BrIf(span, c, lbody, merge));
+    let depth = b.deferCount;
+    b.loopStack.push(new LoopCtx(merge, header, depth, 0));
+    b.setCurrent(lbody);
+    lowerBlock(b, body);
+    if b.failed {
+        return;
+    }
+    if !b.terminated {
+        b.setTerm(Terminator.Br(header));
+    }
+    popLoop(b);
+    b.setCurrent(merge);
+}
+
+fn popLoop(b: Builder): Void {
+    if b.loopStack.length() == 0 {
+        return;
+    }
+    let kept: Array<LoopCtx> = [];
+    let i = 0;
+    while i < b.loopStack.length() - 1 {
+        kept.push(b.loopStack[i]);
+        i = i + 1;
+    }
+    b.loopStack = kept;
+}
+
+fn lowerDoWhile(b: Builder, body: Block, cond: Spanned<Expr>, span: Span): Void {
+    let lbody = b.newBlock();
+    let header = b.newBlock();
+    let merge = b.newBlock();
+    b.setTerm(Terminator.Br(lbody));
+    let depth = b.deferCount;
+    b.loopStack.push(new LoopCtx(merge, header, depth, 0));
+    b.setCurrent(lbody);
+    lowerBlock(b, body);
+    if b.failed {
+        return;
+    }
+    if !b.terminated {
+        b.setTerm(Terminator.Br(header));
+    }
+    b.setCurrent(header);
+    let cr = lowerExprSpanned(b, cond);
+    if b.failed {
+        return;
+    }
+    let c = b.nubCond(cr.local, cond.span);
+    b.setTerm(Terminator.BrIf(span, c, lbody, merge));
+    popLoop(b);
+    b.setCurrent(merge);
+}
+
+fn lowerBreak(b: Builder, span: Span): Void {
+    if b.loopStack.length() == 0 {
+        b.failDiag(b.err(Code.E108, "`break` outside loop", span));
+        return;
+    }
+    let ctx = b.loopStack[b.loopStack.length() - 1];
+    b.emitRunDefers(ctx.deferDepth);
+    b.setTerm(Terminator.Br(ctx.breakBb));
+}
+
+fn lowerContinue(b: Builder, span: Span): Void {
+    if b.loopStack.length() == 0 {
+        b.failDiag(b.err(Code.E108, "`continue` outside loop", span));
+        return;
+    }
+    let ctx = b.loopStack[b.loopStack.length() - 1];
+    b.emitRunDefers(ctx.deferDepth);
+    b.setTerm(Terminator.Br(ctx.contBb));
+}
+
+export class VarRes {
+    let local: Int;
+    let ty: LirType;
+
+    init(local: Int, ty: LirType) {
+        this.local = local;
+        this.ty = ty;
+    }
+}
+
+export class UintLitRes {
+    let present: Bool;
+    let local: Int;
+
+    init(present: Bool, local: Int) {
+        this.present = present;
+        this.local = local;
+    }
+}
+
+fn uintLitLocal(b: Builder, node: Expr, span: Span, width: Int): UintLitRes {
+    switch node {
+        case.Int(n):
+        let bad = n < 0;
+        if width < 64 {
+            let maxv = pow2Int(width) - 1;
+            if n > maxv {
+                bad = true;
+            }
+        }
+        if bad {
+            b.failDiag(b.err(Code.E306, "integer literal out of range for unsigned " + width.toString() + "-bit type", span));
+            return new UintLitRes(false, -1);
+        }
+        let dst = b.localOf(LirType.U64);
+        b.emit(Instr.Const(span, dst, Lit.UInt(n)));
+        return new UintLitRes(true, dst);
+        case.UInt(n2):
+        let bad2 = false;
+        if width < 64 {
+            let maxv2 = pow2Int(width) - 1;
+            if n2 > maxv2 {
+                bad2 = true;
+            }
+        }
+        if bad2 {
+            b.failDiag(b.err(Code.E306, "integer literal out of range for unsigned " + width.toString() + "-bit type", span));
+            return new UintLitRes(false, -1);
+        }
+        let dst2 = b.localOf(LirType.U64);
+        b.emit(Instr.Const(span, dst2, Lit.UInt(n2)));
+        return new UintLitRes(true, dst2);
+        case.Ident(_): return new UintLitRes(false, -1);
+        case.This: return new UintLitRes(false, -1);
+        case.Super: return new UintLitRes(false, -1);
+        case.Bool(_): return new UintLitRes(false, -1);
+        case.Null: return new UintLitRes(false, -1);
+        case.Bytes(_): return new UintLitRes(false, -1);
+        case.Float(_): return new UintLitRes(false, -1);
+        case.Interp(_): return new UintLitRes(false, -1);
+        case.Array(_): return new UintLitRes(false, -1);
+        case.Record(_): return new UintLitRes(false, -1);
+        case.MapLiteral(_): return new UintLitRes(false, -1);
+        case.Binary(_, _, _): return new UintLitRes(false, -1);
+        case.Unary(_, _): return new UintLitRes(false, -1);
+        case.Postfix(_, _): return new UintLitRes(false, -1);
+        case.Ternary(_, _, _): return new UintLitRes(false, -1);
+        case.Coalesce(_, _): return new UintLitRes(false, -1);
+        case.OptChain(_, _): return new UintLitRes(false, -1);
+        case.OptCall(_, _, _): return new UintLitRes(false, -1);
+        case.Range(_, _, _): return new UintLitRes(false, -1);
+        case.Call(_, _, _, _): return new UintLitRes(false, -1);
+        case.New(_, _, _): return new UintLitRes(false, -1);
+        case.Index(_, _): return new UintLitRes(false, -1);
+        case.Member(_, _): return new UintLitRes(false, -1);
+        case.Cast(_, _): return new UintLitRes(false, -1);
+        case.Is(_, _): return new UintLitRes(false, -1);
+        case.ImplicitMember(_): return new UintLitRes(false, -1);
+        case.Macro(_, _, _): return new UintLitRes(false, -1);
+        case.Closure(_, _, _, _, _, _): return new UintLitRes(false, -1);
+        case.UnsafeBlock(_): return new UintLitRes(false, -1);
+        case.Await(_): return new UintLitRes(false, -1);
+        case.Propagate(_): return new UintLitRes(false, -1);
+        case.Tuple(_): return new UintLitRes(false, -1);
+        case.TupleGet(_, _): return new UintLitRes(false, -1);
+        case.Switch(_, _, _): return new UintLitRes(false, -1);
+        case.RegexLit(_, _, _): return new UintLitRes(false, -1);
+        case.Markup(_): return new UintLitRes(false, -1);
+    }
+}
+
+fn zeroLitOf(t: LirType): Lit {
+    switch t {
+        case.Bool: return Lit.Bool(false);
+        case.F64(k): return Lit.Float(0.0, k);
+        case.F32(k): return Lit.Float(0.0, k);
+        case.I64: return Lit.Int(0);
+        case.U64: return Lit.Int(0);
+        case.I8: return Lit.Int(0);
+        case.Str: return Lit.Null;
+        case.Null: return Lit.Null;
+        case.Any: return Lit.Null;
+        case.Obj(_): return Lit.Null;
+        case.Enum(_): return Lit.Null;
+        case.Pointer(_): return Lit.Null;
+        case.Pool: return Lit.Null;
+        case.Vec4f: return Lit.Null;
+        case.Vec4i: return Lit.Null;
+        case.Array(_): return Lit.Null;
+        case.Tuple(_): return Lit.Null;
+        case.Closure: return Lit.Null;
+        case.GenRef(_): return Lit.Null;
+        case.Range: return Lit.Null;
+        case.Error: return Lit.Null;
+        case.Void: return Lit.Null;
+    }
+}
+
+fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned<Expr>, span: Span): VarRes {
+    if hasTy && nubTy(ty) {
+        b.deferred("nullable primitive variable", span);
+        return new VarRes(-1, LirType.Any);
+    }
+    if hasTy {
+        let rt = b.resolveHere(ty);
+        if lirTypeTag(rt) == TAG_ENUM {
+            b.deferred("enum-typed variable", span);
+            return new VarRes(-1, LirType.Any);
+        }
+        if lirTypeTag(rt) == TAG_OBJ && ty.args.length() > 0 {
+            b.deferred("generic-specialized variable", span);
+            return new VarRes(-1, LirType.Any);
+        }
+    }
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return new VarRes(-1, LirType.Any);
+    }
+    let v = r.local;
+    let simple = r.simple;
+    if hasTy {
+        let width = unsignedWidth(ty);
+        if width > 0 {
+            let node = value.node;
+            let ul = uintLitLocal(b, node, value.span, width);
+            if b.failed {
+                return new VarRes(-1, LirType.Any);
+            }
+            if ul.present {
+                v = ul.local;
+                simple = Simple.UInt;
+            }
+            pass;
+        }
+    }
+    let t: LirType = LirType.Any;
+    if hasTy {
+        t = b.resolveHere(ty);
+    } else {
+        let vt0 = b.localTy(v);
+        if lirTypeTag(vt0) == 7 {
+            t = LirType.Any;
+        } else {
+            t = vt0;
+        }
+    }
+    if b.tuples.has(v) {
+        b.deferred("tuple variable value", span);
+        return new VarRes(-1, LirType.Any);
+    }
+    let dst = b.localOf(t);
+    if hasTy {
+        let tt = b.typeTargs(ty);
+        if tt.present {
+            b.localTargs.set(dst, tt.list);
+        }
+    }
+    if hasTy {
+        let vt = b.localTy(v);
+        let fresh = isArrayOrBytesNode(value);
+        if !b.checkArrayView(vt, t, fresh, value.span, "initializer of `" + name + "`") {
+            return new VarRes(-1, LirType.Any);
+        }
+    }
+    let v2 = v;
+    if hasTy {
+        let vt2 = b.localTy(v);
+        let ttag = lirTypeTag(t);
+        let tyIsNub = nubTy(ty);
+        if lirTypeTag(vt2) == 7 && (ttag == TAG_I64 || ttag == TAG_BOOL || ttag == TAG_F64 || ttag == TAG_F32) && !tyIsNub {
+            let zv = b.localOf(t);
+            b.emit(Instr.Const(span, zv, zeroLitOf(t)));
+            v2 = zv;
+        } else if ttag == TAG_F32 && !tyEq2(vt2, t) {
+            v2 = b.coerceToSlot(v, t, value.span);
+            if b.failed {
+                return new VarRes(-1, LirType.Any);
+            }
+        } else if lirTypeTag(vt2) == TAG_ARRAY && ttag == TAG_ARRAY {
+            let ha = innerOf(vt2);
+            let wa = innerOf(t);
+            let haTag = lirTypeTag(ha);
+            let waTag = lirTypeTag(wa);
+            if (haTag == TAG_F64 && waTag == TAG_F32) || (haTag == TAG_F32 && waTag == TAG_F64) {
+                b.deferred("float array variable conversion", span);
+                return new VarRes(-1, LirType.Any);
+            }
+        }
+    }
+    if b.nubHas(v2) {
+        let ttag2 = lirTypeTag(t);
+        if ttag2 == TAG_I64 || ttag2 == TAG_BOOL || ttag2 == TAG_F64 {
+            b.nubStore(dst, v2, span);
+        } else {
+            b.emitCopy(dst, v2, span);
+        }
+    } else {
+        b.emitCopy(dst, v2, span);
+    }
+    if b.failed {
+        return new VarRes(-1, LirType.Any);
+    }
+    let sDef = simpleOf(t);
+    if simpleIsOther(sDef) {
+        sDef = simple;
+    }
+    b.def(name, dst, sDef, t);
+    if hasTy {
+        let oa = optionArg(ty);
+        if oa.present {
+            b.precise.set(dst, b.resolveHere(oa.ty));
+        } else if b.precise.has(v2) {
+            b.precise.set(dst, b.precise.get(v2) as LirType);
+        }
+        let rea = resultErrArg(ty);
+        if rea.present {
+            b.preciseErr.set(dst, b.resolveHere(rea.ty));
+        } else if b.preciseErr.has(v2) {
+            b.preciseErr.set(dst, b.preciseErr.get(v2) as LirType);
+        }
+        let chain = b.resultChain(ty);
+        if chain.length() > 0 {
+            b.payloadChain.set(dst, chain);
+        }
+    } else {
+        if b.precise.has(v2) {
+            b.precise.set(dst, b.precise.get(v2) as LirType);
+        }
+        if b.preciseErr.has(v2) {
+            b.preciseErr.set(dst, b.preciseErr.get(v2) as LirType);
+        }
+        if b.payloadChain.has(v2) {
+            b.payloadChain.set(dst, b.payloadChain.get(v2) as Array<LirType>);
+        }
+    }
+    return new VarRes(dst, t);
+}
+
+fn tyEq2(a: LirType, b: LirType): Bool {
+    return lirTypeTag(a) == lirTypeTag(b) && floatKindTextOf(a) == floatKindTextOf(b);
+}
+
+fn pow2Int(width: Int): Int {
+    let out = 1;
+    let i = 0;
+    while i < width {
+        out = out * 2;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn isArrayOrBytesNode(se: Spanned<Expr>): Bool {
+    let node = se.node;
+    return isArrayOrBytes(node);
+}
+
+fn isArrayOrBytes(node: Expr): Bool {
+    switch node {
+        case.Array(_): return true;
+        case.Bytes(_): return true;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn lowerAssign(b: Builder, target: Spanned<Expr>, op: AssignOp, value: Spanned<Expr>, span: Span): Void {
+    let node = target.node;
+    let idOpt = identOfExpr(node);
+    if idOpt.present {
+        lowerAssignIdent(b, idOpt.value, target, op, value, span);
+        return;
+    }
+    b.deferred("assignment target", span);
+}
+
+fn lowerAssignIdent(b: Builder, n: String, target: Spanned<Expr>, op: AssignOp, value: Spanned<Expr>, span: Span): Void {
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return;
+    }
+    let v = r.local;
+    let entry = b.lookup(n);
+    if !entry.found {
+        if b.state.out.fnIndex.has(n) {
+            b.failDiag(b.err(Code.E108, "cannot assign to function `" + n + "`", target.span));
+            return;
+        }
+        b.failDiag(b.err(Code.E108, "unknown `" + n + "`", target.span));
+        return;
+    }
+    let dst = entry.local;
+    let isEq = false;
+    switch op {
+        case.Eq: isEq = true;
+        pass;
+        case.PlusEq: isEq = false;
+        pass;
+        case.MinusEq: isEq = false;
+        pass;
+        case.StarEq: isEq = false;
+        pass;
+        case.SlashEq: isEq = false;
+        pass;
+        case.PercentEq: isEq = false;
+        pass;
+        case.ShlEq: isEq = false;
+        pass;
+        case.ShrEq: isEq = false;
+        pass;
+        case.ZshrEq: isEq = false;
+        pass;
+    }
+    pass;
+    if isEq {
+        let dt = b.localTy(dst);
+        let vt = b.localTy(v);
+        let fresh = isArrayOrBytesNode(value);
+        if !b.checkArrayView(vt, dt, fresh, value.span, "value assigned to `" + n + "`") {
+            return;
+        }
+        if b.nubHas(dst) {
+            b.deferred("nullable assignment", span);
+            return;
+        }
+        let v2 = b.nubUse(v, span);
+        let dt2 = b.localTy(dst);
+        let vt2 = b.localTy(v2);
+        let v3 = v2;
+        if lirTypeTag(dt2) == TAG_F32 && !tyEq2(vt2, dt2) {
+            v3 = b.coerceToSlot(v2, dt2, span);
+        } else if lirTypeTag(vt2) == TAG_ARRAY && lirTypeTag(dt2) == TAG_ARRAY {
+            let ha = innerOf(vt2);
+            let wa = innerOf(dt2);
+            if (lirTypeTag(ha) == TAG_F64 && lirTypeTag(wa) == TAG_F32) || (lirTypeTag(ha) == TAG_F32 && lirTypeTag(wa) == TAG_F64) {
+                b.deferred("float array assignment conversion", span);
+                return;
+            }
+        }
+        b.emitCopy(dst, v3, span);
+        return;
+    }
+    let arith = compoundArithOf(op);
+    let v4 = b.unboxOperand(v, span);
+    let dt3 = b.localTy(dst);
+    if lirTypeTag(dt3) == TAG_U64 {
+        v4 = coerceLiteralUint(b, v4, value, span);
+    }
+    let vt3 = b.localTy(v4);
+    let isPlusEq = false;
+    switch op {
+        case.PlusEq: isPlusEq = true;
+        pass;
+        case.Eq: isPlusEq = false;
+        pass;
+        case.MinusEq: isPlusEq = false;
+        pass;
+        case.StarEq: isPlusEq = false;
+        pass;
+        case.SlashEq: isPlusEq = false;
+        pass;
+        case.PercentEq: isPlusEq = false;
+        pass;
+        case.ShlEq: isPlusEq = false;
+        pass;
+        case.ShrEq: isPlusEq = false;
+        pass;
+        case.ZshrEq: isPlusEq = false;
+        pass;
+    }
+    pass;
+    if isPlusEq && (lirTypeTag(dt3) == TAG_STR || lirTypeTag(vt3) == TAG_STR) {
+        let sum = strConcat(b, dst, v4, span);
+        b.emitCopy(dst, sum, span);
+        return;
+    }
+    if lirTypeTag(dt3) == TAG_ANY {
+        b.deferred("compound assignment to Any", span);
+        return;
+    }
+    if lirTypeTag(dt3) == TAG_POINTER && b.unsafeDepth == 0 {
+        b.failDiag(b.err(Code.E202, "pointer arithmetic needs `unsafe`", span));
+        return;
+    }
+    let kindState = compoundKind(b, dt3, vt3, span);
+    if b.failed {
+        return;
+    }
+    if lirTypeTag(dt3) == TAG_POINTER {
+        b.deferred("pointer compound assignment", span);
+        return;
+    }
+    b.emit(Instr.Arith(span, arith, kindState, dst, dst, v4));
+}
+
+fn compoundArithOf(op: AssignOp): ArithOp {
+    switch op {
+        case.PlusEq: return ArithOp.Add;
+        case.MinusEq: return ArithOp.Sub;
+        case.StarEq: return ArithOp.Mul;
+        case.SlashEq: return ArithOp.Div;
+        case.PercentEq: return ArithOp.Mod;
+        case.ShlEq: return ArithOp.Shl;
+        case.ShrEq: return ArithOp.Shr;
+        case.ZshrEq: return ArithOp.Zshr;
+        case.Eq: return ArithOp.Add;
+    }
+    return ArithOp.Add;
+}
+
+fn compoundKind(b: Builder, lt: LirType, rt: LirType, span: Span): NumKind {
+    let lUnsigned = lirTypeTag(lt) == TAG_U64;
+    let rUnsigned = lirTypeTag(rt) == TAG_U64;
+    let lOtherNum = isOtherNum(lt);
+    let rOtherNum = isOtherNum(rt);
+    if (lUnsigned && rOtherNum) || (rUnsigned && lOtherNum) {
+        b.failDiag(b.err(Code.E306, "implicit signed/unsigned or Float/UInt mix in compound assignment", span));
+        return NumKind.Int;
+    }
+    if lUnsigned || rUnsigned {
+        return NumKind.UInt;
+    }
+    let lk = floatKindOfTy2(lt);
+    let rk = floatKindOfTy2(rt);
+    let lHas = lk.length() > 0;
+    let rHas = rk.length() > 0;
+    if lHas && rHas && lk != rk {
+        b.failDiag(b.err(Code.E305, "implicit Float/FastFloat mix; use `.asFast()`/`.asStrict()`", span));
+        return NumKind.Int;
+    }
+    if lHas {
+        if lk == "Fast" {
+            return NumKind.Float(FloatKind.Fast);
+        }
+        return NumKind.Float(FloatKind.Strict);
+    }
+    if rHas {
+        if rk == "Fast" {
+            return NumKind.Float(FloatKind.Fast);
+        }
+        return NumKind.Float(FloatKind.Strict);
+    }
+    return NumKind.Int;
+}
+
+fn isOtherNum(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_I64 || tag == 2 || tag == TAG_F64 || tag == TAG_F32;
+}
+
+fn floatKindOfTy2(ty: LirType): String {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_F64 || tag == TAG_F32 {
+        return floatKindTextOf(ty);
+    }
+    return "";
+}
+
+fn strConcat(b: Builder, lhs: Int, rhs: Int, span: Span): Int {
+    let dst = b.localOf(LirType.Str);
+    b.emit(Instr.Concat(span, dst, lhs, rhs));
+    return dst;
+}
+
+fn lowerReturn(b: Builder, v: Spanned<Expr>?, span: Span): Void {
+    let vals: Array<Int> = [];
+    if v != null {
+        let e = v as Spanned<Expr>;
+        let rt = b.func.ret;
+        if lirTypeTag(rt) == TAG_ENUM {
+            let vnode = e.node;
+            let idOpt = identOfExpr(vnode);
+            if !idOpt.present {
+                b.deferred("expected-enum return", span);
+                return;
+            }
+        }
+        let r = lowerExprSpanned(b, e);
+        if b.failed {
+            return;
+        }
+        let rvt = b.localTy(r.local);
+        let fresh = isArrayOrBytesNode(e);
+        if !b.checkArrayView(rvt, rt, fresh, e.span, "return value") {
+            return;
+        }
+        let got = lowerReturnValue(b, r.local, e.span);
+        if b.failed {
+            return;
+        }
+        vals = got;
+    }
+    b.emitRunDefers(0);
+    let seen: Array<Bool> = [];
+    let si = 0;
+    while si < b.func.locals.length() {
+        seen.push(false);
+        si = si + 1;
+    }
+    let nubDead: Array<Int> = [];
+    let ifaces: Array<Int> = [];
+    let ifaceLocals: Array<Int> = [];
+    let sci = 0;
+    while sci < b.scopes.length() {
+        let scope = b.scopes[sci];
+        let keys = scope.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let entry = scope.get(keys[ki]) as ScopeEntry;
+            let l = entry.local;
+            while l >= seen.length() {
+                seen.push(false);
+            }
+            let inVals = false;
+            let vi = 0;
+            while vi < vals.length() {
+                if vals[vi] == l {
+                    inVals = true;
+                }
+                vi = vi + 1;
+            }
+            if inVals || b.moved.has(l) || seen[l] {
+                ki = ki + 1;
+                continue;
+            }
+            seen[l] = true;
+            if b.nub.has(l) {
+                nubDead.push(l);
+            }
+            if l < b.func.params.length() {
+                ki = ki + 1;
+                continue;
+            }
+            let et = entry.ty;
+            if lirTypeTag(et) == TAG_OBJ {
+                let ename = objNameOf(et);
+                if !b.state.out.classIndex.has(ename) && b.state.out.interfaceIndex.has(ename) {
+                    ifaceLocals.push(l);
+                    ifaces.push(b.state.out.interfaceIndex.get(ename) as Int);
+                }
+            }
+            ki = ki + 1;
+        }
+        sci = sci + 1;
+    }
+    let ii2 = 0;
+    while ii2 < ifaceLocals.length() {
+        b.emitIfaceRelease(ifaceLocals[ii2], ifaces[ii2], span);
+        b.moved.set(ifaceLocals[ii2], true);
+        ii2 = ii2 + 1;
+    }
+    let nd = 0;
+    while nd < nubDead.length() {
+        b.nubRelease(nubDead[nd], span);
+        nd = nd + 1;
+    }
+    if b.isInit {
+        if !b.hasSelfLocal {
+            b.failDiag(b.err(Code.E108, "init without self", span));
+            return;
+        }
+        let slf = b.selfLocal;
+        b.setTerm(Terminator.Ret([slf]));
+    } else {
+        b.setTerm(Terminator.Ret(vals));
+    }
+}
+
+fn lowerReturnValue(b: Builder, v: Int, span: Span): Array<Int> {
+    let out: Array<Int> = [];
+    let rt = b.func.ret;
+    if b.tuples.has(v) {
+        b.deferred("tuple return value", span);
+        return out;
+    }
+    if b.ranges.has(v) {
+        b.deferred("range return value", span);
+        return out;
+    }
+    if lirTypeTag(rt) == 16 {
+        b.failDiag(b.err(Code.E108, "tuple return needs a tuple value", span));
+        return out;
+    }
+    if lirTypeTag(rt) == 19 {
+        b.failDiag(b.err(Code.E108, "range return needs a range value", span));
+        return out;
+    }
+    let retNub = false;
+    if b.state.retTys.has(b.func.name) {
+        retNub = nubTy(b.state.retTys.get(b.func.name) as Type);
+    }
+    if retNub {
+        if b.nubHas(v) {
+            out.push(v);
+            return out;
+        }
+        let vt = b.localTy(v);
+        let vtag = lirTypeTag(vt);
+        if vtag == TAG_I64 || vtag == TAG_BOOL || vtag == TAG_F64 || vtag == TAG_F32 {
+            let dst = b.localOf(vt);
+            b.nubBox(dst, v, span);
+            out.push(dst);
+            return out;
+        }
+        if vtag == 7 {
+            out.push(v);
+            return out;
+        }
+    }
+    let v2 = b.nubUse(v, span);
+    let coerced = b.coerceToSlot(v2, rt, span);
+    out.push(coerced);
+    return out;
+}
+
+fn bindParams(b: Builder, params: Array<Param>): Void {
+    let idx = 0;
+    if b.hasSelfLocal {
+        idx = 1;
+    }
+    let i = 0;
+    while i < params.length() {
+        let p = params[i];
+        let ty: LirType = LirType.Any;
+        let hasTy = p.ty != null;
+        let tyType = Type.named("Any");
+        if hasTy {
+            tyType = p.ty as Type;
+            ty = b.resolveHere(tyType);
+        }
+        let flat = flatSig(ty);
+        if flat.length() != 1 {
+            b.deferred("multi-slot parameter", p.span);
+            return;
+        }
+        let flat0 = flat[0];
+        b.def(p.name, idx, simpleOf(flat0), flat0);
+        if hasTy {
+            let tt = b.typeTargs(tyType);
+            if tt.present {
+                b.localTargs.set(idx, tt.list);
+            }
+            let oa = optionArg(tyType);
+            if oa.present {
+                b.precise.set(idx, b.resolveHere(oa.ty));
+            }
+            let rea = resultErrArg(tyType);
+            if rea.present {
+                b.preciseErr.set(idx, b.resolveHere(rea.ty));
+            }
+            let chain = b.resultChain(tyType);
+            if chain.length() > 0 {
+                b.payloadChain.set(idx, chain);
+            }
+            if nubTy(tyType) {
+                b.deferred("nullable primitive parameter", p.span);
+                return;
+            }
+        }
+        idx = idx + 1;
+        i = i + 1;
+    }
+}
+
+fn denyNestedTuple(ty: LirType): Bool {
+    if lirTypeTag(ty) != 16 {
+        return true;
+    }
+    let items: Array<LirType> = [];
+    switch ty {
+        case.Tuple(xs):
+        let i = 0;
+        while i < xs.length() {
+            items.push(xs[i]);
+            i = i + 1;
+        }
+        pass;
+        case.I64: pass;
+        case.U64: pass;
+        case.I8: pass;
+        case.F64(_): pass;
+        case.F32(_): pass;
+        case.Bool: pass;
+        case.Str: pass;
+        case.Null: pass;
+        case.Any: pass;
+        case.Obj(_): pass;
+        case.Enum(_): pass;
+        case.Pointer(_): pass;
+        case.Pool: pass;
+        case.Vec4f: pass;
+        case.Vec4i: pass;
+        case.Array(_): pass;
+        case.Closure: pass;
+        case.GenRef(_): pass;
+        case.Range: pass;
+        case.Error: pass;
+        case.Void: pass;
+    }
+    pass;
+    let j = 0;
+    while j < items.length() {
+        let tag = lirTypeTag(items[j]);
+        if tag == 16 || tag == 19 {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn denyTupleSig(b: Builder): Bool {
+    let unk = Span(0, 0);
+    let i = 0;
+    while i < b.func.params.length() {
+        if lirTypeTag(b.func.params[i]) == 16 {
+            b.failDiag(b.err(Code.E108, "tuples cannot cross function boundaries", unk));
+            return false;
+        }
+        i = i + 1;
+    }
+    if lirTypeTag(b.func.ret) == 16 {
+        b.failDiag(b.err(Code.E108, "tuples cannot cross function boundaries", unk));
+        return false;
+    }
+    return true;
+}
+
+fn lowerFnBody(b: Builder, f: FnDecl): Void {
+    if b.hasEnclosing {
+        if !denyTupleSig(b) {
+            return;
+        }
+    } else {
+        let unk = Span(0, 0);
+        let i = 0;
+        while i < b.func.sigParams.length() {
+            if !denyNestedTuple(b.func.sigParams[i]) {
+                b.failDiag(b.err(Code.E108, "nested tuples and ranges in tuples are not supported", unk));
+                return;
+            }
+            i = i + 1;
+        }
+        if !denyNestedTuple(b.func.ret) {
+            b.failDiag(b.err(Code.E108, "nested tuples and ranges in tuples are not supported", unk));
+            return;
+        }
+    }
+    b.throwsFn = f.isThrows;
+    if f.isUnsafe {
+        b.unsafeDepth = 1;
+    }
+    bindParams(b, f.params);
+    if b.failed {
+        return;
+    }
+    let body = f.body;
+    switch body {
+        case.Block(blk):
+        lowerBlock(b, blk);
+        pass;
+        case.Expr(e):
+        let r = lowerExprSpanned(b, e);
+        if b.failed {
+            return;
+        }
+        let rt = b.func.ret;
+        let rvt = b.localTy(r.local);
+        let fresh = isArrayOrBytesNode(e);
+        if !b.checkArrayView(rvt, rt, fresh, e.span, "return value") {
+            return;
+        }
+        let vals = lowerReturnValue(b, r.local, e.span);
+        if b.failed {
+            return;
+        }
+        b.emitRunDefers(0);
+        b.setTerm(Terminator.Ret(vals));
+        pass;
+    }
+    pass;
+}
+
+fn lowerInitBody(b: Builder, params: Array<Param>, body: Block): Void {
+    b.isInit = true;
+    b.throwsFn = b.func.throwsFlag;
+    bindParams(b, params);
+    if b.failed {
+        return;
+    }
+    if b.implicitSuper >= 0 && b.hasSelfLocal {
+        b.deferred("implicit super call", Span(0, 0));
+        return;
+    }
+    lowerBlock(b, body);
+    if b.failed {
+        return;
+    }
+    if b.hasSelfLocal && !b.terminated {
+        let slf = b.selfLocal;
+        b.emitRunDefers(0);
+        b.setTerm(Terminator.Ret([slf]));
+    }
+}
+
+fn lowerBareBody(b: Builder, params: Array<Param>, body: Block): Void {
+    bindParams(b, params);
+    if b.failed {
+        return;
+    }
+    lowerBlock(b, body);
+}

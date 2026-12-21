@@ -1,0 +1,209 @@
+//! Phase 8b lowering equivalence harness. With `RNX_8B_DUMP_DIR` set,
+//! writes lowering dumps (or the single error line) for each fixture
+//! under `fixtures/` in `/tmp/opencode/8b-fixtures`, byte-compared
+//! against the Rust oracle in `/tmp/opencode/lir8b-oracle`. Without
+//! the variable every test still runs the pipeline and asserts the
+//! expected category (clean lowering, identical error, or explicit
+//! deferred diagnostic). The pipeline is parseModule, then lowerModule. The desugar stage
+//! is skipped on the rnx side (importing the desugar package into
+//! this package's test graph trips a stage-0 checker bug in
+//! desugar/async_expand.rnx); the fixtures contain no forms desugar
+//! rewrites, and the oracle A/B check (with and without its desugar
+//! stage) confirms identity on every fixture. See README.
+import {
+    lowerModule,
+    verify,
+    dumpModule,
+    dumpDiags,
+    diagLine
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import {
+    Module,
+    Decl,
+    FnDecl,
+    FnBody,
+    Block,
+    Stmt,
+    Expr,
+    Type,
+    Visibility,
+    Param,
+    Attr,
+    Spanned
+} from "../../lexer/lib";
+import {
+    Diagnostic,
+    Span
+} from "../../diagnostics/lib";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+import fs from "@std/fs";
+
+fn dumpDir(): String {
+    return Env.get("RNX_8B_DUMP_DIR");
+}
+
+fn gated(): Bool {
+    return dumpDir().length() > 0;
+}
+
+fn writeDump(name: String, text: String): Void {
+    let dir = dumpDir();
+    fs.mkdirAll(dir);
+    let r = fs.writeText(dir + "/" + name, text, .Overwrite);
+    assert(r.isOk(), "dump write " + name);
+}
+
+fn synthesizeConstMain(m: Module): Void {
+    let hasTop = false;
+    let hasMain = false;
+    let hasConst = false;
+    let constSpan = Span(0, 0);
+    let i = 0;
+    while i < m.decls.length() {
+        let decl = m.decls[i];
+        let node = decl.node;
+        switch node {
+            case.Fn(f):
+            if f.name == "main" || f.name == "Main" {
+                hasMain = true;
+            }
+            pass;
+            case.Stmt(_):
+            hasTop = true;
+            pass;
+            case.Const(_, _, _, _, _):
+            if !hasConst {
+                constSpan = decl.span;
+            }
+            hasConst = true;
+            pass;
+            case.Class(_, _, _, _, _, _, _, _): pass;
+            case.Struct(_, _, _, _, _, _): pass;
+            case.Trait(_, _, _, _): pass;
+            case.Interface(_, _, _, _, _): pass;
+            case.Extension(_, _, _, _): pass;
+            case.Enum(_, _, _, _, _, _): pass;
+            case.Record(_, _, _, _, _, _): pass;
+            case.Import(_): pass;
+            case.ExportFrom(_): pass;
+            case.ExportList(_): pass;
+            case.ExportDefault(_): pass;
+        }
+        i = i + 1;
+    }
+    if hasTop || hasMain || !hasConst {
+        return;
+    }
+    let intTy = new Type(["std.prelude.Int"], [], false, null, [], []);
+    let stmts: Array<Spanned<Stmt>> = [new Spanned<Stmt>(Stmt.Return(new Spanned<Expr>(Expr.Int(0), constSpan)), constSpan)];
+    let noParams: Array<Param> = [];
+    let noAttrs: Array<Attr> = [];
+    let entryFn = new FnDecl(Visibility.Internal, "Main", [], noParams, intTy, false, false, false, false, false, false, false, FnBody.Block(new Block([], stmts)), noAttrs, "");
+    m.decls.push(new Spanned<Decl>(Decl.Fn(entryFn), constSpan));
+}
+
+fn evidenceText(src: String): String {
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        synthesizeConstMain(m2);
+        let res = lowerModule(m2);
+        if res.hasErr {
+            return "ERR " + diagLine(res.errDiag) + "\n";
+        }
+        let text = dumpModule(res.module);
+        text = text + "---verify---\n" + dumpDiags(verify(res.module));
+        return text;
+        case.Err(d):
+        return "ERR " + diagLine(d) + "\n";
+    }
+}
+
+fn runFixture(name: String, src: String, kind: Int): Void {
+    let text = evidenceText(src);
+    let isErr = text.startsWith("ERR ");
+    if kind == 0 {
+        assert(!isErr, name + " lowers clean");
+    } else if kind == 1 {
+        assert(isErr, name + " fails");
+    } else {
+        assert(isErr, name + " fails deferred");
+        assert(containsLocal(text, "deferred in the selfhost port"), name + " deferred marker");
+    }
+    if gated() {
+        writeDump(name + ".txt", text);
+    }
+}
+
+fn containsLocal(s: String, sub: String): Bool {
+    let i = 0;
+    while i + sub.length() <= s.length() {
+        if s.slice(i, i + sub.length()) == sub {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bigSource(): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 200 {
+        parts.push("fn perf" + i.toString() + "(a: Int, b: Int): Int \{ let x: Int = a + " + i.toString() + "; let y: Int = x * b; if y > 1000 \{ return y; } let z: Int = y - a; return z; }\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+test fn perfEvidence() {
+    if !gated() {
+        return;
+    }
+    let src = bigSource();
+    let pr = parseModule(src);
+    switch pr {
+        case.Ok(m2):
+        let t0 = Clock.mono().nanos;
+        let total = 0;
+        let it = 0;
+        while it < 10 {
+            let res = lowerModule(m2);
+            assert(!res.hasErr, "perf lowering clean");
+            let text = dumpModule(res.module);
+            if it == 0 {
+                writeDump("biggen.txt", text + "---verify---\n" + dumpDiags(verify(res.module)));
+            }
+            total = total + text.length();
+            it = it + 1;
+        }
+        let ms = (Clock.mono().nanos - t0) / 1000000;
+        writeDump("perf.txt", "perf iters=10 ms=" + ms.toString() + " total=" + total.toString() + "\n");
+        pass;
+        case.Err(d):
+        assert(false, "perf parse failed");
+        pass;
+    }
+}
+
+test fn loweringFixtures() {
+    runFixture("f01_literals", "fn giveInt(): Int \{\n    return 42;\n}\nfn giveNeg(): Int \{\n    return -7;\n}\nfn giveBool(): Bool \{\n    return true;\n}\nfn giveFloat(): Float \{\n    return 1.5;\n}\nfn giveUInt(): UInt \{\n    return 7;\n}\nfn exprVal(): Int \{\n    return 40 + 2;\n}\n", 0);
+    runFixture("f02_vars", "fn bump(x: Int): Int \{\n    let y: Int = x + 1;\n    y = y * 3;\n    y += 2;\n    y -= 1;\n    return y;\n}\nfn unannotated(x: Int): Int \{\n    let z = x * 2;\n    return z;\n}\nfn shadowed(x: Int): Int \{\n    let v = x + 1;\n    if x > 0 \{\n        let v = x + 100;\n        if v > 1000 \{\n            return v;\n        }\n    }\n    return v;\n}\nfn typedOut(): Int \{\n    let a: UInt = 5;\n    return a;\n}\n", 0);
+    runFixture("f03_control", "fn classify(x: Int): Int \{\n    if x < 0 \{\n        return 1;\n    } else if x == 0 \{\n        return 2;\n    } else \{\n        return 3;\n    }\n}\nfn spin(n: Int): Int \{\n    let i: Int = 0;\n    let acc: Int = 0;\n    while i < n \{\n        i = i + 1;\n        if i == 3 \{\n            continue;\n        }\n        if i > 7 \{\n            break;\n        }\n        acc = acc + i;\n    }\n    return acc;\n}\nfn doSpin(n: Int): Int \{\n    let i: Int = 0;\n    do \{\n        i = i + 1;\n    } while i < n;\n    return i;\n}\n", 0);
+    runFixture("f04_binary", "fn arith(a: Int, b: Int): Int \{\n    let s: Int = a + b;\n    let d: Int = a - b;\n    let p: Int = a * b;\n    let q: Int = a / b;\n    let m: Int = a % b;\n    return s + d + p + q + m;\n}\nfn compares(a: Int, b: Int): Bool \{\n    let c1: Bool = a < b;\n    let c2: Bool = a <= b;\n    let c3: Bool = a > b;\n    let c4: Bool = a >= b;\n    let c5: Bool = a == b;\n    let c6: Bool = a != b;\n    return c1 || c2 || c3 || c4 || c5 || c6;\n}\nfn bits(a: Int, b: Int): Int \{\n    let x: Int = a & b;\n    let y: Int = a | b;\n    let z: Int = a ^ b;\n    let sh: Int = a << 2;\n    let sr: Int = a >> 1;\n    return x + y + z + sh + sr;\n}\nfn logic(a: Bool, b: Bool): Bool \{\n    let x: Bool = a && b;\n    let y: Bool = a || b;\n    let n: Bool = !a;\n    return x || y || n;\n}\nfn unary(a: Int): Int \{\n    let n: Int = -a;\n    let bn: Int = ~a;\n    return n + bn;\n}\nfn pick(c: Bool, a: Int, b: Int): Int \{\n    return c ? a : b;\n}\nfn fcmp(a: Float, b: Float): Bool \{\n    let lt: Bool = a < b;\n    let eq: Bool = a == b;\n    return lt || eq;\n}\nfn farith(a: Float, b: Float): Float \{\n    let s: Float = a + b;\n    let p: Float = a * b;\n    return s + p;\n}\n", 0);
+    runFixture("f05_strings", "fn greet(name: String): String \{\n    return \"hello \" + name + \"!\";\n}\nfn withNum(n: Int): String \{\n    return \"n=\" + n;\n}\nfn interp(n: Int, ok: Bool): String \{\n    let s: String = \"n=\u{24}\{n} ok=\u{24}\{ok}\";\n    return s;\n}\nfn strCmp(a: String, b: String): Bool \{\n    let eq: Bool = a == b;\n    let ne: Bool = a != b;\n    let lt: Bool = a < b;\n    return eq || ne || lt;\n}\nfn strLit(): String \{\n    return \"plain\";\n}\n", 0);
+    runFixture("f06_classes", "class Widget \{\n    let count: Int;\n    let label: String;\n    fn describe(): Int \{\n        return 1;\n    }\n    fn label2(): String \{\n        return \"w\";\n    }\n}\nstruct Pair \{\n    let first: Int;\n    let second: Int;\n}\nenum Choice \{\n    Alpha,\n    Beta(Int),\n    Gamma(String, Bool)\n}\nrecord PointRec(x: Int, y: String)\ninterface Drawable \{\n    fn draw(): Int;\n}\nfn giveChoice(): Choice \{\n    return Alpha;\n}\n", 0);
+    runFixture("f07_consts", "const ANSWER: Int = 42;\nconst NEGATED: Int = -5;\nconst RATIO: Float = 0.25;\nconst FLAG: Bool = true;\nconst WORD: String = \"word\";\nconst COPY: Int = ANSWER;\nfn useConsts(): Int \{\n    return ANSWER + COPY + NEGATED;\n}\nfn useWord(): String \{\n    return WORD;\n}\n", 0);
+    runFixture("f08_typed", "fn mixf(a: Float32, b: Float): Float32 \{\n    let x: Float32 = a;\n    let y: Float32 = b;\n    return x;\n}\nfn mixu(a: UInt, b: UInt): UInt \{\n    let s: UInt = a + b;\n    return s;\n}\nfn retFloat32(): Float32 \{\n    return 2.5;\n}\nfn strParam(s: String): String \{\n    let t: String = s;\n    return t;\n}\nfn boolParam(b: Bool): Bool \{\n    if b \{\n        return true;\n    }\n    return false;\n}\n", 0);
+    runFixture("f09_extend", "extension Int \{\n    fn doubled(): Int \{\n        return 7;\n    }\n}\nfn local(): Int \{\n    return 1;\n}\n", 0);
+    runFixture("f10_inherit", "class Base \{\n    fn baseVal(): Int \{\n        return 10;\n    }\n}\nclass Derived extends Base \{\n    fn derivedVal(): Int \{\n        return 20;\n    }\n}\ntrait Named \{\n    fn namedVal(): Int \{\n        return 30;\n    }\n}\nclass Impl with Named \{\n}\n", 0);
+    runFixture("f11_init", "class Counter \{\n    let n: Int;\n    init(start: Int) \{\n    }\n    fn get(): Int \{\n        return 3;\n    }\n}\n", 0);
+    runFixture("f12_this", "class Holder \{\n    fn me(): Int \{\n        return this;\n    }\n    fn sup(): Int \{\n        return super;\n    }\n}\n", 0);
+    runFixture("e01_unknown", "fn f(): Int \{\n    return missing;\n}\n", 1);
+    runFixture("e02_break", "fn f(): Int \{\n    break;\n}\n", 1);
+    runFixture("e05_mixed_uint_int", "fn f(a: UInt, b: Int): UInt \{\n    return a + b;\n}\n", 1);
+    runFixture("e03_deferred_call", "fn helper(x: Int): Int \{\n    return x + 1;\n}\nfn f(): Int \{\n    return helper(41);\n}\n", 2);
+    runFixture("e04_deferred_member", "class Box \{\n    let v: Int;\n}\nfn f(c: Box): Int \{\n    return c.v;\n}\n", 2);
+}

@@ -1,0 +1,263 @@
+//! Lowering state shared by the builder and the signature/class
+//! passes: the `Lower` struct from `lower/mod.rs`, `GenericSig`,
+//! `StaticAlloc`, and the small holder/entry classes the maps need.
+//! Maps keyed by `(String, String)` pairs in Rust use `specKey` from
+//! `instr.rnx`. Sets are `Map<K, Bool>` so membership reads stay
+//! inside the owning object (nullable returns are never passed
+//! across function boundaries in this package).
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module as AstModule,
+    Decl,
+    Expr,
+    Type
+} from "../lexer/lib";
+import {
+    Module as LirModule,
+    LirType,
+    Lit,
+    specKey
+} from "./instr";
+import { Simple } from "./types";
+import { Map } from "@std/collections";
+
+export class ParamTy {
+    let name: String;
+    let ty: Type;
+
+    init(name: String, ty: Type) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+export class GenericSig {
+    let tparams: Array<String>;
+    let params: Array<ParamTy>;
+    let ret: Type;
+
+    init(tparams: Array<String>, params: Array<ParamTy>, ret: Type) {
+        this.tparams = tparams;
+        this.params = params;
+        this.ret = ret;
+    }
+}
+
+export class ModConst {
+    let lit: Lit;
+    let ty: LirType;
+    let simple: Simple;
+
+    init(lit: Lit, ty: LirType, simple: Simple) {
+        this.lit = lit;
+        this.ty = ty;
+        this.simple = simple;
+    }
+}
+
+export class DefaultEntry {
+    let name: String;
+    let value: Spanned<Expr>;
+
+    init(name: String, value: Spanned<Expr>) {
+        this.name = name;
+        this.value = value;
+    }
+}
+
+export class ParamInfoEntry {
+    let name: String;
+    let hasDefault: Bool;
+    let defaultValue: Spanned<Expr>;
+
+    init(name: String, hasDefault: Bool, defaultValue: Spanned<Expr>) {
+        this.name = name;
+        this.hasDefault = hasDefault;
+        this.defaultValue = defaultValue;
+    }
+}
+
+export class VariantPair {
+    let enu: Int;
+    let variant: Int;
+
+    init(enu: Int, variant: Int) {
+        this.enu = enu;
+        this.variant = variant;
+    }
+}
+
+export class StaticSlot {
+    let value: Int;
+    let flag: Int;
+
+    init(value: Int, flag: Int) {
+        this.value = value;
+        this.flag = flag;
+    }
+}
+
+export class StaticAlloc {
+    let keys: Array<String>;
+    let slots: Array<StaticSlot>;
+    let types: Array<LirType>;
+    let hasType: Array<Bool>;
+
+    init() {
+        this.keys = [];
+        this.slots = [];
+        this.types = [];
+        this.hasType = [];
+    }
+
+    fn slotFor(unit: String, start: Int, end: Int, name: String): StaticSlot {
+        let key = unit + "\u{1}" + start.toString() + "\u{1}" + end.toString() + "\u{1}" + name;
+        let i = 0;
+        while i < this.keys.length() {
+            if this.keys[i] == key {
+                return this.slots[i];
+            }
+            i = i + 1;
+        }
+        let value = this.types.length();
+        this.types.push(LirType.Any);
+        this.hasType.push(false);
+        let flag = this.types.length();
+        this.types.push(LirType.I64);
+        this.hasType.push(true);
+        let slot = new StaticSlot(value, flag);
+        this.keys.push(key);
+        this.slots.push(slot);
+        return slot;
+    }
+
+    fn setType(slot: Int, ty: LirType): Void {
+        if slot >= 0 && slot < this.types.length() && !this.hasType[slot] {
+            this.types[slot] = ty;
+            this.hasType[slot] = true;
+        }
+    }
+
+    fn finishTypes(): Array<LirType> {
+        let out: Array<LirType> = [];
+        let i = 0;
+        while i < this.types.length() {
+            if this.hasType[i] {
+                out.push(this.types[i]);
+            } else {
+                out.push(LirType.Any);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+export class LowerState {
+    let out: LirModule;
+    let defaults: Map<String, Array<DefaultEntry>>;
+    let paramInfo: Map<String, Array<ParamInfoEntry>>;
+    let paramTys: Map<String, Array<ParamTy>>;
+    let fieldOpt: Map<String, LirType>;
+    let fieldTargs: Map<String, Array<LirType>>;
+    let retTys: Map<String, Type>;
+    let nubFields: Map<String, Bool>;
+    let genericFns: Map<String, GenericSig>;
+    let extensions: Map<String, Int>;
+    let extSelf: Map<String, Type>;
+    let modConsts: Map<String, ModConst>;
+    let runtimeAlias: Map<String, String>;
+    let explicitStdCollections: Bool;
+    let macroFns: Map<String, Bool>;
+    let diags: Array<Diagnostic>;
+    let variantAll: Map<String, Array<VariantPair>>;
+    let staticAlloc: StaticAlloc;
+    let stageDiag: Diagnostic;
+    let hasStageDiag: Bool;
+    let foreignAll: Bool;
+    let parentOf: Map<Int, Int>;
+
+    init(m: AstModule) {
+        this.out = new LirModule();
+        this.defaults = new Map<String, Array<DefaultEntry>>();
+        this.paramInfo = new Map<String, Array<ParamInfoEntry>>();
+        this.paramTys = new Map<String, Array<ParamTy>>();
+        this.fieldOpt = new Map<String, LirType>();
+        this.fieldTargs = new Map<String, Array<LirType>>();
+        this.retTys = new Map<String, Type>();
+        this.nubFields = new Map<String, Bool>();
+        this.genericFns = new Map<String, GenericSig>();
+        this.extensions = new Map<String, Int>();
+        this.extSelf = new Map<String, Type>();
+        this.modConsts = new Map<String, ModConst>();
+        this.runtimeAlias = new Map<String, String>();
+        this.explicitStdCollections = m.explicitStdCollections;
+        this.macroFns = new Map<String, Bool>();
+        this.diags = [];
+        this.variantAll = new Map<String, Array<VariantPair>>();
+        this.staticAlloc = new StaticAlloc();
+        this.stageDiag = new Diagnostic(Code.E108, "");
+        this.hasStageDiag = false;
+        this.foreignAll = false;
+        this.parentOf = new Map<Int, Int>();
+        let i = 0;
+        while i < m.decls.length() {
+            let node = m.decls[i].node;
+            switch node {
+                case.Fn(f):
+                if f.isMacro {
+                    this.macroFns.set(f.name, true);
+                }
+                pass;
+                case.Class(_, _, _, _, _, _, _, _): pass;
+                case.Struct(_, _, _, _, _, _): pass;
+                case.Trait(_, _, _, _): pass;
+                case.Interface(_, _, _, _, _): pass;
+                case.Extension(_, _, _, _): pass;
+                case.Enum(_, _, _, _, _, _): pass;
+                case.Record(_, _, _, _, _, _): pass;
+                case.Const(_, _, _, _, _): pass;
+                case.Import(_): pass;
+                case.ExportFrom(_): pass;
+                case.ExportList(_): pass;
+                case.ExportDefault(_): pass;
+                case.Stmt(_): pass;
+            }
+            pass;
+            i = i + 1;
+        }
+    }
+
+    fn parentOfIdx(ci: Int): Int {
+        if !this.parentOf.has(ci) {
+            return -1;
+        }
+        let v = this.parentOf.get(ci);
+        if v == null {
+            return -1;
+        }
+        return v as Int;
+    }
+
+    fn err(code: Code, msg: String, span: Span): Diagnostic {
+        let d = new Diagnostic(code, msg);
+        d.withSpan(span);
+        return d;
+    }
+
+    fn takeFirstDiag(): Diagnostic {
+        if this.diags.length() == 0 {
+            return new Diagnostic(Code.E108, "");
+        }
+        return this.diags[0];
+    }
+}
+
+fn specKeyOf(a: String, b: String): String {
+    return specKey(a, b);
+}
