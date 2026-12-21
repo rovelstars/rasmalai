@@ -5,7 +5,8 @@
 //! byte-equivalence surface. Phase 8b adds AST lowering from
 //! `compiler/lir/src/lower/`: type/shape plumbing, signatures,
 //! classes, traits, the builder core, and a gated statement/expression
-//! walker subset. Unsupported forms fail loud with deferred
+//! walker subset. Phase 8c adds call lowering, construction, and
+//! member/index access. Unsupported forms fail loud with deferred
 //! diagnostics; see `README.md`.
 export { Span } from "../diagnostics/lib";
 export {

@@ -382,3 +382,132 @@ mark set. Static variables, tuple/range parameters and values,
 closures, calls, member/index access, arrays, records, maps,
 switch, for, try/defer/guard/throw, destructuring, casts, and
 `is` narrowing are deferred whole as listed above.
+
+## Survey of calls (phase 8c, recorded before coding)
+
+`lower/calls/mod.rs` (2742 lines): `lower_ext_call`, iface dispatch
+(`iface_target`, `lower_iface_call[_values]`, `lower_iface_dispatch`),
+child attach (`check_child_receiver`, `lower_add_child`, out of slice),
+`lower_call`/`lower_call_ident`/`lower_call_member` (the call walker,
+about 1200 lines), `try_lower_implicit`/`try_lower_expected_enum`,
+arg plumbing (`lower_arg_with_slot`, `lower_value_arg`,
+`lower_call_arg`, `resolve_call_args`, `unify_generic`,
+`emit_array_syncs`, `call_fn_ex`, `emit_checked_call`),
+`lower_map_literal`, `lower_new`, `lower_enum_construct`,
+`lower_macro` (deferred whole in 8c). `lower/calls/intrinsics.rs` (3751
+lines): `closure_ret_seed`/`solve_generic`/`resolve_explicit` (generic
+solving, deferred whole in 8c), `call_fn`, `call_foreign` (ported),
+`lower_construct` and `lower_field_defaults` (ported),
+`lower_genref` (ported), `lower_vec_new` (ported), and the method
+tables deferred whole: `lower_float_static`, `lower_vec_static`,
+`lower_string_method`, `lower_pointer_method`,
+`lower_pointer_from_address`, `lower_prim_method`,
+`lower_array_method` (except `push`, which lives in
+`lower_call_member`), `lower_prelude_enum_method`, `lower_thread`,
+`lower_pool_init`, `lower_cpu`, `lower_hw`/asm tables,
+`lower_pool_method`, `lower_channel_send`, `lower_json_parse_typed`.
+From `expr.rs`: `lower_expr_call` dispatch, `lower_expr_array`/
+`lower_array_elems`/`finish_array`, `lower_expr_record`,
+`lower_expr_index`, `lower_expr_member`/`lower_member_on`,
+`lower_expr_cast`, `lower_expr_is`. From `stmt.rs`:
+`lower_stmt_assign` member and index arms. From `views.rs`:
+`emit_value_call`, `elem_size_of`, `nub_arg`, the `is` emit helpers
+(`emit_tag_check`, `emit_class_check`, `emit_iface_check`,
+`emit_const_bool`, `static_type_name`), and `find_extension`.
+`math_arity`/`intrin_sig` read the frontend runtime manifest
+(`compiler/frontend/src/runtime.rs`, 369 declarations); 8c embeds that
+table as data generated from the Rust source (name, module, return
+name, arity, all-Float-params flag) and parses it at lookup time.
+
+## Phase 8c results (calls, construction, access)
+
+Landed in `walker.rnx` (appended phase 8c section) plus small
+`builder.rnx` additions (`nubArg`, `elemSizeOf`, `emitValueCall`,
+`checkField`, `checkMethod`, record-locals mirror):
+
+- Ident calls: local value calls, class construction, variant
+  construction, `GenRef(...)`, `blackBox`, `typeOf`, the
+  `UInt`/`Float`/`Float32`/`FastFloat*`/`Int` conversions, foreign
+  calls, `assert`, `__testCheck`, `__rnx_test_event`, the
+  `__rnx_clock_mono` special case, math-arity builtins, and
+  manifest intrinsics. Named/defaulted argument resolution
+  (`resolve_call_args`, both paths).
+- Member calls: `super.method(...)` and `super(...)`, static class
+  and namespace functions, enum member construction, object methods
+  (including the re-lowering `resolve_call_args` does for
+  named/defaulted calls, which the oracle dump confirms byte for
+  byte), closure-typed fields, interface dispatch, extension
+  calls, `GenRef.get`, `asFast`/`asStrict`, `Array.push`, and the
+  `Dyn` fallback. `call_fn_ex` slot coercion with nub arguments
+  and array syncs; precise/payload-chain result bookkeeping.
+- Construction and access: `new` class construction (field
+  arguments by position or name, field defaults, parent `init`
+  call, own `init` call), `Vec4f`/`Vec4i` lane construction, enum
+  construction, array literals, record literals, map literals,
+  member access (record fields, namespace consts, object fields,
+  array/string length, by-name fallback), index access, member
+  and index assignment (plain and compound, including the nub
+  field arms), casts (including the unsigned-width mask), and
+  `is` checks (const, tag, class, interface, enum variant).
+  Enum-typed variables and returns take the Rust expected-enum
+  early path (copy with the value span).
+
+Still deferred whole, failing loud with named E108 diagnostics:
+closures and closure hints/seeds (so generic solving
+`solve_generic`/`unify_generic` is not ported and generic calls
+defer), throwing calls (no catch stack while `try` is deferred),
+tuple/range signatures and values, trailing-block calls, string/
+array/primitive/pointer/prelude-enum/vector/float-static/JSON
+method tables, thread/pool/CPU/hardware/asm statics, channel
+send, operator hooks (`op_index`, `op_index_set`), range index
+and `stride`, array spread (`emit_array_extend`), arena
+construction, asm labels, macro calls, generic-specialized
+`new`, switch, for, try/defer/guard/throw, destructure, statics.
+The GenRef-invalidation gate from 8b is unchanged: modules that
+need it still fail loud before dtor synthesis.
+
+Equivalence: fixtures f13_calls, f14_methods, f15_intrinsics,
+f16_new, f17_arrays_records, f18_field_assign, f19_casts_is,
+f20_enum_construct, f21_short_call and error fixtures
+e06_unknown_fn, e07_unknown_static, e08_bad_cast, e10_unknown_param
+are byte-identical against the Rust oracle, as are e03 and e04
+from 8b, which flip from deferred to identical. e09 turned out
+not to be an error case: the Rust `resolve_call_args` fast path
+does not arity-check, so the short call lowers cleanly on both
+sides and the fixture graduated as f21. The three fixtures that
+still differ by design are e11_deferred_closure,
+e12_deferred_strmethod, and e13_deferred_generic (rnx fails loud
+with a deferred diagnostic; Rust lowers them). Oracle dumps are
+under `/tmp/opencode/8c-rust`, rnx dumps under
+`/tmp/opencode/8c-rnx`, fixture sources under
+`/tmp/opencode/8c-fixtures`. The oracle binary was built with
+`CARGO_TARGET_DIR` pointed at the repo target directory because
+`/tmp` (16G tmpfs) hit its quota mid-build.
+
+Perf (lower plus dump, 10 iterations, identical 1,666,910-byte
+dumps on both sides): Rust oracle 24 ms, rnx (JIT, gated
+`perfEvidence` test) 342 ms, about 14x slower, in line with the
+8b baseline. The largest new fixture (f20_enum_construct) lowers
+and dumps 10 times in under 1 ms on the oracle (27,260 bytes per
+dump).
+
+Deviations specific to 8c: `resolve_call_args` seeds are always
+empty because closure hints are deferred with closures; value
+calls always allocate an `Any` destination (`closure_call_ret`
+has no map in this port); the receiver precise-type adjustments
+after method calls (`recv_opt_payload`, `array_ret_targs`) are
+skipped; `emit_checked_call` throwing paths defer whole instead
+of emitting the BrErr machinery; enum construction and `new`
+with explicit type arguments defer whole.
+
+New stage-0 findings: a string literal containing `{` followed
+by an identifier (the map-literal error text) breaks the checker
+(it reports the following `let` as undefined); that message is
+built with a `\u{7b}` escape and concatenation instead. A
+`switch` over a local extracted from a `Spanned<T>` generic
+field fails with "payload of non-enum"; switches must run over
+`Expr`-typed parameters, so member/index/callee extraction goes
+through small helpers that take `Expr` parameters. `fn` cannot
+be a local variable name, `Span` is a struct constructed as
+`Span(...)` not `new Span(...)`, and `MethodRef` must be
+imported to cast map values.

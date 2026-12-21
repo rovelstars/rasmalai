@@ -58,6 +58,12 @@ import {
     TAG_BOOL,
     TAG_I64,
     TAG_U64,
+    TAG_F64,
+    TAG_F32,
+    TAG_NULL,
+    TAG_I8,
+    MethodRef,
+    elemSize,
 } from "./instr";
 import {
     LowerState,
@@ -245,6 +251,7 @@ export class Builder {
     let emptyArrays: Map<Int, Bool>;
     let tuples: Map<Int, Array<Int>>;
     let records: Map<Int, Array<String>>;
+    let recordLocals: Map<String, Int>;
     let ranges: Map<Int, Int>;
     let enclosing: String;
     let hasEnclosing: Bool;
@@ -301,6 +308,7 @@ export class Builder {
         this.emptyArrays = new Map<Int, Bool>();
         this.tuples = new Map<Int, Array<Int>>();
         this.records = new Map<Int, Array<String>>();
+        this.recordLocals = new Map<String, Int>();
         this.ranges = new Map<Int, Int>();
         this.fnTparams = [];
         this.deferCount = 0;
@@ -326,7 +334,7 @@ export class Builder {
     }
 
     fn deferred(what: String, span: Span): Void {
-        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8b)", span));
+        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8c)", span));
     }
 
     fn iceNote(msg: String, hasSpan: Bool, span: Span): Void {
@@ -814,7 +822,17 @@ export class Builder {
             return;
         }
         if this.records.has(src) {
-            this.records.set(dst, this.records.get(src) as Array<String>);
+            let recNames = this.records.get(src) as Array<String>;
+            this.records.set(dst, recNames);
+            let ri2 = 0;
+            while ri2 < recNames.length() {
+                let rk = src.toString() + "\u{1}" + recNames[ri2];
+                let dk = dst.toString() + "\u{1}" + recNames[ri2];
+                if this.recordLocals.has(rk) {
+                    this.recordLocals.set(dk, this.recordLocals.get(rk) as Int);
+                }
+                ri2 = ri2 + 1;
+            }
             return;
         }
         if this.ranges.has(src) {
@@ -1047,6 +1065,86 @@ export class Builder {
         this.setCurrent(defBb);
         this.setTerm(Terminator.Br(merge));
         this.setCurrent(merge);
+    }
+
+    fn nubArg(a: Int, slot: LirType, span: Span): Int {
+        if this.nubHas(a) {
+            if lirTypeTag(slot) == TAG_ANY {
+                if this.scopeHasLocal(a) {
+                    this.nubRetain(a, span);
+                } else {
+                    this.nubUnmark(a);
+                }
+                return a;
+            }
+            if this.scopeHasLocal(a) {
+                let dst = this.localOf(slot);
+                this.nubStore(dst, a, span);
+                return dst;
+            }
+            this.nubUnmark(a);
+            return a;
+        }
+        let at = this.localTy(a);
+        let atag = lirTypeTag(at);
+        if atag == TAG_I64 || atag == TAG_BOOL || atag == TAG_F64 || atag == TAG_F32 {
+            let dst = this.localOf(at);
+            this.nubBox(dst, a, span);
+            return dst;
+        }
+        if atag == TAG_NULL {
+            return a;
+        }
+        if atag == TAG_ANY {
+            let dst = this.localOf(slot);
+            this.emitAnyUnbox(dst, a, span);
+            return dst;
+        }
+        return a;
+    }
+
+    fn elemSizeOf(arr: Int): Int {
+        let ty = this.localTy(arr);
+        if lirTypeTag(ty) == TAG_ARRAY {
+            return elemSize(innerOf(ty));
+        }
+        return 8;
+    }
+
+    fn emitValueCall(callee: Int, callArgs: Array<Int>, span: Span): Int {
+        let dst = this.localOf(LirType.Any);
+        let noErr: Int? = null;
+        this.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Value(callee), callArgs)));
+        return dst;
+    }
+
+    fn checkField(ci: Int, field: String, span: Span): Int {
+        let desc = this.state.out.classes[ci];
+        if !desc.fieldIndex.has(field) {
+            this.failDiag(this.err(Code.E108, "unknown field `" + field + "`", span));
+            return -1;
+        }
+        let fi = desc.fieldIndex.get(field) as Int;
+        let fd = desc.fields[fi];
+        if fd.priv && (!this.hasEnclosing || this.enclosing != fd.owner) {
+            this.failDiag(this.err(Code.E203, "private field `" + fd.owner + "." + field + "` accessed outside its class", span));
+            return -1;
+        }
+        return fi;
+    }
+
+    fn checkMethod(ci: Int, method: String, span: Span): Int {
+        let desc = this.state.out.classes[ci];
+        if !desc.methods.has(method) {
+            this.failDiag(this.err(Code.E108, "unknown method `" + method + "`", span));
+            return -1;
+        }
+        let target = desc.methods.get(method) as MethodRef;
+        if target.priv && (!this.hasEnclosing || this.enclosing != target.owner) {
+            this.failDiag(this.err(Code.E203, "private method `" + target.owner + "." + method + "` accessed outside its class", span));
+            return -1;
+        }
+        return target.id;
     }
 
     fn modConstEmit(name: String, span: Span): OptLocal {
