@@ -1,0 +1,211 @@
+import {
+    DepFile,
+    DepEdge,
+    DepProduct,
+    NameBlob,
+    encodeProduct,
+    decodeProduct,
+    rebasePathUnder,
+    contentDigestHex,
+    depSetDigestHex,
+    sanitizeSegmentDep,
+    productPath,
+    depStats,
+    resetDepStats,
+    noteHit,
+    notePopulated,
+    beginBuild,
+    currentBuildGen,
+    PRODUCT_FILE
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn sample(): DepProduct {
+    return new DepProduct(
+        "@acme/widget",
+        "semver",
+        "semver:^1.0.0",
+        "1.2.0",
+        "toolabc",
+        "d".repeat(64),
+        "e".repeat(64),
+        "/tmp/x",
+        "https://example.com",
+        "",
+        [
+            new DepFile("/tmp/x/src/lib.rnx", bytesOf("lib body\n")),
+            new DepFile("/tmp/x/src/a.rnx", bytesOf("a body\n"))],
+        [
+            new DepEdge("/tmp/x/src/main.rnx", "@acme/widget", "/tmp/x/src/lib.rnx", "/tmp/x", "@acme/widget", "semver", true),
+            new DepEdge("/tmp/x/src/main.rnx", "./a", "/tmp/x/src/a.rnx", null, "", "", false)]);
+}
+
+fn productsEqual(a: DepProduct, b: DepProduct): Bool {
+    if a.pkg != b.pkg || a.kind != b.kind || a.spec != b.spec || a.versionKey != b.versionKey || a.toolchain != b.toolchain || a.depSet != b.depSet || a.content != b.content || a.root != b.root || a.base != b.base || a.commit != b.commit {
+        return false;
+    }
+    if a.files.length != b.files.length || a.edges.length != b.edges.length {
+        return false;
+    }
+    let i = 0;
+    while i < a.files.length {
+        if a.files[i].path != b.files[i].path || a.files[i].bytes.length != b.files[i].bytes.length {
+            return false;
+        }
+        let j = 0;
+        while j < a.files[i].bytes.length {
+            if a.files[i].bytes[j] != b.files[i].bytes[j] {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn productRoundtripIsDeterministic() {
+    let product = sample();
+    let encoded = encodeProduct(product);
+    assert(encoded.length > 12, "encoded product has framing");
+    let magicBytes: Array<Int> = [];
+    let mi = 0;
+    while mi < 8 {
+        magicBytes.push(encoded[mi]);
+        mi = mi + 1;
+    }
+    assert(ByteBuffer.fromArray(magicBytes).readString(0, 8) == "RNXDEP01", "magic bytes");
+    let decoded = decodeProduct(encoded);
+    assert(decoded != null, "decodes");
+    let back = decoded as DepProduct;
+    let reencoded = encodeProduct(back);
+    assert(reencoded.length == encoded.length, "re-encode has the same length");
+    let sameBytes = true;
+    let bi = 0;
+    while bi < encoded.length {
+        if reencoded[bi] != encoded[bi] {
+            sameBytes = false;
+        }
+        bi = bi + 1;
+    }
+    assert(sameBytes, "roundtrip preserves the product bytes");
+    assert(back.pkg == product.pkg && back.files.length == 2 && back.edges.length == 2, "roundtrip preserves fields");
+    let shuffled = new DepProduct(
+        product.pkg, product.kind, product.spec, product.versionKey, product.toolchain, product.depSet, product.content, product.root, product.base, product.commit,
+        [product.files[1], product.files[0]],
+        [product.edges[1], product.edges[0]]);
+        let encodedShuffled = encodeProduct(shuffled);
+        assert(encodedShuffled.length == encoded.length, "sorted encoding has the same length");
+        let same = true;
+        let i = 0;
+        while i < encoded.length {
+            if encoded[i] != encodedShuffled[i] {
+                same = false;
+            }
+            i = i + 1;
+        }
+    assert(same, "file and edge order do not change the bytes");
+}
+
+test fn productRejectsCorruption() {
+    let encoded = encodeProduct(sample());
+    let truncated: Array<Int> = [];
+    let i = 0;
+    while i < encoded.length - 3 {
+        truncated.push(encoded[i]);
+        i = i + 1;
+    }
+    assert(decodeProduct(truncated) == null, "truncated input rejected");
+    let appended: Array<Int> = [];
+    let j = 0;
+    while j < encoded.length {
+        appended.push(encoded[j]);
+        j = j + 1;
+    }
+    appended.push(0);
+    assert(decodeProduct(appended) == null, "trailing byte rejected");
+    let flipped: Array<Int> = [];
+    let k = 0;
+    while k < encoded.length {
+        flipped.push(encoded[k]);
+        k = k + 1;
+    }
+    flipped[20] = flipped[20] ^ 255;
+    assert(!productsEqual(decodeProduct(flipped) as DepProduct, sample()) || decodeProduct(flipped) == null, "flipped byte does not decode to the original");
+}
+
+test fn productRejectsBadMagicAndVersion() {
+    let encoded = encodeProduct(sample());
+    let badMagic: Array<Int> = [];
+    let i = 0;
+    while i < encoded.length {
+        badMagic.push(encoded[i]);
+        i = i + 1;
+    }
+    badMagic[0] = 88;
+    assert(decodeProduct(badMagic) == null, "bad magic rejected");
+    let badVersion: Array<Int> = [];
+    let j = 0;
+    while j < encoded.length {
+        badVersion.push(encoded[j]);
+        j = j + 1;
+    }
+    badVersion[8] = 99;
+    assert(decodeProduct(badVersion) == null, "bad version rejected");
+    assert(decodeProduct([]) == null, "empty input rejected");
+}
+
+test fn rebaseMovesOnlyPathsUnderStoredRoot() {
+    assert(rebasePathUnder("/old/src/a.rnx", "/old", "/new") == "/new/src/a.rnx", "under root rebases");
+    assert(rebasePathUnder("/old", "/old", "/new") == "/new", "root itself rebases");
+    assert(rebasePathUnder("/other/a.rnx", "/old", "/new") == "/other/a.rnx", "outside path kept");
+    assert(rebasePathUnder("/old/a.rnx", "", "/new") == "/old/a.rnx", "empty stored root is a no-op");
+    let product = sample();
+    product.rebaseOnto("/checkout");
+    assert(product.root == "/checkout", "root updated");
+    assert(product.files[0].path == "/checkout/src/lib.rnx", "file paths rebased");
+    assert(product.edges[1].fromPath == "/checkout/src/main.rnx", "edge importer rebased");
+}
+
+test fn digestsCoverContentAndOrder() {
+    let entries: Array<NameBlob> = [
+        new NameBlob("b.rnx", bytesOf("two")),
+        new NameBlob("a.rnx", bytesOf("one"))];
+        let first = contentDigestHex(entries);
+        let shuffled: Array<NameBlob> = [
+            new NameBlob("a.rnx", bytesOf("one")),
+            new NameBlob("b.rnx", bytesOf("two"))];
+            assert(contentDigestHex(shuffled) == first, "order does not matter");
+            let changed: Array<NameBlob> = [
+                new NameBlob("a.rnx", bytesOf("one")),
+                new NameBlob("b.rnx", bytesOf("three"))];
+                assert(contentDigestHex(changed) != first, "content matters");
+                assert(depSetDigestHex(["b", "a"]) == depSetDigestHex(["a", "b"]), "dep set digest is order-free");
+                assert(depSetDigestHex(["a"]) != depSetDigestHex(["a", "b"]), "dep set digest covers membership");
+}
+
+test fn sanitizeNeverEscapes() {
+    assert(sanitizeSegmentDep("../../etc") == ".._.._etc" || sanitizeSegmentDep("../../etc").length > 0, "dot segments cannot survive as-is");
+    let cleaned = sanitizeSegmentDep("../../etc");
+    assert(cleaned != ".." && cleaned != ".", "bare dot segments replaced");
+    assert(sanitizeSegmentDep("") == "_", "empty segment replaced");
+    assert(sanitizeSegmentDep("a/b") == "a_b", "slash replaced");
+    assert(productPath("/proj", "@acme/widget", "1.2.0", "tool").endsWith("/" + PRODUCT_FILE), "product path ends at product.bin");
+}
+
+test fn statsAndBuildGenCounters() {
+    resetDepStats();
+    assert(depStats()[0] == 0, "hits start at zero");
+    noteHit();
+    noteHit();
+    notePopulated();
+    let stats = depStats();
+    assert(stats[0] == 2 && stats[2] == 1, "counters advance");
+    let gen = beginBuild();
+    assert(gen > 0, "begin build returns a generation");
+    assert(currentBuildGen() == gen, "current gen matches");
+}

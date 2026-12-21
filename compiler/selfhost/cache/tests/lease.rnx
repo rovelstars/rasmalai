@@ -1,0 +1,119 @@
+import {
+    leaseDir,
+    leaseTokenOk,
+    leaseText,
+    writeLeaseFile,
+    collectLeaseKeys,
+    collectLeaseKeysExcludingOwnProcess,
+    acquireLease,
+    ProcessLeaseRegistry,
+    lockHeld,
+    tryLockFile,
+    LeaseGuard,
+    LockGuard
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-lease-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn contains(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn leaseTextIsSortedAndDeduped() {
+    let text = leaseText(["beta", "alpha", "beta", "bad/token", ""], 4242);
+    assert(text == "expires:4242\nalpha\nbeta\n", "sorted deduped lease text, got <" + text + ">");
+    assert(leaseTokenOk("key-1"), "plain token ok");
+    assert(!leaseTokenOk("a/b"), "slash rejected");
+    assert(!leaseTokenOk(""), "empty rejected");
+}
+
+test fn leaseKeysRespectExpiry() {
+    let dir = scratchDir("expiry");
+    let leases = leaseDir(dir);
+    assert(writeLeaseFile(leases, "live", ["live-key"], 2000), "live lease written");
+    assert(writeLeaseFile(leases, "stale", ["stale-key"], 500), "stale lease written");
+    let keys = collectLeaseKeys(leases, 1000);
+    assert(contains(keys, "live-key"), "unexpired key collected");
+    assert(!contains(keys, "stale-key"), "expired unheld key dropped");
+    assert(writeLeaseFile(leases, "bad/name", ["x"], 2000) == false, "bad lease name rejected");
+    fs.removeAll(dir);
+}
+
+test fn leaseGuardHoldsKeysUntilReleased() {
+    let dir = scratchDir("guard");
+    let leases = leaseDir(dir);
+    let lockHandle = acquireLease(leases, ["held-key"], 9999999999);
+    assert(lockHandle != null, "lease acquired");
+    let held = lockHandle as LeaseGuard;
+    let keys = collectLeaseKeys(leases, 1000);
+    assert(contains(keys, "held-key"), "held key collected while guard lives");
+    assert(lockHeld(held.path), "lease file flocked while guard lives");
+    assert(held.update(["held-key", "extra-key"], 9999999999), "lease update succeeds");
+    let keys2 = collectLeaseKeys(leases, 1000);
+    assert(contains(keys2, "extra-key"), "updated key collected");
+    let leasePath = held.path;
+    held.release();
+    assert(!fs.exists(leasePath), "lease file removed on release");
+    let keys3 = collectLeaseKeys(leases, 1000);
+    assert(!contains(keys3, "held-key"), "released keys no longer collected");
+    fs.removeAll(dir);
+}
+
+test fn expiredButFlockedLeaseStillCounts() {
+    let dir = scratchDir("flocked");
+    let leases = leaseDir(dir);
+    let manual = leases + "/build-424242-0.lease";
+    fs.mkdirAll(leases);
+    fs.writeText(manual, "expires:10\nflocked-key\n", .Overwrite);
+    let lockFile = tryLockFile(manual);
+    assert(lockFile != null, "manual flock taken");
+    let keys = collectLeaseKeys(leases, 5000);
+    assert(contains(keys, "flocked-key"), "expired but flocked lease still protects its key");
+    (lockFile as LockGuard).release();
+    let keys2 = collectLeaseKeys(leases, 5000);
+    assert(!contains(keys2, "flocked-key"), "unlocked expired lease drops out");
+    fs.removeAll(dir);
+}
+
+test fn processLeaseRegistryAccumulates() {
+    let dir = scratchDir("registry");
+    let leases = leaseDir(dir);
+    let registry = new ProcessLeaseRegistry(leases, null, []);
+    registry.add(["one"]);
+    registry.add(["two", "one"]);
+    assert(contains(registry.keys, "one") && contains(registry.keys, "two"), "registry accumulates keys");
+    let others = collectLeaseKeysExcludingOwnProcess(leases, 1000);
+    assert(!contains(others, "one"), "own-process leases excluded for other-process readers");
+    let everyone = collectLeaseKeys(leases, 1000);
+    assert(contains(everyone, "two"), "plain collection sees registry keys");
+    if registry.lockHandle != null {
+        (registry.lockHandle as LeaseGuard).release();
+    }
+    fs.removeAll(dir);
+}

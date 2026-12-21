@@ -1,0 +1,331 @@
+//! Lease files, ported from the Rust `lease` module.
+//!
+//! A lease file lives under `<global>/leases/` and holds one
+//! `build-<pid>-<seq>.lease` per live lockHandle. The lockHandle keeps the file
+//! flocked for its whole life, writes `expires:<secs>` plus one sorted
+//! key per line, and removes the file on release. Readers treat an
+//! expired-but-flocked file as live, matching the Rust rule that a
+//! running holder matters more than the printed expiry.
+import fs, {
+    File
+} from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Date } from "@std/time";
+import {
+    writeTextAtomic,
+    nextLeaseSeq,
+    processId,
+    lockHeld
+} from "./atomic";
+import {
+    joinPath,
+    listDirSorted,
+    parseU64,
+    sortStrings,
+    dedupSortedStrings,
+    trimText,
+    splitLines,
+    isRealFile,
+    baseName
+} from "./util";
+
+export const LEASE_DEFAULT_TTL_SECS: Int = 3600;
+
+fn leaseDir(globalRoot: String): String {
+    return joinPath(globalRoot, "leases");
+}
+
+fn leaseTokenOk(token: String): Bool {
+    if token.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < token.length() {
+        let c = token.charCodeAt(i);
+        if c == 47 || c == 92 || c < 32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn leaseFileOwnerPid(path: String): Int {
+    let name = baseName(path);
+    if !name.endsWith(".lease") {
+        return -1;
+    }
+    let stem = name.slice(0, name.length() - 6);
+    if !stem.startsWith("build-") {
+        return -1;
+    }
+    let rest = stem.slice(6, stem.length());
+    let dash = -1;
+    let i = 0;
+    while i < rest.length() {
+        if rest.charCodeAt(i) == 45 {
+            dash = i;
+        }
+        i = i + 1;
+    }
+    if dash == -1 {
+        return parseU64(rest);
+    }
+    return parseU64(rest.slice(0, dash));
+}
+
+fn collectLeaseKeysExcluding(dir: String, nowSecs: Int, excludePid: Int): Array<String> {
+    let out: Array<String> = [];
+    let midx = 0;
+    let names = listDirSorted(dir);
+    while midx < names.length() {
+        let name = names[midx];
+        midx = midx + 1;
+        if !name.endsWith(".lease") {
+            continue;
+        }
+        let path = joinPath(dir, name);
+        if excludePid >= 0 && leaseFileOwnerPid(path) == excludePid {
+            continue;
+        }
+        if !isRealFile(path) {
+            continue;
+        }
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            continue;
+        }
+        let text = readRes.unwrap();
+        let expiry = -1;
+        let keys: Array<String> = [];
+        let lines = splitLines(text);
+        let li = 0;
+        while li < lines.length() {
+            let line = trimText(lines[li]);
+            li = li + 1;
+            if line.length() == 0 || line.startsWith("#") {
+                continue;
+            }
+            if line.startsWith("expires:") {
+                let v = parseU64(trimText(line.slice(8, line.length())));
+                if v >= 0 {
+                    expiry = v;
+                }
+                continue;
+            }
+            let tokens = splitLeaseTokens(line);
+            let ti = 0;
+            while ti < tokens.length() {
+                if leaseTokenOk(tokens[ti]) {
+                    keys.push(tokens[ti]);
+                }
+                ti = ti + 1;
+            }
+        }
+        if expiry >= 0 && expiry <= nowSecs && !lockHeld(path) {
+            continue;
+        }
+        let ki = 0;
+        while ki < keys.length() {
+            out.push(keys[ki]);
+            ki = ki + 1;
+        }
+    }
+    sortStrings(out);
+    return dedupSortedStrings(out);
+}
+
+fn splitLeaseTokens(line: String): Array<String> {
+    let out: Array<String> = [];
+    let start = -1;
+    let i = 0;
+    while i <= line.length() {
+        let isSep = i == line.length() || line.charCodeAt(i) == 44 || line.charCodeAt(i) == 32 || line.charCodeAt(i) == 9;
+        if isSep {
+            if start >= 0 {
+                out.push(line.slice(start, i));
+                start = -1;
+            }
+        } else if start == -1 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn collectLeaseKeys(dir: String, nowSecs: Int): Array<String> {
+    return collectLeaseKeysExcluding(dir, nowSecs, -1);
+}
+
+fn collectLeaseKeysExcludingOwnProcess(dir: String, nowSecs: Int): Array<String> {
+    return collectLeaseKeysExcluding(dir, nowSecs, processId());
+}
+
+fn leaseText(keys: Array<String>, expiresSecs: Int): String {
+    let kept: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        if leaseTokenOk(keys[i]) {
+            kept.push(keys[i]);
+        }
+        i = i + 1;
+    }
+    sortStrings(kept);
+    let sorted = dedupSortedStrings(kept);
+    let parts: Array<String> = ["expires:" + expiresSecs.toString() + "\n"];
+    let j = 0;
+    while j < sorted.length() {
+        parts.push(sorted[j] + "\n");
+        j = j + 1;
+    }
+    return parts.join("");
+}
+
+fn writeLeaseFile(dir: String, name: String, keys: Array<String>, expiresSecs: Int): Bool {
+    if !leaseTokenOk(name) || name == "." || name == ".." {
+        return false;
+    }
+    return writeTextAtomic(joinPath(dir, name + ".lease"), leaseText(keys, expiresSecs));
+}
+
+export class LeaseGuard {
+    let file: File?;
+    let path: String;
+    let active: Bool;
+
+    init(file: File?, path: String, active: Bool) {
+        this.file = file;
+        this.path = path;
+        this.active = active;
+    }
+
+    fn update(keys: Array<String>, expiresSecs: Int): Bool {
+        if this.file == null {
+            return writeTextAtomic(this.path, leaseText(keys, expiresSecs));
+        }
+        let f = this.file as File;
+        if !f.isOpen {
+            return false;
+        }
+        let text = leaseText(keys, expiresSecs);
+        let sought = f.seek(0);
+        if sought.isErr() {
+            return false;
+        }
+        let written = f.writeBytes(ByteBuffer.fromString(text));
+        if written.isErr() {
+            return false;
+        }
+        let truncated = f.truncate(text.length());
+        if truncated.isErr() {
+            return false;
+        }
+        f.flush();
+        return true;
+    }
+
+    fn release(): Void {
+        if this.file != null {
+            let f = this.file as File;
+            f.unlockExclusive();
+            f.close();
+            this.file = null;
+        }
+        fs.remove(this.path);
+        this.active = false;
+    }
+}
+
+fn acquireLease(dir: String, keys: Array<String>, expiresSecs: Int): LeaseGuard? {
+    let parentMade = fs.mkdirAll(dir);
+    if parentMade.isErr() {
+        return null;
+    }
+    let seq = nextLeaseSeq();
+    let name = "build-" + processId().toString() + "-" + seq.toString() + ".lease";
+    let path = joinPath(dir, name);
+    let f = File.create(path, .Create);
+    if !f.isOpen {
+        return null;
+    }
+    let locked = f.tryLockExclusive();
+    if locked.isErr() || !locked.unwrapOr(false) {
+        f.close();
+        return null;
+    }
+    let lockHandle = new LeaseGuard(f, path, true);
+    if !lockHandle.update(keys, expiresSecs) {
+        lockHandle.release();
+        return null;
+    }
+    return lockHandle;
+}
+
+export class ProcessLeaseRegistry {
+    let dir: String;
+    let lockHandle: LeaseGuard?;
+    let keys: Array<String>;
+
+    init(dir: String, lockHandle: LeaseGuard?, keys: Array<String>) {
+        this.dir = dir;
+        this.lockHandle = lockHandle;
+        this.keys = keys;
+    }
+
+    fn add(keys: Array<String>): Void {
+        let fresh: Array<String> = [];
+        let i = 0;
+        while i < keys.length() {
+            let key = keys[i];
+            if leaseTokenOk(key) {
+                let seen = false;
+                let j = 0;
+                while j < this.keys.length() {
+                    if this.keys[j] == key {
+                        seen = true;
+                    }
+                    j = j + 1;
+                }
+                if !seen {
+                    fresh.push(key);
+                }
+            }
+            i = i + 1;
+        }
+        if fresh.length() == 0 && this.lockHandle != null {
+            return;
+        }
+        let j2 = 0;
+        while j2 < fresh.length() {
+            this.keys.push(fresh[j2]);
+            j2 = j2 + 1;
+        }
+        sortStrings(this.keys);
+        let all = dedupSortedStrings(this.keys);
+        this.keys = all;
+        let expires = unixNowSecsForLease() + LEASE_DEFAULT_TTL_SECS;
+        if this.lockHandle != null {
+            let g = this.lockHandle as LeaseGuard;
+            g.update(all, expires);
+        } else {
+            this.lockHandle = acquireLease(this.dir, all, expires);
+        }
+    }
+}
+
+fn millisNow(): Int {
+    return Date.now().getTime();
+}
+
+fn unixNowSecs(): Int {
+    let r = millisNow();
+    if r < 0 {
+        return 0;
+    }
+    return r / 1000;
+}
+
+fn unixNowSecsForLease(): Int {
+    return unixNowSecs();
+}

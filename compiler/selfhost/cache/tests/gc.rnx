@@ -1,0 +1,274 @@
+import {
+    GcOptions,
+    newGcOptions,
+    planCargoGc,
+    applyGcPlan,
+    sweepTrash,
+    gcCargoProfileWithLockFile,
+    cargoProfileDirs,
+    removePathViaTrash,
+    sanitizeTag,
+    GC_TRASH_DIR,
+    BridgePruneState,
+    writeBridgePruneState,
+    readBridgePruneState,
+    bridgePruneStateFresh,
+    readBridgeEpoch,
+    bridgeEpochRoot,
+    rotateBridgeEpochUnderLock,
+    planDeadBridgeEpochs,
+    tryLockFile,
+    LockGuard
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-gc-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn setMtime(path: String, secs: Int): Void {
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed for " + path);
+}
+
+fn writeTimed(path: String, body: String, secs: Int): Void {
+    let slash = lastIndexOfStr(path, "/");
+    let parent = path.slice(0, slash);
+    fs.mkdirAll(parent);
+    fs.writeText(path, body, .Overwrite);
+    setMtime(path, secs);
+}
+
+fn cargoFixture(tag: String): String {
+    let profile = scratchDir(tag) + "/profile";
+    writeTimed(profile + "/build/widget/aaa1111/out.o", "one", 1000);
+    writeTimed(profile + "/build/widget/bbb2222/out.o", "two!", 2000);
+    writeTimed(profile + "/build/widget/ccc3333/out.o", "three", 99000);
+    writeTimed(profile + "/incremental/widget-x1y2z3/file.bin", "inc-old", 1000);
+    writeTimed(profile + "/incremental/widget-x4y5z6/file.bin", "inc-new", 98000);
+    return profile;
+}
+
+test fn cargoGcPlanKeepsNewestAndGrace() {
+    let profile = cargoFixture("plan");
+    let opts = newGcOptions(100000);
+    opts.graceSecs = 1000;
+    let plan = planCargoGc(profile, opts);
+    let paths: Array<String> = [];
+    let i = 0;
+    while i < plan.candidates.length {
+        paths.push(plan.candidates[i].path);
+        i = i + 1;
+    }
+    assert(paths.length == 3, "three stale candidates planned (build and incremental share the widget group), got " + paths.join(","));
+    assert(containsStr(paths, profile + "/build/widget/aaa1111"), "oldest widget hash planned");
+    assert(containsStr(paths, profile + "/incremental/widget-x1y2z3"), "old incremental entry planned");
+    assert(!containsStr(paths, profile + "/build/widget-ccc3333"), "newest kept");
+    assert(plan.scannedBytes > 0, "scanned bytes counted");
+    let report = applyGcPlan(plan, true);
+    assert(report.removedCount == 0 && report.candidateCount == 3, "dry run removes nothing");
+    assert(fs.exists(profile + "/build/widget/aaa1111/out.o"), "dry run leaves files");
+    let applied = applyGcPlan(plan, false);
+    assert(applied.removedCount == 3, "all candidates removed");
+    assert(!fs.exists(profile + "/build/widget/aaa1111"), "stale hash dir gone");
+    assert(fs.exists(profile + "/build/widget/ccc3333/out.o"), "newest kept on disk");
+    fs.removeAll(scratchParentOf(profile));
+}
+
+fn scratchParentOf(profile: String): String {
+    let slash = lastIndexOfStr(profile, "/");
+    return profile.slice(0, slash);
+}
+
+test fn cargoGcExpiredGroupsIgnoreKeepCount() {
+    let profile = cargoFixture("expired");
+    let opts = newGcOptions(100000);
+    opts.graceSecs = 1000;
+    opts.expiredGroups.push("widget");
+    let plan = planCargoGc(profile, opts);
+    let freshPlanned = false;
+    let i = 0;
+    while i < plan.candidates.length {
+        if plan.candidates[i].path.contains("ccc3333") {
+            freshPlanned = true;
+        }
+        i = i + 1;
+    }
+    assert(!freshPlanned, "grace window still protects the fresh entry even for expired groups");
+    let strictOpts = newGcOptions(100000);
+    strictOpts.graceSecs = 0;
+    strictOpts.expiredGroups.push("widget");
+    let strictPlan = planCargoGc(profile, strictOpts);
+    let strictFresh = false;
+    let j = 0;
+    while j < strictPlan.candidates.length {
+        if strictPlan.candidates[j].path.contains("ccc3333") {
+            strictFresh = true;
+        }
+        j = j + 1;
+    }
+    assert(strictFresh, "expired group with zero grace plans even the newest entry");
+    fs.removeAll(scratchParentOf(profile));
+}
+
+test fn cargoGcRespectsProtectedNames() {
+    let profile = cargoFixture("protected");
+    let opts = newGcOptions(100000);
+    opts.graceSecs = 1000;
+    opts.protectedNames.push("aaa1111");
+    let plan = planCargoGc(profile, opts);
+    let i = 0;
+    while i < plan.candidates.length {
+        assert(!plan.candidates[i].path.contains("aaa1111"), "protected hash dir never planned");
+        i = i + 1;
+    }
+    fs.removeAll(scratchParentOf(profile));
+}
+
+test fn sweepTrashRemovesLeftovers() {
+    let root = scratchDir("sweep");
+    let trash = root + "/" + GC_TRASH_DIR;
+    fs.mkdirAll(trash + "/staged-dir");
+    fs.writeText(trash + "/staged-dir/file.bin", "junk-data", .Overwrite);
+    fs.writeText(trash + "/loose.bin", "loose", .Overwrite);
+    let report = sweepTrash(root);
+    assert(report.removedCount == 2, "both trash entries swept");
+    assert(report.freedBytes > 0, "freed bytes counted");
+    assert(!fs.exists(trash + "/staged-dir"), "staged dir gone");
+    fs.removeAll(root);
+}
+
+test fn removePathViaTrashHandlesFiles() {
+    let root = scratchDir("trashremove");
+    fs.writeText(root + "/victim.txt", "victim", .Overwrite);
+    assert(removePathViaTrash(root + "/victim.txt", root + "/trash"), "file removed via trash");
+    assert(!fs.exists(root + "/victim.txt"), "victim gone");
+    fs.mkdirAll(root + "/victimdir/sub");
+    fs.writeText(root + "/victimdir/sub/f.bin", "data", .Overwrite);
+    assert(removePathViaTrash(root + "/victimdir", root + "/trash"), "dir removed via trash");
+    assert(!fs.exists(root + "/victimdir"), "victim dir gone");
+    assert(sanitizeTag("weird name/with:syms") == "weird-name-with-syms", "tag sanitized");
+    assert(sanitizeTag("") == "entry", "empty tag falls back");
+    fs.removeAll(root);
+}
+
+test fn cargoGcSkipsWhenLockHeld() {
+    let profile = cargoFixture("lockheld");
+    let lockPath = scratchParentOf(profile) + "/target.lock";
+    let lockHandle = tryLockFile(lockPath);
+    assert(lockHandle != null, "test lock taken");
+    let opts = newGcOptions(100000);
+    let result = gcCargoProfileWithLockFile(profile, lockPath, opts, false);
+    assert(result == null, "gc skips while the lock is held");
+    assert(fs.exists(profile + "/build/widget/aaa1111/out.o"), "nothing removed under a held lock");
+    (lockHandle as LockGuard).release();
+    let after = gcCargoProfileWithLockFile(profile, lockPath, opts, true);
+    assert(after != null, "gc runs after release");
+    fs.removeAll(scratchParentOf(profile));
+}
+
+test fn cargoProfileDirsDiscoversProfiles() {
+    let root = scratchDir("profiles");
+    writeTimed(root + "/debug/build/pkg-h1/f.bin", "x", 1000);
+    writeTimed(root + "/epoch-1/release/build/pkg-h1/f.bin", "y", 1000);
+    let dirs = cargoProfileDirs(root);
+    assert(dirs.length == 2, "two profile dirs discovered");
+    fs.removeAll(root);
+}
+
+test fn bridgePruneStateFreshness() {
+    let dir = scratchDir("epochstate");
+    let target = dir + "/target";
+    let state = new BridgePruneState(900, 50, 100);
+    assert(writeBridgePruneState(target, state), "state written");
+    let back = readBridgePruneState(target);
+    assert(back != null, "state read back");
+    let s = back as BridgePruneState;
+    assert(s.checkedSecs == 900 && s.totalBytes == 50 && s.capBytes == 100, "state fields survive");
+    assert(bridgePruneStateFresh(target, 1000, 200, 100), "fresh within ttl and cap");
+    assert(!bridgePruneStateFresh(target, 1000, 200, 49), "over cap is stale");
+    assert(!bridgePruneStateFresh(target, 5000, 200, 100), "past ttl is stale");
+    fs.writeText(target + "/.bridge-prune-state", "garbage\n", .Overwrite);
+    assert(!bridgePruneStateFresh(target, 1000, 200, 100), "garbage state is stale");
+    fs.removeAll(dir);
+}
+
+test fn bridgeEpochRotationAndDeadPlan() {
+    let dir = scratchDir("epoch");
+    let base = dir + "/rust-bridge-target";
+    assert(bridgeEpochRoot(base) == base, "no marker means base root");
+    let dryNext = rotateBridgeEpochUnderLock(base, true);
+    assert(dryNext == base + "/epoch-1", "dry run names epoch-1");
+    assert(readBridgeEpoch(base) == null, "dry run writes no marker");
+    let first = rotateBridgeEpochUnderLock(base, false);
+    assert(first == base + "/epoch-1", "first rotation creates epoch-1");
+    assert(bridgeEpochRoot(base) == first, "root follows marker");
+    let second = rotateBridgeEpochUnderLock(base, false);
+    assert(second == base + "/epoch-2", "second rotation creates epoch-2");
+    writeTimed((first as String) + "/payload.bin", "old", 1000);
+    writeTimed((second as String) + "/payload.bin", "current", 1000);
+    setMtime((first as String) + "/.bridge-build.lock", 1000);
+    setMtime((second as String) + "/.bridge-build.lock", 1000);
+    writeTimed(base + "/epoch-3/payload.bin", "recent", 99000);
+    let opts = newGcOptions(100000);
+    opts.graceSecs = 1000;
+    let plan = planDeadBridgeEpochs(base, opts);
+    assert(plan.candidates.length == 1, "one dead epoch planned");
+    assert(plan.candidates[0].path == first, "epoch-1 is the dead one");
+    let report = applyGcPlan(plan, false);
+    assert(report.removedCount == 1, "dead epoch removed");
+    assert(!fs.exists(first as String), "epoch-1 gone");
+    assert(fs.exists((second as String) + "/payload.bin"), "current epoch kept");
+    fs.removeAll(dir);
+}
+
+test fn bridgeEpochRejectsInvalidMarker() {
+    let dir = scratchDir("epochbad");
+    let base = dir + "/base";
+    fs.mkdirAll(base);
+    fs.writeText(base + "/.bridge-target-epoch", "../evil\n", .Overwrite);
+    assert(readBridgeEpoch(base) == null, "traversal marker rejected");
+    assert(bridgeEpochRoot(base) == base, "root falls back to base");
+    fs.removeAll(dir);
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length == 0 {
+        return s.length;
+    }
+    let i = s.length - needle.length;
+    while i >= 0 {
+        if s.slice(i, i + needle.length) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}

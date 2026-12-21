@@ -1,0 +1,405 @@
+//! Stdlib pin file shape, ported from the Rust `stdlib_seed` pin
+//! half: `std-pin.json` read/write, the project pin under
+//! `.rnx-cache/`, and the version precedence helper. Package-checksum
+//! lookup and deplock recording live in `deplock.rnx` /
+//! `stdlib_seed.rnx` so this file stays dependency-light.
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import {
+    joinPath,
+    sortStrings,
+    containsString,
+    cmpStrings,
+    jsonEscape,
+    trimText,
+    parseU64,
+    lastIndexOfStr
+} from "./util";
+import { PROJECT_CACHE_DIR } from "./cache";
+
+export const STD_PIN_FILE: String = "std-pin.json";
+export const STD_SEED_RANGE: String = "*";
+export const STD_PIN_VERSION: Int = 1;
+
+fn stdPinPathIn(globalRoot: String): String {
+    return joinPath(globalRoot, STD_PIN_FILE);
+}
+
+fn projectPinPath(scopeRoot: String): String {
+    return joinPath(joinPath(scopeRoot, PROJECT_CACHE_DIR), STD_PIN_FILE);
+}
+
+export class StdPin {
+    let dateSecs: Int;
+    let registry: String;
+    let packageNames: Array<String>;
+    let packageVersions: Array<String>;
+
+    init(dateSecs: Int, registry: String, packageNames: Array<String>, packageVersions: Array<String>) {
+        this.dateSecs = dateSecs;
+        this.registry = registry;
+        this.packageNames = packageNames;
+        this.packageVersions = packageVersions;
+    }
+
+    fn versionOf(pkg: String): String? {
+        let i = 0;
+        while i < this.packageNames.length {
+            if this.packageNames[i] == pkg {
+                return this.packageVersions[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn parsePinText(text: String): StdPin? {
+    let version = jsonNumberAfter(text, "version");
+    if version < 0 || version != STD_PIN_VERSION {
+        return null;
+    }
+    let dateSecs = jsonNumberAfter(text, "date");
+    if dateSecs < 0 {
+        dateSecs = 0;
+    }
+    let registry = jsonStringAfter(text, "registry");
+    let names: Array<String> = [];
+    let versions: Array<String> = [];
+    let pkgAt = text.indexOf("\"packages\"");
+    if pkgAt >= 0 {
+        let open = text.indexOf("\{", pkgAt);
+        if open < 0 {
+            return null;
+        }
+        parsePinPackages(text, open + 1, names, versions);
+    }
+    if names.length == 0 {
+        return null;
+    }
+    sortPinPairs(names, versions);
+    return new StdPin(dateSecs, registry, names, versions);
+}
+
+fn parsePinPackages(text: String, startIdx: Int, names: Array<String>, versions: Array<String>): Void {
+    let i = startIdx;
+    while i < text.length {
+        i = skipWs(text, i);
+        if i >= text.length {
+            return;
+        }
+        let c = text.charCodeAt(i);
+        if c == 125 {
+            return;
+        }
+        if c == 44 {
+            i = i + 1;
+            continue;
+        }
+        if c != 34 {
+            return;
+        }
+        let keyEnd = text.indexOf("\"", i + 1);
+        if keyEnd < 0 {
+            return;
+        }
+        let name = text.slice(i + 1, keyEnd);
+        let colon = text.indexOf(":", keyEnd);
+        if colon < 0 {
+            return;
+        }
+        let v = skipWs(text, colon + 1);
+        if v >= text.length || text.charCodeAt(v) != 34 {
+            names.push(name);
+            versions.push("");
+            i = colon + 1;
+            continue;
+        }
+        let valEnd = text.indexOf("\"", v + 1);
+        if valEnd < 0 {
+            return;
+        }
+        names.push(name);
+        versions.push(text.slice(v + 1, valEnd));
+        i = valEnd + 1;
+    }
+}
+
+fn skipWs(text: String, startIdx: Int): Int {
+    let i = startIdx;
+    while i < text.length {
+        let c = text.charCodeAt(i);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn sortPinPairs(names: Array<String>, versions: Array<String>): Void {
+    let i = 0;
+    while i < names.length {
+        let j = i + 1;
+        while j < names.length {
+            if cmpStrings(names[j], names[i]) < 0 {
+                let tn = names[i];
+                names[i] = names[j];
+                names[j] = tn;
+                let tv = versions[i];
+                versions[i] = versions[j];
+                versions[j] = tv;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn jsonNumberAfter(text: String, key: String): Int {
+    let needle = "\"" + key + "\"";
+    let at = text.indexOf(needle);
+    if at < 0 {
+        return -1;
+    }
+    let colon = text.indexOf(":", at + needle.length);
+    if colon < 0 {
+        return -1;
+    }
+    let i = skipWs(text, colon + 1);
+    let start = i;
+    while i < text.length {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return parseU64(text.slice(start, i));
+        }
+        i = i + 1;
+    }
+    return parseU64(text.slice(start, i));
+}
+
+fn jsonStringAfter(text: String, key: String): String {
+    let needle = "\"" + key + "\"";
+    let at = text.indexOf(needle);
+    if at < 0 {
+        return "";
+    }
+    let colon = text.indexOf(":", at + needle.length);
+    if colon < 0 {
+        return "";
+    }
+    let i = skipWs(text, colon + 1);
+    if i >= text.length || text.charCodeAt(i) != 34 {
+        return "";
+    }
+    let end = text.indexOf("\"", i + 1);
+    if end < 0 {
+        return "";
+    }
+    return unescapeJsonString(text.slice(i + 1, end));
+}
+
+fn unescapeJsonString(s: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < s.length {
+        let c = s.charCodeAt(i);
+        if c == 92 && i + 1 < s.length {
+            let n = s.charCodeAt(i + 1);
+            if n == 110 {
+                parts.push("\n");
+            } else if n == 114 {
+                parts.push(charOf(13));
+            } else if n == 116 {
+                parts.push("\t");
+            } else if n == 117 && i + 6 <= s.length {
+                let hex = s.slice(i + 2, i + 6);
+                let code = hexValue(hex);
+                if code >= 0 {
+                    parts.push(charOf(code));
+                    i = i + 4;
+                } else {
+                    parts.push(s.slice(i + 1, i + 2));
+                }
+            } else {
+                parts.push(s.slice(i + 1, i + 2));
+            }
+            i = i + 2;
+            continue;
+        }
+        parts.push(s.slice(i, i + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn hexValue(hex: String): Int {
+    let v = 0;
+    let i = 0;
+    while i < hex.length {
+        let c = hex.charCodeAt(i);
+        let d = -1;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        if d < 0 {
+            return -1;
+        }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn charOf(code: Int): String {
+    let bytes: Array<Int> = [];
+    if code < 128 {
+        bytes.push(code);
+    } else if code < 2048 {
+        bytes.push(192 | (code >> 6));
+        bytes.push(128 | (code & 63));
+    } else {
+        bytes.push(224 | (code >> 12));
+        bytes.push(128 | ((code >> 6) & 63));
+        bytes.push(128 | (code & 63));
+    }
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length);
+}
+
+fn renderStdPin(pin: StdPin): String {
+    let names: Array<String> = [];
+    let versions: Array<String> = [];
+    let i = 0;
+    while i < pin.packageNames.length {
+        names.push(pin.packageNames[i]);
+        versions.push(pin.packageVersions[i]);
+        i = i + 1;
+    }
+    sortPinPairs(names, versions);
+    let parts: Array<String> = [];
+    parts.push("\{\"version\": 1, \"date\": ");
+    parts.push(pin.dateSecs.toString());
+    parts.push(", \"registry\": \"");
+    parts.push(jsonEscape(pin.registry));
+    parts.push("\", \"packages\": \{");
+    let j = 0;
+    while j < names.length {
+        if j > 0 {
+            parts.push(", ");
+        }
+        parts.push("\"" + jsonEscape(names[j]) + "\": \"" + jsonEscape(versions[j]) + "\"");
+        j = j + 1;
+    }
+    parts.push("}}");
+    return parts.join("");
+}
+
+fn writeStdPinAt(path: String, pin: StdPin): Bool {
+    let parent = parentOf(path);
+    if parent.length > 0 && parent != "." && parent != "/" {
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            return false;
+        }
+    }
+    let w = fs.writeText(path, renderStdPin(pin), .Overwrite);
+    return w.isOk();
+}
+
+fn parentOf(p: String): String {
+    let idx = lastIndexOfStr(p, "/");
+    if idx < 0 {
+        return ".";
+    }
+    if idx == 0 {
+        return "/";
+    }
+    return p.slice(0, idx);
+}
+
+fn readPinAt(path: String): StdPin? {
+    let r = fs.readText(path);
+    if r.isErr() {
+        return null;
+    }
+    return parsePinText(r.unwrap());
+}
+
+fn readStdPinIn(globalRoot: String): StdPin? {
+    return readPinAt(stdPinPathIn(globalRoot));
+}
+
+fn readProjectPin(scopeRoot: String): StdPin? {
+    return readPinAt(projectPinPath(scopeRoot));
+}
+
+fn makePin(dateSecs: Int, registry: String, names: Array<String>, versions: Array<String>): StdPin {
+    let ns: Array<String> = [];
+    let vs: Array<String> = [];
+    let i = 0;
+    while i < names.length {
+        upsertPinPair(ns, vs, names[i], versions[i]);
+        i = i + 1;
+    }
+    sortPinPairs(ns, vs);
+    return new StdPin(dateSecs, registry, ns, vs);
+}
+
+fn upsertPinPair(names: Array<String>, versions: Array<String>, name: String, version: String): Void {
+    let i = 0;
+    while i < names.length {
+        if names[i] == name {
+            versions[i] = version;
+            return;
+        }
+        i = i + 1;
+    }
+    names.push(name);
+    versions.push(version);
+}
+
+fn pinHasPackage(pin: StdPin, pkg: String): Bool {
+    return containsString(pin.packageNames, pkg);
+}
+
+fn sortedNamesCopy(names: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < names.length {
+        out.push(names[i]);
+        i = i + 1;
+    }
+    sortStrings(out);
+    return out;
+}
+
+fn unpinnedStdVersionWith(globalPin: StdPin?, pkg: String, fallbackVersion: String): String {
+    if globalPin != null {
+        let v = (globalPin as StdPin).versionOf(pkg);
+        if v != null {
+            return v as String;
+        }
+    }
+    return fallbackVersion;
+}
+
+fn unpinnedStdVersionForWith(scopePin: StdPin?, globalPin: StdPin?, deplockVersion: String, pkg: String, fallbackVersion: String): String {
+    if deplockVersion.length > 0 {
+        return deplockVersion;
+    }
+    if scopePin != null {
+        let v = (scopePin as StdPin).versionOf(pkg);
+        if v != null {
+            return v as String;
+        }
+    }
+    return unpinnedStdVersionWith(globalPin, pkg, fallbackVersion);
+}
+
+fn trimPinText(s: String): String {
+    return trimText(s);
+}

@@ -1,0 +1,1275 @@
+//! Activity index, usage snapshots, project registry, and bounded
+//! LRU/auto-GC pruning, ported from the Rust `cache` index sections.
+//!
+//! The Rust in-process touch memo is dropped: every entry point here
+//! re-reads the index file, which is the same decision the memo
+//! gates (the throttle comparison against the stored entry), only
+//! slower. Snapshot JSON is written in the Rust serde order
+//! (`generated_at_secs`, `bin_bytes`, `buckets`, each bucket in
+//! declared field order, bucket names sorted) and read back with a
+//! small scanner for exactly that shape.
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import {
+    writeTextAtomic,
+    tryLockFile,
+    LockGuard
+} from "./atomic";
+import { unixNowSecs } from "./lease";
+import {
+    CachePolicy,
+    PROJECT_CACHE_DIR,
+    ACTIVITY_THROTTLE_SECS,
+    projectCacheDir,
+    globalCacheDir,
+    cachePolicyFromEnvForDir,
+    dirUsageBytes,
+    walkAllFiles
+} from "./cache";
+import {
+    GcReport,
+    sweepTrash,
+    removePathViaTrash,
+    GC_TRASH_DIR
+} from "./cache_gc";
+import {
+    joinPath,
+    parentPath,
+    baseName,
+    hasExt,
+    stripPrefixPath,
+    startsWithPath,
+    canonicalOrSelf,
+    listDirSorted,
+    isRealDir,
+    isRealFile,
+    sortStrings,
+    containsString,
+    cmpStrings,
+    trimText,
+    splitLines,
+    parseU64,
+    jsonEscape,
+    modifiedSecs,
+    fileSize,
+    isLinkPath
+} from "./util";
+
+export const PRODUCTS_DIR_NAME: String = "products";
+export const GLOBAL_OBJECTS_DIR_NAME: String = "objects";
+export const PRODUCT_PREFIX_NAME: String = "product-";
+
+export class ActivityEntry {
+    let lastUsedSecs: Int;
+    let bytes: Int;
+
+    init(lastUsedSecs: Int, bytes: Int) {
+        this.lastUsedSecs = lastUsedSecs;
+        this.bytes = bytes;
+    }
+}
+
+fn activityIndexPath(root: String): String {
+    return joinPath(joinPath(root, "index"), "activity.tsv");
+}
+
+fn snapshotPath(root: String): String {
+    return joinPath(joinPath(root, "index"), "status.json");
+}
+
+fn projectRegistryPath(global: String): String {
+    return joinPath(joinPath(global, "index"), "projects.tsv");
+}
+
+fn cleanRel(rel: String): String? {
+    if rel.length == 0 || rel.startsWith("/") {
+        return null;
+    }
+    let i = 0;
+    while i < rel.length {
+        if rel.charCodeAt(i) < 32 {
+            return null;
+        }
+        i = i + 1;
+    }
+    let parts = rel.split("/");
+    let j = 0;
+    while j < parts.length {
+        if parts[j] == ".." {
+            return null;
+        }
+        j = j + 1;
+    }
+    let out = rel.replace("\\", "/");
+    return out;
+}
+
+fn relSlash(root: String, path: String): String? {
+    let rel = stripPrefixPath(path, root);
+    if rel == path && path != root {
+        return null;
+    }
+    return cleanRel(rel);
+}
+
+class ActivityRow {
+    let rel: String;
+    let entry: ActivityEntry;
+
+    init(rel: String, entry: ActivityEntry) {
+        this.rel = rel;
+        this.entry = entry;
+    }
+}
+
+fn readActivityIndex(root: String): Array<ActivityRow> {
+    let out: Array<ActivityRow> = [];
+    let r = fs.readText(activityIndexPath(root));
+    if r.isErr() {
+        return out;
+    }
+    let lines = splitLines(r.unwrap());
+    let i = 0;
+    while i < lines.length {
+        let line = lines[i];
+        i = i + 1;
+        let t1 = line.indexOf("\t");
+        if t1 < 0 {
+            continue;
+        }
+        let t2 = line.indexOf("\t", t1 + 1);
+        if t2 < 0 {
+            continue;
+        }
+        let secs = parseU64(line.slice(0, t1));
+        let bytes = parseU64(line.slice(t1 + 1, t2));
+        if secs < 0 || bytes < 0 {
+            continue;
+        }
+        let relRaw = line.slice(t2 + 1, line.length);
+        let rel = cleanRel(relRaw);
+        if rel == null {
+            continue;
+        }
+        upsertActivity(out, rel as String, new ActivityEntry(secs, bytes));
+    }
+    sortActivityRows(out);
+    return out;
+}
+
+fn upsertActivity(rows: Array<ActivityRow>, rel: String, entry: ActivityEntry): Void {
+    let i = 0;
+    while i < rows.length {
+        if rows[i].rel == rel {
+            rows[i].entry = entry;
+            return;
+        }
+        i = i + 1;
+    }
+    rows.push(new ActivityRow(rel, entry));
+}
+
+fn activityEntryOf(rows: Array<ActivityRow>, rel: String): ActivityEntry? {
+    let i = 0;
+    while i < rows.length {
+        if rows[i].rel == rel {
+            return rows[i].entry;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn sortActivityRows(rows: Array<ActivityRow>): Void {
+    let i = 0;
+    while i < rows.length {
+        let j = i + 1;
+        while j < rows.length {
+            if cmpStrings(rows[j].rel, rows[i].rel) < 0 {
+                let tmp = rows[i];
+                rows[i] = rows[j];
+                rows[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn writeActivityIndex(root: String, rows: Array<ActivityRow>): Bool {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < rows.length {
+        parts.push(rows[i].entry.lastUsedSecs.toString() + "\t" + rows[i].entry.bytes.toString() + "\t" + rows[i].rel + "\n");
+        i = i + 1;
+    }
+    return writeTextAtomic(activityIndexPath(root), parts.join(""));
+}
+
+fn touchActivity(root: String, rel: String, bytes: Int, nowSecs: Int): Bool {
+    let cleaned = cleanRel(rel);
+    if cleaned == null {
+        return false;
+    }
+    let clean = cleaned as String;
+    let rows = readActivityIndex(root);
+    let existing = activityEntryOf(rows, clean);
+    if existing != null {
+        let e = existing as ActivityEntry;
+        if nowSecs >= e.lastUsedSecs && nowSecs - e.lastUsedSecs < ACTIVITY_THROTTLE_SECS {
+            return false;
+        }
+    }
+    upsertActivity(rows, clean, new ActivityEntry(nowSecs, bytes));
+    sortActivityRows(rows);
+    return writeActivityIndex(root, rows);
+}
+
+fn touchActivityNow(root: String, rel: String, bytes: Int): Bool {
+    return touchActivity(root, rel, bytes, unixNowSecs());
+}
+
+fn reconcileActivityIndex(root: String): Int {
+    let rows = readActivityIndex(root);
+    let before = rows.length;
+    let kept: Array<ActivityRow> = [];
+    let i = 0;
+    while i < rows.length {
+        let path = joinPath(root, rows[i].rel);
+        let st = fs.stat(path);
+        if st.isOk() {
+            kept.push(rows[i]);
+        }
+        i = i + 1;
+    }
+    let dropped = before - kept.length;
+    if dropped > 0 {
+        writeActivityIndex(root, kept);
+    }
+    return dropped;
+}
+
+fn lastUsedSecs(path: String, root: String, rows: Array<ActivityRow>): Int {
+    let secs = modifiedSecs(path);
+    let rel = relSlash(root, path);
+    if rel != null {
+        let entry = activityEntryOf(rows, rel as String);
+        if entry != null {
+            let used = (entry as ActivityEntry).lastUsedSecs;
+            if used > secs {
+                secs = used;
+            }
+        }
+    }
+    return secs;
+}
+
+export class CacheBucketUsage {
+    let allBytes: Int;
+    let binBytes: Int;
+    let objectBytes: Int;
+    let productFiles: Int;
+    let productBytes: Int;
+
+    init(allBytes: Int, binBytes: Int, objectBytes: Int, productFiles: Int, productBytes: Int) {
+        this.allBytes = allBytes;
+        this.binBytes = binBytes;
+        this.objectBytes = objectBytes;
+        this.productFiles = productFiles;
+        this.productBytes = productBytes;
+    }
+}
+
+export class GlobalCacheUsage {
+    let binBytes: Int;
+    let bucketNames: Array<String>;
+    let buckets: Array<CacheBucketUsage>;
+
+    init(binBytes: Int, bucketNames: Array<String>, buckets: Array<CacheBucketUsage>) {
+        this.binBytes = binBytes;
+        this.bucketNames = bucketNames;
+        this.buckets = buckets;
+    }
+
+    fn bucketOf(name: String): CacheBucketUsage? {
+        let i = 0;
+        while i < this.bucketNames.length {
+            if this.bucketNames[i] == name {
+                return this.buckets[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn emptyGlobalUsage(): GlobalCacheUsage {
+    return new GlobalCacheUsage(0, [], []);
+}
+
+export class CacheSnapshot {
+    let generatedAtSecs: Int;
+    let usage: GlobalCacheUsage;
+
+    init(generatedAtSecs: Int, usage: GlobalCacheUsage) {
+        this.generatedAtSecs = generatedAtSecs;
+        this.usage = usage;
+    }
+}
+
+fn readSnapshot(root: String): CacheSnapshot? {
+    let r = fs.readText(snapshotPath(root));
+    if r.isErr() {
+        return null;
+    }
+    return parseSnapshot(r.unwrap());
+}
+
+fn jsonU64After(text: String, key: String, startIdx: Int): Int {
+    let needle = "\"" + key + "\"";
+    let at = text.indexOf(needle, startIdx);
+    if at < 0 {
+        return -1;
+    }
+    let colon = text.indexOf(":", at + needle.length);
+    if colon < 0 {
+        return -1;
+    }
+    let i = colon + 1;
+    while i < text.length && (text.charCodeAt(i) == 32 || text.charCodeAt(i) == 9) {
+        i = i + 1;
+    }
+    let start = i;
+    while i < text.length {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return parseU64(text.slice(start, i));
+        }
+        i = i + 1;
+    }
+    return parseU64(text.slice(start, i));
+}
+
+fn parseSnapshot(text: String): CacheSnapshot? {
+    let generated = jsonU64After(text, "generated_at_secs", 0);
+    if generated < 0 {
+        return null;
+    }
+    let binBytes = jsonU64After(text, "bin_bytes", 0);
+    if binBytes < 0 {
+        binBytes = 0;
+    }
+    let usage = new GlobalCacheUsage(binBytes, [], []);
+    let bAt = text.indexOf("\"buckets\"");
+    if bAt >= 0 {
+        parseBuckets(text, bAt, usage);
+    }
+    return new CacheSnapshot(generated, usage);
+}
+
+fn parseBuckets(text: String, startIdx: Int, usage: GlobalCacheUsage): Void {
+    let open = text.indexOf("\{", startIdx);
+    if open < 0 {
+        return;
+    }
+    let i = open + 1;
+    while i < text.length {
+        i = skipJsonWs(text, i);
+        if i >= text.length {
+            return;
+        }
+        let c = text.charCodeAt(i);
+        if c == 125 {
+            return;
+        }
+        if c == 44 {
+            i = i + 1;
+            continue;
+        }
+        if c != 34 {
+            return;
+        }
+        let keyEnd = text.indexOf("\"", i + 1);
+        if keyEnd < 0 {
+            return;
+        }
+        let name = text.slice(i + 1, keyEnd);
+        let colon = text.indexOf(":", keyEnd);
+        if colon < 0 {
+            return;
+        }
+        let brace = text.indexOf("\{", colon);
+        if brace < 0 {
+            return;
+        }
+        let close = text.indexOf("}", brace);
+        if close < 0 {
+            return;
+        }
+        let seg = text.slice(brace, close);
+        usage.bucketNames.push(name);
+        usage.buckets.push(new CacheBucketUsage(bucketField(seg, "all_bytes"), bucketField(seg, "bin_bytes"), bucketField(seg, "object_bytes"), bucketField(seg, "product_files"), bucketField(seg, "product_bytes")));
+        i = close + 1;
+    }
+}
+
+fn bucketField(seg: String, key: String): Int {
+    let v = jsonU64After(seg, key, 0);
+    if v < 0 {
+        return 0;
+    }
+    return v;
+}
+
+fn skipJsonWs(text: String, startIdx: Int): Int {
+    let i = startIdx;
+    while i < text.length {
+        let c = text.charCodeAt(i);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn writeSnapshot(root: String, usage: GlobalCacheUsage, nowSecs: Int): Bool {
+    let parts: Array<String> = [];
+    parts.push("\{\"generated_at_secs\":");
+    parts.push(nowSecs.toString());
+    parts.push(",\"bin_bytes\":");
+    parts.push(usage.binBytes.toString());
+    parts.push(",\"buckets\":\{");
+    let order = sortedBucketIndexes(usage);
+    let oi = 0;
+    while oi < order.length {
+        let idx = order[oi];
+        let b = usage.buckets[idx];
+        if oi > 0 {
+            parts.push(",");
+        }
+        parts.push("\"" + jsonEscape(usage.bucketNames[idx]) + "\":\{\"all_bytes\":" + b.allBytes.toString() + ",\"bin_bytes\":" + b.binBytes.toString() + ",\"object_bytes\":" + b.objectBytes.toString() + ",\"product_files\":" + b.productFiles.toString() + ",\"product_bytes\":" + b.productBytes.toString() + "}");
+        oi = oi + 1;
+    }
+    parts.push("}}");
+    return writeTextAtomic(snapshotPath(root), parts.join(""));
+}
+
+fn sortedBucketIndexes(usage: GlobalCacheUsage): Array<Int> {
+    let idx: Array<Int> = [];
+    let i = 0;
+    while i < usage.bucketNames.length {
+        idx.push(i);
+        i = i + 1;
+    }
+    let a = 0;
+    while a < idx.length {
+        let b = a + 1;
+        while b < idx.length {
+            if cmpStrings(usage.bucketNames[idx[b]], usage.bucketNames[idx[a]]) < 0 {
+                let tmp = idx[a];
+                idx[a] = idx[b];
+                idx[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return idx;
+}
+
+export const SNAPSHOT_SOURCE_SCAN: Int = 0;
+export const SNAPSHOT_SOURCE_SNAPSHOT: Int = 1;
+
+export class CachedUsageResult {
+    let usage: GlobalCacheUsage;
+    let source: Int;
+    let generatedAtSecs: Int;
+
+    init(usage: GlobalCacheUsage, source: Int, generatedAtSecs: Int) {
+        this.usage = usage;
+        this.source = source;
+        this.generatedAtSecs = generatedAtSecs;
+    }
+}
+
+fn globalCacheUsageCached(root: String, reconcile: Bool, ttlSecs: Int, nowSecs: Int): CachedUsageResult {
+    if !reconcile {
+        let snap = readSnapshot(root);
+        if snap != null {
+            let s = snap as CacheSnapshot;
+            let age = nowSecs - s.generatedAtSecs;
+            if age < 0 {
+                age = 0;
+            }
+            if age <= ttlSecs {
+                return new CachedUsageResult(s.usage, SNAPSHOT_SOURCE_SNAPSHOT, s.generatedAtSecs);
+            }
+        }
+    }
+    let usage = globalCacheUsageScan(root);
+    writeSnapshot(root, usage, nowSecs);
+    if reconcile {
+        reconcileActivityIndex(root);
+    }
+    return new CachedUsageResult(usage, SNAPSHOT_SOURCE_SCAN, nowSecs);
+}
+
+export class ProjectRecord {
+    let root: String;
+    let lastSeenSecs: Int;
+    let knownBytes: Int;
+
+    init(root: String, lastSeenSecs: Int, knownBytes: Int) {
+        this.root = root;
+        this.lastSeenSecs = lastSeenSecs;
+        this.knownBytes = knownBytes;
+    }
+}
+
+fn readProjectRegistry(global: String): Array<ProjectRecord> {
+    let out: Array<ProjectRecord> = [];
+    let r = fs.readText(projectRegistryPath(global));
+    if r.isErr() {
+        return out;
+    }
+    let lines = splitLines(r.unwrap());
+    let i = 0;
+    while i < lines.length {
+        let line = lines[i];
+        i = i + 1;
+        let t1 = line.indexOf("\t");
+        if t1 < 0 {
+            continue;
+        }
+        let t2 = line.indexOf("\t", t1 + 1);
+        if t2 < 0 {
+            continue;
+        }
+        let secs = parseU64(line.slice(0, t1));
+        let bytes = parseU64(line.slice(t1 + 1, t2));
+        if secs < 0 || bytes < 0 {
+            continue;
+        }
+        let rootText = line.slice(t2 + 1, line.length);
+        if rootText.length == 0 || hasControlText(rootText) {
+            continue;
+        }
+        upsertProjectRecord(out, new ProjectRecord(rootText, secs, bytes));
+    }
+    sortProjectRecords(out);
+    return out;
+}
+
+fn hasControlText(s: String): Bool {
+    let i = 0;
+    while i < s.length {
+        if s.charCodeAt(i) < 32 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn upsertProjectRecord(rows: Array<ProjectRecord>, rec: ProjectRecord): Void {
+    let i = 0;
+    while i < rows.length {
+        if rows[i].root == rec.root {
+            rows[i] = rec;
+            return;
+        }
+        i = i + 1;
+    }
+    rows.push(rec);
+}
+
+fn sortProjectRecords(rows: Array<ProjectRecord>): Void {
+    let i = 0;
+    while i < rows.length {
+        let j = i + 1;
+        while j < rows.length {
+            if cmpStrings(rows[j].root, rows[i].root) < 0 {
+                let tmp = rows[i];
+                rows[i] = rows[j];
+                rows[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn writeProjectRegistry(global: String, records: Array<ProjectRecord>): Bool {
+    let sorted: Array<ProjectRecord> = [];
+    let i = 0;
+    while i < records.length {
+        sorted.push(records[i]);
+        i = i + 1;
+    }
+    sortProjectRecords(sorted);
+    let parts: Array<String> = [];
+    let j = 0;
+    while j < sorted.length {
+        parts.push(sorted[j].lastSeenSecs.toString() + "\t" + sorted[j].knownBytes.toString() + "\t" + sorted[j].root + "\n");
+        j = j + 1;
+    }
+    return writeTextAtomic(projectRegistryPath(global), parts.join(""));
+}
+
+fn registerProject(global: String, projectRoot: String, knownBytes: Int, nowSecs: Int): Bool {
+    if projectRoot.length == 0 || hasControlText(projectRoot) {
+        return false;
+    }
+    let records = readProjectRegistry(global);
+    let found = -1;
+    let i = 0;
+    while i < records.length {
+        if records[i].root == projectRoot {
+            found = i;
+        }
+        i = i + 1;
+    }
+    if found >= 0 {
+        if knownBytes < 0 && nowSecs >= records[found].lastSeenSecs && nowSecs - records[found].lastSeenSecs < ACTIVITY_THROTTLE_SECS {
+            return false;
+        }
+        records[found].lastSeenSecs = nowSecs;
+        if knownBytes >= 0 {
+            records[found].knownBytes = knownBytes;
+        }
+    } else {
+        let kb = knownBytes;
+        if kb < 0 {
+            kb = 0;
+        }
+        records.push(new ProjectRecord(projectRoot, nowSecs, kb));
+    }
+    return writeProjectRegistry(global, records);
+}
+
+fn unregisterProject(global: String, projectRoot: String): Bool {
+    let records = readProjectRegistry(global);
+    let kept: Array<ProjectRecord> = [];
+    let i = 0;
+    while i < records.length {
+        if records[i].root != projectRoot {
+            kept.push(records[i]);
+        }
+        i = i + 1;
+    }
+    if kept.length == records.length {
+        return false;
+    }
+    return writeProjectRegistry(global, kept);
+}
+
+fn sameRoot(a: String, b: String): Bool {
+    let ca = canonicalOrSelf(a);
+    let cb = canonicalOrSelf(b);
+    if ca != a || cb != b {
+        if ca == cb {
+            return true;
+        }
+    }
+    return trimSlashEnd(a) == trimSlashEnd(b);
+}
+
+fn trimSlashEnd(s: String): String {
+    let end = s.length;
+    while end > 0 && s.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    return s.slice(0, end);
+}
+
+export class ProjectCacheCandidate {
+    let projectRecord: ProjectRecord;
+    let cacheDir: String;
+    let cacheModifiedSecs: Int;
+
+    init(projectRecord: ProjectRecord, cacheDir: String, cacheModifiedSecs: Int) {
+        this.projectRecord = projectRecord;
+        this.cacheDir = cacheDir;
+        this.cacheModifiedSecs = cacheModifiedSecs;
+    }
+}
+
+fn orphanedProjectCaches(global: String, nowSecs: Int, graceSecs: Int, currentRoot: String): Array<ProjectCacheCandidate> {
+    let out: Array<ProjectCacheCandidate> = [];
+    let records = readProjectRegistry(global);
+    let i = 0;
+    while i < records.length {
+        let projRecord = records[i];
+        i = i + 1;
+        if currentRoot.length > 0 && sameRoot(projRecord.root, currentRoot) {
+            continue;
+        }
+        let age = nowSecs - projRecord.lastSeenSecs;
+        if age < 0 {
+            age = 0;
+        }
+        if age <= graceSecs {
+            continue;
+        }
+        let cacheDir = projectCacheDir(projRecord.root);
+        let st = fs.stat(cacheDir);
+        if st.isErr() {
+            continue;
+        }
+        let meta = st.unwrap();
+        if meta.isLink || !meta.isDir {
+            continue;
+        }
+        let modified = meta.modified;
+        let cage = nowSecs - modified;
+        if cage < 0 {
+            cage = 0;
+        }
+        if cage <= graceSecs {
+            continue;
+        }
+        out.push(new ProjectCacheCandidate(projRecord, cacheDir, modified));
+    }
+    sortCandidatesByRoot(out);
+    return out;
+}
+
+fn sortCandidatesByRoot(cands: Array<ProjectCacheCandidate>): Void {
+    let i = 0;
+    while i < cands.length {
+        let j = i + 1;
+        while j < cands.length {
+            if cmpStrings(cands[j].projectRecord.root, cands[i].projectRecord.root) < 0 {
+                let tmp = cands[i];
+                cands[i] = cands[j];
+                cands[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn pruneOrphanedProjectCachesBounded(global: String, nowSecs: Int, graceSecs: Int, currentRoots: Array<String>, dryRun: Bool, maxRemovals: Int): Array<ProjectCacheCandidate> {
+    let all = orphanedProjectCaches(global, nowSecs, graceSecs, "");
+    let candidates: Array<ProjectCacheCandidate> = [];
+    let i = 0;
+    while i < all.length {
+        let cand = all[i];
+        let excluded = false;
+        let j = 0;
+        while j < currentRoots.length {
+            if sameRoot(cand.projectRecord.root, currentRoots[j]) {
+                excluded = true;
+            }
+            j = j + 1;
+        }
+        if !excluded {
+            candidates.push(cand);
+        }
+        i = i + 1;
+    }
+    if dryRun {
+        let out: Array<ProjectCacheCandidate> = [];
+        let k = 0;
+        while k < candidates.length && k < maxRemovals {
+            out.push(candidates[k]);
+            k = k + 1;
+        }
+        return out;
+    }
+    let removed: Array<ProjectCacheCandidate> = [];
+    let m = 0;
+    while m < candidates.length && removed.length < maxRemovals {
+        let cand = candidates[m];
+        m = m + 1;
+        let st = fs.stat(cand.cacheDir);
+        if st.isErr() {
+            continue;
+        }
+        let meta = st.unwrap();
+        if meta.isLink || !meta.isDir {
+            continue;
+        }
+        let modified = meta.modified;
+        let age = nowSecs - modified;
+        if age < 0 {
+            age = 0;
+        }
+        if modified != cand.cacheModifiedSecs || age <= graceSecs {
+            continue;
+        }
+        let gone = fs.removeAll(cand.cacheDir);
+        if gone.isOk() {
+            unregisterProject(global, cand.projectRecord.root);
+            removed.push(cand);
+        }
+    }
+    return removed;
+}
+
+fn pruneOrphanedProjectCaches(global: String, nowSecs: Int, graceSecs: Int, currentRoot: String, dryRun: Bool): Array<ProjectCacheCandidate> {
+    let roots: Array<String> = [];
+    if currentRoot.length > 0 {
+        roots.push(currentRoot);
+    }
+    return pruneOrphanedProjectCachesBounded(global, nowSecs, graceSecs, roots, dryRun, 2147483647);
+}
+
+fn pathUnder(base: String, path: String): Bool {
+    if path == base || startsWithPath(path, base) {
+        return true;
+    }
+    let cb = canonicalOrSelf(base);
+    let cp = canonicalOrSelf(path);
+    return cp == cb || startsWithPath(cp, cb);
+}
+
+fn isTempRoot(path: String): Bool {
+    let tmp = Env.get("TMPDIR");
+    if tmp.length > 0 && pathUnder(tmp, path) {
+        return true;
+    }
+    let prefixes = ["/tmp", "/var/tmp", "/private/tmp"];
+    let i = 0;
+    while i < prefixes.length {
+        if pathUnder(prefixes[i], path) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn registerProjectRoot(global: String, projectRoot: String, knownBytes: Int, nowSecs: Int): Bool {
+    if projectRoot.length == 0 || isTempRoot(projectRoot) {
+        return false;
+    }
+    let root = canonicalOrSelf(projectRoot);
+    if !root.startsWith("/") || isTempRoot(root) || pathUnder(global, root) {
+        return false;
+    }
+    return registerProject(global, root, knownBytes, nowSecs);
+}
+
+export class BoundedPruneOutcome {
+    let freedBytes: Int;
+    let deletedFiles: Int;
+    let examinedFiles: Int;
+
+    init(freedBytes: Int, deletedFiles: Int, examinedFiles: Int) {
+        this.freedBytes = freedBytes;
+        this.deletedFiles = deletedFiles;
+        this.examinedFiles = examinedFiles;
+    }
+}
+
+fn collectFilesByExt(dir: String, ext: String, out: Array<String>): Void {
+    let files: Array<String> = [];
+    walkAllFiles(dir, files);
+    let i = 0;
+    while i < files.length {
+        if ext.length == 0 || hasExt(files[i], ext) {
+            out.push(files[i]);
+        }
+        i = i + 1;
+    }
+}
+
+class AgeFile {
+    let age: Int;
+    let len: Int;
+    let path: String;
+
+    init(age: Int, len: Int, path: String) {
+        this.age = age;
+        this.len = len;
+        this.path = path;
+    }
+}
+
+fn sortAgeFilesOldestFirst(files: Array<AgeFile>): Void {
+    let i = 0;
+    while i < files.length {
+        let j = i + 1;
+        while j < files.length {
+            let swap = files[j].age > files[i].age;
+            if files[j].age == files[i].age && cmpStrings(files[j].path, files[i].path) < 0 {
+                swap = true;
+            }
+            if swap {
+                let tmp = files[i];
+                files[i] = files[j];
+                files[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn pruneFilesBounded(dir: String, activityRoot: String, ext: String, keepBytes: Int, minAgeSecs: Int, maxDeleted: Int, maxFreedBytes: Int, nowSecs: Int): BoundedPruneOutcome {
+    let paths: Array<String> = [];
+    collectFilesByExt(dir, ext, paths);
+    let examined = paths.length;
+    let index = readActivityIndex(activityRoot);
+    let files: Array<AgeFile> = [];
+    let i = 0;
+    while i < paths.length {
+        let path = paths[i];
+        i = i + 1;
+        if !isRealFile(path) {
+            continue;
+        }
+        let age = nowSecs - lastUsedSecs(path, activityRoot, index);
+        if age < 0 {
+            age = 0;
+        }
+        files.push(new AgeFile(age, fileSize(path), path));
+    }
+    sortAgeFilesOldestFirst(files);
+    let total = 0;
+    let ti = 0;
+    while ti < files.length {
+        total = total + files[ti].len;
+        ti = ti + 1;
+    }
+    let outcome = new BoundedPruneOutcome(0, 0, examined);
+    let j = 0;
+    while j < files.length {
+        let f = files[j];
+        if total <= keepBytes || outcome.deletedFiles >= maxDeleted || outcome.freedBytes >= maxFreedBytes {
+            break;
+        }
+        if f.age < minAgeSecs {
+            break;
+        }
+        let gone = fs.remove(f.path);
+        if gone.isOk() {
+            total = total - f.len;
+            if total < 0 {
+                total = 0;
+            }
+            outcome.freedBytes = outcome.freedBytes + f.len;
+            outcome.deletedFiles = outcome.deletedFiles + 1;
+        }
+        j = j + 1;
+    }
+    return outcome;
+}
+
+fn pruneLruBounded(dir: String, keepBytes: Int, minAgeSecs: Int, maxDeleted: Int, maxFreedBytes: Int, nowSecs: Int): BoundedPruneOutcome {
+    return pruneFilesBounded(dir, dir, "bin", keepBytes, minAgeSecs, maxDeleted, maxFreedBytes, nowSecs);
+}
+
+fn pruneLru(dir: String, keepBytes: Int): Int {
+    let outcome = pruneFilesBounded(dir, dir, "bin", keepBytes, 0, 2147483647, 1000000000000000, unixNowSecs());
+    return outcome.freedBytes;
+}
+
+fn globalCacheUsageScan(root: String): GlobalCacheUsage {
+    let usage = emptyGlobalUsage();
+    let files: Array<String> = [];
+    walkAllFiles(root, files);
+    let i = 0;
+    while i < files.length {
+        let path = files[i];
+        i = i + 1;
+        let rel = stripPrefixPath(path, root);
+        if rel == path {
+            continue;
+        }
+        let first = rel.split("/")[0];
+        let len = fileSize(path);
+        let isBin = hasExt(path, "bin");
+        if isBin {
+            usage.binBytes = usage.binBytes + len;
+        }
+        let bucket = ensureBucket(usage, first);
+        bucket.allBytes = bucket.allBytes + len;
+        if isBin {
+            bucket.binBytes = bucket.binBytes + len;
+            if baseName(path).startsWith(PRODUCT_PREFIX_NAME) {
+                bucket.productFiles = bucket.productFiles + 1;
+                bucket.productBytes = bucket.productBytes + len;
+            }
+        }
+        if hasExt(path, "o") {
+            bucket.objectBytes = bucket.objectBytes + len;
+        }
+    }
+    return usage;
+}
+
+fn ensureBucket(usage: GlobalCacheUsage, name: String): CacheBucketUsage {
+    let found = usage.bucketOf(name);
+    if found != null {
+        return found as CacheBucketUsage;
+    }
+    let bucket = new CacheBucketUsage(0, 0, 0, 0, 0);
+    usage.bucketNames.push(name);
+    usage.buckets.push(bucket);
+    return bucket;
+}
+
+export class LruGroup {
+    let name: String;
+    let paths: Array<String>;
+    let sizes: Array<Int>;
+    let lastUsed: Int;
+
+    init(name: String, paths: Array<String>, sizes: Array<Int>, lastUsed: Int) {
+        this.name = name;
+        this.paths = paths;
+        this.sizes = sizes;
+        this.lastUsed = lastUsed;
+    }
+}
+
+fn pruneLruGroups(groups: Array<LruGroup>, totalBytes: Int, keepBytes: Int): Int {
+    let global = globalCacheDir();
+    let index = readActivityIndex(global);
+    if index.length > 0 {
+        let gi = 0;
+        while gi < groups.length {
+            let group = groups[gi];
+            let pi = 0;
+            while pi < group.paths.length {
+                let rel = relSlash(global, group.paths[pi]);
+                if rel != null {
+                    let entry = activityEntryOf(index, rel as String);
+                    if entry != null {
+                        let used = (entry as ActivityEntry).lastUsedSecs;
+                        if used > group.lastUsed {
+                            group.lastUsed = used;
+                        }
+                    }
+                }
+                pi = pi + 1;
+            }
+            gi = gi + 1;
+        }
+    }
+    sortLruGroups(groups);
+    let parents: Array<String> = [];
+    let si = 0;
+    while si < groups.length {
+        let pi2 = 0;
+        while pi2 < groups[si].paths.length {
+            let parent = parentPath(groups[si].paths[pi2]);
+            if !containsString(parents, parent) {
+                parents.push(parent);
+            }
+            pi2 = pi2 + 1;
+        }
+        si = si + 1;
+    }
+    let pj = 0;
+    while pj < parents.length {
+        sweepTrash(parents[pj]);
+        pj = pj + 1;
+    }
+    let remaining = totalBytes;
+    let freed = 0;
+    let gi2 = 0;
+    while gi2 < groups.length {
+        if remaining <= keepBytes {
+            break;
+        }
+        let group = groups[gi2];
+        let groupFreed = 0;
+        let pi3 = 0;
+        while pi3 < group.paths.length {
+            let parent = parentPath(group.paths[pi3]);
+            let trash = joinPath(parent, GC_TRASH_DIR);
+            if removePathViaTrash(group.paths[pi3], trash) {
+                groupFreed = groupFreed + group.sizes[pi3];
+            }
+            pi3 = pi3 + 1;
+        }
+        if groupFreed > 0 {
+            remaining = remaining - groupFreed;
+            if remaining < 0 {
+                remaining = 0;
+            }
+            freed = freed + groupFreed;
+        }
+        gi2 = gi2 + 1;
+    }
+    return freed;
+}
+
+fn sortLruGroups(groups: Array<LruGroup>): Void {
+    let i = 0;
+    while i < groups.length {
+        let j = i + 1;
+        while j < groups.length {
+            let swap = groups[j].lastUsed < groups[i].lastUsed;
+            if groups[j].lastUsed == groups[i].lastUsed && cmpStrings(groups[j].name, groups[i].name) < 0 {
+                swap = true;
+            }
+            if swap {
+                let tmp = groups[i];
+                groups[i] = groups[j];
+                groups[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+export const AUTO_GC_GRACE_SECS: Int = 3600;
+export const AUTO_GC_MAX_FILES_PER_POOL: Int = 32;
+export const AUTO_GC_MAX_FREED_PER_POOL_BYTES: Int = 268435456;
+export const AUTO_GC_MAX_ORPHAN_PROJECTS: Int = 4;
+
+export const AUTO_GC_SKIP_DISABLED: Int = 0;
+export const AUTO_GC_SKIP_NO_SNAPSHOT: Int = 1;
+export const AUTO_GC_SKIP_UNDER_WATERMARK: Int = 2;
+export const AUTO_GC_SKIP_CONTENDED: Int = 3;
+
+export class AutoGcOutcome {
+    let ran: Bool;
+    let skip: Int;
+    let freedBytes: Int;
+    let deletedFiles: Int;
+    let removedProjects: Int;
+
+    init(ran: Bool, skip: Int, freedBytes: Int, deletedFiles: Int, removedProjects: Int) {
+        this.ran = ran;
+        this.skip = skip;
+        this.freedBytes = freedBytes;
+        this.deletedFiles = deletedFiles;
+        this.removedProjects = removedProjects;
+    }
+}
+
+fn adjustSnapshotAfterGc(global: String, products: BoundedPruneOutcome, objects: BoundedPruneOutcome, nowSecs: Int): Bool {
+    if products.freedBytes == 0 && objects.freedBytes == 0 {
+        return false;
+    }
+    let snap = readSnapshot(global);
+    if snap == null {
+        return false;
+    }
+    let snapshot = snap as CacheSnapshot;
+    let prodBucket = snapshot.usage.bucketOf(PRODUCTS_DIR_NAME);
+    if prodBucket != null {
+        let b = prodBucket as CacheBucketUsage;
+        b.allBytes = satSub(b.allBytes, products.freedBytes);
+        b.binBytes = satSub(b.binBytes, products.freedBytes);
+        b.productBytes = satSub(b.productBytes, products.freedBytes);
+        b.productFiles = satSub(b.productFiles, products.deletedFiles);
+    }
+    let objBucket = snapshot.usage.bucketOf(GLOBAL_OBJECTS_DIR_NAME);
+    if objBucket != null {
+        let b = objBucket as CacheBucketUsage;
+        b.allBytes = satSub(b.allBytes, objects.freedBytes);
+        b.objectBytes = satSub(b.objectBytes, objects.freedBytes);
+    }
+    snapshot.usage.binBytes = satSub(snapshot.usage.binBytes, products.freedBytes);
+    return writeSnapshot(global, snapshot.usage, nowSecs);
+}
+
+fn satSub(a: Int, b: Int): Int {
+    let v = a - b;
+    if v < 0 {
+        return 0;
+    }
+    return v;
+}
+
+fn opportunisticAutoGc(global: String, policy: CachePolicy, currentRoots: Array<String>, nowSecs: Int): AutoGcOutcome {
+    if !policy.autoGcEnabled {
+        return new AutoGcOutcome(false, AUTO_GC_SKIP_DISABLED, 0, 0, 0);
+    }
+    let snap = readSnapshot(global);
+    let fresh = false;
+    let snapshotTotal = 0;
+    if snap != null {
+        let s = snap as CacheSnapshot;
+        let age = nowSecs - s.generatedAtSecs;
+        if age < 0 {
+            age = 0;
+        }
+        if age <= policy.snapshotTtlSecs {
+            fresh = true;
+            let bi = 0;
+            while bi < s.usage.buckets.length {
+                snapshotTotal = snapshotTotal + s.usage.buckets[bi].allBytes;
+                bi = bi + 1;
+            }
+        }
+    }
+    let needs = false;
+    if fresh {
+        needs = policy.needsGc(snapshotTotal);
+    } else {
+        needs = policy.underFreeFloor();
+    }
+    if !needs {
+        let skip = AUTO_GC_SKIP_NO_SNAPSHOT;
+        if fresh {
+            skip = AUTO_GC_SKIP_UNDER_WATERMARK;
+        }
+        return new AutoGcOutcome(false, skip, 0, 0, 0);
+    }
+    let lockPath = joinPath(joinPath(global, "index"), "auto-gc.lock");
+    let lockHandle = tryLockFile(lockPath);
+    if lockHandle == null {
+        return new AutoGcOutcome(false, AUTO_GC_SKIP_CONTENDED, 0, 0, 0);
+    }
+    let lock = lockHandle as LockGuard;
+    let outcome = new AutoGcOutcome(true, -1, 0, 0, 0);
+    let products = pruneFilesBounded(joinPath(global, PRODUCTS_DIR_NAME), global, "bin", policy.poolTarget(PRODUCTS_DIR_NAME), AUTO_GC_GRACE_SECS, AUTO_GC_MAX_FILES_PER_POOL, AUTO_GC_MAX_FREED_PER_POOL_BYTES, nowSecs);
+    outcome.freedBytes = outcome.freedBytes + products.freedBytes;
+    outcome.deletedFiles = outcome.deletedFiles + products.deletedFiles;
+    let objects = pruneFilesBounded(joinPath(global, GLOBAL_OBJECTS_DIR_NAME), global, "o", policy.poolTarget(GLOBAL_OBJECTS_DIR_NAME), AUTO_GC_GRACE_SECS, AUTO_GC_MAX_FILES_PER_POOL, AUTO_GC_MAX_FREED_PER_POOL_BYTES, nowSecs);
+    outcome.freedBytes = outcome.freedBytes + objects.freedBytes;
+    outcome.deletedFiles = outcome.deletedFiles + objects.deletedFiles;
+    let projectTarget = policy.poolTarget("project");
+    let seen: Array<String> = [];
+    let ri = 0;
+    while ri < currentRoots.length {
+        let root = currentRoots[ri];
+        ri = ri + 1;
+        let dup = false;
+        let si = 0;
+        while si < seen.length {
+            if sameRoot(seen[si], root) {
+                dup = true;
+            }
+            si = si + 1;
+        }
+        if dup {
+            continue;
+        }
+        seen.push(root);
+        let cacheDir = projectCacheDir(root);
+        let pruned = pruneFilesBounded(cacheDir, cacheDir, "bin", projectTarget, AUTO_GC_GRACE_SECS, AUTO_GC_MAX_FILES_PER_POOL, AUTO_GC_MAX_FREED_PER_POOL_BYTES, nowSecs);
+        outcome.freedBytes = outcome.freedBytes + pruned.freedBytes;
+        outcome.deletedFiles = outcome.deletedFiles + pruned.deletedFiles;
+    }
+    let removed = pruneOrphanedProjectCachesBounded(global, nowSecs, policy.projectGraceSecs, currentRoots, false, AUTO_GC_MAX_ORPHAN_PROJECTS);
+    outcome.removedProjects = removed.length;
+    adjustSnapshotAfterGc(global, products, objects, nowSecs);
+    lock.release();
+    return outcome;
+}
+
+fn autoGcAtCompletion(global: String, currentRoots: Array<String>): AutoGcOutcome {
+    let nowSecs = unixNowSecs();
+    let i = 0;
+    while i < currentRoots.length {
+        registerProjectRoot(global, currentRoots[i], -1, nowSecs);
+        i = i + 1;
+    }
+    let policy = cachePolicyFromEnvForDir(global);
+    return opportunisticAutoGc(global, policy, currentRoots, nowSecs);
+}
+
+fn unusedGcReport(): GcReport {
+    return new GcReport(0, 0, 0, 0, 0, 0, false);
+}

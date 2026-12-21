@@ -1,0 +1,268 @@
+//! Bridge target epochs, ported from the Rust `bridge_epoch` module.
+import fs from "@std/fs";
+import {
+    writeTextAtomic,
+    tryLockFile,
+    LockGuard
+} from "./atomic";
+import {
+    GcOptions,
+    GcCandidate,
+    GcPlan,
+    isProtected,
+    treeStats,
+    readDirSortedPaths
+} from "./cache_gc";
+import {
+    joinPath,
+    baseName,
+    isRealDir,
+    parseU64,
+    trimText,
+    splitChar,
+    cmpStrings
+} from "./util";
+
+export const BRIDGE_EPOCH_MARKER: String = ".bridge-target-epoch";
+export const BRIDGE_PRUNE_STATE_FILE: String = ".bridge-prune-state";
+export const BRIDGE_LEASE_GRACE_SECS: Int = 3600;
+export const BRIDGE_PRUNE_STATE_TTL_SECS: Int = 3600;
+
+export class BridgePruneState {
+    let checkedSecs: Int;
+    let totalBytes: Int;
+    let capBytes: Int;
+
+    init(checkedSecs: Int, totalBytes: Int, capBytes: Int) {
+        this.checkedSecs = checkedSecs;
+        this.totalBytes = totalBytes;
+        this.capBytes = capBytes;
+    }
+}
+
+fn bridgePruneStatePath(target: String): String {
+    return joinPath(target, BRIDGE_PRUNE_STATE_FILE);
+}
+
+fn readBridgePruneState(target: String): BridgePruneState? {
+    let r = fs.readText(bridgePruneStatePath(target));
+    if r.isErr() {
+        return null;
+    }
+    let parts = splitChar(trimText(r.unwrap()), 9);
+    if parts.length < 4 || parts[0] != "v1" {
+        return null;
+    }
+    let checked = parseU64(parts[1]);
+    let total = parseU64(parts[2]);
+    let cap = parseU64(parts[3]);
+    if checked < 0 || total < 0 || cap < 0 {
+        return null;
+    }
+    return new BridgePruneState(checked, total, cap);
+}
+
+fn writeBridgePruneState(target: String, state: BridgePruneState): Bool {
+    let text = "v1\t" + state.checkedSecs.toString() + "\t" + state.totalBytes.toString() + "\t" + state.capBytes.toString() + "\n";
+    return writeTextAtomic(bridgePruneStatePath(target), text);
+}
+
+fn bridgePruneStateFresh(target: String, nowSecs: Int, ttlSecs: Int, capBytes: Int): Bool {
+    let state = readBridgePruneState(target);
+    if state == null {
+        return false;
+    }
+    let s = state as BridgePruneState;
+    let age = nowSecs - s.checkedSecs;
+    if age < 0 {
+        age = 0;
+    }
+    return age <= ttlSecs && s.totalBytes <= capBytes;
+}
+
+fn bridgeEpochMarker(base: String): String {
+    return joinPath(base, BRIDGE_EPOCH_MARKER);
+}
+
+fn epochNum(name: String): Int {
+    if !name.startsWith("epoch-") {
+        return -1;
+    }
+    let suffix = name.slice(6, name.length());
+    if suffix.length == 0 {
+        return -1;
+    }
+    return parseU64(suffix);
+}
+
+fn validEpochName(name: String): Bool {
+    return epochNum(name) >= 0;
+}
+
+fn readBridgeEpoch(base: String): String? {
+    let r = fs.readText(bridgeEpochMarker(base));
+    if r.isErr() {
+        return null;
+    }
+    let name = trimText(r.unwrap());
+    if validEpochName(name) {
+        return name;
+    }
+    return null;
+}
+
+fn bridgeEpochRoot(base: String): String {
+    let epoch = readBridgeEpoch(base);
+    if epoch == null {
+        return base;
+    }
+    return joinPath(base, epoch as String);
+}
+
+fn nextBridgeEpochName(base: String): String {
+    let maxNum = -1;
+    let epoch = readBridgeEpoch(base);
+    if epoch != null {
+        maxNum = epochNum(epoch as String);
+    }
+    let paths = readDirSortedPaths(base);
+    let i = 0;
+    while i < paths.length() {
+        let path = paths[i];
+        if isRealDir(path) {
+            let num = epochNum(baseName(path));
+            if num > maxNum {
+                maxNum = num;
+            }
+        }
+        i = i + 1;
+    }
+    if maxNum >= 0 {
+        return "epoch-" + (maxNum + 1).toString();
+    }
+    return "epoch-1";
+}
+
+fn rotateBridgeEpochUnderLock(base: String, dryRun: Bool): String? {
+    if dryRun {
+        return joinPath(base, nextBridgeEpochName(base));
+    }
+    let current = bridgeEpochRoot(base);
+    let firstPath = joinPath(base, ".bridge-build.lock");
+    let secondPath = joinPath(current, ".bridge-build.lock");
+    let lockPaths: Array<String> = [firstPath];
+    if secondPath != firstPath {
+        lockPaths.push(secondPath);
+    }
+    sortLockPaths(lockPaths);
+    let guards: Array<LockGuard> = [];
+    let i = 0;
+    while i < lockPaths.length() {
+        let lockHandle = tryLockFile(lockPaths[i]);
+        if lockHandle == null {
+            let j = 0;
+            while j < guards.length() {
+                guards[j].release();
+                j = j + 1;
+            }
+            return null;
+        }
+        guards.push(lockHandle as LockGuard);
+        i = i + 1;
+    }
+    let nextRoot = joinPath(base, nextBridgeEpochName(base));
+    let made = fs.mkdirAll(nextRoot);
+    if made.isErr() {
+        let j = 0;
+        while j < guards.length() {
+            guards[j].release();
+            j = j + 1;
+        }
+        return null;
+    }
+    let wrote = writeTextAtomic(bridgeEpochMarker(base), baseName(nextRoot) + "\n");
+    let j2 = 0;
+    while j2 < guards.length() {
+        guards[j2].release();
+        j2 = j2 + 1;
+    }
+    if wrote {
+        return nextRoot;
+    }
+    return null;
+}
+
+fn sortLockPaths(xs: Array<String>): Void {
+    let i = 0;
+    while i < xs.length() {
+        let j = i + 1;
+        while j < xs.length() {
+            if cmpStrings(xs[j], xs[i]) < 0 {
+                let tmp = xs[i];
+                xs[i] = xs[j];
+                xs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn planDeadBridgeEpochs(base: String, opts: GcOptions): GcPlan {
+    let current = bridgeEpochRoot(base);
+    let entries: Array<GcCandidate> = [];
+    let scanned = 0;
+    let paths = readDirSortedPaths(base);
+    let i = 0;
+    while i < paths.length() {
+        let path = paths[i];
+        i = i + 1;
+        if !isRealDir(path) || path == current {
+            continue;
+        }
+        let name = baseName(path);
+        if epochNum(name) < 0 {
+            continue;
+        }
+        let stats = treeStats(path);
+        scanned = scanned + stats[0];
+        entries.push(new GcCandidate(path, "epoch", stats[0], stats[1]));
+    }
+    let kept: Array<GcCandidate> = [];
+    let j = 0;
+    while j < entries.length() {
+        let cand = entries[j];
+        let age = opts.nowSecs - cand.newestSecs;
+        if age < 0 {
+            age = 0;
+        }
+        if !isProtected(cand.path, base, opts) && age > opts.graceSecs {
+            kept.push(cand);
+        }
+        j = j + 1;
+    }
+    sortCandidatesByPathLocal(kept);
+    let candBytes = 0;
+    let k = 0;
+    while k < kept.length() {
+        candBytes = candBytes + kept[k].bytes;
+        k = k + 1;
+    }
+    return new GcPlan(base, kept, candBytes, scanned);
+}
+
+fn sortCandidatesByPathLocal(entries: Array<GcCandidate>): Void {
+    let i = 0;
+    while i < entries.length() {
+        let j = i + 1;
+        while j < entries.length() {
+            if cmpStrings(entries[j].path, entries[i].path) < 0 {
+                let tmp = entries[i];
+                entries[i] = entries[j];
+                entries[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}

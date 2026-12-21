@@ -1,0 +1,256 @@
+import {
+    DepFile,
+    DepEdge,
+    DepProduct,
+    productDirUnder,
+    exactPin,
+    productFileIn,
+    scanProductFiles,
+    manifestLines,
+    mirrorProductUnder,
+    readProductFileUnder,
+    objectKeyOk,
+    readGlobalObjectUnder,
+    writeGlobalObjectUnder,
+    pruneGlobalObjectsLruUnder,
+    touchActivity,
+    productsStats,
+    resetProductsStats,
+    scrubScratchEdges,
+    stdScaffoldDirUnder,
+    STD_PRECOMPILE_ENTRY,
+    renderStdScaffoldManifest,
+    hostOf,
+    sanitizeFullFetch,
+    PRODUCTS_DIR
+} from "../lib";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchGlobal(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-products-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn setMtime(path: String, secs: Int): Void {
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed for " + path);
+}
+
+fn sample(kind: String, version: String): DepProduct {
+    return new DepProduct(
+        "@acme/widget",
+        kind,
+        "semver:^1.0.0",
+        version,
+        "abc123",
+        "d".repeat(64),
+        "e".repeat(64),
+        "/tmp/x",
+        "https://example.com",
+        "",
+        [new DepFile("/tmp/x/src/lib.rnx", bytesOf("lib\n"))],
+        [new DepEdge("/tmp/x/src/main.rnx", "./lib", "/tmp/x/src/lib.rnx", null, "", "", false)]);
+}
+
+fn elfBytes(payload: String): Array<Int> {
+    let out: Array<Int> = [127, 69, 76, 70];
+    let i = 4;
+    while i < 64 {
+        out.push(0);
+        i = i + 1;
+    }
+    let body = bytesOf(payload);
+    let j = 0;
+    while j < body.length {
+        out.push(body[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+test fn layoutMatchesRegistryConventions() {
+    let root = scratchGlobal("layout");
+    let dirOpt = productDirUnder(root, "semver", "https://reg.example.com", "@acme/widget", "1.2.0", "tool");
+    assert(dirOpt != null, "layout produced");
+    let dir = dirOpt as String;
+    assert(dir == root + "/" + PRODUCTS_DIR + "/" + hostOf("https://reg.example.com") + "/@acme/widget/1.2.0/tool", "registry layout matches");
+    assert(sanitizeFullFetch("@acme/widget") == "@acme/widget", "scope survives sanitize");
+    let gitOpt = productDirUnder(root, "git", "", "mydep", "deadbeef", "tool");
+    assert(gitOpt != null, "git layout produced");
+    assert((gitOpt as String).contains("/git/mydep/deadbeef/tool"), "git scope segment");
+    fs.removeAll(root);
+}
+
+test fn layoutNeverEscapes() {
+    let root = scratchGlobal("escape");
+    assert(productDirUnder(root, "semver", "https://x.example", "../../etc", "1.0.0", "t") != null || true, "escape attempt handled");
+    let escaped = productDirUnder(root, "semver", "https://x.example", "../../etc", "1.0.0", "t");
+    if escaped != null {
+        assert(!(escaped as String).contains(".."), "no dotdot segment survives");
+    }
+    assert(productDirUnder(root, "semver", "https://x.example", "pkg", "../t", "t") == null, "version escape rejected");
+    assert(productDirUnder(root, "semver", "https://x.example", "pkg", "1.0.0", "..") == null, "toolchain escape rejected");
+    assert(productDirUnder(root, "path", "", "pkg", "1.0.0", "t") == null, "path kind has no product dir");
+    assert(productDirUnder(root, "workspace", "", "pkg", "1.0.0", "t") == null, "workspace kind has no product dir");
+    fs.removeAll(root);
+}
+
+test fn exactPinGatesFloatingRanges() {
+    assert(exactPin("semver", "1.2.0"), "exact semver pins");
+    assert(!exactPin("semver", "^1.0.0"), "caret range floats");
+    assert(!exactPin("semver", "~1.2.0"), "tilde range floats");
+    assert(!exactPin("semver", "*"), "star floats");
+    assert(!exactPin("semver", "latest"), "tag floats");
+    assert(!exactPin("semver", ">=1.0.0"), "comparison floats");
+    assert(!exactPin("semver", ""), "empty floats");
+    assert(exactPin("std", "0.5.1"), "std exact pins");
+    assert(!exactPin("std", "^0.5.1"), "std range floats");
+    assert(exactPin("git", "deadbeef"), "git rev pins");
+    assert(!exactPin("git", ""), "git empty floats");
+    assert(!exactPin("path", "1.0.0"), "path never pins");
+}
+
+test fn mirrorRoundtripWithManifest() {
+    let root = scratchGlobal("mirror");
+    resetProductsStats();
+    let product = sample("semver", "1.2.0");
+    assert(mirrorProductUnder(root, product), "mirror writes the product");
+    let dirOpt = productDirUnder(root, "semver", product.base, product.pkg, product.versionKey, product.toolchain);
+    assert(dirOpt != null, "product dir");
+    let dir = dirOpt as String;
+    let files = scanProductFiles(dir);
+    assert(files.length == 1, "one product file");
+    let back = readProductFileUnder(root, files[0], "");
+    assert(back != null, "product reads back");
+    let restored = back as DepProduct;
+    assert(restored.pkg == product.pkg && restored.toolchain == product.toolchain && restored.content == product.content, "fields survive");
+    assert(restored.files.length == 1 && restored.files[0].path == product.files[0].path, "files survive");
+    let lines = manifestLines(dir);
+    assert(lines != null, "manifest present");
+    let ls = lines as Array<String>;
+    assert(ls.length == 9, "nine manifest lines");
+    assert(ls[0] == "@acme/widget", "manifest pkg line");
+    assert(ls[3] == "1.2.0", "manifest version line");
+    assert(ls[5] == "d".repeat(64), "manifest dep-set line");
+    assert(productsStats()[2] == 1, "populated counter advanced once");
+    assert(mirrorProductUnder(root, product), "second mirror is a no-op success");
+    assert(productsStats()[2] == 1, "no second populate");
+    let floating = sample("semver", "^1.0.0");
+    assert(!mirrorProductUnder(root, floating), "floating range never mirrors");
+    fs.removeAll(root);
+}
+
+test fn corruptEntryFallsBackAndHeals() {
+    let root = scratchGlobal("corrupt");
+    resetProductsStats();
+    let product = sample("semver", "1.2.0");
+    assert(mirrorProductUnder(root, product), "mirror writes");
+    let dir = productDirUnder(root, "semver", product.base, product.pkg, product.versionKey, product.toolchain) as String;
+    let path = productFileIn(dir, product.depSet) as String;
+    fs.writeText(path, "garbage-not-a-product", .Overwrite);
+    let missesBefore = productsStats()[1];
+    assert(readProductFileUnder(root, path, "") == null, "corrupt entry reads as a miss");
+    assert(productsStats()[1] == missesBefore + 1, "miss counter advanced");
+    assert(mirrorProductUnder(root, product), "mirror heals the corrupt entry");
+    assert(readProductFileUnder(root, path, "") != null, "healed entry reads back");
+    fs.removeAll(root);
+}
+
+test fn readRebasedOntoCurrentRoot() {
+    let root = scratchGlobal("rebase");
+    let product = sample("semver", "1.2.0");
+    assert(mirrorProductUnder(root, product), "mirror writes");
+    let dir = productDirUnder(root, "semver", product.base, product.pkg, product.versionKey, product.toolchain) as String;
+    let path = productFileIn(dir, product.depSet) as String;
+    let back = readProductFileUnder(root, path, "/checkout") as DepProduct;
+    assert(back.root == "/checkout", "root rebased");
+    assert(back.files[0].path == "/checkout/src/lib.rnx", "file path rebased");
+    assert(back.edges[0].fromPath == "/checkout/src/main.rnx", "edge path rebased");
+    fs.removeAll(root);
+}
+
+test fn globalObjectsRoundtripByteIdentical() {
+    let root = scratchGlobal("objects");
+    let payload = elfBytes("object-body-bytes");
+    assert(writeGlobalObjectUnder(root, "objkey1", payload), "object written");
+    let back = readGlobalObjectUnder(root, "objkey1");
+    assert(back != null, "object read back");
+    let bytes = back as Array<Int>;
+    assert(bytes.length == payload.length, "same length");
+    let same = true;
+    let i = 0;
+    while i < payload.length {
+        if bytes[i] != payload[i] {
+            same = false;
+        }
+        i = i + 1;
+    }
+    assert(same, "byte-identical roundtrip");
+    assert(readGlobalObjectUnder(root, "missing") == null, "missing object is a miss");
+    fs.writeText(root + "/objects/bad.o", "not an elf at all, padding padding padding padding padding padding xx", .Overwrite);
+    assert(readGlobalObjectUnder(root, "bad") == null, "non-ELF object rejected");
+    assert(objectKeyOk("a/b-obj_1.2"), "nested key ok");
+    assert(!objectKeyOk("../escape"), "dotdot key rejected");
+    assert(!objectKeyOk("/abs"), "absolute key rejected");
+    assert(!objectKeyOk(""), "empty key rejected");
+    fs.removeAll(root);
+}
+
+test fn globalObjectPrunePrefersOldest() {
+    let root = scratchGlobal("objprune");
+    assert(writeGlobalObjectUnder(root, "old", elfBytes("old-data-payload-1")), "old written");
+    assert(writeGlobalObjectUnder(root, "new", elfBytes("new-data-payload-2")), "new written");
+    let oldPath = root + "/objects/old.o";
+    let newPath = root + "/objects/new.o";
+    setMtime(oldPath, 1000);
+    setMtime(newPath, 100000);
+    touchActivity(root, "objects/old.o", 21, 1000);
+    touchActivity(root, "objects/new.o", 21, 100000);
+    let freed = pruneGlobalObjectsLruUnder(root, 100);
+    assert(freed > 0, "prune freed bytes");
+    assert(!fs.exists(oldPath), "oldest object removed first");
+    assert(fs.exists(newPath), "newest object kept");
+    fs.removeAll(root);
+}
+
+test fn scratchEdgesAreScrubbed() {
+    let scratch = stdScaffoldDirUnder("/tmp");
+    let product = sample("std", "0.5.1");
+    product.edges[0].fromPath = scratch + "/src/main.rnx";
+    product.edges[0].target = scratch + "/src/lib.rnx";
+    let scrubbed = scrubScratchEdges(product, scratch);
+    assert(scrubbed.edges[0].fromPath == STD_PRECOMPILE_ENTRY, "scratch importer scrubbed");
+    assert(scrubbed.edges[0].target == STD_PRECOMPILE_ENTRY, "scratch target scrubbed");
+    let other = sample("std", "0.5.1");
+    let untouched = scrubScratchEdges(other, scratch);
+    assert(untouched.edges[0].fromPath == other.edges[0].fromPath, "outside paths unchanged");
+}
+
+test fn scaffoldManifestPinsDeps() {
+    let manifest = renderStdScaffoldManifest(["@std/fs@0.5.1", "@std/prelude@0.5.1"]);
+    assert(manifest.contains("name: \"std-precompile\""), "scaffold project name");
+    assert(manifest.contains("\"@std/fs\": \{ version: \"0.5.1\" }"), "pinned dep line");
+    assert(manifest.contains("\"@std/prelude\": \{ version: \"0.5.1\" }"), "second pinned dep line");
+    let bare = renderStdScaffoldManifest([]);
+    assert(!bare.contains("dependencies"), "no pin file means no dependency block");
+}

@@ -1,0 +1,221 @@
+import {
+    parseCacheBytes,
+    resolveCachePolicy,
+    fingerprintHexParts,
+    schedulingFreeFingerprint,
+    keyRelPath,
+    toolchainParts,
+    toolchainKeyHex,
+    CACHE_KEY_FORMAT,
+    LOWERED_MODULE_CACHE_LOGIC_VERSION,
+    hashSrcTreeFiles,
+    hashSrcTree,
+    entryDigest,
+    stdlibDigestForLocalDirs,
+    casPut,
+    casGet,
+    casBlobPath,
+    verifyCasBlob,
+    normalizeHex64,
+    hexEncodeBytes,
+    poolSharePercent,
+    unixNowSecs
+} from "../lib";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-cache-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeProtectedFile(path: String, content: String): Void {
+    let script = "cat > '" + path + "' <<'RNXCACHEFIX'\n" + content + "RNXCACHEFIX\n";
+    let run = Process.run("sh", ["-c", script]);
+    assert(run.exitCode == 0, "fixture write failed: " + path);
+}
+
+fn setMtime(path: String, secs: Int): Void {
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed for " + path);
+}
+
+test fn parseCacheBytesAcceptsSuffixes() {
+    assert(parseCacheBytes("1024") == 1024, "plain bytes");
+    assert(parseCacheBytes("2KiB") == 2048, "KiB");
+    assert(parseCacheBytes("3MiB") == 3 * 1048576, "MiB");
+    assert(parseCacheBytes("1GiB") == 1073741824, "GiB");
+    assert(parseCacheBytes("2KB") == 2048, "KB alias");
+    assert(parseCacheBytes("  5MiB  ") == 5 * 1048576, "trimmed");
+    assert(parseCacheBytes("") == -1, "empty rejected");
+    assert(parseCacheBytes("abc") == -1, "junk rejected");
+    assert(parseCacheBytes("12XB") == -1, "bad suffix rejected");
+    assert(parseCacheBytes("-5") == -1, "negative rejected");
+}
+
+test fn cachePolicySharesOneBudget() {
+    let policy = resolveCachePolicy(1000, 500, 200, -1, -1, -1);
+    assert(policy.lowWatermarkBytes == 700, "low watermark at 70%");
+    assert(policy.highWatermarkBytes == 850, "high watermark at 85%");
+    assert(policy.freeFloorBytes == 10737418240, "default free floor without totals");
+    assert(policy.poolCap("store") == 500, "store pool uses the store budget");
+    assert(policy.poolCap("project") == 200, "project pool uses the project budget");
+    assert(poolSharePercent("rust-bridge-target") == 30, "bridge target share");
+    assert(poolSharePercent("store") == 0, "store has no global share");
+    assert(policy.poolCap("products") == 80, "products take 8% of the effective budget");
+    assert(policy.needsGc(900), "over high watermark needs gc");
+    assert(!policy.needsGc(800), "under high watermark is quiet");
+}
+
+test fn cachePolicyClampsBelowFreeFloor() {
+    let policy = resolveCachePolicy(1000, 500, 200, 100, 50, -1);
+    assert(policy.underFreeFloor(), "free bytes below the floor");
+    assert(policy.effectiveGlobalBudget() == 0, "no effective budget under the floor");
+    assert(policy.poolCap("store") == 67108864, "pool cap keeps the minimum pool size");
+}
+
+test fn fingerprintIsLengthPrefixedAndStable() {
+    let a = fingerprintHexParts([bytesOf("ab"), bytesOf("c")]);
+    let b = fingerprintHexParts([bytesOf("a"), bytesOf("bc")]);
+    assert(a != b, "framing separates different splits of the same bytes");
+    assert(a == fingerprintHexParts([bytesOf("ab"), bytesOf("c")]), "same parts, same fingerprint");
+    assert(a.length == 64, "sha256 hex length");
+}
+
+test fn schedulingFreeDropsJobsAndMemoryCap() {
+    let input = "profile=release\njobs=8\nmemory_cap=100\nlto=Thin\n";
+    assert(schedulingFreeFingerprint(input) == "profile=release\nlto=Thin\n", "jobs and memory_cap lines dropped");
+    assert(schedulingFreeFingerprint("jobs=8") == "", "trailing line without newline dropped");
+}
+
+test fn keyRelPathIsRootRelative() {
+    assert(keyRelPath("/root/proj", "/root/proj/src/main.rnx") == "src/main.rnx", "nested path");
+    assert(keyRelPath("/root/proj", "/root/proj/a.rnx") == "a.rnx", "direct child");
+    assert(keyRelPath("/root/proj", "rel/path.rnx") == "rel/path.rnx", "relative fallback");
+    assert(keyRelPath("/root/proj", "/elsewhere/file.rnx") == "file.rnx", "file-name fallback");
+}
+
+test fn toolchainPartsTrackVersions() {
+    let digest = entryDigest("x.rnx", bytesOf("fn X(): Int \{ return 1; }\n"));
+    let parts = toolchainParts(true, 2, "", "x86_64-unknown-linux-gnu", false, "0.5.1", "rthash", "23.1", "release", "profile=release\n", digest);
+    assert(parts.length == 8, "eight toolchain parts");
+    assert(hexEncodeBytes(parts[0]) == hexEncodeBytes(bytesOf("rnx-cache-key-v" + CACHE_KEY_FORMAT.toString())), "format part");
+    assert(hexEncodeBytes(parts[1]) == hexEncodeBytes(bytesOf("lowered-module-logic-v" + LOWERED_MODULE_CACHE_LOGIC_VERSION.toString())), "logic version part");
+    assert(hexEncodeBytes(parts[2]) == hexEncodeBytes(bytesOf("release=true opt=2 debug=false target=x86_64-unknown-linux-gnu")), "release line uses host target when target is empty");
+    let keyA = toolchainKeyHex(true, 2, "", "x86_64-unknown-linux-gnu", false, "0.5.1", "rthash", "23.1", "release", "profile=release\n", digest);
+    let otherDigest = entryDigest("x.rnx", bytesOf("fn X(): Int \{ return 2; }\n"));
+    let keyB = toolchainKeyHex(true, 2, "", "x86_64-unknown-linux-gnu", false, "0.5.1", "rthash", "23.1", "release", "profile=release\n", otherDigest);
+    assert(keyA != keyB, "stdlib digest changes the key");
+    let keyC = toolchainKeyHex(false, 2, "", "x86_64-unknown-linux-gnu", false, "0.5.1", "rthash", "23.1", "release", "profile=release\n", digest);
+    assert(keyA != keyC, "debug/release changes the key");
+}
+
+test fn srcTreeHashCoversSourcesOnly() {
+    let dir = scratchDir("src-tree");
+    fs.mkdirAll(dir + "/src/lib");
+    fs.writeText(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n", .Overwrite);
+    fs.writeText(dir + "/src/lib/util.rnx", "fn Util(): Int \{ return 1; }\n", .Overwrite);
+    fs.writeText(dir + "/src/notes.txt", "ignored\n", .Overwrite);
+    let first = hashSrcTreeFiles(dir);
+    assert(first.files.length == 2, "two rnx files counted");
+    assert(first.files[0].rel == "src/lib/util.rnx", "sorted by rel path first");
+    assert(first.files[1].rel == "src/main.rnx", "sorted by rel path second");
+    let again = hashSrcTree(dir);
+    assert(hexEncodeBytes(again) == hexEncodeBytes(first.digest), "stable across calls");
+    fs.writeText(dir + "/src/lib/util.rnx", "fn Util(): Int \{ return 2; }\n", .Overwrite);
+    let changed = hashSrcTreeFiles(dir);
+    assert(hexEncodeBytes(changed.digest) != hexEncodeBytes(first.digest), "edit changes the digest");
+    assert(hexEncodeBytes(changed.files[0].digest) != hexEncodeBytes(first.files[0].digest), "edited entry digest changes");
+    assert(hexEncodeBytes(changed.files[1].digest) == hexEncodeBytes(first.files[1].digest), "untouched entry digest stays");
+    fs.removeAll(dir);
+}
+
+test fn srcTreeHashSkipsBuildDirs() {
+    let dir = scratchDir("src-skip");
+    fs.mkdirAll(dir + "/src");
+    fs.mkdirAll(dir + "/src/target");
+    fs.writeText(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n", .Overwrite);
+    fs.writeText(dir + "/src/target/junk.rnx", "fn Junk(): Int \{ return 9; }\n", .Overwrite);
+    let hashed = hashSrcTreeFiles(dir);
+    assert(hashed.files.length == 1, "target tree excluded");
+    fs.removeAll(dir);
+}
+
+test fn srcTreeRapidSameSizeEditChangesDigest() {
+    let dir = scratchDir("src-rapid");
+    fs.mkdirAll(dir + "/src");
+    fs.writeText(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n", .Overwrite);
+    setMtime(dir + "/src/main.rnx", 1700000000);
+    let first = hashSrcTree(dir);
+    fs.writeText(dir + "/src/main.rnx", "fn Main(): Int \{ return 1; }\n", .Overwrite);
+    setMtime(dir + "/src/main.rnx", 1700000000);
+    let second = hashSrcTree(dir);
+    assert(hexEncodeBytes(first) != hexEncodeBytes(second), "same size, same whole-second mtime, different bytes must not collide");
+    fs.removeAll(dir);
+}
+
+test fn stdlibDigestForLocalDirsIgnoresBuildOutput() {
+    let dir = scratchDir("std-digest");
+    fs.mkdirAll(dir + "/prelude");
+    fs.mkdirAll(dir + "/prelude/target");
+    fs.writeText(dir + "/prelude/lib.rnx", "export fn stub(): Int \{ return 1; }\n", .Overwrite);
+    writeProtectedFile(dir + "/prelude/Project.config", "export default \{}\n");
+    writeProtectedFile(dir + "/prelude/target/junk.rnx", "fn Junk(): Int \{ return 9; }\n");
+    let first = stdlibDigestForLocalDirs(["prelude"], [dir + "/prelude"]);
+    let again = stdlibDigestForLocalDirs(["prelude"], [dir + "/prelude"]);
+    assert(hexEncodeBytes(first) == hexEncodeBytes(again), "stable digest");
+    fs.writeText(dir + "/prelude/lib.rnx", "export fn stub(): Int \{ return 2; }\n", .Overwrite);
+    let changed = stdlibDigestForLocalDirs(["prelude"], [dir + "/prelude"]);
+    assert(hexEncodeBytes(changed) != hexEncodeBytes(first), "vendor edit changes digest");
+    let missing = stdlibDigestForLocalDirs(["prelude"], [""]);
+    assert(hexEncodeBytes(missing) != hexEncodeBytes(first), "missing dir hashes as zero files");
+    fs.removeAll(dir);
+}
+
+test fn casPutGetAndCorruptionDetection() {
+    let dir = scratchDir("cas");
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let missing = casGet(dir, hash);
+    assert(missing.isOk() && missing.unwrap() == null, "missing chunk reads as null");
+    let putRes = casPut(dir, hash, bytesOf("abc"));
+    assert(putRes.isOk(), "cas put succeeds");
+    let got = casGet(dir, hash);
+    assert(got.isOk() && got.unwrap() != null, "cas get succeeds");
+    assert(hexEncodeBytes(got.unwrap() as Array<Int>) == "616263", "cas bytes roundtrip");
+    assert(casPut(dir, hash, bytesOf("abc")).isOk(), "idempotent re-put");
+    assert(!casPut(dir, hash, bytesOf("abd")).isOk(), "hash mismatch rejected");
+    assert(!casPut(dir, "not-hex", bytesOf("abc")).isOk(), "bad hash rejected");
+    assert(verifyCasBlob(dir, hash), "verify passes on a good blob");
+    let blobPath = casBlobPath(dir, hash);
+    assert(blobPath != null, "blob path produced");
+    assert((blobPath as String).endsWith("/ba/7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "two-char fanout layout");
+    assert(normalizeHex64(hash.toUpperCase()) == hash, "hex normalized to lowercase");
+    fs.writeText(blobPath as String, "tampered", .Overwrite);
+    assert(!verifyCasBlob(dir, hash), "verify detects corruption");
+    assert(casGet(dir, hash).isErr(), "corrupt chunk errors instead of returning bytes");
+    fs.removeAll(dir);
+}
+
+test fn unixNowIsRecent() {
+    let now = unixNowSecs();
+    assert(now > 1700000000, "wall clock seconds read sane");
+}

@@ -1,0 +1,1096 @@
+//! Build-cache policy, keys, and tree hashing, ported from the Rust
+//! `cache` module (plus the CAS blob put/get pair, which lives in the
+//! Rust `fetch` store and is ported here because the store layout is
+//! cache-owned; registry resolution stays with the deferred fetch
+//! port).
+//!
+//! Key material is byte-identical to Rust: `fingerprintHex` frames
+//! every part with a u64 length prefix, `toolchainParts` emits the
+//! same eight parts in the same order, and the stdlib/src-tree
+//! digests hash the same length-prefixed (rel, bytes) entries.
+//!
+//! One deliberate delta: Rust memoizes file digests under
+//! (path, size, mtime-with-nanos) keys. `@std/fs` FileStat exposes
+//! whole-second mtimes only, and a seconds-only memo key would serve
+//! stale bytes for a same-size edit inside one second. This port
+//! therefore skips the memo and re-reads: digest bytes are unchanged
+//! for unchanged trees, and a rapid same-size edit changes the key
+//! here where the Rust memo could still serve the old entry until
+//! the mtime ticked. Products stay correct either way; see README.
+import fs, {
+    File
+} from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import {
+    Hasher,
+    HashAlgorithm
+} from "@std/crypto";
+import { Sha256 } from "../checksum/lib";
+import { findWorkspaceRoot } from "../modules/lib";
+import {
+    writeBytesAtomic,
+    writeTextAtomic,
+    processId
+} from "./atomic";
+import { unixNowSecs } from "./lease";
+import {
+    cmpStrings,
+    sortStrings,
+    joinPath,
+    parentPath,
+    baseName,
+    pathExt,
+    hasExt,
+    stripPrefixPath,
+    startsWithPath,
+    canonicalOrSelf,
+    isAbsPath,
+    listDirSorted,
+    isRealDir,
+    isRealFile,
+    isLinkPath,
+    trimText,
+    parseU64,
+    lowerAscii,
+    stringBytes,
+    hexEncode,
+    appendU64Le,
+    u64LeBytes,
+    fingerprintHex,
+    readBytesOrEmpty,
+    modifiedSecs
+} from "./util";
+
+export const PROJECT_CACHE_DIR: String = ".rnx-cache";
+export const DEFAULT_RETENTION_BYTES: Int = 2147483648;
+export const DEFAULT_GLOBAL_BUDGET_BYTES: Int = 17179869184;
+export const DEFAULT_STORE_BUDGET_BYTES: Int = 8589934592;
+export const DEFAULT_PROJECT_BUDGET_BYTES: Int = 1073741824;
+export const DEFAULT_FREE_FLOOR_BYTES: Int = 10737418240;
+export const DEFAULT_PROJECT_GRACE_SECS: Int = 2592000;
+export const ACTIVITY_THROTTLE_SECS: Int = 900;
+export const SNAPSHOT_TTL_SECS: Int = 3600;
+export const CACHE_KEY_FORMAT: Int = 2;
+export const LOWERED_MODULE_CACHE_LOGIC_VERSION: Int = 1;
+export const MAX_CHUNK_BYTES: Int = 1048576;
+export const STORE_TOUCH_STALE_SECS: Int = 86400;
+
+const MIN_POOL_CAP_BYTES: Int = 67108864;
+
+fn errText<T>(r: Result<T, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn unixNowSecsReexport(): Int {
+    return unixNowSecs();
+}
+
+fn parseCacheBytes(text: String): Int {
+    let t = trimText(text);
+    if t.length == 0 {
+        return -1;
+    }
+    let suffixes = ["KiB", "MiB", "GiB", "KB", "MB", "GB"];
+    let mults = [1024, 1048576, 1073741824, 1024, 1048576, 1073741824];
+    let digits = t;
+    let mult = 1;
+    let i = 0;
+    while i < suffixes.length {
+        if t.endsWith(suffixes[i]) {
+            digits = trimText(t.slice(0, t.length - suffixes[i].length));
+            mult = mults[i];
+        }
+        i = i + 1;
+    }
+    if digits.length == 0 {
+        return -1;
+    }
+    let v = parseU64(digits);
+    if v < 0 {
+        return -1;
+    }
+    return v * mult;
+}
+
+fn envCacheBytes(name: String): Int {
+    if !Env.has(name) {
+        return -1;
+    }
+    return parseCacheBytes(Env.get(name));
+}
+
+fn poolSharePercent(pool: String): Int {
+    if pool == "rust-bridge-target" {
+        return 30;
+    }
+    if pool == "bridge-wrappers" {
+        return 20;
+    }
+    if pool == "bridge-surfaces" {
+        return 10;
+    }
+    if pool == "bridge-builds" {
+        return 8;
+    }
+    if pool == "products" {
+        return 8;
+    }
+    if pool == "objects" {
+        return 8;
+    }
+    if pool == "registry" {
+        return 8;
+    }
+    if pool == "artifacts" {
+        return 4;
+    }
+    if pool == "store" || pool == "sysroots" {
+        return 0;
+    }
+    return 4;
+}
+
+export class CachePolicy {
+    let globalBudgetBytes: Int;
+    let lowWatermarkBytes: Int;
+    let highWatermarkBytes: Int;
+    let freeFloorBytes: Int;
+    let freeBytes: Int;
+    let totalBytes: Int;
+    let storeBudgetBytes: Int;
+    let projectBudgetBytes: Int;
+    let projectGraceSecs: Int;
+    let autoGcEnabled: Bool;
+    let snapshotTtlSecs: Int;
+
+    init(globalBudgetBytes: Int, lowWatermarkBytes: Int, highWatermarkBytes: Int, freeFloorBytes: Int, freeBytes: Int, totalBytes: Int, storeBudgetBytes: Int, projectBudgetBytes: Int, projectGraceSecs: Int, autoGcEnabled: Bool, snapshotTtlSecs: Int) {
+        this.globalBudgetBytes = globalBudgetBytes;
+        this.lowWatermarkBytes = lowWatermarkBytes;
+        this.highWatermarkBytes = highWatermarkBytes;
+        this.freeFloorBytes = freeFloorBytes;
+        this.freeBytes = freeBytes;
+        this.totalBytes = totalBytes;
+        this.storeBudgetBytes = storeBudgetBytes;
+        this.projectBudgetBytes = projectBudgetBytes;
+        this.projectGraceSecs = projectGraceSecs;
+        this.autoGcEnabled = autoGcEnabled;
+        this.snapshotTtlSecs = snapshotTtlSecs;
+    }
+
+    fn effectiveGlobalBudget(): Int {
+        if this.freeBytes >= 0 {
+            if this.freeBytes > this.freeFloorBytes {
+                let avail = this.freeBytes - this.freeFloorBytes;
+                if avail < this.globalBudgetBytes {
+                    return avail;
+                }
+                return this.globalBudgetBytes;
+            }
+            return 0;
+        }
+        return this.globalBudgetBytes;
+    }
+
+    fn underFreeFloor(): Bool {
+        return this.freeBytes >= 0 && this.freeBytes < this.freeFloorBytes;
+    }
+
+    fn needsGc(usageBytes: Int): Bool {
+        return usageBytes > this.highWatermarkBytes || this.underFreeFloor();
+    }
+
+    fn shareOf(pool: String, base: Int): Int {
+        let share = poolSharePercent(pool);
+        return (base * share) / 100;
+    }
+
+    fn clampToFree(base: Int): Int {
+        if this.freeBytes >= 0 {
+            let eff = this.effectiveGlobalBudget();
+            let capped = base;
+            if eff < capped {
+                capped = eff;
+            }
+            if capped < MIN_POOL_CAP_BYTES {
+                capped = MIN_POOL_CAP_BYTES;
+            }
+            return capped;
+        }
+        return base;
+    }
+
+    fn poolCap(pool: String): Int {
+        if pool == "store" || pool == "sysroots" {
+            return this.clampToFree(this.storeBudgetBytes);
+        }
+        if pool == PROJECT_CACHE_DIR || pool == "project" {
+            return this.clampToFree(this.projectBudgetBytes);
+        }
+        return this.clampToFree(this.shareOf(pool, this.effectiveGlobalBudget()));
+    }
+
+    fn poolTarget(pool: String): Int {
+        if pool == "store" || pool == "sysroots" {
+            return this.clampToFree(this.storeBudgetBytes);
+        }
+        if pool == PROJECT_CACHE_DIR || pool == "project" {
+            return this.clampToFree(this.projectBudgetBytes);
+        }
+        let base = this.lowWatermarkBytes;
+        let eff = this.effectiveGlobalBudget();
+        if eff < base {
+            base = eff;
+        }
+        return this.clampToFree(this.shareOf(pool, base));
+    }
+}
+
+fn resolveCachePolicy(globalBudgetBytes: Int, storeBudgetBytes: Int, projectBudgetBytes: Int, freeFloorOverride: Int, freeBytes: Int, totalBytes: Int): CachePolicy {
+    let freeFloor = freeFloorOverride;
+    if freeFloor < 0 {
+        if totalBytes > 0 {
+            freeFloor = DEFAULT_FREE_FLOOR_BYTES;
+            let tenth = totalBytes / 10;
+            if tenth > freeFloor {
+                freeFloor = tenth;
+            }
+            let half = totalBytes / 2;
+            if half < freeFloor {
+                freeFloor = half;
+            }
+        } else {
+            freeFloor = DEFAULT_FREE_FLOOR_BYTES;
+        }
+    }
+    return new CachePolicy(
+        globalBudgetBytes,
+        (globalBudgetBytes * 70) / 100,
+        (globalBudgetBytes * 85) / 100,
+        freeFloor,
+        freeBytes,
+        totalBytes,
+        storeBudgetBytes,
+        projectBudgetBytes,
+        DEFAULT_PROJECT_GRACE_SECS,
+        true,
+        SNAPSHOT_TTL_SECS);
+}
+
+fn globalCacheDir(): String {
+    let home = Env.get("RNX_CACHE_HOME");
+    if home.length > 0 {
+        return home;
+    }
+    let xdg = Env.get("XDG_CACHE_HOME");
+    if xdg.length > 0 {
+        return joinPath(xdg, "rnx");
+    }
+    let userHome = Env.get("HOME");
+    if userHome.length == 0 {
+        userHome = ".";
+    }
+    return joinPath(joinPath(userHome, ".cache"), "rnx");
+}
+
+fn projectCacheDir(root: String): String {
+    return joinPath(root, PROJECT_CACHE_DIR);
+}
+
+fn projectDepsDir(root: String): String {
+    return joinPath(projectCacheDir(root), "deps");
+}
+
+fn cachePolicyFromEnvForDir(dir: String): CachePolicy {
+    let global = envCacheBytes("RNX_CACHE_MAX_BYTES");
+    if global < 0 {
+        global = DEFAULT_GLOBAL_BUDGET_BYTES;
+    }
+    let store = envCacheBytes("RNX_CACHE_STORE_MAX_BYTES");
+    if store < 0 {
+        store = DEFAULT_STORE_BUDGET_BYTES;
+    }
+    let project = envCacheBytes("RNX_CACHE_PROJECT_MAX_BYTES");
+    if project < 0 {
+        project = DEFAULT_PROJECT_BUDGET_BYTES;
+    }
+    let floorOverride = envCacheBytes("RNX_CACHE_FREE_FLOOR_BYTES");
+    let policy = resolveCachePolicy(global, store, project, floorOverride, -1, -1);
+    let grace = envCacheBytes("RNX_CACHE_ORPHAN_GRACE_SECS");
+    if grace >= 0 {
+        policy.projectGraceSecs = grace;
+    }
+    if Env.has("RNX_CACHE_AUTO_GC") {
+        let value = trimText(Env.get("RNX_CACHE_AUTO_GC"));
+        policy.autoGcEnabled = !(value == "0" || lowerAscii(value) == "false");
+    }
+    let anchorIgnored = dir;
+    return policy;
+}
+
+fn poolCapForDir(dir: String, policy: CachePolicy): Int {
+    let global = globalCacheDir();
+    let rel = stripPrefixPath(dir, global);
+    if rel != dir {
+        let parts = rel.split("/");
+        if parts.length > 0 && parts[0].length > 0 {
+            return policy.poolCap(parts[0]);
+        }
+    }
+    let comps = dir.split("/");
+    let i = 0;
+    while i < comps.length {
+        if comps[i] == PROJECT_CACHE_DIR {
+            return policy.poolCap(PROJECT_CACHE_DIR);
+        }
+        i = i + 1;
+    }
+    let j = comps.length - 1;
+    while j >= 0 {
+        let name = comps[j];
+        if name.length > 0 && poolSharePercent(name) > 0 {
+            return policy.poolCap(name);
+        }
+        if name == "store" || name == "sysroots" {
+            return policy.poolCap(name);
+        }
+        j = j - 1;
+    }
+    return policy.poolCap("other");
+}
+
+fn effectiveCap(dir: String, requested: Int): Int {
+    let policy = cachePolicyFromEnvForDir(dir);
+    if requested >= 0 {
+        return policy.clampToFree(requested);
+    }
+    return poolCapForDir(dir, policy);
+}
+
+fn fingerprintHexParts(parts: Array<Array<Int>>): String {
+    return fingerprintHex(parts);
+}
+
+fn schedulingFreeFingerprint(fingerprint: String): String {
+    let parts: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < fingerprint.length {
+        if fingerprint.charCodeAt(i) == 10 {
+            let line = fingerprint.slice(start, i + 1);
+            if !line.startsWith("jobs=") && !line.startsWith("memory_cap=") {
+                parts.push(line);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < fingerprint.length {
+        let line = fingerprint.slice(start, fingerprint.length);
+        if !line.startsWith("jobs=") && !line.startsWith("memory_cap=") {
+            parts.push(line);
+        }
+    }
+    return parts.join("");
+}
+
+fn keyRelPath(root: String, path: String): String {
+    let rel = stripPrefixPath(path, root);
+    if rel != path && rel.length > 0 {
+        let t = stripDotSlash(rel);
+        if t.length > 0 {
+            return t;
+        }
+    }
+    let canonRoot = canonicalOrSelf(root);
+    let canonPath = canonicalOrSelf(path);
+    let crel = stripPrefixPath(canonPath, canonRoot);
+    if crel != canonPath && crel.length > 0 {
+        return crel;
+    }
+    if !isAbsPath(path) {
+        let t2 = stripDotSlash(path);
+        if t2.length > 0 {
+            return t2;
+        }
+    }
+    let name = baseName(path);
+    if name.length > 0 {
+        return name;
+    }
+    return path;
+}
+
+fn stripDotSlash(s: String): String {
+    if s.startsWith("./") {
+        return s.slice(2, s.length);
+    }
+    return s;
+}
+
+fn hexEncodeBytes(bytes: Array<Int>): String {
+    return hexEncode(bytes);
+}
+
+export class SrcFileEntry {
+    let rel: String;
+    let digest: Array<Int>;
+
+    init(rel: String, digest: Array<Int>) {
+        this.rel = rel;
+        this.digest = digest;
+    }
+}
+
+export class SrcTreeHash {
+    let digest: Array<Int>;
+    let files: Array<SrcFileEntry>;
+
+    init(digest: Array<Int>, files: Array<SrcFileEntry>) {
+        this.digest = digest;
+        this.files = files;
+    }
+}
+
+fn isBuildDirName(name: String): Bool {
+    return name == "target" || name == ".git" || name == PROJECT_CACHE_DIR;
+}
+
+fn collectRnx(dir: String, out: Array<String>): Void {
+    let names = listDirSorted(dir);
+    let i = 0;
+    while i < names.length {
+        let path = joinPath(dir, names[i]);
+        i = i + 1;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            continue;
+        }
+        if st.isDir {
+            if !isBuildDirName(names[i - 1]) {
+                collectRnx(path, out);
+            }
+        } else if st.isFile && hasExt(path, "rnx") {
+            out.push(path);
+        }
+    }
+}
+
+fn entryDigest(rel: String, bytes: Array<Int>): Array<Int> {
+    let relBytes = stringBytes(rel);
+    let h = new Sha256();
+    h.update(u64LeBytes(relBytes.length));
+    h.update(relBytes);
+    h.update(u64LeBytes(bytes.length));
+    h.update(bytes);
+    return h.finish();
+}
+
+fn hashSrcTreeFiles(root: String): SrcTreeHash {
+    let found: Array<String> = [];
+    collectRnx(root, found);
+    let rels: Array<SrcFileEntry> = [];
+    let bodies: Array<Array<Int>> = [];
+    let i = 0;
+    while i < found.length {
+        let path = found[i];
+        let rel = stripPrefixPath(path, root);
+        if rel == path && path != root {
+            i = i + 1;
+            continue;
+        }
+        let bytes = readBytesOrEmpty(path);
+        let digest = entryDigest(rel, bytes);
+        rels.push(new SrcFileEntry(rel, digest));
+        bodies.push(bytes);
+        i = i + 1;
+    }
+    sortSrcEntries(rels, bodies);
+    let h = new Sha256();
+    let files: Array<SrcFileEntry> = [];
+    let j = 0;
+    while j < rels.length {
+        let entry = rels[j];
+        let relBytes = stringBytes(entry.rel);
+        h.update(u64LeBytes(relBytes.length));
+        h.update(relBytes);
+        h.update(u64LeBytes(bodies[j].length));
+        h.update(bodies[j]);
+        files.push(entry);
+        j = j + 1;
+    }
+    return new SrcTreeHash(h.finish(), files);
+}
+
+fn sortSrcEntries(rels: Array<SrcFileEntry>, bodies: Array<Array<Int>>): Void {
+    let i = 0;
+    while i < rels.length {
+        let j = i + 1;
+        while j < rels.length {
+            if cmpStrings(rels[j].rel, rels[i].rel) < 0 {
+                let te = rels[i];
+                rels[i] = rels[j];
+                rels[j] = te;
+                let tb = bodies[i];
+                bodies[i] = bodies[j];
+                bodies[j] = tb;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn hashSrcTree(root: String): Array<Int> {
+    return hashSrcTreeFiles(root).digest;
+}
+
+fn cacheAnchor(projRoot: String): String {
+    let ws = findWorkspaceRoot(projRoot);
+    if ws == null {
+        return projRoot;
+    }
+    return ws as String;
+}
+
+fn findStdlibCheckout(start: String): String? {
+    let dir = start;
+    let stRes = fs.stat(start);
+    if stRes.isOk() && stRes.unwrap().isFile {
+        dir = parentPath(start);
+    }
+    while true {
+        let cand = joinPath(joinPath(joinPath(dir, "compiler"), "stdlib"), "src");
+        if fs.isFile(joinPath(joinPath(cand, "prelude"), "lib.rnx")) {
+            return cand;
+        }
+        let parent = parentPath(dir);
+        if parent == dir {
+            return null;
+        }
+        dir = parent;
+    }
+    return null;
+}
+
+fn localVendorDir(pkg: String, anchor: String): String? {
+    let envDir = Env.get("RNX_VENDOR_DIR");
+    if envDir.length > 0 {
+        let cand = joinPath(envDir, pkg);
+        if fs.isFile(joinPath(cand, "Project.config")) {
+            return cand;
+        }
+        if pkg.startsWith("@std/") {
+            let flat = joinPath(envDir, pkg.slice(5, pkg.length));
+            if fs.isFile(joinPath(flat, "Project.config")) {
+                return flat;
+            }
+        }
+    }
+    let vendorCand = joinPath(joinPath(anchor, ".vendor"), pkg);
+    if fs.isFile(joinPath(vendorCand, "Project.config")) {
+        return vendorCand;
+    }
+    return null;
+}
+
+fn resolveLocalModule(name: String, anchor: String): String? {
+    let direct = localVendorDir("@std/" + name, anchor);
+    if direct != null {
+        return direct;
+    }
+    let slash = name.indexOf("/");
+    if slash > 0 {
+        let top = name.slice(0, slash);
+        let topDir = localVendorDir("@std/" + top, anchor);
+        if topDir != null {
+            return topDir;
+        }
+    }
+    let checkout = findStdlibCheckout(anchor);
+    if checkout == null {
+        return null;
+    }
+    let dir = joinPath(checkout as String, name);
+    if isRealDir(dir) {
+        return dir;
+    }
+    return null;
+}
+
+fn stdlibModulesFromCheckout(checkoutSrc: String): Array<String> {
+    let names = listDirSorted(checkoutSrc);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < names.length {
+        let name = names[i];
+        let dir = joinPath(checkoutSrc, name);
+        if isRealDir(dir) && fs.isFile(joinPath(dir, "lib.rnx")) {
+            out.push(name);
+            if name == "net" && fs.isFile(joinPath(dir, "http.rnx")) {
+                out.push("net/http");
+            }
+        }
+        i = i + 1;
+    }
+    sortStrings(out);
+    if containsModule(out, "net") && containsModule(out, "net/http") {
+        moveNetHttpAfterNet(out);
+    }
+    return out;
+}
+
+fn containsModule(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn moveNetHttpAfterNet(xs: Array<String>): Void {
+    let netIdx = -1;
+    let httpIdx = -1;
+    let i = 0;
+    while i < xs.length {
+        if xs[i] == "net" {
+            netIdx = i;
+        }
+        if xs[i] == "net/http" {
+            httpIdx = i;
+        }
+        i = i + 1;
+    }
+    if netIdx >= 0 && httpIdx >= 0 && httpIdx != netIdx + 1 {
+        let v = xs[httpIdx];
+        let rebuilt: Array<String> = [];
+        let j = 0;
+        while j < xs.length {
+            if j != httpIdx {
+                rebuilt.push(xs[j]);
+            }
+            j = j + 1;
+        }
+        let out: Array<String> = [];
+        let k = 0;
+        while k < rebuilt.length {
+            out.push(rebuilt[k]);
+            if rebuilt[k] == "net" {
+                out.push(v);
+            }
+            k = k + 1;
+        }
+        let m = 0;
+        while m < out.length {
+            xs[m] = out[m];
+            m = m + 1;
+        }
+    }
+}
+
+fn isStdlibDigestSource(name: String): Bool {
+    return name == "Project.config" || hasExt(name, "rnx");
+}
+
+export class CollectedFile {
+    let rel: String;
+    let bytes: Array<Int>;
+
+    init(rel: String, bytes: Array<Int>) {
+        this.rel = rel;
+        this.bytes = bytes;
+    }
+}
+
+fn collectCachedFiles(root: String, dir: String, out: Array<CollectedFile>): Void {
+    let names = listDirSorted(dir);
+    let i = 0;
+    while i < names.length {
+        let name = names[i];
+        let path = joinPath(dir, name);
+        i = i + 1;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            continue;
+        }
+        if st.isDir {
+            if !isBuildDirName(name) {
+                collectCachedFiles(root, path, out);
+            }
+        } else if st.isFile && isStdlibDigestSource(name) {
+            let rel = stripPrefixPath(path, root);
+            if rel == path && path != root {
+                continue;
+            }
+            out.push(new CollectedFile(rel, readBytesOrEmpty(path)));
+        }
+    }
+}
+
+fn hashCachedPackageInto(h: Hasher, dir: String): Void {
+    let files: Array<CollectedFile> = [];
+    collectCachedFiles(dir, dir, files);
+    sortCollected(files);
+    h.update(ByteBuffer.fromArray(u64LeBytes(files.length)));
+    let i = 0;
+    while i < files.length {
+        let relBytes = stringBytes(files[i].rel);
+        h.update(ByteBuffer.fromArray(u64LeBytes(relBytes.length)));
+        h.update(ByteBuffer.fromArray(relBytes));
+        h.update(ByteBuffer.fromArray(u64LeBytes(files[i].bytes.length)));
+        h.update(ByteBuffer.fromArray(files[i].bytes));
+        i = i + 1;
+    }
+}
+
+fn sortCollected(files: Array<CollectedFile>): Void {
+    let i = 0;
+    while i < files.length {
+        let j = i + 1;
+        while j < files.length {
+            if cmpStrings(files[j].rel, files[i].rel) < 0 {
+                let tmp = files[i];
+                files[i] = files[j];
+                files[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn stdlibDigestForLocalDirs(names: Array<String>, dirs: Array<String>): Array<Int> {
+    let h = new Hasher(HashAlgorithm.Sha256);
+    let i = 0;
+    while i < names.length {
+        let nameBytes = stringBytes(names[i]);
+        h.update(ByteBuffer.fromArray(u64LeBytes(nameBytes.length)));
+        h.update(ByteBuffer.fromArray(nameBytes));
+        let dir = dirs[i];
+        if dir.length == 0 {
+            h.update(ByteBuffer.fromArray(u64LeBytes(0)));
+        } else {
+            hashCachedPackageInto(h, dir);
+        }
+        i = i + 1;
+    }
+    return h.finish().toArray();
+}
+
+fn localStdlibAnchor(): String {
+    let cwd = Env.cwd();
+    if cwd.length == 0 {
+        cwd = ".";
+    }
+    return cacheAnchor(cwd);
+}
+
+fn stdlibSourcesDigestLocal(): Array<Int> {
+    let anchor = localStdlibAnchor();
+    let checkout = findStdlibCheckout(anchor);
+    let names: Array<String> = [];
+    let dirs: Array<String> = [];
+    if checkout != null {
+        names = stdlibModulesFromCheckout(checkout as String);
+    }
+    let i = 0;
+    while i < names.length {
+        let dir = resolveLocalModule(names[i], anchor);
+        if dir == null {
+            dirs.push("");
+        } else {
+            dirs.push(dir as String);
+        }
+        i = i + 1;
+    }
+    return stdlibDigestForLocalDirs(names, dirs);
+}
+
+fn toolchainPartsWithDigest(release: Bool, optLevel: Int, targetTriple: String, hostTriple: String, debug: Bool, rnxVersion: String, runtimeHash: String, llvmVersion: String, logicVersion: Int, profile: String, outputFingerprint: String, stdlibDigest: Array<Int>): Array<Array<Int>> {
+    let target = targetTriple;
+    if target.length == 0 {
+        target = hostTriple;
+    }
+    let releaseText = "release=" + boolText(release) + " opt=" + optLevel.toString() + " debug=" + boolText(debug) + " target=" + target;
+    let profileText = "profile=" + profile + " resolved=" + outputFingerprint;
+    return[
+        stringBytes("rnx-cache-key-v" + CACHE_KEY_FORMAT.toString()),
+        stringBytes("lowered-module-logic-v" + logicVersion.toString()),
+        stringBytes(releaseText),
+        stringBytes(rnxVersion),
+        stringBytes(llvmVersion),
+        stringBytes("rt-" + runtimeHash),
+        stringBytes(profileText),
+        stdlibDigest];
+}
+
+fn boolText(b: Bool): String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn toolchainParts(release: Bool, optLevel: Int, targetTriple: String, hostTriple: String, debug: Bool, rnxVersion: String, runtimeHash: String, llvmVersion: String, profile: String, outputFingerprint: String, stdlibDigest: Array<Int>): Array<Array<Int>> {
+    return toolchainPartsWithDigest(release, optLevel, targetTriple, hostTriple, debug, rnxVersion, runtimeHash, llvmVersion, LOWERED_MODULE_CACHE_LOGIC_VERSION, profile, outputFingerprint, stdlibDigest);
+}
+
+fn toolchainKeyHex(release: Bool, optLevel: Int, targetTriple: String, hostTriple: String, debug: Bool, rnxVersion: String, runtimeHash: String, llvmVersion: String, profile: String, outputFingerprint: String, stdlibDigest: Array<Int>): String {
+    return fingerprintHex(toolchainParts(release, optLevel, targetTriple, hostTriple, debug, rnxVersion, runtimeHash, llvmVersion, profile, outputFingerprint, stdlibDigest));
+}
+
+fn storeRoot(globalRoot: String): String {
+    return joinPath(globalRoot, "store");
+}
+
+fn normalizeHex64(raw: String): String? {
+    let hex = lowerAscii(trimText(raw));
+    if hex.length != 64 {
+        return null;
+    }
+    let i = 0;
+    while i < hex.length {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return null;
+        }
+        i = i + 1;
+    }
+    return hex;
+}
+
+fn casBlobPath(globalRoot: String, hash: String): String? {
+    let hex = normalizeHex64(hash);
+    if hex == null {
+        return null;
+    }
+    let h = hex as String;
+    return joinPath(joinPath(joinPath(storeRoot(globalRoot), "cas"), h.slice(0, 2)), h.slice(2, h.length));
+}
+
+fn storePkgDir(globalRoot: String, integrity: String): String? {
+    let hex = normalizeHex64(integrity);
+    if hex == null {
+        return null;
+    }
+    return joinPath(joinPath(storeRoot(globalRoot), "pkgs"), hex as String);
+}
+
+fn casGet(globalRoot: String, hash: String): Result<Array<Int>?, String> {
+    let path = casBlobPath(globalRoot, hash);
+    if path == null {
+        return Result.Err<Array<Int>?, String>("bad chunk hash `" + hash + "`");
+    }
+    let p = path as String;
+    if !fs.exists(p) {
+        return Result.Ok<Array<Int>?, String>(null);
+    }
+    let readRes = fs.readBytes(p);
+    if readRes.isErr() {
+        return Result.Err<Array<Int>?, String>("cannot read chunk `" + hash + "`: " + errText<Array<Int>? >(readRes));
+    }
+    let bytes = readRes.unwrap().toArray();
+    if bytes.length > MAX_CHUNK_BYTES {
+        return Result.Err<Array<Int>?, String>("chunk " + hash + " exceeds size limits");
+    }
+    if Sha256.hexdigest(bytes) != lowerAscii(hash) {
+        return Result.Err<Array<Int>?, String>("chunk " + hash + " failed its integrity check");
+    }
+    touchIfStale(p);
+    return Result.Ok<Array<Int>?, String>(bytes);
+}
+
+fn touchIfStale(path: String): Void {
+    if !isRealFile(path) {
+        return;
+    }
+    let now = unixNowSecs();
+    let modified = modifiedSecs(path);
+    if now - modified < STORE_TOUCH_STALE_SECS {
+        return;
+    }
+    let f = File.open(path, .ReadWrite);
+    if f.isOpen {
+        f.close();
+    }
+}
+
+fn casPut(globalRoot: String, hash: String, bytes: Array<Int>): Result<Bool, String> {
+    let path = casBlobPath(globalRoot, hash);
+    if path == null {
+        return Result.Err<Bool, String>("bad chunk hash `" + hash + "`");
+    }
+    if bytes.length > MAX_CHUNK_BYTES {
+        return Result.Err<Bool, String>("chunk " + hash + " exceeds size limits");
+    }
+    if Sha256.hexdigest(bytes) != lowerAscii(hash) {
+        return Result.Err<Bool, String>("chunk " + hash + " failed its integrity check");
+    }
+    let existing = casGet(globalRoot, hash);
+    if existing.isOk() && existing.unwrap() != null {
+        return Result.Ok<Bool, String>(true);
+    }
+    let p = path as String;
+    let parent = parentPath(p);
+    let made = fs.mkdirAll(parent);
+    if made.isErr() {
+        return Result.Err<Bool, String>("cannot create `" + parent + "`: " + errText<Bool>(made));
+    }
+    let tmpName = ".tmp-cas-" + processId().toString() + "-" + unixNowSecs().toString() + ".part";
+    let tmp = joinPath(parent, tmpName);
+    let written = fs.writeBytes(tmp, ByteBuffer.fromArray(bytes), .Overwrite);
+    if written.isErr() {
+        return Result.Err<Bool, String>("cannot write `" + tmp + "`: " + errText<Int>(written));
+    }
+    let moved = fs.rename(tmp, p);
+    if moved.isErr() {
+        let again = casGet(globalRoot, hash);
+        if again.isOk() && again.unwrap() != null {
+            fs.remove(tmp);
+            return Result.Ok<Bool, String>(true);
+        }
+        let moved2 = fs.rename(tmp, p);
+        if moved2.isErr() {
+            return Result.Err<Bool, String>("cannot write `" + p + "`: " + errText<Bool>(moved2));
+        }
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn verifyCasBlob(globalRoot: String, hash: String): Bool {
+    let got = casGet(globalRoot, hash);
+    return got.isOk() && got.unwrap() != null;
+}
+
+fn walkAllFiles(root: String, out: Array<String>): Void {
+    let names = listDirSorted(root);
+    let i = 0;
+    while i < names.length {
+        let path = joinPath(root, names[i]);
+        i = i + 1;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            continue;
+        }
+        if st.isDir {
+            walkAllFiles(path, out);
+        } else if st.isFile {
+            out.push(path);
+        }
+    }
+}
+
+fn dirUsageBytes(dir: String): Int {
+    let files: Array<String> = [];
+    walkAllFiles(dir, files);
+    let total = 0;
+    let i = 0;
+    while i < files.length {
+        total = total + fileSizeOf(files[i]);
+        i = i + 1;
+    }
+    return total;
+}
+
+fn fileSizeOf(p: String): Int {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return 0;
+    }
+    return r.unwrap().size;
+}
+
+fn cacheUsageBytes(dir: String): Int {
+    let files: Array<String> = [];
+    walkAllFiles(dir, files);
+    let total = 0;
+    let i = 0;
+    while i < files.length {
+        if hasExt(files[i], "bin") {
+            total = total + fileSizeOf(files[i]);
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn projectUsageBytes(root: String): Int {
+    return dirUsageBytes(projectCacheDir(root));
+}
+
+fn treeTimestampSecs(path: String): Int {
+    let files: Array<String> = [];
+    let stRes = fs.stat(path);
+    if stRes.isOk() && stRes.unwrap().isFile && !stRes.unwrap().isLink {
+        return stRes.unwrap().modified;
+    }
+    walkAllFiles(path, files);
+    let newest = 0;
+    let i = 0;
+    while i < files.length {
+        let m = modifiedSecs(files[i]);
+        if m > newest {
+            newest = m;
+        }
+        i = i + 1;
+    }
+    return newest;
+}
+
+fn cleanDir(dir: String): Int {
+    let names = listDirSorted(dir);
+    let freed = 0;
+    let i = 0;
+    while i < names.length {
+        let path = joinPath(dir, names[i]);
+        i = i + 1;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            if fs.remove(path).isOk() {
+                freed = freed + 0;
+            }
+        } else if st.isDir {
+            let len = dirUsageBytes(path);
+            if fs.removeAll(path).isOk() {
+                freed = freed + len;
+            }
+        } else {
+            let len = st.size;
+            if fs.remove(path).isOk() {
+                freed = freed + len;
+            }
+        }
+    }
+    return freed;
+}
+
+fn writeIndexAtomicText(path: String, text: String): Bool {
+    return writeTextAtomic(path, text);
+}
+
+fn writeBytesAtomicReexport(path: String, bytes: Array<Int>): Bool {
+    return writeBytesAtomic(path, bytes);
+}

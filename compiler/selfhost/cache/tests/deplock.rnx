@@ -1,0 +1,331 @@
+import {
+    LockedPackage,
+    RustPackage,
+    RustGraph,
+    ProjectDepLock,
+    parseDepLock,
+    renderDepLock,
+    renderRustGraph,
+    grantsHashOf,
+    canonicalCapStr,
+    canonicalGrants,
+    verifyGrants,
+    stampGrants,
+    upsertStdPackage,
+    recordStdPins,
+    StdPinRecord,
+    loadDepLock,
+    writeDepLock,
+    parseUpdateSelector,
+    majorOf,
+    summarizeUpdate,
+    UpdateChange
+} from "../lib";
+import {
+    PermissionDecl,
+    ProjectConfig,
+    loadProjectConfig
+} from "../../modules/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-deplock-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeProtectedFile(path: String, content: String): Void {
+    let script = "cat > '" + path + "' <<'RNXDEPFIX'\n" + content + "RNXDEPFIX\n";
+    let run = Process.run("sh", ["-c", script]);
+    assert(run.exitCode == 0, "fixture write failed: " + path);
+}
+
+fn mkdirProtected(path: String): Void {
+    let run = Process.run("sh", ["-c", "mkdir -p '" + path + "'"]);
+    assert(run.exitCode == 0, "fixture mkdir failed: " + path);
+}
+
+fn barePackage(name: String, version: String, source: String, checksum: String, tier: String): LockedPackage {
+    return new LockedPackage(name, null, version, source, checksum, null, "unknown", "static", [], tier, [], [], []);
+}
+
+fn syntheticLockText(): String {
+    let grants = ["fs:read:*", "fs:write:*"];
+    let hash = grantsHashOf(grants);
+    let lines: Array<String> = [];
+    lines.push("// Project.deplock - GENERATED AUTOMATICALLY BY RNX LOCK - DO NOT EDIT\n");
+    lines.push("export default \{\n");
+    lines.push("    version: 4,\n");
+    lines.push("    grants: [\"fs:read:*\", \"fs:write:*\"] ,\n".replace("] ,", "],"));
+    lines.push("    grantsHash: \"" + hash + "\",\n");
+    lines.push("    packages: [\n");
+    lines.push("        \{\n");
+    lines.push("            name: \"@std/fs\",\n");
+    lines.push("            version: \"0.5.1\",\n");
+    lines.push("            source: \"path:fs\",\n");
+    lines.push("            checksum: \"\" + \"e93cab42b0aff90e09b2164bef5c752e83237138e5bac714cbd2f26ec56d97e3\",\n".replace("\"\" + ", ""));
+    lines.push("            license: \"unknown\",\n");
+    lines.push("            link: \"static\",\n");
+    lines.push("            dependencies: [],\n");
+    lines.push("            tier: \"ambient\",\n");
+    lines.push("            requires: [\"fs:read:*\"] ,\n".replace("] ,", "],"));
+    lines.push("            effectiveRequires: [\"fs:read:*\", \"fs:write:*\"]\n");
+    lines.push("        }\n");
+    lines.push("    ],\n");
+    lines.push("    sysroots: \{}\n");
+    lines.push("}\n");
+    return lines.join("");
+}
+
+test fn lockRoundtripIsByteStable() {
+    let parsedRes = parseDepLock(syntheticLockText());
+    assert(parsedRes.isOk(), "synthetic lock parses");
+    let lock = parsedRes.unwrap();
+    assert(lock.version == 4, "version");
+    assert(lock.packages.length == 1, "one package");
+    assert(lock.packages[0].name == "@std/fs", "package name");
+    assert(lock.packages[0].tier == "ambient", "package tier");
+    assert(lock.grants.length == 2, "two grants");
+    let rendered = renderDepLock(lock);
+    let reparsed = parseDepLock(rendered);
+    assert(reparsed.isOk(), "rendered lock reparses");
+    assert(renderDepLock(reparsed.unwrap()) == rendered, "render is a fixed point");
+    assert(rendered.contains("grantsHash: \"sha256:"), "grants hash rendered");
+    assert(rendered.endsWith("    sysroots: \{}\n}\n"), "sysroots trailer matches Rust");
+}
+
+fn repoStdlibDeplockPath(): String {
+    let dir = Env.cwd();
+    let depth = 0;
+    while depth < 8 {
+        let cand = dir + "/compiler/stdlib/src/Project.deplock";
+        if fs.exists(cand) {
+            return cand;
+        }
+        let slash = -1;
+        let ci = dir.length - 1;
+        while ci >= 0 {
+            if slash < 0 && dir.charCodeAt(ci) == 47 {
+                slash = ci;
+            }
+            ci = ci - 1;
+        }
+        if slash <= 0 {
+            return dir + "/compiler/stdlib/src/Project.deplock";
+        }
+        dir = dir.slice(0, slash);
+        depth = depth + 1;
+    }
+    return dir + "/compiler/stdlib/src/Project.deplock";
+}
+
+test fn realStdlibDeplockRoundTrips() {
+    let path = repoStdlibDeplockPath();
+    let readRes = fs.readText(path);
+    assert(readRes.isOk(), "real deplock readable at " + path);
+    let text = readRes.unwrap();
+    let parsed = parseDepLock(text);
+    if parsed.isErr() {
+        assert(false, "real deplock failed to parse");
+    }
+    let lock = parsed.unwrap();
+    assert(lock.packages.length > 20, "stdlib lock has many packages");
+    assert(lock.version == 4, "stdlib lock version");
+    assert(lock.rust != null, "rust graph present");
+    let rendered = renderDepLock(lock);
+    if rendered != text {
+        let at = firstDiffIndex(text, rendered);
+        let lo = at - 60;
+        if lo < 0 {
+            lo = 0;
+        }
+        let hiA = at + 120;
+        if hiA > text.length {
+            hiA = text.length;
+        }
+        let hiB = at + 120;
+        if hiB > rendered.length {
+            hiB = rendered.length;
+        }
+        assert(false, "roundtrip differs at " + at.toString() + " original <" + text.slice(lo, hiA) + "> rendered <" + rendered.slice(lo, hiB) + ">");
+    }
+    assert(rendered == text, "byte-identical roundtrip");
+}
+
+fn firstDiffIndex(a: String, b: String): Int {
+    let i = 0;
+    let n = a.length;
+    if b.length < n {
+        n = b.length;
+    }
+    while i < n {
+        if a.charCodeAt(i) != b.charCodeAt(i) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn grantsHashStableUnderReorder() {
+    let a = grantsHashOf(["fs:read:*", "net:http:*", "fs:write:*"]);
+    let b = grantsHashOf(["fs:write:*", "fs:read:*", "net:http:*", "fs:read:*"]);
+    assert(a == b, "order and duplicates do not change the hash");
+    assert(a.startsWith("sha256:"), "hash prefix");
+    assert(a.length == 71, "sha256 hex hash length");
+    let canon = canonicalCapStr("net:connect:EXAMPLE.com:443");
+    assert(canon.isOk() && canon.unwrap() == "net:connect:example.com:443", "host lowercased, port kept");
+    let canonUrl = canonicalCapStr("net:http:http://EXAMPLE.com:8080/Path/*");
+    assert(canonUrl.isOk() && canonUrl.unwrap() == "net:http:http://example.com:8080/Path/*", "url host lowercased, path kept");
+    let bad = canonicalCapStr("bogus:cap");
+    assert(bad.isErr(), "malformed capability rejected");
+}
+
+test fn grantsEditWithoutRelockFailsVerify() {
+    let lock = new ProjectDepLock(4, ["fs:read:*"], grantsHashOf(["fs:read:*"]), [], [], [], null);
+    let okRes = verifyGrants(lock, ["fs:read:*"]);
+    assert(okRes.isOk(), "matching grants verify");
+    let tampered = new ProjectDepLock(4, ["fs:read:*", "fs:write:*"], grantsHashOf(["fs:read:*"]), [], [], [], null);
+    assert(verifyGrants(tampered, ["fs:read:*"]).isErr(), "extra grant fails verify");
+    let wrongHash = new ProjectDepLock(4, ["fs:read:*"], "sha256:" + "0".repeat(64), [], [], [], null);
+    assert(verifyGrants(wrongHash, ["fs:read:*"]).isErr(), "wrong hash fails verify");
+    let oldVersion = new ProjectDepLock(3, [], null, [], [], [], null);
+    assert(verifyGrants(oldVersion, []).isErr(), "old version fails the v4 check");
+}
+
+test fn parseV3ShimAndV4Emission() {
+    let text = "export default \{\n    version: 3,\n    packages: [\n        \{\n            name: \"legacy\",\n            version: \"1.0.0\",\n            source: \"path:legacy\",\n            checksum: \"abc\",\n            dependencies: [],\n            tier: \"pure\",\n            capabilities: [\"clock\"]\n        }\n    ],\n    sysroots: \{}\n}\n";
+    let parsed = parseDepLock(text);
+    assert(parsed.isOk(), "v3 parses");
+    let lock = parsed.unwrap();
+    assert(lock.packages[0].requires.length == 1 && lock.packages[0].requires[0] == "clock", "v3 capabilities shim into requires");
+    assert(lock.packages[0].effectiveRequires.length == 1, "v3 capabilities shim into effectiveRequires");
+    assert(lock.grants.length == 0 && lock.grantsHash == null, "v3 has no grants fields");
+    let rendered = renderDepLock(lock);
+    assert(rendered.contains("version: 4"), "emission is v4");
+    assert(rendered.contains("requires: [\"clock\"]"), "v4 requires emitted");
+}
+
+test fn rustGraphRenderMatchesShape() {
+    let graph = new RustGraph(1, [new RustPackage("serde", "1.0.0", "registry+https://github.com/rust-lang/crates.io-index", null, ["derive"])], "sha256:abc", "1.85.0", "18.1", 9, null, ["serde"], ["deadbeef"]);
+    let rendered = renderRustGraph(graph);
+    assert(rendered.startsWith("    rust: \{\n"), "rust block opens");
+    assert(rendered.contains("        bridgeAbi: 9,\n"), "bridge abi line");
+    assert(rendered.contains("        surfaceDigests: \{\n            \"serde\": \"deadbeef\",\n        },\n"), "surface digests block");
+    assert(rendered.endsWith("    },\n"), "rust block closes");
+    let reparsed = parseDepLock("export default \{\n    version: 4,\n    grants: [],\n    grantsHash: \"" + grantsHashOf([]) + "\",\n    packages: [],\n" + rendered + "    sysroots: \{}\n}\n");
+    assert(reparsed.isOk(), "rust graph block reparses inside a lock");
+    let back = (reparsed.unwrap().rust as RustGraph);
+    assert(back.packages.length == 1 && back.packages[0].name == "serde", "rust package survives");
+    assert(back.surfaceNames.length == 1 && back.surfaceDigests[0] == "deadbeef", "surface digests survive");
+}
+
+fn testConfigWithPerms(): ProjectConfig {
+    let dir = scratchDir("stampcfg");
+    mkdirProtected(dir + "/src");
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"demo\",\n        version: \"0.1.0\"\n    },\n    permissions: [\n        \{ perm: \"fs:read:*\", reason: \"reads\" },\n        \{ perm: \"env:read:HOME\", reason: \"home lookup\" }\n    ]\n}\n");
+    writeProtectedFile(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n");
+    let loaded = loadProjectConfig(dir);
+    assert(loaded.isOk() && loaded.unwrap() != null, "fixture config loads");
+    return loaded.unwrap() as ProjectConfig;
+}
+
+test fn stampGrantsFromConfigPerms() {
+    let cfg = testConfigWithPerms();
+    let lock = new ProjectDepLock(4, [], null, [], [], [], null);
+    let stampedRes = stampGrants(lock, cfg);
+    assert(stampedRes.isOk(), "stamp succeeds");
+    let stamped = stampedRes.unwrap();
+    assert(stamped.grants.length == 2, "two canonical grants");
+    assert(stamped.grantsHash != null, "hash stamped");
+    assert(verifyGrants(stamped, stamped.grants).isOk(), "stamped lock verifies against its grants");
+    let canon = canonicalGrants(cfg.permissions as Array<PermissionDecl>);
+    assert(canon.isOk() && canon.unwrap().length == 2, "canonical grants from decls");
+}
+
+test fn recordStdPinsCreatesMinimalDeplock() {
+    let dir = scratchDir("record");
+    mkdirProtected(dir + "/src");
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"demo\",\n        version: \"0.1.0\"\n    }\n}\n");
+    writeProtectedFile(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n");
+    let records: Array<StdPinRecord> = [
+        new StdPinRecord("@std/fs", "0.5.1", "abc123"),
+        new StdPinRecord("@std/prelude", "0.5.1", ""),
+        new StdPinRecord("other", "1.0.0", "ignored")];
+        let res = recordStdPins(dir, records);
+        assert(res.isOk(), "record succeeds");
+        let loaded = loadDepLock(dir);
+        assert(loaded.isOk() && loaded.unwrap() != null, "deplock written");
+        let lock = loaded.unwrap() as ProjectDepLock;
+        assert(lock.packages.length == 2, "only @std pins recorded");
+        assert(lock.stdVersion("@std/fs") == "0.5.1", "std version readable");
+        let again = recordStdPins(dir, [new StdPinRecord("@std/fs", "0.5.2", "")]);
+        assert(again.isOk(), "second record succeeds");
+        let lock2 = loadDepLock(dir).unwrap() as ProjectDepLock;
+        assert(lock2.stdVersion("@std/fs") == "0.5.2", "version updated");
+        assert(lock2.packages.length == 2, "no duplicate package");
+        fs.removeAll(dir);
+}
+
+test fn upsertStdPackageSortsAndPreservesChecksum() {
+    let lock = new ProjectDepLock(4, [], null, [barePackage("@std/zeta", "0.5.1", "registry:@std/zeta@0.5.1", "keepme", "pure")], [], [], null);
+    upsertStdPackage(lock, "@std/alpha", "0.5.1", "newsum");
+    assert(lock.packages[0].name == "@std/alpha", "sorted after insert");
+    upsertStdPackage(lock, "@std/zeta", "0.5.2", "");
+    assert(lock.packages[1].version == "0.5.2", "version replaced");
+    assert(lock.packages[1].checksum == "keepme", "empty checksum keeps the old one");
+    assert(lock.packages[1].source == "registry:@std/zeta@0.5.2", "source rewritten");
+}
+
+test fn updateSelectorParsing() {
+    let plain = parseUpdateSelector("widget");
+    assert(plain.isOk() && plain.unwrap().name == "widget" && plain.unwrap().selector == null, "bare name");
+    let ranged = parseUpdateSelector("@acme/widget@^1.2.0");
+    assert(ranged.isOk() && ranged.unwrap().name == "@acme/widget" && ranged.unwrap().selector == "^1.2.0", "scoped name with range");
+    assert(parseUpdateSelector("").isErr(), "empty rejected");
+    assert(parseUpdateSelector("name@").isErr(), "empty selector rejected");
+    assert(parseUpdateSelector("@").isErr(), "bare at rejected");
+    assert(majorOf("2.3.4") == 2, "major extraction");
+    assert(majorOf("x") == -1, "non-numeric major");
+}
+
+test fn summarizeUpdateDetectsChanges() {
+    let oldLock = new ProjectDepLock(4, [], null, [
+        new LockedPackage("widget", null, "1.0.0", "registry:widget@1.0.0", "aaa", null, null, "static", [], "pure", [], [], []),
+        new LockedPackage("same", null, "2.0.0", "registry:same@2.0.0", "bbb", null, null, "static", [], "pure", [], [], [])], [], [], null);
+        let newLock = new ProjectDepLock(4, [], null, [
+            new LockedPackage("widget", null, "1.1.0", "registry:widget@1.1.0", "ccc", null, null, "static", [], "pure", [], [], []),
+            new LockedPackage("same", null, "2.0.0", "registry:same@2.0.0", "bbb", null, null, "static", [], "pure", [], [], []),
+            new LockedPackage("fresh", null, "0.1.0", "registry:fresh@0.1.0", "ddd", null, null, "static", [], "pure", [], [], [])], [], [], null);
+            let changes = summarizeUpdate(oldLock, newLock);
+            assert(changes.length == 2, "one update and one addition");
+            assert(changes[0].name == "fresh" && changes[0].oldVersion == "none", "addition reported first alphabetically");
+            assert(changes[1].name == "widget" && changes[1].oldVersion == "1.0.0" && changes[1].newVersion == "1.1.0", "update reported");
+}
+
+test fn writeAndLoadRoundtripOnDisk() {
+    let dir = scratchDir("disk");
+    let lock = new ProjectDepLock(4, ["clock"], grantsHashOf(["clock"]), [barePackage("demo", "0.1.0", "root", "sum", "pure")], [], [], null);
+    let w = writeDepLock(dir, lock);
+    assert(w.isOk(), "write succeeds");
+    let loaded = loadDepLock(dir);
+    assert(loaded.isOk() && loaded.unwrap() != null, "load succeeds");
+    let back = loaded.unwrap() as ProjectDepLock;
+    assert(back.packages[0].name == "demo", "package survives disk roundtrip");
+    assert(back.grantsHash == grantsHashOf(["clock"]), "hash survives");
+    fs.removeAll(dir);
+}

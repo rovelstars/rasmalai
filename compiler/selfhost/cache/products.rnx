@@ -1,0 +1,820 @@
+//! Global dep-product and object pools, ported from the Rust
+//! `products` module: registry-convention layout, exact-pin
+//! gating, atomic mirror writes with a 9-line manifest, global
+//! object read/write with ELF checks, and LRU pruning. The
+//! `fetch` sanitize/host helpers are ported here as pure
+//! functions; transport stays deferred. The std-precompile
+//! scaffold writer is ported; building products from it belongs
+//! to the CLI port.
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { AtomicInt } from "@std/sync";
+import { Env } from "@std/env";
+import {
+    writeBytesAtomic,
+    writeTextAtomic,
+    processId
+} from "./atomic";
+import {
+    DepProduct,
+    DepEdge,
+    encodeProduct,
+    decodeProduct,
+    KIND_GIT,
+    KIND_SEMVER,
+    KIND_STD,
+    notePopulated
+} from "./depcache";
+import {
+    touchActivityNow,
+    readActivityIndex,
+    lastUsedSecs,
+    pruneFilesBounded
+} from "./cache_index";
+import { globalCacheDir } from "./cache";
+import {
+    joinPath,
+    parentPath,
+    baseName,
+    pathExt,
+    stripPrefixPath,
+    startsWithPath,
+    listDirSorted,
+    isRealDir,
+    isRealFile,
+    isLinkPath,
+    sortStrings,
+    containsString,
+    cmpStrings,
+    splitLines,
+    readTextOrEmpty,
+    lastIndexOfStr,
+    jsonEscape
+} from "./util";
+import { unixNowSecs } from "./lease";
+
+export const PRODUCTS_DIR: String = "products";
+export const GLOBAL_OBJECTS_DIR: String = "objects";
+export const GIT_SCOPE: String = "git";
+export const PRODUCT_PREFIX: String = "product-";
+export const PRODUCT_EXT: String = "bin";
+export const MANIFEST_NAME: String = "manifest";
+export const MAX_SCAN_FILES: Int = 64;
+
+const PROD_HITS_ID: Int = 720000021;
+const PROD_MISSES_ID: Int = 720000022;
+const PROD_POPULATED_ID: Int = 720000023;
+const OBJ_HITS_ID: Int = 720000024;
+const OBJ_MISSES_ID: Int = 720000025;
+
+fn productsStats(): Array<Int> {
+    return[
+        AtomicInt.byId(PROD_HITS_ID).get(),
+        AtomicInt.byId(PROD_MISSES_ID).get(),
+        AtomicInt.byId(PROD_POPULATED_ID).get(),
+        AtomicInt.byId(OBJ_HITS_ID).get(),
+        AtomicInt.byId(OBJ_MISSES_ID).get()];
+}
+
+fn resetProductsStats(): Void {
+    AtomicInt.byId(PROD_HITS_ID).set(0);
+    AtomicInt.byId(PROD_MISSES_ID).set(0);
+    AtomicInt.byId(PROD_POPULATED_ID).set(0);
+    AtomicInt.byId(OBJ_HITS_ID).set(0);
+    AtomicInt.byId(OBJ_MISSES_ID).set(0);
+}
+
+fn bump(id: Int): Void {
+    let slot = AtomicInt.byId(id);
+    slot.set(slot.get() + 1);
+}
+
+fn productsRoot(): String {
+    return joinPath(globalCacheDir(), PRODUCTS_DIR);
+}
+
+fn productsRootUnder(globalRoot: String): String {
+    return joinPath(globalRoot, PRODUCTS_DIR);
+}
+
+fn globalObjectsRoot(): String {
+    return joinPath(globalCacheDir(), GLOBAL_OBJECTS_DIR);
+}
+
+fn globalObjectsRootUnder(globalRoot: String): String {
+    return joinPath(globalRoot, GLOBAL_OBJECTS_DIR);
+}
+
+fn sanitizeSegmentFetch(s: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < s.length {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46;
+        if ok {
+            parts.push(s.slice(i, i + 1));
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out.length == 0 {
+        return "registry";
+    }
+    return out;
+}
+
+fn sanitizeFullFetch(full: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < full.length {
+        let c = full.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 64;
+        if ok {
+            parts.push(full.slice(i, i + 1));
+        } else if c == 47 {
+            parts.push("/");
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out.length == 0 {
+        return "pkg";
+    }
+    return out;
+}
+
+fn hostOf(base: String): String {
+    let rest = base;
+    let schemeAt = base.indexOf("://");
+    if schemeAt >= 0 {
+        rest = base.slice(schemeAt + 3, base.length);
+    }
+    let host = rest;
+    let slash = rest.indexOf("/");
+    if slash >= 0 {
+        host = rest.slice(0, slash);
+    }
+    let at = lastIndexOfStr(host, "@");
+    if at >= 0 {
+        host = host.slice(at + 1, host.length);
+    }
+    return sanitizeSegmentFetch(host);
+}
+
+fn segmentOk(segment: String): Bool {
+    if segment.length == 0 || segment == "." || segment == ".." {
+        return false;
+    }
+    if segment.contains("/") || segment.contains("\\") {
+        return false;
+    }
+    if segment.startsWith(".") {
+        return false;
+    }
+    return true;
+}
+
+fn multipathOk(value: String): Bool {
+    if value.length == 0 {
+        return false;
+    }
+    let parts = value.split("/");
+    let i = 0;
+    while i < parts.length {
+        if !segmentOk(parts[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn productDirUnder(globalRoot: String, kind: String, base: String, pkg: String, version: String, toolchain: String): String? {
+    let scope = "";
+    if kind == KIND_GIT {
+        scope = GIT_SCOPE;
+    } else if kind == KIND_SEMVER || kind == KIND_STD {
+        scope = hostOf(base);
+    } else {
+        return null;
+    }
+    let cleanPkg = sanitizeFullFetch(pkg);
+    let cleanVersion = sanitizeSegmentFetch(version);
+    let cleanToolchain = sanitizeSegmentFetch(toolchain);
+    if !segmentOk(scope) || !multipathOk(cleanPkg) || !segmentOk(cleanVersion) || !segmentOk(cleanToolchain) {
+        return null;
+    }
+    let dir = productsRootUnder(globalRoot);
+    dir = joinPath(dir, scope);
+    dir = joinPath(dir, cleanPkg);
+    dir = joinPath(dir, cleanVersion);
+    dir = joinPath(dir, cleanToolchain);
+    return dir;
+}
+
+fn productDir(kind: String, base: String, pkg: String, version: String, toolchain: String): String? {
+    return productDirUnder(globalCacheDir(), kind, base, pkg, version, toolchain);
+}
+
+fn exactPin(kind: String, versionKey: String): Bool {
+    if kind == KIND_GIT {
+        return versionKey.length > 0;
+    }
+    if kind == KIND_SEMVER || kind == KIND_STD {
+        return isExactVersion(versionKey);
+    }
+    return false;
+}
+
+fn isExactVersion(v: String): Bool {
+    let parts = v.split(".");
+    if parts.length != 3 {
+        return false;
+    }
+    let i = 0;
+    while i < parts.length {
+        if parts[i].length == 0 {
+            return false;
+        }
+        let j = 0;
+        while j < parts[i].length {
+            let c = parts[i].charCodeAt(j);
+            if c < 48 || c > 57 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn shortSet(depSet: String): String {
+    let end = depSet.length;
+    if end > 16 {
+        end = 16;
+    }
+    return depSet.slice(0, end);
+}
+
+fn productFileIn(dir: String, depSet: String): String? {
+    if depSet.length == 0 {
+        return null;
+    }
+    return joinPath(dir, PRODUCT_PREFIX + shortSet(depSet) + "." + PRODUCT_EXT);
+}
+
+fn scanProductFiles(dir: String): Array<String> {
+    let out: Array<String> = [];
+    let names = listDirSorted(dir);
+    let i = 0;
+    while i < names.length {
+        let name = names[i];
+        i = i + 1;
+        if !name.startsWith(PRODUCT_PREFIX) || !name.endsWith("." + PRODUCT_EXT) {
+            continue;
+        }
+        let path = joinPath(dir, name);
+        if isRealFile(path) {
+            out.push(path);
+        }
+    }
+    sortStrings(out);
+    if out.length > MAX_SCAN_FILES {
+        let trimmed: Array<String> = [];
+        let j = 0;
+        while j < MAX_SCAN_FILES {
+            trimmed.push(out[j]);
+            j = j + 1;
+        }
+        return trimmed;
+    }
+    return out;
+}
+
+fn touchGlobal(globalRoot: String, path: String, bytes: Int): Void {
+    let rel = stripPrefixPath(path, globalRoot);
+    if rel != path {
+        touchActivityNow(globalRoot, rel, bytes);
+    }
+}
+
+fn readProductFileUnder(globalRoot: String, path: String, currentRoot: String): DepProduct? {
+    let r = fs.readBytes(path);
+    if r.isErr() {
+        return null;
+    }
+    let bytes = r.unwrap().toArray();
+    if bytes.length == 0 {
+        bump(PROD_MISSES_ID);
+        return null;
+    }
+    let decoded = decodeProduct(bytes);
+    if decoded == null {
+        bump(PROD_MISSES_ID);
+        return null;
+    }
+    let product = decoded as DepProduct;
+    if currentRoot.length > 0 {
+        product.rebaseOnto(currentRoot);
+    }
+    touchGlobal(globalRoot, path, bytes.length);
+    bump(PROD_HITS_ID);
+    return product;
+}
+
+fn readProductFile(path: String): DepProduct? {
+    return readProductFileUnder(globalCacheDir(), path, "");
+}
+
+fn tmpPathForDest(dest: String): String {
+    let parent = parentPath(dest);
+    let name = baseName(dest);
+    let tmpName = name + ".tmp-" + processId().toString();
+    if parent == "." {
+        return tmpName;
+    }
+    if parent == "/" {
+        return "/" + tmpName;
+    }
+    return parent + "/" + tmpName;
+}
+
+fn writeProductAtomic(dest: String, bytes: Array<Int>): Bool {
+    let parent = parentPath(dest);
+    if parent != "." && parent != "/" {
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            return false;
+        }
+    }
+    let tmp = tmpPathForDest(dest);
+    if !writeBytesAtomic(tmp, bytes) {
+        fs.remove(tmp);
+        return false;
+    }
+    let moved = fs.rename(tmp, dest);
+    if moved.isErr() {
+        fs.remove(tmp);
+        return false;
+    }
+    return true;
+}
+
+fn mirrorProductUnder(globalRoot: String, product: DepProduct): Bool {
+    if product.toolchain.length == 0 || product.content.length == 0 || product.depSet.length == 0 || !exactPin(product.kind, product.versionKey) {
+        return false;
+    }
+    let dirOpt = productDirUnder(globalRoot, product.kind, product.base, product.pkg, product.versionKey, product.toolchain);
+    if dirOpt == null {
+        return false;
+    }
+    let dir = dirOpt as String;
+    let pathOpt = productFileIn(dir, product.depSet);
+    if pathOpt == null {
+        return false;
+    }
+    let path = pathOpt as String;
+    if fs.isFile(path) {
+        let existing = fs.readBytes(path);
+        if existing.isOk() && decodeProduct(existing.unwrap().toArray()) != null {
+            return true;
+        }
+    }
+    let scrubbed = scrubScratchEdges(product, stdScaffoldDir());
+    let encoded = encodeProduct(scrubbed);
+    if !writeProductAtomic(path, encoded) {
+        return false;
+    }
+    touchGlobal(globalRoot, path, encoded.length);
+    writeManifestIn(dir, product);
+    bump(PROD_POPULATED_ID);
+    notePopulated();
+    return true;
+}
+
+fn mirrorProduct(product: DepProduct): Bool {
+    return mirrorProductUnder(globalCacheDir(), product);
+}
+
+fn renderManifest(product: DepProduct): String {
+    let lines = [
+        product.pkg,
+        product.kind,
+        product.spec,
+        product.versionKey,
+        product.toolchain,
+        product.depSet,
+        product.content,
+        product.base,
+        product.commit];
+        return lines.join("\n") + "\n";
+}
+
+fn writeManifestIn(dir: String, product: DepProduct): Bool {
+    return writeProductAtomic(joinPath(dir, MANIFEST_NAME), ByteBuffer.fromString(renderManifest(product)).toArray());
+}
+
+fn manifestLines(dir: String): Array<String>? {
+    let text = readTextOrEmpty(joinPath(dir, MANIFEST_NAME));
+    if text.length == 0 {
+        return null;
+    }
+    let lines = splitLines(text);
+    if lines.length != 9 {
+        return null;
+    }
+    return lines;
+}
+
+fn objectKeyOk(key: String): Bool {
+    if key.length == 0 || key.startsWith("/") {
+        return false;
+    }
+    let parts = key.split("/");
+    let pi = 0;
+    while pi < parts.length {
+        if parts[pi].length == 0 || parts[pi] == "." || parts[pi] == ".." {
+            return false;
+        }
+        pi = pi + 1;
+    }
+    let i = 0;
+    while i < key.length {
+        let c = key.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 47 || c == 45 || c == 95 || c == 46;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn globalObjectPathUnder(globalRoot: String, key: String): String? {
+    if !objectKeyOk(key) {
+        return null;
+    }
+    return joinPath(globalObjectsRootUnder(globalRoot), key + ".o");
+}
+
+fn readGlobalObjectUnder(globalRoot: String, key: String): Array<Int>? {
+    let pathOpt = globalObjectPathUnder(globalRoot, key);
+    if pathOpt == null {
+        return null;
+    }
+    let p = pathOpt as String;
+    let r = fs.readBytes(p);
+    if r.isErr() {
+        return null;
+    }
+    let bytes = r.unwrap().toArray();
+    if bytes.length < 64 || bytes[0] != 127 || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70 {
+        bump(OBJ_MISSES_ID);
+        return null;
+    }
+    touchGlobal(globalRoot, p, bytes.length);
+    bump(OBJ_HITS_ID);
+    return bytes;
+}
+
+fn writeGlobalObjectUnder(globalRoot: String, key: String, bytes: Array<Int>): Bool {
+    let pathOpt = globalObjectPathUnder(globalRoot, key);
+    if pathOpt == null {
+        return false;
+    }
+    let p = pathOpt as String;
+    let ok = writeProductAtomic(p, bytes);
+    if ok {
+        touchGlobal(globalRoot, p, bytes.length);
+    }
+    return ok;
+}
+
+fn visitObjectFiles(dir: String, out: Array<String>): Void {
+    let names = listDirSorted(dir);
+    let i = 0;
+    while i < names.length {
+        let path = joinPath(dir, names[i]);
+        i = i + 1;
+        if isLinkPath(path) {
+            continue;
+        }
+        if isRealDir(path) {
+            visitObjectFiles(path, out);
+        } else if isRealFile(path) && pathExt(path) == ".o" {
+            out.push(path);
+        }
+    }
+}
+
+fn globalObjectFilesUnder(globalRoot: String): Array<String> {
+    let out: Array<String> = [];
+    visitObjectFiles(globalObjectsRootUnder(globalRoot), out);
+    return out;
+}
+
+fn globalObjectsUsageUnder(globalRoot: String): Int {
+    let files = globalObjectFilesUnder(globalRoot);
+    let total = 0;
+    let i = 0;
+    while i < files.length {
+        total = total + fileLen(files[i]);
+        i = i + 1;
+    }
+    return total;
+}
+
+fn fileLen(p: String): Int {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return 0;
+    }
+    return r.unwrap().size;
+}
+
+class AgeItem {
+    let age: Int;
+    let len: Int;
+    let path: String;
+
+    init(age: Int, len: Int, path: String) {
+        this.age = age;
+        this.len = len;
+        this.path = path;
+    }
+}
+
+fn sortAgeItems(files: Array<AgeItem>): Void {
+    let i = 0;
+    while i < files.length {
+        let j = i + 1;
+        while j < files.length {
+            let swap = files[j].age > files[i].age;
+            if files[j].age == files[i].age && cmpStrings(files[j].path, files[i].path) < 0 {
+                swap = true;
+            }
+            if swap {
+                let tmp = files[i];
+                files[i] = files[j];
+                files[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn pruneGlobalObjectsLruUnder(globalRoot: String, keepBytes: Int): Int {
+    let index = readActivityIndex(globalRoot);
+    let now = unixNowSecs();
+    let files: Array<AgeItem> = [];
+    let paths = globalObjectFilesUnder(globalRoot);
+    let i = 0;
+    while i < paths.length {
+        let path = paths[i];
+        i = i + 1;
+        let age = now - lastUsedSecs(path, globalRoot, index);
+        if age < 0 {
+            age = 0;
+        }
+        files.push(new AgeItem(age, fileLen(path), path));
+    }
+    sortAgeItems(files);
+    let total = 0;
+    let ti = 0;
+    while ti < files.length {
+        total = total + files[ti].len;
+        ti = ti + 1;
+    }
+    let freed = 0;
+    let j = 0;
+    while j < files.length {
+        if total <= keepBytes {
+            break;
+        }
+        let f = files[j];
+        if fs.remove(f.path).isOk() {
+            total = total - f.len;
+            freed = freed + f.len;
+        }
+        j = j + 1;
+    }
+    return freed;
+}
+
+fn visitProductBins(dir: String, out: Array<String>): Void {
+    let names = listDirSorted(dir);
+    let i = 0;
+    while i < names.length {
+        let path = joinPath(dir, names[i]);
+        i = i + 1;
+        if isLinkPath(path) {
+            continue;
+        }
+        if isRealDir(path) {
+            visitProductBins(path, out);
+        } else if isRealFile(path) && pathExt(path) == "." + PRODUCT_EXT && baseName(path).startsWith(PRODUCT_PREFIX) {
+            out.push(path);
+        }
+    }
+}
+
+fn productFilesUnder(globalRoot: String): Array<String> {
+    let out: Array<String> = [];
+    visitProductBins(productsRootUnder(globalRoot), out);
+    return out;
+}
+
+export class ProductsUsage {
+    let count: Int;
+    let bytes: Int;
+
+    init(count: Int, bytes: Int) {
+        this.count = count;
+        this.bytes = bytes;
+    }
+}
+
+fn productsUsageUnder(globalRoot: String): ProductsUsage {
+    let files = productFilesUnder(globalRoot);
+    let bytes = 0;
+    let i = 0;
+    while i < files.length {
+        bytes = bytes + fileLen(files[i]);
+        i = i + 1;
+    }
+    return new ProductsUsage(files.length, bytes);
+}
+
+export class ProductStatus {
+    let pkg: String;
+    let kind: String;
+    let version: String;
+    let present: Bool;
+
+    init(pkg: String, kind: String, version: String, present: Bool) {
+        this.pkg = pkg;
+        this.kind = kind;
+        this.version = version;
+        this.present = present;
+    }
+}
+
+export class PrecompileReport {
+    let projects: Int;
+    let entries: Int;
+    let populated: Int;
+    let failures: Array<String>;
+
+    init(projects: Int, entries: Int, populated: Int, failures: Array<String>) {
+        this.projects = projects;
+        this.entries = entries;
+        this.populated = populated;
+        this.failures = failures;
+    }
+}
+
+fn emptyPrecompileReport(): PrecompileReport {
+    return new PrecompileReport(0, 0, 0, []);
+}
+
+export const STD_PRECOMPILE_PROJECT: String = "std-precompile";
+export const STD_PRECOMPILE_VERSION: String = "0.0.0";
+export const STD_PRECOMPILE_ENTRY: String = "<std-precompile>/src/main.rnx";
+
+fn stdScaffoldDir(): String {
+    let tmp = Env.get("TMPDIR");
+    if tmp.length == 0 {
+        tmp = "/tmp";
+    }
+    return joinPath(tmp, "rnx-std-precompile-" + processId().toString());
+}
+
+fn stdScaffoldDirUnder(tmpRoot: String): String {
+    return joinPath(tmpRoot, "rnx-std-precompile-" + processId().toString());
+}
+
+fn stableEdgePath(value: String, scratch: String): String {
+    if startsWithPath(value, scratch) {
+        return STD_PRECOMPILE_ENTRY;
+    }
+    return value;
+}
+
+fn scrubScratchEdges(product: DepProduct, scratch: String): DepProduct {
+    let edges: Array<DepEdge> = [];
+    let i = 0;
+    while i < product.edges.length {
+        let e = product.edges[i];
+        let depRoot: String? = null;
+        if e.depRoot != null {
+            depRoot = stableEdgePath(e.depRoot as String, scratch);
+        }
+        edges.push(new DepEdge(stableEdgePath(e.fromPath, scratch), e.source, stableEdgePath(e.target, scratch), depRoot, e.metaPkg, e.metaKind, e.hasMeta));
+        i = i + 1;
+    }
+    return new DepProduct(product.pkg, product.kind, product.spec, product.versionKey, product.toolchain, product.depSet, product.content, product.root, product.base, product.commit, product.files, edges);
+}
+
+fn stdScaffoldEntryFor(top: String): String {
+    return "import \"@std/" + top + "\";\nfn Main(): Int \{ return 0; }\n";
+}
+
+fn stdScaffoldEntry(tops: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < tops.length {
+        parts.push("import \"@std/" + tops[i] + "\";\n");
+        i = i + 1;
+    }
+    parts.push("fn Main(): Int \{ return 0; }\n");
+    return parts.join("");
+}
+
+fn labelStdFailure(failure: String, root: String, top: String): String {
+    let entry = joinPath(joinPath(root, "src"), "main.rnx");
+    let labeled = failure.replace("entry `" + entry + "`", "`@std/" + top + "`");
+    return labeled.replace(root, "<std-precompile>");
+}
+
+fn renderStdScaffoldManifest(pinPackages: Array<String>): String {
+    let parts: Array<String> = [];
+    parts.push("export default \{\n    project: \{\n        name: \"" + STD_PRECOMPILE_PROJECT + "\",\n        version: \"" + STD_PRECOMPILE_VERSION + "\"\n    }");
+    if pinPackages.length > 0 {
+        parts.push(",\n    dependencies: \{\n");
+        let i = 0;
+        while i < pinPackages.length {
+            let entry = pinPackages[i];
+            let at = lastIndexOfStr(entry, "@");
+            let name = entry;
+            let version = "";
+            if at > 0 {
+                name = entry.slice(0, at);
+                version = entry.slice(at + 1, entry.length);
+            }
+            parts.push("        \"" + jsonEscape(name) + "\": \{ version: \"" + jsonEscape(version) + "\" }");
+            if i + 1 < pinPackages.length {
+                parts.push(",\n");
+            }
+            i = i + 1;
+        }
+        parts.push("\n    }");
+    }
+    parts.push("\n}\n");
+    return parts.join("");
+}
+
+fn writeStdScaffold(root: String, pinPackages: Array<String>, tops: Array<String>): Result<Bool, String> {
+    let manifest = renderStdScaffoldManifest(pinPackages);
+    let srcDir = joinPath(root, "src");
+    let made = fs.mkdirAll(srcDir);
+    if made.isErr() {
+        return Result.Err<Bool, String>("cannot create `" + srcDir + "`");
+    }
+    let manifestPath = joinPath(root, "Project.config");
+    if !writeTextAtomic(manifestPath, manifest) {
+        return Result.Err<Bool, String>("cannot write `" + manifestPath + "`");
+    }
+    let entryPath = joinPath(srcDir, "main.rnx");
+    if !writeTextAtomic(entryPath, stdScaffoldEntry(tops)) {
+        return Result.Err<Bool, String>("cannot write `" + entryPath + "`");
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn stdProductsSummaryUnder(globalRoot: String, pinPresent: Bool): ProductsUsage? {
+    if !pinPresent {
+        return null;
+    }
+    let files = productFilesUnder(globalRoot);
+    let matched = 0;
+    let pkgs: Array<String> = [];
+    let i = 0;
+    while i < files.length {
+        let path = files[i];
+        if !path.contains("@std/") {
+            i = i + 1;
+            continue;
+        }
+        matched = matched + 1;
+        let lines = manifestLines(parentPath(path));
+        if lines != null {
+            let ls = lines as Array<String>;
+            if ls.length > 0 && !containsString(pkgs, ls[0]) {
+                pkgs.push(ls[0]);
+            }
+        }
+        i = i + 1;
+    }
+    return new ProductsUsage(matched, pkgs.length);
+}
+
+fn pruneProductsBounded(globalRoot: String, keepBytes: Int, minAgeSecs: Int, maxDeleted: Int, maxFreedBytes: Int, nowSecs: Int): Int {
+    let outcome = pruneFilesBounded(productsRootUnder(globalRoot), globalRoot, "bin", keepBytes, minAgeSecs, maxDeleted, maxFreedBytes, nowSecs);
+    return outcome.freedBytes;
+}

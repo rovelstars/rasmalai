@@ -1,0 +1,528 @@
+//! Stdlib cache seeding surface, ported from the Rust
+//! `stdlib_seed` module: the 22 seed tops, pin precedence
+//! (committed deplock > project pin > global pin > fallback),
+//! pin merging into the deplock, and checkout staging. Network
+//! seeding needs the deferred fetch transport (Phase 6c).
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+import {
+    StdPin,
+    STD_PIN_FILE,
+    STD_SEED_RANGE,
+    projectPinPath,
+    readProjectPin,
+    readStdPinIn,
+    writeStdPinAt,
+    makePin,
+    upsertPinPair
+} from "./stdlib_pin";
+import {
+    globalCacheDir,
+    stdlibModulesFromCheckout,
+    findStdlibCheckout,
+    localVendorDir,
+    cacheAnchor
+} from "./cache";
+import {
+    StdPinRecord,
+    ProjectDepLock,
+    recordStdPins,
+    recordMissingStdPins,
+    loadDepLock,
+    stdPinChecksum
+} from "./deplock";
+import {
+    joinPath,
+    sortStrings,
+    containsString,
+    cmpStrings,
+    listDirSorted,
+    isRealDir,
+    readTextOrEmpty,
+    trimText,
+    lastIndexOfStr
+} from "./util";
+import { unixNowSecs } from "./lease";
+import { writeTextAtomic } from "./atomic";
+
+fn stdSeedTops(): Array<String> {
+    return[
+        "alloc",
+        "async",
+        "bytes",
+        "collections",
+        "config",
+        "crypto",
+        "env",
+        "foundation",
+        "fs",
+        "io",
+        "json",
+        "log",
+        "math",
+        "net",
+        "os",
+        "prelude",
+        "process",
+        "random",
+        "regex",
+        "sync",
+        "testing",
+        "time"];
+}
+
+fn stdPackageTopsFromCheckout(checkoutSrc: String): Array<String> {
+    let modules = stdlibModulesFromCheckout(checkoutSrc);
+    let tops: Array<String> = [];
+    let i = 0;
+    while i < modules.length {
+        let modName = modules[i];
+        let top = modName;
+        let slash = modName.indexOf("/");
+        if slash > 0 {
+            top = modName.slice(0, slash);
+        }
+        if !containsString(tops, top) {
+            tops.push(top);
+        }
+        i = i + 1;
+    }
+    sortStrings(tops);
+    return tops;
+}
+
+fn stdPackageNames(tops: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < tops.length {
+        out.push("@std/" + tops[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+export class NameRange {
+    let name: String;
+    let range: String;
+
+    init(name: String, range: String) {
+        this.name = name;
+        this.range = range;
+    }
+}
+
+fn stdRequirements(): Array<NameRange> {
+    let tops = stdSeedTops();
+    let out: Array<NameRange> = [];
+    let i = 0;
+    while i < tops.length {
+        out.push(new NameRange("@std/" + tops[i], STD_SEED_RANGE));
+        i = i + 1;
+    }
+    return sortNameRanges(out);
+}
+
+fn sortNameRanges(items: Array<NameRange>): Array<NameRange> {
+    let i = 0;
+    while i < items.length {
+        let j = i + 1;
+        while j < items.length {
+            if cmpStrings(items[j].name, items[i].name) < 0 {
+                let tmp = items[i];
+                items[i] = items[j];
+                items[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return items;
+}
+
+export class StdSeedReport {
+    let names: Array<String>;
+    let versions: Array<String>;
+    let pinPath: String;
+    let registry: String;
+
+    init(names: Array<String>, versions: Array<String>, pinPath: String, registry: String) {
+        this.names = names;
+        this.versions = versions;
+        this.pinPath = pinPath;
+        this.registry = registry;
+    }
+}
+
+fn pinReport(pinPath: String, registry: String, names: Array<String>, versions: Array<String>): Result<StdSeedReport, String> {
+    let pin = makePin(unixNowSecs(), registry, names, versions);
+    if !writeStdPinAt(pinPath, pin) {
+        return Result.Err<StdSeedReport, String>("cannot write `" + pinPath + "`");
+    }
+    return Result.Ok<StdSeedReport, String>(new StdSeedReport(pin.packageNames, pin.packageVersions, pinPath, registry));
+}
+
+fn errOfBoolResult(r: Result<Bool, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn mergeProjectPinDetailed(scopeRoot: String, registry: String, records: Array<StdPinRecord>): Result<StdSeedReport, String> {
+    let existing = readProjectPin(scopeRoot);
+    let names: Array<String> = [];
+    let versions: Array<String> = [];
+    if existing != null {
+        let pin = existing as StdPin;
+        let i = 0;
+        while i < pin.packageNames.length {
+            names.push(pin.packageNames[i]);
+            versions.push(pin.packageVersions[i]);
+            i = i + 1;
+        }
+    }
+    let j = 0;
+    while j < records.length {
+        upsertPinPair(names, versions, records[j].name, records[j].version);
+        j = j + 1;
+    }
+    let reportRes = pinReport(projectPinPath(scopeRoot), registry, names, versions);
+    if reportRes.isErr() {
+        return reportRes;
+    }
+    let recorded = recordStdPins(scopeRoot, records);
+    if recorded.isErr() {
+        return Result.Err<StdSeedReport, String>(errOfBoolResult(recorded));
+    }
+    return reportRes;
+}
+
+fn mergeProjectPin(scopeRoot: String, registry: String, names: Array<String>, versions: Array<String>): Result<StdSeedReport, String> {
+    let records: Array<StdPinRecord> = [];
+    let i = 0;
+    while i < names.length {
+        let checksum = stdPinChecksum(scopeRoot, registry, names[i], versions[i]);
+        let cs = "";
+        if checksum != null {
+            cs = checksum as String;
+        }
+        records.push(new StdPinRecord(names[i], versions[i], cs));
+        i = i + 1;
+    }
+    return mergeProjectPinDetailed(scopeRoot, registry, records);
+}
+
+fn recordProjectStdPinsMissing(scopeRoot: String): Result<Bool, String> {
+    let pin = readProjectPin(scopeRoot);
+    if pin == null {
+        return Result.Ok<Bool, String>(true);
+    }
+    let p = pin as StdPin;
+    let records: Array<StdPinRecord> = [];
+    let i = 0;
+    while i < p.packageNames.length {
+        let name = p.packageNames[i];
+        let version = p.packageVersions[i];
+        let checksum = stdPinChecksum(scopeRoot, p.registry, name, version);
+        let cs = "";
+        if checksum != null {
+            cs = checksum as String;
+        }
+        records.push(new StdPinRecord(name, version, cs));
+        i = i + 1;
+    }
+    return recordMissingStdPins(scopeRoot, records);
+}
+
+fn deplockStdVersion(scopeRoot: String, pkg: String): String? {
+    let loaded = loadDepLock(scopeRoot);
+    if loaded.isErr() {
+        return null;
+    }
+    let opt = loaded.unwrap();
+    if opt == null {
+        return null;
+    }
+    return (opt as ProjectDepLock).stdVersion(pkg);
+}
+
+fn unpinnedStdVersionFor(scopeRoot: String, pkg: String, fallbackVersion: String): String {
+    if scopeRoot.length > 0 {
+        let fromLock = deplockStdVersion(scopeRoot, pkg);
+        if fromLock != null {
+            return fromLock as String;
+        }
+        let projectPin = readProjectPin(scopeRoot);
+        if projectPin != null {
+            let v = (projectPin as StdPin).versionOf(pkg);
+            if v != null {
+                return v as String;
+            }
+        }
+    }
+    return unpinnedStdVersion(pkg, fallbackVersion);
+}
+
+fn unpinnedStdVersion(pkg: String, fallbackVersion: String): String {
+    let pin = readStdPinIn(globalCacheDir());
+    if pin != null {
+        let v = (pin as StdPin).versionOf(pkg);
+        if v != null {
+            return v as String;
+        }
+    }
+    return fallbackVersion;
+}
+
+fn stdPinPath(globalRoot: String): String {
+    return joinPath(globalRoot, STD_PIN_FILE);
+}
+
+fn stagePermissionsOf(name: String): String {
+    if name == "env" {
+        return "permissions: [\{ perm: \"env:read:*\", reason: \"Env.get reads caller-provided keys\" }]";
+    }
+    if name == "fs" {
+        return "permissions: [\{ perm: \"fs:read:*\", reason: \"File reads and directory scans take caller-provided paths\" }, \{ perm: \"fs:write:*\", reason: \"File writes, creates, and removals take caller-provided paths\" }, \{ perm: \"fs:delegated\", reason: \"path helpers pass caller paths through to fs sinks\" }, \"term:read\", \"term:write\", \{ perm: \"raw-pointers\", reason: \"mmap is backed by a raw address\" }]";
+    }
+    if name == "io" {
+        return "permissions: [\"term:read\", \"term:write\", \{ perm: \"env:read:NO_COLOR\", reason: \"color detection reads NO_COLOR\" }, \{ perm: \"env:read:COLORTERM\", reason: \"color detection reads COLORTERM\" }, \{ perm: \"env:read:TERM\", reason: \"color detection reads TERM\" }, \{ perm: \"fs:read:*\", reason: \"stdin and file handles read through @std/fs\" }, \{ perm: \"fs:write:*\", reason: \"stdout and file handles write through @std/fs\" }, \{ perm: \"fs:delegated\", reason: \"file-handle helpers pass caller paths through to fs sinks\" }, \{ perm: \"raw-pointers\", reason: \"wrapped File handles include raw-memory mappings\" }]";
+    }
+    if name == "process" {
+        return "permissions: [\{ perm: \"env:read:*\", reason: \"flattenEnv reads caller-provided keys\" }, \{ perm: \"process:spawn:*\", reason: \"Process.spawn and Process.run execute caller-provided binaries\" }]";
+    }
+    return "";
+}
+
+export class StagedFile {
+    let name: String;
+    let bytes: Array<Int>;
+
+    init(name: String, bytes: Array<Int>) {
+        this.name = name;
+        this.bytes = bytes;
+    }
+}
+
+export class StagedPackage {
+    let full: String;
+    let version: String;
+    let config: String;
+    let files: Array<StagedFile>;
+
+    init(full: String, version: String, config: String, files: Array<StagedFile>) {
+        this.full = full;
+        this.version = version;
+        this.config = config;
+        this.files = files;
+    }
+}
+
+const FALLBACK_CARGO_VERSION: String = "0.5.1";
+
+fn errOfBytesResult(r: Result<ByteBuffer, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn stdTreePackageFromCheckout(srcRoot: String, top: String, version: String): Result<StagedPackage, String> {
+    let ver = version;
+    if ver.length == 0 {
+        ver = FALLBACK_CARGO_VERSION;
+    }
+    let full = "@std/" + top;
+    let mainRes = fs.readBytes(joinPath(joinPath(srcRoot, top), "lib.rnx"));
+    if mainRes.isErr() {
+        return Result.Err<StagedPackage, String>("stdlib checkout at `" + srcRoot + "` has no `" + top + "/lib.rnx`: " + errOfBytesResult(mainRes));
+    }
+    let files: Array<StagedFile> = [new StagedFile("src/lib.rnx", mainRes.unwrap().toArray())];
+    if top == "net" {
+        let httpRes = fs.readBytes(joinPath(joinPath(srcRoot, "net"), "http.rnx"));
+        if httpRes.isErr() {
+            return Result.Err<StagedPackage, String>("stdlib checkout at `" + srcRoot + "` has no `net/http.rnx`: " + errOfBytesResult(httpRes));
+        }
+        files.push(new StagedFile("src/http.rnx", httpRes.unwrap().toArray()));
+    }
+    let configParts: Array<String> = [];
+    configParts.push("export default \{\n    project: \{\n        name: \"" + full + "\",\n        version: \"" + ver + "\",\n        description: \"Standard library package " + full + ", staged from the checkout sources.\"\n    },\n    entries: \{\n        main: \"src/lib.rnx\"\n    }");
+    let perms = stagePermissionsOf(top);
+    if perms.length > 0 {
+        configParts.push(",\n    ");
+        configParts.push(perms);
+    }
+    configParts.push("\n}\n");
+    return Result.Ok<StagedPackage, String>(new StagedPackage(full, ver, configParts.join(""), files));
+}
+
+fn parentOfPath(p: String): String {
+    let idx = lastIndexOfStr(p, "/");
+    if idx < 0 {
+        return ".";
+    }
+    if idx == 0 {
+        return "/";
+    }
+    return p.slice(0, idx);
+}
+
+fn writeStagedPackage(dir: String, staged: StagedPackage): Result<Bool, String> {
+    let i = 0;
+    while i < staged.files.length {
+        let f = staged.files[i];
+        let path = joinPath(dir, f.name);
+        let parent = parentOfPath(path);
+        if parent.length > 0 && parent != "." && parent != "/" {
+            let made = fs.mkdirAll(parent);
+            if made.isErr() {
+                return Result.Err<Bool, String>("cannot create `" + parent + "`");
+            }
+        }
+        let w = fs.writeBytes(path, ByteBuffer.fromArray(f.bytes), .Overwrite);
+        if w.isErr() {
+            return Result.Err<Bool, String>("cannot write `" + path + "`");
+        }
+        i = i + 1;
+    }
+    let cfgPath = joinPath(dir, "Project.config");
+    let parent2 = parentOfPath(cfgPath);
+    if parent2.length > 0 && parent2 != "." && parent2 != "/" {
+        let made2 = fs.mkdirAll(parent2);
+        if made2.isErr() {
+            return Result.Err<Bool, String>("cannot create `" + parent2 + "`");
+        }
+    }
+    if !writeTextAtomic(cfgPath, staged.config) {
+        return Result.Err<Bool, String>("cannot write `" + dir + "`");
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn errOfStagedResult(r: Result<StagedPackage, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn stageStdCheckoutPackage(srcRoot: String, full: String, outDir: String, version: String): Result<String, String> {
+    if !full.startsWith("@std/") {
+        return Result.Err<String, String>("`" + full + "` is not a standard library package");
+    }
+    let top = full.slice(5, full.length);
+    if top.length == 0 || (top.contains("/") && top != "net/http") {
+        return Result.Err<String, String>("`" + full + "` is not a standard library package");
+    }
+    let topDir = top;
+    if top == "net/http" {
+        topDir = "net";
+    }
+    let tops = stdPackageTopsFromCheckout(srcRoot);
+    if !containsString(tops, topDir) {
+        return Result.Err<String, String>("`" + full + "` is not a standard library package");
+    }
+    let stagedRes = stdTreePackageFromCheckout(srcRoot, topDir, version);
+    if stagedRes.isErr() {
+        return Result.Err<String, String>(errOfStagedResult(stagedRes));
+    }
+    let staged = stagedRes.unwrap();
+    if top == "net/http" {
+        let httpFile: StagedFile? = null;
+        let i = 0;
+        while i < staged.files.length {
+            if staged.files[i].name == "src/http.rnx" {
+                httpFile = staged.files[i];
+            }
+            i = i + 1;
+        }
+        if httpFile == null {
+            return Result.Err<String, String>("stdlib checkout has no `net/http.rnx`");
+        }
+        let hf = httpFile as StagedFile;
+        let single = new StagedPackage(staged.full, staged.version, staged.config, [new StagedFile("src/lib.rnx", hf.bytes)]);
+        let w = writeStagedPackage(outDir, single);
+        if w.isErr() {
+            return Result.Err<String, String>(errOfBoolResult(w));
+        }
+    } else {
+        let w2 = writeStagedPackage(outDir, staged);
+        if w2.isErr() {
+            return Result.Err<String, String>(errOfBoolResult(w2));
+        }
+    }
+    return Result.Ok<String, String>(staged.version);
+}
+
+fn stageStdCheckoutTree(srcRoot: String, out: String, version: String): Result<Array<String>, String> {
+    let tops = stdPackageTopsFromCheckout(srcRoot);
+    let stagedNames: Array<String> = [];
+    let i = 0;
+    while i < tops.length {
+        let top = tops[i];
+        let stagedRes = stdTreePackageFromCheckout(srcRoot, top, version);
+        if stagedRes.isErr() {
+            return Result.Err<Array<String>, String>(errOfStagedResult(stagedRes));
+        }
+        let staged = stagedRes.unwrap();
+        let dir = joinPath(out, staged.full);
+        let w = writeStagedPackage(dir, staged);
+        if w.isErr() {
+            return Result.Err<Array<String>, String>(errOfBoolResult(w));
+        }
+        stagedNames.push(staged.full);
+        i = i + 1;
+    }
+    sortStrings(stagedNames);
+    return Result.Ok<Array<String>, String>(stagedNames);
+}
+
+fn vendorCoversStd(checkoutSrc: String, anchor: String): Bool {
+    let tops = stdPackageTopsFromCheckout(checkoutSrc);
+    let names = stdPackageNames(tops);
+    let pin = readStdPinIn(globalCacheDir());
+    let i = 0;
+    while i < names.length {
+        let pkg = names[i];
+        let dir = localVendorDir(pkg, anchor);
+        if dir == null {
+            return false;
+        }
+        let d = dir as String;
+        if !fs.isFile(joinPath(d, "Project.config")) || !fs.isFile(joinPath(d, "lib.rnx")) {
+            return false;
+        }
+        let anchorUnused = pin;
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cacheAnchorForSeed(start: String): String {
+    return cacheAnchor(start);
+}
+
+fn checkoutForSeed(anchor: String): String? {
+    return findStdlibCheckout(anchor);
+}
+
+fn listStdTopsDir(dir: String): Array<String> {
+    return listDirSorted(dir);
+}
+
+fn readCheckoutText(srcRoot: String, rel: String): String {
+    return readTextOrEmpty(joinPath(srcRoot, rel));
+}
+
+fn trimSeedText(s: String): String {
+    return trimText(s);
+}
+
+fn isSeedDir(p: String): Bool {
+    return isRealDir(p);
+}
+
+fn envSeedValue(key: String): String {
+    return Env.get(key);
+}

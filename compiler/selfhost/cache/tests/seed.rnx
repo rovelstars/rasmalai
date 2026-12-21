@@ -1,0 +1,247 @@
+import {
+    stdSeedTops,
+    stdRequirements,
+    stdPackageNames,
+    stdPackageTopsFromCheckout,
+    stageStdCheckoutPackage,
+    stageStdCheckoutTree,
+    stdTreePackageFromCheckout,
+    mergeProjectPin,
+    mergeProjectPinDetailed,
+    recordProjectStdPinsMissing,
+    unpinnedStdVersionFor,
+    deplockStdVersion,
+    pinReport,
+    readProjectPin,
+    projectPinPath,
+    parsePinText,
+    renderStdPin,
+    makePin,
+    StdPinRecord,
+    recordStdPins,
+    loadDepLock,
+    StdPin,
+    ProjectDepLock
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-seed-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeProtectedFile(path: String, content: String): Void {
+    let script = "cat > '" + path + "' <<'RNXSEEDFIX'\n" + content + "RNXSEEDFIX\n";
+    let run = Process.run("sh", ["-c", script]);
+    assert(run.exitCode == 0, "fixture write failed: " + path);
+}
+
+fn mkdirProtected(path: String): Void {
+    let run = Process.run("sh", ["-c", "mkdir -p '" + path + "'"]);
+    assert(run.exitCode == 0, "fixture mkdir failed: " + path);
+}
+
+fn writeProject(dir: String, name: String): Void {
+    mkdirProtected(dir + "/src");
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"" + name + "\",\n        version: \"0.1.0\"\n    }\n}\n");
+    writeProtectedFile(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n");
+}
+
+test fn seedTopsAreTheCommonCore22() {
+    let tops = stdSeedTops();
+    assert(tops.length == 22, "22 seed tops");
+    assert(containsStr(tops, "prelude") && containsStr(tops, "fs") && containsStr(tops, "crypto"), "core tops present");
+    assert(!containsStr(tops, "app"), "heavy tops excluded");
+    assert(!containsStr(tops, "ui"), "ui excluded");
+    let reqs = stdRequirements();
+    assert(reqs.length == 22, "one requirement per top");
+    let i = 0;
+    while i < reqs.length {
+        assert(reqs[i].name.startsWith("@std/"), "requirement names are scoped");
+        assert(reqs[i].range == "*", "seed range is star");
+        i = i + 1;
+    }
+    let names = stdPackageNames(tops);
+    assert(names.length == 22 && containsStr(names, "@std/prelude"), "package names scoped");
+}
+
+fn checkoutFixture(): String {
+    let dir = scratchDir("checkout");
+    let src = dir + "/src";
+    let tops = ["prelude", "fs", "env", "process", "io", "net", "crypto"];
+    let i = 0;
+    while i < tops.length {
+        fs.mkdirAll(src + "/" + tops[i]);
+        fs.writeText(src + "/" + tops[i] + "/lib.rnx", "export fn stub" + tops[i] + "(): Int \{ return 1; }\n", .Overwrite);
+        i = i + 1;
+    }
+    fs.writeText(src + "/net/http.rnx", "export fn httpStub(): Int \{ return 2; }\n", .Overwrite);
+    return src;
+}
+
+test fn stageFromCheckoutWritesResolvableTree() {
+    let src = checkoutFixture();
+    let tops = stdPackageTopsFromCheckout(src);
+    assert(containsStr(tops, "prelude") && containsStr(tops, "net"), "tops discovered from checkout");
+    assert(tops.length == 7, "seven fixture tops");
+    let out = scratchDir("staged");
+    let stagedRes = stageStdCheckoutTree(src, out, "0.5.1");
+    assert(stagedRes.isOk(), "tree staging succeeds");
+    let staged = stagedRes.unwrap();
+    assert(staged.length == 7, "all tops staged");
+    assert(fs.isFile(out + "/@std/prelude/Project.config"), "staged config present");
+    assert(fs.isFile(out + "/@std/prelude/src/lib.rnx"), "staged lib present");
+    assert(fs.isFile(out + "/@std/net/src/http.rnx"), "net http staged alongside");
+    let single = stageStdCheckoutPackage(src, "@std/net/http", out + "/single-http", "0.5.1");
+    assert(single.isOk() && single.unwrap() == "0.5.1", "net/http single staging returns version");
+    assert(fs.isFile(out + "/single-http/src/lib.rnx"), "net/http stages http body as lib");
+    assert(stageStdCheckoutPackage(src, "bogus", out + "/x", "0.5.1").isErr(), "unscoped name rejected");
+    assert(stageStdCheckoutPackage(src, "@std/nope", out + "/y", "0.5.1").isErr(), "unknown top rejected");
+    fs.removeAll(out);
+    fs.removeAll(scratchParentOf(src));
+}
+
+fn scratchParentOf(src: String): String {
+    let slash = lastIndexOfStr(src, "/");
+    return src.slice(0, slash);
+}
+
+test fn stagedPackageCarriesStagePermissions() {
+    let src = checkoutFixture();
+    let fsPkg = stdTreePackageFromCheckout(src, "fs", "0.5.1");
+    assert(fsPkg.isOk(), "fs package builds");
+    let staged = fsPkg.unwrap();
+    assert(staged.config.contains("fs:read:*"), "fs stage permissions present");
+    assert(staged.config.contains("name: \"@std/fs\""), "staged name scoped");
+    let preludePkg = stdTreePackageFromCheckout(src, "prelude", "0.5.1");
+    assert(preludePkg.isOk(), "prelude package builds");
+    assert(!preludePkg.unwrap().config.contains("permissions:"), "prelude stages without permissions");
+    fs.removeAll(scratchParentOf(src));
+}
+
+test fn pinRoundtripAndParse() {
+    let pin = makePin(1700000000, "https://registry.example.com", ["@std/fs", "@std/prelude"], ["0.5.1", "0.5.0"]);
+    let text = renderStdPin(pin);
+    assert(text.startsWith("\{\"version\": 1, \"date\": 1700000000"), "pin framing matches Rust");
+    assert(text.contains("\"@std/fs\": \"0.5.1\""), "package entry rendered");
+    let back = parsePinText(text);
+    assert(back != null, "pin reparses");
+    let parsedPin = back as StdPin;
+    assert(parsedPin.dateSecs == 1700000000, "date survives");
+    assert(parsedPin.versionOf("@std/prelude") == "0.5.0", "version lookup survives");
+    assert(parsePinText("\{}") == null, "missing version rejected");
+    assert(parsePinText("\{\"version\": 2, \"packages\": \{\"@std/fs\": \"0.5.1\"}}") == null, "future pin version rejected");
+    assert(parsePinText("\{\"version\": 1, \"date\": 5, \"registry\": \"r\", \"packages\": \{}}") == null, "empty packages rejected");
+}
+
+test fn pinReportWritesSortedPin() {
+    let dir = scratchDir("pinreport");
+    let path = dir + "/std-pin.json";
+    let report = pinReport(path, "https://reg.example", ["@std/zeta", "@std/alpha"], ["0.5.1", "0.5.1"]);
+    assert(report.isOk(), "pin report writes");
+    let text = fs.readText(path).unwrap();
+    assert(text.indexOf("@std/alpha") < text.indexOf("@std/zeta"), "packages sorted in the pin file");
+    assert(report.unwrap().names[0] == "@std/alpha", "report names sorted");
+    fs.removeAll(dir);
+}
+
+test fn mergeProjectPinRecordsStdEntryInDeplock() {
+    let dir = scratchDir("mergepin");
+    writeProject(dir, "demo");
+    let records: Array<StdPinRecord> = [
+        new StdPinRecord("@std/fs", "0.5.1", "sumfs"),
+        new StdPinRecord("@std/prelude", "0.5.1", "sumpre")];
+        let merged = mergeProjectPinDetailed(dir, "https://reg.example", records);
+        assert(merged.isOk(), "merge succeeds");
+        let pin = readProjectPin(dir);
+        assert(pin != null, "project pin written");
+        let parsedPin = pin as StdPin;
+        assert(parsedPin.versionOf("@std/fs") == "0.5.1", "project pin carries fs");
+        let lockRes = loadDepLock(dir);
+        assert(lockRes.isOk() && lockRes.unwrap() != null, "deplock created by merge");
+        let lock = lockRes.unwrap() as ProjectDepLock;
+        assert(lock.stdVersion("@std/prelude") == "0.5.1", "deplock carries prelude");
+        assert(deplockStdVersion(dir, "@std/fs") == "0.5.1", "deplock version helper reads it");
+        fs.removeAll(dir);
+}
+
+test fn mergeProjectPinCreatesMinimalDeplockWhenAbsent() {
+    let dir = scratchDir("mergeabsent");
+    writeProject(dir, "demo2");
+    let merged = mergeProjectPin(dir, "https://reg.example", ["@std/fs"], ["0.5.1"]);
+    assert(merged.isOk(), "merge by names succeeds");
+    assert(fs.exists(dir + "/Project.deplock"), "minimal deplock created");
+    assert(fs.exists(projectPinPath(dir)), "project pin created");
+    fs.removeAll(dir);
+}
+
+test fn stdVersionPrecedenceIsDeplockThenProjectThenGlobal() {
+    let dir = scratchDir("precedence");
+    writeProject(dir, "demo3");
+    let records: Array<StdPinRecord> = [new StdPinRecord("@std/fs", "9.9.9", "sum")];
+    assert(mergeProjectPinDetailed(dir, "https://reg.example", records).isOk(), "merge seeds both layers");
+    assert(unpinnedStdVersionFor(dir, "@std/fs", "0.0.0") == "9.9.9", "deplock pin wins first");
+    let lockless = scratchDir("precedence2");
+    writeProject(lockless, "demo4");
+    let pinPath = projectPinPath(lockless);
+    mkdirProtected(pinPath.slice(0, lastIndexOfStr(pinPath, "/")));
+    writeProtectedFile(pinPath, "\{\"version\": 1, \"date\": 1, \"registry\": \"https://reg.example\", \"packages\": \{\"@std/fs\": \"8.8.8\"}}");
+    assert(unpinnedStdVersionFor(lockless, "@std/fs", "0.0.0") == "8.8.8", "project pin wins when no deplock entry");
+    assert(unpinnedStdVersionFor(lockless, "@std/other", "0.0.0") == "0.0.0", "fallback used when unpinned everywhere");
+    fs.removeAll(dir);
+    fs.removeAll(lockless);
+}
+
+test fn recordMissingStdPinsOnlyFillsAbsent() {
+    let dir = scratchDir("missingpins");
+    writeProject(dir, "demo5");
+    assert(recordStdPins(dir, [new StdPinRecord("@std/fs", "0.5.1", "sum")]).isOk(), "seed deplock");
+    let pinPath = projectPinPath(dir);
+    mkdirProtected(pinPath.slice(0, lastIndexOfStr(pinPath, "/")));
+    writeProtectedFile(pinPath, "\{\"version\": 1, \"date\": 1, \"registry\": \"https://reg.example\", \"packages\": \{\"@std/fs\": \"7.7.7\", \"@std/net\": \"7.7.7\"}}");
+    assert(recordProjectStdPinsMissing(dir).isOk(), "record missing succeeds");
+    let lock = loadDepLock(dir).unwrap() as ProjectDepLock;
+    assert(lock.stdVersion("@std/fs") == "0.5.1", "existing entry not overwritten");
+    assert(lock.stdVersion("@std/net") == "7.7.7", "missing entry filled from project pin");
+    fs.removeAll(dir);
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length == 0 {
+        return s.length;
+    }
+    let i = s.length - needle.length;
+    while i >= 0 {
+        if s.slice(i, i + needle.length) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}

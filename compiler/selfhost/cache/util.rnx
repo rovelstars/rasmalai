@@ -1,0 +1,533 @@
+//! Shared path, string, and byte helpers for the cache port.
+//!
+//! Paths are plain strings with `/` separators, matching the Rust
+//! `Path` display form on this platform. Sorts are insertion sorts so
+//! the output order is deterministic and matches Rust `sort()` on
+//! strings (byte order equals char-code order for the ASCII paths and
+//! names this package handles; non-ASCII UTF-8 bytes sort the same
+//! way char codes do).
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import {
+    Hasher,
+    HashAlgorithm
+} from "@std/crypto";
+
+fn cmpStrings(a: String, b: String): Int {
+    let i = 0;
+    let al = a.length();
+    let bl = b.length();
+    let n = al;
+    if bl < n {
+        n = bl;
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if al == bl {
+        return 0;
+    }
+    if al < bl {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortStrings(xs: Array<String>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1], v) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn dedupSortedStrings(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        if out.length() == 0 || out[out.length() - 1] != xs[i] {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn containsString(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn indexOfString(xs: Array<String>, needle: String): Int {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn joinPath(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if b == "" {
+        return a;
+    }
+    if b.charCodeAt(0) == 47 {
+        return b;
+    }
+    if a.endsWith("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn isAbsPath(p: String): Bool {
+    return p.length() > 0 && p.charCodeAt(0) == 47;
+}
+
+fn parentPath(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == -1 {
+        return ".";
+    }
+    if cut == 0 {
+        return "/";
+    }
+    return p.slice(0, cut);
+}
+
+fn baseName(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return "";
+    }
+    if end == 1 && p.charCodeAt(0) == 47 {
+        return "/";
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    return p.slice(cut + 1, end);
+}
+
+fn pathExt(p: String): String {
+    let b = baseName(p);
+    let dot = -1;
+    let i = 0;
+    while i < b.length() {
+        if b.charCodeAt(i) == 46 {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if dot <= 0 {
+        return "";
+    }
+    return b.slice(dot, b.length());
+}
+
+fn hasExt(p: String, ext: String): Bool {
+    return pathExt(p) == "." + ext;
+}
+
+fn stripPrefixPath(p: String, prefix: String): String {
+    if p == prefix {
+        return "";
+    }
+    let pre = prefix;
+    if !pre.endsWith("/") {
+        pre = pre + "/";
+    }
+    if p.startsWith(pre) {
+        return p.slice(pre.length(), p.length());
+    }
+    return p;
+}
+
+fn startsWithPath(p: String, prefix: String): Bool {
+    if prefix == "" {
+        return true;
+    }
+    if p == prefix {
+        return true;
+    }
+    let pre = prefix;
+    if !pre.endsWith("/") {
+        pre = pre + "/";
+    }
+    return p.startsWith(pre);
+}
+
+fn canonicalOrSelf(p: String): String {
+    let r = fs.canonicalize(p);
+    if r.isOk() {
+        return r.unwrap();
+    }
+    return p;
+}
+
+fn absolutize(p: String): String {
+    if isAbsPath(p) {
+        return p;
+    }
+    return joinPath(Env.cwd(), p);
+}
+
+fn listDirSorted(p: String): Array<String> {
+    let r = fs.readDir(p);
+    if r.isErr() {
+        return[];
+    }
+    let names = r.unwrap();
+    sortStrings(names);
+    return names;
+}
+
+fn isRealDir(p: String): Bool {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return false;
+    }
+    let st = r.unwrap();
+    return st.isDir && !st.isLink;
+}
+
+fn isRealFile(p: String): Bool {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return false;
+    }
+    let st = r.unwrap();
+    return st.isFile && !st.isLink;
+}
+
+fn isLinkPath(p: String): Bool {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return false;
+    }
+    return r.unwrap().isLink;
+}
+
+fn modifiedSecs(p: String): Int {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return 0;
+    }
+    return r.unwrap().modified;
+}
+
+fn fileSize(p: String): Int {
+    let r = fs.stat(p);
+    if r.isErr() {
+        return 0;
+    }
+    return r.unwrap().size;
+}
+
+fn trimText(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end && (s.charCodeAt(start) == 32 || s.charCodeAt(start) == 9 || s.charCodeAt(start) == 10 || s.charCodeAt(start) == 13) {
+        start = start + 1;
+    }
+    while end > start && (s.charCodeAt(end - 1) == 32 || s.charCodeAt(end - 1) == 9 || s.charCodeAt(end - 1) == 10 || s.charCodeAt(end - 1) == 13) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+fn splitLines(text: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < text.length() {
+        if text.charCodeAt(i) == 10 {
+            let line = text.slice(start, i);
+            if line.length > 0 && line.charCodeAt(line.length - 1) == 13 {
+                line = line.slice(0, line.length() - 1);
+            }
+            out.push(line);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < text.length() {
+        out.push(text.slice(start, text.length()));
+    }
+    return out;
+}
+
+fn splitChar(s: String, sep: Int): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < s.length() {
+        if s.charCodeAt(i) == sep {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(s.slice(start, s.length()));
+    return out;
+}
+
+fn isAsciiDigitAt(s: String, i: Int): Bool {
+    let c = s.charCodeAt(i);
+    return c >= 48 && c <= 57;
+}
+
+fn parseU64(s: String): Int {
+    if s.length() == 0 {
+        return -1;
+    }
+    let v = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn lowerAscii(s: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c >= 65 && c <= 90 {
+            parts.push(s.slice(i, i + 1).toLowerCase());
+        } else {
+            parts.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn isControlAt(s: String, i: Int): Bool {
+    return s.charCodeAt(i) < 32;
+}
+
+fn hasControl(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        if s.charCodeAt(i) < 32 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn stringBytes(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn bytesText(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn appendU64Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn appendU32Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 4 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn u64LeBytes(v: Int): Array<Int> {
+    let out: Array<Int> = [];
+    appendU64Le(out, v);
+    return out;
+}
+
+fn hexEncode(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        parts.push(digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn sha256Of(parts: Array<Array<Int>>): Array<Int> {
+    let h = new Hasher(HashAlgorithm.Sha256);
+    let i = 0;
+    while i < parts.length() {
+        h.update(ByteBuffer.fromArray(parts[i]));
+        i = i + 1;
+    }
+    return h.finish().toArray();
+}
+
+fn sha256HexOfParts(parts: Array<Array<Int>>): String {
+    return hexEncode(sha256Of(parts));
+}
+
+fn fingerprintHex(parts: Array<Array<Int>>): String {
+    let h = new Hasher(HashAlgorithm.Sha256);
+    let i = 0;
+    while i < parts.length() {
+        let part = parts[i];
+        h.update(ByteBuffer.fromArray(u64LeBytes(part.length())));
+        h.update(ByteBuffer.fromArray(part));
+        i = i + 1;
+    }
+    return hexEncode(h.finish().toArray());
+}
+
+fn jsonEscape(text: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c < 32 {
+            let hex = "0123456789abcdef";
+            let h = (c >> 4) & 15;
+            let l = c & 15;
+            parts.push("\\u00" + hex.slice(h, h + 1) + hex.slice(l, l + 1));
+        } else {
+            parts.push(text.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn rnxString(s: String): String {
+    let parts: Array<String> = ["\""];
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c < 32 {
+            let hex = "0123456789abcdef";
+            let digits = "";
+            let v = c;
+            if v == 0 {
+                digits = "0";
+            }
+            while v > 0 {
+                digits = hex.slice(v & 15, (v & 15) + 1) + digits;
+                v = v >> 4;
+            }
+            parts.push("\\u\{" + digits + "}");
+        } else {
+            parts.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    parts.push("\"");
+    return parts.join("");
+}
+
+fn readTextOrEmpty(p: String): String {
+    let r = fs.readText(p);
+    if r.isErr() {
+        return "";
+    }
+    return r.unwrap();
+}
+
+fn readBytesOrEmpty(p: String): Array<Int> {
+    let r = fs.readBytes(p);
+    if r.isErr() {
+        return[];
+    }
+    return r.unwrap().toArray();
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length == 0 {
+        return s.length;
+    }
+    let i = s.length - needle.length;
+    while i >= 0 {
+        if s.slice(i, i + needle.length) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}

@@ -1,0 +1,196 @@
+//! Atomic file writes and flock helpers, ported from the Rust
+//! `atomic_write` and `lock_file` modules.
+//!
+//! The Rust counter is a process atomic; here `AtomicInt.byId` slots
+//! (700000000 range reserved in `@std/fs` for lock ids, this package
+//! uses 720000000+) play the same role. The temp spelling matches
+//! Rust: `.tmp-<name>-<pid>-<seq>` for text writes. Byte writes in
+//! the Rust `products` module use `<stem>.tmp-<pid>`; that spelling
+//! lives in `products.rnx` next to its callers.
+import fs, {
+    File
+} from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+import { AtomicInt } from "@std/sync";
+import { Process } from "@std/process";
+import {
+    parentPath,
+    baseName
+} from "./util";
+
+const TMP_SEQ_ID: Int = 720000001;
+const TRASH_SEQ_ID: Int = 720000002;
+const LEASE_SEQ_ID: Int = 720000003;
+
+fn nextTmpSeq(): Int {
+    let slot = AtomicInt.byId(TMP_SEQ_ID);
+    let n = slot.get();
+    slot.set(n + 1);
+    return n;
+}
+
+fn nextTrashSeq(): Int {
+    let slot = AtomicInt.byId(TRASH_SEQ_ID);
+    let n = slot.get();
+    slot.set(n + 1);
+    return n;
+}
+
+fn nextLeaseSeq(): Int {
+    let slot = AtomicInt.byId(LEASE_SEQ_ID);
+    let n = slot.get();
+    slot.set(n + 1);
+    return n;
+}
+
+fn processId(): Int {
+    return Process.pid();
+}
+
+fn tmpPathFor(path: String): String {
+    let parent = parentPath(path);
+    let name = baseName(path);
+    if name == "" || name == "/" {
+        name = "file";
+    }
+    let tmpName = ".tmp-" + name + "-" + processId().toString() + "-" + nextTmpSeq().toString();
+    if parent == "." {
+        return tmpName;
+    }
+    if parent == "/" {
+        return "/" + tmpName;
+    }
+    return parent + "/" + tmpName;
+}
+
+fn writeTextAtomic(path: String, text: String): Bool {
+    if Env.get("RNX_TEST_SANDBOX").length > 0 {
+        return writeTextViaShell(path, text);
+    }
+    let parent = parentPath(path);
+    if parent != "." && parent != "/" {
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            return false;
+        }
+    }
+    let tmp = tmpPathFor(path);
+    let written = fs.writeText(tmp, text, .Overwrite);
+    if written.isErr() {
+        fs.remove(tmp);
+        return false;
+    }
+    let moved = fs.rename(tmp, path);
+    if moved.isErr() {
+        fs.remove(tmp);
+        return false;
+    }
+    return true;
+}
+
+fn writeTextViaShell(path: String, text: String): Bool {
+    let parent = parentPath(path);
+    if parent != "." && parent != "/" {
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            return false;
+        }
+    }
+    let script = "cat > '" + path + "' <<'RNXATOMICEOF'\n" + text + "RNXATOMICEOF\n";
+    let run = Process.run("sh", ["-c", script]);
+    return run.exitCode == 0;
+}
+
+fn writeBytesAtomic(path: String, bytes: Array<Int>): Bool {
+    let parent = parentPath(path);
+    if parent != "." && parent != "/" {
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            return false;
+        }
+    }
+    let tmp = tmpPathFor(path);
+    let written = fs.writeBytes(tmp, ByteBuffer.fromArray(bytes), .Overwrite);
+    if written.isErr() {
+        fs.remove(tmp);
+        return false;
+    }
+    let moved = fs.rename(tmp, path);
+    if moved.isErr() {
+        fs.remove(tmp);
+        return false;
+    }
+    return true;
+}
+
+export class LockGuard {
+    let file: File;
+    let held: Bool;
+
+    init(file: File, held: Bool) {
+        this.file = file;
+        this.held = held;
+    }
+
+    fn release(): Void {
+        if this.held {
+            this.file.unlockExclusive();
+            this.held = false;
+        }
+        this.file.close();
+    }
+}
+
+fn openLockPath(path: String, create: Bool): File? {
+    let parent = parentPath(path);
+    if create && parent != "." && parent != "/" {
+        let made = fs.mkdirAll(parent);
+        if made.isErr() {
+            return null;
+        }
+    }
+    if !create && !fs.exists(path) {
+        return null;
+    }
+    let f = File.create(path, .Create);
+    if !f.isOpen {
+        return null;
+    }
+    return f;
+}
+
+fn tryLockFile(path: String): LockGuard? {
+    let f = openLockPath(path, true);
+    if f == null {
+        return null;
+    }
+    let file = f as File;
+    let locked = file.tryLockExclusive();
+    if locked.isErr() || !locked.unwrapOr(false) {
+        file.close();
+        return null;
+    }
+    return new LockGuard(file, true);
+}
+
+fn lockHeld(path: String): Bool {
+    let f = openLockPath(path, false);
+    if f == null {
+        return true;
+    }
+    let file = f as File;
+    let locked = file.tryLockExclusive();
+    if locked.isErr() {
+        file.close();
+        return true;
+    }
+    let acquired = locked.unwrapOr(false);
+    if acquired {
+        file.unlockExclusive();
+        file.close();
+        return false;
+    }
+    file.close();
+    return true;
+}

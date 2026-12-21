@@ -1,0 +1,684 @@
+//! Cargo-profile GC planning, ported from the Rust `cache_gc` module.
+//!
+//! Plans group `build/<pkg>/<hash>` and `incremental/<entry>` trees,
+//! keep the newest entries per group inside the grace window, and
+//! remove the rest whole-hash-dir at a time through a `.trash` staging
+//! swap. Hardlink dedup in `treeStats` mirrors the Rust inode set on
+//! Unix; the `@std/fs` stat surface exposes no inode, so this port
+//! counts every file once per path (noted in the README: a tree whose
+//! files are hardlinked internally over-reports bytes here).
+import fs from "@std/fs";
+import {
+    writeTextAtomic,
+    tryLockFile,
+    nextTrashSeq,
+    processId,
+    LockGuard
+} from "./atomic";
+import {
+    joinPath,
+    listDirSorted,
+    sortStrings,
+    containsString,
+    baseName,
+    isRealDir,
+    stripPrefixPath,
+    startsWithPath,
+    splitChar,
+    isLinkPath
+} from "./util";
+import { unixNowSecs } from "./lease";
+
+export const GC_TRASH_DIR: String = ".trash";
+export const DEFAULT_KEEP_PER_PACKAGE: Int = 2;
+export const DEFAULT_CARGO_GC_GRACE_SECS: Int = 86400;
+
+export class GcOptions {
+    let keepPerPackage: Int;
+    let graceSecs: Int;
+    let nowSecs: Int;
+    let protectedNames: Array<String>;
+    let protectedPaths: Array<String>;
+    let expiredGroups: Array<String>;
+
+    init(keepPerPackage: Int, graceSecs: Int, nowSecs: Int, protectedNames: Array<String>, protectedPaths: Array<String>, expiredGroups: Array<String>) {
+        this.keepPerPackage = keepPerPackage;
+        this.graceSecs = graceSecs;
+        this.nowSecs = nowSecs;
+        this.protectedNames = protectedNames;
+        this.protectedPaths = protectedPaths;
+        this.expiredGroups = expiredGroups;
+    }
+}
+
+fn newGcOptions(nowSecs: Int): GcOptions {
+    return new GcOptions(DEFAULT_KEEP_PER_PACKAGE, DEFAULT_CARGO_GC_GRACE_SECS, nowSecs, [], [], []);
+}
+
+export class GcCandidate {
+    let path: String;
+    let group: String;
+    let bytes: Int;
+    let newestSecs: Int;
+
+    init(path: String, group: String, bytes: Int, newestSecs: Int) {
+        this.path = path;
+        this.group = group;
+        this.bytes = bytes;
+        this.newestSecs = newestSecs;
+    }
+}
+
+export class GcPlan {
+    let root: String;
+    let candidates: Array<GcCandidate>;
+    let candidateBytes: Int;
+    let scannedBytes: Int;
+
+    init(root: String, candidates: Array<GcCandidate>, candidateBytes: Int, scannedBytes: Int) {
+        this.root = root;
+        this.candidates = candidates;
+        this.candidateBytes = candidateBytes;
+        this.scannedBytes = scannedBytes;
+    }
+}
+
+export class GcReport {
+    let candidateCount: Int;
+    let candidateBytes: Int;
+    let scannedBytes: Int;
+    let removedCount: Int;
+    let freedBytes: Int;
+    let failedCount: Int;
+    let dryRun: Bool;
+
+    init(candidateCount: Int, candidateBytes: Int, scannedBytes: Int, removedCount: Int, freedBytes: Int, failedCount: Int, dryRun: Bool) {
+        this.candidateCount = candidateCount;
+        this.candidateBytes = candidateBytes;
+        this.scannedBytes = scannedBytes;
+        this.removedCount = removedCount;
+        this.freedBytes = freedBytes;
+        this.failedCount = failedCount;
+        this.dryRun = dryRun;
+    }
+}
+
+fn emptyGcReport(dryRun: Bool): GcReport {
+    return new GcReport(0, 0, 0, 0, 0, 0, dryRun);
+}
+
+fn readDirSortedPaths(dir: String): Array<String> {
+    let names = listDirSorted(dir);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        out.push(joinPath(dir, names[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn treeStats(path: String): Array<Int> {
+    let total = 0;
+    let newest = 0;
+    let stack: Array<String> = [path];
+    let head = 0;
+    while head < stack.length() {
+        let cur = stack[head];
+        head = head + 1;
+        let stRes = fs.stat(cur);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            continue;
+        }
+        if st.isFile {
+            if st.modified > newest {
+                newest = st.modified;
+            }
+            total = total + st.size;
+        }
+        if st.isDir {
+            let children = readDirSortedPaths(cur);
+            let i = 0;
+            while i < children.length() {
+                stack.push(children[i]);
+                i = i + 1;
+            }
+        }
+    }
+    return[total, newest];
+}
+
+fn isProtected(path: String, root: String, opts: GcOptions): Bool {
+    let i = 0;
+    while i < opts.protectedPaths.length() {
+        let prot = opts.protectedPaths[i];
+        if path == prot || startsWithPath(path, prot) {
+            return true;
+        }
+        i = i + 1;
+    }
+    let rel = stripPrefixPath(path, root);
+    let parts = splitChar(rel, 47);
+    let j = 0;
+    while j < parts.length() {
+        if parts[j].length() > 0 && containsString(opts.protectedNames, parts[j]) {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+fn incrementalGroup(name: String): String {
+    let dash = -1;
+    let i = 0;
+    while i < name.length() {
+        if name.charCodeAt(i) == 45 {
+            dash = i;
+        }
+        i = i + 1;
+    }
+    if dash > 0 {
+        let suffix = name.slice(dash + 1, name.length());
+        if suffix.length() >= 6 && isAlnumString(suffix) {
+            return name.slice(0, dash);
+        }
+    }
+    return name;
+}
+
+fn isAlnumString(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return s.length() > 0;
+}
+
+class GcGroup {
+    let name: String;
+    let entries: Array<GcCandidate>;
+
+    init(name: String, entries: Array<GcCandidate>) {
+        this.name = name;
+        this.entries = entries;
+    }
+}
+
+fn groupIndex(groups: Array<GcGroup>, name: String): Int {
+    let i = 0;
+    while i < groups.length() {
+        if groups[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pushGrouped(groups: Array<GcGroup>, name: String, cand: GcCandidate): Void {
+    let idx = groupIndex(groups, name);
+    if idx >= 0 {
+        groups[idx].entries.push(cand);
+    } else {
+        groups.push(new GcGroup(name, [cand]));
+    }
+}
+
+fn sortCandidatesNewestFirst(entries: Array<GcCandidate>): Void {
+    let i = 0;
+    while i < entries.length() {
+        let j = i + 1;
+        while j < entries.length() {
+            let swap = false;
+            if entries[j].newestSecs > entries[i].newestSecs {
+                swap = true;
+            } else if entries[j].newestSecs == entries[i].newestSecs {
+                let c = cmpStringsLocal(entries[j].path, entries[i].path);
+                if c < 0 {
+                    swap = true;
+                }
+            }
+            if swap {
+                let tmp = entries[i];
+                entries[i] = entries[j];
+                entries[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn cmpStringsLocal(a: String, b: String): Int {
+    let i = 0;
+    let n = a.length();
+    if b.length() < n {
+        n = b.length();
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortGroupsByName(groups: Array<GcGroup>): Void {
+    let i = 0;
+    while i < groups.length() {
+        let j = i + 1;
+        while j < groups.length() {
+            if cmpStringsLocal(groups[j].name, groups[i].name) < 0 {
+                let tmp = groups[i];
+                groups[i] = groups[j];
+                groups[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn finishPlan(root: String, groups: Array<GcGroup>, opts: GcOptions): GcPlan {
+    sortGroupsByName(groups);
+    let candidates: Array<GcCandidate> = [];
+    let scanned = 0;
+    let gi = 0;
+    while gi < groups.length() {
+        let group = groups[gi];
+        let ei = 0;
+        while ei < group.entries.length() {
+            scanned = scanned + group.entries[ei].bytes;
+            ei = ei + 1;
+        }
+        sortCandidatesNewestFirst(group.entries);
+        let keep = opts.keepPerPackage;
+        if containsString(opts.expiredGroups, group.name) {
+            keep = 0;
+        }
+        let rank = 0;
+        while rank < group.entries.length() {
+            let entry = group.entries[rank];
+            if rank >= keep {
+                let age = opts.nowSecs - entry.newestSecs;
+                if age < 0 {
+                    age = 0;
+                }
+                if age > opts.graceSecs {
+                    candidates.push(entry);
+                }
+            }
+            rank = rank + 1;
+        }
+        gi = gi + 1;
+    }
+    sortCandidatesByPath(candidates);
+    let candBytes = 0;
+    let ci = 0;
+    while ci < candidates.length() {
+        candBytes = candBytes + candidates[ci].bytes;
+        ci = ci + 1;
+    }
+    return new GcPlan(root, candidates, candBytes, scanned);
+}
+
+fn sortCandidatesByPath(entries: Array<GcCandidate>): Void {
+    let i = 0;
+    while i < entries.length() {
+        let j = i + 1;
+        while j < entries.length() {
+            let swap = false;
+            let c = cmpStringsLocal(entries[j].path, entries[i].path);
+            if c < 0 {
+                swap = true;
+            } else if c == 0 && cmpStringsLocal(entries[j].group, entries[i].group) < 0 {
+                swap = true;
+            }
+            if swap {
+                let tmp = entries[i];
+                entries[i] = entries[j];
+                entries[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn planCargoGc(profileDir: String, opts: GcOptions): GcPlan {
+    let groups: Array<GcGroup> = [];
+    let buildRoot = joinPath(profileDir, "build");
+    let pkgPaths = readDirSortedPaths(buildRoot);
+    let pi = 0;
+    while pi < pkgPaths.length() {
+        let pkgPath = pkgPaths[pi];
+        pi = pi + 1;
+        if !isRealDir(pkgPath) {
+            continue;
+        }
+        let pkg = baseName(pkgPath);
+        let hashPaths = readDirSortedPaths(pkgPath);
+        let hi = 0;
+        while hi < hashPaths.length() {
+            let hashPath = hashPaths[hi];
+            hi = hi + 1;
+            if !isRealDir(hashPath) {
+                continue;
+            }
+            let stats = treeStats(hashPath);
+            pushGrouped(groups, pkg, new GcCandidate(hashPath, pkg, stats[0], stats[1]));
+        }
+    }
+    let incRoot = joinPath(profileDir, "incremental");
+    let incPaths = readDirSortedPaths(incRoot);
+    let ii = 0;
+    while ii < incPaths.length() {
+        let entryPath = incPaths[ii];
+        ii = ii + 1;
+        if !isRealDir(entryPath) {
+            continue;
+        }
+        let name = baseName(entryPath);
+        let group = incrementalGroup(name);
+        let stats = treeStats(entryPath);
+        pushGrouped(groups, group, new GcCandidate(entryPath, group, stats[0], stats[1]));
+    }
+    let plan = finishPlan(profileDir, groups, opts);
+    let kept: Array<GcCandidate> = [];
+    let ki = 0;
+    while ki < plan.candidates.length() {
+        let cand = plan.candidates[ki];
+        if !isProtected(cand.path, profileDir, opts) {
+            kept.push(cand);
+        }
+        ki = ki + 1;
+    }
+    let candBytes = 0;
+    let kj = 0;
+    while kj < kept.length() {
+        candBytes = candBytes + kept[kj].bytes;
+        kj = kj + 1;
+    }
+    return new GcPlan(plan.root, kept, candBytes, plan.scannedBytes);
+}
+
+fn sanitizeTag(name: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < name.length() && parts.length < 120 {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46;
+        if ok {
+            parts.push(name.slice(i, i + 1));
+        } else {
+            parts.push("-");
+        }
+        i = i + 1;
+    }
+    let tag = parts.join("");
+    if tag.length == 0 {
+        return "entry";
+    }
+    return tag;
+}
+
+fn removePathViaTrash(path: String, trashDir: String): Bool {
+    let stRes = fs.stat(path);
+    if stRes.isErr() {
+        return false;
+    }
+    let st = stRes.unwrap();
+    let made = fs.mkdirAll(trashDir);
+    if made.isErr() {
+        return false;
+    }
+    let name = baseName(path);
+    if name.length == 0 {
+        name = "entry";
+    }
+    let attempt = 0;
+    while attempt < 16 {
+        let seq = nextTrashSeq();
+        let staged = joinPath(trashDir, processId().toString() + "-" + seq.toString() + "-" + sanitizeTag(name));
+        if fs.stat(staged).isOk() {
+            attempt = attempt + 1;
+            continue;
+        }
+        let moved = fs.rename(path, staged);
+        if moved.isErr() {
+            return false;
+        }
+        let removed = false;
+        if st.isDir && !st.isLink {
+            removed = fs.removeAll(staged).isOk();
+        } else {
+            removed = fs.remove(staged).isOk();
+        }
+        return removed;
+    }
+    return false;
+}
+
+fn removeViaTrash(path: String, trashDir: String, tag: String): Bool {
+    if !isRealDir(path) {
+        return false;
+    }
+    let made = fs.mkdirAll(trashDir);
+    if made.isErr() {
+        return false;
+    }
+    let staged = joinPath(trashDir, tag);
+    if fs.exists(staged) {
+        staged = joinPath(trashDir, tag + "-" + processId().toString());
+        if fs.exists(staged) {
+            return false;
+        }
+    }
+    let moved = fs.rename(path, staged);
+    if moved.isErr() {
+        return false;
+    }
+    let removed = fs.removeAll(staged);
+    return removed.isOk();
+}
+
+fn applyGcPlan(plan: GcPlan, dryRun: Bool): GcReport {
+    let report = new GcReport(plan.candidates.length(), plan.candidateBytes, plan.scannedBytes, 0, 0, 0, dryRun);
+    if dryRun {
+        return report;
+    }
+    let trashDir = joinPath(plan.root, GC_TRASH_DIR);
+    let i = 0;
+    while i < plan.candidates.length() {
+        let cand = plan.candidates[i];
+        let name = baseName(cand.path);
+        if name.length == 0 {
+            name = "entry";
+        }
+        let tag = pad4(i) + "-" + sanitizeTag(name);
+        if removeViaTrash(cand.path, trashDir, tag) {
+            report.removedCount = report.removedCount + 1;
+            report.freedBytes = report.freedBytes + cand.bytes;
+        } else {
+            report.failedCount = report.failedCount + 1;
+        }
+        i = i + 1;
+    }
+    return report;
+}
+
+fn pad4(v: Int): String {
+    let s = v.toString();
+    let parts: Array<String> = [];
+    let i = s.length();
+    while i < 4 {
+        parts.push("0");
+        i = i + 1;
+    }
+    parts.push(s);
+    return parts.join("");
+}
+
+fn gcCargoProfileUnderLock(profileDir: String, opts: GcOptions, dryRun: Bool): GcReport {
+    let plan = planCargoGc(profileDir, opts);
+    return applyGcPlan(plan, dryRun);
+}
+
+fn gcCargoProfileWithLockFile(profileDir: String, lockPath: String, opts: GcOptions, dryRun: Bool): GcReport? {
+    let lockHandle = tryLockFile(lockPath);
+    if lockHandle == null {
+        return null;
+    }
+    let g = lockHandle as LockGuard;
+    let report = gcCargoProfileUnderLock(profileDir, opts, dryRun);
+    g.release();
+    return report;
+}
+
+fn hasCargoGcSubtree(dir: String): Bool {
+    return isRealDir(joinPath(dir, "build")) || isRealDir(joinPath(dir, "incremental"));
+}
+
+fn cargoProfileDirs(targetRoot: String): Array<String> {
+    let out: Array<String> = [];
+    if isRealDir(targetRoot) && hasCargoGcSubtree(targetRoot) {
+        out.push(targetRoot);
+    }
+    let outers = readDirSortedPaths(targetRoot);
+    let oi = 0;
+    while oi < outers.length() {
+        let outer = outers[oi];
+        oi = oi + 1;
+        if !isRealDir(outer) {
+            continue;
+        }
+        if hasCargoGcSubtree(outer) && !containsString(out, outer) {
+            out.push(outer);
+        }
+        let subs = readDirSortedPaths(outer);
+        let si = 0;
+        while si < subs.length() {
+            let sub = subs[si];
+            if isRealDir(sub) && hasCargoGcSubtree(sub) && !containsString(out, sub) {
+                out.push(sub);
+            }
+            si = si + 1;
+        }
+    }
+    sortStrings(out);
+    return out;
+}
+
+fn cargoTargetLockPath(targetRoot: String): String {
+    return joinPath(targetRoot, ".cargo-lock");
+}
+
+fn sweepTrash(root: String): GcReport {
+    let trashDir = joinPath(root, GC_TRASH_DIR);
+    let report = emptyGcReport(false);
+    let paths = readDirSortedPaths(trashDir);
+    let i = 0;
+    while i < paths.length() {
+        let path = paths[i];
+        i = i + 1;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        report.candidateCount = report.candidateCount + 1;
+        if st.isLink {
+            if fs.remove(path).isOk() {
+                report.removedCount = report.removedCount + 1;
+            } else {
+                report.failedCount = report.failedCount + 1;
+            }
+            continue;
+        }
+        let bytes = 0;
+        if st.isDir {
+            bytes = treeStats(path)[0];
+        } else {
+            bytes = st.size;
+        }
+        report.candidateBytes = report.candidateBytes + bytes;
+        let removed = false;
+        if st.isDir {
+            removed = fs.removeAll(path).isOk();
+        } else {
+            removed = fs.remove(path).isOk();
+        }
+        if removed {
+            report.removedCount = report.removedCount + 1;
+            report.freedBytes = report.freedBytes + bytes;
+        } else {
+            report.failedCount = report.failedCount + 1;
+        }
+    }
+    return report;
+}
+
+fn gcCargoTargetWithLockFile(targetRoot: String, lockPath: String, opts: GcOptions, dryRun: Bool): GcReport? {
+    let lockHandle = tryLockFile(lockPath);
+    if lockHandle == null {
+        return null;
+    }
+    let g = lockHandle as LockGuard;
+    let report = emptyGcReport(dryRun);
+    let profiles = cargoProfileDirs(targetRoot);
+    let i = 0;
+    while i < profiles.length() {
+        let profile = profiles[i];
+        let plan = planCargoGc(profile, opts);
+        let part = applyGcPlan(plan, dryRun);
+        report.scannedBytes = report.scannedBytes + part.scannedBytes;
+        report.candidateCount = report.candidateCount + part.candidateCount;
+        report.candidateBytes = report.candidateBytes + part.candidateBytes;
+        report.removedCount = report.removedCount + part.removedCount;
+        report.freedBytes = report.freedBytes + part.freedBytes;
+        report.failedCount = report.failedCount + part.failedCount;
+        if !dryRun {
+            let swept = sweepTrash(profile);
+            report.removedCount = report.removedCount + swept.removedCount;
+            report.freedBytes = report.freedBytes + swept.freedBytes;
+            report.failedCount = report.failedCount + swept.failedCount;
+        }
+        i = i + 1;
+    }
+    g.release();
+    return report;
+}
+
+fn writeTextAtomicReexport(path: String, text: String): Bool {
+    return writeTextAtomic(path, text);
+}
+
+fn nowSecsDefault(): Int {
+    return unixNowSecs();
+}
+
+fn unusedLink(p: String): Bool {
+    return isLinkPath(p);
+}

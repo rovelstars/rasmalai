@@ -1,0 +1,231 @@
+import {
+    CacheBucketUsage,
+    GlobalCacheUsage,
+    readActivityIndex,
+    touchActivity,
+    reconcileActivityIndex,
+    lastUsedSecs,
+    readSnapshot,
+    writeSnapshot,
+    globalCacheUsageScan,
+    globalCacheUsageCached,
+    SNAPSHOT_SOURCE_SCAN,
+    SNAPSHOT_SOURCE_SNAPSHOT,
+    readProjectRegistry,
+    registerProject,
+    unregisterProject,
+    orphanedProjectCaches,
+    pruneOrphanedProjectCaches,
+    pruneLruBounded,
+    pruneLru,
+    opportunisticAutoGc,
+    CachePolicy,
+    resolveCachePolicy,
+    AUTO_GC_SKIP_DISABLED,
+    AUTO_GC_SKIP_NO_SNAPSHOT,
+    AUTO_GC_SKIP_UNDER_WATERMARK,
+    CacheSnapshot,
+    cleanDir,
+    dirUsageBytes,
+    projectUsageBytes,
+    treeTimestampSecs
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-index-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn setMtime(path: String, secs: Int): Void {
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed for " + path);
+}
+
+fn writeTimed(path: String, bodyLen: Int, secs: Int): Void {
+    let slash = lastIndexOfStr(path, "/");
+    fs.mkdirAll(path.slice(0, slash));
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bodyLen {
+        parts.push("x");
+        i = i + 1;
+    }
+    fs.writeText(path, parts.join(""), .Overwrite);
+    setMtime(path, secs);
+}
+
+test fn activityTouchOverridesMtimeForPrune() {
+    let root = scratchDir("activity");
+    writeTimed(root + "/products/old.bin", 16, 1000);
+    writeTimed(root + "/products/new.bin", 16, 2000);
+    assert(touchActivity(root, "products/old.bin", 16, 5000), "touch writes the index");
+    let rows = readActivityIndex(root);
+    assert(rows.length == 1, "one activity row");
+    assert(lastUsedSecs(root + "/products/old.bin", root, rows) == 5000, "activity wins over mtime");
+    assert(lastUsedSecs(root + "/products/new.bin", root, rows) == 2000, "mtime used without an activity row");
+    assert(!touchActivity(root, "products/old.bin", 16, 5100), "throttled touch is a no-op");
+    assert(touchActivity(root, "products/old.bin", 16, 6000), "touch after the throttle window writes");
+    assert(reconcileActivityIndex(root) == 0, "nothing to reconcile yet");
+    fs.remove(root + "/products/old.bin");
+    assert(reconcileActivityIndex(root) == 1, "missing file row dropped");
+    fs.removeAll(root);
+}
+
+test fn snapshotFastPathSkipsRescanUntilTtl() {
+    let root = scratchDir("snapshot");
+    writeTimed(root + "/products/a.bin", 32, 1000);
+    let usage = globalCacheUsageScan(root);
+    assert(usage.binBytes == 32, "scan counts bin bytes");
+    let bucket = usage.bucketOf("products");
+    assert(bucket != null && (bucket as CacheBucketUsage).allBytes == 32, "bucket by first component");
+    assert(writeSnapshot(root, usage, 10000), "snapshot written");
+    let snap = readSnapshot(root);
+    assert(snap != null, "snapshot read back");
+    let parsed = snap as CacheSnapshot;
+    assert(parsed.generatedAtSecs == 10000, "generated secs survive");
+    writeTimed(root + "/products/b.bin", 64, 1700);
+    let cached = globalCacheUsageCached(root, false, 3600, 11000);
+    assert(cached.source == SNAPSHOT_SOURCE_SNAPSHOT, "fresh snapshot serves without rescan");
+    assert(cached.usage.binBytes == 32, "stale snapshot bytes served inside ttl");
+    let reconciled = globalCacheUsageCached(root, true, 3600, 11000);
+    assert(reconciled.source == SNAPSHOT_SOURCE_SCAN, "reconcile forces a scan");
+    assert(reconciled.usage.binBytes == 96, "rescan sees both files");
+    let expired = globalCacheUsageCached(root, false, 3600, 20000);
+    assert(expired.source == SNAPSHOT_SOURCE_SCAN, "expired snapshot rescans");
+    fs.removeAll(root);
+}
+
+test fn projectRegistryOrphanSweepRespectsGraceAndCurrent() {
+    let global = scratchDir("registry-global");
+    let projA = scratchDir("registry-a");
+    let projB = scratchDir("registry-b");
+    fs.mkdirAll(projA + "/.rnx-cache");
+    fs.writeText(projA + "/.rnx-cache/data.bin", "data", .Overwrite);
+    fs.mkdirAll(projB + "/.rnx-cache");
+    fs.writeText(projB + "/.rnx-cache/data.bin", "data", .Overwrite);
+    setMtime(projA + "/.rnx-cache", 1000);
+    setMtime(projB + "/.rnx-cache", 1000);
+    assert(registerProject(global, projA, 4, 1000), "register A");
+    assert(registerProject(global, projB, 4, 1000), "register B");
+    assert(readProjectRegistry(global).length == 2, "registry holds both");
+    let dry = pruneOrphanedProjectCaches(global, 100000, 3600, projB, true);
+    assert(dry.length == 1 && dry[0].projectRecord.root == projA, "only A orphaned with B current");
+    let removed = pruneOrphanedProjectCaches(global, 100000, 3600, projB, false);
+    assert(removed.length == 1, "A cache pruned");
+    assert(!fs.exists(projA + "/.rnx-cache"), "A cache dir gone");
+    assert(fs.exists(projB + "/.rnx-cache"), "B cache kept");
+    assert(readProjectRegistry(global).length == 1, "A unregistered");
+    assert(unregisterProject(global, projB), "manual unregister works");
+    assert(readProjectRegistry(global).length == 0, "registry empty");
+    fs.removeAll(global);
+    fs.removeAll(projA);
+    fs.removeAll(projB);
+}
+
+test fn pruneLruBoundedCapsDeletions() {
+    let root = scratchDir("prunebounded");
+    writeTimed(root + "/a.bin", 16, 1000);
+    writeTimed(root + "/b.bin", 16, 2000);
+    writeTimed(root + "/c.bin", 16, 3000);
+    let outcome = pruneLruBounded(root, 16, 0, 1, 1000000, 100000);
+    assert(outcome.deletedFiles == 1, "at most one deletion");
+    assert(outcome.examinedFiles == 3, "all files examined");
+    assert(!fs.exists(root + "/a.bin"), "oldest deleted");
+    assert(fs.exists(root + "/b.bin"), "younger kept");
+    let freed = pruneLru(root, 0);
+    assert(freed > 0, "unbounded prune frees the rest");
+    assert(!fs.exists(root + "/b.bin"), "second file pruned");
+    fs.removeAll(root);
+}
+
+test fn usageAndTreeTimestampWalkNested() {
+    let root = scratchDir("usage");
+    writeTimed(root + "/sub/deep/f.bin", 10, 5000);
+    writeTimed(root + "/top.bin", 5, 3000);
+    assert(dirUsageBytes(root) == 15, "nested usage counted");
+    assert(treeTimestampSecs(root) == 5000, "tree timestamp is the newest mtime");
+    assert(projectUsageBytes(root) == 0, "no project cache yet");
+    fs.mkdirAll(root + "/.rnx-cache/build");
+    fs.writeText(root + "/.rnx-cache/build/x.bin", "1234567", .Overwrite);
+    assert(projectUsageBytes(root) == 7, "build output counts toward the project pool");
+    let freed = cleanDir(root + "/.rnx-cache");
+    assert(freed == 7, "clean_dir reports freed bytes");
+    assert(!fs.exists(root + "/.rnx-cache/build"), "cleaned");
+    fs.removeAll(root);
+}
+
+fn autoGcPolicy(): CachePolicy {
+    let policy = resolveCachePolicy(10 * 1048576, 1048576, 1048576, -1, -1, -1);
+    policy.freeFloorBytes = 10 * 1048576;
+    policy.snapshotTtlSecs = 3600;
+    return policy;
+}
+
+test fn autoGcSkipsWithoutSnapshotOrWhenDisabled() {
+    let root = scratchDir("autogcskip");
+    let policy = autoGcPolicy();
+    let noSnap = opportunisticAutoGc(root, policy, [], 100000);
+    assert(!noSnap.ran && noSnap.skip == AUTO_GC_SKIP_NO_SNAPSHOT, "no snapshot means no sweep");
+    policy.autoGcEnabled = false;
+    let disabled = opportunisticAutoGc(root, policy, [], 100000);
+    assert(!disabled.ran && disabled.skip == AUTO_GC_SKIP_DISABLED, "disabled policy skips");
+    fs.removeAll(root);
+}
+
+test fn autoGcUnderWatermarkSkips() {
+    let root = scratchDir("autogcunder");
+    let usage = new GlobalCacheUsage(0, ["products"], [new CacheBucketUsage(100, 100, 0, 1, 100)]);
+    assert(writeSnapshot(root, usage, 99000), "small snapshot written");
+    let policy = autoGcPolicy();
+    let outcome = opportunisticAutoGc(root, policy, [], 100000);
+    assert(!outcome.ran && outcome.skip == AUTO_GC_SKIP_UNDER_WATERMARK, "under watermark skips");
+    fs.removeAll(root);
+}
+
+test fn autoGcSweepsOldFilesBounded() {
+    let root = scratchDir("autogcsweep");
+    writeTimed(root + "/products/product-old.bin", 1024, 1000);
+    writeTimed(root + "/products/product-fresh.bin", 1024, 99999);
+    let usage = new GlobalCacheUsage(2048, ["products"], [new CacheBucketUsage(2048, 2048, 0, 2, 2048)]);
+    assert(writeSnapshot(root, usage, 100000), "snapshot at the watermark written");
+    let policy = autoGcPolicy();
+    policy.highWatermarkBytes = 1024;
+    policy.lowWatermarkBytes = 512;
+    let outcome = opportunisticAutoGc(root, policy, [], 100000);
+    assert(outcome.ran, "auto gc ran over the watermark");
+    assert(!fs.exists(root + "/products/product-old.bin"), "stale product swept");
+    assert(fs.exists(root + "/products/product-fresh.bin"), "fresh product kept by grace");
+    let snap = readSnapshot(root) as CacheSnapshot;
+    assert(snap.usage.binBytes < 2048, "snapshot adjusted after gc");
+    fs.removeAll(root);
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length == 0 {
+        return s.length;
+    }
+    let i = s.length - needle.length;
+    while i >= 0 {
+        if s.slice(i, i + needle.length) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}

@@ -1,0 +1,2054 @@
+//! Project.deplock load/verify/write, ported from the Rust
+//! `deplock` module plus the rust-graph serialization it embeds.
+//! Rendering, grants-hash framing, and capability
+//! canonicalization are byte-identical to Rust.
+//!
+//! Resolution scope: `resolvePathLock` collects path dependencies
+//! recursively, checksums them with the selfhost package checksum,
+//! rolls up declared-permission capabilities, and stamps grants.
+//! Registry/git/url/native resolution needs the deferred fetch
+//! port (Phase 6c); rust-graph parse/render is fully ported so
+//! committed lockfiles round-trip.
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import {
+    Sha256,
+    Checksum
+} from "../checksum/lib";
+import {
+    CfgValue,
+    parseConfig,
+    cvGet,
+    cvObjectFields,
+    numOf
+} from "../modules/cfgeval";
+import {
+    ProjectConfig,
+    DepEntry,
+    DepSpec,
+    PermissionDecl,
+    loadProjectConfig,
+    findWorkspaceRoot,
+    isValidRange
+} from "../modules/lib";
+import {
+    Capability,
+    capabilityFromStr,
+    capabilityToString,
+    capabilityTierName,
+    tierOfCaps,
+    rollupEffectiveCapabilities,
+    CapSets,
+    DepGraph
+} from "../semantic/lib";
+import { License } from "../license/lib";
+import {
+    StdPin,
+    readProjectPin
+} from "./stdlib_pin";
+import { globalCacheDir } from "./cache";
+import { writeTextAtomic } from "./atomic";
+import {
+    joinPath,
+    baseName,
+    stripPrefixPath,
+    sortStrings,
+    containsString,
+    cmpStrings,
+    trimText,
+    splitLines,
+    parseU64,
+    lowerAscii,
+    stringBytes,
+    hexEncode,
+    rnxString,
+    listDirSorted,
+    absolutize,
+    lastIndexOfStr
+} from "./util";
+
+export const LOCK_VERSION: Int = 4;
+export const LOCK_FILE: String = "Project.deplock";
+const RUST_GRAPH_VERSION: Int = 1;
+const BRIDGE_ABI_VERSION: Int = 9;
+
+export class LockedPackage {
+    let name: String;
+    let alias: String?;
+    let version: String;
+    let source: String;
+    let checksum: String;
+    let artifactDigest: String?;
+    let license: String?;
+    let link: String?;
+    let dependencies: Array<String>;
+    let tier: String;
+    let requires: Array<String>;
+    let effectiveRequires: Array<String>;
+    let dynamicRequires: Array<String>;
+
+    init(name: String, alias: String?, version: String, source: String, checksum: String, artifactDigest: String?, license: String?, link: String?, dependencies: Array<String>, tier: String, requires: Array<String>, effectiveRequires: Array<String>, dynamicRequires: Array<String>) {
+        this.name = name;
+        this.alias = alias;
+        this.version = version;
+        this.source = source;
+        this.checksum = checksum;
+        this.artifactDigest = artifactDigest;
+        this.license = license;
+        this.link = link;
+        this.dependencies = dependencies;
+        this.tier = tier;
+        this.requires = requires;
+        this.effectiveRequires = effectiveRequires;
+        this.dynamicRequires = dynamicRequires;
+    }
+}
+
+export class RustPackage {
+    let name: String;
+    let version: String;
+    let source: String;
+    let checksum: String?;
+    let features: Array<String>;
+
+    init(name: String, version: String, source: String, checksum: String?, features: Array<String>) {
+        this.name = name;
+        this.version = version;
+        this.source = source;
+        this.checksum = checksum;
+        this.features = features;
+    }
+}
+
+export class RustGraph {
+    let version: Int;
+    let packages: Array<RustPackage>;
+    let cargoLockDigest: String;
+    let rustcVersion: String;
+    let llvmVersion: String;
+    let bridgeAbi: Int;
+    let artifactDigest: String?;
+    let surfaceNames: Array<String>;
+    let surfaceDigests: Array<String>;
+
+    init(version: Int, packages: Array<RustPackage>, cargoLockDigest: String, rustcVersion: String, llvmVersion: String, bridgeAbi: Int, artifactDigest: String?, surfaceNames: Array<String>, surfaceDigests: Array<String>) {
+        this.version = version;
+        this.packages = packages;
+        this.cargoLockDigest = cargoLockDigest;
+        this.rustcVersion = rustcVersion;
+        this.llvmVersion = llvmVersion;
+        this.bridgeAbi = bridgeAbi;
+        this.artifactDigest = artifactDigest;
+        this.surfaceNames = surfaceNames;
+        this.surfaceDigests = surfaceDigests;
+    }
+}
+
+fn defaultRustGraph(): RustGraph {
+    return new RustGraph(RUST_GRAPH_VERSION, [], "", "", "", BRIDGE_ABI_VERSION, null, [], []);
+}
+
+export class ProjectDepLock {
+    let version: Int;
+    let grants: Array<String>;
+    let grantsHash: String?;
+    let packages: Array<LockedPackage>;
+    let sysrootTriples: Array<String>;
+    let sysrootDigests: Array<String>;
+    let rust: RustGraph?;
+
+    init(version: Int, grants: Array<String>, grantsHash: String?, packages: Array<LockedPackage>, sysrootTriples: Array<String>, sysrootDigests: Array<String>, rust: RustGraph?) {
+        this.version = version;
+        this.grants = grants;
+        this.grantsHash = grantsHash;
+        this.packages = packages;
+        this.sysrootTriples = sysrootTriples;
+        this.sysrootDigests = sysrootDigests;
+        this.rust = rust;
+    }
+
+    fn stdVersion(pkg: String): String? {
+        let i = 0;
+        while i < this.packages.length {
+            let p = this.packages[i];
+            if p.name == pkg && p.name.startsWith("@std/") && p.version.length > 0 {
+                return p.version;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn withGrantsHash(hash: String): ProjectDepLock {
+        return new ProjectDepLock(this.version, this.grants, hash, this.packages, this.sysrootTriples, this.sysrootDigests, this.rust);
+    }
+}
+
+fn lowerHostPort(scope: String): String {
+    if scope.startsWith("[") {
+        let end = scope.indexOf("]");
+        if end >= 0 {
+            let hostEnd = end + 2;
+            if hostEnd <= scope.length {
+                return lowerAscii(scope.slice(0, hostEnd)) + scope.slice(hostEnd, scope.length);
+            }
+        }
+        return lowerAscii(scope);
+    }
+    let colon = lastIndexOfStr(scope, ":");
+    if colon > 0 {
+        let host = scope.slice(0, colon);
+        let port = scope.slice(colon + 1, scope.length);
+        if isPortOk(port) {
+            return lowerAscii(host) + ":" + port;
+        }
+    }
+    return lowerAscii(scope);
+}
+
+fn isPortOk(port: String): Bool {
+    if port == "*" {
+        return true;
+    }
+    if port.length > 0 && allDigits(port) {
+        return true;
+    }
+    let dash = port.indexOf("-");
+    if dash > 0 {
+        return allDigits(port.slice(0, dash)) && allDigits(port.slice(dash + 1, port.length));
+    }
+    return false;
+}
+
+fn allDigits(s: String): Bool {
+    if s.length == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < s.length {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lowerUrlSchemeHost(scope: String): String {
+    if scope == "*" {
+        return scope;
+    }
+    let schemeAt = scope.indexOf("://");
+    if schemeAt < 0 {
+        return scope;
+    }
+    let scheme = scope.slice(0, schemeAt);
+    let rest = scope.slice(schemeAt + 3, scope.length);
+    let hostport = rest;
+    let path: String? = null;
+    let slash = rest.indexOf("/");
+    if slash >= 0 {
+        hostport = rest.slice(0, slash);
+        path = rest.slice(slash + 1, rest.length);
+    }
+    let userinfo: String? = null;
+    let host = hostport;
+    let at = lastIndexOfStr(hostport, "@");
+    if at >= 0 {
+        userinfo = hostport.slice(0, at);
+        host = hostport.slice(at + 1, hostport.length);
+    }
+    let out = lowerAscii(scheme) + "://";
+    if userinfo != null {
+        out = out + (userinfo as String) + "@";
+    }
+    out = out + lowerHostPort(host);
+    if path != null {
+        out = out + "/" + (path as String);
+    }
+    return out;
+}
+
+fn canonicalString(cap: Capability): String {
+    let kind = capKindOf(cap);
+    if kind == 7 {
+        return "net:connect:" + lowerHostPort(capPayloadOf(cap));
+    }
+    if kind == 8 {
+        return "net:listen:" + lowerHostPort(capPayloadOf(cap));
+    }
+    if kind == 5 {
+        return "net:http:" + lowerUrlSchemeHost(capPayloadOf(cap));
+    }
+    if kind == 6 {
+        return "net:ws:" + lowerUrlSchemeHost(capPayloadOf(cap));
+    }
+    return capabilityToString(cap);
+}
+
+fn capKindOf(cap: Capability): Int {
+    let c: Capability = cap;
+    switch c {
+        case.Clock: return 0;
+        case.Random: return 1;
+        case.FsRead(s): return 2;
+        case.FsWrite(s): return 3;
+        case.FsDelegated: return 4;
+        case.NetHttp(s): return 5;
+        case.NetWs(s): return 6;
+        case.NetConnect(s): return 7;
+        case.NetListen(s): return 8;
+        default: return -1;
+    }
+}
+
+fn capPayloadOf(cap: Capability): String {
+    let c: Capability = cap;
+    switch c {
+        case.FsRead(s): return s;
+        case.FsWrite(s): return s;
+        case.NetHttp(s): return s;
+        case.NetWs(s): return s;
+        case.NetConnect(s): return s;
+        case.NetListen(s): return s;
+        case.EnvRead(s): return s;
+        case.ProcessSpawn(s): return s;
+        case.Cffi(s): return s;
+        default: return "";
+    }
+}
+
+fn canonicalCapStr(s: String): Result<String, String> {
+    let parsed = capabilityFromStr(s);
+    if parsed.isErr() {
+        return Result.Err<String, String>(errOfCapability(parsed));
+    }
+    return Result.Ok<String, String>(canonicalString(parsed.unwrap()));
+}
+
+fn errOfCapability(r: Result<Capability, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errOfStringResult(r: Result<String, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn canonicalGrants(permissions: Array<PermissionDecl>): Result<Array<String>, String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < permissions.length {
+        let canon = canonicalCapStr(permissions[i].perm);
+        if canon.isErr() {
+            return Result.Err<Array<String>, String>(errOfStringResult(canon));
+        }
+        let text = canon.unwrap();
+        if !containsString(out, text) {
+            out.push(text);
+        }
+        i = i + 1;
+    }
+    sortStrings(out);
+    return Result.Ok<Array<String>, String>(out);
+}
+
+fn grantsHashOf(grants: Array<String>): String {
+    let sorted: Array<String> = [];
+    let i = 0;
+    while i < grants.length {
+        if !containsString(sorted, grants[i]) {
+            sorted.push(grants[i]);
+        }
+        i = i + 1;
+    }
+    sortStrings(sorted);
+    let h = new Sha256();
+    let head = stringBytes("rnx-deplock-grants-v1");
+    head.push(0);
+    h.update(head);
+    let j = 0;
+    while j < sorted.length {
+        let b = stringBytes(sorted[j]);
+        h.update(u32Le(b.length));
+        h.update(b);
+        j = j + 1;
+    }
+    return "sha256:" + hexEncode(h.finish());
+}
+
+fn u32Le(v: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < 4 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn canonicalizeStrs(items: Array<String>): Result<Array<String>, String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < items.length {
+        let canon = canonicalCapStr(items[i]);
+        if canon.isErr() {
+            return Result.Err<Array<String>, String>("malformed capability `" + items[i] + "` in Project.deplock");
+        }
+        let text = canon.unwrap();
+        if !containsString(out, text) {
+            out.push(text);
+        }
+        i = i + 1;
+    }
+    sortStrings(out);
+    return Result.Ok<Array<String>, String>(out);
+}
+
+fn stampGrants(lock: ProjectDepLock, config: ProjectConfig): Result<ProjectDepLock, String> {
+    let perms: Array<PermissionDecl> = [];
+    if config.permissions != null {
+        perms = config.permissions as Array<PermissionDecl>;
+    }
+    let grantsRes = canonicalGrants(perms);
+    if grantsRes.isErr() {
+        return Result.Err<ProjectDepLock, String>(errOfGrantsResult(grantsRes));
+    }
+    let grants = grantsRes.unwrap();
+    let stamped = new ProjectDepLock(LOCK_VERSION, grants, grantsHashOf(grants), lock.packages, lock.sysrootTriples, lock.sysrootDigests, lock.rust);
+    return Result.Ok<ProjectDepLock, String>(stamped);
+}
+
+fn errOfGrantsResult(r: Result<Array<String>, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn verifyGrants(lock: ProjectDepLock, expectedGrants: Array<String>): Result<Bool, String> {
+    if lock.version != LOCK_VERSION {
+        return Result.Err<Bool, String>("unsupported Project.deplock version " + lock.version.toString() + " (version " + LOCK_VERSION.toString() + " adds requires and grantsHash), run 'rnx lock'");
+    }
+    let canonRes = canonicalizeStrs(lock.grants);
+    if canonRes.isErr() {
+        return Result.Err<Bool, String>("grantsHash mismatch in Project.deplock: locked grants hold a malformed capability (run 'rnx lock')");
+    }
+    let lockedGrants = canonRes.unwrap();
+    let expectedSorted = sortedDedup(expectedGrants);
+    if !stringArraysEqual(lockedGrants, expectedSorted) {
+        return Result.Err<Bool, String>("grantsHash mismatch in Project.deplock: grants do not match Project.config permissions (run 'rnx lock')");
+    }
+    if lock.grantsHash == null {
+        return Result.Err<Bool, String>("grantsHash mismatch in Project.deplock: grantsHash is missing (run 'rnx lock')");
+    }
+    let computed = grantsHashOf(lockedGrants);
+    if (lock.grantsHash as String) != computed {
+        return Result.Err<Bool, String>("grantsHash mismatch in Project.deplock: grantsHash `" + (lock.grantsHash as String) + "` does not match locked grants (computed `" + computed + "`) (run 'rnx lock')");
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn sortedDedup(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length {
+        if !containsString(out, xs[i]) {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    sortStrings(out);
+    return out;
+}
+
+fn stringArraysEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length != b.length {
+        return false;
+    }
+    let i = 0;
+    while i < a.length {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lockPathFor(root: String): String {
+    return joinPath(root, LOCK_FILE);
+}
+
+fn errOfIntResult(r: Result<Int, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn writeDepLock(root: String, lock: ProjectDepLock): Result<Bool, String> {
+    let path = lockPathFor(root);
+    if !writeTextAtomic(path, renderDepLock(lock)) {
+        return Result.Err<Bool, String>("cannot write " + path);
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn errOfLockOptResultStr(r: Result<String, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errOfLockStrResult(r: Result<ProjectDepLock, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errOfLockOptErr(r: Result<ProjectDepLock?, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn loadDepLock(root: String): Result<ProjectDepLock?, String> {
+    let path = lockPathFor(root);
+    let r = fs.readText(path);
+    if r.isErr() {
+        if !fs.exists(path) {
+            return Result.Ok<ProjectDepLock?, String>(null);
+        }
+        return Result.Err<ProjectDepLock?, String>("cannot read " + path + ": " + errOfLockOptResultStr(r));
+    }
+    let parsed = parseDepLock(r.unwrap());
+    if parsed.isErr() {
+        return Result.Err<ProjectDepLock?, String>(path + ": " + errOfLockStrResult(parsed));
+    }
+    return Result.Ok<ProjectDepLock?, String>(parsed.unwrap());
+}
+
+fn parseDepLock(text: String): Result<ProjectDepLock, String> {
+    let parsed = parseConfig(text);
+    if parsed.isErr() {
+        return Result.Err<ProjectDepLock, String>(errOfCfgResult(parsed));
+    }
+    let value = parsed.unwrap();
+    if !isMapValue(value) {
+        return Result.Err<ProjectDepLock, String>("lockfile `export default` must be an object");
+    }
+    let version = cfgIntField(value, "version");
+    if version == -2 {
+        return Result.Err<ProjectDepLock, String>("missing required field `version`");
+    }
+    if version < 0 {
+        return Result.Err<ProjectDepLock, String>("field `version` must be a non-negative integer");
+    }
+    let pkgsVal = cvGet(value, "packages");
+    if pkgsVal == null {
+        return Result.Err<ProjectDepLock, String>("missing required field `packages`");
+    }
+    if !cfgIsSeq(pkgsVal as CfgValue) {
+        return Result.Err<ProjectDepLock, String>("field `packages` must be an array");
+    }
+    let itemCount = cfgSeqLen(pkgsVal as CfgValue);
+    let packages: Array<LockedPackage> = [];
+    let i = 0;
+    while i < itemCount {
+        let one = parseLockedPackage(cfgSeqAt(pkgsVal as CfgValue, i), version);
+        if one.isErr() {
+            return Result.Err<ProjectDepLock, String>(errOfLockedResult(one));
+        }
+        packages.push(one.unwrap());
+        i = i + 1;
+    }
+    sortLockedPackages(packages);
+    let grants: Array<String> = [];
+    let grantsHash: String? = null;
+    if version >= LOCK_VERSION {
+        let grantsVal = cvGet(value, "grants");
+        if grantsVal != null {
+            if !cfgIsSeq(grantsVal as CfgValue) {
+                return Result.Err<ProjectDepLock, String>("field `grants` must be an array");
+            }
+            let gCount = cfgSeqLen(grantsVal as CfgValue);
+            let j = 0;
+            while j < gCount {
+                let s = cfgTextValue(cfgSeqAt(grantsVal as CfgValue, j));
+                if s == null {
+                    return Result.Err<ProjectDepLock, String>("field `grants` must be strings");
+                }
+                grants.push(s as String);
+                j = j + 1;
+            }
+        }
+        let hashVal = cvGet(value, "grantsHash");
+        if hashVal != null {
+            let hs = cfgTextValue(hashVal as CfgValue);
+            if hs == null {
+                return Result.Err<ProjectDepLock, String>("field `grantsHash` must be a string");
+            }
+            grantsHash = hs;
+        }
+    }
+    let triples: Array<String> = [];
+    let digests: Array<String> = [];
+    let sysVal = cvGet(value, "sysroots");
+    if sysVal != null {
+        let fields = cvObjectFields(sysVal as CfgValue);
+        if fields.length == 0 && !isMapValue(sysVal as CfgValue) {
+            return Result.Err<ProjectDepLock, String>("field `sysroots` must be an object");
+        }
+        let j2 = 0;
+        while j2 < fields.length {
+            let triple = fields[j2].key;
+            if triple.length == 0 {
+                return Result.Err<ProjectDepLock, String>("field `sysroots` carries an empty triple");
+            }
+            let digest = cfgTextValue(fields[j2].value);
+            if digest == null {
+                return Result.Err<ProjectDepLock, String>("sysroot pin for `" + triple + "` must be a digest string");
+            }
+            if !isSysrootDigest(digest as String) {
+                return Result.Err<ProjectDepLock, String>("sysroot pin for `" + triple + "` must be `sha256:<64 lowercase hex chars>`");
+            }
+            triples.push(triple);
+            digests.push(digest as String);
+            j2 = j2 + 1;
+        }
+    }
+    let rustGraph: RustGraph? = null;
+    let rustVal = cvGet(value, "rust");
+    if rustVal != null {
+        let rg = parseRustGraph(rustVal as CfgValue);
+        if rg.isErr() {
+            return Result.Err<ProjectDepLock, String>(errOfRustResult(rg));
+        }
+        rustGraph = rg.unwrap();
+    }
+    return Result.Ok<ProjectDepLock, String>(new ProjectDepLock(version, grants, grantsHash, packages, triples, digests, rustGraph));
+}
+
+fn errOfCfgResult(r: Result<CfgValue, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errOfLockedResult(r: Result<LockedPackage, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errOfRustResult(r: Result<RustGraph, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn isMapValue(v: CfgValue): Bool {
+    let x: CfgValue = v;
+    switch x {
+        case.Map(fields): return true;
+        default: return false;
+    }
+}
+
+fn cfgIntField(v: CfgValue, key: String): Int {
+    let got = cvGet(v, key);
+    if got == null {
+        return -2;
+    }
+    let gv = got as CfgValue;
+    switch gv {
+        case.Num(ns): return numOf(ns);
+        default: return -1;
+    }
+}
+
+fn cfgTextValue(v: CfgValue): String? {
+    let x: CfgValue = v;
+    switch x {
+        case.Text(s): return s;
+        default: return null;
+    }
+}
+
+fn cfgSeqLen(v: CfgValue): Int {
+    let x: CfgValue = v;
+    switch x {
+        case.Seq(items): return items.length;
+        default: return 0;
+    }
+}
+
+fn cfgSeqAt(v: CfgValue, idx: Int): CfgValue {
+    let x: CfgValue = v;
+    switch x {
+        case.Seq(items): return items[idx];
+        default: return CfgValue.Num([]);
+    }
+}
+
+fn cfgIsSeq(v: CfgValue): Bool {
+    let x: CfgValue = v;
+    switch x {
+        case.Seq(items): return true;
+        default: return false;
+    }
+}
+
+fn cfgStrField(v: CfgValue, key: String): String? {
+    let got = cvGet(v, key);
+    if got == null {
+        return null;
+    }
+    return cfgTextValue(got as CfgValue);
+}
+
+fn cfgStrList(v: CfgValue, key: String, required: Bool): Result<Array<String>, String> {
+    let got = cvGet(v, key);
+    if got == null {
+        if required {
+            return Result.Err<Array<String>, String>("locked package missing field `" + key + "`");
+        }
+        return Result.Ok<Array<String>, String>([]);
+    }
+    if !cfgIsSeq(got as CfgValue) {
+        return Result.Err<Array<String>, String>("locked package field `" + key + "` must be an array");
+    }
+    let itemCount = cfgSeqLen(got as CfgValue);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < itemCount {
+        let s = cfgTextValue(cfgSeqAt(got as CfgValue, i));
+        if s == null {
+            return Result.Err<Array<String>, String>("locked package `" + key + "` must be strings");
+        }
+        out.push(s as String);
+        i = i + 1;
+    }
+    return Result.Ok<Array<String>, String>(out);
+}
+
+fn fieldErrLocked(key: String, val: CfgValue): Result<LockedPackage, String> {
+    let got = cvGet(val, key);
+    if got == null {
+        return Result.Err<LockedPackage, String>("locked package missing field `" + key + "`");
+    }
+    return Result.Err<LockedPackage, String>("locked package field `" + key + "` must be a string");
+}
+
+fn cfgOptionalStrField(v: CfgValue, key: String): String {
+    let got = cvGet(v, key);
+    if got == null {
+        return "";
+    }
+    let s = cfgTextValue(got as CfgValue);
+    if s == null {
+        return "field-must-be-string";
+    }
+    return s as String;
+}
+
+fn parseLockedPackage(val: CfgValue, version: Int): Result<LockedPackage, String> {
+    if !isMapValue(val) {
+        return Result.Err<LockedPackage, String>("locked package must be an object");
+    }
+    let name = cfgStrField(val, "name");
+    if name == null {
+        return fieldErrLocked("name", val);
+    }
+    let ver = cfgStrField(val, "version");
+    if ver == null {
+        return fieldErrLocked("version", val);
+    }
+    let source = cfgStrField(val, "source");
+    if source == null {
+        return fieldErrLocked("source", val);
+    }
+    let checksum = cfgStrField(val, "checksum");
+    if checksum == null {
+        return fieldErrLocked("checksum", val);
+    }
+    let depsRes = cfgStrList(val, "dependencies", true);
+    if depsRes.isErr() {
+        return Result.Err<LockedPackage, String>(errOfGrantsResult(depsRes));
+    }
+    let requires: Array<String> = [];
+    let effective: Array<String> = [];
+    let dynamicReqs: Array<String> = [];
+    if version < LOCK_VERSION {
+        let capsRes = cfgStrList(val, "capabilities", false);
+        if capsRes.isErr() {
+            return Result.Err<LockedPackage, String>(errOfGrantsResult(capsRes));
+        }
+        requires = capsRes.unwrap();
+        effective = capsRes.unwrap();
+    } else {
+        let rRes = cfgStrList(val, "requires", true);
+        if rRes.isErr() {
+            return Result.Err<LockedPackage, String>(errOfGrantsResult(rRes));
+        }
+        let eRes = cfgStrList(val, "effectiveRequires", true);
+        if eRes.isErr() {
+            return Result.Err<LockedPackage, String>(errOfGrantsResult(eRes));
+        }
+        let dRes = cfgStrList(val, "dynamicRequires", false);
+        if dRes.isErr() {
+            return Result.Err<LockedPackage, String>(errOfGrantsResult(dRes));
+        }
+        requires = rRes.unwrap();
+        effective = eRes.unwrap();
+        dynamicReqs = dRes.unwrap();
+    }
+    let tierVal = cfgStrField(val, "tier");
+    let tier = "pure";
+    if tierVal != null {
+        tier = tierVal as String;
+    }
+    let artifactDigest = cfgOptionalStrField(val, "artifactDigest");
+    if artifactDigest == "field-must-be-string" {
+        return Result.Err<LockedPackage, String>("locked package field `artifactDigest` must be a string");
+    }
+    let license = cfgOptionalStrField(val, "license");
+    if license == "field-must-be-string" {
+        return Result.Err<LockedPackage, String>("locked package field `license` must be a string");
+    }
+    let linkVal = cvGet(val, "link");
+    let link: String? = null;
+    if linkVal != null {
+        let ls = cfgTextValue(linkVal as CfgValue);
+        if ls == null {
+            return Result.Err<LockedPackage, String>("locked package field `link` must be a string");
+        }
+        if (ls as String) != "static" && (ls as String) != "dynamic" {
+            return Result.Err<LockedPackage, String>("locked package field `link` `" + (ls as String) + "` must be `static` or `dynamic`");
+        }
+        link = ls;
+    }
+    let aliasVal = cvGet(val, "alias");
+    let alias: String? = null;
+    if aliasVal != null {
+        let als = cfgTextValue(aliasVal as CfgValue);
+        if als == null {
+            return Result.Err<LockedPackage, String>("locked package field `alias` must be a string");
+        }
+        if (als as String).length == 0 {
+            return Result.Err<LockedPackage, String>("locked package field `alias` must not be empty");
+        }
+        alias = als;
+    }
+    let artifact: String? = null;
+    if artifactDigest.length > 0 {
+        artifact = artifactDigest;
+    }
+    let lic: String? = null;
+    if license.length > 0 {
+        lic = license;
+    }
+    return Result.Ok<LockedPackage, String>(new LockedPackage(name as String, alias, ver as String, source as String, checksum as String, artifact, lic, link, depsRes.unwrap(), tier, requires, effective, dynamicReqs));
+}
+
+fn sortLockedPackages(pkgs: Array<LockedPackage>): Void {
+    let i = 0;
+    while i < pkgs.length {
+        let j = i + 1;
+        while j < pkgs.length {
+            if cmpStrings(pkgs[j].name, pkgs[i].name) < 0 {
+                let tmp = pkgs[i];
+                pkgs[i] = pkgs[j];
+                pkgs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn isSysrootDigest(digest: String): Bool {
+    if !digest.startsWith("sha256:") {
+        return false;
+    }
+    let hex = digest.slice(7, digest.length);
+    if hex.length != 64 {
+        return false;
+    }
+    let i = 0;
+    while i < hex.length {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn parseRustGraph(val: CfgValue): Result<RustGraph, String> {
+    if !isMapValue(val) {
+        return Result.Err<RustGraph, String>("field `rust` must be an object");
+    }
+    let version = cfgIntField(val, "version");
+    if version == -1 {
+        return Result.Err<RustGraph, String>("rust graph field `version` must be a non-negative integer");
+    }
+    if version < 0 {
+        version = RUST_GRAPH_VERSION;
+    }
+    let bridgeAbi = cfgIntField(val, "bridgeAbi");
+    if bridgeAbi < 0 {
+        bridgeAbi = BRIDGE_ABI_VERSION;
+    }
+    let packages: Array<RustPackage> = [];
+    let pkgsVal = cvGet(val, "packages");
+    if pkgsVal != null {
+        if !cfgIsSeq(pkgsVal as CfgValue) {
+            return Result.Err<RustGraph, String>("rust graph field `packages` must be an array");
+        }
+        let itemCount = cfgSeqLen(pkgsVal as CfgValue);
+        let i = 0;
+        while i < itemCount {
+            let item = cfgSeqAt(pkgsVal as CfgValue, i);
+            if !isMapValue(item) {
+                return Result.Err<RustGraph, String>("rust graph package must be an object");
+            }
+            let name = cfgStrField(item, "name");
+            let ver = cfgStrField(item, "version");
+            let source = cfgStrField(item, "source");
+            if name == null || ver == null || source == null {
+                return Result.Err<RustGraph, String>(rustFieldErr(item));
+            }
+            let featRes = cfgStrList(item, "features", false);
+            if featRes.isErr() {
+                return Result.Err<RustGraph, String>("rust graph package field `features` must be strings");
+            }
+            let checksumVal = cfgOptionalStrField(item, "checksum");
+            let checksum: String? = null;
+            if checksumVal.length > 0 && checksumVal != "field-must-be-string" {
+                checksum = checksumVal;
+            }
+            packages.push(new RustPackage(name as String, ver as String, source as String, checksum, featRes.unwrap()));
+            i = i + 1;
+        }
+    }
+    let cargoDigest = cfgStrField(val, "cargoLockDigest");
+    if cargoDigest == null {
+        return Result.Err<RustGraph, String>(rustMissingField(val, "cargoLockDigest"));
+    }
+    let rustcVersion = cfgStrField(val, "rustcVersion");
+    if rustcVersion == null {
+        return Result.Err<RustGraph, String>(rustMissingField(val, "rustcVersion"));
+    }
+    let llvmVersion = cfgStrField(val, "llvmVersion");
+    if llvmVersion == null {
+        return Result.Err<RustGraph, String>(rustMissingField(val, "llvmVersion"));
+    }
+    let artifact = cfgOptionalStrField(val, "artifactDigest");
+    let artifactDigest: String? = null;
+    if artifact.length > 0 && artifact != "field-must-be-string" {
+        artifactDigest = artifact;
+    }
+    let surfaceNames: Array<String> = [];
+    let surfaceDigests: Array<String> = [];
+    let surfVal = cvGet(val, "surfaceDigests");
+    if surfVal != null {
+        let fields = cvObjectFields(surfVal as CfgValue);
+        if fields.length == 0 && !isMapValue(surfVal as CfgValue) {
+            return Result.Err<RustGraph, String>("rust graph field `surfaceDigests` must be an object");
+        }
+        let j = 0;
+        while j < fields.length {
+            let d = cfgTextValue(fields[j].value);
+            if d == null {
+                return Result.Err<RustGraph, String>("surface digest must be a string");
+            }
+            surfaceNames.push(fields[j].key);
+            surfaceDigests.push(d as String);
+            j = j + 1;
+        }
+    }
+    sortSurfacePairs(surfaceNames, surfaceDigests);
+    return Result.Ok<RustGraph, String>(new RustGraph(version, packages, cargoDigest as String, rustcVersion as String, llvmVersion as String, bridgeAbi, artifactDigest, surfaceNames, surfaceDigests));
+}
+
+fn rustFieldErr(item: CfgValue): String {
+    let keys = ["name", "version", "source"];
+    let i = 0;
+    while i < keys.length {
+        if cvGet(item, keys[i]) == null {
+            return "rust graph package missing field `" + keys[i] + "`";
+        }
+        i = i + 1;
+    }
+    return "rust graph package field must be a string";
+}
+
+fn rustMissingField(val: CfgValue, key: String): String {
+    if cvGet(val, key) == null {
+        return "rust graph missing field `" + key + "`";
+    }
+    return "rust graph field `" + key + "` must be a string";
+}
+
+fn sortSurfacePairs(names: Array<String>, digests: Array<String>): Void {
+    let i = 0;
+    while i < names.length {
+        let j = i + 1;
+        while j < names.length {
+            if cmpStrings(names[j], names[i]) < 0 {
+                let tn = names[i];
+                names[i] = names[j];
+                names[j] = tn;
+                let td = digests[i];
+                digests[i] = digests[j];
+                digests[j] = td;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn renderDepLock(lock: ProjectDepLock): String {
+    let parts: Array<String> = [];
+    parts.push("// Project.deplock - GENERATED AUTOMATICALLY BY RNX LOCK - DO NOT EDIT\nexport default \{\n    version: ");
+    parts.push(LOCK_VERSION.toString());
+    parts.push(",\n    grants: [");
+    let gi = 0;
+    while gi < lock.grants.length {
+        if gi > 0 {
+            parts.push(", ");
+        }
+        parts.push(rnxString(lock.grants[gi]));
+        gi = gi + 1;
+    }
+    parts.push("],\n    grantsHash: ");
+    let hash = lock.grantsHash;
+    if hash == null {
+        let canonRes = canonicalizeStrs(lock.grants);
+        if canonRes.isOk() {
+            hash = grantsHashOf(canonRes.unwrap());
+        } else {
+            hash = grantsHashOf(lock.grants);
+        }
+    }
+    parts.push(rnxString(hash as String));
+    parts.push(",\n    packages: [");
+    if lock.packages.length == 0 {
+        parts.push("],\n");
+        if lock.rust != null {
+            parts.push(renderRustGraph(lock.rust as RustGraph));
+        }
+        parts.push(renderSysroots(lock));
+        return parts.join("");
+    }
+    parts.push("\n");
+    let i = 0;
+    while i < lock.packages.length {
+        let p = lock.packages[i];
+        parts.push("        \{\n");
+        parts.push("            name: " + rnxString(p.name) + ",\n");
+        if p.alias != null {
+            parts.push("            alias: " + rnxString(p.alias as String) + ",\n");
+        }
+        parts.push("            version: " + rnxString(p.version) + ",\n");
+        parts.push("            source: " + rnxString(p.source) + ",\n");
+        parts.push("            checksum: " + rnxString(p.checksum) + ",\n");
+        if p.artifactDigest != null {
+            parts.push("            artifactDigest: " + rnxString(p.artifactDigest as String) + ",\n");
+        }
+        if p.license != null {
+            parts.push("            license: " + rnxString(p.license as String) + ",\n");
+        }
+        if p.link != null {
+            parts.push("            link: " + rnxString(p.link as String) + ",\n");
+        }
+        parts.push("            dependencies: [");
+        let dj = 0;
+        while dj < p.dependencies.length {
+            if dj > 0 {
+                parts.push(", ");
+            }
+            parts.push(rnxString(p.dependencies[dj]));
+            dj = dj + 1;
+        }
+        parts.push("],\n");
+        parts.push("            tier: " + rnxString(p.tier) + ",\n");
+        appendStrList(parts, "requires", p.requires, true);
+        appendStrList(parts, "effectiveRequires", p.effectiveRequires, p.dynamicRequires.length > 0);
+        if p.dynamicRequires.length > 0 {
+            appendStrList(parts, "dynamicRequires", p.dynamicRequires, false);
+        }
+        parts.push("        }");
+        if i + 1 < lock.packages.length {
+            parts.push(",");
+        }
+        parts.push("\n");
+        i = i + 1;
+    }
+    parts.push("    ],\n");
+    if lock.rust != null {
+        parts.push(renderRustGraph(lock.rust as RustGraph));
+    }
+    parts.push(renderSysroots(lock));
+    return parts.join("");
+}
+
+fn appendStrList(parts: Array<String>, key: String, items: Array<String>, trailingComma: Bool): Void {
+    parts.push("            " + key + ": [");
+    let j = 0;
+    while j < items.length {
+        if j > 0 {
+            parts.push(", ");
+        }
+        parts.push(rnxString(items[j]));
+        j = j + 1;
+    }
+    parts.push("]");
+    if trailingComma {
+        parts.push(",");
+    }
+    parts.push("\n");
+}
+
+fn renderRustGraph(graph: RustGraph): String {
+    let parts: Array<String> = [];
+    parts.push("    rust: \{\n");
+    parts.push("        version: " + graph.version.toString() + ",\n");
+    parts.push("        packages: [");
+    if graph.packages.length == 0 {
+        parts.push("],\n");
+    } else {
+        parts.push("\n");
+        let i = 0;
+        while i < graph.packages.length {
+            let pkg = graph.packages[i];
+            parts.push("            \{\n");
+            parts.push("                name: " + rnxString(pkg.name) + ",\n");
+            parts.push("                version: " + rnxString(pkg.version) + ",\n");
+            parts.push("                source: " + rnxString(pkg.source) + ",\n");
+            if pkg.checksum != null {
+                parts.push("                checksum: " + rnxString(pkg.checksum as String) + ",\n");
+            }
+            parts.push("                features: [");
+            let fj = 0;
+            while fj < pkg.features.length {
+                if fj > 0 {
+                    parts.push(", ");
+                }
+                parts.push(rnxString(pkg.features[fj]));
+                fj = fj + 1;
+            }
+            parts.push("]\n");
+            parts.push("            }");
+            if i + 1 < graph.packages.length {
+                parts.push(",");
+            }
+            parts.push("\n");
+            i = i + 1;
+        }
+        parts.push("        ],\n");
+    }
+    parts.push("        cargoLockDigest: " + rnxString(graph.cargoLockDigest) + ",\n");
+    parts.push("        rustcVersion: " + rnxString(graph.rustcVersion) + ",\n");
+    parts.push("        llvmVersion: " + rnxString(graph.llvmVersion) + ",\n");
+    parts.push("        bridgeAbi: " + graph.bridgeAbi.toString() + ",\n");
+    if graph.artifactDigest != null {
+        parts.push("        artifactDigest: " + rnxString(graph.artifactDigest as String) + ",\n");
+    }
+    if graph.surfaceNames.length > 0 {
+        parts.push("        surfaceDigests: \{\n");
+        let order = sortedIndexOrder(graph.surfaceNames);
+        let si = 0;
+        while si < order.length {
+            let idx = order[si];
+            parts.push("            " + rnxString(graph.surfaceNames[idx]) + ": " + rnxString(graph.surfaceDigests[idx]) + ",\n");
+            si = si + 1;
+        }
+        parts.push("        },\n");
+    }
+    parts.push("    },\n");
+    return parts.join("");
+}
+
+fn sortedIndexOrder(names: Array<String>): Array<Int> {
+    let idx: Array<Int> = [];
+    let i = 0;
+    while i < names.length {
+        idx.push(i);
+        i = i + 1;
+    }
+    let a = 0;
+    while a < idx.length {
+        let b = a + 1;
+        while b < idx.length {
+            if cmpStrings(names[idx[b]], names[idx[a]]) < 0 {
+                let tmp = idx[a];
+                idx[a] = idx[b];
+                idx[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return idx;
+}
+
+fn renderSysroots(lock: ProjectDepLock): String {
+    let parts: Array<String> = [];
+    parts.push("    sysroots: \{");
+    if lock.sysrootTriples.length == 0 {
+        parts.push("}\n}\n");
+        return parts.join("");
+    }
+    parts.push("\n");
+    let order = sortedIndexOrder(lock.sysrootTriples);
+    let i = 0;
+    while i < order.length {
+        let idx = order[i];
+        parts.push("        " + rnxString(lock.sysrootTriples[idx]) + ": " + rnxString(lock.sysrootDigests[idx]));
+        if i + 1 < order.length {
+            parts.push(",");
+        }
+        parts.push("\n");
+        i = i + 1;
+    }
+    parts.push("    }\n}\n");
+    return parts.join("");
+}
+
+fn upsertStdPackage(lock: ProjectDepLock, name: String, version: String, checksum: String): ProjectDepLock {
+    let found = -1;
+    let i = 0;
+    while i < lock.packages.length {
+        if lock.packages[i].name == name {
+            found = i;
+        }
+        i = i + 1;
+    }
+    if found >= 0 {
+        let old = lock.packages[found];
+        let newChecksum = old.checksum;
+        if checksum.length > 0 {
+            newChecksum = checksum;
+        }
+        lock.packages[found] = new LockedPackage(old.name, old.alias, version, "registry:" + name + "@" + version, newChecksum, old.artifactDigest, old.license, old.link, old.dependencies, old.tier, old.requires, old.effectiveRequires, old.dynamicRequires);
+    } else {
+        lock.packages.push(new LockedPackage(name, null, version, "registry:" + name + "@" + version, checksum, null, null, "static", [], "pure", [], [], []));
+    }
+    sortLockedPackages(lock.packages);
+    return lock;
+}
+
+export class StdPinRecord {
+    let name: String;
+    let version: String;
+    let checksum: String;
+
+    init(name: String, version: String, checksum: String) {
+        this.name = name;
+        this.version = version;
+        this.checksum = checksum;
+    }
+}
+
+fn emptyLockFor(root: String): ProjectDepLock {
+    let lock = new ProjectDepLock(LOCK_VERSION, [], null, [], [], [], null);
+    let cfgRes = loadProjectConfig(root);
+    if cfgRes.isOk() {
+        let cfgOpt = cfgRes.unwrap();
+        if cfgOpt != null {
+            let stamped = stampGrants(lock, cfgOpt as ProjectConfig);
+            if stamped.isOk() {
+                return stamped.unwrap();
+            }
+        }
+    }
+    return lock;
+}
+
+fn recordStdPins(root: String, pins: Array<StdPinRecord>): Result<Bool, String> {
+    let existed = fs.exists(lockPathFor(root));
+    let loaded = loadDepLock(root);
+    if loaded.isErr() {
+        return Result.Err<Bool, String>(errOfLockOptErr(loaded));
+    }
+    let lockOpt = loaded.unwrap();
+    let lock = emptyLockFor(root);
+    if lockOpt != null {
+        lock = lockOpt as ProjectDepLock;
+    }
+    if existed {
+        lock.version = LOCK_VERSION;
+    }
+    let i = 0;
+    while i < pins.length {
+        let pin = pins[i];
+        if pin.name.startsWith("@std/") && pin.version.length > 0 {
+            upsertStdPackage(lock, pin.name, pin.version, pin.checksum);
+        }
+        i = i + 1;
+    }
+    return writeDepLock(root, lock);
+}
+
+fn recordMissingStdPins(root: String, pins: Array<StdPinRecord>): Result<Bool, String> {
+    let loaded = loadDepLock(root);
+    if loaded.isErr() {
+        return Result.Err<Bool, String>(errOfLockOptErr(loaded));
+    }
+    let lockOpt = loaded.unwrap();
+    if lockOpt == null {
+        return Result.Ok<Bool, String>(true);
+    }
+    let lock = lockOpt as ProjectDepLock;
+    let changed = false;
+    let i = 0;
+    while i < pins.length {
+        let pin = pins[i];
+        if pin.name.startsWith("@std/") && pin.version.length > 0 && !lockHasPackage(lock, pin.name) {
+            upsertStdPackage(lock, pin.name, pin.version, pin.checksum);
+            changed = true;
+        }
+        i = i + 1;
+    }
+    if changed {
+        return writeDepLock(root, lock);
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn lockHasPackage(lock: ProjectDepLock, name: String): Bool {
+    let i = 0;
+    while i < lock.packages.length {
+        if lock.packages[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cachedIntegrity(dir: String): String? {
+    let r = fs.readText(joinPath(dir, ".rnx-integrity"));
+    if r.isErr() {
+        return null;
+    }
+    let lines = splitLines(r.unwrap());
+    if lines.length < 3 {
+        return null;
+    }
+    return trimText(lines[2]);
+}
+
+fn normalizeHex64Lock(cacheText: String): String? {
+    let hex = lowerAscii(trimText(cacheText));
+    if hex.length != 64 {
+        return null;
+    }
+    let i = 0;
+    while i < hex.length {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return null;
+        }
+        i = i + 1;
+    }
+    return hex;
+}
+
+fn findCachedPackageDir(globalRoot: String, full: String, version: String): String? {
+    let pkgsRoot = joinPath(joinPath(globalRoot, "store"), "pkgs");
+    let names = listDirSorted(pkgsRoot);
+    let i = 0;
+    while i < names.length {
+        let name = names[i];
+        i = i + 1;
+        let hex = normalizeHex64Lock(name);
+        if hex == null {
+            continue;
+        }
+        let dir = joinPath(pkgsRoot, hex as String);
+        if storeIntegrityMatches(dir, full, version, hex as String) {
+            return dir;
+        }
+    }
+    return null;
+}
+
+fn storeIntegrityMatches(dir: String, full: String, version: String, integrity: String): Bool {
+    if !fs.isFile(joinPath(dir, "Project.config")) {
+        return false;
+    }
+    let r = fs.readText(joinPath(dir, ".rnx-integrity"));
+    if r.isErr() {
+        return false;
+    }
+    let lines = splitLines(r.unwrap());
+    if lines.length < 3 {
+        return false;
+    }
+    if lines[0] != full || lines[1] != version {
+        return false;
+    }
+    if lowerAscii(trimText(lines[2])) != lowerAscii(integrity) {
+        return false;
+    }
+    return lowerAscii(baseName(dir)) == lowerAscii(integrity);
+}
+
+fn sanitizeFullPort(full: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < full.length {
+        let c = full.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 64;
+        if ok {
+            parts.push(full.slice(i, i + 1));
+        } else if c == 47 {
+            parts.push("/");
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out.length == 0 {
+        return "pkg";
+    }
+    return out;
+}
+
+fn sanitizeSegmentPort(s: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < s.length {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46;
+        if ok {
+            parts.push(s.slice(i, i + 1));
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out.length == 0 {
+        return "registry";
+    }
+    return out;
+}
+
+fn hostOfPort(base: String): String {
+    let rest = base;
+    let schemeAt = base.indexOf("://");
+    if schemeAt >= 0 {
+        rest = base.slice(schemeAt + 3, base.length);
+    }
+    let host = rest;
+    let slash = rest.indexOf("/");
+    if slash >= 0 {
+        host = rest.slice(0, slash);
+    }
+    let at = lastIndexOfStr(host, "@");
+    if at >= 0 {
+        host = host.slice(at + 1, host.length);
+    }
+    return sanitizeSegmentPort(host);
+}
+
+fn projectPackageDir(scopeRoot: String, registry: String, full: String, version: String): String {
+    let anchor = cacheAnchorFor(scopeRoot);
+    let root = joinPath(joinPath(anchor, ".rnx-cache"), "registry");
+    let dir = joinPath(root, hostOfPort(registry));
+    dir = joinPath(dir, sanitizeFullPort(full));
+    dir = joinPath(dir, sanitizeSegmentPort(version));
+    return dir;
+}
+
+fn cacheAnchorFor(scopeRoot: String): String {
+    let ws = findWorkspaceRoot(scopeRoot);
+    if ws == null {
+        return scopeRoot;
+    }
+    return ws as String;
+}
+
+fn stdPinChecksum(scopeRoot: String, registry: String, name: String, version: String): String? {
+    let projDir = projectPackageDir(scopeRoot, registry, name, version);
+    let first = cachedIntegrity(projDir);
+    if first != null {
+        return first;
+    }
+    return findCachedPackageDir(globalCacheDir(), name, version);
+}
+
+fn mergeStdPins(root: String, lock: ProjectDepLock): ProjectDepLock {
+    let candNames: Array<String> = [];
+    let candPkgs: Array<LockedPackage> = [];
+    let pin = readProjectPin(root);
+    if pin != null {
+        let p = pin as StdPin;
+        let i = 0;
+        while i < p.packageNames.length {
+            let name = p.packageNames[i];
+            let version = p.packageVersions[i];
+            if name.startsWith("@std/") && version.length > 0 {
+                let checksum = stdPinChecksum(root, p.registry, name, version);
+                let cs = "";
+                if checksum != null {
+                    cs = checksum as String;
+                }
+                upsertCandidate(candNames, candPkgs, new LockedPackage(name, null, version, "registry:" + name + "@" + version, cs, null, null, "static", [], "pure", [], [], []));
+            }
+            i = i + 1;
+        }
+    }
+    let loaded = loadDepLock(root);
+    if loaded.isOk() {
+        let oldOpt = loaded.unwrap();
+        if oldOpt != null {
+            let old = oldOpt as ProjectDepLock;
+            let j = 0;
+            while j < old.packages.length {
+                let pkg = old.packages[j];
+                if pkg.name.startsWith("@std/") {
+                    upsertCandidate(candNames, candPkgs, pkg);
+                }
+                j = j + 1;
+            }
+        }
+    }
+    let k = 0;
+    while k < candPkgs.length {
+        let cand = candPkgs[k];
+        if !lockHasPackage(lock, cand.name) {
+            lock.packages.push(cand);
+        }
+        k = k + 1;
+    }
+    sortLockedPackages(lock.packages);
+    return lock;
+}
+
+fn upsertCandidate(names: Array<String>, pkgs: Array<LockedPackage>, pkg: LockedPackage): Void {
+    let i = 0;
+    while i < names.length {
+        if names[i] == pkg.name {
+            pkgs[i] = pkg;
+            return;
+        }
+        i = i + 1;
+    }
+    names.push(pkg.name);
+    pkgs.push(pkg);
+}
+
+export class UpdateSelection {
+    let name: String;
+    let selector: String?;
+
+    init(name: String, selector: String?) {
+        this.name = name;
+        this.selector = selector;
+    }
+}
+
+fn parseUpdateSelector(arg: String): Result<UpdateSelection, String> {
+    let trimmed = trimText(arg);
+    if trimmed.length == 0 {
+        return Result.Err<UpdateSelection, String>("bad update target `" + arg + "`: expected `name` or `name@range`");
+    }
+    let at = lastIndexOfStr(trimmed, "@");
+    if at <= 0 {
+        if trimmed == "@" {
+            return Result.Err<UpdateSelection, String>("bad update target `" + arg + "`: expected `name` or `name@range`");
+        }
+        return Result.Ok<UpdateSelection, String>(new UpdateSelection(trimmed, null));
+    }
+    let name = trimText(trimmed.slice(0, at));
+    let selector = trimText(trimmed.slice(at + 1, trimmed.length));
+    if name.length == 0 || selector.length == 0 {
+        return Result.Err<UpdateSelection, String>("bad update target `" + arg + "`: expected `name` or `name@range`");
+    }
+    return Result.Ok<UpdateSelection, String>(new UpdateSelection(name, selector));
+}
+
+fn majorOf(version: String): Int {
+    let first = version.split(".")[0];
+    return parseU64(trimText(first));
+}
+
+export class UpdateChange {
+    let name: String;
+    let oldVersion: String;
+    let newVersion: String;
+
+    init(name: String, oldVersion: String, newVersion: String) {
+        this.name = name;
+        this.oldVersion = oldVersion;
+        this.newVersion = newVersion;
+    }
+}
+
+fn lockedRegistry(lock: ProjectDepLock, name: String): LockedPackage? {
+    let i = 0;
+    while i < lock.packages.length {
+        let p = lock.packages[i];
+        if p.name == name && p.source.startsWith("registry:") {
+            return p;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn summarizeUpdate(oldLock: ProjectDepLock, newLock: ProjectDepLock): Array<UpdateChange> {
+    let updated: Array<UpdateChange> = [];
+    let i = 0;
+    while i < newLock.packages.length {
+        let p = newLock.packages[i];
+        i = i + 1;
+        if !p.source.startsWith("registry:") {
+            continue;
+        }
+        let oldPkg = lockedRegistry(oldLock, p.name);
+        if oldPkg == null {
+            updated.push(new UpdateChange(p.name, "none", p.version));
+        } else {
+            let o = oldPkg as LockedPackage;
+            if o.version != p.version || o.checksum != p.checksum || o.artifactDigest != p.artifactDigest {
+                updated.push(new UpdateChange(p.name, o.version, p.version));
+            }
+        }
+    }
+    sortUpdateChanges(updated);
+    return updated;
+}
+
+fn sortUpdateChanges(changes: Array<UpdateChange>): Void {
+    let i = 0;
+    while i < changes.length {
+        let j = i + 1;
+        while j < changes.length {
+            if cmpStrings(changes[j].name, changes[i].name) < 0 {
+                let tmp = changes[i];
+                changes[i] = changes[j];
+                changes[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+export class PkgNode {
+    let name: String;
+    let alias: String?;
+    let version: String;
+    let source: String;
+    let checksum: String;
+    let license: String;
+    let link: String;
+    let depNames: Array<String>;
+    let depVersions: Array<String>;
+    let dir: String;
+
+    init(name: String, alias: String?, version: String, source: String, checksum: String, license: String, link: String, depNames: Array<String>, depVersions: Array<String>, dir: String) {
+        this.name = name;
+        this.alias = alias;
+        this.version = version;
+        this.source = source;
+        this.checksum = checksum;
+        this.license = license;
+        this.link = link;
+        this.depNames = depNames;
+        this.depVersions = depVersions;
+        this.dir = dir;
+    }
+}
+
+fn relPartsOf(path: String): Array<String>? {
+    let out: Array<String> = [];
+    let parts = path.split("/");
+    let i = 0;
+    while i < parts.length {
+        let seg = parts[i];
+        if seg.length == 0 || seg == "." {
+            i = i + 1;
+            continue;
+        }
+        if seg == ".." {
+            return null;
+        }
+        out.push(seg);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn relPathBetween(fromDir: String, toPath: String): String? {
+    let fromParts = relPartsOf(fromDir);
+    let to = relPartsOf(toPath);
+    if fromParts == null || to == null {
+        return null;
+    }
+    let f = fromParts as Array<String>;
+    let t = to as Array<String>;
+    let common = 0;
+    while common < f.length && common < t.length && f[common] == t[common] {
+        common = common + 1;
+    }
+    if common == 0 {
+        return null;
+    }
+    let parts: Array<String> = [];
+    let i = common;
+    while i < f.length {
+        parts.push("..");
+        i = i + 1;
+    }
+    let j = common;
+    while j < t.length {
+        parts.push(t[j]);
+        j = j + 1;
+    }
+    return parts.join("/");
+}
+
+fn sourceOf(root: String, pkgRoot: String, isRoot: Bool): String {
+    if isRoot {
+        return "root";
+    }
+    let rel = relPathBetween(root, pkgRoot);
+    if rel != null {
+        return "path:" + (rel as String);
+    }
+    return "path:" + pkgRoot;
+}
+
+fn linkEffective(link: String): String {
+    if link == "dynamic" {
+        return "dynamic";
+    }
+    return "static";
+}
+
+class NodeAccumulator {
+    let nodes: Array<PkgNode>;
+
+    init(nodes: Array<PkgNode>) {
+        this.nodes = nodes;
+    }
+
+    fn find(name: String): PkgNode? {
+        let i = 0;
+        while i < this.nodes.length {
+            if this.nodes[i].name == name {
+                return this.nodes[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn errOfBoolStrResult(r: Result<Bool, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn errOfChecksumResult(r: Result<String, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn collectPathInto(acc: NodeAccumulator, anchor: String, pkgRoot: String, cfg: ProjectConfig, isRoot: Bool, sourceHint: String, incomingLink: String): Result<Bool, String> {
+    let existing = acc.find(cfg.name);
+    if existing != null {
+        if (existing as PkgNode).version != cfg.version {
+            return Result.Err<Bool, String>("version conflict for package `" + cfg.name + "`: " + (existing as PkgNode).version + " and " + cfg.version);
+        }
+        return Result.Ok<Bool, String>(true);
+    }
+    let depNames: Array<String> = [];
+    let depVersions: Array<String> = [];
+    let pendingRoots: Array<String> = [];
+    let pendingCfgs: Array<ProjectConfig> = [];
+    let pendingHints: Array<String> = [];
+    let pendingLinks: Array<String> = [];
+    let di = 0;
+    while di < cfg.dependencies.length {
+        let dep = cfg.dependencies[di];
+        di = di + 1;
+        let spec = dep.spec;
+        if spec.kind == "rust" {
+            continue;
+        }
+        if spec.kind == "path" {
+            if spec.link == "dynamic" {
+                return Result.Err<Bool, String>("dependency `" + dep.name + "`: `link: \"dynamic\"` needs a native dependency (only native entries provide shared objects)");
+            }
+            let depRootRaw = joinPath(pkgRoot, spec.path);
+            let canonRes = fs.canonicalize(depRootRaw);
+            if canonRes.isErr() {
+                return Result.Err<Bool, String>("cannot resolve package `" + dep.name + "`");
+            }
+            let depRoot = canonRes.unwrap();
+            let depCfgRes = loadProjectConfig(depRoot);
+            if depCfgRes.isErr() {
+                return Result.Err<Bool, String>("package `" + dep.name + "` has an unreadable Project.config");
+            }
+            let depCfgOpt = depCfgRes.unwrap();
+            if depCfgOpt == null {
+                return Result.Err<Bool, String>("package `" + dep.name + "` has no Project.config");
+            }
+            let depCfg = depCfgOpt as ProjectConfig;
+            depNames.push(depCfg.name);
+            depVersions.push(depCfg.version);
+            pendingRoots.push(depRoot);
+            pendingCfgs.push(depCfg);
+            pendingHints.push("");
+            pendingLinks.push(linkEffective(spec.link));
+            continue;
+        }
+        return Result.Err<Bool, String>("dependency `" + dep.name + "` (" + spec.kind + ") cannot be resolved by the selfhost deplock port yet: registry/git resolution is deferred to the fetch port (Phase 6c)");
+    }
+    let source = sourceHint;
+    if source.length == 0 {
+        source = sourceOf(anchor, pkgRoot, isRoot);
+    }
+    let checksumRes = Checksum.computePackageChecksum(pkgRoot);
+    if checksumRes.isErr() {
+        return Result.Err<Bool, String>(errOfChecksumResult(checksumRes));
+    }
+    let checksum = checksumRes.unwrap();
+    let license = License.resolvePackageLicense(pkgRoot, cfg.license);
+    acc.nodes.push(new PkgNode(cfg.name, null, cfg.version, source, checksum, license, incomingLink, depNames, depVersions, pkgRoot));
+    let pi = 0;
+    while pi < pendingRoots.length {
+        let child = collectPathInto(acc, anchor, pendingRoots[pi], pendingCfgs[pi], false, pendingHints[pi], pendingLinks[pi]);
+        if child.isErr() {
+            return Result.Err<Bool, String>(errOfBoolStrResult(child));
+        }
+        pi = pi + 1;
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn sortPkgNodes(nodes: Array<PkgNode>): Void {
+    let i = 0;
+    while i < nodes.length {
+        let j = i + 1;
+        while j < nodes.length {
+            if cmpStrings(nodes[j].name, nodes[i].name) < 0 {
+                let tmp = nodes[i];
+                nodes[i] = nodes[j];
+                nodes[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn errOfNodesResult(r: Result<Array<PkgNode>, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn collectPathGraph(root: String, config: ProjectConfig): Result<Array<PkgNode>, String> {
+    let acc = new NodeAccumulator([]);
+    let rootRes = collectPathInto(acc, root, root, config, true, "root", "static");
+    if rootRes.isErr() {
+        return Result.Err<Array<PkgNode>, String>(errOfBoolStrResult(rootRes));
+    }
+    sortPkgNodes(acc.nodes);
+    return Result.Ok<Array<PkgNode>, String>(acc.nodes);
+}
+
+fn configForNode(configs: Array<ProjectConfig>, node: PkgNode): ProjectConfig? {
+    let i = 0;
+    while i < configs.length {
+        if configs[i].name == node.name {
+            return configs[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn depStringsOf(node: PkgNode): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < node.depNames.length {
+        let v = node.depVersions[i];
+        if v.length == 0 {
+            out.push(node.depNames[i]);
+        } else {
+            out.push(node.depNames[i] + " " + v);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn capStringsOf(caps: Array<Capability>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < caps.length {
+        let s = canonicalString(caps[i]);
+        if !containsString(out, s) {
+            out.push(s);
+        }
+        i = i + 1;
+    }
+    sortStrings(out);
+    return out;
+}
+
+fn nodesToLockPath(nodes: Array<PkgNode>, configs: Array<ProjectConfig>): Result<ProjectDepLock, String> {
+    let ownNames: Array<String> = [];
+    let ownSets: Array<Array<Capability>> = [];
+    let edgeNames: Array<String> = [];
+    let edgeLists: Array<Array<String>> = [];
+    let i = 0;
+    while i < nodes.length {
+        let node = nodes[i];
+        let cfg = configForNode(configs, node);
+        let caps: Array<Capability> = [];
+        if cfg != null {
+            let c = cfg as ProjectConfig;
+            if c.permissions != null {
+                let perms = c.permissions as Array<PermissionDecl>;
+                let j = 0;
+                while j < perms.length {
+                    let parsed = capabilityFromStr(perms[j].perm);
+                    if parsed.isErr() {
+                        return Result.Err<ProjectDepLock, String>(errOfCapability(parsed));
+                    }
+                    caps.push(parsed.unwrap());
+                    j = j + 1;
+                }
+            }
+        }
+        ownNames.push(node.name);
+        ownSets.push(caps);
+        edgeNames.push(node.name);
+        edgeLists.push(node.depNames);
+        i = i + 1;
+    }
+    let own = new CapSets(ownNames, ownSets);
+    let deps = new DepGraph(edgeNames, edgeLists);
+    let rolled = rollupEffectiveCapabilities(own, deps);
+    if rolled.isErr() {
+        return Result.Err<ProjectDepLock, String>("capability rollup failed");
+    }
+    let effectiveSets = rolled.unwrap();
+    let packages: Array<LockedPackage> = [];
+    let k = 0;
+    while k < nodes.length {
+        let node = nodes[k];
+        let effCaps = effectiveSets.get(node.name);
+        let effList: Array<Capability> = [];
+        if effCaps != null {
+            effList = effCaps as Array<Capability>;
+        }
+        let ownCaps = ownSets[k];
+        packages.push(new LockedPackage(
+            node.name,
+            node.alias,
+            node.version,
+            node.source,
+            node.checksum,
+            null,
+            node.license,
+            node.link,
+            depStringsOf(node),
+            capabilityTierName(tierOfCaps(effList)),
+            capStringsOf(ownCaps),
+            capStringsOf(effList),
+            []));
+            k = k + 1;
+    }
+    sortLockedPackages(packages);
+    return Result.Ok<ProjectDepLock, String>(new ProjectDepLock(LOCK_VERSION, [], null, packages, [], [], null));
+}
+
+fn resolvePathLock(root: String, config: ProjectConfig): Result<ProjectDepLock, String> {
+    let graphRes = collectPathGraph(root, config);
+    if graphRes.isErr() {
+        return Result.Err<ProjectDepLock, String>(errOfNodesResult(graphRes));
+    }
+    let nodes = graphRes.unwrap();
+    let configs: Array<ProjectConfig> = [config];
+    let ci = 0;
+    while ci < nodes.length {
+        let loaded = loadProjectConfig(nodes[ci].dir);
+        if loaded.isOk() {
+            let opt = loaded.unwrap();
+            if opt != null {
+                configs.push(opt as ProjectConfig);
+            }
+        }
+        ci = ci + 1;
+    }
+    let lockRes = nodesToLockPath(nodes, configs);
+    if lockRes.isErr() {
+        return lockRes;
+    }
+    let lockWithPins = mergeStdPins(root, lockRes.unwrap());
+    return stampGrants(lockWithPins, config);
+}
+
+fn registryPinsOf(lock: ProjectDepLock): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < lock.packages.length {
+        let p = lock.packages[i];
+        if p.source.startsWith("registry:") {
+            out.push(p.name + "@" + p.version);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn unusedEnvFlag(): Bool {
+    return Env.has("RNX_CACHE_HOME");
+}
+
+fn absolutizeForLock(p: String): String {
+    return absolutize(p);
+}
+
+fn unusedRangeCheck(selector: String): Bool {
+    return isValidRange(selector);
+}
+
+fn unusedStrip(p: String, prefix: String): String {
+    return stripPrefixPath(p, prefix);
+}

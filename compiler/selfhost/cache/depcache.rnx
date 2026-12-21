@@ -1,0 +1,713 @@
+//! Dependency product encoding, ported from the Rust `depcache`
+//! module. The binary framing is byte-identical: `RNXDEP01` magic,
+//! u32 LE version 2, length-prefixed strings and blobs, files and
+//! edges sorted before writing, edges carrying an optional dep-root
+//! flag byte and a (pkg, kind) meta pair that collapses to two empty
+//! strings when absent. Corrupt input decodes to null, never a
+//! partial product.
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { AtomicInt } from "@std/sync";
+import { Env } from "@std/env";
+import { Sha256 } from "../checksum/lib";
+import { projectDepsDir } from "./cache";
+import {
+    cmpStrings,
+    sortStrings,
+    joinPath,
+    stripPrefixPath,
+    stringBytes,
+    bytesText,
+    appendU64Le,
+    appendU32Le,
+    hexEncode,
+    fingerprintHex,
+    readBytesOrEmpty
+} from "./util";
+
+export const PRODUCT_FILE: String = "product.bin";
+export const DEP_FORMAT_VERSION: Int = 2;
+export const KIND_PATH: String = "path";
+export const KIND_GIT: String = "git";
+export const KIND_SEMVER: String = "semver";
+export const KIND_STD: String = "std";
+export const KIND_WORKSPACE: String = "workspace";
+
+const MAX_ENTRIES: Int = 1048576;
+const MAX_BLOB: Int = 268435456;
+const HITS_ID: Int = 720000011;
+const MEMO_HITS_ID: Int = 720000012;
+const POPULATED_ID: Int = 720000013;
+const BUILD_GEN_ID: Int = 720000014;
+const GLOBAL_GEN_ID: Int = 720000015;
+
+export class DepProfile {
+    let release: Bool;
+    let optLevel: Int;
+    let target: String;
+    let host: String;
+    let debug: Bool;
+    let runtimeHash: String;
+    let llvmVersion: String;
+
+    init(release: Bool, optLevel: Int, target: String, host: String, debug: Bool, runtimeHash: String, llvmVersion: String) {
+        this.release = release;
+        this.optLevel = optLevel;
+        this.target = target;
+        this.host = host;
+        this.debug = debug;
+        this.runtimeHash = runtimeHash;
+        this.llvmVersion = llvmVersion;
+    }
+}
+
+fn depToolchainHashForParts(parts: Array<Array<Int>>): String {
+    return fingerprintHex(parts);
+}
+
+fn depCacheEnabled(): Bool {
+    if !Env.has("RNX_DEP_CACHE") {
+        return true;
+    }
+    let v = Env.get("RNX_DEP_CACHE");
+    let lower = trimLower(v);
+    return !(lower == "0" || lower == "off" || lower == "no" || lower == "false");
+}
+
+fn trimLower(s: String): String {
+    let start = 0;
+    let end = s.length;
+    while start < end && (s.charCodeAt(start) == 32 || s.charCodeAt(start) == 9) {
+        start = start + 1;
+    }
+    while end > start && (s.charCodeAt(end - 1) == 32 || s.charCodeAt(end - 1) == 9) {
+        end = end - 1;
+    }
+    return s.slice(start, end).toLowerCase();
+}
+
+export class DepFile {
+    let path: String;
+    let bytes: Array<Int>;
+
+    init(path: String, bytes: Array<Int>) {
+        this.path = path;
+        this.bytes = bytes;
+    }
+}
+
+export class DepEdge {
+    let fromPath: String;
+    let source: String;
+    let target: String;
+    let depRoot: String?;
+    let metaPkg: String;
+    let metaKind: String;
+    let hasMeta: Bool;
+
+    init(fromPath: String, source: String, target: String, depRoot: String?, metaPkg: String, metaKind: String, hasMeta: Bool) {
+        this.fromPath = fromPath;
+        this.source = source;
+        this.target = target;
+        this.depRoot = depRoot;
+        this.metaPkg = metaPkg;
+        this.metaKind = metaKind;
+        this.hasMeta = hasMeta;
+    }
+}
+
+export class DepProduct {
+    let pkg: String;
+    let kind: String;
+    let spec: String;
+    let versionKey: String;
+    let toolchain: String;
+    let depSet: String;
+    let content: String;
+    let root: String;
+    let base: String;
+    let commit: String;
+    let files: Array<DepFile>;
+    let edges: Array<DepEdge>;
+
+    init(pkg: String, kind: String, spec: String, versionKey: String, toolchain: String, depSet: String, content: String, root: String, base: String, commit: String, files: Array<DepFile>, edges: Array<DepEdge>) {
+        this.pkg = pkg;
+        this.kind = kind;
+        this.spec = spec;
+        this.versionKey = versionKey;
+        this.toolchain = toolchain;
+        this.depSet = depSet;
+        this.content = content;
+        this.root = root;
+        this.base = base;
+        this.commit = commit;
+        this.files = files;
+        this.edges = edges;
+    }
+
+    fn rebaseOnto(currentRoot: String): Void {
+        if this.root.length == 0 || currentRoot.length == 0 {
+            return;
+        }
+        let storedRoot = this.root;
+        let i = 0;
+        while i < this.files.length {
+            this.files[i].path = rebasePathUnder(this.files[i].path, storedRoot, currentRoot);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < this.edges.length {
+            let e = this.edges[j];
+            e.fromPath = rebasePathUnder(e.fromPath, storedRoot, currentRoot);
+            e.target = rebasePathUnder(e.target, storedRoot, currentRoot);
+            if e.depRoot != null {
+                e.depRoot = rebasePathUnder(e.depRoot as String, storedRoot, currentRoot);
+            }
+            j = j + 1;
+        }
+        this.root = currentRoot;
+    }
+}
+
+fn rebasePathUnder(path: String, storedRoot: String, currentRoot: String): String {
+    if storedRoot.length == 0 || currentRoot.length == 0 {
+        return path;
+    }
+    let rel = stripPrefixPath(path, storedRoot);
+    if rel == path && path != storedRoot {
+        return path;
+    }
+    if rel.length == 0 {
+        return currentRoot;
+    }
+    return joinPath(currentRoot, rel);
+}
+
+fn putStr(out: Array<Int>, s: String): Void {
+    let b = stringBytes(s);
+    appendU64Le(out, b.length);
+    let i = 0;
+    while i < b.length {
+        out.push(b[i]);
+        i = i + 1;
+    }
+}
+
+fn putBlob(out: Array<Int>, b: Array<Int>): Void {
+    appendU64Le(out, b.length);
+    let i = 0;
+    while i < b.length {
+        out.push(b[i]);
+        i = i + 1;
+    }
+}
+
+fn sortDepFiles(files: Array<DepFile>): Void {
+    let i = 0;
+    while i < files.length {
+        let j = i + 1;
+        while j < files.length {
+            if cmpStrings(files[j].path, files[i].path) < 0 {
+                let tmp = files[i];
+                files[i] = files[j];
+                files[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn cmpEdge(a: DepEdge, b: DepEdge): Int {
+    let c = cmpStrings(a.fromPath, b.fromPath);
+    if c != 0 {
+        return c;
+    }
+    c = cmpStrings(a.source, b.source);
+    if c != 0 {
+        return c;
+    }
+    c = cmpStrings(a.target, b.target);
+    if c != 0 {
+        return c;
+    }
+    let ad = "";
+    if a.depRoot != null {
+        ad = a.depRoot as String;
+    }
+    let bd = "";
+    if b.depRoot != null {
+        bd = b.depRoot as String;
+    }
+    c = cmpOptionString(a.depRoot, b.depRoot);
+    if c != 0 {
+        return c;
+    }
+    return cmpStrings(ad, bd);
+}
+
+fn cmpOptionString(a: String?, b: String?): Int {
+    if a == null && b == null {
+        return 0;
+    }
+    if a == null {
+        return -1;
+    }
+    if b == null {
+        return 1;
+    }
+    return cmpStrings(a as String, b as String);
+}
+
+fn sortDepEdges(edges: Array<DepEdge>): Void {
+    let i = 0;
+    while i < edges.length {
+        let j = i + 1;
+        while j < edges.length {
+            if cmpEdge(edges[j], edges[i]) < 0 {
+                let tmp = edges[i];
+                edges[i] = edges[j];
+                edges[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn encodeProduct(p: DepProduct): Array<Int> {
+    let out: Array<Int> = [];
+    let magic = stringBytes("RNXDEP01");
+    let mi = 0;
+    while mi < magic.length {
+        out.push(magic[mi]);
+        mi = mi + 1;
+    }
+    appendU32Le(out, DEP_FORMAT_VERSION);
+    putStr(out, p.pkg);
+    putStr(out, p.kind);
+    putStr(out, p.spec);
+    putStr(out, p.versionKey);
+    putStr(out, p.toolchain);
+    putStr(out, p.depSet);
+    putStr(out, p.content);
+    putStr(out, p.root);
+    putStr(out, p.base);
+    putStr(out, p.commit);
+    let files: Array<DepFile> = [];
+    let fi = 0;
+    while fi < p.files.length {
+        files.push(p.files[fi]);
+        fi = fi + 1;
+    }
+    sortDepFiles(files);
+    appendU64Le(out, files.length);
+    let fj = 0;
+    while fj < files.length {
+        putStr(out, files[fj].path);
+        putBlob(out, files[fj].bytes);
+        fj = fj + 1;
+    }
+    let edges: Array<DepEdge> = [];
+    let ei = 0;
+    while ei < p.edges.length {
+        edges.push(p.edges[ei]);
+        ei = ei + 1;
+    }
+    sortDepEdges(edges);
+    appendU64Le(out, edges.length);
+    let ej = 0;
+    while ej < edges.length {
+        let e = edges[ej];
+        putStr(out, e.fromPath);
+        putStr(out, e.source);
+        putStr(out, e.target);
+        if e.depRoot != null {
+            out.push(1);
+            putStr(out, e.depRoot as String);
+        } else {
+            out.push(0);
+        }
+        if e.hasMeta {
+            putStr(out, e.metaPkg);
+            putStr(out, e.metaKind);
+        } else {
+            putStr(out, "");
+            putStr(out, "");
+        }
+        ej = ej + 1;
+    }
+    return out;
+}
+
+export class Cursor {
+    let data: Array<Int>;
+    let pos: Int;
+
+    init(data: Array<Int>, pos: Int) {
+        this.data = data;
+        this.pos = pos;
+    }
+
+    fn take(n: Int): Array<Int>? {
+        if n > MAX_BLOB || n < 0 || this.pos + n > this.data.length {
+            return null;
+        }
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < n {
+            out.push(this.data[this.pos + i]);
+            i = i + 1;
+        }
+        this.pos = this.pos + n;
+        return out;
+    }
+
+    fn u64Le(): Int {
+        let raw = this.take(8);
+        if raw == null {
+            return -1;
+        }
+        let bytes = raw as Array<Int>;
+        let v = 0;
+        let i = 7;
+        while i >= 0 {
+            v = (v << 8) | bytes[i];
+            i = i - 1;
+        }
+        return v;
+    }
+
+    fn u32Le(): Int {
+        let raw = this.take(4);
+        if raw == null {
+            return -1;
+        }
+        let bytes = raw as Array<Int>;
+        let v = 0;
+        let i = 3;
+        while i >= 0 {
+            v = (v << 8) | bytes[i];
+            i = i - 1;
+        }
+        return v;
+    }
+
+    fn strVal(): String? {
+        let n = this.u64Le();
+        if n < 0 {
+            return null;
+        }
+        let b = this.take(n);
+        if b == null {
+            return null;
+        }
+        return bytesText(b as Array<Int>);
+    }
+
+    fn blobVal(): Array<Int>? {
+        let n = this.u64Le();
+        if n < 0 {
+            return null;
+        }
+        return this.take(n);
+    }
+}
+
+fn decodeProduct(data: Array<Int>): DepProduct? {
+    let c = new Cursor(data, 0);
+    let magic = c.take(8);
+    if magic == null {
+        return null;
+    }
+    if bytesText(magic as Array<Int>) != "RNXDEP01" {
+        return null;
+    }
+    if c.u32Le() != DEP_FORMAT_VERSION {
+        return null;
+    }
+    let pkg = c.strVal();
+    let kind = c.strVal();
+    let spec = c.strVal();
+    let versionKey = c.strVal();
+    let toolchain = c.strVal();
+    let depSet = c.strVal();
+    let content = c.strVal();
+    let root = c.strVal();
+    let base = c.strVal();
+    let commit = c.strVal();
+    if pkg == null || kind == null || spec == null || versionKey == null || toolchain == null || depSet == null || content == null || root == null || base == null || commit == null {
+        return null;
+    }
+    if (pkg as String).length == 0 || (kind as String).length == 0 || (toolchain as String).length == 0 || (content as String).length == 0 {
+        return null;
+    }
+    let nfiles = c.u64Le();
+    if nfiles < 0 || nfiles > MAX_ENTRIES {
+        return null;
+    }
+    let files: Array<DepFile> = [];
+    let fi = 0;
+    while fi < nfiles {
+        let path = c.strVal();
+        if path == null || (path as String).length == 0 {
+            return null;
+        }
+        let blob = c.blobVal();
+        if blob == null {
+            return null;
+        }
+        files.push(new DepFile(path as String, blob as Array<Int>));
+        fi = fi + 1;
+    }
+    let nedges = c.u64Le();
+    if nedges < 0 || nedges > MAX_ENTRIES {
+        return null;
+    }
+    let edges: Array<DepEdge> = [];
+    let ei = 0;
+    while ei < nedges {
+        let fromPath = c.strVal();
+        let source = c.strVal();
+        let target = c.strVal();
+        if fromPath == null || source == null || target == null {
+            return null;
+        }
+        if (fromPath as String).length == 0 || (source as String).length == 0 || (target as String).length == 0 {
+            return null;
+        }
+        let flagBytes = c.take(1);
+        if flagBytes == null {
+            return null;
+        }
+        let flag = (flagBytes as Array<Int>)[0];
+        let depRoot: String? = null;
+        if flag == 1 {
+            depRoot = c.strVal();
+            if depRoot == null {
+                return null;
+            }
+        } else if flag != 0 {
+            return null;
+        }
+        let metaPkg = c.strVal();
+        let metaKind = c.strVal();
+        if metaPkg == null || metaKind == null {
+            return null;
+        }
+        let hasMeta = (metaPkg as String).length > 0 && (metaKind as String).length > 0;
+        edges.push(new DepEdge(fromPath as String, source as String, target as String, depRoot, metaPkg as String, metaKind as String, hasMeta));
+        ei = ei + 1;
+    }
+    if c.pos != data.length {
+        return null;
+    }
+    return new DepProduct(pkg as String, kind as String, spec as String, versionKey as String, toolchain as String, depSet as String, content as String, root as String, base as String, commit as String, files, edges);
+}
+
+export class NameBlob {
+    let name: String;
+    let bytes: Array<Int>;
+
+    init(name: String, bytes: Array<Int>) {
+        this.name = name;
+        this.bytes = bytes;
+    }
+}
+
+fn contentDigestHex(entries: Array<NameBlob>): String {
+    let sorted: Array<NameBlob> = [];
+    let i = 0;
+    while i < entries.length {
+        sorted.push(entries[i]);
+        i = i + 1;
+    }
+    let a = 0;
+    while a < sorted.length {
+        let b = a + 1;
+        while b < sorted.length {
+            if cmpStrings(sorted[b].name, sorted[a].name) < 0 {
+                let tmp = sorted[a];
+                sorted[a] = sorted[b];
+                sorted[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let h = new Sha256();
+    h.update(u64LeOf(sorted.length));
+    let j = 0;
+    while j < sorted.length {
+        let nb = stringBytes(sorted[j].name);
+        h.update(u64LeOf(nb.length));
+        h.update(nb);
+        h.update(u64LeOf(sorted[j].bytes.length));
+        h.update(sorted[j].bytes);
+        j = j + 1;
+    }
+    return hexEncode(h.finish());
+}
+
+fn u64LeOf(v: Int): Array<Int> {
+    let out: Array<Int> = [];
+    appendU64Le(out, v);
+    return out;
+}
+
+fn depSetDigestHex(parts: Array<String>): String {
+    let sorted: Array<String> = [];
+    let i = 0;
+    while i < parts.length {
+        sorted.push(parts[i]);
+        i = i + 1;
+    }
+    sortStrings(sorted);
+    let blobs: Array<Array<Int>> = [];
+    let j = 0;
+    while j < sorted.length {
+        blobs.push(stringBytes(sorted[j]));
+        j = j + 1;
+    }
+    return fingerprintHex(blobs);
+}
+
+fn hexBytes(bytes: Array<Int>): String {
+    return hexEncode(bytes);
+}
+
+fn sanitizeSegmentDep(s: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < s.length {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 64;
+        if ok {
+            parts.push(s.slice(i, i + 1));
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out.length == 0 || out == "." || out == ".." {
+        return "_";
+    }
+    return out;
+}
+
+fn productPath(root: String, pkg: String, versionKey: String, toolchain: String): String {
+    let dir = projectDepsDir(root);
+    dir = joinPath(dir, sanitizeSegmentDep(pkg));
+    dir = joinPath(dir, sanitizeSegmentDep(versionKey));
+    dir = joinPath(dir, sanitizeSegmentDep(toolchain));
+    return joinPath(dir, PRODUCT_FILE);
+}
+
+fn readSortedPaths(paths: Array<String>): Array<NameBlob>? {
+    let out: Array<NameBlob> = [];
+    let i = 0;
+    while i < paths.length {
+        let r = fs.readBytes(paths[i]);
+        if r.isErr() {
+            return null;
+        }
+        out.push(new NameBlob(paths[i].replace("\\", "/"), r.unwrap().toArray()));
+        i = i + 1;
+    }
+    let a = 0;
+    while a < out.length {
+        let b = a + 1;
+        while b < out.length {
+            if cmpStrings(out[b].name, out[a].name) < 0 {
+                let tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn depStats(): Array<Int> {
+    return[
+        AtomicInt.byId(HITS_ID).get(),
+        AtomicInt.byId(MEMO_HITS_ID).get(),
+        AtomicInt.byId(POPULATED_ID).get()];
+}
+
+fn noteHit(): Void {
+    let slot = AtomicInt.byId(HITS_ID);
+    slot.set(slot.get() + 1);
+}
+
+fn noteMemoHit(): Void {
+    let slot = AtomicInt.byId(MEMO_HITS_ID);
+    slot.set(slot.get() + 1);
+}
+
+fn notePopulated(): Void {
+    let slot = AtomicInt.byId(POPULATED_ID);
+    slot.set(slot.get() + 1);
+}
+
+fn resetDepStats(): Void {
+    AtomicInt.byId(HITS_ID).set(0);
+    AtomicInt.byId(MEMO_HITS_ID).set(0);
+    AtomicInt.byId(POPULATED_ID).set(0);
+}
+
+fn currentBuildGen(): Int {
+    let g = AtomicInt.byId(BUILD_GEN_ID).get();
+    if g == 0 {
+        return -1;
+    }
+    return g;
+}
+
+fn beginBuild(): Int {
+    if !depCacheEnabled() {
+        return -1;
+    }
+    let slot = AtomicInt.byId(GLOBAL_GEN_ID);
+    let gen = slot.get();
+    if gen == 0 {
+        gen = 1;
+    }
+    slot.set(gen + 1);
+    AtomicInt.byId(BUILD_GEN_ID).set(gen);
+    return gen;
+}
+
+fn installBuildGen(value: Int): Void {
+    if value < 0 {
+        AtomicInt.byId(BUILD_GEN_ID).set(0);
+    } else {
+        AtomicInt.byId(BUILD_GEN_ID).set(value);
+    }
+}
+
+fn reuseBuild(): Int {
+    if !depCacheEnabled() {
+        return -1;
+    }
+    return currentBuildGen();
+}
+
+fn activeGen(): Int {
+    if !depCacheEnabled() {
+        return -1;
+    }
+    return currentBuildGen();
+}
+
+fn readProductBytesLen(p: String): Int {
+    let b = readBytesOrEmpty(p);
+    return b.length;
+}
+
+fn bytesTextOf(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length);
+}
