@@ -54,6 +54,8 @@ fn dropSlot(state: HostState, slotId: Int) {
     slot.core = null
     slot.target = null
     slot.targetView = null
+    slot.scratch = null
+    slot.scratchView = null
     slot.window = null
 }
 

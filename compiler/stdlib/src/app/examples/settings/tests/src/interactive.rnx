@@ -1,0 +1,91 @@
+import { App, Driver } from "@std/app"
+import { MotionToken, View } from "@std/ui"
+import { SettingsState, settingsView } from "../../src/settings"
+import fs from "@std/fs"
+
+fn check(ok: Bool, msg: String, failed: Int): Int {
+    if ok {
+        return failed
+    }
+    println!("FAIL:", msg)
+    return failed + 1
+}
+
+fn Main(): Int {
+    let failed = 0
+    let state = new SettingsState()
+    let appRef: Array<App> = []
+    let app = App.launchView("Settings", 480, 560, (): View => settingsView(state, appRef))
+    appRef.push(app)
+    app.setAnimating(false)
+    let driver = Driver.on(app)
+    driver.frame()
+
+    failed = check(driver.exists("heading", "Settings"), "heading present", failed)
+    failed = check(driver.exists("slider", "Brightness"), "brightness slider present", failed)
+    failed = check(driver.exists("text", "70%"), "initial brightness readout is 70%: " + app.tree().snapshot(), failed)
+    failed = check(driver.exists("text", "Hello, Ada"), "initial greeting present", failed)
+    failed = check(driver.checked("checkbox", "Dark"), "Dark starts checked", failed)
+    failed = check(!driver.checked("checkbox", "Light"), "Light starts unchecked", failed)
+    failed = check(!driver.checked("checkbox", "System"), "System starts unchecked", failed)
+    failed = check(app.screenshot("/tmp/opencode/settings-dark.png"), "dark screenshot written", failed)
+    failed = check(fs.exists("/tmp/opencode/settings-dark.png"), "dark screenshot exists", failed)
+
+    let revBefore = app.themeRevision()
+    failed = check(driver.click("checkbox", "Light"), "click Light", failed)
+    failed = check(state.themeChoice == 1, "Light click sets theme choice: " + state.themeChoice.toString(), failed)
+    failed = check(driver.checked("checkbox", "Light"), "Light checked after click", failed)
+    failed = check(!driver.checked("checkbox", "Dark"), "Dark unchecked after Light click", failed)
+    failed = check(app.themeRevision() > revBefore, "theme switch bumps the app theme revision", failed)
+    failed = check(app.screenshot("/tmp/opencode/settings-light.png"), "light screenshot written", failed)
+    failed = check(fs.exists("/tmp/opencode/settings-light.png"), "light screenshot exists", failed)
+
+    failed = check(driver.click("checkbox", "Dark"), "click Dark", failed)
+    failed = check(state.themeChoice == 2, "Dark click sets theme choice", failed)
+    failed = check(driver.checked("checkbox", "Dark"), "Dark checked after click", failed)
+    failed = check(!driver.checked("checkbox", "Light"), "Light unchecked after Dark click", failed)
+
+    failed = check(driver.click("checkbox", "System"), "click System", failed)
+    failed = check(state.themeChoice == 0, "System click sets theme choice", failed)
+    failed = check(driver.checked("checkbox", "System"), "System checked after click", failed)
+    failed = check(!driver.checked("checkbox", "Dark"), "Dark unchecked after System click", failed)
+    failed = check(state.isDark(), "System follows dark for now", failed)
+    failed = check(driver.click("checkbox", "Dark"), "click Dark again", failed)
+
+    let beforeBrightness = state.brightness
+    failed = check(driver.drag("slider", "Brightness", -160.0, 0.0, 8), "drag Brightness left", failed)
+    failed = check(state.brightness != beforeBrightness, "drag updates brightness: " + beforeBrightness.toString() + " -> " + state.brightness.toString(), failed)
+    failed = check(state.brightness < beforeBrightness, "dragging left lowers brightness", failed)
+    let percent = Int(state.brightness * 100.0 + 0.5)
+    failed = check(driver.exists("text", percent.toString() + "%"), "readout follows drag: " + percent.toString() + "% snapshot: " + app.tree().snapshot(), failed)
+
+    failed = check(driver.setValue("textbox", "Display name", "Grace"), "setValue types a name", failed)
+    failed = check(state.name == "Grace", "typing updates name state: " + state.name, failed)
+    failed = check(driver.exists("text", "Hello, Grace"), "greeting follows typing: " + app.tree().snapshot(), failed)
+
+    failed = check(state.theme().motion(MotionToken.normal).duration > 0.0, "motion duration starts positive", failed)
+    failed = check(driver.click("checkbox", "Reduce motion"), "click Reduce motion", failed)
+    failed = check(state.reduceMotion, "reduce motion state on", failed)
+    failed = check(state.theme().motion(MotionToken.normal).duration == 0.0, "reduce motion zeroes the transition duration", failed)
+    failed = check(app.tree().snapshot().contains("Transition 0.0s"), "motion readout shows the reduced duration: " + app.tree().snapshot(), failed)
+
+    failed = check(driver.press("button", "Save changes"), "press Save changes", failed)
+    failed = check(state.status == "Saved", "save sets the status line: " + state.status, failed)
+    failed = check(driver.exists("text", "Saved"), "Saved confirmation is in the frame: " + app.tree().snapshot(), failed)
+    failed = check(app.screenshot("/tmp/opencode/settings-dark.png"), "changed dark screenshot written", failed)
+
+    failed = check(driver.press("button", "Cancel"), "press Cancel", failed)
+    failed = check(state.brightness == 0.7, "cancel resets brightness: " + state.brightness.toString(), failed)
+    failed = check(state.name == "Ada", "cancel resets name: " + state.name, failed)
+    failed = check(!state.reduceMotion, "cancel resets reduce motion", failed)
+    failed = check(state.themeChoice == 2, "cancel resets theme choice to Dark", failed)
+    failed = check(state.status == "", "cancel clears the status line", failed)
+    failed = check(driver.exists("text", "70%"), "readout back to 70% after cancel", failed)
+    failed = check(driver.exists("text", "Hello, Ada"), "greeting back to Ada after cancel", failed)
+    failed = check(driver.checked("checkbox", "Dark"), "Dark checked after cancel", failed)
+
+    if failed == 0 {
+        println!("settings interactive: ok")
+    }
+    return failed
+}

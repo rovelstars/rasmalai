@@ -1,0 +1,11 @@
+import { App } from "@std/app"
+import { View } from "@std/ui"
+import { SettingsState, settingsView } from "./settings"
+
+fn Main(): Int {
+    let state = new SettingsState()
+    let appRef: Array<App> = []
+    let app = App.launchView("Settings", 480, 560, (): View => settingsView(state, appRef))
+    appRef.push(app)
+    return app.show()
+}

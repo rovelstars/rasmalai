@@ -8,7 +8,7 @@ export default {
             name: "@std/app",
             version: "0.5.1",
             source: "path:app",
-            checksum: "74c896247385f8e1176e150016490fa6d520d6e43a174a8038b3f61dd404f366",
+            checksum: "e93cab42b0aff90e09b2164bef5c752e83237138e5bac714cbd2f26ec56d97e3",
             license: "unknown",
             link: "static",
             dependencies: ["@std/crypto 0.5.1", "asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],

@@ -129,9 +129,21 @@ fn translateWindowEvent(state: HostState, slotId: Int, event: WinitWindowEvent) 
         let h = state.height
         if slot != null {
             slot.gen = state.generation + 1
-            configureSlot(slot, slot.reqW, slot.reqH)
-            w = slot.reqW
-            h = slot.reqH
+            let aw = size.width
+            let ah = size.height
+            if aw > 0 && ah > 0 && aw <= 16384 && ah <= 16384 {
+                configureSlot(slot, aw, ah)
+                w = aw
+                h = ah
+                if slotId == 0 {
+                    state.width = aw
+                    state.height = ah
+                }
+                let win = slot.window
+                if win != null {
+                    win.requestRedraw()
+                }
+            }
         }
         state.generation = state.generation + 1
         pushEvent(state, EV_RESIZE, w, h, 0, "")
@@ -140,7 +152,9 @@ fn translateWindowEvent(state: HostState, slotId: Int, event: WinitWindowEvent) 
         translateKeyboard(state, keyEvent)
         pass;
         case.CursorMoved(deviceId, position):
-        pushEvent(state, EV_POINTER_MOVE, Int(position.x), Int(position.y), 0, "")
+        state.pointerX = Int(position.x)
+        state.pointerY = Int(position.y)
+        pushEvent(state, EV_POINTER_MOVE, state.pointerX, state.pointerY, 0, "")
         pass;
         case.MouseInput(deviceId, keyState, button):
         let mouseOk = false
@@ -163,10 +177,10 @@ fn translateWindowEvent(state: HostState, slotId: Int, event: WinitWindowEvent) 
         }
         switch keyState {
             case.Pressed:
-            pushEvent(state, EV_POINTER_DOWN, 0, 0, 0, "")
+            pushEvent(state, EV_POINTER_DOWN, state.pointerX, state.pointerY, 0, "")
             pass;
             case.Released:
-            pushEvent(state, EV_POINTER_UP, 0, 0, 0, "")
+            pushEvent(state, EV_POINTER_UP, state.pointerX, state.pointerY, 0, "")
             pass;
             default:
             pass;
@@ -211,6 +225,8 @@ fn translateWindowEvent(state: HostState, slotId: Int, event: WinitWindowEvent) 
         case.Touch(touch):
         let x = Int(touch.location.x)
         let y = Int(touch.location.y)
+        state.pointerX = x
+        state.pointerY = y
         switch touch.phase {
             case.Started:
             pushEvent(state, EV_TOUCH_DOWN, touch.id, x, y, "")

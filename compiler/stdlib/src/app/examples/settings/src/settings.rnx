@@ -1,0 +1,140 @@
+import { App } from "@std/app"
+import {
+    Button,
+    ButtonTone,
+    Card,
+    Checkbox,
+    Curve,
+    Divider,
+    ElevationToken,
+    Heading,
+    MotionScale,
+    MotionSpec,
+    MotionToken,
+    Page,
+    Presence,
+    Progress,
+    RichText,
+    Section,
+    Slider,
+    SpaceToken,
+    Spacer,
+    Stack,
+    Text,
+    TextField,
+    TextSpan,
+    Theme,
+    View
+} from "@std/ui"
+
+class SettingsState {
+    let brightness: Float = 0.7
+    let name: String = "Ada"
+    let reduceMotion: Bool = false
+    let themeChoice: Int = 2
+    let status: String = ""
+
+    fn isDark(): Bool {
+        return this.themeChoice != 1
+    }
+
+    fn theme(): Theme {
+        let base = Theme.dark()
+        if this.themeChoice == 1 {
+            base = Theme.light()
+        }
+        if this.reduceMotion {
+            let still = MotionScale.standard()
+                .replace(MotionToken.fast, new MotionSpec(0.0, Curve.standard()))
+                .replace(MotionToken.normal, new MotionSpec(0.0, Curve.standard()))
+                .replace(MotionToken.slow, new MotionSpec(0.0, Curve.standard()))
+            return base.withMotionScale(still)
+        }
+        return base
+    }
+
+    fn syncTheme(appRef: Array<App>) {
+        if appRef.length() > 0 {
+            appRef[0].setTheme(this.theme())
+        }
+    }
+
+    fn chooseTheme(choice: Int, appRef: Array<App>) {
+        this.themeChoice = choice
+        this.status = ""
+        this.syncTheme(appRef)
+    }
+
+    fn reset(appRef: Array<App>) {
+        this.brightness = 0.7
+        this.name = "Ada"
+        this.reduceMotion = false
+        this.themeChoice = 2
+        this.status = ""
+        this.syncTheme(appRef)
+    }
+
+    fn greetingName(): String {
+        if this.name == "" {
+            return "there"
+        }
+        return this.name
+    }
+}
+
+fn settingsSubtitle(theme: Theme, note: String): View {
+    return <RichText text={note} spans={[new TextSpan(0, note.length(), 400, false, 0.0, theme.textMuted)]} />
+}
+
+fn settingsView(state: SettingsState, appRef: Array<App>): View {
+    let theme = state.theme()
+    let pagePad = theme.space(SpaceToken.md)
+    let pageGap = theme.space(SpaceToken.sm)
+    let cardPad = theme.space(SpaceToken.sm)
+    let innerGap = theme.space(SpaceToken.sm)
+    let tightGap = theme.space(SpaceToken.xs)
+    let percent = Int(state.brightness * 100.0 + 0.5)
+    let motionDuration = theme.motion(MotionToken.normal).duration
+    let motionNote = "Transition " + motionDuration.toString() + "s"
+    let note = "Appearance and workspace preferences"
+    return <Page padding={pagePad} gap={pageGap}>
+        <Heading>Settings</Heading>
+        {settingsSubtitle(theme, note)}
+        <Card title="Appearance" elevation={ElevationToken.level2} padding={cardPad} gap={tightGap}>
+            <Checkbox text="Reduce motion" on={state.reduceMotion} onToggle={() => {
+                state.reduceMotion = !state.reduceMotion
+                state.status = ""
+                state.syncTheme(appRef)
+            }} />
+            <Stack horizontal={true} gap={innerGap}>
+                <Slider text="Brightness" value={state.brightness} onChange={(v: Float) => {
+                    state.brightness = v
+                    state.status = ""
+                }} />
+                <Text text={percent.toString() + "%"} />
+            </Stack>
+            <TextField text={state.name} placeholder="Display name" onChange={(v: String) => {
+                state.name = v
+                state.status = ""
+            }} />
+            <Text text={"Hello, " + state.greetingName()} />
+            <Divider />
+            <Progress value={state.brightness} />
+            <Text text={motionNote} />
+        </Card>
+        <Section title="Theme" gap={tightGap} padding={0}>
+            <Checkbox text="System" on={state.themeChoice == 0} onToggle={() => { state.chooseTheme(0, appRef) }} />
+            <Checkbox text="Light" on={state.themeChoice == 1} onToggle={() => { state.chooseTheme(1, appRef) }} />
+            <Checkbox text="Dark" on={state.themeChoice == 2} onToggle={() => { state.chooseTheme(2, appRef) }} />
+            <Text text="System follows dark for now." />
+        </Section>
+        <Presence show={state.status != ""} key="status" transition={theme.motion(MotionToken.normal).transition()}>
+            <Text text={state.status} />
+        </Presence>
+        <Stack horizontal={true} gap={innerGap}>
+            <Button text="Cancel" onTap={() => { state.reset(appRef) }} tone={ButtonTone.neutral} />
+            <Spacer />
+            <Button text="Save changes" onTap={() => { state.status = "Saved" }} tone={ButtonTone.accent} />
+        </Stack>
+    </Page>
+}

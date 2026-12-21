@@ -38,6 +38,8 @@ pub class HostSlot {
     let core: GpuCore? = null
     let target: Texture? = null
     let targetView: TextureView? = null
+    let scratch: Texture? = null
+    let scratchView: TextureView? = null
     let format: TextureFormat? = null
     let cfgW: Int = 0
     let cfgH: Int = 0
@@ -96,6 +98,8 @@ pub class HostState {
     let pendingActions: Array<PendingAction> = []
     let pendingOut: Array<PendingEvent> = []
     let gamepadSeen: Bool = false
+    let pointerX: Int = 0
+    let pointerY: Int = 0
 
     fn slotFor(id: Int): HostSlot? {
         if id <= 0 {

@@ -3546,7 +3546,7 @@ pub class App {
                 if w > 0 && h > 0 {
                     let pixels = ByteBuffer.allocate(w * h * 4)
                     let n = hostCapture(this.hostTableP, this.hostAddr, UInt8View.wrap(pixels))
-                    if n > 0 {
+                    if n == 0 {
                         return fs.writeBytes(path, encodePngRgba(w, h, pixels), .Overwrite).isOk()
                     }
                 }

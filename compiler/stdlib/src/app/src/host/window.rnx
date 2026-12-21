@@ -5,6 +5,8 @@ import {
     CursorGrabMode
 } from "winit"
 import { WindowAttributes } from "winit/window/WindowAttributes"
+import { Size } from "winit/dpi/Size"
+import { PhysicalSizeU32 } from "winit/dpi/PhysicalSize"
 import {
     HostState,
     HostSlot,
@@ -18,8 +20,13 @@ import {
 import { makeA11yAdapter } from "./a11y"
 
 fn createSlotWindow(state: HostState, slot: HostSlot, el: ActiveEventLoop): Bool {
+    let reqW = slot.reqW
+    let reqH = slot.reqH
     let attrs = new WindowAttributes()
     attrs = attrs.withTitle(slot.title)
+    if reqW > 0 && reqH > 0 {
+        attrs = attrs.withInnerSize(Size.Physical(PhysicalSizeU32(reqW, reqH)))
+    }
     let made = el.createWindow(attrs)
     if made.isErr() {
         return false
@@ -28,8 +35,13 @@ fn createSlotWindow(state: HostState, slot: HostSlot, el: ActiveEventLoop): Bool
     if !openSlotCore(state, slot, el, window) {
         return false
     }
-    let w = slot.reqW
-    let h = slot.reqH
+    let w = reqW
+    let h = reqH
+    let actual = window.innerSize()
+    if actual.width > 0 && actual.height > 0 {
+        w = actual.width
+        h = actual.height
+    }
     if w <= 0 || h <= 0 {
         return false
     }
