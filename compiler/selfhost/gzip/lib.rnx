@@ -1,0 +1,5 @@
+export {
+    crc32,
+    compressGzip,
+    decompressGzip
+} from "./core";

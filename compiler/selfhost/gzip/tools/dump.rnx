@@ -1,0 +1,120 @@
+//! Equivalence harness for the gzip port. Prints canonical lines the
+//! Rust oracle (`/tmp` gzip_oracle bin over the real
+//! `compiler/frontend/src/gzip.rs`) mirrors, so the shell driver can
+//! compare header/trailer bytes and both decode directions.
+//! Usage:
+//!   dump gunzip <file>
+//!   dump gzip <file>
+//!   dump frame <file>
+import {
+    compressGzip,
+    decompressGzip
+} from "../lib";
+import {
+    Diagnostic,
+    Code
+} from "../../diagnostics/lib";
+import { Sha256 } from "../../checksum/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn errOf<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn hexOf(bytes: Array<Int>): String {
+    return Sha256.hexOf(bytes);
+}
+
+fn printLine(s: String): Void {
+    println!(s);
+}
+
+fn gunzipMode(file: String): Int {
+    let readRes = fs.readBytes(file);
+    if readRes.isErr() {
+        printLine("ERR cannot read file");
+        return 1;
+    }
+    let outRes = decompressGzip(readRes.unwrap().toArray());
+    if outRes.isErr() {
+        printLine("GUNZIP ERR " + errOf<Array<Int>>(outRes).message);
+        return 1;
+    }
+    printLine("BYTES " + hexOf(outRes.unwrap()));
+    return 0;
+}
+
+fn gzipMode(file: String): Int {
+    let readRes = fs.readBytes(file);
+    if readRes.isErr() {
+        printLine("ERR cannot read file");
+        return 1;
+    }
+    let data = readRes.unwrap().toArray();
+    let gz = compressGzip(data);
+    printLine("GZ " + hexOf(gz));
+    let back = decompressGzip(gz);
+    if back.isErr() {
+        printLine("ROUNDTRIP ERR");
+        return 1;
+    }
+    printLine("ROUNDTRIP " + hexOf(back.unwrap()));
+    return 0;
+}
+
+fn frameMode(file: String): Int {
+    let readRes = fs.readBytes(file);
+    if readRes.isErr() {
+        printLine("ERR cannot read file");
+        return 1;
+    }
+    let bytes = readRes.unwrap().toArray();
+    let head: Array<Int> = [];
+    let n = bytes.length();
+    if n > 10 {
+        n = 10;
+    }
+    let i = 0;
+    while i < n {
+        head.push(bytes[i]);
+        i = i + 1;
+    }
+    printLine("HDR " + hexOf(head));
+    let tail: Array<Int> = [];
+    let start = bytes.length() - 8;
+    if start < 0 {
+        start = 0;
+    }
+    let j = start;
+    while j < bytes.length() {
+        tail.push(bytes[j]);
+        j = j + 1;
+    }
+    printLine("TAIL " + hexOf(tail));
+    return 0;
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    if args.length < 3 {
+        printLine("usage: dump <gunzip|gzip|frame> <file>");
+        return 2;
+    }
+    let mode = args[1];
+    let file = args[2];
+    if mode == "gunzip" {
+        return gunzipMode(file);
+    }
+    if mode == "gzip" {
+        return gzipMode(file);
+    }
+    if mode == "frame" {
+        return frameMode(file);
+    }
+    printLine("unknown mode " + mode);
+    return 2;
+}
