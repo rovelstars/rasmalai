@@ -162,11 +162,12 @@ fn test_bench_compare_regression_fails() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let text = std::fs::read_to_string(&baseline).unwrap();
-    let mean = number_after(&text, "\"mean_ns\":");
-    std::fs::write(&baseline, fabricated_baseline("sum_1000", mean * 0.5)).unwrap();
+    // Fixed 1ns baseline, not derived from the measured mean: under full-suite
+    // load the first measurement can spike >2x, and half of an inflated mean
+    // stops being a regression for a quieter second run (observed gate flake).
+    std::fs::write(&baseline, fabricated_baseline("sum_1000", 1.0)).unwrap();
     let out = run_bench(&dir, &["--compare", "baseline.json"]);
-    assert!(!out.status.success(), "100% regression must fail");
+    assert!(!out.status.success(), "regression must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("bench sum_1000 baseline"),
