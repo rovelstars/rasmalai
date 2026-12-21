@@ -1,0 +1,407 @@
+import {
+    Pack,
+    PackedFile,
+    isPackName,
+    isPackVersion,
+    packPackageOrThrow
+} from "../lib";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import {
+    Hasher,
+    HashAlgorithm
+} from "@std/crypto";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+const MAIN_SRC: String = "fn Main(): Int \{\n    println!(\"packed ok\");\n    return 0;\n}\n";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn writeProtectedFile(path: String, content: String): Void {
+    let script = "cat > '" + path + "' <<'RNXPACK'\n" + content + "RNXPACK\n";
+    let run = Process.run("sh", ["-c", script]);
+    assert(run.exitCode == 0, "fixture write failed: " + path);
+}
+
+fn mkdirProtected(path: String): Void {
+    let run = Process.run("sh", ["-c", "mkdir -p '" + path + "'"]);
+    assert(run.exitCode == 0, "fixture mkdir failed: " + path);
+}
+
+fn writeProject(dir: String, name: String): Void {
+    fs.mkdirAll(dir + "/src");
+    fs.writeText(dir + "/src/main.rnx", MAIN_SRC, .Overwrite);
+    fs.writeText(dir + "/README.md", "# " + name + "\n", .Overwrite);
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"" + name + "\",\n        version: \"0.1.0\",\n        description: \"Pack test.\"\n    }\n}\n");
+}
+
+fn writeProbe(dir: String, readme: Bool): Void {
+    fs.mkdirAll(dir + "/src");
+    fs.writeText(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n", .Overwrite);
+    if readme {
+        fs.writeText(dir + "/README.md", "# probe\n", .Overwrite);
+    }
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"probe\",\n        version: \"1.2.3\"\n    }\n}\n");
+}
+
+fn sha256Hex(bytes: Array<Int>): String {
+    let h = new Hasher(HashAlgorithm.Sha256);
+    h.update(ByteBuffer.fromArray(bytes));
+    let digest = h.finish().toArray();
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < digest.length() {
+        let b = digest[i];
+        parts.push(digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn tarText(bytes: Array<Int>): String {
+    let bb = ByteBuffer.fromArray(bytes);
+    return bb.readString(0, bb.length());
+}
+
+fn octalField(header: String, off: Int, len: Int): Int {
+    let field = header.slice(off, off + len);
+    let i = 0;
+    while i < field.length() && field.charCodeAt(i) == 0 {
+        i = i + 1;
+    }
+    let value = 0;
+    while i < field.length() {
+        let c = field.charCodeAt(i);
+        if c >= 48 && c <= 55 {
+            value = value * 8 + (c - 48);
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+fn tarList(bytes: Array<Int>): Array<String> {
+    let bb = ByteBuffer.fromArray(bytes);
+    let total = bb.length();
+    let out: Array<String> = [];
+    let off = 0;
+    while off + 512 <= total {
+        let header = bb.readString(off, 512);
+        if header.charCodeAt(0) != 0 {
+            let name = header.slice(0, 100);
+            let end = 0;
+            while end < name.length() && name.charCodeAt(end) != 0 {
+                end = end + 1;
+            }
+            out.push(name.slice(0, end));
+            let size = octalField(header, 124, 12);
+            off = off + 512 + (((size + 511) >> 9) << 9);
+        } else {
+            off = off + 512;
+        }
+    }
+    return out;
+}
+
+fn hasLine(lines: Array<String>, want: String): Bool {
+    let i = 0;
+    while i < lines.length() {
+        if lines[i] == want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasPath(files: Array<PackedFile>, want: String): Bool {
+    let i = 0;
+    while i < files.length() {
+        if files[i].path == want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn scopedNamesFollowPackageRules() {
+    assert(isPackName("@acme/widget"), "scoped name rejected");
+    assert(isPackName("@a0/b-c9"), "scoped digits rejected");
+    assert(!isPackName("@Acme/widget"), "uppercase scope accepted");
+    assert(!isPackName("@/widget"), "empty scope accepted");
+    assert(!isPackName("@acme/"), "empty name accepted");
+    assert(!isPackName("@acme"), "missing slash accepted");
+    assert(!isPackName("@acme/widget/extra"), "extra slash accepted");
+}
+
+test fn unscopedNamesKeepPriorRules() {
+    assert(isPackName("widget"), "simple name rejected");
+    assert(isPackName("my-pkg-2"), "hyphen name rejected");
+    assert(!isPackName(""), "empty name accepted");
+    assert(!isPackName("MyPkg"), "uppercase accepted");
+    assert(!isPackName("my_pkg"), "underscore accepted");
+    assert(!isPackName("my pkg"), "space accepted");
+    assert(!isPackName("my/pkg"), "slash accepted");
+}
+
+test fn prereleaseVersionsAccepted() {
+    assert(isPackVersion("1.2.3"), "plain version rejected");
+    assert(isPackVersion("0.0.0"), "zero version rejected");
+    assert(isPackVersion("1.2.3-alpha"), "alpha rejected");
+    assert(isPackVersion("1.2.3-rc-1"), "rc rejected");
+    assert(isPackVersion("10.20.30-beta.1"), "beta rejected");
+}
+
+test fn malformedVersionsRejected() {
+    assert(!isPackVersion(""), "empty accepted");
+    assert(!isPackVersion("1.2"), "short accepted");
+    assert(!isPackVersion("1.2.3.4"), "long accepted");
+    assert(!isPackVersion("1.2.x"), "non-digit accepted");
+    assert(!isPackVersion("v1.2.3"), "prefix accepted");
+    assert(!isPackVersion("1.2.3-"), "empty pre accepted");
+    assert(!isPackVersion("1.2.3-***"), "star pre accepted");
+    assert(!isPackVersion("1.2.3-alpha_beta"), "underscore pre accepted");
+}
+
+test fn fileListMatchesTarContents() {
+    let dir = sandboxRoot() + "/pack-files";
+    writeProbe(dir, true);
+    let files = Pack.packageFileList(dir).unwrap();
+    let paths: Array<String> = [];
+    let i = 0;
+    while i < files.length() {
+        paths.push(files[i].path);
+        assert(files[i].path.indexOf("\\") == -1, "backslash in path: " + files[i].path);
+        if files[i].path == "README.md" {
+            assert(files[i].size == 8, "readme size");
+        }
+        if files[i].path == "src/main.rnx" {
+            let st = fs.stat(dir + "/src/main.rnx").unwrap();
+            assert(files[i].size == st.size, "source size");
+        }
+        i = i + 1;
+    }
+    assert(paths.join(",") == "Project.config,README.md,src/main.rnx", "file list differs: " + paths.join(","));
+    let tarBytes = Pack.buildPackageTar(dir).unwrap();
+    let text = tarText(tarBytes);
+    let j = 0;
+    while j < paths.length() {
+        assert(text.contains(paths[j]), "tar misses " + paths[j]);
+        j = j + 1;
+    }
+}
+
+test fn deplockStaysOnDiskButOutOfBundle() {
+    let dir = sandboxRoot() + "/pack-deplock";
+    writeProbe(dir, true);
+    writeProtectedFile(dir + "/Project.deplock", "export default \{}\n");
+    let files = Pack.packageFileList(dir).unwrap();
+    let i = 0;
+    while i < files.length() {
+        assert(files[i].path != "Project.deplock", "deplock packed");
+        i = i + 1;
+    }
+    let tarBytes = Pack.buildPackageTar(dir).unwrap();
+    assert(!tarText(tarBytes).contains("Project.deplock"), "deplock in tar");
+    assert(fs.isFile(dir + "/Project.deplock"), "deplock vanished from disk");
+}
+
+test fn packGeneratesArchiveAndDigest() {
+    let dir = sandboxRoot() + "/pack-calc";
+    writeProject(dir, "calc");
+    let res = Pack.packPackage(dir, dir + "/calc-out");
+    assert(res.isOk(), "pack failed");
+    let out = res.unwrap();
+    assert(out.tarPath == dir + "/calc-out/calc-0.1.0.tar", "tar path differs");
+    assert(out.shaPath == dir + "/calc-out/calc-0.1.0.sha256", "sha path differs");
+    assert(fs.isFile(out.tarPath), "archive missing");
+    assert(fs.isFile(out.shaPath), "digest missing");
+    let tarBytes = fs.readBytes(out.tarPath).unwrap().toArray();
+    assert(tarBytes.length() % 512 == 0, "tar not block aligned");
+    let i = tarBytes.length() - 1024;
+    while i < tarBytes.length() {
+        assert(tarBytes[i] == 0, "trailer not zero");
+        i = i + 1;
+    }
+    let shaText = fs.readText(out.shaPath).unwrap();
+    assert(shaText == sha256Hex(tarBytes) + "  calc-0.1.0.tar\n", "digest mismatch");
+}
+
+test fn packDeterministicBytes() {
+    let root = sandboxRoot();
+    writeProject(root + "/pack-det-a", "calc");
+    writeProject(root + "/pack-det-b", "calc");
+    let ra = Pack.packPackage(root + "/pack-det-a", root + "/pack-det-a-out").unwrap();
+    let rb = Pack.packPackage(root + "/pack-det-b", root + "/pack-det-b-out").unwrap();
+    let a = fs.readBytes(ra.tarPath).unwrap().toArray();
+    let b = fs.readBytes(rb.tarPath).unwrap().toArray();
+    assert(a.length() == b.length(), "tar lengths differ");
+    let i = 0;
+    while i < a.length() {
+        assert(a[i] == b[i], "tar bytes differ");
+        i = i + 1;
+    }
+    assert(fs.readText(ra.shaPath).unwrap() == fs.readText(rb.shaPath).unwrap(), "digests differ");
+}
+
+test fn excludedPathsNotInTar() {
+    let dir = sandboxRoot() + "/pack-exc";
+    writeProject(dir, "calc");
+    mkdirProtected(dir + "/.git/refs");
+    mkdirProtected(dir + "/target/foo");
+    mkdirProtected(dir + "/.rnx/cache");
+    mkdirProtected(dir + "/.rnx-cache/build");
+    fs.mkdirAll(dir + "/tests");
+    writeProtectedFile(dir + "/.git/HEAD", "ref\n");
+    writeProtectedFile(dir + "/target/foo/x.o", "obj\n");
+    writeProtectedFile(dir + "/.rnx/cache/y", "cache\n");
+    writeProtectedFile(dir + "/.rnx/doc.json", "\{}\n");
+    writeProtectedFile(dir + "/.rnx-cache/build/stale.o", "obj\n");
+    fs.writeText(dir + "/tests/t.rnx", MAIN_SRC, .Overwrite);
+    let res = Pack.packPackage(dir, dir + "/exc-out");
+    assert(res.isOk(), "pack failed");
+    let lines = tarList(fs.readBytes(res.unwrap().tarPath).unwrap().toArray());
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        let bad = line == ".git"
+        || line.startsWith(".git/")
+        || line == "target"
+        || line.startsWith("target/")
+        || line == ".rnx"
+        || line.startsWith(".rnx/")
+        || line == ".rnx-cache"
+        || line.startsWith(".rnx-cache/")
+        || line == "tests"
+        || line.startsWith("tests/");
+        assert(!bad, "excluded entry packed: " + line);
+        i = i + 1;
+    }
+    assert(!hasLine(lines, ".rnx/doc.json"), "generated doc.json packed");
+    assert(hasLine(lines, "Project.config"), "config missing");
+    assert(hasLine(lines, "src/main.rnx"), "source missing");
+    assert(hasLine(lines, "src/"), "src dir record missing");
+}
+
+test fn packExcludesDeclaredBindgenOutputs() {
+    let dir = sandboxRoot() + "/pack-genpkg";
+    fs.mkdirAll(dir + "/src/gen");
+    fs.mkdirAll(dir + "/extra/out");
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"genprobe\",\n        version: \"0.1.0\",\n        description: \"Bindgen pack test.\"\n    },\n    bindgen: \{\n        headers: [\"build/foo.h\"],\n        native_lib: \"foo\",\n        outputs: \{\n            \"src/gen\": \{ title: \"foo.rnx\" },\n            \"extra/out/\": \{ title: \"extra.rnx\" }\n        }\n    }\n}\n");
+    fs.writeText(dir + "/src/main.rnx", MAIN_SRC, .Overwrite);
+    fs.writeText(dir + "/src/gen/foo.rnx", "generated\n", .Overwrite);
+    fs.writeText(dir + "/src/gen/stale.rnx", "stale rename leftover\n", .Overwrite);
+    fs.writeText(dir + "/src/gen/bindgen.oci.json", "\{}\n", .Overwrite);
+    fs.writeText(dir + "/extra/out/extra.rnx", "generated\n", .Overwrite);
+    let files = Pack.packageFileList(dir).unwrap();
+    let paths: Array<String> = [];
+    let i = 0;
+    while i < files.length() {
+        paths.push(files[i].path);
+        i = i + 1;
+    }
+    assert(paths.join(",") == "Project.config,src/main.rnx", "file list differs: " + paths.join(","));
+    let tarBytes = Pack.buildPackageTar(dir).unwrap();
+    let lines = tarList(tarBytes);
+    assert(hasLine(lines, "Project.config"), "config missing");
+    assert(hasLine(lines, "src/main.rnx"), "hand source missing");
+    let j = 0;
+    while j < lines.length() {
+        let line = lines[j];
+        assert(!line.startsWith("src/gen/") && !line.startsWith("extra/out/"), "generated output packed: " + line);
+        j = j + 1;
+    }
+}
+
+test fn entryInsideGeneratedDirFailsClosed() {
+    let dir = sandboxRoot() + "/pack-genentry";
+    fs.mkdirAll(dir + "/src/gen");
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"genentry\",\n        version: \"0.1.0\"\n    },\n    entries: \{\n        main: \"src/gen/main.rnx\"\n    },\n    bindgen: \{\n        headers: [\"build/foo.h\"],\n        native_lib: \"foo\",\n        outputs: \{\n            \"src/gen\": \{ title: \"foo.rnx\" }\n        }\n    }\n}\n");
+    fs.writeText(dir + "/src/gen/main.rnx", MAIN_SRC, .Overwrite);
+    let threw = false;
+    try {
+        packPackageOrThrow(dir, dir + "/genentry-out");
+    } catch (err) {
+        threw = true;
+        let msg = err as String;
+        assert(msg.contains("src/gen/main.rnx"), "error does not name the entry");
+        assert(msg.contains("OCI"), "error does not mention OCI");
+    }
+    assert(threw, "entry under generated dir accepted");
+}
+
+test fn degenerateBindgenOutputDirFailsClosed() {
+    let dir = sandboxRoot() + "/pack-gendot";
+    fs.mkdirAll(dir + "/src");
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"probe\",\n        version: \"1.2.3\"\n    },\n    bindgen: \{\n        headers: [\"build/foo.h\"],\n        native_lib: \"foo\",\n        outputs: \{\n            \".\": \{ title: \"foo.rnx\" }\n        }\n    }\n}\n");
+    fs.writeText(dir + "/src/main.rnx", "fn Main(): Int \{ return 0; }\n", .Overwrite);
+    let threw = false;
+    try {
+        packPackageOrThrow(dir, dir + "/gendot-out");
+    } catch (err) {
+        threw = true;
+        assert((err as String).contains("output directory"), "wrong refusal message");
+    }
+    assert(threw, "degenerate output dir accepted");
+}
+
+test fn genDirWithoutDriverStillShips() {
+    let dir = sandboxRoot() + "/pack-nogendriver";
+    writeProbe(dir, false);
+    fs.mkdirAll(dir + "/src/gen");
+    fs.writeText(dir + "/src/gen/hand.rnx", "fn Main(): Int \{ return 0; }\n", .Overwrite);
+    let files = Pack.packageFileList(dir).unwrap();
+    assert(hasPath(files, "src/gen/hand.rnx"), "hand-written gen file dropped");
+}
+
+test fn missingManifestRejected() {
+    let dir = sandboxRoot() + "/pack-nomanifest";
+    fs.mkdirAll(dir + "/src");
+    fs.writeText(dir + "/src/main.rnx", MAIN_SRC, .Overwrite);
+    let threw = false;
+    try {
+        packPackageOrThrow(dir, dir + "/nomanifest-out");
+    } catch (err) {
+        threw = true;
+        assert((err as String).contains("rnx pack needs a [project] manifest"), "wrong refusal message");
+    }
+    assert(threw, "missing manifest accepted");
+    let dir2 = sandboxRoot() + "/pack-noproject";
+    fs.mkdirAll(dir2);
+    writeProtectedFile(dir2 + "/Project.config", "export default \{\n    entries: \{\n        main: \"src/main.rnx\"\n    }\n}\n");
+    let threw2 = false;
+    try {
+        packPackageOrThrow(dir2, dir2 + "/noproject-out");
+    } catch (err) {
+        threw2 = true;
+        assert((err as String).contains("rnx pack needs a [project] manifest"), "wrong refusal message");
+    }
+    assert(threw2, "projectless manifest accepted");
+}
+
+test fn missingEntryRejected() {
+    let dir = sandboxRoot() + "/pack-noentry";
+    fs.mkdirAll(dir);
+    writeProtectedFile(dir + "/Project.config", "export default \{\n    project: \{\n        name: \"probe\",\n        version: \"1.2.3\"\n    }\n}\n");
+    let threw = false;
+    try {
+        packPackageOrThrow(dir, dir + "/noentry-out");
+    } catch (err) {
+        threw = true;
+        assert((err as String).contains("package entry `src/main.rnx` does not exist"), "wrong refusal message");
+    }
+    assert(threw, "missing entry accepted");
+}

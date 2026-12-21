@@ -1,0 +1,717 @@
+//! Package bundling, ported from compiler/frontend/src/pack.rs.
+//!
+//! `packPackage` selects the files a registry chunk ships: Project.config,
+//! the declared entry files, every `src/**/*.rnx`, the docs tree, and the
+//! root README/LICENSE. `target`, `.git`, `.rnx`, `.rnx-cache`, and `tests`
+//! are excluded structurally, and Project.deplock is consumer-only, so it
+//! never ships. Names collect into a sorted set, parent directory records
+//! are synthesized from path prefixes, and the globally sorted (name, kind)
+//! list feeds the selfhost TarWriter, so two packs of one tree are
+//! byte-identical. The companion file is `<stem>.sha256`, holding
+//! `<digest>  <stem>.tar` with the SHA-256 of the archive.
+//!
+//! Two ports are deliberate. The Rust `Manifest` parameter becomes a parse
+//! of the package's own Project.config through `@std/config`, because the
+//! port receives no manifest. Failures throw strings instead of returning
+//! `Diagnostic` codes, because this package may only depend on `@std/*` and
+//! the sibling tar/checksum packages; message text is preserved wherever
+//! the underlying error text allows. Declared bindgen output directories
+//! are honored: generated directories stay out of chunks and entries under
+//! them fail closed.
+import fs, {
+    FileStat
+} from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Config } from "@std/config";
+import { sortInPlaceBy } from "@std/collections";
+import { TarWriter } from "../tar/lib";
+import { Sha256 } from "../checksum/lib";
+
+const DEFAULT_ENTRY: String = "src/main.rnx";
+
+fn cmpStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn joinPath(dir: String, name: String): String {
+    if dir.endsWith("/") {
+        return dir + name;
+    }
+    return dir + "/" + name;
+}
+
+fn joinRel(rel: String, name: String): String {
+    if rel == "" {
+        return name;
+    }
+    return rel + "/" + name;
+}
+
+fn errText<T>(r: Result<T, String>): String {
+    switch r {
+        case.Ok(v): return "";
+        case.Err(e): return e;
+    }
+}
+
+fn dedupSorted(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        if out.length() == 0 || out[out.length() - 1] != xs[i] {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sanitizeName(name: String): String {
+    let parts: Array<String> = [];
+    for ch in name.split("") {
+        let c = ch.charCodeAt(0);
+        let keep = (c >= 48 && c <= 57)
+        || (c >= 97 && c <= 122)
+        || (c >= 65 && c <= 90)
+        || c == 95
+        || c == 45
+        || c == 46;
+        if keep {
+            parts.push(ch);
+        } else {
+            parts.push("_");
+        }
+    }
+    return parts.join("");
+}
+
+fn isScopeSegment(s: String, max: Int): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let first = s.charCodeAt(0);
+    let firstOk = (first >= 97 && first <= 122) || (first >= 48 && first <= 57);
+    if !firstOk {
+        return false;
+    }
+    let rest = s.slice(1, s.length());
+    if rest.length() > max {
+        return false;
+    }
+    let i = 0;
+    while i < rest.length() {
+        let c = rest.charCodeAt(i);
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isPackageName(full: String): Bool {
+    if full.startsWith("@") {
+        let scoped = full.slice(1, full.length());
+        let slash = scoped.indexOf("/");
+        if slash < 0 {
+            return false;
+        }
+        let scope = scoped.slice(0, slash);
+        let name = scoped.slice(slash + 1, scoped.length());
+        return scope.length() > 0
+        && name.length() > 0
+        && isScopeSegment(scope, 31)
+        && isScopeSegment(name, 63);
+    }
+    return full.length() > 0 && isScopeSegment(full, 63);
+}
+
+fn isPackName(name: String): Bool {
+    if name.startsWith("@") {
+        return isPackageName(name);
+    }
+    if name.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn isPackVersion(version: String): Bool {
+    let dash = version.indexOf("-");
+    let hasPre = dash >= 0;
+    let core = hasPre? version.slice(0, dash): version;
+    let pre = hasPre? version.slice(dash + 1, version.length()): "";
+    let parts = core.split(".");
+    if parts.length() != 3 {
+        return false;
+    }
+    let i = 0;
+    while i < 3 {
+        let part = parts[i];
+        if part.length() == 0 {
+            return false;
+        }
+        let j = 0;
+        while j < part.length() {
+            let c = part.charCodeAt(j);
+            if c < 48 || c > 57 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if !hasPre {
+        return true;
+    }
+    if pre.length() == 0 {
+        return false;
+    }
+    let j = 0;
+    while j < pre.length() {
+        let c = pre.charCodeAt(j);
+        let ok = (c >= 48 && c <= 57)
+        || (c >= 97 && c <= 122)
+        || (c >= 65 && c <= 90)
+        || c == 45
+        || c == 46;
+        if !ok {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn normalizeGenDir(dir: String): String {
+    let out = dir.replaceAll("\\", "/");
+    let cur = out;
+    while cur.startsWith("./") {
+        cur = cur.slice(2, cur.length());
+    }
+    while cur.length() > 1 && cur.endsWith("/") {
+        cur = cur.slice(0, cur.length() - 1);
+    }
+    return cur;
+}
+
+fn generatedDirsFrom(raw: Array<String>): Array<String> {
+    let dirs: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        let norm = normalizeGenDir(raw[i]);
+        if norm != "" && norm != "." && norm != "/" {
+            dirs.push(norm);
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(dirs, (a: String, b: String): Int => cmpStrings(a, b));
+    return dedupSorted(dirs);
+}
+
+class PackManifest {
+    let name: String;
+    let version: String;
+    let entryMain: String;
+    let entryLib: String;
+    let entryCabi: String;
+    let docsEntry: String;
+    let binNames: Array<String>;
+    let binTargets: Array<String>;
+    let rawGenDirs: Array<String>;
+    let genDirs: Array<String>;
+
+    init(
+        name: String,
+        version: String,
+        entryMain: String,
+        entryLib: String,
+        entryCabi: String,
+        docsEntry: String,
+        binNames: Array<String>,
+        binTargets: Array<String>,
+        rawGenDirs: Array<String>,
+        genDirs: Array<String>) {
+            this.name = name;
+            this.version = version;
+            this.entryMain = entryMain;
+            this.entryLib = entryLib;
+            this.entryCabi = entryCabi;
+            this.docsEntry = docsEntry;
+            this.binNames = binNames;
+            this.binTargets = binTargets;
+            this.rawGenDirs = rawGenDirs;
+            this.genDirs = genDirs;
+        }
+}
+
+fn loadManifestOrThrow(dir: String): PackManifest throws {
+    let cfgRes = fs.readText(joinPath(dir, "Project.config"));
+    if cfgRes.isErr() {
+        throw "rnx pack needs a [project] manifest";
+    }
+    let doc = Config.parse(cfgRes.unwrap());
+    let project = doc.object("project");
+    if project == null {
+        throw "rnx pack needs a [project] manifest";
+    }
+    let entries = doc.object("entries");
+    let binNames: Array<String> = [];
+    let binTargets: Array<String> = [];
+    let bins = entries?.object("bins");
+    if bins != null {
+        let keys = bins.keys();
+        sortInPlaceBy(keys, (a: String, b: String): Int => cmpStrings(a, b));
+        let i = 0;
+        while i < keys.length() {
+            binNames.push(keys[i]);
+            let value = bins.get(keys[i]);
+            binTargets.push(value as String);
+            i = i + 1;
+        }
+    }
+    let bindgen = doc.object("bindgen");
+    let outputs = bindgen?.object("outputs");
+    let rawGenDirs: Array<String> = [];
+    if outputs != null {
+        rawGenDirs = outputs.keys();
+    }
+    return new PackManifest(
+        project?.text("name") ?? "",
+        project?.text("version") ?? "",
+        entries?.text("main") ?? DEFAULT_ENTRY,
+        entries?.text("lib") ?? "",
+        entries?.text("cabi") ?? "",
+        entries?.text("docs") ?? "",
+        binNames,
+        binTargets,
+        rawGenDirs,
+        generatedDirsFrom(rawGenDirs));
+}
+
+fn excludedRel(rel: String): Bool {
+    return rel == "target"
+    || rel.startsWith("target/")
+    || rel == ".git"
+    || rel.startsWith(".git/")
+    || rel == ".rnx"
+    || rel.startsWith(".rnx/")
+    || rel == ".rnx-cache"
+    || rel.startsWith(".rnx-cache/")
+    || rel == "tests"
+    || rel.startsWith("tests/");
+}
+
+fn underGeneratedDirHit(rel: String, dirs: Array<String>): String {
+    let flat = rel.replaceAll("\\", "/");
+    let i = 0;
+    while i < dirs.length() {
+        let d = dirs[i];
+        if flat == d || flat.startsWith(d + "/") {
+            return d;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn pushRel(rels: Array<String>, rel: String, genDirs: Array<String>): Void {
+    let text = rel.replaceAll("\\", "/");
+    if text != "" && !excludedRel(text) && underGeneratedDirHit(text, genDirs) == "" {
+        rels.push(text);
+    }
+}
+
+fn walkRnxInto(dir: String, rel: String, out: Array<String>): Void throws {
+    let namesRes = fs.readDir(dir);
+    if namesRes.isErr() {
+        throw "cannot read " + dir + ": " + errText<Array<String>>(namesRes);
+    }
+    let names = namesRes.unwrap();
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let childDir = joinPath(dir, name);
+        if fs.isDir(childDir) {
+            walkRnxInto(childDir, joinRel(rel, name), out);
+        } else if name.endsWith(".rnx") {
+            out.push(joinRel(rel, name));
+        }
+        i = i + 1;
+    }
+}
+
+fn walkMdInto(dir: String, rel: String, out: Array<String>): Void throws {
+    let namesRes = fs.readDir(dir);
+    if namesRes.isErr() {
+        throw "cannot read " + dir + ": " + errText<Array<String>>(namesRes);
+    }
+    let names = namesRes.unwrap();
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let childDir = joinPath(dir, name);
+        if fs.isDir(childDir) {
+            walkMdInto(childDir, joinRel(rel, name), out);
+        } else if name.endsWith(".md") {
+            out.push(joinRel(rel, name));
+        }
+        i = i + 1;
+    }
+}
+
+fn validateForPackOf(dir: String, manifest: PackManifest): Void throws {
+    if !isPackName(manifest.name) {
+        throw "invalid package name `" + manifest.name + "`: use lowercase alphanumeric characters and hyphens";
+    }
+    if !isPackVersion(manifest.version) {
+        throw "invalid package version `" + manifest.version + "`: use SemVer `X.Y.Z`";
+    }
+    let entry = joinPath(dir, manifest.entryMain);
+    if !fs.isFile(entry) {
+        throw "package entry `" + manifest.entryMain + "` does not exist";
+    }
+    let i = 0;
+    while i < manifest.rawGenDirs.length() {
+        let raw = manifest.rawGenDirs[i];
+        let norm = normalizeGenDir(raw);
+        if norm == "" || norm == "." || norm == "/" || norm == ".." || norm.startsWith("../") {
+            throw "bindgen output `" + raw + "` is not a shippable output directory: declare a package-relative directory such as `src/gen`";
+        }
+        i = i + 1;
+    }
+    let labels: Array<String> = ["main entry"];
+    let targets: Array<String> = [manifest.entryMain];
+    if manifest.entryLib != "" {
+        labels.push("lib entry");
+        targets.push(manifest.entryLib);
+    }
+    if manifest.entryCabi != "" {
+        labels.push("cabi entry");
+        targets.push(manifest.entryCabi);
+    }
+    let j = 0;
+    while j < manifest.binNames.length() {
+        labels.push("bin entry `" + manifest.binNames[j] + "`");
+        targets.push(manifest.binTargets[j]);
+        j = j + 1;
+    }
+    let k = 0;
+    while k < labels.length() {
+        let target = targets[k];
+        let hit = underGeneratedDirHit(target, manifest.genDirs);
+        if hit != "" {
+            throw "package " + labels[k] + " `" + target + "` lives under bindgen output `" + hit + "`: generated bindings ship as OCI artifacts, never registry chunks (move hand-written sources out of generated directories)";
+        }
+        k = k + 1;
+    }
+}
+
+fn collectPackNamesOf(dir: String, manifest: PackManifest): Array < String > throws {
+    validateForPackOf(dir, manifest);
+    let rels: Array<String> = [];
+    let genDirs = manifest.genDirs;
+    pushRel(rels, "Project.config", genDirs);
+    if fs.isFile(joinPath(dir, manifest.entryMain)) {
+        pushRel(rels, manifest.entryMain, genDirs);
+    }
+    if manifest.entryLib != "" && fs.isFile(joinPath(dir, manifest.entryLib)) {
+        pushRel(rels, manifest.entryLib, genDirs);
+    }
+    if manifest.entryCabi != "" && fs.isFile(joinPath(dir, manifest.entryCabi)) {
+        pushRel(rels, manifest.entryCabi, genDirs);
+    }
+    let j = 0;
+    while j < manifest.binNames.length() {
+        let target = manifest.binTargets[j];
+        if fs.isFile(joinPath(dir, target)) {
+            pushRel(rels, target, genDirs);
+        }
+        j = j + 1;
+    }
+    let srcDir = joinPath(dir, "src");
+    if fs.isDir(srcDir) {
+        let found: Array<String> = [];
+        walkRnxInto(srcDir, "src", found);
+        let i = 0;
+        while i < found.length() {
+            pushRel(rels, found[i], genDirs);
+            i = i + 1;
+        }
+    }
+    if manifest.docsEntry != "" {
+        let docsDir = joinPath(dir, manifest.docsEntry);
+        if fs.isDir(docsDir) {
+            let docsRel = manifest.docsEntry;
+            while docsRel.endsWith("/") {
+                docsRel = docsRel.slice(0, docsRel.length() - 1);
+            }
+            let found: Array<String> = [];
+            walkMdInto(docsDir, docsRel, found);
+            let i = 0;
+            while i < found.length() {
+                pushRel(rels, found[i], genDirs);
+                i = i + 1;
+            }
+        }
+    }
+    let rootNames: Array<String> = ["README", "README.md", "LICENSE", "LICENSE.txt"];
+    let i = 0;
+    while i < rootNames.length() {
+        if fs.isFile(joinPath(dir, rootNames[i])) {
+            pushRel(rels, rootNames[i], genDirs);
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(rels, (a: String, b: String): Int => cmpStrings(a, b));
+    return dedupSorted(rels);
+}
+
+export class PackedFile {
+    let path: String;
+    let size: Int;
+
+    init(path: String, size: Int) {
+        this.path = path;
+        this.size = size;
+    }
+}
+
+fn packageFileListOf(dir: String, manifest: PackManifest): Array < PackedFile > throws {
+    let names = collectPackNamesOf(dir, manifest);
+    let out: Array<PackedFile> = [];
+    let i = 0;
+    while i < names.length() {
+        let stRes = fs.stat(joinPath(dir, names[i]));
+        if stRes.isErr() {
+            throw "cannot read " + names[i] + ": " + errText<FileStat>(stRes);
+        }
+        out.push(new PackedFile(names[i], stRes.unwrap().size));
+        i = i + 1;
+    }
+    sortInPlaceBy(out, (a: PackedFile, b: PackedFile): Int => cmpStrings(a.path, b.path));
+    return out;
+}
+
+class NamedBytes {
+    let name: String;
+    let bytes: Array<Int>;
+
+    init(name: String, bytes: Array<Int>) {
+        this.name = name;
+        this.bytes = bytes;
+    }
+}
+
+class TarRecord {
+    let name: String;
+    let isDir: Bool;
+
+    init(name: String, isDir: Bool) {
+        this.name = name;
+        this.isDir = isDir;
+    }
+}
+
+fn findFileIndex(files: Array<NamedBytes>, name: String): Int {
+    let i = 0;
+    while i < files.length() {
+        if files[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn assembleTarOf(names: Array<String>, files: Array<NamedBytes>): Array < Int > throws {
+    let dirs: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        let parts = names[i].split("/");
+        let segs: Array<String> = [];
+        let limit = parts.length() - 1;
+        let j = 0;
+        while j < limit {
+            segs.push(parts[j]);
+            dirs.push(segs.join("/"));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    sortInPlaceBy(dirs, (a: String, b: String): Int => cmpStrings(a, b));
+    let uniqueDirs = dedupSorted(dirs);
+    let ordered: Array<TarRecord> = [];
+    i = 0;
+    while i < uniqueDirs.length() {
+        ordered.push(new TarRecord(uniqueDirs[i] + "/", true));
+        i = i + 1;
+    }
+    i = 0;
+    while i < names.length() {
+        ordered.push(new TarRecord(names[i], false));
+        i = i + 1;
+    }
+    sortInPlaceBy(ordered, (a: TarRecord, b: TarRecord): Int => cmpStrings(a.name, b.name));
+    let buf: Array<Int> = [];
+    let tar = new TarWriter(buf);
+    i = 0;
+    while i < ordered.length() {
+        let rec = ordered[i];
+        if rec.isDir {
+            tar.addDir(rec.name);
+        } else {
+            let idx = findFileIndex(files, rec.name);
+            if idx < 0 {
+                throw "cannot read " + rec.name + ": missing entry";
+            }
+            tar.addFile(rec.name, files[idx].bytes);
+        }
+        i = i + 1;
+    }
+    tar.finish();
+    return buf;
+}
+
+fn buildPackageTarOf(dir: String, manifest: PackManifest): Array < Int > throws {
+    let names = collectPackNamesOf(dir, manifest);
+    let files: Array<NamedBytes> = [];
+    let i = 0;
+    while i < names.length() {
+        let content = fs.readBytes(joinPath(dir, names[i]));
+        if content.isErr() {
+            throw "cannot read " + names[i] + ": " + errText<ByteBuffer>(content);
+        }
+        files.push(new NamedBytes(names[i], content.unwrap().toArray()));
+        i = i + 1;
+    }
+    return assembleTarOf(names, files);
+}
+
+fn packageStemOf(manifest: PackManifest): String {
+    return sanitizeName(manifest.name) + "-" + sanitizeName(manifest.version);
+}
+
+export class PackOutput {
+    let tarPath: String;
+    let shaPath: String;
+
+    init(tarPath: String, shaPath: String) {
+        this.tarPath = tarPath;
+        this.shaPath = shaPath;
+    }
+}
+
+fn packageStemOrThrow(dir: String): String throws {
+    let manifest = loadManifestOrThrow(dir);
+    return packageStemOf(manifest);
+}
+
+fn validateForPackOrThrow(dir: String): Void throws {
+    let manifest = loadManifestOrThrow(dir);
+    validateForPackOf(dir, manifest);
+}
+
+fn packageFileListOrThrow(dir: String): Array < PackedFile > throws {
+    let manifest = loadManifestOrThrow(dir);
+    return packageFileListOf(dir, manifest);
+}
+
+fn buildPackageTarOrThrow(dir: String): Array < Int > throws {
+    let manifest = loadManifestOrThrow(dir);
+    return buildPackageTarOf(dir, manifest);
+}
+
+fn packPackageOrThrow(dir: String, outDir: String): PackOutput throws {
+    let manifest = loadManifestOrThrow(dir);
+    let stem = packageStemOf(manifest);
+    let buf = buildPackageTarOf(dir, manifest);
+    let mk = fs.mkdirAll(outDir);
+    if mk.isErr() {
+        throw "cannot write " + outDir + ": " + errText<Bool>(mk);
+    }
+    let tarPath = joinPath(outDir, stem + ".tar");
+    let written = fs.writeBytes(tarPath, ByteBuffer.fromArray(buf), .Overwrite);
+    if written.isErr() {
+        throw "cannot write " + tarPath + ": " + errText<Int>(written);
+    }
+    let digest = Sha256.hexdigest(buf);
+    let shaPath = joinPath(outDir, stem + ".sha256");
+    let line = digest + "  " + stem + ".tar\n";
+    let shaWritten = fs.writeText(shaPath, line, .Overwrite);
+    if shaWritten.isErr() {
+        throw "cannot write " + shaPath + ": " + errText<Int>(shaWritten);
+    }
+    return new PackOutput(tarPath, shaPath);
+}
+
+export class Pack {
+    static packageStem(dir: String): Result<String, String> {
+        try {
+            return Result.Ok<String, String>(packageStemOrThrow(dir));
+        } catch (err) {
+            return Result.Err<String, String>(err as String);
+        }
+    }
+
+    static validateForPack(dir: String): Result<Void, String> {
+        try {
+            validateForPackOrThrow(dir);
+            return Result.Ok<Void, String>(null);
+        } catch (err) {
+            return Result.Err<Void, String>(err as String);
+        }
+    }
+
+    static packageFileList(dir: String): Result<Array<PackedFile>, String> {
+        try {
+            return Result.Ok<Array<PackedFile>, String>(packageFileListOrThrow(dir));
+        } catch (err) {
+            return Result.Err<Array<PackedFile>, String>(err as String);
+        }
+    }
+
+    static buildPackageTar(dir: String): Result<Array<Int>, String> {
+        try {
+            return Result.Ok<Array<Int>, String>(buildPackageTarOrThrow(dir));
+        } catch (err) {
+            return Result.Err<Array<Int>, String>(err as String);
+        }
+    }
+
+    static packPackage(dir: String, outDir: String): Result<PackOutput, String> {
+        try {
+            return Result.Ok<PackOutput, String>(packPackageOrThrow(dir, outDir));
+        } catch (err) {
+            return Result.Err<PackOutput, String>(err as String);
+        }
+    }
+}
