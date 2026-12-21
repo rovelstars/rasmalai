@@ -1,0 +1,607 @@
+//! Ported tests from `compiler/frontend/src/rustdep/bridge.rs`.
+import {
+    RustGraphRequest,
+    RustSource,
+    BridgeInputs,
+    BridgeProfile,
+    LtoMode,
+    CACHE_ROOT,
+    bridgeCacheKey,
+    bridgePackageKey,
+    bridgePackageNameForInputs,
+    bridgePackageName,
+    bridgeManifest,
+    bridgeSource,
+    bridgeTargetDir,
+    isBridgeKey,
+    sharedOutputKey,
+    pruneCacheAt,
+    parseCargoLock,
+    resolveLockVersion,
+    mergeDependencies,
+    scanPathRoots,
+    withAllocExtern,
+    writeIfChanged,
+    generateBridge,
+    LockVersionHit
+} from "../lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { Process } from "@std/process";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { dirUsageBytes } from "../../cache/cache";
+
+fn requestNamed(name: String): RustGraphRequest {
+    return new RustGraphRequest(name, name, "/tmp/pkg", RustSource.CratesIo, "1.0", ["trace"], false, false, null, new Map<String, String>());
+}
+
+fn makeInputs(): BridgeInputs {
+    return new BridgeInputs([requestNamed("serde-json"), requestNamed("wgpu")], "1.100.1", "23.1", "x86_64-unknown-linux-gnu", BridgeProfile.Dev, LtoMode.Off, [], false, 0);
+}
+
+fn assertContains(haystack: String, needle: String, label: String): Void {
+    assert(haystack.contains(needle), label + ": missing " + needle);
+}
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-rustdep7b-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn parentOf(path: String): String {
+    let slash = -1;
+    let i = 0;
+    while i < path.length() {
+        if path.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i + 1;
+    }
+    if slash <= 0 {
+        return "/";
+    }
+    return path.slice(0, slash);
+}
+
+fn joinTwo(a: String, b: String): String {
+    return a + "/" + b;
+}
+
+fn timedFile(path: String, bytes: Array<Int>, secs: Int): Void {
+    fs.mkdirAll(parentOf(path));
+    let written = fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+    assert(written.isOk(), "fixture write");
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed");
+}
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+test fn codegenUnitsFollowJobsAndMemory() {
+    let one = makeInputs();
+    one.jobs = 1;
+    assert(one.codegenUnits() == 1, "one job one unit");
+    let many = makeInputs();
+    many.jobs = 4;
+    assert(many.codegenUnits() == 4, "four jobs four units");
+    let auto = makeInputs();
+    assert(auto.codegenUnits() >= 1, "auto units positive");
+    let manifest = bridgeManifest(many, "0123456789abcdef0123", "0123456789abcdef0123");
+    assertContains(manifest, "codegen-units = 4", "manifest units");
+    let fat = makeInputs();
+    fat.jobs = 4;
+    fat.lto = LtoMode.Fat;
+    assert(fat.codegenUnits() == 1, "fat one unit");
+    let fatManifest = bridgeManifest(fat, "0123456789abcdef0123", "0123456789abcdef0123");
+    assertContains(fatManifest, "codegen-units = 1", "fat manifest units");
+    assertContains(fatManifest, "lto = \"fat\"", "fat lto");
+}
+
+test fn targetDirIsSharedAcrossKeys() {
+    let a = bridgeTargetDir("/tmp/project", "aaaaaaaaaaaaaaaaaaaa");
+    let b = bridgeTargetDir("/tmp/project", "bbbbbbbbbbbbbbbbbbbb");
+    assert(a == b, "shared target dir");
+}
+
+test fn bridgeKeysAreTwentyLowercaseHexDigits() {
+    assert(isBridgeKey("0123456789abcdef0123"), "valid key");
+    assert(!isBridgeKey("0123456789ABCDEF0123"), "uppercase rejected");
+    assert(!isBridgeKey("0123456789abcdef012"), "short rejected");
+    assert(!isBridgeKey("0123456789abcdef01234"), "long rejected");
+    assert(!isBridgeKey("not-a-bridge-key"), "junk rejected");
+}
+
+test fn sharedOutputNamesResolveToTheirBridgeKey() {
+    let key = "0123456789abcdef0123";
+    assert(sharedOutputKey("librnx_bridge_" + key + ".a") == key, "staticlib");
+    assert(sharedOutputKey("librnx_bridge_" + key + "-abc123.rlib") == key, "dep rlib");
+    assert(sharedOutputKey("rnx_bridge_" + key + "-abc123") == key, "bare");
+    assert(sharedOutputKey("librnx_bridge_" + key + "_extra.a") == null, "underscore tail rejected");
+    assert(sharedOutputKey("libserde.rlib") == null, "foreign rejected");
+}
+
+test fn writeIfChangedCreatesThenSkipsIdenticalBytes() {
+    let dir = scratchDir("bridge-write-if-changed");
+    let path = dir + "/lib.rs";
+    let first = writeIfChanged(path, bytesOf("one"));
+    assert(first.isOk() && first.unwrap() == true, "first write");
+    let readBack = fs.readText(path);
+    assert(readBack.isOk() && readBack.unwrap() == "one", "content one");
+    timedFile(path, bytesOf("one"), 30);
+    let before = fs.stat(path);
+    assert(before.isOk() && before.unwrap().modified == 30, "mtime set");
+    let second = writeIfChanged(path, bytesOf("one"));
+    assert(second.isOk() && second.unwrap() == false, "identical skipped");
+    let after = fs.stat(path);
+    assert(after.isOk() && after.unwrap().modified == 30, "mtime unchanged");
+    let third = writeIfChanged(path, bytesOf("two"));
+    assert(third.isOk() && third.unwrap() == true, "changed written");
+    let afterTwo = fs.stat(path);
+    assert(afterTwo.isOk() && afterTwo.unwrap().modified != 30, "mtime changed");
+    let content = fs.readText(path);
+    assert(content.isOk() && content.unwrap() == "two", "content two");
+    fs.removeAll(dir);
+}
+
+test fn pruneCacheAtRemovesStaleKeyOutputsAndKeepsTheCurrentKey() {
+    let root = scratchDir("bridge-prune");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    fs.mkdirAll(root + "/global-cache");
+    let target = root + "/target-root";
+    let oldKey = "aaaaaaaaaaaaaaaaaaaa";
+    let current = "bbbbbbbbbbbbbbbbbbbb";
+    let sharedKey = "cccccccccccccccccccc";
+    let oldDir = target + "/" + oldKey + "/debug/deps";
+    timedFile(oldDir + "/libserde.rlib", bytesOf("stale"), 10);
+    let currentDir = target + "/" + current + "/debug/deps";
+    timedFile(currentDir + "/librnx.rlib", bytesOf("current"), 90);
+    let shared = target + "/x86_64-unknown-linux-gnu/debug";
+    let package = bridgePackageName(sharedKey);
+    let sharedOutput = shared + "/lib" + package + ".a";
+    let sharedDep = shared + "/deps/lib" + package + "-abc123.rlib";
+    timedFile(sharedOutput, bytesOf("shared"), 20);
+    timedFile(sharedDep, bytesOf("dep"), 20);
+    timedFile(target + "/x86_64-unknown-linux-gnu/doc/serde.json", bytesOf("keep"), 1);
+    let generatedOld = root + "/" + CACHE_ROOT + "/" + oldKey;
+    timedFile(generatedOld + "/Cargo.toml", bytesOf("old manifest"), 30);
+    let generatedCurrent = root + "/" + CACHE_ROOT + "/" + current;
+    timedFile(generatedCurrent + "/Cargo.toml", bytesOf("new manifest"), 80);
+    let expected = dirUsageBytes(target + "/" + oldKey) + dirUsageBytes(generatedOld) + fs.stat(sharedOutput).unwrap().size + fs.stat(sharedDep).unwrap().size;
+    let freed = pruneCacheAt(root, target, current, 0);
+    assert(freed == expected, "freed bytes " + freed.toString() + " vs " + expected.toString());
+    assert(!fs.exists(oldDir), "old dir gone");
+    assert(!fs.exists(sharedOutput), "shared output gone");
+    assert(!fs.exists(sharedDep), "shared dep gone");
+    assert(!fs.exists(generatedOld), "generated old gone");
+    assert(fs.isFile(currentDir + "/librnx.rlib"), "current kept");
+    assert(fs.isFile(generatedCurrent + "/Cargo.toml"), "generated current kept");
+    assert(fs.isFile(target + "/x86_64-unknown-linux-gnu/doc/serde.json"), "doc kept");
+    fs.removeAll(root);
+}
+
+test fn pruneCacheAtStopsOnceTheCapIsMet() {
+    let root = scratchDir("bridge-prune-cap");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    fs.mkdirAll(root + "/global-cache");
+    let target = root + "/target-root";
+    let older = "aaaaaaaaaaaaaaaaaaaa";
+    let newer = "bbbbbbbbbbbbbbbbbbbb";
+    timedFile(target + "/" + older + "/payload", bytesOf("12345"), 10);
+    timedFile(target + "/" + newer + "/payload", bytesOf("1234567"), 20);
+    pruneCacheAt(root, target, null, 7);
+    assert(!fs.exists(target + "/" + older), "older pruned");
+    assert(fs.isFile(target + "/" + newer + "/payload"), "newer kept");
+    fs.removeAll(root);
+}
+
+test fn cacheKeyIsStableAndInputsSensitive() {
+    let key = bridgeCacheKey(makeInputs());
+    assert(key.length() == 20, "key length");
+    assert(key == bridgeCacheKey(makeInputs()), "key stable");
+    let changed = makeInputs();
+    changed.llvmVersion = "22.1";
+    assert(key != bridgeCacheKey(changed), "llvm sensitive");
+}
+
+test fn usedSymbolsChangeTheFullKeyButNotThePackageKey() {
+    let base = bridgeCacheKey(makeInputs());
+    let package = bridgePackageKey(makeInputs());
+    let changed = makeInputs();
+    changed.usedSymbols = ["rnx_probe_add"];
+    assert(base != bridgeCacheKey(changed), "symbols change full key");
+    assert(package == bridgePackageKey(changed), "symbols keep package key");
+    let rustcChanged = makeInputs();
+    rustcChanged.rustcVersion = "1.99.0";
+    assert(package != bridgePackageKey(rustcChanged), "rustc sensitive");
+    let hostChanged = makeInputs();
+    hostChanged.host = "aarch64-unknown-linux-gnu";
+    assert(package != bridgePackageKey(hostChanged), "host sensitive");
+    let profileChanged = makeInputs();
+    profileChanged.profile = BridgeProfile.Release;
+    assert(package != bridgePackageKey(profileChanged), "profile sensitive");
+    let ltoChanged = makeInputs();
+    ltoChanged.lto = LtoMode.Fat;
+    assert(package != bridgePackageKey(ltoChanged), "lto sensitive");
+}
+
+test fn packageKeyTracksEveryNonSymbolInput() {
+    let package = bridgePackageKey(makeInputs());
+    let llvmChanged = makeInputs();
+    llvmChanged.llvmVersion = "22.1";
+    assert(package != bridgePackageKey(llvmChanged), "llvm sensitive");
+    let asyncChanged = makeInputs();
+    asyncChanged.requests[0].asyncPromise = true;
+    assert(package != bridgePackageKey(asyncChanged), "async sensitive");
+    let traceChanged = makeInputs();
+    traceChanged.nativeTrace = true;
+    assert(package != bridgePackageKey(traceChanged), "trace sensitive");
+    let versionChanged = makeInputs();
+    versionChanged.requests[0].version = "2.0";
+    assert(package != bridgePackageKey(versionChanged), "version sensitive");
+    let featuresChanged = makeInputs();
+    featuresChanged.requests[0].features = ["other"];
+    assert(package != bridgePackageKey(featuresChanged), "features sensitive");
+    let jobsChanged = makeInputs();
+    jobsChanged.jobs = 1;
+    assert(package != bridgePackageKey(jobsChanged), "jobs sensitive");
+    let ltoChanged = makeInputs();
+    ltoChanged.lto = LtoMode.Thin;
+    assert(package != bridgePackageKey(ltoChanged), "lto sensitive");
+}
+
+test fn generatedManifestUsesTheStabilizedPackageName() {
+    let dir = scratchDir("bridge-package-name");
+    let base = makeInputs();
+    let baseKey = bridgeCacheKey(base);
+    let firstRes = generateBridge(dir, baseKey, base);
+    assert(firstRes.isOk(), "first generate");
+    let first = firstRes.unwrap();
+    let firstManifest = fs.readText(first.manifestPath).unwrap();
+    let changed = makeInputs();
+    changed.usedSymbols = ["rnx_probe_add"];
+    let changedKey = bridgeCacheKey(changed);
+    assert(baseKey != changedKey, "keys differ");
+    let secondRes = generateBridge(dir, changedKey, changed);
+    assert(secondRes.isOk(), "second generate");
+    let second = secondRes.unwrap();
+    let secondManifest = fs.readText(second.manifestPath).unwrap();
+    let packageName = bridgePackageNameForInputs(base);
+    assertContains(firstManifest, "name = \"" + packageName + "\"", "first package name");
+    assertContains(secondManifest, "name = \"" + packageName + "\"", "second package name");
+    assertContains(firstManifest, "version = \"0.0.0-" + baseKey + "\"", "first version tag");
+    assertContains(secondManifest, "version = \"0.0.0-" + changedKey + "\"", "second version tag");
+    assert(first.dir != second.dir, "dirs differ");
+    fs.removeAll(dir);
+}
+
+test fn opaquePathsChangeTheCacheKey() {
+    let base = bridgeCacheKey(makeInputs());
+    let changed = makeInputs();
+    changed.requests[0].opaquePaths.set("Rect", "crate::vello_cpu::Rect");
+    let withRect = bridgeCacheKey(changed);
+    assert(base != withRect, "opaque changes key");
+    changed.requests[0].opaquePaths.set("Rect", "crate::vello_cpu::OtherRect");
+    assert(withRect != bridgeCacheKey(changed), "opaque value changes key");
+}
+
+test fn encodedConfigSectionsChangeTheCacheKey() {
+    let base = bridgeCacheKey(makeInputs());
+    let cases: Array<Array<String>> = [
+        ["@bitflags", "FlagsA,FlagsB"],
+        ["@externalValues", "SomeValue"],
+        ["@monomorphs", "Widget<i32>"]];
+        let ci = 0;
+        while ci < cases.length() {
+            let changed = makeInputs();
+            changed.requests[0].opaquePaths.set(cases[ci][0], cases[ci][1]);
+            assert(base != bridgeCacheKey(changed), "section changes key " + cases[ci][0]);
+            changed.requests[0].opaquePaths.set(cases[ci][0], cases[ci][1] + "Changed");
+            assert(bridgeCacheKey(makeInputs()) != bridgeCacheKey(changed), "section value changes key " + cases[ci][0]);
+            ci = ci + 1;
+        }
+}
+
+test fn nativeTraceFlagOnlyChangesKeysWhenEnabled() {
+    let off = bridgeCacheKey(makeInputs());
+    let unchanged = makeInputs();
+    unchanged.nativeTrace = false;
+    assert(off == bridgeCacheKey(unchanged), "off stable");
+    let enabled = makeInputs();
+    enabled.nativeTrace = true;
+    assert(off != bridgeCacheKey(enabled), "on changes key");
+}
+
+test fn manifestPanicProfileFollowsNativeTrace() {
+    let off = bridgeManifest(makeInputs(), "testkey", "testkey");
+    assertContains(off, "panic = \"abort\"", "off abort");
+    let enabled = makeInputs();
+    enabled.nativeTrace = true;
+    let on = bridgeManifest(enabled, "testkey", "testkey");
+    assertContains(on, "panic = \"unwind\"", "on unwind");
+    assert(!on.contains("panic = \"abort\""), "on no abort");
+}
+
+test fn generatedBridgeStashesSyncErrorOnlyWhenEnabled() {
+    let off = bridgeSource(makeInputs());
+    assert(!off.contains("RNX_TRACE_INIT.call_once"), "off no trace init call");
+    let enabled = makeInputs();
+    enabled.nativeTrace = true;
+    let on = bridgeSource(enabled);
+    assertContains(on, "fn rnx_ingest_last_sync()", "on ingest sync");
+    assertContains(on, "rnx_error_stash_last(handle)", "on stash");
+    assert(!on.contains("unsafe \{ rnx_panic("), "on no panic call");
+}
+
+test fn manifestEmitsBothArtifactsAndReleaseLto() {
+    let dev = bridgeManifest(makeInputs(), "testkey", "testkey");
+    assertContains(dev, "crate-type = [\"staticlib\", \"cdylib\"]", "crate types");
+    assertContains(dev, "panic = \"abort\"", "dev abort");
+    assertContains(dev, "serde-json = \{ version = \"1.0\", features = [\"trace\"], default-features = false }", "serde line");
+    assert(!dev.contains("lto = \"fat\""), "dev no fat lto");
+    let release = makeInputs();
+    release.profile = BridgeProfile.Release;
+    release.lto = LtoMode.Fat;
+    let text = bridgeManifest(release, "testkey", "testkey");
+    assertContains(text, "lto = \"fat\"", "release fat lto");
+}
+
+test fn sourceUsesSystemAllocatorAndPreservesModules() {
+    let text = bridgeSource(makeInputs());
+    assert(!text.contains("#[global_allocator]"), "no global allocator");
+    assert(!text.contains("fn rnx_alloc(size: usize, align: usize)"), "no custom alloc");
+    assertContains(text, "fn rnx_panic(message: *const u8, len: usize) -> !", "panic extern");
+    assertContains(text, "fn rnx_bytes_alloc(cap: i64) -> *mut u8", "bytes alloc extern");
+    assertContains(text, "fn rnx_bytes_data(buf: *mut u8) -> *mut u8", "bytes data extern");
+    assertContains(text, "fn rnx_bytes_len(buf: *mut u8) -> i64", "bytes len extern");
+    assertContains(text, "fn rnx_bytes_free(buf: *mut u8)", "bytes free extern");
+    assertContains(text, "fn rnx_closure_invoke_many(ptr: *mut u8, argv: *const u64, argc: usize) -> u64", "closure extern");
+    assertContains(text, "struct RnxCallbackGuard", "callback guard");
+    assertContains(text, "struct RnxPersistentCallback", "persistent callback");
+    assertContains(text, "pub fn new(ctx: i64) -> Self", "persistent new");
+    assertContains(text, "pub fn ptr(&self) -> *mut u8", "persistent ptr");
+    assertContains(text, "struct RnxFnPtrGuard", "fn ptr guard");
+    assertContains(text, "pub mod wgpu \{", "wgpu module");
+    assertContains(text, "pub mod serde_json \{", "serde_json module");
+    assertContains(text, "pub use ::serde_json::*;", "serde_json re-export");
+}
+
+test fn generatedBridgeCapturesNativeErrorRecords() {
+    let asyncInputs = makeInputs();
+    asyncInputs.requests[0].asyncPromise = true;
+    let text = bridgeSource(asyncInputs);
+    assertContains(text, "pub struct RnxErrorRecord \{", "error record");
+    assertContains(text, "const _: [(); 80] = [(); std::mem::size_of::<RnxErrorRecord>()];", "record size");
+    assertContains(text, "fn rnx_error_ingest(record: *const RnxErrorRecord) -> i64;", "ingest extern");
+    assertContains(text, "fn rnx_capture_panic(", "capture panic");
+    assertContains(text, "info.location()", "location");
+    assertContains(text, "Backtrace::force_capture()", "backtrace");
+    assertContains(text, "RNX_ERR_FLAG_TRUNCATED", "truncated flag");
+    assertContains(text, "*slot.borrow_mut() = Some(cell);", "stash cell");
+    assertContains(text, "pub struct RnxFutureOutcome \{ pub flag: i64, pub value: u64, pub error: i64 }", "future outcome");
+}
+
+test fn packageAliasKeepsRnxNameAndCargoCrateName() {
+    let inputs = makeInputs();
+    let aliased = requestNamed("serde");
+    aliased.cargoName = "serde_crate";
+    inputs.requests = [aliased];
+    let manifest = bridgeManifest(inputs, "testkey", "testkey");
+    let source = bridgeSource(inputs);
+    assertContains(manifest, "serde_crate = \{ version = \"1.0\"", "alias manifest line");
+    assertContains(source, "pub mod serde \{", "alias public module");
+    assertContains(source, "pub use ::serde_crate::*;", "alias re-export");
+}
+
+test fn pathRequestResolvesAgainstThePackageRoot() {
+    let inputs = makeInputs();
+    inputs.requests = [new RustGraphRequest("cpu", "cpu-cabi", "/tmp/pkg", RustSource.Path("wrappers/cpu"), null, [], true, false, null, new Map<String, String>())];
+    let manifest = bridgeManifest(inputs, "testkey", "testkey");
+    assertContains(manifest, "path = \"/tmp/pkg/wrappers/cpu\"", "path dep");
+    let lines = manifest.split("\n");
+    let line = "";
+    let li = 0;
+    while li < lines.length() {
+        if lines[li].startsWith("cpu-cabi = ") {
+            line = lines[li];
+        }
+        li = li + 1;
+    }
+    assert(line.length() != 0, "dep line found");
+    assert(!line.contains("version"), "no version on path dep: " + line);
+}
+
+test fn gitAndRegistryRequestsAreEmitted() {
+    let inputs = makeInputs();
+    inputs.requests = [new RustGraphRequest("gfx", "gfx", "/tmp/pkg", RustSource.Git("https://example.invalid/gfx", "abc123"), null, [], true, false, null, new Map<String, String>())];
+    let text = bridgeManifest(inputs, "testkey", "testkey");
+    assertContains(text, "git = \"https://example.invalid/gfx\"", "git url");
+    assertContains(text, "rev = \"abc123\"", "git rev");
+}
+
+fn sampleLock(): String {
+    let lines: Array<String> = [
+        "# This file is automatically @generated by Cargo.",
+        "version = 4",
+        "",
+        "[[package]]",
+        "name = \"winit\"",
+        "version = \"0.30.0\"",
+        "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+        "dependencies = [",
+        " \"bitflags 2.13.2\",",
+        " \"dpi\",",
+        " \"raw-window-handle 0.6.2\",",
+        "]",
+        "",
+        "[[package]]",
+        "name = \"bitflags\"",
+        "version = \"1.3.2\"",
+        "",
+        "[[package]]",
+        "name = \"bitflags\"",
+        "version = \"2.13.2\"",
+        "",
+        "[[package]]",
+        "name = \"dpi\"",
+        "version = \"0.1.2\"",
+        "",
+        "[[package]]",
+        "name = \"raw-window-handle\"",
+        "version = \"0.6.2\"",
+        "",
+        "[[package]]",
+        "name = \"ambiguous\"",
+        "version = \"1.0.0\"",
+        "",
+        "[[package]]",
+        "name = \"ambiguous\"",
+        "version = \"2.0.0\"",
+        "",
+        "[[package]]",
+        "name = \"dup\"",
+        "version = \"1.0.0\"",
+        "",
+        "[[package]]",
+        "name = \"dup\"",
+        "version = \"2.0.0\""];
+        return lines.join("\n") + "\n";
+}
+
+fn declaredSet(): Array<String> {
+    return["winit", "accesskit"];
+}
+
+test fn lockParserReadsPackagesVersionsAndDependencyEdges() {
+    let packages = parseCargoLock(sampleLock());
+    assert(packages.length() == 9, "nine packages");
+    assert(packages[0].name == "winit", "first name");
+    assert(packages[0].version == "0.30.0", "first version");
+    assert(packages[0].dependencies.length() == 3, "dep count");
+    assert(packages[0].dependencies[0] == "bitflags 2.13.2", "dep 0");
+    assert(packages[0].dependencies[1] == "dpi", "dep 1");
+    assert(packages[0].dependencies[2] == "raw-window-handle 0.6.2", "dep 2");
+    assert(packages[1].version == "1.3.2", "bitflags old");
+    assert(packages[2].version == "2.13.2", "bitflags new");
+    assert(parseCargoLock("version = 4\n").length() == 0, "empty lock");
+}
+
+test fn lockVersionsAreSelectedFromDeclaredDependencyEdges() {
+    let packages = parseCargoLock(sampleLock());
+    let declared = declaredSet();
+    let noTargets = new Map<String, Array<String>>();
+    let bitflags = resolveLockVersion(packages, "bitflags", declared, noTargets);
+    assert(bitflags.isOk() && bitflags.unwrap().lockName == "bitflags" && bitflags.unwrap().version == "2.13.2", "bitflags resolved");
+    let dpi = resolveLockVersion(packages, "dpi", declared, noTargets);
+    assert(dpi.isOk() && dpi.unwrap().version == "0.1.2", "dpi resolved");
+    let rwh = resolveLockVersion(packages, "raw_window_handle", declared, noTargets);
+    assert(rwh.isOk() && rwh.unwrap().lockName == "raw-window-handle" && rwh.unwrap().version == "0.6.2", "rwh resolved");
+}
+
+test fn lockVersionsRejectMissingAndAmbiguousCrates() {
+    let packages = parseCargoLock(sampleLock());
+    let declared = declaredSet();
+    let noTargets = new Map<String, Array<String>>();
+    let missing = resolveLockVersion(packages, "missing", declared, noTargets);
+    assert(missing.isErr(), "missing err");
+    let ambiguous = resolveLockVersion(packages, "ambiguous", declared, noTargets);
+    assert(ambiguous.isErr(), "ambiguous err");
+    let msg = errOfLock(ambiguous);
+    assertContains(msg, "multiple versions", "ambiguous msg");
+    assert(msg.contains("1.0.0") && msg.contains("2.0.0"), "ambiguous versions listed");
+}
+
+fn errOfLock(r: Result<LockVersionHit, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+test fn targetFilteredVersionsSelectATransitiveCrate() {
+    let packages = parseCargoLock(sampleLock());
+    let declared = declaredSet();
+    let noTargets = new Map<String, Array<String>>();
+    assert(resolveLockVersion(packages, "dup", declared, noTargets).isErr(), "dup ambiguous without targets");
+    let targets = new Map<String, Array<String>>();
+    targets.set("dup", ["2.0.0"]);
+    let picked = resolveLockVersion(packages, "dup", declared, targets);
+    assert(picked.isOk() && picked.unwrap().version == "2.0.0", "dup picked");
+    let multiple = new Map<String, Array<String>>();
+    multiple.set("dup", ["1.0.0", "2.0.0"]);
+    assert(resolveLockVersion(packages, "dup", declared, multiple).isErr(), "dup ambiguous with two targets");
+}
+
+test fn dependencyMergeSortsAllEntriesAndPreservesSections() {
+    let manifest = "[package]\nname = \"x\"\n\n[dependencies]\nwinit = \"0.30\"\n\n[profile.dev]\npanic = \"abort\"\n";
+    let extra = new Map<String, String>();
+    extra.set("dpi", "0.1.2");
+    extra.set("bitflags", "2.13.2");
+    let merged = mergeDependencies(manifest, extra);
+    assert(merged.split("[dependencies]").length() == 2, "one dependencies header");
+    assertContains(merged, "bitflags = \{ version = \"2.13.2\", default-features = false }\ndpi = \{ version = \"0.1.2\", default-features = false }\nwinit = \"0.30\"\n", "merged block");
+    assertContains(merged, "[profile.dev]\npanic = \"abort\"\n", "profile preserved");
+    assert(mergeDependencies(manifest, new Map<String, String>()) == manifest, "empty extra identity");
+}
+
+fn listContainsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn sourceScanFindsOnlyPathRootsOutsideCommentsAndStrings() {
+    let lines: Array<String> = [
+        "// dpi::Ignored::from_line_comment()",
+        "/* cursor_icon::Ignored::from_block_comment() */",
+        "let text = \"smol_str::Ignored::from_string\";",
+        "pub mod winit \{ pub use ::winit::*; }",
+        "let a = std::ops::Range::default();",
+        "let b = dpi::PhysicalSize::new(1, 2);",
+        "let c = bitflags::bitflags! \{};",
+        "let d = crate::winit::dpi::PhysicalPos;",
+        "let e = alloc::vec::Vec::<u8>::new();"];
+        let source = lines.join("\n") + "\n";
+        let roots = scanPathRoots(source);
+        let expected = ["winit", "std", "dpi", "bitflags", "alloc", "crate"];
+        let ei = 0;
+        while ei < expected.length() {
+            assert(listContainsStr(roots, expected[ei]), "missing root " + expected[ei]);
+            ei = ei + 1;
+        }
+    let absent = ["ops", "Ignored", "smol_str", "cursor_icon", "vec"];
+    let ai = 0;
+    while ai < absent.length() {
+        assert(!listContainsStr(roots, absent[ai]), "unexpected root " + absent[ai]);
+        ai = ai + 1;
+    }
+}
+
+test fn allocExternIsAddedOnceAfterTheGeneratedHeader() {
+    let source = "//! Generated by rnx. Do not edit.\nfn main() \{}\n";
+    assert(withAllocExtern(source) == "//! Generated by rnx. Do not edit.\nextern crate alloc;\nfn main() \{}\n", "alloc added");
+    assert(withAllocExtern("extern crate alloc;\nfn main() \{}\n") == "extern crate alloc;\nfn main() \{}\n", "alloc not duplicated");
+}

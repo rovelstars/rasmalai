@@ -1,0 +1,1225 @@
+//! Rust dependency graph requests and lock graph model, ported
+//! from `compiler/frontend/src/rustdep/graph.rs`.
+//!
+//! Included: the length-prefixed opaque constructor/method
+//! encoding, `RustGraphRequest` (descriptor and the opaque accessors
+//! it derives), project-config to request resolution over the
+//! selfhost `modules` config model, the canonical lock digest, and
+//! the `RustGraph`/`RustPackage` lock model with its
+//! render/parse/verify helpers. The cargo-metadata probe half of
+//! `resolve_rust_graph_with_requests` lives in `bridge.rnx` next to
+//! `cargoArgs`; the rustdoc, infer, surface, and build-layout
+//! stages it feeds are deferred to later Phase 7 slices, as is the
+//! shim-import merge inside `requests_from_config` (no shim files
+//! are loaded here). The selfhost config model carries
+//! `opaquePaths` but drops `opaqueConstructors`/`opaqueMethods`
+//! after validating them, so config-declared constructor/method
+//! tables cannot reach requests on this side; encoded tables
+//! already present in `opaquePaths` work as in Rust.
+//!
+//! This port consumes the 7a native types only indirectly: the
+//! opaque tables encoded here are the same `Map<String,
+//! Map<String, String>>` shape the 7a `docs.rnx`/`externals.rnx`
+//! conversion produces for `opaque_constructors`/`opaque_methods`
+//! on the bridge side. Rust `BTreeMap` iteration becomes
+//! `sortedKeys()` walks; Rust `Option<String>` becomes `String?`.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    ProjectConfig,
+    CfgValue,
+    cvGet,
+    cvObjectFields,
+    cvIsObject
+} from "../modules/lib";
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import { rnxString } from "../cache/util";
+
+export const BRIDGE_ABI_VERSION: Int = 9;
+export const GENERATION_SEQUENCE: Int = 209;
+export const RUST_GRAPH_VERSION: Int = 1;
+export const BRIDGE_CRATE_NAME: String = "rnx_rust_bridge";
+export const OPAQUE_CONSTRUCTORS_KEY: String = "@opaqueConstructors";
+export const OPAQUE_METHODS_KEY: String = "@opaqueMethods";
+export const BITFLAGS_KEY: String = "@bitflags";
+export const EXTERNAL_VALUES_KEY: String = "@externalValues";
+export const MONOMORPHS_KEY: String = "@monomorphs";
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn byteLenOf(s: String): Int {
+    return ByteBuffer.fromString(s).toArray().length();
+}
+
+fn bytesOfText(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn textOfBytes(bytes: Array<Int>): String {
+    if bytes.length() == 0 {
+        return "";
+    }
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn compareStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            return ac < bc? -1: 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    return a.length() < b.length()? -1: 1;
+}
+
+fn pushEncodedField(parts: Array<String>, field: String): Void {
+    parts.push(byteLenOf(field).toString() + ":" + field);
+}
+
+fn encodeOpaqueTable(table: Map<String, Map<String, String>>): String {
+    let parts: Array<String> = [];
+    for typeName in table.sortedKeys() {
+        let methods = table.get(typeName) as Map<String, String>;
+        pushEncodedField(parts, typeName);
+        pushEncodedField(parts, methods.keys().length().toString());
+        for name in methods.sortedKeys() {
+            pushEncodedField(parts, name);
+            pushEncodedField(parts, methods.get(name) as String);
+        }
+    }
+    return parts.join("");
+}
+
+fn encodeOpaqueConstructors(constructors: Map<String, Map<String, String>>): String {
+    return encodeOpaqueTable(constructors);
+}
+
+fn encodeOpaqueMethods(methods: Map<String, Map<String, String>>): String {
+    return encodeOpaqueTable(methods);
+}
+
+export class EncodedField {
+    let value: String;
+    let next: Int;
+    let ok: Bool;
+
+    init(value: String, next: Int, ok: Bool) {
+        this.value = value;
+        this.next = next;
+        this.ok = ok;
+    }
+}
+
+fn takeEncodedField(bytes: Array<Int>, cursor: Int): EncodedField {
+    let start = cursor;
+    while cursor < bytes.length() && bytes[cursor] >= 48 && bytes[cursor] <= 57 {
+        cursor = cursor + 1;
+    }
+    if start == cursor || cursor >= bytes.length() || bytes[cursor] != 58 {
+        return new EncodedField("", cursor, false);
+    }
+    let len = 0;
+    let di = start;
+    while di < cursor {
+        len = len * 10 + (bytes[di] - 48);
+        di = di + 1;
+    }
+    cursor = cursor + 1;
+    let end = cursor + len;
+    if end > bytes.length() {
+        return new EncodedField("", cursor, false);
+    }
+    let fieldBytes: Array<Int> = [];
+    let bi = cursor;
+    while bi < end {
+        fieldBytes.push(bytes[bi]);
+        bi = bi + 1;
+    }
+    return new EncodedField(textOfBytes(fieldBytes), end, true);
+}
+
+fn parseUsizeStrict(s: String): Int {
+    if s.length() == 0 {
+        return -1;
+    }
+    let out = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        out = out * 10 + (c - 48);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn decodeOpaqueConstructors(text: String): Map<String, Map<String, String>> {
+    let out = new Map<String, Map<String, String>>();
+    let bytes = bytesOfText(text);
+    let cursor = 0;
+    while cursor < bytes.length() {
+        let typeField = takeEncodedField(bytes, cursor);
+        if !typeField.ok {
+            break;
+        }
+        cursor = typeField.next;
+        let countField = takeEncodedField(bytes, cursor);
+        if !countField.ok {
+            break;
+        }
+        cursor = countField.next;
+        let count = parseUsizeStrict(countField.value);
+        if count < 0 {
+            break;
+        }
+        let methods = out.get(typeField.value);
+        if methods == null {
+            methods = new Map<String, String>();
+            out.set(typeField.value, methods as Map<String, String>);
+        }
+        let table = methods as Map<String, String>;
+        let m = 0;
+        let stop = false;
+        while m < count && !stop {
+            let nameField = takeEncodedField(bytes, cursor);
+            if !nameField.ok {
+                stop = true;
+                break;
+            }
+            cursor = nameField.next;
+            let sigField = takeEncodedField(bytes, cursor);
+            if !sigField.ok {
+                stop = true;
+                break;
+            }
+            cursor = sigField.next;
+            table.set(nameField.value, sigField.value);
+            m = m + 1;
+        }
+        if stop {
+            break;
+        }
+    }
+    return out;
+}
+
+fn decodeOpaqueMethods(text: String): Map<String, Map<String, String>> {
+    return decodeOpaqueConstructors(text);
+}
+
+fn trimQuotes(s: String): String {
+    let a = 0;
+    while a < s.length() && s.charCodeAt(a) == 34 {
+        a = a + 1;
+    }
+    let b = s.length();
+    while b > a && s.charCodeAt(b - 1) == 34 {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+
+fn canonicalLockDigest(key: String, lockText: String): String {
+    let blocks = lockText.split("[[package]]");
+    let canonical = "";
+    if blocks.length() != 0 {
+        canonical = blocks[0];
+    }
+    let bi = 1;
+    while bi < blocks.length() {
+        let block = blocks[bi];
+        let name = "";
+        let lines = block.split("\n");
+        let li = 0;
+        let found = false;
+        while li < lines.length() && !found {
+            let trimmed = trimText(lines[li]);
+            if trimmed.startsWith("name = ") {
+                name = trimQuotes(trimText(trimmed.slice(7, trimmed.length())));
+                found = true;
+            }
+            li = li + 1;
+        }
+        let isBridgeRoot = false;
+        if name.startsWith("rnx_bridge_") {
+            let suffix = name.slice(11, name.length());
+            if suffix.length() >= 16 {
+                isBridgeRoot = true;
+                let si = 0;
+                while si < suffix.length() {
+                    let c = suffix.charCodeAt(si);
+                    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+                    if !ok {
+                        isBridgeRoot = false;
+                    }
+                    si = si + 1;
+                }
+            }
+        }
+        if !isBridgeRoot {
+            canonical = canonical + "[[package]]" + block;
+        }
+        bi = bi + 1;
+    }
+    return "sha256:" + Sha256.hexdigest(bytesOfText(canonical));
+}
+
+export enum RustSource {
+    CratesIo,
+    Registry(String),
+    Git(String, String?),
+    Path(String)
+}
+
+fn describeGitSource(url: String, rev: String?): String {
+    if rev == null {
+        return "git:" + url;
+    }
+    return "git:" + url + "#" + (rev as String);
+}
+
+fn rustSourceDescribe(source: RustSource): String {
+    switch source {
+        case.CratesIo: return "crates.io";
+        case.Registry(name): return "registry:" + name;
+        case.Git(url, rev): return describeGitSource(url, rev);
+        case.Path(path): return "path:" + path;
+        default: return "crates.io";
+    }
+}
+
+fn parseMonomorphs(text: String): Map<String, Array<String>> {
+    let out = new Map<String, Array<String>>();
+    let specs = text.split(";");
+    let si = 0;
+    while si < specs.length() {
+        let spec = trimText(specs[si]);
+        si = si + 1;
+        if spec.length() == 0 {
+            continue;
+        }
+        let lt = spec.indexOf("<");
+        if lt < 0 {
+            continue;
+        }
+        let name = spec.slice(0, lt);
+        let args = spec.slice(lt + 1, spec.length());
+        while args.length() != 0 && args.charCodeAt(args.length() - 1) == 62 {
+            args = args.slice(0, args.length() - 1);
+        }
+        let rawArgs = args.split(",");
+        let types: Array<String> = [];
+        let ai = 0;
+        while ai < rawArgs.length() {
+            let arg = trimText(rawArgs[ai]);
+            if arg.length() != 0 {
+                types.push(arg);
+            }
+            ai = ai + 1;
+        }
+        if types.length() != 0 {
+            out.set(trimText(name), types);
+        }
+    }
+    return out;
+}
+
+export class RustGraphRequest {
+    let name: String;
+    let cargoName: String;
+    let root: String;
+    let source: RustSource;
+    let version: String?;
+    let features: Array<String>;
+    let defaultFeatures: Bool;
+    let asyncPromise: Bool;
+    let mainClass: String?;
+    let opaquePaths: Map<String, String>;
+
+    init(name: String, cargoName: String, root: String, source: RustSource, version: String?, features: Array<String>, defaultFeatures: Bool, asyncPromise: Bool, mainClass: String?, opaquePaths: Map<String, String>) {
+        this.name = name;
+        this.cargoName = cargoName;
+        this.root = root;
+        this.source = source;
+        this.version = version;
+        this.features = features;
+        this.defaultFeatures = defaultFeatures;
+        this.asyncPromise = asyncPromise;
+        this.mainClass = mainClass;
+        this.opaquePaths = opaquePaths;
+    }
+
+    fn opaqueConstructors(): Map<String, Map<String, String>> {
+        let text = this.opaquePaths.get(OPAQUE_CONSTRUCTORS_KEY);
+        if text == null {
+            return new Map<String, Map<String, String>>();
+        }
+        return decodeOpaqueConstructors(text as String);
+    }
+
+    fn opaqueMethods(): Map<String, Map<String, String>> {
+        let text = this.opaquePaths.get(OPAQUE_METHODS_KEY);
+        if text == null {
+            return new Map<String, Map<String, String>>();
+        }
+        return decodeOpaqueMethods(text as String);
+    }
+
+    fn bitflags(): Array<String> {
+        return splitCommaSet(this.opaquePaths.get(BITFLAGS_KEY));
+    }
+
+    fn externalValues(): Array<String> {
+        return splitCommaSet(this.opaquePaths.get(EXTERNAL_VALUES_KEY));
+    }
+
+    fn monomorphs(): Map<String, Array<String>> {
+        let text = this.opaquePaths.get(MONOMORPHS_KEY);
+        if text == null {
+            return new Map<String, Array<String>>();
+        }
+        return parseMonomorphs(text as String);
+    }
+
+    fn descriptor(): String {
+        let parts: Array<String> = [];
+        let head = this.cargoName + "@" + rustSourceDescribe(this.source);
+        parts.push(head);
+        if this.version != null {
+            parts.push(":" + (this.version as String));
+        }
+        parts.push(":" + this.features.join(","));
+        parts.push(this.defaultFeatures? ":default": ":no-default");
+        parts.push(this.asyncPromise? ":promise": ":block");
+        if this.mainClass != null {
+            parts.push(":main=" + (this.mainClass as String));
+        }
+        for key in this.opaquePaths.sortedKeys() {
+            if key == OPAQUE_CONSTRUCTORS_KEY || key == OPAQUE_METHODS_KEY || key == BITFLAGS_KEY || key == EXTERNAL_VALUES_KEY || key == MONOMORPHS_KEY {
+                continue;
+            }
+            parts.push(":opaque[" + key + "]=" + (this.opaquePaths.get(key) as String));
+        }
+        let constructors = this.opaqueConstructors();
+        for typeName in constructors.sortedKeys() {
+            let methods = constructors.get(typeName) as Map<String, String>;
+            for mName in methods.sortedKeys() {
+                parts.push(":ctor[" + typeName + "." + mName + "]=" + (methods.get(mName) as String));
+            }
+        }
+        let methodsTable = this.opaqueMethods();
+        for typeName2 in methodsTable.sortedKeys() {
+            let methods2 = methodsTable.get(typeName2) as Map<String, String>;
+            for mName2 in methods2.sortedKeys() {
+                parts.push(":method[" + typeName2 + "." + mName2 + "]=" + (methods2.get(mName2) as String));
+            }
+        }
+        let specialKeys = [BITFLAGS_KEY, EXTERNAL_VALUES_KEY, MONOMORPHS_KEY];
+        let ski = 0;
+        while ski < specialKeys.length() {
+            let key2 = specialKeys[ski];
+            let value2 = this.opaquePaths.get(key2);
+            if value2 != null {
+                parts.push(":" + key2 + "=" + (value2 as String));
+            }
+            ski = ski + 1;
+        }
+        return parts.join("");
+    }
+}
+
+fn splitCommaSet(text: String?): Array<String> {
+    let set = new Set<String>();
+    if text == null {
+        return[];
+    }
+    let parts = (text as String).split(",");
+    let i = 0;
+    while i < parts.length() {
+        if parts[i].length() != 0 {
+            set.add(parts[i]);
+        }
+        i = i + 1;
+    }
+    return set.sortedValues();
+}
+
+export class RustPackage {
+    let name: String;
+    let version: String;
+    let source: String;
+    let checksum: String?;
+    let features: Array<String>;
+
+    init(name: String, version: String, source: String, checksum: String?, features: Array<String>) {
+        this.name = name;
+        this.version = version;
+        this.source = source;
+        this.checksum = checksum;
+        this.features = features;
+    }
+}
+
+export class RustGraph {
+    let version: Int;
+    let packages: Array<RustPackage>;
+    let cargoLockDigest: String;
+    let rustcVersion: String;
+    let llvmVersion: String;
+    let bridgeAbi: Int;
+    let artifactDigest: String?;
+    let surfaceDigests: Map<String, String>;
+
+    init(version: Int, packages: Array<RustPackage>, cargoLockDigest: String, rustcVersion: String, llvmVersion: String, bridgeAbi: Int, artifactDigest: String?, surfaceDigests: Map<String, String>) {
+        this.version = version;
+        this.packages = packages;
+        this.cargoLockDigest = cargoLockDigest;
+        this.rustcVersion = rustcVersion;
+        this.llvmVersion = llvmVersion;
+        this.bridgeAbi = bridgeAbi;
+        this.artifactDigest = artifactDigest;
+        this.surfaceDigests = surfaceDigests;
+    }
+}
+
+fn defaultRustGraph(): RustGraph {
+    return new RustGraph(RUST_GRAPH_VERSION, [], "", "", "", BRIDGE_ABI_VERSION, null, new Map<String, String>());
+}
+
+export class ProjectConfigRoot {
+    let root: String;
+    let config: ProjectConfig;
+
+    init(root: String, config: ProjectConfig) {
+        this.root = root;
+        this.config = config;
+    }
+}
+
+fn sortRequestsByName(requests: Array<RustGraphRequest>): Void {
+    let i = 1;
+    while i < requests.length() {
+        let value = requests[i];
+        let j = i;
+        while j > 0 && compareStrings(requests[j - 1].name, value.name) > 0 {
+            requests[j] = requests[j - 1];
+            j = j - 1;
+        }
+        requests[j] = value;
+        i = i + 1;
+    }
+}
+
+fn requestsFromConfig(config: ProjectConfig, root: String): Array<RustGraphRequest> {
+    let out: Array<RustGraphRequest> = [];
+    let di = 0;
+    while di < config.dependencies.length() {
+        let entry = config.dependencies[di];
+        di = di + 1;
+        let spec = entry.spec;
+        if spec.kind != "rust" {
+            continue;
+        }
+        let cargoName = entry.name;
+        if spec.packageName != null {
+            cargoName = spec.packageName as String;
+        }
+        let source: RustSource = RustSource.CratesIo;
+        if spec.rustSourceKind == "registry" {
+            source = RustSource.Registry(spec.rustSourceValue);
+        } else if spec.rustSourceKind == "git" {
+            source = RustSource.Git(spec.rustSourceValue, spec.rustRev);
+        } else if spec.rustSourceKind == "path" {
+            source = RustSource.Path(spec.rustSourceValue);
+        }
+        let opaquePaths = new Map<String, String>();
+        let oi = 0;
+        while oi < spec.opaquePaths.length() && oi < spec.opaquePathValues.length() {
+            opaquePaths.set(spec.opaquePaths[oi], spec.opaquePathValues[oi]);
+            oi = oi + 1;
+        }
+        out.push(new RustGraphRequest(entry.name, cargoName, root, source, spec.rustVersion, spec.features, spec.defaultFeatures, spec.asyncPromise, spec.mainClass, opaquePaths));
+    }
+    sortRequestsByName(out);
+    return out;
+}
+
+fn requestsFromConfigs(configs: Array<ProjectConfigRoot>): Array<RustGraphRequest> {
+    let out: Array<RustGraphRequest> = [];
+    let ci = 0;
+    while ci < configs.length() {
+        let inner = requestsFromConfig(configs[ci].config, configs[ci].root);
+        let ri = 0;
+        while ri < inner.length() {
+            out.push(inner[ri]);
+            ri = ri + 1;
+        }
+        ci = ci + 1;
+    }
+    sortRequestsByName(out);
+    let seen = new Set<String>();
+    let deduped: Array<RustGraphRequest> = [];
+    let k = 0;
+    while k < out.length() {
+        let key = out[k].name + ":" + out[k].descriptor();
+        if !seen.has(key) {
+            seen.add(key);
+            deduped.push(out[k]);
+        }
+        k = k + 1;
+    }
+    return deduped;
+}
+
+fn isArtifactDigestLocal(value: String): Bool {
+    if value.length() != 71 || !value.startsWith("sha256:") {
+        return false;
+    }
+    let hex = value.slice(7, value.length());
+    let i = 0;
+    while i < hex.length() {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+class LocalSemver {
+    let major: Int;
+    let minor: Int;
+    let patch: Int;
+    let pre: String;
+    let ok: Bool;
+
+    init(major: Int, minor: Int, patch: Int, pre: String, ok: Bool) {
+        this.major = major;
+        this.minor = minor;
+        this.patch = patch;
+        this.pre = pre;
+        this.ok = ok;
+    }
+}
+
+fn badLocalSemver(): LocalSemver {
+    return new LocalSemver(0, 0, 0, "", false);
+}
+
+fn parseLocalSemver(v: String): LocalSemver {
+    let core = v;
+    let pre = "";
+    let dash = v.indexOf("-");
+    if dash >= 0 {
+        core = v.slice(0, dash);
+        pre = v.slice(dash + 1, v.length());
+    }
+    let parts = core.split(".");
+    if parts.length != 3 {
+        return badLocalSemver();
+    }
+    let nums: Array<Int> = [];
+    let i = 0;
+    while i < 3 {
+        let p = parts[i];
+        if p == "" {
+            return badLocalSemver();
+        }
+        let n = 0;
+        let j = 0;
+        while j < p.length() {
+            let c = p.charCodeAt(j);
+            if c < 48 || c > 57 {
+                return badLocalSemver();
+            }
+            n = n * 10 + (c - 48);
+            j = j + 1;
+        }
+        nums.push(n);
+        i = i + 1;
+    }
+    if pre != "" {
+        let k = 0;
+        while k < pre.length() {
+            let c = pre.charCodeAt(k);
+            let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46;
+            if !okc {
+                return badLocalSemver();
+            }
+            k = k + 1;
+        }
+        let segs = pre.split(".");
+        let m = 0;
+        while m < segs.length() {
+            if segs[m] == "" {
+                return badLocalSemver();
+            }
+            m = m + 1;
+        }
+    }
+    return new LocalSemver(nums[0], nums[1], nums[2], pre, true);
+}
+
+fn parseU64Segment(s: String): Int {
+    if s == "" {
+        return -1;
+    }
+    let n = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn cmpPre(a: String, b: String): Int {
+    if a == b {
+        return 0;
+    }
+    if a == "" {
+        return 1;
+    }
+    if b == "" {
+        return -1;
+    }
+    let pa = a.split(".");
+    let pb = b.split(".");
+    let n = pa.length();
+    if pb.length() > n {
+        n = pb.length();
+    }
+    let i = 0;
+    while i < n {
+        if i >= pa.length() {
+            return -1;
+        }
+        if i >= pb.length() {
+            return 1;
+        }
+        let x = pa[i];
+        let y = pb[i];
+        if x == y {
+            i = i + 1;
+            continue;
+        }
+        let nx = parseU64Segment(x);
+        let ny = parseU64Segment(y);
+        if nx >= 0 && ny >= 0 {
+            if nx != ny {
+                if nx < ny {
+                    return -1;
+                }
+                return 1;
+            }
+        } else {
+            if compareStrings(x, y) < 0 {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cmpLocalSemver(a: LocalSemver, b: LocalSemver): Int {
+    if a.major != b.major {
+        return a.major < b.major? -1: 1;
+    }
+    if a.minor != b.minor {
+        return a.minor < b.minor? -1: 1;
+    }
+    if a.patch != b.patch {
+        return a.patch < b.patch? -1: 1;
+    }
+    return cmpPre(a.pre, b.pre);
+}
+
+fn rangeBase(range: String): LocalSemver {
+    let r = trimText(range);
+    if r.startsWith("^") || r.startsWith("~") {
+        return parseLocalSemver(trimText(r.slice(1, r.length())));
+    }
+    if r.startsWith(">=") {
+        return parseLocalSemver(trimText(r.slice(2, r.length())));
+    }
+    return parseLocalSemver(r);
+}
+
+fn rangeAdmitsPre(range: String, current: LocalSemver): Bool {
+    let r = trimText(range);
+    if r == "" || r == "*" || r == "latest" {
+        return false;
+    }
+    let b = rangeBase(r);
+    if !b.ok || b.pre == "" {
+        return false;
+    }
+    return b.major == current.major && b.minor == current.minor && b.patch == current.patch;
+}
+
+fn engineSatisfiedLocal(range: String, current: String): Bool {
+    let v = parseLocalSemver(trimText(current));
+    if !v.ok {
+        return false;
+    }
+    let r = trimText(range);
+    if r == "" || r == "*" || r == "latest" {
+        return v.pre == "";
+    }
+    if v.pre != "" && !rangeAdmitsPre(r, v) {
+        return false;
+    }
+    if r.startsWith("^") {
+        let b = parseLocalSemver(trimText(r.slice(1, r.length())));
+        if !b.ok {
+            return false;
+        }
+        if cmpLocalSemver(v, b) < 0 {
+            return false;
+        }
+        if b.major > 0 {
+            return v.major == b.major;
+        }
+        if b.minor > 0 {
+            return v.major == 0 && v.minor == b.minor;
+        }
+        return v.major == 0 && v.minor == 0 && v.patch == b.patch;
+    }
+    if r.startsWith("~") {
+        let b2 = parseLocalSemver(trimText(r.slice(1, r.length())));
+        if !b2.ok {
+            return false;
+        }
+        if cmpLocalSemver(v, b2) < 0 {
+            return false;
+        }
+        return v.major == b2.major && v.minor == b2.minor;
+    }
+    if r.startsWith(">=") {
+        let b3 = parseLocalSemver(trimText(r.slice(2, r.length())));
+        if !b3.ok {
+            return false;
+        }
+        return cmpLocalSemver(v, b3) >= 0;
+    }
+    let b4 = parseLocalSemver(r);
+    if !b4.ok {
+        return false;
+    }
+    return cmpLocalSemver(v, b4) == 0;
+}
+
+fn isDigitOrDot(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if !((c >= 48 && c <= 57) || c == 46) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rustPackageVersionMatches(pkg: RustPackage, requestIn: String): Bool {
+    let request = trimText(requestIn);
+    let prefix = "";
+    let rest = request;
+    if request.length() != 0 {
+        let first = request.charCodeAt(0);
+        if first == 94 || first == 126 {
+            prefix = request.slice(0, 1);
+            rest = request.slice(1, request.length());
+        } else if first == 61 {
+            prefix = "";
+            rest = request.slice(1, request.length());
+        } else if isDigitOrDot(request) {
+            prefix = "^";
+            rest = request;
+        }
+    } else if isDigitOrDot(request) {
+        prefix = "^";
+        rest = request;
+    }
+    let trimmedRest = trimText(rest);
+    let core = trimmedRest;
+    let pre = "";
+    let dash = trimmedRest.indexOf("-");
+    if dash >= 0 {
+        core = trimmedRest.slice(0, dash);
+        pre = "-" + trimmedRest.slice(dash + 1, trimmedRest.length());
+    }
+    if core.length() == 0 || !isDigitOrDot(core) {
+        return engineSatisfiedLocal(request, pkg.version);
+    }
+    let rawParts = core.split(".");
+    let parts: Array<String> = [];
+    let pi = 0;
+    while pi < rawParts.length() {
+        if rawParts[pi].length() != 0 {
+            parts.push(rawParts[pi]);
+        }
+        pi = pi + 1;
+    }
+    while parts.length() < 3 {
+        parts.push("0");
+    }
+    let range = prefix + parts.join(".") + pre;
+    return engineSatisfiedLocal(range, pkg.version);
+}
+
+fn isPathSource(source: RustSource): String? {
+    switch source {
+        case.Path(p): return p;
+        default: return null;
+    }
+}
+
+fn verifyRustGraph(config: ProjectConfig, root: String, lock: RustGraph?): Result<Bool, Diagnostic> {
+    let requests = requestsFromConfig(config, root);
+    if requests.length() == 0 {
+        return Result.Ok<Bool, Diagnostic>(true);
+    }
+    if lock == null {
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "Project.deplock has no Rust graph for the declared `rust:` dependencies, run 'rnx lock'"));
+    }
+    let graph = lock as RustGraph;
+    if graph.version != RUST_GRAPH_VERSION || graph.bridgeAbi != BRIDGE_ABI_VERSION {
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "unsupported Rust graph version " + graph.version.toString() + " / ABI " + graph.bridgeAbi.toString() + ", run 'rnx lock'"));
+    }
+    if graph.artifactDigest != null {
+        let digest = graph.artifactDigest as String;
+        if !isArtifactDigestLocal(digest) {
+            return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "rust.artifactDigest in Project.deplock must be `sha256:<64 hex>`, got `" + digest + "`"));
+        }
+    }
+    let byName = new Map<String, RustPackage>();
+    let pi = 0;
+    while pi < graph.packages.length() {
+        let pkg = graph.packages[pi];
+        if byName.get(pkg.name) == null {
+            byName.set(pkg.name, pkg);
+        }
+        pi = pi + 1;
+    }
+    let ri = 0;
+    while ri < requests.length() {
+        let request = requests[ri];
+        ri = ri + 1;
+        let found = byName.get(request.cargoName);
+        if found == null {
+            return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "rust dependency `" + request.name + "` is missing from Project.deplock, run 'rnx lock'"));
+        }
+        let pkg2 = found as RustPackage;
+        if request.version != null {
+            let want = request.version as String;
+            if !rustPackageVersionMatches(pkg2, want) {
+                return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "rust dependency `" + request.name + "` version changed (Project.deplock has " + pkg2.version + ", project requests " + want + "), run 'rnx lock'"));
+            }
+        }
+        let pathValue = isPathSource(request.source);
+        if pathValue != null {
+            let wantPath = "path:" + (pathValue as String);
+            if pkg2.source != wantPath {
+                return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "rust dependency `" + request.name + "` path changed (Project.deplock has " + pkg2.source + ", project requests " + wantPath + "), run 'rnx lock'"));
+            }
+        }
+        let fi = 0;
+        while fi < request.features.length() {
+            let feature = request.features[fi];
+            fi = fi + 1;
+            let present = false;
+            let fj = 0;
+            while fj < pkg2.features.length() {
+                if pkg2.features[fj] == feature {
+                    present = true;
+                }
+                fj = fj + 1;
+            }
+            if !present {
+                return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "rust dependency `" + request.name + "` lost feature `" + feature + "` in Project.deplock, run 'rnx lock'"));
+            }
+        }
+    }
+    return Result.Ok<Bool, Diagnostic>(true);
+}
+
+fn rustGraphToRnx(graph: RustGraph): String {
+    let parts: Array<String> = [];
+    parts.push("    rust: \{\n");
+    parts.push("        version: " + graph.version.toString() + ",\n");
+    parts.push("        packages: [");
+    if graph.packages.length() == 0 {
+        parts.push("],\n");
+    } else {
+        parts.push("\n");
+        let i = 0;
+        while i < graph.packages.length() {
+            let pkg = graph.packages[i];
+            parts.push("            \{\n");
+            parts.push("                name: " + rnxString(pkg.name) + ",\n");
+            parts.push("                version: " + rnxString(pkg.version) + ",\n");
+            parts.push("                source: " + rnxString(pkg.source) + ",\n");
+            if pkg.checksum != null {
+                parts.push("                checksum: " + rnxString(pkg.checksum as String) + ",\n");
+            }
+            let featureParts: Array<String> = [];
+            let fj = 0;
+            while fj < pkg.features.length() {
+                featureParts.push(rnxString(pkg.features[fj]));
+                fj = fj + 1;
+            }
+            parts.push("                features: [" + featureParts.join(", ") + "]\n");
+            parts.push("            }");
+            if i + 1 < graph.packages.length() {
+                parts.push(",");
+            }
+            parts.push("\n");
+            i = i + 1;
+        }
+        parts.push("        ],\n");
+    }
+    parts.push("        cargoLockDigest: " + rnxString(graph.cargoLockDigest) + ",\n");
+    parts.push("        rustcVersion: " + rnxString(graph.rustcVersion) + ",\n");
+    parts.push("        llvmVersion: " + rnxString(graph.llvmVersion) + ",\n");
+    parts.push("        bridgeAbi: " + graph.bridgeAbi.toString() + ",\n");
+    if graph.artifactDigest != null {
+        parts.push("        artifactDigest: " + rnxString(graph.artifactDigest as String) + ",\n");
+    }
+    if graph.surfaceDigests.keys().length() != 0 {
+        parts.push("        surfaceDigests: \{\n");
+        for moduleName in graph.surfaceDigests.sortedKeys() {
+            parts.push("            " + rnxString(moduleName) + ": " + rnxString(graph.surfaceDigests.get(moduleName) as String) + ",\n");
+        }
+        parts.push("        },\n");
+    }
+    parts.push("    },\n");
+    return parts.join("");
+}
+
+fn cfgTextAt(val: CfgValue): String? {
+    let x: CfgValue = val;
+    switch x {
+        case.Text(s): return s;
+        default: return null;
+    }
+}
+
+fn cfgSeqItems(val: CfgValue): Array<CfgValue>? {
+    let x: CfgValue = val;
+    switch x {
+        case.Seq(items):
+        let out: Array<CfgValue> = [];
+        let i = 0;
+        while i < items.length() {
+            out.push(items[i] as CfgValue);
+            i = i + 1;
+        }
+        return out;
+        default: return null;
+    }
+}
+
+fn cfgNumOrNeg(val: CfgValue): Int {
+    let x: CfgValue = val;
+    switch x {
+        case.Num(ns):
+        if ns.length() == 0 {
+            return -1;
+        }
+        return ns[0];
+        default: return -1;
+    }
+}
+
+fn parseRustGraph(val: CfgValue): Result<RustGraph, String> {
+    if !cvIsObject(val) {
+        return Result.Err<RustGraph, String>("field `rust` must be an object");
+    }
+    let version = RUST_GRAPH_VERSION;
+    let verFound = cvGet(val, "version");
+    if verFound != null {
+        let verValue = cfgNumOrNeg(verFound as CfgValue);
+        if verValue < 0 {
+            return Result.Err<RustGraph, String>("rust graph field `version` must be a non-negative integer");
+        }
+        version = verValue;
+    }
+    let bridgeAbi = BRIDGE_ABI_VERSION;
+    let abiFound = cvGet(val, "bridgeAbi");
+    if abiFound != null {
+        let abiValue = cfgNumOrNeg(abiFound as CfgValue);
+        if abiValue < 0 {
+            return Result.Err<RustGraph, String>("rust graph field `bridgeAbi` must be a non-negative integer");
+        }
+        bridgeAbi = abiValue;
+    }
+    let packages: Array<RustPackage> = [];
+    let pkgsVal = cvGet(val, "packages");
+    if pkgsVal != null {
+        let pkgs = pkgsVal as CfgValue;
+        let itemsOpt = cfgSeqItems(pkgs);
+        if itemsOpt == null {
+            return Result.Err<RustGraph, String>("rust graph field `packages` must be an array");
+        }
+        let items = itemsOpt as Array<CfgValue>;
+        let ii = 0;
+        while ii < items.length() {
+            let item = items[ii];
+            ii = ii + 1;
+            if !cvIsObject(item) {
+                return Result.Err<RustGraph, String>("rust graph package must be an object");
+            }
+            let nameFound = cvGet(item, "name");
+            if nameFound == null {
+                return Result.Err<RustGraph, String>("rust graph package missing field `name`");
+            }
+            let nameText = cfgTextAt(nameFound as CfgValue);
+            if nameText == null {
+                return Result.Err<RustGraph, String>("rust graph package field `name` must be a string");
+            }
+            let versionFound2 = cvGet(item, "version");
+            if versionFound2 == null {
+                return Result.Err<RustGraph, String>("rust graph package missing field `version`");
+            }
+            let versionText2 = cfgTextAt(versionFound2 as CfgValue);
+            if versionText2 == null {
+                return Result.Err<RustGraph, String>("rust graph package field `version` must be a string");
+            }
+            let sourceFound = cvGet(item, "source");
+            if sourceFound == null {
+                return Result.Err<RustGraph, String>("rust graph package missing field `source`");
+            }
+            let sourceText = cfgTextAt(sourceFound as CfgValue);
+            if sourceText == null {
+                return Result.Err<RustGraph, String>("rust graph package field `source` must be a string");
+            }
+            let features: Array<String> = [];
+            let featVal = cvGet(item, "features");
+            if featVal != null {
+                let feat = featVal as CfgValue;
+                let featItemsOpt = cfgSeqItems(feat);
+                if featItemsOpt == null {
+                    return Result.Err<RustGraph, String>("rust graph package field `features` must be an array");
+                }
+                let featItems = featItemsOpt as Array<CfgValue>;
+                let fj = 0;
+                while fj < featItems.length() {
+                    let ftext = cfgTextAt(featItems[fj]);
+                    if ftext == null {
+                        return Result.Err<RustGraph, String>("rust graph package features must be strings");
+                    }
+                    features.push(ftext as String);
+                    fj = fj + 1;
+                }
+            }
+            let checksum: String? = null;
+            let sumVal = cvGet(item, "checksum");
+            if sumVal != null {
+                let sumText = cfgTextAt(sumVal as CfgValue);
+                if sumText == null {
+                    return Result.Err<RustGraph, String>("rust graph package field `checksum` must be a string");
+                }
+                checksum = sumText as String;
+            }
+            packages.push(new RustPackage(nameText as String, versionText2 as String, sourceText as String, checksum, features));
+        }
+    }
+    let artifactDigest: String? = null;
+    let artVal = cvGet(val, "artifactDigest");
+    if artVal != null {
+        let artText = cfgTextAt(artVal as CfgValue);
+        if artText == null {
+            return Result.Err<RustGraph, String>("rust graph field `artifactDigest` must be a string");
+        }
+        artifactDigest = artText as String;
+    }
+    let surfaceDigests = new Map<String, String>();
+    let surfVal = cvGet(val, "surfaceDigests");
+    if surfVal != null {
+        let surf = surfVal as CfgValue;
+        if !cvIsObject(surf) {
+            return Result.Err<RustGraph, String>("rust graph field `surfaceDigests` must be an object");
+        }
+        let fields2 = cvObjectFields(surf);
+        let sj = 0;
+        while sj < fields2.length() {
+            let dtext = cfgTextAt(fields2[sj].value);
+            if dtext == null {
+                return Result.Err<RustGraph, String>("surface digest must be a string");
+            }
+            surfaceDigests.set(fields2[sj].key, dtext as String);
+            sj = sj + 1;
+        }
+    }
+    let cargoFound = cvGet(val, "cargoLockDigest");
+    if cargoFound == null {
+        return Result.Err<RustGraph, String>("rust graph missing field `cargoLockDigest`");
+    }
+    let cargoText = cfgTextAt(cargoFound as CfgValue);
+    if cargoText == null {
+        return Result.Err<RustGraph, String>("rust graph field `cargoLockDigest` must be a string");
+    }
+    let rustcFound = cvGet(val, "rustcVersion");
+    if rustcFound == null {
+        return Result.Err<RustGraph, String>("rust graph missing field `rustcVersion`");
+    }
+    let rustcText = cfgTextAt(rustcFound as CfgValue);
+    if rustcText == null {
+        return Result.Err<RustGraph, String>("rust graph field `rustcVersion` must be a string");
+    }
+    let llvmFound = cvGet(val, "llvmVersion");
+    if llvmFound == null {
+        return Result.Err<RustGraph, String>("rust graph missing field `llvmVersion`");
+    }
+    let llvmText = cfgTextAt(llvmFound as CfgValue);
+    if llvmText == null {
+        return Result.Err<RustGraph, String>("rust graph field `llvmVersion` must be a string");
+    }
+    return Result.Ok<RustGraph, String>(new RustGraph(version, packages, cargoText as String, rustcText as String, llvmText as String, bridgeAbi, artifactDigest, surfaceDigests));
+}

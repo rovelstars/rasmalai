@@ -1,6 +1,9 @@
 //! Rustdoc JSON conversion to native rustdep items, ported from
 //! `compiler/frontend/src/rustdep/docs.rs`, `identity.rs`, and
-//! `media_state.rs`. The pipeline is `parseRustdocJson` (and
+//! `media_state.rs`, plus the Phase 7b toolchain, bridge, and
+//! graph modules from `toolchain.rs`, `bridge.rs`, and
+//! `graph.rs` (see `toolchain.rnx`, `bridge.rnx`, and
+//! `graph.rnx`). The pipeline is `parseRustdocJson` (and
 //! `parseRustdocJsonWithDropped`): one convert-once pass over the
 //! document into `RustItem` values, with the path collection, impl
 //! scans, type conversion, bitflags index, and alias handling
@@ -89,6 +92,89 @@ export {
     applyTypeParamDefaults,
     defaultImplPathMatches
 } from "./docs";
+export {
+    ToolchainInfo,
+    VersionTuple,
+    findTool,
+    detectToolchain,
+    normalizeLlvmVersion,
+    llvmCompatible,
+    llvmFallbackWarning,
+    versionTuple,
+    versionKey,
+    compareVersionTuples,
+    checkMsrv,
+    toolchainFingerprint
+} from "./toolchain";
+export {
+    RustSource,
+    RustGraphRequest,
+    RustPackage,
+    RustGraph,
+    ProjectConfigRoot,
+    EncodedField,
+    BRIDGE_ABI_VERSION,
+    GENERATION_SEQUENCE,
+    RUST_GRAPH_VERSION,
+    BRIDGE_CRATE_NAME,
+    OPAQUE_CONSTRUCTORS_KEY,
+    OPAQUE_METHODS_KEY,
+    BITFLAGS_KEY,
+    EXTERNAL_VALUES_KEY,
+    MONOMORPHS_KEY,
+    rustSourceDescribe,
+    encodeOpaqueConstructors,
+    decodeOpaqueConstructors,
+    encodeOpaqueMethods,
+    decodeOpaqueMethods,
+    canonicalLockDigest,
+    parseMonomorphs,
+    defaultRustGraph,
+    requestsFromConfig,
+    requestsFromConfigs,
+    rustPackageVersionMatches,
+    verifyRustGraph,
+    rustGraphToRnx,
+    parseRustGraph
+} from "./graph";
+export {
+    BridgeProfile,
+    LtoMode,
+    BridgeInputs,
+    BridgeFiles,
+    CACHE_ROOT,
+    CacheGroup,
+    LockPackage,
+    LockVersionHit,
+    CargoMetadataProbe,
+    bridgeKeyMaterial,
+    bridgeCacheKey,
+    bridgePackageKey,
+    bridgePackageNameForInputs,
+    bridgeDir,
+    bridgePackageName,
+    bridgeTargetBase,
+    bridgeTargetRoot,
+    bridgeTargetDir,
+    isBridgeKey,
+    sharedOutputKey,
+    pruneCacheAt,
+    crateIdent,
+    tomlKey,
+    tomlString,
+    parseCargoLock,
+    resolveLockVersion,
+    mergeDependencies,
+    bridgeManifest,
+    bridgeSource,
+    isBuiltinCrateRoot,
+    scanPathRoots,
+    withAllocExtern,
+    writeIfChanged,
+    generateBridge,
+    cargoArgs,
+    probeCargoMetadata
+} from "./bridge";
 export {
     TraitDefsAndDefaults,
     ExtInfo,

@@ -4,8 +4,11 @@ rnx port of the rustdoc JSON conversion in
 `compiler/frontend/src/rustdep/docs.rs`, plus the pure neighbours
 `identity.rs` and `media_state.rs`. It turns a rustdoc JSON document
 into the native item model (`RustItem`, `RnxTy`, `TypeShape`, and
-friends) with the same decisions as the Rust oracle. This tree is
-compiler-internal code. It is not a published `@std` package.
+friends) with the same decisions as the Rust oracle. Phase 7b adds
+the toolchain detection, bridge generation, and graph request
+modules ported from `toolchain.rs`, `bridge.rs`, and `graph.rs`.
+This tree is compiler-internal code. It is not a published `@std`
+package.
 
 Run the tests from this directory:
 
@@ -67,6 +70,34 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   writes the canonical dump (count, global sets, dropped list, one
   tab-separated line per item) for byte comparison with the Rust
   oracle.
+- `toolchain.rnx` - `toolchain.rs`: `findTool` (PATH walk with an
+  `fs.isFile` pre-check, since spawning a missing program aborts
+  the parent), `detectToolchain` over `rustc -vV` and
+  `cargo --version`, LLVM normalization, MSRV checks, and the
+  toolchain fingerprint. Spawn failures use the Rust error prefix.
+- `graph.rnx` - `graph.rs` request and lock model:
+  `RustGraphRequest` with its descriptor and opaque accessors, the
+  length-prefixed opaque constructor/method encoding,
+  project-config resolution over the selfhost `modules` config
+  model, `canonicalLockDigest`, and the `RustGraph`/`RustPackage`
+  parse/render/verify helpers. Consumes the 7a item types only
+  indirectly: opaque constructor and method tables use the same
+  `Map<String, Map<String, String>>` shape that 7a produces.
+- `bridge_text.rnx` - the generated `bridge_source` literal
+  blocks, byte-identical to the oracle output.
+- `bridge.rnx` - `bridge.rs` plus the `cargo_args` helper and the
+  cargo-metadata probe slice of `resolve_rust_graph_with_requests`
+  from `graph.rs`: cache-key material and keys (SHA-256 from the
+  selfhost `checksum` package), the generated `Cargo.toml`
+  manifest, `bridge_source`, the hand-rolled `Cargo.lock` parser
+  with lock-version resolution, dependency merging, path-root
+  scanning, bridge file generation, and cache pruning.
+- `tests/toolchain.rnx`, `tests/bridge.rnx`, `tests/graph.rnx` -
+  the ported `toolchain.rs`, `bridge.rs`, and `graph.rs` test
+  suites (see Deviations for the three shim tests).
+- `tools/bridge-dump.rnx` - 7b equivalence harness with `cases`,
+  `lock`, `toolchain`, `projects`, and `probe` modes mirroring the
+  Rust oracle output format.
 
 JSON handles from `@std/json` are consumed exactly once per access
 path: a handle variable that has been wrapped with `asMap` is not
@@ -97,6 +128,36 @@ owner arguments, definition and routed paths, item and owner ids,
 reachability, the shared trait-impl/default-impl/trait-assoc sets,
 and the dropped-item list.
 
+Phase 7b equivalence uses a temporary Rust binary in
+`/tmp/opencode/rustdep7b-oracle/` with a path dependency on
+`compiler/frontend`. Public oracle functions run directly.
+Functions that are `pub(crate)` in Rust (`parse_cargo_lock`,
+`resolve_lock_version`, `merge_dependencies`, `scan_path_roots`,
+`canonical_lock_digest`, `bridge_key_material`, and
+`RustPackage::version_matches`) are extracted verbatim by line
+slice from the Rust sources into the oracle, with only the
+crate-path and package-version substitutions noted in the
+generator. Compared byte-for-byte, all identical:
+
+- Eight bridge cases (basic, renames with features, git/registry/
+  path sources, async with native trace, parley with a main class,
+  unusual names needing TOML quoting, encoded opaque tables, and
+  no requests): key material with and without symbols, cache and
+  package keys, generated manifest, and generated bridge source.
+- `parseCargoLock` model dumps over the workspace `Cargo.lock`
+  and a generated local-crate lockfile, including resolved lock
+  versions, dependency merging, path-root scanning, and the
+  canonical lock digest.
+- Toolchain detection on this machine plus normalization, MSRV,
+  bridge-key, and version-match tables.
+- `requestsFromConfig` descriptors over three fixture projects
+  (crates.io, registry, git, and path sources, renames, features,
+  quoted `async` key, opaque paths) and `verifyRustGraph` with no
+  lock present.
+- The cargo-metadata probe over a local path-only project,
+  including the generated bridge `Cargo.toml` and `src/lib.rs`
+  files byte-for-byte.
+
 The one rendering that can differ is the `Unsupported` reason for
 an unreadable function pointer: the Rust code formats the serde
 `Value` debug representation, this port renders canonical JSON
@@ -124,6 +185,18 @@ Deferred to later Phase 7 slices, with their tests:
 
 - `abi.rs` (the whole 30k-line Rust surface), `wrapper.rs`,
   `infer.rs`, and the rustdoc orchestration in `rustdoc.rs`.
+- The shim-import merge inside `requests_from_config` (`shim.rs`
+  is a separate module outside the three 7b files) and the three
+  `graph.rs` shim signature tests. Measurable effect: descriptor
+  output for `compiler/stdlib/src/app` differs only by the
+  shim-added opaque paths, constructors, and methods. The
+  remaining `resolve_rust_graph_with_requests` stages after the
+  cargo-metadata probe (rustdoc generation and validation,
+  monomorph inference, surfaces, and build layout) are likewise
+  deferred; `probeCargoMetadata` in `bridge.rnx` covers the probe
+  slice.
+- `build_layout.rs`, `artifact.rs`, and `oci_bridge.rs` as
+  planned.
 - `pub_use_routes` and the resolved-routes family, and
   `referenced_external_values` (bridge inputs), including their
   tests.
@@ -141,6 +214,42 @@ same failure at generally different offsets. The no-`index`
 error (`rustdoc JSON has no \u0060index\u0060 object`) matches
 byte for byte.
 
-Test count: 63 passing (56 docs-conversion tests ported from the
-81 Rust tests, minus the deferred groups above, plus the 3
-identity and 4 media tests).
+Phase 7b deviations, in addition to the deferred list above:
+
+- The selfhost `modules` config model validates but drops
+  config-declared `opaqueConstructors` and `opaqueMethods`, so
+  those tables cannot reach requests from a config file on this
+  side. Encoded tables already present in `opaquePaths` work.
+- `effectiveJobs` has no ambient resolved config to consult:
+  explicit `jobs` wins, then `OS.cpuCount()`, then 4. The memory
+  cap counts as unset, matching the Rust defaults. Callers with a
+  resolved config pass its jobs through `BridgeInputs.jobs`.
+- The cache-key `rnx:` line hardcodes the frontend package
+  version `0.5.1` (the Rust `CARGO_PKG_VERSION`).
+- The metadata probe skips the GC lease write.
+- `graph.rnx` carries local copies of the semver satisfaction
+  and artifact-digest predicates instead of importing `fetch`:
+  importing `fetch` alongside `modules` config values breaks
+  `CfgValue` enum identity in the stage-0 compiler (pattern
+  matches silently fall through to the default case).
+- `pruneCacheAt` delegates to the selfhost cache pruning, which
+  reads the global activity index with a quadratic upsert. On a
+  machine with a large index (64k rows here) a prune takes
+  minutes. The prune tests point `RNX_CACHE_HOME` at a fresh
+  scratch directory, as the cache package tests do with their
+  scratch roots. Fixing the index scan belongs to the cache
+  package.
+- Backend evidence: the default cranelift backend passes every
+  test in this package when run per test. Two graph tests fail
+  under the interpreter inside `cfgeval` config parsing
+  (`field of null`); the modules package's own config test fails
+  the same way under the interpreter, so this is a pre-existing
+  interpreter issue, not 7b code. Eight pre-existing docs tests
+  also fail under the interpreter. `rnx build` on the dump tool
+  stops at the S501 capability-fuel limit, so dump evidence uses
+  `rnx run`.
+
+Test count: 106 passing under the default cranelift backend
+(63 from 7a plus 43 new: 5 toolchain, 29 bridge, 4 ported graph
+tests, and 5 graph coverage tests), run per test with a hard
+timeout on every invocation.

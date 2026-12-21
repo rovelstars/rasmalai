@@ -1,0 +1,1570 @@
+//! Rust bridge generation, ported from
+//! `compiler/frontend/src/rustdep/bridge.rs`, plus the
+//! `cargo_args` helper and the cargo-metadata probe slice of
+//! `resolve_rust_graph_with_requests` from `graph.rs`.
+//!
+//! Included: cache-key material and keys, the generated
+//! `Cargo.toml` manifest and `bridge_source` texts, the
+//! hand-rolled `Cargo.lock` parser and lock-version resolution,
+//! dependency merging, path-root scanning, bridge file
+//! generation, and the legacy cache pruning walk. The remaining
+//! `resolve_rust_graph_with_requests` stages (rustdoc, infer,
+//! surfaces, build layout) are deferred to later Phase 7 slices.
+//!
+//! Deviations forced by the selfhost surface: the ambient Rust
+//! config (`config::resolve::current()`) has no selfhost global,
+//! so `effectiveJobs` falls back to `OS.cpuCount()` (the
+//! `available_parallelism` equivalent) and the memory cap is
+//! treated as unset, matching the Rust defaults; callers with a
+//! resolved config pass its jobs through `BridgeInputs.jobs`.
+//! The `rnx:` cache-key line uses the frontend package version
+//! `0.5.1` (the Rust `CARGO_PKG_VERSION`), and the GC lease write
+//! in the metadata probe is dropped. `parseCargoLock` keeps the
+//! Rust hand-rolled text parser instead of `@std/config`
+//! `parseToml`: its quoting and single-line-array quirks are part
+//! of the observable behavior.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { OS } from "@std/os";
+import { Process } from "@std/process";
+import { JSON } from "@std/json";
+import fs from "@std/fs";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    globalCacheDir,
+    dirUsageBytes,
+    treeTimestampSecs
+} from "../cache/cache";
+import {
+    LruGroup,
+    pruneLruGroups
+} from "../cache/cache_index";
+import {
+    bridgeEpochRoot
+} from "../cache/bridge_epoch";
+import {
+    RustGraphRequest,
+    RustSource,
+    RustPackage,
+    BRIDGE_ABI_VERSION,
+    OPAQUE_CONSTRUCTORS_KEY,
+    OPAQUE_METHODS_KEY,
+    BITFLAGS_KEY,
+    EXTERNAL_VALUES_KEY,
+    MONOMORPHS_KEY
+} from "./graph";
+import {
+    ToolchainInfo,
+    checkMsrv,
+    versionKey,
+    compareVersionTuples
+} from "./toolchain";
+import {
+    BRIDGE_SOURCE_PREFIX,
+    BRIDGE_FUTURE_BLOCK,
+    BRIDGE_CALLBACK_BLOCK,
+    BRIDGE_INIT_HEAD
+} from "./bridge_text";
+
+export enum BridgeProfile {
+    Dev,
+    Release
+}
+
+export enum LtoMode {
+    Off,
+    Thin,
+    Fat
+}
+
+fn boolText(b: Bool): String {
+    return b? "true": "false";
+}
+
+fn bytesOfText(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn cmpStr(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            return ac < bc? -1: 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    return a.length() < b.length()? -1: 1;
+}
+
+fn sortStringsInPlace(values: Array<String>): Void {
+    let i = 1;
+    while i < values.length() {
+        let value = values[i];
+        let j = i;
+        while j > 0 && cmpStr(values[j - 1], value) > 0 {
+            values[j] = values[j - 1];
+            j = j - 1;
+        }
+        values[j] = value;
+        i = i + 1;
+    }
+}
+
+fn sortedRequests(requests: Array<RustGraphRequest>): Array<RustGraphRequest> {
+    let out: Array<RustGraphRequest> = [];
+    let i = 0;
+    while i < requests.length() {
+        out.push(requests[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let value = out[a];
+        let j = a;
+        while j > 0 && cmpStr(out[j - 1].name, value.name) > 0 {
+            out[j] = out[j - 1];
+            j = j - 1;
+        }
+        out[j] = value;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn joinTwo(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if a.charCodeAt(a.length() - 1) == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            i = i + 1;
+            continue;
+        }
+        let start = i;
+        while i < s.length() {
+            let c2 = s.charCodeAt(i);
+            if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 || c2 == 12 || c2 == 11 {
+                break;
+            }
+            i = i + 1;
+        }
+        out.push(s.slice(start, i));
+    }
+    return out;
+}
+
+fn rustLines(text: String): Array<String> {
+    if text.length() == 0 {
+        return[];
+    }
+    let raw = text.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        let line = raw[i];
+        if line.length() != 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if text.charCodeAt(text.length() - 1) == 10 && out.length() != 0 && out[out.length() - 1] == "" {
+        let trimmed: Array<String> = [];
+        let k = 0;
+        while k < out.length() - 1 {
+            trimmed.push(out[k]);
+            k = k + 1;
+        }
+        return trimmed;
+    }
+    return out;
+}
+
+fn nativeTraceFromEnv(): Bool {
+    let value = Env.get("RNX_NATIVE_TRACE");
+    return value == "1" || value == "true" || value == "TRUE" || value == "on" || value == "ON";
+}
+
+export class BridgeInputs {
+    let requests: Array<RustGraphRequest>;
+    let rustcVersion: String;
+    let llvmVersion: String;
+    let host: String;
+    let profile: BridgeProfile;
+    let lto: LtoMode;
+    let usedSymbols: Array<String>;
+    let nativeTrace: Bool;
+    let jobs: Int;
+
+    init(requests: Array<RustGraphRequest>, rustcVersion: String, llvmVersion: String, host: String, profile: BridgeProfile, lto: LtoMode, usedSymbols: Array<String>, nativeTrace: Bool, jobs: Int) {
+        this.requests = requests;
+        this.rustcVersion = rustcVersion;
+        this.llvmVersion = llvmVersion;
+        this.host = host;
+        this.profile = profile;
+        this.lto = lto;
+        this.usedSymbols = usedSymbols;
+        this.nativeTrace = nativeTrace;
+        this.jobs = jobs;
+    }
+
+    fn effectiveJobs(): Int {
+        if this.jobs > 0 {
+            return this.jobs;
+        }
+        let count = OS.cpuCount();
+        if count > 0 {
+            return count;
+        }
+        return 4;
+    }
+
+    fn codegenUnits(): Int {
+        if this.lto == LtoMode.Fat {
+            return 1;
+        }
+        let jobs = this.effectiveJobs();
+        if jobs <= 1 {
+            return 1;
+        }
+        return jobs;
+    }
+
+    fn asyncPromise(): Bool {
+        let i = 0;
+        while i < this.requests.length() {
+            if this.requests[i].asyncPromise {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn mainClass(): String? {
+        let i = 0;
+        while i < this.requests.length() {
+            if this.requests[i].mainClass != null {
+                return this.requests[i].mainClass as String;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn opaquePathsByModule(): Map<String, Map<String, String>> {
+        let out = new Map<String, Map<String, String>>();
+        let i = 0;
+        while i < this.requests.length() {
+            let request = this.requests[i];
+            i = i + 1;
+            let paths = new Map<String, String>();
+            for key in request.opaquePaths.sortedKeys() {
+                if key == OPAQUE_CONSTRUCTORS_KEY || key == OPAQUE_METHODS_KEY || key == BITFLAGS_KEY || key == EXTERNAL_VALUES_KEY || key == MONOMORPHS_KEY {
+                    continue;
+                }
+                paths.set(key, request.opaquePaths.get(key) as String);
+            }
+            if paths.keys().length() != 0 {
+                out.set(request.name, paths);
+            }
+        }
+        return out;
+    }
+
+    fn bitflagsByModule(): Map<String, Array<String>> {
+        let out = new Map<String, Array<String>>();
+        let i = 0;
+        while i < this.requests.length() {
+            let request = this.requests[i];
+            let names = request.bitflags();
+            if names.length() != 0 {
+                out.set(request.name, names);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn externalValuesByModule(): Map<String, Array<String>> {
+        let out = new Map<String, Array<String>>();
+        let i = 0;
+        while i < this.requests.length() {
+            let request = this.requests[i];
+            let names = request.externalValues();
+            if names.length() != 0 {
+                out.set(request.name, names);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn monomorphsByModule(): Map<String, Map<String, Array<String>>> {
+        let out = new Map<String, Map<String, Array<String>>>();
+        let i = 0;
+        while i < this.requests.length() {
+            let request = this.requests[i];
+            let monos = request.monomorphs();
+            if monos.keys().length() != 0 {
+                out.set(request.name, monos);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn opaqueConstructorsByModule(): Map<String, Map<String, Map<String, String>>> {
+        let out = new Map<String, Map<String, Map<String, String>>>();
+        let i = 0;
+        while i < this.requests.length() {
+            let request = this.requests[i];
+            let ctors = request.opaqueConstructors();
+            if ctors.keys().length() != 0 {
+                out.set(request.name, ctors);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn opaqueMethodsByModule(): Map<String, Map<String, Map<String, String>>> {
+        let out = new Map<String, Map<String, Map<String, String>>>();
+        let i = 0;
+        while i < this.requests.length() {
+            let request = this.requests[i];
+            let methods = request.opaqueMethods();
+            if methods.keys().length() != 0 {
+                out.set(request.name, methods);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn nativeTraceEnabled(): Bool {
+        return this.nativeTrace || nativeTraceFromEnv();
+    }
+}
+
+export class BridgeFiles {
+    let dir: String;
+    let manifestPath: String;
+    let sourcePath: String;
+
+    init(dir: String, manifestPath: String, sourcePath: String) {
+        this.dir = dir;
+        this.manifestPath = manifestPath;
+        this.sourcePath = sourcePath;
+    }
+
+    fn cargoLockPath(): String {
+        return joinTwo(this.dir, "Cargo.lock");
+    }
+}
+
+export const CACHE_ROOT: String = ".rnx-cache/rust-bridge";
+const RNX_PACKAGE_VERSION: String = "0.5.1";
+
+fn profileDebugName(profile: BridgeProfile): String {
+    if profile == BridgeProfile.Release {
+        return "Release";
+    }
+    return "Dev";
+}
+
+fn ltoDebugName(lto: LtoMode): String {
+    if lto == LtoMode.Thin {
+        return "Thin";
+    }
+    if lto == LtoMode.Fat {
+        return "Fat";
+    }
+    return "Off";
+}
+
+fn bridgeKeyMaterial(inputs: BridgeInputs, includeSymbols: Bool): String {
+    let parts: Array<String> = [];
+    parts.push("abi:" + BRIDGE_ABI_VERSION.toString() + "\n");
+    parts.push("rnx:" + RNX_PACKAGE_VERSION + "\n");
+    parts.push("rustc:" + inputs.rustcVersion + "\n");
+    parts.push("llvm:" + inputs.llvmVersion + "\n");
+    parts.push("host:" + inputs.host + "\n");
+    parts.push("profile:" + profileDebugName(inputs.profile) + "\n");
+    parts.push("lto:" + ltoDebugName(inputs.lto) + "\n");
+    parts.push("units:" + inputs.codegenUnits().toString() + "\n");
+    parts.push("async:" + boolText(inputs.asyncPromise()) + "\n");
+    if inputs.nativeTraceEnabled() {
+        parts.push("native_trace:true\n");
+    }
+    if includeSymbols {
+        parts.push("symbols:" + inputs.usedSymbols.join(",") + "\n");
+    }
+    let requests = sortedRequests(inputs.requests);
+    let i = 0;
+    while i < requests.length() {
+        parts.push(requests[i].descriptor());
+        parts.push("\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn shortDigest20(material: String): String {
+    let digest = Sha256.hexdigest(bytesOfText(material));
+    return digest.slice(0, 20);
+}
+
+fn bridgeCacheKey(inputs: BridgeInputs): String {
+    return shortDigest20(bridgeKeyMaterial(inputs, true));
+}
+
+fn bridgePackageKey(inputs: BridgeInputs): String {
+    return shortDigest20(bridgeKeyMaterial(inputs, false));
+}
+
+fn bridgePackageNameForInputs(inputs: BridgeInputs): String {
+    return bridgePackageName(bridgePackageKey(inputs));
+}
+
+fn bridgeDir(root: String, key: String): String {
+    return joinTwo(joinTwo(root, CACHE_ROOT), key);
+}
+
+fn bridgePackageName(key: String): String {
+    return "rnx_bridge_" + key;
+}
+
+fn bridgeTargetBase(root: String): String {
+    if Env.has("RNX_RUST_TARGET_ROOT") {
+        return Env.get("RNX_RUST_TARGET_ROOT");
+    }
+    return joinTwo(globalCacheDir(), "rust-bridge-target");
+}
+
+fn bridgeTargetRoot(root: String): String {
+    if Env.has("RNX_RUST_TARGET_ROOT") {
+        return bridgeTargetBase(root);
+    }
+    return bridgeEpochRoot(bridgeTargetBase(root));
+}
+
+fn bridgeTargetDir(root: String, key: String): String {
+    return bridgeTargetRoot(root);
+}
+
+fn isBridgeKey(name: String): Bool {
+    if name.length() != 20 {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sharedOutputKey(name: String): String? {
+    let rest = "";
+    if name.startsWith("rnx_bridge_") {
+        rest = name.slice(11, name.length());
+    } else if name.startsWith("librnx_bridge_") {
+        rest = name.slice(14, name.length());
+    } else {
+        return null;
+    }
+    if rest.length() < 20 {
+        return null;
+    }
+    let key = rest.slice(0, 20);
+    let tail = rest.slice(20, rest.length());
+    if isBridgeKey(key) && (tail.length() == 0 || tail.startsWith("-") || tail.startsWith(".")) {
+        return key;
+    }
+    return null;
+}
+
+export class CacheGroup {
+    let paths: Array<String>;
+    let sizes: Array<Int>;
+    let lastUsed: Int;
+
+    init() {
+        this.paths = [];
+        this.sizes = [];
+        this.lastUsed = 0;
+    }
+}
+
+fn addCachePath(groups: Map<String, CacheGroup>, key: String, path: String): Void {
+    let bytes = 0;
+    if fs.isDir(path) {
+        bytes = dirUsageBytes(path);
+    } else {
+        let st = fs.stat(path);
+        if st.isOk() {
+            bytes = st.unwrap().size;
+        }
+    }
+    let lastUsed = treeTimestampSecs(path);
+    let group = groups.get(key);
+    if group == null {
+        group = new CacheGroup();
+        groups.set(key, group as CacheGroup);
+    }
+    let g = group as CacheGroup;
+    g.paths.push(path);
+    g.sizes.push(bytes);
+    if lastUsed > g.lastUsed {
+        g.lastUsed = lastUsed;
+    }
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length() == 0 {
+        return s.length();
+    }
+    let i = s.length() - needle.length();
+    while i >= 0 {
+        if s.slice(i, i + needle.length()) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn baseNameOf(path: String): String {
+    let slash = lastIndexOfStr(path, "/");
+    if slash < 0 {
+        return path;
+    }
+    return path.slice(slash + 1, path.length());
+}
+
+fn readDirSortedNames(dir: String): Array<String> {
+    let r = fs.readDir(dir);
+    if r.isErr() {
+        return[];
+    }
+    let names = r.unwrap();
+    sortStringsInPlace(names);
+    return names;
+}
+
+fn collectLegacyTargetDirs(target: String, groups: Map<String, CacheGroup>): Void {
+    let names = readDirSortedNames(target);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(target, names[i]);
+        if isBridgeKey(names[i]) && fs.isDir(path) {
+            addCachePath(groups, names[i], path);
+        }
+        i = i + 1;
+    }
+}
+
+fn collectGeneratedDirs(root: String, groups: Map<String, CacheGroup>): Void {
+    let names = readDirSortedNames(joinTwo(root, CACHE_ROOT));
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(joinTwo(root, CACHE_ROOT), names[i]);
+        if isBridgeKey(names[i]) && fs.isDir(path) {
+            addCachePath(groups, names[i], path);
+        }
+        i = i + 1;
+    }
+}
+
+fn collectSharedOutputs(dir: String, top: Bool, groups: Map<String, CacheGroup>): Void {
+    let names = readDirSortedNames(dir);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(dir, names[i]);
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            i = i + 1;
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            i = i + 1;
+            continue;
+        }
+        let key = sharedOutputKey(names[i]);
+        if key != null {
+            addCachePath(groups, key as String, path);
+            i = i + 1;
+            continue;
+        }
+        if st.isDir && !(top && isBridgeKey(names[i])) {
+            collectSharedOutputs(path, false, groups);
+        }
+        i = i + 1;
+    }
+}
+
+fn pruneCacheAt(root: String, target: String, protectedKey: String?, keepBytes: Int): Int {
+    let groups = new Map<String, CacheGroup>();
+    collectLegacyTargetDirs(target, groups);
+    collectGeneratedDirs(root, groups);
+    collectSharedOutputs(target, true, groups);
+    let entries: Array<LruGroup> = [];
+    let total = 0;
+    for name in groups.sortedKeys() {
+        if protectedKey != null && name == (protectedKey as String) {
+            continue;
+        }
+        let group = groups.get(name) as CacheGroup;
+        let si = 0;
+        while si < group.sizes.length() {
+            total = total + group.sizes[si];
+            si = si + 1;
+        }
+        entries.push(new LruGroup(name, group.paths, group.sizes, group.lastUsed));
+    }
+    return pruneLruGroups(entries, total, keepBytes);
+}
+
+fn crateIdent(name: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let lowered = c;
+        if c >= 65 && c <= 90 {
+            lowered = c + 32;
+        }
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if alnum {
+            parts.push(name.slice(i, i + 1).toLowerCase());
+        } else {
+            parts.push("_");
+        }
+        i = i + 1;
+    }
+    let ident = parts.join("");
+    if ident.length() != 0 {
+        let first = ident.charCodeAt(0);
+        if first >= 48 && first <= 57 {
+            return "_" + ident;
+        }
+    }
+    return ident;
+}
+
+fn tomlString(value: String): String {
+    let parts: Array<String> = ["\""];
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c < 32 {
+            let hex = "0123456789abcdef";
+            let digits = "";
+            let v = c;
+            let n = 0;
+            while n < 4 {
+                digits = hex.slice(v & 15, (v & 15) + 1) + digits;
+                v = v >> 4;
+                n = n + 1;
+            }
+            parts.push("\\u" + digits);
+        } else {
+            parts.push(value.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    parts.push("\"");
+    return parts.join("");
+}
+
+fn tomlKey(name: String): String {
+    let bare = name.length() != 0;
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45;
+        if !ok {
+            bare = false;
+        }
+        i = i + 1;
+    }
+    if bare {
+        return name;
+    }
+    return tomlString(name);
+}
+
+fn isAbsolutePath(p: String): Bool {
+    return p.startsWith("/");
+}
+
+fn rustPathOf(source: RustSource): String? {
+    switch source {
+        case.Path(p): return p;
+        default: return null;
+    }
+}
+
+fn dependencySourceFields(request: RustGraphRequest): Array<String> {
+    switch request.source {
+        case.Git(url, rev):
+        let gitFields: Array<String> = [];
+        gitFields.push("git = " + tomlString(url));
+        if rev != null {
+            gitFields.push("rev = " + tomlString(rev as String));
+        }
+        return gitFields;
+        case.Registry(regName): return["registry = " + tomlString(regName)];
+        case.CratesIo: return[];
+        case.Path(path):
+        let resolved = path;
+        if !isAbsolutePath(path) {
+            resolved = joinTwo(request.root, path);
+        }
+        return["path = " + tomlString(resolved)];
+        default: return[];
+    }
+}
+
+fn dependencyLine(request: RustGraphRequest): String {
+    let fields: Array<String> = dependencySourceFields(request);
+    if request.version != null {
+        fields.push("version = " + tomlString(request.version as String));
+    }
+    if request.features.length() != 0 {
+        let list: Array<String> = [];
+        let fi = 0;
+        while fi < request.features.length() {
+            list.push(tomlString(request.features[fi]));
+            fi = fi + 1;
+        }
+        fields.push("features = [" + list.join(", ") + "]");
+    }
+    if !request.defaultFeatures {
+        fields.push("default-features = false");
+    }
+    return tomlKey(request.cargoName) + " = \{ " + fields.join(", ") + " }";
+}
+
+export class LockPackage {
+    let name: String;
+    let version: String;
+    let dependencies: Array<String>;
+
+    init(name: String, version: String, dependencies: Array<String>) {
+        this.name = name;
+        this.version = version;
+        this.dependencies = dependencies;
+    }
+}
+
+fn quotedValue(line: String): String? {
+    let trimmed = trimText(line);
+    if !trimmed.startsWith("\"") {
+        return null;
+    }
+    let after = trimmed.slice(1, trimmed.length());
+    let lastQuote = lastIndexOfStr(after, "\"");
+    if lastQuote < 0 {
+        return null;
+    }
+    return after.slice(0, lastQuote);
+}
+
+fn parseCargoLock(text: String): Array<LockPackage> {
+    let packages: Array<LockPackage> = [];
+    let current: LockPackage? = null;
+    let inDependencies = false;
+    let lines = rustLines(text);
+    let li = 0;
+    while li < lines.length() {
+        let line = trimText(lines[li]);
+        li = li + 1;
+        if line == "[[package]]" {
+            if current != null {
+                let pkg = current as LockPackage;
+                if pkg.name.length() != 0 && pkg.version.length() != 0 {
+                    packages.push(pkg);
+                }
+            }
+            current = new LockPackage("", "", []);
+            inDependencies = false;
+            continue;
+        }
+        if current == null {
+            continue;
+        }
+        let cur = current as LockPackage;
+        if inDependencies {
+            if line.startsWith("]") {
+                inDependencies = false;
+            } else {
+                let entry = quotedValue(line);
+                if entry != null && (entry as String).length() != 0 {
+                    cur.dependencies.push(entry as String);
+                }
+            }
+            continue;
+        }
+        if line.startsWith("name = ") {
+            let name = quotedValue(line.slice(7, line.length()));
+            if name != null {
+                cur.name = name as String;
+            }
+        } else if line.startsWith("version = ") {
+            let version = quotedValue(line.slice(10, line.length()));
+            if version != null {
+                cur.version = version as String;
+            }
+        } else if line.startsWith("dependencies = [") {
+            inDependencies = !line.contains("]");
+        }
+    }
+    if current != null {
+        let pkg2 = current as LockPackage;
+        if pkg2.name.length() != 0 && pkg2.version.length() != 0 {
+            packages.push(pkg2);
+        }
+    }
+    return packages;
+}
+
+fn normalizedName(name: String): String {
+    return name.replaceAll("-", "_");
+}
+
+export class LockVersionHit {
+    let lockName: String;
+    let version: String;
+
+    init(lockName: String, version: String) {
+        this.lockName = lockName;
+        this.version = version;
+    }
+}
+
+fn resolveLockVersion(packages: Array<LockPackage>, rootName: String, declared: Array<String>, targetVersions: Map<String, Array<String>>): Result<LockVersionHit, String> {
+    let wanted = normalizedName(rootName);
+    let candidates: Array<LockPackage> = [];
+    let pi = 0;
+    while pi < packages.length() {
+        if normalizedName(packages[pi].name) == wanted {
+            candidates.push(packages[pi]);
+        }
+        pi = pi + 1;
+    }
+    if candidates.length() == 0 {
+        return Result.Err<LockVersionHit, String>("Cargo.lock has no version for crate `" + rootName + "` referenced by the generated bridge");
+    }
+    let nameSet = new Set<String>();
+    let vi = 0;
+    while vi < candidates.length() {
+        nameSet.add(candidates[vi].name);
+        vi = vi + 1;
+    }
+    let names = nameSet.sortedValues();
+    if names.length() != 1 {
+        return Result.Err<LockVersionHit, String>("Cargo.lock has ambiguous package names for crate `" + rootName + "`: " + names.join(", "));
+    }
+    let lockName = names[0];
+    let versionSet = new Set<String>();
+    let wi = 0;
+    while wi < candidates.length() {
+        versionSet.add(candidates[wi].version);
+        wi = wi + 1;
+    }
+    let versions = versionSet.sortedValues();
+    let fromDeclared = new Set<String>();
+    let di = 0;
+    while di < packages.length() {
+        let pkg = packages[di];
+        di = di + 1;
+        let pkgName = normalizedName(pkg.name);
+        let isDeclared = false;
+        let dj = 0;
+        while dj < declared.length() {
+            if normalizedName(declared[dj]) == pkgName {
+                isDeclared = true;
+            }
+            dj = dj + 1;
+        }
+        if !isDeclared {
+            continue;
+        }
+        let ei = 0;
+        while ei < pkg.dependencies.length() {
+            let entry = pkg.dependencies[ei];
+            ei = ei + 1;
+            let fields = splitWhitespace(entry);
+            if fields.length() == 0 {
+                continue;
+            }
+            if normalizedName(fields[0]) != wanted {
+                continue;
+            }
+            if fields.length() > 1 {
+                let second = fields[1];
+                let firstCode = second.charCodeAt(0);
+                if firstCode >= 48 && firstCode <= 57 {
+                    fromDeclared.add(second);
+                } else if versions.length() == 1 {
+                    fromDeclared.add(versions[0]);
+                }
+            } else if versions.length() == 1 {
+                fromDeclared.add(versions[0]);
+            }
+        }
+    }
+    let chosen = "";
+    let haveChosen = false;
+    if versions.length() == 1 {
+        chosen = versions[0];
+        haveChosen = true;
+    } else {
+        let activeSet = new Set<String>();
+        let targets = targetVersions.get(wanted);
+        if targets != null {
+            let list = targets as Array<String>;
+            let ti = 0;
+            while ti < list.length() {
+                let inVersions = false;
+                let tj = 0;
+                while tj < versions.length() {
+                    if versions[tj] == list[ti] {
+                        inVersions = true;
+                    }
+                    tj = tj + 1;
+                }
+                if inVersions {
+                    activeSet.add(list[ti]);
+                }
+                ti = ti + 1;
+            }
+        }
+        let active = activeSet.sortedValues();
+        let declaredList = fromDeclared.sortedValues();
+        if active.length() == 1 {
+            chosen = active[0];
+            haveChosen = true;
+        } else if declaredList.length() == 1 {
+            chosen = declaredList[0];
+            haveChosen = true;
+        } else {
+            return Result.Err<LockVersionHit, String>("Cargo.lock lists multiple versions of `" + rootName + "` (" + versions.join(", ") + ") and the target dependency graph does not select one");
+        }
+    }
+    if !haveChosen {
+        return Result.Err<LockVersionHit, String>("Cargo.lock has no usable version for crate `" + rootName + "`");
+    }
+    return Result.Ok<LockVersionHit, String>(new LockVersionHit(lockName, chosen));
+}
+
+fn dependencyPin(name: String, version: String): String {
+    return tomlKey(name) + " = \{ version = " + tomlString(version) + ", default-features = false }";
+}
+
+fn mergeDependencies(manifest: String, extra: Map<String, String>): String {
+    if extra.keys().length() == 0 {
+        return manifest;
+    }
+    let parts: Array<String> = [];
+    let entries: Array<String> = [];
+    let inDependencies = false;
+    let flushed = false;
+    let lines = rustLines(manifest);
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        li = li + 1;
+        let trimmed = trimText(line);
+        if trimmed == "[dependencies]" {
+            inDependencies = true;
+            parts.push(line + "\n");
+            continue;
+        }
+        if inDependencies {
+            if trimmed.startsWith("[") && trimmed.endsWith("]") {
+                for extraName in extra.sortedKeys() {
+                    entries.push(dependencyPin(extraName, extra.get(extraName) as String));
+                }
+                sortStringsInPlace(entries);
+                let ei = 0;
+                while ei < entries.length() {
+                    parts.push(entries[ei] + "\n");
+                    ei = ei + 1;
+                }
+                parts.push("\n");
+                inDependencies = false;
+                flushed = true;
+                parts.push(line + "\n");
+                continue;
+            }
+            if trimmed.length() != 0 && !trimmed.startsWith("#") {
+                entries.push(trimmed);
+            }
+            continue;
+        }
+        parts.push(line + "\n");
+    }
+    if inDependencies && !flushed {
+        for extraName2 in extra.sortedKeys() {
+            entries.push(dependencyPin(extraName2, extra.get(extraName2) as String));
+        }
+        sortStringsInPlace(entries);
+        let ei2 = 0;
+        while ei2 < entries.length() {
+            parts.push(entries[ei2] + "\n");
+            ei2 = ei2 + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn bridgeManifest(inputs: BridgeInputs, packageKey: String, fullKey: String): String {
+    let parts: Array<String> = [];
+    parts.push("# Generated by rnx. Do not edit.\n");
+    let version = "0.0.0";
+    if isBridgeKey(fullKey) {
+        version = "0.0.0-" + fullKey;
+    }
+    parts.push("[package]\nname = \"" + bridgePackageName(packageKey) + "\"\nversion = \"" + version + "\"\nedition = \"2021\"\npublish = false\n\n");
+    parts.push("[lib]\ncrate-type = [\"staticlib\", \"cdylib\"]\n\n");
+    parts.push("[dependencies]\n");
+    let requests = sortedRequests(inputs.requests);
+    let i = 0;
+    while i < requests.length() {
+        parts.push(dependencyLine(requests[i]) + "\n");
+        i = i + 1;
+    }
+    let hasParley = false;
+    let pi = 0;
+    while pi < inputs.requests.length() {
+        if inputs.requests[pi].name == "parley" {
+            hasParley = true;
+        }
+        pi = pi + 1;
+    }
+    if hasParley {
+        parts.push("unicode-segmentation = \"1\"\n");
+    }
+    let panicMode = "abort";
+    if inputs.nativeTraceEnabled() || inputs.asyncPromise() {
+        panicMode = "unwind";
+    }
+    parts.push("\n[profile.dev]\npanic = \"" + panicMode + "\"\n");
+    parts.push("\n[profile.release]\npanic = \"" + panicMode + "\"\ncodegen-units = " + inputs.codegenUnits().toString() + "\n");
+    if inputs.lto == LtoMode.Thin {
+        parts.push("lto = \"thin\"\n");
+    } else if inputs.lto == LtoMode.Fat {
+        parts.push("lto = \"fat\"\n");
+    }
+    parts.push("\n[workspace]\n");
+    return parts.join("");
+}
+
+fn bridgeSource(inputs: BridgeInputs): String {
+    let asyncPromise = inputs.asyncPromise();
+    let parts: Array<String> = [];
+    parts.push(BRIDGE_SOURCE_PREFIX);
+    if asyncPromise {
+        parts.push(BRIDGE_FUTURE_BLOCK);
+    }
+    parts.push(BRIDGE_CALLBACK_BLOCK);
+    parts.push(BRIDGE_INIT_HEAD);
+    if asyncPromise {
+        parts.push("        let origin = if RNX_FUTURE_POLL.with(|cell| cell.get()) \{ RNX_ERR_ORIGIN_FUTURE_POLL } else \{ RNX_ERR_ORIGIN_SYNC };\n");
+    } else {
+        parts.push("        let origin = RNX_ERR_ORIGIN_SYNC;\n");
+    }
+    parts.push("        let cell = rnx_capture_panic(info, origin);\n");
+    parts.push("        RNX_LAST_PANIC.with(|slot| \{ *slot.borrow_mut() = Some(cell); });\n");
+    parts.push("        RNX_PANIC_GUARD.with(|g| g.set(false));\n");
+    if asyncPromise {
+        parts.push("        if RNX_FUTURE_POLL.with(|cell| cell.get()) \{ return; }\n");
+    }
+    if !inputs.nativeTraceEnabled() {
+        parts.push("        let message = format!(\"\{info}\");\n");
+        parts.push("        unsafe \{ rnx_panic(message.as_ptr(), message.len()) };\n");
+    }
+    parts.push("    }));\n");
+    parts.push("}\n\n");
+    let requests = sortedRequests(inputs.requests);
+    let i = 0;
+    while i < requests.length() {
+        let publicIdent = crateIdent(requests[i].name);
+        let crateIdentName = crateIdent(requests[i].cargoName);
+        parts.push("pub mod " + publicIdent + " \{\n    #[doc(inline)]\n    pub use ::" + crateIdentName + "::*;\n}\n\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn isBuiltinCrateRoot(name: String): Bool {
+    let builtins = ["std", "core", "alloc", "crate", "self", "super", "Box", "String", "Vec", "Option", "Result", "Iterator", "Clone", "Copy", "Default", "Send", "Sync", "Sized", "Fn", "FnMut", "FnOnce", "Some", "None", "Ok", "Err", "str", "bool", "char", "usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64"];
+    let i = 0;
+    while i < builtins.length() {
+        if builtins[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isIdentStartCode(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn isIdentContinueCode(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn codeAt(s: String, index: Int): Int {
+    if index < 0 || index >= s.length() {
+        return -1;
+    }
+    return s.charCodeAt(index);
+}
+
+fn followsPathSegment(s: String, start: Int): Bool {
+    if start < 3 {
+        return false;
+    }
+    if s.slice(start - 2, start) != "::" {
+        return false;
+    }
+    let previous = s.charCodeAt(start - 3);
+    return isIdentContinueCode(previous) || previous == 62 || previous == 41 || previous == 93;
+}
+
+fn scanPathRoots(source: String): Array<String> {
+    let roots = new Set<String>();
+    let index = 0;
+    let inLineComment = false;
+    let blockDepth = 0;
+    let inString = false;
+    let escaped = false;
+    while index < source.length() {
+        let byte = source.charCodeAt(index);
+        if inLineComment {
+            if byte == 10 {
+                inLineComment = false;
+            }
+            index = index + 1;
+            continue;
+        }
+        if blockDepth > 0 {
+            if byte == 47 && codeAt(source, index + 1) == 42 {
+                blockDepth = blockDepth + 1;
+                index = index + 2;
+                continue;
+            }
+            if byte == 42 && codeAt(source, index + 1) == 47 {
+                blockDepth = blockDepth - 1;
+                index = index + 2;
+                continue;
+            }
+            index = index + 1;
+            continue;
+        }
+        if inString {
+            if escaped {
+                escaped = false;
+            } else if byte == 92 {
+                escaped = true;
+            } else if byte == 34 {
+                inString = false;
+            }
+            index = index + 1;
+            continue;
+        }
+        if byte == 47 && codeAt(source, index + 1) == 47 {
+            inLineComment = true;
+            index = index + 2;
+            continue;
+        }
+        if byte == 47 && codeAt(source, index + 1) == 42 {
+            blockDepth = 1;
+            index = index + 2;
+            continue;
+        }
+        if byte == 34 {
+            inString = true;
+            index = index + 1;
+            continue;
+        }
+        if isIdentStartCode(byte) {
+            let start = index;
+            index = index + 1;
+            while index < source.length() && isIdentContinueCode(source.charCodeAt(index)) {
+                index = index + 1;
+            }
+            if !followsPathSegment(source, start) && codeAt(source, index) == 58 && codeAt(source, index + 1) == 58 {
+                roots.add(source.slice(start, index));
+            }
+            continue;
+        }
+        index = index + 1;
+    }
+    return roots.sortedValues();
+}
+
+fn withAllocExtern(source: String): String {
+    if source.contains("extern crate alloc;") {
+        return source;
+    }
+    let marker = "//! Generated by rnx. Do not edit.\n";
+    if source.startsWith(marker) {
+        return marker + "extern crate alloc;\n" + source.slice(marker.length(), source.length());
+    }
+    return "extern crate alloc;\n" + source;
+}
+
+fn bytesEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn writeIfChanged(path: String, bytes: Array<Int>): Result<Bool, String> {
+    let existing = fs.readBytes(path);
+    if existing.isOk() && bytesEqual(existing.unwrap().toArray(), bytes) {
+        return Result.Ok<Bool, String>(false);
+    }
+    let written = fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+    if written.isErr() {
+        return Result.Err<Bool, String>(errOfWrite(written));
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn errOfWrite(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn generateBridge(root: String, key: String, inputs: BridgeInputs): Result<BridgeFiles, String> {
+    let dir = bridgeDir(root, key);
+    let created = fs.mkdirAll(joinTwo(dir, "src"));
+    if created.isErr() {
+        return Result.Err<BridgeFiles, String>("cannot create " + dir + ": " + errOfBool(created));
+    }
+    let manifestPath = joinTwo(dir, "Cargo.toml");
+    let sourcePath = joinTwo(dir, "src/lib.rs");
+    let manifestBytes = bytesOfText(bridgeManifest(inputs, bridgePackageKey(inputs), key));
+    let manifestWritten = writeIfChanged(manifestPath, manifestBytes);
+    if manifestWritten.isErr() {
+        return Result.Err<BridgeFiles, String>("cannot write " + manifestPath + ": " + errOfBoolRes(manifestWritten));
+    }
+    let sourceBytes = bytesOfText(bridgeSource(inputs));
+    let sourceWritten = writeIfChanged(sourcePath, sourceBytes);
+    if sourceWritten.isErr() {
+        return Result.Err<BridgeFiles, String>("cannot write " + sourcePath + ": " + errOfBoolRes(sourceWritten));
+    }
+    return Result.Ok<BridgeFiles, String>(new BridgeFiles(dir, manifestPath, sourcePath));
+}
+
+fn errOfBool(r: Result<Bool, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfBoolRes(r: Result<Bool, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn cargoArgs(requests: Array<RustGraphRequest>, toolchain: ToolchainInfo): BridgeInputs {
+    return new BridgeInputs(requests, toolchain.rustc, toolchain.llvm, toolchain.host, BridgeProfile.Dev, LtoMode.Off, [], false, 0);
+}
+
+export class CargoMetadataProbe {
+    let packages: Array<RustPackage>;
+    let msrv: String?;
+
+    init(packages: Array<RustPackage>, msrv: String?) {
+        this.packages = packages;
+        this.msrv = msrv;
+    }
+}
+
+fn probeJObj(v: Any): Map<String, Any>? {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return null;
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 || s.charCodeAt(0) != 123 {
+        return null;
+    }
+    return JSON.asMap(v);
+}
+
+fn probeJArr(v: Any): Array<Any> {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return[];
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 || s.charCodeAt(0) != 91 {
+        return[];
+    }
+    return v as Array<Any>;
+}
+
+fn probeJStr(v: Any): String? {
+    if typeOf(v) == "String" {
+        return v as String;
+    }
+    return null;
+}
+
+fn probeMGet(m: Map<String, Any>?, k: String): Any {
+    if m == null {
+        let none: Any = null;
+        return none;
+    }
+    return (m as Map<String, Any>).get(k);
+}
+
+fn probeCargoMetadata(root: String, requests: Array<RustGraphRequest>, toolchain: ToolchainInfo): Result<CargoMetadataProbe, Diagnostic> {
+    if requests.length() == 0 {
+        return Result.Ok<CargoMetadataProbe, Diagnostic>(new CargoMetadataProbe([], null));
+    }
+    let inputs = cargoArgs(requests, toolchain);
+    let key = bridgeCacheKey(inputs);
+    let genRes = generateBridge(root, key, inputs);
+    if genRes.isErr() {
+        return Result.Err<CargoMetadataProbe, Diagnostic>(new Diagnostic(Code.E108, "cannot generate Rust bridge: " + graphErrOf(genRes)));
+    }
+    let files = genRes.unwrap();
+    if !fs.isFile(toolchain.cargoPath) {
+        return Result.Err<CargoMetadataProbe, Diagnostic>(new Diagnostic(Code.E108, "cannot run cargo metadata: No such file or directory (os error 2)"));
+    }
+    let outputText = "";
+    try {
+        let out = Process.run(toolchain.cargoPath, ["metadata", "--format-version", "1", "--manifest-path", files.manifestPath]);
+        if out.exitCode != 0 {
+            let errText2 = trimText(out.stderrText());
+            let shown = errText2;
+            if shown == "" {
+                shown = "non-zero exit status";
+            }
+            return Result.Err<CargoMetadataProbe, Diagnostic>((new Diagnostic(Code.E108, "cargo could not resolve rust dependencies: " + shown)).withHint("check the `rust:` declarations in Project.config"));
+        }
+        outputText = out.stdoutText();
+    } catch (err) {
+        return Result.Err<CargoMetadataProbe, Diagnostic>(new Diagnostic(Code.E108, "cannot run cargo metadata: " + (err as String)));
+    }
+    let meta: Any = null;
+    try {
+        meta = JSON.parse(outputText);
+    } catch (err) {
+        return Result.Err<CargoMetadataProbe, Diagnostic>(new Diagnostic(Code.E108, "cannot parse cargo metadata: " + (err as String)));
+    }
+    let metaObj = probeJObj(meta);
+    let featuresById = new Map<String, Array<String>>();
+    let resolveObj = probeMGet(metaObj, "resolve");
+    let resolveMap = probeJObj(resolveObj);
+    let nodes = probeJArr(probeMGet(resolveMap, "nodes"));
+    let ni = 0;
+    while ni < nodes.length() {
+        let nodeMap = probeJObj(nodes[ni]);
+        let nodeId = probeJStr(probeMGet(nodeMap, "id"));
+        if nodeId != null {
+            let featVals = probeJArr(probeMGet(nodeMap, "features"));
+            let feats: Array<String> = [];
+            let fi = 0;
+            while fi < featVals.length() {
+                let fv = probeJStr(featVals[fi]);
+                if fv != null {
+                    feats.push(fv as String);
+                }
+                fi = fi + 1;
+            }
+            sortStringsInPlace(feats);
+            let deduped: Array<String> = [];
+            let first = true;
+            let prev = "";
+            let di2 = 0;
+            while di2 < feats.length() {
+                if first || feats[di2] != prev {
+                    deduped.push(feats[di2]);
+                }
+                prev = feats[di2];
+                first = false;
+                di2 = di2 + 1;
+            }
+            featuresById.set(nodeId as String, deduped);
+        }
+        ni = ni + 1;
+    }
+    let mutMsrv: String? = null;
+    let packages: Array<RustPackage> = [];
+    let items = probeJArr(probeMGet(metaObj, "packages"));
+    let pi = 0;
+    while pi < items.length() {
+        let itemMap = probeJObj(items[pi]);
+        pi = pi + 1;
+        let nameText = probeJStr(probeMGet(itemMap, "name"));
+        let name = "";
+        if nameText != null {
+            name = nameText as String;
+        }
+        if name.startsWith("rnx_bridge_") {
+            continue;
+        }
+        let versionText = probeJStr(probeMGet(itemMap, "version"));
+        let version = "";
+        if versionText != null {
+            version = versionText as String;
+        }
+        if version == "" {
+            continue;
+        }
+        let rustVersion = probeJStr(probeMGet(itemMap, "rust_version"));
+        if rustVersion != null {
+            let better = false;
+            if mutMsrv == null {
+                better = true;
+            } else if compareVersionTuples(versionKey(rustVersion as String), versionKey(mutMsrv as String)) > 0 {
+                better = true;
+            }
+            if better {
+                mutMsrv = rustVersion as String;
+            }
+        }
+        let sourceText = probeJStr(probeMGet(itemMap, "source"));
+        let source = "path";
+        if sourceText != null {
+            source = sourceText as String;
+        }
+        let ri = 0;
+        while ri < requests.length() {
+            let req = requests[ri];
+            if req.cargoName == name {
+                let pathValue = rustPathOf(req.source);
+                if pathValue != null {
+                    source = "path:" + (pathValue as String);
+                }
+            }
+            ri = ri + 1;
+        }
+        let checksum = probeJStr(probeMGet(itemMap, "checksum"));
+        let idText = probeJStr(probeMGet(itemMap, "id"));
+        let feats2: Array<String> = [];
+        if idText != null {
+            let foundFeats = featuresById.get(idText as String);
+            if foundFeats != null {
+                feats2 = foundFeats as Array<String>;
+            }
+        }
+        packages.push(new RustPackage(name, version, source, checksum, feats2));
+    }
+    if packages.length() == 0 {
+        return Result.Err<CargoMetadataProbe, Diagnostic>(new Diagnostic(Code.E108, "cargo metadata resolved no packages for the declared `rust:` dependencies"));
+    }
+    let msrvCheck = checkMsrv(mutMsrv, toolchain.rustc);
+    if msrvCheck.isErr() {
+        return Result.Err<CargoMetadataProbe, Diagnostic>(new Diagnostic(Code.E108, errOfBoolRes2(msrvCheck)));
+    }
+    let si = 1;
+    while si < packages.length() {
+        let value = packages[si];
+        let j = si;
+        while j > 0 && (cmpStr(packages[j - 1].name, value.name) > 0 || (cmpStr(packages[j - 1].name, value.name) == 0 && cmpStr(packages[j - 1].version, value.version) > 0)) {
+            packages[j] = packages[j - 1];
+            j = j - 1;
+        }
+        packages[j] = value;
+        si = si + 1;
+    }
+    return Result.Ok<CargoMetadataProbe, Diagnostic>(new CargoMetadataProbe(packages, mutMsrv));
+}
+
+fn graphErrOf(r: Result<BridgeFiles, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfBoolRes2(r: Result<Bool, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}

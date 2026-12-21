@@ -1,0 +1,380 @@
+//! Rust toolchain detection, ported from
+//! `compiler/frontend/src/rustdep/toolchain.rs`.
+//!
+//! `findTool` walks `PATH` and pre-checks each candidate with
+//! `fs.isFile` before anything spawns it: spawning a missing
+//! program through `@std/process` aborts the parent. A found tool
+//! runs with its absolute path. `detectToolchain` parses
+//! `rustc -vV` and `cargo --version`, with `RNX_RUSTC_LLVM` as an
+//! override for the LLVM series. Error text matches the Rust
+//! oracle; the spawn-failure prefix covers both a failed spawn
+//! and its rnx runtime equivalent.
+import { Env } from "@std/env";
+import { OS } from "@std/os";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+export class ToolchainInfo {
+    let cargo: String;
+    let rustc: String;
+    let llvm: String;
+    let host: String;
+    let cargoPath: String;
+    let rustcPath: String;
+
+    init(cargo: String, rustc: String, llvm: String, host: String, cargoPath: String, rustcPath: String) {
+        this.cargo = cargo;
+        this.rustc = rustc;
+        this.llvm = llvm;
+        this.host = host;
+        this.cargoPath = cargoPath;
+        this.rustcPath = rustcPath;
+    }
+}
+
+export class VersionTuple {
+    let major: Int;
+    let minor: Int;
+    let patch: Int;
+
+    init(major: Int, minor: Int, patch: Int) {
+        this.major = major;
+        this.minor = minor;
+        this.patch = patch;
+    }
+}
+
+fn isWindows(): Bool {
+    return OS.platform() == "windows";
+}
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn stripPrefixRepeated(s: String, prefix: String): String {
+    let out = s;
+    while out.startsWith(prefix) {
+        out = out.slice(prefix.length(), out.length());
+    }
+    return out;
+}
+
+fn joinToolPath(dir: String, file: String): String {
+    if dir == "" {
+        return file;
+    }
+    if dir == "/" {
+        return "/" + file;
+    }
+    return dir + "/" + file;
+}
+
+fn findTool(name: String): Result<String, String> {
+    let file = name;
+    if isWindows() {
+        file = name + ".exe";
+    }
+    let pathVar = Env.get("PATH");
+    let sep = ":";
+    if isWindows() {
+        sep = ";";
+    }
+    let dirs = pathVar.split(sep);
+    let i = 0;
+    while i < dirs.length() {
+        let candidate = joinToolPath(dirs[i], file);
+        if fs.isFile(candidate) {
+            return Result.Ok<String, String>(candidate);
+        }
+        i = i + 1;
+    }
+    return Result.Err<String, String>("cannot find `" + name + "` on PATH; install a Rust toolchain for `rust:` dependencies");
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            i = i + 1;
+            continue;
+        }
+        let start = i;
+        while i < s.length() {
+            let c2 = s.charCodeAt(i);
+            if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 || c2 == 12 || c2 == 11 {
+                break;
+            }
+            i = i + 1;
+        }
+        out.push(s.slice(start, i));
+    }
+    return out;
+}
+
+fn runTool(program: String, args: Array<String>): Result<String, String> {
+    try {
+        let out = Process.run(program, args);
+        if out.exitCode != 0 {
+            let err = trimText(out.stderrText());
+            let shown = err;
+            if shown == "" {
+                shown = "non-zero exit status";
+            }
+            return Result.Err<String, String>("Rust toolchain check failed: " + shown);
+        }
+        return Result.Ok<String, String>(out.stdoutText());
+    } catch (err) {
+        return Result.Err<String, String>("cannot run Rust toolchain: " + (err as String));
+    }
+}
+
+fn stripTrailingCr(line: String): String {
+    if line.length() != 0 && line.charCodeAt(line.length() - 1) == 13 {
+        return line.slice(0, line.length() - 1);
+    }
+    return line;
+}
+
+fn normalizeLlvmVersion(valueIn: String): String {
+    let value = stripPrefixRepeated(trimText(valueIn), "llvm");
+    let parts = value.split(".");
+    let major = "";
+    if parts.length() != 0 {
+        major = parts[0];
+    }
+    if parts.length() > 1 {
+        return major + "." + parts[1];
+    }
+    if major.length() == 3 {
+        return major.slice(0, 2) + "." + major.slice(2, 3);
+    }
+    return major;
+}
+
+fn llvmCompatible(rustcLlvm: String, rnxLlvm: String): Bool {
+    return normalizeLlvmVersion(rustcLlvm) == normalizeLlvmVersion(rnxLlvm);
+}
+
+fn llvmFallbackWarning(rustcLlvmIn: String, rnxLlvmIn: String): String {
+    let rustcLlvm = normalizeLlvmVersion(rustcLlvmIn);
+    let rnxLlvm = normalizeLlvmVersion(rnxLlvmIn);
+    let series = rnxLlvm;
+    let dot = rnxLlvm.indexOf(".");
+    if dot >= 0 {
+        series = rnxLlvm.slice(0, dot);
+    }
+    let parts: Array<String> = [
+        "warning: rustc reports LLVM " + rustcLlvm + " but rnx uses LLVM " + rnxLlvm + ".\n",
+        "  Falling back to a native staticlib/cdylib bridge.\n",
+        "  Cross-language inlining is disabled.\n",
+        "  Install a Rust toolchain with LLVM " + series + ".x to enable bitcode import."];
+        return parts.join("");
+}
+
+fn parseU64Strict(s: String): Int {
+    if s.length() == 0 {
+        return -1;
+    }
+    let start = 0;
+    if s.charCodeAt(0) == 43 {
+        start = 1;
+        if s.length() == 1 {
+            return -1;
+        }
+    }
+    let out = 0;
+    let i = start;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        out = out * 10 + (c - 48);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn versionTuple(valueIn: String): VersionTuple? {
+    let digits = stripPrefixRepeated(trimText(valueIn), "rustc ");
+    let parts = digits.split(".");
+    if parts.length() < 2 {
+        return null;
+    }
+    let major = parseU64Strict(parts[0]);
+    if major < 0 {
+        return null;
+    }
+    let minor = parseU64Strict(parts[1]);
+    if minor < 0 {
+        return null;
+    }
+    let patchText = "0";
+    if parts.length() > 2 {
+        patchText = parts[2];
+    }
+    let tokens = splitWhitespace(patchText);
+    if tokens.length() != 0 {
+        patchText = tokens[0];
+    } else {
+        patchText = "0";
+    }
+    let patch = parseU64Strict(patchText);
+    if patch < 0 {
+        return null;
+    }
+    return new VersionTuple(major, minor, patch);
+}
+
+fn compareVersionTuples(a: VersionTuple, b: VersionTuple): Int {
+    if a.major != b.major {
+        return a.major < b.major? -1: 1;
+    }
+    if a.minor != b.minor {
+        return a.minor < b.minor? -1: 1;
+    }
+    if a.patch != b.patch {
+        return a.patch < b.patch? -1: 1;
+    }
+    return 0;
+}
+
+fn versionKey(value: String): VersionTuple {
+    let parsed = versionTuple(value);
+    if parsed == null {
+        return new VersionTuple(0, 0, 0);
+    }
+    return parsed as VersionTuple;
+}
+
+fn checkMsrv(required: String?, rustcVersion: String): Result<Bool, String> {
+    if required == null {
+        return Result.Ok<Bool, String>(true);
+    }
+    let reqText = required as String;
+    let need = versionTuple(reqText);
+    if need == null {
+        return Result.Err<Bool, String>("invalid MSRV `" + reqText + "` (expected `major.minor.patch`)");
+    }
+    let have = versionTuple(rustcVersion);
+    if have == null {
+        return Result.Err<Bool, String>("cannot parse rustc version `" + rustcVersion + "`");
+    }
+    if compareVersionTuples(have as VersionTuple, need as VersionTuple) < 0 {
+        return Result.Err<Bool, String>("rustc " + rustcVersion + " is too old for this dependency graph (MSRV " + reqText + "); upgrade the Rust toolchain");
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn toolchainFingerprint(toolchain: ToolchainInfo): String {
+    return toolchain.rustc + "|" + toolchain.llvm + "|" + toolchain.host;
+}
+
+fn detectToolchain(): Result<ToolchainInfo, String> {
+    let rustcPathRes = findTool("rustc");
+    if rustcPathRes.isErr() {
+        return Result.Err<ToolchainInfo, String>(errText(rustcPathRes));
+    }
+    let cargoPathRes = findTool("cargo");
+    if cargoPathRes.isErr() {
+        return Result.Err<ToolchainInfo, String>(errText(cargoPathRes));
+    }
+    let rustcPath = rustcPathRes.unwrap();
+    let cargoPath = cargoPathRes.unwrap();
+    let verboseRes = runTool(rustcPath, ["-vV"]);
+    if verboseRes.isErr() {
+        return Result.Err<ToolchainInfo, String>(errText(verboseRes));
+    }
+    let verbose = verboseRes.unwrap();
+    let rawLines = verbose.split("\n");
+    let lines: Array<String> = [];
+    let li = 0;
+    while li < rawLines.length() {
+        lines.push(stripTrailingCr(rawLines[li]));
+        li = li + 1;
+    }
+    let rustc = "";
+    let seenRustc = false;
+    let host = "";
+    let seenHost = false;
+    let llvmText = "";
+    let seenLlvm = false;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if !seenRustc && line.startsWith("rustc ") {
+            seenRustc = true;
+            let rest = line.slice(6, line.length());
+            let tokens = splitWhitespace(rest);
+            if tokens.length() != 0 {
+                rustc = tokens[0];
+            }
+        }
+        if !seenHost && line.startsWith("host: ") {
+            seenHost = true;
+            host = trimText(line.slice(6, line.length()));
+        }
+        if !seenLlvm && line.startsWith("LLVM version: ") {
+            seenLlvm = true;
+            llvmText = normalizeLlvmVersion(trimText(line.slice(14, line.length())));
+        }
+        i = i + 1;
+    }
+    if rustc == "" {
+        return Result.Err<ToolchainInfo, String>("cannot parse `rustc -vV` output");
+    }
+    if !seenHost {
+        return Result.Err<ToolchainInfo, String>("cannot find `host` in `rustc -vV` output");
+    }
+    let llvm = llvmText;
+    let haveLlvm = seenLlvm && llvmText != "";
+    let envLlvm = Env.get("RNX_RUSTC_LLVM");
+    if trimText(envLlvm).length() != 0 {
+        llvm = normalizeLlvmVersion(envLlvm);
+        haveLlvm = true;
+    }
+    if !haveLlvm {
+        return Result.Err<ToolchainInfo, String>("cannot find `LLVM version` in `rustc -vV` output");
+    }
+    let cargoLineRes = runTool(cargoPath, ["--version"]);
+    if cargoLineRes.isErr() {
+        return Result.Err<ToolchainInfo, String>(errText(cargoLineRes));
+    }
+    let cargoTokens = splitWhitespace(cargoLineRes.unwrap());
+    let cargo = "";
+    if cargoTokens.length() > 1 {
+        cargo = cargoTokens[1];
+    }
+    if cargo == "" {
+        return Result.Err<ToolchainInfo, String>("cannot parse `cargo --version` output");
+    }
+    return Result.Ok<ToolchainInfo, String>(new ToolchainInfo(cargo, rustc, llvm, host, cargoPath, rustcPath));
+}
+
+fn errText(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}

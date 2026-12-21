@@ -1,0 +1,135 @@
+//! Ported tests from `compiler/frontend/src/rustdep/graph.rs`
+//! (the three shim signature tests are deferred with `shim.rs`),
+//! plus coverage for the encode/decode, descriptor, request
+//! resolution, and graph parse/verify surface.
+import {
+    RustGraphRequest,
+    RustSource,
+    RustPackage,
+    RustGraph,
+    BridgeInputs,
+    parseMonomorphs,
+    canonicalLockDigest,
+    encodeOpaqueConstructors,
+    decodeOpaqueConstructors,
+    encodeOpaqueMethods,
+    decodeOpaqueMethods,
+    requestsFromConfig,
+    verifyRustGraph,
+    parseRustGraph,
+    rustGraphToRnx,
+    defaultRustGraph,
+    BITFLAGS_KEY
+} from "../lib";
+import { Map } from "@std/collections";
+import { parseProjectConfigText } from "../../modules/project";
+import {
+    parseConfig,
+    cvGet
+} from "../../modules/lib";
+
+test fn declaredMonomorphsParseIntoTypeTuples() {
+    let parsed = parseMonomorphs("Size<f64>;EventLoop<(), ()>;");
+    let sizeArgs = parsed.get("Size") as Array<String>;
+    assert(sizeArgs.length() == 1 && sizeArgs[0] == "f64", "Size args");
+    let loopArgs = parsed.get("EventLoop") as Array<String>;
+    assert(loopArgs.length() == 2 && loopArgs[0] == "()" && loopArgs[1] == "()", "EventLoop args");
+}
+
+test fn lockDigestIgnoresTheBridgeCacheKey() {
+    let lock = "[[package]]\nname = \"rnx_bridge_aaaaaaaaaaaaaaaa\"\n";
+    let other = "[[package]]\nname = \"rnx_bridge_bbbbbbbbbbbbbbbb\"\n";
+    assert(canonicalLockDigest("aaaaaaaaaaaaaaaa", lock) == canonicalLockDigest("bbbbbbbbbbbbbbbb", other), "digests equal");
+}
+
+test fn lockDigestMatchesForFullAndPackageBridgeNames() {
+    let lock = "[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0\"\n";
+    let other = "[[package]]\nname = \"rnx_bridge_ffffffffffffffffffff\"\nversion = \"0.0.0\"\n";
+    assert(canonicalLockDigest("0123456789abcdef0123", lock) == canonicalLockDigest("ffffffffffffffffffff", other), "full names");
+    let named = "[[package]]\nname = \"rnx_bridge_explicit\"\n";
+    assert(canonicalLockDigest("0123456789abcdef0123", lock) != canonicalLockDigest("0123456789abcdef0123", named), "named differs");
+    let taggedA = "[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-aaaaaaaaaaaaaaaaaaaa\"\n";
+    let taggedB = "[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-bbbbbbbbbbbbbbbbbbbb\"\n";
+    let untagged = "[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0\"\n";
+    assert(canonicalLockDigest("0123456789abcdef0123", taggedA) == canonicalLockDigest("0123456789abcdef0123", taggedB), "tagged equal");
+    assert(canonicalLockDigest("0123456789abcdef0123", taggedA) == canonicalLockDigest("0123456789abcdef0123", untagged), "tagged vs untagged");
+}
+
+test fn lockDigestIgnoresBridgeRootDependencyList() {
+    let lock = "version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-bbbbbbbbbbbbbbbbbbbb\"\ndependencies = [\n \"winit\",\n]\n\n[[package]]\nname = \"winit\"\nversion = \"0.30.0\"\n";
+    let other = "version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-aaaaaaaaaaaaaaaaaaaa\"\ndependencies = [\n \"dpi\",\n \"wgpu-types\",\n \"winit\",\n]\n\n[[package]]\nname = \"winit\"\nversion = \"0.30.0\"\n";
+    assert(canonicalLockDigest("0123456789abcdef0123", lock) == canonicalLockDigest("0123456789abcdef0123", other), "deps ignored");
+}
+
+test fn opaqueEncodingRoundTrips() {
+    let ctors = new Map<String, Map<String, String>>();
+    let typeMethods = new Map<String, String>();
+    typeMethods.set("new", "fn() -> Self");
+    typeMethods.set("fromRgba", "fn(r: u8) -> Self");
+    ctors.set("GColor", typeMethods);
+    let encoded = encodeOpaqueConstructors(ctors);
+    assert(encoded == "6:GColor1:28:fromRgba17:fn(r: u8) -> Self3:new12:fn() -> Self", "encoded form: " + encoded);
+    let decoded = decodeOpaqueConstructors(encoded);
+    let methods = decoded.get("GColor") as Map<String, String>;
+    assert(methods.get("new") == "fn() -> Self", "ctor roundtrip");
+    assert(methods.get("fromRgba") == "fn(r: u8) -> Self", "ctor roundtrip 2");
+    let encodedMethods = encodeOpaqueMethods(ctors);
+    assert(encodedMethods == encoded, "methods share encoding");
+    let decodedMethods = decodeOpaqueMethods(encodedMethods);
+    assert((decodedMethods.get("GColor") as Map<String, String>).get("new") == "fn() -> Self", "method roundtrip");
+    assert(decodeOpaqueConstructors("").keys().length() == 0, "empty decode");
+    assert(decodeOpaqueConstructors("4:Type1:13:new6:fn()").keys().length() == 1, "partial decode");
+}
+
+test fn descriptorMatchesRustLayout() {
+    let opaque = new Map<String, String>();
+    opaque.set("Rect", "crate::vello_cpu::Rect");
+    opaque.set(BITFLAGS_KEY, "FlagsA,FlagsB");
+    let request = new RustGraphRequest("renamed", "serde_crate", "/tmp/pkg", RustSource.CratesIo, "1.0", ["derive"], false, true, "App", opaque);
+    let expected = "serde_crate@crates.io:1.0:derive:no-default:promise:main=App:opaque[Rect]=crate::vello_cpu::Rect:@bitflags=FlagsA,FlagsB";
+    assert(request.descriptor() == expected, "descriptor: " + request.descriptor());
+    let flags = request.bitflags();
+    assert(flags.length() == 2 && flags[0] == "FlagsA" && flags[1] == "FlagsB", "bitflags accessor");
+}
+
+test fn requestsFromConfigResolvesRustDeps() {
+    let text = "export default \{ project: \{ name: \"demo\", version: \"0.1.0\" }, entries: \{ main: \"src/main.rnx\" }, dependencies: \{ serde_json: \{ rust: \"1.0\", features: [\"trace\"], default_features: false }, plain: \"^1.2.0\", gfx: \{ rust: \{ git: \"https://example.invalid/gfx\", rev: \"abc123\" } } } }";
+    let parsed = parseProjectConfigText(text);
+    assert(parsed.isOk(), "config parses");
+    let config = parsed.unwrap();
+    let requests = requestsFromConfig(config, "/tmp/pkg");
+    assert(requests.length() == 2, "two rust requests");
+    assert(requests[0].name == "gfx", "sorted gfx first");
+    assert(requests[0].descriptor() == "gfx@git:https://example.invalid/gfx#abc123::default:promise", "gfx descriptor");
+    assert(requests[1].name == "serde_json", "serde_json second");
+    assert(requests[1].descriptor() == "serde_json@crates.io:1.0:trace:no-default:promise", "serde descriptor");
+}
+
+test fn parseRustGraphAndVerifyRoundTrip() {
+    let text = "export default \{ version: 1, bridgeAbi: 9, packages: [\{ name: \"serde\", version: \"1.0.0\", source: \"registry+https://github.com/rust-lang/crates.io-index\", checksum: \"abc\", features: [\"derive\"] }], cargoLockDigest: \"sha256:x\", rustcVersion: \"1.100.1\", llvmVersion: \"23.1\", surfaceDigests: \{ serde: \"sha256:y\" } }";
+    let parsedRoot = parseConfig(text);
+    assert(parsedRoot.isOk(), "config text parses");
+    let graphRes = parseRustGraph(parsedRoot.unwrap());
+    assert(graphRes.isOk(), "graph parses");
+    let graph = graphRes.unwrap();
+    assert(graph.packages.length() == 1, "one package");
+    assert(graph.packages[0].name == "serde", "package name");
+    assert(graph.surfaceDigests.get("serde") == "sha256:y", "surface digest");
+    let rendered = rustGraphToRnx(graph);
+    assert(rendered.contains("cargoLockDigest: \"sha256:x\""), "rendered digest");
+    assert(rendered.contains("surfaceDigests"), "rendered surfaces");
+    let cfgText = "export default \{ project: \{ name: \"demo\", version: \"0.1.0\" }, entries: \{ main: \"src/main.rnx\" }, dependencies: \{ serde: \{ rust: \"1.0\", features: [\"derive\"] } } }";
+    let cfgParsed = parseProjectConfigText(cfgText);
+    assert(cfgParsed.isOk(), "project parses");
+    let verified = verifyRustGraph(cfgParsed.unwrap(), "/tmp/pkg", graph);
+    assert(verified.isOk(), "verify passes");
+    let missing = verifyRustGraph(cfgParsed.unwrap(), "/tmp/pkg", null);
+    assert(missing.isErr(), "verify without lock fails");
+}
+
+test fn defaultGraphMatchesRustDefaults() {
+    let graph = defaultRustGraph();
+    assert(graph.version == 1, "version");
+    assert(graph.bridgeAbi == 9, "abi");
+    assert(graph.packages.length() == 0, "no packages");
+}

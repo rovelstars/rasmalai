@@ -1,0 +1,44 @@
+//! Ported tests from `compiler/frontend/src/rustdep/toolchain.rs`.
+import {
+    normalizeLlvmVersion,
+    llvmCompatible,
+    llvmFallbackWarning,
+    checkMsrv,
+    detectToolchain
+} from "../lib";
+
+test fn normalizesLlvmVersions() {
+    assert(normalizeLlvmVersion("23.1.5") == "23.1", "23.1.5");
+    assert(normalizeLlvmVersion("llvm23") == "23", "llvm23");
+    assert(normalizeLlvmVersion("231") == "23.1", "231");
+}
+
+test fn compatibleIgnoresPatchVersion() {
+    assert(llvmCompatible("23.1.5", "23.1"), "compatible");
+    assert(!llvmCompatible("22.1", "23.1"), "incompatible");
+}
+
+test fn fallbackWarningMatchesContract() {
+    let expected = "warning: rustc reports LLVM 22.1 but rnx uses LLVM 23.1.\n  Falling back to a native staticlib/cdylib bridge.\n  Cross-language inlining is disabled.\n  Install a Rust toolchain with LLVM 23.x to enable bitcode import.";
+    assert(llvmFallbackWarning("22.1.0", "23.1") == expected, "warning text");
+}
+
+test fn msrvGate() {
+    assert(checkMsrv("1.80.0", "1.100.1").isOk(), "newer ok");
+    assert(checkMsrv("1.100.2", "1.100.1").isErr(), "older err");
+    assert(checkMsrv(null, "not-a-version").isOk(), "none ok");
+}
+
+test fn localToolchainIsDetected() {
+    let detected = detectToolchain();
+    switch detected {
+        case.Ok(info):
+        assert(info.rustc.length() != 0, "rustc present");
+        assert(info.cargo.length() != 0, "cargo present");
+        assert(info.llvm.length() != 0, "llvm present");
+        assert(info.host.length() != 0, "host present");
+        pass;
+        case.Err(e): pass;
+        default: pass;
+    }
+}

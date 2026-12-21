@@ -1,0 +1,488 @@
+//! Equivalence dump harness for the toolchain/bridge/graph
+//! port. Modes mirror the Rust oracle in
+//! `/tmp/opencode/rustdep7b-oracle/`:
+//!   bridge-dump cases <cases-file> <out>
+//!   bridge-dump lock <out> <lockfile>...
+//!   bridge-dump toolchain <out>
+//!   bridge-dump projects <out> <dir>...
+//! Output is written raw so it can be compared byte-for-byte
+//! with the oracle stdout.
+import {
+    ToolchainInfo,
+    VersionTuple,
+    detectToolchain,
+    normalizeLlvmVersion,
+    llvmCompatible,
+    llvmFallbackWarning,
+    versionTuple,
+    versionKey,
+    checkMsrv,
+    toolchainFingerprint,
+    RustGraphRequest,
+    RustSource,
+    RustPackage,
+    rustSourceDescribe,
+    canonicalLockDigest,
+    requestsFromConfig,
+    verifyRustGraph,
+    BridgeInputs,
+    BridgeProfile,
+    LtoMode,
+    bridgeKeyMaterial,
+    bridgeCacheKey,
+    bridgePackageKey,
+    bridgeManifest,
+    bridgeSource,
+    isBridgeKey,
+    parseCargoLock,
+    resolveLockVersion,
+    mergeDependencies,
+    scanPathRoots,
+    withAllocExtern,
+    rustPackageVersionMatches,
+    probeCargoMetadata
+} from "../lib";
+import {
+    loadProjectConfig,
+    ProjectConfig
+} from "../../modules/project";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { Map } from "@std/collections";
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn boolText(b: Bool): String {
+    return b? "true": "false";
+}
+
+fn splitCsv(s: String): Array<String> {
+    if s.length() == 0 {
+        return[];
+    }
+    return s.split(",");
+}
+
+fn sourceOf(kind: String, value: String, rev: String): RustSource {
+    if kind == "cratesio" {
+        return RustSource.CratesIo;
+    }
+    if kind == "registry" {
+        return RustSource.Registry(value);
+    }
+    if kind == "git" {
+        let revOpt: String? = null;
+        if rev.length() != 0 {
+            revOpt = rev;
+        }
+        return RustSource.Git(value, revOpt);
+    }
+    return RustSource.Path(value);
+}
+
+fn dumpCases(casesPath: String): String {
+    let readRes = fs.readText(casesPath);
+    if readRes.isErr() {
+        return "READERR\n";
+    }
+    let text = readRes.unwrap();
+    let outParts: Array<String> = [];
+    let requests: Array<RustGraphRequest> = [];
+    let inputs: BridgeInputs? = null;
+    let caseId = "";
+    let lines = text.split("\n");
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        li = li + 1;
+        if line.length() == 0 {
+            continue;
+        }
+        let f = line.split("|");
+        if f[0] == "CASE" {
+            caseId = f[1];
+            requests = [];
+            inputs = null;
+        } else if f[0] == "REQ" {
+            let opaque = new Map<String, String>();
+            if f[11].length() != 0 {
+                let entries = f[11].split(";");
+                let ei = 0;
+                while ei < entries.length() {
+                    let eq = entries[ei].indexOf("=");
+                    if eq >= 0 {
+                        opaque.set(entries[ei].slice(0, eq), entries[ei].slice(eq + 1, entries[ei].length()));
+                    }
+                    ei = ei + 1;
+                }
+            }
+            let versionOpt: String? = null;
+            if f[6].length() != 0 {
+                versionOpt = f[6];
+            }
+            let mainOpt: String? = null;
+            if f.length() > 12 && f[12].length() != 0 {
+                mainOpt = f[12];
+            }
+            requests.push(new RustGraphRequest(f[1], f[2], f[10], sourceOf(f[3], f[4], f[5]), versionOpt, splitCsv(f[7]), f[8] == "1", f[9] == "1", mainOpt, opaque));
+        } else if f[0] == "INPUTS" {
+            let profile = BridgeProfile.Dev;
+            if f[4] == "Release" {
+                profile = BridgeProfile.Release;
+            }
+            let lto = LtoMode.Off;
+            if f[5] == "Thin" {
+                lto = LtoMode.Thin;
+            } else if f[5] == "Fat" {
+                lto = LtoMode.Fat;
+            }
+            let jobs = 0;
+            let parsedJobs = parseUint(f[8]);
+            jobs = parsedJobs;
+            inputs = new BridgeInputs([], f[1], f[2], f[3], profile, lto, splitCsv(f[6]), f[7] == "1", jobs);
+        } else if f[0] == "END" {
+            let inp = inputs as BridgeInputs;
+            inp.requests = requests;
+            outParts.push("===CASE " + caseId + "\n");
+            outParts.push("---key-material\n");
+            outParts.push(bridgeKeyMaterial(inp, true));
+            outParts.push("---key-material-nosym\n");
+            outParts.push(bridgeKeyMaterial(inp, false));
+            outParts.push("---cache-key " + bridgeCacheKey(inp) + "\n");
+            outParts.push("---package-key " + bridgePackageKey(inp) + "\n");
+            outParts.push("---manifest\n");
+            outParts.push(bridgeManifest(inp, bridgePackageKey(inp), bridgeCacheKey(inp)));
+            outParts.push("---source\n");
+            outParts.push(bridgeSource(inp));
+            outParts.push("---end-case\n");
+        }
+    }
+    return outParts.join("");
+}
+
+fn parseUint(s: String): Int {
+    if s.length() == 0 {
+        return 0;
+    }
+    let out = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        out = out * 10 + (c - 48);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dumpLock(paths: Array<String>): String {
+    let outParts: Array<String> = [];
+    let pi = 0;
+    while pi < paths.length() {
+        let path = paths[pi];
+        pi = pi + 1;
+        outParts.push("===LOCK " + path + "\n");
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            outParts.push("READERR\n");
+            continue;
+        }
+        let text = readRes.unwrap();
+        let pkgs = parseCargoLock(text);
+        let ki = 0;
+        while ki < pkgs.length() {
+            outParts.push("pkg\t" + pkgs[ki].name + "\t" + pkgs[ki].version + "\t" + pkgs[ki].dependencies.join(";") + "\n");
+            ki = ki + 1;
+        }
+        outParts.push("count\t" + pkgs.length().toString() + "\n");
+        outParts.push("digest\t" + canonicalLockDigest("ignored", text) + "\n");
+        let declared = ["winit", "accesskit", "bitflags", "dpi", "serde", "base64ct"];
+        let targets = new Map<String, Array<String>>();
+        let rootsToResolve = ["bitflags", "dpi", "raw-window-handle", "serde", "missing-crate"];
+        let ri = 0;
+        while ri < rootsToResolve.length() {
+            let rootName = rootsToResolve[ri];
+            ri = ri + 1;
+            let r = resolveLockVersion(pkgs, rootName, declared, targets);
+            switch r {
+                case.Ok(hit):
+                outParts.push("resolve\t" + rootName + "\t" + hit.lockName + "\t" + hit.version + "\n");
+                pass;
+                case.Err(e):
+                outParts.push("resolve\t" + rootName + "\tERR\t" + e + "\n");
+                pass;
+                default: pass;
+            }
+        }
+        let extra = new Map<String, String>();
+        extra.set("dpi", "0.1.2");
+        extra.set("bitflags", "2.13.2");
+        let merged = mergeDependencies("[package]\nname = \"x\"\n\n[dependencies]\nwinit = \"0.30\"\n\n[profile.dev]\npanic = \"abort\"\n", extra);
+        outParts.push("---merged\n");
+        outParts.push(merged);
+        outParts.push("---scan\n");
+        let src = "// dpi::Ignored::from_line_comment()\n/* cursor_icon::Ignored::from_block_comment() */\nlet text = \"smol_str::Ignored::from_string\";\npub mod winit \{ pub use ::winit::*; }\nlet a = std::ops::Range::default();\nlet b = dpi::PhysicalSize::new(1, 2);\nlet c = bitflags::bitflags! \{};\nlet d = crate::winit::dpi::PhysicalPos;\nlet e = alloc::vec::Vec::<u8>::new();\n";
+        outParts.push("roots\t" + scanPathRoots(src).join(",") + "\n");
+        outParts.push("alloc1\t" + withAllocExtern("//! Generated by rnx. Do not edit.\nfn main() {}\n").replaceAll("\n", "\\n") + "\n");
+        outParts.push("alloc2\t" + withAllocExtern("extern crate alloc;\nfn main() {}\n").replaceAll("\n", "\\n") + "\n");
+    }
+    return outParts.join("");
+}
+
+fn tupleText(t: VersionTuple?): String {
+    if t == null {
+        return "None";
+    }
+    return "Some((" + t.major.toString() + ", " + t.minor.toString() + ", " + t.patch.toString() + "))";
+}
+
+fn keyText(t: VersionTuple): String {
+    return "(" + t.major.toString() + ", " + t.minor.toString() + ", " + t.patch.toString() + ")";
+}
+
+fn optText2(v: String?): String {
+    if v == null {
+        return "None";
+    }
+    return "Some(\"" + (v as String) + "\")";
+}
+
+fn dumpToolchain(): String {
+    let parts: Array<String> = [];
+    let detected = detectToolchain();
+    switch detected {
+        case.Ok(info):
+        parts.push("cargo=" + info.cargo + "\n");
+        parts.push("rustc=" + info.rustc + "\n");
+        parts.push("llvm=" + info.llvm + "\n");
+        parts.push("host=" + info.host + "\n");
+        parts.push("cargo_path=" + info.cargoPath + "\n");
+        parts.push("rustc_path=" + info.rustcPath + "\n");
+        parts.push("fingerprint=" + toolchainFingerprint(info) + "\n");
+        pass;
+        case.Err(e):
+        parts.push("ERR\t" + e + "\n");
+        pass;
+        default: pass;
+    }
+    let norms = ["23.1.5", "llvm23", "231", "llvm19.1", "20", "llvmllvm7", ""];
+    let ni = 0;
+    while ni < norms.length() {
+        parts.push("norm\t" + norms[ni] + "\t" + normalizeLlvmVersion(norms[ni]) + "\n");
+        ni = ni + 1;
+    }
+    parts.push("compat\t" + boolText(llvmCompatible("23.1.5", "23.1")) + "\n");
+    parts.push("compat\t" + boolText(llvmCompatible("22.1", "23.1")) + "\n");
+    parts.push("warn\t" + llvmFallbackWarning("22.1.0", "23.1").replaceAll("\n", "\\n") + "\n");
+    let vts = ["1.80.0", "rustc 1.100.1", "1.2", "x.y.z", "1.100.2-nightly"];
+    let vi = 0;
+    while vi < vts.length() {
+        parts.push("vt\t" + vts[vi] + "\t" + tupleText(versionTuple(vts[vi])) + "\n");
+        parts.push("vk\t" + vts[vi] + "\t" + keyText(versionKey(vts[vi])) + "\n");
+        vi = vi + 1;
+    }
+    let msrvReqs: Array<String> = ["1.80.0", "1.100.2", "", "bad", "1.0.0"];
+    let msrvHaves = ["1.100.1", "1.100.1", "not-a-version", "1.0.0", "bad"];
+    let mi = 0;
+    while mi < msrvReqs.length() {
+        let reqOpt: String? = null;
+        if msrvReqs[mi].length() != 0 {
+            reqOpt = msrvReqs[mi];
+        }
+        if mi == 2 {
+            reqOpt = null;
+        }
+        let r = checkMsrv(reqOpt, msrvHaves[mi]);
+        let shownReq = "";
+        if mi == 2 {
+            shownReq = "None";
+        } else {
+            shownReq = "Some(\"" + msrvReqs[mi] + "\")";
+        }
+        switch r {
+            case.Ok(v):
+            parts.push("msrv\t" + shownReq + "\t" + msrvHaves[mi] + "\tOk(())\n");
+            pass;
+            case.Err(e):
+            parts.push("msrv\t" + shownReq + "\t" + msrvHaves[mi] + "\tErr(\"" + e + "\")\n");
+            pass;
+            default: pass;
+        }
+        mi = mi + 1;
+    }
+    let keys = ["0123456789abcdef0123", "0123456789ABCDEF0123", "short", "0123456789abcdef01234"];
+    let ki2 = 0;
+    while ki2 < keys.length() {
+        parts.push("isbridgekey\t" + keys[ki2] + "\t" + boolText(isBridgeKey(keys[ki2])) + "\n");
+        ki2 = ki2 + 1;
+    }
+    let rp = new RustPackage("x", "1.2.3", "crates.io", null, []);
+    let reqs = ["1.2", "^1.2.0", "~1.2.3", "=1.2.3", ">=1.0", "1", "^1.2.3-beta", "", "bad-req", "^2.0"];
+    let ri2 = 0;
+    while ri2 < reqs.length() {
+        parts.push("vmatch\t" + reqs[ri2] + "\t" + boolText(rustPackageVersionMatches(rp, reqs[ri2])) + "\n");
+        ri2 = ri2 + 1;
+    }
+    return parts.join("");
+}
+
+fn dumpProjects(paths: Array<String>): String {
+    let parts: Array<String> = [];
+    let pi = 0;
+    while pi < paths.length() {
+        let path = paths[pi];
+        pi = pi + 1;
+        parts.push("===PROJ " + path + "\n");
+        let loaded = loadProjectConfig(path);
+        switch loaded {
+            case.Ok(cfgOpt):
+            if cfgOpt == null {
+                parts.push("none\n");
+                pass;
+            } else {
+                let cfg = cfgOpt as ProjectConfig;
+                let reqs = requestsFromConfig(cfg, path);
+                let ri = 0;
+                while ri < reqs.length() {
+                    let r = reqs[ri];
+                    parts.push("req\t" + r.name + "\t" + r.cargoName + "\t" + rustSourceDescribe(r.source) + "\t" + r.descriptor() + "\n");
+                    ri = ri + 1;
+                }
+                let verified = verifyRustGraph(cfg, path, null);
+                switch verified {
+                    case.Ok(v):
+                    parts.push("verify-none\tOK\n");
+                    pass;
+                    case.Err(d):
+                    parts.push("verify-none\tERR\t" + d.message + "\n");
+                    pass;
+                    default: pass;
+                }
+            }
+            pass;
+            case.Err(d):
+            parts.push("ERR\t" + d.message + "\n");
+            pass;
+            default: pass;
+        }
+    }
+    return parts.join("");
+}
+
+fn dumpProbe(path: String): String {
+    let parts: Array<String> = [];
+    let loaded = loadProjectConfig(path);
+    if loaded.isErr() {
+        return "LOADERR\n";
+    }
+    let cfgOpt = loaded.unwrap();
+    if cfgOpt == null {
+        return "none\n";
+    }
+    let cfg = cfgOpt as ProjectConfig;
+    let requests = requestsFromConfig(cfg, path);
+    if requests.length() == 0 {
+        return "empty\n";
+    }
+    let detected = detectToolchain();
+    if detected.isErr() {
+        return "TCERR\n";
+    }
+    let toolchain = detected.unwrap();
+    let probed = probeCargoMetadata(path, requests, toolchain);
+    switch probed {
+        case.Ok(probe):
+        let pi = 0;
+        while pi < probe.packages.length() {
+            let pkg = probe.packages[pi];
+            let checksumText = "-";
+            if pkg.checksum != null {
+                checksumText = pkg.checksum as String;
+            }
+            parts.push("pkg\t" + pkg.name + "\t" + pkg.version + "\t" + pkg.source + "\t" + checksumText + "\t" + pkg.features.join(",") + "\n");
+            pi = pi + 1;
+        }
+        let msrvText = "-";
+        if probe.msrv != null {
+            msrvText = probe.msrv as String;
+        }
+        parts.push("msrv\t" + msrvText + "\n");
+        let checked = checkMsrv(probe.msrv, toolchain.rustc);
+        switch checked {
+            case.Ok(v):
+            parts.push("msrv-check\tOK\n");
+            pass;
+            case.Err(e):
+            parts.push("msrv-check\tERR\t" + e + "\n");
+            pass;
+            default: pass;
+        }
+        pass;
+        case.Err(d):
+        parts.push("ERR\t" + d.message + "\n");
+        pass;
+        default: pass;
+    }
+    return parts.join("");
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    if args.length() < 3 {
+        println!("usage: bridge-dump <cases|lock|toolchain|projects> <out> [args...]");
+        return 2;
+    }
+    let mode = args[1];
+    let outPath = args[2];
+    let rest: Array<String> = [];
+    let ai = 3;
+    while ai < args.length() {
+        rest.push(args[ai]);
+        ai = ai + 1;
+    }
+    let text = "";
+    if mode == "cases" {
+        text = dumpCases(args[2]);
+        outPath = args[3];
+    } else if mode == "lock" {
+        text = dumpLock(rest);
+    } else if mode == "toolchain" {
+        text = dumpToolchain();
+    } else if mode == "projects" {
+        text = dumpProjects(rest);
+    } else if mode == "probe" {
+        text = dumpProbe(args[3]);
+        outPath = args[2];
+    } else {
+        println!("unknown mode");
+        return 2;
+    }
+    let written = fs.writeText(outPath, text, .Overwrite);
+    if written.isErr() {
+        println!("write failed");
+        return 1;
+    }
+    return 0;
+}
