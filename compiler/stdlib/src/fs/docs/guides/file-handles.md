@@ -70,6 +70,24 @@ println!(fs.readText("counter.txt").unwrapOr(""));
 
 This prints `1`. The lock is not reentrant, so do not lock twice from one thread without unlocking, and the path hash means two unrelated paths can rarely share a lock; treat it as advisory coordination, not a security boundary.
 
+### OS locks across processes
+
+`lockExclusive()` takes the OS file lock (`flock` on Unix, `LockFileEx` on Windows) on the open handle. It blocks until the lock is free, excludes other processes as well as other handles, and is released by `unlockExclusive()`, by `close()`, or when the process exits. `tryLockExclusive()` never blocks: it answers `Ok(true)` when it took the lock and `Ok(false)` while another holder has it. `fs.lockFile(path)` opens a lock file (creating it when missing, content untouched), locks it, and returns the handle, which is the shape a build cache lock usually wants:
+
+```rnx
+import fs, { File } from "@std/fs";
+
+let held = fs.lockFile("build.lock").unwrap();
+let contender = File.open("build.lock", .ReadWrite);
+println!(contender.tryLockExclusive().unwrapOr(true));
+held.close();
+println!(contender.tryLockExclusive().unwrapOr(false));
+contender.unlockExclusive();
+contender.close();
+```
+
+This prints `false`, then `true`. The path resolves through the test sandbox like every other `fs` entry point, so a relative lock path lands under `RNX_TEST_SANDBOX` during `rnx test`.
+
 ## `Mmap`
 
 `fs.mmapAnon(len)` maps zeroed pages backed by nothing on disk, and `fs.mmap(path, mode)` maps a file; `mmap` is unsafe because the address is raw memory. Both return `Result<Mmap, String>` (an `Err` on WebAssembly, which has no mapping support). After `close()`, every pointer taken from `address()` is invalid:

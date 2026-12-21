@@ -29,3 +29,30 @@ test fn setDeleteMissingAndClear() {
     assert(s.len() == 0, "clear empties the set");
     assert(!s.has("a"), "cleared member is absent");
 }
+
+test fn setSortedValuesIgnoresInsertionOrder() {
+    let a = new Set<String>();
+    a.add("iron");
+    a.add("coal");
+    a.add("gold");
+    let b = new Set<String>();
+    b.add("gold");
+    b.add("iron");
+    b.add("coal");
+    assert(a.sortedValues().join(",") == "coal,gold,iron", "sortedValues sorts string members");
+    assert(b.sortedValues().join(",") == "coal,gold,iron", "sortedValues ignores insertion order");
+    assert(a.values().join(",") == "iron,coal,gold", "sortedValues leaves insertion order alone");
+}
+
+test fn setSortedValuesSurviveDeleteAndReadd() {
+    let s = new Set<Int>();
+    s.add(3);
+    s.add(1);
+    s.add(2);
+    assert(s.delete(1), "delete a present member");
+    s.add(1);
+    assert(s.values().join(",") == "3,2,1", "re-added member moves to the end in insertion order");
+    assert(s.sortedValues().join(",") == "1,2,3", "re-added member returns to its sorted slot");
+    let empty = new Set<String>();
+    assert(empty.sortedValues().length() == 0, "empty set sorts to an empty array");
+}

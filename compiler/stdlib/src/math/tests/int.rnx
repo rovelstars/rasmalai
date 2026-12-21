@@ -1,0 +1,84 @@
+test fn wrappingAddSubWrapAtTheEdges() {
+    let max = 9223372036854775807;
+    let min = 0 - 9223372036854775807 - 1;
+    assert(max.wrappingAdd(1) == min, "max plus one wraps to min");
+    assert(max.wrappingAdd(0) == max, "adding zero keeps max");
+    assert(min.wrappingSub(1) == max, "min minus one wraps to max");
+    assert((0 - 5).wrappingAdd(5) == 0, "ordinary addition is unchanged");
+    assert((0 - 5).wrappingSub(0 - 5) == 0, "ordinary subtraction is unchanged");
+}
+
+test fn wrappingMulWraps() {
+    let max = 9223372036854775807;
+    let min = 0 - 9223372036854775807 - 1;
+    assert(max.wrappingMul(2) == -2, "max times two wraps to minus two");
+    assert(max.wrappingMul(max) == 1, "max squared wraps to one");
+    assert(min.wrappingMul(0 - 1) == min, "min times minus one wraps to min");
+    assert(6.wrappingMul(7) == 42, "ordinary multiplication is unchanged");
+}
+
+test fn wrappingDivAndRemMatchOperators() {
+    let min = 0 - 9223372036854775807 - 1;
+    assert(min.wrappingDiv(0 - 1) == min, "min divided by minus one wraps to min");
+    assert((0 - 7).wrappingDiv(2) == -3, "division truncates toward zero");
+    assert(7.wrappingDiv(2) == 3, "positive division truncates");
+    assert((0 - 7).wrappingRem(2) == -1, "remainder takes the dividend sign");
+    assert(7.wrappingRem(0 - 2) == 1, "remainder ignores the divisor sign");
+    assert(min.wrappingRem(0 - 1) == 0, "min remainder minus one is zero");
+}
+
+test fn wrappingShiftsTakeAmountsModulo64() {
+    let min = 0 - 9223372036854775807 - 1;
+    assert(1.wrappingShl(0) == 1, "shift by zero");
+    assert(1.wrappingShl(63) == min, "shift into the sign bit");
+    assert(1.wrappingShl(64) == 1, "shift by sixty four is shift by zero");
+    assert(1.wrappingShl(65) == 2, "shift by sixty five is shift by one");
+    assert(1.wrappingShl(0 - 1) == min, "shift by minus one is shift by sixty three");
+    assert((0 - 8).wrappingShr(1) == -4, "arithmetic shift keeps the sign");
+    assert((0 - 8).wrappingShr(64) == -8, "shift right by sixty four is shift by zero");
+    assert(8.wrappingShr(65) == 4, "shift right by sixty five is shift by one");
+    assert(min.wrappingShr(63) == -1, "min shifted right by sixty three is minus one");
+    assert((0 - 1).wrappingShr(0 - 1) == -1, "shift right by minus one sign extends");
+}
+
+test fn countOnesCountsTheFullPattern() {
+    let max = 9223372036854775807;
+    let min = 0 - 9223372036854775807 - 1;
+    assert(0.countOnes() == 0, "zero has no set bits");
+    assert((0 - 1).countOnes() == 64, "minus one has every bit set");
+    assert(5.countOnes() == 2, "five has two set bits");
+    assert(max.countOnes() == 63, "max has sixty three set bits");
+    assert(min.countOnes() == 1, "min has one set bit");
+}
+
+test fn leadingAndTrailingZeros() {
+    let min = 0 - 9223372036854775807 - 1;
+    assert(0.leadingZeros() == 64, "zero has sixty four leading zeros");
+    assert(0.trailingZeros() == 64, "zero has sixty four trailing zeros");
+    assert(1.leadingZeros() == 63, "one has sixty three leading zeros");
+    assert(1.trailingZeros() == 0, "one has no trailing zeros");
+    assert((0 - 1).leadingZeros() == 0, "minus one starts with a one bit");
+    assert((0 - 1).trailingZeros() == 0, "minus one ends with a one bit");
+    assert(min.leadingZeros() == 0, "min starts with the sign bit");
+    assert(min.trailingZeros() == 63, "min has sixty three trailing zeros");
+    assert(8.leadingZeros() == 60, "eight leading zeros");
+    assert(8.trailingZeros() == 3, "eight trailing zeros");
+    assert(12.trailingZeros() == 2, "twelve trailing zeros");
+    assert(256.leadingZeros() == 55, "two hundred fifty six leading zeros");
+}
+
+test fn rotatesWrapBitsAround() {
+    let min = 0 - 9223372036854775807 - 1;
+    assert(1.rotateLeft(1) == 2, "rotate left by one");
+    assert(1.rotateLeft(64) == 1, "rotate left by a full turn");
+    assert(1.rotateLeft(65) == 2, "rotate left by sixty five");
+    assert(1.rotateLeft(0 - 1) == min, "rotate left by minus one wraps the bit to the top");
+    assert(min.rotateLeft(1) == 1, "sign bit rotates around to bit zero");
+    assert(1.rotateRight(1) == min, "rotate right by one");
+    assert(2.rotateRight(64) == 2, "rotate right by a full turn");
+    assert(8.rotateRight(2) == 2, "rotate right by two");
+    assert(1.rotateRight(0 - 1) == 2, "rotate right by minus one is rotate left by one");
+    assert((0 - 1).rotateLeft(17) == -1, "minus one rotates to itself");
+    assert((0 - 1).rotateRight(17) == -1, "minus one rotates right to itself");
+    assert(0.rotateLeft(13) == 0, "zero rotates to itself");
+}

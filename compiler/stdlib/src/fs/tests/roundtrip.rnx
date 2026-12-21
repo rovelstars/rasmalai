@@ -1,4 +1,4 @@
-import fs from "@std/fs";
+import fs, { File, Path } from "@std/fs";
 import { Env } from "@std/env";
 
 fn scratchBase(): String {
@@ -128,6 +128,86 @@ test fn sandboxUnsetUsesWorkingDirectory() {
     assert(fs.writeText(path, "legacy", .Overwrite).isOk(), "relative write with env unset");
     assert(fs.readText(path).unwrap() == "legacy", "relative read with env unset");
     assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn lockExclusiveContendsAndReleases() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base).isOk(), "mkdirAll scratch");
+    let path = base + "/lock.txt";
+    assert(fs.writeText(path, "x", .Overwrite).isOk(), "write lock file");
+    let a = File.open(path, .ReadWrite);
+    let b = File.open(path, .ReadWrite);
+    assert(a.isOpen && b.isOpen, "both handles open");
+    assert(a.lockExclusive().unwrapOr(false), "first handle takes the OS lock");
+    assert(!b.tryLockExclusive().unwrapOr(true), "second handle cannot take a held lock");
+    assert(a.unlockExclusive().unwrapOr(false), "unlock releases the OS lock");
+    assert(b.tryLockExclusive().unwrapOr(false), "second handle takes the lock after unlock");
+    b.close();
+    let c = File.open(path, .ReadWrite);
+    assert(c.tryLockExclusive().unwrapOr(false), "close released the lock for a new handle");
+    c.close();
+    a.close();
+    assert(a.lockExclusive().unwrapOr(true), "closed handle lock is Err");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn lockFileCreatesAndLocksUnderSandbox() {
+    let root = freshSandbox();
+    let held = fs.lockFile("token.lock");
+    assert(held.isOk(), "lockFile opens and locks a fresh lock file");
+    assert(fs.exists(root + "/token.lock"), "lock file landed under the sandbox root");
+    let other = File.open("token.lock", .ReadWrite);
+    assert(!other.tryLockExclusive().unwrapOr(true), "lockFile holder excludes a second handle");
+    other.close();
+    held.unwrap().close();
+    let again = File.open("token.lock", .ReadWrite);
+    assert(again.tryLockExclusive().unwrapOr(false), "closing the lockFile handle releases the lock");
+    again.close();
+    Env.set("RNX_TEST_SANDBOX", "");
+    fs.removeAll(root);
+}
+
+test fn canonicalizeResolvesExistingPaths() {
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base + "/sub").isOk(), "mkdirAll scratch");
+    let path = base + "/hello.txt";
+    assert(fs.writeText(path, "x", .Overwrite).isOk(), "write file");
+    let abs = fs.canonicalize(path).unwrap();
+    assert(Path.isAbs(abs), "canonicalize is absolute");
+    assert(fs.readText(abs).unwrap() == "x", "canonical path reads the file");
+    assert(Path.canonicalize(path) == abs, "Path.canonicalize matches fs.canonicalize");
+    assert(fs.canonicalize(base + "/sub/../hello.txt").unwrap() == abs, "parent segments resolve");
+    assert(fs.canonicalize(base + "/missing.txt").isErr(), "missing path is Err");
+    assert(Path.canonicalize(base + "/missing.txt") == "", "missing Path.canonicalize is empty");
+    let st = fs.stat(path).unwrap();
+    assert(st.modified > 0, "modified is whole epoch seconds, positive for a fresh file");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+test fn canonicalizeUsesSandboxForRelativePaths() {
+    let root = freshSandbox();
+    assert(fs.writeText("canon.txt", "x", .Overwrite).isOk(), "write under sandbox");
+    let abs = fs.canonicalize("canon.txt").unwrap();
+    let canonRoot = fs.canonicalize(root).unwrap();
+    assert(abs.slice(0, canonRoot.length()) == canonRoot, "canonicalize lands under the sandbox root");
+    assert(fs.readText(abs).unwrap() == "x", "canonical sandbox path reads back");
+    Env.set("RNX_TEST_SANDBOX", "");
+    fs.removeAll(root);
+}
+
+test fn pathComponentsTable() {
+    assert(Path.components("/").join(",") == "/", "root only");
+    assert(Path.components("").join(",") == "", "empty path");
+    assert(Path.components("a/b/").join(",") == "a,b", "trailing slash dropped");
+    assert(Path.components("/a/b").join(",") == "/,a,b", "absolute path");
+    assert(Path.components("../x").join(",") == "..,x", "parent segment kept");
+    assert(Path.components("a/./b/../c").join(",") == "a,b,..,c", "dot dropped, parent kept");
+    assert(Path.components("C:/x/y").join(",") == "C:,x,y", "drive prefix is a component");
+    assert(Path.components("C:\\x").join(",") == "C:\\x", "backslash is not a separator");
+    assert(Path.components(".").join(",") == "", "bare dot");
+    assert(Path.components("//a//b").join(",") == "/,a,b", "repeated separators collapse");
 }
 
 test fn readMissingReturnsErr() {

@@ -19,6 +19,29 @@
 //! index by index, and each call returns a fresh array, so writes to the
 //! map never change an array you already took.
 //!
+//! `sortedKeys()` hands the keys back in sorted order instead of entry
+//! order: `String` keys by character code (a shorter key that one is a
+//! prefix of comes first, so `"a"`, `"ab"`, `"abc"`), `Int` keys in
+//! numeric order, and `Bool` keys with `false` before `true`. For those
+//! key types the result is the same whatever order the keys were
+//! inserted in and whatever happened to them since, which is what makes
+//! output built from it reproducible; read the entries in sorted order
+//! with `for k in m.sortedKeys()` plus `m.get(k)`, so there is no entry
+//! type and no separate sorted-iteration method to learn. Keys of any
+//! other kind (`Float`, heap objects, or mixed types in one map) have no
+//! order here and keep their insertion order; sort `keys()` with
+//! `sortBy` and your own comparison when you need a custom order. Every
+//! call sorts afresh, O(n log n) over the map's keys, and nothing is
+//! cached in the map, so later writes never change a result you already
+//! took and the map needs no invalidation bookkeeping for it.
+//! `keysWithPrefix(prefix)` returns the sorted `String` keys starting
+//! with `prefix` (an empty prefix returns every `String` key, sorted),
+//! which is the contiguous run a sorted map would give for a range
+//! starting at `prefix`. `Set.sortedValues()` is the same sorted
+//! snapshot for sets. There is no tuple key: encode a pair as one
+//! `String` key, join the parts with a separator none of them can
+//! contain, and `split` the separator back out to read the parts.
+//!
 //! The map owns a reference to every key and value it holds. The count
 //! goes up on `set` and down when an entry is overwritten, deleted,
 //! cleared, or when the map itself is deinitialized; keys and values need
@@ -274,6 +297,87 @@ class Map<K, V> with Iterable<K> {
     }
 
     /**
+    * Snapshot of every key in sorted order.
+    *
+    * `String` keys sort by character code, shorter first when one key is
+    * a prefix of another; `Int` keys sort numerically; `Bool` keys put
+    * `false` before `true`. For those key types the result does not
+    * depend on insertion order: two maps holding the same entries give
+    * the same array, and deleting a key then setting it again does not
+    * move it. Keys of any other kind (`Float`, heap objects, or mixed
+    * types in one map) have no natural order and keep their insertion
+    * order instead, so use `sortBy(keys(), cmp)` with your own
+    * comparison for a custom order. The map is not changed, and the
+    * returned array is a fresh snapshot like `keys()`.
+    *
+    * To walk the entries in sorted order, loop over this result and
+    * read each value back:
+    *
+    *     for k in m.sortedKeys() {
+    *         println!(k, m.get(k) ?? 0);
+    *     }
+    *
+    * The sort runs afresh on every call, O(n log n) in the number of
+    * keys. Nothing is cached, so the result always reflects the map as
+    * it stands when the call runs.
+    * @returns a new key array in sorted order for `String`, `Int`, and
+    * `Bool` keys; insertion order for other keys. Empty when the map
+    * is empty.
+    * @example
+    * import { Map } from "@std/collections";
+    *
+    * let m = new Map<String, Int>();
+    * m.set("iron", 12);
+    * m.set("coal", 7);
+    * m.set("gold", 3);
+    * println!(m.sortedKeys().join(","));
+    * println!(m.keys().join(","));
+    */
+    sortedKeys(): Array<K> {
+        let ks = this.keys();
+        return sortBy(ks, (a: K, b: K): Int => compareKeys(a, b));
+    }
+
+    /**
+    * Sorted snapshot of the `String` keys that start with `prefix`.
+    *
+    * This is the run a sorted map gives for the range starting at
+    * `prefix`: every matching key, in the same character-code order as
+    * `sortedKeys()`. An empty prefix matches every `String` key, so it
+    * returns the sorted keys. Matching keys come back as `Array<K>`, so
+    * a `Map<String, V>` gives `Array<String>`; keys that are not strings
+    * never match and are skipped. The map is not changed. Only the
+    * matching keys are sorted, so a prefix that matches few keys costs
+    * far less than sorting the whole map.
+    * @param prefix text every returned key must start with.
+    * @returns a new array with the matching keys in sorted order;
+    * empty when no key starts with `prefix`.
+    * @example
+    * import { Map } from "@std/collections";
+    *
+    * let m = new Map<String, Int>();
+    * m.set("rustdep/b", 2);
+    * m.set("other", 9);
+    * m.set("rustdep/a", 1);
+    * println!(m.keysWithPrefix("rustdep/").join(","));
+    */
+    keysWithPrefix(prefix: String): Array<K> {
+        let all = this.keys();
+        let hits: Array<K> = [];
+        let i = 0;
+        while i < all.length() {
+            let k = all[i];
+            if typeOf(k) == "String" {
+                if (k as String).startsWith(prefix) {
+                    hits.push(k);
+                }
+            }
+            i = i + 1;
+        }
+        return sortBy(hits, (a: K, b: K): Int => compareKeys(a, b));
+    }
+
+    /**
     * Fresh iterator over the keys in insertion order.
     *
     * This is what
@@ -512,6 +616,33 @@ class Set<T> with Iterable<T> {
     }
 
     /**
+    * Snapshot of every member in sorted order.
+    *
+    * The set form of `Map.sortedKeys()`: `String` members sort by
+    * character code, `Int` members numerically, and `Bool` members put
+    * `false` before `true`, always giving the same array for the same
+    * members whatever order they were added in. Members of any other
+    * kind keep their insertion order. The set is not changed, and the
+    * returned array is a fresh snapshot like `values()`. Every call
+    * sorts afresh, O(n log n); to keep only the members starting with a
+    * prefix, filter the result with `startsWith`.
+    * @returns a new member array in sorted order for `String`, `Int`,
+    * and `Bool` members; insertion order for other members. Empty when
+    * the set is empty.
+    * @example
+    * import { Set } from "@std/collections";
+    *
+    * let s = new Set<String>();
+    * s.add("iron");
+    * s.add("coal");
+    * s.add("gold");
+    * println!(s.sortedValues().join(", "));
+    */
+    sortedValues(): Array<T> {
+        return this.inner.sortedKeys();
+    }
+
+    /**
     * Fresh iterator over the members in insertion order.
     *
     * This is what
@@ -597,6 +728,61 @@ pub class SetIter<T> with Iterator<T> {
             }
         }
     }
+}
+
+private fn compareStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+private fn compareKeys(a: Any, b: Any): Int {
+    let ka = typeOf(a);
+    if ka != typeOf(b) {
+        return 0;
+    }
+    if ka == "String" {
+        return compareStrings(a as String, b as String);
+    }
+    if ka == "Int" {
+        let ai = a as Int;
+        let bi = b as Int;
+        if ai < bi {
+            return -1;
+        }
+        if ai > bi {
+            return 1;
+        }
+        return 0;
+    }
+    if ka == "Bool" {
+        let ab = a as Bool;
+        let bb = b as Bool;
+        if ab == bb {
+            return 0;
+        }
+        if ab {
+            return 1;
+        }
+        return -1;
+    }
+    return 0;
 }
 
 private fn copyOf<T>(xs: Array<T>): Array<T> {

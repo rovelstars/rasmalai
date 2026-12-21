@@ -27,7 +27,10 @@ import {
  *
  * Catalog stub: the class declares no members here. Values are plain
  * literals and arithmetic results, never constructed with `new`.
- * Method: `toString(): String`, a compiler builtin.
+ * Method: `toString(): String`, a compiler builtin. The wrapping
+ * arithmetic and bit helpers (`wrappingAdd` and friends, `countOnes`,
+ * `leadingZeros`, `trailingZeros`, `rotateLeft`, `rotateRight`) are
+ * extension methods below.
  * See `@std/bytes` for the
  * 8, 16, 32, and 64-bit lane accessors that store an `Int`.
  * @example
@@ -869,5 +872,210 @@ extension String {
             i = i + 1;
         }
         return parts.join("");
+    }
+}
+
+// Shift reduction and logical-shift masks are inlined at each call site below
+// instead of shared helper functions: top-level helpers in this file land in
+// every merged prelude graph, which the zero-bloat prelude test forbids.
+
+/** Wrapping arithmetic and bit helpers for every `Int`.
+ *
+ * `Int` is a signed 64-bit two's-complement value, and the plain
+ * operators already wrap on overflow: `9223372036854775807 + 1` gives
+ * -9223372036854775808. The `wrapping*` methods below state that wrap
+ * on purpose, so hash and bit-mixing code reads as deliberate instead
+ * of relying on the reader knowing the operator rule. They compute
+ * exactly what the corresponding operator computes.
+ *
+ * Division truncates toward zero, and `wrappingDiv` of the minimum
+ * value by -1 gives the minimum value back, as the wrap requires.
+ * Division and remainder by zero trap with `division by zero`, the
+ * same fatal error `/` and `%` raise; there is no wrapping result for
+ * a zero divisor.
+ *
+ * Shift amounts are taken modulo 64, negative amounts included:
+ * `wrappingShl(64)` shifts by 0 and `wrappingShl(-1)` shifts by 63.
+ * `wrappingShr` is arithmetic, so it sign-extends like `>>`.
+ * `rotateLeft` and `rotateRight` also take their amount modulo 64;
+ * rotating by a multiple of 64 returns the value unchanged.
+ */
+extension Int {
+    /**
+    * Add with two's-complement wrap.
+    * @param other value to add.
+    * @returns `this + other` modulo 2^64, read as a signed 64-bit
+    * value. Adding 1 to the maximum `Int` gives the minimum `Int`.
+    * @example
+    * println!(9223372036854775807.wrappingAdd(1));
+    */
+    fn wrappingAdd(other: Int): Int {
+        return this + other;
+    }
+
+    /**
+    * Subtract with two's-complement wrap.
+    * @param other value to subtract.
+    * @returns `this - other` modulo 2^64, read as a signed 64-bit
+    * value. Subtracting 1 from the minimum `Int` gives the maximum.
+    * @example
+    * println!((0 - 9223372036854775807 - 1).wrappingSub(1));
+    */
+    fn wrappingSub(other: Int): Int {
+        return this - other;
+    }
+
+    /**
+    * Multiply with two's-complement wrap.
+    * @param other value to multiply by.
+    * @returns `this * other` modulo 2^64, read as a signed 64-bit
+    * value.
+    * @example
+    * println!(9223372036854775807.wrappingMul(2));
+    */
+    fn wrappingMul(other: Int): Int {
+        return this * other;
+    }
+
+    /**
+    * Divide with two's-complement wrap, truncating toward zero.
+    * @param other divisor.
+    * @returns `this / other` truncated toward zero. Dividing the
+    * minimum `Int` by -1 wraps back to the minimum `Int`.
+    * @example
+    * println!((0 - 9223372036854775807 - 1).wrappingDiv(0 - 1));
+    */
+    fn wrappingDiv(other: Int): Int {
+        return this / other;
+    }
+
+    /**
+    * Remainder with two's-complement wrap.
+    * @param other divisor.
+    * @returns `this % other`, with the sign of `this`. The remainder
+    * of the minimum `Int` by -1 is 0.
+    * @example
+    * println!((0 - 7).wrappingRem(2));
+    */
+    fn wrappingRem(other: Int): Int {
+        return this % other;
+    }
+
+    /**
+    * Shift left, taking the shift amount modulo 64.
+    * @param bits shift amount; reduced modulo 64, negative values
+    * included, so -1 shifts by 63 and 64 shifts by 0.
+    * @returns `this` shifted left by the reduced amount, wrapping
+    * at 64 bits.
+    * @example
+    * println!(1.wrappingShl(65));
+    */
+    fn wrappingShl(bits: Int): Int {
+        return this << (((bits % 64) + 64) % 64);
+    }
+
+    /**
+    * Arithmetic shift right, taking the shift amount modulo 64.
+    * @param bits shift amount; reduced modulo 64, negative values
+    * included, so -1 shifts by 63 and 64 shifts by 0.
+    * @returns `this` shifted right by the reduced amount with the
+    * sign bit extended, like `>>`.
+    * @example
+    * println!((0 - 8).wrappingShr(1));
+    */
+    fn wrappingShr(bits: Int): Int {
+        return this >> (((bits % 64) + 64) % 64);
+    }
+
+    /**
+    * Count the 1 bits in the 64-bit two's-complement pattern.
+    * @returns the number of set bits, from 0 for `0` to 64 for `-1`.
+    * @example
+    * println!((0 - 1).countOnes());
+    */
+    fn countOnes(): Int {
+        let count = 0;
+        let v = this;
+        let i = 0;
+        while i < 64 {
+            if (v & 1) != 0 {
+                count = count + 1;
+            }
+            v = v >> 1;
+            i = i + 1;
+        }
+        return count;
+    }
+
+    /**
+    * Count leading zero bits in the 64-bit pattern.
+    * @returns the count before the highest 1 bit: 64 for `0`, 0 for
+    * any negative value, and 63 for `1`.
+    * @example
+    * println!(1.leadingZeros());
+    */
+    fn leadingZeros(): Int {
+        let count = 0;
+        let i = 63;
+        while i >= 0 {
+            if ((this >> i) & 1) != 0 {
+                return count;
+            }
+            count = count + 1;
+            i = i - 1;
+        }
+        return 64;
+    }
+
+    /**
+    * Count trailing zero bits in the 64-bit pattern.
+    * @returns the count after the lowest 1 bit: 64 for `0`, 0 for any
+    * odd value, and 63 for the minimum `Int`.
+    * @example
+    * println!(8.trailingZeros());
+    */
+    fn trailingZeros(): Int {
+        let count = 0;
+        let i = 0;
+        while i < 64 {
+            if ((this >> i) & 1) != 0 {
+                return count;
+            }
+            count = count + 1;
+            i = i + 1;
+        }
+        return 64;
+    }
+
+    /**
+    * Rotate the 64-bit pattern left.
+    * @param bits rotation amount; reduced modulo 64, negative values
+    * included, so -1 rotates right by 1 and 64 returns `this`.
+    * @returns `this` with its bits rotated left by the reduced amount.
+    * @example
+    * println!(1.rotateLeft(64));
+    */
+    fn rotateLeft(bits: Int): Int {
+        let n = ((bits % 64) + 64) % 64;
+        if n == 0 {
+            return this;
+        }
+        return (this << n) | ((this >> (64 - n)) & ((1 << n) - 1));
+    }
+
+    /**
+    * Rotate the 64-bit pattern right.
+    * @param bits rotation amount; reduced modulo 64, negative values
+    * included, so -1 rotates left by 1 and 64 returns `this`.
+    * @returns `this` with its bits rotated right by the reduced amount.
+    * @example
+    * println!(1.rotateRight(1));
+    */
+    fn rotateRight(bits: Int): Int {
+        let n = ((bits % 64) + 64) % 64;
+        if n == 0 {
+            return this;
+        }
+        return ((this >> n) & ((1 << (64 - n)) - 1)) | (this << (64 - n));
     }
 }

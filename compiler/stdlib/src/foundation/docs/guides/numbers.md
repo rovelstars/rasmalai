@@ -43,6 +43,19 @@ println!(scaled == 82.5.asFast(), scaled.asStrict());
 
 That one line prints `true 82.5`: the comparison is `true` because both sides are `FastFloat`, and `asStrict()` reads the same value back as a strict `Float`. A comparison between a `Float` and a `FastFloat` needs one side converted first.
 
+## Wrapping integer arithmetic and bit helpers
+
+An `Int` is a signed 64-bit two's-complement value, and the plain operators wrap on overflow: `9223372036854775807 + 1` gives `-9223372036854775808`. The `wrapping*` extension methods state the same wrap on purpose, so hash and bit-mixing code reads as deliberate: `wrappingAdd`, `wrappingSub`, `wrappingMul`, `wrappingDiv`, `wrappingRem`, `wrappingShl`, and `wrappingShr`. Division truncates toward zero, the minimum value divided by -1 wraps back to itself, and division or remainder by zero traps with `division by zero`, the same error `/` and `%` raise. Shift amounts are taken modulo 64, negative amounts included, and `wrappingShr` sign-extends like `>>`.
+
+The bit helpers work on the 64-bit pattern: `countOnes()` counts the 1 bits (64 for -1), `leadingZeros()` and `trailingZeros()` count zeros at either end (64 for 0), and `rotateLeft(bits)` and `rotateRight(bits)` rotate by the amount modulo 64, so a full turn of 64 returns the value unchanged.
+
+```rnx
+println!(9223372036854775807.wrappingAdd(1));
+println!((0 - 1).countOnes(), 1.rotateRight(1));
+```
+
+The lines print `-9223372036854775808` and `64 -9223372036854775808`.
+
 ## Booleans render as words
 
 `Bool.toString()` prints `true` or `false` rather than a number:

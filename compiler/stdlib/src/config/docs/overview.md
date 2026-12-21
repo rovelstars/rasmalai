@@ -49,6 +49,19 @@ println!(doc.text("native"))
 
 That prints `zlibstatic`.
 
+## TOML
+
+`Config.parseToml(text)` reads a TOML 1.0 document into the same `ConfigObject` values. Key-value pairs, dotted keys, `[table]` headers, and `[[array.of.tables]]` headers build nested objects and lists in document order. Strings (basic, literal, and multiline), integers in decimal, hex, octal, and binary with underscore separators, floats, and booleans decode to `String`, `Int`, `Float`, and `Bool`; read a float with the `decimal` accessors. Datetime values pass through as the exact `String` the document wrote. `Config.tryParseToml(text)` returns the same parse as a `Result`, with errors in the `toml parse error at line <line>, column <column>: <message>` form.
+
+```rnx
+import { Config } from "@std/config"
+
+let doc = Config.parseToml("[server]\nhost = \"localhost\"\nport = 8080\n")
+println!(doc.object("server")?.text("host"), doc.object("server")?.number("port"))
+```
+
+That prints `localhost 8080`. One limit: `Config.stringify` renders a TOML float as a number, but the `.config` parser accepts no floats, so a document holding a TOML float does not parse back through `Config.parse`.
+
 ## Writing and errors
 
 `Config.stringify(root)` renders a canonical document (resolved values, four-space indent, keys in order) that parses back to an equal value. Invalid documents make `parse`/`parseWith` throw `config parse error at line <line>, column <column>: <message>` (see `@throws` on `Config`); `tryParse` returns that message as an `Err` value instead.

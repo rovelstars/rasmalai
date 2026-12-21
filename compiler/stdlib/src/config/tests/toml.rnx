@@ -1,0 +1,115 @@
+import { Config } from "../lib";
+
+fn manifestText(): String {
+    let lines: Array<String> = [
+        "[package]",
+        "name = \"demo-app\"",
+        "version = \"0.1.0\"",
+        "edition = 2021",
+        "coeff = 2.5",
+        "approx = 3.14",
+        "big = 1_000_000",
+        "hexv = 0xFF",
+        "octv = 0o17",
+        "binv = 0b101",
+        "debug = true",
+        "when = 1979-05-27T07:32:00Z",
+        "day = 1979-05-27",
+        "at = 07:32:00",
+        "tags = [\"a\", \"b\",]",
+        "nums = [1, 2,",
+        "  3]",
+        "lit = 'C:\\path\\file'",
+        "esc = \"a\\tb\\u0041\"",
+        "point = \{ x = 1, y = 2 }",
+        "desc = \"\"\"",
+        "first line",
+        "second line",
+        "\"\"\"",
+        "[server]",
+        "host = \"localhost\"",
+        "port = 8080",
+        "opts.tls = true",
+        "[[items]]",
+        "name = \"one\"",
+        "[[items]]",
+        "name = \"two\"",
+        "[deps]",
+        "serde = \{ version = \"1.0\", features = [\"derive\"] }"];
+        return lines.join("\n") + "\n";
+}
+
+test fn tomlManifestSectionsAndScalars() throws {
+    let doc = Config.parseToml(manifestText());
+    let pkg = doc.object("package");
+    assert(pkg?.text("name") == "demo-app", "package name");
+    assert(pkg?.text("version") == "0.1.0", "package version");
+    assert(pkg?.number("edition") == 2021, "decimal integer");
+    assert(pkg?.number("big") == 1000000, "underscored integer");
+    assert(pkg?.number("hexv") == 255, "hex integer");
+    assert(pkg?.number("octv") == 15, "octal integer");
+    assert(pkg?.number("binv") == 5, "binary integer");
+    assert(pkg?.flag("debug") == true, "boolean");
+    assert(pkg?.decimal("coeff") == 2.5, "float value");
+    let approx = pkg?.decimal("approx") ?? 0.0;
+    assert(approx > 3.13 && approx < 3.15, "float parses near its written value");
+    assert(doc.object("server")?.text("host") == "localhost", "table header");
+    assert(doc.object("server")?.number("port") == 8080, "table integer");
+    assert(doc.object("server")?.object("opts")?.flag("tls") == true, "dotted key builds a nested table");
+}
+
+test fn tomlStringsArraysAndInlineTables() throws {
+    let doc = Config.parseToml(manifestText());
+    let pkg = doc.object("package");
+    assert(pkg?.text("lit") == "C:\\path\\file", "literal string keeps backslashes");
+    assert(pkg?.text("esc") == "a\tbA", "basic string escapes decode");
+    assert(pkg?.text("desc") == "first line\nsecond line\n", "multiline basic string");
+    assert(pkg?.text("when") == "1979-05-27T07:32:00Z", "offset datetime passes through as text");
+    assert(pkg?.text("day") == "1979-05-27", "local date passes through as text");
+    assert(pkg?.text("at") == "07:32:00", "local time passes through as text");
+    assert(pkg?.list("tags")?.text(1) == "b", "array of strings");
+    assert(pkg?.list("nums")?.number(2) == 3, "array spanning lines");
+    assert(pkg?.object("point")?.number("y") == 2, "inline table");
+}
+
+test fn tomlArraysOfTablesAndNestedInline() throws {
+    let doc = Config.parseToml(manifestText());
+    let items = doc.list("items");
+    assert(items?.len() == 2, "two array of tables entries");
+    assert(items?.object(0)?.text("name") == "one", "first entry");
+    assert(items?.object(1)?.text("name") == "two", "second entry");
+    let serde = doc.object("deps")?.object("serde");
+    assert(serde?.text("version") == "1.0", "inline table in a table");
+    assert(serde?.list("features")?.text(0) == "derive", "array inside an inline table");
+}
+
+test fn tomlErrorsCarryLineAndColumn() {
+    let unterminated = Config.tryParseToml("x = \"open\n");
+    assert(unterminated.isErr(), "unterminated string is an error");
+    let badKey = Config.tryParseToml("= 5\n");
+    assert(badKey.isErr(), "missing key is an error");
+    let dup = Config.tryParseToml("a = 1\na = 2\n");
+    assert(dup.isErr(), "duplicate key is an error");
+    let dupTable = Config.tryParseToml("[t]\nx = 1\n[t]\ny = 2\n");
+    assert(dupTable.isErr(), "duplicate table is an error");
+    let openArray = Config.tryParseToml("a = [1,\n");
+    assert(openArray.isErr(), "unterminated array is an error");
+}
+
+test fn tomlErrorMessagesNameTheProblem() {
+    let message = "";
+    try {
+        Config.parseToml("x = \"open\n");
+    } catch (e) {
+        message = e as String;
+    }
+    assert(message.contains("toml parse error at line 1, column"), "error carries its line and column");
+    assert(message.contains("unterminated string"), "error names the unterminated string");
+    let keyMessage = "";
+    try {
+        Config.parseToml("= 5\n");
+    } catch (e) {
+        keyMessage = e as String;
+    }
+    assert(keyMessage.contains("expected a key"), "error names the missing key");
+}

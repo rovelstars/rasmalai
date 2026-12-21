@@ -14,6 +14,9 @@
 //!
 //! Objects are `ConfigObject` values over an insertion-ordered `Map`,
 //! arrays are `ConfigList`, and scalars stay `String`, `Int`, and `Bool`.
+//! `Config.parseToml` reads a TOML 1.0 document into the same values;
+//! TOML floats decode to `Float` and TOML datetimes pass through as the
+//! exact `String` written. See `parseToml`.
 //! `Config.stringify` renders a canonical document with four-space
 //! indentation, bare keys where the grammar allows them, and resolved
 //! values, so a parse-then-write round trip is stable. `Config.parse` and
@@ -113,6 +116,11 @@ export class ConfigObject {
         return Config.asNumber(this.fields.get(key));
     }
 
+    /** Float at `key`, or `null` when absent or another type. */
+    fn decimal(key: String): Float? {
+        return Config.asDecimal(this.fields.get(key));
+    }
+
     /** Boolean at `key`, or `null` when absent or another type. */
     fn flag(key: String): Bool? {
         return Config.asFlag(this.fields.get(key));
@@ -170,6 +178,11 @@ export class ConfigList {
     /** Integer at `index`, or `null` when absent or another type. */
     fn number(index: Int): Int? {
         return Config.asNumber(this.get(index));
+    }
+
+    /** Float at `index`, or `null` when absent or another type. */
+    fn decimal(index: Int): Float? {
+        return Config.asDecimal(this.get(index));
     }
 
     /** Boolean at `index`, or `null` when absent or another type. */
@@ -274,6 +287,60 @@ export class Config {
     }
 
     /**
+    * Parse a TOML 1.0 document into the same `ConfigObject` values.
+    *
+    * Key-value pairs, dotted keys, `[table]` headers, and
+    * `[[array.of.tables]]` headers build nested `ConfigObject` and
+    * `ConfigList` values in document order. Strings (basic, literal,
+    * and the multiline forms), integers in decimal, hex, octal, and
+    * binary with underscore separators, floats including `inf` and
+    * `nan`, and booleans decode to `String`, `Int`, `Float`, and
+    * `Bool`; read a float with the `decimal` accessors. Datetime
+    * values pass through as the exact `String` the document wrote,
+    * so `1979-05-27T07:32:00Z` reads back as that text.
+    *
+    * `stringify` renders the result as a `.config` document. The
+    * `.config` parser accepts no floats, so a document holding a
+    * TOML float renders one but does not parse back; every other
+    * value round-trips.
+    *
+    * @param text document text in TOML 1.0.
+    * @throws `toml parse error at line <line>, column <column>: <message>`
+    * when the document is invalid. Catch it at a boundary, or use
+    * `tryParseToml` to receive a `Result` instead.
+    * @example
+    * import { Config } from "@std/config";
+    *
+    * let doc = Config.parseToml("name = \"demo\"\nport = 8080\n");
+    * println!(doc.text("name"), doc.number("port"));
+    */
+    static parseToml(text: String): ConfigObject throws {
+        let parser = new TomlParser(text);
+        return parser.parseDocument();
+    }
+
+    /**
+    * Parse a TOML 1.0 document.
+    *
+    * @param text document text in TOML 1.0.
+    * @returns `Ok` with the root object, or `Err` with a
+    * `toml parse error at line <line>, column <column>: <message>` text.
+    * @example
+    * import { Config } from "@std/config";
+    *
+    * let r = Config.tryParseToml("name = \"demo\"\n");
+    * println!(r.isOk());
+    */
+    static tryParseToml(text: String): Result<ConfigObject, String> {
+        try {
+            let parser = new TomlParser(text);
+            return Result.Ok<ConfigObject, String>(parser.parseDocument());
+        } catch (e) {
+            return Result.Err<ConfigObject, String>(e as String);
+        }
+    }
+
+    /**
     * Render a canonical `export default` document.
     *
     * Values are resolved and indentation is four spaces, so a
@@ -333,6 +400,18 @@ export class Config {
         return null;
     }
 
+    /** Narrow a value to `Float`. */
+    static asDecimal(value: Any?): Float? {
+        if value == null {
+            return null;
+        }
+        let v: Any = value;
+        if typeOf(v) == "Float" {
+            return v as Float;
+        }
+        return null;
+    }
+
     /** Narrow a value to `Bool`. */
     static asFlag(value: Any?): Bool? {
         if value == null {
@@ -361,6 +440,9 @@ export class Config {
         }
         if ka == "Int" {
             return (a as Int) == (b as Int);
+        }
+        if ka == "Float" {
+            return (a as Float) == (b as Float);
         }
         if ka == "Bool" {
             return (a as Bool) == (b as Bool);
@@ -429,6 +511,9 @@ export class Config {
         }
         if kind == "Int" {
             return (value as Int).toString();
+        }
+        if kind == "Float" {
+            return (value as Float).toString();
         }
         if kind == "Bool" {
             return (value as Bool)? "true": "false";
@@ -1360,5 +1445,1005 @@ private class ConfigParser {
         }
         this.fail("case patterns must be strings, integers, booleans, or `_`");
         return Config.box(0);
+    }
+}
+
+private class TomlParser {
+    let src: String;
+    let codes: Array<Int> = [];
+    let pos: Int = 0;
+    let headerDefined: Array<String> = [];
+    let dottedDefined: Array<String> = [];
+    let inlineDefined: Array<String> = [];
+    let aotPaths: Array<String> = [];
+
+    init(src: String) {
+        this.src = src;
+        let chars = src.split("");
+        let i = 0;
+        while i < chars.length() {
+            this.codes.push(chars[i].charCodeAt(0));
+            i = i + 1;
+        }
+    }
+
+    fn parseDocument(): ConfigObject throws {
+        let root = new ConfigObject();
+        let current = root;
+        let currentPath: Array<String> = [];
+        while true {
+            this.skipBlank();
+            if this.eof() {
+                break;
+            }
+            if this.at(91) {
+                let isAot = this.peek(1) == 91;
+                this.bump();
+                if isAot {
+                    this.bump();
+                }
+                this.skipWs();
+                let parts = this.parseKeyParts();
+                this.skipWs();
+                this.expect(93, "`]`");
+                if isAot {
+                    this.expect(93, "`]`");
+                }
+                current = this.resolveHeader(root, parts, isAot);
+                currentPath = parts;
+            } else {
+                let parts = this.parseKeyParts();
+                this.skipWs();
+                this.expect(61, "`=`");
+                this.skipWs();
+                let valuePath = this.pathExtended(currentPath, parts);
+                let value = this.parseValue(valuePath);
+                this.setKeyValue(current, currentPath, parts, value);
+            }
+            this.endOfLine();
+        }
+        return root;
+    }
+
+    private fn fail(message: String): Any throws {
+        throw this.location() + ": " + message;
+    }
+
+    private fn location(): String {
+        let line = 1;
+        let column = 1;
+        let i = 0;
+        while i < this.pos && i < this.codes.length() {
+            if this.codes[i] == 10 {
+                line = line + 1;
+                column = 1;
+            } else {
+                column = column + 1;
+            }
+            i = i + 1;
+        }
+        return "toml parse error at line " + line.toString() + ", column " + column.toString();
+    }
+
+    private fn eof(): Bool {
+        return this.pos >= this.codes.length();
+    }
+
+    private fn code(): Int {
+        if this.eof() {
+            return -1;
+        }
+        return this.codes[this.pos];
+    }
+
+    private fn peek(offset: Int): Int {
+        let at = this.pos + offset;
+        if at < 0 || at >= this.codes.length() {
+            return -1;
+        }
+        return this.codes[at];
+    }
+
+    private fn at(code: Int): Bool {
+        return this.code() == code;
+    }
+
+    private fn bump(): Void {
+        this.pos = this.pos + 1;
+    }
+
+    private fn eat(code: Int): Bool {
+        if this.at(code) {
+            this.bump();
+            return true;
+        }
+        return false;
+    }
+
+    private fn expect(code: Int, what: String): Bool throws {
+        if !this.eat(code) {
+            this.fail("expected " + what);
+        }
+        return true;
+    }
+
+    private fn skipWs(): Void {
+        while this.at(32) || this.at(9) {
+            this.bump();
+        }
+    }
+
+    private fn skipBlank(): Void {
+        while !this.eof() {
+            let c = this.code();
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                this.bump();
+            } else if c == 35 {
+                while !this.eof() && this.code() != 10 {
+                    this.bump();
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    private fn endOfLine(): Bool throws {
+        this.skipWs();
+        if this.eat(35) {
+            while !this.eof() && this.code() != 10 {
+                this.bump();
+            }
+        }
+        if this.eof() {
+            return true;
+        }
+        if this.eat(10) {
+            return true;
+        }
+        if this.eat(13) {
+            this.eat(10);
+            return true;
+        }
+        this.fail("expected a newline after the value");
+        return true;
+    }
+
+    private fn digit(code: Int): Bool {
+        return code >= 48 && code <= 57;
+    }
+
+    private fn hexDigit(code: Int): Bool {
+        return this.digit(code) || (code >= 97 && code <= 102) || (code >= 65 && code <= 70);
+    }
+
+    private fn bareKeyChar(code: Int): Bool {
+        return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || this.digit(code) || code == 95 || code == 45;
+    }
+
+    private fn bareTokenChar(code: Int): Bool {
+        return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || this.digit(code) || code == 95 || code == 43 || code == 45 || code == 46;
+    }
+
+    private fn digitValue(code: Int): Int {
+        if code >= 48 && code <= 57 {
+            return code - 48;
+        }
+        if code >= 97 && code <= 122 {
+            return code - 87;
+        }
+        if code >= 65 && code <= 90 {
+            return code - 55;
+        }
+        return -1;
+    }
+
+    private fn peekWord(word: String): Bool {
+        let end = this.pos + word.length();
+        if end > this.codes.length() {
+            return false;
+        }
+        if this.src.slice(this.pos, end) != word {
+            return false;
+        }
+        if end < this.codes.length() && this.bareKeyChar(this.codes[end]) {
+            return false;
+        }
+        return true;
+    }
+
+    private fn pathString(parts: Array<String>): String throws {
+        let sep = Config.fromCodePoint(1);
+        let out = "";
+        let i = 0;
+        while i < parts.length() {
+            if i > 0 {
+                out = out + sep;
+            }
+            out = out + parts[i];
+            i = i + 1;
+        }
+        return out;
+    }
+
+    private fn pathPrefix(parts: Array<String>, count: Int): Array<String> {
+        let out: Array<String> = [];
+        let i = 0;
+        while i < count && i < parts.length() {
+            out.push(parts[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    private fn pathExtended(base: Array<String>, extra: Array<String>): Array<String> {
+        let out: Array<String> = [];
+        let i = 0;
+        while i < base.length() {
+            out.push(base[i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < extra.length() {
+            out.push(extra[j]);
+            j = j + 1;
+        }
+        return out;
+    }
+
+    private fn pathHas(list: Array<String>, path: String): Bool {
+        let i = 0;
+        while i < list.length() {
+            if list[i] == path {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    private fn pathAdd(list: Array<String>, path: String): Void {
+        if !this.pathHas(list, path) {
+            list.push(path);
+        }
+    }
+
+    private fn resolveHeader(root: ConfigObject, parts: Array<String>, isAot: Bool): ConfigObject throws {
+        let obj = root;
+        let i = 0;
+        while i < parts.length() {
+            let key = parts[i];
+            let last = i == parts.length() - 1;
+            let path = this.pathString(this.pathPrefix(parts, i + 1));
+            let existing = obj.get(key);
+            if existing == null {
+                if last && isAot {
+                    let list = new ConfigList();
+                    let elem = new ConfigObject();
+                    list.push(elem);
+                    obj.set(key, list);
+                    this.pathAdd(this.aotPaths, path);
+                    this.pathAdd(this.headerDefined, path);
+                    return elem;
+                }
+                let child = new ConfigObject();
+                obj.set(key, child);
+                if last {
+                    this.pathAdd(this.headerDefined, path);
+                    return child;
+                }
+                obj = child;
+            } else if typeOf(existing) == "ConfigObject" {
+                let child = existing as ConfigObject;
+                if this.pathHas(this.inlineDefined, path) {
+                    this.fail("table header `" + key + "` conflicts with an inline table");
+                }
+                if last {
+                    if isAot {
+                        this.fail("array of tables header conflicts with the existing value for key `" + key + "`");
+                    }
+                    if this.pathHas(this.headerDefined, path) || this.pathHas(this.dottedDefined, path) {
+                        this.fail("duplicate table `" + key + "`");
+                    }
+                    this.pathAdd(this.headerDefined, path);
+                    return child;
+                }
+                if this.pathHas(this.dottedDefined, path) {
+                    this.fail("table header `" + key + "` conflicts with a dotted key");
+                }
+                obj = child;
+            } else if typeOf(existing) == "ConfigList" {
+                let list = existing as ConfigList;
+                if !this.pathHas(this.aotPaths, path) {
+                    this.fail("table header conflicts with the array value for key `" + key + "`");
+                }
+                if last {
+                    if !isAot {
+                        this.fail("table header conflicts with the array of tables for key `" + key + "`");
+                    }
+                    let elem = new ConfigObject();
+                    list.push(elem);
+                    return elem;
+                }
+                let lastItem = list.get(list.len() - 1);
+                if lastItem == null || typeOf(lastItem) != "ConfigObject" {
+                    this.fail("table header conflicts with the array value for key `" + key + "`");
+                }
+                obj = lastItem as ConfigObject;
+            } else {
+                this.fail("table header conflicts with the existing value for key `" + key + "`");
+            }
+            i = i + 1;
+        }
+        return obj;
+    }
+
+    private fn setKeyValue(target: ConfigObject, targetPath: Array<String>, parts: Array<String>, value: Any): Bool throws {
+        let obj = target;
+        let prefix = this.pathExtended(targetPath, []);
+        let i = 0;
+        while i < parts.length() - 1 {
+            let key = parts[i];
+            prefix.push(key);
+            let pstr = this.pathString(prefix);
+            if this.pathHas(this.inlineDefined, pstr) {
+                this.fail("cannot extend the inline table `" + key + "`");
+            }
+            let existing = obj.get(key);
+            if existing == null {
+                let child = new ConfigObject();
+                obj.set(key, child);
+                this.pathAdd(this.dottedDefined, pstr);
+                obj = child;
+            } else if typeOf(existing) == "ConfigObject" {
+                obj = existing as ConfigObject;
+            } else if typeOf(existing) == "ConfigList" && this.pathHas(this.aotPaths, pstr) {
+                let list = existing as ConfigList;
+                let lastItem = list.get(list.len() - 1);
+                if lastItem == null || typeOf(lastItem) != "ConfigObject" {
+                    this.fail("dotted key conflicts with the array value for key `" + key + "`");
+                }
+                obj = lastItem as ConfigObject;
+            } else {
+                this.fail("dotted key conflicts with the existing value for key `" + key + "`");
+            }
+            i = i + 1;
+        }
+        let lastKey = parts[parts.length() - 1];
+        if obj.has(lastKey) {
+            this.fail("duplicate key `" + lastKey + "`");
+        }
+        obj.set(lastKey, value);
+        return true;
+    }
+
+    private fn parseKeyParts(): Array < String > throws {
+        let parts: Array<String> = [];
+        while true {
+            this.skipWs();
+            parts.push(this.parseKeyPart());
+            this.skipWs();
+            if !this.eat(46) {
+                return parts;
+            }
+        }
+        return parts;
+    }
+
+    private fn parseKeyPart(): String throws {
+        let c = this.code();
+        if c == 34 {
+            return this.readBasicString();
+        }
+        if c == 39 {
+            return this.readLiteralString();
+        }
+        let start = this.pos;
+        while this.bareKeyChar(this.code()) {
+            this.bump();
+        }
+        if this.pos == start {
+            this.fail("expected a key");
+        }
+        return this.src.slice(start, this.pos);
+    }
+
+    private fn parseValue(valuePath: Array<String>): Any throws {
+        this.skipWs();
+        let c = this.code();
+        if c == -1 {
+            this.fail("expected a value");
+        }
+        if c == 34 {
+            if this.peek(1) == 34 && this.peek(2) == 34 {
+                return this.readMultilineBasicString();
+            }
+            return this.readBasicString();
+        }
+        if c == 39 {
+            if this.peek(1) == 39 && this.peek(2) == 39 {
+                return this.readMultilineLiteralString();
+            }
+            return this.readLiteralString();
+        }
+        if c == 91 {
+            return this.parseArray(valuePath);
+        }
+        if c == 123 {
+            return this.parseInlineTable(valuePath);
+        }
+        if this.peekWord("true") {
+            this.pos = this.pos + 4;
+            return Config.box(true);
+        }
+        if this.peekWord("false") {
+            this.pos = this.pos + 5;
+            return Config.box(false);
+        }
+        return this.parseBareValue();
+    }
+
+    private fn parseArray(valuePath: Array<String>): Any throws {
+        this.expect(91, "`[`");
+        let list = new ConfigList();
+        while true {
+            this.skipBlank();
+            if this.eat(93) {
+                return Config.box(list);
+            }
+            list.push(this.parseValue(valuePath));
+            this.skipBlank();
+            if this.eat(44) {
+                continue;
+            }
+            if this.eat(93) {
+                return Config.box(list);
+            }
+            this.fail("expected `,` or `]` in array");
+        }
+        return Config.box(list);
+    }
+
+    private fn parseInlineTable(path: Array<String>): Any throws {
+        this.expect(123, "`\{`");
+        let obj = new ConfigObject();
+        this.pathAdd(this.inlineDefined, this.pathString(path));
+        this.skipWs();
+        if this.eat(125) {
+            return Config.box(obj);
+        }
+        while true {
+            this.skipWs();
+            let parts = this.parseKeyParts();
+            this.skipWs();
+            this.expect(61, "`=`");
+            this.skipWs();
+            let entryPath = this.pathExtended(path, parts);
+            let value = this.parseValue(entryPath);
+            this.setKeyValue(obj, path, parts, value);
+            this.skipWs();
+            if this.eat(44) {
+                continue;
+            }
+            if this.eat(125) {
+                return Config.box(obj);
+            }
+            this.fail("expected `,` or `}` in inline table");
+        }
+        return Config.box(obj);
+    }
+
+    private fn readEscape(): String throws {
+        let e = this.code();
+        if e == 34 {
+            this.bump();
+            return "\"";
+        }
+        if e == 92 {
+            this.bump();
+            return "\\";
+        }
+        if e == 98 {
+            this.bump();
+            return Config.fromCodePoint(8);
+        }
+        if e == 116 {
+            this.bump();
+            return "\t";
+        }
+        if e == 110 {
+            this.bump();
+            return "\n";
+        }
+        if e == 102 {
+            this.bump();
+            return Config.fromCodePoint(12);
+        }
+        if e == 114 {
+            this.bump();
+            return Config.fromCodePoint(13);
+        }
+        if e == 117 {
+            this.bump();
+            return this.readUnicodeEscape(4);
+        }
+        if e == 85 {
+            this.bump();
+            return this.readUnicodeEscape(8);
+        }
+        this.fail("bad escape in string");
+        return "";
+    }
+
+    private fn readUnicodeEscape(count: Int): String throws {
+        let cp = 0;
+        let seen = 0;
+        while seen < count {
+            if !this.hexDigit(this.code()) {
+                this.fail("bad unicode escape in string");
+            }
+            cp = cp * 16 + this.digitValue(this.code());
+            this.bump();
+            seen = seen + 1;
+        }
+        if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+            this.fail("unicode escape is not a scalar value");
+        }
+        return Config.fromCodePoint(cp);
+    }
+
+    private fn readBasicString(): String throws {
+        this.expect(34, "`\"`");
+        let out = "";
+        while !this.eof() {
+            let c = this.code();
+            if c == 34 {
+                this.bump();
+                return out;
+            }
+            if c == 10 || c == 13 {
+                this.fail("unterminated string");
+            }
+            if c == 92 {
+                this.bump();
+                out = out + this.readEscape();
+            } else if c < 32 && c != 9 {
+                this.fail("control character in string");
+            } else {
+                out = out + this.src.slice(this.pos, this.pos + 1);
+                this.bump();
+            }
+        }
+        this.fail("unterminated string");
+        return out;
+    }
+
+    private fn readLiteralString(): String throws {
+        this.expect(39, "`'`");
+        let out = "";
+        while !this.eof() {
+            let c = this.code();
+            if c == 39 {
+                this.bump();
+                return out;
+            }
+            if c == 10 || c == 13 {
+                this.fail("unterminated string");
+            }
+            if c < 32 && c != 9 {
+                this.fail("control character in string");
+            } else {
+                out = out + this.src.slice(this.pos, this.pos + 1);
+                this.bump();
+            }
+        }
+        this.fail("unterminated string");
+        return out;
+    }
+
+    private fn skipFirstNewline(): Void {
+        if this.at(13) && this.peek(1) == 10 {
+            this.pos = this.pos + 2;
+        } else if this.at(10) {
+            this.bump();
+        }
+    }
+
+    private fn readMultilineBasicString(): String throws {
+        this.pos = this.pos + 3;
+        this.skipFirstNewline();
+        let out = "";
+        while !this.eof() {
+            if this.at(34) {
+                let run = 0;
+                while this.peek(run) == 34 {
+                    run = run + 1;
+                }
+                if run >= 3 {
+                    if run > 5 {
+                        this.fail("bad multiline string");
+                    }
+                    let extra = run - 3;
+                    let k = 0;
+                    while k < extra {
+                        out = out + "\"";
+                        k = k + 1;
+                    }
+                    this.pos = this.pos + run;
+                    return out;
+                }
+                let m = 0;
+                while m < run {
+                    out = out + "\"";
+                    m = m + 1;
+                }
+                this.pos = this.pos + run;
+                continue;
+            }
+            let c = this.code();
+            if c == 92 {
+                let off = 1;
+                while this.peek(off) == 32 || this.peek(off) == 9 {
+                    off = off + 1;
+                }
+                if this.peek(off) == 10 || (this.peek(off) == 13 && this.peek(off + 1) == 10) {
+                    this.pos = this.pos + off;
+                    while this.at(32) || this.at(9) || this.at(10) || this.at(13) {
+                        this.bump();
+                    }
+                } else {
+                    this.bump();
+                    out = out + this.readEscape();
+                }
+            } else if c < 32 && c != 9 && c != 10 && c != 13 {
+                this.fail("control character in string");
+            } else {
+                out = out + this.src.slice(this.pos, this.pos + 1);
+                this.bump();
+            }
+        }
+        this.fail("unterminated multiline string");
+        return out;
+    }
+
+    private fn readMultilineLiteralString(): String throws {
+        this.pos = this.pos + 3;
+        this.skipFirstNewline();
+        let out = "";
+        while !this.eof() {
+            if this.at(39) {
+                let run = 0;
+                while this.peek(run) == 39 {
+                    run = run + 1;
+                }
+                if run >= 3 {
+                    if run > 5 {
+                        this.fail("bad multiline string");
+                    }
+                    let extra = run - 3;
+                    let k = 0;
+                    while k < extra {
+                        out = out + "'";
+                        k = k + 1;
+                    }
+                    this.pos = this.pos + run;
+                    return out;
+                }
+                let m = 0;
+                while m < run {
+                    out = out + "'";
+                    m = m + 1;
+                }
+                this.pos = this.pos + run;
+                continue;
+            }
+            let c = this.code();
+            if c < 32 && c != 9 && c != 10 && c != 13 {
+                this.fail("control character in string");
+            } else {
+                out = out + this.src.slice(this.pos, this.pos + 1);
+                this.bump();
+            }
+        }
+        this.fail("unterminated multiline string");
+        return out;
+    }
+
+    private fn looksLikeDate(): Bool {
+        return this.digit(this.peek(0)) && this.digit(this.peek(1)) && this.digit(this.peek(2)) && this.digit(this.peek(3)) && this.peek(4) == 45;
+    }
+
+    private fn looksLikeTimeAt(at: Int): Bool {
+        if at < 0 || at + 5 >= this.codes.length() {
+            return false;
+        }
+        return this.digit(this.codes[at]) && this.digit(this.codes[at + 1]) && this.codes[at + 2] == 58 && this.digit(this.codes[at + 3]) && this.digit(this.codes[at + 4]) && this.codes[at + 5] == 58;
+    }
+
+    private fn readFixedDigits(count: Int): Bool throws {
+        let i = 0;
+        while i < count {
+            if !this.digit(this.code()) {
+                this.fail("bad datetime value");
+            }
+            this.bump();
+            i = i + 1;
+        }
+        return true;
+    }
+
+    private fn readTimePart(): Bool throws {
+        this.readFixedDigits(2);
+        this.expect(58, "`:`");
+        this.readFixedDigits(2);
+        this.expect(58, "`:`");
+        this.readFixedDigits(2);
+        if this.eat(46) {
+            if !this.digit(this.code()) {
+                this.fail("bad datetime value");
+            }
+            while this.digit(this.code()) {
+                this.bump();
+            }
+        }
+        return true;
+    }
+
+    private fn readDatetime(): String throws {
+        let start = this.pos;
+        this.readFixedDigits(4);
+        this.expect(45, "`-`");
+        this.readFixedDigits(2);
+        this.expect(45, "`-`");
+        this.readFixedDigits(2);
+        let hasTime = false;
+        if this.at(84) || this.at(116) {
+            this.bump();
+            hasTime = true;
+        } else if this.at(32) && this.looksLikeTimeAt(this.pos + 1) {
+            this.bump();
+            hasTime = true;
+        }
+        if hasTime {
+            this.readTimePart();
+            if this.at(90) || this.at(122) {
+                this.bump();
+            } else if this.at(43) || this.at(45) {
+                this.bump();
+                this.readFixedDigits(2);
+                this.expect(58, "`:`");
+                this.readFixedDigits(2);
+            }
+        }
+        return this.src.slice(start, this.pos);
+    }
+
+    private fn parseBareValue(): Any throws {
+        if this.digit(this.code()) && this.looksLikeDate() {
+            return this.readDatetime();
+        }
+        if this.digit(this.code()) && this.looksLikeTimeAt(this.pos) {
+            let start = this.pos;
+            this.readTimePart();
+            return this.src.slice(start, this.pos);
+        }
+        let start = this.pos;
+        while this.bareTokenChar(this.code()) {
+            this.bump();
+        }
+        if this.pos == start {
+            this.fail("expected a value");
+        }
+        return this.parseNumberToken(this.src.slice(start, this.pos));
+    }
+
+    private fn digitRunEnd(text: String, start: Int): Int throws {
+        if start >= text.length() || !this.digit(text.charCodeAt(start)) {
+            this.fail("bad number");
+        }
+        let i = start;
+        while i < text.length() {
+            let c = text.charCodeAt(i);
+            if this.digit(c) {
+                i = i + 1;
+            } else if c == 95 {
+                if i + 1 >= text.length() || !this.digit(text.charCodeAt(i + 1)) {
+                    this.fail("bad number");
+                }
+                i = i + 1;
+            } else {
+                return i;
+            }
+        }
+        return i;
+    }
+
+    private fn countDigits(text: String, start: Int, end: Int): Int {
+        let count = 0;
+        let i = start;
+        while i < end {
+            if this.digit(text.charCodeAt(i)) {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    private fn parseFloatToken(token: String): Float throws {
+        let len = token.length();
+        let i = 0;
+        let sign = 1.0;
+        if i < len && token.charCodeAt(i) == 43 {
+            i = i + 1;
+        } else if i < len && token.charCodeAt(i) == 45 {
+            sign = 0.0 - 1.0;
+            i = i + 1;
+        }
+        let intStart = i;
+        i = this.digitRunEnd(token, i);
+        let intDigits = this.countDigits(token, intStart, i);
+        if intDigits > 1 && token.charCodeAt(intStart) == 48 && this.digit(token.charCodeAt(intStart + 1)) {
+            this.fail("bad float");
+        }
+        let value = 0.0;
+        let k = intStart;
+        while k < i {
+            let c = token.charCodeAt(k);
+            if this.digit(c) {
+                value = value * 10.0 + Float(this.digitValue(c));
+            }
+            k = k + 1;
+        }
+        let fracDigits = 0;
+        if i < len && token.charCodeAt(i) == 46 {
+            i = i + 1;
+            let fracStart = i;
+            i = this.digitRunEnd(token, i);
+            fracDigits = this.countDigits(token, fracStart, i);
+            k = fracStart;
+            while k < i {
+                let c2 = token.charCodeAt(k);
+                if this.digit(c2) {
+                    value = value * 10.0 + Float(this.digitValue(c2));
+                }
+                k = k + 1;
+            }
+        }
+        let exp = 0;
+        if i < len && (token.charCodeAt(i) == 101 || token.charCodeAt(i) == 69) {
+            i = i + 1;
+            let expSign = 1;
+            if i < len && token.charCodeAt(i) == 43 {
+                i = i + 1;
+            } else if i < len && token.charCodeAt(i) == 45 {
+                expSign = 0 - 1;
+                i = i + 1;
+            }
+            let expStart = i;
+            i = this.digitRunEnd(token, i);
+            k = expStart;
+            while k < i {
+                let c3 = token.charCodeAt(k);
+                if this.digit(c3) && exp < 100000 {
+                    exp = exp * 10 + this.digitValue(c3);
+                }
+                k = k + 1;
+            }
+            exp = exp * expSign;
+        }
+        if i != len {
+            this.fail("bad float `" + token + "`");
+        }
+        let scale = exp - fracDigits;
+        let result = value * sign;
+        let inf = 1.0 / 0.0;
+        let steps = 0;
+        while scale > 0 && steps < 400 && result != inf && result != 0.0 - inf {
+            result = result * 10.0;
+            scale = scale - 1;
+            steps = steps + 1;
+        }
+        steps = 0;
+        while scale < 0 && steps < 400 && result != 0.0 {
+            result = result / 10.0;
+            scale = scale + 1;
+            steps = steps + 1;
+        }
+        return result;
+    }
+
+    private fn parseBasedInt(token: String, base: Int): Int throws {
+        let value = 0;
+        let digits = 0;
+        let prevDigit = false;
+        let i = 2;
+        while i < token.length() {
+            let c = token.charCodeAt(i);
+            if c == 95 {
+                if !prevDigit || i + 1 >= token.length() {
+                    this.fail("bad integer `" + token + "`");
+                }
+                let next = this.digitValue(token.charCodeAt(i + 1));
+                if next < 0 || next >= base {
+                    this.fail("bad integer `" + token + "`");
+                }
+                prevDigit = false;
+            } else {
+                let d = this.digitValue(c);
+                if d < 0 || d >= base {
+                    this.fail("bad integer `" + token + "`");
+                }
+                value = value * base + d;
+                digits = digits + 1;
+                prevDigit = true;
+            }
+            i = i + 1;
+        }
+        if digits == 0 {
+            this.fail("bad integer `" + token + "`");
+        }
+        return value;
+    }
+
+    private fn parseNumberToken(token: String): Any throws {
+        if token == "inf" || token == "+inf" {
+            return Config.box(1.0 / 0.0);
+        }
+        if token == "-inf" {
+            return Config.box(0.0 - 1.0 / 0.0);
+        }
+        if token == "nan" || token == "+nan" || token == "-nan" {
+            return Config.box(0.0 / 0.0);
+        }
+        if token.length() >= 2 && token.charCodeAt(0) == 48 && token.charCodeAt(1) == 120 {
+            return Config.box(this.parseBasedInt(token, 16));
+        }
+        if token.length() >= 2 && token.charCodeAt(0) == 48 && token.charCodeAt(1) == 111 {
+            return Config.box(this.parseBasedInt(token, 8));
+        }
+        if token.length() >= 2 && token.charCodeAt(0) == 48 && token.charCodeAt(1) == 98 {
+            return Config.box(this.parseBasedInt(token, 2));
+        }
+        let isFloat = false;
+        let i = 0;
+        while i < token.length() {
+            let c = token.charCodeAt(i);
+            if c == 46 || c == 101 || c == 69 {
+                isFloat = true;
+            }
+            i = i + 1;
+        }
+        if isFloat {
+            return Config.box(this.parseFloatToken(token));
+        }
+        let idx = 0;
+        let negative = false;
+        if token.charCodeAt(0) == 43 {
+            idx = 1;
+        } else if token.charCodeAt(0) == 45 {
+            idx = 1;
+            negative = true;
+        }
+        let end = this.digitRunEnd(token, idx);
+        if end != token.length() {
+            this.fail("bad integer `" + token + "`");
+        }
+        if this.countDigits(token, idx, end) > 1 && token.charCodeAt(idx) == 48 && this.digit(token.charCodeAt(idx + 1)) {
+            this.fail("bad integer `" + token + "`");
+        }
+        let value = 0;
+        let k = idx;
+        while k < end {
+            let c2 = token.charCodeAt(k);
+            if this.digit(c2) {
+                value = value * 10 + this.digitValue(c2);
+            }
+            k = k + 1;
+        }
+        if negative {
+            value = 0 - value;
+        }
+        return Config.box(value);
     }
 }

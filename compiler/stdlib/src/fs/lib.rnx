@@ -43,6 +43,9 @@ import {
     fn __rnx_file_close(handle: Int): Void,
     fn __rnx_file_flush(handle: Int): Void,
     fn __rnx_file_from_handle(fd: Int, readable: Int, writable: Int): Int,
+    fn __rnx_file_lock(handle: Int, blocking: Int): Int,
+    fn __rnx_file_unlock(handle: Int): Int,
+    fn __rnx_file_lock_err(handle: Int): String,
     fn __rnx_file_open(path: String, mode: Int): Int,
     fn __rnx_file_read_bytes(handle: Int, buf: Int, off: Int, len: Int): Int,
     fn __rnx_file_read_text(handle: Int): String,
@@ -51,6 +54,8 @@ import {
     fn __rnx_file_tell(handle: Int): Int,
     fn __rnx_file_write_bytes(handle: Int, buf: Int, off: Int, len: Int): Int,
     fn __rnx_file_write_text(handle: Int, text: String): Int,
+    fn __rnx_fs_canonicalize(path: String): String,
+    fn __rnx_fs_canonicalize_err(path: String): String,
     fn __rnx_fs_chmod_err(path: String, mode: Int): String,
     fn __rnx_fs_copy_err(src: String, dst: String, mode: Int): String,
     fn __rnx_fs_exists(path: String): Bool,
@@ -751,7 +756,10 @@ class FileStat {
     let isDir: Bool;
     /** True for a symlink, live or dangling. */
     let isLink: Bool;
-    /** Last modification time as seconds since the Unix epoch, 0 when unknown. */
+    /** Last modification time in whole seconds since the Unix epoch, 0
+    when unknown. Sub-second precision is discarded, so two writes inside
+    the same second read equal; do not use this alone as a cache key for
+    files that change faster than once a second. */
     let modified: Int;
     /** Unix permission bits, 0 on platforms without them. */
     let mode: Int;
@@ -898,6 +906,29 @@ fn readLink(path: String): Result<String, String> {
 }
 
 /**
+* Absolute, resolved form of a path: symlinks, `.`, and `..` segments
+* are resolved by the OS, so the result passes through the real
+* filesystem.
+* @param path file or directory that exists.
+* @returns Ok(absolute path) on success, Err(message) when the path is
+* missing or cannot be resolved.
+* @example
+* import fs from "@std/fs";
+*
+* fs.writeText("doc-demo-canon.txt", "x", .Overwrite);
+* println!(fs.canonicalize("doc-demo-canon.txt").isOk());
+* println!(fs.canonicalize("doc-demo-missing.txt").isErr());
+*/
+fn canonicalize(path: String): Result<String, String> {
+    let p = resolveSandboxPath(path);
+    let e = __rnx_fs_canonicalize_err(p);
+    if e.len() != 0 {
+        return Result.Err<String, String>(e);
+    }
+    return Result.Ok<String, String>(__rnx_fs_canonicalize(p));
+}
+
+/**
 * Registry slot for the advisory lock on one path.
 *
 * Every handle opened
@@ -928,6 +959,9 @@ fn fileLockId(path: String): Int {
 * Open with `open` or `create`
 * and always `close` what you open. A refused open gives `isOpen == false`
 * instead of throwing; every other fallible operation answers `Result`.
+* Two lock families live here: `lockSync` coordinates threads in this
+* process, while `lockExclusive` takes the OS lock that also excludes
+* other processes and is released on `close()`.
 */
 class File {
     /** Opaque OS handle. Only handles from open, create, or fromHandle are
@@ -1335,6 +1369,101 @@ class File {
     }
 
     /**
+    * Take the OS exclusive lock on this handle, blocking until it is free.
+
+    * Unlike `lockSync`, which coordinates threads in this process, this
+    * lock is held by the OS (`flock` on Unix, `LockFileEx` on Windows)
+    * and excludes other processes as well as other handles on the same
+    * file. It is released by `unlockExclusive()`, by `close()`, and when
+    * the process exits.
+    * @returns Ok(true) once held, Err(message) when the handle is closed
+    * or the OS refuses the lock.
+    * @example
+    * import { File } from "@std/fs";
+    *
+    * let f = File.create("doc-demo-flock.txt", .Overwrite);
+    * println!(f.lockExclusive().isOk());
+    * println!(f.unlockExclusive().isOk());
+    * f.close();
+    */
+    lockExclusive(): Result<Bool, String> {
+        if !this.isOpen {
+            return Result.Err<Bool, String>("lockExclusive failed for `" + this.path + "`: closed handle");
+        }
+        if __rnx_file_lock(this.handle, 1) == 0 {
+            return Result.Ok<Bool, String>(true);
+        }
+        let e = __rnx_file_lock_err(this.handle);
+        if e.len() != 0 {
+            return Result.Err<Bool, String>(e);
+        }
+        return Result.Err<Bool, String>("lockExclusive failed for `" + this.path + "`");
+    }
+
+    /**
+    * Take the OS exclusive lock only when it is free.
+    * @returns Ok(true) when this call took the lock, Ok(false) when
+    * another handle or process holds it, Err(message) otherwise.
+    * Unlock with `unlockExclusive()`, or with `close()`.
+    * @example
+    * import fs, { File } from "@std/fs";
+    *
+    * fs.writeText("doc-demo-tryflock.txt", "x", .Overwrite);
+    * let a = File.open("doc-demo-tryflock.txt", .ReadWrite);
+    * let b = File.open("doc-demo-tryflock.txt", .ReadWrite);
+    * println!(a.lockExclusive().unwrapOr(false));
+    * println!(b.tryLockExclusive().unwrapOr(true));
+    * a.unlockExclusive();
+    * println!(b.tryLockExclusive().unwrapOr(false));
+    * b.unlockExclusive();
+    * a.close();
+    * b.close();
+    */
+    tryLockExclusive(): Result<Bool, String> {
+        if !this.isOpen {
+            return Result.Err<Bool, String>("tryLockExclusive failed for `" + this.path + "`: closed handle");
+        }
+        let code = __rnx_file_lock(this.handle, 0);
+        if code == 0 {
+            return Result.Ok<Bool, String>(true);
+        }
+        if code == 1 {
+            return Result.Ok<Bool, String>(false);
+        }
+        let e = __rnx_file_lock_err(this.handle);
+        if e.len() != 0 {
+            return Result.Err<Bool, String>(e);
+        }
+        return Result.Err<Bool, String>("tryLockExclusive failed for `" + this.path + "`");
+    }
+
+    /**
+    * Release the OS exclusive lock taken by `lockExclusive` or
+    * `tryLockExclusive`.
+    * @returns Ok(true) once released, Err(message) otherwise.
+    * @example
+    * import { File } from "@std/fs";
+    *
+    * let f = File.create("doc-demo-unflock.txt", .Overwrite);
+    * f.lockExclusive();
+    * println!(f.unlockExclusive().isOk());
+    * f.close();
+    */
+    unlockExclusive(): Result<Bool, String> {
+        if !this.isOpen {
+            return Result.Err<Bool, String>("unlockExclusive failed for `" + this.path + "`: closed handle");
+        }
+        if __rnx_file_unlock(this.handle) == 0 {
+            return Result.Ok<Bool, String>(true);
+        }
+        let e = __rnx_file_lock_err(this.handle);
+        if e.len() != 0 {
+            return Result.Err<Bool, String>(e);
+        }
+        return Result.Err<Bool, String>("unlockExclusive failed for `" + this.path + "`");
+    }
+
+    /**
     * Release the handle and mark isOpen false.
     *
     * Closing twice is safe.
@@ -1354,10 +1483,45 @@ class File {
 }
 
 /**
+* Open a lock file and take its OS exclusive lock, blocking until free.
+
+* The file is created when missing and its content is left alone, so
+* the path works as a pure lock token. Keep the returned handle open
+* for as long as the lock must be held; `close()` (or process exit)
+* releases it. The path resolves through the test sandbox like every
+* other entry point in this module.
+* @param path lock file to open and lock.
+* @returns Ok(handle) holding the lock, Err(message) when the file
+* cannot be opened or locked.
+* @example
+* import fs from "@std/fs";
+*
+* let held = fs.lockFile("doc-demo-token.lock");
+* println!(held.isOk());
+* held.unwrap().close();
+*/
+fn lockFile(path: String): Result<File, String> {
+    let f = File.create(path, .Create);
+    if !f.isOpen {
+        return Result.Err<File, String>("lockFile failed for `" + path + "`: cannot open lock file");
+    }
+    if __rnx_file_lock(f.handle, 1) == 0 {
+        return Result.Ok<File, String>(f);
+    }
+    let e = __rnx_file_lock_err(f.handle);
+    f.close();
+    if e.len() != 0 {
+        return Result.Err<File, String>(e);
+    }
+    return Result.Err<File, String>("lockFile failed for `" + path + "`");
+}
+
+/**
 * Path strings plus read-only filesystem queries.
 *
 * The string helpers are
-* pure; only exists(), isFile(), and isDir() touch the filesystem.
+* pure; only exists(), isFile(), isDir(), and canonicalize() touch the
+* filesystem.
 */
 class Path {
     /**
@@ -1502,6 +1666,62 @@ class Path {
             return false;
         }
         return p.charCodeAt(0) == 47;
+    }
+
+    /**
+    * Split a path into its lexical components.
+    *
+    * Pure string work: no filesystem access and no sandbox resolution.
+    * Splitting is on "/" only, like the other `Path` helpers, so a
+    * backslash is an ordinary character. Empty segments and "." segments
+    * drop out; ".." segments stay. A leading "/" becomes a first
+    * component "/". So `components("/")` is `["/"]`,
+    * `components("a/b/")` is `["a", "b"]`, `components("../x")` is
+    * `["..", "x"]`, `components("C:/x")` is `["C:", "x"]`, and
+    * `components("")` is `[]`.
+    * @param p path to split.
+    * @returns components in order, without any separator characters.
+    * @example
+    * import { Path } from "@std/fs";
+    *
+    * println!(Path.components("/a/b").join(","));
+    * println!(Path.components("../x").join(","));
+    * println!(Path.components("a/b/").join(","));
+    */
+    static components(p: String): Array<String> {
+        let out: Array<String> = [];
+        if p.length() > 0 && p.charCodeAt(0) == 47 {
+            out.push("/");
+        }
+        let segs = p.split("/");
+        let i = 0;
+        while i < segs.length() {
+            let seg = segs[i];
+            if seg != "" && seg != "." {
+                out.push(seg);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /**
+    * Absolute, resolved form of a path, or "" when it cannot be resolved.
+    *
+    * Touches the filesystem, unlike `components()`: symlinks, `.`, and
+    * `..` segments resolve through the OS, and the path passes through
+    * the test sandbox first. Prefer `fs.canonicalize` when the failure
+    * message matters; this form answers "" for a missing path.
+    * @param p path to resolve.
+    * @returns absolute resolved path, or "" when missing.
+    * @example
+    * import { Path } from "@std/fs";
+    *
+    * println!(Path.canonicalize("doc-demo-missing.txt"));
+    * println!(Path.isAbs(Path.canonicalize(".")));
+    */
+    static canonicalize(p: String): String {
+        return __rnx_fs_canonicalize(resolveSandboxPath(p));
     }
 
     /**

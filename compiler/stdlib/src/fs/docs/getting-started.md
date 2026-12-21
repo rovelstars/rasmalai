@@ -43,6 +43,34 @@ This prints `true`, then `first`: the second write was refused and the file is u
 
 Paths are relative to the working directory, except under the test runner. `rnx test` gives each worker unit its own sandbox directory and sets `RNX_TEST_SANDBOX` for that worker, so a relative path like `"notes.txt"` lands inside the sandbox instead of the package tree: parallel tests can use the same relative names without colliding, and the runner removes each sandbox when its unit finishes. A `#[Serial]` group shares one sandbox across its tests. `..` segments clamp at the sandbox root, and absolute paths are never redirected. When the variable is unset (a normal `rnx run`), paths resolve against the working directory exactly as above.
 
+## Resolved paths
+
+`fs.canonicalize(path)` returns the absolute path with symlinks, `.`, and `..` resolved, as a `Result`. `Path.canonicalize(path)` is the same lookup returning `""` for a missing path. `Path.components(path)` only splits the string, on `/`, and never touches the disk:
+
+```rnx
+import fs, { Path } from "@std/fs";
+
+println!(Path.components("/a/b").join(","));
+println!(Path.components("../x").join(","));
+println!(fs.canonicalize("missing.txt").isErr());
+```
+
+This prints `/,a,b`, then `..,x`, then `true`. `components` drops empty and `.` segments and keeps `..`, so `components("/")` is `["/"]` and `components("a/b/")` is `["a", "b"]`. Under the test sandbox, `canonicalize` resolves the sandboxed path, so a relative name comes back under the sandbox root; `components` does no sandbox resolution because it does no IO.
+
+## Locking a file against other processes
+
+`lockSync` coordinates threads in one process. When other processes must stay out, take the OS lock instead: `lockExclusive()` blocks until the lock is free, `tryLockExclusive()` answers `Ok(false)` while another holder has it, and `close()` releases it. `fs.lockFile(path)` creates the file when missing, locks it, and hands back the handle:
+
+```rnx
+import fs from "@std/fs";
+
+let held = fs.lockFile("build.lock");
+println!(held.isOk());
+held.unwrap().close();
+```
+
+Keep the handle open while the lock must be held. Closing it, or exiting the process, releases the lock.
+
 ## Async twins
 
 `readTextAsync` and its siblings run on a process-wide worker pool and return a `Promise`. At the top level, `await` them directly:

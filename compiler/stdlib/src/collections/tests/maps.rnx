@@ -57,3 +57,111 @@ test fn sortByLeavesInputUnchanged() {
     sortInPlaceBy(inPlace, (a: Int, b: Int): Int => b - a);
     assert(inPlace.join(",") == "3,2,1", "sortInPlaceBy sorts descending in place");
 }
+
+test fn sortedKeysStringIgnoresInsertionOrder() {
+    let a = new Map<String, Int>();
+    a.set("delta", 4);
+    a.set("alpha", 1);
+    a.set("charlie", 3);
+    a.set("bravo", 2);
+    let b = new Map<String, Int>();
+    b.set("bravo", 2);
+    b.set("charlie", 3);
+    b.set("alpha", 1);
+    b.set("delta", 4);
+    assert(a.sortedKeys().join(",") == "alpha,bravo,charlie,delta", "sortedKeys sorts string keys");
+    assert(b.sortedKeys().join(",") == "alpha,bravo,charlie,delta", "sortedKeys ignores insertion order");
+    assert(a.keys().join(",") == "delta,alpha,charlie,bravo", "sortedKeys leaves insertion order alone");
+    let prefixes = new Map<String, Int>();
+    prefixes.set("abc", 3);
+    prefixes.set("a", 1);
+    prefixes.set("ab", 2);
+    assert(prefixes.sortedKeys().join(",") == "a,ab,abc", "a prefix key sorts before its extensions");
+}
+
+test fn sortedKeysIntAndBool() {
+    let nums = new Map<Int, String>();
+    nums.set(3, "c");
+    nums.set(-1, "a");
+    nums.set(10, "d");
+    nums.set(2, "b");
+    assert(nums.sortedKeys().join(",") == "-1,2,3,10", "int keys sort numerically");
+    let flags = new Map<Bool, Int>();
+    flags.set(true, 1);
+    flags.set(false, 0);
+    let sortedFlags = flags.sortedKeys();
+    assert(sortedFlags.length() == 2, "both bool keys present");
+    assert(sortedFlags[0] == false, "false sorts before true");
+    assert(sortedFlags[1] == true, "true sorts after false");
+}
+
+test fn sortedKeysSurviveDeleteAndReset() {
+    let m = new Map<String, Int>();
+    m.set("b", 2);
+    m.set("a", 1);
+    m.set("c", 3);
+    assert(m.delete("a"), "delete a present key");
+    m.set("a", 10);
+    assert(m.keys().join(",") == "b,c,a", "reset key moves to the end in insertion order");
+    assert(m.sortedKeys().join(",") == "a,b,c", "reset key returns to its sorted slot");
+    assert((m.get("a") ?? 0) == 10, "reset value is the new one");
+}
+
+test fn sortedEntriesWalkAndEmptyMap() {
+    let m = new Map<String, Int>();
+    assert(m.sortedKeys().length() == 0, "empty map sorts to an empty array");
+    assert(m.keysWithPrefix("x").length() == 0, "empty map has no prefix hits");
+    m.set("iron", 12);
+    m.set("coal", 7);
+    let seen: Array<String> = [];
+    let total = 0;
+    for k in m.sortedKeys() {
+        seen.push(k);
+        total = total + (m.get(k) ?? 0);
+    }
+    assert(seen.join(",") == "coal,iron", "sorted walk visits keys in sorted order");
+    assert(total == 19, "sorted walk reads every value");
+}
+
+test fn keysWithPrefixReturnsSortedRun() {
+    let m = new Map<String, Int>();
+    m.set("rustdep/b", 2);
+    m.set("other", 9);
+    m.set("rustdep/a", 1);
+    m.set("rustc/z", 3);
+    assert(m.keysWithPrefix("rustdep/").join(",") == "rustdep/a,rustdep/b", "prefix hits come back sorted");
+    assert(m.keysWithPrefix("rustdep/a").join(",") == "rustdep/a", "a full key is its own prefix hit");
+    assert(m.keysWithPrefix("").join(",") == "other,rustc/z,rustdep/a,rustdep/b", "empty prefix returns every key sorted");
+    assert(m.keysWithPrefix("zzz").length() == 0, "a prefix with no hits is empty");
+}
+
+test fn keysWithPrefixSkipsNonStringKeys() {
+    let m = new Map<Any, Int>();
+    m.set(7, 1);
+    m.set("ab", 2);
+    m.set("aa", 3);
+    assert(m.keysWithPrefix("a").join(",") == "aa,ab", "non-string keys never match a prefix");
+}
+
+test fn sortedKeysKeepsInsertionOrderForFloatKeys() {
+    let m = new Map<Float, Int>();
+    m.set(2.5, 1);
+    m.set(1.5, 2);
+    let sorted = m.sortedKeys();
+    assert(sorted[0] == 2.5, "float keys have no natural order here and keep insertion order");
+    assert(sorted[1] == 1.5, "float keys keep insertion order");
+}
+
+test fn compositeStringKeyRoundTrips() {
+    let m = new Map<String, Int>();
+    m.set("b" + "/" + "a", 3);
+    m.set("a" + "/" + "z", 2);
+    m.set("a" + "/" + "y", 1);
+    let sorted = m.sortedKeys();
+    assert(sorted.join(",") == "a/y,a/z,b/a", "encoded composite keys sort by their parts");
+    let parts = sorted[0].split("/");
+    assert(parts.length() == 2, "encoded key splits back into two parts");
+    assert(parts[0] == "a", "first part round-trips");
+    assert(parts[1] == "y", "second part round-trips");
+    assert((m.get(parts[0] + "/" + parts[1]) ?? 0) == 1, "rebuilt key finds the entry");
+}

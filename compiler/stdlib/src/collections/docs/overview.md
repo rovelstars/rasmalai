@@ -1,6 +1,6 @@
 ---
 title: "@std/collections"
-description: "Insertion-ordered Map and Set with hashable keys, plus stable array sorting."
+description: "Insertion-ordered Map and Set with hashable keys, sorted key snapshots, plus stable array sorting."
 section: Overview
 order: 0
 ---
@@ -28,6 +28,22 @@ println!(seen.len(), seen.values().join(", "));
 ```
 
 That prints `12`, then `1 iron`. `Map` and `Set` appear in the prelude as catalog stubs; import them here for the table methods. See [Maps](guides/maps), [Sets](guides/sets), and [Keys and ordering](guides/keys-and-order) for the operations and key rules.
+
+## Sorted keys
+
+`sortedKeys()` returns the keys in sorted order instead of insertion order: `String` keys by character code, `Int` keys numerically, and `Bool` keys with `false` first. Two maps holding the same entries give the same sorted array whatever order they were filled in, so output built from it is reproducible. Read the entries in that order by looping over the sorted keys and calling `get` on each one. `keysWithPrefix(prefix)` returns the sorted `String` keys that start with `prefix`, and `Set.sortedValues()` is the sorted snapshot for a set. Each call sorts afresh in O(n log n) and nothing is cached in the map.
+
+```rnx
+import { Map } from "@std/collections";
+
+let ore = new Map<String, Int>();
+ore.set("iron", 12);
+ore.set("coal", 7);
+println!(ore.sortedKeys().join(", "));
+println!(ore.keysWithPrefix("i").join(", "));
+```
+
+That prints `coal, iron`, then `iron`. Keys of other kinds (`Float`, heap objects, mixed types) have no natural order here and keep their insertion order; use `sortBy` with your own comparison for those. See [Keys and ordering](guides/keys-and-order) for composite keys and the determinism rules.
 
 ## Sorting arrays
 
