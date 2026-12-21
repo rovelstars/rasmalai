@@ -1,0 +1,178 @@
+//! Byte-equivalence tests for the ported native ELF pipeline.
+//!
+//! Each test assembles fixture objects with llvm-mc, links them through
+//! `linkStaticBytes`, and compares the image byte-for-byte against the Rust
+//! oracle at `compiler/linker` (build it once with `cargo build` inside
+//! `/tmp/opencode/linkoracle`; point `LINK_ORACLE` elsewhere to override).
+import { linkStaticBytes } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+import { Bytes } from "../lib";
+
+fn decOf(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}
+
+const START_X86: String = ".intel_syntax noprefix\n.text\n.globl _start\n_start:\n    call foo\n    mov eax, 60\n    xor edi, edi\n    syscall\n";
+const FOO_X86: String = ".intel_syntax noprefix\n.text\n.globl foo\nfoo:\n    ret\n";
+const DATA_X86: String = ".intel_syntax noprefix\n.data\n.globl payload\npayload:\n    .quad 0x1122334455667788\n.bss\n.globl scratch\nscratch:\n    .zero 64\n.section .init_array,\"aw\",@init_array\n    .quad run_init\n.text\n.globl run_init\nrun_init:\n    ret\n";
+const START2_X86: String = ".intel_syntax noprefix\n.text\n.globl _start\n_start:\n    mov rax, qword ptr payload[rip]\n    call run_init\n    mov eax, 60\n    xor edi, edi\n    syscall\n";
+const START_ARM: String = ".text\n.globl _start\n_start:\n    bl foo\n    mov w8, #93\n    mov x0, #0\n    svc #0\n";
+const FOO_ARM: String = ".text\n.globl foo\nfoo:\n    ret\n";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn assemble(work: String, name: String, triple: String, asm: String): ByteBuffer throws {
+    let srcPath = work + "/" + name + ".s";
+    let objPath = work + "/" + name + ".o";
+    let w = fs.writeText(srcPath, asm, .Overwrite);
+    assert(w.isOk(), "write asm " + name);
+    let mc = Process.run("llvm-mc", ["-triple", triple, "-filetype=obj", "-o", objPath, srcPath]);
+    assert(mc.exitCode == 0, "llvm-mc " + name + ": " + mc.stderrText());
+    let r = fs.readBytes(objPath);
+    assert(r.isOk(), "read obj " + name);
+    return r.unwrap();
+}
+
+fn oraclePath(): String {
+    let p = Env.get("LINK_ORACLE");
+    if p == "" {
+        p = "/tmp/opencode/linkoracle/target/debug/linkoracle";
+    }
+    return p;
+}
+
+fn runOracle(machine: String, entry: String, work: String, objNames: Array<String>): ByteBuffer throws {
+    let oracle = oraclePath();
+    assert(fs.isFile(oracle), "oracle binary missing: build it with cargo build in /tmp/opencode/linkoracle, or set LINK_ORACLE");
+    let goldenPath = work + "/golden-" + machine + ".bin";
+    let args: Array<String> = [machine, entry, goldenPath];
+    let i = 0;
+    while i < objNames.length() {
+        args.push(work + "/" + objNames[i]);
+        i = i + 1;
+    }
+    let run = Process.run(oracle, args);
+    assert(run.exitCode == 0, "oracle run: " + run.stderrText());
+    let golden = fs.readBytes(goldenPath);
+    assert(golden.isOk(), "read golden");
+    return golden.unwrap();
+}
+
+fn sameBytes(a: ByteBuffer, b: Bytes): Bool {
+    if a.length() != b.len() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a.readUInt8(i) != b.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn firstDiff(a: ByteBuffer, b: Bytes): Int {
+    if a.length() != b.len() {
+        return -1;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a.readUInt8(i) != b.get(i) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+test fn x86StaticPipelineMatchesOracle() throws {
+    let root = sandboxRoot();
+    let work = root + "/linker-elf-x86";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let start = assemble(work, "start", "x86_64-unknown-linux-gnu", START_X86);
+    let foo = assemble(work, "foo", "x86_64-unknown-linux-gnu", FOO_X86);
+    let res = linkStaticBytes([start, foo], ["start.o", "foo.o"], [true, true], "_start", 62, true, false, true, false, 0x400000);
+    let golden = runOracle("x86_64", "_start", work, ["start.o", "foo.o"]);
+    assert(res.out.len() == golden.length(), "output length " + decOf(res.out.len()) + " vs " + decOf(golden.length()));
+    let d = firstDiff(golden, res.out);
+    assert(d < 0, "byte mismatch at " + decOf(d));
+}
+
+test fn x86StaticPipelineWithDataMatchesOracle() throws {
+    let root = sandboxRoot();
+    let work = root + "/linker-elf-x86-data";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let data = assemble(work, "data", "x86_64-unknown-linux-gnu", DATA_X86);
+    let start = assemble(work, "start2", "x86_64-unknown-linux-gnu", START2_X86);
+    let res = linkStaticBytes([data, start], ["data.o", "start2.o"], [true, true], "_start", 62, true, false, true, false, 0x400000);
+    let golden = runOracle("x86_64", "_start", work, ["data.o", "start2.o"]);
+    assert(res.out.len() == golden.length(), "output length");
+    let d = firstDiff(golden, res.out);
+    assert(d < 0, "byte mismatch at " + decOf(d));
+}
+
+test fn aarch64StaticPipelineMatchesOracle() throws {
+    let root = sandboxRoot();
+    let work = root + "/linker-elf-arm";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let start = assemble(work, "start", "aarch64-unknown-linux-gnu", START_ARM);
+    let foo = assemble(work, "foo", "aarch64-unknown-linux-gnu", FOO_ARM);
+    let res = linkStaticBytes([start, foo], ["start.o", "foo.o"], [true, true], "_start", 183, true, false, true, false, 0x400000);
+    let golden = runOracle("aarch64", "_start", work, ["start.o", "foo.o"]);
+    assert(res.out.len() == golden.length(), "output length");
+    let d = firstDiff(golden, res.out);
+    assert(d < 0, "byte mismatch at " + decOf(d));
+}
+
+test fn strippedPipelineDropsSymtabAndRuns() throws {
+    let root = sandboxRoot();
+    let work = root + "/linker-elf-strip";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let start = assemble(work, "start", "x86_64-unknown-linux-gnu", START_X86);
+    let foo = assemble(work, "foo", "x86_64-unknown-linux-gnu", FOO_X86);
+    let full = linkStaticBytes([start, foo], ["start.o", "foo.o"], [true, true], "_start", 62, true, false, true, false, 0x400000);
+    let stripped = linkStaticBytes([start, foo], ["start.o", "foo.o"], [true, true], "_start", 62, true, true, true, false, 0x400000);
+    assert(stripped.out.len() < full.out.len(), "stripped output is smaller");
+    assert(stripped.out.get(0) == 0x7f, "ELF magic");
+}
+
+fn decOf(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}

@@ -1,0 +1,1387 @@
+//! Native ELF backend pipeline, ported from the byte-level core of
+//! `compiler/linker/src/native.rs` plus the archive bundling helpers in
+//! `lib.rs`. The sysroot, CRT, pack, plan-cache, and cc-driver layers of
+//! `static_link_inner` and `native_link_dynamic` are deferred; this module
+//! carries the pipeline that turns parsed object bytes into a linked image.
+import { ByteBuffer } from "@std/bytes";
+import {
+    Map,
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+import fs, {
+    WriteMode
+} from "@std/fs";
+import {
+    objParse,
+    Object
+} from "./obj";
+import {
+    SymDb,
+    SymEntry,
+    Def
+} from "./symdb";
+import {
+    Target,
+    SymClass,
+    Plan
+} from "./target";
+import {
+    Graph,
+    SecClass,
+    ObjData,
+    TargetSym,
+    GotKey,
+    GotSlot,
+    DynSym,
+    EhSecPlan,
+    BuildResult,
+    buildObject,
+    mark,
+    icfFold,
+    collectTls,
+    collectCommons,
+    computeEhPlan,
+    planSlots,
+    symClass
+} from "./graph";
+import {
+    Layout,
+    SynthSec,
+    SegClass,
+    OutSec,
+    SynthItem,
+    MergedGroup,
+    layout,
+    isMerged,
+    mergedSynthOfClass,
+    synthBase,
+    BASE_ADDR
+} from "./layout";
+import {
+    DynInfo,
+    dynInfoEmpty,
+    writeOutput,
+    buildSymtab,
+    tableLayout,
+    targetAddress,
+    gotSlotValue,
+    orderRelaDyn,
+    isDebugSec,
+    sha1,
+    dynamicCount
+} from "./writer";
+import {
+    Bytes,
+    pairKey,
+    cmpString,
+    cmpU64,
+    decString,
+    hexU
+} from "./bytesx";
+import {
+    Archive,
+    archiveParse
+} from "./archive";
+
+const USIZE_MAX: Int = -1;
+const U32_MAX: Int = 4294967295;
+const STB_GLOBAL: Int = 1;
+const STB_WEAK: Int = 2;
+const STT_FILE: Int = 4;
+const SHN_UNDEF: Int = 0;
+const SHN_COMMON: Int = 0xfff2;
+
+fn seedSynthetics(db: SymDb) throws {
+    let weak: Array<String> = [
+        "_GLOBAL_OFFSET_TABLE_",
+        "__ehdr_start",
+        "__preinit_array_start",
+        "__preinit_array_end",
+        "__init_array_start",
+        "__init_array_end",
+        "__fini_array_start",
+        "__fini_array_end",
+        "__rela_iplt_start",
+        "__rela_iplt_end",
+        "_DYNAMIC",
+        "_end",
+        "__end",
+        "end",
+        "__bss_start",
+        "etext",
+        "__etext",
+        "edata",
+        "__edata"];
+        let i = 0;
+        while i < weak.length() {
+            db.define(
+                weak[i],
+                new Def(USIZE_MAX, U32_MAX, 0, 0, STB_WEAK, 0, 2, false, false, false),
+                "linker",
+                USIZE_MAX,
+                "linker");
+                i = i + 1;
+        }
+}
+
+export class SynthFill {
+    let dynamic: Bool;
+    let hasIplt: Bool;
+    let ipltStart: Int;
+    let ipltEnd: Int;
+
+    init(dynamic: Bool, hasIplt: Bool, ipltStart: Int, ipltEnd: Int) {
+        this.dynamic = dynamic;
+        this.hasIplt = hasIplt;
+        this.ipltStart = ipltStart;
+        this.ipltEnd = ipltEnd;
+    }
+}
+
+fn findSynthPair(layout: Layout, synth: SynthSec): Array<Int>? {
+    let i = 0;
+    while i < layout.order.length() {
+        if layout.order[i].synth == synth {
+            return[layout.order[i].addr, layout.order[i].size];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn referenced(db: SymDb, name: String): Bool {
+    let e = db.get(name);
+    if e == null {
+        return false;
+    }
+    return (e as SymEntry).refs.length() > 0;
+}
+
+fn fillSynthetics(layout: Layout, db: SymDb, extra: SynthFill?) {
+    if referenced(db, "_GLOBAL_OFFSET_TABLE_") && layout.gotAddr != 0 {
+        let v = layout.gotPltAddr != 0? layout.gotPltAddr: layout.gotAddr;
+        layout.synthAddr.set("_GLOBAL_OFFSET_TABLE_", v);
+    }
+    layout.synthAddr.set("__ehdr_start", layout.base);
+    let initPair = findSynthPair(layout, SynthSec.MergedInitArray);
+    if initPair != null {
+        let addr = initPair[0];
+        if referenced(db, "__init_array_start") {
+            layout.synthAddr.set("__init_array_start", addr);
+        }
+        if referenced(db, "__init_array_end") {
+            layout.synthAddr.set("__init_array_end", addr + initPair[1]);
+        }
+    } else {
+        if referenced(db, "__init_array_start") {
+            layout.synthAddr.set("__init_array_start", 0);
+        }
+        if referenced(db, "__init_array_end") {
+            layout.synthAddr.set("__init_array_end", 0);
+        }
+    }
+    let finiPair = findSynthPair(layout, SynthSec.MergedFiniArray);
+    if finiPair != null {
+        let addr = finiPair[0];
+        if referenced(db, "__fini_array_start") {
+            layout.synthAddr.set("__fini_array_start", addr);
+        }
+        if referenced(db, "__fini_array_end") {
+            layout.synthAddr.set("__fini_array_end", addr + finiPair[1]);
+        }
+    }
+    if referenced(db, "__preinit_array_start") {
+        layout.synthAddr.set("__preinit_array_start", layout.base);
+    }
+    if referenced(db, "__preinit_array_end") {
+        layout.synthAddr.set("__preinit_array_end", layout.base);
+    }
+    let relaPair = findSynthPair(layout, SynthSec.RelaDyn);
+    if relaPair != null && relaPair[1] > 0 {
+        let start = relaPair[0];
+        let end = relaPair[0] + relaPair[1];
+        if extra != null && (extra as SynthFill).hasIplt {
+            let e = extra as SynthFill;
+            start = e.ipltStart;
+            end = e.ipltEnd;
+        }
+        if referenced(db, "__rela_iplt_start") {
+            layout.synthAddr.set("__rela_iplt_start", start);
+        }
+        if referenced(db, "__rela_iplt_end") {
+            layout.synthAddr.set("__rela_iplt_end", end);
+        }
+    }
+    let textEnd = 0;
+    let dataEnd = 0;
+    let haveText = false;
+    let haveData = false;
+    let i = 0;
+    while i < layout.order.length() {
+        let o = layout.order[i];
+        if o.seg == SegClass.RX {
+            let v = o.addr + o.size;
+            if !haveText || v > textEnd {
+                textEnd = v;
+                haveText = true;
+            }
+        }
+        if o.seg == SegClass.RW {
+            let v = o.addr + o.size;
+            if !haveData || v > dataEnd {
+                dataEnd = v;
+                haveData = true;
+            }
+        }
+        i = i + 1;
+    }
+    if !haveText {
+        textEnd = 0;
+    }
+    if !haveData {
+        dataEnd = 0;
+    }
+    let bssStart = dataEnd;
+    let foundBss = false;
+    i = 0;
+    while i < layout.order.length() {
+        let o = layout.order[i];
+        if o.seg == SegClass.RW && (o.outName == ".bss" || o.synth == SynthSec.MergedTbss) {
+            if !foundBss || o.addr < bssStart {
+                bssStart = o.addr;
+                foundBss = true;
+            }
+        }
+        i = i + 1;
+    }
+    let bssEnd = dataEnd;
+    let foundSeg = false;
+    i = 0;
+    while i < layout.segments.length() {
+        let s = layout.segments[i];
+        if s.seg == SegClass.RW {
+            let v = s.vaddr + s.memsz;
+            if !foundSeg || v > bssEnd {
+                bssEnd = v;
+                foundSeg = true;
+            }
+        }
+        i = i + 1;
+    }
+    let names: Array<String> = ["_end", "__end", "end", "__bss_start", "etext", "__etext", "edata", "__edata"];
+    let vals: Array<Int> = [bssEnd, bssEnd, bssEnd, bssStart, textEnd, textEnd, dataEnd, dataEnd];
+    let ni = 0;
+    while ni < names.length() {
+        if referenced(db, names[ni]) {
+            layout.synthAddr.set(names[ni], vals[ni]);
+        }
+        ni = ni + 1;
+    }
+    if extra != null && (extra as SynthFill).dynamic {
+        let dynPair = findSynthPair(layout, SynthSec.Dynamic);
+        if dynPair != null {
+            if referenced(db, "_DYNAMIC") {
+                layout.synthAddr.set("_DYNAMIC", dynPair[0]);
+            }
+        }
+    }
+}
+
+fn synthList(g: Graph, dynInfo: DynInfo, target: Target, pieRels: Int, strip: Bool): Array<SynthItem> {
+    let out: Array<SynthItem> = [];
+    if strip {
+        out.push(new SynthItem(SynthSec.BuildId, ".note.gnu.build-id", 36, 4, SegClass.R));
+    }
+    let plainPlt = 0;
+    let ifuncPlt = 0;
+    let pi = 0;
+    while pi < g.plt.length() {
+        if g.plt[pi].ifunc {
+            ifuncPlt = ifuncPlt + 1;
+        } else {
+            plainPlt = plainPlt + 1;
+        }
+        pi = pi + 1;
+    }
+    let gotPltCount = 0;
+    if dynInfo.hasInterp {
+        gotPltCount = 3 + plainPlt;
+    }
+    let relaDynCount = 0;
+    let gi = 0;
+    while gi < g.got.length() {
+        if g.got[gi].ifunc || g.got[gi].dynamic {
+            relaDynCount = relaDynCount + 1;
+        }
+        gi = gi + 1;
+    }
+    relaDynCount = relaDynCount + g.dynAbs.length() + pieRels;
+    let relaPltCount = 0;
+    if dynInfo.hasInterp {
+        relaPltCount = g.plt.length();
+    }
+    let dynamicSection = dynInfo.hasInterp || dynInfo.forceDynamic;
+    if dynInfo.hasInterp {
+        out.push(new SynthItem(SynthSec.Interp, ".interp", 32, 1, SegClass.R));
+    }
+    if relaDynCount > 0 {
+        out.push(new SynthItem(SynthSec.RelaDyn, ".rela.dyn", relaDynCount * 24, 8, SegClass.R));
+    }
+    if relaPltCount > 0 {
+        out.push(new SynthItem(SynthSec.RelaPlt, ".rela.plt", relaPltCount * 24, 8, SegClass.R));
+    }
+    if dynInfo.dynsymNames.length() > 0 {
+        out.push(new SynthItem(SynthSec.DynSym, ".dynsym", dynInfo.dynsymNames.length() * 24, 8, SegClass.R));
+        out.push(new SynthItem(SynthSec.DynStr, ".dynstr", dynInfo.dynstrBytes.length(), 1, SegClass.R));
+        out.push(new SynthItem(SynthSec.Hash, ".hash", dynInfo.hashBytes.length(), 8, SegClass.R));
+        if dynInfo.versym.length() > 0 {
+            out.push(new SynthItem(SynthSec.GnuVersion, ".gnu.version", dynInfo.versym.length() * 2, 2, SegClass.R));
+            out.push(new SynthItem(SynthSec.GnuVersionR, ".gnu.version_r", dynInfo.verneed.length(), 4, SegClass.R));
+        }
+    }
+    if plainPlt > 0 {
+        out.push(new SynthItem(SynthSec.Plt, ".plt", 16 + plainPlt * 16, 16, SegClass.RX));
+    }
+    if ifuncPlt > 0 {
+        out.push(new SynthItem(SynthSec.IPlt, ".iplt", ifuncPlt * 16, 16, SegClass.RX));
+    }
+    if g.got.length() > 0 {
+        out.push(new SynthItem(SynthSec.Got, ".got", g.got.length() * 8, 8, SegClass.Relro));
+    }
+    if dynamicSection {
+        let hasInit = false;
+        let hasFini = false;
+        let oi = 0;
+        while oi < g.objs.length() && (!hasInit || !hasFini) {
+            let si = 0;
+            while si < g.objs[oi].classes.length() {
+                if g.kept[oi][si] {
+                    if g.objs[oi].classes[si] == SecClass.InitArray {
+                        hasInit = true;
+                    }
+                    if g.objs[oi].classes[si] == SecClass.FiniArray {
+                        hasFini = true;
+                    }
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        let sized = dynInfoEmpty();
+        sized.needed = dynInfo.needed;
+        if relaPltCount > 0 {
+            sized.pltRel.push([0, 0, 0, 0]);
+        }
+        if relaDynCount > 0 {
+            sized.dynRel.push([0, 0, 0, 0]);
+        }
+        if relaDynCount > 0 && pieRels > 0 {
+            sized.relacount = 1;
+        }
+        if dynInfo.versym.length() > 0 {
+            sized.versym.push(0);
+        }
+        if dynInfo.initAddr != 0 {
+            sized.initAddr = 1;
+        }
+        if dynInfo.finiAddr != 0 {
+            sized.finiAddr = 1;
+        }
+        if dynInfo.hasRunpath {
+            sized.hasRunpath = true;
+            sized.runpath = "";
+        }
+        sized.bindNow = dynInfo.bindNow;
+        let count = dynamicCount(sized, hasInit, hasFini);
+        out.push(new SynthItem(SynthSec.Dynamic, ".dynamic", count * 16, 8, SegClass.Relro));
+    }
+    if gotPltCount > 0 {
+        out.push(new SynthItem(SynthSec.GotPlt, ".got.plt", gotPltCount * 8, 8, SegClass.RW));
+    }
+    return out;
+}
+
+export class PieTarget {
+    let kind: Int;
+    let oi: Int;
+    let si: Int;
+    let ri: Int;
+    let ci: Int;
+    let fde: Int;
+    let keyOi: Int;
+    let keySi: Int;
+    let idx: Int;
+
+    init(kind: Int, oi: Int, si: Int, ri: Int, ci: Int, fde: Int, keyOi: Int, keySi: Int, idx: Int) {
+        this.kind = kind;
+        this.oi = oi;
+        this.si = si;
+        this.ri = ri;
+        this.ci = ci;
+        this.fde = fde;
+        this.keyOi = keyOi;
+        this.keySi = keySi;
+        this.idx = idx;
+    }
+}
+
+fn pieWants(kind: Int, plan: Plan, t: TargetSym, target: Target): Bool {
+    if plan != Plan.Direct {
+        return false;
+    }
+    if target.absWidth(kind) == 0 {
+        return false;
+    }
+    if t.weakZero || t.dynamic || t.tls {
+        return false;
+    }
+    return t.common || (t.obj != USIZE_MAX && t.sec != U32_MAX);
+}
+
+fn pieCheck(parsed: Array<Object>, g: Graph, target: Target, oi: Int, ri: Int): TargetSym? throws {
+    let obj = parsed[oi];
+    let r = obj.relas[ri];
+    if target.absWidth(r.kind) == 0 {
+        return null;
+    }
+    if r.sym < 0 || r.sym >= g.resolved[oi].length() {
+        throw "unresolved relocation";
+    }
+    let t = g.resolved[oi][r.sym];
+    if t == null {
+        throw "unresolved relocation";
+    }
+    let ts = t as TargetSym;
+    let plan = Plan.Skip;
+    try {
+        plan = target.plan(r.kind, symClass(ts));
+    } catch (err) {
+        throw g.objs[oi].label + ": " + (err as String);
+    }
+    if pieWants(r.kind, plan, ts, target) {
+        return ts;
+    }
+    return null;
+}
+
+fn pieTargets(parsed: Array<Object>, g: Graph, db: SymDb, target: Target): Array < PieTarget > throws {
+    let out: Array<PieTarget> = [];
+    let oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if !g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            let cls = g.objs[oi].classes[si];
+            if cls == SecClass.Skip || cls == SecClass.GnuStack || cls == SecClass.NoteProperty || cls == SecClass.EhFrame || cls == SecClass.Debug {
+                si = si + 1;
+                continue;
+            }
+            if isMerged(cls) && cls != SecClass.InitArray && cls != SecClass.FiniArray && cls != SecClass.Init && cls != SecClass.Fini && cls != SecClass.Tdata {
+                si = si + 1;
+                continue;
+            }
+            let list = g.relaIdx[oi][si];
+            let li = 0;
+            while li < list.length() {
+                let ri = list[li];
+                let r = parsed[oi].relas[ri];
+                if !g.consumedCall.has(tripleOf(oi, si, r.offset)) {
+                    let t = pieCheck(parsed, g, target, oi, ri);
+                    if t != null {
+                        out.push(new PieTarget(0, oi, si, ri, 0, 0, 0, 0, 0));
+                    }
+                }
+                li = li + 1;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let ci = 0;
+    while ci < g.eh.cies.length() {
+        let cie = g.eh.cies[ci];
+        if cie.live {
+            let foi = cie.firstOi;
+            let fsi = cie.firstSi;
+            let fstart = cie.firstStart;
+            let fobj = parsed[foi];
+            let fend = fstart + cie.body.length();
+            let relas = g.relaIdx[foi][fsi];
+            let lo = 0;
+            while lo < relas.length() {
+                if fobj.relas[relas[lo]].offset < fstart {
+                    lo = lo + 1;
+                } else {
+                    break;
+                }
+            }
+            let hi = 0;
+            while hi < relas.length() {
+                if fobj.relas[relas[hi]].offset < fend {
+                    hi = hi + 1;
+                } else {
+                    break;
+                }
+            }
+            let li = lo;
+            while li < hi {
+                let ri = relas[li];
+                let r = fobj.relas[ri];
+                if !g.eh.deadRel.has(tripleOf(foi, fsi, r.offset)) {
+                    let t = pieCheck(parsed, g, target, foi, ri);
+                    if t != null {
+                        out.push(new PieTarget(1, 0, 0, ri, ci, 0, 0, 0, 0));
+                    }
+                }
+                li = li + 1;
+            }
+        }
+        ci = ci + 1;
+    }
+    let secIds: Array<Array<Int>> = [];
+    for k in g.eh.sections.sortedKeys() {
+        secIds.push(pairOfKey(k));
+    }
+    sortInPlaceBy(secIds, (a: Array<Int>, b: Array<Int>) => {
+        let c = cmpU64(a[0], b[0]);
+        if c != 0 {
+            return c;
+        }
+        return cmpU64(a[1], b[1]);
+    });
+    let sIdx = 0;
+    while sIdx < secIds.length() {
+        let id = secIds[sIdx];
+        let oi2 = id[0];
+        let si = id[1];
+        let obj = parsed[oi2];
+        let secBox = g.eh.sections.get(pairKey(oi2, si));
+        if secBox == null {
+            sIdx = sIdx + 1;
+            continue;
+        }
+        let sec = secBox as EhSecPlan;
+        let relas = g.relaIdx[oi2][si];
+        let fi = 0;
+        while fi < sec.fdes.length() {
+            let f = sec.fdes[fi];
+            let lo = 0;
+            while lo < relas.length() {
+                if obj.relas[relas[lo]].offset < f.start {
+                    lo = lo + 1;
+                } else {
+                    break;
+                }
+            }
+            let hi = 0;
+            while hi < relas.length() {
+                if obj.relas[relas[hi]].offset < f.end {
+                    hi = hi + 1;
+                } else {
+                    break;
+                }
+            }
+            let li = lo;
+            while li < hi {
+                let ri = relas[li];
+                let r = obj.relas[ri];
+                if !g.eh.deadRel.has(tripleOf(oi2, si, r.offset)) {
+                    let t = pieCheck(parsed, g, target, oi2, ri);
+                    if t != null {
+                        out.push(new PieTarget(2, oi2, si, ri, 0, fi, oi2, si, 0));
+                    }
+                }
+                li = li + 1;
+            }
+            fi = fi + 1;
+        }
+        sIdx = sIdx + 1;
+    }
+    let gIdx = 0;
+    while gIdx < g.got.length() {
+        let slot = g.got[gIdx];
+        if !slot.dynamic && !slot.ifunc && !slot.tlsIe {
+            let skip = false;
+            let keyText = gotSlotName(slot);
+            if keyText.length() > 0 {
+                let e = db.get(keyText);
+                if e != null {
+                    let entry = e as SymEntry;
+                    if entry.def == null && entry.commonSize == 0 {
+                        skip = true;
+                    }
+                }
+            }
+            if !skip {
+                out.push(new PieTarget(3, 0, 0, 0, 0, 0, 0, 0, gIdx));
+            }
+        }
+        gIdx = gIdx + 1;
+    }
+    return out;
+}
+
+fn gotSlotName(slot: GotSlot): String {
+    switch slot.key {
+        case.Named(name):
+        return name;
+        case.Local(a, b, c):
+        return "";
+    }
+}
+
+fn pieBaked(kind: Int, symAddr: Int, addend: Int, target: Target): Int throws {
+    let v = symAddr + addend;
+    let w = target.absWidth(kind);
+    if w == 4 {
+        let uv: UInt = v as UInt;
+        if uv > 4294967295 {
+            throw "relocation overflow: value " + hexU(v) + " exceeds 32 bits";
+        }
+        return v;
+    }
+    if w == 2 {
+        let uv: UInt = v as UInt;
+        if uv > 65535 {
+            throw "relocation overflow: value " + hexU(v) + " exceeds 16 bits";
+        }
+        return v;
+    }
+    return v;
+}
+
+fn pieEntries(targets: Array<PieTarget>, parsed: Array<Object>, g: Graph, layout: Layout, db: SymDb, target: Target): Array < Array < Int >> throws {
+    let rel = target.relRelative();
+    let out: Array<Array<Int>> = [];
+    let ti = 0;
+    while ti < targets.length() {
+        let t = targets[ti];
+        if t.kind == 0 {
+            let obj = parsed[t.oi];
+            let r = obj.relas[t.ri];
+            if r.sym < 0 || r.sym >= g.resolved[t.oi].length() {
+                throw "unresolved relocation";
+            }
+            let symBox = g.resolved[t.oi][r.sym];
+            if symBox == null {
+                throw "unresolved relocation";
+            }
+            let sym = symBox as TargetSym;
+            let addr = targetAddress(g, layout, sym, isDebugSec(g, t.oi, t.si));
+            let cls = g.objs[t.oi].classes[t.si];
+            let place = 0;
+            if isMerged(cls) {
+                let synth = mergedSynthOfClass(cls);
+                let mo = g.mergedOff.get(pairKey(t.oi, t.si));
+                place = synthBase(layout, synth) + (mo == null? 0: mo as Int) + r.offset;
+            } else {
+                let a = layout.secAddr.get(pairKey(t.oi, t.si));
+                place = (a == null? 0: a as Int) + r.offset;
+            }
+            out.push([place, rel, 0, pieBaked(r.kind, addr, r.addend, target)]);
+        } else if t.kind == 1 {
+            let cie = g.eh.cies[t.ci];
+            let foi = cie.firstOi;
+            let fstart = cie.firstStart;
+            let fobj = parsed[foi];
+            let r = fobj.relas[t.ri];
+            if r.sym < 0 || r.sym >= g.resolved[foi].length() {
+                throw "unresolved relocation";
+            }
+            let symBox = g.resolved[foi][r.sym];
+            if symBox == null {
+                throw "unresolved relocation";
+            }
+            let sym = symBox as TargetSym;
+            let addr = targetAddress(g, layout, sym, false);
+            let place = synthBase(layout, SynthSec.MergedEh) + g.ehCieOff[t.ci] + (r.offset - fstart);
+            out.push([place, rel, 0, pieBaked(r.kind, addr, r.addend, target)]);
+        } else if t.kind == 2 {
+            let oi2 = t.keyOi;
+            let obj = parsed[oi2];
+            let r = obj.relas[t.ri];
+            if r.sym < 0 || r.sym >= g.resolved[oi2].length() {
+                throw "unresolved relocation";
+            }
+            let symBox = g.resolved[oi2][r.sym];
+            if symBox == null {
+                throw "unresolved relocation";
+            }
+            let sym = symBox as TargetSym;
+            let addr = targetAddress(g, layout, sym, false);
+            let secBox = g.eh.sections.get(pairKey(oi2, t.keySi));
+            if secBox == null {
+                throw "fde lost";
+            }
+            let sec = secBox as EhSecPlan;
+            let f = sec.fdes[t.fde];
+            let mo = g.mergedOff.get(pairKey(oi2, t.keySi));
+            let place = synthBase(layout, SynthSec.MergedEh) + (mo == null? 0: mo as Int) + f.outOff + (r.offset - f.start);
+            out.push([place, rel, 0, pieBaked(r.kind, addr, r.addend, target)]);
+        } else {
+            let slot = g.got[t.idx];
+            let value = gotSlotValue(g, layout, db, slot, target);
+            out.push([layout.gotAddr + t.idx * 8, rel, 0, value]);
+        }
+        ti = ti + 1;
+    }
+    return out;
+}
+
+fn initValue(g: Graph, layout: Layout, d: Def): Int {
+    let idOi = d.obj;
+    let idSec = d.sec;
+    let hops = 0;
+    while hops < 1000000 {
+        let w = g.icfRedirect.get(pairKey(idOi, idSec));
+        if w == null {
+            break;
+        }
+        let p = pairOfKey(w as String);
+        idOi = p[0];
+        idSec = p[1];
+        hops = hops + 1;
+    }
+    let a = layout.secAddr.get(pairKey(idOi, idSec));
+    return (a == null? 0: a as Int) + d.value;
+}
+
+fn pairOfKey(key: String): Array<Int> {
+    let cut = key.indexOf(":");
+    let a = decFromPadded(key.slice(0, cut));
+    let rest = key.slice(cut + 1, key.length());
+    let cut2 = rest.indexOf(":");
+    let b = decFromPadded(rest.slice(0, cut2));
+    return[a, b];
+}
+
+fn decFromPadded(text: String): Int {
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        u = u * 10 + UInt(text.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn tripleOf(oi: Int, si: Int, offset: Int): String {
+    return pairKey(oi, si) + ":" + decString(offset);
+}
+
+fn mergedBaseAddr(g: Graph, layout: Layout, oi: Int, si: Int): Int {
+    let synth = mergedSynthOfClass(g.objs[oi].classes[si]);
+    let i = 0;
+    while i < layout.order.length() {
+        if layout.order[i].synth == synth {
+            return layout.order[i].addr;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn patchBuildId(out: Bytes, layout: Layout) throws {
+    let at = -1;
+    let i = 0;
+    while i < layout.order.length() {
+        if layout.order[i].synth == SynthSec.BuildId {
+            at = layout.order[i].offset;
+        }
+        i = i + 1;
+    }
+    if at < 0 {
+        throw "stripped output has no .note.gnu.build-id";
+    }
+    if at + 36 > out.len() {
+        throw "build-id note out of range";
+    }
+    out.fill(at + 16, at + 36, 0);
+    let id = sha1(out.asArray());
+    let j = 0;
+    while j < 20 {
+        out.set(at + 16 + j, id[j]);
+        j = j + 1;
+    }
+}
+
+fn memberSymbols(bytes: ByteBuffer, label: String): Array < String > throws {
+    let obj = objParse(bytes, label);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < obj.symbols.length() {
+        let sym = obj.symbols[i];
+        if sym.bind != STB_GLOBAL && sym.bind != STB_WEAK {
+            i = i + 1;
+            continue;
+        }
+        if sym.kind == STT_FILE {
+            i = i + 1;
+            continue;
+        }
+        if sym.shndx == SHN_UNDEF || sym.shndx == SHN_COMMON {
+            i = i + 1;
+            continue;
+        }
+        out.push(obj.symbolName(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+export class ObjectSymbolSets {
+    let provides: Array<String>;
+    let defined: Array<String>;
+    let undefinedStrong: Array<String>;
+
+    init(provides: Array<String>, defined: Array<String>, undefinedStrong: Array<String>) {
+        this.provides = provides;
+        this.defined = defined;
+        this.undefinedStrong = undefinedStrong;
+    }
+}
+
+fn objectSymbolSets(bytes: ByteBuffer, label: String): ObjectSymbolSets throws {
+    let obj = objParse(bytes, label);
+    let provides: Array<String> = [];
+    let defined: Array<String> = [];
+    let undefinedStrong: Array<String> = [];
+    let i = 0;
+    while i < obj.symbols.length() {
+        let sym = obj.symbols[i];
+        if sym.bind != STB_GLOBAL && sym.bind != STB_WEAK {
+            i = i + 1;
+            continue;
+        }
+        if sym.kind == STT_FILE {
+            i = i + 1;
+            continue;
+        }
+        let name = obj.symbolName(i);
+        if name.length() > 0 {
+            if sym.shndx == SHN_UNDEF {
+                if sym.bind == STB_GLOBAL {
+                    undefinedStrong.push(name);
+                }
+            } else if sym.shndx == SHN_COMMON {
+                if sym.bind == STB_GLOBAL {
+                    defined.push(name);
+                }
+            } else {
+                provides.push(name);
+                defined.push(name);
+            }
+        }
+        i = i + 1;
+    }
+    return new ObjectSymbolSets(provides, defined, undefinedStrong);
+}
+
+fn selectRuntimeMembers(userDefined: Set<String>, userUndefinedStrong: Array<String>, seeds: Array<String>, members: Array<ObjectSymbolSets>): Set<Int> {
+    let providers = new Map<String, Array<Int>>();
+    let pos = 0;
+    while pos < members.length() {
+        let member = members[pos];
+        let ni = 0;
+        while ni < member.provides.length() {
+            let entry = providers.get(member.provides[ni]);
+            if entry == null {
+                let fresh: Array<Int> = [];
+                providers.set(member.provides[ni], fresh);
+                fresh.push(pos);
+            } else {
+                (entry as Array<Int>).push(pos);
+            }
+            ni = ni + 1;
+        }
+        pos = pos + 1;
+    }
+    let defined = new Set<String>();
+    for name in userDefined.sortedValues() {
+        defined.add(name);
+    }
+    let pending = new Set<String>();
+    let si = 0;
+    while si < seeds.length() {
+        if !defined.has(seeds[si]) {
+            pending.add(seeds[si]);
+        }
+        si = si + 1;
+    }
+    si = 0;
+    while si < userUndefinedStrong.length() {
+        if !defined.has(userUndefinedStrong[si]) {
+            pending.add(userUndefinedStrong[si]);
+        }
+        si = si + 1;
+    }
+    let pulled = new Set<Int>();
+    while true {
+        let name = minPending(pending);
+        if name == null {
+            break;
+        }
+        pending.delete(name as String);
+        if defined.has(name as String) {
+            continue;
+        }
+        let provider = -1;
+        let cands = providers.get(name as String);
+        if cands != null {
+            let list = cands as Array<Int>;
+            let ci = 0;
+            while ci < list.length() {
+                if !pulled.has(list[ci]) {
+                    provider = list[ci];
+                    break;
+                }
+                ci = ci + 1;
+            }
+        }
+        if provider < 0 {
+            continue;
+        }
+        pulled.add(provider);
+        let member = members[provider];
+        let di = 0;
+        while di < member.defined.length() {
+            defined.add(member.defined[di]);
+            pending.delete(member.defined[di]);
+            di = di + 1;
+        }
+        let ui = 0;
+        while ui < member.undefinedStrong.length() {
+            if !defined.has(member.undefinedStrong[ui]) {
+                pending.add(member.undefinedStrong[ui]);
+            }
+            ui = ui + 1;
+        }
+    }
+    return pulled;
+}
+
+fn minPending(pending: Set<String>): String? {
+    let best: String? = null;
+    for name in pending.values() {
+        if best == null || cmpString(name, best as String) < 0 {
+            best = name;
+        }
+    }
+    return best;
+}
+
+fn archiveHeader(out: Bytes, at: Int, nameField: String, size: Int) {
+    let cursor = at;
+    cursor = writeField(out, cursor, nameField, 16);
+    cursor = writeField(out, cursor, "0", 12);
+    cursor = writeField(out, cursor, "0", 6);
+    cursor = writeField(out, cursor, "0", 6);
+    cursor = writeField(out, cursor, "100644", 8);
+    cursor = writeField(out, cursor, decString(size), 10);
+    out.set(cursor, 0x60);
+    out.set(cursor + 1, 0x0a);
+}
+
+fn writeField(out: Bytes, at: Int, text: String, width: Int): Int {
+    let i = 0;
+    while i < text.length() && i < width {
+        out.set(at + i, text.charCodeAt(i));
+        i = i + 1;
+    }
+    while i < width {
+        out.set(at + i, 32);
+        i = i + 1;
+    }
+    return at + width;
+}
+
+fn memberSize(size: Int): Int {
+    return 60 + size + (size & 1);
+}
+
+fn writeDeterministicArchive(names: Array<String>, bodies: Array<ByteBuffer>): Bytes throws {
+    let symbols: Array<Array<String>> = [];
+    let ei = 0;
+    while ei < names.length() {
+        symbols.push(memberSymbols(bodies[ei], names[ei]));
+        ei = ei + 1;
+    }
+    let strtab = new Bytes(0);
+    let nameFields: Array<String> = [];
+    ei = 0;
+    while ei < names.length() {
+        let name = names[ei];
+        if name.length() <= 15 && !name.contains(" ") {
+            nameFields.push(name + "/");
+        } else {
+            let offset = strtab.len();
+            let raw = ByteBuffer.fromString(name);
+            let ri = 0;
+            while ri < raw.length() {
+                strtab.push(raw.readUInt8(ri));
+                ri = ri + 1;
+            }
+            strtab.push(47);
+            strtab.push(10);
+            nameFields.push("/" + decString(offset));
+        }
+        ei = ei + 1;
+    }
+    let symNames: Array<String> = [];
+    let symIdx: Array<Int> = [];
+    ei = 0;
+    while ei < symbols.length() {
+        let si = 0;
+        while si < symbols[ei].length() {
+            symNames.push(symbols[ei][si]);
+            symIdx.push(ei);
+            si = si + 1;
+        }
+        ei = ei + 1;
+    }
+    let order: Array<Int> = [];
+    ei = 0;
+    while ei < symNames.length() {
+        order.push(ei);
+        ei = ei + 1;
+    }
+    sortInPlaceBy(order, (a: Int, b: Int) => {
+        let c = cmpString(symNames[a], symNames[b]);
+        if c != 0 {
+            return c;
+        }
+        return cmpU64(symIdx[a], symIdx[b]);
+    });
+    let indexSize = 4 + order.length() * 4;
+    ei = 0;
+    while ei < order.length() {
+        indexSize = indexSize + symNames[order[ei]].length() + 1;
+        ei = ei + 1;
+    }
+    let pos = 8 + memberSize(indexSize);
+    if strtab.len() > 0 {
+        pos = pos + memberSize(strtab.len());
+    }
+    let offsets: Array<Int> = [];
+    ei = 0;
+    while ei < bodies.length() {
+        offsets.push(pos);
+        pos = pos + memberSize(bodies[ei].length());
+        ei = ei + 1;
+    }
+    let out = new Bytes(pos);
+    let magic: Array<Int> = [0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a];
+    let mi = 0;
+    while mi < 8 {
+        out.set(mi, magic[mi]);
+        mi = mi + 1;
+    }
+    archiveHeader(out, 8, "/", indexSize);
+    let cursor = 68;
+    out.set(cursor, order.length() >>> 24);
+    out.set(cursor + 1, order.length() >>> 16);
+    out.set(cursor + 2, order.length() >>> 8);
+    out.set(cursor + 3, order.length());
+    cursor = cursor + 4;
+    ei = 0;
+    while ei < order.length() {
+        let off = offsets[symIdx[order[ei]]];
+        out.set(cursor, off >>> 24);
+        out.set(cursor + 1, off >>> 16);
+        out.set(cursor + 2, off >>> 8);
+        out.set(cursor + 3, off);
+        cursor = cursor + 4;
+        ei = ei + 1;
+    }
+    ei = 0;
+    while ei < order.length() {
+        let name = symNames[order[ei]];
+        let ni = 0;
+        while ni < name.length() {
+            out.set(cursor, name.charCodeAt(ni));
+            cursor = cursor + 1;
+            ni = ni + 1;
+        }
+        out.set(cursor, 0);
+        cursor = cursor + 1;
+        ei = ei + 1;
+    }
+    if (indexSize & 1) == 1 {
+        out.set(cursor, 10);
+        cursor = cursor + 1;
+    }
+    if strtab.len() > 0 {
+        archiveHeader(out, cursor, "//", strtab.len());
+        cursor = cursor + 60;
+        let si2 = 0;
+        while si2 < strtab.len() {
+            out.set(cursor, strtab.get(si2));
+            cursor = cursor + 1;
+            si2 = si2 + 1;
+        }
+        if (strtab.len() & 1) == 1 {
+            out.set(cursor, 10);
+            cursor = cursor + 1;
+        }
+    }
+    ei = 0;
+    while ei < bodies.length() {
+        archiveHeader(out, cursor, nameFields[ei], bodies[ei].length());
+        cursor = cursor + 60;
+        let body = bodies[ei];
+        let bi = 0;
+        while bi < body.length() {
+            out.set(cursor, body.readUInt8(bi));
+            cursor = cursor + 1;
+            bi = bi + 1;
+        }
+        if (bodies[ei].length() & 1) == 1 {
+            out.set(cursor, 10);
+            cursor = cursor + 1;
+        }
+        ei = ei + 1;
+    }
+    return out;
+}
+
+fn bundleStaticLibraryWithSeeds(userObject: ByteBuffer, runtimeArchive: ByteBuffer, outputPath: String, seeds: Array<String>) throws {
+    let archive = archiveParse(runtimeArchive, "runtime archive");
+    let order: Array<Int> = [];
+    let mi = 0;
+    while mi < archive.memberCount() {
+        order.push(mi);
+        mi = mi + 1;
+    }
+    sortInPlaceBy(order, (a: Int, b: Int) => {
+        let c = cmpString(archive.memberName(a), archive.memberName(b));
+        if c != 0 {
+            return c;
+        }
+        return cmpU64(a, b);
+    });
+    let user = objectSymbolSets(userObject, "user.o");
+    let members: Array<ObjectSymbolSets> = [];
+    let oi = 0;
+    while oi < order.length() {
+        members.push(objectSymbolSets(archive.memberBytes(order[oi]), archive.memberName(order[oi])));
+        oi = oi + 1;
+    }
+    let userDefined = new Set<String>();
+    let di = 0;
+    while di < user.defined.length() {
+        userDefined.add(user.defined[di]);
+        di = di + 1;
+    }
+    let pulled = selectRuntimeMembers(userDefined, user.undefinedStrong, seeds, members);
+    let names: Array<String> = ["user.o"];
+    let bodies: Array<ByteBuffer> = [userObject];
+    oi = 0;
+    while oi < order.length() {
+        if pulled.len() == 0 || pulled.has(oi) {
+            names.push(archive.memberName(order[oi]));
+            bodies.push(archive.memberBytes(order[oi]));
+        }
+        oi = oi + 1;
+    }
+    let bytes = writeDeterministicArchive(names, bodies);
+    let res = fs.writeBytes(outputPath, bytes.buffer(), WriteMode.Overwrite);
+    if res.isErr() {
+        throw "write failed: " + outputPath;
+    }
+}
+
+export class LinkResult {
+    let out: Bytes;
+    let total: Int;
+    let keptSections: Int;
+    let gotSlots: Int;
+    let pltEntries: Int;
+    let folded: Int;
+
+    init(out: Bytes, total: Int, keptSections: Int, gotSlots: Int, pltEntries: Int, folded: Int) {
+        this.out = out;
+        this.total = total;
+        this.keptSections = keptSections;
+        this.gotSlots = gotSlots;
+        this.pltEntries = pltEntries;
+        this.folded = folded;
+    }
+}
+
+fn countKept(g: Graph): Int {
+    let n = 0;
+    let oi = 0;
+    while oi < g.objs.length() {
+        let si = 0;
+        while si < g.kept[oi].length() {
+            if g.kept[oi][si] {
+                n = n + 1;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    return n;
+}
+
+fn linkStaticBytes(inputs: Array<ByteBuffer>, labels: Array<String>, commandLines: Array<Bool>, entry: String, machine: Int, staticLink: Bool, strip: Bool, icf: Bool, pie: Bool, base: Int): LinkResult throws {
+    let target = new Target(machine, staticLink);
+    let parsed: Array<Object> = [];
+    let oi = 0;
+    while oi < inputs.length() {
+        let obj = objParse(inputs[oi], labels[oi]);
+        if obj.machine != machine {
+            throw labels[oi] + ": unsupported machine type " + decString(obj.machine);
+        }
+        parsed.push(obj);
+        oi = oi + 1;
+    }
+    let keepDebug = false;
+    if !strip {
+        let i = 0;
+        while i < parsed.length() {
+            if commandLines[i] {
+                let si = 0;
+                while si < parsed[i].sections.length() {
+                    let nm = "";
+                    try {
+                        nm = parsed[i].sectionName(si);
+                    } catch (err) {
+                        nm = "";
+                    }
+                    if nm.startsWith(".debug") {
+                        keepDebug = true;
+                    }
+                    si = si + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let db = new SymDb();
+    seedSynthetics(db);
+    let winners = new Map<String, Int>();
+    let objData: Array<ObjData> = [];
+    oi = 0;
+    while oi < parsed.length() {
+        let br = buildObject(parsed[oi], oi, labels[oi], commandLines[oi], keepDebug, db, winners);
+        objData.push(br.data);
+        oi = oi + 1;
+    }
+    let dynSyms = new Map<String, DynSym>();
+    let g = mark(parsed, objData, db, dynSyms, entry, keepDebug);
+    let foldedBefore = countKept(g);
+    if icf {
+        icfFold(g, parsed);
+    }
+    collectTls(g, parsed);
+    collectCommons(g, db);
+    computeEhPlan(g, parsed);
+    planSlots(g, parsed, db, dynSyms, target, false);
+    let foldedAfter = countKept(g);
+    let dynInfo = dynInfoEmpty();
+    dynInfo.forceDynamic = false;
+    let pts: Array<PieTarget> = [];
+    if pie {
+        pts = pieTargets(parsed, g, db, target);
+    }
+    let synth = synthList(g, dynInfo, target, pts.length(), strip);
+    let useBase = base;
+    if pie {
+        useBase = 0;
+    }
+    let lay = layout(g, parsed, synth, useBase);
+    if !dynInfo.hasInterp {
+        let i = 0;
+        while i < g.got.length() {
+            let slot = g.got[i];
+            if !slot.ifunc {
+                i = i + 1;
+                continue;
+            }
+            let name = gotSlotName(slot);
+            if name.length() == 0 {
+                throw "anonymous ifunc got slot";
+            }
+            let e = db.get(name);
+            if e == null {
+                throw "ifunc `" + name + "` undefined";
+            }
+            let d = (e as SymEntry).def;
+            if d == null {
+                throw "ifunc `" + name + "` undefined";
+            }
+            let def = d as Def;
+            let idOi = def.obj;
+            let idSec = def.sec;
+            let hops = 0;
+            while hops < 1000000 {
+                let w = g.icfRedirect.get(pairKey(idOi, idSec));
+                if w == null {
+                    break;
+                }
+                let p = pairOfKey(w as String);
+                idOi = p[0];
+                idSec = p[1];
+                hops = hops + 1;
+            }
+            let resolver = 0;
+            if g.objs[idOi].classes[idSec] == SecClass.EhFrame {
+                resolver = 0;
+            } else if isMerged(g.objs[idOi].classes[idSec]) {
+                let mo = g.mergedOff.get(pairKey(idOi, idSec));
+                resolver = mergedBaseAddr(g, lay, idOi, idSec) + (mo == null? 0: mo as Int) + def.value;
+            } else {
+                let a = lay.secAddr.get(pairKey(idOi, idSec));
+                resolver = (a == null? 0: a as Int) + def.value;
+            }
+            dynInfo.dynRel.push([lay.gotAddr + i * 8, target.relIrelative(), 0, resolver]);
+            i = i + 1;
+        }
+    }
+    if pie {
+        let entries = pieEntries(pts, parsed, g, lay, db, target);
+        let ei = 0;
+        while ei < entries.length() {
+            dynInfo.dynRel.push(entries[ei]);
+            ei = ei + 1;
+        }
+        dynInfo.relacount = orderRelaDyn(dynInfo.dynRel, target.relRelative());
+    }
+    let dynamicSection = dynInfo.hasInterp || dynInfo.forceDynamic;
+    let extra: SynthFill? = null;
+    if dynamicSection {
+        extra = new SynthFill(true, false, 0, 0);
+    }
+    fillSynthetics(lay, db, extra);
+    let eInit = db.get("_init");
+    if eInit != null {
+        let d = (eInit as SymEntry).def;
+        if d != null && (d as Def).obj != USIZE_MAX {
+            dynInfo.initAddr = initValue(g, lay, d as Def);
+        }
+    }
+    let eFini = db.get("_fini");
+    if eFini != null {
+        let d = (eFini as SymEntry).def;
+        if d != null && (d as Def).obj != USIZE_MAX {
+            dynInfo.finiAddr = initValue(g, lay, d as Def);
+        }
+    }
+    let symdata = buildSymtab(parsed, g, db, lay, !dynInfo.hasInterp);
+    let tl = tableLayout(lay, symdata, strip);
+    let out = new Bytes(tl.total);
+    writeOutput(parsed, g, db, lay, target, dynInfo, !pie, symdata, strip, out);
+    if strip {
+        patchBuildId(out, lay);
+    }
+    let folded = foldedBefore - foldedAfter;
+    if folded < 0 {
+        folded = 0;
+    }
+    return new LinkResult(out, tl.total, foldedAfter, g.got.length(), g.plt.length(), folded);
+}

@@ -1,0 +1,977 @@
+//! Section layout arithmetic, ported from `compiler/linker/src/core/layout.rs`.
+//!
+//! `BTreeMap<SegClass, _>` becomes four parallel arrays indexed by the
+//! segment-class ordinal (R, RX, Relro, RW); `BTreeMap<MergeKey, MergedGroup>`
+//! becomes a lookup map plus an ordered key list, because `layout` iterates
+//! the merge groups in MergeKey order (name, kind, flags, align) and that
+//! order decides section addresses.
+import { Map } from "@std/collections";
+import { sortInPlaceBy } from "@std/collections";
+import {
+    Object,
+    Section
+} from "./obj";
+import {
+    Graph,
+    SecClass
+} from "./graph";
+import {
+    pairKey,
+    cmpU64,
+    cmpString,
+    decString,
+    alignUpU64
+} from "./bytesx";
+
+const BASE_ADDR: Int = 0x400000;
+const PAGE: Int = 0x1000;
+const SHT_NOBITS: Int = 8;
+const SHF_COMPRESSED: Int = 0x800;
+
+export enum SegClass {
+    R,
+    RX,
+    Relro,
+    RW
+}
+
+export enum SynthSec {
+    None,
+    Got,
+    GotPlt,
+    Plt,
+    IPlt,
+    RelaDyn,
+    RelaPlt,
+    DynSym,
+    DynStr,
+    Hash,
+    GnuVersion,
+    GnuVersionR,
+    Dynamic,
+    Interp,
+    BuildId,
+    MergedEh,
+    MergedInitArray,
+    MergedFiniArray,
+    MergedTdata,
+    MergedTbss,
+    MergedInit,
+    MergedFini
+}
+
+fn synthOrdinal(s: SynthSec): Int {
+    switch s {
+        case.None: return 0;
+        case.Got: return 1;
+        case.GotPlt: return 2;
+        case.Plt: return 3;
+        case.IPlt: return 4;
+        case.RelaDyn: return 5;
+        case.RelaPlt: return 6;
+        case.DynSym: return 7;
+        case.DynStr: return 8;
+        case.Hash: return 9;
+        case.GnuVersion: return 10;
+        case.GnuVersionR: return 11;
+        case.Dynamic: return 12;
+        case.Interp: return 13;
+        case.BuildId: return 14;
+        case.MergedEh: return 15;
+        case.MergedInitArray: return 16;
+        case.MergedFiniArray: return 17;
+        case.MergedTdata: return 18;
+        case.MergedTbss: return 19;
+        case.MergedInit: return 20;
+        case.MergedFini: return 21;
+    }
+}
+
+export class MergeKey {
+    let name: String;
+    let kind: Int;
+    let flags: Int;
+    let align: Int;
+
+    init(name: String, kind: Int, flags: Int, align: Int) {
+        this.name = name;
+        this.kind = kind;
+        this.flags = flags;
+        this.align = align;
+    }
+
+    fn text(): String {
+        return this.name + "|" + decString(this.kind) + "|" + decString(this.flags) + "|" + decString(this.align);
+    }
+}
+
+export class MergedGroup {
+    let cls: SecClass;
+    let members: Array<Array<Int>>;
+
+    init(cls: SecClass, members: Array<Array<Int>>) {
+        this.cls = cls;
+        this.members = members;
+    }
+}
+
+export class OutSec {
+    let obj: Int;
+    let sec: Int;
+    let synth: SynthSec;
+    let hasMerge: Bool;
+    let mergeName: String;
+    let mergeKind: Int;
+    let mergeFlags: Int;
+    let mergeAlign: Int;
+    let addr: Int;
+    let offset: Int;
+    let size: Int;
+    let align: Int;
+    let seg: SegClass;
+    let outName: String;
+
+    init(
+        obj: Int,
+        sec: Int,
+        synth: SynthSec,
+        hasMerge: Bool,
+        mergeName: String,
+        mergeKind: Int,
+        mergeFlags: Int,
+        mergeAlign: Int,
+        addr: Int,
+        offset: Int,
+        size: Int,
+        align: Int,
+        seg: SegClass,
+        outName: String) {
+            this.obj = obj;
+            this.sec = sec;
+            this.synth = synth;
+            this.hasMerge = hasMerge;
+            this.mergeName = mergeName;
+            this.mergeKind = mergeKind;
+            this.mergeFlags = mergeFlags;
+            this.mergeAlign = mergeAlign;
+            this.addr = addr;
+            this.offset = offset;
+            this.size = size;
+            this.align = align;
+            this.seg = seg;
+            this.outName = outName;
+        }
+
+    fn mergeText(): String {
+        return this.mergeName + "|" + decString(this.mergeKind) + "|" + decString(this.mergeFlags) + "|" + decString(this.mergeAlign);
+    }
+}
+
+export class Segment {
+    let seg: SegClass;
+    let vaddr: Int;
+    let offset: Int;
+    let filesz: Int;
+    let memsz: Int;
+
+    init(seg: SegClass, vaddr: Int, offset: Int, filesz: Int, memsz: Int) {
+        this.seg = seg;
+        this.vaddr = vaddr;
+        this.offset = offset;
+        this.filesz = filesz;
+        this.memsz = memsz;
+    }
+}
+
+export class Layout {
+    let order: Array<OutSec>;
+    let secAddr: Map<String, Int>;
+    let merged: Map<String, MergedGroup>;
+    let synthAddr: Map<String, Int>;
+    let segments: Array<Segment>;
+    let base: Int;
+    let entryAddr: Int;
+    let gotAddr: Int;
+    let gotSize: Int;
+    let gotPltAddr: Int;
+    let pltAddr: Int;
+    let pltSize: Int;
+    let ipltAddr: Int;
+    let ipltSize: Int;
+    let tlsStart: Int;
+    let tlsFilesz: Int;
+    let tlsSize: Int;
+    let relroStart: Int;
+    let relroEnd: Int;
+    let fileSize: Int;
+
+    init(base: Int) {
+        this.order = [];
+        this.secAddr = new Map<String, Int>();
+        this.merged = new Map<String, MergedGroup>();
+        this.synthAddr = new Map<String, Int>();
+        this.segments = [];
+        this.base = base;
+        this.entryAddr = 0;
+        this.gotAddr = 0;
+        this.gotSize = 0;
+        this.gotPltAddr = 0;
+        this.pltAddr = 0;
+        this.pltSize = 0;
+        this.ipltAddr = 0;
+        this.ipltSize = 0;
+        this.tlsStart = 0;
+        this.tlsFilesz = 0;
+        this.tlsSize = 0;
+        this.relroStart = 0;
+        this.relroEnd = 0;
+        this.fileSize = 0;
+    }
+}
+
+export class SynthItem {
+    let synth: SynthSec;
+    let name: String;
+    let size: Int;
+    let align: Int;
+    let seg: SegClass;
+
+    init(synth: SynthSec, name: String, size: Int, align: Int, seg: SegClass) {
+        this.synth = synth;
+        this.name = name;
+        this.size = size;
+        this.align = align;
+        this.seg = seg;
+    }
+}
+
+fn segOrd(seg: SegClass): Int {
+    switch seg {
+        case.R: return 0;
+        case.RX: return 1;
+        case.Relro: return 2;
+        case.RW: return 3;
+    }
+}
+
+fn segOfClass(cls: SecClass): SegClass {
+    if cls == SecClass.Text || cls == SecClass.Init || cls == SecClass.Fini {
+        return SegClass.RX;
+    }
+    if cls == SecClass.Tdata || cls == SecClass.InitArray || cls == SecClass.FiniArray || cls == SecClass.DataRelRo {
+        return SegClass.Relro;
+    }
+    if cls == SecClass.Data || cls == SecClass.Bss || cls == SecClass.Tbss {
+        return SegClass.RW;
+    }
+    return SegClass.R;
+}
+
+fn outNameOfClass(cls: SecClass, secName: String): String {
+    switch cls {
+        case.Text: return ".text";
+        case.Init: return ".init";
+        case.Fini: return ".fini";
+        case.Rodata: return ".rodata";
+        case.EhFrame: return ".eh_frame";
+        case.ExceptTable: return ".gcc_except_table";
+        case.InitArray: return ".init_array";
+        case.FiniArray: return ".fini_array";
+        case.DataRelRo: return ".data.rel.ro";
+        case.Data: return ".data";
+        case.Bss: return ".bss";
+        case.Tdata: return ".tdata";
+        case.Tbss: return ".tbss";
+        case.Note:
+        if secName.contains("ABI-tag") {
+            return ".note.ABI-tag";
+        }
+        return ".note";
+        case.Debug:
+        return debugOutName(secName);
+        default: return ".note";
+    }
+}
+
+fn debugOutName(secName: String): String {
+    if secName == ".debug_info" {
+        return ".debug_info";
+    }
+    if secName == ".debug_abbrev" {
+        return ".debug_abbrev";
+    }
+    if secName == ".debug_line" {
+        return ".debug_line";
+    }
+    if secName == ".debug_str" {
+        return ".debug_str";
+    }
+    if secName == ".debug_aranges" {
+        return ".debug_aranges";
+    }
+    if secName == ".debug_ranges" {
+        return ".debug_ranges";
+    }
+    if secName == ".debug_loc" {
+        return ".debug_loc";
+    }
+    if secName == ".debug_loclists" {
+        return ".debug_loclists";
+    }
+    if secName == ".debug_rnglists" {
+        return ".debug_rnglists";
+    }
+    if secName == ".debug_addr" {
+        return ".debug_addr";
+    }
+    if secName == ".debug_names" {
+        return ".debug_names";
+    }
+    if secName == ".debug_frame" {
+        return ".debug_frame";
+    }
+    if secName == ".debug_macinfo" {
+        return ".debug_macinfo";
+    }
+    if secName == ".debug_macro" {
+        return ".debug_macro";
+    }
+    if secName == ".debug_types" {
+        return ".debug_types";
+    }
+    return ".debug";
+}
+
+fn isMerged(cls: SecClass): Bool {
+    return cls == SecClass.EhFrame || cls == SecClass.InitArray || cls == SecClass.FiniArray || cls == SecClass.Tdata || cls == SecClass.Tbss || cls == SecClass.Init || cls == SecClass.Fini;
+}
+
+fn mergedSynthOfClass(cls: SecClass): SynthSec {
+    switch cls {
+        case.InitArray: return SynthSec.MergedInitArray;
+        case.FiniArray: return SynthSec.MergedFiniArray;
+        case.Tdata: return SynthSec.MergedTdata;
+        case.Tbss: return SynthSec.MergedTbss;
+        case.Init: return SynthSec.MergedInit;
+        case.Fini: return SynthSec.MergedFini;
+        default: return SynthSec.MergedEh;
+    }
+}
+
+fn mergeKeyOfClass(cls: SecClass, sec: Section, secName: String): MergeKey? {
+    if (sec.flags & SHF_COMPRESSED) != 0 {
+        return null;
+    }
+    if cls == SecClass.Text || cls == SecClass.Rodata || cls == SecClass.ExceptTable || cls == SecClass.DataRelRo || cls == SecClass.Data || cls == SecClass.Bss || cls == SecClass.Debug || cls == SecClass.Note {
+        let align = sec.align;
+        if align < 1 {
+            align = 1;
+        }
+        return new MergeKey(outNameOfClass(cls, secName), sec.kind, sec.flags, align);
+    }
+    return null;
+}
+
+fn outsecClass(g: Graph, layout: Layout, o: OutSec): SecClass? {
+    if o.synth != SynthSec.None {
+        return null;
+    }
+    if o.hasMerge {
+        let m = layout.merged.get(o.mergeText());
+        if m == null {
+            return null;
+        }
+        return (m as MergedGroup).cls;
+    }
+    if o.obj == -1 {
+        return null;
+    }
+    if o.obj < 0 || o.obj >= g.objs.length() {
+        return null;
+    }
+    if o.sec < 0 || o.sec >= g.objs[o.obj].classes.length() {
+        return null;
+    }
+    return g.objs[o.obj].classes[o.sec];
+}
+
+fn layout(g: Graph, parsed: Array<Object>, synth: Array<SynthItem>, base: Int): Layout throws {
+    let singles: Array<Array<Array<Int>>> = [[], [], [], []];
+    let merges = new Map<String, MergedGroup>();
+    let mergeOrder: Array<MergeKey> = [];
+    let oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if !g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            let c = g.objs[oi].classes[si];
+            if c == SecClass.Skip || c == SecClass.GnuStack || c == SecClass.NoteProperty {
+                si = si + 1;
+                continue;
+            }
+            if isMerged(c) {
+                si = si + 1;
+                continue;
+            }
+            let sec = parsed[oi].sections[si];
+            let name = "";
+            try {
+                name = parsed[oi].sectionName(si);
+            } catch (err) {
+                name = "";
+            }
+            let key = mergeKeyOfClass(c, sec, name);
+            if key != null {
+                let k = key as MergeKey;
+                let ktext = k.text();
+                let existing = merges.get(ktext);
+                if existing == null {
+                    let grp = new MergedGroup(c, []);
+                    merges.set(ktext, grp);
+                    mergeOrder.push(k);
+                    grp.members.push([oi, si]);
+                } else {
+                    (existing as MergedGroup).members.push([oi, si]);
+                }
+            } else {
+                singles[segOrd(segOfClass(c))].push([oi, si]);
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let so = 0;
+    while so < 4 {
+        sortInPlaceBy(singles[so], (a: Array<Int>, b: Array<Int>) => {
+            let c = cmpU64(a[0], b[0]);
+            if c != 0 {
+                return c;
+            }
+            return cmpU64(a[1], b[1]);
+        });
+        so = so + 1;
+    }
+    sortInPlaceBy(mergeOrder, (a: MergeKey, b: MergeKey) => cmpMergeKey(a, b));
+    let mergedGroups: Array<Array<SynthSec>> = [[], [], [], []];
+    let hasEh = g.eh.total > 0;
+    let hasInit = false;
+    let hasFini = false;
+    let hasInitText = false;
+    let hasFiniText = false;
+    oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            let c = g.objs[oi].classes[si];
+            if g.kept[oi][si] {
+                if c == SecClass.InitArray {
+                    hasInit = true;
+                }
+                if c == SecClass.FiniArray {
+                    hasFini = true;
+                }
+                if c == SecClass.Init {
+                    hasInitText = true;
+                }
+                if c == SecClass.Fini {
+                    hasFiniText = true;
+                }
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let hasTls = g.tls.size > 0;
+    if hasEh {
+        mergedGroups[segOrd(SegClass.R)].push(SynthSec.MergedEh);
+    }
+    if hasInitText {
+        mergedGroups[segOrd(SegClass.RX)].push(SynthSec.MergedInit);
+    }
+    if hasFiniText {
+        mergedGroups[segOrd(SegClass.RX)].push(SynthSec.MergedFini);
+    }
+    if hasTls {
+        mergedGroups[segOrd(SegClass.Relro)].push(SynthSec.MergedTdata);
+        mergedGroups[segOrd(SegClass.Relro)].push(SynthSec.MergedTbss);
+    }
+    if hasInit {
+        mergedGroups[segOrd(SegClass.Relro)].push(SynthSec.MergedInitArray);
+    }
+    if hasFini {
+        mergedGroups[segOrd(SegClass.Relro)].push(SynthSec.MergedFiniArray);
+    }
+    let noteCount = 0;
+    so = 0;
+    while so < 4 {
+        let mi = 0;
+        while mi < singles[so].length() {
+            let item = singles[so][mi];
+            if g.objs[item[0]].classes[item[1]] == SecClass.Note {
+                noteCount = noteCount + 1;
+            }
+            mi = mi + 1;
+        }
+        so = so + 1;
+    }
+    for ktext in merges.sortedKeys() {
+        let m = merges.get(ktext);
+        if (m as MergedGroup).cls == SecClass.Note {
+            noteCount = noteCount + 1;
+        }
+    }
+    let nloads = 0;
+    let sOrd = 0;
+    while sOrd < 4 {
+        let seg = segFromOrd(sOrd);
+        let present = false;
+        if singles[sOrd].length() > 0 {
+            present = true;
+        }
+        if mergesInFn(merges, seg) {
+            present = true;
+        }
+        if mergedGroups[sOrd].length() > 0 {
+            present = true;
+        }
+        let si2 = 0;
+        while si2 < synth.length() {
+            if synth[si2].seg == seg {
+                present = true;
+            }
+            si2 = si2 + 1;
+        }
+        if present {
+            nloads = nloads + 1;
+        }
+        sOrd = sOrd + 1;
+    }
+    let hasRelro = mergedGroups[segOrd(SegClass.Relro)].length() > 0 || singles[segOrd(SegClass.Relro)].length() > 0 || mergesInFn(merges, SegClass.Relro);
+    let si3 = 0;
+    while si3 < synth.length() {
+        if synth[si3].seg == SegClass.Relro {
+            hasRelro = true;
+        }
+        si3 = si3 + 1;
+    }
+    let hasInterp = false;
+    let hasDynamic = false;
+    let buildNotes = 0;
+    si3 = 0;
+    while si3 < synth.length() {
+        if synth[si3].synth == SynthSec.Interp {
+            hasInterp = true;
+        }
+        if synth[si3].synth == SynthSec.Dynamic {
+            hasDynamic = true;
+        }
+        if synth[si3].synth == SynthSec.BuildId {
+            buildNotes = buildNotes + 1;
+        }
+        si3 = si3 + 1;
+    }
+    let tlsFlag = hasTls? 1: 0;
+    let relroFlag = hasRelro? 1: 0;
+    let phnum = 1 + nloads + tlsFlag + relroFlag + 1 + noteCount + (hasInterp? 1: 0) + (hasDynamic? 1: 0) + buildNotes;
+    let order: Array<OutSec> = [];
+    let secAddr = new Map<String, Int>();
+    let synthAddr = new Map<String, Int>();
+    let vaddr = base;
+    let headerReserve = alignUpU64(64 + phnum * 56, 16);
+    let fileOff = headerReserve;
+    let segments: Array<Segment> = [];
+    let relroStart = 0;
+    let relroEnd = 0;
+    let firstSeg = true;
+    sOrd = 0;
+    while sOrd < 4 {
+        let seg = segFromOrd(sOrd);
+        let members = singles[sOrd];
+        let mergedHere = mergedGroups[sOrd];
+        let grouped: Array<MergeKey> = [];
+        let ki = 0;
+        while ki < mergeOrder.length() {
+            let k = mergeOrder[ki];
+            if segOfClass(mergeClassOf(merges, k.text())) == seg {
+                grouped.push(k);
+            }
+            ki = ki + 1;
+        }
+        let synthHere: Array<SynthItem> = [];
+        si3 = 0;
+        while si3 < synth.length() {
+            if synth[si3].seg == seg {
+                synthHere.push(synth[si3]);
+            }
+            si3 = si3 + 1;
+        }
+        if members.length() == 0 && grouped.length() == 0 && mergedHere.length() == 0 && synthHere.length() == 0 {
+            sOrd = sOrd + 1;
+            continue;
+        }
+        if firstSeg {
+            vaddr = base;
+            fileOff = 0;
+        } else {
+            vaddr = alignUpU64(vaddr, PAGE);
+            fileOff = alignUpU64(fileOff, PAGE);
+        }
+        let segVaddr = vaddr;
+        let segOff = fileOff;
+        let kDelta = segVaddr - segOff;
+        if firstSeg {
+            vaddr = vaddr + headerReserve;
+            fileOff = fileOff + headerReserve;
+        }
+        firstSeg = false;
+        let mi = 0;
+        while mi < members.length() {
+            let oi2 = members[mi][0];
+            let si = members[mi][1];
+            let cls = g.objs[oi2].classes[si];
+            let sec = parsed[oi2].sections[si];
+            let align = sec.align;
+            if align < 1 {
+                align = 1;
+            }
+            let size = sec.size;
+            let name = "";
+            try {
+                name = parsed[oi2].sectionName(si);
+            } catch (err) {
+                name = "";
+            }
+            vaddr = alignUpU64(vaddr, align);
+            fileOff = vaddr - kDelta;
+            secAddr.set(pairKey(oi2, si), vaddr);
+            order.push(new OutSec(oi2, si, SynthSec.None, false, "", 0, 0, 0, vaddr, fileOff, size, align, seg, outNameOfClass(cls, name)));
+            vaddr = vaddr + size;
+            if sec.kind != SHT_NOBITS {
+                fileOff = fileOff + size;
+            }
+            mi = mi + 1;
+        }
+        let gi = 0;
+        while gi < grouped.length() {
+            let key = grouped[gi];
+            let ktext = key.text();
+            let grp = merges.get(ktext);
+            let grpMembers: Array<Array<Int>> = [];
+            if grp != null {
+                grpMembers = (grp as MergedGroup).members;
+            }
+            vaddr = alignUpU64(vaddr, key.align);
+            fileOff = vaddr - kDelta;
+            let groupBase = vaddr;
+            let baseOff = fileOff;
+            let running = 0;
+            let memi = 0;
+            while memi < grpMembers.length() {
+                let oi2 = grpMembers[memi][0];
+                let si = grpMembers[memi][1];
+                running = alignUpU64(running, key.align);
+                secAddr.set(pairKey(oi2, si), groupBase + running);
+                g.mergedOff.set(pairKey(oi2, si), running);
+                running = running + parsed[oi2].sections[si].size;
+                memi = memi + 1;
+            }
+            order.push(new OutSec(-1, -1, SynthSec.None, true, key.name, key.kind, key.flags, key.align, groupBase, baseOff, running, key.align, seg, key.name));
+            vaddr = groupBase + running;
+            if key.kind != SHT_NOBITS {
+                fileOff = fileOff + running;
+            }
+            gi = gi + 1;
+        }
+        let skipTbss = false;
+        let hi = 0;
+        while hi < mergedHere.length() {
+            let m = mergedHere[hi];
+            if m == SynthSec.MergedTbss && skipTbss {
+                hi = hi + 1;
+                continue;
+            }
+            if m == SynthSec.MergedTdata {
+                vaddr = alignUpU64(vaddr, 8);
+                fileOff = vaddr - kDelta;
+                let tbase = vaddr;
+                let tdataEnd = g.tls.tdataEnd;
+                let ti = 0;
+                while ti < g.tls.order.length() {
+                    let item = g.tls.order[ti];
+                    let d = g.tls.dtpoff.get(pairKey(item[0], item[1]));
+                    let dtp = d == null? 0: d as Int;
+                    secAddr.set(pairKey(item[0], item[1]), tbase + dtp);
+                    g.mergedOff.set(pairKey(item[0], item[1]), dtp);
+                    ti = ti + 1;
+                }
+                order.push(new OutSec(-1, -1, SynthSec.MergedTdata, false, "", 0, 0, 0, tbase, fileOff, tdataEnd, 8, seg, ".tdata"));
+                vaddr = tbase + tdataEnd;
+                fileOff = fileOff + tdataEnd;
+                let tbssSize = g.tls.size - tdataEnd;
+                order.push(new OutSec(-1, -1, SynthSec.MergedTbss, false, "", 0, 0, 0, vaddr, fileOff, tbssSize, 8, seg, ".tbss"));
+                vaddr = vaddr + tbssSize;
+                skipTbss = true;
+                hi = hi + 1;
+                continue;
+            }
+            let spec = mergedSpec(g, parsed, m);
+            let oname = spec.name;
+            let osize = spec.size;
+            let oalign = spec.align;
+            if m == SynthSec.MergedInitArray || m == SynthSec.MergedFiniArray || m == SynthSec.MergedInit || m == SynthSec.MergedFini {
+                let want = SecClass.Skip;
+                if m == SynthSec.MergedInitArray {
+                    want = SecClass.InitArray;
+                } else if m == SynthSec.MergedFiniArray {
+                    want = SecClass.FiniArray;
+                } else if m == SynthSec.MergedInit {
+                    want = SecClass.Init;
+                } else {
+                    want = SecClass.Fini;
+                }
+                vaddr = alignUpU64(vaddr, oalign);
+                fileOff = vaddr - kDelta;
+                let mbase = vaddr;
+                let running2 = 0;
+                oi = 0;
+                while oi < parsed.length() {
+                    let si = 0;
+                    while si < g.objs[oi].classes.length() {
+                        if g.objs[oi].classes[si] == want && g.kept[oi][si] {
+                            secAddr.set(pairKey(oi, si), mbase + running2);
+                            g.mergedOff.set(pairKey(oi, si), running2);
+                            running2 = running2 + parsed[oi].sections[si].size;
+                        }
+                        si = si + 1;
+                    }
+                    oi = oi + 1;
+                }
+                order.push(new OutSec(-1, -1, m, false, "", 0, 0, 0, mbase, fileOff, osize, oalign, seg, oname));
+                vaddr = mbase + osize;
+                fileOff = fileOff + osize;
+                hi = hi + 1;
+                continue;
+            }
+            vaddr = alignUpU64(vaddr, oalign);
+            fileOff = vaddr - kDelta;
+            order.push(new OutSec(-1, -1, m, false, "", 0, 0, 0, vaddr, fileOff, osize, oalign, seg, oname));
+            vaddr = vaddr + osize;
+            fileOff = fileOff + osize;
+            hi = hi + 1;
+        }
+        let syi = 0;
+        while syi < synthHere.length() {
+            let s = synthHere[syi];
+            vaddr = alignUpU64(vaddr, s.align);
+            fileOff = vaddr - kDelta;
+            order.push(new OutSec(-1, -1, s.synth, false, "", 0, 0, 0, vaddr, fileOff, s.size, s.align, seg, s.name));
+            vaddr = vaddr + s.size;
+            fileOff = fileOff + s.size;
+            syi = syi + 1;
+        }
+        let segFilesz = fileOff - segOff;
+        let segMemsz = vaddr - segVaddr;
+        if seg == SegClass.RW {
+            let ci = 0;
+            while ci < g.commons.length() {
+                let com = g.commons[ci];
+                vaddr = alignUpU64(vaddr, com.align);
+                g.commonAddr.set(com.name, vaddr);
+                vaddr = vaddr + com.size;
+                ci = ci + 1;
+            }
+            segMemsz = vaddr - segVaddr;
+        }
+        segments.push(new Segment(seg, segVaddr, segOff, segFilesz, segMemsz));
+        if seg == SegClass.Relro {
+            relroStart = alignUpU64(segVaddr, PAGE);
+            relroEnd = vaddr;
+        }
+        sOrd = sOrd + 1;
+    }
+    let entryAddr = 0;
+    let found = false;
+    if g.hasEntry {
+        let a = secAddr.get(pairKey(g.entryObj, g.entrySec));
+        if a != null {
+            entryAddr = (a as Int) + g.entryVal;
+            found = true;
+        }
+    }
+    if !found {
+        throw "entry symbol has no address";
+    }
+    let gotPair = findSynth(order, SynthSec.Got);
+    let gotPltPair = findSynth(order, SynthSec.GotPlt);
+    let pltPair = findSynth(order, SynthSec.Plt);
+    let ipltPair = findSynth(order, SynthSec.IPlt);
+    let tdataPair = findSynth(order, SynthSec.MergedTdata);
+    if gotPair[0] != 0 {
+        synthAddr.set("_GLOBAL_OFFSET_TABLE_", gotPltPair[0] != 0? gotPltPair[0]: gotPair[0]);
+    }
+    let layout = new Layout(base);
+    layout.order = order;
+    layout.secAddr = secAddr;
+    layout.merged = merges;
+    layout.synthAddr = synthAddr;
+    layout.segments = segments;
+    layout.entryAddr = entryAddr;
+    layout.gotAddr = gotPair[0];
+    layout.gotSize = gotPair[1];
+    layout.gotPltAddr = gotPltPair[0];
+    layout.pltAddr = pltPair[0];
+    layout.pltSize = pltPair[1];
+    layout.ipltAddr = ipltPair[0];
+    layout.ipltSize = ipltPair[1];
+    layout.tlsStart = tdataPair[0];
+    layout.tlsFilesz = tdataPair[1];
+    layout.tlsSize = g.tls.size;
+    layout.relroStart = relroStart;
+    layout.relroEnd = relroEnd;
+    layout.fileSize = fileOff;
+    return layout;
+}
+
+fn segFromOrd(ord: Int): SegClass {
+    switch ord {
+        case 0: return SegClass.R;
+        case 1: return SegClass.RX;
+        case 2: return SegClass.Relro;
+        default: return SegClass.RW;
+    }
+}
+
+fn findSynth(order: Array<OutSec>, synth: SynthSec): Array<Int> {
+    let i = 0;
+    while i < order.length() {
+        if order[i].synth == synth {
+            return[order[i].addr, order[i].size];
+        }
+        i = i + 1;
+    }
+    return[0, 0];
+}
+
+fn cmpMergeKey(a: MergeKey, b: MergeKey): Int {
+    let c = cmpString(a.name, b.name);
+    if c != 0 {
+        return c;
+    }
+    c = cmpU64(a.kind, b.kind);
+    if c != 0 {
+        return c;
+    }
+    c = cmpU64(a.flags, b.flags);
+    if c != 0 {
+        return c;
+    }
+    return cmpU64(a.align, b.align);
+}
+
+fn mergeClassOf(merges: Map<String, MergedGroup>, ktext: String): SecClass {
+    let m = merges.get(ktext);
+    if m == null {
+        return SecClass.Rodata;
+    }
+    return (m as MergedGroup).cls;
+}
+
+fn keptClassSize(g: Graph, parsed: Array<Object>, cls: SecClass): Int {
+    let total = 0;
+    let oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if g.objs[oi].classes[si] == cls && g.kept[oi][si] {
+                total = total + parsed[oi].sections[si].size;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    return total;
+}
+
+export class MergedSpec {
+    let synth: SynthSec;
+    let name: String;
+    let size: Int;
+    let align: Int;
+
+    init(synth: SynthSec, name: String, size: Int, align: Int) {
+        this.synth = synth;
+        this.name = name;
+        this.size = size;
+        this.align = align;
+    }
+}
+
+fn mergedSpec(g: Graph, parsed: Array<Object>, m: SynthSec): MergedSpec {
+    if m == SynthSec.MergedInit {
+        return new MergedSpec(m, ".init", keptClassSize(g, parsed, SecClass.Init), 4);
+    }
+    if m == SynthSec.MergedFini {
+        return new MergedSpec(m, ".fini", keptClassSize(g, parsed, SecClass.Fini), 4);
+    }
+    if m == SynthSec.MergedEh {
+        return new MergedSpec(m, ".eh_frame", g.eh.total, 8);
+    }
+    if m == SynthSec.MergedInitArray {
+        return new MergedSpec(m, ".init_array", keptClassSize(g, parsed, SecClass.InitArray), 8);
+    }
+    if m == SynthSec.MergedFiniArray {
+        return new MergedSpec(m, ".fini_array", keptClassSize(g, parsed, SecClass.FiniArray), 8);
+    }
+    if m == SynthSec.MergedTdata {
+        return new MergedSpec(m, ".tdata", tlsFilesz(g, parsed), 8);
+    }
+    if m == SynthSec.MergedTbss {
+        let t = g.tls.size - tlsFilesz(g, parsed);
+        if t < 0 {
+            t = 0;
+        }
+        return new MergedSpec(m, ".tbss", t, 8);
+    }
+    return new MergedSpec(m, ".merged", 0, 1);
+}
+
+fn tlsFilesz(g: Graph, parsed: Array<Object>): Int {
+    let total = 0;
+    let i = 0;
+    while i < g.tls.order.length() {
+        let item = g.tls.order[i];
+        if g.objs[item[0]].classes[item[1]] == SecClass.Tdata {
+            total = total + parsed[item[0]].sections[item[1]].size;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn synthBase(layout: Layout, synth: SynthSec): Int {
+    let i = 0;
+    while i < layout.order.length() {
+        if layout.order[i].synth == synth {
+            return layout.order[i].addr;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn mergesInFn(merges: Map<String, MergedGroup>, seg: SegClass): Bool {
+    for ktext in merges.sortedKeys() {
+        let m = merges.get(ktext);
+        if m == null {
+            continue;
+        }
+        let grp = m as MergedGroup;
+        if segOfClass(grp.cls) == seg {
+            return true;
+        }
+    }
+    return false;
+}

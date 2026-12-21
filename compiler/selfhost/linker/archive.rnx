@@ -1,0 +1,278 @@
+//! Archive (.a) reader, ported from `compiler/linker/src/core/archive.rs`.
+//!
+//! Rust's borrowed `&[u8]` member views become `ByteBuffer.slice` copies of
+//! the same bytes; the `BTreeMap<String, Vec<usize>>` symbol index becomes a
+//! `Map<String, Array<Int>>` because every consumer only looks symbols up by
+//! name and iterates members in file order anyway.
+import { ByteBuffer } from "@std/bytes";
+import { Map } from "@std/collections";
+
+export class ArchiveMember {
+    let name: String;
+    let header: Int;
+    let off: Int;
+    let size: Int;
+
+    init(name: String, header: Int, off: Int, size: Int) {
+        this.name = name;
+        this.header = header;
+        this.off = off;
+        this.size = size;
+    }
+}
+
+export class Archive {
+    let data: ByteBuffer;
+    let label: String;
+    let members: Array<ArchiveMember>;
+    let index: Map<String, Array<Int>>;
+    let hasSysv: Bool;
+    let sysvStart: Int;
+    let sysvEnd: Int;
+
+    init(data: ByteBuffer, label: String) {
+        this.data = data;
+        this.label = label;
+        this.members = [];
+        this.index = new Map<String, Array<Int>>();
+        this.hasSysv = false;
+        this.sysvStart = 0;
+        this.sysvEnd = 0;
+    }
+
+    fn memberCount(): Int {
+        return this.members.length();
+    }
+
+    fn memberBytes(idx: Int): ByteBuffer throws {
+        if idx < 0 || idx >= this.members.length() {
+            throw this.label + ": bad member index";
+        }
+        let m = this.members[idx];
+        let end = m.off + m.size;
+        if end < 0 || end > this.data.length() {
+            throw this.label + ": member out of range";
+        }
+        return this.data.slice(m.off, end);
+    }
+
+    fn memberName(idx: Int): String {
+        if idx < 0 || idx >= this.members.length() {
+            return "?";
+        }
+        return this.members[idx].name;
+    }
+
+    fn memberRange(idx: Int): Array<Int>? {
+        if idx < 0 || idx >= this.members.length() {
+            return null;
+        }
+        let m = this.members[idx];
+        return[m.off, m.size];
+    }
+
+    fn providers(symbol: String): Array<Int>? {
+        return this.index.get(symbol);
+    }
+
+    fn buildIndex(symbolsOf: fn(ByteBuffer, String): Array<String>) throws {
+        if this.hasSysv {
+            this.buildIndexSysv(this.sysvStart, this.sysvEnd);
+            return;
+        }
+        this.buildIndexScan(symbolsOf);
+    }
+
+    fn buildIndexSysv(start: Int, end: Int) throws {
+        if start < 0 || end > this.data.length() || end < start {
+            throw this.label + ": member out of range";
+        }
+        let body = this.data.slice(start, end);
+        let count = indexU32At(body, 0, this.label);
+        if count > 1000000 {
+            throw this.label + ": implausible archive index size";
+        }
+        if 4 + count * 4 > body.length() {
+            throw this.label + ": truncated archive index";
+        }
+        let headerToMember = new Map<Int, Int>();
+        let mi = 0;
+        while mi < this.members.length() {
+            headerToMember.set(this.members[mi].header, mi);
+            mi = mi + 1;
+        }
+        let pos = 4 + count * 4;
+        let i = 0;
+        while i < count {
+            let header = indexU32At(body, 4 + i * 4, this.label);
+            let endPos = pos;
+            while endPos < body.length() && body.readUInt8(endPos) != 0 {
+                endPos = endPos + 1;
+            }
+            if endPos >= body.length() {
+                throw this.label + ": unterminated index name";
+            }
+            let name = body.readString(pos, endPos - pos);
+            pos = endPos + 1;
+            if name.length() == 0 {
+                i = i + 1;
+                continue;
+            }
+            let idxBox = headerToMember.get(header);
+            if idxBox != null {
+                let idx = idxBox as Int;
+                let entry = this.index.get(name);
+                if entry == null {
+                    let fresh: Array<Int> = [];
+                    this.index.set(name, fresh);
+                    fresh.push(idx);
+                } else {
+                    let list = entry as Array<Int>;
+                    let seen = false;
+                    let li = 0;
+                    while li < list.length() {
+                        if list[li] == idx {
+                            seen = true;
+                        }
+                        li = li + 1;
+                    }
+                    if !seen {
+                        list.push(idx);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    fn buildIndexScan(symbolsOf: fn(ByteBuffer, String): Array<String>) throws {
+        let mi = 0;
+        while mi < this.members.length() {
+            let m = this.members[mi];
+            let end = m.off + m.size;
+            if end < 0 || end > this.data.length() {
+                throw this.label + ": member out of range";
+            }
+            let body = this.data.slice(m.off, end);
+            let syms = symbolsOf(body, this.label + "(" + m.name + ")");
+            let si = 0;
+            while si < syms.length() {
+                let entry = this.index.get(syms[si]);
+                if entry == null {
+                    let fresh: Array<Int> = [];
+                    this.index.set(syms[si], fresh);
+                    fresh.push(mi);
+                } else {
+                    (entry as Array<Int>).push(mi);
+                }
+                si = si + 1;
+            }
+            mi = mi + 1;
+        }
+    }
+}
+
+fn archiveParse(data: ByteBuffer, label: String): Archive throws {
+    if data.length() < 8 || data.readUInt8(0) != 0x21 || data.readUInt8(1) != 0x3c || data.readUInt8(2) != 0x61 || data.readUInt8(3) != 0x72 || data.readUInt8(4) != 0x63 || data.readUInt8(5) != 0x68 || data.readUInt8(6) != 0x3e || data.readUInt8(7) != 0x0a {
+        throw label + ": not a System V archive";
+    }
+    let arch = new Archive(data, label);
+    let off = 8;
+    let strtab = ByteBuffer.allocate(0);
+    while off < data.length() {
+        if off + 60 > data.length() {
+            throw label + ": truncated member header";
+        }
+        if data.readUInt8(off + 58) != 0x60 || data.readUInt8(off + 59) != 0x0a {
+            throw label + ": bad member header magic";
+        }
+        let size = parseNumberField(data, off + 48, 10, label);
+        let bodyOff = off + 60;
+        let bodyEnd = bodyOff + size;
+        if bodyEnd < bodyOff || bodyEnd > data.length() {
+            throw label + ": member out of range";
+        }
+        let rawName = data.slice(off, off + 16).readString(0, 16);
+        let name = trimSpace(rawName);
+        if name == "//" {
+            strtab = data.slice(bodyOff, bodyEnd);
+        } else if name == "/" {
+            arch.hasSysv = true;
+            arch.sysvStart = bodyOff;
+            arch.sysvEnd = bodyEnd;
+        } else if name != "__.SYMDEF" {
+            let resolved = "";
+            if name.startsWith("/") {
+                let rest = trimEndSlash(name.slice(1, name.length()));
+                let idx = parseNumberFieldStr(rest, label);
+                let endPos = idx;
+                while endPos < strtab.length() && strtab.readUInt8(endPos) != 0x0a {
+                    endPos = endPos + 1;
+                }
+                let entry = strtab.slice(idx, endPos);
+                resolved = trimEndSlash(entry.readString(0, entry.length()));
+            } else {
+                resolved = trimEndSlash(name);
+            }
+            arch.members.push(new ArchiveMember(resolved, off, bodyOff, size));
+        }
+        off = bodyEnd + (size & 1);
+    }
+    return arch;
+}
+
+fn parseNumberField(data: ByteBuffer, at: Int, len: Int, label: String): Int throws {
+    let text = data.slice(at, at + len).readString(0, len);
+    return parseNumberFieldStr(trimSpace(text), label);
+}
+
+fn parseNumberFieldStr(text: String, label: String): Int throws {
+    if text.length() == 0 {
+        throw label + ": bad archive header";
+    }
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            throw label + ": bad archive header";
+        }
+        u = u * 10 + UInt(c - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn trimSpace(text: String): String {
+    let start = 0;
+    let end = text.length();
+    while start < end {
+        let c = text.charCodeAt(start);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break;
+        }
+        start = start + 1;
+    }
+    while end > start {
+        let c = text.charCodeAt(end - 1);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break;
+        }
+        end = end - 1;
+    }
+    return text.slice(start, end);
+}
+
+fn trimEndSlash(text: String): String {
+    let n = text.length();
+    while n > 0 && text.charCodeAt(n - 1) == 47 {
+        n = n - 1;
+    }
+    return text.slice(0, n);
+}
+fn indexU32At(body: ByteBuffer, o: Int, label: String): Int throws {
+    if o < 0 || o + 4 > body.length() {
+        throw label + ": truncated archive index";
+    }
+    return body.readUInt32BE(o);
+}

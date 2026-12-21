@@ -1,0 +1,441 @@
+//! Byte-buffer helpers shared by every format writer in this package.
+//!
+//! Rust's `Vec<u8>` becomes `Bytes` (an `Array<Int>` of byte values plus a
+//! live length), Rust's `&[u8]` slices become `ByteBuffer` from `@std/bytes`
+//! for read-only blobs. Little-endian lane helpers mirror the `u16_at` /
+//! `u32_at` / `u64_at` readers and the `to_le_bytes` writers of the Rust
+//! source. u64 values live as `Int` bit patterns; rnx `Int` overflow wraps
+//! modulo 2^64 like Rust wrapping arithmetic, so the bit patterns match.
+//! Constants above `Int` max use their negative two's-complement spelling
+//! (the FNV golden ratio `0x9e3779b97f4a7c15` is `-6844118345738366771`).
+import { ByteBuffer } from "@std/bytes";
+import { sortInPlaceBy } from "@std/collections";
+
+export class Bytes {
+    let v: Array<Int>;
+    let n: Int;
+
+    init(size: Int = 0) {
+        this.v = [];
+        this.n = 0;
+        this.resizeZeros(size);
+    }
+
+    fn len(): Int {
+        return this.n;
+    }
+
+    fn resizeZeros(size: Int) {
+        let i = this.n;
+        while i < size {
+            this.v.push(0);
+            this.n = this.n + 1;
+            i = i + 1;
+        }
+    }
+
+    fn resizeValue(size: Int, value: Int) {
+        let i = this.n;
+        while i < size {
+            this.v.push(value & 255);
+            this.n = this.n + 1;
+            i = i + 1;
+        }
+    }
+
+    fn push(b: Int) {
+        this.v.push(b & 255);
+        this.n = this.n + 1;
+    }
+
+    fn set(i: Int, b: Int) {
+        this.v[i] = b & 255;
+    }
+
+    fn get(i: Int): Int {
+        return this.v[i];
+    }
+
+    fn fill(startIdx: Int, endIdx: Int, b: Int) {
+        let i = startIdx;
+        while i < endIdx {
+            this.set(i, b);
+            i = i + 1;
+        }
+    }
+
+    fn extend(src: Bytes) {
+        let i = 0;
+        while i < src.n {
+            this.push(src.get(i));
+            i = i + 1;
+        }
+    }
+
+    fn copyFrom(src: Bytes, at: Int, len: Int) {
+        let i = 0;
+        while i < len {
+            this.set(at + i, src.get(i));
+            i = i + 1;
+        }
+    }
+
+    fn asArray(): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.n {
+            out.push(this.v[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn buffer(): ByteBuffer {
+        return ByteBuffer.fromArray(this.asArray());
+    }
+}
+
+fn bytesFromArray(a: Array<Int>): Bytes {
+    let b = new Bytes(a.length());
+    let i = 0;
+    while i < a.length() {
+        b.set(i, a[i]);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn bytesFromBuffer(bb: ByteBuffer): Bytes {
+    let n = bb.length();
+    let b = new Bytes(n);
+    let i = 0;
+    while i < n {
+        b.set(i, bb.readUInt8(i));
+        i = i + 1;
+    }
+    return b;
+}
+
+fn copyIntoBuffer(bb: ByteBuffer, at: Int, src: Bytes) {
+    let i = 0;
+    while i < src.len() {
+        bb.writeUInt8(at + i, src.get(i));
+        i = i + 1;
+    }
+}
+
+fn strBytes(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn bytesToText(bb: ByteBuffer, startIdx: Int, endIdx: Int): String {
+    return bb.slice(startIdx, endIdx).readString(0, endIdx - startIdx);
+}
+
+fn putU16LE(b: Bytes, at: Int, v: Int) {
+    b.set(at, v);
+    b.set(at + 1, v >>> 8);
+}
+
+fn putU32LE(b: Bytes, at: Int, v: Int) {
+    b.set(at, v);
+    b.set(at + 1, v >>> 8);
+    b.set(at + 2, v >>> 16);
+    b.set(at + 3, v >>> 24);
+}
+
+fn putU64LE(b: Bytes, at: Int, v: Int) {
+    let i = 0;
+    while i < 8 {
+        b.set(at + i, v >>> (8 * i));
+        i = i + 1;
+    }
+}
+
+fn getU16LE(b: Bytes, at: Int): Int {
+    return (b.get(at) | (b.get(at + 1) << 8)) & 65535;
+}
+
+fn getU32LE(b: Bytes, at: Int): Int {
+    return (b.get(at) | (b.get(at + 1) << 8) | (b.get(at + 2) << 16) | (b.get(at + 3) << 24)) & 4294967295;
+}
+
+fn getU64LE(b: Bytes, at: Int): Int {
+    let v = 0;
+    let i = 7;
+    while i >= 0 {
+        v = (v << 8) | b.get(at + i);
+        i = i - 1;
+    }
+    return v;
+}
+
+fn signExtend32(v: Int): Int {
+    return (v << 32) >> 32;
+}
+
+fn signExtend16(v: Int): Int {
+    return (v << 48) >> 48;
+}
+
+const DIGITS: String = "0123456789abcdef";
+
+fn hexByte(b: Int): String {
+    let v = b & 255;
+    return DIGITS.slice((v >>> 4) & 15, ((v >>> 4) & 15) + 1) + DIGITS.slice(v & 15, (v & 15) + 1);
+}
+
+fn hexBytes(b: Bytes): String {
+    let out = "";
+    let i = 0;
+    while i < b.len() {
+        out = out + hexByte(b.get(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hexU(v: Int): String {
+    let out = "";
+    let shift = 60;
+    let started = false;
+    while shift >= 0 {
+        let d = (v >>> shift) & 15;
+        if started || d != 0 || shift == 0 {
+            started = true;
+            out = out + DIGITS.slice(d, d + 1);
+        }
+        shift = shift - 4;
+    }
+    return "0x" + out;
+}
+
+fn trimStart(text: String): String {
+    let i = 0;
+    let n = text.length();
+    while i < n {
+        let c = text.charCodeAt(i);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break;
+        }
+        i = i + 1;
+    }
+    return text.slice(i, n);
+}
+
+fn trimEnd(text: String): String {
+    let n = text.length();
+    while n > 0 {
+        let c = text.charCodeAt(n - 1);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break;
+        }
+        n = n - 1;
+    }
+    return text.slice(0, n);
+}
+
+fn trimEndChars(text: String, cut: String): String {
+    let n = text.length();
+    while n > 0 {
+        let tail = text.slice(n - 1, n);
+        if cut.contains(tail) {
+            n = n - 1;
+        } else {
+            break;
+        }
+    }
+    return text.slice(0, n);
+}
+
+fn trimEndNul(text: String): String {
+    let n = text.length();
+    while n > 0 && text.charCodeAt(n - 1) == 0 {
+        n = n - 1;
+    }
+    return text.slice(0, n);
+}
+
+fn decString(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let out = "";
+    if v < 0 {
+        let u: UInt = v as UInt;
+        while u > 0 {
+            let d: Int = Int(u % 10);
+            out = DIGITS.slice(d, d + 1) + out;
+            u = u / 10;
+        }
+    } else {
+        while v > 0 {
+            let d = v % 10;
+            out = DIGITS.slice(d, d + 1) + out;
+            v = v / 10;
+        }
+    }
+    return out;
+}
+
+fn padU64(v: Int): String {
+    let d = decString(v);
+    while d.length() < 20 {
+        d = "0" + d;
+    }
+    return d;
+}
+
+fn pairKey(a: Int, b: Int): String {
+    return padU64(a) + ":" + padU64(b);
+}
+
+fn tripleKey(a: Int, b: Int, c: Int): String {
+    return padU64(a) + ":" + padU64(b) + ":" + padU64(c);
+}
+
+fn parseU64Dec(text: String): Int {
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        u = u * 10 + UInt(c - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn parsePairKey(key: String): Array<Int> {
+    let cut = key.indexOf(":");
+    let first = key.slice(0, cut);
+    let rest = key.slice(cut + 1, key.length());
+    let cut2 = rest.indexOf(":");
+    let second = rest.slice(0, cut2);
+    let third = rest.slice(cut2 + 1, rest.length());
+    return[parseU64Dec(first), parseU64Dec(second), parseU64Dec(third)];
+}
+
+fn cmpU64(a: Int, b: Int): Int {
+    let au: UInt = a as UInt;
+    let bu: UInt = b as UInt;
+    if au < bu {
+        return -1;
+    }
+    if au > bu {
+        return 1;
+    }
+    return 0;
+}
+
+fn alignUpU64(v: Int, align: Int): Int {
+    let a = align;
+    if a < 1 {
+        a = 1;
+    }
+    return (v + (a - 1)) & ~(a - 1);
+}
+
+fn nextMultipleOf(v: Int, a: Int): Int {
+    let m = a;
+    if m < 1 {
+        m = 1;
+    }
+    let q = (v + (m - 1)) / m;
+    return q * m;
+}
+
+fn divCeil(v: Int, d: Int): Int {
+    if v % d == 0 {
+        return v / d;
+    }
+    return v / d + 1;
+}
+
+fn nextPowerOfTwo(v: Int): Int {
+    if v <= 1 {
+        return 1;
+    }
+    let p = 1;
+    while p < v {
+        p = p << 1;
+    }
+    return p;
+}
+
+fn cmpString(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    if a.length() > b.length() {
+        return 1;
+    }
+    return 0;
+}
+
+fn sortedNameCopy(names: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        out.push(names[i]);
+        i = i + 1;
+    }
+    sortInPlaceBy(out, (a: String, b: String) => cmpString(a, b));
+    return out;
+}
+
+fn dedupSortedCopy(items: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        if out.length() == 0 || out[out.length() - 1] != items[i] {
+            out.push(items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn indexOfName(names: Array<String>, name: String): Int {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn containsName(names: Array<String>, name: String): Bool {
+    return indexOfName(names, name) >= 0;
+}
+
+fn zerosArray(n: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < n {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copyBytesInto(dst: Bytes, at: Int, src: Bytes) {
+    let i = 0;
+    while i < src.len() {
+        dst.set(at + i, src.get(i));
+        i = i + 1;
+    }
+}

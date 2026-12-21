@@ -1,0 +1,2572 @@
+//! Section graph, symbol resolution, relocation planning, and the eh_frame
+//! plan, ported from `compiler/linker/src/core/graph.rs`.
+//!
+//! Rust's `BTreeMap`/`BTreeSet` become `Map`/`Set` from `@std/collections`
+//! with zero-padded string keys where the Rust side depends on ordered
+//! iteration; lookups keep identical semantics. The rayon parallel loops in
+//! `mark`, `icf_fold`, and `plan_slots` run sequentially here: every result
+//! is order-independent or re-collected in input order, so the outputs are
+//! the same, just single-threaded.
+import {
+    Map,
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import {
+    Section,
+    Object
+} from "./obj";
+import {
+    SymDb,
+    Def,
+    SymEntry
+} from "./symdb";
+import {
+    SymClass,
+    Plan,
+    Target
+} from "./target";
+import {
+    pairKey,
+    tripleKey,
+    parsePairKey,
+    cmpU64,
+    decString,
+    alignUpU64
+} from "./bytesx";
+
+const SHF_ALLOC: Int = 0x2;
+const SHF_EXECINSTR: Int = 0x4;
+const SHF_TLS: Int = 0x400;
+const SHF_WRITE: Int = 0x1;
+const SHN_UNDEF: Int = 0;
+const SHN_ABS: Int = 0xfff1;
+const SHN_COMMON: Int = 0xfff2;
+const SHT_GROUP: Int = 17;
+const SHT_GNU_VERSYM: Int = 0x6fffffff;
+const SHT_NOBITS: Int = 8;
+const SHT_NULL: Int = 0;
+const SHT_RELA: Int = 4;
+const SHT_STRTAB: Int = 3;
+const SHT_SYMTAB: Int = 2;
+const STB_GLOBAL: Int = 1;
+const STB_WEAK: Int = 2;
+const STT_FILE: Int = 4;
+const STT_GNU_IFUNC: Int = 10;
+const STT_SECTION: Int = 3;
+const STT_TLS: Int = 6;
+const STV_HIDDEN: Int = 2;
+
+const U32_MAX: Int = 4294967295;
+const USIZE_MAX: Int = -1;
+
+const FNV_OFFSET: Int = -3750763034362895579;
+const FNV_PRIME: Int = 1099511628211;
+const GOLDEN: Int = -7046029254386353131;
+
+export enum SecClass {
+    Skip,
+    Text,
+    Rodata,
+    EhFrame,
+    ExceptTable,
+    InitArray,
+    FiniArray,
+    Init,
+    Fini,
+    DataRelRo,
+    Data,
+    Bss,
+    Tdata,
+    Tbss,
+    Note,
+    NoteProperty,
+    GnuStack,
+    Debug
+}
+
+fn classify(sec: Section, name: String, keepDebug: Bool): SecClass {
+    if sec.kind == SHT_NULL || sec.kind == SHT_SYMTAB || sec.kind == SHT_STRTAB || sec.kind == SHT_RELA || sec.kind == SHT_GROUP || sec.kind == SHT_GNU_VERSYM {
+        return SecClass.Skip;
+    }
+    if name == ".note.GNU-stack" {
+        return SecClass.GnuStack;
+    }
+    if name == ".note.gnu.property" {
+        return SecClass.NoteProperty;
+    }
+    if name == ".note.stapsdt" {
+        return SecClass.Skip;
+    }
+    if name.startsWith(".debug") {
+        if keepDebug {
+            return SecClass.Debug;
+        }
+        return SecClass.Skip;
+    }
+    if name.startsWith(".comment") || name.startsWith(".llvm") || name == ".sframe" || name == ".eh_frame_hdr" {
+        return SecClass.Skip;
+    }
+    if name == ".eh_frame" {
+        return SecClass.EhFrame;
+    }
+    if name.startsWith(".gcc_except_table") {
+        return SecClass.ExceptTable;
+    }
+    if sec.kind == 14 || name.startsWith(".init_array") || name.startsWith(".ctors") || name.startsWith(".preinit_array") {
+        return SecClass.InitArray;
+    }
+    if sec.kind == 15 || name.startsWith(".fini_array") || name.startsWith(".dtors") {
+        return SecClass.FiniArray;
+    }
+    if name == ".init" {
+        return SecClass.Init;
+    }
+    if name == ".fini" {
+        return SecClass.Fini;
+    }
+    if (sec.flags & SHF_TLS) != 0 {
+        if sec.kind == SHT_NOBITS {
+            return SecClass.Tbss;
+        }
+        return SecClass.Tdata;
+    }
+    if sec.kind == 7 {
+        return SecClass.Note;
+    }
+    if (sec.flags & SHF_ALLOC) == 0 {
+        return SecClass.Skip;
+    }
+    if (sec.flags & SHF_EXECINSTR) != 0 {
+        return SecClass.Text;
+    }
+    if sec.kind == SHT_NOBITS {
+        return SecClass.Bss;
+    }
+    if (sec.flags & SHF_WRITE) != 0 {
+        if name.startsWith(".data.rel.ro") {
+            return SecClass.DataRelRo;
+        }
+        return SecClass.Data;
+    }
+    return SecClass.Rodata;
+}
+
+export class ObjData {
+    let label: String;
+    let commandLine: Bool;
+    let classes: Array<SecClass>;
+    let localTarget: Array<LocalTarget? >;
+
+    init(label: String, commandLine: Bool, classes: Array<SecClass>, localTarget: Array<LocalTarget? >) {
+        this.label = label;
+        this.commandLine = commandLine;
+        this.classes = classes;
+        this.localTarget = localTarget;
+    }
+}
+
+export class LocalTarget {
+    let sec: Int;
+    let value: Int;
+
+    init(sec: Int, value: Int) {
+        this.sec = sec;
+        this.value = value;
+    }
+}
+
+export enum GotKey {
+    Named(String),
+    Local(Int, Int, Int)
+}
+
+fn gotKeyText(key: GotKey): String {
+    switch key {
+        case.Named(name): return "N" + name;
+        case.Local(oi, sec, val): return "L" + pairKey(oi, sec) + ":" + decString(val);
+    }
+}
+
+export class GotSlot {
+    let key: GotKey;
+    let ifunc: Bool;
+    let dynamic: Bool;
+    let tlsIe: Bool;
+
+    init(key: GotKey, ifunc: Bool, dynamic: Bool, tlsIe: Bool) {
+        this.key = key;
+        this.ifunc = ifunc;
+        this.dynamic = dynamic;
+        this.tlsIe = tlsIe;
+    }
+}
+
+export class PltSlot {
+    let name: String;
+    let ifunc: Bool;
+
+    init(name: String, ifunc: Bool) {
+        this.name = name;
+        this.ifunc = ifunc;
+    }
+}
+
+export class PltPos {
+    let pos: Int;
+    let ifunc: Bool;
+
+    init(pos: Int, ifunc: Bool) {
+        this.pos = pos;
+        this.ifunc = ifunc;
+    }
+}
+
+export class TlsInfo {
+    let order: Array<Array<Int>>;
+    let dtpoff: Map<String, Int>;
+    let size: Int;
+    let align: Int;
+    let tdataEnd: Int;
+
+    init(order: Array<Array<Int>>, dtpoff: Map<String, Int>, size: Int, align: Int, tdataEnd: Int) {
+        this.order = order;
+        this.dtpoff = dtpoff;
+        this.size = size;
+        this.align = align;
+        this.tdataEnd = tdataEnd;
+    }
+}
+
+export class CieInfo {
+    let augR: Int;
+    let hasLsda: Bool;
+    let lsdaEnc: Int;
+
+    init(augR: Int, hasLsda: Bool, lsdaEnc: Int) {
+        this.augR = augR;
+        this.hasLsda = hasLsda;
+        this.lsdaEnc = lsdaEnc;
+    }
+}
+
+export class FdeSpan {
+    let start: Int;
+    let end: Int;
+    let pcOff: Int;
+    let pcSize: Int;
+    let augOff: Int;
+    let augLen: Int;
+    let cie: CieInfo;
+    let cieStart: Int;
+    let cieEnd: Int;
+
+    init(start: Int, end: Int, pcOff: Int, pcSize: Int, augOff: Int, augLen: Int, cie: CieInfo, cieStart: Int, cieEnd: Int) {
+        this.start = start;
+        this.end = end;
+        this.pcOff = pcOff;
+        this.pcSize = pcSize;
+        this.augOff = augOff;
+        this.augLen = augLen;
+        this.cie = cie;
+        this.cieStart = cieStart;
+        this.cieEnd = cieEnd;
+    }
+}
+
+fn readUleb(d: ByteBuffer, pos: Array<Int>): Int {
+    let r = 0;
+    let s = 0;
+    while true {
+        let p = pos[0];
+        if p >= d.length() {
+            return -1;
+        }
+        let b = d.readUInt8(p);
+        pos[0] = p + 1;
+        r = r | ((b & 0x7f) << s);
+        s = s + 7;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        if s > 63 {
+            return -1;
+        }
+    }
+    return r;
+}
+
+fn encSize(enc: Int): Int {
+    if enc == 0xff {
+        return 0;
+    }
+    let low = enc & 0x0f;
+    if low == 0 {
+        return 1;
+    }
+    if low == 1 {
+        return 2;
+    }
+    if low == 2 {
+        return 4;
+    }
+    return 8;
+}
+
+fn walkEhFrame(bytes: ByteBuffer): Array<FdeSpan> {
+    let out: Array<FdeSpan> = [];
+    let off = 0;
+    let cie = new CieInfo(0x1b, false, 0xff);
+    let cieStart = 0;
+    let cieEnd = 0;
+    while off + 8 <= bytes.length() {
+        let len = bytes.readUInt32LE(off);
+        if len == 0 {
+            break;
+        }
+        let total = 4 + ((len + 3) & ~3);
+        if off + total > bytes.length() {
+            break;
+        }
+        let id = bytes.readUInt32LE(off + 4);
+        if id == 0 {
+            let info = new CieInfo(0x1b, false, 0xff);
+            let k = off + 9;
+            let aug: Array<Int> = [];
+            while k < off + 4 + len && bytes.readUInt8(k) != 0 {
+                aug.push(bytes.readUInt8(k));
+                k = k + 1;
+            }
+            k = k + 1;
+            if aug.length() > 0 && aug[0] == 0x7a {
+                let pbox = [k];
+                readUleb(bytes, pbox);
+                let p = pbox[0];
+                if bytes.readUInt8(off + 8) == 1 {
+                    p = p + 1;
+                } else {
+                    readUleb(bytes, pbox);
+                    p = pbox[0];
+                }
+                let alenBox = readUleb(bytes, pbox);
+                p = pbox[0];
+                let alen = alenBox < 0? 0: alenBox;
+                let ad: Array<Int> = [];
+                let q0 = p;
+                let qi = 0;
+                while qi < alen && q0 + qi < bytes.length() {
+                    ad.push(bytes.readUInt8(q0 + qi));
+                    qi = qi + 1;
+                }
+                let q = 0;
+                if containsByte(aug, 0x4c) && q < ad.length() {
+                    info.hasLsda = true;
+                    info.lsdaEnc = ad[q];
+                    q = q + 1;
+                }
+                if containsByte(aug, 0x50) && q < ad.length() {
+                    let e = ad[q];
+                    q = q + 1 + encSize(e);
+                }
+                if containsByte(aug, 0x52) && q < ad.length() {
+                    info.augR = ad[q];
+                }
+            }
+            cie = info;
+            cieStart = off;
+            cieEnd = off + total;
+        } else {
+            let pcSize = encSize(cie.augR);
+            if pcSize == 0 {
+                break;
+            }
+            let augOff = off + 8 + pcSize * 2;
+            let augLen = 0;
+            if cie.hasLsda {
+                let pbox = [augOff];
+                let v = readUleb(bytes, pbox);
+                if v >= 0 {
+                    augLen = pbox[0] - augOff + v;
+                }
+            }
+            out.push(new FdeSpan(off, off + total, off + 8, pcSize, augOff, augLen, new CieInfo(cie.augR, cie.hasLsda, cie.lsdaEnc), cieStart, cieEnd));
+        }
+        off = off + total;
+    }
+    return out;
+}
+
+fn containsByte(items: Array<Int>, b: Int): Bool {
+    let i = 0;
+    while i < items.length() {
+        if items[i] == b {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export class CieEntry {
+    let body: Array<Int>;
+    let total: Int;
+    let live: Bool;
+    let firstOi: Int;
+    let firstSi: Int;
+    let firstStart: Int;
+
+    init(body: Array<Int>, total: Int, live: Bool, firstOi: Int, firstSi: Int, firstStart: Int) {
+        this.body = body;
+        this.total = total;
+        this.live = live;
+        this.firstOi = firstOi;
+        this.firstSi = firstSi;
+        this.firstStart = firstStart;
+    }
+}
+
+export class FdeOut {
+    let start: Int;
+    let end: Int;
+    let cie: Int;
+    let outOff: Int;
+
+    init(start: Int, end: Int, cie: Int, outOff: Int) {
+        this.start = start;
+        this.end = end;
+        this.cie = cie;
+        this.outOff = outOff;
+    }
+}
+
+export class EhSecPlan {
+    let fdes: Array<FdeOut>;
+    let outOff: Int;
+    let outSize: Int;
+
+    init(fdes: Array<FdeOut>, outOff: Int, outSize: Int) {
+        this.fdes = fdes;
+        this.outOff = outOff;
+        this.outSize = outSize;
+    }
+}
+
+export class EhPlan {
+    let cies: Array<CieEntry>;
+    let cieIndex: Map<String, Int>;
+    let sections: Map<String, EhSecPlan>;
+    let deadRel: Set<String>;
+    let total: Int;
+
+    init(cies: Array<CieEntry>, cieIndex: Map<String, Int>, sections: Map<String, EhSecPlan>, deadRel: Set<String>, total: Int) {
+        this.cies = cies;
+        this.cieIndex = cieIndex;
+        this.sections = sections;
+        this.deadRel = deadRel;
+        this.total = total;
+    }
+}
+
+fn cieMaskedKey(bytes: ByteBuffer, start: Int, end: Int, obj: Object, resolved: Array<TargetSym? >, secRelas: Array<Int>): Array<Int> {
+    let key: Array<Int> = [];
+    let i = start;
+    while i < end {
+        key.push(bytes.readUInt8(i));
+        i = i + 1;
+    }
+    let extra: Array<Array<Int>> = [];
+    let ei = 0;
+    while ei < secRelas.length() {
+        let r = obj.relas[secRelas[ei]];
+        let o = r.offset;
+        if o >= start && o < end {
+            let w = relocFieldWidth(r.kind);
+            let wi = 0;
+            while wi < w {
+                if o + wi - start < key.length() {
+                    key[o + wi - start] = 0;
+                }
+                wi = wi + 1;
+            }
+            let tid = 0;
+            let sym = r.sym;
+            if sym >= 0 && sym < resolved.length() {
+                let t = resolved[sym];
+                if t != null {
+                    let ts = t as TargetSym;
+                    if ts.name.length() > 0 {
+                        tid = fnv(strBytesLocal(ts.name));
+                    } else {
+                        tid = fnv([ts.obj & 255, ts.sec & 255]) ^ ts.value * GOLDEN;
+                    }
+                } else {
+                    tid = sym;
+                }
+            } else {
+                tid = sym;
+            }
+            extra.push([o - start, r.kind, tid]);
+        }
+        ei = ei + 1;
+    }
+    sortInPlaceBy(extra, (a: Array<Int>, b: Array<Int>) => {
+        let c = cmpU64(a[0], b[0]);
+        if c != 0 {
+            return c;
+        }
+        c = cmpU64(a[1], b[1]);
+        if c != 0 {
+            return c;
+        }
+        return cmpU64(a[2], b[2]);
+    });
+    let ei2 = 0;
+    while ei2 < extra.length() {
+        let row = extra[ei2];
+        putLe6(key, row[0]);
+        putLe6(key, row[1]);
+        putLe6(key, row[2]);
+        ei2 = ei2 + 1;
+    }
+    return key;
+}
+
+fn putLe6(out: Array<Int>, v: Int) {
+    let i = 0;
+    while i < 8 {
+        out.push((v >>> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn strBytesLocal(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+export class Graph {
+    let objs: Array<ObjData>;
+    let kept: Array<Array<Bool>>;
+    let relaIdx: Array<Array<Array<Int>>>;
+    let got: Array<GotSlot>;
+    let gotIndex: Map<String, Int>;
+    let plt: Array<PltSlot>;
+    let pltIndex: Map<String, Int>;
+    let pltPos: Map<String, PltPos>;
+    let pltGot: Map<String, Int>;
+    let tls: TlsInfo;
+    let commons: Array<CommonTriple>;
+    let commonAddr: Map<String, Int>;
+    let hasEntry: Bool;
+    let entryObj: Int;
+    let entrySec: Int;
+    let entryVal: Int;
+    let consumedCall: Set<String>;
+    let icfRedirect: Map<String, String>;
+    let icfAlign: Map<String, Int>;
+    let eh: EhPlan;
+    let ehCieOff: Array<Int>;
+    let mergedOff: Map<String, Int>;
+    let usedNames: Set<String>;
+    let resolved: Array<Array<TargetSym? >>;
+    let relaxed: Set<String>;
+    let dynAbs: Array<DynAbsEntry>;
+    let neededLibs: Set<String>;
+    let execStack: Bool;
+
+    init(
+        objs: Array<ObjData>,
+        kept: Array<Array<Bool>>,
+        relaIdx: Array<Array<Array<Int>>>) {
+            this.objs = objs;
+            this.kept = kept;
+            this.relaIdx = relaIdx;
+            this.got = [];
+            this.gotIndex = new Map<String, Int>();
+            this.plt = [];
+            this.pltIndex = new Map<String, Int>();
+            this.pltPos = new Map<String, PltPos>();
+            this.pltGot = new Map<String, Int>();
+            this.tls = new TlsInfo([], new Map<String, Int>(), 0, 1, 0);
+            this.commons = [];
+            this.commonAddr = new Map<String, Int>();
+            this.hasEntry = false;
+            this.entryObj = 0;
+            this.entrySec = 0;
+            this.entryVal = 0;
+            this.consumedCall = new Set<String>();
+            this.icfRedirect = new Map<String, String>();
+            this.icfAlign = new Map<String, Int>();
+            this.eh = new EhPlan([], new Map<String, Int>(), new Map<String, EhSecPlan>(), new Set<String>(), 0);
+            this.ehCieOff = [];
+            this.mergedOff = new Map<String, Int>();
+            this.usedNames = new Set<String>();
+            this.resolved = [];
+            this.relaxed = new Set<String>();
+            this.dynAbs = [];
+            this.neededLibs = new Set<String>();
+            this.execStack = false;
+        }
+}
+
+export class CommonTriple {
+    let name: String;
+    let size: Int;
+    let align: Int;
+
+    init(name: String, size: Int, align: Int) {
+        this.name = name;
+        this.size = size;
+        this.align = align;
+    }
+}
+
+export class DynAbsEntry {
+    let oi: Int;
+    let si: Int;
+    let offset: Int;
+    let name: String;
+    let addend: Int;
+
+    init(oi: Int, si: Int, offset: Int, name: String, addend: Int) {
+        this.oi = oi;
+        this.si = si;
+        this.offset = offset;
+        this.name = name;
+        this.addend = addend;
+    }
+}
+
+export class DynSym {
+    let func: Bool;
+    let lib: String;
+
+    init(func: Bool, lib: String) {
+        this.func = func;
+        this.lib = lib;
+    }
+}
+
+export class BuildResult {
+    let data: ObjData;
+    let defined: Array<String>;
+    let referenced: Array<String>;
+
+    init(data: ObjData, defined: Array<String>, referenced: Array<String>) {
+        this.data = data;
+        this.defined = defined;
+        this.referenced = referenced;
+    }
+}
+
+fn buildObject(obj: Object, oi: Int, label: String, commandLine: Bool, keepDebug: Bool, db: SymDb, winners: Map<String, Int>): BuildResult throws {
+    let loserSecs = new Set<Int>();
+    let gi = 0;
+    while gi < obj.groups.length() {
+        let grp = obj.groups[gi];
+        let signame = obj.symbolName(grp.signature);
+        let existing = winners.get(signame);
+        if existing != null {
+            let mi = 0;
+            while mi < grp.members.length() {
+                loserSecs.add(grp.members[mi]);
+                mi = mi + 1;
+            }
+        } else {
+            winners.set(signame, oi);
+        }
+        gi = gi + 1;
+    }
+    let classes: Array<SecClass> = [];
+    let si = 0;
+    while si < obj.sections.length() {
+        if loserSecs.has(si) {
+            classes.push(SecClass.Skip);
+            si = si + 1;
+            continue;
+        }
+        let name = "";
+        try {
+            name = obj.sectionName(si);
+        } catch (err) {
+            name = "";
+        }
+        classes.push(classify(obj.sections[si], name, keepDebug));
+        si = si + 1;
+    }
+    let localTarget: Array<LocalTarget? > = [];
+    let li = 0;
+    while li < obj.symbols.length() {
+        localTarget.push(null);
+        li = li + 1;
+    }
+    let defined: Array<String> = [];
+    let referenced: Array<String> = [];
+    li = 0;
+    while li < obj.symbols.length() {
+        let sym = obj.symbols[li];
+        if sym.bind == STB_GLOBAL || sym.bind == STB_WEAK {
+            li = li + 1;
+            continue;
+        }
+        if sym.kind == STT_SECTION {
+            localTarget[li] = new LocalTarget(sym.shndx, 0);
+        } else if sym.kind != STT_FILE && sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS && sym.shndx != SHN_COMMON {
+            localTarget[li] = new LocalTarget(sym.shndx, sym.value);
+        }
+        li = li + 1;
+    }
+    li = 0;
+    while li < obj.symbols.length() {
+        let sym = obj.symbols[li];
+        if sym.bind != STB_GLOBAL && sym.bind != STB_WEAK {
+            li = li + 1;
+            continue;
+        }
+        if sym.kind == STT_FILE {
+            li = li + 1;
+            continue;
+        }
+        let name = obj.symbolName(li);
+        if loserSecs.has(sym.shndx) {
+            li = li + 1;
+            continue;
+        }
+        if sym.shndx == SHN_UNDEF {
+            db.noteRef(name, oi, sym.bind == STB_GLOBAL, sym.vis == STV_HIDDEN, sym.kind);
+            referenced.push(name);
+        } else if sym.shndx == SHN_COMMON {
+            if sym.bind == STB_GLOBAL {
+                db.defineCommon(name, sym.size, sym.value);
+                defined.push(name);
+            }
+        } else if sym.shndx == SHN_ABS {
+            db.define(
+                name,
+                new Def(oi, U32_MAX, sym.value, sym.size, sym.bind, sym.kind, sym.vis, sym.kind == STT_TLS, sym.kind == STT_GNU_IFUNC, true),
+                label,
+                oi,
+                label);
+                defined.push(name);
+        } else {
+            db.define(
+                name,
+                new Def(oi, sym.shndx, sym.value, sym.size, sym.bind, sym.kind, sym.vis, sym.kind == STT_TLS, sym.kind == STT_GNU_IFUNC, false),
+                label,
+                oi,
+                label);
+                defined.push(name);
+        }
+        li = li + 1;
+    }
+    let call4 = new Set<String>();
+    let ri = 0;
+    while ri < obj.relas.length() {
+        let q = obj.relas[ri];
+        if q.kind == 4 {
+            call4.add(pairKey(q.section, q.offset));
+        }
+        ri = ri + 1;
+    }
+    let tlsCalls = new Set<Int>();
+    ri = 0;
+    while ri < obj.relas.length() {
+        let rela = obj.relas[ri];
+        if rela.kind != 19 && rela.kind != 20 {
+            ri = ri + 1;
+            continue;
+        }
+        let delta = rela.kind == 19? 8: 5;
+        if call4.has(pairKey(rela.section, rela.offset + delta)) {
+            tlsCalls.add(rela.offset + delta);
+        }
+        ri = ri + 1;
+    }
+    ri = 0;
+    while ri < obj.relas.length() {
+        let rela = obj.relas[ri];
+        let s = rela.section;
+        if s < 0 || s >= classes.length() || classes[s] == SecClass.Skip {
+            ri = ri + 1;
+            continue;
+        }
+        if tlsCalls.has(rela.offset) {
+            ri = ri + 1;
+            continue;
+        }
+        if rela.sym < 0 || rela.sym >= obj.symbols.length() {
+            throw label + ": bad relocation symbol";
+        }
+        let sym = obj.symbols[rela.sym];
+        if sym.bind == STB_GLOBAL || sym.bind == STB_WEAK {
+            let name = obj.symbolName(rela.sym);
+            db.noteRef(name, oi, sym.bind == STB_GLOBAL, sym.vis == STV_HIDDEN, sym.kind);
+            referenced.push(name);
+        }
+        ri = ri + 1;
+    }
+    return new BuildResult(new ObjData(label, commandLine, classes, localTarget), defined, referenced);
+}
+
+export class TargetSym {
+    let obj: Int;
+    let sec: Int;
+    let value: Int;
+    let ifunc: Bool;
+    let tls: Bool;
+    let dynamic: Bool;
+    let dynFunc: Bool;
+    let weakZero: Bool;
+    let common: Bool;
+    let name: String;
+
+    init(obj: Int, sec: Int, value: Int, ifunc: Bool, tls: Bool, dynamic: Bool, dynFunc: Bool, weakZero: Bool, common: Bool, name: String) {
+        this.obj = obj;
+        this.sec = sec;
+        this.value = value;
+        this.ifunc = ifunc;
+        this.tls = tls;
+        this.dynamic = dynamic;
+        this.dynFunc = dynFunc;
+        this.weakZero = weakZero;
+        this.common = common;
+        this.name = name;
+    }
+}
+
+fn resolveSym(oi: Int, label: String, obj: Object, locals: Array<LocalTarget? >, symIdx: Int, db: SymDb, dynSyms: Map<String, DynSym>): TargetSym throws {
+    if symIdx < 0 || symIdx >= obj.symbols.length() {
+        throw label + ": bad relocation symbol";
+    }
+    let sym = obj.symbols[symIdx];
+    if sym.bind != STB_GLOBAL && sym.bind != STB_WEAK {
+        if symIdx < locals.length() {
+            let lt = locals[symIdx];
+            if lt != null {
+                let t = lt as LocalTarget;
+                return new TargetSym(oi, t.sec, t.value, false, sym.kind == STT_TLS, false, false, false, false, "");
+            }
+        }
+        throw label + ": unsupported local relocation target";
+    }
+    let name = obj.symbolName(symIdx);
+    let e = db.get(name);
+    if e != null {
+        let entry = e as SymEntry;
+        if entry.commonSize > 0 {
+            let d = entry.def;
+            let weakOrNone = d == null || (d as Def).bind != STB_GLOBAL;
+            if weakOrNone {
+                return new TargetSym(USIZE_MAX, U32_MAX, 0, false, false, false, false, false, true, name);
+            }
+        }
+        let d = entry.def;
+        if d != null {
+            let def = d as Def;
+            return new TargetSym(def.obj, def.sec, def.value, def.ifunc, def.tls, false, false, false, false, name);
+        }
+    }
+    let ds = dynSyms.get(name);
+    if ds != null {
+        let dsl = ds as DynSym;
+        return new TargetSym(USIZE_MAX, U32_MAX, 0, false, false, true, dsl.func, false, false, name);
+    }
+    if sym.bind == STB_WEAK {
+        return new TargetSym(oi, U32_MAX, 0, false, false, false, false, true, false, name);
+    }
+    throw "undefined symbol `" + name + "` referenced by " + label;
+}
+
+fn symClass(t: TargetSym): SymClass {
+    if t.weakZero {
+        return SymClass.WeakUndef;
+    }
+    if t.ifunc {
+        return SymClass.Ifunc;
+    }
+    if t.tls {
+        return SymClass.Tls;
+    }
+    if t.dynamic {
+        if t.dynFunc {
+            return SymClass.DynamicFunc;
+        }
+        return SymClass.DynamicData;
+    }
+    return SymClass.Local;
+}
+
+fn relaIndex(obj: Object): Array<Array<Int>> {
+    let idx: Array<Array<Int>> = [];
+    let i = 0;
+    while i < obj.sections.length() {
+        idx.push([]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < obj.relas.length() {
+        let r = obj.relas[i];
+        if r.section >= 0 && r.section < idx.length() {
+            idx[r.section].push(i);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < idx.length() {
+        let v = idx[i];
+        sortInPlaceBy(v, (a: Int, b: Int) => cmpU64(obj.relas[a].offset, obj.relas[b].offset));
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn mark(parsed: Array<Object>, objs: Array<ObjData>, db: SymDb, dynSyms: Map<String, DynSym>, entryName: String, keepDebug: Bool): Graph throws {
+    let kept: Array<Array<Bool>> = [];
+    let oi = 0;
+    while oi < parsed.length() {
+        let row: Array<Bool> = [];
+        let si = 0;
+        while si < parsed[oi].sections.length() {
+            row.push(false);
+            si = si + 1;
+        }
+        kept.push(row);
+        oi = oi + 1;
+    }
+    let queue: Array<Array<Int>> = [];
+    let qhead = 0;
+    let st = new MarkState(kept, queue);
+    let pushKept = (oi2: Int, sec: Int) => {
+        let s = sec;
+        if s >= 0 && s < st.kept[oi2].length() && !st.kept[oi2][s] {
+            st.kept[oi2][s] = true;
+            st.queue.push([oi2, sec]);
+        }
+    };
+    oi = 0;
+    while oi < parsed.length() {
+        let si2 = 0;
+        while si2 < parsed[oi].sections.length() {
+            let c = objs[oi].classes[si2];
+            if c == SecClass.Init || c == SecClass.InitArray || c == SecClass.Fini || c == SecClass.FiniArray || c == SecClass.Note {
+                pushKept(oi, si2);
+            } else if c == SecClass.Debug && keepDebug {
+                pushKept(oi, si2);
+            }
+            si2 = si2 + 1;
+        }
+        oi = oi + 1;
+    }
+    let e = db.get(entryName);
+    let entryObj = USIZE_MAX;
+    let entrySec = U32_MAX;
+    let entryVal = 0;
+    if e != null {
+        let d = (e as SymEntry).def;
+        if d != null && (d as Def).obj != USIZE_MAX && (d as Def).sec != U32_MAX {
+            entryObj = (d as Def).obj;
+            entrySec = (d as Def).sec;
+            entryVal = (d as Def).value;
+        }
+    }
+    if entryObj == USIZE_MAX || entrySec == U32_MAX {
+        throw "entry symbol `" + entryName + "` is undefined";
+    }
+    pushKept(entryObj, entrySec);
+    let resolved: Array<Array<TargetSym? >> = [];
+    oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let row: Array<TargetSym? > = [];
+        let si3 = 0;
+        while si3 < obj.symbols.length() {
+            row.push(null);
+            si3 = si3 + 1;
+        }
+        let seen: Array<Bool> = [];
+        si3 = 0;
+        while si3 < row.length() {
+            seen.push(false);
+            si3 = si3 + 1;
+        }
+        let ri = 0;
+        while ri < obj.relas.length() {
+            let symIdx = obj.relas[ri].sym;
+            if symIdx >= 0 && symIdx < row.length() && !seen[symIdx] {
+                seen[symIdx] = true;
+                let resolvedSym: TargetSym? = null;
+                try {
+                    resolvedSym = resolveSym(oi, objs[oi].label, obj, objs[oi].localTarget, symIdx, db, dynSyms);
+                } catch (err) {
+                    resolvedSym = null;
+                }
+                row[symIdx] = resolvedSym;
+            }
+            ri = ri + 1;
+        }
+        resolved.push(row);
+        oi = oi + 1;
+    }
+    let ridx: Array<Array<Array<Int>>> = [];
+    oi = 0;
+    while oi < parsed.length() {
+        ridx.push(relaIndex(parsed[oi]));
+        oi = oi + 1;
+    }
+    let ehPc = new Map<String, Array<Array<Int>>>();
+    oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let si4 = 0;
+        while si4 < objs[oi].classes.length() {
+            if objs[oi].classes[si4] != SecClass.EhFrame {
+                si4 = si4 + 1;
+                continue;
+            }
+            let bytes: ByteBuffer = ByteBuffer.allocate(0);
+            try {
+                bytes = obj.sectionBytes(si4);
+            } catch (err) {
+                bytes = ByteBuffer.allocate(0);
+            }
+            let spans = walkEhFrame(bytes);
+            let ranges: Array<Array<Int>> = [];
+            let fi = 0;
+            while fi < spans.length() {
+                ranges.push([spans[fi].pcOff, spans[fi].pcOff + spans[fi].pcSize]);
+                fi = fi + 1;
+            }
+            sortInPlaceBy(ranges, (a: Array<Int>, b: Array<Int>) => {
+                let c = cmpU64(a[0], b[0]);
+                if c != 0 {
+                    return c;
+                }
+                return cmpU64(a[1], b[1]);
+            });
+            let merged: Array<Array<Int>> = [];
+            fi = 0;
+            while fi < ranges.length() {
+                let r = ranges[fi];
+                if merged.length() > 0 {
+                    let last = merged[merged.length() - 1];
+                    if r[0] <= last[1] {
+                        if r[1] > last[1] {
+                            last[1] = r[1];
+                        }
+                        fi = fi + 1;
+                        continue;
+                    }
+                }
+                merged.push([r[0], r[1]]);
+                fi = fi + 1;
+            }
+            ehPc.set(pairKey(oi, si4), merged);
+            si4 = si4 + 1;
+        }
+        oi = oi + 1;
+    }
+    oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let si5 = 0;
+        while si5 < objs[oi].classes.length() {
+            if objs[oi].classes[si5] != SecClass.EhFrame {
+                si5 = si5 + 1;
+                continue;
+            }
+            let targets: Array<Array<Int>> = [];
+            let list = ridx[oi][si5];
+            let li = 0;
+            while li < list.length() {
+                let r = obj.relas[list[li]];
+                if followFn(objs, ehPc, oi, si5, r.offset) {
+                    if r.sym >= 0 && r.sym < resolved[oi].length() {
+                        let t = resolved[oi][r.sym];
+                        if t != null {
+                            let ts = t as TargetSym;
+                            if !ts.dynamic && !ts.weakZero && !ts.common && ts.obj != USIZE_MAX && ts.sec != U32_MAX {
+                                if ts.sec >= 0 && ts.sec < kept[ts.obj].length() && objs[ts.obj].classes[ts.sec] != SecClass.Skip {
+                                    targets.push([ts.obj, ts.sec]);
+                                }
+                            }
+                        }
+                    }
+                }
+                li = li + 1;
+            }
+            let ti = 0;
+            while ti < targets.length() {
+                pushKept(targets[ti][0], targets[ti][1]);
+                ti = ti + 1;
+            }
+            si5 = si5 + 1;
+        }
+        oi = oi + 1;
+    }
+    while qhead < queue.length() {
+        let item = queue[qhead];
+        qhead = qhead + 1;
+        let oi2 = item[0];
+        let sec = item[1];
+        if sec < 0 || sec >= ridx[oi2].length() {
+            continue;
+        }
+        if sec < objs[oi2].classes.length() && objs[oi2].classes[sec] == SecClass.Debug {
+            continue;
+        }
+        let list = ridx[oi2][sec];
+        let li = 0;
+        while li < list.length() {
+            let rela = parsed[oi2].relas[list[li]];
+            if !followFn(objs, ehPc, oi2, sec, rela.offset) {
+                li = li + 1;
+                continue;
+            }
+            if rela.sym < 0 || rela.sym >= resolved[oi2].length() {
+                li = li + 1;
+                continue;
+            }
+            let tt = resolved[oi2][rela.sym];
+            if tt == null {
+                li = li + 1;
+                continue;
+            }
+            let t = tt as TargetSym;
+            if t.dynamic || t.weakZero || t.common || t.obj == USIZE_MAX || t.sec == U32_MAX {
+                li = li + 1;
+                continue;
+            }
+            let s = t.sec;
+            if s >= 0 && s < kept[t.obj].length() && objs[t.obj].classes[s] != SecClass.Skip {
+                pushKept(t.obj, t.sec);
+            }
+            li = li + 1;
+        }
+    }
+    oi = 0;
+    while oi < parsed.length() {
+        let hasText = false;
+        let si6 = 0;
+        while si6 < objs[oi].classes.length() {
+            if kept[oi][si6] && objs[oi].classes[si6] == SecClass.Text {
+                hasText = true;
+            }
+            si6 = si6 + 1;
+        }
+        if hasText {
+            si6 = 0;
+            while si6 < objs[oi].classes.length() {
+                if objs[oi].classes[si6] == SecClass.EhFrame {
+                    kept[oi][si6] = true;
+                }
+                si6 = si6 + 1;
+            }
+        }
+        oi = oi + 1;
+    }
+    let changed = true;
+    while changed {
+        changed = false;
+        let extra: Array<Array<Int>> = [];
+        oi = 0;
+        while oi < parsed.length() {
+            let obj = parsed[oi];
+            let gi = 0;
+            while gi < obj.groups.length() {
+                let grp = obj.groups[gi];
+                let any = false;
+                let mi = 0;
+                while mi < grp.members.length() {
+                    let m = grp.members[mi];
+                    if m >= 0 && m < kept[oi].length() && kept[oi][m] {
+                        any = true;
+                    }
+                    mi = mi + 1;
+                }
+                if any {
+                    mi = 0;
+                    while mi < grp.members.length() {
+                        let m = grp.members[mi];
+                        if m >= 0 && m < kept[oi].length() && !kept[oi][m] && objs[oi].classes[m] != SecClass.Skip && obj.sections[m].kind != SHT_RELA {
+                            extra.push([oi, m]);
+                        }
+                        mi = mi + 1;
+                    }
+                }
+                gi = gi + 1;
+            }
+            oi = oi + 1;
+        }
+        let xi = 0;
+        while xi < extra.length() {
+            let oi2 = extra[xi][0];
+            let sec = extra[xi][1];
+            if !kept[oi2][sec] {
+                kept[oi2][sec] = true;
+                queue.push([oi2, sec]);
+                changed = true;
+            }
+            xi = xi + 1;
+        }
+        while qhead < queue.length() {
+            let item = queue[qhead];
+            qhead = qhead + 1;
+            let oi3 = item[0];
+            let sec = item[1];
+            if sec < 0 || sec >= ridx[oi3].length() {
+                continue;
+            }
+            if sec < objs[oi3].classes.length() && objs[oi3].classes[sec] == SecClass.Debug {
+                continue;
+            }
+            let list = ridx[oi3][sec];
+            let li = 0;
+            while li < list.length() {
+                let rela = parsed[oi3].relas[list[li]];
+                if followFn(objs, ehPc, oi3, sec, rela.offset) {
+                    if rela.sym >= 0 && rela.sym < resolved[oi3].length() {
+                        let tt = resolved[oi3][rela.sym];
+                        if tt != null {
+                            let t = tt as TargetSym;
+                            if !t.dynamic && !t.weakZero && !t.common && t.obj != USIZE_MAX && t.sec != U32_MAX {
+                                let s = t.sec;
+                                if s >= 0 && s < kept[t.obj].length() && objs[t.obj].classes[s] != SecClass.Skip && !kept[t.obj][s] {
+                                    kept[t.obj][s] = true;
+                                    queue.push([t.obj, t.sec]);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                li = li + 1;
+            }
+        }
+    }
+    if e != null {
+        let d = (e as SymEntry).def;
+        if d == null || (d as Def).obj == USIZE_MAX || (d as Def).sec == U32_MAX {
+            throw "entry symbol `" + entryName + "` is undefined";
+        }
+        entryObj = (d as Def).obj;
+        entrySec = (d as Def).sec;
+        entryVal = (d as Def).value;
+    } else {
+        throw "entry symbol `" + entryName + "` is undefined";
+    }
+    let g = new Graph(objs, kept, ridx);
+    g.hasEntry = true;
+    g.entryObj = entryObj;
+    g.entrySec = entrySec;
+    g.entryVal = entryVal;
+    g.resolved = resolved;
+    return g;
+}
+
+fn fnv(data: Array<Int>): Int {
+    let h = FNV_OFFSET;
+    let i = 0;
+    while i < data.length() {
+        h = h ^ data[i];
+        h = h * FNV_PRIME;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn relocFieldWidth(kind: Int): Int {
+    if kind == 1 || kind == 24 {
+        return 8;
+    }
+    return 4;
+}
+
+export class IcfReloc {
+    let offset: Int;
+    let kind: Int;
+    let addend: Int;
+    let tid: Int;
+    let targetOi: Int;
+    let targetSec: Int;
+    let targetValue: Int;
+    let hasTarget: Bool;
+
+    init(offset: Int, kind: Int, addend: Int, tid: Int, targetOi: Int, targetSec: Int, targetValue: Int, hasTarget: Bool) {
+        this.offset = offset;
+        this.kind = kind;
+        this.addend = addend;
+        this.tid = tid;
+        this.targetOi = targetOi;
+        this.targetSec = targetSec;
+        this.targetValue = targetValue;
+        this.hasTarget = hasTarget;
+    }
+}
+
+export class BuiltSection {
+    let oi: Int;
+    let si: Int;
+    let hash: Int;
+    let rels: Array<IcfReloc>;
+
+    init(oi: Int, si: Int, hash: Int, rels: Array<IcfReloc>) {
+        this.oi = oi;
+        this.si = si;
+        this.hash = hash;
+        this.rels = rels;
+    }
+}
+
+export class SigRow {
+    let offset: Int;
+    let kind: Int;
+    let addend: Int;
+    let tid: Int;
+    let text: Bool;
+    let hasTarget: Bool;
+    let targetPos: Int;
+    let targetValue: Int;
+    let ident: Int;
+
+    init(offset: Int, kind: Int, addend: Int, tid: Int, text: Bool, hasTarget: Bool, targetPos: Int, targetValue: Int, ident: Int) {
+        this.offset = offset;
+        this.kind = kind;
+        this.addend = addend;
+        this.tid = tid;
+        this.text = text;
+        this.hasTarget = hasTarget;
+        this.targetPos = targetPos;
+        this.targetValue = targetValue;
+        this.ident = ident;
+    }
+}
+
+fn icfFold(g: Graph, parsed: Array<Object>) throws {
+    let ids: Array<Array<Int>> = [];
+    let oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if g.kept[oi][si] && g.objs[oi].classes[si] != SecClass.Skip {
+                ids.push([oi, si]);
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let built: Array<BuiltSection> = [];
+    let bi = 0;
+    while bi < ids.length() {
+        let oi2 = ids[bi][0];
+        let si = ids[bi][1];
+        let obj = parsed[oi2];
+        let bytes = obj.sectionBytes(si);
+        let masked: Array<Int> = [];
+        let i = 0;
+        while i < bytes.length() {
+            masked.push(bytes.readUInt8(i));
+            i = i + 1;
+        }
+        let rl: Array<IcfReloc> = [];
+        let list = g.relaIdx[oi2][si];
+        let li = 0;
+        while li < list.length() {
+            let r = obj.relas[list[li]];
+            let w = relocFieldWidth(r.kind);
+            let o = r.offset;
+            if o + w <= masked.length() {
+                let wi = 0;
+                while wi < w {
+                    masked[o + wi] = 0;
+                    wi = wi + 1;
+                }
+            }
+            let tid = 0;
+            let tOi = 0;
+            let tSec = 0;
+            let tVal = 0;
+            let hasTarget = false;
+            if r.sym >= 0 && r.sym < g.resolved[oi2].length() {
+                let t = g.resolved[oi2][r.sym];
+                if t != null {
+                    let ts = t as TargetSym;
+                    if ts.dynamic || ts.weakZero || ts.common {
+                        tid = fnv(strBytesLocal(ts.name));
+                    } else if ts.obj == USIZE_MAX || ts.sec == U32_MAX {
+                        tid = 0;
+                    } else {
+                        tid = 0;
+                        tOi = ts.obj;
+                        tSec = ts.sec;
+                        tVal = ts.value;
+                        hasTarget = true;
+                    }
+                }
+            }
+            rl.push(new IcfReloc(o, r.kind, r.addend, tid, tOi, tSec, tVal, hasTarget));
+            li = li + 1;
+        }
+        sortInPlaceBy(rl, (a: IcfReloc, b: IcfReloc) => cmpIcfReloc(a, b));
+        built.push(new BuiltSection(oi2, si, fnv(masked), rl));
+        bi = bi + 1;
+    }
+    let pos = new Map<String, Int>();
+    bi = 0;
+    while bi < ids.length() {
+        pos.set(pairKey(ids[bi][0], ids[bi][1]), bi);
+        bi = bi + 1;
+    }
+    let base: Array<Int> = [];
+    let sigs: Array<Array<SigRow>> = [];
+    bi = 0;
+    while bi < built.length() {
+        let b = built[bi];
+        base.push(b.hash);
+        let v: Array<SigRow> = [];
+        let ri = 0;
+        while ri < b.rels.length() {
+            let r = b.rels[ri];
+            let text = false;
+            let hasT = false;
+            let tPos = 0;
+            let tVal = 0;
+            let ident = 0;
+            if r.hasTarget {
+                // Only text folds by equivalence. Two zero-initialized
+                // statics have identical bytes but independent state, so
+                // folding their readers would alias one map onto another.
+                let cls = SecClass.Skip;
+                if r.targetSec >= 0 && r.targetSec < g.objs[r.targetOi].classes.length() {
+                    cls = g.objs[r.targetOi].classes[r.targetSec];
+                }
+                text = cls == SecClass.Text;
+                let p = pos.get(pairKey(r.targetOi, r.targetSec));
+                if p != null {
+                    hasT = true;
+                    tPos = p as Int;
+                    tVal = r.targetValue;
+                } else {
+                    ident = (r.targetOi << 32) | r.targetSec;
+                }
+            }
+            v.push(new SigRow(r.offset, r.kind, r.addend, r.tid, text, hasT, tPos, tVal, ident));
+            ri = ri + 1;
+        }
+        sigs.push(v);
+        bi = bi + 1;
+    }
+    let keys = base;
+    let round = 0;
+    while round < 16 {
+        let next: Array<Int> = [];
+        let p = 0;
+        while p < ids.length() {
+            let h = base[p];
+            let sig: Array<SigRow> = sigs[p];
+            sortInPlaceBy(sig, (a: SigRow, b: SigRow) => {
+                let c = cmpU64(a.offset, b.offset);
+                if c != 0 {
+                    return c;
+                }
+                c = cmpU64(a.kind, b.kind);
+                if c != 0 {
+                    return c;
+                }
+                if a.addend < b.addend {
+                    return -1;
+                }
+                if a.addend > b.addend {
+                    return 1;
+                }
+                return cmpU64(a.tid, b.tid);
+            });
+            let si2 = 0;
+            while si2 < sig.length() {
+                let row = sig[si2];
+                let tid = row.tid;
+                if row.hasTarget {
+                    if row.text {
+                        tid = keys[row.targetPos] ^ row.targetValue * GOLDEN;
+                    } else {
+                        tid = row.ident * GOLDEN ^ row.targetValue * FNV_PRIME ^ row.targetPos * FNV_PRIME;
+                    }
+                }
+                h = h ^ row.offset * GOLDEN + row.kind + row.addend;
+                h = h * FNV_PRIME;
+                h = h ^ tid;
+                h = h * FNV_PRIME;
+                si2 = si2 + 1;
+            }
+            next.push(h);
+            p = p + 1;
+        }
+        if arraysEqual(keys, next) {
+            break;
+        }
+        keys = next;
+        round = round + 1;
+    }
+    let keyMap = new Map<String, Int>();
+    bi = 0;
+    while bi < ids.length() {
+        keyMap.set(pairKey(ids[bi][0], ids[bi][1]), keys[bi]);
+        bi = bi + 1;
+    }
+    let groups = new Map<String, Array<Array<Int>>>();
+    oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if g.objs[oi].classes[si] != SecClass.Text || !g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            if obj.sections[si].size == 0 {
+                si = si + 1;
+                continue;
+            }
+            let excluded = false;
+            let list = g.relaIdx[oi][si];
+            let li = 0;
+            while li < list.length() {
+                let k = obj.relas[list[li]].kind;
+                if k == 1 || k == 10 || k == 11 {
+                    excluded = true;
+                }
+                li = li + 1;
+            }
+            if excluded {
+                si = si + 1;
+                continue;
+            }
+            let pbox = pos.get(pairKey(oi, si));
+            if pbox == null {
+                si = si + 1;
+                continue;
+            }
+            let gkey = "g" + padHash(keys[pbox as Int]);
+            let existing = groups.get(gkey);
+            if existing == null {
+                let fresh: Array<Array<Int>> = [];
+                groups.set(gkey, fresh);
+                fresh.push([oi, si]);
+            } else {
+                (existing as Array<Array<Int>>).push([oi, si]);
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    for gkey in groups.sortedKeys() {
+        let members = groups.get(gkey);
+        let sorted = members as Array<Array<Int>>;
+        if sorted.length() < 2 {
+            continue;
+        }
+        sortInPlaceBy(sorted, (a: Array<Int>, b: Array<Int>) => {
+            let c = cmpU64(a[0], b[0]);
+            if c != 0 {
+                return c;
+            }
+            return cmpU64(a[1], b[1]);
+        });
+        let winner = sorted[0];
+        let align = 1;
+        let mi = 0;
+        while mi < sorted.length() {
+            let secAlign = parsed[sorted[mi][0]].sections[sorted[mi][1]].align;
+            if secAlign < 1 {
+                secAlign = 1;
+            }
+            if secAlign > align {
+                align = secAlign;
+            }
+            mi = mi + 1;
+        }
+        g.icfAlign.set(pairKey(winner[0], winner[1]), align);
+        mi = 1;
+        while mi < sorted.length() {
+            let loser = sorted[mi];
+            g.icfRedirect.set(pairKey(loser[0], loser[1]), pairKey(winner[0], winner[1]));
+            g.kept[loser[0]][loser[1]] = false;
+            mi = mi + 1;
+        }
+    }
+}
+
+fn cmpIcfReloc(a: IcfReloc, b: IcfReloc): Int {
+    let c = cmpU64(a.offset, b.offset);
+    if c != 0 {
+        return c;
+    }
+    c = cmpU64(a.kind, b.kind);
+    if c != 0 {
+        return c;
+    }
+    if a.addend < b.addend {
+        return -1;
+    }
+    if a.addend > b.addend {
+        return 1;
+    }
+    c = cmpU64(a.tid, b.tid);
+    if c != 0 {
+        return c;
+    }
+    if a.hasTarget == b.hasTarget {
+        return 0;
+    }
+    return a.hasTarget? 1: -1;
+}
+
+fn arraysEqual(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn padHash(v: Int): String {
+    let d = decString(v);
+    while d.length() < 20 {
+        d = "0" + d;
+    }
+    return d;
+}
+
+fn mappedTarget(g: Graph, t: TargetSym): Array<Int> {
+    let idOi = t.obj;
+    let idSec = t.sec;
+    let hops = 0;
+    while hops < 1000000 {
+        let w = g.icfRedirect.get(pairKey(idOi, idSec));
+        if w == null {
+            break;
+        }
+        let parsed = parsePairKey(w as String);
+        idOi = parsed[0];
+        idSec = parsed[1];
+        hops = hops + 1;
+    }
+    return[idOi, idSec];
+}
+
+fn isGotKind(kind: Int): Bool {
+    return kind == 9 || kind == 41 || kind == 42;
+}
+
+export class SlotOut {
+    let oi: Int;
+    let si: Int;
+    let offset: Int;
+    let plan: Plan;
+    let ifunc: Bool;
+    let dynamic: Bool;
+    let hasKey: Bool;
+    let key: GotKey;
+    let hasName: Bool;
+    let name: String;
+    let addend: Int;
+    let usedName: String;
+    let hasUsed: Bool;
+    let tlsWant: Int;
+    let tlsPair: String;
+    let hasTlsPair: Bool;
+    let tlsMissing: Bool;
+    let tlsIe: Bool;
+    let relax: Bool;
+
+    init(oi: Int, si: Int, offset: Int, plan: Plan) {
+        this.oi = oi;
+        this.si = si;
+        this.offset = offset;
+        this.plan = plan;
+        this.ifunc = false;
+        this.dynamic = false;
+        this.hasKey = false;
+        this.key = GotKey.Named("");
+        this.hasName = false;
+        this.name = "";
+        this.addend = 0;
+        this.usedName = "";
+        this.hasUsed = false;
+        this.tlsWant = 0;
+        this.tlsPair = "";
+        this.hasTlsPair = false;
+        this.tlsMissing = false;
+        this.tlsIe = false;
+        this.relax = false;
+    }
+}
+
+export class FailedSlot {
+    let oi: Int;
+    let si: Int;
+    let offset: Int;
+    let err: String;
+
+    init(oi: Int, si: Int, offset: Int, err: String) {
+        this.oi = oi;
+        this.si = si;
+        this.offset = offset;
+        this.err = err;
+    }
+}
+
+fn planSlots(g: Graph, parsed: Array<Object>, db: SymDb, dynSyms: Map<String, DynSym>, target: Target, relax: Bool) throws {
+    let ordered: Array<Array<Int>> = [];
+    let oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if !g.kept[oi][si] || g.objs[oi].classes[si] == SecClass.Skip {
+                si = si + 1;
+                continue;
+            }
+            let v: Array<Int> = [];
+            let list = g.relaIdx[oi][si];
+            let li = 0;
+            while li < list.length() {
+                v.push(list[li]);
+                li = li + 1;
+            }
+            sortInPlaceBy(v, (a: Int, b: Int) => cmpU64(a, b));
+            let vi = 0;
+            while vi < v.length() {
+                ordered.push([oi, si, v[vi]]);
+                vi = vi + 1;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let computed: Array<SlotOut? > = [];
+    let failed: Array<FailedSlot> = [];
+    let qi = 0;
+    while qi < ordered.length() {
+        let oi2 = ordered[qi][0];
+        let si = ordered[qi][1];
+        let ri = ordered[qi][2];
+        let obj = parsed[oi2];
+        let r = obj.relas[ri];
+        if g.eh.deadRel.has(tripleKey(oi2, si, r.offset)) {
+            qi = qi + 1;
+            continue;
+        }
+        let t: TargetSym? = null;
+        if r.sym >= 0 && r.sym < g.resolved[oi2].length() {
+            t = g.resolved[oi2][r.sym];
+        }
+        if t == null {
+            try {
+                t = resolveSym(oi2, g.objs[oi2].label, obj, g.objs[oi2].localTarget, r.sym, db, dynSyms);
+            } catch (err) {
+                failed.push(new FailedSlot(oi2, si, r.offset, err as String));
+                computed.push(null);
+                qi = qi + 1;
+                continue;
+            }
+        }
+        let ts = t as TargetSym;
+        let plan = Plan.Skip;
+        try {
+            plan = target.plan(r.kind, symClass(ts));
+        } catch (err) {
+            let secName = "?";
+            try {
+                secName = obj.sectionName(si);
+            } catch (err2) {
+                secName = "?";
+            }
+            failed.push(new FailedSlot(oi2, si, r.offset, g.objs[oi2].label + ": section `" + secName + "`: " + (err as String)));
+            computed.push(null);
+            qi = qi + 1;
+            continue;
+        }
+        let out = new SlotOut(oi2, si, r.offset, plan);
+        out.ifunc = ts.ifunc;
+        out.dynamic = ts.dynamic;
+        out.addend = r.addend;
+        if (ts.dynamic || ts.weakZero) && ts.name.length() > 0 {
+            out.usedName = ts.name;
+            out.hasUsed = true;
+        }
+        out.tlsIe = ts.tls;
+        if relax && (r.kind == 41 || r.kind == 42) && !ts.weakZero && !ts.dynamic && !ts.tls && !ts.ifunc && !ts.common && ts.obj != USIZE_MAX && ts.sec != U32_MAX {
+            let formOk = false;
+            try {
+                let b = obj.sectionBytes(si);
+                formOk = gotpcrelxFormLocal(b, r.offset) != 0;
+            } catch (err) {
+                formOk = false;
+            }
+            if formOk {
+                out.plan = Plan.Direct;
+                out.relax = true;
+            }
+        }
+        if out.plan == Plan.Skip || out.plan == Plan.Direct || out.plan == Plan.TpoffRelax { // nothing extra
+        } else if out.plan == Plan.DynAbs {
+            out.hasName = true;
+            out.name = ts.name;
+        } else if out.plan == Plan.Got {
+            out.hasKey = true;
+            out.key = gotKey(g, ts);
+        } else if out.plan == Plan.Plt {
+            if isGotKind(r.kind) {
+                out.hasKey = true;
+                out.key = gotKey(g, ts);
+            } else {
+                out.hasName = true;
+                out.name = ts.name;
+            }
+        } else if out.plan == Plan.TlsGd || out.plan == Plan.TlsLd {
+            let delta = out.plan == Plan.TlsGd? 8: 5;
+            out.tlsWant = r.offset + delta;
+            let pairName = "?";
+            let found = false;
+            let li = 0;
+            while li < obj.relas.length() {
+                let q = obj.relas[li];
+                if q.section == si && q.offset == out.tlsWant && q.kind == 4 {
+                    try {
+                        pairName = obj.symbolName(q.sym);
+                    } catch (err) {
+                        pairName = "?";
+                    }
+                    found = true;
+                    break;
+                }
+                li = li + 1;
+            }
+            if found {
+                out.tlsPair = pairName;
+                out.hasTlsPair = true;
+            } else {
+                out.tlsMissing = true;
+            }
+        } else if out.plan == Plan.IFuncGot {
+            out.hasKey = true;
+            out.key = gotKey(g, ts);
+        } else if out.plan == Plan.IFuncPlt {
+            out.hasKey = true;
+            out.key = gotKey(g, ts);
+            out.hasName = true;
+            out.name = ts.name;
+        }
+        computed.push(out);
+        qi = qi + 1;
+    }
+    // Rust iterates the collected SlotItem list in order; Failed items may
+    // be skipped when the call was consumed or the relocation is dead.
+    // Replay in the same order using two parallel scans.
+    let failIdx = 0;
+    qi = 0;
+    while qi < computed.length() {
+        let item = computed[qi];
+        if item == null {
+            let f = failed[failIdx];
+            failIdx = failIdx + 1;
+            if g.consumedCall.has(tripleKey(f.oi, f.si, f.offset)) {
+                qi = qi + 1;
+                continue;
+            }
+            if g.eh.deadRel.has(tripleKey(f.oi, f.si, f.offset)) {
+                qi = qi + 1;
+                continue;
+            }
+            throw f.err;
+        }
+        let s = item as SlotOut;
+        if g.consumedCall.has(tripleKey(s.oi, s.si, s.offset)) {
+            qi = qi + 1;
+            continue;
+        }
+        if g.eh.deadRel.has(tripleKey(s.oi, s.si, s.offset)) {
+            qi = qi + 1;
+            continue;
+        }
+        if s.relax {
+            g.relaxed.add(tripleKey(s.oi, s.si, s.offset));
+        }
+        if s.hasUsed {
+            if !g.usedNames.has(s.usedName) {
+                g.usedNames.add(s.usedName);
+            }
+            if s.dynamic {
+                let ds = dynSyms.get(s.usedName);
+                if ds != null {
+                    g.neededLibs.add((ds as DynSym).lib);
+                }
+            }
+        }
+        if s.plan == Plan.Skip || s.plan == Plan.Direct || s.plan == Plan.TpoffRelax { // nothing extra
+        } else if s.plan == Plan.DynAbs {
+            if s.hasName {
+                g.dynAbs.push(new DynAbsEntry(s.oi, s.si, s.offset, s.name, s.addend));
+            } else {
+                throw g.objs[s.oi].label + ": absolute relocation without a symbol name";
+            }
+        } else if s.plan == Plan.Got {
+            internGot(g, s.key, false, s.dynamic, s.tlsIe);
+        } else if s.plan == Plan.Plt {
+            if s.hasKey {
+                internGot(g, s.key, s.ifunc, s.dynamic, s.tlsIe);
+            } else {
+                internPlt(g, s.name, s.ifunc);
+            }
+        } else if s.plan == Plan.TlsGd || s.plan == Plan.TlsLd {
+            if s.tlsMissing {
+                throw g.objs[s.oi].label + ": TLS relocation without a paired call to `__tls_get_addr`";
+            }
+            let qname = s.tlsPair;
+            g.usedNames.add(qname);
+            if qname != "__tls_get_addr" {
+                throw g.objs[s.oi].label + ": TLS sequence calls `" + qname + "` instead of `__tls_get_addr`";
+            }
+            g.consumedCall.add(tripleKey(s.oi, s.si, s.tlsWant));
+        } else if s.plan == Plan.IFuncGot {
+            internGot(g, s.key, true, false, false);
+        } else if s.plan == Plan.IFuncPlt {
+            let gi = internGot(g, s.key, true, false, false);
+            let pi = internPlt(g, s.name, true);
+            g.pltGot.set(decString(pi), decString(gi));
+        }
+        qi = qi + 1;
+    }
+    g.pltPos = new Map<String, PltPos>();
+    let plain = 0;
+    let ifuncN = 0;
+    let pi = 0;
+    while pi < g.plt.length() {
+        let slot = g.plt[pi];
+        let p = 0;
+        if slot.ifunc {
+            p = ifuncN;
+            ifuncN = ifuncN + 1;
+        } else {
+            p = plain;
+            plain = plain + 1;
+        }
+        g.pltPos.set(slot.name, new PltPos(p, slot.ifunc));
+        pi = pi + 1;
+    }
+}
+
+fn gotpcrelxFormLocal(b: ByteBuffer, field: Int): Int {
+    if field < 2 || field + 4 > b.length() {
+        return 0;
+    }
+    if b.readUInt8(field - 2) == 0x8b && (b.readUInt8(field - 1) & 0xc7) == 0x05 {
+        return 1;
+    }
+    if b.readUInt8(field - 2) == 0xff && (b.readUInt8(field - 1) == 0x15 || b.readUInt8(field - 1) == 0x25) {
+        return b.readUInt8(field - 1) == 0x15? 2: 3;
+    }
+    return 0;
+}
+
+fn gotKey(g: Graph, t: TargetSym): GotKey {
+    if t.name.length() == 0 {
+        let id = mappedTarget(g, t);
+        return GotKey.Local(id[0], id[1], t.value);
+    }
+    return GotKey.Named(t.name);
+}
+
+fn internGot(g: Graph, key: GotKey, ifunc: Bool, dynamic: Bool, tlsIe: Bool): Int {
+    let ktext = gotKeyText(key);
+    let existing = g.gotIndex.get(ktext);
+    if existing != null {
+        let idx = existing as Int;
+        if ifunc {
+            g.got[idx].ifunc = true;
+        }
+        if dynamic {
+            g.got[idx].dynamic = true;
+        }
+        if tlsIe {
+            g.got[idx].tlsIe = true;
+        }
+        return idx;
+    }
+    let idx = g.got.length();
+    g.gotIndex.set(ktext, idx);
+    g.got.push(new GotSlot(key, ifunc, dynamic, tlsIe));
+    return idx;
+}
+
+fn internPlt(g: Graph, name: String, ifunc: Bool): Int {
+    let existing = g.pltIndex.get(name);
+    if existing != null {
+        let idx = existing as Int;
+        if ifunc {
+            g.plt[idx].ifunc = true;
+        }
+        return idx;
+    }
+    let idx = g.plt.length();
+    g.pltIndex.set(name, idx);
+    g.plt.push(new PltSlot(name, ifunc));
+    return idx;
+}
+
+fn collectTls(g: Graph, parsed: Array<Object>) {
+    let tdata: Array<Array<Int>> = [];
+    let tbss: Array<Array<Int>> = [];
+    let oi = 0;
+    while oi < parsed.length() {
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if !g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            let c = g.objs[oi].classes[si];
+            if c == SecClass.Tdata {
+                tdata.push([oi, si]);
+            } else if c == SecClass.Tbss {
+                tbss.push([oi, si]);
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let align = 1;
+    let ai = 0;
+    while ai < tdata.length() {
+        let a = parsed[tdata[ai][0]].sections[tdata[ai][1]].align;
+        if a < 1 {
+            a = 1;
+        }
+        if a > align {
+            align = a;
+        }
+        ai = ai + 1;
+    }
+    ai = 0;
+    while ai < tbss.length() {
+        let a = parsed[tbss[ai][0]].sections[tbss[ai][1]].align;
+        if a < 1 {
+            a = 1;
+        }
+        if a > align {
+            align = a;
+        }
+        ai = ai + 1;
+    }
+    let off = 0;
+    let dtpoff = new Map<String, Int>();
+    ai = 0;
+    while ai < tdata.length() {
+        let item = tdata[ai];
+        let sec = parsed[item[0]].sections[item[1]];
+        let a = sec.align;
+        if a < 1 {
+            a = 1;
+        }
+        off = alignUpU64(off, a);
+        dtpoff.set(pairKey(item[0], item[1]), off);
+        off = off + sec.size;
+        ai = ai + 1;
+    }
+    ai = 0;
+    while ai < tbss.length() {
+        let item = tbss[ai];
+        let sec = parsed[item[0]].sections[item[1]];
+        let a = sec.align;
+        if a < 1 {
+            a = 1;
+        }
+        off = alignUpU64(off, a);
+        dtpoff.set(pairKey(item[0], item[1]), off);
+        off = off + sec.size;
+        ai = ai + 1;
+    }
+    let tdataEnd = 0;
+    ai = 0;
+    while ai < tdata.length() {
+        let item = tdata[ai];
+        let d = dtpoff.get(pairKey(item[0], item[1]));
+        let end = (d == null? 0: d as Int) + parsed[item[0]].sections[item[1]].size;
+        if end > tdataEnd {
+            tdataEnd = end;
+        }
+        ai = ai + 1;
+    }
+    let a2 = align;
+    if a2 < 1 {
+        a2 = 1;
+    }
+    let size = alignUpU64(off, a2);
+    let order: Array<Array<Int>> = [];
+    ai = 0;
+    while ai < tdata.length() {
+        order.push(tdata[ai]);
+        ai = ai + 1;
+    }
+    ai = 0;
+    while ai < tbss.length() {
+        order.push(tbss[ai]);
+        ai = ai + 1;
+    }
+    g.tls = new TlsInfo(order, dtpoff, size, a2, tdataEnd);
+}
+
+fn collectCommons(g: Graph, db: SymDb) {
+    for name in db.names() {
+        let e = db.get(name);
+        let entry = e as SymEntry;
+        if entry.commonSize == 0 {
+            continue;
+        }
+        let d = entry.def;
+        if d != null && (d as Def).bind == STB_GLOBAL {
+            continue;
+        }
+        let a = entry.commonAlign;
+        if a < 1 {
+            a = 1;
+        }
+        g.commons.push(new CommonTriple(name, entry.commonSize, a));
+    }
+}
+
+fn ehRelocIn(secRelas: Array<Int>, obj: Object, off: Int, size: Int): Int {
+    let pos = 0;
+    while pos < secRelas.length() {
+        if obj.relas[secRelas[pos]].offset < off {
+            pos = pos + 1;
+        } else {
+            break;
+        }
+    }
+    if pos >= secRelas.length() {
+        return -1;
+    }
+    let i = secRelas[pos];
+    if obj.relas[i].offset < off + size {
+        return i;
+    }
+    return -1;
+}
+
+fn computeEhPlan(g: Graph, parsed: Array<Object>) throws {
+    let oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if g.objs[oi].classes[si] != SecClass.ExceptTable || g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            let name = "";
+            try {
+                name = obj.sectionName(si);
+            } catch (err) {
+                name = "";
+            }
+            let suffix = "";
+            if name.startsWith(".gcc_except_table") {
+                suffix = name.slice(17, name.length());
+            }
+            let wanted = false;
+            if suffix.length() == 0 {
+                let ci = 0;
+                while ci < g.objs[oi].classes.length() {
+                    if g.kept[oi][ci] && g.objs[oi].classes[ci] == SecClass.Text {
+                        wanted = true;
+                    }
+                    ci = ci + 1;
+                }
+            } else {
+                let a = ".text" + suffix;
+                let b = ".text.unlikely" + suffix;
+                let ti = 0;
+                while ti < obj.sections.length() {
+                    if g.kept[oi][ti] {
+                        let n = "";
+                        try {
+                            n = obj.sectionName(ti);
+                        } catch (err) {
+                            n = "";
+                        }
+                        if n == a || n == b {
+                            wanted = true;
+                        }
+                    }
+                    ti = ti + 1;
+                }
+            }
+            if wanted {
+                g.kept[oi][si] = true;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let plan = new EhPlan([], new Map<String, Int>(), new Map<String, EhSecPlan>(), new Set<String>(), 0);
+    let keepExtra: Array<Array<Int>> = [];
+    oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if g.objs[oi].classes[si] != SecClass.EhFrame || !g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            let bytes = obj.sectionBytes(si);
+            let secRelas = g.relaIdx[oi][si];
+            let sec = new EhSecPlan([], 0, 0);
+            let fdes: Array<FdeSpan> = walkEhFrame(bytes);
+            let fi = 0;
+            while fi < fdes.length() {
+                let f = fdes[fi];
+                let alive = true;
+                let hit = ehRelocIn(secRelas, obj, f.pcOff, f.pcSize);
+                if hit >= 0 {
+                    let r = obj.relas[hit];
+                    if r.sym >= 0 && r.sym < g.resolved[oi].length() {
+                        let t = g.resolved[oi][r.sym];
+                        if t == null {
+                            alive = false;
+                        } else {
+                            let ts = t as TargetSym;
+                            if ts.dynamic || ts.weakZero || ts.common || ts.obj == USIZE_MAX || ts.sec == U32_MAX {
+                                alive = true;
+                            } else {
+                                let id = mappedTarget(g, ts);
+                                alive = id[0] >= 0 && id[0] < g.kept.length() && id[1] >= 0 && id[1] < g.kept[id[0]].length() && g.kept[id[0]][id[1]] && !g.icfRedirect.has(pairKey(ts.obj, ts.sec));
+                            }
+                        }
+                    } else {
+                        alive = false;
+                    }
+                }
+                if !alive {
+                    fi = fi + 1;
+                    continue;
+                }
+                let key = cieMaskedKey(bytes, f.cieStart, f.cieEnd, obj, g.resolved[oi], secRelas);
+                let ktext = hexBytesArr(key);
+                let cieIdx = -1;
+                let existing = plan.cieIndex.get(ktext);
+                if existing != null {
+                    cieIdx = existing as Int;
+                } else {
+                    cieIdx = plan.cies.length();
+                    let total = f.cieEnd - f.cieStart;
+                    let body: Array<Int> = [];
+                    let bi = f.cieStart;
+                    while bi < f.cieEnd {
+                        body.push(bytes.readUInt8(bi));
+                        bi = bi + 1;
+                    }
+                    plan.cies.push(new CieEntry(body, total, false, oi, si, f.cieStart));
+                    plan.cieIndex.set(ktext, cieIdx);
+                }
+                plan.cies[cieIdx].live = true;
+                if f.cie.hasLsda {
+                    let syms = lsdaRelocs(obj, f, bytes, secRelas);
+                    let yi = 0;
+                    while yi < syms.length() {
+                        let symIdx = syms[yi];
+                        if symIdx >= 0 && symIdx < g.resolved[oi].length() {
+                            let t = g.resolved[oi][symIdx];
+                            if t != null {
+                                let ts = t as TargetSym;
+                                if !ts.dynamic && !ts.weakZero && !ts.common && ts.obj != USIZE_MAX && ts.sec != U32_MAX {
+                                    let id = mappedTarget(g, ts);
+                                    if id[0] < parsed.length() {
+                                        keepExtra.push(id);
+                                    }
+                                }
+                            }
+                        }
+                        yi = yi + 1;
+                    }
+                }
+                sec.fdes.push(new FdeOut(f.start, f.end, cieIdx, 0));
+                fi = fi + 1;
+            }
+            plan.sections.set(pairKey(oi, si), sec);
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    let xi = 0;
+    while xi < keepExtra.length() {
+        let oi2 = keepExtra[xi][0];
+        let si = keepExtra[xi][1];
+        if si >= 0 && si < g.kept[oi2].length() && !g.kept[oi2][si] && g.objs[oi2].classes[si] != SecClass.Skip {
+            g.kept[oi2][si] = true;
+        }
+        xi = xi + 1;
+    }
+    let cieOff: Array<Int> = [];
+    let outOff = 0;
+    let ci = 0;
+    while ci < plan.cies.length() {
+        let cie = plan.cies[ci];
+        if cie.live {
+            cieOff.push(outOff);
+            outOff = outOff + cie.total;
+        } else {
+            cieOff.push(-1);
+        }
+        ci = ci + 1;
+    }
+    g.ehCieOff = cieOff;
+    let secIds: Array<Array<Int>> = [];
+    for k in plan.sections.sortedKeys() {
+        secIds.push(parsePairKey(k));
+    }
+    sortInPlaceBy(secIds, (a: Array<Int>, b: Array<Int>) => {
+        let c = cmpU64(a[0], b[0]);
+        if c != 0 {
+            return c;
+        }
+        return cmpU64(a[1], b[1]);
+    });
+    let sIdx = 0;
+    while sIdx < secIds.length() {
+        let id = secIds[sIdx];
+        let sec = plan.sections.get(pairKey(id[0], id[1]));
+        let sp = sec as EhSecPlan;
+        sp.outOff = outOff;
+        let local = 0;
+        let fi = 0;
+        while fi < sp.fdes.length() {
+            sp.fdes[fi].outOff = local;
+            local = local + (sp.fdes[fi].end - sp.fdes[fi].start);
+            fi = fi + 1;
+        }
+        sp.outSize = local;
+        g.mergedOff.set(pairKey(id[0], id[1]), outOff);
+        outOff = outOff + local;
+        sIdx = sIdx + 1;
+    }
+    outOff = outOff + 4;
+    plan.total = outOff;
+    let deadRel = new Set<String>();
+    oi = 0;
+    while oi < parsed.length() {
+        let obj = parsed[oi];
+        let si = 0;
+        while si < g.objs[oi].classes.length() {
+            if g.objs[oi].classes[si] != SecClass.EhFrame || !g.kept[oi][si] {
+                si = si + 1;
+                continue;
+            }
+            let secBox = plan.sections.get(pairKey(oi, si));
+            if secBox == null {
+                si = si + 1;
+                continue;
+            }
+            let sec = secBox as EhSecPlan;
+            let cies: Array<Array<Int>> = [];
+            let ci = 0;
+            while ci < plan.cies.length() {
+                let cie = plan.cies[ci];
+                if cie.live && cie.firstOi == oi && cie.firstSi == si {
+                    cies.push([cie.firstStart, cie.firstStart + cie.body.length()]);
+                }
+                ci = ci + 1;
+            }
+            sortInPlaceBy(cies, (a: Array<Int>, b: Array<Int>) => {
+                let c = cmpU64(a[0], b[0]);
+                if c != 0 {
+                    return c;
+                }
+                return cmpU64(a[1], b[1]);
+            });
+            let list = g.relaIdx[oi][si];
+            let li = 0;
+            while li < list.length() {
+                let r = obj.relas[list[li]];
+                let o = r.offset;
+                let pos = 0;
+                while pos < sec.fdes.length() {
+                    if sec.fdes[pos].start <= o {
+                        pos = pos + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos > 0 && o < sec.fdes[pos - 1].end {
+                    li = li + 1;
+                    continue;
+                }
+                pos = 0;
+                while pos < cies.length() {
+                    if cies[pos][0] <= o {
+                        pos = pos + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos > 0 && o < cies[pos - 1][1] {
+                    li = li + 1;
+                    continue;
+                }
+                deadRel.add(tripleKey(oi, si, r.offset));
+                li = li + 1;
+            }
+            si = si + 1;
+        }
+        oi = oi + 1;
+    }
+    plan.deadRel = deadRel;
+    g.eh = plan;
+}
+
+fn hexBytesArr(b: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < b.length() {
+        let v = b[i] & 255;
+        out = out + digits.slice((v >>> 4) & 15, ((v >>> 4) & 15) + 1);
+        out = out + digits.slice(v & 15, (v & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lsdaField(f: FdeSpan, bytes: ByteBuffer): Array<Int>? {
+    if f.augLen == 0 {
+        return null;
+    }
+    let p = f.augOff;
+    let shift = 0;
+    while p < bytes.length() && p < f.augOff + f.augLen {
+        let b = bytes.readUInt8(p);
+        p = p + 1;
+        shift = shift + 7;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        if shift > 63 {
+            return null;
+        }
+    }
+    return[p, f.cie.lsdaEnc];
+}
+
+fn lsdaRelocs(obj: Object, f: FdeSpan, bytes: ByteBuffer, secRelas: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    if f.augLen == 0 {
+        return out;
+    }
+    let p = f.augOff;
+    let shift = 0;
+    while p < bytes.length() && p < f.augOff + f.augLen {
+        let b = bytes.readUInt8(p);
+        p = p + 1;
+        shift = shift + 7;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        if shift > 63 {
+            return out;
+        }
+    }
+    let payload = p;
+    let enc = f.cie.lsdaEnc;
+    let indirect = (enc & 0x80) != 0;
+    let base = enc & 0x70;
+    let size = encSize(enc);
+    if size == 0 {
+        return out;
+    }
+    if !indirect && base == 0x00 {
+        let i = 0;
+        while i < secRelas.length() {
+            let idx = secRelas[i];
+            if obj.relas[idx].offset == payload {
+                out.push(obj.relas[idx].sym);
+                break;
+            }
+            i = i + 1;
+        }
+    } else if base == 0x10 {
+        if payload + size <= bytes.length() {
+            let v = 0;
+            let i = 0;
+            while i < size {
+                v = v | (bytes.readUInt8(payload + i) << (8 * i));
+                i = i + 1;
+            }
+            if size < 8 && (bytes.readUInt8(payload + size - 1) & 0x80) != 0 {
+                v = v | (~0 << (8 * size));
+            }
+            let cell = payload + v;
+            if cell >= 0 {
+                let i = 0;
+                while i < secRelas.length() {
+                    let idx = secRelas[i];
+                    let o = obj.relas[idx].offset;
+                    if o >= cell && o < cell + 8 {
+                        out.push(obj.relas[idx].sym);
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+export class MarkState {
+    let kept: Array<Array<Bool>>;
+    let queue: Array<Array<Int>>;
+
+    init(kept: Array<Array<Bool>>, queue: Array<Array<Int>>) {
+        this.kept = kept;
+        this.queue = queue;
+    }
+}
+
+fn followFn(objs: Array<ObjData>, ehPc: Map<String, Array<Array<Int>>>, oi2: Int, sec: Int, off: Int): Bool {
+    let c = SecClass.Skip;
+    if sec >= 0 && sec < objs[oi2].classes.length() {
+        c = objs[oi2].classes[sec];
+    }
+    if c != SecClass.EhFrame {
+        return true;
+    }
+    let ranges = ehPc.get(pairKey(oi2, sec));
+    if ranges == null {
+        return true;
+    }
+    let list = ranges as Array<Array<Int>>;
+    let i = 0;
+    while i < list.length() {
+        if list[i][0] <= off {
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if i > 0 && off < list[i - 1][1] {
+        return false;
+    }
+    return true;
+}

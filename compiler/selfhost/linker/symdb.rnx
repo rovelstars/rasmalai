@@ -1,0 +1,293 @@
+//! Symbol database, ported from `compiler/linker/src/core/symdb.rs`.
+//!
+//! Rust's `BTreeMap<String, Entry>` becomes `Map<String, SymEntry>` with
+//! `sortedKeys()` standing in for the ordered iteration the Rust side gets
+//! from the tree; `names()` and `entries()` callers sort or read in sorted
+//! key order exactly like the Rust `BTreeMap`.
+import { Map } from "@std/collections";
+
+const STB_GLOBAL: Int = 1;
+const STV_HIDDEN: Int = 2;
+
+export class Def {
+    let obj: Int;
+    let sec: Int;
+    let value: Int;
+    let size: Int;
+    let bind: Int;
+    let kind: Int;
+    let vis: Int;
+    let tls: Bool;
+    let ifunc: Bool;
+    let absolute: Bool;
+
+    init(
+        obj: Int,
+        sec: Int,
+        value: Int,
+        size: Int,
+        bind: Int,
+        kind: Int,
+        vis: Int,
+        tls: Bool,
+        ifunc: Bool,
+        absolute: Bool) {
+            this.obj = obj;
+            this.sec = sec;
+            this.value = value;
+            this.size = size;
+            this.bind = bind;
+            this.kind = kind;
+            this.vis = vis;
+            this.tls = tls;
+            this.ifunc = ifunc;
+            this.absolute = absolute;
+        }
+}
+
+export class RefSlot {
+    let obj: Int;
+    let strong: Bool;
+
+    init(obj: Int, strong: Bool) {
+        this.obj = obj;
+        this.strong = strong;
+    }
+}
+
+export class SymEntry {
+    let def: Def?;
+    let strong: Bool;
+    let commonSize: Int;
+    let commonAlign: Int;
+    let refs: Array<RefSlot>;
+    let hiddenRef: Bool;
+    let refKind: Int;
+    let refKindSet: Bool;
+    let refStrong: Bool;
+    let refDefaultVis: Bool;
+
+    init() {
+        this.def = null;
+        this.strong = false;
+        this.commonSize = 0;
+        this.commonAlign = 0;
+        this.refs = [];
+        this.hiddenRef = false;
+        this.refKind = 0;
+        this.refKindSet = false;
+        this.refStrong = false;
+        this.refDefaultVis = false;
+    }
+}
+
+export class SymDb {
+    let map: Map<String, SymEntry>;
+
+    init() {
+        this.map = new Map<String, SymEntry>();
+    }
+
+    fn entryFor(name: String): SymEntry {
+        let existing = this.map.get(name);
+        if existing != null {
+            return existing as SymEntry;
+        }
+        let e = new SymEntry();
+        this.map.set(name, e);
+        return e;
+    }
+
+    fn define(name: String, def: Def, objLabel: String, selfObj: Int, selfLabel: String) throws {
+        let strong = def.bind == STB_GLOBAL;
+        let e = this.entryFor(name);
+        let old = e.def;
+        if old != null {
+            let o = old as Def;
+            if strong && e.strong {
+                let prev = o.obj == selfObj? selfLabel: "object " + decOfLocal(o.obj);
+                throw "duplicate symbol `" + name + "` in " + objLabel + " and " + prev;
+            }
+            if strong || !e.strong {
+                e.def = def;
+                e.strong = strong;
+            }
+            return;
+        }
+        if e.commonSize > 0 && strong {
+            e.commonSize = 0;
+            e.commonAlign = 0;
+        }
+        e.def = def;
+        e.strong = strong;
+    }
+
+    fn defineCommon(name: String, size: Int, align: Int) {
+        let e = this.entryFor(name);
+        let d = e.def;
+        if d != null && (d as Def).bind == STB_GLOBAL {
+            return;
+        }
+        if size > e.commonSize {
+            e.commonSize = size;
+        }
+        if align > e.commonAlign {
+            e.commonAlign = align;
+        }
+    }
+
+    fn noteRef(name: String, obj: Int, strong: Bool, hidden: Bool, kind: Int) {
+        let e = this.entryFor(name);
+        let found = false;
+        let i = 0;
+        while i < e.refs.length() {
+            if e.refs[i].obj == obj {
+                if strong {
+                    e.refs[i].strong = true;
+                }
+                found = true;
+                break;
+            }
+            i = i + 1;
+        }
+        if !found {
+            e.refs.push(new RefSlot(obj, strong));
+        }
+        if hidden {
+            e.hiddenRef = true;
+        }
+        if strong {
+            e.refStrong = true;
+        }
+        if !hidden {
+            e.refDefaultVis = true;
+        }
+        if !e.refKindSet {
+            e.refKind = kind;
+            e.refKindSet = true;
+        }
+    }
+
+    fn effectiveVis(name: String): Int {
+        let e = this.map.get(name);
+        if e == null {
+            return 0;
+        }
+        let entry = e as SymEntry;
+        let d = entry.def;
+        let defHidden = d != null && (d as Def).vis == STV_HIDDEN;
+        if defHidden || entry.hiddenRef {
+            return STV_HIDDEN;
+        }
+        return 0;
+    }
+
+    fn get(name: String): SymEntry? {
+        return this.map.get(name);
+    }
+
+    fn isUnresolved(name: String): Bool {
+        let e = this.map.get(name);
+        if e == null {
+            return false;
+        }
+        let entry = e as SymEntry;
+        return entry.def == null && entry.commonSize == 0 && anyStrongRef(entry);
+    }
+
+    fn unresolved(): Array<UnresolvedEntry> {
+        let out: Array<UnresolvedEntry> = [];
+        for name in this.map.sortedKeys() {
+            let e = this.map.get(name);
+            let entry = e as SymEntry;
+            if entry.def == null && entry.commonSize == 0 && anyStrongRef(entry) {
+                let objs: Array<Int> = [];
+                let i = 0;
+                while i < entry.refs.length() {
+                    if entry.refs[i].strong {
+                        objs.push(entry.refs[i].obj);
+                    }
+                    i = i + 1;
+                }
+                sortIntsInPlace(objs);
+                let deduped: Array<Int> = [];
+                let j = 0;
+                while j < objs.length() {
+                    if deduped.length() == 0 || deduped[deduped.length() - 1] != objs[j] {
+                        deduped.push(objs[j]);
+                    }
+                    j = j + 1;
+                }
+                out.push(new UnresolvedEntry(name, deduped));
+            }
+        }
+        return out;
+    }
+
+    fn names(): Array<String> {
+        return this.map.sortedKeys();
+    }
+
+    fn entriesSorted(): Array<String> {
+        return this.map.sortedKeys();
+    }
+}
+
+export class UnresolvedEntry {
+    let name: String;
+    let objs: Array<Int>;
+
+    init(name: String, objs: Array<Int>) {
+        this.name = name;
+        this.objs = objs;
+    }
+}
+
+fn anyStrongRef(entry: SymEntry): Bool {
+    let i = 0;
+    while i < entry.refs.length() {
+        if entry.refs[i].strong {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sortIntsInPlace(items: Array<Int>) {
+    let i = 1;
+    while i < items.length() {
+        let v = items[i];
+        let j = i - 1;
+        while j >= 0 && items[j] > v {
+            items[j + 1] = items[j];
+            j = j - 1;
+        }
+        items[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+fn decOfLocal(v: Int): String {
+    let digits = "0123456789";
+    if v == 0 {
+        return "0";
+    }
+    if v < 0 {
+        let u: UInt = v as UInt;
+        let out = "";
+        while u > 0 {
+            let d: Int = Int(u % 10);
+            out = digits.slice(d, d + 1) + out;
+            u = u / 10;
+        }
+        return out;
+    }
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}

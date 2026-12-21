@@ -1,0 +1,442 @@
+//! ELF relocatable-object input model, ported from `compiler/linker/src/core/obj.rs`.
+//!
+//! `Object.parse` mirrors the Rust reader byte for byte: 64-bit
+//! little-endian ELF only, section header table, symbol tables with
+//! symtab bases, RELA relocation sections resolved through symtab bases,
+//! COMDAT groups, and the section-range validation. String reads go
+//! through `ByteBuffer.readString`; the Rust source rejects non-UTF-8
+//! names strictly, the port accepts whatever the reader decodes (fixture
+//! names are ASCII, so behavior matches on every exercised path).
+import { ByteBuffer } from "@std/bytes";
+import { bytesToText } from "./bytesx";
+
+const SHN_UNDEF: Int = 0;
+const SHN_ABS: Int = 0xfff1;
+const SHN_COMMON: Int = 0xfff2;
+const SHN_XINDEX: Int = 0xffff;
+
+const SHT_NULL: Int = 0;
+const SHT_PROGBITS: Int = 1;
+const SHT_SYMTAB: Int = 2;
+const SHT_STRTAB: Int = 3;
+const SHT_RELA: Int = 4;
+const SHT_NOBITS: Int = 8;
+const SHT_GROUP: Int = 17;
+const SHT_GNU_VERSYM: Int = 0x6fffffff;
+
+const SHF_ALLOC: Int = 0x2;
+const SHF_EXECINSTR: Int = 0x4;
+const SHF_WRITE: Int = 0x1;
+const SHF_TLS: Int = 0x400;
+const SHF_COMPRESSED: Int = 0x800;
+
+const STB_LOCAL: Int = 0;
+const STB_GLOBAL: Int = 1;
+const STB_WEAK: Int = 2;
+
+const STT_NOTYPE: Int = 0;
+const STT_OBJECT: Int = 1;
+const STT_FUNC: Int = 2;
+const STT_SECTION: Int = 3;
+const STT_FILE: Int = 4;
+const STT_TLS: Int = 6;
+const STT_GNU_IFUNC: Int = 10;
+
+const STV_HIDDEN: Int = 2;
+
+const GRP_COMDAT: Int = 1;
+
+export class Section {
+    let name: Int;
+    let kind: Int;
+    let flags: Int;
+    let link: Int;
+    let info: Int;
+    let align: Int;
+    let off: Int;
+    let size: Int;
+
+    init(name: Int, kind: Int, flags: Int, link: Int, info: Int, align: Int, off: Int, size: Int) {
+        this.name = name;
+        this.kind = kind;
+        this.flags = flags;
+        this.link = link;
+        this.info = info;
+        this.align = align;
+        this.off = off;
+        this.size = size;
+    }
+}
+
+export class Symbol {
+    let name: Int;
+    let bind: Int;
+    let kind: Int;
+    let vis: Int;
+    let shndx: Int;
+    let value: Int;
+    let size: Int;
+
+    init(name: Int, bind: Int, kind: Int, vis: Int, shndx: Int, value: Int, size: Int) {
+        this.name = name;
+        this.bind = bind;
+        this.kind = kind;
+        this.vis = vis;
+        this.shndx = shndx;
+        this.value = value;
+        this.size = size;
+    }
+}
+
+export class Rela {
+    let section: Int;
+    let offset: Int;
+    let kind: Int;
+    let sym: Int;
+    let addend: Int;
+
+    init(section: Int, offset: Int, kind: Int, sym: Int, addend: Int) {
+        this.section = section;
+        this.offset = offset;
+        this.kind = kind;
+        this.sym = sym;
+        this.addend = addend;
+    }
+}
+
+export class Group {
+    let signature: Int;
+    let members: Array<Int>;
+
+    init(signature: Int, members: Array<Int>) {
+        this.signature = signature;
+        this.members = members;
+    }
+}
+
+export class IdPair {
+    let a: Int;
+    let b: Int;
+
+    init(a: Int, b: Int) {
+        this.a = a;
+        this.b = b;
+    }
+}
+
+export class Object {
+    let data: ByteBuffer;
+    let label: String;
+    let machine: Int;
+    let sections: Array<Section>;
+    let symbols: Array<Symbol>;
+    let relas: Array<Rela>;
+    let groups: Array<Group>;
+    let symtabBases: Array<IdPair>;
+    let shstrOff: Int;
+    let shstrSize: Int;
+    let symstrOff: Int;
+    let symstrSize: Int;
+    let hasSymstr: Bool;
+
+    init(
+        data: ByteBuffer,
+        label: String,
+        machine: Int,
+        sections: Array<Section>,
+        symbols: Array<Symbol>,
+        relas: Array<Rela>,
+        groups: Array<Group>,
+        symtabBases: Array<IdPair>,
+        shstrOff: Int,
+        shstrSize: Int,
+        symstrOff: Int,
+        symstrSize: Int,
+        hasSymstr: Bool) {
+            this.data = data;
+            this.label = label;
+            this.machine = machine;
+            this.sections = sections;
+            this.symbols = symbols;
+            this.relas = relas;
+            this.groups = groups;
+            this.symtabBases = symtabBases;
+            this.shstrOff = shstrOff;
+            this.shstrSize = shstrSize;
+            this.symstrOff = symstrOff;
+            this.symstrSize = symstrSize;
+            this.hasSymstr = hasSymstr;
+        }
+
+    fn sectionName(idx: Int): String throws {
+        if idx < 0 || idx >= this.sections.length() {
+            throw "bad section index";
+        }
+        let sec = this.sections[idx];
+        return cstrAt(this.data, this.shstrOff, sec.name);
+    }
+
+    fn symbolName(idx: Int): String throws {
+        if idx < 0 || idx >= this.symbols.length() {
+            throw "bad symbol index";
+        }
+        if !this.hasSymstr {
+            throw "object has no string table";
+        }
+        let sym = this.symbols[idx];
+        return cstrAt(this.data, this.symstrOff, sym.name);
+    }
+
+    fn sectionBytes(idx: Int): ByteBuffer throws {
+        if idx < 0 || idx >= this.sections.length() {
+            throw "bad section index";
+        }
+        let sec = this.sections[idx];
+        if sec.kind == SHT_NOBITS || sec.size == 0 {
+            return ByteBuffer.allocate(0);
+        }
+        let o = sec.off;
+        let n = sec.size;
+        if o < 0 || o + n > this.data.length() {
+            throw "section data out of range";
+        }
+        return this.data.slice(o, o + n);
+    }
+}
+
+fn cstrAt(d: ByteBuffer, base: Int, off: Int): String throws {
+    let start = base + off;
+    if start < 0 || start > d.length() {
+        throw "string offset out of range";
+    }
+    let end = start;
+    while end < d.length() && d.readUInt8(end) != 0 {
+        end = end + 1;
+    }
+    return d.slice(start, end).readString(0, end - start);
+}
+
+fn u16At(d: ByteBuffer, o: Int, msg: String): Int throws {
+    if o < 0 || o + 2 > d.length() {
+        throw msg;
+    }
+    return d.readUInt16LE(o);
+}
+
+fn u32At(d: ByteBuffer, o: Int, msg: String): Int throws {
+    if o < 0 || o + 4 > d.length() {
+        throw msg;
+    }
+    return d.readUInt32LE(o);
+}
+
+fn u64At(d: ByteBuffer, o: Int, msg: String): Int throws {
+    if o < 0 || o + 8 > d.length() {
+        throw msg;
+    }
+    return d.readInt64LE(o);
+}
+
+fn objParse(data: ByteBuffer, label: String): Object throws {
+    if data.length() < 64 || bytesToText(data, 0, 4) != "\u{7f}ELF" {
+        throw label + ": not an ELF file";
+    }
+    if data.readUInt8(4) != 2 || data.readUInt8(5) != 1 {
+        throw label + ": not a 64-bit little-endian ELF file";
+    }
+    if u16At(data, 16, label + ": truncated ELF header") != 1 {
+        throw label + ": not a relocatable object";
+    }
+    let machine = u16At(data, 18, label + ": truncated ELF header");
+    let shoff = u64At(data, 40, label + ": truncated ELF header");
+    let shentsize = u16At(data, 58, label + ": truncated ELF header");
+    let shnum = u16At(data, 60, label + ": truncated ELF header");
+    let shstrndx = u16At(data, 62, label + ": truncated ELF header");
+    if shoff == 0 || shentsize < 64 {
+        throw label + ": object has no section headers";
+    }
+    if shnum == 0 {
+        shnum = u64At(data, shoff + 32, label + ": truncated section headers");
+        if shnum == 0 {
+            throw label + ": object has no sections";
+        }
+    }
+    if shnum > 100000 {
+        throw label + ": implausible section count";
+    }
+    let sections: Array<Section> = [];
+    let take = shnum;
+    if take > 8192 {
+        take = 8192;
+    }
+    let i = 0;
+    while i < shnum {
+        let o = shoff + i * shentsize;
+        if o + 64 > data.length() {
+            throw label + ": section headers out of range";
+        }
+        sections.push(new Section(
+            u32At(data, o, label + ": truncated section header"),
+            u32At(data, o + 4, label + ": truncated section header"),
+            u64At(data, o + 8, label + ": truncated section header"),
+            u32At(data, o + 40, label + ": truncated section header"),
+            u32At(data, o + 44, label + ": truncated section header"),
+            u64At(data, o + 48, label + ": truncated section header"),
+            u64At(data, o + 24, label + ": truncated section header"),
+            u64At(data, o + 32, label + ": truncated section header")));
+            i = i + 1;
+    }
+    if shstrndx == SHN_XINDEX {
+        if sections.length() > 0 {
+            shstrndx = sections[0].info;
+        } else {
+            shstrndx = -1;
+        }
+    }
+    if shstrndx < 0 || shstrndx >= sections.length() {
+        throw label + ": bad section name table index";
+    }
+    let shstrtabSec = sections[shstrndx];
+    let shstrOff = shstrtabSec.off;
+    let shstrSize = shstrtabSec.size;
+    let symbols: Array<Symbol> = [];
+    let relas: Array<Rela> = [];
+    let groups: Array<Group> = [];
+    let symtabBases: Array<IdPair> = [];
+    let symstrOff = 0;
+    let symstrSize = 0;
+    let hasSymstr = false;
+    let s = 0;
+    while s < sections.length() {
+        let sec = sections[s];
+        if sec.kind != SHT_SYMTAB {
+            s = s + 1;
+            continue;
+        }
+        if sec.size % 24 != 0 {
+            throw label + ": bad symbol table size";
+        }
+        let base = sec.off;
+        let n = sec.size / 24;
+        if base + sec.size > data.length() {
+            throw label + ": symbol table out of range";
+        }
+        symtabBases.push(new IdPair(s, symbols.length()));
+        if sec.link < 0 || sec.link >= sections.length() {
+            throw label + ": bad symtab string link";
+        }
+        let strsec = sections[sec.link];
+        if !hasSymstr {
+            symstrOff = strsec.off;
+            symstrSize = strsec.size;
+            hasSymstr = true;
+        }
+        let k = 0;
+        while k < n {
+            let o = base + k * 24;
+            let shndx = u16At(data, o + 6, label + ": truncated symbol");
+            if shndx == SHN_XINDEX {
+                throw label + ": extended section indices unsupported";
+            }
+            symbols.push(new Symbol(
+                u32At(data, o, label + ": truncated symbol"),
+                data.readUInt8(o + 4) >>> 4,
+                data.readUInt8(o + 4) & 15,
+                data.readUInt8(o + 5) & 3,
+                shndx,
+                u64At(data, o + 8, label + ": truncated symbol"),
+                u64At(data, o + 16, label + ": truncated symbol")));
+                k = k + 1;
+        }
+        s = s + 1;
+    }
+    s = 0;
+    while s < sections.length() {
+        let sec = sections[s];
+        if sec.kind == SHT_RELA {
+            if sec.size % 24 != 0 {
+                throw label + ": bad relocation section size";
+            }
+            let base = sec.off;
+            let n = sec.size / 24;
+            if base + sec.size > data.length() {
+                throw label + ": relocation section out of range";
+            }
+            let symbase = -1;
+            let bi = 0;
+            while bi < symtabBases.length() {
+                if symtabBases[bi].a == sec.link {
+                    symbase = symtabBases[bi].b;
+                    break;
+                }
+                bi = bi + 1;
+            }
+            if symbase == -1 {
+                if sec.size == 0 {
+                    s = s + 1;
+                    continue;
+                }
+                throw label + ": relocation section with bad symtab link";
+            }
+            let k = 0;
+            while k < n {
+                let o = base + k * 24;
+                let rOffset = u64At(data, o, label + ": truncated relocation");
+                let rInfo = u64At(data, o + 8, label + ": truncated relocation");
+                let rAddend = u64At(data, o + 16, label + ": truncated relocation");
+                let sym = (rInfo >>> 32) & 4294967295;
+                relas.push(new Rela(
+                    sec.info,
+                    rOffset,
+                    rInfo & 4294967295,
+                    symbase + sym,
+                    rAddend));
+                    k = k + 1;
+            }
+        } else if sec.kind == SHT_GROUP {
+            if sec.size < 4 || sec.size % 4 != 0 {
+                throw label + ": bad group section size";
+            }
+            let base = sec.off;
+            if base + sec.size > data.length() {
+                throw label + ": group section out of range";
+            }
+            if u32At(data, base, label + ": truncated group") != GRP_COMDAT {
+                throw label + ": unsupported non-COMDAT section group";
+            }
+            let members: Array<Int> = [];
+            let k = 1;
+            while k < sec.size / 4 {
+                members.push(u32At(data, base + k * 4, label + ": truncated group"));
+                k = k + 1;
+            }
+            groups.push(new Group(sec.info, members));
+        }
+        s = s + 1;
+    }
+    s = 0;
+    while s < sections.length() {
+        let sec = sections[s];
+        if sec.kind != SHT_NOBITS && sec.size > 0 {
+            let end = sec.off + sec.size;
+            if end > data.length() {
+                throw label + ": section data out of range";
+            }
+        }
+        s = s + 1;
+    }
+    return new Object(
+        data,
+        label,
+        machine,
+        sections,
+        symbols,
+        relas,
+        groups,
+        symtabBases,
+        shstrOff,
+        shstrSize,
+        symstrOff,
+        symstrSize,
+        hasSymstr);
+}

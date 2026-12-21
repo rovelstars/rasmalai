@@ -1,0 +1,1428 @@
+//! Target relocation engines and ELF record writers, ported from
+//! `compiler/linker/src/target/{mod,elf,x86_64,aarch64}.rs`.
+//!
+//! Rust's `dyn Target` polymorphism becomes one `Target` class carrying the
+//! machine number; every method dispatches on `machine` (62 = x86_64,
+//! 183 = AArch64) with the same tables and encodings as the two Rust
+//! impls. Relocation application takes the whole output `Bytes` plus an
+//! absolute field offset; Rust's per-subslice bounds checks become
+//! whole-buffer checks, which differ only for inputs that would already
+//! have been rejected earlier. `target/coff.rs` and `target/macho.rs` are
+//! unsupported-target stubs in the Rust source and are not needed by the
+//! byte writers.
+import {
+    Bytes,
+    zerosArray
+} from "./bytesx";
+
+const EM_X86_64: Int = 62;
+const EM_AARCH64: Int = 183;
+
+const ET_EXEC: Int = 2;
+const ET_DYN: Int = 3;
+
+const PT_NULL: Int = 0;
+const PT_LOAD: Int = 1;
+const PT_DYNAMIC: Int = 2;
+const PT_INTERP: Int = 3;
+const PT_NOTE: Int = 4;
+const PT_PHDR: Int = 6;
+const PT_TLS: Int = 7;
+const PT_GNU_STACK: Int = 0x6474e551;
+const PT_GNU_RELRO: Int = 0x6474e552;
+
+const PF_X: Int = 1;
+const PF_W: Int = 2;
+const PF_R: Int = 4;
+
+const DT_NULL: Int = 0;
+const DT_NEEDED: Int = 1;
+const DT_PLTRELSZ: Int = 2;
+const DT_PLTGOT: Int = 3;
+const DT_HASH: Int = 4;
+const DT_STRTAB: Int = 5;
+const DT_SYMTAB: Int = 6;
+const DT_RELA: Int = 7;
+const DT_RELASZ: Int = 8;
+const DT_RELAENT: Int = 9;
+const DT_STRSZ: Int = 10;
+const DT_SYMENT: Int = 11;
+const DT_INIT: Int = 12;
+const DT_FINI: Int = 13;
+const DT_PLTREL: Int = 20;
+const DT_DEBUG: Int = 21;
+const DT_JMPREL: Int = 23;
+const DT_INIT_ARRAY: Int = 25;
+const DT_FINI_ARRAY: Int = 26;
+const DT_INIT_ARRAYSZ: Int = 27;
+const DT_FINI_ARRAYSZ: Int = 28;
+const DT_RUNPATH: Int = 29;
+const DT_FLAGS: Int = 30;
+const DT_VERSYM: Int = 0x6ffffff0;
+const DT_VERNEED: Int = 0x6ffffffe;
+const DT_VERNEEDNUM: Int = 0x6fffffff;
+const DT_FLAGS_1: Int = 0x6ffffffb;
+const DT_RELACOUNT: Int = 0x6ffffff9;
+const DF_BIND_NOW: Int = 0x8;
+const DF_1_NOW: Int = 0x1;
+const DF_1_PIE: Int = 0x08000000;
+
+const R_X_NONE: Int = 0;
+const R_X_64: Int = 1;
+const R_X_PC32: Int = 2;
+const R_X_PLT32: Int = 4;
+const R_X_GOTPCREL: Int = 9;
+const R_X_32: Int = 10;
+const R_X_32S: Int = 11;
+const R_X_TLSGD: Int = 19;
+const R_X_TLSLD: Int = 20;
+const R_X_GOTTPOFF: Int = 22;
+const R_X_TPOFF32: Int = 23;
+const R_X_PC64: Int = 24;
+const R_X_GOTPCRELX: Int = 41;
+const R_X_REX_GOTPCRELX: Int = 42;
+
+const R_ARM_NONE: Int = 0;
+const R_ARM_ABS64: Int = 257;
+const R_ARM_ABS32: Int = 258;
+const R_ARM_ABS16: Int = 259;
+const R_ARM_PREL64: Int = 260;
+const R_ARM_PREL32: Int = 261;
+const R_ARM_PREL16: Int = 262;
+const R_ARM_ADR_PREL_LO21: Int = 274;
+const R_ARM_ADR_PREL_PG_HI21: Int = 275;
+const R_ARM_ADR_PREL_PG_HI21_NC: Int = 276;
+const R_ARM_ADD_ABS_LO12_NC: Int = 277;
+const R_ARM_LDST8_ABS_LO12_NC: Int = 278;
+const R_ARM_TSTBR14: Int = 279;
+const R_ARM_CONDBR19: Int = 280;
+const R_ARM_JUMP26: Int = 282;
+const R_ARM_CALL26: Int = 283;
+const R_ARM_LDST16_ABS_LO12_NC: Int = 284;
+const R_ARM_LDST32_ABS_LO12_NC: Int = 285;
+const R_ARM_LDST64_ABS_LO12_NC: Int = 286;
+const R_ARM_ADR_GOT_PAGE: Int = 311;
+const R_ARM_LD64_GOT_LO12_NC: Int = 312;
+const R_ARM_TLSGD_ADR_PAGE21: Int = 513;
+const R_ARM_TLSGD_ADD_LO12_NC: Int = 514;
+const R_ARM_TLSIE_ADR_GOT_PAGE: Int = 541;
+const R_ARM_TLSIE_LD64_GOT_LO12_NC: Int = 542;
+const R_ARM_TLSLE_ADD_TPREL_HI12: Int = 549;
+const R_ARM_TLSLE_ADD_TPREL_LO12: Int = 550;
+const R_ARM_TLSLE_ADD_TPREL_LO12_NC: Int = 551;
+const R_ARM_TLSLE_LDST8_TPREL_LO12: Int = 552;
+const R_ARM_TLSLE_LDST8_TPREL_LO12_NC: Int = 553;
+const R_ARM_TLSLE_LDST16_TPREL_LO12: Int = 554;
+const R_ARM_TLSLE_LDST16_TPREL_LO12_NC: Int = 555;
+const R_ARM_TLSLE_LDST32_TPREL_LO12: Int = 556;
+const R_ARM_TLSLE_LDST32_TPREL_LO12_NC: Int = 557;
+const R_ARM_TLSLE_LDST64_TPREL_LO12: Int = 558;
+const R_ARM_TLSLE_LDST64_TPREL_LO12_NC: Int = 559;
+
+const R_ARM_COPY: Int = 1024;
+const R_ARM_GLOB_DAT: Int = 1025;
+const R_ARM_JUMP_SLOT: Int = 1026;
+const R_ARM_RELATIVE: Int = 1027;
+const R_ARM_IRELATIVE: Int = 1032;
+
+export enum SymClass {
+    Local,
+    Ifunc,
+    Tls,
+    DynamicFunc,
+    DynamicData,
+    WeakUndef
+}
+
+export enum Plan {
+    Direct,
+    Got,
+    Plt,
+    DynAbs,
+    TlsGd,
+    TlsLd,
+    TpoffRelax,
+    IFuncGot,
+    IFuncPlt,
+    Skip
+}
+
+export class ApplyCtx {
+    let symAddr: Int;
+    let placeAddr: Int;
+    let slotAddr: Int;
+    let addend: Int;
+    let tpoff: Int;
+    let dtpoff: Int;
+
+    init(symAddr: Int, placeAddr: Int, slotAddr: Int, addend: Int, tpoff: Int, dtpoff: Int) {
+        this.symAddr = symAddr;
+        this.placeAddr = placeAddr;
+        this.slotAddr = slotAddr;
+        this.addend = addend;
+        this.tpoff = tpoff;
+        this.dtpoff = dtpoff;
+    }
+}
+
+fn x86RelocName(kind: Int): String {
+    if kind == R_X_NONE {
+        return "R_X86_64_NONE";
+    }
+    if kind == R_X_64 {
+        return "R_X86_64_64";
+    }
+    if kind == R_X_PC32 {
+        return "R_X86_64_PC32";
+    }
+    if kind == R_X_PLT32 {
+        return "R_X86_64_PLT32";
+    }
+    if kind == R_X_GOTPCREL {
+        return "R_X86_64_GOTPCREL";
+    }
+    if kind == R_X_32 {
+        return "R_X86_64_32";
+    }
+    if kind == R_X_32S {
+        return "R_X86_64_32S";
+    }
+    if kind == R_X_TLSGD {
+        return "R_X86_64_TLSGD";
+    }
+    if kind == R_X_TLSLD {
+        return "R_X86_64_TLSLD";
+    }
+    if kind == 21 {
+        return "R_X86_64_DTPOFF32";
+    }
+    if kind == R_X_GOTTPOFF {
+        return "R_X86_64_GOTTPOFF";
+    }
+    if kind == R_X_TPOFF32 {
+        return "R_X86_64_TPOFF32";
+    }
+    if kind == R_X_PC64 {
+        return "R_X86_64_PC64";
+    }
+    if kind == R_X_GOTPCRELX {
+        return "R_X86_64_GOTPCRELX";
+    }
+    if kind == R_X_REX_GOTPCRELX {
+        return "R_X86_64_REX_GOTPCRELX";
+    }
+    return "R_X86_64_UNKNOWN";
+}
+
+fn armRelocName(kind: Int): String {
+    if kind == R_ARM_NONE {
+        return "R_AARCH64_NONE";
+    }
+    if kind == R_ARM_ABS64 {
+        return "R_AARCH64_ABS64";
+    }
+    if kind == R_ARM_ABS32 {
+        return "R_AARCH64_ABS32";
+    }
+    if kind == R_ARM_ABS16 {
+        return "R_AARCH64_ABS16";
+    }
+    if kind == R_ARM_PREL64 {
+        return "R_AARCH64_PREL64";
+    }
+    if kind == R_ARM_PREL32 {
+        return "R_AARCH64_PREL32";
+    }
+    if kind == R_ARM_PREL16 {
+        return "R_AARCH64_PREL16";
+    }
+    if kind == R_ARM_ADR_PREL_LO21 {
+        return "R_AARCH64_ADR_PREL_LO21";
+    }
+    if kind == R_ARM_ADR_PREL_PG_HI21 {
+        return "R_AARCH64_ADR_PREL_PG_HI21";
+    }
+    if kind == R_ARM_ADR_PREL_PG_HI21_NC {
+        return "R_AARCH64_ADR_PREL_PG_HI21_NC";
+    }
+    if kind == R_ARM_ADD_ABS_LO12_NC {
+        return "R_AARCH64_ADD_ABS_LO12_NC";
+    }
+    if kind == R_ARM_LDST8_ABS_LO12_NC {
+        return "R_AARCH64_LDST8_ABS_LO12_NC";
+    }
+    if kind == R_ARM_TSTBR14 {
+        return "R_AARCH64_TSTBR14";
+    }
+    if kind == R_ARM_CONDBR19 {
+        return "R_AARCH64_CONDBR19";
+    }
+    if kind == R_ARM_JUMP26 {
+        return "R_AARCH64_JUMP26";
+    }
+    if kind == R_ARM_CALL26 {
+        return "R_AARCH64_CALL26";
+    }
+    if kind == R_ARM_LDST16_ABS_LO12_NC {
+        return "R_AARCH64_LDST16_ABS_LO12_NC";
+    }
+    if kind == R_ARM_LDST32_ABS_LO12_NC {
+        return "R_AARCH64_LDST32_ABS_LO12_NC";
+    }
+    if kind == R_ARM_LDST64_ABS_LO12_NC {
+        return "R_AARCH64_LDST64_ABS_LO12_NC";
+    }
+    if kind == R_ARM_ADR_GOT_PAGE {
+        return "R_AARCH64_ADR_GOT_PAGE";
+    }
+    if kind == R_ARM_LD64_GOT_LO12_NC {
+        return "R_AARCH64_LD64_GOT_LO12_NC";
+    }
+    if kind == R_ARM_TLSGD_ADR_PAGE21 {
+        return "R_ARM_TLSGD_ADR_PAGE21";
+    }
+    if kind == R_ARM_TLSGD_ADD_LO12_NC {
+        return "R_ARM_TLSGD_ADD_LO12_NC";
+    }
+    if kind == R_ARM_TLSIE_ADR_GOT_PAGE {
+        return "R_ARM_TLSIE_ADR_GOTTPREL_PAGE21";
+    }
+    if kind == R_ARM_TLSIE_LD64_GOT_LO12_NC {
+        return "R_ARM_TLSIE_LD64_GOTTPREL_LO12_NC";
+    }
+    if kind == R_ARM_TLSLE_ADD_TPREL_HI12 {
+        return "R_ARM_TLSLE_ADD_TPREL_HI12";
+    }
+    if kind == R_ARM_TLSLE_ADD_TPREL_LO12 {
+        return "R_ARM_TLSLE_ADD_TPREL_LO12";
+    }
+    if kind == R_ARM_TLSLE_ADD_TPREL_LO12_NC {
+        return "R_ARM_TLSLE_ADD_TPREL_LO12_NC";
+    }
+    if kind == R_ARM_TLSLE_LDST8_TPREL_LO12 {
+        return "R_ARM_TLSLE_LDST8_TPREL_LO12";
+    }
+    if kind == R_ARM_TLSLE_LDST8_TPREL_LO12_NC {
+        return "R_ARM_TLSLE_LDST8_TPREL_LO12_NC";
+    }
+    if kind == R_ARM_TLSLE_LDST16_TPREL_LO12 {
+        return "R_ARM_TLSLE_LDST16_TPREL_LO12";
+    }
+    if kind == R_ARM_TLSLE_LDST16_TPREL_LO12_NC {
+        return "R_ARM_TLSLE_LDST16_TPREL_LO12_NC";
+    }
+    if kind == R_ARM_TLSLE_LDST32_TPREL_LO12 {
+        return "R_ARM_TLSLE_LDST32_TPREL_LO12";
+    }
+    if kind == R_ARM_TLSLE_LDST32_TPREL_LO12_NC {
+        return "R_ARM_TLSLE_LDST32_TPREL_LO12_NC";
+    }
+    if kind == R_ARM_TLSLE_LDST64_TPREL_LO12 {
+        return "R_ARM_TLSLE_LDST64_TPREL_LO12";
+    }
+    if kind == R_ARM_TLSLE_LDST64_TPREL_LO12_NC {
+        return "R_ARM_TLSLE_LDST64_TPREL_LO12_NC";
+    }
+    return "R_AARCH64_UNKNOWN";
+}
+
+fn symClassName(sym: SymClass): String {
+    switch sym {
+        case.Local: return "Local";
+        case.Ifunc: return "Ifunc";
+        case.Tls: return "Tls";
+        case.DynamicFunc: return "DynamicFunc";
+        case.DynamicData: return "DynamicData";
+        case.WeakUndef: return "WeakUndef";
+    }
+}
+
+fn unsupportedReloc(machine: Int, kind: Int, sym: SymClass): String {
+    let name = machine == EM_X86_64? x86RelocName(kind): armRelocName(kind);
+    return "linker: unsupported relocation " + name + " (" + decOf(kind) + ") for " + symClassName(sym) + ": object uses a code pattern the native linker cannot emit yet";
+}
+
+fn decOf(v: Int): String {
+    return decStringLocal(v);
+}
+
+fn decStringLocal(v: Int): String {
+    let digits = "0123456789";
+    if v == 0 {
+        return "0";
+    }
+    if v < 0 {
+        let u: UInt = v as UInt;
+        let out = "";
+        while u > 0 {
+            let d: Int = Int(u % 10);
+            out = digits.slice(d, d + 1) + out;
+            u = u / 10;
+        }
+        return out;
+    }
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}
+
+export class Target {
+    let machine: Int;
+    let staticLink: Bool;
+
+    init(machine: Int, staticLink: Bool) {
+        this.machine = machine;
+        this.staticLink = staticLink;
+    }
+
+    fn pageSize(): Int {
+        return 0x1000;
+    }
+
+    fn isStatic(): Bool {
+        return this.staticLink;
+    }
+
+    fn globalOffsetLabel(): String {
+        return "_GLOBAL_OFFSET_TABLE_";
+    }
+
+    fn plan(kind: Int, sym: SymClass): Plan throws {
+        if this.machine == EM_X86_64 {
+            if this.staticLink {
+                return this.planX86Static(kind, sym);
+            }
+            return this.planX86Dynamic(kind, sym);
+        }
+        return this.planArm(kind, sym);
+    }
+
+    private fn planX86Static(kind: Int, sym: SymClass): Plan throws {
+        switch sym {
+            case.WeakUndef:
+            if kind == R_X_64 || kind == R_X_PC32 || kind == R_X_PLT32 || kind == R_X_32 || kind == R_X_32S || kind == R_X_PC64 || kind == R_X_TPOFF32 || kind == 21 {
+                return Plan.Direct;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.Got;
+            }
+            if kind == R_X_GOTTPOFF {
+                return Plan.TpoffRelax;
+            }
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.Ifunc:
+            if kind == R_X_PC32 || kind == R_X_PLT32 || kind == R_X_PC64 || kind == R_X_64 || kind == R_X_32 || kind == R_X_32S {
+                return Plan.IFuncPlt;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.IFuncGot;
+            }
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.Tls:
+            if kind == R_X_TLSGD {
+                return Plan.TlsGd;
+            }
+            if kind == R_X_TLSLD {
+                return Plan.TlsLd;
+            }
+            if kind == 21 {
+                return Plan.Direct;
+            }
+            if kind == R_X_GOTTPOFF {
+                return Plan.TpoffRelax;
+            }
+            if kind == R_X_TPOFF32 {
+                return Plan.Direct;
+            }
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            default:
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            if kind == R_X_64 || kind == R_X_PC32 || kind == R_X_PLT32 || kind == R_X_32 || kind == R_X_32S || kind == R_X_PC64 {
+                return Plan.Direct;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.Got;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+        }
+    }
+
+    private fn planX86Dynamic(kind: Int, sym: SymClass): Plan throws {
+        switch sym {
+            case.WeakUndef:
+            if kind == R_X_64 || kind == R_X_PC32 || kind == R_X_PLT32 || kind == R_X_32 || kind == R_X_32S || kind == R_X_PC64 {
+                return Plan.Direct;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.Got;
+            }
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.Ifunc:
+            if kind == R_X_PC32 || kind == R_X_64 {
+                return Plan.IFuncPlt;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.IFuncGot;
+            }
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.Local:
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            if kind == R_X_64 || kind == R_X_PC32 || kind == R_X_PLT32 || kind == R_X_32 || kind == R_X_32S || kind == R_X_PC64 {
+                return Plan.Direct;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.Got;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.DynamicFunc:
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            if kind == R_X_PLT32 || kind == R_X_PC32 || kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+                return Plan.Plt;
+            }
+            if kind == R_X_64 {
+                return Plan.DynAbs;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.DynamicData:
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX || kind == R_X_PC32 || kind == R_X_64 {
+                return Plan.Got;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            default:
+            if kind == R_X_TLSGD {
+                return Plan.TlsGd;
+            }
+            if kind == R_X_TLSLD {
+                return Plan.TlsLd;
+            }
+            if kind == 21 {
+                return Plan.Direct;
+            }
+            if kind == R_X_GOTTPOFF {
+                return Plan.TpoffRelax;
+            }
+            if kind == R_X_TPOFF32 {
+                return Plan.Direct;
+            }
+            if kind == R_X_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+        }
+    }
+
+    private fn planArm(kind: Int, sym: SymClass): Plan throws {
+        switch sym {
+            case.WeakUndef:
+            fallthrough;
+            case.Local:
+            if kind == R_ARM_NONE {
+                return Plan.Skip;
+            }
+            if kind == R_ARM_ABS64 || kind == R_ARM_ABS32 || kind == R_ARM_ABS16 || kind == R_ARM_PREL64 || kind == R_ARM_PREL32 || kind == R_ARM_PREL16 || kind == R_ARM_ADR_PREL_LO21 || kind == R_ARM_ADR_PREL_PG_HI21 || kind == R_ARM_ADR_PREL_PG_HI21_NC || kind == R_ARM_ADD_ABS_LO12_NC || kind == R_ARM_LDST8_ABS_LO12_NC || kind == R_ARM_LDST16_ABS_LO12_NC || kind == R_ARM_LDST32_ABS_LO12_NC || kind == R_ARM_LDST64_ABS_LO12_NC || kind == R_ARM_TSTBR14 || kind == R_ARM_CONDBR19 || kind == R_ARM_JUMP26 || kind == R_ARM_CALL26 {
+                return Plan.Direct;
+            }
+            if kind == R_ARM_ADR_GOT_PAGE || kind == R_ARM_LD64_GOT_LO12_NC {
+                return Plan.Got;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.Ifunc:
+            if kind == R_ARM_JUMP26 || kind == R_ARM_CALL26 || kind == R_ARM_ABS64 {
+                return Plan.IFuncPlt;
+            }
+            if kind == R_ARM_ADR_GOT_PAGE || kind == R_ARM_LD64_GOT_LO12_NC {
+                return Plan.IFuncGot;
+            }
+            if kind == R_ARM_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.Tls:
+            if kind == R_ARM_ABS64 || kind == R_ARM_ABS32 || kind == R_ARM_ABS16 || kind == R_ARM_PREL64 || kind == R_ARM_PREL32 || kind == R_ARM_PREL16 || kind == R_ARM_ADR_PREL_LO21 || kind == R_ARM_ADR_PREL_PG_HI21 || kind == R_ARM_ADR_PREL_PG_HI21_NC || kind == R_ARM_ADD_ABS_LO12_NC || kind == R_ARM_LDST8_ABS_LO12_NC || kind == R_ARM_LDST16_ABS_LO12_NC || kind == R_ARM_LDST32_ABS_LO12_NC || kind == R_ARM_LDST64_ABS_LO12_NC {
+                return Plan.Direct;
+            }
+            if kind == R_ARM_TLSIE_ADR_GOT_PAGE || kind == R_ARM_TLSIE_LD64_GOT_LO12_NC {
+                return Plan.Got;
+            }
+            if kind == R_ARM_TLSLE_ADD_TPREL_HI12 || kind == R_ARM_TLSLE_ADD_TPREL_LO12 || kind == R_ARM_TLSLE_ADD_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST8_TPREL_LO12 || kind == R_ARM_TLSLE_LDST8_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST16_TPREL_LO12 || kind == R_ARM_TLSLE_LDST16_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST32_TPREL_LO12 || kind == R_ARM_TLSLE_LDST32_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST64_TPREL_LO12 || kind == R_ARM_TLSLE_LDST64_TPREL_LO12_NC {
+                return Plan.Direct;
+            }
+            if kind == R_ARM_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            case.DynamicFunc:
+            if kind == R_ARM_JUMP26 || kind == R_ARM_CALL26 {
+                return Plan.Plt;
+            }
+            if kind == R_ARM_ABS64 {
+                return Plan.DynAbs;
+            }
+            if kind == R_ARM_ADR_GOT_PAGE || kind == R_ARM_LD64_GOT_LO12_NC {
+                return Plan.Got;
+            }
+            if kind == R_ARM_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+            default:
+            if kind == R_ARM_ADR_GOT_PAGE || kind == R_ARM_LD64_GOT_LO12_NC {
+                return Plan.Got;
+            }
+            if kind == R_ARM_ABS64 {
+                return Plan.DynAbs;
+            }
+            if kind == R_ARM_NONE {
+                return Plan.Skip;
+            }
+            throw unsupportedReloc(this.machine, kind, sym);
+        }
+    }
+
+    fn apply(kind: Int, plan: Plan, ctx: ApplyCtx, out: Bytes, field: Int) throws {
+        if this.machine == EM_X86_64 {
+            this.applyX86(kind, plan, ctx, out, field);
+            return;
+        }
+        this.applyArm(kind, plan, ctx, out, field);
+    }
+
+    private fn applyX86(kind: Int, plan: Plan, ctx: ApplyCtx, out: Bytes, field: Int) throws {
+        let s = ctx.symAddr;
+        let p = ctx.placeAddr;
+        let a = ctx.addend;
+        if plan == Plan.Skip {
+            return;
+        }
+        if (kind == R_X_64 && plan == Plan.IFuncPlt) || (kind == R_X_32 && plan == Plan.IFuncPlt) || (kind == R_X_32S && plan == Plan.IFuncPlt) {
+            writeAddrX86(out, field, ctx.slotAddr + a, kind);
+            return;
+        }
+        if (kind == R_X_PC32 && plan == Plan.IFuncPlt) || (kind == R_X_PLT32 && plan == Plan.IFuncPlt) || (kind == R_X_PC64 && plan == Plan.IFuncPlt) {
+            if kind == R_X_PC64 {
+                write64X86(out, field, ctx.slotAddr - p + a);
+            } else {
+                write32X86(out, field, ctx.slotAddr - p + a);
+            }
+            return;
+        }
+        if kind == R_X_64 {
+            write64X86(out, field, s + a);
+            return;
+        }
+        if kind == R_X_PC64 {
+            write64X86(out, field, s + a - p);
+            return;
+        }
+        if (kind == R_X_PC32 && plan == Plan.Plt) || (kind == R_X_PLT32 && plan == Plan.Plt) {
+            write32X86(out, field, ctx.slotAddr - p + a);
+            return;
+        }
+        if kind == R_X_PC32 || kind == R_X_PLT32 {
+            write32X86(out, field, s - p + a);
+            return;
+        }
+        if kind == R_X_32 {
+            let v = s + a;
+            if v < 0 || v > 4294967295 {
+                throw "linker: R_X86_64_32 overflow: " + hexU64(v) + " exceeds 32 bits";
+            }
+            write32X86(out, field, v);
+            return;
+        }
+        if kind == R_X_32S {
+            write32X86(out, field, s + a);
+            return;
+        }
+        if kind == R_X_GOTPCREL || kind == R_X_GOTPCRELX || kind == R_X_REX_GOTPCRELX {
+            write32X86(out, field, ctx.slotAddr + a - p);
+            return;
+        }
+        if kind == 21 || kind == R_X_TPOFF32 {
+            write32X86(out, field, ctx.tpoff + a);
+            return;
+        }
+        if kind == R_X_TLSGD && plan == Plan.TlsGd {
+            let base = field - 4;
+            if base < 0 {
+                throw "linker: TLSGD underflow";
+            }
+            if base + 16 > out.len() {
+                throw "linker: TLSGD sequence out of range";
+            }
+            applyTlsGd(out, base, ctx.tpoff);
+            return;
+        }
+        if kind == R_X_TLSLD && plan == Plan.TlsLd {
+            let base = field - 3;
+            if base < 0 {
+                throw "linker: TLSLD underflow";
+            }
+            if base + 12 > out.len() {
+                throw "linker: TLSLD sequence out of range";
+            }
+            applyTlsLd(out, base);
+            return;
+        }
+        if kind == R_X_GOTTPOFF && plan == Plan.TpoffRelax {
+            let base = field - 3;
+            if base < 0 {
+                throw "linker: GOTTPOFF underflow";
+            }
+            if base + 7 > out.len() {
+                throw "linker: GOTTPOFF sequence out of range";
+            }
+            applyGottpoff(out, base, ctx.tpoff);
+            return;
+        }
+        throw unsupportedReloc(this.machine, kind, SymClass.Local);
+    }
+
+    private fn applyArm(kind: Int, plan: Plan, ctx: ApplyCtx, out: Bytes, field: Int) throws {
+        let s = ctx.symAddr;
+        let p = ctx.placeAddr;
+        let a = ctx.addend;
+        if plan == Plan.Skip {
+            return;
+        }
+        let indirect = plan == Plan.Plt || plan == Plan.IFuncPlt;
+        let branchTarget = indirect? ctx.slotAddr: s;
+        let dataTarget = plan == Plan.IFuncPlt? ctx.slotAddr: s;
+        if kind == R_ARM_ABS64 {
+            writeLeArm(out, field, 8, dataTarget + a);
+            return;
+        }
+        if kind == R_ARM_ABS32 {
+            let v = dataTarget + a;
+            if v < 0 || v > 4294967295 {
+                throw "linker: R_AARCH64_ABS32 overflow: " + hexU64(v) + " exceeds 32 bits";
+            }
+            writeLeArm(out, field, 4, v);
+            return;
+        }
+        if kind == R_ARM_ABS16 {
+            let v = dataTarget + a;
+            if v < 0 || v > 65535 {
+                throw "linker: R_AARCH64_ABS16 overflow: " + hexU64(v) + " exceeds 16 bits";
+            }
+            writeLeArm(out, field, 2, v);
+            return;
+        }
+        if kind == R_ARM_PREL64 {
+            writeLeArm(out, field, 8, s + a - p);
+            return;
+        }
+        if kind == R_ARM_PREL32 {
+            let v = s + a - p;
+            if v != signExtend32(v) {
+                throw "linker: R_AARCH64_PREL32 overflow: " + hexU64(v) + " does not fit 32 bits";
+            }
+            writeLeArm(out, field, 4, v);
+            return;
+        }
+        if kind == R_ARM_PREL16 {
+            let v = s + a - p;
+            if v != signExtend16(v) {
+                throw "linker: R_AARCH64_PREL16 overflow: " + hexU64(v) + " does not fit 16 bits";
+            }
+            writeLeArm(out, field, 2, v);
+            return;
+        }
+        if kind == R_ARM_ADR_PREL_LO21 {
+            let word = readInstrArm(out, field);
+            let imm = s + a - p;
+            writeInstrArm(out, field, encodeAdr(word, imm, R_ARM_ADR_PREL_LO21));
+            return;
+        }
+        if kind == R_ARM_ADR_PREL_PG_HI21 || kind == R_ARM_ADR_PREL_PG_HI21_NC {
+            let word = readInstrArm(out, field);
+            let imm = pageDelta(s + a, p);
+            writeInstrArm(out, field, encodeAdrp(word, imm, kind == R_ARM_ADR_PREL_PG_HI21, kind));
+            return;
+        }
+        if kind == R_ARM_ADD_ABS_LO12_NC {
+            let word = readInstrArm(out, field);
+            let imm = (s + a) & 0xfff;
+            writeInstrArm(out, field, encodeAddImm(word, imm, false));
+            return;
+        }
+        if kind == R_ARM_LDST8_ABS_LO12_NC || kind == R_ARM_LDST16_ABS_LO12_NC || kind == R_ARM_LDST32_ABS_LO12_NC || kind == R_ARM_LDST64_ABS_LO12_NC {
+            let word = readInstrArm(out, field);
+            let shift = kind == R_ARM_LDST8_ABS_LO12_NC? 0: (kind == R_ARM_LDST16_ABS_LO12_NC? 1: (kind == R_ARM_LDST32_ABS_LO12_NC? 2: 3));
+            let offset = (s + a) & 0xfff;
+            writeInstrArm(out, field, encodeLdstImm(word, offset, shift, kind));
+            return;
+        }
+        if kind == R_ARM_TSTBR14 {
+            let word = readInstrArm(out, field);
+            let base = indirect? ctx.slotAddr: s;
+            let target = base + a - p;
+            writeInstrArm(out, field, encodeTestBranch(word, target));
+            return;
+        }
+        if kind == R_ARM_CONDBR19 {
+            let word = readInstrArm(out, field);
+            let base = indirect? ctx.slotAddr: s;
+            let target = base + a - p;
+            writeInstrArm(out, field, encodeCondBranch(word, target));
+            return;
+        }
+        if kind == R_ARM_JUMP26 || kind == R_ARM_CALL26 {
+            let word = readInstrArm(out, field);
+            let delta = branchTarget + a - p;
+            writeInstrArm(out, field, encodeBranch(word, delta, kind));
+            return;
+        }
+        if kind == R_ARM_ADR_GOT_PAGE || kind == R_ARM_TLSIE_ADR_GOT_PAGE {
+            let word = readInstrArm(out, field);
+            let imm = pageDelta(ctx.slotAddr, p);
+            writeInstrArm(out, field, encodeAdrpChecked(word, imm, kind));
+            return;
+        }
+        if kind == R_ARM_LD64_GOT_LO12_NC || kind == R_ARM_TLSIE_LD64_GOT_LO12_NC {
+            let word = readInstrArm(out, field);
+            writeInstrArm(out, field, encodeLdstImm(word, ctx.slotAddr & 0xfff, 3, kind));
+            return;
+        }
+        if kind == R_ARM_TLSLE_ADD_TPREL_HI12 {
+            let word = readInstrArm(out, field);
+            let imm = ((ctx.tpoff + a) >>> 12) & 0xfff;
+            writeInstrArm(out, field, encodeAddImm(word, imm, true));
+            return;
+        }
+        if kind == R_ARM_TLSLE_ADD_TPREL_LO12 || kind == R_ARM_TLSLE_ADD_TPREL_LO12_NC {
+            let word = readInstrArm(out, field);
+            let imm = (ctx.tpoff + a) & 0xfff;
+            writeInstrArm(out, field, encodeAddImm(word, imm, false));
+            return;
+        }
+        if kind == R_ARM_TLSLE_LDST8_TPREL_LO12 || kind == R_ARM_TLSLE_LDST8_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST16_TPREL_LO12 || kind == R_ARM_TLSLE_LDST16_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST32_TPREL_LO12 || kind == R_ARM_TLSLE_LDST32_TPREL_LO12_NC || kind == R_ARM_TLSLE_LDST64_TPREL_LO12 || kind == R_ARM_TLSLE_LDST64_TPREL_LO12_NC {
+            let word = readInstrArm(out, field);
+            let small = kind == R_ARM_TLSLE_LDST8_TPREL_LO12 || kind == R_ARM_TLSLE_LDST8_TPREL_LO12_NC;
+            let mid = kind == R_ARM_TLSLE_LDST16_TPREL_LO12 || kind == R_ARM_TLSLE_LDST16_TPREL_LO12_NC;
+            let shift = small? 0: (mid? 1: (kind == R_ARM_TLSLE_LDST32_TPREL_LO12 || kind == R_ARM_TLSLE_LDST32_TPREL_LO12_NC? 2: 3));
+            let offset = (ctx.tpoff + a) & 0xfff;
+            writeInstrArm(out, field, encodeLdstImm(word, offset, shift, kind));
+            return;
+        }
+        throw unsupportedReloc(this.machine, kind, SymClass.Local);
+    }
+
+    fn ipltEntry(addr: Int, slotAddr: Int): Array<Int> {
+        if this.machine == EM_AARCH64 {
+            return stubBytes(addr, slotAddr, false);
+        }
+        let out = zerosArray(16);
+        let i = 0;
+        while i < 16 {
+            out[i] = 0x90;
+            i = i + 1;
+        }
+        out[0] = 0xff;
+        out[1] = 0x25;
+        putI32At(out, 2, slotAddr - (addr + 6));
+        return out;
+    }
+
+    fn plt0Entry(pltAddr: Int, gotPltAddr: Int): Array<Int> {
+        if this.machine == EM_AARCH64 {
+            return stubBytes(pltAddr, gotPltAddr + 16, true);
+        }
+        let out = zerosArray(16);
+        out[0] = 0xff;
+        out[1] = 0x35;
+        putI32At(out, 2, gotPltAddr + 8 - (pltAddr + 6));
+        out[6] = 0xff;
+        out[7] = 0x25;
+        putI32At(out, 8, gotPltAddr + 16 - (pltAddr + 12));
+        out[12] = 0x0f;
+        out[13] = 0x1f;
+        out[14] = 0x40;
+        out[15] = 0x00;
+        return out;
+    }
+
+    fn pltEntry(entryAddr: Int, slotAddr: Int, index: Int, plt0Addr: Int): Array<Int> {
+        if this.machine == EM_AARCH64 {
+            return stubBytes(entryAddr, slotAddr, false);
+        }
+        let out = zerosArray(16);
+        out[0] = 0xff;
+        out[1] = 0x25;
+        putI32At(out, 2, slotAddr - (entryAddr + 6));
+        out[6] = 0x68;
+        putU32LocalAt(out, 7, index);
+        out[11] = 0xe9;
+        putI32At(out, 12, plt0Addr - (entryAddr + 16));
+        return out;
+    }
+
+    fn absWidth(kind: Int): Int {
+        if this.machine == EM_X86_64 {
+            if kind == R_X_64 {
+                return 8;
+            }
+            if kind == R_X_32 || kind == R_X_32S {
+                return 4;
+            }
+            return -1;
+        }
+        if kind == R_ARM_ABS64 {
+            return 8;
+        }
+        if kind == R_ARM_ABS32 {
+            return 4;
+        }
+        if kind == R_ARM_ABS16 {
+            return 2;
+        }
+        return -1;
+    }
+
+    fn tlsTpOffset(dtpoff: Int, tlsSize: Int): Int {
+        if this.machine == EM_X86_64 {
+            return dtpoff - tlsSize;
+        }
+        // AArch64 uses TLS Variant I: the thread pointer names the TCB and
+        // the module block starts after it. glibc's TCB is 16 bytes.
+        return dtpoff + 16;
+    }
+
+    fn relJmpslot(): Int {
+        return this.machine == EM_X86_64? 7: R_ARM_JUMP_SLOT;
+    }
+
+    fn relGlobdat(): Int {
+        return this.machine == EM_X86_64? 6: R_ARM_GLOB_DAT;
+    }
+
+    fn relRelative(): Int {
+        return this.machine == EM_X86_64? 8: R_ARM_RELATIVE;
+    }
+
+    fn relIrelative(): Int {
+        return this.machine == EM_X86_64? 37: R_ARM_IRELATIVE;
+    }
+
+    fn relAbs64(): Int {
+        return this.machine == EM_X86_64? R_X_64: R_ARM_ABS64;
+    }
+
+    fn relCopy(): Int {
+        return this.machine == EM_X86_64? 5: R_ARM_COPY;
+    }
+}
+
+fn putI32At(out: Array<Int>, at: Int, v: Int) {
+    out[at] = v & 255;
+    out[at + 1] = (v >>> 8) & 255;
+    out[at + 2] = (v >>> 16) & 255;
+    out[at + 3] = (v >>> 24) & 255;
+}
+
+fn putU32LocalAt(out: Array<Int>, at: Int, v: Int) {
+    putI32At(out, at, v);
+}
+
+fn stubBytes(entryAddr: Int, slotAddr: Int, header: Bool): Array<Int> {
+    let imm = pageDelta(slotAddr, entryAddr) & 0x1fffff;
+    let adrp = (0x90000010 & 0x9f00001f) | ((imm & 3) << 29) | ((imm >>> 2) << 5);
+    let lo12 = slotAddr & 0xfff;
+    let ldr = (0xf9400211 & 0xffc003ff) | ((lo12 >>> 3) << 10);
+    let out = zerosArray(16);
+    putI32At(out, 0, adrp);
+    putI32At(out, 4, ldr);
+    if header {
+        putI32At(out, 8, 0xd61f0220);
+        putI32At(out, 12, 0xd503201f);
+    } else {
+        let add = (0x91000210 & 0xffc003ff) | (lo12 << 10);
+        putI32At(out, 8, add);
+        putI32At(out, 12, 0xd61f0220);
+    }
+    return out;
+}
+
+fn pageDelta(target: Int, place: Int): Int {
+    let t = target & ~0xfff;
+    let p = place & ~0xfff;
+    return (t - p) >> 12;
+}
+
+fn inSignedRange(v: Int, bits: Int): Bool {
+    let half: Int = 1 << (bits - 1);
+    return v >= -half && v < half;
+}
+
+fn rangeErrorArm(kind: Int, value: Int, bits: Int): String {
+    return "linker: " + armRelocName(kind) + " overflow: value " + hexU64(value) + " does not fit a signed " + decOf(bits) + "-bit pc-relative field";
+}
+
+fn encodeAdrp(word: Int, imm: Int, check: Bool, kind: Int): Int throws {
+    if check && !inSignedRange(imm, 21) {
+        throw rangeErrorArm(kind, imm, 21);
+    }
+    let m = imm & 0x1fffff;
+    return (word & 0x9f00001f) | ((m & 3) << 29) | ((m >>> 2) << 5);
+}
+
+fn encodeAdrpChecked(word: Int, imm: Int, kind: Int): Int throws {
+    if !inSignedRange(imm, 21) {
+        throw rangeErrorArm(kind, imm, 21);
+    }
+    let m = imm & 0x1fffff;
+    return (word & 0x9f00001f) | ((m & 3) << 29) | ((m >>> 2) << 5);
+}
+
+fn encodeAdr(word: Int, imm: Int, kind: Int): Int throws {
+    if !inSignedRange(imm, 21) {
+        throw rangeErrorArm(kind, imm, 21);
+    }
+    let m = imm & 0x1fffff;
+    return (word & 0x9f00001f) | ((m & 3) << 29) | ((m >>> 2) << 5);
+}
+
+fn encodeAddImm(word: Int, imm12: Int, shift: Bool): Int {
+    let s = shift? 1: 0;
+    return (word & 0xffc003ff) | ((imm12 & 0xfff) << 10) | (s << 22);
+}
+
+fn encodeLdstImm(word: Int, offset: Int, shift: Int, kind: Int): Int throws {
+    if offset < 0 {
+        throw "linker: " + armRelocName(kind) + ": negative load/store offset " + hexU64(offset);
+    }
+    let mask: Int = (1 << shift) - 1;
+    let aligned: Int = offset & mask;
+    if aligned != 0 {
+        throw "linker: " + armRelocName(kind) + ": offset " + hexU64(offset) + " is not aligned to " + decOf(1 << shift) + " bytes";
+    }
+    let scaled = offset >>> shift;
+    if scaled > 0xfff {
+        throw "linker: " + armRelocName(kind) + " overflow: offset " + hexU64(offset) + " exceeds a 12-bit scaled field";
+    }
+    return (word & 0xffc003ff) | (scaled << 10);
+}
+
+fn encodeBranch(word: Int, delta: Int, kind: Int): Int throws {
+    if (delta & 3) != 0 {
+        throw "linker: " + armRelocName(kind) + ": offset " + hexU64(delta) + " is not 4-byte aligned";
+    }
+    if !inSignedRange(delta, 28) {
+        throw rangeErrorArm(kind, delta, 28);
+    }
+    return (word & 0xfc000000) | ((delta >>> 2) & 0x03ffffff);
+}
+
+fn encodeCondBranch(word: Int, delta: Int): Int throws {
+    if (delta & 3) != 0 {
+        throw "linker: R_AARCH64_CONDBR19: offset " + hexU64(delta) + " is not 4-byte aligned";
+    }
+    if !inSignedRange(delta, 21) {
+        throw rangeErrorArm(R_ARM_CONDBR19, delta, 21);
+    }
+    return (word & 0xff00001f) | (((delta >>> 2) & 0x7ffff) << 5);
+}
+
+fn encodeTestBranch(word: Int, delta: Int): Int throws {
+    if (delta & 3) != 0 {
+        throw "linker: R_AARCH64_TSTBR14: offset " + hexU64(delta) + " is not 4-byte aligned";
+    }
+    if !inSignedRange(delta, 16) {
+        throw rangeErrorArm(R_ARM_TSTBR14, delta, 16);
+    }
+    return (word & 0xfff8001f) | (((delta >>> 2) & 0x3fff) << 5);
+}
+
+fn readInstrArm(out: Bytes, field: Int): Int throws {
+    if field < 0 || field + 4 > out.len() {
+        throw "linker: relocation field out of range";
+    }
+    return out.get(field) | (out.get(field + 1) << 8) | (out.get(field + 2) << 16) | (out.get(field + 3) << 24);
+}
+
+fn writeInstrArm(out: Bytes, field: Int, word: Int) throws {
+    if field < 0 || field + 4 > out.len() {
+        throw "linker: relocation field out of range";
+    }
+    out.set(field, word);
+    out.set(field + 1, word >>> 8);
+    out.set(field + 2, word >>> 16);
+    out.set(field + 3, word >>> 24);
+}
+
+fn writeLeArm(out: Bytes, field: Int, width: Int, value: Int) throws {
+    if field < 0 || field + width > out.len() {
+        throw "linker: relocation field out of range";
+    }
+    let i = 0;
+    while i < width {
+        out.set(field + i, value >>> (8 * i));
+        i = i + 1;
+    }
+}
+
+fn write32X86(out: Bytes, field: Int, v: Int) throws {
+    if field < 0 || field + 4 > out.len() {
+        throw "linker: relocation field out of range";
+    }
+    if v != signExtend32(v) {
+        throw "linker: relocation overflow: value " + hexU64(v) + " does not fit 32 bits";
+    }
+    out.set(field, v);
+    out.set(field + 1, v >>> 8);
+    out.set(field + 2, v >>> 16);
+    out.set(field + 3, v >>> 24);
+}
+
+fn write64X86(out: Bytes, field: Int, v: Int) throws {
+    if field < 0 || field + 8 > out.len() {
+        throw "linker: relocation field out of range";
+    }
+    let i = 0;
+    while i < 8 {
+        out.set(field + i, v >>> (8 * i));
+        i = i + 1;
+    }
+}
+
+fn writeAddrX86(out: Bytes, field: Int, v: Int, kind: Int) throws {
+    if kind == R_X_64 {
+        write64X86(out, field, v);
+        return;
+    }
+    write32X86(out, field, v);
+}
+
+fn hexU64(v: Int): String {
+    return hexULocal(v);
+}
+
+fn hexULocal(v: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    let started = false;
+    while shift >= 0 {
+        let d = (v >>> shift) & 15;
+        if started || d != 0 || shift == 0 {
+            started = true;
+            out = out + digits.slice(d, d + 1);
+        }
+        shift = shift - 4;
+    }
+    return "0x" + out;
+}
+
+fn signExtend32(v: Int): Int {
+    return (v << 32) >> 32;
+}
+
+fn signExtend16(v: Int): Int {
+    return (v << 48) >> 48;
+}
+
+fn applyTlsGd(out: Bytes, base: Int, tpoff: Int) throws {
+    if base + 16 > out.len() {
+        throw "linker: TLSGD sequence out of range";
+    }
+    if !(out.get(base) == 0x66 && out.get(base + 1) == 0x48 && out.get(base + 2) == 0x8d && out.get(base + 3) == 0x3d) || !(out.get(base + 8) == 0x66 && out.get(base + 9) == 0x66 && out.get(base + 10) == 0x48 && out.get(base + 11) == 0xe8) {
+        throw "linker: unsupported TLSGD instruction form: only data16 lea plus data16 data16 call relax to local-exec";
+    }
+    out.set(base, 0x64);
+    out.set(base + 1, 0x48);
+    out.set(base + 2, 0x8b);
+    out.set(base + 3, 0x04);
+    out.set(base + 4, 0x25);
+    out.set(base + 5, 0x00);
+    out.set(base + 6, 0x00);
+    out.set(base + 7, 0x00);
+    out.set(base + 8, 0x00);
+    out.set(base + 9, 0x48);
+    out.set(base + 10, 0x8d);
+    out.set(base + 11, 0x80);
+    out.set(base + 12, tpoff);
+    out.set(base + 13, tpoff >>> 8);
+    out.set(base + 14, tpoff >>> 16);
+    out.set(base + 15, tpoff >>> 24);
+}
+
+fn applyTlsLd(out: Bytes, base: Int) throws {
+    if base + 12 > out.len() {
+        throw "linker: TLSLD sequence out of range";
+    }
+    if !(out.get(base) == 0x48 && out.get(base + 1) == 0x8d && out.get(base + 2) == 0x3d && out.get(base + 7) == 0xe8) {
+        throw "linker: unsupported TLSLD instruction form: only lea plus call relax to local-exec";
+    }
+    out.set(base, 0x64);
+    out.set(base + 1, 0x48);
+    out.set(base + 2, 0x8b);
+    out.set(base + 3, 0x04);
+    out.set(base + 4, 0x25);
+    out.set(base + 5, 0x00);
+    out.set(base + 6, 0x00);
+    out.set(base + 7, 0x00);
+    out.set(base + 8, 0x00);
+    out.set(base + 9, 0x0f);
+    out.set(base + 10, 0x1f);
+    out.set(base + 11, 0x00);
+}
+
+fn applyGottpoff(out: Bytes, base: Int, tpoff: Int) throws {
+    if base + 7 > out.len() {
+        throw "linker: GOTTPOFF sequence out of range";
+    }
+    let rex = out.get(base);
+    if (rex != 0x48 && rex != 0x4c) || out.get(base + 1) != 0x8b {
+        throw "linker: unsupported GOTTPOFF instruction form: only REX.W mov r64 from GOT relax to local-exec";
+    }
+    let modrm = out.get(base + 2);
+    if (modrm & 0xc7) != 0x05 {
+        throw "linker: unsupported GOTTPOFF addressing form";
+    }
+    // mov reads its destination from ModRM.reg (extended by REX.R), but mov
+    // r/m64, imm32 (0xc7) reads it from ModRM.rm (extended by REX.B), so the
+    // register has to move between the two fields. Dropping it lands the
+    // tpoff in the wrong register and the next fs-relative access uses a
+    // live register instead, which faults.
+    let dst = ((modrm >>> 3) & 7) | ((rex & 0x4) != 0? 8: 0);
+    out.set(base, 0x48 | ((dst & 8) != 0? 0x1: 0));
+    out.set(base + 1, 0xc7);
+    out.set(base + 2, 0xc0 | (dst & 7));
+    out.set(base + 3, tpoff);
+    out.set(base + 4, tpoff >>> 8);
+    out.set(base + 5, tpoff >>> 16);
+    out.set(base + 6, tpoff >>> 24);
+}
+
+fn gotpcrelxForm(out: Bytes, field: Int): Int {
+    if field < 2 || field + 4 > out.len() {
+        return 0;
+    }
+    if out.get(field - 2) == 0x8b && (out.get(field - 1) & 0xc7) == 0x05 {
+        return 1;
+    }
+    if out.get(field - 2) == 0xff && (out.get(field - 1) == 0x15 || out.get(field - 1) == 0x25) {
+        return out.get(field - 1) == 0x15? 2: 3;
+    }
+    return 0;
+}
+
+fn applyRelaxed(out: Bytes, field: Int, symAddr: Int, placeAddr: Int, addend: Int) throws {
+    let form = gotpcrelxForm(out, field);
+    if form == 0 {
+        throw "linker: unsupported GOTPCRELX instruction form for relaxation";
+    }
+    if form == 1 {
+        out.set(field - 2, 0x8d);
+        let rel = symAddr + addend - placeAddr;
+        write32X86(out, field, rel);
+        return;
+    }
+    let nextIp = placeAddr + 3;
+    let rel = symAddr + addend + 4 - nextIp;
+    if rel != signExtend32(rel) {
+        throw "linker: relocation overflow: value " + hexU64(rel) + " does not fit 32 bits";
+    }
+    out.set(field - 2, form == 2? 0xe8: 0xe9);
+    if field - 1 + 4 > out.len() {
+        throw "linker: relocation field out of range";
+    }
+    out.set(field, rel);
+    out.set(field + 1, rel >>> 8);
+    out.set(field + 2, rel >>> 16);
+    out.set(field + 3, rel >>> 24);
+    if field + 3 >= out.len() {
+        throw "linker: relocation field out of range";
+    }
+    out.set(field + 3, 0x90);
+}
+
+fn writeEhdr(out: Bytes, exec: Bool, machine: Int, entry: Int, phoff: Int, shoff: Int, phnum: Int, shnum: Int, shstrndx: Int, osabi: Int) {
+    out.set(0, 0x7f);
+    out.set(1, 0x45);
+    out.set(2, 0x4c);
+    out.set(3, 0x46);
+    out.set(4, 2);
+    out.set(5, 1);
+    out.set(6, 1);
+    out.set(7, osabi);
+    putU16LeAt(out, 16, exec? ET_EXEC: ET_DYN);
+    putU16LeAt(out, 18, machine);
+    putU32LeAt(out, 20, 1);
+    putU64LeAt(out, 24, entry);
+    putU64LeAt(out, 32, phoff);
+    putU64LeAt(out, 40, shoff);
+    putU32LeAt(out, 48, 0);
+    putU16LeAt(out, 52, 64);
+    putU16LeAt(out, 54, 56);
+    putU16LeAt(out, 56, phnum);
+    putU16LeAt(out, 58, 64);
+    putU16LeAt(out, 60, shnum);
+    putU16LeAt(out, 62, shstrndx);
+}
+
+fn writePhdr(out: Bytes, at: Int, kind: Int, flags: Int, offset: Int, vaddr: Int, filesz: Int, memsz: Int, align: Int) {
+    putU32LeAt(out, at, kind);
+    putU32LeAt(out, at + 4, flags);
+    putU64LeAt(out, at + 8, offset);
+    putU64LeAt(out, at + 16, vaddr);
+    putU64LeAt(out, at + 24, vaddr);
+    putU64LeAt(out, at + 32, filesz);
+    putU64LeAt(out, at + 40, memsz);
+    putU64LeAt(out, at + 48, align);
+}
+
+fn writeShdr(out: Bytes, at: Int, name: Int, kind: Int, flags: Int, addr: Int, offset: Int, size: Int, link: Int, info: Int, align: Int, entsize: Int) {
+    putU32LeAt(out, at, name);
+    putU32LeAt(out, at + 4, kind);
+    putU64LeAt(out, at + 8, flags);
+    putU64LeAt(out, at + 16, addr);
+    putU64LeAt(out, at + 24, offset);
+    putU64LeAt(out, at + 32, size);
+    putU32LeAt(out, at + 40, link);
+    putU32LeAt(out, at + 44, info);
+    putU64LeAt(out, at + 48, align);
+    putU64LeAt(out, at + 56, entsize);
+}
+
+fn writeSym(out: Bytes, at: Int, name: Int, info: Int, other: Int, shndx: Int, value: Int, size: Int) {
+    putU32LeAt(out, at, name);
+    out.set(at + 4, info);
+    out.set(at + 5, other);
+    putU16LeAt(out, at + 6, shndx);
+    putU64LeAt(out, at + 8, value);
+    putU64LeAt(out, at + 16, size);
+}
+
+fn writeRela(out: Bytes, at: Int, offset: Int, kind: Int, sym: Int, addend: Int) {
+    putU64LeAt(out, at, offset);
+    putU32LeAt(out, at + 8, kind);
+    putU32LeAt(out, at + 12, sym);
+    putU64LeAt(out, at + 16, addend);
+}
+
+fn writeDyn(out: Bytes, at: Int, tag: Int, val: Int) {
+    putU64LeAt(out, at, tag);
+    putU64LeAt(out, at + 8, val);
+}
+
+fn putU16LeAt(out: Bytes, at: Int, v: Int) {
+    out.set(at, v);
+    out.set(at + 1, v >>> 8);
+}
+
+fn putU32LeAt(out: Bytes, at: Int, v: Int) {
+    out.set(at, v);
+    out.set(at + 1, v >>> 8);
+    out.set(at + 2, v >>> 16);
+    out.set(at + 3, v >>> 24);
+}
+
+fn putU64LeAt(out: Bytes, at: Int, v: Int) {
+    let i = 0;
+    while i < 8 {
+        out.set(at + i, v >>> (8 * i));
+        i = i + 1;
+    }
+}
+
+fn elfHash(name: Array<Int>): Int {
+    let h = 0;
+    let i = 0;
+    while i < name.length() {
+        h = h * 16 + name[i];
+        let g = h & 0xf0000000;
+        if g != 0 {
+            h = h ^ (g >>> 24);
+        }
+        h = h & ~g;
+        i = i + 1;
+    }
+    return h & 4294967295;
+}
+
+fn sysvHash(names: Array<Array<Int>>): Bytes {
+    let nsym = names.length();
+    let nbucket = nsym + 1;
+    if nbucket < 1 {
+        nbucket = 1;
+    }
+    let nchain = nsym;
+    if nchain < 1 {
+        nchain = 1;
+    }
+    let buckets = zerosArray(nbucket);
+    let chains = zerosArray(nchain);
+    let i = 0;
+    while i < nbucket {
+        buckets[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < nchain {
+        chains[i] = 0;
+        i = i + 1;
+    }
+    i = 1;
+    while i < nsym {
+        let h = elfHash(names[i]);
+        let b = h % nbucket;
+        chains[i] = buckets[b];
+        buckets[b] = i;
+        i = i + 1;
+    }
+    let out = new Bytes(8 + 4 * (nbucket + nchain));
+    putU32LeAt(out, 0, nbucket);
+    putU32LeAt(out, 4, nchain);
+    i = 0;
+    while i < nbucket {
+        putU32LeAt(out, 8 + 4 * i, buckets[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < nchain {
+        putU32LeAt(out, 8 + 4 * (nbucket + i), chains[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hashSize(nsym: Int): Int {
+    let nbucket = nsym + 1;
+    if nbucket < 1 {
+        nbucket = 1;
+    }
+    let nchain = nsym;
+    if nchain < 1 {
+        nchain = 1;
+    }
+    return 8 + 4 * (nbucket + nchain);
+}

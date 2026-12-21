@@ -1,0 +1,95 @@
+//! Object-format writers ported from `compiler/linker/src`. This facade
+//! re-exports the ported modules; see `core.rnx` and `README.md` for the
+//! port notes and the deferred list.
+export { Bytes } from "./bytesx";
+export {
+    SymDb,
+    Def,
+    SymEntry
+} from "./symdb";
+export {
+    Object,
+    Section,
+    Symbol,
+    Rela,
+    Group,
+    IdPair
+} from "./obj";
+export {
+    Target,
+    SymClass,
+    Plan,
+    ApplyCtx
+} from "./target";
+export {
+    Graph,
+    SecClass,
+    ObjData,
+    LocalTarget,
+    GotKey,
+    GotSlot,
+    PltSlot,
+    PltPos,
+    TlsInfo,
+    CieInfo,
+    FdeSpan,
+    CieEntry,
+    FdeOut,
+    EhSecPlan,
+    EhPlan,
+    CommonTriple,
+    DynAbsEntry,
+    DynSym,
+    BuildResult,
+    TargetSym,
+    IcfReloc,
+    BuiltSection,
+    SigRow,
+    SlotOut,
+    FailedSlot
+} from "./graph";
+export {
+    Layout,
+    SynthSec,
+    SegClass,
+    OutSec,
+    MergeKey,
+    MergedGroup,
+    Segment,
+    SynthItem,
+    MergedSpec
+} from "./layout";
+export { StrTab } from "./strtab";
+export {
+    writeOutput,
+    DynInfo,
+    SymtabData,
+    TableLayout,
+    ShdrTable,
+    ShdrEntry,
+    ShdrFlags,
+    DefValue,
+    SymOut,
+    LocalDefEntry
+} from "./writer";
+export {
+    Archive,
+    ArchiveMember,
+    archiveParse
+} from "./archive";
+export {
+    SynthFill,
+    PieTarget,
+    ObjectSymbolSets,
+    LinkResult,
+    seedSynthetics,
+    synthList,
+    fillSynthetics,
+    pieTargets,
+    pieEntries,
+    patchBuildId,
+    memberSymbols,
+    bundleStaticLibraryWithSeeds,
+    writeDeterministicArchive,
+    linkStaticBytes
+} from "./native";

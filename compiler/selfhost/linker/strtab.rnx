@@ -1,0 +1,47 @@
+//! Deduplicated string table, ported from `compiler/linker/src/core/string.rs`.
+import { Map } from "@std/collections";
+
+export class StrTab {
+    let bytes: Array<Int>;
+    let index: Map<String, Int>;
+
+    init() {
+        this.bytes = [0];
+        this.index = new Map<String, Int>();
+    }
+
+    fn add(s: String): Int throws {
+        let existing = this.index.get(s);
+        if existing != null {
+            return existing as Int;
+        }
+        let off = this.bytes.length();
+        let raw = strBytesOf(s);
+        let i = 0;
+        while i < raw.length() {
+            this.bytes.push(raw[i]);
+            i = i + 1;
+        }
+        this.bytes.push(0);
+        this.index.set(s, off);
+        return off;
+    }
+
+    fn len(): Int {
+        return this.bytes.length();
+    }
+
+    fn asBytes(): Array<Int> {
+        return this.bytes;
+    }
+}
+
+fn strBytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
