@@ -1265,11 +1265,15 @@ mod tests {
             "import \"@std/time\";\nfn Main(): Int { return 0; }\n"
         );
         let combined = std_scaffold_entry();
-        for top in crate::stdlib_seed::std_top_modules() {
+        let mut expected = String::new();
+        for top in pin_tops() {
             assert!(
-                combined.contains(&format!("import \"@std/{top}\";")),
-                "combined scaffold must import @std/{top}"
+                crate::stdlib_seed::std_top_modules().contains(&top),
+                "pin top @std/{top} must be a known stdlib top"
             );
+            expected.push_str(&format!("import \"@std/{top}\";\n"));
         }
+        expected.push_str("fn Main(): Int { return 0; }\n");
+        assert_eq!(combined, expected, "combined scaffold must import exactly the pinned tops");
     }
 }

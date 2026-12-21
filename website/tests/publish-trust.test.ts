@@ -284,6 +284,7 @@ describe('stdlib capability baseline', () => {
 			else if (name === 'log') assert.deepEqual(heads, ['env', 'term'], name);
 			else if (name === 'process') assert.deepEqual(heads, ['env'], name);
 			else if (name === 'app') assert.deepEqual(heads, ['env', 'fs', 'raw-pointers', 'term'], name);
+			else if (name === 'prelude') assert.deepEqual(heads, ['term'], name);
 			else assert.deepEqual(heads, [], name);
 		}
 	});
