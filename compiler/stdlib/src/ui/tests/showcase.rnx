@@ -1,0 +1,312 @@
+import { ByteBuffer } from "@std/bytes"
+import { Env } from "@std/env"
+import {
+    Build,
+    Button,
+    ButtonTone,
+    Card,
+    Checkbox,
+    DisplayList,
+    Divider,
+    ElevationToken,
+    Heading,
+    Page,
+    Painter,
+    Progress,
+    RichText,
+    Role,
+    Section,
+    Slider,
+    SpaceToken,
+    Spacer,
+    Stack,
+    Text,
+    TextEngine,
+    TextField,
+    TextSpan,
+    Theme,
+    Tree,
+    View
+} from "@std/ui"
+import fs from "@std/fs"
+
+fn showcaseBytesEqual(a: ByteBuffer, b: ByteBuffer): Bool {
+    if a.length() != b.length() {
+        return false
+    }
+    let i = 0
+    while i < a.length() {
+        if a.readUInt8(i) != b.readUInt8(i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn showcaseSubtitle(theme: Theme, note: String): View {
+    return <RichText text={note} spans={[new TextSpan(0, note.length(), 400, false, 0.0, theme.textMuted)]} />
+}
+
+fn settingsView(theme: Theme): View {
+    let pagePad = theme.space(SpaceToken.md)
+    let pageGap = theme.space(SpaceToken.sm)
+    let cardPad = theme.space(SpaceToken.sm)
+    let innerGap = theme.space(SpaceToken.sm)
+    let tightGap = theme.space(SpaceToken.xs)
+    let sectionPad = 0
+    let note = "Appearance and workspace preferences"
+    return <Page padding={pagePad} gap={pageGap}>
+        <Heading>Settings</Heading>
+        {showcaseSubtitle(theme, note)}
+        <Card title="Appearance" elevation={ElevationToken.level2} padding={cardPad} gap={tightGap}>
+            <Checkbox text="Reduce motion" on={false} onToggle={() => {}} />
+            <Slider text="Brightness" value={0.7} onChange={(v: Float) => {}} />
+            <TextField text="Ada" placeholder="Display name" onChange={(v: String) => {}} />
+            <Divider />
+            <Progress value={0.62} />
+        </Card>
+        <Section title="Theme" gap={tightGap} padding={sectionPad}>
+            <Checkbox text="System" on={false} onToggle={() => {}} />
+            <Checkbox text="Light" on={false} onToggle={() => {}} />
+            <Checkbox text="Dark" on={true} onToggle={() => {}} />
+        </Section>
+        <Stack horizontal={true} gap={innerGap}>
+            <Button text="Cancel" onTap={() => {}} tone={ButtonTone.neutral} />
+            <Spacer />
+            <Button text="Save changes" onTap={() => {}} tone={ButtonTone.accent} />
+        </Stack>
+    </Page>
+}
+
+fn showcaseHasAccentFill(list: DisplayList, theme: Theme): Bool {
+    let i = 0
+    while i < list.recordCount() {
+        if list.kindAt(i) == 5 && list.colorAt(i) == theme.accent {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn showcaseDistinctColors(list: DisplayList): Int {
+    let seen: Array<Int> = []
+    let i = 0
+    while i < list.recordCount() {
+        let k = list.kindAt(i)
+        if k == 1 || k == 5 || k == 2 || k == 17 {
+            let c = list.colorAt(i)
+            let found = false
+            let j = 0
+            while j < seen.length() {
+                if seen[j] == c {
+                    found = true
+                }
+                j += 1
+            }
+            if !found {
+                seen.push(c)
+            }
+        }
+        i += 1
+    }
+    return seen.length()
+}
+
+fn showcaseHasTextRun(list: DisplayList, theme: Theme, text: String, color: Int): Bool {
+    let i = 0
+    while i < list.recordCount() {
+        if list.kindAt(i) == 2 && list.textAt(i) == text && list.colorAt(i) == color {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn showcaseCheckTheme(theme: Theme, label: String): ByteBuffer {
+    let tree = new Tree(TextEngine.fixed())
+    tree.setTheme(theme)
+    tree.beginFrame()
+    let root = View.mount(tree, settingsView(theme))
+    tree.endFrame()
+    tree.layout(root, 480)
+    println!("showcase", label, "root h:", tree.h[root.id])
+    assert(tree.h[root.id] <= 480, label + " content fits the 480x480 frame: " + tree.h[root.id].toString())
+
+    let snapshot = tree.snapshot()
+    assert(snapshot.contains("heading Settings"), label + " snapshot heading: " + snapshot)
+    assert(snapshot.contains("Dark"), label + " snapshot checkbox")
+    assert(snapshot.contains("Brightness"), label + " snapshot slider")
+    assert(snapshot.contains("Display name"), label + " snapshot field placeholder: " + snapshot)
+    assert(snapshot.contains("Save changes"), label + " snapshot accent button")
+    assert(snapshot.contains("Cancel"), label + " snapshot neutral button")
+
+    let list = Painter.paint(tree, 480, 480, theme)
+    assert(list.recordCount() > 10, label + " painted records: " + list.recordCount().toString())
+    assert(list.kindAt(0) == 1 && list.colorAt(0) == theme.background, label + " corner fill is theme background")
+    assert(list.wAt(0) == 480.0 && list.hAt(0) == 480.0, label + " background covers the frame")
+    assert(showcaseHasAccentFill(list, theme), label + " accent button fill present")
+    assert(showcaseHasTextRun(list, theme, "Appearance and workspace preferences", theme.textMuted), label + " muted subtitle run uses textMuted")
+    assert(showcaseHasTextRun(list, theme, "Settings", theme.text), label + " heading run uses theme text")
+    let colors = showcaseDistinctColors(list)
+    println!("showcase", label, "distinct colors:", colors)
+    assert(colors >= 8, label + " non-blank distinct colors: " + colors.toString())
+
+    let saveId = tree.find(Role.button, "Save changes")
+    assert(saveId >= 0, label + " save button found")
+    if saveId >= 0 {
+        assert(tree.w[saveId] > 0 && tree.h[saveId] > 0, label + " save button sized: " + tree.w[saveId].toString() + "x" + tree.h[saveId].toString())
+        let bx = Float(tree.x[saveId])
+        let by = Float(tree.y[saveId])
+        let bw = Float(tree.w[saveId])
+        let bh = Float(tree.h[saveId])
+        let i = 0
+        let accentInButton = false
+        while i < list.recordCount() {
+            if list.kindAt(i) == 5 && list.colorAt(i) == theme.accent {
+                if list.xAt(i) == bx && list.yAt(i) == by && list.wAt(i) == bw && list.hAt(i) == bh {
+                    accentInButton = true
+                }
+            }
+            i += 1
+        }
+        assert(accentInButton, label + " accent fill matches save button bounds")
+    }
+    return list.finish(480, 480)
+}
+
+test fn settingsShowcaseMatchesGoldens() {
+    let dark = Theme.dark()
+    let light = Theme.light()
+    let darkBytes = showcaseCheckTheme(dark, "dark")
+    let lightBytes = showcaseCheckTheme(light, "light")
+    assert(!showcaseBytesEqual(darkBytes, lightBytes), "dark and light goldens differ")
+
+    let dir = Env.cwd() + "/tests/goldens"
+    let darkPath = dir + "/settings-dark.displaylist"
+    let lightPath = dir + "/settings-light.displaylist"
+    let darkWant: ByteBuffer = fs.readBytes(darkPath).unwrapOr(ByteBuffer.allocate(0))
+    if darkWant.length() == 0 {
+        fs.writeBytes(darkPath, darkBytes, .Overwrite)
+        assert(false, "dark golden written; rerun")
+        return
+    }
+    let lightWant: ByteBuffer = fs.readBytes(lightPath).unwrapOr(ByteBuffer.allocate(0))
+    if lightWant.length() == 0 {
+        fs.writeBytes(lightPath, lightBytes, .Overwrite)
+        assert(false, "light golden written; rerun")
+        return
+    }
+    assert(showcaseBytesEqual(darkWant, darkBytes), "dark golden matches")
+    assert(showcaseBytesEqual(lightWant, lightBytes), "light golden matches")
+
+    let tree = new Tree(TextEngine.fixed())
+    tree.setTheme(dark)
+    tree.beginFrame()
+    let root = View.mount(tree, settingsView(dark))
+    tree.endFrame()
+    tree.layout(root, 480)
+    let snapshot = tree.snapshot()
+    let semanticPath = dir + "/settings.semantic.txt"
+    let semanticWant = fs.readText(semanticPath).unwrapOr("")
+    if semanticWant == "" {
+        fs.writeText(semanticPath, snapshot, .Overwrite)
+        assert(false, "semantic golden written; rerun")
+        return
+    }
+    assert(snapshot == semanticWant, "semantic golden matches")
+}
+
+test fn showcaseDividerProgressCheckboxPaintFixed() {
+    let theme = Theme.dark()
+    let tree = new Tree(TextEngine.fixed())
+    tree.setTheme(theme)
+    tree.beginFrame()
+    let view = <Page padding={0} gap={0}>
+        <Divider />
+        <Progress value={0.62} />
+        <Checkbox text="Checked" on={true} onToggle={() => {}} />
+    </Page>
+    let root = View.mount(tree, view)
+    tree.endFrame()
+    tree.layout(root, 200)
+    let snapshot = tree.snapshot()
+    println!("fixed probe snapshot:\n" + snapshot)
+    assert(snapshot.contains("divider"), "divider has a divider role in snapshot: " + snapshot)
+    assert(snapshot.contains("progress"), "progress has a progress role in snapshot: " + snapshot)
+    let list = Painter.paint(tree, 200, 120, theme)
+    let barFills = 0
+    let fillW = 0.0
+    let trackW = 0.0
+    let dividerRules = 0
+    let squares = 0
+    let lines = 0
+    let accentTextLines = 0
+    let i = 0
+    while i < list.recordCount() {
+        if list.kindAt(i) == 1 && list.hAt(i) == 4.0 {
+            if list.colorAt(i) == theme.accent {
+                barFills += 1
+                fillW = list.wAt(i)
+            }
+            if list.colorAt(i) == theme.border && list.wAt(i) > trackW {
+                trackW = list.wAt(i)
+            }
+        }
+        if list.kindAt(i) == 1 && list.hAt(i) == 1.0 && list.colorAt(i) == theme.border && list.wAt(i) > 100.0 {
+            dividerRules += 1
+        }
+        if list.colorAt(i) == theme.accent {
+            if list.kindAt(i) == 1 && list.wAt(i) == 12.0 && list.hAt(i) == 12.0 {
+                squares += 1
+            }
+        }
+        if list.kindAt(i) == 9 {
+            lines += 1
+            if list.colorAt(i) == theme.accentText {
+                accentTextLines += 1
+            }
+        }
+        i += 1
+    }
+    println!("fixed probe: 4px accent bars:", barFills, "fillW:", fillW, "trackW:", trackW, "divider rules:", dividerRules, "12x12 accent squares:", squares, "line records:", lines, "accentText lines:", accentTextLines)
+    assert(dividerRules >= 1, "divider paints a full-width border rule")
+    assert(barFills >= 1, "progress paints a 4px accent bar at 62 percent")
+    assert(trackW > 0.0, "progress paints a track")
+    assert(fillW >= trackW * 0.60 && fillW <= trackW * 0.64, "progress fill is about 62 percent of the track: fill " + fillW.toString() + " of track " + trackW.toString())
+    assert(lines >= 2, "checked checkbox draws checkmark strokes")
+    assert(accentTextLines >= 2, "checkmark strokes use accentText on the accent fill")
+}
+
+test fn showcaseIconGlyphGapIsPinned() {
+    let tree = new Tree(TextEngine.fixed())
+    tree.beginFrame()
+    let b = new Build(tree)
+    let root = b.column()
+    root.padding(0)
+    let close = b.icon("close", 16)
+    root.addChild(close)
+    let gear = b.icon("gear", 16)
+    root.addChild(gear)
+    tree.endFrame()
+    tree.layout(root, 100)
+    assert(tree.w[gear.id] == 16 && tree.h[gear.id] == 16, "unknown icon still takes a 16x16 box")
+    let d = Painter.paint(tree, 100, 100, Theme.dark())
+    let lines = 0
+    let boxes = 0
+    let i = 0
+    while i < d.recordCount() {
+        if d.kindAt(i) == 9 {
+            lines += 1
+        }
+        if d.kindAt(i) == 5 {
+            boxes += 1
+        }
+        i += 1
+    }
+    println!("icon probe: line records:", lines, "roundRect records:", boxes)
+    assert(lines >= 2, "close draws at least two strokes")
+    assert(boxes >= 1, "gear falls back to a placeholder rounded rect (no gear glyph)")
+}

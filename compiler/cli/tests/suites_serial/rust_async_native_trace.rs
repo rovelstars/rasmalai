@@ -17,14 +17,14 @@ const MAIN: &str = "import { boom, plain } from \"probe\"\n\
 async fn Main(): Int {\n    \
 let v = await boom()\n    \
 if v != 0 { return 1 }\n    \
-let reason: String = await plain().catchReject<String>((e: String): String => e)\n    \
+let reason: String = await plain().catch<String>((e: String): String => e)\n    \
 if reason != \"plain reason\" { return 2 }\n    \
 return 0\n}\n";
 
 const CAUGHT_MAIN: &str = "import { boom } from \"probe\"\n\
 \n\
 async fn Main(): Int {\n    \
-let reason: String = await boom().catchReject<String>((e: String): String => e)\n    \
+let reason: String = await boom().catch<String>((e: String): String => e)\n    \
 if reason != \"async boom\" { return 1 }\n    \
 println!(\"caught: \" + reason)\n    \
 return 0\n}\n";

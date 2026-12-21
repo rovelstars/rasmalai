@@ -1,6 +1,6 @@
 ---
 title: Views
-description: Compose screens from View values, fill children with blocks, and key rows that move.
+description: Compose screens from View values in markup, fill children, and key rows that move.
 section: Views
 order: 20
 ---
@@ -17,16 +17,18 @@ The smallest screen is a container with two children:
 import { Button, Page, Text, View } from "@std/ui"
 
 fn Greeting(): View {
-    return Page(title: "Hello", padding: 24, gap: 12) {
-        Text("Welcome back.")
-        Button("Continue", () => {})
-    }
+    return <Page title="Hello" padding={24} gap={12}>
+        <Text>Welcome back.</Text>
+        <Button onTap={() => {}}>Continue</Button>
+    </Page>
 }
 ```
 
-The trailing block fills the callee's `children` parameter. `Page { Text("a") }`
-is the same call as `Page(children: [Text("a")])`. Named arguments set the other
-parameters, so `Page(title: "Hello", gap: 12)` needs no builder calls.
+Markup is the primary form for a screen. Attributes fill the named
+parameters, literal text fills `text`, and element children fill `children`.
+The element above is `Page(title: "Hello", padding: 24, gap: 12, children: [Text(text: "Welcome back."), Button(text: "Continue", onTap: ...)])`
+with the handler written inline. The Markup section of the language manual
+covers the full syntax, including expression children and fragments.
 
 ## Rows that move
 
@@ -41,26 +43,29 @@ The next example takes an `Inbox` with a `messages` array. Each message has an
 import { List, ListRow, Page, Spacer, Text, View } from "@std/ui"
 
 fn Inbox(state: Inbox): View {
-    return Page(title: "Inbox", padding: 16, gap: 8) {
-        List {
-            for message in state.messages {
-                ListRow(padding: 12) {
-                    Text(message.subject)
-                    Spacer()
-                    Text(message.time)
-                }.keyed(message.id.toString())
-            }
-        }
-        if state.messages.length() == 0 {
-            Text("Nothing here")
-        }
+    let rows: Array<View> = []
+    for message in state.messages {
+        rows.push(<ListRow padding={12}>
+            <Text text={message.subject} />
+            <Spacer />
+            <Text text={message.time} />
+        </ListRow>.keyed(message.id.toString()))
     }
+    let empty: Array<View> = []
+    if state.messages.length() == 0 {
+        empty.push(<Text>Nothing here</Text>)
+    }
+    return <Page title="Inbox" padding={16} gap={8}>
+        <List>{rows}</List>
+        {empty}
+    </Page>
 }
 ```
 
-`if` and `for` work inside a collection block. A statement whose value is a
-`View` becomes a child, so a loop adds one child per iteration and a false
-branch adds none.
+A `for` statement is not an expression child, so build the rows in a loop
+first and pass the array with `{rows}`. An `Array<View>` expression child
+spreads: each element becomes a child in order. The empty case uses an
+array that stays empty when there are messages.
 
 Use a key that survives the data, such as a row id. An index is stable only
 while the list never inserts or removes from the middle.
@@ -76,16 +81,18 @@ import { ListRow, Page, Text, View } from "@std/ui"
 fn Inbox(state: Inbox): View {
     let rows: Array<View> = []
     for message in state.messages {
-        rows.push(ListRow(padding: 12) {
-            Text(message.subject)
-        }.keyed(message.id.toString()))
+        rows.push(<ListRow padding={12}>
+            <Text text={message.subject} />
+        </ListRow>.keyed(message.id.toString()))
     }
-    return Page(title: "Inbox", children: rows)
+    return <Page title="Inbox">{rows}</Page>
 }
 ```
 
-The block form and the `children` parameter produce the same tree. Use whichever
-keeps the logical structure readable.
+The markup form and the `children` parameter produce the same tree:
+`Page(title: "Inbox", children: rows)` is the call underneath. Keep the
+call form when you are passing the array programmatically, as this helper
+does before the return.
 
 ## Attributes
 
@@ -97,7 +104,7 @@ before you return the view:
 import { Card, Node, Text, Tree, View } from "@std/ui"
 
 fn Stats(): View {
-    let card = Card(title: "Stats")
+    let card = <Card title="Stats" />
     card.padding = 20
     card.gap = 6
     card.maxWidth = 360
@@ -127,10 +134,10 @@ Headless code mounts a view into a `Tree`:
 import { Button, Page, Text, TextEngine, Tree, View } from "@std/ui"
 
 fn Greeting(): View {
-    return Page(title: "Hello", padding: 24, gap: 12) {
-        Text("Welcome back.")
-        Button("Continue", () => {})
-    }
+    return <Page title="Hello" padding={24} gap={12}>
+        <Text>Welcome back.</Text>
+        <Button onTap={() => {}}>Continue</Button>
+    </Page>
 }
 
 let tree = new Tree(TextEngine.fixed())

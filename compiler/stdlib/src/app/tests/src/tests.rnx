@@ -1391,7 +1391,7 @@ fn testPresenceAndGoldens(failed: Int): Int {
     goldenTree.endFrame()
     goldenTree.layout(groot, 320)
     let semantic = goldenTree.snapshot()
-    let semanticPath = "goldens/screen.semantic.txt"
+    let semanticPath = Env.cwd() + "/goldens/screen.semantic.txt"
     let semanticWant = fs.readText(semanticPath).unwrapOr("")
     if semanticWant == "" {
         fs.writeText(semanticPath, semantic, .Overwrite)
@@ -1420,7 +1420,7 @@ fn testPresenceAndGoldens(failed: Int): Int {
     let frameSurface = new Surface(160, 120, frameBytes)
     let frameRc = frameSurface.drawCpu()
     failed = check(frameRc == 0, "frame golden renders", failed)
-    let framePath = "goldens/frame-160x120.rgba"
+    let framePath = Env.cwd() + "/goldens/frame-160x120.rgba"
     let frameWant: ByteBuffer = fs.readBytes(framePath).unwrapOr(ByteBuffer.allocate(0))
     if frameWant.length() == 0 {
         fs.writeBytes(framePath, frameSurface.pixels(), .Overwrite)
@@ -3117,7 +3117,7 @@ fn testFontTables(failed: Int): Int {
     failed = check(plainOut.readUInt32LE(plainOut.readUInt32LE(16)) != 0x464E5432, "a generic-only frame has no table magic", failed)
     failed = check(plainOut.readUInt32LE(32 + 8) == 0, "a generic-only frame keeps offsets at zero", failed)
 
-    let fontPath = "../../../../../website/static/fonts/Inter-Regular.ttf"
+    let fontPath = Env.cwd() + "/../../../../../website/static/fonts/Inter-Regular.ttf"
     let fontBytes = fs.readBytes(fontPath).unwrapOr(ByteBuffer.allocate(0))
     failed = check(fontBytes.length() > 0, "Inter Regular loads from " + fontPath, failed)
     let fileReg = new FontRegistry()
@@ -3155,7 +3155,7 @@ fn testFontTables(failed: Int): Int {
 fn testFontsCache(failed: Int): Int {
     let root = ".rnx-cache/fonts-test"
     fs.removeAll(root)
-    let fontPath = "../../../../../website/static/fonts/Inter-Regular.ttf"
+    let fontPath = Env.cwd() + "/../../../../../website/static/fonts/Inter-Regular.ttf"
     let loaded = fs.readBytes(fontPath)
     failed = check(loaded.isOk(), "font fixture loads", failed)
     if !loaded.isOk() {

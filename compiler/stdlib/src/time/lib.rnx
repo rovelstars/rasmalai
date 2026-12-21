@@ -426,7 +426,7 @@ fn sleep(d: Duration): Promise<Void> {
     if ms <= 0 {
         return Promise.resolve<Void>(null);
     }
-    return Promise.timeout<Void>(ms).catchReject<Void>((reason: String): Void => {
+    return Promise.timeout<Void>(ms).catch<Void>((reason: String): Void => {
         return null;
     });
 }

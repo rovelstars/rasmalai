@@ -49,7 +49,22 @@ fn snapshotUpdateMode(): Bool {
 }
 
 fn snapshotDir(): String {
-    return "tests/__snapshots__";
+    let cwd = Env.cwd();
+    if cwd == "" {
+        return "tests/__snapshots__";
+    }
+    return cwd + "/tests/__snapshots__";
+}
+
+fn snapshotAbsPath(path: String): String {
+    if path.length() > 0 && path.charCodeAt(0) == 47 {
+        return path;
+    }
+    let cwd = Env.cwd();
+    if cwd == "" {
+        return path;
+    }
+    return cwd + "/" + path;
 }
 
 fn snapshotFileName(name: String): String {
@@ -57,20 +72,21 @@ fn snapshotFileName(name: String): String {
 }
 
 fn parentDir(path: String): String {
-    let parts = path.split("/");
-    if parts.length() <= 1 {
-        return "";
-    }
-    let dir = "";
+    let cut = -1;
     let i = 0;
-    while i < parts.length() - 1 {
-        if dir != "" {
-            dir = dir + "/";
+    while i < path.length() {
+        if path.charCodeAt(i) == 47 {
+            cut = i;
         }
-        dir = dir + parts[i];
         i = i + 1;
     }
-    return dir;
+    if cut == -1 {
+        return "";
+    }
+    if cut == 0 {
+        return "/";
+    }
+    return path.slice(0, cut);
 }
 
 fn serializeSnapshotValue(value: Any): String {
@@ -146,7 +162,8 @@ pub fn assertSnapshot(name: String, value: Any) {
  *     assertFileSnapshot("tests/goldens/frame.rgba", ByteBuffer.fromArray([1, 2, 3]));
  * }
  */
-pub fn assertFileSnapshot(path: String, bytes: ByteBuffer) {
+pub fn assertFileSnapshot(rawPath: String, bytes: ByteBuffer) {
+    let path = snapshotAbsPath(rawPath);
     if snapshotUpdateMode() {
         let dir = parentDir(path);
         if dir != "" {

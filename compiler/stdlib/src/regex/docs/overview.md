@@ -23,7 +23,7 @@ A pattern may be shared across threads and stored in a `static`. Build one from 
 
 ## Engine limits
 
-Search is worst-case linear on any input. There is no lookaround and no backreferences, so patterns written for PCRE, JavaScript, or Oniguruma habits sometimes fail to compile here. A literal pattern that does not parse is a compile error with a span; a pattern built at run time fails through `tryCompile`, or aborts with `invalid regex: <reason>` from `compile`. Freestanding targets have no pattern engine: `tryCompile` answers `Err` with `pattern engine unavailable on this target` for every pattern there, and `compile` stops the program.
+The engine is written in pure Rasmalai code in this package. A parser builds an AST, a compiler lowers it to a Thompson NFA program, and a PikeVM simulation runs it with parallel threads, never backtracking. Search time is worst-case linear in the input length for a fixed pattern, on every target including freestanding ones. A pattern such as `(a+)+$` against a long run of `a` characters that ends in something else finishes at once instead of hanging. There is no lookaround, no backreferences, and no atomic groups, so patterns written for PCRE, JavaScript, or Oniguruma habits sometimes fail to compile here. A literal pattern that does not parse is a compile error with a span; a pattern built at run time fails through `tryCompile`, or aborts with `invalid regex: <reason>` from `compile`. Unicode classes (`\d`, `\w`, `\s`, `\b`, and `\p{...}` properties) use compact range tables in this package rather than full Unicode data files, so they cover the common scripts and categories and approximate the rarer ones.
 
 ## When not to use a pattern
 

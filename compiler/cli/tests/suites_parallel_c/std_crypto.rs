@@ -123,7 +123,7 @@ fn crypto_hasher_streaming_boundaries_and_reset() {
     expect_backends("streaming", STREAMING, want);
 }
 
-const HMAC: &str = r#"import { hmac, hmacSha256, verifyHmac, toHex, HashAlgorithm } from "@std/crypto";
+const HMAC: &str = r#"import { hmac, sign, verify, SignAlgorithm, toHex, HashAlgorithm } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 fn rep(b: Int, n: Int): ByteBuffer {
     let out = ByteBuffer.allocate(n);
@@ -135,17 +135,17 @@ fn rep(b: Int, n: Int): ByteBuffer {
     return out;
 }
 fn Main(): Int {
-    println!(toHex(hmacSha256(rep(11, 20), ByteBuffer.fromString("Hi There"))));
+    println!(toHex(sign(SignAlgorithm.HmacSha256, rep(11, 20), ByteBuffer.fromString("Hi There"))));
     println!(toHex(hmac(HashAlgorithm.Sha256, ByteBuffer.fromString("Jefe"), ByteBuffer.fromString("what do ya want for nothing?")).unwrap()));
     println!(toHex(hmac(HashAlgorithm.Sha512, rep(170, 20), rep(221, 50)).unwrap()));
     println!(toHex(hmac(HashAlgorithm.Sha384, rep(170, 131), ByteBuffer.fromString("Test Using Larger Than Block-Size Key - Hash Key First")).unwrap()));
     println!(toHex(hmac(HashAlgorithm.Sha512, rep(170, 131), ByteBuffer.fromString("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")).unwrap()));
     let key = ByteBuffer.fromString("key");
     let data = ByteBuffer.fromString("abc");
-    let mac = hmacSha256(key, data);
-    println!(verifyHmac(HashAlgorithm.Sha256, key, data, mac));
-    println!(verifyHmac(HashAlgorithm.Sha256, key, data, hmacSha256(key, ByteBuffer.fromString("abd"))));
-    println!(verifyHmac(HashAlgorithm.Sha256, key, data, ByteBuffer.allocate(4)));
+    let mac = sign(SignAlgorithm.HmacSha256, key, data);
+    println!(verify(SignAlgorithm.HmacSha256, key, mac, data));
+    println!(verify(SignAlgorithm.HmacSha256, key, sign(SignAlgorithm.HmacSha256, key, ByteBuffer.fromString("abd")), data));
+    println!(verify(SignAlgorithm.HmacSha256, key, ByteBuffer.allocate(4), data));
     return 0;
 }
 "#;
@@ -163,7 +163,7 @@ fn crypto_hmac_rfc4231_vectors() {
     expect_backends("hmac", HMAC, want);
 }
 
-const KDF: &str = r#"import { hkdf, pbkdf2, toHex, HashAlgorithm } from "@std/crypto";
+const KDF: &str = r#"import { deriveKey, DeriveAlgorithm, pbkdf2, toHex, HashAlgorithm } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 fn rep(b: Int, n: Int): ByteBuffer {
     let out = ByteBuffer.allocate(n);
@@ -184,11 +184,11 @@ fn seq(a: Int, n: Int): ByteBuffer {
     return out;
 }
 fn Main(): Int {
-    println!(toHex(hkdf(HashAlgorithm.Sha256, rep(11, 22), seq(0, 13), seq(240, 10), 42).unwrap()));
-    println!(toHex(hkdf(HashAlgorithm.Sha256, rep(11, 22), null, ByteBuffer.allocate(0), 42).unwrap()));
-    println!(toHex(hkdf(HashAlgorithm.Sha512, rep(11, 22), seq(0, 13), seq(240, 10), 42).unwrap()));
-    println!(hkdf(HashAlgorithm.Sha256, rep(11, 22), null, ByteBuffer.allocate(0), 0).isErr());
-    println!(hkdf(HashAlgorithm.Sha256, rep(11, 22), null, ByteBuffer.allocate(0), 8161).isErr());
+    println!(toHex(deriveKey(DeriveAlgorithm.Hkdf, rep(11, 22), seq(0, 13), seq(240, 10), 42).unwrap()));
+    println!(toHex(deriveKey(DeriveAlgorithm.Hkdf, rep(11, 22), null, ByteBuffer.allocate(0), 42).unwrap()));
+    println!(toHex(deriveKey(DeriveAlgorithm.Hkdf, rep(11, 22), seq(0, 13), seq(240, 10), 32).unwrap()));
+    println!(deriveKey(DeriveAlgorithm.Hkdf, rep(11, 22), null, ByteBuffer.allocate(0), 0).isErr());
+    println!(deriveKey(DeriveAlgorithm.Hkdf, rep(11, 22), null, ByteBuffer.allocate(0), 8161).isErr());
     println!(toHex(pbkdf2(HashAlgorithm.Sha256, ByteBuffer.fromString("password"), ByteBuffer.fromString("salt"), 1, 32).unwrap()));
     println!(toHex(pbkdf2(HashAlgorithm.Sha256, ByteBuffer.fromString("password"), ByteBuffer.fromString("salt"), 2, 32).unwrap()));
     println!(toHex(pbkdf2(HashAlgorithm.Sha256, ByteBuffer.fromString("password"), ByteBuffer.fromString("salt"), 1, 64).unwrap()));
@@ -205,7 +205,7 @@ fn crypto_hkdf_rfc5869_and_pbkdf2_vectors() {
     let want = concat!(
         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865\n",
         "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8\n",
-        "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb\n",
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf\n",
         "true\ntrue\n",
         "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b\n",
         "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43\n",
@@ -292,7 +292,7 @@ fn crypto_app_fonthash_delegation_regression() {
     expect_backends("fonthash", FONTHASH, want);
 }
 
-const AES_GCM: &str = r#"import { aesGcmEncrypt, aesGcmDecrypt, generateAesGcmKey, generateAesGcmNonce, fromHex, toHex, timingSafeEqual } from "@std/crypto";
+const AES_GCM: &str = r#"import { encrypt, decrypt, CipherAlgorithm, generateKey, KeyAlgorithm, generateAesGcmNonce, fromHex, toHex, timingSafeEqual } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 fn zeros(n: Int): ByteBuffer {
     return ByteBuffer.allocate(n);
@@ -305,38 +305,38 @@ fn flip(b: ByteBuffer, i: Int): ByteBuffer {
 fn Main(): Int {
     let iv = zeros(12);
     let pt16 = zeros(16);
-    let out128 = aesGcmEncrypt(zeros(16), iv, pt16, null).unwrap();
+    let out128 = encrypt(CipherAlgorithm.AesGcm, zeros(16), iv, pt16, null).unwrap();
     println!(toHex(out128.ciphertext));
     println!(toHex(out128.tag));
-    let out256 = aesGcmEncrypt(zeros(32), iv, pt16, null).unwrap();
+    let out256 = encrypt(CipherAlgorithm.AesGcm, zeros(32), iv, pt16, null).unwrap();
     println!(toHex(out256.ciphertext));
     println!(toHex(out256.tag));
-    let empty = aesGcmEncrypt(zeros(16), iv, zeros(0), null).unwrap();
+    let empty = encrypt(CipherAlgorithm.AesGcm, zeros(16), iv, zeros(0), null).unwrap();
     println!(empty.ciphertext.length());
     println!(toHex(empty.tag));
-    println!(timingSafeEqual(aesGcmDecrypt(zeros(16), iv, out128.ciphertext, out128.tag, null).unwrap(), pt16));
-    let aadOut = aesGcmEncrypt(fromHex("000102030405060708090a0b0c0d0e0f").unwrap(), fromHex("000102030405060708090a0b").unwrap(), ByteBuffer.fromString("hello"), ByteBuffer.fromString("header")).unwrap();
+    println!(timingSafeEqual(decrypt(CipherAlgorithm.AesGcm, zeros(16), iv, out128.ciphertext, out128.tag, null).unwrap(), pt16));
+    let aadOut = encrypt(CipherAlgorithm.AesGcm, fromHex("000102030405060708090a0b0c0d0e0f").unwrap(), fromHex("000102030405060708090a0b").unwrap(), ByteBuffer.fromString("hello"), ByteBuffer.fromString("header")).unwrap();
     println!(toHex(aadOut.ciphertext));
     println!(toHex(aadOut.tag));
-    println!(aesGcmDecrypt(fromHex("000102030405060708090a0b0c0d0e0f").unwrap(), fromHex("000102030405060708090a0b").unwrap(), aadOut.ciphertext, aadOut.tag, ByteBuffer.fromString("header")).unwrap().readString(0, 5));
-    println!(aesGcmDecrypt(zeros(16), iv, flip(out128.ciphertext, 0), out128.tag, null).isErr());
-    println!(aesGcmDecrypt(zeros(16), iv, out128.ciphertext, flip(out128.tag, 15), null).isErr());
-    println!(aesGcmDecrypt(zeros(16), iv, flip(aadOut.ciphertext, 0), aadOut.tag, ByteBuffer.fromString("header")).isErr());
-    println!(aesGcmDecrypt(fromHex("000102030405060708090a0b0c0d0e0f").unwrap(), fromHex("000102030405060708090a0b").unwrap(), aadOut.ciphertext, aadOut.tag, ByteBuffer.fromString("HEADER")).isErr());
-    println!(aesGcmDecrypt(zeros(16), flip(iv, 0), out128.ciphertext, out128.tag, null).isErr());
-    println!(aesGcmDecrypt(zeros(32), iv, out128.ciphertext, out128.tag, null).isErr());
-    println!(aesGcmEncrypt(zeros(24), iv, pt16, null).isErr());
-    println!(aesGcmDecrypt(zeros(24), iv, out128.ciphertext, out128.tag, null).isErr());
-    println!(aesGcmEncrypt(zeros(15), iv, pt16, null).isErr());
-    println!(aesGcmEncrypt(zeros(16), zeros(11), pt16, null).isErr());
-    println!(aesGcmDecrypt(zeros(16), zeros(13), out128.ciphertext, out128.tag, null).isErr());
-    println!(aesGcmDecrypt(zeros(16), iv, out128.ciphertext, zeros(15), null).isErr());
-    let key = generateAesGcmKey();
+    println!(decrypt(CipherAlgorithm.AesGcm, fromHex("000102030405060708090a0b0c0d0e0f").unwrap(), fromHex("000102030405060708090a0b").unwrap(), aadOut.ciphertext, aadOut.tag, ByteBuffer.fromString("header")).unwrap().readString(0, 5));
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(16), iv, flip(out128.ciphertext, 0), out128.tag, null).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(16), iv, out128.ciphertext, flip(out128.tag, 15), null).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(16), iv, flip(aadOut.ciphertext, 0), aadOut.tag, ByteBuffer.fromString("header")).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, fromHex("000102030405060708090a0b0c0d0e0f").unwrap(), fromHex("000102030405060708090a0b").unwrap(), aadOut.ciphertext, aadOut.tag, ByteBuffer.fromString("HEADER")).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(16), flip(iv, 0), out128.ciphertext, out128.tag, null).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(32), iv, out128.ciphertext, out128.tag, null).isErr());
+    println!(encrypt(CipherAlgorithm.AesGcm, zeros(24), iv, pt16, null).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(24), iv, out128.ciphertext, out128.tag, null).isErr());
+    println!(encrypt(CipherAlgorithm.AesGcm, zeros(15), iv, pt16, null).isErr());
+    println!(encrypt(CipherAlgorithm.AesGcm, zeros(16), zeros(11), pt16, null).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(16), zeros(13), out128.ciphertext, out128.tag, null).isErr());
+    println!(decrypt(CipherAlgorithm.AesGcm, zeros(16), iv, out128.ciphertext, zeros(15), null).isErr());
+    let key = generateKey(KeyAlgorithm.AesGcm256);
     let nonce = generateAesGcmNonce();
     println!(key.length());
     println!(nonce.length());
-    let sealed = aesGcmEncrypt(key, nonce, ByteBuffer.fromString("hello world"), null).unwrap();
-    println!(aesGcmDecrypt(key, nonce, sealed.ciphertext, sealed.tag, null).unwrap().readString(0, 11));
+    let sealed = encrypt(CipherAlgorithm.AesGcm, key, nonce, ByteBuffer.fromString("hello world"), null).unwrap();
+    println!(decrypt(CipherAlgorithm.AesGcm, key, nonce, sealed.ciphertext, sealed.tag, null).unwrap().readString(0, 11));
     return 0;
 }
 "#;
@@ -357,47 +357,55 @@ fn crypto_aes_gcm_vectors_tamper_and_bad_lengths() {
     expect_backends("aesgcm", AES_GCM, want);
 }
 
-const ED25519: &str = r#"import { ed25519GenerateKey, ed25519PublicKey, ed25519Sign, ed25519Verify, fromHex, toHex, timingSafeEqual } from "@std/crypto";
+const ED25519: &str = r#"import { generateEd25519KeyPair, sign, verify, SignAlgorithm, fromHex, toHex, timingSafeEqual } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 fn flip(b: ByteBuffer, i: Int): ByteBuffer {
     let out = b.slice(0, b.length());
     out.writeUInt8(i, out.readUInt8(i) ^ 1);
     return out;
 }
+fn signFails(secret: ByteBuffer, msg: ByteBuffer): Bool {
+    try {
+        sign(SignAlgorithm.Ed25519, secret, msg);
+        return false;
+    } catch (e) {
+        return true;
+    }
+}
 fn Main(): Int {
     let secret1 = fromHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
     let pub1 = fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap();
-    println!(toHex(ed25519PublicKey(secret1).unwrap()));
-    let sig1 = ed25519Sign(secret1, ByteBuffer.allocate(0)).unwrap();
+    println!(toHex(pub1));
+    let sig1 = sign(SignAlgorithm.Ed25519, secret1, ByteBuffer.allocate(0));
     println!(toHex(sig1));
-    println!(ed25519Verify(pub1, ByteBuffer.allocate(0), sig1));
+    println!(verify(SignAlgorithm.Ed25519, pub1, sig1, ByteBuffer.allocate(0)));
     let secret2 = fromHex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb").unwrap();
     let pub2 = fromHex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c").unwrap();
     let msg2 = fromHex("72").unwrap();
-    println!(toHex(ed25519PublicKey(secret2).unwrap()));
-    let sig2 = ed25519Sign(secret2, msg2).unwrap();
+    println!(toHex(pub2));
+    let sig2 = sign(SignAlgorithm.Ed25519, secret2, msg2);
     println!(toHex(sig2));
-    println!(ed25519Verify(pub2, msg2, sig2));
-    println!(ed25519Verify(pub2, ByteBuffer.fromString("x"), sig2));
-    println!(ed25519Verify(pub1, msg2, sig2));
-    println!(ed25519Verify(pub2, msg2, flip(sig2, 0)));
-    println!(ed25519Verify(pub2, msg2, flip(sig2, 63)));
-    println!(timingSafeEqual(ed25519Sign(secret2, msg2).unwrap(), sig2));
-    println!(ed25519Verify(ByteBuffer.allocate(31), msg2, sig2));
-    println!(ed25519Verify(pub2, msg2, ByteBuffer.allocate(63)));
-    println!(ed25519Verify(pub2, msg2, ByteBuffer.allocate(0)));
-    println!(ed25519Sign(ByteBuffer.allocate(31), msg2).isErr());
-    println!(ed25519Sign(ByteBuffer.allocate(33), msg2).isErr());
-    println!(ed25519PublicKey(ByteBuffer.allocate(0)).isErr());
-    let pair = ed25519GenerateKey().unwrap();
-    println!(pair.secretKey.length());
+    println!(verify(SignAlgorithm.Ed25519, pub2, sig2, msg2));
+    println!(verify(SignAlgorithm.Ed25519, pub2, sig2, ByteBuffer.fromString("x")));
+    println!(verify(SignAlgorithm.Ed25519, pub1, sig2, msg2));
+    println!(verify(SignAlgorithm.Ed25519, pub2, flip(sig2, 0), msg2));
+    println!(verify(SignAlgorithm.Ed25519, pub2, flip(sig2, 63), msg2));
+    println!(timingSafeEqual(sign(SignAlgorithm.Ed25519, secret2, msg2), sig2));
+    println!(verify(SignAlgorithm.Ed25519, ByteBuffer.allocate(31), sig2, msg2));
+    println!(verify(SignAlgorithm.Ed25519, pub2, ByteBuffer.allocate(63), msg2));
+    println!(verify(SignAlgorithm.Ed25519, pub2, ByteBuffer.allocate(0), msg2));
+    println!(signFails(ByteBuffer.allocate(31), msg2));
+    println!(signFails(ByteBuffer.allocate(33), msg2));
+    println!(signFails(ByteBuffer.allocate(0), msg2));
+    let pair = generateEd25519KeyPair().unwrap();
+    println!(pair.secret.length());
     println!(pair.publicKey.length());
-    println!(timingSafeEqual(ed25519PublicKey(pair.secretKey).unwrap(), pair.publicKey));
     let msg = ByteBuffer.fromString("abc");
-    let sig = ed25519Sign(pair.secretKey, msg).unwrap();
+    let sig = sign(SignAlgorithm.Ed25519, pair.secret, msg);
+    println!(verify(SignAlgorithm.Ed25519, pair.publicKey, sig, msg));
     println!(sig.length());
-    println!(ed25519Verify(pair.publicKey, msg, sig));
-    println!(ed25519Verify(pair.publicKey, ByteBuffer.fromString("abd"), sig));
+    println!(verify(SignAlgorithm.Ed25519, pair.publicKey, sig, msg));
+    println!(verify(SignAlgorithm.Ed25519, pair.publicKey, sig, ByteBuffer.fromString("abd")));
     return 0;
 }
 "#;

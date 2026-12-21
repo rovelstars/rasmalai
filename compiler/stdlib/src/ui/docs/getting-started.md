@@ -15,9 +15,10 @@ GPU paint.
 ## View values and the node tree
 
 A `View` describes one node: its kind, text, children, and style attributes.
-The component functions (`Page`, `Text`, `Button`, and the rest) create views,
-and a trailing block fills the `children` parameter, so the nesting in the
-source matches the nesting on screen. A `Tree` holds the mounted `Node`s with
+Write a screen as markup elements naming the component functions (`Page`,
+`Text`, `Button`, and the rest): attributes fill the named parameters,
+literal text fills `text`, and element children fill `children`, so the
+nesting in the source matches the nesting on screen. A `Tree` holds the mounted `Node`s with
 their roles, names, bounds, and handlers. On each rebuild, `View.mount`
 matches the new view against the old nodes by position and by key, so a keyed
 row keeps its focus, scroll, and hover when the list reorders.
@@ -33,10 +34,10 @@ import { Page, Text, TextEngine, Tree, View } from "@std/ui"
 fn Main(): Int {
     let tree = new Tree(TextEngine.fixed())
     tree.beginFrame()
-    let root = View.mount(tree, Page(title: "Today", padding: 20, gap: 12) {
-        Text("3 open")
-        Text("Write the docs")
-    })
+    let root = View.mount(tree, <Page title="Today" padding={20} gap={12}>
+        <Text>3 open</Text>
+        <Text>Write the docs</Text>
+    </Page>)
     tree.endFrame()
     tree.layout(root, 320)
     println!(tree.snapshot())
@@ -62,9 +63,9 @@ visual text layout.
 
 ## A row of controls
 
-`Header` is a row, `Spacer` takes the free space, and `Button` takes a label
-and a tap handler. Named options such as `tone:` change the visual role
-without changing the callback:
+`Header` is a row, `Spacer` takes the free space, and `Button` takes its
+text as content and a tap handler as the `onTap` attribute. Attributes such
+as `tone` change the visual role without changing the callback:
 
 ```rnx
 import { Button, ButtonTone, Header, Page, Spacer, Text, TextEngine, Tree, View } from "@std/ui"
@@ -72,13 +73,13 @@ import { Button, ButtonTone, Header, Page, Spacer, Text, TextEngine, Tree, View 
 fn Main(): Int {
     let tree = new Tree(TextEngine.fixed())
     tree.beginFrame()
-    let root = View.mount(tree, Page(title: "Today", padding: 20, gap: 12) {
-        Header {
-            Text("3 open")
-            Spacer()
-            Button("Clear", () => {}, tone: ButtonTone.accent)
-        }
-    })
+    let root = View.mount(tree, <Page title="Today" padding={20} gap={12}>
+        <Header>
+            <Text>3 open</Text>
+            <Spacer />
+            <Button onTap={() => {}} tone={ButtonTone.accent}>Clear</Button>
+        </Header>
+    </Page>)
     tree.endFrame()
     tree.layout(root, 320)
     println!(tree.snapshot())
@@ -99,10 +100,10 @@ import { App } from "@std/app"
 import { Button, Page, Text, View } from "@std/ui"
 
 fn Screen(): View {
-    return Page(title: "Today", padding: 20, gap: 12) {
-        Text("3 open")
-        Button("Clear", () => {})
-    }
+    return <Page title="Today" padding={20} gap={12}>
+        <Text>3 open</Text>
+        <Button onTap={() => {}}>Clear</Button>
+    </Page>
 }
 
 fn Main(): Int {

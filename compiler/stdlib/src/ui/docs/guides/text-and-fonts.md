@@ -17,19 +17,19 @@ The example screen reads a `Report` with a `body` string and a `total` string:
 import { Align, DisplayText, Page, Text, View } from "@std/ui"
 
 fn Report(state: Report): View {
-    let title = Text("Quarterly report", align: Align.start)
+    let title = <Text align={Align.start}>Quarterly report</Text>
     title.fontWeight = 700
     title.textSize = 28
 
-    let body = Text(state.body, align: Align.start)
+    let body = <Text align={Align.start} text={state.body} />
     body.lineHeight = 1.6
     body.letterSpacing = 0.5
 
-    return Page(title: "Report", padding: 24, gap: 16) {
-        title
-        DisplayText(state.total, align: Align.end, width: 240)
-        body
-    }
+    return <Page title="Report" padding={24} gap={16}>
+        {title}
+        <DisplayText align={Align.end} width={240} text={state.total} />
+        {body}
+    </Page>
 }
 ```
 
@@ -59,7 +59,7 @@ fn Styled(): View {
         new TextSpan(26, 31, 400, false, 0.0, -1, FontFamily.serif),
         new TextSpan(32, 41, 400, false, 0.0, -1, FontFamily.sans, TextDecoration.underline),
     ]
-    return RichText("Bold italic color tracked serif underline", spans, align: Align.start)
+    return <RichText spans={spans} align={Align.start}>Bold italic color tracked serif underline</RichText>
 }
 ```
 
@@ -81,10 +81,10 @@ class Note {
 }
 
 let note = new Note()
-let editor = RichTextField(note.value, note.spans, (value: String, spans: Array<TextSpan>) => {
+let editor = <RichTextField text={note.value} spans={note.spans} placeholder="Type here" onChange={(value: String, spans: Array<TextSpan>) => {
     note.value = value
     note.spans = spans
-}, "Type here")
+}} />
 ```
 
 ## Links
@@ -100,7 +100,7 @@ fn ReleaseNote(): View {
     let spans = [
         new TextSpan(9, 17, 500, false, 0.0, -1, FontFamily.sans, TextDecoration.none, null, "https://example.test/releases"),
     ]
-    return RichText("Read the releases.", spans)
+    return <RichText spans={spans}>Read the releases.</RichText>
 }
 ```
 
@@ -124,7 +124,7 @@ fn Brand(path: String): View {
     let spans = [
         new TextSpan(0, 5, 400, false, 0.0, -1, FontFamily.sans, TextDecoration.none, face),
     ]
-    return RichText("Inter", spans)
+    return <RichText spans={spans}>Inter</RichText>
 }
 ```
 

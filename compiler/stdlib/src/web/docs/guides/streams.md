@@ -64,7 +64,7 @@ import { ByteStream } from "@std/web";
 let src = new ByteStream();
 src.cancel("reader went away");
 println!(src.cancelled());
-println!(await src.read().catchReject<String>((e: String): String => e));
+println!(await src.read().catch<String>((e: String): String => e));
 ```
 
 ## tee() and pipe()

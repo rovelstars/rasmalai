@@ -1,0 +1,19 @@
+column 
+  heading Settings
+  text Appearance and workspace preferences
+  section 
+    heading Appearance
+    checkbox Reduce motion
+    slider Brightness
+    textbox Display name value=Ada
+    divider 
+    progress 
+  section 
+    heading Theme
+    checkbox System
+    checkbox Light
+    checkbox Dark checked
+  row 
+    button Cancel
+    stack 
+    button Save changes

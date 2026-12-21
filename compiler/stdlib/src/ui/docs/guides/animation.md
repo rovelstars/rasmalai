@@ -13,20 +13,20 @@ pure motion values for everything else.
 
 ## Presence
 
-`Presence(show, key, transition)` keeps its children mounted while they fade
-out, then removes them when the leave finishes. On the next show it fades them
-back in. The key survives view rebuilds, so the fade does not restart on every
-frame.
+`Presence` keeps its children mounted while they fade out, then removes
+them when the leave finishes. On the next show it fades them back in. The
+`key` attribute survives view rebuilds, so the fade does not restart on
+every frame.
 
 ```rnx
 import { Card, Presence, Text, Transition, View } from "@std/ui"
 
 fn Toast(show: Bool): View {
-    return Presence(show, "toast", Transition.fast()) {
-        Card(title: "Saved") {
-            Text("Your changes are on disk.")
-        }
-    }
+    return <Presence show={show} key="toast" transition={Transition.fast()}>
+        <Card title="Saved">
+            <Text>Your changes are on disk.</Text>
+        </Card>
+    </Presence>
 }
 ```
 
@@ -53,7 +53,7 @@ import { Crossfade, View } from "@std/ui"
 
 fn Screen(list: View, detail: View, showDetail: Bool): View {
     if showDetail {
-        return Crossfade([list, detail])
+        return <Crossfade>{[list, detail]}</Crossfade>
     }
     return list
 }

@@ -23,7 +23,9 @@ This prints `42`. The stock prelude re-exports `Promise`, `PromiseResult`, and `
 
 ## Chaining and combining
 
-`then`, `catchReject`, and `finallyDo` each return a new promise and leave the original alone. `all`, `allSettled`, `race`, and `any` take an array of promises and return one promise for the combined outcome. See [Chaining](guides/chaining) and [Combinators](guides/combinators).
+`then` transforms a fulfillment, `thenCatch` handles both outcomes in one call, `catch` turns a rejection back into a value, and `finally` runs cleanup on either outcome. Each returns a new promise and leaves the original alone. `Promise.try` calls a function at once and settles with its result or its thrown message. `all`, `allSettled`, `race`, and `any` take an array of promises and return one promise for the combined outcome. See [Chaining](guides/chaining) and [Combinators](guides/combinators).
+
+Names follow MDN `Promise`. `catch`, `finally`, and `try` are rnx keywords, and member positions (after a dot, or as a method name) accept them, so `Promise.catch`, `Promise.finally`, and `Promise.try` keep their MDN names. The MDN two-argument `then` is `thenCatch`.
 
 ## Waiting, deadlines, and cancellation
 

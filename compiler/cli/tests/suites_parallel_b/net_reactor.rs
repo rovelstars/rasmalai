@@ -291,7 +291,7 @@ fn refused_connection_rejects() {
     let _guard = serial();
     let port = closed_loopback_port();
     let src = format!(
-        "import {{ TcpStream }} from \"@std/net\";\n\nasync fn probe(): Promise<Int> {{\n    let s: TcpStream = await TcpStream.connect(\"127.0.0.1\", {port});\n    s.close();\n    return 1;\n}}\n\nlet r: Int = await probe().catchReject<Int>((e: String): Int => {{ println!(\"rejected\"); return 0; }});\nprintln!(r);\n"
+        "import {{ TcpStream }} from \"@std/net\";\n\nasync fn probe(): Promise<Int> {{\n    let s: TcpStream = await TcpStream.connect(\"127.0.0.1\", {port});\n    s.close();\n    return 1;\n}}\n\nlet r: Int = await probe().catch<Int>((e: String): Int => {{ println!(\"rejected\"); return 0; }});\nprintln!(r);\n"
     );
     // The catch handler runs on the main thread, so its print appears
     // in the interpreter's output before the recovered value.

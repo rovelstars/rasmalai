@@ -46,3 +46,7 @@ println!(Pattern.compile("\\s+").replaceAllMatches("a  b\tc", " "));
 ```
 
 This prints `a b c`.
+
+## Engine notes
+
+The pattern engine runs entirely in Rasmalai code, so the same behavior holds on hosted and freestanding targets. Search is worst-case linear in the input length for a fixed pattern: nested quantifiers such as `(a+)+$` cannot hang on hostile input. Lookaround and backreferences are not supported and fail to compile with an `invalid regex:` message, through `tryCompile` or as a compile error for a literal pattern.

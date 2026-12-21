@@ -31,16 +31,16 @@ want a screen reader to read:
 import { Checkbox, Page, Text, View } from "@std/ui"
 
 fn Task(done: Bool): View {
-    let check = Checkbox("Write the documentation", done, () => {})
+    let check = <Checkbox on={done} onToggle={() => {}}>Write the documentation</Checkbox>
     check.description = "Marks the task complete"
 
-    let status = Text("Saved").named("Save status")
+    let status = <Text>Saved</Text>.named("Save status")
     status.live = 1
 
-    return Page(title: "Tasks") {
-        check
-        status
-    }
+    return <Page title="Tasks">
+        {check}
+        {status}
+    </Page>
 }
 ```
 
@@ -54,13 +54,11 @@ for spelling, and `3` for grammar.
 import { Page, TextField, View } from "@std/ui"
 
 fn EmailField(value: String, onChange: fn(String): Void): View {
-    let email = TextField(value, "Email", onChange)
+    let email = <TextField text={value} placeholder="Email" onChange={onChange} />
     email.required = true
     email.invalid = 1
     email.description = "We only use this for receipts."
-    return Page(title: "Receipt", padding: 20) {
-        email
-    }
+    return <Page title="Receipt" padding={20}>{email}</Page>
 }
 ```
 
@@ -77,7 +75,7 @@ fn ReleaseNote(): View {
     let spans = [
         new TextSpan(9, 17, 500, false, 0.0, -1, FontFamily.sans, TextDecoration.none, null, "https://example.test/releases"),
     ]
-    return RichText("Read the releases.", spans)
+    return <RichText spans={spans}>Read the releases.</RichText>
 }
 ```
 
@@ -94,10 +92,8 @@ to see the roles and names a screen exposes:
 import { Checkbox, Page, TextEngine, Tree, View } from "@std/ui"
 
 fn task(): View {
-    let check = Checkbox("Write the documentation", false, () => {})
-    return Page(title: "Tasks") {
-        check
-    }
+    let check = <Checkbox on={false} onToggle={() => {}}>Write the documentation</Checkbox>
+    return <Page title="Tasks">{check}</Page>
 }
 
 let tree = new Tree(TextEngine.fixed())

@@ -143,6 +143,19 @@ pub class PromiseWithResolvers<T> {
  * after settlement run at once on the calling thread. Use `cancel` to reject
  * a pending promise, and race against `Promise.timeout` for a deadline. A
  * promise bound to a native future releases it through `cancel` or `deinit`.
+ *
+ * Names follow MDN `Promise`: `resolve`, `reject`,
+ * `withResolvers`, `all`, `race`, `allSettled`, `any`, `then`, `settled`,
+ * `catch`, `finally`, and `Promise.try` keep their MDN names. `catch`,
+ * `finally`, and `try` are rnx keywords, and member positions (after a dot,
+ * or as a method name) accept them.
+ * The MDN two-argument `then(onFulfilled, onRejected)` is `thenCatch`:
+ * a generic method cannot omit a defaulted trailing handler, and rnx
+ * has no overloading, so the pair form carries its own name. `wait()`
+ * has no MDN counterpart; it is the rnx blocking bridge. Unlike
+ * MDN, `resolve` does not assimilate a promise argument: the type
+ * parameter is the payload type, so `Promise.resolve(p)` where `p` is a
+ * `Promise<Int>` builds a `Promise<Promise<Int>>`.
  * @example
  * import { Promise } from "@std/async";
  *
@@ -303,6 +316,66 @@ pub class Promise<T> {
     */
     static reject<T>(reason: String): Promise<T> {
         return new Promise<T>(2, null, reason, 0);
+    }
+
+    /**
+    * Call `callback`, which is `fn(): T`.
+     *
+     * Internal: the call rides a `throws` helper so a throw raised inside
+     * the callback crosses the helper boundary and lands in the caller's
+     * `try` block; a direct call through the plain `fn` type would leave
+     * the throw pending instead of reaching the catch.
+     *  @param callback callback to invoke.
+     *  @returns the callback's result.
+     *  @example
+     * import { Promise } from "@std/async";
+     *
+     * println!(Promise.callCallback<Int>((): Int => 41));
+     */
+    static callCallback<T>(callback: fn(): T): T throws {
+        return callback();
+    }
+
+    /**
+    * Call `f` with `v` through a `throws` boundary, untyped.
+     *
+     * Internal: handler sites inside a closure cannot pass the enclosing
+     * type parameters as explicit type arguments, so callers wrap their
+     * handler in an `Any`-typed shim and cast the result back.
+     *  @param f handler to invoke.
+     *  @param v value the handler receives.
+     *  @returns the handler's result as `Any`.
+     *  @example
+     * import { Promise } from "@std/async";
+     *
+     * println!(Promise.invokeAny((x: Any): Any => x, 41));
+     */
+    static invokeAny(f: fn(Any): Any, v: Any): Any throws {
+        return f(v);
+    }
+
+    /**
+     * Call `callback` now and settle with what it does (MDN `Promise.try`).
+     *
+     * A normal return fulfills the promise with the result. A synchronous
+     * throw rejects it with the thrown message, so a throwing callback
+     * becomes a rejection instead of escaping.
+     * @param callback called with no arguments; its result is the payload.
+     * @returns a promise for the callback's result, or its thrown message.
+     * @example
+     * import { Promise } from "@std/async";
+     *
+     * let ok: Result<Int, String> = Promise.try<Int>((): Int => 41).wait();
+     * println!(ok.unwrap());
+     * let bad: Result<Int, String> = Promise.try<Int>((): Int throws => { throw "boom"; }).wait();
+     * println!(bad.isErr());
+     */
+    static try<T>(callback: fn(): T): Promise<T> {
+        try {
+            return Promise.resolve<T>(Promise.callCallback<T>(callback));
+        } catch (caught) {
+            return Promise.reject<T>(caught as String);
+        }
     }
 
     /**
@@ -688,10 +761,11 @@ pub class Promise<T> {
     /**
     * Chain a fulfillment handler.
     *
-    * A rejection skips the closure and
-    * reaches the new promise unchanged, so `catchReject` is what
-    * recovers from one. The closure's return value becomes the payload
-    * the new promise settles with.
+    * A fulfillment runs `onFulfilled` and the new promise settles with
+    * its result. A rejection skips the closure and reaches the new
+    * promise unchanged, so `catch` is what recovers from one, or
+    * use `thenCatch` to handle both outcomes in one call. A handler
+    * that throws rejects the new promise with the thrown message.
     * @param onFulfilled runs with the payload and produces the new
     * payload.
     * @returns a promise for the closure's result.
@@ -705,8 +779,13 @@ pub class Promise<T> {
      */
     fn then<U>(onFulfilled: fn(T): U): Promise<U> {
         let child: Promise<U> = new Promise<U>(0, null, "", Promise.freshId());
+        let fwdShim: fn(Any): Any = (x: Any): Any => onFulfilled(x as T);
         let fwd = (v: T): Void => {
-            child.fulfill(onFulfilled(v));
+            try {
+                child.fulfill(Promise.invokeAny(fwdShim, v) as U);
+            } catch (caught) {
+                child.rejectWith(caught as String);
+            }
         };
         let err = (e: String): Void => {
             child.rejectWith(e);
@@ -716,54 +795,121 @@ pub class Promise<T> {
     }
 
     /**
-    * Chain a rejection handler.
-    *
-    * A fulfillment passes through with its
-    * payload untouched; a rejection runs the closure and the new promise
-    * fulfills with the closure's result, so the chain recovers instead
-    * of staying rejected.
-    * @param onRejected runs with the reason and produces the new
-    * payload.
-    * @returns a promise that turns this rejection into a fulfillment.
-    * @example
-    * import { Promise } from "@std/async";
-    *
-    *  let r: Result<Int, String> = Promise.reject<Int>("x").catchReject<Int>((e: String): Int => 99).wait();
-    *  println!(r.unwrap());
+    * Chain a fulfillment handler and a rejection handler (MDN two-argument `then`).
+     *
+     * A fulfillment runs `onFulfilled`; a rejection runs `onRejected`
+     * instead of passing through, and the new promise settles with
+     * whichever handler ran, so one chain both transforms and recovers.
+     * A handler that throws rejects the new promise with the thrown
+     * message. The two-argument form has its own name because a generic
+     * method cannot take an optional trailing handler: omitting a
+     * defaulted second parameter, or passing `null` for it, fails
+     * checking, and rnx has no method overloading. One-argument `then`
+     * stays the rejection-passthrough form, as in MDN calls with a
+     * single handler.
+     * @param onFulfilled runs with the payload and produces the new
+     * payload.
+     * @param onRejected runs with the reason on rejection and produces
+     * the new payload.
+     * @returns a promise for the matching handler's result.
+     * @example
+     * import { Promise } from "@std/async";
+     *
+     *  let a: Result<Int, String> = Promise.resolve(20).thenCatch<Int>((v: Int): Int => v + 1, (e: String): Int => 99).wait();
+     *  println!(a.unwrap());
+     *  let b: Result<Int, String> = Promise.reject<Int>("bad").thenCatch<Int>((v: Int): Int => v + 1, (e: String): Int => 99).wait();
+     *  println!(b.unwrap());
      */
-    fn catchReject<U>(onRejected: fn(String): U): Promise<U> {
+    fn thenCatch<U>(onFulfilled: fn(T): U, onRejected: fn(String): U): Promise<U> {
         let child: Promise<U> = new Promise<U>(0, null, "", Promise.freshId());
+        let fwdShim: fn(Any): Any = (x: Any): Any => onFulfilled(x as T);
+        let errShim: fn(Any): Any = (x: Any): Any => onRejected(x as String);
         let fwd = (v: T): Void => {
-            child.fulfill(v);
+            try {
+                child.fulfill(Promise.invokeAny(fwdShim, v) as U);
+            } catch (caught) {
+                child.rejectWith(caught as String);
+            }
         };
         let err = (e: String): Void => {
-            child.fulfill(onRejected(e));
+            try {
+                child.fulfill(Promise.invokeAny(errShim, e) as U);
+            } catch (caught) {
+                child.rejectWith(caught as String);
+            }
         };
         this.attach(fwd, err);
         return child;
     }
 
     /**
-    * Chain a handler that runs on either outcome and leaves it alone.
+    * Chain a rejection handler (MDN `catch`).
     *
-    * The closure runs before the new promise settles, so what it prints
-    * lands before the value read from `wait()`.
+    * A fulfillment passes through with its
+    * payload untouched; a rejection runs the closure and the new promise
+    * fulfills with the closure's result, so the chain recovers instead
+    * of staying rejected. A closure that throws rejects the new promise
+    * with the thrown message.
+    * @param onRejected runs with the reason and produces the new
+    * payload.
+    * @returns a promise that turns this rejection into a fulfillment.
+    * @example
+    * import { Promise } from "@std/async";
+    *
+    *  let r: Result<Int, String> = Promise.reject<Int>("x").catch<Int>((e: String): Int => 99).wait();
+    *  println!(r.unwrap());
+     */
+    fn catch<U>(onRejected: fn(String): U): Promise<U> {
+        let child: Promise<U> = new Promise<U>(0, null, "", Promise.freshId());
+        let errShim: fn(Any): Any = (x: Any): Any => onRejected(x as String);
+        let fwd = (v: T): Void => {
+            child.fulfill(v);
+        };
+        let err = (e: String): Void => {
+            try {
+                child.fulfill(Promise.invokeAny(errShim, e) as U);
+            } catch (caught) {
+                child.rejectWith(caught as String);
+            }
+        };
+        this.attach(fwd, err);
+        return child;
+    }
+
+    /**
+    * Chain a handler that runs on either outcome and leaves it alone (MDN `finally`).
+    *
+    * The closure runs before the new promise
+    * settles, so what it prints lands before the value read from
+    * `wait()`. The original settlement carries forward unchanged,
+    * unless the closure throws, which rejects the new promise with the
+    * thrown message on either path.
     * @param onFinally runs once the promise settles, either way.
     * @returns a promise carrying the original outcome.
     * @example
     * import { Promise } from "@std/async";
     *
-    *  let r: Result<Int, String> = Promise.resolve(7).finallyDo(() => println!("done")).wait();
+    *  let r: Result<Int, String> = Promise.resolve(7).finally(() => println!("done")).wait();
     *  println!(r.unwrap());
      */
-    fn finallyDo(onFinally: fn(): Void): Promise<T> {
+    fn finally(onFinally: fn(): Void): Promise<T> {
         let child: Promise<T> = new Promise<T>(0, null, "", Promise.freshId());
         let fwd = (v: T): Void => {
-            onFinally();
+            try {
+                Promise.callCallback<Void>(onFinally);
+            } catch (caught) {
+                child.rejectWith(caught as String);
+                return;
+            }
             child.fulfill(v);
         };
         let err = (e: String): Void => {
-            onFinally();
+            try {
+                Promise.callCallback<Void>(onFinally);
+            } catch (caught) {
+                child.rejectWith(caught as String);
+                return;
+            }
             child.rejectWith(e);
         };
         this.attach(fwd, err);
@@ -1094,22 +1240,54 @@ pub class Promise<T> {
      *  let bad: Array<Promise<Int>> = [Promise.reject<Int>("no")];
      *  println!(Promise.any<Int>(bad).wait().isErr());
      */
-    static anyRej<U>(out: Promise<U>, counterId: Int): fn(String): Void {
+    static anyRej<U>(out: Promise<U>, counterId: Int, reasons: Array<String>, n: Int, idx: Int): fn(String): Void {
         return (e: String): Void => {
+            reasons[idx] = e;
             let left = __rnx_sync_atomic_fetch_add(counterId, -1) - 1;
             if left == 0 {
-                out.rejectWith("AggregateError: all promises rejected");
+                out.rejectWith(Promise.aggregateMsg(reasons, n));
             }
         };
+    }
+
+    /**
+    * Build the aggregate rejection message `Promise.any` settles with.
+     *
+     * Internal: the rejection reason is a `String` everywhere in this
+     * class (`wait()`, `attach`, and `catch` all carry strings), so
+     * the MDN `AggregateError` travels as its message plus every reason
+     * in input order: `AggregateError: <n> errors: <r1> | <r2> | ...`.
+     *  @param reasons one rejection message per input, in input order.
+     *  @param n how many inputs there are.
+     *  @returns the aggregate message.
+     *  @example
+     * import { Promise } from "@std/async";
+     *
+     * let bad: Array<Promise<Int>> = [Promise.reject<Int>("a")];
+     * println!(Promise.any<Int>(bad).wait().isErr());
+     */
+    static aggregateMsg(reasons: Array<String>, n: Int): String {
+        let msg = "AggregateError: " + n + " errors:";
+        let i = 0;
+        while i < n {
+            if i == 0 {
+                msg = msg + " " + reasons[i];
+            } else {
+                msg = msg + " | " + reasons[i];
+            }
+            i = i + 1;
+        }
+        return msg;
     }
 
     /**
     * Fulfill with the first payload to arrive.
     *
     * Only once every input has
-    * rejected does the result reject, and then with
-    * `"AggregateError: all promises rejected"`. An empty array rejects
-    * at once with `"AggregateError: no promises"`.
+    * rejected does the result reject, and then with an aggregate message
+    * holding every reason in input order:
+    * `"AggregateError: <n> errors: <r1> | <r2> | ..."`. An empty array
+    * rejects at once with `"AggregateError: no promises"`.
     * @param promises promises to try.
     * @returns a promise for the first payload, or the aggregate
     * rejection.
@@ -1128,11 +1306,16 @@ pub class Promise<T> {
         }
         let counterId = Promise.freshId();
         __rnx_sync_atomic_set(counterId, n);
+        let reasons: Array<String> = [];
+        let k = 0;
+        while k < n {
+            reasons.push(null);
+            k = k + 1;
+        }
         let fwd = Promise.anyFwd<T>(out);
-        let rej = Promise.anyRej<T>(out, counterId);
         let i = 0;
         while i < n {
-            promises[i].attach(fwd, rej);
+            promises[i].attach(fwd, Promise.anyRej<T>(out, counterId, reasons, n, i));
             i = i + 1;
         }
         return out;

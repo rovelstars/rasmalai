@@ -39,6 +39,10 @@ println!(fs.readText("notes.txt").unwrapOr(""));
 
 This prints `true`, then `first`: the second write was refused and the file is unchanged.
 
+## Paths under `rnx test`
+
+Paths are relative to the working directory, except under the test runner. `rnx test` gives each worker unit its own sandbox directory and sets `RNX_TEST_SANDBOX` for that worker, so a relative path like `"notes.txt"` lands inside the sandbox instead of the package tree: parallel tests can use the same relative names without colliding, and the runner removes each sandbox when its unit finishes. A `#[Serial]` group shares one sandbox across its tests. `..` segments clamp at the sandbox root, and absolute paths are never redirected. When the variable is unset (a normal `rnx run`), paths resolve against the working directory exactly as above.
+
 ## Async twins
 
 `readTextAsync` and its siblings run on a process-wide worker pool and return a `Promise`. At the top level, `await` them directly:

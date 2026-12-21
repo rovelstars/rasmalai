@@ -74,9 +74,9 @@ fn then_catch_finally_chains() {
         "fn Main(): Int {\n\
         let a: Result<Int, String> = Promise.resolve(20).then<Int>((v) => v + 1).wait();\n\
         println!(a.unwrap());\n\
-        let b: Result<Int, String> = Promise.reject<Int>(\"x\").catchReject<Int>((e) => 99).wait();\n\
+        let b: Result<Int, String> = Promise.reject<Int>(\"x\").catch<Int>((e) => 99).wait();\n\
         println!(b.unwrap());\n\
-        let c: Result<Int, String> = Promise.resolve(7).finallyDo(() => println!(\"fin\")).wait();\n\
+        let c: Result<Int, String> = Promise.resolve(7).finally(() => println!(\"fin\")).wait();\n\
         println!(c.unwrap());\n\
         return 0;\n\
         }\n",
@@ -170,7 +170,7 @@ fn any_first_success_and_aggregate_failure() {
         0,
         &[
             "5".to_string(),
-            "AggregateError: all promises rejected".to_string(),
+            "AggregateError: 2 errors: a | b".to_string(),
         ],
         "any",
     );

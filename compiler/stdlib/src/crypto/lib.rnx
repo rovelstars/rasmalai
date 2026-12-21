@@ -1,16 +1,31 @@
 //! Hashes, message authentication, key derivation, secure random bytes,
 //! authenticated encryption, and Ed25519 signatures.
 //!
+//! Names follow WebCrypto's subtle verbs (`digest`, `encrypt`, `decrypt`,
+//! `sign`, `verify`, `generateKey`, `deriveKey`) with synchronous,
+//! raw-key signatures. There are no `CryptoKey` objects, no `importKey`
+//! or `exportKey`, and no RSA: keys are raw `ByteBuffer` bytes and
+//! algorithm choices are enums. The CPU-heavy operations also have
+//! `Async` variants (`encryptAsync`, `decryptAsync`, `signAsync`,
+//! `verifyAsync`, `deriveKeyAsync`, `pbkdf2Async`) that run the sync
+//! primary on a pooled thread from `@std/sync` and settle a `Promise`
+//! with the same result, so a caller awaiting one does not block its
+//! own thread on the work. On targets where thread spawning is
+//! unavailable (freestanding, wasm) the `Async` variants run the sync
+//! primary inline and resolve with its result instead.
+//!
 //! `digest` and the `sha256`/`sha384`/`sha512` one-shots hash a whole
-//! `ByteBuffer`; `Hasher` hashes a stream fed in pieces. `hmac`, `hkdf`,
-//! and `pbkdf2` build on the hashes (RFC 2104, RFC 5869, RFC 8018).
+//! `ByteBuffer`; `Hasher` hashes a stream fed in pieces. `hmac`,
+//! `deriveKey`, and `pbkdf2` build on the hashes (RFC 2104, RFC 5869,
+//! RFC 8018).
 //! `randomBytes` and `fillRandomBytes` draw OS entropy through
 //! `@std/random` and throw when the target has no entropy source to
 //! draw from (three zero words in a row), rather than filling
-//! predictable bytes. `aesGcmEncrypt`/`aesGcmDecrypt` (NIST SP 800-38D) and
-//! the `ed25519*` functions (RFC 8032) run in the runtime over the `ring`
-//! crate; on targets without that backend (freestanding, wasm) they
-//! return `Err` rather than a made-up answer.
+//! predictable bytes. `encrypt`/`decrypt` (NIST SP 800-38D) and
+//! the `ed25519*` functions plus `sign`/`verify` (RFC 8032) run in the
+//! runtime over the `ring` crate; on targets without that backend
+//! (freestanding, wasm) they return `Err`, or throw from `sign`, rather
+//! than a made-up answer.
 //!
 //! Hashing and the KDFs are pure computation and need no capability.
 //! The random functions need the `random` capability that `@std/random`
@@ -19,11 +34,12 @@
 //! contents are not zeroed on drop.
 import { ByteBuffer } from "@std/bytes";
 import { CryptoRng } from "@std/random";
+import { Promise } from "@std/async";
+import { Thread } from "@std/sync";
 import {
     fn __rnx_crypto_aes_gcm_decrypt(key: Int, nonce: Int, ciphertext: Int, tag: Int, aad: Int, hasAad: Int): Int,
     fn __rnx_crypto_aes_gcm_encrypt(key: Int, nonce: Int, plaintext: Int, aad: Int, hasAad: Int): Int,
     fn __rnx_crypto_ed25519_generate(): Int,
-    fn __rnx_crypto_ed25519_public(secret: Int): Int,
     fn __rnx_crypto_ed25519_sign(secret: Int, message: Int): Int,
     fn __rnx_crypto_ed25519_verify(publicKey: Int, message: Int, signature: Int): Int,
 } from runtime "crypto";
@@ -45,6 +61,71 @@ export enum HashAlgorithm {
     Sha384,
     /** SHA-512: 128-byte blocks, 64-byte digest. */
     Sha512
+}
+
+/**
+ * Cipher algorithms for `encrypt` and `decrypt`.
+ *
+ * Only AES-GCM is offered today. The enum keeps room for later ciphers
+ * without string algorithm names.
+ * @example
+ * import { CipherAlgorithm } from "@std/crypto";
+ *
+ * println!(CipherAlgorithm.AesGcm == CipherAlgorithm.AesGcm);
+ */
+export enum CipherAlgorithm {
+    /** AES-GCM (NIST SP 800-38D): 16- or 32-byte key, 12-byte nonce. */
+    AesGcm
+}
+
+/**
+ * Signature algorithms for `sign` and `verify`.
+ *
+ * `HmacSha256` treats the key as an HMAC secret and the signature as
+ * its MAC. `Ed25519` treats the key as a 32-byte secret seed when
+ * signing and as the matching 32-byte public key when verifying.
+ * @example
+ * import { SignAlgorithm } from "@std/crypto";
+ *
+ * println!(SignAlgorithm.HmacSha256 == SignAlgorithm.HmacSha256);
+ */
+export enum SignAlgorithm {
+    /** HMAC with SHA-256 (RFC 2104). */
+    HmacSha256,
+    /** Ed25519 (RFC 8032). */
+    Ed25519
+}
+
+/**
+ * Key algorithms for `generateKey`.
+ *
+ * Only raw AES key generation is offered. Ed25519 key pairs keep their
+ * own `generateEd25519KeyPair`, because a pair is not a single raw key:
+ * `generateKey` cannot return the seed and public key together.
+ * @example
+ * import { KeyAlgorithm } from "@std/crypto";
+ *
+ * println!(KeyAlgorithm.AesGcm256 == KeyAlgorithm.AesGcm256);
+ */
+export enum KeyAlgorithm {
+    /** A fresh 32-byte AES-256 key from OS entropy. */
+    AesGcm256
+}
+
+/**
+ * Key derivation algorithms for `deriveKey`.
+ *
+ * Only HKDF is offered, with SHA-256 as its hash, the same choice
+ * WebCrypto's HKDF defaults to in most deployments. HKDF with SHA-384
+ * or SHA-512 is not offered.
+ * @example
+ * import { DeriveAlgorithm } from "@std/crypto";
+ *
+ * println!(DeriveAlgorithm.Hkdf == DeriveAlgorithm.Hkdf);
+ */
+export enum DeriveAlgorithm {
+    /** HKDF with SHA-256 (RFC 5869). */
+    Hkdf
 }
 
 private const MASK32: Int = 0xFFFFFFFF;
@@ -729,22 +810,6 @@ export fn hmac(algorithm: HashAlgorithm, key: ByteBuffer, data: ByteBuffer): Res
 }
 
 /**
- * HMAC-SHA-256 of `data` under `key`.
- *
- * @param key secret key bytes.
- * @param data message bytes.
- * @returns the 32-byte MAC.
- * @example
- * import { hmacSha256 } from "@std/crypto";
- * import { ByteBuffer } from "@std/bytes";
- *
- * println!(hmacSha256(ByteBuffer.fromString("key"), ByteBuffer.fromString("abc")).length());
- */
-export fn hmacSha256(key: ByteBuffer, data: ByteBuffer): ByteBuffer {
-    return hmacCore(HashAlgorithm.Sha256, key, data);
-}
-
-/**
  * Constant-time-shaped equality for digests and MACs.
  *
  * The scan makes a single pass with no early exit on the first
@@ -776,57 +841,156 @@ export fn timingSafeEqual(a: ByteBuffer, b: ByteBuffer): Bool {
 }
 
 /**
- * True when `expected` is the HMAC of `data` under `key`.
+ * Sign `data` under `key` with `algorithm`.
  *
- * Never throws: a wrong-length or mismatched `expected` is a failed
- * check, not an error.
- * @param algorithm hash used inside HMAC.
- * @param key secret key bytes.
+ * `SignAlgorithm.HmacSha256` returns the 32-byte HMAC-SHA-256 MAC and
+ * never throws. `SignAlgorithm.Ed25519` takes a 32-byte secret key seed
+ * and returns the deterministic 64-byte Ed25519 signature; a bad key
+ * length or a missing Ed25519 backend throws instead of returning.
+ * @param algorithm signature scheme to use.
+ * @param key HMAC secret bytes, or a 32-byte Ed25519 seed.
  * @param data message bytes.
- * @param expected MAC to check against.
- * @returns true when `expected` matches the computed MAC.
+ * @returns the MAC or signature bytes.
+ * @throws the Ed25519 error text on a bad key length or backend
+ * failure, and `crypto: unknown sign algorithm` for an unknown value.
  * @example
- * import { verifyHmac, hmacSha256, HashAlgorithm } from "@std/crypto";
+ * import { sign, SignAlgorithm } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * println!(sign(SignAlgorithm.HmacSha256, ByteBuffer.fromString("key"), ByteBuffer.fromString("abc")).length());
+ */
+export fn sign(algorithm: SignAlgorithm, key: ByteBuffer, data: ByteBuffer): ByteBuffer throws {
+    if algorithm == SignAlgorithm.HmacSha256 {
+        return hmacCore(HashAlgorithm.Sha256, key, data);
+    }
+    if algorithm == SignAlgorithm.Ed25519 {
+        if key.length() != 32 {
+            throw "crypto: Ed25519 secret key must be 32 bytes";
+        }
+        let handle = __rnx_crypto_ed25519_sign(key.handle, data.handle);
+        if handle == 0 {
+            throw "crypto: Ed25519 signing failed";
+        }
+        return new ByteBuffer(handle);
+    }
+    throw "crypto: unknown sign algorithm";
+}
+
+/**
+ * True when `signature` is valid for `data` under `key`.
+ *
+ * For `SignAlgorithm.HmacSha256`, `key` is the HMAC secret and
+ * `signature` is the MAC to check. For `SignAlgorithm.Ed25519`, `key`
+ * is the 32-byte public key and `signature` is 64 bytes. Never throws:
+ * a wrong-length key or signature, a mismatch, or an unknown algorithm
+ * is a failed check, not an error.
+ * @param algorithm signature scheme to check against.
+ * @param key HMAC secret bytes, or a 32-byte Ed25519 public key.
+ * @param signature MAC or signature to check.
+ * @param data signed message bytes.
+ * @returns true when the signature verifies.
+ * @example
+ * import { sign, verify, SignAlgorithm } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
  *
  * let key = ByteBuffer.fromString("key");
  * let data = ByteBuffer.fromString("abc");
- * let mac = hmacSha256(key, data);
- * println!(verifyHmac(HashAlgorithm.Sha256, key, data, mac));
+ * let mac = sign(SignAlgorithm.HmacSha256, key, data);
+ * println!(verify(SignAlgorithm.HmacSha256, key, mac, data));
  */
-export fn verifyHmac(algorithm: HashAlgorithm, key: ByteBuffer, data: ByteBuffer, expected: ByteBuffer): Bool {
-    if blockSizeOf(algorithm) < 0 {
-        return false;
+export fn verify(algorithm: SignAlgorithm, key: ByteBuffer, signature: ByteBuffer, data: ByteBuffer): Bool {
+    if algorithm == SignAlgorithm.HmacSha256 {
+        return timingSafeEqual(hmacCore(HashAlgorithm.Sha256, key, data), signature);
     }
-    return timingSafeEqual(hmacCore(algorithm, key, data), expected);
+    if algorithm == SignAlgorithm.Ed25519 {
+        if key.length() != 32 || signature.length() != 64 {
+            return false;
+        }
+        return __rnx_crypto_ed25519_verify(key.handle, data.handle, signature.handle) == 1;
+    }
+    return false;
 }
 
 /**
- * HKDF key derivation (RFC 5869) over hash `algorithm`.
+ * `sign` on a pooled thread, settled as a promise.
  *
- * A `null` `salt` means a string of hash-length zeros, per the RFC.
- * @param algorithm hash to use inside HKDF.
- * @param ikm input keying material.
- * @param salt optional salt; `null` uses hash-length zeros.
- * @param info context bytes mixed into every round.
- * @param length output byte count, from 1 to 255 times the hash
- * length.
- * @returns `Ok` with `length` bytes, or `Err` when `length` is out of
- * range or the algorithm is not a known value.
+ * Runs `sign` on a thread from `@std/sync` and fulfills with its
+ * result; a throw from `sign` rejects the promise with the same
+ * message instead of escaping this call. Where thread spawning is
+ * unavailable (freestanding, wasm), `Thread.spawn` fails and this
+ * runs `sign` inline, resolving or rejecting the same way.
+ * @param algorithm signature scheme to use.
+ * @param key HMAC secret bytes, or a 32-byte Ed25519 seed.
+ * @param data message bytes.
+ * @returns a promise for the MAC or signature bytes.
  * @example
- * import { hkdf, HashAlgorithm } from "@std/crypto";
+ * import { signAsync, SignAlgorithm } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
  *
- * let r = hkdf(HashAlgorithm.Sha256, ByteBuffer.fromString("ikm"), null, ByteBuffer.fromString("ctx"), 32);
+ * let r: Result<ByteBuffer, String> = signAsync(SignAlgorithm.HmacSha256, ByteBuffer.fromString("key"), ByteBuffer.fromString("abc")).wait();
  * println!(r.unwrap().length());
  */
-export fn hkdf(algorithm: HashAlgorithm, ikm: ByteBuffer, salt: ByteBuffer?, info: ByteBuffer, length: Int): Result<ByteBuffer, String> {
+export fn signAsync(algorithm: SignAlgorithm, key: ByteBuffer, data: ByteBuffer): Promise<ByteBuffer> {
+    let wr = Promise.withResolvers<ByteBuffer>();
+    let algorithmInt = algorithm == SignAlgorithm.Ed25519? 1: 0;
+    let handle = Thread.spawn((): Int => {
+        try {
+            wr.resolve(sign(algorithmInt == 1? SignAlgorithm.Ed25519: SignAlgorithm.HmacSha256, key, data));
+        } catch (e) {
+            wr.reject(e as String);
+        }
+        return 0;
+    });
+    if handle.id < 0 {
+        try {
+            wr.resolve(sign(algorithm, key, data));
+        } catch (e) {
+            wr.reject(e as String);
+        }
+    }
+    return wr.promise;
+}
+
+/**
+ * `verify` on a pooled thread, settled as a promise.
+ *
+ * Runs `verify` on a thread from `@std/sync` and fulfills with its
+ * answer. Where thread spawning is unavailable (freestanding, wasm),
+ * `Thread.spawn` fails and this runs `verify` inline instead.
+ * @param algorithm signature scheme to check against.
+ * @param key HMAC secret bytes, or a 32-byte Ed25519 public key.
+ * @param signature MAC or signature to check.
+ * @param data signed message bytes.
+ * @returns a promise for the check result.
+ * @example
+ * import { sign, verifyAsync, SignAlgorithm } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let key = ByteBuffer.fromString("key");
+ * let data = ByteBuffer.fromString("abc");
+ * let mac = sign(SignAlgorithm.HmacSha256, key, data);
+ * println!(verifyAsync(SignAlgorithm.HmacSha256, key, mac, data).wait().unwrap());
+ */
+export fn verifyAsync(algorithm: SignAlgorithm, key: ByteBuffer, signature: ByteBuffer, data: ByteBuffer): Promise<Bool> {
+    let wr = Promise.withResolvers<Bool>();
+    let algorithmInt = algorithm == SignAlgorithm.Ed25519? 1: 0;
+    let handle = Thread.spawn((): Int => {
+        wr.resolve(verify(algorithmInt == 1? SignAlgorithm.Ed25519: SignAlgorithm.HmacSha256, key, signature, data));
+        return 0;
+    });
+    if handle.id < 0 {
+        wr.resolve(verify(algorithm, key, signature, data));
+    }
+    return wr.promise;
+}
+
+private fn hkdfCore(algorithm: HashAlgorithm, ikm: ByteBuffer, salt: ByteBuffer?, info: ByteBuffer, length: Int): Result<ByteBuffer, String> {
     let hashLen = digestSizeOf(algorithm);
     if hashLen < 0 {
         return Result.Err<ByteBuffer, String>("crypto: unknown hash algorithm");
     }
     if length < 1 || length > 255 * hashLen {
-        return Result.Err<ByteBuffer, String>("crypto: hkdf length out of range");
+        return Result.Err<ByteBuffer, String>("crypto: deriveKey length out of range");
     }
     let effectiveSalt = salt;
     if effectiveSalt == null {
@@ -856,8 +1020,81 @@ export fn hkdf(algorithm: HashAlgorithm, ikm: ByteBuffer, salt: ByteBuffer?, inf
 }
 
 /**
+ * Derive key bytes from input keying material (RFC 5869).
+ *
+ * `DeriveAlgorithm.Hkdf` is HKDF with SHA-256 (RFC 5869). A `null`
+ * `salt` means a string of hash-length zeros, per the RFC.
+ * @param algorithm derivation to run; only `Hkdf` today.
+ * @param ikm input keying material.
+ * @param salt optional salt; `null` uses hash-length zeros.
+ * @param info context bytes mixed into every round.
+ * @param length output byte count, from 1 to 255 times the hash
+ * length.
+ * @returns `Ok` with `length` bytes, or `Err` when `length` is out of
+ * range or the algorithm is not a known value.
+ * @example
+ * import { deriveKey, DeriveAlgorithm } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let r = deriveKey(DeriveAlgorithm.Hkdf, ByteBuffer.fromString("ikm"), null, ByteBuffer.fromString("ctx"), 32);
+ * println!(r.unwrap().length());
+ */
+export fn deriveKey(algorithm: DeriveAlgorithm, ikm: ByteBuffer, salt: ByteBuffer?, info: ByteBuffer, length: Int): Result<ByteBuffer, String> {
+    if algorithm == DeriveAlgorithm.Hkdf {
+        return hkdfCore(HashAlgorithm.Sha256, ikm, salt, info, length);
+    }
+    return Result.Err<ByteBuffer, String>("crypto: unknown derive algorithm");
+}
+
+/**
+ * `deriveKey` on a pooled thread, settled as a promise.
+ *
+ * Runs `deriveKey` on a thread from `@std/sync` and fulfills with its
+ * `Result`, so an out-of-range length stays an `Err` inside the
+ * payload rather than a rejection. Where thread spawning is
+ * unavailable (freestanding, wasm), `Thread.spawn` fails and this
+ * runs `deriveKey` inline instead.
+ * @param algorithm derivation to run; only `Hkdf` today.
+ * @param ikm input keying material.
+ * @param salt optional salt; `null` uses hash-length zeros.
+ * @param info context bytes mixed into every round.
+ * @param length output byte count, from 1 to 255 times the hash
+ * length.
+ * @returns a promise for the deriveKey `Result`.
+ * @example
+ * import { deriveKeyAsync, DeriveAlgorithm } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let r: Result<Result<ByteBuffer, String>, String> = deriveKeyAsync(DeriveAlgorithm.Hkdf, ByteBuffer.fromString("ikm"), null, ByteBuffer.fromString("ctx"), 32).wait();
+ * println!(r.unwrap().unwrap().length());
+ */
+export fn deriveKeyAsync(algorithm: DeriveAlgorithm, ikm: ByteBuffer, salt: ByteBuffer?, info: ByteBuffer, length: Int): Promise<Result<ByteBuffer, String>> {
+    let wr = Promise.withResolvers<Result<ByteBuffer, String>>();
+    let algorithmInt = algorithm == DeriveAlgorithm.Hkdf? 0: 1;
+    let saltHandle = salt == null? 0: salt.handle;
+    let hasSalt = salt == null? 0: 1;
+    let handle = Thread.spawn((): Int => {
+        let saltArg: ByteBuffer? = hasSalt == 1? new ByteBuffer(saltHandle): null;
+        if algorithmInt == 0 {
+            wr.resolve(deriveKey(DeriveAlgorithm.Hkdf, ikm, saltArg, info, length));
+        } else {
+            wr.resolve(Result.Err<ByteBuffer, String>("crypto: unknown derive algorithm"));
+        }
+        return 0;
+    });
+    if handle.id < 0 {
+        wr.resolve(deriveKey(algorithm, ikm, salt, info, length));
+    }
+    return wr.promise;
+}
+
+/**
  * PBKDF2 key derivation (RFC 8018) over HMAC with hash `algorithm`.
  *
+ * PBKDF2 keeps its own name instead of folding into `deriveKey`: the
+ * iteration count is part of what callers pick, and HKDF has no
+ * counterpart for it. This is the PBKDF2 derive; `deriveKey` is the
+ * HKDF derive.
  * The caller picks `iterations`. Pick a current count (hundreds of
  * thousands for HMAC-SHA-256); low counts are brute-forceable and
  * this implementation is slow pure code, so expect seconds at high
@@ -918,6 +1155,41 @@ export fn pbkdf2(algorithm: HashAlgorithm, password: ByteBuffer, salt: ByteBuffe
         blockIndex = blockIndex + 1;
     }
     return Result.Ok<ByteBuffer, String>(out);
+}
+
+/**
+ * `pbkdf2` on a pooled thread, settled as a promise.
+ *
+ * Runs `pbkdf2` on a thread from `@std/sync` and fulfills with its
+ * `Result`, so bad parameters stay an `Err` inside the payload
+ * rather than a rejection or a synchronous throw. Where thread
+ * spawning is unavailable (freestanding, wasm), `Thread.spawn` fails
+ * and this runs `pbkdf2` inline instead.
+ * @param algorithm hash to use inside HMAC.
+ * @param password secret bytes fed as the HMAC key.
+ * @param salt salt bytes.
+ * @param iterations rounds per block, at least 1.
+ * @param length output byte count, at least 1.
+ * @returns a promise for the pbkdf2 `Result`.
+ * @example
+ * import { pbkdf2Async, HashAlgorithm } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let r: Result<Result<ByteBuffer, String>, String> = pbkdf2Async(HashAlgorithm.Sha256, ByteBuffer.fromString("password"), ByteBuffer.fromString("salt"), 1, 32).wait();
+ * println!(r.unwrap().unwrap().length());
+ */
+export fn pbkdf2Async(algorithm: HashAlgorithm, password: ByteBuffer, salt: ByteBuffer, iterations: Int, length: Int): Promise<Result<ByteBuffer, String>> {
+    let wr = Promise.withResolvers<Result<ByteBuffer, String>>();
+    let algorithmInt = algorithm == HashAlgorithm.Sha384? 1: algorithm == HashAlgorithm.Sha512? 2: 0;
+    let handle = Thread.spawn((): Int => {
+        let hashAlgorithm = algorithmInt == 1? HashAlgorithm.Sha384: algorithmInt == 2? HashAlgorithm.Sha512: HashAlgorithm.Sha256;
+        wr.resolve(pbkdf2(hashAlgorithm, password, salt, iterations, length));
+        return 0;
+    });
+    if handle.id < 0 {
+        wr.resolve(pbkdf2(algorithm, password, salt, iterations, length));
+    }
+    return wr.promise;
 }
 
 /**
@@ -984,10 +1256,40 @@ export fn fillRandomBytes(buffer: ByteBuffer): Void throws {
 }
 
 /**
- * Output of `aesGcmEncrypt`: ciphertext plus its authentication tag.
+ * A random RFC 4122 version 4 UUID as lowercase hex text.
+ *
+ * Sixteen bytes come from `fillRandomBytes`, so this throws exactly
+ * where `randomBytes` throws, including on a target with no entropy
+ * source. The version nibble is set to 4 and the variant bits to
+ * `10`, and the result is 36 characters with hyphens after the 8th,
+ * 12th, and 16th hex digits.
+ * @returns the UUID text, for example
+ * `123e4567-e89b-42d3-a456-426614174000` in shape.
+ * @throws any entropy failure from the operating system, and
+ * `crypto: no entropy source available on this target` when the
+ * target has no entropy source.
+ * @example
+ * import { randomUUID } from "@std/crypto";
+ *
+ * let id = randomUUID();
+ * println!(id.length());
+ * println!(id.charCodeAt(14) == 52);
+ */
+export fn randomUUID(): String throws {
+    let bytes = ByteBuffer.allocate(16);
+    fillRandomBytes(bytes);
+    bytes.writeUInt8(6, (bytes.readUInt8(6) & 15) | 64);
+    bytes.writeUInt8(8, (bytes.readUInt8(8) & 63) | 128);
+    let hex = toHex(bytes);
+    return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20, 32);
+}
+
+/**
+ * Output of `encrypt(CipherAlgorithm.AesGcm, ...)`: ciphertext plus
+ * its authentication tag.
  *
  * The two halves stay separate so neither can be mistaken for the
- * other; pass both back to `aesGcmDecrypt` unchanged.
+ * other; pass both back to `decrypt` unchanged.
  * @example
  * import { AesGcmCiphertext } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
@@ -1004,8 +1306,8 @@ export class AesGcmCiphertext {
     /**
      * Hold one encryption result.
      *
-     * @param ciphertext ciphertext bytes from `aesGcmEncrypt`.
-     * @param tag 16-byte tag from `aesGcmEncrypt`.
+     * @param ciphertext ciphertext bytes from `encrypt`.
+     * @param tag 16-byte tag from `encrypt`.
      * @example
      * import { AesGcmCiphertext } from "@std/crypto";
      * import { ByteBuffer } from "@std/bytes";
@@ -1037,29 +1339,35 @@ private fn aadHandle(aad: ByteBuffer?): Int {
 }
 
 /**
- * AES-GCM encryption (NIST SP 800-38D).
+ * Encrypt `plaintext` with `algorithm`.
  *
- * `key` must be 16 bytes (AES-128) or 32 bytes (AES-256). A 24-byte
- * AES-192 key is rejected: the `ring` backend offers only the 128-
- * and 256-bit variants. `nonce` must be exactly 12 bytes, and a nonce
- * must never be reused under the same key: reuse collapses GCM's
- * security for that key. Use `generateAesGcmNonce` for a fresh one
- * per message. `aad` is authenticated but not encrypted; pass `null`
- * when there is none.
+ * `CipherAlgorithm.AesGcm` is AES-GCM (NIST SP 800-38D). `key` must be
+ * 16 bytes (AES-128) or 32 bytes (AES-256). A 24-byte AES-192 key is
+ * rejected: the `ring` backend offers only the 128- and 256-bit
+ * variants. `nonce` must be exactly 12 bytes, and a nonce must never
+ * be reused under the same key: reuse collapses GCM's security for
+ * that key. Use `generateAesGcmNonce` for a fresh one per message.
+ * `aad` is authenticated but not encrypted; pass `null` when there is
+ * none.
+ * @param algorithm cipher to use; only `AesGcm` today.
  * @param key 16- or 32-byte secret key.
  * @param nonce 12-byte nonce, unique per key.
  * @param plaintext bytes to encrypt.
  * @param aad optional authenticated data, or `null`.
- * @returns `Ok` with the ciphertext and tag, or `Err` on a bad key
- * or nonce length, or when the target has no AES-GCM backend.
+ * @returns `Ok` with the ciphertext and tag, or `Err` on an unknown
+ * algorithm, a bad key or nonce length, or when the target has no
+ * AES-GCM backend.
  * @example
- * import { aesGcmEncrypt, fromHex, toHex } from "@std/crypto";
+ * import { encrypt, CipherAlgorithm, fromHex, toHex } from "@std/crypto";
  *
- * let out = aesGcmEncrypt(fromHex("00000000000000000000000000000000").unwrap(), fromHex("000000000000000000000000").unwrap(), fromHex("00000000000000000000000000000000").unwrap(), null).unwrap();
+ * let out = encrypt(CipherAlgorithm.AesGcm, fromHex("00000000000000000000000000000000").unwrap(), fromHex("000000000000000000000000").unwrap(), fromHex("00000000000000000000000000000000").unwrap(), null).unwrap();
  * println!(toHex(out.ciphertext));
  * println!(toHex(out.tag));
  */
-export fn aesGcmEncrypt(key: ByteBuffer, nonce: ByteBuffer, plaintext: ByteBuffer, aad: ByteBuffer?): Result<AesGcmCiphertext, String> {
+export fn encrypt(algorithm: CipherAlgorithm, key: ByteBuffer, nonce: ByteBuffer, plaintext: ByteBuffer, aad: ByteBuffer?): Result<AesGcmCiphertext, String> {
+    if algorithm != CipherAlgorithm.AesGcm {
+        return Result.Err<AesGcmCiphertext, String>("crypto: unknown cipher algorithm");
+    }
     let keyError = aesKeyError(key);
     if keyError != "" {
         return Result.Err<AesGcmCiphertext, String>(keyError);
@@ -1081,27 +1389,77 @@ export fn aesGcmEncrypt(key: ByteBuffer, nonce: ByteBuffer, plaintext: ByteBuffe
 }
 
 /**
- * AES-GCM decryption (NIST SP 800-38D).
+ * `encrypt` on a pooled thread, settled as a promise.
  *
+ * Runs `encrypt` on a thread from `@std/sync` and fulfills with its
+ * `Result`, so a bad key or an authentication setup failure stays an
+ * `Err` inside the payload rather than a rejection. Where thread
+ * spawning is unavailable (freestanding, wasm), `Thread.spawn` fails
+ * and this runs `encrypt` inline instead.
+ * @param algorithm cipher to use; only `AesGcm` today.
  * @param key 16- or 32-byte secret key.
- * @param nonce the 12-byte nonce used at encryption.
- * @param ciphertext bytes from `aesGcmEncrypt`.
- * @param tag the 16-byte tag from `aesGcmEncrypt`.
- * @param aad the same optional authenticated data used at encryption,
- * or `null`.
- * @returns `Ok` with the plaintext, or `Err` on a bad key, nonce, or
- * tag length, and on any authentication failure (wrong key, nonce,
- * AAD, ciphertext, or tag). No plaintext is released on failure.
+ * @param nonce 12-byte nonce, unique per key.
+ * @param plaintext bytes to encrypt.
+ * @param aad optional authenticated data, or `null`.
+ * @returns a promise for the encrypt `Result`.
  * @example
- * import { aesGcmEncrypt, aesGcmDecrypt, generateAesGcmKey, generateAesGcmNonce } from "@std/crypto";
+ * import { encryptAsync, CipherAlgorithm, KeyAlgorithm, AesGcmCiphertext, generateKey, generateAesGcmNonce } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
  *
- * let key = generateAesGcmKey();
- * let nonce = generateAesGcmNonce();
- * let out = aesGcmEncrypt(key, nonce, ByteBuffer.fromString("abc"), null).unwrap();
- * println!(aesGcmDecrypt(key, nonce, out.ciphertext, out.tag, null).unwrap().length());
+ * let key = generateKey(KeyAlgorithm.AesGcm256);
+ * let r: Result<Result<AesGcmCiphertext, String>, String> = encryptAsync(CipherAlgorithm.AesGcm, key, generateAesGcmNonce(), ByteBuffer.fromString("abc"), null).wait();
+ * println!(r.unwrap().unwrap().ciphertext.length());
  */
-export fn aesGcmDecrypt(key: ByteBuffer, nonce: ByteBuffer, ciphertext: ByteBuffer, tag: ByteBuffer, aad: ByteBuffer?): Result<ByteBuffer, String> {
+export fn encryptAsync(algorithm: CipherAlgorithm, key: ByteBuffer, nonce: ByteBuffer, plaintext: ByteBuffer, aad: ByteBuffer?): Promise<Result<AesGcmCiphertext, String>> {
+    let wr = Promise.withResolvers<Result<AesGcmCiphertext, String>>();
+    let algorithmInt = algorithm == CipherAlgorithm.AesGcm? 0: 1;
+    let aadHandleValue = aad == null? 0: aad.handle;
+    let hasAad = aad == null? 0: 1;
+    let handle = Thread.spawn((): Int => {
+        let aadArg: ByteBuffer? = hasAad == 1? new ByteBuffer(aadHandleValue): null;
+        if algorithmInt == 0 {
+            wr.resolve(encrypt(CipherAlgorithm.AesGcm, key, nonce, plaintext, aadArg));
+        } else {
+            wr.resolve(Result.Err<AesGcmCiphertext, String>("crypto: unknown cipher algorithm"));
+        }
+        return 0;
+    });
+    if handle.id < 0 {
+        wr.resolve(encrypt(algorithm, key, nonce, plaintext, aad));
+    }
+    return wr.promise;
+}
+
+/**
+ * Decrypt with `algorithm`.
+ *
+ * `CipherAlgorithm.AesGcm` is AES-GCM decryption (NIST SP 800-38D):
+ * `ciphertext` and `tag` are the two halves an `encrypt` result
+ * returned. The tag is checked before any plaintext is released.
+ * @param algorithm cipher to use; only `AesGcm` today.
+ * @param key 16- or 32-byte secret key.
+ * @param nonce the 12-byte nonce used at encryption.
+ * @param ciphertext bytes from `encrypt`.
+ * @param tag the 16-byte tag from `encrypt`.
+ * @param aad the same optional authenticated data used at encryption,
+ * or `null`.
+ * @returns `Ok` with the plaintext, or `Err` on an unknown algorithm,
+ * a bad key, nonce, or tag length, and on any authentication failure
+ * (wrong key, nonce, AAD, ciphertext, or tag). No plaintext is
+ * released on failure.
+ * @example
+ * import { encrypt, decrypt, CipherAlgorithm, generateKey, KeyAlgorithm, generateAesGcmNonce } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let key = generateKey(KeyAlgorithm.AesGcm256);
+ * let nonce = generateAesGcmNonce();
+ * let out = encrypt(CipherAlgorithm.AesGcm, key, nonce, ByteBuffer.fromString("abc"), null).unwrap();
+ * println!(decrypt(CipherAlgorithm.AesGcm, key, nonce, out.ciphertext, out.tag, null).unwrap().length());
+ */
+export fn decrypt(algorithm: CipherAlgorithm, key: ByteBuffer, nonce: ByteBuffer, ciphertext: ByteBuffer, tag: ByteBuffer, aad: ByteBuffer?): Result<ByteBuffer, String> {
+    if algorithm != CipherAlgorithm.AesGcm {
+        return Result.Err<ByteBuffer, String>("crypto: unknown cipher algorithm");
+    }
     let keyError = aesKeyError(key);
     if keyError != "" {
         return Result.Err<ByteBuffer, String>(keyError);
@@ -1124,17 +1482,72 @@ export fn aesGcmDecrypt(key: ByteBuffer, nonce: ByteBuffer, ciphertext: ByteBuff
 }
 
 /**
- * A fresh AES-256 key from OS entropy: `randomBytes(32)`.
+ * `decrypt` on a pooled thread, settled as a promise.
  *
- * @returns 32 secret bytes.
- * @throws any entropy failure from the operating system.
+ * Runs `decrypt` on a thread from `@std/sync` and fulfills with its
+ * `Result`, so an authentication failure stays an `Err` inside the
+ * payload rather than a rejection, and no plaintext is released on
+ * failure. Where thread spawning is unavailable (freestanding,
+ * wasm), `Thread.spawn` fails and this runs `decrypt` inline instead.
+ * @param algorithm cipher to use; only `AesGcm` today.
+ * @param key 16- or 32-byte secret key.
+ * @param nonce the 12-byte nonce used at encryption.
+ * @param ciphertext bytes from `encrypt`.
+ * @param tag the 16-byte tag from `encrypt`.
+ * @param aad the same optional authenticated data used at encryption,
+ * or `null`.
+ * @returns a promise for the decrypt `Result`.
  * @example
- * import { generateAesGcmKey } from "@std/crypto";
+ * import { encrypt, decryptAsync, CipherAlgorithm, generateKey, KeyAlgorithm, generateAesGcmNonce } from "@std/crypto";
+ * import { ByteBuffer } from "@std/bytes";
  *
- * println!(generateAesGcmKey().length());
+ * let key = generateKey(KeyAlgorithm.AesGcm256);
+ * let nonce = generateAesGcmNonce();
+ * let out = encrypt(CipherAlgorithm.AesGcm, key, nonce, ByteBuffer.fromString("abc"), null).unwrap();
+ * let r: Result<Result<ByteBuffer, String>, String> = decryptAsync(CipherAlgorithm.AesGcm, key, nonce, out.ciphertext, out.tag, null).wait();
+ * println!(r.unwrap().unwrap().length());
  */
-export fn generateAesGcmKey(): ByteBuffer throws {
-    return randomBytes(32);
+export fn decryptAsync(algorithm: CipherAlgorithm, key: ByteBuffer, nonce: ByteBuffer, ciphertext: ByteBuffer, tag: ByteBuffer, aad: ByteBuffer?): Promise<Result<ByteBuffer, String>> {
+    let wr = Promise.withResolvers<Result<ByteBuffer, String>>();
+    let algorithmInt = algorithm == CipherAlgorithm.AesGcm? 0: 1;
+    let aadHandleValue = aad == null? 0: aad.handle;
+    let hasAad = aad == null? 0: 1;
+    let handle = Thread.spawn((): Int => {
+        let aadArg: ByteBuffer? = hasAad == 1? new ByteBuffer(aadHandleValue): null;
+        if algorithmInt == 0 {
+            wr.resolve(decrypt(CipherAlgorithm.AesGcm, key, nonce, ciphertext, tag, aadArg));
+        } else {
+            wr.resolve(Result.Err<ByteBuffer, String>("crypto: unknown cipher algorithm"));
+        }
+        return 0;
+    });
+    if handle.id < 0 {
+        wr.resolve(decrypt(algorithm, key, nonce, ciphertext, tag, aad));
+    }
+    return wr.promise;
+}
+
+/**
+ * Generate a fresh raw key from OS entropy.
+ *
+ * `KeyAlgorithm.AesGcm256` draws 32 bytes, the same bytes
+ * `randomBytes(32)` draws. Ed25519 pairs are not generated here:
+ * `generateEd25519KeyPair` returns a seed and its public key together,
+ * which a single raw key cannot represent.
+ * @param algorithm key to generate; only `AesGcm256` today.
+ * @returns 32 secret bytes for `AesGcm256`.
+ * @throws any entropy failure from the operating system, and
+ * `crypto: unknown key algorithm` for an unknown value.
+ * @example
+ * import { generateKey, KeyAlgorithm } from "@std/crypto";
+ *
+ * println!(generateKey(KeyAlgorithm.AesGcm256).length());
+ */
+export fn generateKey(algorithm: KeyAlgorithm): ByteBuffer throws {
+    if algorithm == KeyAlgorithm.AesGcm256 {
+        return randomBytes(32);
+    }
+    throw "crypto: unknown key algorithm";
 }
 
 /**
@@ -1156,135 +1569,42 @@ export fn generateAesGcmNonce(): ByteBuffer throws {
 /**
  * An Ed25519 key pair as raw bytes.
  *
- * `secretKey` is the 32-byte seed; keep it secret and store it apart
+ * `secret` is the 32-byte seed; keep it secret and store it apart
  * from anything signed with it. `publicKey` is the 32-byte public key
- * and is safe to publish.
+ * and is safe to publish. Build one with `generateEd25519KeyPair`, or
+ * positionally with `Ed25519KeyPair(secret, publicKey)` when importing
+ * a pair from storage.
  * @example
  * import { Ed25519KeyPair } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
  *
- * let pair = new Ed25519KeyPair(ByteBuffer.allocate(32), ByteBuffer.allocate(32));
- * println!(pair.secretKey.length(), pair.publicKey.length());
+ * let pair = Ed25519KeyPair(ByteBuffer.allocate(32), ByteBuffer.allocate(32));
+ * println!(pair.secret.length(), pair.publicKey.length());
  */
-export class Ed25519KeyPair {
-    /** 32-byte secret key seed. */
-    let secretKey: ByteBuffer;
-    /** 32-byte public key. */
-    let publicKey: ByteBuffer;
-
-    /**
-     * Hold one generated or imported pair.
-     *
-     * @param secretKey 32-byte seed secret key.
-     * @param publicKey 32-byte public key.
-     * @example
-     * import { Ed25519KeyPair } from "@std/crypto";
-     * import { ByteBuffer } from "@std/bytes";
-     *
-     * let pair = new Ed25519KeyPair(ByteBuffer.allocate(32), ByteBuffer.allocate(32));
-     * println!(pair.publicKey.length());
-     */
-    init(secretKey: ByteBuffer, publicKey: ByteBuffer) {
-        this.secretKey = secretKey;
-        this.publicKey = publicKey;
-    }
-}
+export record Ed25519KeyPair(secret: ByteBuffer, publicKey: ByteBuffer)
 
 /**
  * Generate an Ed25519 key pair from OS entropy (RFC 8032).
  *
+ * This keeps its own name rather than folding into `generateKey`:
+ * `generateKey` returns one raw key, and a pair is a seed plus its
+ * public key in one `Result`, which that shape cannot represent.
  * @returns `Ok` with the pair, or `Err` when the target has no
  * Ed25519 backend or no entropy source.
  * @example
- * import { ed25519GenerateKey, ed25519Sign, ed25519Verify } from "@std/crypto";
+ * import { generateEd25519KeyPair, sign, verify, SignAlgorithm } from "@std/crypto";
  * import { ByteBuffer } from "@std/bytes";
  *
- * let pair = ed25519GenerateKey().unwrap();
+ * let pair = generateEd25519KeyPair().unwrap();
  * let msg = ByteBuffer.fromString("abc");
- * let sig = ed25519Sign(pair.secretKey, msg).unwrap();
- * println!(ed25519Verify(pair.publicKey, msg, sig));
+ * let sig = sign(SignAlgorithm.Ed25519, pair.secret, msg);
+ * println!(verify(SignAlgorithm.Ed25519, pair.publicKey, sig, msg));
  */
-export fn ed25519GenerateKey(): Result<Ed25519KeyPair, String> {
+export fn generateEd25519KeyPair(): Result<Ed25519KeyPair, String> {
     let handle = __rnx_crypto_ed25519_generate();
     if handle == 0 {
         return Result.Err<Ed25519KeyPair, String>("crypto: Ed25519 key generation failed");
     }
     let combined = new ByteBuffer(handle);
-    return Result.Ok<Ed25519KeyPair, String>(new Ed25519KeyPair(combined.slice(0, 32), combined.slice(32, combined.length())));
-}
-
-/**
- * Derive the Ed25519 public key for a 32-byte secret key seed.
- *
- * @param secretKey 32-byte seed.
- * @returns `Ok` with the 32-byte public key, or `Err` on any other
- * secret-key length, or when the target has no Ed25519 backend.
- * @example
- * import { ed25519PublicKey, fromHex, toHex } from "@std/crypto";
- *
- * let pubKey = ed25519PublicKey(fromHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap()).unwrap();
- * println!(toHex(pubKey));
- */
-export fn ed25519PublicKey(secretKey: ByteBuffer): Result<ByteBuffer, String> {
-    if secretKey.length() != 32 {
-        return Result.Err<ByteBuffer, String>("crypto: Ed25519 secret key must be 32 bytes");
-    }
-    let handle = __rnx_crypto_ed25519_public(secretKey.handle);
-    if handle == 0 {
-        return Result.Err<ByteBuffer, String>("crypto: Ed25519 public key derivation failed");
-    }
-    return Result.Ok<ByteBuffer, String>(new ByteBuffer(handle));
-}
-
-/**
- * Sign `message` with a 32-byte Ed25519 secret key seed (RFC 8032).
- *
- * Signing is deterministic: the same key and message always give the
- * same 64-byte signature.
- * @param secretKey 32-byte seed secret key.
- * @param message bytes to sign.
- * @returns `Ok` with the 64-byte signature, or `Err` on a bad
- * secret-key length, or when the target has no Ed25519 backend.
- * @example
- * import { ed25519Sign, fromHex, toHex } from "@std/crypto";
- * import { ByteBuffer } from "@std/bytes";
- *
- * let sig = ed25519Sign(fromHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap(), ByteBuffer.allocate(0)).unwrap();
- * println!(toHex(sig));
- */
-export fn ed25519Sign(secretKey: ByteBuffer, message: ByteBuffer): Result<ByteBuffer, String> {
-    if secretKey.length() != 32 {
-        return Result.Err<ByteBuffer, String>("crypto: Ed25519 secret key must be 32 bytes");
-    }
-    let handle = __rnx_crypto_ed25519_sign(secretKey.handle, message.handle);
-    if handle == 0 {
-        return Result.Err<ByteBuffer, String>("crypto: Ed25519 signing failed");
-    }
-    return Result.Ok<ByteBuffer, String>(new ByteBuffer(handle));
-}
-
-/**
- * True when `signature` is a valid Ed25519 signature of `message`.
- *
- * Never throws: a bad key or signature length, or a bad signature,
- * is a failed check, not an error.
- * @param publicKey 32-byte public key.
- * @param message signed bytes.
- * @param signature 64-byte signature from `ed25519Sign`.
- * @returns true when the signature verifies under the public key.
- * @example
- * import { ed25519Sign, ed25519Verify, fromHex } from "@std/crypto";
- * import { ByteBuffer } from "@std/bytes";
- *
- * let secret = fromHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
- * let msg = ByteBuffer.fromString("abc");
- * let sig = ed25519Sign(secret, msg).unwrap();
- * let pubKey = fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap();
- * println!(ed25519Verify(pubKey, msg, sig));
- */
-export fn ed25519Verify(publicKey: ByteBuffer, message: ByteBuffer, signature: ByteBuffer): Bool {
-    if publicKey.length() != 32 || signature.length() != 64 {
-        return false;
-    }
-    return __rnx_crypto_ed25519_verify(publicKey.handle, message.handle, signature.handle) == 1;
+    return Result.Ok<Ed25519KeyPair, String>(Ed25519KeyPair(combined.slice(0, 32), combined.slice(32, combined.length())));
 }

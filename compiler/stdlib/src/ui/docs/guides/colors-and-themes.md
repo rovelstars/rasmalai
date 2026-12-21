@@ -16,16 +16,16 @@ import { Card, ElevationToken, Page, Text, Theme, View, rgba } from "@std/ui"
 
 fn Branded(): View {
     let theme = Theme.dark()
-    let card = Card(title: "Brand", elevation: ElevationToken.level2)
+    let card = <Card title="Brand" elevation={ElevationToken.level2} />
     card.shadowColor = rgba(0, 0, 0, 170)
     card.shadowDx = 0.0
     card.shadowDy = 10.0
     card.shadowBlur = 12.0
     card.shadowRadius = 12.0
-    return Page(padding: 20, gap: 12) {
-        Text("Accent " + theme.accent.toString())
-        card
-    }
+    return <Page padding={20} gap={12}>
+        <Text text={"Accent " + theme.accent.toString()} />
+        {card}
+    </Page>
 }
 ```
 
@@ -71,21 +71,21 @@ adopting a token does not move a screen.
 ## Tones and elevation
 
 Controls read the theme through their role rather than through a hardcoded
-color. `Button(tone:)` selects neutral, accent, danger, or ghost.
-`Card(elevation:)` selects one of six shadow steps, from flat to level 5.
-`Button(size:)` resolves padding and height through the space scale:
+color. The `tone` attribute on `Button` selects neutral, accent, danger, or ghost.
+The `elevation` attribute on `Card` selects one of six shadow steps, from flat to level 5.
+The `size` attribute on `Button` resolves padding and height through the space scale:
 
 ```rnx
 import { Button, ButtonSize, ButtonTone, Card, ElevationToken, Stack, View } from "@std/ui"
 
 fn Actions(): View {
-    return Stack(horizontal: true, gap: 8) {
-        Button("Save", () => {}, tone: ButtonTone.accent, size: ButtonSize.lg)
-        Button("Delete", () => {}, tone: ButtonTone.danger)
-        Card(title: "Raised", elevation: ElevationToken.level3) {
-            Button("Open", () => {}, tone: ButtonTone.ghost)
-        }
-    }
+    return <Stack horizontal gap={8}>
+        <Button onTap={() => {}} tone={ButtonTone.accent} size={ButtonSize.lg}>Save</Button>
+        <Button onTap={() => {}} tone={ButtonTone.danger}>Delete</Button>
+        <Card title="Raised" elevation={ElevationToken.level3}>
+            <Button onTap={() => {}} tone={ButtonTone.ghost}>Open</Button>
+        </Card>
+    </Stack>
 }
 ```
 
@@ -98,7 +98,7 @@ backdrop. Both are `View` attributes:
 ```rnx
 import { BlendMode, Card } from "@std/ui"
 
-let panel = Card(title: "Floating")
+let panel = <Card title="Floating" />
 panel.opacity = 0.92
 panel.blend = BlendMode.screen
 ```
@@ -110,9 +110,9 @@ Gaussian blur to the whole subtree:
 ```rnx
 import { Canvas, Card, Scene } from "@std/ui"
 
-let cut = Card(padding: 0) {
-    Scene("art", 360, 160, (c: Canvas) => { c.fill(0) })
-}
+let cut = <Card padding={0}>
+    <Scene name="art" width={360} height={160} paint={(c: Canvas) => { c.fill(0) }} />
+</Card>
 cut.maskRadius = 24.0
 cut.blurSigma = 6.0
 ```

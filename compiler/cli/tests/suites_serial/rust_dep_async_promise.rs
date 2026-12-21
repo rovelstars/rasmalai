@@ -58,19 +58,19 @@ let divided = divide(10, 2)\n    \
 let dividedValue = await divided\n    \
 if dividedValue != 5 { return 3 }\n\n    \
 let failed = divide(1, 0)\n    \
-let reason: String = await failed.catchReject<String>((e: String): String => e)\n    \
+let reason: String = await failed.catch<String>((e: String): String => e)\n    \
 if reason != \"division by zero\" { return 4 }\n\n    \
 let panicked = boom()\n    \
-let panicReason: String = await panicked.catchReject<String>((e: String): String => e)\n    \
+let panicReason: String = await panicked.catch<String>((e: String): String => e)\n    \
 if !panicReason.contains(\"async boom\") { return 5 }\n\n    \
 let pending = neverReady()\n    \
 pending.cancel(\"cancelled by main\")\n    \
-let cancelReason: String = await pending.catchReject<String>((e: String): String => e)\n    \
+let cancelReason: String = await pending.catch<String>((e: String): String => e)\n    \
 if cancelReason != \"cancelled by main\" { return 6 }\n\n    \
 let woken = wokenOnce()\n    \
 let deadline = Promise.timeout<Int>(2000)\n    \
 let racers: Array<Promise<Int>> = [woken, deadline]\n    \
-let woke: Int = await Promise.race<Int>(racers).catchReject<Int>((e: String): Int => -1)\n    \
+let woke: Int = await Promise.race<Int>(racers).catch<Int>((e: String): Int => -1)\n    \
 if woke != 42 { return 7 }\n\n    \
 println!(\"promise bridge ok\")\n    \
 return 0\n}\n";
@@ -90,7 +90,7 @@ if echoed != \"\\\"hi\\\"\" { return 1 }\n    \
 let checked: String = await checkedEcho(\"ok\")\n    \
 if checked != \"\\\"ok\\\"\" { return 2 }\n    \
 let rejected = checkedEcho(\"\")\n    \
-let reason: String = await rejected.catchReject<String>((e: String): String => e)\n    \
+let reason: String = await rejected.catch<String>((e: String): String => e)\n    \
 if reason != \"empty text\" { return 3 }\n    \
 println!(\"echo bridge ok\")\n    \
 return 0\n}\n";

@@ -20,9 +20,9 @@ text engine, lay it out, and assert on `snapshot()`:
 import { Page, Text, TextEngine, Tree, View } from "@std/ui"
 
 fn screen(): View {
-    return Page(title: "Today") {
-        Text("3 open")
-    }
+    return <Page title="Today">
+        <Text>3 open</Text>
+    </Page>
 }
 
 test fn pageSnapshotHasTitleAndRows() {
@@ -65,10 +65,10 @@ class Tasks {
 }
 
 fn Screen(state: Tasks): View {
-    return Page(title: "Tasks") {
-        Text(state.count.toString() + " open")
-        Button("Add", () => state.add())
-    }
+    return <Page title="Tasks">
+        <Text text={state.count.toString() + " open"} />
+        <Button onTap={() => state.add()}>Add</Button>
+    </Page>
 }
 
 test fn addIncrementsTheCount() {
@@ -101,9 +101,7 @@ window, so they do not run headless:
 import { App } from "@std/app"
 import { Page, Text, View } from "@std/ui"
 
-let app = App.launchView("Motion", 320, 200, () => Page {
-    Text("frame")
-})
+let app = App.launchView("Motion", 320, 200, () => <Page><Text>frame</Text></Page>)
 app.setFixedFrameNs(16000000)
 app.frame()
 app.frame()
@@ -121,12 +119,12 @@ import { App } from "@std/app"
 import { Page, Reactive, Signal, Text, View } from "@std/ui"
 
 fn Counter(rx: Reactive, count: Signal<Int>): View {
-    return Page(title: "Counter") {
-        rx.component("label", () => {
+    return <Page title="Counter">
+        {rx.component("label", () => {
             let n = count.get() as Int
-            return Text(n.toString())
-        })
-    }
+            return <Text text={n.toString()} />
+        })}
+    </Page>
 }
 
 test fn counterRebuildsOnce() {

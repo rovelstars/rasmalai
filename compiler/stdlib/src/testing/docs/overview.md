@@ -31,6 +31,18 @@ test file can carry `#[BeforeAll]`, `#[BeforeEach]`, `#[AfterEach]`, or
 `tests/setup.rnx` file with a `setup()` function runs once per test file
 before its hooks. `rnx test --bench` smoke-runs bench blocks after the tests.
 
+Tests run in parallel by default, each in its own worker process.
+`#[Concurrent]` is accepted and redundant. A run of consecutive
+`#[Serial]` tests in a file instead forms one group: the group runs
+sequentially in a single worker and shares state across its tests, for
+a create, update, delete sequence on the same folder, while still
+running concurrently with the other tests in the file. Give parallel
+tests their own scratch directories with `tempDir()` from
+`@std/testing/snapshot`, which returns a fresh, uniquely named
+directory on every call. `#[BeforeEach]` and `#[AfterEach]` wrap every
+test in its worker, `#[BeforeAll]` and `#[AfterAll]` run once per
+worker process, and `setup()` runs once per file.
+
 This module's helpers for tests: `expectEq(actual, expected, label)` with a
 line diff, `expectThrow(body, needle, label)`, and the closure `Spy`.
 `tempDir()` and the snapshot asserts live in the `@std/testing/snapshot`
@@ -47,7 +59,7 @@ compares against a string literal the runner rewrites in place under `-u`.
 
 - A positional substring filters by test name; `--exact` matches the full qualified name.
 - `--skip <pattern>` excludes tests whose qualified name contains the pattern. Repeatable.
-- `--list` prints the selected tests as `file > name` lines without running them. `--list --json` prints schema 1 JSON: an array of `{package, file, name, ignored, serial}` objects.
+- `--list` prints the selected tests as `file > name` lines without running them. `--list --json` prints schema 1 JSON: an array of `{package, file, name, ignored, serial, concurrent}` objects.
 - From a workspace root, name projects positionally (`rnx test @std/fs`), with `-p`/`--package`, or with the repeatable `--project`, which accepts `*` wildcards and `!` negation.
 
 A filter or `--skip` set that matches nothing exits 1; `--list` in the same situation prints an empty list and exits 0.

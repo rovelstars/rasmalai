@@ -23,6 +23,10 @@ println!(fs.stat(path).unwrap().size);
 
 Most names are synchronous and blocking on the calling thread. The async twins (`readTextAsync`, `writeTextAsync`, `readBytesAsync`, `writeBytesAsync`, `statAsync`, `readDirAsync`, `globAsync`, `copyAsync`, `moveAsync`, `renameAsync`) return a `Promise` and run on a process-wide worker pool. See [One-shot reads and writes](guides/reading-and-writing) for both forms.
 
+## Test sandbox
+
+When `RNX_TEST_SANDBOX` names a directory, relative paths in this module resolve under it instead of the working directory. `.` and `..` segments normalize lexically, and `..` clamps at the sandbox root, so a relative path never escapes. Absolute paths pass through untouched, `File.open` and `File.create` resolve at open time, and the target stored by `symlink` stays verbatim (only the link path resolves). The `rnx test` runner sets the variable per worker unit and deletes the directory when the unit finishes: parallel tests get isolated scratch space, and a `#[Serial]` group shares one sandbox. Unset the variable and every path behaves as it always has. Code that must share files across test workers, or that a harness reads back from the package tree, should use absolute paths, which the sandbox never redirects.
+
 ## Errors
 
 Fallible operations return `Result<T, String>`; a missing file is an `Err` with the OS message, not a trap. The exception is `File.open` and `File.create`: a refused open returns a handle whose `isOpen` is `false`, so check that field before reading or writing.

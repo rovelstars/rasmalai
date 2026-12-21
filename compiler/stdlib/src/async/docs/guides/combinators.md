@@ -58,7 +58,7 @@ This prints `0`, rejected with `Promise timed out after 50ms`.
 
 ## `Promise.any`
 
-Fulfills with the first payload to arrive. It rejects only once every input has rejected, with `"AggregateError: all promises rejected"`; an empty array rejects at once with `"AggregateError: no promises"`:
+Fulfills with the first payload to arrive. It rejects only once every input has rejected, with one aggregate message holding every reason in input order (`"AggregateError: 2 errors: a | b"` for reasons `a` and `b`); an empty array rejects at once with `"AggregateError: no promises"`. Rejection reasons are strings across this package, so the MDN `AggregateError` travels as that message rather than as an error object:
 
 ```rnx
 let mixed: Array<Promise<Int>> = [Promise.reject<Int>("no"), Promise.resolve(5)];
@@ -66,3 +66,16 @@ println!(Promise.any<Int>(mixed).wait().unwrap());
 ```
 
 This prints `5`, because one rejection does not stop a later fulfillment from winning.
+
+When every input rejects, the reasons ride along in input order:
+
+```rnx
+let doomed: Array<Promise<Int>> = [Promise.reject<Int>("a"), Promise.reject<Int>("b")];
+let last: Result<Int, String> = Promise.any<Int>(doomed).wait();
+switch last {
+case .Ok(v): println!(v); pass;
+case .Err(e): println!(e); pass;
+}
+```
+
+This prints `AggregateError: 2 errors: a | b`.

@@ -1,0 +1,146 @@
+import { Promise } from "../lib";
+
+test fn tryResolvesWithCallbackResult() {
+    let r: Result<Int, String> = Promise.try<Int>((): Int => 41).wait();
+    assert(r.isOk(), "try fulfills on a normal return");
+    assert(r.unwrapOr(0) == 41, "try carries the callback result");
+}
+
+test fn tryRejectsWithThrownMessage() {
+    let r: Result<Int, String> = Promise.try<Int>((): Int throws => {
+        throw "boom";
+    }).wait();
+    assert(r.isErr(), "try rejects when the callback throws");
+    switch r {
+        case.Ok(v): assert(false, "try throw path must not fulfill");
+        pass;
+        case.Err(e): assert(e == "boom", "try rejection is the thrown message");
+        pass;
+    }
+}
+
+test fn thenOneArgPassesRejectionThrough() {
+    let ok: Result<Int, String> = Promise.resolve(20).then<Int>((v: Int): Int => v + 1).wait();
+    assert(ok.unwrapOr(0) == 21, "then transforms a fulfillment");
+    let bad: Result<Int, String> = Promise.reject<Int>("bad").then<Int>((v: Int): Int => v + 1).wait();
+    assert(bad.isErr(), "one-argument then keeps the rejection");
+}
+
+test fn thenCatchHandlesFulfilledPathOnly() {
+    let seen: Array<String> = [];
+    let r: Result<Int, String> = Promise.resolve(5).thenCatch<Int>((v: Int): Int => v + 1, (e: String): Int => {
+        seen.push(e);
+        return 99;
+    }).wait();
+    assert(r.unwrapOr(0) == 6, "thenCatch fulfills through onFulfilled");
+    assert(seen.length() == 0, "thenCatch does not run onRejected on fulfillment");
+}
+
+test fn thenCatchRecoversRejectedPath() {
+    let seen: Array<Int> = [];
+    let r: Result<Int, String> = Promise.reject<Int>("bad").thenCatch<Int>((v: Int): Int => {
+        seen.push(v);
+        return v + 1;
+    }, (e: String): Int => 99).wait();
+    assert(r.unwrapOr(0) == 99, "thenCatch fulfills through onRejected");
+    assert(seen.length() == 0, "thenCatch does not run onFulfilled on rejection");
+}
+
+test fn thenCatchPendingSettlesBothWays() {
+    let wr = Promise.withResolvers<Int>();
+    let child: Promise<Int> = wr.promise.thenCatch<Int>((v: Int): Int => v + 1, (e: String): Int => 99);
+    wr.resolve(10);
+    assert(child.wait().unwrapOr(0) == 11, "pending thenCatch fulfills through onFulfilled");
+    let wr2 = Promise.withResolvers<Int>();
+    let child2: Promise<Int> = wr2.promise.thenCatch<Int>((v: Int): Int => v + 1, (e: String): Int => 99);
+    wr2.reject("nope");
+    assert(child2.wait().unwrapOr(0) == 99, "pending thenCatch recovers through onRejected");
+}
+
+test fn handlerThrowRejectsChild() {
+    let r: Result<Int, String> = Promise.resolve(1).then<Int>((v: Int): Int throws => {
+        throw "handler boom";
+    }).wait();
+    switch r {
+        case.Ok(v): assert(false, "throwing handler must not fulfill");
+        pass;
+        case.Err(e): assert(e == "handler boom", "then child rejects with the handler throw");
+        pass;
+    }
+    let c: Result<Int, String> = Promise.reject<Int>("x").catch<Int>((e: String): Int throws => {
+        throw "recover boom";
+    }).wait();
+    switch c {
+        case.Ok(v): assert(false, "throwing recovery handler must not fulfill");
+        pass;
+        case.Err(e): assert(e == "recover boom", "catch child rejects with the handler throw");
+        pass;
+    }
+}
+
+test fn catchTurnsRejectionIntoFulfillment() {
+    let r: Result<Int, String> = Promise.reject<Int>("x").catch<Int>((e: String): Int => 99).wait();
+    assert(r.unwrapOr(0) == 99, "catch recovers with the closure result");
+    let through: Result<Int, String> = Promise.resolve(3).catch<Int>((e: String): Int => 99).wait();
+    assert(through.unwrapOr(0) == 3, "catch leaves a fulfillment untouched");
+}
+
+test fn finallyRunsOnBothPathsAndPreservesSettlement() {
+    let seen: Array<String> = [];
+    let ok: Result<Int, String> = Promise.resolve(7).finally(() => {
+        seen.push("ok");
+    }).wait();
+    assert(ok.unwrapOr(0) == 7, "finally keeps the fulfillment payload");
+    let bad: Result<Int, String> = Promise.reject<Int>("bad").finally(() => {
+        seen.push("err");
+    }).wait();
+    switch bad {
+        case.Ok(v): assert(false, "finally must keep the rejection");
+        pass;
+        case.Err(e): assert(e == "bad", "finally keeps the rejection reason");
+        pass;
+    }
+    assert(seen.length() == 2, "finally ran on both settlement paths");
+    assert(seen[0] == "ok" && seen[1] == "err", "finally ran once per path in order");
+}
+
+test fn finallyThrowSupersedesSettlement() {
+    let ok: Result<Int, String> = Promise.resolve(7).finally((): Void throws => {
+        throw "fin boom";
+    }).wait();
+    switch ok {
+        case.Ok(v): assert(false, "throwing finally handler must not fulfill");
+        pass;
+        case.Err(e): assert(e == "fin boom", "finally rejection is the thrown message");
+        pass;
+    }
+}
+
+test fn anyAggregatesEveryReasonInInputOrder() {
+    let doomed: Array<Promise<Int>> = [Promise.reject<Int>("a"), Promise.reject<Int>("b"), Promise.reject<Int>("c")];
+    let r: Result<Int, String> = Promise.any<Int>(doomed).wait();
+    switch r {
+        case.Ok(v): assert(false, "any with no fulfillment must reject");
+        pass;
+        case.Err(e): assert(e == "AggregateError: 3 errors: a | b | c", "any rejection lists every reason in input order");
+        pass;
+    }
+}
+
+test fn anyEmptyRejectsAtOnce() {
+    let none: Array<Promise<Int>> = [];
+    let r: Result<Int, String> = Promise.any<Int>(none).wait();
+    assert(r.isErr(), "any of no promises rejects");
+    switch r {
+        case.Ok(v): assert(false, "any empty must not fulfill");
+        pass;
+        case.Err(e): assert(e == "AggregateError: no promises", "any empty keeps the no-promises message");
+        pass;
+    }
+}
+
+test fn anyFulfillsWithFirstArrival() {
+    let mixed: Array<Promise<Int>> = [Promise.reject<Int>("no"), Promise.resolve(5)];
+    let r: Result<Int, String> = Promise.any<Int>(mixed).wait();
+    assert(r.unwrapOr(0) == 5, "any fulfills with the first payload to arrive");
+}

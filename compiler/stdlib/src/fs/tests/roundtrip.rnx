@@ -1,4 +1,5 @@
 import fs from "@std/fs";
+import { Env } from "@std/env";
 
 fn scratchBase(): String {
     return ".rnx-test-fs";
@@ -64,6 +65,68 @@ test fn copyModesAndRenameTruncate() {
     assert(!fs.exists(dst), "rename removes the old path");
     assert(fs.truncate(base + "/moved.txt", 4).isOk(), "truncate");
     assert(fs.readText(base + "/moved.txt").unwrap() == "chan", "truncated content");
+    assert(fs.removeAll(base).isOk(), "cleanup");
+}
+
+fn sandboxBase(): String {
+    let base = Env.get("TMPDIR");
+    if base == "" {
+        base = "/tmp";
+    }
+    return base + "/rnx-fs-sandbox-test";
+}
+
+fn freshSandbox(): String {
+    let root = sandboxBase();
+    fs.removeAll(root);
+    assert(fs.mkdirAll(root).isOk(), "mkdirAll sandbox root");
+    Env.set("RNX_TEST_SANDBOX", root);
+    return root;
+}
+
+test fn sandboxRedirectsRelativePaths() {
+    let root = freshSandbox();
+    assert(fs.writeText("hello.txt", "hello", .Overwrite).isOk(), "relative write under sandbox");
+    assert(fs.readText("hello.txt").unwrap() == "hello", "relative read back under sandbox");
+    assert(fs.readText(root + "/hello.txt").unwrap() == "hello", "file landed under sandbox root");
+    assert(fs.exists("hello.txt"), "relative exists under sandbox");
+    assert(fs.isFile("./hello.txt"), "dot segment resolves under sandbox");
+    let f = fs.readText(root + "/hello.txt").unwrap();
+    assert(f == "hello", "absolute read of sandbox file");
+    Env.set("RNX_TEST_SANDBOX", "");
+    fs.removeAll(root);
+}
+
+test fn sandboxClampsParentSegments() {
+    let root = freshSandbox();
+    assert(fs.writeText("../escape-block.txt", "x", .Overwrite).isOk(), "clamped write succeeds");
+    assert(fs.exists(root + "/escape-block.txt"), "parent segment clamped inside sandbox");
+    assert(fs.writeText("a/../../escape-block.txt", "y", .Overwrite).isOk(), "interior parents clamped");
+    assert(fs.readText(root + "/escape-block.txt").unwrap() == "y", "interior parents normalize");
+    Env.set("RNX_TEST_SANDBOX", "");
+    fs.removeAll(root);
+}
+
+test fn sandboxLeavesAbsolutePathsUntouched() {
+    let root = freshSandbox();
+    let outside = sandboxBase() + "-outside.txt";
+    fs.remove(outside);
+    assert(fs.writeText(outside, "abs", .Overwrite).isOk(), "absolute write outside sandbox");
+    assert(fs.readText(outside).unwrap() == "abs", "absolute read outside sandbox");
+    assert(!fs.exists(root + "/rnx-fs-sandbox-test-outside.txt"), "absolute path not redirected");
+    Env.set("RNX_TEST_SANDBOX", "");
+    fs.remove(outside);
+    fs.removeAll(root);
+}
+
+test fn sandboxUnsetUsesWorkingDirectory() {
+    Env.set("RNX_TEST_SANDBOX", "");
+    let base = scratchBase();
+    fs.removeAll(base);
+    assert(fs.mkdirAll(base).isOk(), "mkdirAll scratch");
+    let path = base + "/legacy.txt";
+    assert(fs.writeText(path, "legacy", .Overwrite).isOk(), "relative write with env unset");
+    assert(fs.readText(path).unwrap() == "legacy", "relative read with env unset");
     assert(fs.removeAll(base).isOk(), "cleanup");
 }
 

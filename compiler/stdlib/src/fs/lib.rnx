@@ -14,6 +14,21 @@
 //! that field before reading or writing, and `close()` what you open.
 //! `Path` holds the pure string helpers plus the read-only disk checks.
 //!
+//! When the environment variable `RNX_TEST_SANDBOX` names a directory,
+//! every relative path passed to a filesystem entry point in this module
+//! is resolved under that directory instead of the process working
+//! directory. `.` and `..` segments are normalized lexically, and `..`
+//! segments clamp at the sandbox root, so a relative path can never
+//! escape it. Absolute paths pass through untouched, and a path already
+//! under the sandbox root is returned unchanged. `File.open` and
+//! `File.create` resolve once, at open time. The symlink target stored
+//! by `symlink` is data, not a path this module opens, so it is stored
+//! verbatim; only the link path is resolved. The test runner sets
+//! `RNX_TEST_SANDBOX` per worker unit and removes the directory when
+//! the unit finishes, so parallel tests get isolated scratch space and
+//! a `#[Serial]` group shares one sandbox across its tests. With the
+//! variable unset or empty, paths behave exactly as they always have.
+//!
 //! ```rnx
 //! import fs, { File, Path } from "@std/fs";
 //! ```
@@ -80,6 +95,66 @@ import {
 import {
     fn __rnx_os_cpu_count(): Int,
 } from runtime "os";
+import {
+    fn __rnx_env_get(key: String): String,
+} from runtime "env";
+
+private fn sandboxRoot(): String {
+    let root = __rnx_env_get("RNX_TEST_SANDBOX");
+    while root.length() > 1 && root.charCodeAt(root.length() - 1) == 47 {
+        root = root.slice(0, root.length() - 1);
+    }
+    return root;
+}
+
+private fn resolveSandboxPath(path: String): String {
+    let root = sandboxRoot();
+    if root == "" {
+        return path;
+    }
+    if path.length() > 0 && path.charCodeAt(0) == 47 {
+        return path;
+    }
+    if path.length() > 1 && path.charCodeAt(1) == 58 {
+        return path;
+    }
+    if path.length() > 0 && path.charCodeAt(0) == 92 {
+        return path;
+    }
+    if path == root {
+        return path;
+    }
+    if path.length() > root.length() && path.slice(0, root.length()) == root && path.charCodeAt(root.length()) == 47 {
+        return path;
+    }
+    let parts: Array<String> = [];
+    let segs = path.split("/");
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if seg == ".." {
+            if parts.length() > 0 {
+                parts.pop();
+            }
+        } else if seg != "" && seg != "." {
+            parts.push(seg);
+        }
+        i = i + 1;
+    }
+    if parts.length() == 0 {
+        return root;
+    }
+    let out = root;
+    if root == "/" {
+        out = "";
+    }
+    let j = 0;
+    while j < parts.length() {
+        out = out + "/" + parts[j];
+        j = j + 1;
+    }
+    return out;
+}
 
 /**
 * Open modes for `File.open`.
@@ -148,7 +223,7 @@ enum CopyMode {
 * println!(fs.remove("doc-demo-one").unwrapOr(false));
 */
 fn mkdir(path: String): Result<Bool, String> {
-    let e = __rnx_fs_mkdir_err(path, 0);
+    let e = __rnx_fs_mkdir_err(resolveSandboxPath(path), 0);
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -166,7 +241,7 @@ fn mkdir(path: String): Result<Bool, String> {
 * println!(fs.removeAll("doc-demo").unwrapOr(false));
 */
 fn mkdirAll(path: String): Result<Bool, String> {
-    let e = __rnx_fs_mkdir_err(path, 1);
+    let e = __rnx_fs_mkdir_err(resolveSandboxPath(path), 1);
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -186,9 +261,10 @@ fn mkdirAll(path: String): Result<Bool, String> {
 * println!(fs.remove("doc-demo-gone.txt").unwrapOr(false));
 */
 fn remove(path: String): Result<Bool, String> {
-    let ok = __rnx_fs_remove(path);
+    let p = resolveSandboxPath(path);
+    let ok = __rnx_fs_remove(p);
     if !ok {
-        let e = __rnx_fs_remove_err(path);
+        let e = __rnx_fs_remove_err(p);
         if e.len() != 0 {
             return Result.Err<Bool, String>(e);
         }
@@ -209,9 +285,10 @@ fn remove(path: String): Result<Bool, String> {
 * println!(fs.exists("doc-demo-tree"));
 */
 fn removeAll(path: String): Result<Bool, String> {
-    let ok = __rnx_fs_remove_all(path);
+    let p = resolveSandboxPath(path);
+    let ok = __rnx_fs_remove_all(p);
     if !ok {
-        let e = __rnx_fs_remove_all_err(path);
+        let e = __rnx_fs_remove_all_err(p);
         if e.len() != 0 {
             return Result.Err<Bool, String>(e);
         }
@@ -238,7 +315,7 @@ fn copy(src: String, dst: String, mode: CopyMode): Result<Bool, String> {
     if mode == CopyMode.SkipExisting {
         m = 1;
     }
-    let e = __rnx_fs_copy_err(src, dst, m);
+    let e = __rnx_fs_copy_err(resolveSandboxPath(src), resolveSandboxPath(dst), m);
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -258,7 +335,7 @@ fn copy(src: String, dst: String, mode: CopyMode): Result<Bool, String> {
 * println!(fs.exists("doc-demo-mv-src.txt"));
 */
 fn move(src: String, dst: String): Result<Bool, String> {
-    let e = __rnx_fs_move_err(src, dst);
+    let e = __rnx_fs_move_err(resolveSandboxPath(src), resolveSandboxPath(dst));
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -278,7 +355,7 @@ fn move(src: String, dst: String): Result<Bool, String> {
 * println!(fs.exists("doc-demo-rn-dst.txt"));
 */
 fn rename(src: String, dst: String): Result<Bool, String> {
-    let e = __rnx_fs_rename_err(src, dst);
+    let e = __rnx_fs_rename_err(resolveSandboxPath(src), resolveSandboxPath(dst));
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -298,7 +375,7 @@ fn rename(src: String, dst: String): Result<Bool, String> {
 * println!(fs.readText("doc-demo-trunc.txt").unwrapOr(""));
 */
 fn truncate(path: String, len: Int): Result<Bool, String> {
-    let e = __rnx_fs_truncate_err(path, len);
+    let e = __rnx_fs_truncate_err(resolveSandboxPath(path), len);
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -317,7 +394,7 @@ fn truncate(path: String, len: Int): Result<Bool, String> {
 * println!(fs.chmod("doc-demo-mode.txt", 420).isOk());
 */
 fn chmod(path: String, mode: Int): Result<Bool, String> {
-    let e = __rnx_fs_chmod_err(path, mode);
+    let e = __rnx_fs_chmod_err(resolveSandboxPath(path), mode);
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -337,7 +414,7 @@ fn chmod(path: String, mode: Int): Result<Bool, String> {
 * println!(fs.readLink("doc-demo-link.txt").unwrapOr(""));
 */
 fn symlink(target: String, link: String): Result<Bool, String> {
-    let e = __rnx_fs_symlink_err(target, link);
+    let e = __rnx_fs_symlink_err(target, resolveSandboxPath(link));
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -355,7 +432,7 @@ fn symlink(target: String, link: String): Result<Bool, String> {
 * println!(fs.fsync("doc-demo-sync.txt").isOk());
 */
 fn fsync(path: String): Result<Bool, String> {
-    let e = __rnx_fs_fsync_err(path);
+    let e = __rnx_fs_fsync_err(resolveSandboxPath(path));
     if e.len() != 0 {
         return Result.Err<Bool, String>(e);
     }
@@ -373,11 +450,12 @@ fn fsync(path: String): Result<Bool, String> {
 * println!(fs.readText("doc-demo-read.txt").unwrapOr(""));
 */
 fn readText(path: String): Result<String, String> {
-    let e = __rnx_fs_read_text_err(path);
+    let p = resolveSandboxPath(path);
+    let e = __rnx_fs_read_text_err(p);
     if e.len() != 0 {
         return Result.Err<String, String>(e);
     }
-    return Result.Ok<String, String>(__rnx_fs_read_text(path));
+    return Result.Ok<String, String>(__rnx_fs_read_text(p));
 }
 
 /**
@@ -405,9 +483,10 @@ fn writeText(path: String, text: String, mode: WriteMode): Result<Int, String> {
     if mode == WriteMode.Append {
         m = 3;
     }
-    let n = __rnx_fs_write_text(path, text, m);
+    let p = resolveSandboxPath(path);
+    let n = __rnx_fs_write_text(p, text, m);
     if n == -1 {
-        let e = __rnx_fs_write_text_err(path, text, m);
+        let e = __rnx_fs_write_text_err(p, text, m);
         if e.len() != 0 {
             return Result.Err<Int, String>(e);
         }
@@ -427,11 +506,12 @@ fn writeText(path: String, text: String, mode: WriteMode): Result<Int, String> {
 * println!(fs.readBytes("doc-demo-bytes.bin").unwrap().length());
 */
 fn readBytes(path: String): Result<ByteBuffer, String> {
-    let e = __rnx_fs_read_bytes_err(path);
+    let p = resolveSandboxPath(path);
+    let e = __rnx_fs_read_bytes_err(p);
     if e.len() != 0 {
         return Result.Err<ByteBuffer, String>(e);
     }
-    return Result.Ok<ByteBuffer, String>(new ByteBuffer(__rnx_fs_read_bytes(path)));
+    return Result.Ok<ByteBuffer, String>(new ByteBuffer(__rnx_fs_read_bytes(p)));
 }
 
 /**
@@ -460,9 +540,10 @@ fn writeBytes(path: String, buf: ByteBuffer, mode: WriteMode): Result<Int, Strin
     if mode == WriteMode.Append {
         m = 3;
     }
-    let n = __rnx_fs_write_bytes(path, buf.handle, m);
+    let p = resolveSandboxPath(path);
+    let n = __rnx_fs_write_bytes(p, buf.handle, m);
     if n == -1 {
-        let e = __rnx_fs_write_bytes_err(path, buf.handle, m);
+        let e = __rnx_fs_write_bytes_err(p, buf.handle, m);
         if e.len() != 0 {
             return Result.Err<Int, String>(e);
         }
@@ -614,9 +695,10 @@ unsafe fn mmap(path: String, mode: OpenMode): Result<Mmap, String> {
     if mode == OpenMode.Read {
         m = 0;
     }
-    let h = __rnx_fs_mmap(path, m);
+    let p = resolveSandboxPath(path);
+    let h = __rnx_fs_mmap(p, m);
     if h == 0 {
-        let e = __rnx_fs_mmap_err(path, m);
+        let e = __rnx_fs_mmap_err(p, m);
         if e.len() != 0 {
             return Result.Err<Mmap, String>(e);
         }
@@ -697,11 +779,12 @@ class FileStat {
 * println!(st.size);
 */
 fn stat(path: String): Result<FileStat, String> {
-    let e = __rnx_fs_stat_err(path);
+    let p = resolveSandboxPath(path);
+    let e = __rnx_fs_stat_err(p);
     if e.len() != 0 {
         return Result.Err<FileStat, String>(e);
     }
-    let f = __rnx_fs_stat(path);
+    let f = __rnx_fs_stat(p);
     return Result.Ok<FileStat, String>(new FileStat(f[0], f[1] == 1, f[2] == 1, f[3] == 1, f[4], f[5]));
 }
 
@@ -717,7 +800,7 @@ fn stat(path: String): Result<FileStat, String> {
 * println!(fs.exists("doc-demo-missing.txt"));
 */
 fn exists(path: String): Bool {
-    return __rnx_fs_exists(path);
+    return __rnx_fs_exists(resolveSandboxPath(path));
 }
 
 /**
@@ -732,7 +815,7 @@ fn exists(path: String): Bool {
 * println!(fs.isFile("doc-demo-missing.txt"));
 */
 fn isFile(path: String): Bool {
-    return __rnx_fs_is_file(path);
+    return __rnx_fs_is_file(resolveSandboxPath(path));
 }
 
 /**
@@ -747,7 +830,7 @@ fn isFile(path: String): Bool {
 * println!(fs.isDir("doc-demo-missing"));
 */
 fn isDir(path: String): Bool {
-    return __rnx_fs_is_dir(path);
+    return __rnx_fs_is_dir(resolveSandboxPath(path));
 }
 
 /**
@@ -763,11 +846,12 @@ fn isDir(path: String): Bool {
 * println!(names.join(","));
 */
 fn readDir(path: String): Result<Array<String>, String> {
-    let e = __rnx_fs_read_dir_err(path);
+    let p = resolveSandboxPath(path);
+    let e = __rnx_fs_read_dir_err(p);
     if e.len() != 0 {
         return Result.Err<Array<String>, String>(e);
     }
-    return Result.Ok<Array<String>, String>(__rnx_fs_read_dir(path));
+    return Result.Ok<Array<String>, String>(__rnx_fs_read_dir(p));
 }
 
 /**
@@ -785,11 +869,12 @@ fn readDir(path: String): Result<Array<String>, String> {
 * println!(hits.length() > 0);
 */
 fn glob(pattern: String): Result<Array<String>, String> {
-    let e = __rnx_fs_glob_err(pattern);
+    let p = resolveSandboxPath(pattern);
+    let e = __rnx_fs_glob_err(p);
     if e.len() != 0 {
         return Result.Err<Array<String>, String>(e);
     }
-    return Result.Ok<Array<String>, String>(__rnx_fs_glob(pattern));
+    return Result.Ok<Array<String>, String>(__rnx_fs_glob(p));
 }
 
 /**
@@ -804,11 +889,12 @@ fn glob(pattern: String): Result<Array<String>, String> {
 * println!(fs.readLink("doc-demo-rl-link.txt").unwrapOr(""));
 */
 fn readLink(path: String): Result<String, String> {
-    let e = __rnx_fs_read_link_err(path);
+    let p = resolveSandboxPath(path);
+    let e = __rnx_fs_read_link_err(p);
     if e.len() != 0 {
         return Result.Err<String, String>(e);
     }
-    return Result.Ok<String, String>(__rnx_fs_read_link(path));
+    return Result.Ok<String, String>(__rnx_fs_read_link(p));
 }
 
 /**
@@ -848,7 +934,7 @@ class File {
     valid; any other value fails safe (unknown handles close as a no-op and
     read/write answer errors instead of touching memory). */
     let handle: Int;
-    /** Path passed to open() or create(). */
+    /** Resolved path passed to open() or create(), after any test-sandbox redirection. */
     let path: String;
     /** False when the OS refused the open, or after close(). */
     let isOpen: Bool;
@@ -882,8 +968,9 @@ class File {
         if mode == OpenMode.ReadWrite {
             modeInt = 3;
         }
-        let h = __rnx_file_open(path, modeInt);
-        let f = new File(h, path);
+        let p = resolveSandboxPath(path);
+        let h = __rnx_file_open(p, modeInt);
+        let f = new File(h, p);
         if h == 0 {
             f.isOpen = false;
         }
@@ -914,8 +1001,9 @@ class File {
         if mode == WriteMode.Append {
             modeInt = 2;
         }
-        let h = __rnx_file_open(path, modeInt);
-        let f = new File(h, path);
+        let p = resolveSandboxPath(path);
+        let h = __rnx_file_open(p, modeInt);
+        let f = new File(h, p);
         if h == 0 {
             f.isOpen = false;
         }
@@ -1121,11 +1209,12 @@ class File {
             return Result.Err<Int, String>("len failed for `" + this.path + "`: closed handle");
         }
         __rnx_file_flush(this.handle);
-        let e = __rnx_fs_stat_err(this.path);
+        let p = resolveSandboxPath(this.path);
+        let e = __rnx_fs_stat_err(p);
         if e.len() != 0 {
             return Result.Err<Int, String>(e);
         }
-        let f = __rnx_fs_stat(this.path);
+        let f = __rnx_fs_stat(p);
         return Result.Ok<Int, String>(f[0]);
     }
 
@@ -1163,7 +1252,7 @@ class File {
             return Result.Err<Bool, String>("sync failed for `" + this.path + "`: closed handle");
         }
         __rnx_file_flush(this.handle);
-        let e = __rnx_fs_fsync_err(this.path);
+        let e = __rnx_fs_fsync_err(resolveSandboxPath(this.path));
         if e.len() != 0 {
             return Result.Err<Bool, String>(e);
         }
@@ -1187,7 +1276,7 @@ class File {
             return Result.Err<Bool, String>("truncate failed for `" + this.path + "`: closed handle");
         }
         __rnx_file_flush(this.handle);
-        let e = __rnx_fs_truncate_err(this.path, n);
+        let e = __rnx_fs_truncate_err(resolveSandboxPath(this.path), n);
         if e.len() != 0 {
             return Result.Err<Bool, String>(e);
         }
@@ -1426,7 +1515,7 @@ class Path {
     * println!(Path.exists("doc-demo-missing.txt"));
     */
     static exists(p: String): Bool {
-        return __rnx_fs_exists(p);
+        return __rnx_fs_exists(resolveSandboxPath(p));
     }
 
     /**
@@ -1439,7 +1528,7 @@ class Path {
     * println!(Path.isFile("doc-demo-missing.txt"));
     */
     static isFile(p: String): Bool {
-        return __rnx_fs_is_file(p);
+        return __rnx_fs_is_file(resolveSandboxPath(p));
     }
 
     /**
@@ -1453,7 +1542,7 @@ class Path {
     * println!(Path.isDir("doc-demo-missing.txt"));
     */
     static isDir(p: String): Bool {
-        return __rnx_fs_is_dir(p);
+        return __rnx_fs_is_dir(resolveSandboxPath(p));
     }
 }
 

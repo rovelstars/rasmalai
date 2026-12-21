@@ -18,9 +18,11 @@ A view is rebuilt from current state on every frame. The retained tree matches
 the new view against the old nodes by position and by key, so a keyed row
 keeps focus, scroll, and hover when the list reorders instead of leaving them
 on the slot it moved out of. `Page` is a column with a heading, `Header` is a
-row, and `Text`, `Checkbox`, and `Button` are leaves. A trailing block fills
-the `children` parameter, so the nesting in the source matches the nesting on
-screen.
+row, and `Text`, `Checkbox`, and `Button` are leaves. Write them as markup
+elements: attributes fill the named parameters, literal text fills `text`,
+and element children fill `children`, so the nesting in the source matches
+the nesting on screen. See the Markup section of the language manual for
+the syntax.
 
 ## Mounting and frames
 
@@ -73,15 +75,15 @@ class Tasks {
 }
 
 fn TaskScreen(state: Tasks): View {
-    return Page(title: "Today", padding: 20, gap: 12) {
-        Header {
-            Text("1 open")
-            Spacer()
-            Button("Clear", () => state.clear())
-        }
-        Checkbox("Write the docs", state.done, () => { state.done = true })
-        Button("Add", () => state.add())
-    }
+    return <Page title="Today" padding={20} gap={12}>
+        <Header>
+            <Text>1 open</Text>
+            <Spacer />
+            <Button onTap={() => state.clear()}>Clear</Button>
+        </Header>
+        <Checkbox on={state.done} onToggle={() => { state.done = true }}>Write the docs</Checkbox>
+        <Button onTap={() => state.add()}>Add</Button>
+    </Page>
 }
 
 fn Main(): Int {

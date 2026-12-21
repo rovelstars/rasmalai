@@ -19,21 +19,21 @@ Vertical containers are `Page`, `Section`, `Card`, `List`, `Panel`, and
 import { Button, ButtonTone, Card, Header, Page, Spacer, Stack, Text, View } from "@std/ui"
 
 fn Settings(): View {
-    return Page(title: "Settings", padding: 24, gap: 16) {
-        Header {
-            Text("Rasmalai")
-            Spacer()
-            Button("Done", () => {})
-        }
-        Card(title: "Profile") {
-            Text("Ada Lovelace")
-            Text("ada@example.test")
-        }
-        Stack(horizontal: true, gap: 12) {
-            Button("Cancel", () => {})
-            Button("Save", () => {}, tone: ButtonTone.accent)
-        }
-    }
+    return <Page title="Settings" padding={24} gap={16}>
+        <Header>
+            <Text>Rasmalai</Text>
+            <Spacer />
+            <Button onTap={() => {}}>Done</Button>
+        </Header>
+        <Card title="Profile">
+            <Text>Ada Lovelace</Text>
+            <Text>ada@example.test</Text>
+        </Card>
+        <Stack horizontal gap={12}>
+            <Button onTap={() => {}}>Cancel</Button>
+            <Button onTap={() => {}} tone={ButtonTone.accent}>Save</Button>
+        </Stack>
+    </Page>
 }
 ```
 
@@ -51,27 +51,27 @@ actual content:
 import { Button, Card, Grid, Page, Scroll, Text, View } from "@std/ui"
 
 fn Workspace(keys: Array<String>, press: fn(String): Void): View {
-    let body = Scroll(gap: 12, padding: 16) {
-        Grid(columns: 2, gap: 12) {
-            Card(title: "Left") { Text("A") }
-            Card(title: "Right") { Text("B") }
-        }
-    }
+    let body = <Scroll gap={12} padding={16}>
+        <Grid columns={2} gap={12}>
+            <Card title="Left"><Text>A</Text></Card>
+            <Card title="Right"><Text>B</Text></Card>
+        </Grid>
+    </Scroll>
     body.height = 320
     body.grow = 1.0
 
-    let keypad = Grid(columns: 4, gap: 8) {
-        for label in keys {
-            Button(label, () => press(label))
-        }
+    let keyChildren: Array<View> = []
+    for label in keys {
+        keyChildren.push(<Button text={label} onTap={() => press(label)} />)
     }
+    let keypad = <Grid columns={4} gap={8}>{keyChildren}</Grid>
     keypad.maxWidth = 320
     keypad.center = true
 
-    return Page(padding: 16, gap: 12) {
-        body
-        keypad
-    }
+    return <Page padding={16} gap={12}>
+        {body}
+        {keypad}
+    </Page>
 }
 ```
 
@@ -87,27 +87,27 @@ node, so a rebuild does not jump the content back to the top.
 
 ## Grids and panels
 
-`Grid(columns: 2)` gives each column an equal share after the gaps, and each row
+`<Grid columns={2}>` gives each column an equal share after the gaps, and each row
 is as tall as its tallest cell. `Panel` is a padded surface with a name and no
-heading. `Section(title:)` and `Card(title:)` add a heading, and `Card` also
+heading. `Section` and `Card` take a `title` attribute for the heading, and `Card` also
 takes an elevation token.
 
 ```rnx
 import { List, ListRow, Page, Panel, Section, Text, View } from "@std/ui"
 
 fn Dashboard(): View {
-    return Page(title: "Dashboard", padding: 20) {
-        Panel(name: "summary", padding: 12) {
-            Text("12 tasks")
-            Text("4 due today")
-        }
-        Section(title: "Recent") {
-            List {
-                ListRow { Text("Design review") }
-                ListRow { Text("Release notes") }
-            }
-        }
-    }
+    return <Page title="Dashboard" padding={20}>
+        <Panel name="summary" padding={12}>
+            <Text>12 tasks</Text>
+            <Text>4 due today</Text>
+        </Panel>
+        <Section title="Recent">
+            <List>
+                <ListRow><Text>Design review</Text></ListRow>
+                <ListRow><Text>Release notes</Text></ListRow>
+            </List>
+        </Section>
+    </Page>
 }
 ```
 
@@ -120,13 +120,11 @@ fn Dashboard(): View {
 import { Inset, Overlay, Page, View } from "@std/ui"
 
 fn Stage(content: View, hud: View): View {
-    let overlay = Overlay {
-        hud
-    }
-    return Page(padding: 0, gap: 0) {
-        content
-        Inset(overlay, 0, 0, 0, 0)
-    }
+    let overlay = <Overlay>{hud}</Overlay>
+    return <Page padding={0} gap={0}>
+        {content}
+        {Inset(overlay, 0, 0, 0, 0)}
+    </Page>
 }
 ```
 
@@ -150,13 +148,13 @@ the block axis. Set either from `View.onMount` on the subtree root:
 import { Header, Node, Page, Spacer, Text, Tree, View } from "@std/ui"
 
 fn Localized(): View {
-    let page = Page(title: "Home") {
-        Header {
-            Text("Title")
-            Spacer()
-        }
-        Text("Body")
-    }
+    let page = <Page title="Home">
+        <Header>
+            <Text>Title</Text>
+            <Spacer />
+        </Header>
+        <Text>Body</Text>
+    </Page>
     page.onMount((t: Tree, n: Node) => {
         n.rtl()
         t.setTextScale(1.2)

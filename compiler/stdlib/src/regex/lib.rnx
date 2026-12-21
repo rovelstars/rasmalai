@@ -1,5 +1,17 @@
 //! Regular expressions over the native linear-time engine.
 //!
+//! The engine is written in pure Rasmalai code in this module: a parser
+//! builds an AST, a compiler lowers it to a Thompson NFA program, and a
+//! PikeVM simulation runs that program with parallel threads. The setup is
+//! the RE2 and rust-regex shape (parse, compile, simulate), with the
+//! simulation phase in place of a DFA. Because the simulation never
+//! backtracks, search time is linear in the input length for a fixed
+//! pattern, worst case. A pattern such as `(a+)+$` against a long string
+//! of `a` characters ending in some other character finishes at once
+//! instead of hanging. The same engine runs on every target, hosted and
+//! freestanding alike, since it uses nothing beyond the language core and
+//! `@std/collections`.
+//!
 //! `Pattern.compile` builds a compiled pattern once; the same pattern can
 //! then be tested against many strings. A compiled pattern is immutable,
 //! so it can be shared freely and stored in a `static` for the life of
@@ -12,13 +24,21 @@
 //! `search`, and an optional capture group that did not take part in the
 //! match answers `null`, never the empty string.
 //!
-//! The engine guarantees worst-case linear search time. It does not
-//! support lookaround or backreferences. Patterns that need those are
-//! compile errors here, where PCRE, JavaScript, and Oniguruma habits
-//! would accept them. Freestanding targets have no pattern engine at
-//! all: every compile fails there, `tryCompile` answers `Err` with
-//! `pattern engine unavailable on this target`, and `compile` stops
-//! the program, rather than matching nothing silently.
+//! The syntax covers literals, `.`, character classes with ranges and
+//! negation, the escapes `\d \D \w \W \s \S \b \B` plus `\A` and `\z`,
+//! alternation, capturing and non-capturing groups, named groups
+//! `(?<name>...)` and `(?P<name>...)`, greedy and lazy quantifiers
+//! `*`, `+`, `?`, `{n}`, `{n,}`, and `{n,m}`, inline flags `i`, `m`, `s`,
+//! `x`, `u`, and `U`, POSIX classes such as `[[:alpha:]]`, unicode
+//! properties such as `\pL` and `\p{Greek}`, and class intersection with
+//! `&&`. Lookaround (lookahead and lookbehind) and backreferences are
+//! not supported: they cannot be expressed in a Thompson NFA, so a
+//! pattern using them is a compile error here, where PCRE, JavaScript,
+//! and Oniguruma habits would accept them. Atomic groups are likewise a
+//! compile error. The word-boundary forms `\b{start}`, `\b{end}`,
+//! `\b{start-half}`, and `\b{end-half}` are supported. Stacked
+//! quantifiers such as `a++` read as nested repetition, exactly as the
+//! previous hosted engine read them.
 //!
 //! Literal search (`contains`, `startsWith`, `indexOf`, plain `split`
 //! and `replace`) needs no pattern and stays faster without one. Reach
@@ -36,21 +56,719 @@ import {
     Map
 } from "@std/collections";
 
-import {
-    fn __rnx_regex_compile(source: String, flags: Int, sizeLimit: Int, dfaSizeLimit: Int, nestLimit: Int): Int,
-    fn __rnx_regex_error(): String,
-    fn __rnx_regex_free(handle: Int): Void,
-    fn __rnx_regex_escape(text: String): String,
-    fn __rnx_regex_fail(message: String): Void,
-    fn __rnx_regex_is_match(handle: Int, text: String): Bool,
-    fn __rnx_regex_capture_count(handle: Int): Int,
-    fn __rnx_regex_group_names(handle: Int): Array<String>,
-    fn __rnx_regex_group_index(handle: Int, name: String): Int,
-    fn __rnx_regex_captures_spans(handle: Int, text: String, fromIndex: Int): Array<Int>,
-    fn __rnx_regex_capture_texts(handle: Int, text: String, fromIndex: Int): Array<String>,
-    fn __rnx_regex_replace(handle: Int, text: String, replacement: String, limit: Int): String,
-    fn __rnx_regex_split(handle: Int, text: String, limit: Int): Array<String>,
-} from runtime "regex";
+const RX_NODE_EMPTY: Int = 0;
+const RX_NODE_CHAR: Int = 1;
+const RX_NODE_ANY: Int = 2;
+const RX_NODE_CLASS: Int = 3;
+const RX_NODE_CONCAT: Int = 4;
+const RX_NODE_ALT: Int = 5;
+const RX_NODE_REPEAT: Int = 6;
+const RX_NODE_GROUP: Int = 7;
+const RX_NODE_ASSERT: Int = 8;
+
+const RX_OP_CHAR: Int = 0;
+const RX_OP_CLASS: Int = 1;
+const RX_OP_ANY: Int = 2;
+const RX_OP_SPLIT: Int = 3;
+const RX_OP_JMP: Int = 4;
+const RX_OP_SAVE: Int = 5;
+const RX_OP_ASSERT: Int = 6;
+const RX_OP_MATCH: Int = 7;
+
+const RX_ASSERT_BOL: Int = 0;
+const RX_ASSERT_EOL: Int = 1;
+const RX_ASSERT_START: Int = 2;
+const RX_ASSERT_END: Int = 3;
+const RX_ASSERT_WB: Int = 4;
+const RX_ASSERT_NWB: Int = 5;
+const RX_ASSERT_WB_START: Int = 6;
+const RX_ASSERT_WB_END: Int = 7;
+const RX_ASSERT_WB_START_HALF: Int = 8;
+const RX_ASSERT_WB_END_HALF: Int = 9;
+
+const RX_MAX_CP: Int = 1114111;
+
+fn rxTextCps(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    if text.length() == 0 {
+        return out;
+    }
+    let parts = text.split("");
+    let i = 0;
+    while i < parts.length() {
+        out.push(parts[i].charCodeAt(0));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rxFoldLower(cp: Int): Int {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32;
+    }
+    if cp >= 192 && cp <= 214 {
+        return cp + 32;
+    }
+    if cp >= 216 && cp <= 222 {
+        return cp + 32;
+    }
+    if cp == 8490 {
+        return 107;
+    }
+    if cp == 8491 {
+        return 229;
+    }
+    if cp == 383 {
+        return 115;
+    }
+    if cp == 181 {
+        return 956;
+    }
+    if cp >= 913 && cp <= 929 {
+        return cp + 32;
+    }
+    if cp >= 931 && cp <= 939 {
+        return cp + 32;
+    }
+    if cp >= 1024 && cp <= 1039 {
+        return cp + 80;
+    }
+    if cp >= 1040 && cp <= 1103 {
+        return cp + 32;
+    }
+    if cp == 7838 {
+        return 223;
+    }
+    return cp;
+}
+
+fn rxFoldUpper(cp: Int): Int {
+    if cp >= 97 && cp <= 122 {
+        return cp - 32;
+    }
+    if cp >= 224 && cp <= 246 {
+        return cp - 32;
+    }
+    if cp >= 248 && cp <= 254 {
+        return cp - 32;
+    }
+    if cp == 383 {
+        return 83;
+    }
+    if cp == 8490 {
+        return 75;
+    }
+    if cp == 8491 {
+        return 197;
+    }
+    if cp == 181 {
+        return 924;
+    }
+    if cp == 223 {
+        return 7838;
+    }
+    if cp == 962 {
+        return 931;
+    }
+    if cp >= 945 && cp <= 961 {
+        return cp - 32;
+    }
+    if cp >= 963 && cp <= 971 {
+        return cp - 32;
+    }
+    if cp >= 1072 && cp <= 1103 {
+        return cp - 32;
+    }
+    if cp >= 1120 && cp <= 1151 {
+        return cp - 80;
+    }
+    return cp;
+}
+
+fn rxFoldEq(a: Int, b: Int): Bool {
+    if a == b {
+        return true;
+    }
+    if rxFoldLower(a) == rxFoldLower(b) {
+        return true;
+    }
+    return rxFoldUpper(a) == rxFoldUpper(b);
+}
+
+fn rxNormalizeRanges(input: Array<Int>): Array<Int> {
+    let pairs: Array<Array<Int>> = [];
+    let i = 0;
+    while i + 1 < input.length() {
+        if input[i] <= input[i + 1] {
+            pairs.push([input[i], input[i + 1]]);
+        }
+        i = i + 2;
+    }
+    let n = pairs.length();
+    let a = 0;
+    while a < n {
+        let b = a + 1;
+        while b < n {
+            if pairs[b][0] < pairs[a][0] {
+                let tmp = pairs[a];
+                pairs[a] = pairs[b];
+                pairs[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let out: Array<Int> = [];
+    let k = 0;
+    while k < pairs.length() {
+        let lo = pairs[k][0];
+        let hi = pairs[k][1];
+        if out.length() > 0 && lo <= out[out.length() - 1] + 1 {
+            if hi > out[out.length() - 1] {
+                out[out.length() - 1] = hi;
+            }
+        } else {
+            out.push(lo);
+            out.push(hi);
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn rxComplementRanges(input: Array<Int>): Array<Int> {
+    let norm = rxNormalizeRanges(input);
+    let out: Array<Int> = [];
+    let next = 0;
+    let i = 0;
+    while i < norm.length() {
+        if norm[i] > next {
+            out.push(next);
+            out.push(norm[i] - 1);
+        }
+        if norm[i + 1] + 1 > next {
+            next = norm[i + 1] + 1;
+        }
+        i = i + 2;
+    }
+    if next <= RX_MAX_CP {
+        out.push(next);
+        out.push(RX_MAX_CP);
+    }
+    return out;
+}
+
+fn rxIntersectRanges(aIn: Array<Int>, bIn: Array<Int>): Array<Int> {
+    let a = rxNormalizeRanges(aIn);
+    let b = rxNormalizeRanges(bIn);
+    let out: Array<Int> = [];
+    let i = 0;
+    let j = 0;
+    while i < a.length() && j < b.length() {
+        let lo = a[i];
+        if b[j] > lo {
+            lo = b[j];
+        }
+        let hi = a[i + 1];
+        if b[j + 1] < hi {
+            hi = b[j + 1];
+        }
+        if lo <= hi {
+            out.push(lo);
+            out.push(hi);
+        }
+        if a[i + 1] < b[j + 1] {
+            i = i + 2;
+        } else {
+            j = j + 2;
+        }
+    }
+    return out;
+}
+
+fn rxInRanges(ranges: Array<Int>, cp: Int): Bool {
+    let i = 0;
+    while i + 1 < ranges.length() {
+        if cp >= ranges[i] && cp <= ranges[i + 1] {
+            return true;
+        }
+        i = i + 2;
+    }
+    return false;
+}
+
+fn rxInRangesSorted(ranges: Array<Int>, cp: Int): Bool {
+    let lo = 0;
+    let hi = ranges.length() / 2 - 1;
+    let found = false;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if cp < ranges[mid * 2] {
+            hi = mid - 1;
+        } else if cp > ranges[mid * 2 + 1] {
+            lo = mid + 1;
+        } else {
+            found = true;
+            break;
+        }
+    }
+    return found;
+}
+
+fn rxCopyRanges(input: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < input.length() {
+        out.push(input[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rxNdRanges(): Array<Int> {
+    return[
+        48, 57, 1632, 1641, 1776, 1785, 1984, 1993, 2406, 2415, 2534, 2543,
+        2662, 2671, 2790, 2799, 2918, 2927, 3046, 3055, 3174, 3183, 3302, 3311,
+        3430, 3439, 3558, 3567, 3792, 3801, 4160, 4169, 4240, 4249, 6112, 6121,
+        6160, 6169, 6470, 6479, 6608, 6617, 6784, 6793, 6800, 6809, 6992, 7001,
+        7088, 7097, 7232, 7241, 7248, 7257, 42528, 42537, 43216, 43225, 43472,
+        43481, 43504, 43513, 43624, 43633, 43712, 43721, 44016, 44025, 65296, 65305];
+}
+
+fn rxLetterRanges(): Array<Int> {
+    return[
+        65, 90, 97, 122, 170, 170, 186, 186, 192, 214, 216, 246, 248, 502,
+        256, 767, 768, 879, 880, 1023, 1024, 1279, 1281, 1423, 1488, 1514,
+        1568, 1608, 1639, 1649, 1695, 1723, 1791, 1792, 1805, 1805, 2304, 2431,
+        6888, 7039, 7296, 7359, 7424, 7551, 7680, 7935, 7936, 8191, 11264,
+        11359, 11744, 12091, 12272, 12287, 12352, 12447, 12448, 12543, 13312,
+        19903, 19968, 26431, 44032, 55215, 64256, 64285, 65313, 65338, 65341, 65358];
+}
+
+fn rxUpperLetterRanges(): Array<Int> {
+    return[
+        65, 90, 192, 214, 216, 222, 913, 929, 931, 939, 1024, 1103,
+        256, 292, 384, 386, 388, 389, 390, 391, 392, 395, 393, 397,
+        11744, 12083];
+}
+
+fn rxLowerLetterRanges(): Array<Int> {
+    return[
+        97, 122, 223, 246, 248, 254, 945, 971, 1072, 1103,
+        297, 329, 385, 387, 398, 399, 400, 402, 394, 396,
+        12084, 12091];
+}
+
+fn rxMarkRanges(): Array<Int> {
+    return[
+        768, 879, 1155, 1158, 1425, 1469, 1473, 1476, 1479, 1480, 1510, 1519,
+        1524, 1525, 1541, 1552, 1564, 1649, 1769, 1772, 1773, 1773, 2304, 2431,
+        3664, 3665, 3764, 3768, 3769, 3770, 3856, 3863, 3882, 3893, 3953, 3968];
+}
+
+fn rxPunctRanges(): Array<Int> {
+    return[
+        33, 47, 58, 64, 91, 96, 123, 126, 161, 191, 215, 215, 247, 247,
+        8192, 8303, 12288, 12289, 12300, 12317, 12317, 12351, 12443, 12444,
+        65072, 65089, 65281, 65295, 65306, 65311, 65359, 65366, 65372, 65381,
+        65382, 65382];
+}
+
+fn rxSymbolRanges(): Array<Int> {
+    return[
+        36, 36, 43, 43, 60, 62, 94, 94, 96, 96, 124, 124, 126, 126,
+        163, 169, 174, 174, 176, 176, 8592, 9983, 9984, 10175, 10176, 11088, 11093, 11094];
+}
+
+fn rxSpaceRanges(): Array<Int> {
+    return[
+        9, 13, 32, 32, 133, 133, 160, 160, 5760, 5760, 8192, 8202,
+        8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288];
+}
+
+fn rxDigitRanges(unicode: Bool): Array<Int> {
+    if unicode {
+        return rxNdRanges();
+    }
+    return[48, 57];
+}
+
+fn rxWordRanges(unicode: Bool): Array<Int> {
+    if unicode == false {
+        return[48, 57, 65, 90, 95, 95, 97, 122];
+    }
+    let out: Array<Int> = [48, 57, 65, 90, 95, 95, 97, 122, 8204, 8205, 8255, 8256];
+    let letters = rxLetterRanges();
+    let i = 0;
+    while i < letters.length() {
+        out.push(letters[i]);
+        i = i + 1;
+    }
+    let nds = rxNdRanges();
+    i = 0;
+    while i < nds.length() {
+        out.push(nds[i]);
+        i = i + 1;
+    }
+    let marks = rxMarkRanges();
+    i = 0;
+    while i < marks.length() {
+        out.push(marks[i]);
+        i = i + 1;
+    }
+    return rxNormalizeRanges(out);
+}
+
+fn rxPredicateRanges(kind: Int, unicode: Bool): Array<Int> {
+    if kind == 100 {
+        return rxDigitRanges(unicode);
+    }
+    if kind == 119 {
+        return rxWordRanges(unicode);
+    }
+    if unicode {
+        return rxSpaceRanges();
+    }
+    return[9, 13, 32, 32];
+}
+
+fn rxCaseExpandRanges(input: Array<Int>): Array<Int> {
+    let out = rxCopyRanges(input);
+    let blocks: Array<Int> = [
+        65, 90, 97, 122,
+        192, 214, 224, 246,
+        216, 222, 248, 254,
+        913, 929, 945, 961,
+        931, 939, 963, 971,
+        1024, 1039, 1120, 1151,
+        1040, 1103, 1072, 1103,
+        256, 292, 288, 324,
+        720, 734, 736, 750];
+        let b = 0;
+        while b + 3 < blocks.length() {
+            let lo1 = blocks[b];
+            let hi1 = blocks[b + 1];
+            let lo2 = blocks[b + 2];
+            let hi2 = blocks[b + 3];
+            let i = 0;
+            while i + 1 < input.length() {
+                let lo = input[i];
+                let hi = input[i + 1];
+                if hi >= lo1 && lo <= hi1 {
+                    let a = lo;
+                    if lo1 > a {
+                        a = lo1;
+                    }
+                    let z = hi;
+                    if hi1 < z {
+                        z = hi1;
+                    }
+                    out.push(a + (lo2 - lo1));
+                    out.push(z + (lo2 - lo1));
+                }
+                if hi >= lo2 && lo <= hi2 {
+                    let a = lo;
+                    if lo2 > a {
+                        a = lo2;
+                    }
+                    let z = hi;
+                    if hi2 < z {
+                        z = hi2;
+                    }
+                    out.push(a + (lo1 - lo2));
+                    out.push(z + (lo1 - lo2));
+                }
+                i = i + 2;
+            }
+            b = b + 4;
+        }
+    if rxInRanges(input, 83) || rxInRanges(input, 115) {
+        out.push(383);
+        out.push(383);
+    }
+    if rxInRanges(input, 75) || rxInRanges(input, 107) {
+        out.push(8490);
+        out.push(8490);
+    }
+    if rxInRanges(input, 229) || rxInRanges(input, 197) {
+        out.push(8491);
+        out.push(8491);
+    }
+    if rxInRanges(input, 931) || rxInRanges(input, 963) || rxInRanges(input, 962) {
+        out.push(931);
+        out.push(931);
+        out.push(962);
+        out.push(963);
+    }
+    if rxInRanges(input, 181) {
+        out.push(924);
+        out.push(924);
+    }
+    if rxInRanges(input, 924) {
+        out.push(181);
+        out.push(181);
+    }
+    if rxInRanges(input, 223) {
+        out.push(7838);
+        out.push(7838);
+    }
+    if rxInRanges(input, 7838) {
+        out.push(223);
+        out.push(223);
+    }
+    return rxNormalizeRanges(out);
+}
+
+fn rxPropertyRanges(name: String): Array<Int> {
+    let key = rxNormalizePropName(name);
+    if key == "l" || key == "letter" || key == "alpha" || key == "alphabetic" {
+        return rxLetterRanges();
+    }
+    if key == "lu" || key == "uppercaseletter" || key == "uppercase" {
+        return rxUpperLetterRanges();
+    }
+    if key == "ll" || key == "lowercaseletter" || key == "lowercase" {
+        return rxLowerLetterRanges();
+    }
+    if key == "lt" {
+        return[453, 453, 456, 456, 459, 459, 498, 498, 12390, 12390];
+    }
+    if key == "lm" {
+        return[688, 703, 704, 705, 708, 708, 713, 721, 749, 750, 12448, 12449];
+    }
+    if key == "lo" {
+        return[
+            1488, 1514, 1568, 1608, 1639, 1649, 1695, 1723, 1791, 1792, 1805,
+            2304, 2431, 13312, 19903, 19968, 26431, 44032, 55215];
+    }
+    if key == "m" || key == "mark" || key == "mn" || key == "mc" || key == "me" {
+        return rxMarkRanges();
+    }
+    if key == "n" || key == "number" {
+        let out = rxNdRanges();
+        out.push(178);
+        out.push(179);
+        out.push(185);
+        out.push(185);
+        out.push(188);
+        out.push(190);
+        out.push(2150);
+        out.push(2188);
+        return out;
+    }
+    if key == "nd" || key == "decimalnumber" || key == "digit" {
+        return rxNdRanges();
+    }
+    if key == "nl" {
+        return[8448, 8527, 13007, 13020];
+    }
+    if key == "no" {
+        return[178, 179, 945, 950, 185, 185, 188, 190, 2150, 2155, 2070, 2071, 2074, 2079, 2080, 2089, 8304, 8313, 8346, 8355];
+    }
+    if key == "p" || key == "punctuation" || key == "pc" || key == "pd" || key == "ps" || key == "pe" || key == "pi" || key == "pf" || key == "po" {
+        return rxPunctRanges();
+    }
+    if key == "s" || key == "symbol" || key == "sm" || key == "sc" || key == "sk" || key == "so" {
+        return rxSymbolRanges();
+    }
+    if key == "z" || key == "separator" || key == "zs" {
+        return rxSpaceRanges();
+    }
+    if key == "zl" {
+        return[8232, 8232];
+    }
+    if key == "zp" {
+        return[8233, 8233];
+    }
+    if key == "c" || key == "other" || key == "cc" {
+        return[0, 31, 127, 159];
+    }
+    if key == "cf" {
+        return[173, 173, 8203, 8207, 8234, 8238, 8288, 8292, 8294, 8294, 65279, 65279];
+    }
+    if key == "cs" {
+        return[55296, 57343];
+    }
+    if key == "co" {
+        return[57344, 63743, 983040, 1048575];
+    }
+    if key == "cn" {
+        return[];
+    }
+    if key == "whitespace" || key == "space" || key == "wspace" {
+        return rxSpaceRanges();
+    }
+    if key == "greek" {
+        return[880, 1023, 7936, 8191];
+    }
+    if key == "latin" {
+        return[
+            65, 90, 97, 122, 170, 170, 186, 186, 192, 214, 216, 246, 248, 502,
+            256, 591, 7680, 7935, 11360, 11391, 42784, 43007, 65313, 65338, 65341, 65358];
+    }
+    if key == "cyrillic" {
+        return[1024, 1279, 1280, 1327, 11744, 11775, 42560, 42655, 7306, 7307];
+    }
+    if key == "armenian" {
+        return[1328, 1423, 64256, 64278, 64323, 64335];
+    }
+    if key == "hebrew" {
+        return[1424, 1535, 64285, 64285, 64287, 64292, 64302, 64309, 64310, 64310, 64312, 64325, 64330, 64335];
+    }
+    if key == "arabic" {
+        return[
+            1536, 1791, 1872, 1919, 2208, 2303, 64336, 65023, 65136, 65279];
+    }
+    if key == "syriac" || key == "thaana" || key == "nko" {
+        return[1792, 2047, 2048, 2143];
+    }
+    if key == "devanagari" {
+        return[2304, 2431, 43232, 43263];
+    }
+    if key == "bengali" {
+        return[2432, 2559];
+    }
+    if key == "tamil" || key == "telugu" || key == "kannada" || key == "malayalam" {
+        return[2944, 3199];
+    }
+    if key == "thai" {
+        return[3584, 3711];
+    }
+    if key == "lao" {
+        return[3712, 3839];
+    }
+    if key == "georgian" {
+        return[4256, 4351, 11520, 11567];
+    }
+    if key == "han" {
+        return[13312, 19903, 19968, 40959, 63744, 64255, 131072, 173791];
+    }
+    if key == "hiragana" {
+        return[12352, 12447, 198694, 199036];
+    }
+    if key == "katakana" {
+        return[12448, 12543, 12784, 12799, 65382, 65437];
+    }
+    if key == "hangul" {
+        return[4352, 4607, 12592, 12687, 44032, 55215];
+    }
+    if key == "ethiopic" {
+        return[4608, 4863];
+    }
+    if key == "mongolian" {
+        return[6144, 6319];
+    }
+    if key == "tibetan" {
+        return[3840, 4095];
+    }
+    if key == "myanmar" {
+        return[4096, 4255];
+    }
+    if key == "sinhala" {
+        return[3328, 3455];
+    }
+    if key == "khmer" {
+        return[6016, 6143];
+    }
+    if key == "common" {
+        let out = rxPunctRanges();
+        let extra = rxSymbolRanges();
+        let i = 0;
+        while i < extra.length() {
+            out.push(extra[i]);
+            i = i + 1;
+        }
+        let digs = rxNdRanges();
+        i = 0;
+        while i < digs.length() {
+            out.push(digs[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+    if key == "inherited" {
+        return rxMarkRanges();
+    }
+    return[];
+}
+
+fn rxNormalizePropName(name: String): String {
+    let chars = name.split("");
+    let out = "";
+    let i = 0;
+    while i < chars.length() {
+        let cp = chars[i].charCodeAt(0);
+        if cp == 95 || cp == 45 || cp == 32 {
+            i = i + 1;
+            continue;
+        }
+        if cp >= 65 && cp <= 90 {
+            cp = cp + 32;
+        }
+        out = out + chars[i].toLowerCase();
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rxPosixRanges(name: String): Array<Int> {
+    if name == "alpha" {
+        return[65, 90, 97, 122];
+    }
+    if name == "digit" {
+        return[48, 57];
+    }
+    if name == "alnum" {
+        return[48, 57, 65, 90, 97, 122];
+    }
+    if name == "word" {
+        return[48, 57, 65, 90, 95, 95, 97, 122];
+    }
+    if name == "space" {
+        return[9, 13, 32, 32];
+    }
+    if name == "blank" {
+        return[9, 9, 32, 32];
+    }
+    if name == "cntrl" {
+        return[0, 31, 127, 127];
+    }
+    if name == "graph" {
+        return[33, 126];
+    }
+    if name == "lower" {
+        return[97, 122];
+    }
+    if name == "print" {
+        return[32, 126];
+    }
+    if name == "punct" {
+        return[33, 47, 58, 64, 91, 96, 123, 126];
+    }
+    if name == "upper" {
+        return[65, 90];
+    }
+    if name == "ascii" {
+        return[0, 127];
+    }
+    if name == "xdigit" {
+        return[48, 57, 65, 70, 97, 102];
+    }
+    return[];
+}
+
+fn rxErrorText(source: String, message: String, atPos: Int): String {
+    let n = source.length();
+    let at = atPos;
+    if at < 0 {
+        at = 0;
+    }
+    if at > n {
+        at = n;
+    }
+    let spaces = " ".repeat(at);
+    return "invalid regex: regex parse error:\n    " + source + "\n    " + spaces + "^^\nerror: " + message;
+}
 
 /**
  * Compile options.
@@ -58,8 +776,10 @@ import {
  * Every field starts at the engine default; set only
  * what differs. The size fields are compile-time guardrails: `0` keeps
  * the engine default, any positive value is a byte budget for the
- * compiled program (`sizeLimit`), the per-thread search cache
- * (`dfaSizeLimit`), or the parser nesting depth (`nestLimit`).
+ * compiled program (`sizeLimit`) or the parser nesting depth
+ * (`nestLimit`). The `dfaSizeLimit` field is accepted for compatibility
+ * with programs written against the previous hosted engine; the native
+ * PikeVM keeps no search cache, so that budget has no effect here.
  * @example
  * import { Pattern, RegexOptions } from "@std/regex";
  *
@@ -79,7 +799,7 @@ pub class RegexOptions {
     let unicode: Bool;
     /** Compiled-program byte budget, or `0` for the engine default. */
     let sizeLimit: Int;
-    /** Search-cache byte budget, or `0` for the engine default. */
+    /** Accepted for compatibility; the native engine has no search cache to budget. */
     let dfaSizeLimit: Int;
     /** Parser nesting limit, or `0` for the engine default. */
     let nestLimit: Int;
@@ -182,6 +902,1582 @@ pub class RegexMatch {
     }
 }
 
+class RegexFlags {
+    let ci: Bool;
+    let multi: Bool;
+    let dotAll: Bool;
+    let ext: Bool;
+    let uni: Bool;
+    let ung: Bool;
+
+    init(ci: Bool, multi: Bool, dotAll: Bool, ext: Bool, uni: Bool, ung: Bool) {
+        this.ci = ci;
+        this.multi = multi;
+        this.dotAll = dotAll;
+        this.ext = ext;
+        this.uni = uni;
+        this.ung = ung;
+    }
+
+    fn copy(): RegexFlags {
+        return new RegexFlags(this.ci, this.multi, this.dotAll, this.ext, this.uni, this.ung);
+    }
+}
+
+class RegexNode {
+    let kind: Int;
+    let cp: Int;
+    let flag: Bool;
+    let aux: Int;
+    let ranges: Array<Int>;
+    let kids: Array<RegexNode>;
+    let lo: Int;
+    let hi: Int;
+    let greedy: Bool;
+    let qable: Bool;
+
+    init(kind: Int) {
+        this.kind = kind;
+        this.cp = 0;
+        this.flag = false;
+        this.aux = 0;
+        this.ranges = [];
+        this.kids = [];
+        this.lo = 0;
+        this.hi = 0;
+        this.greedy = true;
+        this.qable = true;
+    }
+}
+
+class RegexInst {
+    let op: Int;
+    let x: Int;
+    let y: Int;
+    let ranges: Array<Int>;
+
+    init(op: Int, x: Int, y: Int, ranges: Array<Int>) {
+        this.op = op;
+        this.x = x;
+        this.y = y;
+        this.ranges = ranges;
+    }
+}
+
+class RegexThreadList {
+    let pcs: Array<Int>;
+    let caps: Array<Array<Int>>;
+
+    init() {
+        this.pcs = [];
+        this.caps = [];
+    }
+}
+
+fn rxNullable(node: RegexNode): Bool {
+    if node.kind == RX_NODE_EMPTY {
+        return true;
+    }
+    if node.kind == RX_NODE_CHAR || node.kind == RX_NODE_ANY || node.kind == RX_NODE_CLASS {
+        return false;
+    }
+    if node.kind == RX_NODE_ASSERT {
+        return true;
+    }
+    if node.kind == RX_NODE_CONCAT {
+        let i = 0;
+        while i < node.kids.length() {
+            if rxNullable(node.kids[i]) == false {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if node.kind == RX_NODE_ALT {
+        let i = 0;
+        while i < node.kids.length() {
+            if rxNullable(node.kids[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if node.kind == RX_NODE_GROUP {
+        return rxNullable(node.kids[0]);
+    }
+    if node.kind == RX_NODE_REPEAT {
+        if node.lo == 0 {
+            return true;
+        }
+        return rxNullable(node.kids[0]);
+    }
+    return false;
+}
+
+class RegexParser {
+    let src: String;
+    let cps: Array<Int>;
+    let pos: Int;
+    let flags: RegexFlags;
+    let errMsg: String;
+    let errPos: Int;
+    let groupCount: Int;
+    let names: Array<String>;
+    let nestLimit: Int;
+    let depth: Int;
+
+    init(src: String, flags: RegexFlags, nestLimit: Int) {
+        this.src = src;
+        this.cps = rxTextCps(src);
+        this.pos = 0;
+        this.flags = flags;
+        this.errMsg = "";
+        this.errPos = 0;
+        this.groupCount = 0;
+        this.names = [""];
+        this.nestLimit = nestLimit;
+        this.depth = 0;
+    }
+
+    fn fail(message: String, atPos: Int): Void {
+        if this.errMsg == "" {
+            this.errMsg = message;
+            this.errPos = atPos;
+        }
+    }
+
+    fn peek(): Int {
+        if this.pos >= this.cps.length() {
+            return -1;
+        }
+        return this.cps[this.pos];
+    }
+
+    fn peekAt(off: Int): Int {
+        if this.pos + off >= this.cps.length() || this.pos + off < 0 {
+            return -1;
+        }
+        return this.cps[this.pos + off];
+    }
+
+    fn bump(): Int {
+        let c = this.peek();
+        if c != -1 {
+            this.pos = this.pos + 1;
+        }
+        return c;
+    }
+
+    fn skipExtended(): Void {
+        if this.flags.ext == false {
+            return;
+        }
+        while this.pos < this.cps.length() {
+            let c = this.peek();
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if c == 35 {
+                while this.pos < this.cps.length() && this.peek() != 10 {
+                    this.pos = this.pos + 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn parseRoot(): RegexNode {
+        let node = this.parseAlt();
+        if this.errMsg == "" && this.pos < this.cps.length() {
+            this.fail("unopened group", this.pos);
+        }
+        return node;
+    }
+
+    fn parseAlt(): RegexNode {
+        let branches: Array<RegexNode> = [];
+        while this.errMsg == "" {
+            let branch = this.parseConcat();
+            branches.push(branch);
+            this.skipExtended();
+            if this.peek() == 124 {
+                this.pos = this.pos + 1;
+                continue;
+            }
+            break;
+        }
+        if branches.length() == 1 {
+            return branches[0];
+        }
+        let node = new RegexNode(RX_NODE_ALT);
+        node.kids = branches;
+        return node;
+    }
+
+    fn parseConcat(): RegexNode {
+        let kids: Array<RegexNode> = [];
+        while this.errMsg == "" {
+            this.skipExtended();
+            let c = this.peek();
+            if c == -1 || c == 124 || c == 41 {
+                break;
+            }
+            let atom = this.parseAtom();
+            if this.errMsg != "" {
+                break;
+            }
+            atom = this.parseQuantifiers(atom);
+            if this.errMsg != "" {
+                break;
+            }
+            kids.push(atom);
+        }
+        if kids.length() == 0 {
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if kids.length() == 1 {
+            return kids[0];
+        }
+        let node = new RegexNode(RX_NODE_CONCAT);
+        node.kids = kids;
+        return node;
+    }
+
+    fn isQuantStart(c: Int): Bool {
+        return c == 42 || c == 43 || c == 63 || c == 123;
+    }
+
+    fn parseQuantifiers(atom: RegexNode): RegexNode {
+        if atom.qable == false {
+            this.skipExtended();
+            if this.isQuantStart(this.peek()) {
+                this.fail("repetition operator missing expression", this.pos);
+            }
+            return atom;
+        }
+        let cur = atom;
+        while this.errMsg == "" {
+            this.skipExtended();
+            let c = this.peek();
+            let lo = 0;
+            let hi = 0;
+            if c == 42 {
+                this.pos = this.pos + 1;
+                lo = 0;
+                hi = -1;
+            } else if c == 43 {
+                this.pos = this.pos + 1;
+                lo = 1;
+                hi = -1;
+            } else if c == 63 {
+                this.pos = this.pos + 1;
+                lo = 0;
+                hi = 1;
+            } else if c == 123 {
+                let parsed = this.parseCounted();
+                if this.errMsg != "" {
+                    break;
+                }
+                lo = parsed[0];
+                hi = parsed[1];
+            } else {
+                break;
+            }
+            let lazy = false;
+            if this.peek() == 63 {
+                this.pos = this.pos + 1;
+                lazy = true;
+            }
+            let node = new RegexNode(RX_NODE_REPEAT);
+            node.kids = [cur];
+            node.lo = lo;
+            node.hi = hi;
+            node.greedy = lazy == this.flags.ung;
+            if lo == 0 && hi == -1 && node.greedy && rxNullable(cur) {
+                node.lo = 1;
+            }
+            cur = node;
+        }
+        return cur;
+    }
+
+    fn parseCounted(): Array<Int> {
+        let start = this.pos;
+        this.pos = this.pos + 1;
+        let lo = this.parseCountValue(start);
+        if this.errMsg != "" {
+            return[0, 0];
+        }
+        let hi = lo;
+        if this.peek() == 44 {
+            this.pos = this.pos + 1;
+            if this.peek() == 125 {
+                hi = -1;
+            } else {
+                hi = this.parseCountValue(start);
+                if this.errMsg != "" {
+                    return[0, 0];
+                }
+            }
+        }
+        if this.peek() != 125 {
+            this.fail("repetition quantifier expects a closing brace", start);
+            return[0, 0];
+        }
+        this.pos = this.pos + 1;
+        if hi != -1 && lo > hi {
+            this.fail("invalid repetition count range, the start must be <= the end", start);
+            return[0, 0];
+        }
+        return[lo, hi];
+    }
+
+    fn parseCountValue(atPos: Int): Int {
+        let value = 0;
+        let digits = 0;
+        while this.pos < this.cps.length() {
+            let c = this.peek();
+            if c < 48 || c > 57 {
+                break;
+            }
+            value = value * 10 + (c - 48);
+            digits = digits + 1;
+            this.pos = this.pos + 1;
+            if value > 1000000 {
+                this.fail("repetition count too large", atPos);
+                return 0;
+            }
+        }
+        if digits == 0 {
+            this.fail("repetition quantifier expects a valid decimal", atPos);
+            return 0;
+        }
+        return value;
+    }
+
+    fn newGroupIndex(name: String, atPos: Int): Int {
+        if name != "" {
+            let i = 0;
+            while i < this.names.length() {
+                if this.names[i] == name {
+                    this.fail("duplicate capture group name", atPos);
+                    return -1;
+                }
+                i = i + 1;
+            }
+        }
+        this.groupCount = this.groupCount + 1;
+        this.names.push(name);
+        return this.groupCount;
+    }
+
+    fn parseAtom(): RegexNode {
+        let at = this.pos;
+        let c = this.bump();
+        if c == 40 {
+            return this.parseGroup(at);
+        }
+        if c == 91 {
+            let ranges = this.parseClassBody(at);
+            let node = new RegexNode(RX_NODE_CLASS);
+            node.ranges = ranges;
+            return node;
+        }
+        if c == 46 {
+            let node = new RegexNode(RX_NODE_ANY);
+            node.flag = this.flags.dotAll;
+            return node;
+        }
+        if c == 94 {
+            return this.assertNode(RX_ASSERT_BOL, at);
+        }
+        if c == 36 {
+            return this.assertNode(RX_ASSERT_EOL, at);
+        }
+        if this.isQuantStart(c) {
+            this.fail("repetition operator missing expression", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if c == 92 {
+            return this.parseEscape(at, false);
+        }
+        let node = new RegexNode(RX_NODE_CHAR);
+        node.cp = c;
+        node.flag = this.flags.ci;
+        return node;
+    }
+
+    fn assertNode(kind: Int, at: Int): RegexNode {
+        let node = new RegexNode(RX_NODE_ASSERT);
+        node.cp = kind;
+        node.aux = 0;
+        if this.flags.multi {
+            node.aux = node.aux + 1;
+        }
+        if this.flags.uni {
+            node.aux = node.aux + 2;
+        }
+        node.qable = false;
+        return node;
+    }
+
+    fn parseGroupBody(index: Int, at: Int): RegexNode {
+        this.depth = this.depth + 1;
+        if this.depth > this.nestLimit {
+            this.fail("exceeded nesting limit", at);
+            this.depth = this.depth - 1;
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        let saved = this.flags;
+        let body = this.parseAlt();
+        this.flags = saved;
+        this.depth = this.depth - 1;
+        if this.errMsg != "" {
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if this.peek() != 41 {
+            this.fail("unclosed group", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        this.pos = this.pos + 1;
+        let node = new RegexNode(RX_NODE_GROUP);
+        node.lo = index;
+        node.kids = [body];
+        return node;
+    }
+
+    fn parseGroup(at: Int): RegexNode {
+        if this.peek() != 63 {
+            let index = this.newGroupIndex("", at);
+            return this.parseGroupBody(index, at);
+        }
+        this.pos = this.pos + 1;
+        let c = this.peek();
+        if c == 58 {
+            this.pos = this.pos + 1;
+            return this.parseGroupBody(0, at);
+        }
+        if c == 61 || c == 33 {
+            this.fail("look-around, including look-ahead and look-behind, is not supported", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if c == 62 {
+            this.fail("atomic groups are not supported", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if c == 80 {
+            let c2 = this.peekAt(1);
+            if c2 == 60 {
+                this.pos = this.pos + 2;
+                return this.parseNamedGroup(at, 62);
+            }
+            if c2 == 61 {
+                this.fail("backreferences are not supported", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            this.fail("unrecognized flag", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if c == 60 {
+            let c2 = this.peekAt(1);
+            if c2 == 61 || c2 == 33 {
+                this.fail("look-around, including look-ahead and look-behind, is not supported", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            this.pos = this.pos + 1;
+            return this.parseNamedGroup(at, 62);
+        }
+        if c == 39 {
+            this.pos = this.pos + 1;
+            return this.parseNamedGroup(at, 39);
+        }
+        return this.parseFlagGroup(at);
+    }
+
+    fn parseNamedGroup(at: Int, closeCp: Int): RegexNode {
+        let nameStart = this.pos;
+        let nameEnd = -1;
+        let i = this.pos;
+        let j = i;
+        while j < this.cps.length() {
+            if this.cps[j] == closeCp {
+                nameEnd = j;
+                break;
+            }
+            j = j + 1;
+        }
+        if nameEnd < 0 {
+            this.fail("unclosed capture group name", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        let name = this.src.slice(nameStart, nameEnd);
+        this.pos = nameEnd + 1;
+        if this.validGroupName(name, nameStart, nameEnd) == false {
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        let index = this.newGroupIndex(name, at);
+        if index < 0 {
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        return this.parseGroupBody(index, at);
+    }
+
+    fn validGroupName(name: String, start: Int, end: Int): Bool {
+        if end <= start {
+            this.fail("empty capture group name", start);
+            return false;
+        }
+        let first = this.cps[start];
+        if first >= 48 && first <= 57 {
+            this.fail("capture group name must not start with a digit", start);
+            return false;
+        }
+        let i = start;
+        while i < end {
+            let c = this.cps[i];
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 91 || c == 93 || c >= 128;
+            if ok == false {
+                this.fail("invalid capture group character", i);
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    fn applyFlag(flags: RegexFlags, c: Int, value: Bool, at: Int): Bool {
+        if c == 105 {
+            flags.ci = value;
+            return true;
+        }
+        if c == 109 {
+            flags.multi = value;
+            return true;
+        }
+        if c == 115 {
+            flags.dotAll = value;
+            return true;
+        }
+        if c == 120 {
+            flags.ext = value;
+            return true;
+        }
+        if c == 117 {
+            flags.uni = value;
+            return true;
+        }
+        if c == 85 {
+            flags.ung = value;
+            return true;
+        }
+        this.fail("unrecognized flag", at);
+        return false;
+    }
+
+    fn parseFlagGroup(at: Int): RegexNode {
+        let next = this.flags.copy();
+        let neg = false;
+        let seenAny = false;
+        let seenDash = false;
+        while this.errMsg == "" {
+            let c = this.peek();
+            if c == -1 {
+                this.fail("unclosed group", at);
+                break;
+            }
+            if c == 41 {
+                this.pos = this.pos + 1;
+                this.flags = next;
+                let node = new RegexNode(RX_NODE_EMPTY);
+                node.qable = false;
+                return node;
+            }
+            if c == 58 {
+                this.pos = this.pos + 1;
+                let saved = this.flags;
+                this.flags = next;
+                let body = this.parseAlt();
+                this.flags = saved;
+                if this.errMsg != "" {
+                    return new RegexNode(RX_NODE_EMPTY);
+                }
+                if this.peek() != 41 {
+                    this.fail("unclosed group", at);
+                    return new RegexNode(RX_NODE_EMPTY);
+                }
+                this.pos = this.pos + 1;
+                let node = new RegexNode(RX_NODE_GROUP);
+                node.lo = 0;
+                node.kids = [body];
+                return node;
+            }
+            if c == 45 {
+                if seenDash {
+                    this.fail("unrecognized flag", this.pos);
+                    break;
+                }
+                seenDash = true;
+                neg = true;
+                this.pos = this.pos + 1;
+                continue;
+            }
+            if this.applyFlag(next, c, neg == false, this.pos) == false {
+                break;
+            }
+            seenAny = true;
+            this.pos = this.pos + 1;
+        }
+        return new RegexNode(RX_NODE_EMPTY);
+    }
+
+    fn hexValue(c: Int): Int {
+        if c >= 48 && c <= 57 {
+            return c - 48;
+        }
+        if c >= 97 && c <= 102 {
+            return c - 87;
+        }
+        if c >= 65 && c <= 70 {
+            return c - 55;
+        }
+        return -1;
+    }
+
+    fn parseHexEscape(form: Int, at: Int): Int {
+        let digits = 0;
+        if form == 120 {
+            digits = 2;
+        } else if form == 117 {
+            digits = 4;
+        } else {
+            digits = 8;
+        }
+        if this.peek() == 123 {
+            this.pos = this.pos + 1;
+            let value = 0;
+            let count = 0;
+            while this.pos < this.cps.length() && this.peek() != 125 {
+                let h = this.hexValue(this.peek());
+                if h < 0 {
+                    this.fail("invalid character in hex escape", this.pos);
+                    return -1;
+                }
+                value = value * 16 + h;
+                count = count + 1;
+                this.pos = this.pos + 1;
+                if value > RX_MAX_CP {
+                    this.fail("hex escape is out of range", at);
+                    return -1;
+                }
+            }
+            if this.peek() != 125 || count == 0 {
+                this.fail("unclosed hex escape", at);
+                return -1;
+            }
+            this.pos = this.pos + 1;
+            return value;
+        }
+        let value = 0;
+        let k = 0;
+        while k < digits {
+            if this.pos >= this.cps.length() {
+                this.fail("hex escape expects hex digits", at);
+                return -1;
+            }
+            let h = this.hexValue(this.peek());
+            if h < 0 {
+                this.fail("hex escape expects hex digits", this.pos);
+                return -1;
+            }
+            value = value * 16 + h;
+            this.pos = this.pos + 1;
+            k = k + 1;
+        }
+        return value;
+    }
+
+    fn parsePropertyName(at: Int): String {
+        if this.peek() == 123 {
+            this.pos = this.pos + 1;
+            let start = this.pos;
+            while this.pos < this.cps.length() && this.peek() != 125 {
+                this.pos = this.pos + 1;
+            }
+            if this.peek() != 125 {
+                this.fail("unclosed unicode property", at);
+                return "";
+            }
+            let name = this.src.slice(start, this.pos);
+            this.pos = this.pos + 1;
+            let colon = name.indexOf(":");
+            let eq = name.indexOf("=");
+            let cut = -1;
+            if colon >= 0 && (eq < 0 || colon < eq) {
+                cut = colon;
+            }
+            if eq >= 0 && (colon < 0 || eq < colon) {
+                cut = eq;
+            }
+            if cut >= 0 {
+                return name.slice(cut + 1, name.length());
+            }
+            return name;
+        }
+        if this.pos >= this.cps.length() {
+            this.fail("unicode property expects a name", at);
+            return "";
+        }
+        let c = this.bump();
+        return this.src.slice(this.pos - 1, this.pos);
+    }
+
+    fn charNode(cp: Int): RegexNode {
+        let node = new RegexNode(RX_NODE_CHAR);
+        node.cp = cp;
+        node.flag = this.flags.ci;
+        return node;
+    }
+
+    fn classNode(ranges: Array<Int>): RegexNode {
+        let node = new RegexNode(RX_NODE_CLASS);
+        node.ranges = ranges;
+        return node;
+    }
+
+    fn parseEscape(at: Int, inClass: Bool): RegexNode {
+        if this.pos >= this.cps.length() {
+            this.fail("incomplete escape sequence, reached end of pattern prematurely", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        let e = this.bump();
+        if e == 100 || e == 119 || e == 115 {
+            let node = this.classNode(rxPredicateRanges(e, this.flags.uni));
+            if this.flags.ci && inClass == false {
+                node.ranges = rxCaseExpandRanges(node.ranges);
+            }
+            return node;
+        }
+        if e == 68 || e == 87 || e == 83 {
+            let lower = e + 32;
+            let node = this.classNode(rxComplementRanges(rxPredicateRanges(lower, this.flags.uni)));
+            return node;
+        }
+        if e == 98 {
+            if inClass {
+                this.fail("word boundary is not supported inside a character class", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            return this.parseWordBoundary(at);
+        }
+        if e == 66 {
+            if inClass {
+                this.fail("word boundary is not supported inside a character class", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            return this.assertNode(RX_ASSERT_NWB, at);
+        }
+        if e == 65 {
+            if inClass {
+                this.fail("unrecognized escape sequence", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            return this.assertNode(RX_ASSERT_START, at);
+        }
+        if e == 122 {
+            if inClass {
+                this.fail("unrecognized escape sequence", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            return this.assertNode(RX_ASSERT_END, at);
+        }
+        if e == 110 {
+            return this.charNode(10);
+        }
+        if e == 114 {
+            return this.charNode(13);
+        }
+        if e == 116 {
+            return this.charNode(9);
+        }
+        if e == 102 {
+            return this.charNode(12);
+        }
+        if e == 97 {
+            return this.charNode(7);
+        }
+        if e == 118 {
+            return this.charNode(11);
+        }
+        if e == 120 || e == 117 || e == 85 {
+            let value = this.parseHexEscape(e, at);
+            if value < 0 {
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            if value >= 55296 && value <= 57343 {
+                this.fail("hex escape is a surrogate code point", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            return this.charNode(value);
+        }
+        if e == 112 || e == 80 {
+            if this.flags.uni == false {
+                this.fail("unicode property is not available when unicode mode is off", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            let name = this.parsePropertyName(at);
+            if this.errMsg != "" {
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            let ranges = rxPropertyRanges(name);
+            if ranges.length() == 0 {
+                this.fail("unrecognized unicode property", at);
+                return new RegexNode(RX_NODE_EMPTY);
+            }
+            if e == 80 {
+                return this.classNode(rxComplementRanges(ranges));
+            }
+            return this.classNode(ranges);
+        }
+        if e >= 48 && e <= 57 {
+            this.fail("backreferences are not supported", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        if (e >= 65 && e <= 90) || (e >= 97 && e <= 122) {
+            this.fail("unrecognized escape sequence", at);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        return this.charNode(e);
+    }
+
+    fn parseWordBoundary(at: Int): RegexNode {
+        if this.peek() != 123 {
+            return this.assertNode(RX_ASSERT_WB, at);
+        }
+        let braceAt = this.pos;
+        this.pos = this.pos + 1;
+        let start = this.pos;
+        while this.pos < this.cps.length() && this.peek() != 125 {
+            this.pos = this.pos + 1;
+        }
+        if this.peek() != 125 {
+            this.fail("unclosed word boundary", braceAt);
+            return new RegexNode(RX_NODE_EMPTY);
+        }
+        let name = this.src.slice(start, this.pos);
+        this.pos = this.pos + 1;
+        if name == "start" {
+            return this.assertNode(RX_ASSERT_WB_START, at);
+        }
+        if name == "end" {
+            return this.assertNode(RX_ASSERT_WB_END, at);
+        }
+        if name == "start-half" {
+            return this.assertNode(RX_ASSERT_WB_START_HALF, at);
+        }
+        if name == "end-half" {
+            return this.assertNode(RX_ASSERT_WB_END_HALF, at);
+        }
+        this.fail("unrecognized word boundary", braceAt);
+        return new RegexNode(RX_NODE_EMPTY);
+    }
+
+    fn parseClassBody(at: Int): Array<Int> {
+        let negated = false;
+        if this.peek() == 94 {
+            negated = true;
+            this.pos = this.pos + 1;
+        }
+        let ranges = this.parseClassUnion(at);
+        if this.errMsg != "" {
+            return[];
+        }
+        if this.peek() != 93 {
+            this.fail("unclosed character class", at);
+            return[];
+        }
+        this.pos = this.pos + 1;
+        let result = ranges;
+        if this.flags.ci {
+            result = rxCaseExpandRanges(result);
+        }
+        if negated {
+            result = rxComplementRanges(result);
+        }
+        return rxNormalizeRanges(result);
+    }
+
+    fn parseClassUnion(at: Int): Array<Int> {
+        let result = this.parseClassItems(at);
+        while this.errMsg == "" && this.peek() == 38 && this.peekAt(1) == 38 {
+            this.pos = this.pos + 2;
+            let seg = this.parseClassItems(at);
+            if this.errMsg != "" {
+                break;
+            }
+            result = rxIntersectRanges(result, seg);
+        }
+        return result;
+    }
+
+    fn parseClassItems(at: Int): Array<Int> {
+        let out: Array<Int> = [];
+        let first = true;
+        while this.errMsg == "" {
+            let c = this.peek();
+            if c == -1 {
+                this.fail("unclosed character class", at);
+                break;
+            }
+            if c == 93 && first == false {
+                break;
+            }
+            if c == 38 && this.peekAt(1) == 38 && first == false {
+                break;
+            }
+            if c == 91 && this.peekAt(1) == 58 {
+                let seg = this.parsePosixItem(at);
+                let j = 0;
+                while j < seg.length() {
+                    out.push(seg[j]);
+                    j = j + 1;
+                }
+                first = false;
+                continue;
+            }
+            this.parseClassItem(out, first, at);
+            first = false;
+        }
+        return rxNormalizeRanges(out);
+    }
+
+    fn parsePosixItem(at: Int): Array<Int> {
+        this.pos = this.pos + 2;
+        let neg = false;
+        if this.peek() == 94 {
+            neg = true;
+            this.pos = this.pos + 1;
+        }
+        let start = this.pos;
+        while this.pos < this.cps.length() && this.peek() != 58 {
+            this.pos = this.pos + 1;
+        }
+        if this.peek() != 58 || this.peekAt(1) != 93 {
+            this.fail("invalid POSIX character class", at);
+            return[];
+        }
+        let name = this.src.slice(start, this.pos);
+        this.pos = this.pos + 2;
+        let ranges = rxPosixRanges(name);
+        if ranges.length() == 0 {
+            this.fail("invalid POSIX character class", at);
+            return[];
+        }
+        if neg {
+            return rxComplementRanges(ranges);
+        }
+        return ranges;
+    }
+
+    fn parseClassItem(out: Array<Int>, first: Bool, at: Int): Void {
+        let itemAt = this.pos;
+        let c = this.peek();
+        if c == 91 {
+            this.pos = this.pos + 1;
+            let inner = this.parseClassBody(itemAt);
+            if this.errMsg != "" {
+                return;
+            }
+            if this.peek() == 45 && this.peekAt(1) != 93 && this.peekAt(1) != -1 {
+                this.fail("invalid character class range, the start must be a literal", this.pos);
+                return;
+            }
+            let j = 0;
+            while j < inner.length() {
+                out.push(inner[j]);
+                j = j + 1;
+            }
+            return;
+        }
+        let isSet = false;
+        let setRanges: Array<Int> = [];
+        let lit = 0;
+        if c == 92 {
+            this.pos = this.pos + 1;
+            let before = this.pos;
+            let node = this.parseEscapeClass(itemAt);
+            if this.errMsg != "" {
+                return;
+            }
+            if node.cp >= 0 {
+                lit = node.cp;
+                isSet = false;
+            } else {
+                isSet = true;
+                setRanges = node.ranges;
+            }
+        } else {
+            lit = this.bump();
+            isSet = false;
+        }
+        if isSet {
+            if this.peek() == 45 && this.peekAt(1) != 93 && this.peekAt(1) != -1 {
+                this.fail("invalid character class range, the start must be a literal", this.pos);
+                return;
+            }
+            let j = 0;
+            while j < setRanges.length() {
+                out.push(setRanges[j]);
+                j = j + 1;
+            }
+            return;
+        }
+        if this.peek() == 45 {
+            let n1 = this.peekAt(1);
+            if n1 != 93 && n1 != -1 && (n1 != 38 || this.peekAt(2) != 38) {
+                this.pos = this.pos + 1;
+                let endCp = this.parseClassRangeEnd(at);
+                if this.errMsg != "" {
+                    return;
+                }
+                if lit > endCp {
+                    this.fail("invalid character class range, the start must be <= the end", itemAt);
+                    return;
+                }
+                out.push(lit);
+                out.push(endCp);
+                return;
+            }
+        }
+        out.push(lit);
+        out.push(lit);
+    }
+
+    fn parseEscapeClass(at: Int): RegexNode {
+        let holder = new RegexNode(RX_NODE_CLASS);
+        holder.cp = -1;
+        if this.pos >= this.cps.length() {
+            this.fail("incomplete escape sequence, reached end of pattern prematurely", at);
+            return holder;
+        }
+        let e = this.peek();
+        if e == 100 || e == 119 || e == 115 {
+            this.pos = this.pos + 1;
+            holder.ranges = rxPredicateRanges(e, this.flags.uni);
+            return holder;
+        }
+        if e == 68 || e == 87 || e == 83 {
+            this.pos = this.pos + 1;
+            holder.ranges = rxComplementRanges(rxPredicateRanges(e + 32, this.flags.uni));
+            return holder;
+        }
+        if e == 112 || e == 80 {
+            this.pos = this.pos + 1;
+            if this.flags.uni == false {
+                this.fail("unicode property is not available when unicode mode is off", at);
+                return holder;
+            }
+            let name = this.parsePropertyName(at);
+            if this.errMsg != "" {
+                return holder;
+            }
+            let ranges = rxPropertyRanges(name);
+            if ranges.length() == 0 {
+                this.fail("unrecognized unicode property", at);
+                return holder;
+            }
+            if e == 80 {
+                holder.ranges = rxComplementRanges(ranges);
+            } else {
+                holder.ranges = ranges;
+            }
+            return holder;
+        }
+        let node = this.parseEscape(at, true);
+        if this.errMsg != "" {
+            return holder;
+        }
+        if node.kind != RX_NODE_CHAR {
+            this.fail("unrecognized escape sequence in character class", at);
+            return holder;
+        }
+        let lit = new RegexNode(RX_NODE_CHAR);
+        lit.cp = node.cp;
+        return lit;
+    }
+
+    fn parseClassRangeEnd(at: Int): Int {
+        let c = this.peek();
+        if c == 91 {
+            this.fail("invalid character class range, the end must be a literal", this.pos);
+            return -1;
+        }
+        if c == 92 {
+            this.pos = this.pos + 1;
+            let node = this.parseEscapeClass(at);
+            if this.errMsg != "" {
+                return -1;
+            }
+            if node.cp < 0 {
+                this.fail("invalid character class range, the end must be a literal", at);
+                return -1;
+            }
+            return node.cp;
+        }
+        return this.bump();
+    }
+}
+
+class RegexCompiler {
+    let prog: Array<RegexInst>;
+    let errMsg: String;
+    let cap: Int;
+
+    init(cap: Int) {
+        this.prog = [];
+        this.errMsg = "";
+        this.cap = cap;
+    }
+
+    fn emit(inst: RegexInst): Int {
+        if this.prog.length() >= this.cap && this.errMsg == "" {
+            this.errMsg = "compiled program size limit exceeded";
+        }
+        this.prog.push(inst);
+        return this.prog.length() - 1;
+    }
+
+    fn compile(node: RegexNode): Void {
+        if this.errMsg != "" {
+            return;
+        }
+        if node.kind == RX_NODE_EMPTY {
+            return;
+        }
+        if node.kind == RX_NODE_CHAR {
+            let y = 0;
+            if node.flag {
+                y = 1;
+            }
+            this.emit(new RegexInst(RX_OP_CHAR, node.cp, y, []));
+            return;
+        }
+        if node.kind == RX_NODE_ANY {
+            let x = 0;
+            if node.flag {
+                x = 1;
+            }
+            this.emit(new RegexInst(RX_OP_ANY, x, 0, []));
+            return;
+        }
+        if node.kind == RX_NODE_CLASS {
+            this.emit(new RegexInst(RX_OP_CLASS, 0, 0, node.ranges));
+            return;
+        }
+        if node.kind == RX_NODE_ASSERT {
+            this.emit(new RegexInst(RX_OP_ASSERT, node.cp, node.aux, []));
+            return;
+        }
+        if node.kind == RX_NODE_CONCAT {
+            let i = 0;
+            while i < node.kids.length() && this.errMsg == "" {
+                this.compile(node.kids[i]);
+                i = i + 1;
+            }
+            return;
+        }
+        if node.kind == RX_NODE_GROUP {
+            if node.lo > 0 {
+                this.emit(new RegexInst(RX_OP_SAVE, node.lo * 2, 0, []));
+                this.compile(node.kids[0]);
+                this.emit(new RegexInst(RX_OP_SAVE, node.lo * 2 + 1, 0, []));
+                return;
+            }
+            this.compile(node.kids[0]);
+            return;
+        }
+        if node.kind == RX_NODE_ALT {
+            this.compileAlt(node);
+            return;
+        }
+        if node.kind == RX_NODE_REPEAT {
+            this.compileRepeat(node);
+            return;
+        }
+    }
+
+    fn patchSplit(idx: Int, x: Int, y: Int): Void {
+        let inst = this.prog[idx];
+        inst.x = x;
+        inst.y = y;
+    }
+
+    fn compileAlt(node: RegexNode): Void {
+        let jmps: Array<Int> = [];
+        let last = node.kids.length() - 1;
+        let i = 0;
+        while i < last && this.errMsg == "" {
+            let splitIdx = this.emit(new RegexInst(RX_OP_SPLIT, 0, 0, []));
+            let branchStart = this.prog.length();
+            this.prog[splitIdx].x = branchStart;
+            this.compile(node.kids[i]);
+            let jmpIdx = this.emit(new RegexInst(RX_OP_JMP, 0, 0, []));
+            jmps.push(jmpIdx);
+            this.prog[splitIdx].y = this.prog.length();
+            i = i + 1;
+        }
+        if this.errMsg != "" {
+            return;
+        }
+        this.compile(node.kids[last]);
+        let end = this.prog.length();
+        let k = 0;
+        while k < jmps.length() {
+            this.prog[jmps[k]].x = end;
+            k = k + 1;
+        }
+    }
+
+    fn compileStar(child: RegexNode, greedy: Bool): Void {
+        let splitIdx = this.emit(new RegexInst(RX_OP_SPLIT, 0, 0, []));
+        let bodyStart = this.prog.length();
+        this.compile(child);
+        this.emit(new RegexInst(RX_OP_JMP, splitIdx, 0, []));
+        let end = this.prog.length();
+        if greedy {
+            this.patchSplit(splitIdx, bodyStart, end);
+        } else {
+            this.patchSplit(splitIdx, end, bodyStart);
+        }
+    }
+
+    fn compileRepeat(node: RegexNode): Void {
+        let child = node.kids[0];
+        let lo = node.lo;
+        let hi = node.hi;
+        if hi == 0 {
+            return;
+        }
+        let k = 0;
+        while k < lo && this.errMsg == "" {
+            this.compile(child);
+            k = k + 1;
+        }
+        if this.errMsg != "" {
+            return;
+        }
+        if hi == -1 {
+            this.compileStar(child, node.greedy);
+            return;
+        }
+        let splits: Array<Int> = [];
+        let q = lo;
+        while q < hi && this.errMsg == "" {
+            let splitIdx = this.emit(new RegexInst(RX_OP_SPLIT, 0, 0, []));
+            splits.push(splitIdx);
+            this.compile(child);
+            q = q + 1;
+        }
+        let end = this.prog.length();
+        let s = 0;
+        while s < splits.length() {
+            let idx = splits[s];
+            if node.greedy {
+                this.patchSplit(idx, idx + 1, end);
+            } else {
+                this.patchSplit(idx, end, idx + 1);
+            }
+            s = s + 1;
+        }
+    }
+}
+
+class RegexVm {
+    let prog: Array<RegexInst>;
+    let text: Array<Int>;
+    let visited: Array<Int>;
+    let gen: Int;
+    let matched: Array<Int>;
+    let slots: Int;
+    let wordU: Array<Int>;
+    let wordA: Array<Int>;
+
+    init(prog: Array<RegexInst>, text: Array<Int>, slots: Int, wordU: Array<Int>, wordA: Array<Int>) {
+        this.prog = prog;
+        this.text = text;
+        this.visited = [];
+        let i = 0;
+        while i < prog.length() {
+            this.visited.push(0);
+            i = i + 1;
+        }
+        this.gen = 0;
+        this.matched = [];
+        this.slots = slots;
+        this.wordU = wordU;
+        this.wordA = wordA;
+    }
+
+    fn emptyCaps(): Array<Int> {
+        let caps: Array<Int> = [];
+        let i = 0;
+        while i < this.slots {
+            caps.push(-1);
+            i = i + 1;
+        }
+        return caps;
+    }
+
+    fn copyCaps(caps: Array<Int>): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < caps.length() {
+            out.push(caps[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn wordAt(idx: Int, unicode: Bool): Bool {
+        if idx < 0 || idx >= this.text.length() {
+            return false;
+        }
+        if unicode {
+            return rxInRangesSorted(this.wordU, this.text[idx]);
+        }
+        return rxInRangesSorted(this.wordA, this.text[idx]);
+    }
+
+    fn assertHolds(inst: RegexInst, pos: Int): Bool {
+        let n = this.text.length();
+        let kind = inst.x;
+        let multi = inst.y % 2 == 1;
+        let uni = inst.y >= 2;
+        if kind == RX_ASSERT_BOL {
+            if pos == 0 {
+                return true;
+            }
+            return multi && pos > 0 && this.text[pos - 1] == 10;
+        }
+        if kind == RX_ASSERT_EOL {
+            if pos == n {
+                return true;
+            }
+            return multi && pos < n && this.text[pos] == 10;
+        }
+        if kind == RX_ASSERT_START {
+            return pos == 0;
+        }
+        if kind == RX_ASSERT_END {
+            return pos == n;
+        }
+        let before = this.wordAt(pos - 1, uni);
+        let after = this.wordAt(pos, uni);
+        if kind == RX_ASSERT_WB {
+            return before != after;
+        }
+        if kind == RX_ASSERT_NWB {
+            return before == after;
+        }
+        if kind == RX_ASSERT_WB_START {
+            return before == false && after;
+        }
+        if kind == RX_ASSERT_WB_END {
+            return before && after == false;
+        }
+        if kind == RX_ASSERT_WB_START_HALF {
+            return before == false;
+        }
+        if kind == RX_ASSERT_WB_END_HALF {
+            return after == false;
+        }
+        return false;
+    }
+
+    fn addThread(list: RegexThreadList, pc: Int, pos: Int, caps: Array<Int>): Bool {
+        if pc < 0 || pc >= this.prog.length() {
+            return false;
+        }
+        if this.visited[pc] == this.gen {
+            return false;
+        }
+        this.visited[pc] = this.gen;
+        let inst = this.prog[pc];
+        if inst.op == RX_OP_SPLIT {
+            if this.addThread(list, inst.x, pos, caps) {
+                return true;
+            }
+            return this.addThread(list, inst.y, pos, caps);
+        }
+        if inst.op == RX_OP_JMP {
+            return this.addThread(list, inst.x, pos, caps);
+        }
+        if inst.op == RX_OP_SAVE {
+            let next = this.copyCaps(caps);
+            next[inst.x] = pos;
+            return this.addThread(list, pc + 1, pos, next);
+        }
+        if inst.op == RX_OP_ASSERT {
+            if this.assertHolds(inst, pos) {
+                return this.addThread(list, pc + 1, pos, caps);
+            }
+            return false;
+        }
+        if inst.op == RX_OP_MATCH {
+            this.matched = this.copyCaps(caps);
+            return true;
+        }
+        list.pcs.push(pc);
+        list.caps.push(caps);
+        return false;
+    }
+
+    fn instMatches(inst: RegexInst, cp: Int): Bool {
+        if inst.op == RX_OP_CHAR {
+            if inst.y == 1 {
+                return rxFoldEq(cp, inst.x);
+            }
+            return cp == inst.x;
+        }
+        if inst.op == RX_OP_ANY {
+            if inst.x == 1 {
+                return true;
+            }
+            return cp != 10;
+        }
+        if inst.op == RX_OP_CLASS {
+            return rxInRanges(inst.ranges, cp);
+        }
+        return false;
+    }
+
+    fn run(startAt: Int, onlyStart: Int): Array<Int> {
+        this.matched = [];
+        let n = this.text.length();
+        let clist = new RegexThreadList();
+        this.gen = this.gen + 1;
+        let pos = startAt;
+        while true {
+            if this.matched.length() == 0 && (onlyStart < 0 || pos == onlyStart) {
+                this.addThread(clist, 0, pos, this.emptyCaps());
+            }
+            if clist.pcs.length() == 0 {
+                if this.matched.length() > 0 {
+                    break;
+                }
+                if onlyStart >= 0 {
+                    break;
+                }
+                if pos >= n {
+                    break;
+                }
+            }
+            if pos >= n {
+                break;
+            }
+            let cp = this.text[pos];
+            let nlist = new RegexThreadList();
+            this.gen = this.gen + 1;
+            let t = 0;
+            while t < clist.pcs.length() {
+                let pc = clist.pcs[t];
+                let inst = this.prog[pc];
+                if this.instMatches(inst, cp) {
+                    if this.addThread(nlist, pc + 1, pos + 1, clist.caps[t]) {
+                        break;
+                    }
+                }
+                t = t + 1;
+            }
+            clist = nlist;
+            pos = pos + 1;
+        }
+        return this.matched;
+    }
+}
+
+fn rxCollectPrefix(node: RegexNode, cps: Array<Int>, cis: Array<Int>): Bool {
+    if node.kind == RX_NODE_CHAR {
+        cps.push(node.cp);
+        if node.flag {
+            cis.push(1);
+        } else {
+            cis.push(0);
+        }
+        return true;
+    }
+    if node.kind == RX_NODE_CONCAT {
+        let i = 0;
+        while i < node.kids.length() {
+            if rxCollectPrefix(node.kids[i], cps, cis) == false {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if node.kind == RX_NODE_GROUP {
+        return rxCollectPrefix(node.kids[0], cps, cis);
+    }
+    if node.kind == RX_NODE_ASSERT || node.kind == RX_NODE_EMPTY {
+        return true;
+    }
+    return false;
+}
+
+fn rxFindLiteral(text: Array<Int>, lit: Array<Int>, cis: Array<Int>, startAt: Int): Int {
+    if lit.length() == 0 {
+        return startAt;
+    }
+    let start = startAt;
+    if start < 0 {
+        start = 0;
+    }
+    let pos = start;
+    while pos + lit.length() <= text.length() {
+        let ok = true;
+        let k = 0;
+        while k < lit.length() {
+            let tc = text[pos + k];
+            if cis[k] == 1 {
+                if rxFoldEq(tc, lit[k]) == false {
+                    ok = false;
+                    break;
+                }
+            } else if tc != lit[k] {
+                ok = false;
+                break;
+            }
+            k = k + 1;
+        }
+        if ok {
+            return pos;
+        }
+        pos = pos + 1;
+    }
+    return -1;
+}
+
+fn rxEscapeText(text: String): String {
+    let chars = text.split("");
+    let out = "";
+    let i = 0;
+    while i < chars.length() {
+        let ch = chars[i];
+        let cp = ch.charCodeAt(0);
+        if cp == 92 || cp == 46 || cp == 43 || cp == 42 || cp == 63 || cp == 40 || cp == 41 || cp == 124 || cp == 91 || cp == 93 || cp == 123 || cp == 125 || cp == 94 || cp == 36 || cp == 35 || cp == 38 || cp == 45 || cp == 126 {
+            out = out + "\\" + ch;
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /**
  * An immutable compiled regular expression.
  *
@@ -196,24 +2492,35 @@ pub class RegexMatch {
  */
 pub class Pattern {
     /**
-    * Opaque handle to the compiled program in the runtime registry.
+    * Compatibility handle kept from the previous hosted engine.
     *
-    * Do not invent a handle by hand: start from `compile`,
-    * `tryCompile`, or `literalText`.
+    * The native engine keeps its compiled program inside the pattern
+    * object, so this value carries no meaning now. Do not invent a
+    * handle by hand: start from `compile`, `tryCompile`, or
+    * `literalText`.
     */
     let handle: Int;
     /** The decoded pattern text this pattern was built from. */
     let sourceText: String;
+    let prog: Array<RegexInst>;
+    let groupTotal: Int;
+    let namesList: Array<String>;
+    let litCps: Array<Int>;
+    let litCis: Array<Int>;
+    let wordU: Array<Int>;
+    let wordA: Array<Int>;
 
     /** Wrap a compiled-program handle; start from `compile`, `tryCompile`, or `literalText`. */
     init(handle: Int, sourceText: String) {
         this.handle = handle;
         this.sourceText = sourceText;
-    }
-
-    /** Free the compiled program when the last reference drops. */
-    deinit {
-        __rnx_regex_free(this.handle);
+        this.prog = [];
+        this.groupTotal = 0;
+        this.namesList = [""];
+        this.litCps = [];
+        this.litCis = [];
+        this.wordU = [];
+        this.wordA = [];
     }
 
     /**
@@ -238,7 +2545,14 @@ pub class Pattern {
     static compile(source: String, options: RegexOptions? = null): Pattern {
         let attempt = Pattern.tryCompile(source, options);
         if attempt.isErr() {
-            __rnx_regex_fail(__rnx_regex_error());
+            let message = "";
+            switch attempt {
+                case.Err(e): message = e;
+                pass;
+                case.Ok(_ignored): message = "invalid regex: unknown error";
+                pass;
+            }
+            assert(false, message);
         }
         return attempt.unwrap();
     }
@@ -248,8 +2562,6 @@ pub class Pattern {
     *
     * On failure the
     * `Err` carries the engine message, starting `invalid regex:`.
-    * On a freestanding target, which has no pattern engine, every
-    * pattern fails with `pattern engine unavailable on this target`.
     * @param source pattern text.
     * @param options compile flags and size limits, or `null` for the
     * defaults.
@@ -262,39 +2574,52 @@ pub class Pattern {
     * println!(r.isErr());
     */
     static tryCompile(source: String, options: RegexOptions? = null): Result<Pattern, String> {
-        let flags = 16;
+        let flags = new RegexFlags(false, false, false, false, true, false);
         let sizeLimit = 0;
-        let dfaSizeLimit = 0;
         let nestLimit = 0;
         if options != null {
             let o = options;
-            if o.caseInsensitive {
-                flags = flags + 1;
-            }
-            if o.multiLine {
-                flags = flags + 2;
-            }
-            if o.dotAll {
-                flags = flags + 4;
-            }
-            if o.ignoreWhitespace {
-                flags = flags + 8;
-            }
-            if o.unicode == false {
-                flags = flags - 16;
-            }
+            flags.ci = o.caseInsensitive;
+            flags.multi = o.multiLine;
+            flags.dotAll = o.dotAll;
+            flags.ext = o.ignoreWhitespace;
+            flags.uni = o.unicode;
             sizeLimit = o.sizeLimit;
-            dfaSizeLimit = o.dfaSizeLimit;
             nestLimit = o.nestLimit;
         }
-        let handle = __rnx_regex_compile(source, flags, sizeLimit, dfaSizeLimit, nestLimit);
-        if handle == 0 {
-            return Result.Err<Pattern, String>("invalid regex: pattern engine unavailable on this target");
+        if nestLimit <= 0 {
+            nestLimit = 250;
         }
-        if handle < 0 {
-            return Result.Err<Pattern, String>(__rnx_regex_error());
+        let parser = new RegexParser(source, flags, nestLimit);
+        let root = parser.parseRoot();
+        if parser.errMsg != "" {
+            return Result.Err<Pattern, String>(rxErrorText(source, parser.errMsg, parser.errPos));
         }
-        return Result.Ok<Pattern, String>(new Pattern(handle, source));
+        let budget = sizeLimit;
+        if budget <= 0 {
+            budget = 10000000;
+        }
+        let cap = budget / 16;
+        let compiler = new RegexCompiler(cap);
+        compiler.emit(new RegexInst(RX_OP_SAVE, 0, 0, []));
+        compiler.compile(root);
+        compiler.emit(new RegexInst(RX_OP_SAVE, 1, 0, []));
+        compiler.emit(new RegexInst(RX_OP_MATCH, 0, 0, []));
+        if compiler.errMsg != "" {
+            return Result.Err<Pattern, String>(rxErrorText(source, compiler.errMsg, 0));
+        }
+        let pat = new Pattern(0, source);
+        pat.prog = compiler.prog;
+        pat.groupTotal = parser.groupCount;
+        pat.namesList = parser.names;
+        let litCps: Array<Int> = [];
+        let litCis: Array<Int> = [];
+        rxCollectPrefix(root, litCps, litCis);
+        pat.litCps = litCps;
+        pat.litCis = litCis;
+        pat.wordU = rxWordRanges(true);
+        pat.wordA = rxWordRanges(false);
+        return Result.Ok<Pattern, String>(pat);
     }
 
     /**
@@ -312,7 +2637,7 @@ pub class Pattern {
     * println!(p.isMatch("a.b"), p.isMatch("axb"));
     */
     static literalText(source: String): Pattern {
-        let escaped = __rnx_regex_escape(source);
+        let escaped = rxEscapeText(source);
         return Pattern.compile(escaped);
     }
 
@@ -341,7 +2666,7 @@ pub class Pattern {
     * println!(Pattern.compile("(?<y>\\d\{4})-(\\d\{2})").captureCount());
     */
     fn captureCount(): Int {
-        return __rnx_regex_capture_count(this.handle);
+        return this.groupTotal;
     }
 
     /**
@@ -353,7 +2678,54 @@ pub class Pattern {
     * println!(Pattern.compile("(?<y>\\d\{4})-(?<m>\\d\{2})").groupNames().join(","));
     */
     fn groupNames(): Array<String> {
-        return __rnx_regex_group_names(this.handle);
+        let out: Array<String> = [];
+        let i = 1;
+        while i < this.namesList.length() {
+            if this.namesList[i] != "" {
+                out.push(this.namesList[i]);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn capsFor(text: String, fromIndex: Int, textCps: Array<Int>): Array<Int> {
+        if this.prog.length() == 0 {
+            return[];
+        }
+        let fromPos = fromIndex;
+        if fromPos < 0 {
+            fromPos = 0;
+        }
+        if fromPos > textCps.length() {
+            return[];
+        }
+        let slots = (this.groupTotal + 1) * 2;
+        if this.litCps.length() > 0 {
+            let cand = rxFindLiteral(textCps, this.litCps, this.litCis, fromPos);
+            while cand >= 0 {
+                let vm = new RegexVm(this.prog, textCps, slots, this.wordU, this.wordA);
+                let caps = vm.run(cand, cand);
+                if caps.length() > 0 {
+                    return caps;
+                }
+                cand = rxFindLiteral(textCps, this.litCps, this.litCis, cand + 1);
+            }
+            return[];
+        }
+        let vm = new RegexVm(this.prog, textCps, slots, this.wordU, this.wordA);
+        return vm.run(fromPos, -1);
+    }
+
+    fn groupIndexOf(name: String): Int {
+        let i = 1;
+        while i < this.namesList.length() {
+            if this.namesList[i] == name {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
     }
 
     /**
@@ -366,7 +2738,8 @@ pub class Pattern {
     * println!(Pattern.compile("\\d+").isMatch("abc123"));
     */
     fn isMatch(text: String): Bool {
-        return __rnx_regex_is_match(this.handle, text);
+        let cps = rxTextCps(text);
+        return this.capsFor(text, 0, cps).length() > 0;
     }
 
     /**
@@ -385,29 +2758,36 @@ pub class Pattern {
     * println!(p.search("a1 b22", 3)?.text);
     */
     fn search(text: String, fromIndex: Int = 0): RegexMatch? {
-        let spans = __rnx_regex_captures_spans(this.handle, text, fromIndex);
-        if spans.length() == 0 || spans[0] == 0 {
+        let cps = rxTextCps(text);
+        return this.searchFrom(text, cps, fromIndex);
+    }
+
+    fn searchFrom(text: String, cps: Array<Int>, fromIndex: Int): RegexMatch? {
+        let caps = this.capsFor(text, fromIndex, cps);
+        if caps.length() == 0 {
             return null;
         }
-        let texts = __rnx_regex_capture_texts(this.handle, text, fromIndex);
         let groups: Array<String? > = [];
-        let i = 0;
-        while i < texts.length() {
-            if spans[1 + i * 2] == -1 {
+        let g = 0;
+        while g <= this.groupTotal {
+            let s = caps[g * 2];
+            if s < 0 {
                 groups.push(null);
             } else {
-                groups.push(texts[i]);
+                groups.push(text.slice(s, caps[g * 2 + 1]));
+            }
+            g = g + 1;
+        }
+        let names = new Map<String, String? >();
+        let i = 1;
+        while i < this.namesList.length() {
+            let nm = this.namesList[i];
+            if nm != "" {
+                names.set(nm, groups[i]);
             }
             i = i + 1;
         }
-        let names = new Map<String, String? >();
-        for name in this.groupNames() {
-            let index = __rnx_regex_group_index(this.handle, name);
-            if index >= 0 && index < groups.length() {
-                names.set(name, groups[index]);
-            }
-        }
-        return new RegexMatch(texts[0], spans[1], spans[2], groups, names);
+        return new RegexMatch(text.slice(caps[0], caps[1]), caps[0], caps[1], groups, names);
     }
 
     /**
@@ -429,8 +2809,9 @@ pub class Pattern {
     fn findMatches(text: String, limit: Int = 0): Array<RegexMatch> {
         let out: Array<RegexMatch> = [];
         let start = 0;
+        let cps = rxTextCps(text);
         while limit <= 0 || out.length() < limit {
-            let m = this.search(text, start);
+            let m = this.searchFrom(text, cps, start);
             if m == null {
                 break;
             }
@@ -444,6 +2825,106 @@ pub class Pattern {
             }
         }
         return out;
+    }
+
+    fn expandReplacement(replacement: String, groups: Array<String? >): String {
+        let chars = replacement.split("");
+        let n = chars.length;
+        let out = "";
+        let i = 0;
+        while i < n {
+            let ch = chars[i];
+            if ch != "$" {
+                out = out + ch;
+                i = i + 1;
+                continue;
+            }
+            if i + 1 >= n {
+                out = out + "$";
+                i = i + 1;
+                continue;
+            }
+            let next = chars[i + 1];
+            if next == "$" {
+                out = out + "$";
+                i = i + 2;
+                continue;
+            }
+            if next.charCodeAt(0) == 123 {
+                let j = i + 2;
+                let found = -1;
+                while j < n {
+                    if chars[j] == "}" {
+                        found = j;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if found < 0 {
+                    out = out + replacement.slice(i, n);
+                    break;
+                }
+                let nameParts: Array<String> = [];
+                let k = i + 2;
+                while k < found {
+                    nameParts.push(chars[k]);
+                    k = k + 1;
+                }
+                out = out + this.replacementGroup(nameParts.join(""), groups);
+                i = found + 1;
+                continue;
+            }
+            let nc = next.charCodeAt(0);
+            let isNameStart = (nc >= 48 && nc <= 57) || (nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || nc == 95;
+            if isNameStart == false {
+                out = out + "$";
+                i = i + 1;
+                continue;
+            }
+            let j = i + 1;
+            while j < n {
+                let cc = chars[j].charCodeAt(0);
+                let ok = (cc >= 48 && cc <= 57) || (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc == 95;
+                if ok == false {
+                    break;
+                }
+                j = j + 1;
+            }
+            let nameParts2: Array<String> = [];
+            let k2 = i + 1;
+            while k2 < j {
+                nameParts2.push(chars[k2]);
+                k2 = k2 + 1;
+            }
+            out = out + this.replacementGroup(nameParts2.join(""), groups);
+            i = j;
+        }
+        return out;
+    }
+
+    fn replacementGroup(name: String, groups: Array<String? >): String {
+        if name.length() == 0 {
+            return "";
+        }
+        let allDigits = rxAllDigits(name);
+        if allDigits {
+            let idx = rxParseDecimal(name);
+            if idx >= 0 && idx < groups.length() {
+                let g = groups[idx];
+                if g != null {
+                    return g;
+                }
+            }
+            return "";
+        }
+        let idx = this.groupIndexOf(name);
+        if idx >= 0 && idx < groups.length() {
+            let g = groups[idx];
+            if g != null {
+                return g;
+            }
+        }
+        return "";
     }
 
     /**
@@ -463,7 +2944,11 @@ pub class Pattern {
     * println!(p.replaceFirst("user@host", "$2/$1"));
     */
     fn replaceFirst(text: String, replacement: String): String {
-        return __rnx_regex_replace(this.handle, text, replacement, 1);
+        let m = this.search(text, 0);
+        if m == null {
+            return text;
+        }
+        return text.slice(0, m.start) + this.expandReplacement(replacement, m.groups) + text.slice(m.end, text.length());
     }
 
     /**
@@ -479,7 +2964,35 @@ pub class Pattern {
     * println!(p.replaceAllMatches("a  b\tc", " "));
     */
     fn replaceAllMatches(text: String, replacement: String): String {
-        return __rnx_regex_replace(this.handle, text, replacement, 0);
+        let out = "";
+        let last = 0;
+        let start = 0;
+        let lastEnd = -1;
+        let cps = rxTextCps(text);
+        while true {
+            let m = this.searchFrom(text, cps, start);
+            if m == null {
+                break;
+            }
+            if m.start == m.end && m.start == lastEnd {
+                start = m.end + 1;
+                if start > text.length() {
+                    break;
+                }
+                continue;
+            }
+            out = out + text.slice(last, m.start) + this.expandReplacement(replacement, m.groups);
+            last = m.end;
+            lastEnd = m.end;
+            start = m.end;
+            if m.start == m.end {
+                start = m.end + 1;
+            }
+            if start > text.length() {
+                break;
+            }
+        }
+        return out + text.slice(last, text.length());
     }
 
     /**
@@ -501,8 +3014,9 @@ pub class Pattern {
         let out = "";
         let last = 0;
         let start = 0;
+        let cps = rxTextCps(text);
         while true {
-            let m = this.search(text, start);
+            let m = this.searchFrom(text, cps, start);
             if m == null {
                 break;
             }
@@ -536,8 +3050,61 @@ pub class Pattern {
     * println!(Pattern.compile("\\s+").splitMatches("a  b c").join("|"));
     */
     fn splitMatches(text: String, limit: Int = 0): Array<String> {
-        return __rnx_regex_split(this.handle, text, limit);
+        let out: Array<String> = [];
+        let last = 0;
+        let start = 0;
+        let cps = rxTextCps(text);
+        while true {
+            if limit > 0 && out.length() >= limit - 1 {
+                break;
+            }
+            let m = this.searchFrom(text, cps, start);
+            if m == null {
+                break;
+            }
+            out.push(text.slice(last, m.start));
+            last = m.end;
+            start = m.end;
+            if m.start == m.end {
+                start = m.end + 1;
+            }
+            if start > text.length() {
+                break;
+            }
+        }
+        out.push(text.slice(last, text.length()));
+        return out;
     }
+}
+
+fn rxAllDigits(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    let chars = name.split("");
+    let i = 0;
+    while i < chars.length() {
+        let c = chars[i].charCodeAt(0);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rxParseDecimal(name: String): Int {
+    let chars = name.split("");
+    let value = 0;
+    let i = 0;
+    while i < chars.length() {
+        value = value * 10 + (chars[i].charCodeAt(0) - 48);
+        i = i + 1;
+        if value > 100000000 {
+            return value;
+        }
+    }
+    return value;
 }
 
 extension String {

@@ -75,3 +75,7 @@ println!(p.isMatch("a.b"), p.isMatch("axb"));
 ```
 
 This prints `true false`.
+
+## Pattern limits
+
+Search runs in worst-case linear time for a fixed pattern, including on freestanding targets, where this package carries its own engine. Patterns that need lookaround, backreferences, or atomic groups do not compile: `tryCompile` answers `Err` with an `invalid regex:` message for them, and a literal pattern in source is a compile error. Greedy and lazy quantifiers, counted repetitions, named groups, inline flags, POSIX classes inside `[...]`, class intersection with `&&`, and unicode properties such as `\pL` are all supported.

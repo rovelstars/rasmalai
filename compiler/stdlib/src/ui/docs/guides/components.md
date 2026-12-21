@@ -7,9 +7,9 @@ order: 40
 
 # Components
 
-The value API has a small set of controls. Each one takes its label or value as
-the first argument and its callback last, so a form reads in the same order as
-the data it edits.
+The value API has a small set of controls. In markup each one takes its
+text as content or as the `text` attribute and its callback as a named
+attribute, so a form reads in the same order as the data it edits.
 
 ```rnx
 import { Button, ButtonTone, Checkbox, Divider, Page, Progress, Slider, Stack, TextField, View } from "@std/ui"
@@ -23,17 +23,17 @@ class Draft {
 }
 
 fn Editor(state: Draft): View {
-    return Page(title: "Editor", padding: 20, gap: 12) {
-        TextField(state.title, "Title", (v: String) => { state.title = v })
-        Checkbox("Published", state.published, () => { state.published = !state.published })
-        Slider("Cover size", state.cover, (v: Float) => { state.cover = v })
-        Progress(state.cover)
-        Divider()
-        Stack(horizontal: true, gap: 8) {
-            Button("Save", () => state.save())
-            Button("Delete", () => state.remove(), tone: ButtonTone.danger)
-        }
-    }
+    return <Page title="Editor" padding={20} gap={12}>
+        <TextField text={state.title} placeholder="Title" onChange={(v: String) => { state.title = v }} />
+        <Checkbox on={state.published} onToggle={() => { state.published = !state.published }}>Published</Checkbox>
+        <Slider value={state.cover} onChange={(v: Float) => { state.cover = v }}>Cover size</Slider>
+        <Progress value={state.cover} />
+        <Divider />
+        <Stack horizontal gap={8}>
+            <Button onTap={() => state.save()}>Save</Button>
+            <Button onTap={() => state.remove()} tone={ButtonTone.danger}>Delete</Button>
+        </Stack>
+    </Page>
 }
 ```
 
@@ -43,19 +43,20 @@ Callbacks receive the new value: `TextField` passes a `String`, `Slider` passes 
 
 ## Buttons
 
-`Button(label, onTap)` is the default. The named options change the visual role,
-not the callback:
+`Button` takes its text as content and `onTap` as an attribute. The other
+attributes change the visual role, not the callback. A bare attribute such
+as `round` means `true`:
 
 ```rnx
 import { Button, ButtonSize, ButtonTone, Stack, View } from "@std/ui"
 
 fn Actions(): View {
-    return Stack(horizontal: true, gap: 8) {
-        Button("Save", () => {}, tone: ButtonTone.accent)
-        Button("Delete", () => {}, tone: ButtonTone.danger, size: ButtonSize.sm)
-        Button("More", () => {}, tone: ButtonTone.ghost)
-        Button("7", () => {}, round: true, accent: true, textSize: 22)
-    }
+    return <Stack horizontal gap={8}>
+        <Button onTap={() => {}} tone={ButtonTone.accent}>Save</Button>
+        <Button onTap={() => {}} tone={ButtonTone.danger} size={ButtonSize.sm}>Delete</Button>
+        <Button onTap={() => {}} tone={ButtonTone.ghost}>More</Button>
+        <Button onTap={() => {}} round accent textSize={22}>7</Button>
+    </Stack>
 }
 ```
 
@@ -64,7 +65,7 @@ fn Actions(): View {
 makes the control a pill or a circle when the width and height match. `accent`
 selects the accent fill without changing the tone. `gradient` draws the fill as
 one linear gradient record, which keeps the edges antialiased. `textSize` sets
-the label size in logical pixels.
+the text size in logical pixels.
 
 ## Images and scenes
 
@@ -77,13 +78,13 @@ import { ByteBuffer } from "@std/bytes"
 import { Canvas, Card, Image, ImageFit, Scene, View, rgba } from "@std/ui"
 
 fn Artwork(png: ByteBuffer): View {
-    return Card(title: "Artwork", padding: 12) {
-        Image(png, fit: ImageFit.contain, width: 320, height: 180)
-        Scene("swatch", 320, 80, (c: Canvas) => {
+    return <Card title="Artwork" padding={12}>
+        <Image data={png} fit={ImageFit.contain} width={320} height={180} />
+        <Scene name="swatch" width={320} height={80} paint={(c: Canvas) => {
             c.fill(rgba(17, 19, 23, 255))
             c.roundRect(rgba(96, 147, 246, 255), 16.0, 16.0, 96.0, 48.0, 10.0)
-        })
-    }
+        }} />
+    </Card>
 }
 ```
 

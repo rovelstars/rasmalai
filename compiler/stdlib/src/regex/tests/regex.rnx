@@ -1,0 +1,184 @@
+import {
+    Pattern,
+    RegexMatch,
+    RegexOptions
+} from "../lib";
+
+test fn matchAndGroups() {
+    let p = Pattern.compile("(?<id>\\d+)");
+    assert(p.isMatch("order 42 shipped"), "digits match");
+    assert(p.isMatch("no digits") == false, "no digits do not match");
+    let m = p.search("order 42 shipped");
+    assert(m != null, "search finds the id");
+    assert(m?.text == "42", "whole match text");
+    assert(m?.start == 6 && m?.end == 8, "character span");
+    assert((m?.groupNamed("id") ?? "none") == "42", "named group");
+    assert((m?.group(1) ?? "none") == "42", "numbered group");
+    assert(m?.group(9) == null, "missing group is null");
+    assert(p.captureCount() == 1, "capture count");
+    assert(p.groupNames().join(",") == "id", "group names");
+    assert(p.search("plain") == null, "no match is null");
+    let all = p.findMatches("a1 b22 c333");
+    assert(all.length() == 3 && all[2].text == "333", "findMatches in order");
+    assert(p.findMatches("a1 b22 c333", 2).length() == 2, "findMatches limit");
+}
+
+test fn optionalAndAlternationGroups() {
+    let opt = Pattern.compile("(a)(b)?");
+    let m = opt.search("xa");
+    assert(m?.group(2) == null, "skipped group is null");
+    assert((m?.group(1) ?? "none") == "a", "first group took part");
+    let alt = Pattern.compile("(a)|(b)").search("b");
+    assert(alt?.group(1) == null, "left alternative skipped");
+    assert((alt?.group(2) ?? "none") == "b", "right alternative took part");
+    let word = Pattern.compile("(?<word>b.r)");
+    let w = word.search("aé bor");
+    assert(w?.start == 3 && w?.end == 6, "unicode span counts characters");
+    assert((w?.groupNamed("word") ?? "none") == "bor", "named word group");
+    let nested = Pattern.compile("((a)(b))").search("ab");
+    assert((nested?.group(1) ?? "none") == "ab", "outer group");
+    assert((nested?.group(2) ?? "none") == "a", "inner group one");
+    assert((nested?.group(3) ?? "none") == "b", "inner group two");
+}
+
+test fn countedRepetitions() {
+    assert(Pattern.compile("\\d\{4}").isMatch("2026"), "four digits");
+    assert(Pattern.compile("\\d\{4}").isMatch("202") == false, "three digits");
+    assert(Pattern.compile("[0-9]\{4}").isMatch("2026"), "class counted");
+    assert(Pattern.compile("a\{2}").isMatch("aa"), "exact count");
+    assert(Pattern.compile("a\{2}").isMatch("a") == false, "under count");
+    let dated = Pattern.compile("(?<year>\\d\{4})-(?<month>\\d\{2})");
+    let m = dated.search("released 2026-12");
+    assert((m?.groupNamed("year") ?? "none") == "2026", "year group");
+    assert((m?.groupNamed("month") ?? "none") == "12", "month group");
+    assert(Pattern.compile("a\{2,}").isMatch("aaaaa"), "open range");
+    assert(Pattern.compile("a\{2,3}").search("aaaa")?.text == "aaa", "greedy range stops at max");
+    assert(Pattern.compile("a\{2,3}?").search("aaaa")?.text == "aa", "lazy range stops at min");
+    assert(Pattern.compile("(ab)\{2}").isMatch("abab"), "group counted");
+    assert(Pattern.compile("a\{0}").search("b")?.text == "", "zero count is empty");
+    let hundred = "a".repeat(100);
+    assert(Pattern.compile("^a\{100}$").isMatch(hundred), "hundred anchors");
+    assert(Pattern.compile("^a\{100}$").isMatch(hundred + "a") == false, "hundred plus one");
+    let badRange = Pattern.tryCompile("a" + "\{2,1}");
+    assert(badRange.isErr(), "reversed range is an error");
+    let badCount = Pattern.tryCompile("x" + "\{a}");
+    assert(badCount.isErr(), "non numeric count is an error");
+}
+
+test fn lazyAndGreedy() {
+    assert(Pattern.compile("a+?").search("aaa")?.text == "a", "lazy plus takes one");
+    assert(Pattern.compile("a+").search("aaa")?.text == "aaa", "greedy plus takes all");
+    assert(Pattern.compile("a*?").search("aaa")?.text == "", "lazy star takes none");
+    assert(Pattern.compile("<(.*?)>").search("<a><b>")?.group(1) == "a", "lazy capture stops early");
+    assert(Pattern.compile("<(.*)>").search("<a><b>")?.group(1) == "a><b", "greedy capture runs long");
+    assert(Pattern.compile("(?U)a+").search("aaa")?.text == "a", "ungreedy flag swaps preference");
+    assert(Pattern.compile("a+?b").search("aab")?.text == "aab", "lazy still satisfies the tail");
+    let first = Pattern.compile("a|ab").search("ab");
+    assert(first?.text == "a", "leftmost alternative wins");
+    let second = Pattern.compile("ab|a").search("ab");
+    assert(second?.text == "ab", "longer first alternative wins");
+    let caps = Pattern.compile("(a+)(a)").search("aaa");
+    assert((caps?.group(1) ?? "none") == "aa", "greedy first group leaves one");
+}
+
+test fn classesAndAnchors() {
+    assert(Pattern.compile("^\\d+$").isMatch("42"), "anchored digits");
+    assert(Pattern.compile("^\\d+$").isMatch("4x") == false, "anchored rejects tail");
+    assert(Pattern.compile("a$").isMatch("a\nb") == false, "dollar is end without multiline");
+    assert(Pattern.compile("(?m)a$").isMatch("a\nb"), "multiline dollar at line end");
+    assert(Pattern.compile("(?m)^b").isMatch("a\nb"), "multiline caret at line start");
+    assert(Pattern.compile("^b").search("ab", 1) == null, "caret reads whole text not the offset");
+    assert(Pattern.compile("\\Aabc\\z").isMatch("abc"), "text anchors");
+    assert(Pattern.compile("[^@\\s]+@[^@\\s]+").isMatch("user@example.com"), "negated class");
+    assert(Pattern.compile("[a-z&&[^b]]").isMatch("c"), "class intersection keeps c");
+    assert(Pattern.compile("[a-z&&[^b]]").isMatch("b") == false, "class intersection drops b");
+    assert(Pattern.compile("[]a]").isMatch("]"), "leading bracket is literal");
+    assert(Pattern.compile("[a-]").isMatch("-"), "trailing dash is literal");
+    assert(Pattern.compile("[[:alpha:]]+").search("abc1")?.text == "abc", "posix alpha");
+    assert(Pattern.compile("[[:^digit:]]").isMatch("a"), "negated posix digit");
+    assert(Pattern.compile("\\bword\\b").isMatch("a word here"), "word boundaries");
+    assert(Pattern.compile("\\Bord").search("word")?.text == "ord", "non boundary");
+    assert(Pattern.compile("\\d\\D").isMatch("1a"), "digit then non digit");
+}
+
+test fn caseInsensitiveAndFlags() {
+    assert(Pattern.compile("(?i)HELLO").isMatch("hello"), "inline insensitive");
+    assert(Pattern.compile("HELLO", new RegexOptions(caseInsensitive: true)).isMatch("hello"), "option insensitive");
+    assert(Pattern.compile("(?i)[a-z]+").isMatch("ABC"), "class insensitive");
+    assert(Pattern.compile("(?i)[^k]").isMatch("K") == false, "negated class insensitive");
+    assert(Pattern.compile("(?i)k").isMatch("K"), "kelvin sign folds to k");
+    assert(Pattern.compile("(?i)ſ").isMatch("s"), "long s folds to s");
+    assert(Pattern.compile("(?i:a)b").isMatch("Ab"), "scoped flag group");
+    assert(Pattern.compile("(?i:a)b").isMatch("aB") == false, "scoped flag ends at group");
+    assert(Pattern.compile("(?s).").isMatch("\n"), "dotall dot matches newline");
+    assert(Pattern.compile(".").isMatch("\n") == false, "plain dot skips newline");
+    assert(Pattern.compile("(?x)a b").isMatch("ab"), "extended ignores spaces");
+    assert(Pattern.compile("(?x)a\\ b").isMatch("a b"), "extended escaped space is literal");
+    assert(Pattern.compile("\\w+", new RegexOptions(unicode: false)).isMatch("é") == false, "ascii word mode");
+    assert(Pattern.compile("\\w").isMatch("é"), "unicode word mode");
+    assert(Pattern.compile("\\d").isMatch("٥"), "unicode decimal digit");
+    assert(Pattern.compile("\\s").isMatch(" "), "unicode space");
+}
+
+test fn replaceAndSplit() {
+    let pair = Pattern.compile("(\\w+)@(\\w+)");
+    assert(pair.replaceFirst("user@host x@y", "$2/$1") == "host/user x@y", "replace first swaps");
+    assert(pair.replaceAllMatches("user@host x@y", "$$") == "$ $", "double dollar is literal");
+    let digits = Pattern.compile("\\d+");
+    assert(digits.replaceAllBy("a1 b22", (m: RegexMatch): String => "[" + m.text + "]") == "a[1] b[22]", "replace by closure");
+    let spaces = Pattern.compile("\\s+");
+    assert(spaces.splitMatches("a  b c").join("|") == "a|b|c", "split on spaces");
+    assert(Pattern.compile(",").splitMatches("a,b,c", 2).join("|") == "a|b,c", "split limit keeps remainder");
+    assert(Pattern.compile(",").splitMatches(",a,").join("|") == "|a|", "split ends leave empty pieces");
+    assert(Pattern.compile("").splitMatches("ab").join("|") == "|a|b|", "empty pattern split");
+    assert(Pattern.compile("x*").replaceAllMatches("abxd", "-") == "-a-b-d-", "empty matches in replace all");
+    assert(Pattern.compile("(a)?b").replaceAllMatches("b ab", "[$1]") == "[] [a]", "missing group expands empty");
+    assert(Pattern.compile("a").replaceFirst("a", "$0-$9-$$") == "a--$", "whole match and missing group");
+    let lit = Pattern.literalText("a.b");
+    assert(lit.isMatch("a.b") && lit.isMatch("axb") == false, "literal text quotes dots");
+    assert(Pattern.literalText("a+b*").isMatch("xa+b*y"), "literal text quotes plus and star");
+}
+
+test fn tryCompileErrors() {
+    let bad = "[unclosed";
+    let r = Pattern.tryCompile(bad);
+    assert(r.isErr() && r.isOk() == false, "unclosed class reports err");
+    let message = "";
+    switch r {
+        case.Err(e): message = e;
+        pass;
+        case.Ok(_ignored): message = "";
+        pass;
+    }
+    assert(message.slice(0, 16) == "invalid regex: r", "error text prefix");
+    let backref = "(a)" + "\\1";
+    assert(Pattern.tryCompile(backref).isErr(), "backreference is unsupported");
+    let lookahead = "(?=" + "a)a";
+    assert(Pattern.tryCompile(lookahead).isErr(), "lookahead is unsupported");
+    let lookbehind = "(?<=" + "a)b";
+    assert(Pattern.tryCompile(lookbehind).isErr(), "lookbehind is unsupported");
+    let atomic = "(?>" + "a)";
+    assert(Pattern.tryCompile(atomic).isErr(), "atomic group is unsupported");
+    let dup = "(?<n>a)(?<" + "n>b)";
+    assert(Pattern.tryCompile(dup).isErr(), "duplicate group name is an error");
+    assert(Pattern.tryCompile("*" + "a").isErr(), "leading star is an error");
+    assert(Pattern.tryCompile("a" + "\{2,1}").isErr(), "reversed count range");
+    assert(Pattern.tryCompile("a+", new RegexOptions(sizeLimit: 1)).isErr(), "tiny size budget");
+    assert(Pattern.tryCompile("((a))", new RegexOptions(nestLimit: 1)).isErr(), "nest limit exceeded");
+    assert(Pattern.tryCompile("((a))", new RegexOptions(nestLimit: 5)).isOk(), "nest limit within budget");
+    let good = Pattern.tryCompile("\\d+");
+    assert(good.isOk(), "good pattern compiles");
+    assert(good.unwrap().search("abc123")?.text == "123", "compiled pattern searches");
+}
+
+test fn catastrophicPatternsFinish() {
+    let a40 = "a".repeat(40);
+    assert(Pattern.compile("(a+)+$").isMatch(a40 + "b") == false, "nested plus fails fast");
+    assert(Pattern.compile("^(a|a)*$").isMatch(a40 + "b") == false, "alternation star fails fast");
+    assert(Pattern.compile("^(a|aa)+$").isMatch(a40 + "b") == false, "overlapping alternatives fail fast");
+    assert(Pattern.compile("^([a-zA-Z]+)*$").isMatch(a40 + "!") == false, "class star fails fast");
+    assert(Pattern.compile("(a+)+$").isMatch(a40), "nested plus still matches clean input");
+    let big = "a".repeat(5000);
+    assert(Pattern.compile("(a+)+$").isMatch(big + "b") == false, "long input stays linear");
+    assert(Pattern.compile("(a+)+$").search(big + "b") == null, "long search answers null");
+}

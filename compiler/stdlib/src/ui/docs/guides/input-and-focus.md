@@ -22,12 +22,12 @@ class Profile {
 }
 
 fn Form(state: Profile): View {
-    return Page(title: "Profile", padding: 20, gap: 12) {
-        Text("Name")
-        TextField(state.name, "Your name", (v: String) => { state.name = v })
-        Checkbox("Public", state.visible, () => { state.visible = !state.visible })
-        Button("Save", () => state.save())
-    }
+    return <Page title="Profile" padding={20} gap={12}>
+        <Text>Name</Text>
+        <TextField text={state.name} placeholder="Your name" onChange={(v: String) => { state.name = v }} />
+        <Checkbox on={state.visible} onToggle={() => { state.visible = !state.visible }}>Public</Checkbox>
+        <Button onTap={() => state.save()}>Save</Button>
+    </Page>
 }
 ```
 
@@ -51,7 +51,7 @@ flag there, or use the builder for a control that stays disabled:
 import { Button, Node, Tree, View } from "@std/ui"
 
 fn SaveButton(ready: Bool): View {
-    let save = Button("Save", () => {})
+    let save = <Button onTap={() => {}}>Save</Button>
     save.onMount((t: Tree, n: Node) => {
         n.disabled(!ready)
         n.tooltip("Fill every field first")
@@ -77,19 +77,19 @@ class BoardState {
 }
 
 fn Board(state: BoardState): View {
-    let card = Card(title: "Drag me")
+    let card = <Card title="Drag me" />
     card.draggable("text", "hello drop")
 
-    let zone = Card(title: "Drop text here")
+    let zone = <Card title="Drop text here" />
     zone.dropTarget("text", (d: DragData) => {
         state.last = d.kind + " " + d.text
     })
 
-    return Page(title: "Board", padding: 20, gap: 12) {
-        card
-        zone
-        Text(state.last)
-    }
+    return <Page title="Board" padding={20} gap={12}>
+        {card}
+        {zone}
+        <Text text={state.last} />
+    </Page>
 }
 ```
 

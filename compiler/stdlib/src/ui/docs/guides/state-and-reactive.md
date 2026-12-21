@@ -61,13 +61,13 @@ that component and nothing else:
 import { Button, Page, Reactive, Signal, Text, View } from "@std/ui"
 
 fn Counter(rx: Reactive, count: Signal<Int>): View {
-    return Page(title: "Counter") {
-        rx.component("label", () => {
+    return <Page title="Counter">
+        {rx.component("label", () => {
             let n = count.get() as Int
-            return Text(n.toString() + " clicks")
-        })
-        Button("Add", () => { count.set(count.get() + 1) })
-    }
+            return <Text text={n.toString() + " clicks"} />
+        })}
+        <Button onTap={() => { count.set(count.get() + 1) }}>Add</Button>
+    </Page>
 }
 ```
 
@@ -93,13 +93,13 @@ import { App } from "@std/app"
 import { Button, Page, Reactive, Signal, Text, View } from "@std/ui"
 
 fn Counter(rx: Reactive, count: Signal<Int>): View {
-    return Page(title: "Counter") {
-        rx.component("label", () => {
+    return <Page title="Counter">
+        {rx.component("label", () => {
             let n = count.get() as Int
-            return Text(n.toString() + " clicks")
-        })
-        Button("Add", () => { count.set(count.get() + 1) })
-    }
+            return <Text text={n.toString() + " clicks"} />
+        })}
+        <Button onTap={() => { count.set(count.get() + 1) }}>Add</Button>
+    </Page>
 }
 
 fn Main(): Int {

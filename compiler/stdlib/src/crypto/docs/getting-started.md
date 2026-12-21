@@ -7,7 +7,7 @@ order: 10
 
 # Getting started with @std/crypto
 
-SHA-256, SHA-384, and SHA-512 turn bytes into a fixed-size digest. Reach for `@std/crypto` when a file, frame, or token needs a fingerprint, a MAC, or derived key bytes. Hashing needs no capability; only `randomBytes` draws OS entropy and needs the `random` capability from `@std/random`.
+SHA-256, SHA-384, and SHA-512 turn bytes into a fixed-size digest. Reach for `@std/crypto` when a file, frame, or token needs a fingerprint, a MAC, or derived key bytes. Hashing needs no capability; only the random functions (`randomBytes`, `generateKey`, `randomUUID`) draw OS entropy and need the `random` capability from `@std/random`.
 
 ## One-shot digests
 
@@ -42,51 +42,52 @@ That prints the SHA-512 of `abc`. Splitting at any byte, including inside a 128-
 
 ## MACs, derivation, and entropy
 
-`hmacSha256` authenticates a message under a key; `verifyHmac` checks a MAC and answers `false` instead of throwing on a mismatch. `randomBytes` draws fresh bytes from the operating system.
+`sign` with `SignAlgorithm.HmacSha256` authenticates a message under a key; `verify` checks a MAC and answers `false` instead of throwing on a mismatch. `randomBytes` draws fresh bytes from the operating system, and `randomUUID` formats sixteen such bytes as a version 4 UUID.
 
 ```rnx
-import { hmacSha256, verifyHmac, randomBytes, HashAlgorithm, toHex } from "@std/crypto";
+import { sign, verify, SignAlgorithm, randomBytes, randomUUID, toHex } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 
 let key = ByteBuffer.fromString("secret");
 let data = ByteBuffer.fromString("payload");
-let mac = hmacSha256(key, data);
-println!(verifyHmac(HashAlgorithm.Sha256, key, data, mac));
+let mac = sign(SignAlgorithm.HmacSha256, key, data);
+println!(verify(SignAlgorithm.HmacSha256, key, mac, data));
 println!(toHex(mac));
 println!(randomBytes(8).length());
+println!(randomUUID().length());
 ```
 
-The first line prints `true`. The second prints the MAC as hex, which differs on every key and message. The third prints `8`. `hkdf` and `pbkdf2` derive key bytes from input material, a salt, and caller-chosen parameters; see the API reference for their `Result` errors.
+The first line prints `true`. The second prints the MAC as hex, which differs on every key and message. The third prints `8`, and the fourth prints `36`. `deriveKey` (HKDF with SHA-256) and `pbkdf2` derive key bytes from input material, a salt, and caller-chosen parameters; see the API reference for their `Result` errors.
 
 ## Encrypt with AES-GCM
 
-`generateAesGcmKey` draws a 32-byte key and `generateAesGcmNonce` a 12-byte nonce from OS entropy. `aesGcmEncrypt` returns the ciphertext and tag separately; `aesGcmDecrypt` checks the tag before releasing any plaintext. Never reuse a nonce under the same key.
+`generateKey(KeyAlgorithm.AesGcm256)` draws a 32-byte key and `generateAesGcmNonce` a 12-byte nonce from OS entropy. `encrypt` with `CipherAlgorithm.AesGcm` returns the ciphertext and tag separately; `decrypt` checks the tag before releasing any plaintext. Never reuse a nonce under the same key.
 
 ```rnx
-import { aesGcmEncrypt, aesGcmDecrypt, generateAesGcmKey, generateAesGcmNonce } from "@std/crypto";
+import { encrypt, decrypt, CipherAlgorithm, generateKey, KeyAlgorithm, generateAesGcmNonce } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 
-let key = generateAesGcmKey();
+let key = generateKey(KeyAlgorithm.AesGcm256);
 let nonce = generateAesGcmNonce();
-let sealed = aesGcmEncrypt(key, nonce, ByteBuffer.fromString("abc"), ByteBuffer.fromString("ctx")).unwrap();
-println!(aesGcmDecrypt(key, nonce, sealed.ciphertext, sealed.tag, ByteBuffer.fromString("ctx")).unwrap().readString(0, 3));
+let sealed = encrypt(CipherAlgorithm.AesGcm, key, nonce, ByteBuffer.fromString("abc"), ByteBuffer.fromString("ctx")).unwrap();
+println!(decrypt(CipherAlgorithm.AesGcm, key, nonce, sealed.ciphertext, sealed.tag, ByteBuffer.fromString("ctx")).unwrap().readString(0, 3));
 ```
 
 That prints `abc`. Keys are 16 or 32 bytes (AES-128 or AES-256); the `ring` backend has no AES-192, so a 24-byte key returns `Err`.
 
 ## Sign with Ed25519
 
-`ed25519GenerateKey` returns a pair of raw bytes: the 32-byte seed secret key and the 32-byte public key. Signing is deterministic, and `ed25519Verify` never throws.
+`generateEd25519KeyPair` returns a pair of raw bytes in an `Ed25519KeyPair` record: the 32-byte seed `secret` and the 32-byte `publicKey`. Signing goes through `sign` with `SignAlgorithm.Ed25519` and is deterministic; `verify` never throws.
 
 ```rnx
-import { ed25519GenerateKey, ed25519Sign, ed25519Verify } from "@std/crypto";
+import { generateEd25519KeyPair, sign, verify, SignAlgorithm } from "@std/crypto";
 import { ByteBuffer } from "@std/bytes";
 
-let pair = ed25519GenerateKey().unwrap();
+let pair = generateEd25519KeyPair().unwrap();
 let msg = ByteBuffer.fromString("abc");
-let sig = ed25519Sign(pair.secretKey, msg).unwrap();
-println!(ed25519Verify(pair.publicKey, msg, sig));
-println!(ed25519Verify(pair.publicKey, ByteBuffer.fromString("abd"), sig));
+let sig = sign(SignAlgorithm.Ed25519, pair.secret, msg);
+println!(verify(SignAlgorithm.Ed25519, pair.publicKey, sig, msg));
+println!(verify(SignAlgorithm.Ed25519, pair.publicKey, sig, ByteBuffer.fromString("abd")));
 ```
 
 That prints `true` and then `false`.

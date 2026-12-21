@@ -9270,6 +9270,11 @@ private fn monoRichRuns(
                                     outline(d, th.border, x, by, box, box)
                                     if this.checked[id] {
                                         d.fillRect(th.accent, x + 3.0, by + 3.0, box - 6.0, box - 6.0)
+                                        if r == 13 {
+                                            let c = new Canvas(d, x, by, box, box, th)
+                                            c.line(th.accentText, 4.0, box / 2.0, box * 0.42, box - 4.0, 2.0)
+                                            c.line(th.accentText, box * 0.42, box - 4.0, box - 4.0, 4.0, 2.0)
+                                        }
                                     }
                                 }
                                 if id == this.focus && this.focusVisible {
@@ -10116,23 +10121,23 @@ private fn monoRichRuns(
                             return v
                         }
 
-                        private fn textView(s: String, align: Align = Align.start): View {
+                        private fn textView(text: String, align: Align = Align.start): View {
                             let v = new View(ViewKind.textKind)
-                            v.text = s
+                            v.text = text
                             v.align = align
                             return v
                         }
 
-                        private fn headingView(s: String, align: Align = Align.start): View {
+                        private fn headingView(text: String, align: Align = Align.start): View {
                             let v = new View(ViewKind.headingKind)
-                            v.text = s
+                            v.text = text
                             v.align = align
                             v.level = 2
                             return v
                         }
 
                         private fn buttonView(
-                            label: String,
+                            text: String,
                             onTap: fn(): Void,
                             height: Int = 0,
                             padding: Int = -1,
@@ -10143,7 +10148,7 @@ private fn monoRichRuns(
                             textSize: Int = 0,
                             tone: ButtonTone = ButtonTone.neutral,): View {
                                 let v = new View(ViewKind.buttonKind)
-                                v.text = label
+                                v.text = text
                                 v.align = Align.center
                                 v.onTap = onTap
                                 v.height = height
@@ -10157,25 +10162,25 @@ private fn monoRichRuns(
                                 return v
                             }
 
-                            private fn checkboxView(label: String, on: Bool, onToggle: fn(): Void): View {
+                            private fn checkboxView(text: String, on: Bool, onToggle: fn(): Void): View {
                                 let v = new View(ViewKind.checkboxKind)
-                                v.text = label
+                                v.text = text
                                 v.checked = on
                                 v.onToggle = onToggle
                                 return v
                             }
 
-                            private fn sliderView(label: String, value: Float, onChange: fn(Float): Void): View {
+                            private fn sliderView(text: String, value: Float, onChange: fn(Float): Void): View {
                                 let v = new View(ViewKind.sliderKind)
-                                v.text = label
+                                v.text = text
                                 v.value = value
                                 v.onChange = onChange
                                 return v
                             }
 
-                            private fn textFieldView(value: String, placeholder: String, onChange: fn(String): Void): View {
+                            private fn textFieldView(text: String, placeholder: String, onChange: fn(String): Void): View {
                                 let v = new View(ViewKind.textFieldKind)
-                                v.text = value
+                                v.text = text
                                 v.placeholder = placeholder
                                 v.onText = onChange
                                 return v
@@ -10323,8 +10328,8 @@ private fn monoRichRuns(
                                  * println!(t.text)
                                  * println!(t.children.length())
                                  */
-                                fn Text(s: String, align: Align = Align.start): View {
-                                    return textView(s, align)
+                                fn Text(text: String, align: Align = Align.start): View {
+                                    return textView(text, align)
                                 }
 
                                 /**
@@ -10339,9 +10344,9 @@ private fn monoRichRuns(
                                  * println!(v.text)
                                  * println!(v.spans.length())
                                  */
-                                fn RichText(s: String, spans: Array<TextSpan>, align: Align = Align.start, lineHeight: Float = 0.0): View {
+                                fn RichText(text: String, spans: Array<TextSpan>, align: Align = Align.start, lineHeight: Float = 0.0): View {
                                     let v = new View(ViewKind.textKind)
-                                    v.text = s
+                                    v.text = text
                                     v.spans = spans
                                     v.align = align
                                     v.lineHeight = lineHeight
@@ -10357,8 +10362,8 @@ private fn monoRichRuns(
                                  * let h = Heading("Title")
                                  * println!(h.text)
                                  */
-                                fn Heading(s: String, align: Align = Align.start): View {
-                                    return headingView(s, align)
+                                fn Heading(text: String, align: Align = Align.start): View {
+                                    return headingView(text, align)
                                 }
 
                                 /**
@@ -10373,16 +10378,16 @@ private fn monoRichRuns(
                                  * println!(d.text)
                                  * println!(d.width)
                                  */
-                                fn DisplayText(s: String, align: Align = Align.start, width: Int = 0): View {
+                                fn DisplayText(text: String, align: Align = Align.start, width: Int = 0): View {
                                     let v = new View(ViewKind.displayKind)
-                                    v.text = s
+                                    v.text = text
                                     v.align = align
                                     v.width = width
                                     return v
                                 }
 
                                 /**
-                                 * A button with a label and a tap handler.
+                                 * A button with text and a tap handler.
                                  *
                                  * `tone` is neutral, accent, danger, or ghost. `size` resolves padding and
                                  * height through the space scale. `round` makes a pill or circle.
@@ -10395,7 +10400,7 @@ private fn monoRichRuns(
                                  * println!(b.children.length())
                                  */
                                 fn Button(
-                                    label: String,
+                                    text: String,
                                     onTap: fn(): Void,
                                     height: Int = 0,
                                     padding: Int = -1,
@@ -10406,13 +10411,13 @@ private fn monoRichRuns(
                                     textSize: Int = 0,
                                     tone: ButtonTone = ButtonTone.neutral,
                                     size: ButtonSize = ButtonSize.md,): View {
-                                        let v = buttonView(label, onTap, height, padding, grow, round, accent, gradient, textSize, tone)
+                                        let v = buttonView(text, onTap, height, padding, grow, round, accent, gradient, textSize, tone)
                                         v.buttonSize = size
                                         return v
                                     }
 
                                     /**
-                                     * A checkbox with a label, checked state, and toggle handler.
+                                     * A checkbox with text, checked state, and toggle handler.
                                      *
                                      * @example
                                      * import { Checkbox } from "@std/ui"
@@ -10421,12 +10426,12 @@ private fn monoRichRuns(
                                      * println!(c.text)
                                      * println!(c.checked)
                                      */
-                                    fn Checkbox(label: String, on: Bool, onToggle: fn(): Void): View {
-                                        return checkboxView(label, on, onToggle)
+                                    fn Checkbox(text: String, on: Bool, onToggle: fn(): Void): View {
+                                        return checkboxView(text, on, onToggle)
                                     }
 
                                     /**
-                                     * A slider with a label, value, and change handler.
+                                     * A slider with text, a value, and a change handler.
                                      *
                                      * The value is a fraction the caller stores; the handler receives the new one.
                                      *
@@ -10437,8 +10442,8 @@ private fn monoRichRuns(
                                      * println!(s.text)
                                      * println!(s.value)
                                      */
-                                    fn Slider(label: String, value: Float, onChange: fn(Float): Void): View {
-                                        return sliderView(label, value, onChange)
+                                    fn Slider(text: String, value: Float, onChange: fn(Float): Void): View {
+                                        return sliderView(text, value, onChange)
                                     }
 
                                     /**
@@ -10451,8 +10456,8 @@ private fn monoRichRuns(
                                      * println!(f.text)
                                      * println!(f.placeholder)
                                      */
-                                    fn TextField(value: String, placeholder: String, onChange: fn(String): Void): View {
-                                        return textFieldView(value, placeholder, onChange)
+                                    fn TextField(text: String, placeholder: String, onChange: fn(String): Void): View {
+                                        return textFieldView(text, placeholder, onChange)
                                     }
 
                                     /**
@@ -10468,12 +10473,12 @@ private fn monoRichRuns(
                                      * println!(f.placeholder)
                                      */
                                     fn RichTextField(
-                                        value: String,
+                                        text: String,
                                         spans: Array<TextSpan>,
                                         onChange: fn(String, Array<TextSpan>): Void,
                                         placeholder: String = ""): View {
                                             let v = new View(ViewKind.richFieldKind)
-                                            v.text = value
+                                            v.text = text
                                             v.spans = spans
                                             v.placeholder = placeholder
                                             v.onRichText = onChange
@@ -10776,7 +10781,7 @@ private fn monoRichRuns(
   * let v = Crossfade([Text("a"), Text("b")])
   * println!(v.children.length())
  */
-                                                    fn Crossfade(children: Array<View>): View {
+                                                    fn Crossfade(children: Array<View> = []): View {
                                                         let v = new View(ViewKind.crossfadeKind)
                                                         v.padding = 0
                                                         v.gap = 0
@@ -10853,6 +10858,12 @@ private fn monoRichRuns(
                                                         }
                                                         if kind == ViewKind.imageKind {
                                                             return Role.image
+                                                        }
+                                                        if kind == ViewKind.dividerKind {
+                                                            return Role.divider
+                                                        }
+                                                        if kind == ViewKind.progressKind {
+                                                            return Role.progress
                                                         }
                                                         if kind == ViewKind.presenceKind {
                                                             return Role.column
@@ -17529,6 +17540,23 @@ private fn monoRichRuns(
                                                     }
 
                                                     // --- tests ---
+                                                    test fn componentsTakeTextByName() {
+                                                        assert(Text(text: "hi").text == "hi", "Text text:")
+                                                        assert(Heading(text: "Title").text == "Title", "Heading text:")
+                                                        assert(DisplayText(text: "42").text == "42", "DisplayText text:")
+                                                        assert(RichText(text: "Bold", spans: [new TextSpan(0, 4, 700)]).text == "Bold", "RichText text:")
+                                                        assert(Button(text: "Save", onTap: () => {}).text == "Save", "Button text:")
+                                                        assert(Checkbox(text: "Done", on: true, onToggle: () => {}).text == "Done", "Checkbox text:")
+                                                        let slider = Slider(text: "Cover", value: 0.5, onChange: (v: Float) => {})
+                                                        assert(slider.text == "Cover", "Slider text:")
+                                                        assert(slider.value == 0.5, "Slider value:")
+                                                        assert(TextField(text: "Ada", placeholder: "Name", onChange: (v: String) => {}).text == "Ada", "TextField text:")
+                                                        let rich = RichTextField(text: "hi", spans: [new TextSpan(0, 2)], onChange: (v: String, spans: Array<TextSpan>) => {}, placeholder: "Type")
+                                                        assert(rich.text == "hi", "RichTextField text:")
+                                                        assert(rich.placeholder == "Type", "RichTextField placeholder:")
+                                                        assert(Crossfade().children.length() == 0, "Crossfade children defaults to empty")
+                                                    }
+
                                                     test fn displayListRoundTripsRecords() {
                                                         let d = DisplayList.create(8)
                                                         d.fillRect(rgba(10, 20, 30, 255), 1.0, 2.0, 3.0, 4.0)
