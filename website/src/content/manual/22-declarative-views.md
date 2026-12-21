@@ -8,7 +8,9 @@ icon: "Boxes"
 # Declarative Views
 
 `@std/ui` now has a value API. App code returns a `View`, not a retained
-`Node`, and `@std/app` mounts it into the node arena.
+`Node`, and `@std/app` mounts it into the node arena. Write the values as
+markup elements; the syntax is specified in
+[Lexicon and Structure](/manual/01-lexicon-and-structure) under Markup.
 
 ```rnx
 import { Button, Checkbox, Header, List, ListRow, Page, Spacer, Text, TextField, Toolbar, View } from "@std/ui"
@@ -42,30 +44,30 @@ class Tasks {
 }
 
 fn TaskRow(task: Task, state: Tasks): View {
-    return ListRow(padding: 10) {
-        Checkbox(task.title, task.done, () => state.toggle(task.id))
-        Spacer()
-        Text(task.status())
-    }.keyed(task.id.toString())
+    return <ListRow padding={10}>
+        <Checkbox on={task.done} onToggle={() => state.toggle(task.id)} text={task.title} />
+        <Spacer />
+        <Text text={task.status()} />
+    </ListRow>.keyed(task.id.toString())
 }
 
 fn TaskScreen(state: Tasks): View {
-    return Page(title: "Today", padding: 20, gap: 12) {
-        Header {
-            Text(state.openCount().toString() + " open")
-            Spacer()
-            Button("Clear", () => state.clear())
-        }
-        List {
-            for task in state.items {
-                TaskRow(task, state)
-            }
-        }
-        Toolbar {
-            TextField(state.draft, "New task", (v: String) => { state.draft = v })
-            Button("Add", () => state.add())
-        }
+    let rows: Array<View> = []
+    for task in state.items {
+        rows.push(TaskRow(task, state))
     }
+    return <Page title="Today" padding={20} gap={12}>
+        <Header>
+            <Text text={state.openCount().toString() + " open"} />
+            <Spacer />
+            <Button onTap={() => state.clear()}>Clear</Button>
+        </Header>
+        <List>{rows}</List>
+        <Toolbar>
+            <TextField text={state.draft} placeholder="New task" onChange={(v: String) => { state.draft = v }} />
+            <Button onTap={() => state.add()}>Add</Button>
+        </Toolbar>
+    </Page>
 }
 ```
 
@@ -101,9 +103,11 @@ There is no public `Column` or `Row`. Use `Header`, `Toolbar`, `ListRow`, or
 
 ## Blocks
 
-The examples use collection blocks from
-[Collection Blocks](/manual/21-collection-blocks). A block after `Page` fills
-`children`; slots fill named array parameters.
+Screen examples use markup. The call form with a trailing block is the same
+call underneath: a block after `Page` fills `children`, as
+[Collection Blocks](/manual/21-collection-blocks) describes, and markup
+element children fill the same parameter. Use the block form when you are
+calling a constructor directly and passing loops or conditionals inline.
 
 ## Keys
 
@@ -134,11 +138,11 @@ class Tasks {
 }
 
 fn TaskRow(task: Task, state: Tasks): View {
-    return ListRow(padding: 10) {
-        Checkbox(task.title, task.done, () => state.toggle(task.id))
-        Spacer()
-        Text(task.status())
-    }.keyed(task.id.toString())
+    return <ListRow padding={10}>
+        <Checkbox on={task.done} onToggle={() => state.toggle(task.id)} text={task.title} />
+        <Spacer />
+        <Text text={task.status()} />
+    </ListRow>.keyed(task.id.toString())
 }
 ```
 
@@ -162,9 +166,9 @@ before mounting:
 ```rnx
 import { Align, Text } from "@std/ui"
 
-let title = Text("Quarterly report", align: Align.start)
+let title = <Text align={Align.start}>Quarterly report</Text>
 title.fontWeight = 700
-let body = Text("Wrapped paragraph", align: Align.start)
+let body = <Text align={Align.start}>Wrapped paragraph</Text>
 body.lineHeight = 1.6
 body.letterSpacing = 0.5
 ```
@@ -307,28 +311,30 @@ class ScreenState {
 }
 
 fn Hud(state: ScreenState): View {
-    return Text("hud")
+    return <Text>hud</Text>
 }
 
 fn World(state: ScreenState): View {
-    return Text("world")
+    return <Text>world</Text>
 }
 
 fn SheetView(state: ScreenState): View {
-    return Text("sheet")
+    return <Text>sheet</Text>
 }
 
 fn Screen(state: ScreenState): View {
-    let overlay = Overlay {
-        Hud(state)
-        if state.sheetOpen {
-            SheetView(state)
-        }
+    let sheet: Array<View> = []
+    if state.sheetOpen {
+        sheet.push(SheetView(state))
     }
-    return Page(padding: 0, gap: 0) {
-        World(state)
-        Inset(overlay, 0, 0, 0, 0)
-    }
+    let overlay = <Overlay>
+        {Hud(state)}
+        {sheet}
+    </Overlay>
+    return <Page padding={0} gap={0}>
+        {World(state)}
+        {Inset(overlay, 0, 0, 0, 0)}
+    </Page>
 }
 ```
 
@@ -595,10 +601,10 @@ class DropState {
 }
 
 let state = new DropState()
-let card = Card(title: "drag me")
+let card = <Card title="drag me" />
 card.draggable("text", "hello drop")
 
-let zone = Card(title: "drop text here")
+let zone = <Card title="drop text here" />
 zone.dropTarget("text", (d: DragData) => {
     state.last = d.kind + " " + d.text
 })
@@ -623,11 +629,11 @@ import { Card, Presence, Text, Transition } from "@std/ui"
 
 let show = true
 
-Presence(show, "panel", Transition.normal()) {
-    Card(title: "Panel") {
-        Text("Panel body")
-    }
-}
+let panel = <Presence show={show} key="panel" transition={Transition.normal()}>
+    <Card title="Panel">
+        <Text>Panel body</Text>
+    </Card>
+</Presence>
 ```
 
 A keyed presence stays mounted while it fades out, then removes its children
@@ -639,7 +645,7 @@ removal after the leave finishes, and the fade back in.
 The calculator acceptance case follows the phone-calculator layout: a utility
 row with square root, pi, Euler's number, and history, a right-aligned
 expression with the running history above it, and a five-row keypad of circular
-buttons with an accent equals key. `Button(round:, accent:, gradient:, textSize:)` exposes those
+buttons with an accent equals key. The `round`, `accent`, `gradient`, and `textSize` attributes on `Button` expose those
 styles without breaking the role-based accessibility projection. `gradient`
 emits one linear-gradient record, so the fill is antialiased instead of a stack
 of clipped bands. `aspectRatio`

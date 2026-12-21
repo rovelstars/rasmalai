@@ -12,12 +12,41 @@ list. `@std/app` owns the window description, calls the renderer, and returns
 pixels. Both packages are in development and vendored from the compiler tree.
 
 App code should use the declarative value API in
-[Declarative Views](/manual/22-declarative-views). The builder below remains
-the retained-tree and runtime API.
+[Declarative Views](/manual/22-declarative-views). Write those values as
+markup elements: the syntax is specified once in
+[Lexicon and Structure](/manual/01-lexicon-and-structure) under Markup.
+The builder below remains the retained-tree and runtime API.
 
 ```sh
 export RNX_VENDOR_DIR=$PWD/compiler/stdlib/src
 ```
+
+## Writing a screen in markup
+
+```rnx
+import { Button, Header, Page, Text, TextEngine, Tree, View } from "@std/ui"
+
+fn Main(): Int {
+    let tree = new Tree(TextEngine.fixed())
+    tree.beginFrame()
+    let root = View.mount(tree, <Page title="Appearance" padding={20} gap={8}>
+        <Header>
+            <Text>Choose how the interface looks and moves.</Text>
+        </Header>
+        <Text text="Reduce motion" />
+        <Button onTap={() => {}}>Reset</Button>
+    </Page>)
+    tree.endFrame()
+    tree.layout(root, 320)
+    println!(tree.snapshot())
+    return 0
+}
+```
+
+Attributes fill the named parameters of the function the element names,
+literal text fills `text`, and element children fill `children`. Dynamic
+text for a leaf goes in the `text` attribute, as `text="Reduce motion"`
+shows in string form.
 
 ## Building a tree
 
@@ -235,7 +264,7 @@ import { ByteBuffer } from "@std/bytes"
 import { Image, ImageFit } from "@std/ui"
 
 let png = fs.readBytes("assets/icon.png").unwrapOr(ByteBuffer.allocate(0))
-Image(png, fit: ImageFit.cover, width: 320, height: 200)
+let picture = <Image data={png} fit={ImageFit.cover} width={320} height={200} />
 ```
 
 The fit modes are `fill`, `contain`, `cover`, `scaleDown`, and `none`. `cover`
@@ -264,7 +293,7 @@ audio?.play()
 
 let video = VideoPlayer.open("assets/clip.mp4")
 let frame = video?.next() ?? ByteBuffer.allocate(0)
-let picture = Image(frame, fit: ImageFit.contain, width: 320, height: 240)
+let picture = <Image data={frame} fit={ImageFit.contain} width={320} height={240} />
 
 let camera = CameraStream.openDefault(640, 480)
 let shot = camera?.next()
@@ -305,7 +334,7 @@ forking the core.
 
 The theme carries semantic colors beyond the original six: raised and sunken
 surfaces, muted text, accent hover, accent text, focus, danger, success, warning,
-and disabled. `Button(tone:)` selects neutral, accent, danger, or ghost without
+and disabled. The `tone` attribute on `Button` selects neutral, accent, danger, or ghost without
 hardcoding a color. Ghost buttons use a real rounded stroke, not a transparent
 fill over an opaque border. `mix` interpolates alpha, so compositing stays
 correct.
@@ -325,8 +354,8 @@ let normal = theme.motion(MotionToken.normal)
 
 These are typed values, not string lookups. The default scale matches the
 geometry the roles used before tokens existed, so adopting tokens does not move
-a screen. `Card(elevation: ElevationToken.level2)` emits the existing rounded
-shadow records, and `Button(size: ButtonSize.lg)` resolves padding and height
+a screen. `elevation={ElevationToken.level2}` on a `Card` emits the existing rounded
+shadow records, and `size={ButtonSize.lg}` on a `Button` resolves padding and height
 through the space scale. `Theme.withSpaceScale(SpaceScale.compact())` tightens
 spacing without changing type sizes. `Theme.dark()`, `light()`, and
 `highContrast()` share the same type scale and differ in color and borders.
@@ -349,15 +378,15 @@ are merged and the window renders only those regions into a persistent target.
 <!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
 import { App } from "@std/app"
-import { Build, Node } from "@std/ui"
+import { Heading, Page, View } from "@std/ui"
 
-fn settingsView(b: Build): Node {
-    return b.column() {
-        b.heading("Settings")
-    }
+fn settingsView(): View {
+    return <Page>
+        <Heading>Settings</Heading>
+    </Page>
 }
 
-let app = App.launch("Settings", 800, 600, (b: Build): Node => settingsView(b))
+let app = App.launchView("Settings", 800, 600, () => settingsView())
 let frame = app.frame()
 println!(frame.damage().count())
 ```
@@ -378,12 +407,12 @@ run against the app, where the real shaper and the OS font are available.
 Wrapping a paragraph is automatic once the node has a width:
 
 ```rnx
-import { Build, Node } from "@std/ui"
+import { Page, Text, View } from "@std/ui"
 
-fn screen(b: Build): Node {
-    return b.column() {
-        b.text("A long paragraph wraps at the column width and grows the layout.")
-    }
+fn screen(): View {
+    return <Page>
+        <Text>A long paragraph wraps at the column width and grows the layout.</Text>
+    </Page>
 }
 ```
 
@@ -403,13 +432,13 @@ The headless core carries the behavior, not just the look:
 <!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
 import { App } from "@std/app"
-import { Build, Node } from "@std/ui"
+import { Text } from "@std/ui"
 
 fn save() {}
 fn showHelp() {}
 
 fn Main(): Int {
-    let app = App.launch("Kit", 800, 600, (b: Build): Node => b.text("Kit"))
+    let app = App.launchView("Kit", 800, 600, () => <Text>Kit</Text>)
     app.bind("ctrl+s", () => save())
     app.bind("f1", () => showHelp())
     return app.show()
@@ -581,15 +610,15 @@ import { ViewRouter } from "@std/app"
 import { Text, View } from "@std/ui"
 
 fn Home(p: Map<String, String>): View {
-    return Text("Home")
+    return <Text>Home</Text>
 }
 
 fn Task(p: Map<String, String>): View {
-    return Text("Task")
+    return <Text>Task</Text>
 }
 
 fn Docs(p: Map<String, String>): View {
-    return Text("Docs")
+    return <Text>Docs</Text>
 }
 
 let r = new ViewRouter()
@@ -751,15 +780,13 @@ while left > 0.0 {
 <!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
 import { App } from "@std/app"
-import { Build, Node } from "@std/ui"
+import { Button, Heading, Page } from "@std/ui"
 
 fn Main(): Int {
-    let app = App.launch("Settings", 320, 240, (b: Build): Node => {
-        let root = b.column()
-        root.addChild(b.heading("Appearance"))
-        root.addChild(b.buttonInert("Reset"))
-        return root
-    })
+    let app = App.launchView("Settings", 320, 240, () => <Page>
+        <Heading>Appearance</Heading>
+        <Button onTap={() => {}}>Reset</Button>
+    </Page>)
     let frame = app.frame()
     let surface = app.draw(frame)
     println!(frame.records(), frame.bytes())
@@ -797,10 +824,10 @@ key presses go through the same handlers as the headless core.
 <!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
 import { App } from "@std/app"
-import { Build, Node } from "@std/ui"
+import { Text } from "@std/ui"
 
 fn Main(): Int {
-    let app = App.launch("rnx window", 520, 360, (b: Build): Node => b.text("rnx window"))
+    let app = App.launchView("rnx window", 520, 360, () => <Text>rnx window</Text>)
     return app.show()
 }
 ```

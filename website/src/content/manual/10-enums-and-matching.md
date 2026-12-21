@@ -17,7 +17,7 @@ enum Shape { Circle(Float), Rect(Float, Float), Point }
 
 Construction mirrors the declaration: `Shape.Circle(2.0)`, `Color.Green`, `Result.Err("x")`. Unit variants are bare idents; payload variants call like functions. Qualified construction always uses a dot: `Result.Ok` and `Result.Err`, never `::`.
 
-Two positions already name the enum, so only the variant has to follow the leading dot: a variable annotation, and a call argument whose parameter type the signature writes.
+A leading dot works wherever the surrounding code already names the enum type: in a variable annotation, in a call argument whose parameter type the signature writes, in a `return` from a function with a declared return type, in an assignment to a variable or field with a declared type, in a field initializer, in a `==` or `!=` comparison against an enum-typed operand, in the elements of an array literal whose element type an annotation names, in the branches of a ternary whose type the context names, and in a payload slot of another leading-dot variant (`.Wrap(.A)` where `Wrap` carries an `Inner` value).
 
 ```rnx
 let r: Result<Int, String> = .Err("bad");
@@ -64,6 +64,28 @@ r.close();
 ```
 
 That prints `hi`.
+
+The same inference covers returns, assignments, field initializers, comparisons, and annotated array elements:
+
+```rnx
+enum Color { Red, Green, Blue }
+
+fn pick(flag: Bool): Color {
+    if flag { return .Red; }
+    return .Blue;
+}
+
+class Canvas {
+    let mode: Color = .Green;
+    init() { this.mode = .Blue; }
+}
+
+let canvas = new Canvas();
+let colors: Array<Color> = [.Red, .Green];
+println!(pick(true) == .Red, canvas.mode == .Blue, colors[1] == .Green);
+```
+
+That prints `true true true`. A leading dot with no enum type in context is still an error: `let x = .Green;` fails with `error[E108]: implicit member `.Green` needs an enum type context`, so qualify the name (`Color.Green`) when nothing around the value names the enum.
 
 ## Matching exhaustively
 
@@ -170,6 +192,13 @@ Leading-dot inference applies in exactly these positions. Everywhere else, quali
 | `static fn` argument | `Canvas.withColor(.Green)` | signature names the enum |
 | `init` argument | `new Canvas(.Blue)` | `init` parameter names the enum |
 | library enum argument | `File.create(p, .Overwrite)` | `OpenMode`/`WriteMode` parameter names the enum |
+| return statement | `return .Err("bad");` | declared return type names the enum |
+| assignment | `this.mode = .Blue;` | variable or field type names the enum |
+| field initializer | `let mode: Color = .Green;` | field annotation names the enum |
+| comparison operand | `algorithm == .Sha384` | the other operand has enum type |
+| array element | `let colors: Array<Color> = [.Red];` | `Array` element type names the enum |
+| ternary branch | `flag ? .Red : .Blue` | branch type from context or the other branch |
+| nested payload | `show(.Wrap(.A))` | payload type of the outer variant names the enum |
 
 Exhaustiveness rules:
 

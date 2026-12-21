@@ -171,10 +171,10 @@ const QUICKSTART_UI = `import { Page, Text, TextEngine, Tree, View } from "@std/
 fn Main(): Int {
     let tree = new Tree(TextEngine.fixed())
     tree.beginFrame()
-    let root = View.mount(tree, Page(title: "Today", padding: 20, gap: 12) {
-        Text("3 open")
-        Text("Write the docs")
-    })
+    let root = View.mount(tree, <Page title="Today" padding={20} gap={12}>
+        <Text>3 open</Text>
+        <Text>Write the docs</Text>
+    </Page>)
     tree.endFrame()
     tree.layout(root, 320)
     println!(tree.snapshot())
@@ -249,7 +249,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'SHA-256/384/512 digests, HMAC, HKDF, PBKDF2, hex helpers, and OS entropy over ByteBuffer.',
 		primaryExport: 'Hasher',
 		whenToUse:
-			'Reach for @std/crypto when bytes need a fingerprint or a secret: sha256Hex for file and cache digests, Hasher for streamed input, hmacSha256 and verifyHmac for message authentication, hkdf and pbkdf2 for derived keys, and randomBytes for OS entropy. Hashing needs no capability; randomBytes needs the random capability from @std/random.',
+			'Reach for @std/crypto when bytes need a fingerprint or a secret: sha256Hex for file and cache digests, Hasher for streamed input, sign and verify for message authentication, deriveKey and pbkdf2 for derived keys, and randomBytes for OS entropy. Hashing needs no capability; randomBytes needs the random capability from @std/random.',
 		capabilities: ['SHA-256/384/512 one-shot and streaming digests', 'HMAC, HKDF, and PBKDF2', 'Hex encode/decode', 'randomBytes via @std/random'],
 		quickstart:
 			'import { sha256HexText, Hasher, HashAlgorithm } from "@std/crypto";\nimport { ByteBuffer } from "@std/bytes";\n\nprintln!(sha256HexText("abc"));\nlet h = new Hasher(HashAlgorithm.Sha256);\nh.update(ByteBuffer.fromString("abc"));\nprintln!(h.finishHex());\n'
@@ -400,11 +400,11 @@ export const STD_MODULES: StdModuleMeta[] = [
 	},
 	{
 		name: 'ui',
-		tagline: 'Declarative views, layout, controls, text, and accessibility for native apps.',
+		tagline: 'Declarative views in markup syntax, layout, controls, text, and accessibility for native apps.',
 		primaryExport: 'Page',
 		whenToUse:
-			'Reach for @std/ui when an app needs a declarative value tree: Page, Stack, Card, Text, Button, and the other constructors return View values that App.launchView mounts. The package is headless, so the same view runs under the native host and under Driver tests.',
-		capabilities: ['View value constructors', 'Layout and focus', 'Controls and text', 'Accessibility projection'],
+			'Reach for @std/ui when an app needs a declarative value tree: write Page, Stack, Card, Text, and Button as markup elements such as <Page title="Today" padding={20}>...</Page>, or call the same constructors directly. Both forms return View values that App.launchView mounts. The package is headless, so the same view runs under the native host and under Driver tests.',
+		capabilities: ['Markup elements and View value constructors', 'Layout and focus', 'Controls and text', 'Accessibility projection'],
 		quickstart: QUICKSTART_UI
 	},
 	{
@@ -430,7 +430,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'Linear-time regular expressions over compiled patterns.',
 		primaryExport: 'Pattern',
 		whenToUse:
-			'Reach for @std/regex when a program needs pattern matching beyond literal search: Pattern.compile builds one immutable pattern that can be shared, tested, searched, and replaced many times. The engine guarantees linear time and rejects lookaround and backreferences at compile time.',
+			'Reach for @std/regex when a program needs pattern matching beyond literal search: Pattern.compile builds one immutable pattern that can be shared, tested, searched, and replaced many times, and a /pattern/flags literal builds the same value inline. The engine guarantees linear time and rejects lookaround and backreferences at compile time.',
 		capabilities: ['Pattern.compile and tryCompile', 'Linear-time search and matching', 'Capture groups and replacement'],
 		quickstart:
 			'import { Pattern } from "@std/regex";\n\nlet p = Pattern.compile("[0-9]+");\nprintln!(p.isMatch("abc123"));\n'

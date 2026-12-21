@@ -90,7 +90,7 @@ Names beginning with `__` are compiler and runtime internals (`__rnx_arena_alloc
 
 ## Reserved keywords
 
-The following words are reserved and cannot serve as identifiers: `true`, `false`, `null`, `this`, `new`, `class`, `struct`, `record`, `trait`, `interface`, `extension`, `enum`, `fn`, `init`, `deinit`, `onReload`, `extends`, `with`, `let`, `const`, `static`, `if`, `else`, `for`, `while`, `in`, `return`, `break`, `continue`, `try`, `catch`, `finally`, `throw`, `throws`, `defer`, `guard`, `switch`, `case`, `default`, `do`, `fallthrough`, `is`, `import`, `from`, `as`, `public`, `pub`, `private`, `unsafe`, `comptime`, `native`, `runtime`, `async`, `await`, `pass`.
+The following words are reserved and cannot serve as identifiers: `true`, `false`, `null`, `this`, `new`, `class`, `struct`, `record`, `trait`, `interface`, `extension`, `enum`, `fn`, `init`, `deinit`, `onReload`, `extends`, `with`, `let`, `const`, `static`, `if`, `else`, `for`, `while`, `in`, `return`, `break`, `continue`, `try`, `catch`, `finally`, `throw`, `throws`, `defer`, `guard`, `switch`, `case`, `default`, `do`, `fallthrough`, `is`, `import`, `from`, `as`, `public`, `pub`, `private`, `unsafe`, `comptime`, `native`, `runtime`, `async`, `await`, `pass`. Three of them, `try`, `catch`, and `finally`, can serve as member names: after a dot (`promise.catch(handler)`, `obj.finally`) and as a method name in a class, trait, interface, or extension body (`fn catch(...)`, `fn finally(...)`, `static fn try(...)`). Statement-level `try`, `catch`, and `finally` keep their usual meaning, and none of the three can name a variable or a type.
 
 There is no `mut` keyword (`let` bindings are mutable). Classes construct with the `new` keyword (`new Meter(20)`); structs keep a direct call. There is no `::` path separator; a literal `::` is a compile error.
 
@@ -143,6 +143,163 @@ let n = 7;
 println!("n={n} next=${n + 1} literal \{n}");
 ```
 
+## Regular expression literals
+
+A `/pattern/flags` literal is a primary expression anywhere a value is expected. It evaluates to a `Pattern` value from `@std/regex`, the same type `Pattern.compile` returns, so the file imports that type name as it would for any other use:
+
+```rnx
+import { Pattern } from "@std/regex";
+
+let digits = /^\d+$/;
+assert(digits.isMatch("123"), "digits");
+assert(digits.isMatch("12x") == false, "not digits");
+```
+
+Member access and calls apply directly to the literal, and parentheses may wrap it:
+
+```rnx
+import { Pattern } from "@std/regex";
+
+if (/^\d+$/.isMatch("42")) {
+    println!("all digits");
+}
+let year = /(?<year>\d{4})-/.search("2026-01")?.groupNamed("year");
+println!(year);
+```
+
+At the AST level the literal becomes a `Pattern.compile(source)` call, with a `new RegexOptions(...)` second argument when flags are present. A pattern that the engine rejects is an `E125` compile error at the literal, the same check that applies to a string-literal argument of `Pattern.compile`. Patterns built at run time from variables keep the existing `tryCompile` and aborting `compile` behavior.
+
+Flags map to `RegexOptions` fields:
+
+| Flag | Field | Effect |
+|---|---|---|
+| `i` | `caseInsensitive` | case-insensitive matching |
+| `m` | `multiLine` | `^` and `$` also match at line boundaries |
+| `s` | `dotAll` | `.` also matches a newline |
+| `x` | `ignoreWhitespace` | whitespace in the pattern is ignored |
+
+Two JavaScript flags are rejected with `E108` instead of being silently dropped. `g` needs stateful last-index iteration, and a `Pattern` carries no such state; use `findMatches` or `replaceAllMatches` for repeated matches. `y` (sticky) has no counterpart either; anchor with `^` in the pattern. Any other flag letter, and a repeated flag, is also `E108`.
+
+Writing the pattern:
+
+- A slash inside a character class needs no escape: `/[/]/` matches one slash.
+- Outside a class, `\/` is a literal slash. Other backslash escapes pass through to the engine unchanged, so `\d`, `\\`, and `\]` keep their pattern meaning. Unlike a string literal, `{4}` needs no escaping.
+- A newline inside the literal is an `E108` unterminated-literal error.
+- `//` still starts a line comment, even where a value is expected, so there is no empty regex literal. Write `/(?:)/` for an empty pattern.
+- A slash after a value is division, as before: `a / b / c` divides. The lexer only reads a regex literal where the parser expects an operand (after `=`, `return`, `(`, `[`, `,`, an operator, and similar positions).
+
+```rnx
+import { Pattern } from "@std/regex";
+
+let path = /a[/]b\/c/;
+assert(path.isMatch("a/b/c"), "path");
+let folded = /hello/i;
+assert(folded.isMatch("HELLO"), "folded");
+```
+
+## Markup
+
+Markup is an expression form for building a value by calling a function. A markup element names a function in scope and passes arguments as attributes and content:
+
+```rnx
+import { Page, Text, TextEngine, Tree, View } from "@std/ui"
+
+fn Main(): Int {
+    let tree = new Tree(TextEngine.fixed())
+    tree.beginFrame()
+    let root = View.mount(tree, <Page title="Today" padding={20} gap={12}>
+        <Text>3 open</Text>
+        <Text text="Write the docs" />
+    </Page>)
+    tree.endFrame()
+    tree.layout(root, 320)
+    println!(tree.snapshot())
+    return 0
+}
+```
+
+A markup element is a call to the in-scope function it names: `<Page title="Today" padding={20}><Text>3 open</Text></Page>` is `Page(title: "Today", padding: 20, children: [Text(text: "3 open")])`. The example above has the same shape, with a second child and `gap` set. `rnx fmt` keeps the markup form as written.
+
+An element has an opening tag, content, and a closing tag with the same name. An element with no content can close itself: `<Spacer />`. A fragment `<>...</>` names no function. It groups children: inside a parent element its children spread into the parent's `children`, and on its own a fragment evaluates to an array of its children.
+
+Attributes name parameters of the function. There are three forms:
+
+| Form | Meaning |
+|---|---|
+| `name="str"` | the string literal `str` |
+| `name={expr}` | the value of `expr` |
+| `name` (bare) | `true` |
+
+```rnx
+fn Box(title: String = "", highlighted: Bool = false, text: String = "", children: Array<String> = []): String {
+    return title + text + ":" + children.length().toString()
+}
+
+fn Leaf(): String { return "leaf" }
+
+fn Main(): Int {
+    println!(<Box title="hi" highlighted>hello</Box>)
+    println!(<Box title={"yo"} text="bye" />)
+    println!(<Box><Leaf /><Leaf /></Box>)
+    return 0
+}
+```
+
+Content between the tags fills parameters by kind:
+
+- Literal text becomes the `text` parameter. Whitespace around the text is trimmed. A function with no `text` parameter cannot take text content.
+- Element children become the `children` parameter, in source order.
+- An expression child `{expr}` also goes to `children`. A single value becomes one child. An `Array<T>` value spreads: each element becomes a child. This is how a loop-built array of views enters a container, since a `for` statement is not an expression child.
+
+A leaf that takes dynamic text has no `children` parameter, so the text goes in the `text` attribute instead:
+
+```rnx
+import { Text } from "@std/ui"
+
+fn Main(): Int {
+    let name = "Ada"
+    let dynamic = <Text text={name} />
+    let literal = <Text>Ada</Text>
+    println!(dynamic.text + "," + literal.text)
+    return 0
+}
+```
+
+Text content and element or expression children cannot mix in one element. If a container needs a line of text among its children, wrap that line in a text element, as the `Page` example at the top does.
+
+A tag can carry type arguments for a generic function, written the same way as on a call:
+
+```rnx
+fn Wrap<T>(text: String = ""): String { return text }
+
+fn Main(): Int {
+    println!(<Wrap<String> text="hi" />)
+    println!(<Wrap<String>>yo</Wrap>)
+    return 0
+}
+```
+
+Markup is an expression, so it can appear anywhere a value is expected: after `return` or `let`, as a call argument, as an array element, or in a branch of a ternary:
+
+```rnx
+import { Text, View } from "@std/ui"
+
+fn Show(v: View): String { return v.text }
+
+fn Main(): Int {
+    let a = <Text>a</Text>
+    let b = true ? <Text>b</Text> : a
+    println!(Show(<Text>c</Text>))
+    println!([<Text>d</Text>][0].text)
+    println!(b.text)
+    return 0
+}
+```
+
+The tag names a function, not a class: naming a class is an `E108` error. `E108` also covers the other markup errors, and each one points at the markup span that caused it: an unknown tag, an unknown or duplicate attribute (the message lists the valid parameter names), a mismatched or missing closing tag, text content where the function has no `text` parameter, element children where it has no `children` parameter, and mixed text and element content. A comparison such as `a < b` is not markup: the lexer reads an element only where the parser expects an operand.
+
+For screen building with `@std/ui`, see [UI and App Runtime](/manual/20-ui-and-apps) and [Declarative Views](/manual/22-declarative-views).
+
 ## Minor keywords
 
 Five reserved words name behavior specified elsewhere rather than here:
@@ -172,4 +329,6 @@ if ready {
 - Newline-terminated statements; lone `;` is an empty statement.
 - Fixed keyword set; no `mut`, no `::` (`new` constructs classes).
 - Immutable string literals with `{expr}` (or equivalently `${expr}`) interpolation and value equality. A literal brace is `\{`.
+- Regex literals (`/pattern/flags`) evaluate to `@std/regex` `Pattern` values; flags `i`, `m`, `s`, `x` map to `RegexOptions`, and `g`/`y` are `E108`.
+- Markup elements (`<Page title="Today">...</Page>`) call the in-scope function they name; attributes fill named parameters, literal text fills `text`, and element or `{expr}` children fill `children`.
 - Conditions require `Bool`.

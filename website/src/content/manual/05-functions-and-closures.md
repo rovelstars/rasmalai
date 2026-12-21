@@ -111,8 +111,8 @@ Closures capture `this` strongly by default, like any other value. A closure sto
 A block after a call is a child list, not a callback. The call runs first, then each expression statement in the block is passed to `addChild` on the result, and the result is the value of the whole expression:
 
 ```rnx
-record Text(label: String)
-record Button(label: String, onTap: fn(): Void)
+record Text(text: String)
+record Button(text: String, onTap: fn(): Void)
 
 class Stack {
     let children: Array<Any> = [];
