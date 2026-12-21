@@ -7,6 +7,9 @@ into the native item model (`RustItem`, `RnxTy`, `TypeShape`, and
 friends) with the same decisions as the Rust oracle. Phase 7b adds
 the toolchain detection, bridge generation, and graph request
 modules ported from `toolchain.rs`, `bridge.rs`, and `graph.rs`.
+Phase 7e adds the build layout and artifact planning modules
+(`build_layout.rs`, `artifact.rs`) and the plain rustdoc cache
+identity subset of `rustdoc.rs`.
 This tree is compiler-internal code. It is not a published `@std`
 package.
 
@@ -127,6 +130,37 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tools/bridge-dump.rnx` - 7b equivalence harness with `cases`,
   `lock`, `toolchain`, `projects`, and `probe` modes mirroring the
   Rust oracle output format.
+- `build_layout.rnx` - `build_layout.rs`: the build digest and
+  wrapper surface salt, generation stamps, staging/publish
+  helpers, wrapper manifest and import splitting, declaration
+  chunking with twin probes, `dedupeNamedDeclarations`, the
+  identifier rename and ctor/wrap repair passes, and
+  `generateBuildLayout` (one namespace `bridge.rnx` plus thin
+  shims). The usage import scan from `usage.rs` is included
+  for `layoutUsedPaths`. Parallel chunk maps are serial;
+  results match by construction. `ensureLayout` and
+  `wrapperFingerprint` are deferred (see Deviations).
+- `artifact.rnx` - `artifact.rs` planning half: the artifact
+  record and fingerprint, file hashing, shared-output and
+  lease-key computations, cargo env/args/rustflags planning,
+  build-script output parsing, fastpath digest/index/store/
+  restore, the prune walk (legacy, generated, shared) with
+  grace and protected sets, dead-package scan, and the dry-run
+  cargo GC plan. Spawn paths stay in Rust (see Deviations).
+- `rustdoc.rnx` - the plain rustdoc cache identity subset of
+  `rustdoc.rs`: cache dir layout, lock-package parsing and
+  cacheability, cache material and fingerprints (including
+  the hidden-items variant), plain/gzip/blob store and load,
+  cache-hit installation, wrapper store roots, and the media
+  rustdoc target table. Deferred entry points throw
+  unsupported errors (see Deviations).
+- `tests/build_layout.rnx`, `tests/artifact.rnx`,
+  `tests/rustdoc.rnx` - the ported test suites for the three
+  modules above.
+- `tests/layout_dump_evidence.rnx` - gated 7e equivalence
+  harness. With `RNX_LAYOUT_DUMP_DIR` set it writes the
+  per-mode dumps the Rust oracle produces for comparison;
+  without the variable the tests are no-ops.
 
 JSON handles from `@std/json` are consumed exactly once per access
 path: a handle variable that has been wrapped with `asMap` is not
@@ -193,6 +227,34 @@ an unreadable function pointer: the Rust code formats the serde
 (`JSON.stringify`) for the same node. No corpus item reaches that
 branch; it needs a function-pointer type missing its signature or
 header.
+
+Phase 7e equivalence uses a temporary Rust binary in
+`/tmp/opencode/rustdep7e-oracle/` with a path dependency on
+`compiler/frontend`. Public oracle entry points run directly
+(`wrapper_surface_salt`, generation stamps, `prune_bridge_cache`,
+`plan_bridge_cargo_gc`, `fingerprint`, and the media target
+helpers). The pure cores that are private or crate-private in
+Rust (`dedupe_named_declarations` and its helpers,
+`generate_build_layout`, the artifact fastpath/keep/env/prune-key
+helpers, and the rustdoc cache identity functions) are extracted
+by line slice into the oracle, with only the substitutions the
+7b oracle used: stub `Sha256`/`Diagnostic`/cache-root types,
+literal graph constants, and serial bodies for the rayon maps
+(results are order-identical by construction). The rnx side is
+the gated `layoutDumpEvidence` harness over the same fixtures.
+Evidence lives in `/tmp/opencode/rustdep7e-evidence/` (rnx) and
+`/tmp/opencode/rustdep7e-oracle-out/` (Rust). Compared
+byte-for-byte, all identical: build digests (empty, full opaque
+tables, async off), surface salts and digest validation, eight
+dedupe bodies, the wrap-arity repair, the rename cases, three
+`generateBuildLayout` fixtures (bridge, shims, and reports),
+generation stamps, lease keys, cargo envs, symbol keeping,
+streaming hashes, fastpath digests, build-script link-lib
+scans, the prune fixture (freed bytes and survivor listing,
+including the prune-state file), and the dry-run GC plan. The
+rustdoc cache dump is identical except the gzip lines below
+and the scratch-root path prefixes; the media dump is identical
+modulo the same prefixes.
 
 Phase 7c equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7c-oracle/` with a path dependency on
@@ -284,6 +346,26 @@ File parsing is serial (see Deviations), and the selfhost parser
 does the tokenizing and parsing work the Rust parser does, so
 most of the gap is parse throughput rather than inference.
 
+Phase 7e layout planning, in-process time around the planning
+call, median of three runs on both sides:
+
+- `generateBuildLayout` over the three-large-files fixture
+  (900 declarations): Rust oracle (extracted serial code,
+  release build) 65 ms; rnx JIT 9282 ms. Roughly 140 times
+  slower. The oracle extraction stubs the rayon maps serial,
+  so this is not a parallelism gap; the dedupe twin probes and
+  rename passes over the combined body are quadratic in the
+  port's string indexing.
+- `dedupeNamedDeclarations` over the 4000-iteration large body
+  (about 100k lines): Rust oracle 78 ms; rnx JIT 1917 ms.
+  Roughly 25 times slower.
+
+This slice is planning logic over generated wrapper text, not
+string emission from items. The layout gap is larger than the
+7d inference gap; the serial port re-scans the combined body in
+several passes (chunk probes, ctor-call arity scans, renames)
+where the Rust code leans on indexed tries and slice scans.
+
 ## Deviations and deferred work
 
 Deferred to later Phase 7 slices, with their tests:
@@ -328,8 +410,28 @@ Deferred to later Phase 7 slices, with their tests:
   monomorph inference, surfaces, and build layout) are likewise
   deferred; `probeCargoMetadata` in `bridge.rnx` covers the probe
   slice.
-- `build_layout.rs`, `artifact.rs`, and `oci_bridge.rs` as
-  planned.
+- `oci_bridge.rs` (stays Rust per the spike).
+- The `rustdoc.rs` pipeline beyond the plain cache identity
+  subset in `rustdoc.rnx`. Deferred to Phase 7f, each entry
+  point throwing an unsupported error rather than emitting:
+  `generateRustdocJson` and `generateHiddenRustdoc` (the cargo
+  rustdoc spawns and their cache orchestration),
+  `lowerBridgeWorkspace` and `generateWrappers` (wrapper
+  generation from the lowering), `cExportsFromLowering` and
+  `filterLoweringExports`, `dedupeTopLevelDefs` (generated C
+  bridge source), `ensureWrapperBlob` and `linkBlobOrWrite`
+  (the wrapper blob store), and the wrapper cache pruning
+  family (`pruneWrappersCache`, `autoPruneWrappersCache` and
+  relatives). HTML rendering does not exist in `rustdoc.rs`;
+  nothing in this tree renders docs. Plain rustdoc JSON
+  consumption stays with the 7a conversion (`docs.rnx`).
+- `ensureLayout`, `ensureLayoutWithLowering`,
+  `ensureLayoutWithLoweringFull`, `ensureLayoutWithLoweringFn`,
+  and `wrapperFingerprint` from `build_layout.rs`. These need
+  the deferred rustdoc lowering, and the fingerprint hashes
+  Rust `Debug` renderings of items and traits, which have no
+  rnx counterpart. They are not exported; there is no silent
+  substitute.
 - `pub_use_routes` and the resolved-routes family, and
   `referenced_external_values` (bridge inputs), including their
   tests.
@@ -416,8 +518,62 @@ Phase 7d deviations, in addition to the deferred list above:
   because the `@std/fs` runtime refuses direct writes to
   protected project configuration paths.
 
-Test count: 162 passing under the default cranelift backend
-(132 from phases 7a-7c plus 30 ported `infer.rs` tests), run with
-a hard timeout on every invocation. One full-suite run showed a
-single transient failure; a rerun of the whole suite passed
-162/162.
+Phase 7e deviations, in addition to the deferred list above:
+
+- Cache store falls back to plain files for large texts: the
+  selfhost gzip codec writes stored DEFLATE blocks, which are
+  never smaller than the input, where flate2 at level 6
+  shrinks compressible JSON below the `gz.len() < text.len()`
+  gate. Loads stay interoperable in both directions (the
+  port inflates flate2 streams; flate2 reads stored blocks).
+  A pre-existing Rust-written blob is still linked by symlink
+  on store; there is no hardlink in `@std/fs`, so the
+  hardlink fallback becomes a byte copy of the compressed
+  payload.
+- `copyAndHash` does not preserve file permissions (no chmod
+  in `@std/fs`); the ported test drops the Rust permission
+  assert. Prune timestamps use modified time (the stat
+  surface exposes no access time), and hardlinked files count
+  once per path instead of once per inode, as in the cache
+  package note.
+- `TargetLock` (flock) has no port. `planBridgeCargoGc` and
+  `pruneBridgeCache` take the selfhost cache lock file
+  instead; a held lock still yields no plan / zero freed.
+- Fastpath store/restore and the prune walk skip GC lease
+  writes, as the 7b metadata probe does.
+- `buildBridge`, `internalizeRustSymbols`, and
+  `windowsHostImport` throw unsupported errors: cargo build,
+  `llvm-nm`/`objcopy`, and `dlltool` spawns stay in the Rust
+  host. Their pure planning halves are ported
+  (`bridgeCargoEnvs`, `bridgeCargoBuildArgs`,
+  `bridgeRustflags`, `bridgeArtifactPaths`,
+  `windowsHostImportDefText`,
+  `parseCargoBuildScriptMessages`,
+  `targetCrateVersionsFromJson`). The `cargo metadata` spawn
+  inside `target_crate_versions` is likewise deferred; only
+  its JSON parse half is ported. `rustdocExternalCrates`
+  skips the blocking rustdoc lock file.
+- `publishDir` error bodies name the rnx fs error where Rust
+  names the io error; the not-a-directory case matches.
+- The usage import scan (`importedWrapperPaths`) is a textual
+  scanner over `.rnx` sources, not the Rust lexer token walk.
+  It skips strings and comments and recognizes `from "..."`
+  and side-effect `import "..."` specs; a string literal
+  containing `from "..."` outside an import would need the
+  preceding identifier to be exactly `from`, which the Rust
+  token walk also requires in most shapes.
+- `generateBuildLayout` is serial where Rust maps chunks in
+  parallel; `dedupeNamedDeclarationsParallel` accepts the
+  flag and ignores it. Outputs collect in input order either
+  way. `stagingPath` uses an `AtomicInt` counter slot
+  (726000001) for the Rust process atomic.
+
+Test count: 243 listed (162 from phases 7a-7d, 53 ported
+`build_layout.rs` tests including the `usage.rs` scans, 15
+`artifact.rs` tests, 10 scoped `rustdoc.rs` cache/media tests,
+and 3 gated harness tests), run with a hard timeout on every
+invocation. One full-suite run passed 240/240 under the dot
+reporter; later full invocations exceeded the 30 s cap under
+heavy machine load (parallel compile contention across test
+workers), while per-file runs of every suite passed. The
+gated harness tests are no-ops without `RNX_LAYOUT_DUMP_DIR`.

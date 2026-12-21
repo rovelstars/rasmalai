@@ -1,0 +1,1305 @@
+//! Bridge artifact orchestration planning, ported scanFrom
+//! `compiler/frontend/src/rustdep/artifact.rs` (Phase 7e).
+//!
+//! Included: the artifact record and fingerprint, file hashing,
+//! the shared-output prune-key and lease-key computations, the
+//! cargo env/args/rustflags planning, cargo build-script output
+//! parsing, the fastpath digest/index/store/restore planning,
+//! the bridge cache prune walk (legacy, generated, and shared
+//! outputs) with grace and protected sets, the dead-package
+//! scan, and the dry-run cargo GC plan. Cache sizing and LRU
+//! removal delegate to the selfhost `cache` package, as the
+//! 7b bridge prune does.
+//!
+//! Deferred to the permanently-Rust host, each entry point
+//! throwing an unsupported error rather than running a
+//! substitute: `buildBridge` (cargo rustdoc/build spawns and
+//! the flock target lock across the build), `internalizeRustSymbols`
+//! (`llvm-nm`/`objcopy` spawns), and `windowsHostImport`
+//! (`dlltool` spawn; only the `.def` text builder is ported).
+//! `TargetLock` itself has no port; `planBridgeCargoGc` takes
+//! the selfhost cache lock file instead of the Rust flock.
+//!
+//! Deviations: copy-and-hash does not preserve file
+//! permissions (no chmod in `@std/fs`), prune timestamps use
+//! modified time (the stat surface exposes no access time),
+//! hardlinked files are counted once per path instead of once
+//! per inode, and fastpath store/restore skip the GC lease
+//! writes, as the 7b metadata probe does. The target lock in
+//! `pruneBridgeCache` uses the selfhost lock file; when it is
+//! held the prune returns 0, matching the Rust try-acquire.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { JSON } from "@std/json";
+import fs from "@std/fs";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    globalCacheDir,
+    effectiveCap
+} from "../cache/cache";
+import {
+    LruGroup,
+    pruneLruGroups
+} from "../cache/cache_index";
+import {
+    BridgePruneState,
+    bridgePruneStateFresh,
+    writeBridgePruneState,
+    BRIDGE_PRUNE_STATE_TTL_SECS,
+    BRIDGE_LEASE_GRACE_SECS
+} from "../cache/bridge_epoch";
+import {
+    GcOptions,
+    GcReport,
+    newGcOptions,
+    emptyGcReport,
+    cargoProfileDirs,
+    planCargoGc,
+    gcCargoProfileUnderLock
+} from "../cache/cache_gc";
+import {
+    leaseDir,
+    collectLeaseKeys,
+    unixNowSecs
+} from "../cache/lease";
+import {
+    tryLockFile,
+    LockGuard
+} from "../cache/atomic";
+import {
+    BridgeFiles,
+    BridgeInputs,
+    BridgeProfile,
+    LtoMode,
+    CACHE_ROOT,
+    bridgeTargetRoot,
+    bridgePackageName,
+    isBridgeKey,
+    writeIfChanged,
+    bridgeDir
+} from "./bridge";
+import {
+    RustSource,
+    canonicalLockDigest
+} from "./graph";
+import {
+    buildsRoot,
+    stagingPath,
+    publishDir,
+    restoreWrapperLinks
+} from "./build_layout";
+
+export const NATIVE_LIB_NAME: String = "rnx_rust_bridge";
+export const BRIDGE_FASTPATH_VERSION: Int = 1;
+export const FASTPATH_STATIC_NAME: String = "librnx_rust_bridge.a";
+export const FASTPATH_SHARED_NAME: String = "librnx_rust_bridge.so";
+export const FASTPATH_INDEX_NAME: String = "index.tsv";
+
+fn joinTwo(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if a.charCodeAt(a.length() - 1) == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn isWsCode(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11;
+}
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() && isWsCode(s.charCodeAt(a)) {
+        a = a + 1;
+    }
+    let b = s.length();
+    while b > a && isWsCode(s.charCodeAt(b - 1)) {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+
+fn trimEndText(s: String): String {
+    let b = s.length();
+    while b > 0 && isWsCode(s.charCodeAt(b - 1)) {
+        b = b - 1;
+    }
+    return s.slice(0, b);
+}
+
+fn linesOf(text: String): Array<String> {
+    if text.length() == 0 {
+        return[];
+    }
+    let raw = text.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        let line = raw[i];
+        if line.length() != 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if text.charCodeAt(text.length() - 1) == 10 && out.length() != 0 && out[out.length() - 1] == "" {
+        let trimmed: Array<String> = [];
+        let k = 0;
+        while k < out.length() - 1 {
+            trimmed.push(out[k]);
+            k = k + 1;
+        }
+        return trimmed;
+    }
+    return out;
+}
+
+fn cmpStr(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            return ac < bc? -1: 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    return a.length() < b.length()? -1: 1;
+}
+
+fn sortStringsInPlace(values: Array<String>): Void {
+    let i = 1;
+    while i < values.length() {
+        let value = values[i];
+        let j = i;
+        while j > 0 && cmpStr(values[j - 1], value) > 0 {
+            values[j] = values[j - 1];
+            j = j - 1;
+        }
+        values[j] = value;
+        i = i + 1;
+    }
+}
+
+fn containsStr(values: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bytesOfText(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn textOfBytes(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn baseNameOf(path: String): String {
+    let slash = -1;
+    let i = path.length() - 1;
+    while i >= 0 {
+        if slash < 0 && path.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i - 1;
+    }
+    if slash < 0 {
+        return path;
+    }
+    return path.slice(slash + 1, path.length());
+}
+
+fn parentPathOf(path: String): String {
+    let slash = -1;
+    let i = path.length() - 1;
+    while i >= 0 {
+        if slash < 0 && path.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i - 1;
+    }
+    if slash < 0 {
+        return "";
+    }
+    if slash == 0 {
+        return "/";
+    }
+    return path.slice(0, slash);
+}
+
+fn readDirSortedNames(dir: String): Array<String> {
+    let r = fs.readDir(dir);
+    if r.isErr() {
+        return[];
+    }
+    let names = r.unwrap();
+    sortStringsInPlace(names);
+    return names;
+}
+
+export class BridgeArtifact {
+    let staticPath: String;
+    let sharedPath: String;
+    let sha256: String;
+    let key: String;
+    let nativeLibs: Array<String>;
+    let nativeLibPaths: Array<String>;
+
+    init(staticPath: String, sharedPath: String, sha256: String, key: String, nativeLibs: Array<String>, nativeLibPaths: Array<String>) {
+        this.staticPath = staticPath;
+        this.sharedPath = sharedPath;
+        this.sha256 = sha256;
+        this.key = key;
+        this.nativeLibs = nativeLibs;
+        this.nativeLibPaths = nativeLibPaths;
+    }
+}
+
+export class EnvPair {
+    let name: String;
+    let value: String;
+
+    init(name: String, value: String) {
+        this.name = name;
+        this.value = value;
+    }
+}
+
+fn fingerprintArtifact(artifact: BridgeArtifact, files: BridgeFiles): String {
+    return files.manifestPath + ":" + artifact.key + ":" + artifact.sha256;
+}
+
+fn hashFile(path: String): String? {
+    let r = fs.readBytes(path);
+    if r.isErr() {
+        return null;
+    }
+    return Sha256.hexdigest(r.unwrap().toArray());
+}
+
+fn copyAndHash(src: String, dst: String): String? {
+    let r = fs.readBytes(src);
+    if r.isErr() {
+        return null;
+    }
+    let bytes = r.unwrap().toArray();
+    let w = fs.writeBytes(dst, ByteBuffer.fromArray(bytes), .Overwrite);
+    if w.isErr() {
+        return null;
+    }
+    return Sha256.hexdigest(bytes);
+}
+
+fn pruneSharedOutputKey(name: String): String? {
+    let rest = "";
+    if name.startsWith("rnx_bridge_") {
+        rest = name.slice(11, name.length());
+    } else if name.startsWith("librnx_bridge_") {
+        rest = name.slice(14, name.length());
+    } else {
+        return null;
+    }
+    if rest.length() < 20 {
+        return null;
+    }
+    let key = rest.slice(0, 20);
+    let tail = rest.slice(20, rest.length());
+    if isBridgeKey(key) && (tail.length() == 0 || tail.startsWith("-") || tail.startsWith(".")) {
+        return key;
+    }
+    return null;
+}
+
+fn bridgeLeaseKeys(key: String, packageKey: String, surfaceDigests: Map<String, String>, buildDigest: String?): Array<String> {
+    let set = new Set<String>();
+    for module in surfaceDigests.sortedKeys() {
+        set.add(surfaceDigests.get(module) as String);
+    }
+    set.add(key);
+    set.add(packageKey);
+    if buildDigest != null {
+        set.add(buildDigest as String);
+    }
+    return set.sortedValues();
+}
+
+fn bridgeCargoEnvs(targetDir: String, profile: BridgeProfile): Array<EnvPair> {
+    let incremental = profile == BridgeProfile.Dev? "1": "0";
+    return[new EnvPair("CARGO_TARGET_DIR", targetDir), new EnvPair("CARGO_INCREMENTAL", incremental)];
+}
+
+fn bridgeRustflags(inputs: BridgeInputs, windowsImportPath: String?): String {
+    let parts: Array<String> = [];
+    if inputs.lto != LtoMode.Off {
+        parts.push("-Clinker-plugin-lto");
+    }
+    if inputs.host.contains("apple-darwin") {
+        parts.push("-Clink-arg=-Wl,-undefined,dynamic_lookup");
+    }
+    if inputs.host.contains("windows") && windowsImportPath != null {
+        parts.push("-Clink-arg=" + (windowsImportPath as String));
+    }
+    return parts.join(" ");
+}
+
+fn bridgeCargoBuildArgs(inputs: BridgeInputs, files: BridgeFiles): Array<String> {
+    let args: Array<String> = ["build", "--manifest-path", files.manifestPath, "--target", inputs.host, "--message-format=json-render-diagnostics"];
+    if inputs.profile == BridgeProfile.Release {
+        args.push("--release");
+    }
+    return args;
+}
+
+export class ArtifactPaths {
+    let staticPath: String;
+    let sharedPath: String;
+    let profileDir: String;
+
+    init(staticPath: String, sharedPath: String, profileDir: String) {
+        this.staticPath = staticPath;
+        this.sharedPath = sharedPath;
+        this.profileDir = profileDir;
+    }
+}
+
+fn bridgeArtifactPaths(targetDir: String, host: String, release: Bool, packageKey: String): ArtifactPaths {
+    let profileDir = release? "release": "debug";
+    let profileTarget = joinTwo(joinTwo(targetDir, host), profileDir);
+    let package = bridgePackageName(packageKey);
+    let staticPath = joinTwo(profileTarget, "lib" + package + ".a");
+    let sharedName = "";
+    if host.contains("windows") {
+        sharedName = package + ".dll";
+    } else if host.contains("darwin") || host.contains("macos") {
+        sharedName = "lib" + package + ".dylib";
+    } else {
+        sharedName = "lib" + package + ".so";
+    }
+    return new ArtifactPaths(staticPath, joinTwo(profileTarget, sharedName), profileDir);
+}
+
+fn keepSymbol(name: String, keepSymbols: Array<String>, referenced: Array<String>): Bool {
+    if name.contains("__rustc") || name.contains("__rust_alloc") || name.contains("__rust_dealloc") || name.contains("__rust_realloc") {
+        return false;
+    }
+    if name.startsWith("DW.ref.") {
+        return true;
+    }
+    if name.startsWith("rnx_") {
+        return true;
+    }
+    let i = 0;
+    while i < keepSymbols.length() {
+        if name.endsWith(keepSymbols[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return containsStr(referenced, name);
+}
+
+fn collectKeepSymbols(listingText: String, keepSymbols: Array<String>, referenced: Array<String>): Array<String> {
+    let keep: Array<String> = [];
+    let seen = new Set<String>();
+    let lines = linesOf(listingText);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if trimEndText(line).endsWith(":") {
+            continue;
+        }
+        let fields = splitWhitespace(line);
+        if fields.length() == 0 {
+            continue;
+        }
+        let name = fields[0];
+        if !keepSymbol(name, keepSymbols, referenced) {
+            continue;
+        }
+        if fields.length() >= 2 && fields[1].length() == 1 && fields[1].charCodeAt(0) >= 65 && fields[1].charCodeAt(0) <= 90 && !seen.has(name) {
+            seen.add(name);
+            keep.push(name);
+        }
+    }
+    return keep;
+}
+
+fn splitWhitespace(s: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        while i < s.length() && isWsCode(s.charCodeAt(i)) {
+            i = i + 1;
+        }
+        if i >= s.length() {
+            break;
+        }
+        let start = i;
+        while i < s.length() && !isWsCode(s.charCodeAt(i)) {
+            i = i + 1;
+        }
+        out.push(s.slice(start, i));
+    }
+    return out;
+}
+
+fn sourceIsPath(source: RustSource): Bool {
+    let probe = source;
+    switch probe {
+        case.Path(p): return true;
+        default: return false;
+    }
+}
+
+fn bridgeFastpathDigest(key: String, inputs: BridgeInputs, files: BridgeFiles): String? {
+    let i = 0;
+    while i < inputs.requests.length() {
+        if sourceIsPath(inputs.requests[i].source) {
+            return null;
+        }
+        i = i + 1;
+    }
+    let lockRes = fs.readText(files.cargoLockPath());
+    if lockRes.isErr() {
+        return null;
+    }
+    let hasher = new Sha256();
+    hasher.update(bytesOfText("bridge-fastpath:" + BRIDGE_FASTPATH_VERSION.toString() + "\nkey:" + key + "\n"));
+    hasher.update(bytesOfText(canonicalLockDigest(key, lockRes.unwrap())));
+    return Sha256.hexOf(hasher.finish());
+}
+
+fn bridgeFastpathDir(digest: String): String {
+    return joinTwo(buildsRoot(), digest);
+}
+
+export class BridgeFastpathIndex {
+    let sha256: String;
+    let buildDigest: String;
+    let wrapperDigest: String;
+    let nativeLibs: Array<String>;
+    let nativeLibPaths: Array<String>;
+
+    init(sha256: String, buildDigest: String, wrapperDigest: String, nativeLibs: Array<String>, nativeLibPaths: Array<String>) {
+        this.sha256 = sha256;
+        this.buildDigest = buildDigest;
+        this.wrapperDigest = wrapperDigest;
+        this.nativeLibs = nativeLibs;
+        this.nativeLibPaths = nativeLibPaths;
+    }
+}
+
+fn readBridgeFastpathIndex(dir: String): BridgeFastpathIndex? {
+    let r = fs.readText(joinTwo(dir, FASTPATH_INDEX_NAME));
+    if r.isErr() {
+        return null;
+    }
+    let sha256 = "";
+    let buildDigest = "";
+    let wrapperDigest = "";
+    let nativeLibs: Array<String> = [];
+    let nativeLibPaths: Array<String> = [];
+    let lines = linesOf(r.unwrap());
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if line.startsWith("sha256:") {
+            sha256 = line.slice(7, line.length());
+        } else if line.startsWith("build:") {
+            buildDigest = line.slice(6, line.length());
+        } else if line.startsWith("wrapper:") {
+            wrapperDigest = line.slice(8, line.length());
+        } else if line.startsWith("native_lib:") {
+            let v = line.slice(11, line.length());
+            if v.length() != 0 {
+                nativeLibs.push(v);
+            }
+        } else if line.startsWith("native_lib_path:") {
+            let v2 = line.slice(16, line.length());
+            if v2.length() != 0 {
+                nativeLibPaths.push(v2);
+            }
+        }
+    }
+    if sha256.length() == 0 || buildDigest.length() == 0 || wrapperDigest.length() == 0 {
+        return null;
+    }
+    return new BridgeFastpathIndex(sha256, buildDigest, wrapperDigest, nativeLibs, nativeLibPaths);
+}
+
+fn fastpathIndexText(artifact: BridgeArtifact, buildDigest: String, wrapperDigest: String, surfaceDigests: Map<String, String>): String {
+    let sha256 = artifact.sha256;
+    if sha256.startsWith("sha256:") {
+        sha256 = sha256.slice(7, sha256.length());
+    }
+    let parts: Array<String> = ["v" + BRIDGE_FASTPATH_VERSION.toString() + "\nsha256:" + sha256 + "\nbuild:" + buildDigest + "\nwrapper:" + wrapperDigest + "\n"];
+    for module in surfaceDigests.sortedKeys() {
+        parts.push("surface:" + module + "=" + (surfaceDigests.get(module) as String) + "\n");
+    }
+    let li = 0;
+    while li < artifact.nativeLibs.length() {
+        parts.push("native_lib:" + artifact.nativeLibs[li] + "\n");
+        li = li + 1;
+    }
+    let pi = 0;
+    while pi < artifact.nativeLibPaths.length() {
+        parts.push("native_lib_path:" + artifact.nativeLibPaths[pi] + "\n");
+        pi = pi + 1;
+    }
+    return parts.join("");
+}
+
+fn storeBridgeFastpath(digest: String, files: BridgeFiles, artifact: BridgeArtifact, buildDigest: String, wrapperDigest: String, surfaceDigests: Map<String, String>): Void {
+    let root = buildsRoot();
+    let madeRoot = fs.mkdirAll(root);
+    if madeRoot.isErr() {
+        return;
+    }
+    let staged = stagingPath(root, ".fastpath-" + digest);
+    let indexText = fastpathIndexText(artifact, buildDigest, wrapperDigest, surfaceDigests);
+    let copyPairs: Array<Array<String>> = [
+        [files.sourcePath, "lib.rs"],
+        [files.manifestPath, "Cargo.toml"],
+        [artifact.staticPath, FASTPATH_STATIC_NAME],
+        [artifact.sharedPath, FASTPATH_SHARED_NAME]];
+        let stagedOk0 = fs.mkdirAll(staged).isOk();
+        let ci = 0;
+        while ci < copyPairs.length() {
+            let srcBytes = fs.readBytes(copyPairs[ci][0]);
+            if srcBytes.isErr() {
+                break;
+            }
+            let w = fs.writeBytes(joinTwo(staged, copyPairs[ci][1]), ByteBuffer.fromArray(srcBytes.unwrap().toArray()), .Overwrite);
+            if w.isErr() {
+                break;
+            }
+            ci = ci + 1;
+        }
+    let copiedAll = ci == copyPairs.length() && stagedOk0;
+    let indexOk = copiedAll && fs.writeText(joinTwo(staged, FASTPATH_INDEX_NAME), indexText, .Overwrite).isOk();
+    if indexOk {
+        publishDir(staged, bridgeFastpathDir(digest));
+    }
+    fs.removeAll(staged);
+}
+
+fn bridgeFastpathRestore(root: String, key: String, files: BridgeFiles, digest: String): BridgeArtifact? {
+    let dir = bridgeFastpathDir(digest);
+    let index = readBridgeFastpathIndex(dir);
+    if index == null {
+        return null;
+    }
+    let idx = index as BridgeFastpathIndex;
+    let stagedStatic = joinTwo(dir, FASTPATH_STATIC_NAME);
+    let stagedShared = joinTwo(dir, FASTPATH_SHARED_NAME);
+    if hashFile(stagedStatic) != idx.sha256 {
+        return null;
+    }
+    if !fs.isFile(stagedShared) || !fs.isDir(joinTwo(buildsRoot(), idx.buildDigest)) || !restoreWrapperLinks(root, key, idx.wrapperDigest) {
+        return null;
+    }
+    let sourceRes = fs.readBytes(joinTwo(dir, "lib.rs"));
+    if sourceRes.isErr() {
+        return null;
+    }
+    let manifestRes = fs.readBytes(joinTwo(dir, "Cargo.toml"));
+    if manifestRes.isErr() {
+        return null;
+    }
+    if writeIfChanged(files.sourcePath, sourceRes.unwrap().toArray()).isErr() {
+        return null;
+    }
+    if writeIfChanged(files.manifestPath, manifestRes.unwrap().toArray()).isErr() {
+        return null;
+    }
+    let staticPath = joinTwo(files.dir, FASTPATH_STATIC_NAME);
+    let sharedPath = joinTwo(files.dir, FASTPATH_SHARED_NAME);
+    let staticRes = fs.readBytes(stagedStatic);
+    if staticRes.isErr() {
+        return null;
+    }
+    if fs.writeBytes(staticPath, ByteBuffer.fromArray(staticRes.unwrap().toArray()), .Overwrite).isErr() {
+        return null;
+    }
+    let sharedRes = fs.readBytes(stagedShared);
+    if sharedRes.isErr() {
+        return null;
+    }
+    if fs.writeBytes(sharedPath, ByteBuffer.fromArray(sharedRes.unwrap().toArray()), .Overwrite).isErr() {
+        return null;
+    }
+    let marker = joinTwo(bridgeDir(root, key), "wrapper-layout");
+    let markerParent = parentPathOf(marker);
+    if markerParent.length() != 0 && fs.mkdirAll(markerParent).isErr() {
+        return null;
+    }
+    if fs.writeText(marker, idx.buildDigest, .Overwrite).isErr() {
+        return null;
+    }
+    return new BridgeArtifact(staticPath, sharedPath, "sha256:" + idx.sha256, key, idx.nativeLibs, idx.nativeLibPaths);
+}
+
+fn buildDirPackage(dirPath: String): String? {
+    let name = baseNameOf(dirPath);
+    let dash = lastDashOf(name);
+    if dash >= 0 {
+        let hash = name.slice(dash + 1, name.length());
+        if hash.length() >= 8 && isHexString(hash) {
+            return name.slice(0, dash);
+        }
+    }
+    return name;
+}
+
+fn lastDashOf(s: String): Int {
+    let i = s.length() - 1;
+    while i >= 0 {
+        if s.charCodeAt(i) == 45 {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn isHexString(s: String): Bool {
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return s.length() != 0;
+}
+
+fn collectBuildScriptLinkLibs(profileTarget: String, lockPackages: Array<String>, nativeLibs: Array<String>, nativeLibPaths: Array<String>): Void {
+    let buildRoot = joinTwo(profileTarget, "build");
+    let dirNames = readDirSortedNames(buildRoot);
+    if dirNames.length() == 0 && !fs.isDir(buildRoot) {
+        return;
+    }
+    let dirs: Array<String> = [];
+    let di = 0;
+    while di < dirNames.length() {
+        let pkg = buildDirPackage(joinTwo(buildRoot, dirNames[di]));
+        di = di + 1;
+        if pkg != null && containsStr(lockPackages, pkg as String) {
+            dirs.push(joinTwo(buildRoot, dirNames[di - 1]));
+        }
+    }
+    sortStringsInPlace(dirs);
+    let outputs: Array<String> = [];
+    let oi = 0;
+    while oi < dirs.length() {
+        let dir = dirs[oi];
+        oi = oi + 1;
+        outputs.push(joinTwo(dir, "output"));
+        outputs.push(joinTwo(joinTwo(dir, "run"), "stdout"));
+        let hashNames = readDirSortedNames(dir);
+        let hi2 = 0;
+        while hi2 < hashNames.length() {
+            let hashPath = joinTwo(dir, hashNames[hi2]);
+            hi2 = hi2 + 1;
+            outputs.push(joinTwo(hashPath, "output"));
+            outputs.push(joinTwo(joinTwo(hashPath, "run"), "stdout"));
+            outputs.push(joinTwo(joinTwo(hashPath, "run"), "root-output"));
+        }
+    }
+    sortStringsInPlace(outputs);
+    let dedupedOutputs: Array<String> = [];
+    let doi = 0;
+    while doi < outputs.length() {
+        if dedupedOutputs.length() == 0 || dedupedOutputs[dedupedOutputs.length() - 1] != outputs[doi] {
+            dedupedOutputs.push(outputs[doi]);
+        }
+        doi = doi + 1;
+    }
+    let fi2 = 0;
+    while fi2 < dedupedOutputs.length() {
+        let output = dedupedOutputs[fi2];
+        fi2 = fi2 + 1;
+        let readRes = fs.readText(output);
+        if readRes.isErr() {
+            continue;
+        }
+        let lines = linesOf(readRes.unwrap());
+        let li2 = 0;
+        while li2 < lines.length() {
+            let line = trimText(lines[li2]);
+            li2 = li2 + 1;
+            if line.startsWith("cargo:rustc-link-lib=") {
+                let value = line.slice("cargo:rustc-link-lib=".length(), line.length());
+                let libName = value;
+                if value.startsWith("dylib=") {
+                    libName = value.slice(6, value.length());
+                } else if value.startsWith("static=") {
+                    libName = value.slice(7, value.length());
+                }
+                if libName.length() != 0 {
+                    nativeLibs.push(libName);
+                }
+            } else if line.startsWith("cargo:rustc-link-search=native=") {
+                let dirValue = line.slice("cargo:rustc-link-search=native=".length(), line.length());
+                if dirValue.startsWith("/") {
+                    nativeLibPaths.push(dirValue);
+                }
+            }
+        }
+    }
+}
+
+fn jsonObjOf(v: Any): Map<String, Any>? {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return null;
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 || s.charCodeAt(0) != 123 {
+        return null;
+    }
+    return JSON.asMap(v);
+}
+
+fn jsonArrOf(v: Any): Array<Any> {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return[];
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 || s.charCodeAt(0) != 91 {
+        return[];
+    }
+    return v as Array<Any>;
+}
+
+fn jsonStrOf(v: Any): String? {
+    if typeOf(v) == "String" {
+        return v as String;
+    }
+    return null;
+}
+
+fn jsonGet(m: Map<String, Any>?, k: String): Any {
+    if m == null {
+        let none: Any = null;
+        return none;
+    }
+    return (m as Map<String, Any>).get(k);
+}
+
+fn parseCargoBuildScriptMessages(stdoutText: String, nativeLibs: Array<String>, nativeLibPaths: Array<String>): Void {
+    let lines = linesOf(stdoutText);
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        li = li + 1;
+        let msg: Any = null;
+        let parsed = false;
+        try {
+            msg = JSON.parse(line);
+            parsed = true;
+        } catch (err) {
+            parsed = false;
+        }
+        if !parsed {
+            continue;
+        }
+        let msgObj = jsonObjOf(msg);
+        let reason = jsonStrOf(jsonGet(msgObj, "reason"));
+        if reason == null || (reason as String) != "build-script-executed" {
+            continue;
+        }
+        let libs = jsonArrOf(jsonGet(msgObj, "linked_libs"));
+        let bi = 0;
+        while bi < libs.length() {
+            let libText = jsonStrOf(libs[bi]);
+            bi = bi + 1;
+            if libText == null {
+                continue;
+            }
+            let lib = libText as String;
+            if lib.startsWith("dylib=") || lib.startsWith("static=") {
+                let stripped = lib.startsWith("dylib=")? lib.slice(6, lib.length()): lib.slice(7, lib.length());
+                if stripped.length() != 0 {
+                    nativeLibs.push(stripped);
+                }
+            } else if lib.length() != 0 && !lib.contains("=") {
+                nativeLibs.push(lib);
+            }
+        }
+        let pathsArr = jsonArrOf(jsonGet(msgObj, "linked_paths"));
+        let pi2 = 0;
+        while pi2 < pathsArr.length() {
+            let pathText = jsonStrOf(pathsArr[pi2]);
+            pi2 = pi2 + 1;
+            if pathText != null && (pathText as String).startsWith("native=") {
+                let dirValue2 = (pathText as String).slice(7, (pathText as String).length());
+                if dirValue2.startsWith("/") {
+                    nativeLibPaths.push(dirValue2);
+                }
+            }
+        }
+    }
+}
+
+fn targetCrateVersionsFromJson(text: String): Map<String, Array<String>> {
+    let versions = new Map<String, Array<String>>();
+    let value: Any = null;
+    try {
+        value = JSON.parse(text);
+    } catch (err) {
+        return versions;
+    }
+    let rootObj = jsonObjOf(value);
+    let packages = jsonArrOf(jsonGet(rootObj, "packages"));
+    let pi3 = 0;
+    while pi3 < packages.length() {
+        let pkgObj = jsonObjOf(packages[pi3]);
+        pi3 = pi3 + 1;
+        let name = jsonStrOf(jsonGet(pkgObj, "name"));
+        let version = jsonStrOf(jsonGet(pkgObj, "version"));
+        if name == null || version == null {
+            continue;
+        }
+        let key = (name as String).replaceAll("-", "_");
+        let existing = versions.get(key);
+        if existing == null {
+            versions.set(key, [version as String]);
+        } else {
+            let list = existing as Array<String>;
+            if !containsStr(list, version as String) {
+                list.push(version as String);
+            }
+        }
+    }
+    for versionKey in versions.sortedKeys() {
+        sortStringsInPlace(versions.get(versionKey) as Array<String>);
+    }
+    return versions;
+}
+
+fn rustdocExternalCrates(targetDir: String, inputs: BridgeInputs): Array<String> {
+    let names = new Set<String>();
+    let docDir = joinTwo(joinTwo(targetDir, inputs.host), "doc");
+    let ri4 = 0;
+    while ri4 < inputs.requests.length() {
+        let request = inputs.requests[ri4];
+        ri4 = ri4 + 1;
+        let candidates = [request.cargoName + ".json", request.cargoName.replaceAll("-", "_") + ".json"];
+        let text = "";
+        let foundText = false;
+        let ci3 = 0;
+        while ci3 < candidates.length() {
+            let r = fs.readText(joinTwo(docDir, candidates[ci3]));
+            ci3 = ci3 + 1;
+            if r.isOk() {
+                text = r.unwrap();
+                foundText = true;
+                break;
+            }
+        }
+        if !foundText {
+            continue;
+        }
+        let value: Any = null;
+        let parsed2 = false;
+        try {
+            value = JSON.parse(text);
+            parsed2 = true;
+        } catch (err) {
+            parsed2 = false;
+        }
+        if !parsed2 {
+            continue;
+        }
+        let rootObj2 = jsonObjOf(value);
+        let external = jsonObjOf(jsonGet(rootObj2, "external_crates"));
+        if external == null {
+            continue;
+        }
+        let extMap = external as Map<String, Any>;
+        for extKey in extMap.sortedKeys() {
+            let infoObj = jsonObjOf(extMap.get(extKey));
+            let nameVal = jsonStrOf(jsonGet(infoObj, "name"));
+            if nameVal != null {
+                names.add((nameVal as String).replaceAll("-", "_"));
+            }
+        }
+    }
+    return names.sortedValues();
+}
+
+export class StatPair {
+    let bytes: Int;
+    let newestSecs: Int;
+
+    init(bytes: Int, newestSecs: Int) {
+        this.bytes = bytes;
+        this.newestSecs = newestSecs;
+    }
+}
+
+export class PruneGroup {
+    let paths: Array<String>;
+    let sizes: Array<Int>;
+    let lastUsed: Int;
+
+    init(paths: Array<String>, sizes: Array<Int>, lastUsed: Int) {
+        this.paths = paths;
+        this.sizes = sizes;
+        this.lastUsed = lastUsed;
+    }
+}
+
+fn walkDirStats(start: String, collectTime: Bool): StatPair {
+    let total = 0;
+    let newest = 0;
+    let stack: Array<String> = [start];
+    let head = 0;
+    while head < stack.length() {
+        let cur = stack[head];
+        head = head + 1;
+        let names = readDirSortedNames(cur);
+        let ni2 = 0;
+        while ni2 < names.length() {
+            let path = joinTwo(cur, names[ni2]);
+            ni2 = ni2 + 1;
+            let stRes = fs.stat(path);
+            if stRes.isErr() {
+                continue;
+            }
+            let st = stRes.unwrap();
+            if st.isLink {
+                continue;
+            }
+            if st.isDir {
+                stack.push(path);
+            } else if st.isFile {
+                if collectTime && st.modified > newest {
+                    newest = st.modified;
+                }
+                total = total + st.size;
+            }
+        }
+    }
+    return new StatPair(total, newest);
+}
+
+fn subtreeStats(path: String): StatPair {
+    let stRes = fs.stat(path);
+    if stRes.isErr() {
+        return new StatPair(0, 0);
+    }
+    let st = stRes.unwrap();
+    if st.isLink {
+        if fs.isDir(path) {
+            return new StatPair(walkDirStats(path, false).bytes, 0);
+        }
+        return new StatPair(st.size, 0);
+    }
+    if st.isFile {
+        return new StatPair(st.size, st.modified);
+    }
+    if st.isDir {
+        return walkDirStats(path, true);
+    }
+    return new StatPair(st.size, 0);
+}
+
+fn addPrunePath(groups: Map<String, PruneGroup>, key: String, path: String, stats: StatPair): Void {
+    let existing = groups.get(key);
+    let group = existing == null? new PruneGroup([], [], 0): (existing as PruneGroup);
+    if existing == null {
+        groups.set(key, group);
+    }
+    group.paths.push(path);
+    group.sizes.push(stats.bytes);
+    if stats.newestSecs > group.lastUsed {
+        group.lastUsed = stats.newestSecs;
+    }
+}
+
+fn collectLegacyPruneDirs(target: String, groups: Map<String, PruneGroup>): Void {
+    let names = readDirSortedNames(target);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(target, names[i]);
+        let nm = names[i];
+        i = i + 1;
+        if isBridgeKey(nm) && fs.isDir(path) {
+            addPrunePath(groups, nm, path, subtreeStats(path));
+        }
+    }
+}
+
+fn collectGeneratedPruneDirs(root: String, groups: Map<String, PruneGroup>): Void {
+    let cacheRoot = joinTwo(root, CACHE_ROOT);
+    let names = readDirSortedNames(cacheRoot);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(cacheRoot, names[i]);
+        let nm = names[i];
+        i = i + 1;
+        if isBridgeKey(nm) && fs.isDir(path) {
+            addPrunePath(groups, nm, path, subtreeStats(path));
+        }
+    }
+}
+
+fn collectSharedPruneOutputs(dir: String, top: Bool, groups: Map<String, PruneGroup>): Void {
+    let names = readDirSortedNames(dir);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(dir, names[i]);
+        let nm = names[i];
+        i = i + 1;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            continue;
+        }
+        let key = pruneSharedOutputKey(nm);
+        if key != null {
+            let stats = st.isDir? subtreeStats(path): new StatPair(st.size, st.isFile? st.modified: 0);
+            addPrunePath(groups, key as String, path, stats);
+            continue;
+        }
+        if st.isDir && !(top && isBridgeKey(nm)) {
+            collectSharedPruneOutputs(path, false, groups);
+        }
+    }
+}
+
+export class PruneCounted {
+    let freed: Int;
+    let remaining: Int;
+
+    init(freed: Int, remaining: Int) {
+        this.freed = freed;
+        this.remaining = remaining;
+    }
+}
+
+fn pruneCacheCounted(root: String, target: String, protectedKeys: Array<String>, keepBytes: Int, graceSecs: Int, nowSecs: Int): PruneCounted {
+    let groups = new Map<String, PruneGroup>();
+    collectLegacyPruneDirs(target, groups);
+    collectGeneratedPruneDirs(root, groups);
+    collectSharedPruneOutputs(target, true, groups);
+    let entries: Array<LruGroup> = [];
+    let total = 0;
+    for name in groups.sortedKeys() {
+        if containsStr(protectedKeys, name) {
+            continue;
+        }
+        let group = groups.get(name) as PruneGroup;
+        if graceSecs > 0 {
+            if nowSecs - group.lastUsed <= graceSecs {
+                continue;
+            }
+        }
+        let si = 0;
+        while si < group.sizes.length() {
+            total = total + group.sizes[si];
+            si = si + 1;
+        }
+        entries.push(new LruGroup(name, group.paths, group.sizes, group.lastUsed));
+    }
+    let freed = pruneLruGroups(entries, total, keepBytes);
+    let remaining = total - freed;
+    if remaining < 0 {
+        remaining = 0;
+    }
+    return new PruneCounted(freed, remaining);
+}
+
+fn pruneCacheSinglePass(root: String, target: String, protectedKey: String?, keepBytes: Int): Int {
+    let protectedKeys: Array<String> = protectedKey == null? []: [protectedKey as String];
+    return pruneCacheCounted(root, target, protectedKeys, keepBytes, 0, 0).freed;
+}
+
+fn deadBridgePackageNames(profiles: Array<String>, protectedKeys: Array<String>): Array<String> {
+    let out = new Set<String>();
+    let pi4 = 0;
+    while pi4 < profiles.length() {
+        let profile = profiles[pi4];
+        pi4 = pi4 + 1;
+        let buildNames = readDirSortedNames(joinTwo(profile, "build"));
+        let bi4 = 0;
+        while bi4 < buildNames.length() {
+            let nm2 = buildNames[bi4];
+            bi4 = bi4 + 1;
+            let key2 = pruneSharedOutputKey(nm2);
+            if key2 != null && !containsStr(protectedKeys, key2 as String) {
+                out.add(nm2);
+            }
+        }
+        let incNames = readDirSortedNames(joinTwo(profile, "incremental"));
+        let ii2 = 0;
+        while ii2 < incNames.length() {
+            let nm3 = incNames[ii2];
+            ii2 = ii2 + 1;
+            let dashAt = lastDashOf(nm3);
+            if dashAt >= 0 {
+                let prefix = nm3.slice(0, dashAt);
+                let key3 = pruneSharedOutputKey(prefix);
+                if key3 != null && !containsStr(protectedKeys, key3 as String) {
+                    out.add(prefix);
+                }
+            }
+        }
+    }
+    return out.sortedValues();
+}
+
+fn bridgeGcOptions(root: String, target: String, profiles: Array<String>, protectedKeys: Array<String>, nowSecs: Int): GcOptions {
+    let opts = newGcOptions(nowSecs);
+    opts.expiredGroups = deadBridgePackageNames(profiles, protectedKeys);
+    let ki2 = 0;
+    while ki2 < protectedKeys.length() {
+        let key4 = protectedKeys[ki2];
+        ki2 = ki2 + 1;
+        opts.protectedNames.push(key4);
+        opts.protectedNames.push("rnx_bridge_" + key4);
+        opts.protectedNames.push("librnx_bridge_" + key4);
+        opts.protectedPaths.push(joinTwo(target, key4));
+        opts.protectedPaths.push(joinTwo(joinTwo(root, CACHE_ROOT), key4));
+    }
+    return opts;
+}
+
+fn gcBridgeCargoProfiles(root: String, target: String, protectedKeys: Array<String>, nowSecs: Int): Int {
+    let profiles = cargoProfileDirs(target);
+    let opts = bridgeGcOptions(root, target, profiles, protectedKeys, nowSecs);
+    let freed = 0;
+    let pi5 = 0;
+    while pi5 < profiles.length() {
+        let report = gcCargoProfileUnderLock(profiles[pi5], opts, false);
+        freed = freed + report.freedBytes;
+        pi5 = pi5 + 1;
+    }
+    return freed;
+}
+
+fn pruneBridgeAndCargo(root: String, target: String, protectedKeys: Array<String>, capBytes: Int, nowSecs: Int): PruneCounted {
+    let counted = pruneCacheCounted(root, target, protectedKeys, capBytes, BRIDGE_LEASE_GRACE_SECS, nowSecs);
+    let cargoFreed = gcBridgeCargoProfiles(root, target, protectedKeys, nowSecs);
+    let remaining = counted.remaining - cargoFreed;
+    return new PruneCounted(counted.freed + cargoFreed, remaining < 0? 0: remaining);
+}
+
+fn pruneBeforeBridgeBuild(root: String, target: String, protectedKeys: Array<String>, capBytes: Int, nowSecs: Int, force: Bool): Int {
+    if !force && bridgePruneStateFresh(target, nowSecs, BRIDGE_PRUNE_STATE_TTL_SECS, capBytes) {
+        return 0;
+    }
+    let counted = pruneBridgeAndCargo(root, target, protectedKeys, capBytes, nowSecs);
+    writeBridgePruneState(target, new BridgePruneState(nowSecs, counted.remaining, capBytes));
+    return counted.freed;
+}
+
+fn pruneBridgeCache(root: String, protectedKey: String?, keepBytes: Int): Int {
+    let target = bridgeTargetRoot(root);
+    let lock = tryLockFile(joinTwo(target, ".bridge-build.lock"));
+    if lock == null {
+        return 0;
+    }
+    let cap = keepBytes < 0? effectiveCap(target, -1): keepBytes;
+    let nowSecs = unixNowSecs();
+    let leaseKeys = collectLeaseKeys(leaseDir(globalCacheDir()), nowSecs);
+    let protectedKeys: Array<String> = [];
+    let li3 = 0;
+    while li3 < leaseKeys.length() {
+        protectedKeys.push(leaseKeys[li3]);
+        li3 = li3 + 1;
+    }
+    if protectedKey != null {
+        protectedKeys.push(protectedKey as String);
+    }
+    let freed = pruneBeforeBridgeBuild(root, target, protectedKeys, cap, nowSecs, true);
+    (lock as LockGuard).release();
+    return freed;
+}
+
+fn planBridgeCargoGc(root: String, nowSecs: Int): GcReport? {
+    let target = bridgeTargetRoot(root);
+    if !fs.isDir(target) {
+        return emptyGcReport(true);
+    }
+    let lock = tryLockFile(joinTwo(target, ".bridge-build.lock"));
+    if lock == null {
+        return null;
+    }
+    let protectedKeys = collectLeaseKeys(leaseDir(globalCacheDir()), nowSecs);
+    let profiles = cargoProfileDirs(target);
+    let opts = bridgeGcOptions(root, target, profiles, protectedKeys, nowSecs);
+    let scanned = 0;
+    let candCount = 0;
+    let candBytes = 0;
+    let pi6 = 0;
+    while pi6 < profiles.length() {
+        let plan = planCargoGc(profiles[pi6], opts);
+        scanned = scanned + plan.scannedBytes;
+        candCount = candCount + plan.candidates.length();
+        candBytes = candBytes + plan.candidateBytes;
+        pi6 = pi6 + 1;
+    }
+    let report = new GcReport(candCount, candBytes, scanned, 0, 0, 0, true);
+    (lock as LockGuard).release();
+    return report;
+}
+
+fn windowsHostImportDefText(symbolsText: String): String {
+    let symbolsSet = new Set<String>();
+    let lines = linesOf(symbolsText);
+    let i = 0;
+    while i < lines.length() {
+        let t = trimText(lines[i]);
+        i = i + 1;
+        if t.length() != 0 {
+            symbolsSet.add(t);
+        }
+    }
+    let symbols = symbolsSet.sortedValues();
+    let parts: Array<String> = ["LIBRARY rnx.exe\nEXPORTS\n"];
+    let si4 = 0;
+    while si4 < symbols.length() {
+        parts.push("    " + symbols[si4] + "\n");
+        si4 = si4 + 1;
+    }
+    return parts.join("");
+}
+
+fn buildBridge(root: String, key: String, inputs: BridgeInputs): BridgeArtifact throws {
+    throw "unsupported: buildBridge (cargo build spawn) stays in the Rust host; the planning helpers in artifact.rnx are ported";
+}
+
+fn internalizeRustSymbols(): String throws {
+    throw "unsupported: internalizeRustSymbols (llvm-nm/objcopy spawn) stays in the Rust host";
+}
+
+fn windowsHostImport(): String throws {
+    throw "unsupported: windowsHostImport (dlltool spawn) stays in the Rust host; windowsHostImportDefText is ported";
+}

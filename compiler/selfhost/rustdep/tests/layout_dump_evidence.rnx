@@ -1,0 +1,773 @@
+//! Gated equivalence harness for the 7e layout/artifact/
+//! rustdoc-cache ports, mirroring the Rust oracle in
+//! `/tmp/opencode/rustdep7e-oracle` mode by mode. With
+//! `RNX_LAYOUT_DUMP_DIR` set it writes one dump file per mode
+//! (`digest`, `salt`, `dedupe`, `wrap`, `rename`, `layout`,
+//! `stamp`, `artifact-keys`, `artifact-envs`, `artifact-keep`,
+//! `artifact-hash`, `artifact-fastpath`, `artifact-linklibs`,
+//! `artifact-prune`, `artifact-gcplan`, `cache`, `media`);
+//! without the variable the test is a no-op. Perf modes write
+//! `perf-layout` and `perf-dedupe` timing lines instead of
+//! byte-comparable dumps.
+import {
+    BridgeArtifact,
+    BridgeFiles,
+    BridgeInputs,
+    BridgeProfile,
+    CACHE_ROOT,
+    LtoMode,
+    MediaRustdocTarget,
+    RustGraphRequest,
+    RustSource,
+    buildGenerationCurrent,
+    buildDigest,
+    bridgeCargoEnvs,
+    bridgeFastpathDigest,
+    bridgeLeaseKeys,
+    bridgePackageName,
+    collectBuildScriptLinkLibs,
+    collectKeepSymbols,
+    copyAndHash,
+    dedupeNamedDeclarations,
+    fingerprintArtifact,
+    generateBuildLayout,
+    hashFile,
+    keepSymbol,
+    missingMediaRustdocJson,
+    planBridgeCargoGc,
+    pruneBridgeCache,
+    mediaRustdocMissingDiagnostic,
+    declaredMediaModules,
+    declaredMediaRustdocTargets,
+    mediaWrapperRustdocTargets,
+    MEDIA_WRAPPER_CARGO_NAME,
+    OPAQUE_CONSTRUCTORS_KEY,
+    OPAQUE_METHODS_KEY,
+    encodeOpaqueConstructors,
+    encodeOpaqueMethods,
+    renameIdentifiers,
+    repairWrapArity,
+    replaceCallAliases,
+    rustdocCacheBlobPath,
+    rustdocCacheFingerprint,
+    rustdocCacheGzipPath,
+    rustdocCacheLoad,
+    rustdocCacheMaterial,
+    rustdocCachePlainPath,
+    rustdocCacheStore,
+    rustdocCacheable,
+    installRustdocCacheHit,
+    parseLockPackages,
+    validWrapperDigest,
+    wrapperSurfaceSalt,
+    writeBuildGenerationStamp
+} from "../lib";
+import {
+    Sha256
+} from "../../checksum/lib";
+import {
+    GcReport
+} from "../../cache/cache_gc";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { Clock } from "@std/time";
+import fs from "@std/fs";
+
+const CACHE_LOCK: String = "version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"ffmpeg-next\"\nversion = \"9.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaa\"\n\n[[package]]\nname = \"path-pkg\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"some-git-dep\"\nversion = \"0.2.0\"\nsource = \"git+https://example.com/repo#0123abcd\"\n";
+
+fn parentOf(path: String): String {
+    let slash = -1;
+    let i = path.length() - 1;
+    while i >= 0 {
+        if slash < 0 && path.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i - 1;
+    }
+    if slash < 0 {
+        return "";
+    }
+    if slash == 0 {
+        return "/";
+    }
+    return path.slice(0, slash);
+}
+
+fn writeFixture(path: String, text: String): Void {
+    let parent = parentOf(path);
+    if parent.length() != 0 {
+        fs.mkdirAll(parent);
+    }
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "fixture write " + path);
+}
+
+fn readFixture(path: String): String {
+    let r = fs.readText(path);
+    if r.isErr() {
+        return "";
+    }
+    return r.unwrap();
+}
+
+fn timedFile(path: String, bytes: Array<Int>, secs: Int): Void {
+    fs.mkdirAll(parentOf(path));
+    let written = fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+    assert(written.isOk(), "fixture write bytes");
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed");
+}
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn stubInputs(asyncVal: Bool, nativeTrace: Bool): BridgeInputs {
+    return new BridgeInputs([], "rustc-test", "llvm-test", "host-test", BridgeProfile.Dev, LtoMode.Off, [], nativeTrace, 0);
+}
+
+fn digestRequestsFull(): Array<RustGraphRequest> {
+    let wgpuPaths = new Map<String, String>();
+    wgpuPaths.set("Buffer", "wgpu::Buffer");
+    wgpuPaths.set("Texture", "wgpu::Texture");
+    let methodMethods = new Map<String, String>();
+    methodMethods.set("destroy", "fn destroy(&self)");
+    let methodTypes = new Map<String, Map<String, String>>();
+    methodTypes.set("Buffer", methodMethods);
+    wgpuPaths.set(OPAQUE_METHODS_KEY, encodeOpaqueMethods(methodTypes));
+    let ffmpegPaths = new Map<String, String>();
+    ffmpegPaths.set("Level", "ffmpeg_next::Level");
+    let ctorMethods = new Map<String, String>();
+    ctorMethods.set("new", "fn new() -> Widget");
+    let ctorTypes = new Map<String, Map<String, String>>();
+    ctorTypes.set("Widget", ctorMethods);
+    let ffPaths = new Map<String, String>();
+    ffPaths.set(OPAQUE_CONSTRUCTORS_KEY, encodeOpaqueConstructors(ctorTypes));
+    return[
+        new RustGraphRequest("wgpu", "wgpu", "/tmp/pkg", RustSource.CratesIo, null, [], true, true, null, wgpuPaths),
+        new RustGraphRequest("ffmpeg", "ffmpeg-next", "/tmp/pkg", RustSource.CratesIo, null, [], true, false, null, ffmpegPaths),
+        new RustGraphRequest("ffbackend", "ffbackend", "/tmp/pkg", RustSource.CratesIo, null, [], true, false, null, ffPaths)];
+}
+
+fn stubInputsFullWithTables(): BridgeInputs {
+    return new BridgeInputs(digestRequestsFull(), "rustc-test", "llvm-test", "host-test", BridgeProfile.Dev, LtoMode.Off, [], true, 0);
+}
+
+fn stubInputsWithTables(asyncVal: Bool, nativeTrace: Bool): BridgeInputs {
+    return new BridgeInputs([], "rustc-test", "llvm-test", "host-test", BridgeProfile.Dev, LtoMode.Off, [], nativeTrace, 0);
+}
+
+fn digestDump(): String {
+    let surfaces = new Map<String, String>();
+    let monomorphs = new Map<String, Array<Array<String>>>();
+    let lines: Array<String> = [];
+    lines.push("digest-empty " + buildDigest("wrapper", surfaces, monomorphs, [], [], stubInputs(false, false)));
+    let surfaces2 = new Map<String, String>();
+    surfaces2.set("serde", "abc123");
+    surfaces2.set("wgpu", "def456");
+    let monomorphs2 = new Map<String, Array<Array<String>>>();
+    monomorphs2.set("wgpu", [["Int", "String"], ["Bool"]]);
+    lines.push("digest-full " + buildDigest("wrapperdigest", surfaces2, monomorphs2, ["wgpu", "serde"], ["Token"], stubInputsFullWithTables()));
+    lines.push("digest-async-off " + buildDigest("wrapperdigest", surfaces2, monomorphs2, ["wgpu", "serde"], ["Token"], stubInputsWithTables(false, false)));
+    return lines.join("\n") + "\n";
+}
+
+fn saltDump(): String {
+    let lines: Array<String> = [];
+    lines.push("salt-empty " + wrapperSurfaceSalt([]));
+    lines.push("salt-two " + wrapperSurfaceSalt(["beta", "alpha"]));
+    let validA = validWrapperDigest(repeatChar("a", 64));
+    let validB = validWrapperDigest("xyz");
+    let validC = validWrapperDigest(repeatChar("g", 64));
+    lines.push("valid-a " + boolText(validA) + " valid-b " + boolText(validB) + " valid-c " + boolText(validC));
+    return lines.join("\n") + "\n";
+}
+
+fn repeatChar(ch: String, count: Int): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < count {
+        parts.push(ch);
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn boolText(b: Bool): String {
+    return b? "true": "false";
+}
+
+fn dedupeCases(): Array<Array<String>> {
+    return[
+        ["merge-struct-class", "pub struct Recording \{\n    let commands: Int\n}\n\nexport class Recording \{\n    let handle: Int\n}\n"],
+        ["twin-repair", "pub struct Pair \{\n    let width: Int\n    let height: Int\n    static fn default_(): Pair \{\n        return Pair(3, 4)\n    }\n}\n\nexport class Pair \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Pair \{ return new Pair(handle) }\n    fn area(): Int \{ return 0 }\n}\n\nfn make(): Pair \{\n    return Pair(1, 2)\n}\n"],
+        ["enum-twin", "pub enum DeviceType \{\n    Speaker,\n    Microphone,\n}\n\npub enum DeviceType \{\n    Other,\n    Cpu,\n}\n\nfn make(): DeviceType \{\n    return DeviceType.Other\n}\n"],
+        ["conflict", "export class Caps \{\n    let formats: Int\n    fn a(): Int \{ return 1 }\n    fn b(): Int \{ return 2 }\n    fn c(): Int \{ return 3 }\n}\n\nexport class Caps \{\n    let formats: String\n}\n"],
+        ["malformed", "export class Caps \{\n    let handle: Int;\n    fn a(): Int \{ return 1 }\n    fn b(): Int \{ return 2 }\n    fn c(): Int \{ return 3 }\n}\n\nexport class Caps \{\n    let formats: Array<Int>\n    somethingElse()\n}\n"],
+        ["class-default-wins", "export class FontContext \{\n    let handle: Int;\n    static fn default_(): FontContext \{\n        let result = 0\n        unsafe \{ result = rustFontContextDefault() }\n        return FontContext.wrap(result)\n    }\n}\n\nexport class FontContext \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): FontContext \{ return new FontContext(handle) }\n    static fn default_(): FontContext \{\n        let result = 0\n        unsafe \{ result = rustFontContextCreate() }\n        return FontContext.wrap(result)\n    }\n    fn collectionName(): Int \{ return 0 }\n}\n"],
+        ["typed-array", "export class Cluster \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Cluster \{ return new Cluster(handle) }\n    fn glyphs(): Array<Int> \{\n    let out: Array<Int> = []\n    return out\n    }\n    fn baseline(): Float \{ return 0.0 }\n}\n\nexport class Cluster \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Cluster \{ return new Cluster(handle) }\n    fn glyphs(): Array<Glyph> \{\n    let out: Array<Glyph> = []\n    return out\n    }\n}\n"],
+        ["enum-variant-decl", "export class WgpuCreateSurfaceError \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): WgpuCreateSurfaceError \{ return new WgpuCreateSurfaceError(handle) }\n}\n\nexport class VelloCreateSurfaceError \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): VelloCreateSurfaceError \{ return new VelloCreateSurfaceError(handle) }\n}\n\npub enum VelloError \{\n    WgpuCreateSurfaceError(VelloCreateSurfaceError),\n    Unsupported,\n}\n\nfn make(slot: Int): WgpuCreateSurfaceError \{\n    return WgpuCreateSurfaceError(slot)\n}\n"]];
+}
+
+fn dedupeDump(): String {
+    let parts: Array<String> = [];
+    let cases = dedupeCases();
+    let i = 0;
+    while i < cases.length() {
+        let entry = cases[i];
+        i = i + 1;
+        let result = dedupeNamedDeclarations(entry[1]);
+        parts.push("== " + entry[0] + "\n");
+        parts.push("dropped:" + result.dropped.join(",") + "\n");
+        parts.push(result.text);
+    }
+    return parts.join("");
+}
+
+const WRAP_BODY: String = "export class DisplayHandle \{\n    let handle: Int;\n    let tag: Int;\n    init(handle: Int, tag: Int) \{ this.handle = handle; this.tag = tag }\n    static fn wrap(handle: Int, tag: Int): DisplayHandle \{ return new DisplayHandle(handle, tag) }\n    fn asRaw(): Int \{ return this.handle }\n}\n\nexport class DisplayHandle \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): DisplayHandle \{ return new DisplayHandle(handle) }\n    static fn android(): DisplayHandle \{\n    let result = 0\n    unsafe \{ result = rustDisplayHandleAndroid() }\n    return DisplayHandle.wrap(result, 0)\n    }\n    fn asRaw(): Int \{ return this.handle }\n}\n\nfn displayHandle(): DisplayHandle \{\n    let out_slots = ByteBuffer.allocate(8) // \u{b2} test\n    return DisplayHandle.wrap(out_slots.readInt64LE(0), 0)\n}\n";
+
+fn wrapDump(): String {
+    let deduped = dedupeNamedDeclarations(WRAP_BODY);
+    let merged = repairWrapArity(deduped.text);
+    return "dropped:" + deduped.dropped.join(",") + "\n" + merged;
+}
+
+fn renameDump(): String {
+    let renames = new Map<String, String>();
+    renames.set("rustBufferSlice", "rustBufferSliceBuffer");
+    renames.set("rustBufferSliceBuffer", "rustBufferSliceBufferBuffer");
+    let body = "rustBufferSlice(this, a, b)\nrustBufferSliceBuffer(this)\nrnx_wgpu_Buffer_destroy(this)\n";
+    let replaced = replaceCallAliases(body, renames);
+    let enumBody = "pub enum FfmpegContext \{\n    Input(Int),\n}\n\nfn make(value: FfmpegContext?): FfmpegContext \{\n    return (value ?? FfmpegContext.Input(0))\n}\n";
+    let rename = new Map<String, String>();
+    rename.set("FfmpegContext", "FfmpegContextEnum");
+    let renamed = renameIdentifiers(enumBody, rename, new Map<String, String>(), [], []);
+    let freeBody = "fn origin(x: Int): Int \{\n    return x\n}\nfn make(origin: Int): Int \{\n    return origin\n}\nexport \{ make }\n";
+    let fnMap = new Map<String, String>();
+    fnMap.set("origin", "Wgpuorigin");
+    let freeRenamed = renameIdentifiers(freeBody, new Map<String, String>(), fnMap, [], []);
+    return "== aliases\n" + replaced + "== enum\n" + renamed + "== free\n" + freeRenamed;
+}
+
+fn dumpTree(dir: String): String {
+    let parts: Array<String> = [];
+    let files: Array<String> = [];
+    collectFilesInto(dir, dir, files);
+    sortStringsSimple(files);
+    let i = 0;
+    while i < files.length() {
+        let rel = files[i].slice(dir.length() + 1, files[i].length()).replaceAll("\\", "/");
+        parts.push("-- " + rel + "\n");
+        parts.push(readFixture(files[i]));
+        parts.push("\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn collectFilesInto(base: String, dir: String, out: Array<String>): Void {
+    let namesRes = fs.readDir(dir);
+    if namesRes.isErr() {
+        return;
+    }
+    let names = namesRes.unwrap();
+    sortStringsSimple(names);
+    let i = 0;
+    while i < names.length() {
+        let path = dir + "/" + names[i];
+        i = i + 1;
+        if fs.isDir(path) {
+            collectFilesInto(base, path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn sortStringsSimple(values: Array<String>): Void {
+    let i = 1;
+    while i < values.length() {
+        let value = values[i];
+        let j = i;
+        while j > 0 && values[j - 1] > value {
+            values[j] = values[j - 1];
+            j = j - 1;
+        }
+        values[j] = value;
+        i = i + 1;
+    }
+}
+
+fn layoutDump(root: String): String {
+    let parts: Array<String> = [];
+    let caseNames = ["alias-canonical", "enum-guard", "twin-shape"];
+    let ci = 0;
+    while ci < caseNames.length() {
+        let name = caseNames[ci];
+        ci = ci + 1;
+        let wrapperDir = root + "/" + name + "/wrappers";
+        buildLayoutCase(name, wrapperDir);
+        let digest = name + "-oracle";
+        let result = generateBuildLayout(wrapperDir, digest, [], false, []);
+        assert(result.isOk(), "layout case " + name);
+        parts.push("== " + name + "\n");
+        parts.push(dumpTree(result.unwrap()));
+    }
+    return parts.join("");
+}
+
+fn buildLayoutCase(name: String, wrapperDir: String): Void {
+    if name == "alias-canonical" {
+        let decl = "pub struct Descriptor \{\n    let width: Int\n    static fn default_(): Descriptor \{\n        let out_slots = ByteBuffer.allocate(8)\n        unsafe \{ rustParleyDescriptorDefault(out_slots.handle) }\n        return Descriptor(out_slots.readInt64LE(0))\n    }\n}\n";
+        let importBlock = "import \{\n    fn rnx_parley_style_Descriptor_default(out_slots: Int): Void as rustParleyDescriptorDefault,\n} from native \"rnx_rust_bridge\"\n\n";
+        writeFixture(wrapperDir + "/_manifest.tsv", "wgpu\twgpu\tDescriptor\nstyle/Descriptor\tparley\tDescriptor\nother\tother\tDescriptor\n");
+        writeFixture(wrapperDir + "/wgpu.rnx", importBlock + decl);
+        let styleBlock = "import \{\n    fn rnx_parley_style_other(out_slots: Int): Void as rustParleyOther,\n    fn rnx_parley_style_Descriptor_default(out_slots: Int): Void as rustParleyDescriptorDefault\n} from native \"rnx_rust_bridge\"\n\n";
+        writeFixture(wrapperDir + "/style/Descriptor.rnx", styleBlock + decl);
+        writeFixture(wrapperDir + "/other.rnx", decl);
+    } else if name == "enum-guard" {
+        writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tThing\nbeta\tbeta\tThing\n");
+        writeFixture(wrapperDir + "/alpha.rnx", "pub enum Thing \{\n    A,\n    B,\n}\n");
+        writeFixture(wrapperDir + "/beta.rnx", "export class Thing \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Thing \{ return new Thing(handle) }\n}\n\nfn make(): Thing \{\n    return Thing.wrap(1)\n}\n\nfn read(): Thing \{\n    return Thing.A\n}\n");
+    } else {
+        writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tLimits,Holder\nbeta\tbeta\tLimits,Holder\n");
+        writeFixture(wrapperDir + "/alpha.rnx", "pub struct Limits \{\n    let a: Int\n    let b: Int\n    let c: Int\n}\n\npub struct Holder \{\n    let lim: Limits\n    static fn default_(): Holder \{\n        return Holder(Limits(1, 2, 3))\n    }\n}\n");
+        writeFixture(wrapperDir + "/beta.rnx", "pub struct Limits \{\n    let bytes: Int\n}\n\npub struct Holder \{\n    let lim: Limits?\n    static fn default_(): Holder \{\n        let held: Limits? = null\n        held = Limits(1, 2, 3)\n        return Holder(held)\n    }\n}\n");
+    }
+}
+
+fn stampDump(dir: String): String {
+    fs.mkdirAll(dir);
+    let written = writeBuildGenerationStamp(dir);
+    assert(written.isOk(), "stamp write");
+    let text = readFixture(dir + "/_layout-gen");
+    let current = buildGenerationCurrent(dir);
+    let missing = buildGenerationCurrent(dir + "/nope");
+    return "current:" + boolText(current) + " missing:" + boolText(missing) + "\n" + text;
+}
+
+fn artifactKeysDump(): String {
+    let surfaces = new Map<String, String>();
+    surfaces.set("serde", "surface-b");
+    surfaces.set("wgpu", "surface-a");
+    surfaces.set("taffy", "surface-a");
+    let withKeys = bridgeLeaseKeys("bridgekey", "packagekey", surfaces, "builddigest");
+    let withoutKeys = bridgeLeaseKeys("bridgekey", "packagekey", surfaces, null);
+    let files = new BridgeFiles("/tmp/bridge-dir", "/tmp/bridge-dir/Cargo.toml", "/tmp/bridge-dir/src/lib.rs");
+    let artifact = new BridgeArtifact("/tmp/a.a", "/tmp/a.so", "sha256:abc123", "deadbeef", [], []);
+    let fp = fingerprintArtifact(artifact, files);
+    return "with:" + withKeys.join(",") + "\nwithout:" + withoutKeys.join(",") + "\nfingerprint:" + fp + "\n";
+}
+
+fn artifactEnvsDump(): String {
+    let parts: Array<String> = [];
+    let profiles = [BridgeProfile.Release, BridgeProfile.Dev];
+    let pi = 0;
+    while pi < profiles.length() {
+        let envs = bridgeCargoEnvs("/tmp/bridge-target", profiles[pi]);
+        pi = pi + 1;
+        let ei = 0;
+        while ei < envs.length() {
+            parts.push(envs[ei].name + "=" + envs[ei].value + "\n");
+            ei = ei + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn artifactKeepDump(): String {
+    let keep = ["rnx_probe_add_numbers"];
+    let referenced = ["vello_common_helper"];
+    let parts: Array<String> = [];
+    let names = ["rnx_probe_add_numbers", "vello_common_helper", "unused_rust_private", "__rust_alloc", "DW.ref.rust_eh_personality"];
+    let ni = 0;
+    while ni < names.length() {
+        parts.push("keep " + names[ni] + " " + boolText(keepSymbol(names[ni], keep, referenced)) + "\n");
+        ni = ni + 1;
+    }
+    let listing = "archive.o:\nrnx_probe T 0\nunused_rust_private T 0\nrnx_probe T 0\nvello_common_helper T 0\n__rust_alloc T 0\nrnx_lower t 0\nprobe_add_numbers T 0\n\n";
+    let collected = collectKeepSymbols(listing, ["add_numbers"], referenced);
+    parts.push("collected:" + collected.join(",") + "\n");
+    return parts.join("");
+}
+
+fn artifactHashDump(dir: String): String {
+    fs.mkdirAll(dir);
+    let parts: Array<String> = [];
+    let sizes = [0, 1, 65535, 65537];
+    let si = 0;
+    while si < sizes.length() {
+        let size = sizes[si];
+        si = si + 1;
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < size {
+            bytes.push(i % 251);
+            i = i + 1;
+        }
+        let path = dir + "/blob-" + size.toString();
+        fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+        let hashed = hashFile(path);
+        let staged = dir + "/staged-" + size.toString();
+        let copied = copyAndHash(path, staged);
+        let backRes = fs.readBytes(staged);
+        let same = backRes.isOk() && backRes.unwrap().toArray().length() == bytes.length();
+        parts.push("size " + size.toString() + " hash:" + (hashed == null? "NONE": (hashed as String)) + " copy:" + (copied == null? "NONE": (copied as String)) + " same:" + boolText(same) + "\n");
+    }
+    return parts.join("");
+}
+
+fn fastpathInputsDump(pathRequest: Bool): BridgeInputs {
+    let source: RustSource = RustSource.CratesIo;
+    if pathRequest {
+        source = RustSource.Path("vendor/probe");
+    }
+    let request = new RustGraphRequest("probe", "probe", "/tmp/pkg", source, "1.0", [], true, false, null, new Map<String, String>());
+    return new BridgeInputs([request], "1.100.1", "23.1", "x86_64-unknown-linux-gnu", BridgeProfile.Release, LtoMode.Off, [], false, 0);
+}
+
+fn artifactFastpathDump(dir: String): String {
+    fs.mkdirAll(dir);
+    let files = new BridgeFiles(dir, dir + "/Cargo.toml", dir + "/src/lib.rs");
+    writeFixture(files.cargoLockPath(), "[[package]]\nname = \"rnx_bridge_aaaaaaaaaaaaaaaaaaaa\"\nversion = \"0.0.0-aaaaaaaaaaaaaaaaaaaa\"\n");
+    let first = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", fastpathInputsDump(false), files);
+    writeFixture(files.cargoLockPath(), "[[package]]\nname = \"rnx_bridge_cccccccccccccccccccc\"\nversion = \"0.0.0-cccccccccccccccccccc\"\n");
+    let second = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", fastpathInputsDump(false), files);
+    writeFixture(files.cargoLockPath(), "[[package]]\nname = \"probe\"\nversion = \"2.0\"\n");
+    let third = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", fastpathInputsDump(false), files);
+    let bypass = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", fastpathInputsDump(true), files);
+    let firstText = first == null? "NONE": (first as String);
+    let changed = third != null && third != first;
+    return "first:" + firstText + "\nsame-after-bridge-lock:" + boolText(second == first) + "\nchanged-after-probe-lock:" + boolText(changed) + "\nbypass:" + boolText(bypass == null) + "\n";
+}
+
+fn artifactLinklibsDump(dir: String): String {
+    let build = dir + "/release/build/yeslogic-fontconfig-sys-0123456789abcdef";
+    writeFixture(build + "/run/stdout", "cargo:rustc-link-lib=dylib=fontconfig\ncargo:rustc-link-search=native=/usr/lib\n");
+    let other = dir + "/release/build/mozjpeg-sys-0123456789abcdef";
+    writeFixture(other + "/output", "cargo:rustc-link-lib=mozjpeg62\n");
+    let libs: Array<String> = [];
+    let paths: Array<String> = [];
+    collectBuildScriptLinkLibs(dir + "/release", ["yeslogic-fontconfig-sys"], libs, paths);
+    return "libs:" + libs.join(",") + "\npaths:" + paths.join(",") + "\n";
+}
+
+fn listRelative(base: String, dir: String, out: Array<String>): Void {
+    let namesRes = fs.readDir(dir);
+    if namesRes.isErr() {
+        return;
+    }
+    let names = namesRes.unwrap();
+    sortStringsSimple(names);
+    let i = 0;
+    while i < names.length() {
+        let path = dir + "/" + names[i];
+        i = i + 1;
+        if fs.isDir(path) {
+            listRelative(base, path, out);
+        } else {
+            let stRes = fs.stat(path);
+            let len = stRes.isOk()? stRes.unwrap().size: 0;
+            out.push(path.slice(base.length() + 1, path.length()) + ":" + len.toString());
+        }
+    }
+}
+
+fn buildPruneFixture(root: String, target: String): Void {
+    let oldKey = "aaaaaaaaaaaaaaaaaaaa";
+    let current = "bbbbbbbbbbbbbbbbbbbb";
+    let sharedKey = "cccccccccccccccccccc";
+    timedFile(target + "/" + oldKey + "/debug/deps/libserde.rlib", bytesOf("stale"), 10);
+    timedFile(target + "/" + current + "/debug/deps/librnx.rlib", bytesOf("current"), 90);
+    let shared = target + "/x86_64-unknown-linux-gnu/debug";
+    let package = bridgePackageName(sharedKey);
+    timedFile(shared + "/lib" + package + ".a", bytesOf("shared"), 20);
+    timedFile(shared + "/deps/lib" + package + "-abc123.rlib", bytesOf("dep"), 20);
+    timedFile(target + "/x86_64-unknown-linux-gnu/doc/serde.json", bytesOf("keep"), 1);
+    timedFile(root + "/" + CACHE_ROOT + "/" + oldKey + "/Cargo.toml", bytesOf("old manifest"), 30);
+    timedFile(root + "/" + CACHE_ROOT + "/" + current + "/Cargo.toml", bytesOf("new manifest"), 80);
+}
+
+fn artifactPruneDump(root: String): String {
+    let target = root + "/target-root";
+    Env.set("RNX_RUST_TARGET_ROOT", target);
+    buildPruneFixture(root, target);
+    let freed = pruneBridgeCache(root, "bbbbbbbbbbbbbbbbbbbb", 0);
+    let remaining: Array<String> = [];
+    listRelative(root, root, remaining);
+    sortStringsSimple(remaining);
+    let parts: Array<String> = ["freed:" + freed.toString() + "\n"];
+    let i = 0;
+    while i < remaining.length() {
+        parts.push(remaining[i] + "\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn artifactGcplanDump(root: String): String {
+    let target = root + "/target-root";
+    Env.set("RNX_RUST_TARGET_ROOT", target);
+    let profile = target + "/x86_64-unknown-linux-gnu/debug";
+    timedFile(profile + "/build/serde/hash-oldest/out/lib.rlib", bytesOf("payload"), 10);
+    timedFile(profile + "/build/serde/hash-old/out/lib.rlib", bytesOf("payload"), 20);
+    timedFile(profile + "/build/serde/hash-mid/out/lib.rlib", bytesOf("payload"), 30);
+    timedFile(profile + "/build/serde/hash-newest/out/lib.rlib", bytesOf("payload"), 999000);
+    let report = planBridgeCargoGc(root, 1000000);
+    if report == null {
+        return "none\n";
+    }
+    let rep = report as GcReport;
+    return "dry:" + boolText(rep.dryRun) + " candidates:" + rep.candidateCount.toString() + " candidate_bytes:" + rep.candidateBytes.toString() + " scanned:" + rep.scannedBytes.toString() + "\n";
+}
+
+fn materialInputsDump(features: Array<String>, version: String?): BridgeInputs {
+    let request = new RustGraphRequest("probe", "probe", "/tmp/pkg", RustSource.CratesIo, version, features, false, false, null, new Map<String, String>());
+    return new BridgeInputs([request], "1.100.1", "23.1", "x86_64-unknown-linux-gnu", BridgeProfile.Release, LtoMode.Thin, ["rnx_probe_add"], false, 4);
+}
+
+fn cacheDump(dir: String): String {
+    let cacheDir = dir + "/cache";
+    let docDir = dir + "/doc";
+    fs.mkdirAll(cacheDir);
+    fs.mkdirAll(docDir);
+    let parts: Array<String> = [];
+    let packages = parseLockPackages(CACHE_LOCK);
+    parts.push("packages:" + packages.length().toString() + "\n");
+    let names = ["ffmpeg-next", "ffmpeg_next", "some-git-dep", "path-pkg", "missing-dep"];
+    let ni = 0;
+    while ni < names.length() {
+        parts.push("cacheable " + names[ni] + " " + boolText(rustdocCacheable(packages, names[ni])) + "\n");
+        ni = ni + 1;
+    }
+    let baseMaterial = rustdocCacheMaterial(materialInputsDump(["trace"], "1.0"));
+    parts.push("material:" + baseMaterial);
+    let featured = rustdocCacheMaterial(materialInputsDump(["other"], "1.0"));
+    parts.push("material-featured-differs:" + boolText(featured != baseMaterial) + "\n");
+    let fp = rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", CACHE_LOCK, "manifests");
+    parts.push("fingerprint:" + fp + "\n");
+    let fp2 = rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg_next", CACHE_LOCK, "manifests");
+    parts.push("fingerprint-normalized-same:" + boolText(fp == fp2) + "\n");
+    let changed = CACHE_LOCK.replaceAll("9.1.0", "9.2.0");
+    let fp3 = rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", changed, "manifests");
+    parts.push("fingerprint-lock-differs:" + boolText(fp != fp3) + "\n");
+    let small = "\{\"crate\":\{}}";
+    parts.push("install-cold:" + boolText(installRustdocCacheHit(cacheDir, "ab12", docDir, "ffmpeg-next")) + "\n");
+    rustdocCacheStore(cacheDir, "ab12", small);
+    let loadedSmall = rustdocCacheLoad(cacheDir, "ab12");
+    parts.push("load-small-eq:" + boolText(loadedSmall != null && (loadedSmall as String) == small) + "\n");
+    parts.push("install-warm:" + boolText(installRustdocCacheHit(cacheDir, "ab12", docDir, "ffmpeg-next")) + "\n");
+    parts.push("doc-underscored:" + boolText(readFixture(docDir + "/ffmpeg_next.json") == small) + "\n");
+    parts.push("doc-hyphenated:" + boolText(readFixture(docDir + "/ffmpeg-next.json") == small) + "\n");
+    let chunk = "\{\"id\":7,\"name\":\"probe\",\"tags\":[\"alpha\",\"beta\",\"gamma\"]}\n";
+    let chunkParts: Array<String> = [];
+    let ci = 0;
+    while ci < 2000 {
+        chunkParts.push(chunk);
+        ci = ci + 1;
+    }
+    let text = chunkParts.join("");
+    writeFixture(cacheDir + "/legacy.json", "\{\"legacy\":true}");
+    let legacy = rustdocCacheLoad(cacheDir, "legacy");
+    parts.push("legacy-load-eq:" + boolText(legacy != null && (legacy as String) == "\{\"legacy\":true}") + "\n");
+    rustdocCacheStore(cacheDir, "fp-a", text);
+    rustdocCacheStore(cacheDir, "fp-b", text);
+    parts.push("large-load-a:" + boolText(rustdocCacheLoad(cacheDir, "fp-a") == text) + "\n");
+    parts.push("large-load-b:" + boolText(rustdocCacheLoad(cacheDir, "fp-b") == text) + "\n");
+    parts.push("plain-a:" + boolText(fs.isFile(rustdocCachePlainPath(cacheDir, "fp-a"))) + "\n");
+    parts.push("gz-a:" + boolText(fs.exists(rustdocCacheGzipPath(cacheDir, "fp-a"))) + "\n");
+    let hash = Sha256.hexdigest(ByteBuffer.fromString(text).toArray());
+    parts.push("blob-exists:" + boolText(fs.isFile(rustdocCacheBlobPath(cacheDir, hash))) + "\n");
+    parts.push("plain-path:" + rustdocCachePlainPath(cacheDir, "fp") + "\n");
+    parts.push("gz-path:" + rustdocCacheGzipPath(cacheDir, "fp") + "\n");
+    let blobIncludesShard = rustdocCacheBlobPath(cacheDir, hash).contains(hash.slice(0, 2));
+    parts.push("blob-path:" + boolText(blobIncludesShard) + "\n");
+    return parts.join("");
+}
+
+fn rustRequestDump(name: String, cargoName: String): RustGraphRequest {
+    return new RustGraphRequest(name, cargoName, "/tmp/pkg", RustSource.CratesIo, null, [], true, false, null, new Map<String, String>());
+}
+
+fn mediaDump(dir: String): String {
+    fs.mkdirAll(dir);
+    let requests = [
+        rustRequestDump("ffmpeg", "ffmpeg-next"),
+        rustRequestDump("nokhwa", "nokhwa"),
+        rustRequestDump("rfd", "rfd"),
+        rustRequestDump("media", MEDIA_WRAPPER_CARGO_NAME),
+        rustRequestDump("wgpu", "wgpu")];
+        let targets = declaredMediaRustdocTargets(requests);
+        let names: Array<String> = [];
+        let ti = 0;
+        while ti < targets.length() {
+            names.push(targets[ti].cargoName);
+            ti = ti + 1;
+        }
+    let parts: Array<String> = [];
+    parts.push("targets:" + names.join(",") + "\n");
+    let modules = declaredMediaModules([rustRequestDump("wgpu", "wgpu"), rustRequestDump("rodio", "rodio"), rustRequestDump("ffmpeg", "ffmpeg-next")]);
+    parts.push("modules:" + modules.join(",") + "\n");
+    let wrapper = mediaWrapperRustdocTargets([rustRequestDump("media", MEDIA_WRAPPER_CARGO_NAME)]);
+    let wrapperNames: Array<String> = [];
+    let wi = 0;
+    while wi < wrapper.length() {
+        wrapperNames.push(wrapper[wi].cargoName);
+        wi = wi + 1;
+    }
+    parts.push("wrapper:" + wrapperNames.join(",") + "\n");
+    writeFixture(dir + "/rodio.json", "\{}");
+    writeFixture(dir + "/ffmpeg_next.json", "\{}");
+    let missing = missingMediaRustdocJson(dir, mediaWrapperRustdocTargets([rustRequestDump("media", MEDIA_WRAPPER_CARGO_NAME)]));
+    let missingNames: Array<String> = [];
+    let mi = 0;
+    while mi < missing.length() {
+        missingNames.push(missing[mi].cargoName);
+        mi = mi + 1;
+    }
+    parts.push("missing:" + missingNames.join(",") + "\n");
+    let target = new MediaRustdocTarget("ffmpeg", "ffmpeg-next", "ffmpeg_next", "9", [], false);
+    let manifest = dir + "/Cargo.toml";
+    let diagnostic = mediaRustdocMissingDiagnostic([target], dir + "/doc", manifest, "x86_64-unknown-linux-gnu");
+    let diagLines = diagnostic.split("\n");
+    let messageLine = diagLines.length() > 0? diagLines[0]: "";
+    let hintLine = diagLines.length() > 1? diagLines[1]: "";
+    parts.push("diagnostic-message:" + messageLine + "\n");
+    parts.push("diagnostic-hint:" + hintLine + "\n");
+    return parts.join("");
+}
+
+fn threeLargeFixture(wrapperDir: String): Void {
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\t\nbeta\tbeta\t\ngamma\tgamma\t\n");
+    let modules = ["alpha", "beta", "gamma"];
+    let mi = 0;
+    while mi < modules.length() {
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < 300 {
+            parts.push("pub struct Item" + i.toString() + " \{\n    let value: Int\n}\n\nfn make" + i.toString() + "(): Item" + i.toString() + " \{\n    return Item" + i.toString() + "(0)\n}\n");
+            i = i + 1;
+        }
+        writeFixture(wrapperDir + "/" + modules[mi] + ".rnx", parts.join(""));
+        mi = mi + 1;
+    }
+}
+
+fn medianMs(times: Array<Int>): Int {
+    let sorted: Array<Int> = [];
+    let i = 0;
+    while i < times.length() {
+        sorted.push(times[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < sorted.length() {
+        let value = sorted[a];
+        let j = a;
+        while j > 0 && sorted[j - 1] > value {
+            sorted[j] = sorted[j - 1];
+            j = j - 1;
+        }
+        sorted[j] = value;
+        a = a + 1;
+    }
+    return sorted[sorted.length() / 2];
+}
+
+fn perfLayoutDump(root: String): String {
+    let wrapperDir = root + "/wrappers";
+    threeLargeFixture(wrapperDir);
+    let times: Array<Int> = [];
+    let i = 0;
+    while i < 3 {
+        let t0 = Clock.mono().nanos;
+        let result = generateBuildLayout(wrapperDir, "perf-layout-" + i.toString() + "-" + Process.pid().toString(), [], false, []);
+        assert(result.isOk(), "perf layout generate");
+        times.push((Clock.mono().nanos - t0) / 1000000);
+        i = i + 1;
+    }
+    return "perf-layout-median-ms:" + medianMs(times).toString() + "\n";
+}
+
+fn largeDedupeBody(): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 4000 {
+        parts.push("export class Solo" + i.toString() + " \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Solo" + i.toString() + " \{ return new Solo" + i.toString() + "(handle) }\n    fn value" + i.toString() + "(): Int \{ return " + i.toString() + " }\n}\n");
+        parts.push("export class Shared \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n}\n");
+        parts.push("pub struct Twin \{\n    let width: Int\n    let height: Int\n}\n\nexport class Twin \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Twin \{ return new Twin(handle) }\n}\n\nfn useTwin(): Twin \{\n    return Twin(1, 2)\n}\n");
+        parts.push("pub enum Mode \{\n    On,\n    Off,\n}\n\nexport class Mode \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Mode \{ return new Mode(handle) }\n}\n\nfn readMode(): Mode \{\n    return Mode.On\n}\n");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn perfDedupeDump(): String {
+    let body = largeDedupeBody();
+    let times: Array<Int> = [];
+    let i = 0;
+    while i < 3 {
+        let t0 = Clock.mono().nanos;
+        dedupeNamedDeclarations(body);
+        times.push((Clock.mono().nanos - t0) / 1000000);
+        i = i + 1;
+    }
+    return "perf-dedupe-median-ms:" + medianMs(times).toString() + "\n";
+}
+
+fn writeDump(dir: String, name: String, text: String): Void {
+    let r = fs.writeText(dir + "/" + name, text, .Overwrite);
+    assert(r.isOk(), "dump write " + name);
+}
+
+test fn layoutDumpEvidence() {
+    let dir = Env.get("RNX_LAYOUT_DUMP_DIR");
+    if dir == "" {
+        return;
+    }
+    fs.mkdirAll(dir);
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    writeDump(dir, "digest", digestDump());
+    writeDump(dir, "salt", saltDump());
+    writeDump(dir, "dedupe", dedupeDump());
+    writeDump(dir, "wrap", wrapDump());
+    writeDump(dir, "rename", renameDump());
+    writeDump(dir, "layout", layoutDump(dir + "/layout-root"));
+    writeDump(dir, "stamp", stampDump(dir + "/stamp-dir"));
+    writeDump(dir, "artifact-keys", artifactKeysDump());
+    writeDump(dir, "artifact-envs", artifactEnvsDump());
+    writeDump(dir, "artifact-keep", artifactKeepDump());
+    writeDump(dir, "artifact-hash", artifactHashDump(dir + "/hash-dir"));
+    writeDump(dir, "artifact-fastpath", artifactFastpathDump(dir + "/fastpath-dir"));
+    writeDump(dir, "artifact-linklibs", artifactLinklibsDump(dir + "/linklibs-dir"));
+    writeDump(dir, "artifact-prune", artifactPruneDump(dir + "/prune-root/root"));
+    writeDump(dir, "artifact-gcplan", artifactGcplanDump(dir + "/gcplan-root/root"));
+    writeDump(dir, "cache", cacheDump(dir + "/cache-dir"));
+    writeDump(dir, "media", mediaDump(dir + "/media-dir"));
+}
+
+test fn layoutPerfLayoutEvidence() {
+    let dir = Env.get("RNX_LAYOUT_DUMP_DIR");
+    if dir == "" {
+        return;
+    }
+    fs.mkdirAll(dir);
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    writeDump(dir, "perf-layout", perfLayoutDump(dir + "/perf-layout-root"));
+}
+
+test fn layoutPerfDedupeEvidence() {
+    let dir = Env.get("RNX_LAYOUT_DUMP_DIR");
+    if dir == "" {
+        return;
+    }
+    fs.mkdirAll(dir);
+    writeDump(dir, "perf-dedupe", perfDedupeDump());
+}

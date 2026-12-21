@@ -1,0 +1,716 @@
+//! Plain rustdoc cache identity, ported scanFrom the scoped subset
+//! of `compiler/frontend/src/rustdep/rustdoc.rs` (Phase 7e).
+//!
+//! Included: the `_rustdoc` cache layout and fingerprints
+//! (`rustdocCacheMaterial`, `rustdocCacheFingerprint`, the
+//! hidden-items variant), lock-package parsing and cacheability,
+//! the plain/gzip/blob cache file layout with load and store,
+//! cache-hit installation into a doc directory, the wrapper
+//! store roots, and the media rustdoc target table with its
+//! declared-module resolution. Plain (non-HTML) rustdoc JSON
+//! consumption stays with the 7a docs conversion
+//! (`parseRustdocJson` in `docs.rnx`); this module only moves
+//! the cached JSON bytes around.
+//!
+//! Gzip bytes differ scanFrom the Rust flate2 output: the selfhost
+//! gzip codec writes stored DEFLATE blocks (see `../gzip`), so
+//! a compressible text that flate2 would shrink now falls back
+//! to the plain cache file on store. Loads stay interoperable:
+//! this port inflates flate2 streams, and flate2 reads the
+//! stored-block framing. Hardlinks are not in the `@std/fs`
+//! surface, so a pre-existing blob is linked by symlink only;
+//! the fallback writes the compressed bytes.
+//!
+//! Deferred to Phase 7f, each entry point throwing an
+//! unsupported error instead of emitting anything: the cargo
+//! rustdoc pipeline (`generateRustdocJson`,
+//! `generateHiddenRustdoc`), the workspace lowering and
+//! wrapper generation (`lowerBridgeWorkspace`,
+//! `generateWrappers`, `cExportsFromLowering`,
+//! `filterLoweringExports`), `dedupeTopLevelDefs` for the
+//! generated C bridge source, the wrapper blob store
+//! (`ensureWrapperBlob`, `linkBlobOrWrite`), and the wrapper
+//! cache pruning family. HTML rendering was never in
+//! `rustdoc.rs`; nothing here renders docs.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import fs from "@std/fs";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    globalCacheDir
+} from "../cache/cache";
+import {
+    compressGzip,
+    decompressGzip
+} from "../gzip/lib";
+import {
+    BRIDGE_ABI_VERSION,
+    RustGraphRequest,
+    canonicalLockDigest,
+    rustSourceDescribe
+} from "./graph";
+import {
+    BridgeInputs,
+    bridgeDir
+} from "./bridge";
+import {
+    stagingPath
+} from "./build_layout";
+
+export const RUSTDOC_CACHE_VERSION: Int = 2;
+export const RUSTDOC_CACHE_GZIP_MIN_BYTES: Int = 4096;
+export const RUSTDOC_CACHE_GZIP_LEVEL: Int = 6;
+export const MEDIA_WRAPPER_CARGO_NAME: String = "media-rust";
+
+fn joinTwo(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if a.charCodeAt(a.length() - 1) == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn isWsCode(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11;
+}
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() && isWsCode(s.charCodeAt(a)) {
+        a = a + 1;
+    }
+    let b = s.length();
+    while b > a && isWsCode(s.charCodeAt(b - 1)) {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+
+fn linesOf(text: String): Array<String> {
+    if text.length() == 0 {
+        return[];
+    }
+    let raw = text.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        let line = raw[i];
+        if line.length() != 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if text.charCodeAt(text.length() - 1) == 10 && out.length() != 0 && out[out.length() - 1] == "" {
+        let trimmed: Array<String> = [];
+        let k = 0;
+        while k < out.length() - 1 {
+            trimmed.push(out[k]);
+            k = k + 1;
+        }
+        return trimmed;
+    }
+    return out;
+}
+
+fn cmpStr(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            return ac < bc? -1: 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    return a.length() < b.length()? -1: 1;
+}
+
+fn bytesOfText(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn textOfBytes(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn normalizedCrateName(name: String): String {
+    return name.replaceAll("-", "_");
+}
+
+export class MediaRustdocTarget {
+    let rnxName: String;
+    let cargoName: String;
+    let crateIdent: String;
+    let version: String;
+    let features: Array<String>;
+    let defaultFeatures: Bool;
+
+    init(rnxName: String, cargoName: String, crateIdent: String, version: String, features: Array<String>, defaultFeatures: Bool) {
+        this.rnxName = rnxName;
+        this.cargoName = cargoName;
+        this.crateIdent = crateIdent;
+        this.version = version;
+        this.features = features;
+        this.defaultFeatures = defaultFeatures;
+    }
+
+    fn jsonNames(): Array<String> {
+        return[this.cargoName + ".json", normalizedCrateName(this.cargoName) + ".json"];
+    }
+
+    fn matchesAny(names: Array<String>): Bool {
+        let candidates = [this.rnxName, this.cargoName, this.crateIdent];
+        let i = 0;
+        while i < candidates.length() {
+            let wanted = normalizedCrateName(candidates[i]);
+            let j = 0;
+            while j < names.length() {
+                if names[j] == wanted {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn rustdocCommand(manifest: String, host: String): String {
+        return "RUSTC_BOOTSTRAP=1 cargo rustdoc -p " + this.cargoName + " --manifest-path " + manifest + " --target " + host + " -- -Z unstable-options --output-format json";
+    }
+}
+
+fn mediaRustdocTargets(): Array<MediaRustdocTarget> {
+    return[
+        new MediaRustdocTarget("rfd", "rfd", "rfd", "0.18", ["xdg-portal"], false),
+        new MediaRustdocTarget("rodio", "rodio", "rodio", "0.23", [], true),
+        new MediaRustdocTarget("nokhwa", "nokhwa", "nokhwa", "0.10", ["decoding", "input-v4l", "output-threaded"], false),
+        new MediaRustdocTarget("ffmpeg", "ffmpeg-next", "ffmpeg_next", "9", ["codec", "format", "software-resampling", "software-scaling"], false)];
+}
+
+fn declaredMediaRustdocTargets(requests: Array<RustGraphRequest>): Array<MediaRustdocTarget> {
+    let declared = new Set<String>();
+    let i = 0;
+    while i < requests.length() {
+        declared.add(normalizedCrateName(requests[i].name));
+        declared.add(normalizedCrateName(requests[i].cargoName));
+        i = i + 1;
+    }
+    let names = declared.sortedValues();
+    let out: Array<MediaRustdocTarget> = [];
+    let targets = mediaRustdocTargets();
+    let ti = 0;
+    while ti < targets.length() {
+        if targets[ti].matchesAny(names) {
+            out.push(targets[ti]);
+        }
+        ti = ti + 1;
+    }
+    return out;
+}
+
+fn mediaWrapperRustdocTargets(requests: Array<RustGraphRequest>): Array<MediaRustdocTarget> {
+    let i = 0;
+    while i < requests.length() {
+        if normalizedCrateName(requests[i].cargoName) == normalizedCrateName(MEDIA_WRAPPER_CARGO_NAME) {
+            return mediaRustdocTargets();
+        }
+        i = i + 1;
+    }
+    return[];
+}
+
+fn declaredMediaModules(requests: Array<RustGraphRequest>): Array<String> {
+    let out = new Set<String>();
+    let targets = mediaRustdocTargets();
+    let i = 0;
+    while i < requests.length() {
+        let request = requests[i];
+        i = i + 1;
+        let ti = 0;
+        while ti < targets.length() {
+            if request.cargoName == targets[ti].cargoName || request.name == targets[ti].rnxName {
+                out.add(request.name);
+            }
+            ti = ti + 1;
+        }
+    }
+    return out.sortedValues();
+}
+
+fn missingMediaRustdocJson(docDir: String, targets: Array<MediaRustdocTarget>): Array<MediaRustdocTarget> {
+    let out: Array<MediaRustdocTarget> = [];
+    let i = 0;
+    while i < targets.length() {
+        let names = targets[i].jsonNames();
+        i = i + 1;
+        let anyPresent = false;
+        let ni = 0;
+        while ni < names.length() {
+            if fs.isFile(joinTwo(docDir, names[ni])) {
+                anyPresent = true;
+            }
+            ni = ni + 1;
+        }
+        if !anyPresent {
+            out.push(targets[i - 1]);
+        }
+    }
+    return out;
+}
+
+fn mediaRustdocMissingDiagnostic(missing: Array<MediaRustdocTarget>, docDir: String, manifest: String, host: String): String {
+    let names: Array<String> = [];
+    let commands: Array<String> = [];
+    let i = 0;
+    while i < missing.length() {
+        names.push(missing[i].cargoName);
+        commands.push(missing[i].rustdocCommand(manifest, host));
+        i = i + 1;
+    }
+    return "rustdoc JSON for " + names.join(", ") + " is missing from " + docDir + "\ngenerate it with the bridge target directory set: " + commands.join("; ");
+}
+
+fn wrappersRoot(): String {
+    let home = globalCacheDir();
+    if home.length() == 0 {
+        return "bridge-wrappers";
+    }
+    return joinTwo(home, "bridge-wrappers");
+}
+
+fn stableWrappersDir(root: String): String {
+    return bridgeDir(root, "wrappers");
+}
+
+fn validBuildDigest(digest: String): Bool {
+    if digest.length() == 0 || digest == "." || digest == ".." {
+        return false;
+    }
+    if digest.contains("/") || digest.contains("\\") {
+        return false;
+    }
+    if digest.startsWith("/") {
+        return false;
+    }
+    return true;
+}
+
+fn rustdocCacheDir(): String {
+    return joinTwo(wrappersRoot(), "_rustdoc");
+}
+
+fn rustdocHiddenCacheDir(): String {
+    return joinTwo(rustdocCacheDir(), "hidden");
+}
+
+export class RustdocLockPackage {
+    let name: String;
+    let source: String?;
+    let checksum: String?;
+
+    init(name: String, source: String?, checksum: String?) {
+        this.name = name;
+        this.source = source;
+        this.checksum = checksum;
+    }
+}
+
+fn trimQuotesValue(s: String): String {
+    let out = s;
+    while out.length() != 0 && out.charCodeAt(0) == 34 {
+        out = out.slice(1, out.length());
+    }
+    while out.length() != 0 && out.charCodeAt(out.length() - 1) == 34 {
+        out = out.slice(0, out.length() - 1);
+    }
+    return out;
+}
+
+fn parseLockPackages(lockText: String): Array<RustdocLockPackage> {
+    let out: Array<RustdocLockPackage> = [];
+    let blocks = lockText.split("[[package]]");
+    let bi = 1;
+    while bi < blocks.length() {
+        let block = blocks[bi];
+        bi = bi + 1;
+        let name = "";
+        let source: String? = null;
+        let checksum: String? = null;
+        let lines = linesOf(block);
+        let li = 0;
+        let stop = false;
+        while li < lines.length() && !stop {
+            let trimmed = trimText(lines[li]);
+            li = li + 1;
+            if trimmed.startsWith("[") {
+                stop = true;
+                break;
+            }
+            let eqAt = trimmed.indexOf(" = ");
+            if eqAt < 0 {
+                continue;
+            }
+            let field = trimText(trimmed.slice(0, eqAt));
+            let value = trimQuotesValue(trimText(trimmed.slice(eqAt + 3, trimmed.length())));
+            if field == "name" {
+                name = value;
+            } else if field == "source" {
+                source = value;
+            } else if field == "checksum" {
+                checksum = value;
+            }
+        }
+        if name.length() != 0 {
+            out.push(new RustdocLockPackage(name, source, checksum));
+        }
+    }
+    return out;
+}
+
+fn rustdocCacheable(packages: Array<RustdocLockPackage>, package: String): Bool {
+    let wanted = normalizedCrateName(package);
+    let any = false;
+    let i = 0;
+    while i < packages.length() {
+        let pkg = packages[i];
+        i = i + 1;
+        if normalizedCrateName(pkg.name) != wanted {
+            continue;
+        }
+        any = true;
+        let pinned = pkg.checksum != null;
+        if pkg.source != null && (pkg.source as String).startsWith("git+") {
+            pinned = true;
+        }
+        if !pinned {
+            return false;
+        }
+    }
+    return any;
+}
+
+fn sortedRequestsForMaterial(requests: Array<RustGraphRequest>): Array<RustGraphRequest> {
+    let out: Array<RustGraphRequest> = [];
+    let i = 0;
+    while i < requests.length() {
+        out.push(requests[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let value = out[a];
+        let j = a;
+        let less = false;
+        while j > 0 {
+            let prev = out[j - 1];
+            let cmp = cmpStr(prev.cargoName, value.cargoName);
+            let prevLess = cmp < 0 || (cmp == 0 && cmpStr(prev.name, value.name) < 0);
+            if prevLess {
+                break;
+            }
+            out[j] = prev;
+            j = j - 1;
+        }
+        out[j] = value;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sortedDedupStrings(values: Array<String>): Array<String> {
+    let sorted: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        sorted.push(values[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < sorted.length() {
+        let value = sorted[a];
+        let j = a;
+        while j > 0 && cmpStr(sorted[j - 1], value) > 0 {
+            sorted[j] = sorted[j - 1];
+            j = j - 1;
+        }
+        sorted[j] = value;
+        a = a + 1;
+    }
+    let out: Array<String> = [];
+    let k = 0;
+    while k < sorted.length() {
+        if out.length() == 0 || out[out.length() - 1] != sorted[k] {
+            out.push(sorted[k]);
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn rustdocCacheMaterial(inputs: BridgeInputs): String {
+    let requests = sortedRequestsForMaterial(inputs.requests);
+    let parts: Array<String> = ["abi:" + BRIDGE_ABI_VERSION.toString() + "\n"];
+    let i = 0;
+    while i < requests.length() {
+        let request = requests[i];
+        i = i + 1;
+        let features = sortedDedupStrings(request.features);
+        let versionText = request.version == null? "": (request.version as String);
+        parts.push(request.cargoName + "|" + rustSourceDescribe(request.source) + "|" + versionText + "|" + features.join(",") + "|" + (request.defaultFeatures? "default": "no-default") + "\n");
+    }
+    return parts.join("");
+}
+
+fn rustdocCacheFingerprint(material: String, rustcVersion: String, host: String, package: String, lockText: String, pathManifestDigest: String): String {
+    let hasher = new Sha256();
+    let head = "rustdoc-cache:" + RUSTDOC_CACHE_VERSION.toString() + "\nmaterial:" + material + "\nrustc:" + rustcVersion + "\nhost:" + host + "\npkg:" + normalizedCrateName(package) + "\npath-manifests:" + pathManifestDigest + "\n";
+    hasher.update(bytesOfText(head));
+    hasher.update(bytesOfText(canonicalLockDigest(material, lockText)));
+    return Sha256.hexOf(hasher.finish());
+}
+
+fn rustdocHiddenCacheFingerprint(material: String, rustcVersion: String, host: String, package: String, lockText: String, pathManifestDigest: String): String {
+    let hasher = new Sha256();
+    let head = "rustdoc-cache-hidden:2\nmaterial:" + material + "\nrustc:" + rustcVersion + "\nhost:" + host + "\npkg:" + normalizedCrateName(package) + "\npath-manifests:" + pathManifestDigest + "\ndocument-hidden-items:true\n";
+    hasher.update(bytesOfText(head));
+    hasher.update(bytesOfText(canonicalLockDigest(material, lockText)));
+    return Sha256.hexOf(hasher.finish());
+}
+
+fn rustdocCachePlainPath(dir: String, fingerprint: String): String {
+    return joinTwo(dir, fingerprint + ".json");
+}
+
+fn rustdocCacheGzipPath(dir: String, fingerprint: String): String {
+    return joinTwo(dir, fingerprint + ".json.gz");
+}
+
+fn rustdocCacheBlobPath(dir: String, hash: String): String {
+    let shard = hash.length() >= 2? hash.slice(0, 2): "00";
+    return joinTwo(joinTwo(joinTwo(dir, "blobs"), shard), hash + ".json.gz");
+}
+
+fn gzipCompressDeterministic(data: Array<Int>): Array<Int>? {
+    return compressGzip(data);
+}
+
+fn gzipDecompressBytes(data: Array<Int>): Array<Int>? {
+    let r = decompressGzip(data);
+    if r.isErr() {
+        return null;
+    }
+    return r.unwrap();
+}
+
+fn publishCacheFile(staged: String, target: String): Bool {
+    fs.remove(target);
+    let moved = fs.rename(staged, target);
+    if moved.isOk() {
+        return true;
+    }
+    fs.remove(staged);
+    return false;
+}
+
+fn ensureRustdocBlob(dir: String, hash: String, gzBytes: Array<Int>): String? {
+    let blob = rustdocCacheBlobPath(dir, hash);
+    if fs.isFile(blob) {
+        return blob;
+    }
+    let slash = lastSlashOf(blob);
+    if slash < 0 {
+        return null;
+    }
+    let parent = blob.slice(0, slash);
+    let made = fs.mkdirAll(parent);
+    if made.isErr() {
+        return null;
+    }
+    let staged = stagingPath(parent, hash);
+    let written = fs.writeBytes(staged, ByteBuffer.fromArray(gzBytes), .Overwrite);
+    if written.isErr() {
+        fs.remove(staged);
+        return null;
+    }
+    let moved = fs.rename(staged, blob);
+    if moved.isErr() {
+        fs.remove(staged);
+        if fs.isFile(blob) {
+            return blob;
+        }
+        return null;
+    }
+    return blob;
+}
+
+fn lastSlashOf(s: String): Int {
+    let i = s.length() - 1;
+    while i >= 0 {
+        if s.charCodeAt(i) == 47 {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn rustdocCacheLoad(dir: String, fingerprint: String): String? {
+    let gzRes = fs.readBytes(rustdocCacheGzipPath(dir, fingerprint));
+    if gzRes.isOk() {
+        let raw = gzipDecompressBytes(gzRes.unwrap().toArray());
+        if raw != null {
+            return textOfBytes(raw as Array<Int>);
+        }
+    }
+    let plainRes = fs.readText(rustdocCachePlainPath(dir, fingerprint));
+    if plainRes.isErr() {
+        return null;
+    }
+    return plainRes.unwrap();
+}
+
+fn rustdocCacheStore(dir: String, fingerprint: String, text: String): Void {
+    let made = fs.mkdirAll(dir);
+    if made.isErr() {
+        return;
+    }
+    let plainPath = rustdocCachePlainPath(dir, fingerprint);
+    let gzPath = rustdocCacheGzipPath(dir, fingerprint);
+    let textBytes = bytesOfText(text);
+    let blobPath: String? = null;
+    let blobHash = "";
+    let mutFallback: Array<Int>? = null;
+    if textBytes.length() >= RUSTDOC_CACHE_GZIP_MIN_BYTES {
+        let hash = Sha256.hexdigest(textBytes);
+        let existing = rustdocCacheBlobPath(dir, hash);
+        if fs.isFile(existing) {
+            blobHash = hash;
+            blobPath = existing;
+        } else {
+            let gz = gzipCompressDeterministic(textBytes);
+            if gz != null && (gz as Array<Int>).length() < textBytes.length() {
+                let ensured = ensureRustdocBlob(dir, hash, gz as Array<Int>);
+                mutFallback = gz as Array<Int>;
+                if ensured != null {
+                    blobHash = hash;
+                    blobPath = ensured as String;
+                }
+            }
+        }
+    }
+    if blobPath != null {
+        let staged = stagingPath(dir, fingerprint);
+        let shard = blobHash.length() >= 2? blobHash.slice(0, 2): "00";
+        let relTarget = "blobs/" + shard + "/" + blobHash + ".json.gz";
+        let linkedRes = fs.symlink(relTarget, staged);
+        let linked = linkedRes.isOk();
+        let stagedOk = linked;
+        if !stagedOk {
+            if mutFallback != null {
+                stagedOk = fs.writeBytes(staged, ByteBuffer.fromArray(mutFallback as Array<Int>), .Overwrite).isOk();
+            } else {
+                let gz2 = gzipCompressDeterministic(textBytes);
+                if gz2 != null {
+                    stagedOk = fs.writeBytes(staged, ByteBuffer.fromArray(gz2 as Array<Int>), .Overwrite).isOk();
+                }
+            }
+        }
+        if stagedOk && publishCacheFile(staged, gzPath) {
+            fs.remove(plainPath);
+        }
+        fs.remove(staged);
+        return;
+    }
+    let staged2 = stagingPath(dir, fingerprint);
+    let written = fs.writeText(staged2, text, .Overwrite);
+    if written.isOk() && publishCacheFile(staged2, plainPath) {
+        fs.remove(gzPath);
+    }
+    fs.remove(staged2);
+}
+
+fn installRustdocCacheHit(cacheDir: String, fingerprint: String, docDir: String, package: String): Bool {
+    let text = rustdocCacheLoad(cacheDir, fingerprint);
+    if text == null {
+        return false;
+    }
+    let made = fs.mkdirAll(docDir);
+    if made.isErr() {
+        return false;
+    }
+    let names: Array<String> = [package + ".json"];
+    let underscored = normalizedCrateName(package) + ".json";
+    if underscored != names[0] {
+        names.push(underscored);
+    }
+    let installed = false;
+    let i = 0;
+    while i < names.length() {
+        let staged = stagingPath(docDir, fingerprint);
+        let written = fs.writeText(staged, text as String, .Overwrite);
+        if written.isOk() {
+            let moved = fs.rename(staged, joinTwo(docDir, names[i]));
+            if moved.isOk() {
+                installed = true;
+            }
+            fs.remove(staged);
+        }
+        i = i + 1;
+    }
+    return installed;
+}
+
+fn generateRustdocJson(): String throws {
+    throw "unsupported: generateRustdocJson (cargo rustdoc pipeline) is deferred to Phase 7f";
+}
+
+fn generateHiddenRustdoc(): String throws {
+    throw "unsupported: generateHiddenRustdoc (cargo rustdoc pipeline) is deferred to Phase 7f";
+}
+
+fn lowerBridgeWorkspace(): String throws {
+    throw "unsupported: lowerBridgeWorkspace is deferred to Phase 7f";
+}
+
+fn generateWrappers(): String throws {
+    throw "unsupported: generateWrappers is deferred to Phase 7f";
+}
+
+fn cExportsFromLowering(): String throws {
+    throw "unsupported: cExportsFromLowering is deferred to Phase 7f";
+}
+
+fn filterLoweringExports(): String throws {
+    throw "unsupported: filterLoweringExports is deferred to Phase 7f";
+}
+
+fn dedupeTopLevelDefs(): String throws {
+    throw "unsupported: dedupeTopLevelDefs (generated C bridge source) is deferred to Phase 7f";
+}
+
+fn ensureWrapperBlob(): String throws {
+    throw "unsupported: ensureWrapperBlob (wrapper blob store) is deferred to Phase 7f";
+}
+
+fn linkBlobOrWrite(): Bool throws {
+    throw "unsupported: linkBlobOrWrite (wrapper blob store) is deferred to Phase 7f";
+}
+
+fn pruneWrappersCache(): Int throws {
+    throw "unsupported: pruneWrappersCache is deferred to Phase 7f";
+}
+
+fn autoPruneWrappersCache(): String throws {
+    throw "unsupported: autoPruneWrappersCache is deferred to Phase 7f";
+}

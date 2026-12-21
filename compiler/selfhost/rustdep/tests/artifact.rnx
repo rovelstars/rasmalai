@@ -1,0 +1,469 @@
+//! Ported tests from `compiler/frontend/src/rustdep/artifact.rs`.
+//!
+//! Deviations: `copy_and_hash_preserves_permissions` is not
+//! ported (no chmod in `@std/fs`; see artifact.rnx header).
+//! The target-lock test exercises the selfhost cache lock file
+//! the port uses in place of the Rust flock. Fixture mtimes
+//! are set with `touch -d`, as the 7b bridge tests do.
+import {
+    BridgeArtifact,
+    BridgeFiles,
+    BridgeInputs,
+    BridgeProfile,
+    CACHE_ROOT,
+    LtoMode,
+    RustGraphRequest,
+    RustSource,
+    bridgeCargoEnvs,
+    bridgeFastpathDigest,
+    bridgeLeaseKeys,
+    bridgePackageName,
+    collectBuildScriptLinkLibs,
+    collectKeepSymbols,
+    copyAndHash,
+    deadBridgePackageNames,
+    hashFile,
+    keepSymbol,
+    planBridgeCargoGc,
+    pruneBeforeBridgeBuild,
+    pruneCacheAt,
+    pruneCacheCounted,
+    pruneCacheSinglePass
+} from "../lib";
+import {
+    BridgePruneState,
+    writeBridgePruneState
+} from "../../cache/bridge_epoch";
+import {
+    LockGuard,
+    tryLockFile
+} from "../../cache/atomic";
+import {
+    GcReport
+} from "../../cache/cache_gc";
+import {
+    Sha256
+} from "../../checksum/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn strInList(values: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-rustdep7e-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn parentOf(path: String): String {
+    let slash = -1;
+    let i = path.length() - 1;
+    while i >= 0 {
+        if slash < 0 && path.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i - 1;
+    }
+    if slash < 0 {
+        return "";
+    }
+    if slash == 0 {
+        return "/";
+    }
+    return path.slice(0, slash);
+}
+
+fn timedFile(path: String, bytes: Array<Int>, secs: Int): Void {
+    fs.mkdirAll(parentOf(path));
+    let written = fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+    assert(written.isOk(), "fixture write");
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed");
+}
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn writeTextFixture(path: String, text: String): Void {
+    fs.mkdirAll(parentOf(path));
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "fixture write text");
+}
+
+test fn internalizationKeepsSymbolsReferencedByOtherObjects() {
+    let keep = ["rnx_probe_add_numbers"];
+    let referenced = ["vello_common_helper"];
+    assert(keepSymbol("rnx_probe_add_numbers", keep, referenced), "rnx symbol kept");
+    assert(keepSymbol("vello_common_helper", keep, referenced), "referenced symbol kept");
+    assert(!keepSymbol("unused_rust_private", keep, referenced), "unused dropped");
+    assert(!keepSymbol("__rust_alloc", keep, referenced), "rust alloc dropped");
+    assert(keepSymbol("DW.ref.rust_eh_personality", keep, referenced), "eh personality kept");
+}
+
+test fn collectKeepSymbolsDedupsAndPreservesOrder() {
+    let keepSymbols = ["add_numbers"];
+    let referenced = ["vello_common_helper"];
+    let listing = "archive.o:\nrnx_probe T 0\nunused_rust_private T 0\nrnx_probe T 0\nvello_common_helper T 0\n__rust_alloc T 0\nrnx_lower t 0\nprobe_add_numbers T 0\n\n";
+    let kept = collectKeepSymbols(listing, keepSymbols, referenced);
+    assert(kept.length() == 3 && kept[0] == "rnx_probe" && kept[1] == "vello_common_helper" && kept[2] == "probe_add_numbers", "keep list order");
+    assert(collectKeepSymbols("", keepSymbols, referenced).length() == 0, "empty listing");
+    assert(collectKeepSymbols("archive.o:\n\n", keepSymbols, referenced).length() == 0, "header only listing");
+}
+
+test fn streamingHashMatchesOneShot() {
+    let dir = scratchDir("bridge-hash-stream");
+    let sizes = [0, 1, 65535, 65536, 65537, 200001];
+    let si = 0;
+    while si < sizes.length() {
+        let size = sizes[si];
+        si = si + 1;
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < size {
+            bytes.push(i % 251);
+            i = i + 1;
+        }
+        let path = dir + "/blob-" + size.toString();
+        let written = fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+        assert(written.isOk(), "blob write");
+        let expected = Sha256.hexdigest(bytes);
+        assert(hashFile(path) == expected, "hash matches for size " + size.toString());
+        let staged = dir + "/staged-" + size.toString();
+        assert(copyAndHash(path, staged) == expected, "copy hash matches for size " + size.toString());
+        let readBack = fs.readBytes(staged);
+        assert(readBack.isOk(), "staged readBack");
+        let backBytes = readBack.unwrap().toArray();
+        assert(backBytes.length() == bytes.length(), "staged length");
+        let bi = 0;
+        let sameBytes = true;
+        while bi < bytes.length() {
+            if backBytes[bi] != bytes[bi] {
+                sameBytes = false;
+            }
+            bi = bi + 1;
+        }
+        assert(sameBytes, "staged bytes equal");
+    }
+}
+
+fn pruneFixture(base: String): Array<String> {
+    let root = base + "/root";
+    let target = root + "/target-root";
+    let oldKey = "aaaaaaaaaaaaaaaaaaaa";
+    let current = "bbbbbbbbbbbbbbbbbbbb";
+    let sharedKey = "cccccccccccccccccccc";
+    timedFile(target + "/" + oldKey + "/debug/deps/libserde.rlib", bytesOf("stale"), 10);
+    timedFile(target + "/" + current + "/debug/deps/librnx.rlib", bytesOf("current"), 90);
+    let shared = target + "/x86_64-unknown-linux-gnu/debug";
+    let package = bridgePackageName(sharedKey);
+    timedFile(shared + "/lib" + package + ".a", bytesOf("shared"), 20);
+    timedFile(shared + "/deps/lib" + package + "-abc123.rlib", bytesOf("dep"), 20);
+    timedFile(target + "/x86_64-unknown-linux-gnu/doc/serde.json", bytesOf("keep"), 1);
+    timedFile(root + "/" + CACHE_ROOT + "/" + oldKey + "/Cargo.toml", bytesOf("old manifest"), 30);
+    timedFile(root + "/" + CACHE_ROOT + "/" + current + "/Cargo.toml", bytesOf("new manifest"), 80);
+    return[root, target, oldKey, current, sharedKey];
+}
+
+fn pruneRemaining(base: String, oldKey: String, current: String, sharedKey: String): Array<String> {
+    let remaining: Array<String> = [];
+    let target = base + "/root/target-root";
+    let shared = target + "/x86_64-unknown-linux-gnu/debug";
+    let package = bridgePackageName(sharedKey);
+    if fs.isFile(target + "/" + oldKey + "/debug/deps/libserde.rlib") {
+        remaining.push("legacy-old");
+    }
+    if fs.isFile(target + "/" + current + "/debug/deps/librnx.rlib") {
+        remaining.push("legacy-current");
+    }
+    if fs.isFile(shared + "/lib" + package + ".a") {
+        remaining.push("shared-out");
+    }
+    if fs.isFile(shared + "/deps/lib" + package + "-abc123.rlib") {
+        remaining.push("shared-dep");
+    }
+    if fs.isFile(target + "/x86_64-unknown-linux-gnu/doc/serde.json") {
+        remaining.push("doc");
+    }
+    if fs.isFile(base + "/root/" + CACHE_ROOT + "/" + oldKey + "/Cargo.toml") {
+        remaining.push("generated-old");
+    }
+    if fs.isFile(base + "/root/" + CACHE_ROOT + "/" + current + "/Cargo.toml") {
+        remaining.push("generated-current");
+    }
+    return remaining;
+}
+
+test fn pruneCacheSinglePassMatchesBridgeOracle() {
+    let dirA = scratchDir("bridge-prune-oracle");
+    Env.set("RNX_CACHE_HOME", dirA + "/global-cache");
+    fs.mkdirAll(dirA + "/global-cache");
+    let fixtureA = pruneFixture(dirA);
+    let oracleFreed = pruneCacheAt(fixtureA[0], fixtureA[1], fixtureA[3], 0);
+    let remainingA = pruneRemaining(dirA, fixtureA[2], fixtureA[3], fixtureA[4]);
+    let dirB = scratchDir("bridge-prune-single");
+    Env.set("RNX_CACHE_HOME", dirB + "/global-cache");
+    fs.mkdirAll(dirB + "/global-cache");
+    let fixtureB = pruneFixture(dirB);
+    let singleFreed = pruneCacheSinglePass(fixtureB[0], fixtureB[1], fixtureB[3], 0);
+    let remainingB = pruneRemaining(dirB, fixtureB[2], fixtureB[3], fixtureB[4]);
+    assert(singleFreed == oracleFreed, "freed bytes match oracle " + singleFreed.toString() + " vs " + oracleFreed.toString());
+    assert(remainingB.length() == remainingA.length(), "remaining counts match");
+    let ri = 0;
+    while ri < remainingA.length() {
+        assert(remainingB[ri] == remainingA[ri], "remaining entry " + remainingA[ri]);
+        ri = ri + 1;
+    }
+    assert(remainingB.length() == 3 && remainingB[0] == "legacy-current" && remainingB[1] == "doc" && remainingB[2] == "generated-current", "expected survivors");
+}
+
+test fn pruneCacheSinglePassStopsAtCap() {
+    let dir = scratchDir("bridge-prune-single-cap");
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    let root = dir + "/root";
+    let target = root + "/target-root";
+    let older = "aaaaaaaaaaaaaaaaaaaa";
+    let newer = "bbbbbbbbbbbbbbbbbbbb";
+    timedFile(target + "/" + older + "/payload", bytesOf("12345"), 10);
+    timedFile(target + "/" + newer + "/payload", bytesOf("1234567"), 20);
+    pruneCacheSinglePass(root, target, null, 7);
+    assert(!fs.exists(target + "/" + older), "older pruned at cap");
+    assert(fs.isFile(target + "/" + newer + "/payload"), "newer kept at cap");
+}
+
+fn fastpathInputs(pathRequest: Bool): BridgeInputs {
+    let source: RustSource = RustSource.CratesIo;
+    if pathRequest {
+        source = RustSource.Path("vendor/probe");
+    }
+    let request = new RustGraphRequest("probe", "probe", "/tmp/pkg", source, "1.0", [], true, false, null, new Map<String, String>());
+    return new BridgeInputs([request], "1.100.1", "23.1", "x86_64-unknown-linux-gnu", BridgeProfile.Release, LtoMode.Off, [], false, 0);
+}
+
+test fn bridgeFastpathDigestBypassesPathRequestsAndTracksLock() {
+    let dir = scratchDir("bridge-fastpath-digest");
+    let files = new BridgeFiles(dir, dir + "/Cargo.toml", dir + "/src/lib.rs");
+    let lockA = "[[package]]\nname = \"rnx_bridge_aaaaaaaaaaaaaaaaaaaa\"\nversion = \"0.0.0-aaaaaaaaaaaaaaaaaaaa\"\n";
+    writeTextFixture(files.cargoLockPath(), lockA);
+    let inputs = fastpathInputs(false);
+    let digest = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", inputs, files);
+    assert(digest != null, "digest present");
+    let lockB = "[[package]]\nname = \"rnx_bridge_cccccccccccccccccccc\"\nversion = \"0.0.0-cccccccccccccccccccc\"\n";
+    writeTextFixture(files.cargoLockPath(), lockB);
+    let digestAgain = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", inputs, files);
+    assert(digestAgain == digest, "bridge root package omitted from lock digest");
+    writeTextFixture(files.cargoLockPath(), "[[package]]\nname = \"probe\"\nversion = \"2.0\"\n");
+    let digestChanged = bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", inputs, files);
+    assert(digestChanged != null && digestChanged != digest, "lock change tracked");
+    assert(bridgeFastpathDigest("bbbbbbbbbbbbbbbbbbbb", fastpathInputs(true), files) == null, "path requests bypass");
+}
+
+test fn collectBuildScriptLinkLibsReadsPersistedOutputs() {
+    let dir = scratchDir("bridge-link-libs");
+    let build = dir + "/release/build/yeslogic-fontconfig-sys-0123456789abcdef";
+    fs.mkdirAll(build + "/run");
+    writeTextFixture(build + "/run/stdout", "cargo:rustc-link-lib=dylib=fontconfig\ncargo:rustc-link-search=native=/usr/lib\n");
+    let other = dir + "/release/build/mozjpeg-sys-0123456789abcdef";
+    fs.mkdirAll(other);
+    writeTextFixture(other + "/output", "cargo:rustc-link-lib=mozjpeg62\n");
+    let libs: Array<String> = [];
+    let paths: Array<String> = [];
+    collectBuildScriptLinkLibs(dir + "/release", ["yeslogic-fontconfig-sys"], libs, paths);
+    assert(libs.length() == 1 && libs[0] == "fontconfig", "link lib collected");
+    assert(paths.length() == 1 && paths[0] == "/usr/lib", "link path collected");
+}
+
+test fn bridgeCargoEnvsDisableIncrementalForOneShotBuilds() {
+    let envs = bridgeCargoEnvs("/tmp/bridge-target", BridgeProfile.Release);
+    let hasTarget = false;
+    let hasIncr0 = false;
+    let i = 0;
+    while i < envs.length() {
+        if envs[i].name == "CARGO_TARGET_DIR" && envs[i].value == "/tmp/bridge-target" {
+            hasTarget = true;
+        }
+        if envs[i].name == "CARGO_INCREMENTAL" && envs[i].value == "0" {
+            hasIncr0 = true;
+        }
+        i = i + 1;
+    }
+    assert(hasTarget, "target dir env");
+    assert(hasIncr0, "incremental off for release");
+    let devEnvs = bridgeCargoEnvs("/tmp/bridge-target", BridgeProfile.Dev);
+    let hasIncr1 = false;
+    let j = 0;
+    while j < devEnvs.length() {
+        if devEnvs[j].name == "CARGO_INCREMENTAL" && devEnvs[j].value == "1" {
+            hasIncr1 = true;
+        }
+        j = j + 1;
+    }
+    assert(hasIncr1, "incremental on for dev");
+}
+
+test fn pruneBeforeBridgeBuildSkipsScanWhenStateFreshAndForceRecounts() {
+    let dir = scratchDir("bridge-prune-state-skip");
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    let root = dir + "/root";
+    let target = root + "/target-root";
+    let oldKey = "aaaaaaaaaaaaaaaaaaaa";
+    timedFile(target + "/" + oldKey + "/payload", bytesOf("stale"), 10);
+    let stateOk = writeBridgePruneState(target, new BridgePruneState(999000, 0, 0));
+    assert(stateOk, "prune state written");
+    let freed = pruneBeforeBridgeBuild(root, target, [], 0, 1000000, false);
+    assert(freed == 0, "fresh state skips scan");
+    assert(fs.isFile(target + "/" + oldKey + "/payload"), "payload kept while fresh");
+    let forced = pruneBeforeBridgeBuild(root, target, [], 0, 1000000, true);
+    assert(forced > 0, "forced recount frees bytes");
+    assert(!fs.exists(target + "/" + oldKey + "/payload"), "payload pruned when forced");
+}
+
+test fn pruneCacheCountedRespectsGraceAndProtectedSet() {
+    let dir = scratchDir("bridge-prune-counted-grace");
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    let root = dir + "/root";
+    let target = root + "/target-root";
+    let recent = "aaaaaaaaaaaaaaaaaaaa";
+    timedFile(target + "/" + recent + "/payload", bytesOf("recent"), 999000);
+    let graced = pruneCacheCounted(root, target, [], 0, 3600, 1000000);
+    assert(graced.freed == 0, "grace keeps recent");
+    assert(fs.isFile(target + "/" + recent + "/payload"), "recent payload kept");
+    let held = pruneCacheCounted(root, target, [recent], 0, 0, 1000000);
+    assert(held.freed == 0, "protected set keeps");
+    assert(fs.isFile(target + "/" + recent + "/payload"), "held payload kept");
+    let pruned = pruneCacheCounted(root, target, [], 0, 0, 1000000);
+    assert(pruned.freed > 0, "unprotected pruned");
+    assert(!fs.exists(target + "/" + recent + "/payload"), "payload pruned");
+}
+
+test fn pruneBeforeBridgeBuildGcsOldCargoHashDirs() {
+    let dir = scratchDir("bridge-prune-cargo-gc");
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    let root = dir + "/root";
+    let target = root + "/target-root";
+    let profile = target + "/x86_64-unknown-linux-gnu/debug";
+    timedFile(profile + "/build/serde/hash-oldest/out/lib.rlib", bytesOf("payload"), 10);
+    timedFile(profile + "/build/serde/hash-old/out/lib.rlib", bytesOf("payload"), 20);
+    timedFile(profile + "/build/serde/hash-mid/out/lib.rlib", bytesOf("payload"), 30);
+    timedFile(profile + "/build/serde/hash-newest/out/lib.rlib", bytesOf("payload"), 999000);
+    let deadKey = "aaaaaaaaaaaaaaaaaaaa";
+    let currentKey = "bbbbbbbbbbbbbbbbbbbb";
+    timedFile(profile + "/build/rnx_bridge_" + deadKey + "/hash-dead/out/lib.rlib", bytesOf("payload"), 10);
+    timedFile(profile + "/build/rnx_bridge_" + currentKey + "/hash-current/out/lib.rlib", bytesOf("payload"), 10);
+    let hugeCap = 9223372036854775807;
+    let freed = pruneBeforeBridgeBuild(root, target, [currentKey], hugeCap, 1000000, true);
+    assert(freed > 0, "cargo gc frees bytes");
+    assert(!fs.exists(profile + "/build/serde/hash-oldest"), "oldest hash gc'd");
+    assert(!fs.exists(profile + "/build/serde/hash-old"), "old hash gc'd");
+    assert(fs.isFile(profile + "/build/serde/hash-mid/out/lib.rlib"), "mid hash kept");
+    assert(fs.isFile(profile + "/build/serde/hash-newest/out/lib.rlib"), "newest hash kept");
+    assert(!fs.exists(profile + "/build/rnx_bridge_" + deadKey + "/hash-dead"), "dead bridge pkg gc'd");
+    assert(fs.isFile(profile + "/build/rnx_bridge_" + currentKey + "/hash-current/out/lib.rlib"), "current bridge pkg kept");
+}
+
+test fn bridgeLeaseKeysCoverKeySurfacesAndBuildDigest() {
+    let surfaces = new Map<String, String>();
+    surfaces.set("serde", "surface-b");
+    surfaces.set("wgpu", "surface-a");
+    surfaces.set("taffy", "surface-a");
+    let keys = bridgeLeaseKeys("bridgekey", "packagekey", surfaces, "builddigest");
+    assert(keys.length() == 5 && keys[0] == "bridgekey" && keys[1] == "builddigest" && keys[2] == "packagekey" && keys[3] == "surface-a" && keys[4] == "surface-b", "lease keys with build digest");
+    let keysNoBuild = bridgeLeaseKeys("bridgekey", "packagekey", surfaces, null);
+    assert(keysNoBuild.length() == 4 && keysNoBuild[0] == "bridgekey" && keysNoBuild[1] == "packagekey" && keysNoBuild[2] == "surface-a" && keysNoBuild[3] == "surface-b", "lease keys without build digest");
+}
+
+test fn deadBridgePackageNamesCoversBuildAndIncrementalDirs() {
+    let dir = scratchDir("dead-bridge-packages");
+    let profile = dir + "/debug";
+    let deadA = "aaaaaaaaaaaaaaaaaaaa";
+    let liveB = "bbbbbbbbbbbbbbbbbbbb";
+    let deadC = "cccccccccccccccccccc";
+    fs.mkdirAll(profile + "/build/rnx_bridge_" + deadA + "/hash1");
+    fs.mkdirAll(profile + "/build/rnx_bridge_" + liveB + "/hash1");
+    fs.mkdirAll(profile + "/build/serde");
+    fs.mkdirAll(profile + "/incremental/rnx_bridge_" + deadC + "-0abc1234");
+    fs.mkdirAll(profile + "/incremental/rnx_bridge_" + liveB + "-0def5678");
+    let dead = deadBridgePackageNames([profile], [liveB]);
+    assert(dead.length() == 2 && strInList(dead, "rnx_bridge_" + deadA) && strInList(dead, "rnx_bridge_" + deadC), "dead package names");
+}
+
+test fn planBridgeCargoGcIsDryAndSkipsWhenLockHeld() {
+    let dir = scratchDir("bridge-plan-cargo-gc");
+    Env.set("RNX_CACHE_HOME", dir + "/global-cache");
+    fs.mkdirAll(dir + "/global-cache");
+    let root = dir + "/root";
+    let target = dir + "/target-root";
+    Env.set("RNX_RUST_TARGET_ROOT", target);
+    fs.mkdirAll(target);
+    let profile = target + "/x86_64-unknown-linux-gnu/debug";
+    timedFile(profile + "/build/serde/hash-oldest/out/lib.rlib", bytesOf("payload"), 10);
+    timedFile(profile + "/build/serde/hash-old/out/lib.rlib", bytesOf("payload"), 20);
+    timedFile(profile + "/build/serde/hash-mid/out/lib.rlib", bytesOf("payload"), 30);
+    timedFile(profile + "/build/serde/hash-newest/out/lib.rlib", bytesOf("payload"), 999000);
+    let report = planBridgeCargoGc(root, 1000000);
+    assert(report != null, "plan reported");
+    if report != null {
+        let rep = report as GcReport;
+        assert(rep.dryRun, "plan is dry");
+        assert(rep.candidateCount == 2, "two gc candidates");
+        assert(rep.candidateBytes > 0 && rep.scannedBytes >= rep.candidateBytes, "candidate bytes sane");
+    }
+    assert(fs.isDir(profile + "/build/serde/hash-oldest"), "dry plan deletes nothing");
+    let held = tryLockFile(target + "/.bridge-build.lock");
+    assert(held != null, "lock acquired by test");
+    let lockedReport = planBridgeCargoGc(root, 1000000);
+    assert(lockedReport == null, "plan skips while lock held");
+    if held != null {
+        (held as LockGuard).release();
+    }
+    let afterReport = planBridgeCargoGc(root, 1000000);
+    assert(afterReport != null, "plan resumes after release");
+}
+
+test fn targetLockExcludesNonblockingHolders() {
+    let dir = scratchDir("bridge-lock");
+    let lockPath = dir + "/.bridge-build.lock";
+    let held = tryLockFile(lockPath);
+    assert(held != null, "first lock acquires");
+    let second = tryLockFile(lockPath);
+    assert(second == null, "second lock excluded");
+    if held != null {
+        (held as LockGuard).release();
+    }
+    let third = tryLockFile(lockPath);
+    assert(third != null, "lock reacquires after release");
+    if third != null {
+        (third as LockGuard).release();
+    }
+}

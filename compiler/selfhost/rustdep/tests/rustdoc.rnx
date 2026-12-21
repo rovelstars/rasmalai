@@ -1,0 +1,269 @@
+//! Ported tests for the plain rustdoc cache identity subset of
+//! `compiler/frontend/src/rustdep/rustdoc.rs` (Phase 7e).
+//!
+//! Deviations: the gzip dedupe test asserts the stored-block
+//! fallback (plain files, no blobs) instead of the flate2 blob
+//! layout, because the selfhost gzip codec writes stored
+//! blocks that are never smaller than the text; the Rust
+//! asserts that are codec-specific (blob bytes, counts) are
+//! replaced by round-trip equality. The media diagnostic
+//! returns one combined string where Rust splits message and
+//! hint; the ported test asserts both parts appear in it.
+import {
+    BridgeInputs,
+    BridgeProfile,
+    LtoMode,
+    MEDIA_WRAPPER_CARGO_NAME,
+    MediaRustdocTarget,
+    RustGraphRequest,
+    RustSource,
+    declaredMediaModules,
+    declaredMediaRustdocTargets,
+    installRustdocCacheHit,
+    mediaRustdocMissingDiagnostic,
+    mediaWrapperRustdocTargets,
+    missingMediaRustdocJson,
+    parseLockPackages,
+    rustdocCacheBlobPath,
+    rustdocCacheFingerprint,
+    rustdocCacheGzipPath,
+    rustdocCacheLoad,
+    rustdocCacheMaterial,
+    rustdocCachePlainPath,
+    rustdocCacheStore,
+    rustdocCacheable
+} from "../lib";
+import {
+    Sha256
+} from "../../checksum/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+const CACHE_LOCK: String = "version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"ffmpeg-next\"\nversion = \"9.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaa\"\n\n[[package]]\nname = \"path-pkg\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"some-git-dep\"\nversion = \"0.2.0\"\nsource = \"git+https://example.com/repo#0123abcd\"\n";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn strInList(values: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-rustdep7e-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeFixture(path: String, text: String): Void {
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "fixture write " + path);
+}
+
+fn countFilesRecursive(root: String): Int {
+    let count = 0;
+    let stack: Array<String> = [root];
+    let head = 0;
+    while head < stack.length() {
+        let cur = stack[head];
+        head = head + 1;
+        let namesRes = fs.readDir(cur);
+        if namesRes.isErr() {
+            continue;
+        }
+        let names = namesRes.unwrap();
+        let ni = 0;
+        while ni < names.length() {
+            let path = cur + "/" + names[ni];
+            ni = ni + 1;
+            let stRes = fs.stat(path);
+            if stRes.isErr() {
+                continue;
+            }
+            let st = stRes.unwrap();
+            if st.isDir && !st.isLink {
+                stack.push(path);
+            } else if st.isFile {
+                count = count + 1;
+            }
+        }
+    }
+    return count;
+}
+
+test fn rustdocCacheOnlyPinsChecksumAndGitPackages() {
+    let packages = parseLockPackages(CACHE_LOCK);
+    assert(packages.length() == 4, "four lock packages");
+    assert(rustdocCacheable(packages, "ffmpeg-next"), "checksum package cacheable");
+    assert(rustdocCacheable(packages, "ffmpeg_next"), "underscored name cacheable");
+    assert(rustdocCacheable(packages, "some-git-dep"), "git package cacheable");
+    assert(!rustdocCacheable(packages, "path-pkg"), "path package not cacheable");
+    assert(!rustdocCacheable(packages, "missing-dep"), "missing package not cacheable");
+}
+
+fn rustdocMaterialInputs(): BridgeInputs {
+    let request = new RustGraphRequest("probe", "probe", "/tmp/pkg", RustSource.CratesIo, "1.0", ["trace"], false, false, null, new Map<String, String>());
+    return new BridgeInputs([request], "1.100.1", "23.1", "x86_64-unknown-linux-gnu", BridgeProfile.Release, LtoMode.Thin, ["rnx_probe_add"], false, 4);
+}
+
+test fn rustdocMaterialIgnoresProfileLtoUnitsAndSymbols() {
+    let base = rustdocCacheMaterial(rustdocMaterialInputs());
+    let lockInputs = rustdocMaterialInputs();
+    lockInputs.profile = BridgeProfile.Dev;
+    lockInputs.lto = LtoMode.Off;
+    lockInputs.usedSymbols = [];
+    lockInputs.jobs = 1;
+    lockInputs.nativeTrace = true;
+    assert(base == rustdocCacheMaterial(lockInputs), "profile/lto/symbols excluded");
+    let fat = rustdocMaterialInputs();
+    fat.lto = LtoMode.Fat;
+    assert(base == rustdocCacheMaterial(fat), "fat lto excluded");
+    let featured = rustdocMaterialInputs();
+    featured.requests[0].features = ["other"];
+    assert(base != rustdocCacheMaterial(featured), "features included");
+    let versioned = rustdocMaterialInputs();
+    versioned.requests[0].version = "2.0";
+    assert(base != rustdocCacheMaterial(versioned), "version included");
+}
+
+test fn rustdocCacheFingerprintTracksLockAndToolchain() {
+    let base = rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", CACHE_LOCK, "manifests");
+    assert(base == rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg_next", CACHE_LOCK, "manifests"), "package name normalized");
+    let changedLock = CACHE_LOCK.replaceAll("9.1.0", "9.2.0");
+    assert(base != rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", changedLock, "manifests"), "lock tracked");
+    assert(base != rustdocCacheFingerprint("material-b", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", CACHE_LOCK, "manifests"), "material tracked");
+    assert(base != rustdocCacheFingerprint("material-a", "rustc 2.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", CACHE_LOCK, "manifests"), "rustc tracked");
+    assert(base != rustdocCacheFingerprint("material-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", CACHE_LOCK, "other-manifests"), "path manifests tracked");
+}
+
+test fn rustdocCacheStoreInstallsACompleteHit() {
+    let cacheDir = scratchDir("rustdoc-cache-store");
+    let docDir = scratchDir("rustdoc-cache-doc");
+    let fingerprint = "ab12";
+    assert(!installRustdocCacheHit(cacheDir, fingerprint, docDir, "ffmpeg-next"), "cold cache misses");
+    rustdocCacheStore(cacheDir, fingerprint, "\{\"crate\":\{}}");
+    let loaded = rustdocCacheLoad(cacheDir, fingerprint);
+    assert(loaded != null && (loaded as String) == "\{\"crate\":\{}}", "store loads back");
+    assert(installRustdocCacheHit(cacheDir, fingerprint, docDir, "ffmpeg-next"), "warm cache installs");
+    let underscoredRes = fs.readText(docDir + "/ffmpeg_next.json");
+    assert(underscoredRes.isOk() && underscoredRes.unwrap() == "\{\"crate\":\{}}", "underscored doc installed");
+    let hyphenRes = fs.readText(docDir + "/ffmpeg-next.json");
+    assert(hyphenRes.isOk() && hyphenRes.unwrap() == "\{\"crate\":\{}}", "hyphenated doc installed");
+}
+
+test fn rustdocCacheGzipStoreFallsBackToPlainAndReadsLegacyPlain() {
+    let cacheDir = scratchDir("rustdoc-cache-gzip");
+    writeFixture(cacheDir + "/legacy.json", "\{\"legacy\":true}");
+    let legacy = rustdocCacheLoad(cacheDir, "legacy");
+    assert(legacy != null && (legacy as String) == "\{\"legacy\":true}", "legacy plain loads");
+    let chunk = "\{\"id\":7,\"name\":\"probe\",\"tags\":[\"alpha\",\"beta\",\"gamma\"]}\n";
+    let chunkParts: Array<String> = [];
+    let ci = 0;
+    while ci < 2000 {
+        chunkParts.push(chunk);
+        ci = ci + 1;
+    }
+    let text = chunkParts.join("");
+    rustdocCacheStore(cacheDir, "fp-a", text);
+    rustdocCacheStore(cacheDir, "fp-b", text);
+    assert(rustdocCacheLoad(cacheDir, "fp-a") == text, "large text round-trips a");
+    assert(rustdocCacheLoad(cacheDir, "fp-b") == text, "large text round-trips b");
+    assert(fs.isFile(rustdocCachePlainPath(cacheDir, "fp-a")), "stored-block codec falls back to plain a");
+    assert(fs.isFile(rustdocCachePlainPath(cacheDir, "fp-b")), "stored-block codec falls back to plain b");
+    let hash = Sha256.hexdigest(ByteBuffer.fromString(text).toArray());
+    let blobPath = rustdocCacheBlobPath(cacheDir, hash);
+    assert(!fs.isFile(blobPath), "no blob without a smaller gzip");
+    rustdocCacheStore(cacheDir, "fp-small", "\{\"crate\":\{}}");
+    assert(fs.isFile(rustdocCachePlainPath(cacheDir, "fp-small")), "small text plain");
+    assert(!fs.exists(rustdocCacheGzipPath(cacheDir, "fp-small")), "small text has no gzip");
+    assert(rustdocCacheLoad(cacheDir, "fp-small") == "\{\"crate\":\{}}", "small text loads");
+}
+
+fn rustRequest(name: String, cargoName: String): RustGraphRequest {
+    return new RustGraphRequest(name, cargoName, "/tmp/pkg", RustSource.CratesIo, null, [], true, false, null, new Map<String, String>());
+}
+
+test fn declaredMediaTargetsMatchDeclarationCargoAndCrateNames() {
+    let requests = [
+        rustRequest("ffmpeg", "ffmpeg-next"),
+        rustRequest("nokhwa", "nokhwa"),
+        rustRequest("rfd", "rfd"),
+        rustRequest("media", MEDIA_WRAPPER_CARGO_NAME),
+        rustRequest("wgpu", "wgpu")];
+        let targets = declaredMediaRustdocTargets(requests);
+        let names: Array<String> = [];
+        let ti = 0;
+        while ti < targets.length() {
+            names.push(targets[ti].cargoName);
+            ti = ti + 1;
+        }
+    assert(names.length() == 3 && names[0] == "rfd" && names[1] == "nokhwa" && names[2] == "ffmpeg-next", "declared media targets");
+    let byCrateIdent = declaredMediaRustdocTargets([rustRequest("ffmpeg_next", "ffmpeg_next")]);
+    assert(byCrateIdent.length() == 1 && byCrateIdent[0].cargoName == "ffmpeg-next", "crate ident match");
+    assert(declaredMediaRustdocTargets([rustRequest("media", MEDIA_WRAPPER_CARGO_NAME)]).length() == 0, "wrapper alone declares none");
+}
+
+test fn declaredMediaModulesAreResolvedFromRequests() {
+    let modules = declaredMediaModules([
+        rustRequest("wgpu", "wgpu"),
+        rustRequest("rodio", "rodio"),
+        rustRequest("ffmpeg", "ffmpeg-next")]);
+        assert(modules.length() == 2 && strInList(modules, "rodio") && strInList(modules, "ffmpeg"), "media modules resolved");
+}
+
+test fn mediaWrapperRegistrationListsAllTransitiveTargets() {
+    assert(mediaWrapperRustdocTargets([rustRequest("wgpu", "wgpu")]).length() == 0, "no wrapper declared");
+    let targets = mediaWrapperRustdocTargets([rustRequest("media", MEDIA_WRAPPER_CARGO_NAME)]);
+    let names: Array<String> = [];
+    let ti = 0;
+    while ti < targets.length() {
+        names.push(targets[ti].cargoName);
+        ti = ti + 1;
+    }
+    assert(names.length() == 4 && names[0] == "rfd" && names[1] == "rodio" && names[2] == "nokhwa" && names[3] == "ffmpeg-next", "all transitive targets");
+}
+
+test fn missingMediaJsonAcceptsHyphenAndUnderscoreFilenames() {
+    let dir = scratchDir("media-rustdoc-json");
+    writeFixture(dir + "/rodio.json", "\{}");
+    writeFixture(dir + "/ffmpeg_next.json", "\{}");
+    let allTargets = mediaWrapperRustdocTargets([rustRequest("media", MEDIA_WRAPPER_CARGO_NAME)]);
+    let missing = missingMediaRustdocJson(dir, allTargets);
+    assert(missing.length() == 2, "two targets missing");
+    assert(missing[0].cargoName == "rfd" && missing[1].cargoName == "nokhwa", "missing are rfd and nokhwa");
+    let ffmpegOnly = declaredMediaRustdocTargets([rustRequest("ffmpeg", "ffmpeg-next")]);
+    assert(missingMediaRustdocJson(dir, ffmpegOnly).length() == 0, "ffmpeg json accepted underscored");
+}
+
+test fn mediaMissingDiagnosticPointsAtTheRustdocCommand() {
+    let dir = scratchDir("media-rustdoc-diagnostic");
+    let manifest = dir + "/Cargo.toml";
+    let target = new MediaRustdocTarget("ffmpeg", "ffmpeg-next", "ffmpeg_next", "9", [], false);
+    let diagnostic = mediaRustdocMissingDiagnostic([target], dir + "/doc", manifest, "x86_64-unknown-linux-gnu");
+    assert(diagnostic.contains("ffmpeg-next"), "message names the crate");
+    assert(diagnostic.contains("RUSTC_BOOTSTRAP=1"), "hint carries the env");
+    assert(diagnostic.contains("cargo rustdoc -p ffmpeg-next"), "hint carries the command");
+    assert(diagnostic.contains("-- -Z unstable-options --output-format json"), "hint carries the flags");
+    assert(diagnostic.contains(manifest), "hint carries the manifest path");
+}

@@ -1,0 +1,5572 @@
+//! Bridge build layout planning, ported scanFrom
+//! `compiler/frontend/src/rustdep/build_layout.rs`.
+//!
+//! Included: the build digest and wrapper surface salt, the
+//! generation stamp, staging and publish helpers, the wrapper
+//! manifest and import splitting, the declaration chunking and
+//! twin-merge dedupe over generated wrapper sources
+//! (`dedupeNamedDeclarations`), the identifier renaming and
+//! repair passes, and `generateBuildLayout`, which merges one
+//! module's wrappers into a single-namespace `bridge.rnx` with
+//! thin shims. Parallel chunk/vote maps in Rust are serial here;
+//! results collect in input order either way, so outputs match.
+//! Timing points are dropped, as in the 7d infer port.
+//!
+//! Deferred, with entry points in `rustdoc.rnx` failing loud:
+//! `ensureLayout` and its variants plus `wrapperFingerprint`.
+//! Those need the `rustdoc.rs` workspace lowering (Phase 7f)
+//! and hash Rust `Debug` renderings of items, which have no
+//! rnx counterpart. `restoreWrapperLinks` and the wrapper
+//! index read/write are included. `stagingPath` uses an
+//! `AtomicInt` counter slot (726000001) for the Rust process
+//! atomic. `publishDir` error bodies name the rnx fs error
+//! instead of the Rust io error text.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { AtomicInt } from "@std/sync";
+import fs from "@std/fs";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    globalCacheDir
+} from "../cache/cache";
+import {
+    BRIDGE_ABI_VERSION,
+    GENERATION_SEQUENCE
+} from "./graph";
+import {
+    BridgeInputs,
+    bridgeDir
+} from "./bridge";
+
+const STAGING_SEQ_ID: Int = 726000001;
+export const LAYOUT_VERSION: Int = 9;
+export const BUILD_GENERATION_FILE: String = "_layout-gen";
+const RNX_PACKAGE_VERSION: String = "0.5.1";
+
+fn joinTwo(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if a.charCodeAt(a.length() - 1) == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn isWsCode(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11;
+}
+
+fn trimText(s: String): String {
+    let a = 0;
+    while a < s.length() && isWsCode(s.charCodeAt(a)) {
+        a = a + 1;
+    }
+    let b = s.length();
+    while b > a && isWsCode(s.charCodeAt(b - 1)) {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+
+fn trimStartText(s: String): String {
+    let a = 0;
+    while a < s.length() && isWsCode(s.charCodeAt(a)) {
+        a = a + 1;
+    }
+    return s.slice(a, s.length());
+}
+
+fn trimEndText(s: String): String {
+    let b = s.length();
+    while b > 0 && isWsCode(s.charCodeAt(b - 1)) {
+        b = b - 1;
+    }
+    return s.slice(0, b);
+}
+
+fn isAsciiAlnumCode(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn isIdentCode(c: Int): Bool {
+    return isAsciiAlnumCode(c) || c == 95;
+}
+
+fn isIdentStartCode(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn isUpperCode(c: Int): Bool {
+    return c >= 65 && c <= 90;
+}
+
+fn upperCode(c: Int): Int {
+    if c >= 97 && c <= 122 {
+        return c - 32;
+    }
+    return c;
+}
+
+fn linesOf(text: String): Array<String> {
+    if text.length() == 0 {
+        return[];
+    }
+    let raw = text.split("\n");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        let line = raw[i];
+        if line.length() != 0 && line.charCodeAt(line.length() - 1) == 13 {
+            line = line.slice(0, line.length() - 1);
+        }
+        out.push(line);
+        i = i + 1;
+    }
+    if text.charCodeAt(text.length() - 1) == 10 && out.length() != 0 && out[out.length() - 1] == "" {
+        let trimmed: Array<String> = [];
+        let k = 0;
+        while k < out.length() - 1 {
+            trimmed.push(out[k]);
+            k = k + 1;
+        }
+        return trimmed;
+    }
+    return out;
+}
+
+fn joinLines(lines: Array<String>): String {
+    return lines.join("\n");
+}
+
+fn cmpStr(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            return ac < bc? -1: 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    return a.length() < b.length()? -1: 1;
+}
+
+fn sortStringsInPlace(values: Array<String>): Void {
+    let i = 1;
+    while i < values.length() {
+        let value = values[i];
+        let j = i;
+        while j > 0 && cmpStr(values[j - 1], value) > 0 {
+            values[j] = values[j - 1];
+            j = j - 1;
+        }
+        values[j] = value;
+        i = i + 1;
+    }
+}
+
+fn sortedStrings(values: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    sortStringsInPlace(out);
+    return out;
+}
+
+fn containsStr(values: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn indexOfFrom(s: String, needle: String, scanFrom: Int): Int {
+    if scanFrom < 0 {
+        return -1;
+    }
+    if scanFrom >= s.length() {
+        return -1;
+    }
+    let rel = s.slice(scanFrom, s.length()).indexOf(needle);
+    if rel < 0 {
+        return -1;
+    }
+    return scanFrom + rel;
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length() == 0 {
+        return s.length();
+    }
+    let i = s.length() - needle.length();
+    while i >= 0 {
+        if s.slice(i, i + needle.length()) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn startsWithAt(s: String, pos: Int, prefix: String): Bool {
+    if pos < 0 || pos + prefix.length() > s.length() {
+        return false;
+    }
+    return s.slice(pos, pos + prefix.length()) == prefix;
+}
+
+fn takeIdent(s: String, start: Int): String {
+    let end = start;
+    while end < s.length() && isIdentCode(s.charCodeAt(end)) {
+        end = end + 1;
+    }
+    return s.slice(start, end);
+}
+
+fn bytesOfText(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn textOfBytes(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn boolText(b: Bool): String {
+    return b? "true": "false";
+}
+
+fn replaceFirst(s: String, needle: String, replacement: String): String {
+    let at = s.indexOf(needle);
+    if at < 0 {
+        return s;
+    }
+    return s.slice(0, at) + replacement + s.slice(at + needle.length(), s.length());
+}
+
+fn splitOnCharSet(s: String, seps: Array<Int>): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i <= s.length() {
+        let hit = false;
+        if i < s.length() {
+            let c = s.charCodeAt(i);
+            let j = 0;
+            while j < seps.length() {
+                if seps[j] == c {
+                    hit = true;
+                }
+                j = j + 1;
+            }
+        }
+        if i == s.length() || hit {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn readDirSortedNames(dir: String): Array<String> {
+    let r = fs.readDir(dir);
+    if r.isErr() {
+        return[];
+    }
+    let names = r.unwrap();
+    sortStringsInPlace(names);
+    return names;
+}
+
+fn baseNameOf(path: String): String {
+    let slash = lastIndexOfStr(path, "/");
+    if slash < 0 {
+        return path;
+    }
+    return path.slice(slash + 1, path.length());
+}
+
+fn parentPathOf(path: String): String {
+    let slash = lastIndexOfStr(path, "/");
+    if slash < 0 {
+        return "";
+    }
+    if slash == 0 {
+        return "/";
+    }
+    return path.slice(0, slash);
+}
+
+fn errOfBool(r: Result<Bool, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfInt(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfStr(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfBytes(r: Result<ByteBuffer, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errText(r: String): String {
+    return r;
+}
+
+export class DeclKindName {
+    let kind: String;
+    let name: String;
+
+    init(kind: String, name: String) {
+        this.kind = kind;
+        this.name = name;
+    }
+}
+
+export class LayoutChunk {
+    let isDecl: Bool;
+    let key: String;
+    let lines: Array<String>;
+
+    init(isDecl: Bool, key: String, lines: Array<String>) {
+        this.isDecl = isDecl;
+        this.key = key;
+        this.lines = lines;
+    }
+}
+
+export class DedupeResult {
+    let text: String;
+    let dropped: Array<String>;
+
+    init(text: String, dropped: Array<String>) {
+        this.text = text;
+        this.dropped = dropped;
+    }
+}
+
+export class NamedField {
+    let name: String;
+    let ty: String;
+
+    init(name: String, ty: String) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+fn wrappersRootPath(): String {
+    let home = globalCacheDir();
+    if home.length() == 0 {
+        return "bridge-wrappers";
+    }
+    return joinTwo(home, "bridge-wrappers");
+}
+
+fn buildsRoot(): String {
+    let home = globalCacheDir();
+    if home.length() == 0 {
+        return "bridge-builds";
+    }
+    return joinTwo(home, "bridge-builds");
+}
+
+fn stagingPath(root: String, tag: String): String {
+    let slot = AtomicInt.byId(STAGING_SEQ_ID);
+    let unique = slot.get();
+    slot.set(unique + 1);
+    return joinTwo(root, tag + "-" + Process.pid().toString() + "-" + unique.toString() + ".tmp");
+}
+
+fn replaceCallAliases(source: String, renames: Map<String, String>): String {
+    if renames.keys().length() == 0 {
+        return source;
+    }
+    let parts: Array<String> = [];
+    let i0 = 0;
+    let n = source.length();
+    let i = i0;
+    while i < n {
+        let c = source.charCodeAt(i);
+        if isIdentStartCode(c) {
+            let start = i;
+            i = i + 1;
+            while i < n && isIdentCode(source.charCodeAt(i)) {
+                i = i + 1;
+            }
+            let token = source.slice(start, i);
+            if i < n && source.charCodeAt(i) == 40 {
+                let renamed = renames.get(token);
+                if renamed == null {
+                    parts.push(token);
+                } else {
+                    parts.push(renamed as String);
+                }
+            } else {
+                parts.push(token);
+            }
+        } else {
+            parts.push(source.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn publishDir(staged: String, target: String): Result<Bool, String> {
+    let moved = fs.rename(staged, target);
+    if moved.isOk() {
+        return Result.Ok<Bool, String>(true);
+    }
+    if !fs.isDir(target) {
+        if fs.exists(target) {
+            return Result.Err<Bool, String>("cannot publish " + target + ": target is not a directory");
+        }
+        let msg = errOfBool(moved);
+        return Result.Err<Bool, String>("cannot publish " + target + ": " + errText(msg));
+    }
+    fs.removeAll(staged);
+    return Result.Ok<Bool, String>(true);
+}
+
+fn generationStampText(): String {
+    return "gen:" + GENERATION_SEQUENCE.toString() + "\nabi:" + BRIDGE_ABI_VERSION.toString() + "\nlayout:" + LAYOUT_VERSION.toString() + "\n";
+}
+
+fn writeBuildGenerationStamp(dir: String): Result<Bool, String> {
+    let r = fs.writeText(joinTwo(dir, BUILD_GENERATION_FILE), generationStampText(), .Overwrite);
+    if r.isErr() {
+        return Result.Err<Bool, String>("cannot write bridge build generation stamp: " + errOfInt(r));
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn buildGenerationCurrent(dir: String): Bool {
+    let r = fs.readText(joinTwo(dir, BUILD_GENERATION_FILE));
+    if r.isErr() {
+        return false;
+    }
+    let text = r.unwrap();
+    let wantGen = "gen:" + GENERATION_SEQUENCE.toString();
+    let wantAbi = "abi:" + BRIDGE_ABI_VERSION.toString();
+    let wantLayout = "layout:" + LAYOUT_VERSION.toString();
+    let lines = linesOf(text);
+    let hasGen = false;
+    let hasAbi = false;
+    let hasLayout = false;
+    let i = 0;
+    while i < lines.length() {
+        let t = trimText(lines[i]);
+        if t == wantGen {
+            hasGen = true;
+        }
+        if t == wantAbi {
+            hasAbi = true;
+        }
+        if t == wantLayout {
+            hasLayout = true;
+        }
+        i = i + 1;
+    }
+    return hasGen && hasAbi && hasLayout;
+}
+
+fn tag(module: String): String {
+    let parts = splitOnCharSet(module, [95, 47]);
+    let builder: Array<String> = [];
+    let i = 0;
+    while i < parts.length() {
+        let part = parts[i];
+        i = i + 1;
+        if part.length() == 0 {
+            continue;
+        }
+        let lt = part.indexOf("<");
+        let base = part;
+        if lt >= 0 {
+            base = part.slice(0, lt);
+        }
+        let cleanedParts: Array<String> = [];
+        let j = 0;
+        while j < base.length() {
+            let c = base.charCodeAt(j);
+            if isAsciiAlnumCode(c) || c == 95 {
+                cleanedParts.push(base.slice(j, j + 1));
+            }
+            j = j + 1;
+        }
+        let cleaned = cleanedParts.join("");
+        if cleaned.length() == 0 {
+            builder.push("");
+        } else {
+            builder.push(cleaned.slice(0, 1).toUpperCase() + cleaned.slice(1, cleaned.length()));
+        }
+    }
+    return builder.join("");
+}
+
+fn declarationName(line: String, keywords: Array<String>): String? {
+    if line.length() != 0 && isWsCode(line.charCodeAt(0)) {
+        return null;
+    }
+    let trimmed = trimText(line);
+    let unqualified = trimmed;
+    if trimmed.startsWith("export ") {
+        unqualified = trimmed.slice(7, trimmed.length());
+    } else if trimmed.startsWith("pub ") {
+        unqualified = trimmed.slice(4, trimmed.length());
+    }
+    let ki = 0;
+    while ki < keywords.length() {
+        let keyword = keywords[ki];
+        ki = ki + 1;
+        if unqualified.startsWith(keyword) {
+            let rest = unqualified.slice(keyword.length(), unqualified.length());
+            let end = 0;
+            while end < rest.length() {
+                let c = rest.charCodeAt(end);
+                if c == 40 || c == 123 || c == 60 || isWsCode(c) {
+                    break;
+                }
+                end = end + 1;
+            }
+            let name = rest.slice(0, end);
+            if name.length() != 0 {
+                return name;
+            }
+        }
+    }
+    return null;
+}
+
+fn declarationKindAndName(line: String): DeclKindName? {
+    if line.length() != 0 && isWsCode(line.charCodeAt(0)) {
+        return null;
+    }
+    let trimmed = trimText(line);
+    let unqualified = trimmed;
+    if trimmed.startsWith("export ") {
+        unqualified = trimmed.slice(7, trimmed.length());
+    } else if trimmed.startsWith("pub ") {
+        unqualified = trimmed.slice(4, trimmed.length());
+    }
+    let keywords = ["class ", "struct ", "enum ", "trait ", "interface ", "record ", "fn "];
+    let ki = 0;
+    while ki < keywords.length() {
+        let keyword = keywords[ki];
+        ki = ki + 1;
+        if unqualified.startsWith(keyword) {
+            let rest = unqualified.slice(keyword.length(), unqualified.length());
+            let name = takeIdent(rest, 0);
+            if name.length() != 0 {
+                let kind = keyword == "class "? "class": "type";
+                return new DeclKindName(kind, name);
+            }
+        }
+    }
+    return null;
+}
+
+fn exportedNames(source: String): Array<String> {
+    let out = new Set<String>();
+    let lines = linesOf(source);
+    let keywords = ["fn ", "class ", "struct ", "enum ", "trait ", "interface ", "record "];
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        let name = declarationName(line, keywords);
+        if name != null {
+            out.add(name as String);
+        }
+        let trimmed = trimText(line);
+        if trimmed.startsWith("export \{") {
+            let end = trimmed.indexOf("}");
+            if end >= 0 {
+                let list = trimmed.slice(8, end);
+                let specs = list.split(",");
+                let si = 0;
+                while si < specs.length() {
+                    let spec = specs[si];
+                    si = si + 1;
+                    let nm = trimText(spec);
+                    let asAt = lastIndexOfStr(nm, " as ");
+                    if asAt >= 0 {
+                        nm = trimText(nm.slice(asAt + 4, nm.length()));
+                    }
+                    if nm.length() != 0 {
+                        out.add(nm);
+                    }
+                }
+            }
+        }
+    }
+    return out.sortedValues();
+}
+
+fn declaredTypeNames(source: String): Array<String> {
+    let out = new Set<String>();
+    let lines = linesOf(source);
+    let keywords = ["class ", "struct ", "enum ", "trait ", "interface ", "record "];
+    let i = 0;
+    while i < lines.length() {
+        let name = declarationName(lines[i], keywords);
+        i = i + 1;
+        if name != null {
+            out.add(name as String);
+        }
+    }
+    return out.sortedValues();
+}
+
+fn exportedFnNames(source: String): Array<String> {
+    let out = new Set<String>();
+    let lines = linesOf(source);
+    let i = 0;
+    while i < lines.length() {
+        let name = declarationName(lines[i], ["fn "]);
+        i = i + 1;
+        if name != null {
+            out.add(name as String);
+        }
+    }
+    return out.sortedValues();
+}
+
+export class BraceDelta {
+    let delta: Int;
+    let inBlockComment: Bool;
+
+    init(delta: Int, inBlockComment: Bool) {
+        this.delta = delta;
+        this.inBlockComment = inBlockComment;
+    }
+}
+
+fn braceDelta(line: String, inBlockComment: Bool): BraceDelta {
+    let state = inBlockComment? 2: 0;
+    let delta = 0;
+    let i0 = 0;
+    let i = i0;
+    let n = line.length();
+    while i < n {
+        let c = line.charCodeAt(i);
+        if state == 0 {
+            if c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 47 {
+                state = 1;
+                i = i + 2;
+            } else if c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 42 {
+                state = 2;
+                i = i + 2;
+            } else if c == 34 {
+                state = 3;
+                i = i + 1;
+            } else if c == 39 {
+                state = 4;
+                i = i + 1;
+            } else if c == 123 {
+                delta = delta + 1;
+                i = i + 1;
+            } else if c == 125 {
+                delta = delta - 1;
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        } else if state == 1 {
+            i = n;
+        } else if state == 2 {
+            if c == 42 && i + 1 < n && line.charCodeAt(i + 1) == 47 {
+                state = 0;
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        } else if state == 3 {
+            if c == 92 {
+                i = i + 2;
+            } else if c == 34 {
+                state = 0;
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            if c == 92 {
+                i = i + 2;
+            } else if c == 39 {
+                state = 0;
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    return new BraceDelta(delta, state == 2);
+}
+
+fn memberKey(lines: Array<String>): String {
+    let i = 0;
+    while i < lines.length() {
+        let trimmed = trimText(lines[i]);
+        i = i + 1;
+        if trimmed.length() == 0 || trimmed.startsWith("/") || trimmed.startsWith("*") || trimmed.startsWith("#[") {
+            continue;
+        }
+        let body = trimmed;
+        if trimmed.startsWith("static ") {
+            body = trimmed.slice(7, trimmed.length());
+        }
+        if body.startsWith("fn ") {
+            return "fn:" + takeIdent(body, 3);
+        }
+        if body.startsWith("let ") {
+            return "let:" + takeIdent(body, 4);
+        }
+        if body == "init" || body.startsWith("init(") || body.startsWith("init ") {
+            return "init";
+        }
+        if body == "deinit" || body.startsWith("deinit ") || body.startsWith("deinit\{") {
+            return "deinit";
+        }
+        return "raw:" + trimmed;
+    }
+    return "raw:";
+}
+
+fn memberText(lines: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < lines.length() {
+        let t = trimText(lines[i]);
+        i = i + 1;
+        if t.length() != 0 {
+            parts.push(t);
+        }
+    }
+    return parts.join("\n");
+}
+
+export class SplitMembers {
+    let head: Array<String>;
+    let members: Array<Array<String>>;
+    let tail: Array<String>;
+
+    init(head: Array<String>, members: Array<Array<String>>, tail: Array<String>) {
+        this.head = head;
+        this.members = members;
+        this.tail = tail;
+    }
+}
+
+fn sliceLines(lines: Array<String>, scanFrom: Int, toExclusive: Int): Array<String> {
+    let out: Array<String> = [];
+    let i = scanFrom;
+    while i < toExclusive && i < lines.length() {
+        out.push(lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn splitDeclMembers(lines: Array<String>): SplitMembers? {
+    let header = -1;
+    let i = 0;
+    while i < lines.length() {
+        if header < 0 && declarationKindAndName(lines[i]) != null {
+            header = i;
+        }
+        i = i + 1;
+    }
+    if header < 0 {
+        return null;
+    }
+    let close = -1;
+    let j = lines.length() - 1;
+    while j >= 0 {
+        if close < 0 && trimText(lines[j]) == "}" {
+            close = j;
+        }
+        j = j - 1;
+    }
+    if close < 0 {
+        return null;
+    }
+    if close <= header {
+        return new SplitMembers(sliceLines(lines, 0, header + 1), [], sliceLines(lines, close, lines.length()));
+    }
+    let members: Array<Array<String>> = [];
+    let current: Array<String> = [];
+    let depth = 1;
+    let inComment = false;
+    let k = header + 1;
+    while k < close {
+        let line = lines[k];
+        let before = depth;
+        let bd = braceDelta(line, inComment);
+        depth = depth + bd.delta;
+        inComment = bd.inBlockComment;
+        current.push(line);
+        let trimmed = trimText(line);
+        let attaches = trimmed.length() == 0 || trimmed.startsWith("/") || trimmed.startsWith("*") || trimmed.startsWith("#[");
+        if depth == 1 && (before > 1 || (before == 1 && depth == 1 && !attaches)) {
+            members.push(current);
+            current = [];
+        }
+        k = k + 1;
+    }
+    if current.length() != 0 {
+        if members.length() != 0 {
+            let last = members[members.length() - 1];
+            let e = 0;
+            while e < current.length() {
+                last.push(current[e]);
+                e = e + 1;
+            }
+        } else {
+            members.push(current);
+        }
+    }
+    return new SplitMembers(sliceLines(lines, 0, header + 1), members, sliceLines(lines, close, lines.length()));
+}
+
+fn declMemberKeys(lines: Array<String>): Array<String>? {
+    let header = -1;
+    let i = 0;
+    while i < lines.length() {
+        if header < 0 && declarationKindAndName(lines[i]) != null {
+            header = i;
+        }
+        i = i + 1;
+    }
+    if header < 0 {
+        return null;
+    }
+    let close = -1;
+    let j = lines.length() - 1;
+    while j >= 0 {
+        if close < 0 && trimText(lines[j]) == "}" {
+            close = j;
+        }
+        j = j - 1;
+    }
+    if close < 0 {
+        return null;
+    }
+    if close <= header {
+        return[];
+    }
+    let keys: Array<String> = [];
+    let memberStart = -1;
+    let depth = 1;
+    let inComment = false;
+    let k = header + 1;
+    while k < close {
+        let line = lines[k];
+        let before = depth;
+        let bd = braceDelta(line, inComment);
+        depth = depth + bd.delta;
+        inComment = bd.inBlockComment;
+        if memberStart < 0 {
+            memberStart = k;
+        }
+        let trimmed = trimText(line);
+        let attaches = trimmed.length() == 0 || trimmed.startsWith("/") || trimmed.startsWith("*") || trimmed.startsWith("#[");
+        if depth == 1 && (before > 1 || (before == 1 && depth == 1 && !attaches)) {
+            keys.push(memberKey(sliceLines(lines, memberStart, k + 1)));
+            memberStart = -1;
+        }
+        k = k + 1;
+    }
+    if memberStart >= 0 && keys.length() == 0 {
+        keys.push(memberKey(sliceLines(lines, memberStart, close)));
+    }
+    return keys;
+}
+
+fn firstCodeLine(member: Array<String>): String {
+    let i = 0;
+    while i < member.length() {
+        let t = trimText(member[i]);
+        i = i + 1;
+        if t.length() != 0 && !t.startsWith("/") && !t.startsWith("*") && !t.startsWith("#[") {
+            return t;
+        }
+    }
+    return "";
+}
+
+fn validMember(member: Array<String>): Bool {
+    let first = firstCodeLine(member);
+    if first.length() == 0 {
+        return true;
+    }
+    let rest = first;
+    if first.startsWith("static ") {
+        rest = first.slice(7, first.length());
+    }
+    if rest.startsWith("let ") {
+        let count = 0;
+        let i = 0;
+        while i < member.length() {
+            let t = trimText(member[i]);
+            i = i + 1;
+            if t.length() != 0 && !t.startsWith("/") && !t.startsWith("*") && !t.startsWith("#[") {
+                count = count + 1;
+            }
+        }
+        return count <= 1;
+    }
+    if rest.startsWith("fn ") || rest == "init" || rest.startsWith("init(") || rest.startsWith("init ") || rest == "deinit" || rest.startsWith("deinit ") || rest.startsWith("deinit\{") {
+        return true;
+    }
+    return false;
+}
+
+fn declHeaderKind(lines: Array<String>): String? {
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if declarationKindAndName(line) != null {
+            let trimmed = trimText(line);
+            let rest = trimmed;
+            if trimmed.startsWith("export ") {
+                rest = trimmed.slice(7, trimmed.length());
+            } else if trimmed.startsWith("pub ") {
+                rest = trimmed.slice(4, trimmed.length());
+            }
+            let trimmedRest = trimStartText(rest);
+            let end = 0;
+            while end < trimmedRest.length() && !isWsCode(trimmedRest.charCodeAt(end)) {
+                end = end + 1;
+            }
+            if end == 0 {
+                return null;
+            }
+            return trimmedRest.slice(0, end);
+        }
+    }
+    return null;
+}
+
+export class MergeResult {
+    let conflict: Bool;
+    let appended: Array<Array<String>>;
+    let lines: Array<String>;
+
+    init(conflict: Bool, appended: Array<Array<String>>, lines: Array<String>) {
+        this.conflict = conflict;
+        this.appended = appended;
+        this.lines = lines;
+    }
+}
+
+fn mergeDeclMembers(winnerLines: Array<String>, losers: Array<Array<String>>): MergeResult {
+    let split = splitDeclMembers(winnerLines);
+    if split == null {
+        return new MergeResult(false, [], winnerLines);
+    }
+    let parts = split as SplitMembers;
+    let head = parts.head;
+    let members = parts.members;
+    let tail = parts.tail;
+    let known = new Map<String, String>();
+    let knownKeys: Array<String> = [];
+    let mi = 0;
+    while mi < members.length() {
+        let key = memberKey(members[mi]);
+        mi = mi + 1;
+        if !containsStr(knownKeys, key) {
+            knownKeys.push(key);
+            known.set(key, memberText(members[mi - 1]));
+        }
+    }
+    let winnerKind = declHeaderKind(winnerLines);
+    let winnerIsEnum = winnerKind != null && (winnerKind as String) == "enum";
+    let knownVariants = new Set<String>();
+    if winnerIsEnum {
+        let vi = 0;
+        while vi < members.length() {
+            let text = memberText(members[vi]);
+            vi = vi + 1;
+            let trimmed = trimStartText(text);
+            let variant = takeIdent(trimmed, 0);
+            if variant.length() != 0 {
+                knownVariants.add(variant);
+            }
+        }
+    }
+    let conflict = false;
+    let appended: Array<Array<String>> = [];
+    let li = 0;
+    while li < losers.length() {
+        let loserLines = losers[li];
+        li = li + 1;
+        let loserSplit = splitDeclMembers(loserLines);
+        if loserSplit == null {
+            continue;
+        }
+        let loserMembers = (loserSplit as SplitMembers).members;
+        let loserKind = declHeaderKind(loserLines);
+        let loserIsEnum = loserKind != null && (loserKind as String) == "enum";
+        if winnerIsEnum && loserIsEnum {
+            let ei = 0;
+            while ei < loserMembers.length() {
+                let member = loserMembers[ei];
+                ei = ei + 1;
+                let text = memberText(member);
+                let trimmed = trimStartText(text);
+                let variant = takeIdent(trimmed, 0);
+                if variant.length() == 0 || knownVariants.has(variant) {
+                    continue;
+                }
+                knownVariants.add(variant);
+                appended.push(member);
+                members.push(member);
+            }
+            continue;
+        }
+        let allValid = true;
+        let vi2 = 0;
+        while vi2 < loserMembers.length() {
+            if !validMember(loserMembers[vi2]) {
+                allValid = false;
+            }
+            vi2 = vi2 + 1;
+        }
+        if !allValid {
+            conflict = true;
+            continue;
+        }
+        let ki = 0;
+        while ki < loserMembers.length() {
+            let member = loserMembers[ki];
+            ki = ki + 1;
+            let key = memberKey(member);
+            let text = memberText(member);
+            let existing = known.get(key);
+            if existing == null {
+                known.set(key, text);
+                knownKeys.push(key);
+                appended.push(member);
+                members.push(member);
+            } else if (existing as String) == text {} else if key == "fn:default_" && winnerKind != null && (winnerKind as String) == "class" {} else {
+                let at = text.indexOf("Array<");
+                let loserTyped = !text.contains("Array<Int>") && at >= 0 && at + 6 < text.length() && isUpperCode(text.charCodeAt(at + 6));
+                if (existing as String).contains("Array<Int>") && loserTyped {
+                    let si = 0;
+                    while si < members.length() {
+                        if memberKey(members[si]) == key {
+                            members[si] = member;
+                        }
+                        si = si + 1;
+                    }
+                    known.set(key, text);
+                    appended.push(member);
+                } else {
+                    conflict = true;
+                }
+            }
+        }
+    }
+    if members.length() == 0 && head.length() == 0 {
+        return new MergeResult(false, [], winnerLines);
+    }
+    let rebuilt: Array<String> = [];
+    let hi = 0;
+    while hi < head.length() {
+        rebuilt.push(head[hi]);
+        hi = hi + 1;
+    }
+    let ri = 0;
+    while ri < members.length() {
+        let m = members[ri];
+        ri = ri + 1;
+        let e = 0;
+        while e < m.length() {
+            rebuilt.push(m[e]);
+            e = e + 1;
+        }
+    }
+    let ti = 0;
+    while ti < tail.length() {
+        rebuilt.push(tail[ti]);
+        ti = ti + 1;
+    }
+    return new MergeResult(conflict, appended, rebuilt);
+}
+
+fn declBlockKind(chunks: Array<LayoutChunk>, index: Int): String? {
+    let chunk = chunks[index];
+    if !chunk.isDecl {
+        return null;
+    }
+    return declHeaderKind(chunk.lines);
+}
+
+fn mergeIntoWinner(chunks: Array<LayoutChunk>, winner: Int, losers: Array<Int>): MergeResult {
+    let loserBlocks: Array<Array<String>> = [];
+    let i = 0;
+    while i < losers.length() {
+        let chunk = chunks[losers[i]];
+        i = i + 1;
+        if chunk.isDecl {
+            loserBlocks.push(chunk.lines);
+        }
+    }
+    let win = chunks[winner];
+    if !win.isDecl {
+        return new MergeResult(false, [], win.lines);
+    }
+    let merged = mergeDeclMembers(win.lines, loserBlocks);
+    win.lines = merged.lines;
+    return merged;
+}
+
+export class ChunkSegment {
+    let chunks: Array<LayoutChunk>;
+    let pending: Array<String>;
+    let hasLeftover: Bool;
+    let leftoverKind: String;
+    let leftoverName: String;
+    let leftoverLines: Array<String>;
+    let leftoverDepth: Int;
+    let inBlockComment: Bool;
+
+    init(chunks: Array<LayoutChunk>, pending: Array<String>, hasLeftover: Bool, leftoverKind: String, leftoverName: String, leftoverLines: Array<String>, leftoverDepth: Int, inBlockComment: Bool) {
+        this.chunks = chunks;
+        this.pending = pending;
+        this.hasLeftover = hasLeftover;
+        this.leftoverKind = leftoverKind;
+        this.leftoverName = leftoverName;
+        this.leftoverLines = leftoverLines;
+        this.leftoverDepth = leftoverDepth;
+        this.inBlockComment = inBlockComment;
+    }
+}
+
+fn buildChunksSegment(lines: Array<String>): ChunkSegment {
+    let chunks: Array<LayoutChunk> = [];
+    let pending: Array<String> = [];
+    let hasCurrent = false;
+    let curKind = "";
+    let curName = "";
+    let curLines: Array<String> = [];
+    let curDepth = 0;
+    let inComment = false;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if hasCurrent {
+            curLines.push(line);
+            let bd = braceDelta(line, inComment);
+            curDepth = curDepth + bd.delta;
+            inComment = bd.inBlockComment;
+            if curDepth <= 0 {
+                let block: Array<String> = [];
+                let pi = 0;
+                while pi < pending.length() {
+                    block.push(pending[pi]);
+                    pi = pi + 1;
+                }
+                let e = 0;
+                while e < curLines.length() {
+                    block.push(curLines[e]);
+                    e = e + 1;
+                }
+                chunks.push(new LayoutChunk(true, curKind + ":" + curName, block));
+                pending = [];
+                hasCurrent = false;
+                curLines = [];
+            }
+            continue;
+        }
+        let decl = declarationKindAndName(line);
+        if decl != null {
+            let d = decl as DeclKindName;
+            let bd = braceDelta(line, inComment);
+            inComment = bd.inBlockComment;
+            if bd.delta <= 0 {
+                let block: Array<String> = [];
+                let pi = 0;
+                while pi < pending.length() {
+                    block.push(pending[pi]);
+                    pi = pi + 1;
+                }
+                block.push(line);
+                chunks.push(new LayoutChunk(true, d.kind + ":" + d.name, block));
+                pending = [];
+            } else {
+                hasCurrent = true;
+                curKind = d.kind;
+                curName = d.name;
+                curLines = [line];
+                curDepth = bd.delta;
+            }
+            continue;
+        }
+        let trimmed = trimText(line);
+        let attaches = trimmed.length() == 0 || trimmed.startsWith("/") || trimmed.startsWith("*") || trimmed.startsWith("#[");
+        pending.push(line);
+        if !attaches {
+            chunks.push(new LayoutChunk(false, "", pending));
+            pending = [];
+        }
+    }
+    return new ChunkSegment(chunks, pending, hasCurrent, curKind, curName, curLines, curDepth, inComment);
+}
+
+fn finalizeChunks(seg: ChunkSegment): Array<LayoutChunk> {
+    let chunks = seg.chunks;
+    if seg.hasLeftover {
+        let block: Array<String> = [];
+        let i = 0;
+        while i < seg.pending.length() {
+            block.push(seg.pending[i]);
+            i = i + 1;
+        }
+        let e = 0;
+        while e < seg.leftoverLines.length() {
+            block.push(seg.leftoverLines[e]);
+            e = e + 1;
+        }
+        chunks.push(new LayoutChunk(true, seg.leftoverKind + ":" + seg.leftoverName, block));
+    } else if seg.pending.length() != 0 {
+        chunks.push(new LayoutChunk(false, "", seg.pending));
+    }
+    return chunks;
+}
+
+fn buildChunks(lines: Array<String>): Array<LayoutChunk> {
+    return finalizeChunks(buildChunksSegment(lines));
+}
+
+fn buildDigest(wrapperDigest: String, surfaces: Map<String, String>, monomorphs: Map<String, Array<Array<String>>>, used: Array<String>, preserved: Array<String>, inputs: BridgeInputs): String {
+    let parts: Array<String> = [];
+    parts.push("layout:" + LAYOUT_VERSION.toString() + "\n");
+    parts.push("wrapper:" + wrapperDigest + "\n");
+    parts.push("abi:" + BRIDGE_ABI_VERSION.toString() + "\n");
+    parts.push("rnx:" + RNX_PACKAGE_VERSION + "\n");
+    parts.push("rustc:" + inputs.rustcVersion + "\n");
+    parts.push("llvm:" + inputs.llvmVersion + "\n");
+    parts.push("host:" + inputs.host + "\n");
+    parts.push("async:" + boolText(inputs.asyncPromise()) + "\n");
+    if inputs.nativeTraceEnabled() {
+        parts.push("native_trace:true\n");
+    }
+    for module in surfaces.sortedKeys() {
+        parts.push("surface:" + module + ":" + (surfaces.get(module) as String) + "\n");
+    }
+    let opaquePaths = inputs.opaquePathsByModule();
+    for module2 in opaquePaths.sortedKeys() {
+        let paths = opaquePaths.get(module2) as Map<String, String>;
+        for name in paths.sortedKeys() {
+            parts.push("opaque:" + module2 + ":" + name + ":" + (paths.get(name) as String) + "\n");
+        }
+    }
+    let constructors = inputs.opaqueConstructorsByModule();
+    for module3 in constructors.sortedKeys() {
+        let types = constructors.get(module3) as Map<String, Map<String, String>>;
+        for typeName in types.sortedKeys() {
+            let methods = types.get(typeName) as Map<String, String>;
+            for mName in methods.sortedKeys() {
+                parts.push("ctor:" + module3 + ":" + typeName + ":" + mName + ":" + (methods.get(mName) as String) + "\n");
+            }
+        }
+    }
+    let methodsByModule = inputs.opaqueMethodsByModule();
+    for module4 in methodsByModule.sortedKeys() {
+        let types2 = methodsByModule.get(module4) as Map<String, Map<String, String>>;
+        for typeName2 in types2.sortedKeys() {
+            let methods2 = types2.get(typeName2) as Map<String, String>;
+            for mName2 in methods2.sortedKeys() {
+                parts.push("method:" + module4 + ":" + typeName2 + ":" + mName2 + ":" + (methods2.get(mName2) as String) + "\n");
+            }
+        }
+    }
+    for module5 in monomorphs.sortedKeys() {
+        let tuples = monomorphs.get(module5) as Array<Array<String>>;
+        let tupleTexts: Array<String> = [];
+        let ti = 0;
+        while ti < tuples.length() {
+            tupleTexts.push(tuples[ti].join(","));
+            ti = ti + 1;
+        }
+        parts.push("mono:" + module5 + ":" + tupleTexts.join(";") + "\n");
+    }
+    let usedSorted = sortedStrings(used);
+    let ui = 0;
+    while ui < usedSorted.length() {
+        parts.push("used:" + usedSorted[ui] + "\n");
+        ui = ui + 1;
+    }
+    let preservedSorted = sortedStrings(preserved);
+    let pi = 0;
+    while pi < preservedSorted.length() {
+        parts.push("preserved:" + preservedSorted[pi] + "\n");
+        pi = pi + 1;
+    }
+    return Sha256.hexdigest(bytesOfText(parts.join("")));
+}
+
+fn wrapperSurfaceSalt(symbols: Array<String>): String {
+    let parts: Array<String> = [];
+    let sorted = sortedStrings(symbols);
+    let i = 0;
+    while i < sorted.length() {
+        parts.push(sorted[i]);
+        parts.push("\n");
+        i = i + 1;
+    }
+    return Sha256.hexdigest(bytesOfText(parts.join("")));
+}
+
+fn validWrapperDigest(digest: String): Bool {
+    if digest.length() != 64 {
+        return false;
+    }
+    let i = 0;
+    while i < digest.length() {
+        let c = digest.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 90);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn splitTopLevelArgs(args: String): Array<String> {
+    let parts: Array<String> = [];
+    let depth = 0;
+    let last = 0;
+    let idx = 0;
+    let n = args.length();
+    while idx < n {
+        let c = args.charCodeAt(idx);
+        if c == 40 || c == 91 || c == 60 {
+            depth = depth + 1;
+        } else if c == 41 || c == 93 || c == 62 {
+            depth = depth - 1;
+        } else if c == 34 {
+            idx = idx + 1;
+            while idx < n && args.charCodeAt(idx) != 34 {
+                if args.charCodeAt(idx) == 92 {
+                    idx = idx + 1;
+                }
+                idx = idx + 1;
+            }
+        } else if c == 44 && depth == 0 {
+            parts.push(args.slice(last, idx));
+            last = idx + 1;
+        }
+        idx = idx + 1;
+    }
+    let tail = args.slice(last, n);
+    if trimText(tail).length() != 0 || parts.length() != 0 {
+        parts.push(tail);
+    }
+    return parts;
+}
+
+fn callArgumentCount(text: String, openPos: Int): Int {
+    let depth = 0;
+    let commas = 0;
+    let sawAny = false;
+    let inString = false;
+    let escaped = false;
+    let i = openPos;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if inString {
+            if escaped {
+                escaped = false;
+            } else if c == 92 {
+                escaped = true;
+            } else if c == 34 {
+                inString = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == 34 {
+            inString = true;
+            sawAny = true;
+        } else if c == 40 || c == 91 || c == 123 {
+            depth = depth + 1;
+            if depth > 1 {
+                sawAny = true;
+            }
+        } else if c == 41 || c == 93 || c == 125 {
+            depth = depth - 1;
+            if depth == 0 {
+                return sawAny? commas + 1: 0;
+            }
+            if depth < 0 {
+                return -1;
+            }
+        } else if c == 44 && depth == 1 {
+            commas = commas + 1;
+            sawAny = true;
+        } else if !isWsCode(c) {
+            sawAny = true;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn prefixEndsWithWord(text: String, endPos: Int, word: String): Bool {
+    let trimmed = trimEndText(text.slice(0, endPos));
+    if !trimmed.endsWith(word) {
+        return false;
+    }
+    let before = trimmed.slice(0, trimmed.length() - word.length());
+    if before.length() == 0 {
+        return true;
+    }
+    return !isIdentCode(before.charCodeAt(before.length() - 1));
+}
+
+fn bareCtorCallArities(text: String, name: String): Array<Int> {
+    let out: Array<Int> = [];
+    let n = text.length();
+    let index = 0;
+    while index < n {
+        let c = text.charCodeAt(index);
+        if !(isIdentStartCode(c)) {
+            index = index + 1;
+            continue;
+        }
+        let start = index;
+        while index < n && isIdentCode(text.charCodeAt(index)) {
+            index = index + 1;
+        }
+        if text.slice(start, index) != name {
+            continue;
+        }
+        let beforeOk = start == 0 || !(isIdentCode(text.charCodeAt(start - 1)) || text.charCodeAt(start - 1) == 46);
+        if !beforeOk {
+            continue;
+        }
+        if prefixEndsWithWord(text, start, "new") || prefixEndsWithWord(text, start, "fn") {
+            continue;
+        }
+        let ahead = index;
+        let a2 = ahead;
+        while a2 < n && (text.charCodeAt(a2) == 32 || text.charCodeAt(a2) == 9) {
+            a2 = a2 + 1;
+        }
+        if a2 < n && text.charCodeAt(a2) == 40 {
+            let count = callArgumentCount(text, a2);
+            if count >= 0 {
+                out.push(count);
+            }
+        }
+    }
+    return out;
+}
+
+fn wrapDeclArities(body: String): Map<String, Int> {
+    let arities = new Map<String, Int>();
+    let searchFrom0 = 0;
+    let searchFrom = searchFrom0;
+    while true {
+        let rel = indexOfFrom(body, "export class ", searchFrom);
+        if rel < 0 {
+            break;
+        }
+        let start = rel + "export class ".length();
+        let restEnd = start;
+        while restEnd < body.length() {
+            let c = body.charCodeAt(restEnd);
+            if c == 32 || c == 123 || c == 10 {
+                break;
+            }
+            restEnd = restEnd + 1;
+        }
+        let rawName = body.slice(start, restEnd);
+        let nameParts = rawName.split("<");
+        let name = nameParts[0];
+        let braceRel = indexOfFrom(body, "\{", start);
+        if braceRel < 0 {
+            break;
+        }
+        let blockStart = braceRel;
+        let windowEnd0 = blockStart + 4000;
+        let windowEnd = windowEnd0 < body.length()? windowEnd0: body.length();
+        let wrapRel = indexOfFrom(body.slice(blockStart, windowEnd), "static fn wrap(", 0);
+        if wrapRel >= 0 {
+            let paramsStart = blockStart + wrapRel + "static fn wrap(".length();
+            let depth0 = 1;
+            let depth = depth0;
+            let commas = 0;
+            let sawAny = false;
+            let idx = paramsStart;
+            while idx < body.length() && depth > 0 {
+                let c = body.charCodeAt(idx);
+                if c == 40 {
+                    depth = depth + 1;
+                } else if c == 41 {
+                    depth = depth - 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if c == 44 && depth == 1 {
+                    commas = commas + 1;
+                } else if c == 34 {
+                    idx = idx + 1;
+                    while idx < body.length() && body.charCodeAt(idx) != 34 {
+                        if body.charCodeAt(idx) == 92 {
+                            idx = idx + 1;
+                        }
+                        idx = idx + 1;
+                    }
+                } else if !isWsCode(c) {
+                    sawAny = true;
+                }
+                idx = idx + 1;
+            }
+            let arity = sawAny? commas + 1: 0;
+            if arities.get(name) == null {
+                arities.set(name, arity);
+            }
+        }
+        searchFrom = blockStart + 1;
+        if searchFrom >= body.length() {
+            break;
+        }
+    }
+    return arities;
+}
+
+export class StructArity {
+    let name: String;
+    let fields: Int;
+
+    init(name: String, fields: Int) {
+        this.name = name;
+        this.fields = fields;
+    }
+}
+
+fn structDeclArity(lines: Array<String>): StructArity? {
+    let kind = declHeaderKind(lines);
+    if kind == null || (kind as String) != "struct" {
+        return null;
+    }
+    let headerName = "";
+    let found = false;
+    let i = 0;
+    while i < lines.length() {
+        let d = declarationKindAndName(lines[i]);
+        i = i + 1;
+        if d != null && !found {
+            found = true;
+            headerName = (d as DeclKindName).name;
+        }
+    }
+    if !found {
+        return null;
+    }
+    let split = splitDeclMembers(lines);
+    if split == null {
+        return null;
+    }
+    let members = (split as SplitMembers).members;
+    let fields = 0;
+    let mi = 0;
+    while mi < members.length() {
+        if memberKey(members[mi]).startsWith("let:") {
+            fields = fields + 1;
+        }
+        mi = mi + 1;
+    }
+    return new StructArity(headerName, fields);
+}
+
+fn twinStructFields(body: String): Map<String, Array<NamedField>> {
+    let fieldsMap = new Map<String, Array<NamedField>>();
+    let seen = new Set<String>();
+    let hasCurrent = false;
+    let curName = "";
+    let curDepth = 0;
+    let inComment = false;
+    let lines = linesOf(body);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if hasCurrent {
+            let bd = braceDelta(line, inComment);
+            curDepth = curDepth + bd.delta;
+            inComment = bd.inBlockComment;
+            if curDepth == 1 {
+                let trimmed = trimText(line);
+                if trimmed.startsWith("let ") {
+                    let rest = trimmed.slice(4, trimmed.length());
+                    let field = takeIdent(rest, 0);
+                    let tyText = "";
+                    let afterField = rest.slice(field.length(), rest.length());
+                    let afterTrim = trimStartText(afterField);
+                    if afterTrim.startsWith(":") {
+                        let tyRaw = trimText(afterTrim.slice(1, afterTrim.length()));
+                        if tyRaw.endsWith(";") {
+                            tyRaw = trimText(tyRaw.slice(0, tyRaw.length() - 1));
+                        }
+                        tyText = tyRaw;
+                    }
+                    if field.length() != 0 && tyText.length() != 0 {
+                        let existing = fieldsMap.get(curName);
+                        if existing == null {
+                            let list: Array<NamedField> = [new NamedField(field, tyText)];
+                            fieldsMap.set(curName, list);
+                        } else {
+                            (existing as Array<NamedField>).push(new NamedField(field, tyText));
+                        }
+                    }
+                }
+            }
+            if curDepth <= 0 {
+                hasCurrent = false;
+            }
+            continue;
+        }
+        let decl = declarationKindAndName(line);
+        if decl != null {
+            let d = decl as DeclKindName;
+            if d.kind == "type" && trimStartText(line).contains("struct ") && !seen.has(d.name) {
+                seen.add(d.name);
+                let bd = braceDelta(line, inComment);
+                inComment = bd.inBlockComment;
+                if bd.delta > 0 {
+                    hasCurrent = true;
+                    curName = d.name;
+                    curDepth = bd.delta;
+                }
+            }
+        }
+    }
+    return fieldsMap;
+}
+
+fn twinClassInitParams(body: String): Map<String, Array<String>> {
+    let paramsMap = new Map<String, Array<String>>();
+    let hasCurrent = false;
+    let curName = "";
+    let curDepth = 0;
+    let inComment = false;
+    let lines = linesOf(body);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if hasCurrent {
+            let bd = braceDelta(line, inComment);
+            curDepth = curDepth + bd.delta;
+            inComment = bd.inBlockComment;
+            if curDepth <= 0 {
+                hasCurrent = false;
+                continue;
+            }
+            if paramsMap.get(curName) != null {
+                continue;
+            }
+            let trimmed = trimText(line);
+            let openRel = trimmed.indexOf("init(");
+            if openRel < 0 {
+                continue;
+            }
+            if trimText(trimmed.slice(0, openRel)).length() != 0 {
+                continue;
+            }
+            let paramsStart = openRel + 5;
+            let parenDepth0 = 1;
+            let parenDepth = parenDepth0;
+            let paramsEnd = -1;
+            let off = paramsStart;
+            while off < trimmed.length() {
+                let c = trimmed.charCodeAt(off);
+                if c == 40 {
+                    parenDepth = parenDepth + 1;
+                } else if c == 41 {
+                    parenDepth = parenDepth - 1;
+                    if parenDepth == 0 {
+                        paramsEnd = off;
+                        break;
+                    }
+                }
+                off = off + 1;
+            }
+            if paramsEnd < 0 {
+                continue;
+            }
+            let paramsText = trimmed.slice(paramsStart, paramsEnd);
+            let params: Array<String> = [];
+            if trimText(paramsText).length() != 0 {
+                let rawParams = splitTopLevelArgs(paramsText);
+                let pi = 0;
+                while pi < rawParams.length() {
+                    let param = rawParams[pi];
+                    pi = pi + 1;
+                    let colonAt = param.indexOf(":");
+                    let pname = param;
+                    if colonAt >= 0 {
+                        pname = param.slice(0, colonAt);
+                    }
+                    pname = trimText(pname);
+                    if pname.length() != 0 {
+                        params.push(pname);
+                    }
+                }
+            }
+            paramsMap.set(curName, params);
+            continue;
+        }
+        let decl = declarationKindAndName(line);
+        if decl != null {
+            let d = decl as DeclKindName;
+            if d.kind == "class" && paramsMap.get(d.name) == null {
+                let bd = braceDelta(line, inComment);
+                inComment = bd.inBlockComment;
+                if bd.delta > 0 {
+                    hasCurrent = true;
+                    curName = d.name;
+                    curDepth = bd.delta;
+                }
+            }
+        }
+    }
+    return paramsMap;
+}
+
+fn insertTwinHelpers(body: String, helpers: Map<String, Array<NamedField>>): String {
+    let outLines: Array<String> = [];
+    let inserted = new Set<String>();
+    let hasCurrent = false;
+    let curName = "";
+    let curDepth = 0;
+    let inComment = false;
+    let lines = linesOf(body);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if hasCurrent {
+            let bd = braceDelta(line, inComment);
+            curDepth = curDepth + bd.delta;
+            inComment = bd.inBlockComment;
+            if curDepth <= 0 {
+                let fieldsVal = helpers.get(curName);
+                if fieldsVal != null {
+                    let fields = fieldsVal as Array<NamedField>;
+                    let paramParts: Array<String> = [];
+                    let fi = 0;
+                    while fi < fields.length() {
+                        paramParts.push(fields[fi].name + ": " + fields[fi].ty);
+                        fi = fi + 1;
+                    }
+                    outLines.push("    static fn __rnx_from_fields(" + paramParts.join(", ") + "): " + curName + " \{");
+                    outLines.push("        let __v = " + curName + ".wrap(0)");
+                    let fj = 0;
+                    while fj < fields.length() {
+                        outLines.push("        __v." + fields[fj].name + " = " + fields[fj].name);
+                        fj = fj + 1;
+                    }
+                    outLines.push("        return __v");
+                    outLines.push("    }");
+                }
+                hasCurrent = false;
+            }
+            outLines.push(line);
+            continue;
+        }
+        outLines.push(line);
+        let decl = declarationKindAndName(line);
+        if decl != null {
+            let d = decl as DeclKindName;
+            if d.kind == "class" && helpers.get(d.name) != null && !inserted.has(d.name) {
+                inserted.add(d.name);
+                let bd = braceDelta(line, inComment);
+                inComment = bd.inBlockComment;
+                if bd.delta > 0 {
+                    hasCurrent = true;
+                    curName = d.name;
+                    curDepth = bd.delta;
+                }
+            }
+        }
+    }
+    let out = outLines.join("\n");
+    if body.length() != 0 && body.charCodeAt(body.length() - 1) == 10 {
+        out = out + "\n";
+    }
+    return out;
+}
+
+fn strListEquals(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repairClassCtorCalls(body: String): String {
+    let classes = new Set<String>();
+    let structs = new Set<String>();
+    let lines0 = linesOf(body);
+    let li = 0;
+    while li < lines0.length() {
+        let decl = declarationKindAndName(lines0[li]);
+        li = li + 1;
+        if decl != null {
+            let d = decl as DeclKindName;
+            if d.kind == "class" {
+                classes.add(d.name);
+            } else if trimStartText(lines0[li - 1]).contains("struct ") {
+                structs.add(d.name);
+            }
+        }
+    }
+    let targets = new Set<String>();
+    let twins = new Set<String>();
+    for name in classes.sortedValues() {
+        if structs.has(name) {
+            twins.add(name);
+        } else {
+            targets.add(name);
+        }
+    }
+    if targets.sortedValues().length() == 0 && twins.sortedValues().length() == 0 {
+        return body;
+    }
+    let structFields: Map<String, Array<NamedField>> = new Map<String, Array<NamedField>>();
+    if twins.sortedValues().length() != 0 {
+        structFields = twinStructFields(body);
+    }
+    let initParams = twinClassInitParams(body);
+    let wrapArities = wrapDeclArities(body);
+    let helpersNeeded = new Map<String, Array<NamedField>>();
+    for name2 in twins.sortedValues() {
+        let fieldsVal = structFields.get(name2);
+        if fieldsVal == null {
+            continue;
+        }
+        let fields = fieldsVal as Array<NamedField>;
+        if fields.length() == 0 {
+            continue;
+        }
+        let wa = wrapArities.get(name2);
+        if wa == null || (wa as Int) != 1 {
+            continue;
+        }
+        let fieldNames: Array<String> = [];
+        let fi = 0;
+        while fi < fields.length() {
+            fieldNames.push(fields[fi].name);
+            fi = fi + 1;
+        }
+        let initVal = initParams.get(name2);
+        if initVal != null && strListEquals(initVal as Array<String>, fieldNames) {
+            continue;
+        }
+        let calls = bareCtorCallArities(body, name2);
+        let ci = 0;
+        let hit = false;
+        while ci < calls.length() {
+            if calls[ci] == fields.length() {
+                hit = true;
+            }
+            ci = ci + 1;
+        }
+        if hit {
+            helpersNeeded.set(name2, fields);
+        }
+    }
+    let helperNames = new Set<String>();
+    for hn in helpersNeeded.sortedKeys() {
+        helperNames.add(hn);
+    }
+    let workBody = body;
+    if helperNames.sortedValues().length() != 0 {
+        workBody = insertTwinHelpers(body, helpersNeeded);
+    }
+    let enumLines = new Set<Int>();
+    let workLines = linesOf(workBody);
+    let inEnum = false;
+    let ei = 0;
+    while ei < workLines.length() {
+        let trimmed = trimText(workLines[ei]);
+        if trimmed.startsWith("pub enum ") || trimmed.startsWith("export enum ") {
+            inEnum = true;
+        }
+        if inEnum {
+            enumLines.add(ei);
+            if trimmed == "}" {
+                inEnum = false;
+            }
+        }
+        ei = ei + 1;
+    }
+    let parts: Array<String> = [];
+    let n = workBody.length();
+    let idx = 0;
+    let copied = 0;
+    let lineIndex = 0;
+    while idx < n {
+        let byte = workBody.charCodeAt(idx);
+        if !(isIdentStartCode(byte)) {
+            if byte == 10 {
+                lineIndex = lineIndex + 1;
+            }
+            idx = idx + 1;
+            continue;
+        }
+        let start = idx;
+        while idx < n && isIdentCode(workBody.charCodeAt(idx)) {
+            idx = idx + 1;
+        }
+        let token = workBody.slice(start, idx);
+        let isTarget = targets.has(token);
+        let isTwin = twins.has(token);
+        if (!isTarget && !isTwin) || enumLines.has(lineIndex) {
+            continue;
+        }
+        let beforeOk = start == 0 || !(isIdentCode(workBody.charCodeAt(start - 1)) || workBody.charCodeAt(start - 1) == 46);
+        let prefixTrimmed = trimEndText(workBody.slice(0, start));
+        let keywordOk = !(prefixTrimmed.endsWith("new") || prefixTrimmed.endsWith("fn"));
+        let ahead = idx;
+        while ahead < n && (workBody.charCodeAt(ahead) == 32 || workBody.charCodeAt(ahead) == 9) {
+            ahead = ahead + 1;
+        }
+        if !beforeOk || !keywordOk || ahead >= n || workBody.charCodeAt(ahead) != 40 {
+            continue;
+        }
+        let callStart = ahead + 1;
+        let depth0 = 1;
+        let depth = depth0;
+        let end = callStart;
+        while end < n && depth > 0 {
+            let bc = workBody.charCodeAt(end);
+            if bc == 40 || bc == 91 || bc == 60 {
+                depth = depth + 1;
+            } else if bc == 41 || bc == 93 || bc == 62 {
+                depth = depth - 1;
+            }
+            end = end + 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        let inner = workBody.slice(callStart, end - 1);
+        let args: Array<String> = [];
+        if trimText(inner).length() != 0 {
+            let rawArgs = splitTopLevelArgs(inner);
+            let ai = 0;
+            while ai < rawArgs.length() {
+                args.push(trimText(rawArgs[ai]));
+                ai = ai + 1;
+            }
+        }
+        let argc = args.length();
+        if isTwin {
+            let fieldsVal2 = structFields.get(token);
+            let initVal2 = initParams.get(token);
+            let waVal = wrapArities.get(token);
+            let wrapArity = waVal == null? -1: (waVal as Int);
+            let fieldsMatch = fieldsVal2 != null && (fieldsVal2 as Array<NamedField>).length() != 0 && (fieldsVal2 as Array<NamedField>).length() == argc;
+            let initMatches = false;
+            if initVal2 != null && fieldsVal2 != null {
+                let fnames: Array<String> = [];
+                let flds = fieldsVal2 as Array<NamedField>;
+                let fi2 = 0;
+                while fi2 < flds.length() {
+                    fnames.push(flds[fi2].name);
+                    fi2 = fi2 + 1;
+                }
+                initMatches = fieldsMatch && strListEquals(initVal2 as Array<String>, fnames);
+            }
+            if initMatches {
+                parts.push(workBody.slice(copied, start));
+                parts.push("new ");
+                copied = start;
+                continue;
+            }
+            if fieldsMatch && helperNames.has(token) {
+                parts.push(workBody.slice(copied, idx));
+                parts.push(".__rnx_from_fields");
+                copied = idx;
+                continue;
+            }
+            if argc == 1 && wrapArity == 1 {
+                parts.push(workBody.slice(copied, idx));
+                parts.push(".wrap");
+                copied = idx;
+                continue;
+            }
+            if initVal2 != null && (initVal2 as Array<String>).length() != 0 && (initVal2 as Array<String>).length() == argc {
+                parts.push(workBody.slice(copied, start));
+                parts.push("new ");
+                copied = start;
+                continue;
+            }
+            continue;
+        }
+        if argc == 1 {
+            parts.push(workBody.slice(copied, idx));
+            parts.push(".wrap");
+            copied = idx;
+            continue;
+        }
+        let initVal3 = initParams.get(token);
+        if initVal3 != null && (initVal3 as Array<String>).length() != 0 && (initVal3 as Array<String>).length() == argc {
+            parts.push(workBody.slice(copied, start));
+            parts.push("new ");
+            copied = start;
+        }
+    }
+    parts.push(workBody.slice(copied, n));
+    return parts.join("");
+}
+
+fn repairWrapArity(body: String): String {
+    let allArities = wrapDeclArities(body);
+    let arities = new Map<String, Int>();
+    for name in allArities.sortedKeys() {
+        let arity = allArities.get(name) as Int;
+        if arity == 1 || arity == 2 {
+            arities.set(name, arity);
+        }
+    }
+    if arities.keys().length() == 0 {
+        return body;
+    }
+    let parts: Array<String> = [];
+    let n = body.length();
+    let copied = 0;
+    let search = 0;
+    while true {
+        let rel = indexOfFrom(body, ".wrap(", search);
+        if rel < 0 {
+            break;
+        }
+        let dot = rel;
+        let start = dot;
+        while start > 0 && isIdentCode(body.charCodeAt(start - 1)) {
+            start = start - 1;
+        }
+        search = dot + 1;
+        if start == dot {
+            continue;
+        }
+        let beforeOk = start == 0 || !(isIdentCode(body.charCodeAt(start - 1)) || body.charCodeAt(start - 1) == 46);
+        if !beforeOk {
+            continue;
+        }
+        let arityVal = arities.get(body.slice(start, dot));
+        if arityVal == null {
+            continue;
+        }
+        let arity = arityVal as Int;
+        parts.push(body.slice(copied, start));
+        let callStart = dot + 6;
+        let depth0 = 1;
+        let depth = depth0;
+        let end = callStart;
+        while end < n && depth > 0 {
+            let c = body.charCodeAt(end);
+            if c == 40 {
+                depth = depth + 1;
+            } else if c == 41 {
+                depth = depth - 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if c == 34 {
+                end = end + 1;
+                while end < n && body.charCodeAt(end) != 34 {
+                    if body.charCodeAt(end) == 92 {
+                        end = end + 1;
+                    }
+                    end = end + 1;
+                }
+            }
+            end = end + 1;
+        }
+        if depth != 0 || end >= n {
+            parts.push(body.slice(start, n));
+            copied = n;
+            break;
+        }
+        let argsText = body.slice(callStart, end);
+        let args = splitTopLevelArgs(argsText);
+        parts.push(body.slice(start, callStart));
+        if arity == 1 && args.length() == 2 && trimText(args[1]) == "0" {
+            parts.push(trimEndText(args[0]));
+        } else if arity == 2 && args.length() == 1 {
+            parts.push(argsText);
+            parts.push(", 0");
+        } else {
+            parts.push(argsText);
+        }
+        parts.push(")");
+        copied = end + 1;
+        search = copied;
+    }
+    if copied < n {
+        parts.push(body.slice(copied, n));
+    }
+    return parts.join("");
+}
+
+fn repairTwinCtorCalls(body: String, localByCanonical: Map<String, Array<String>>): String {
+    let lines = linesOf(body);
+    let chunks = buildChunks(lines);
+    let aritySets = new Map<String, Array<Int>>();
+    let ci = 0;
+    while ci < chunks.length() {
+        let chunk = chunks[ci];
+        ci = ci + 1;
+        if chunk.isDecl {
+            let sa = structDeclArity(chunk.lines);
+            if sa != null {
+                let s = sa as StructArity;
+                let existing = aritySets.get(s.name);
+                if existing == null {
+                    aritySets.set(s.name, [s.fields]);
+                } else {
+                    let list = existing as Array<Int>;
+                    let seen = false;
+                    let e = 0;
+                    while e < list.length() {
+                        if list[e] == s.fields {
+                            seen = true;
+                        }
+                        e = e + 1;
+                    }
+                    if !seen {
+                        list.push(s.fields);
+                    }
+                }
+            }
+        }
+    }
+    let arities = new Map<String, Int>();
+    for name in aritySets.sortedKeys() {
+        let fields = aritySets.get(name) as Array<Int>;
+        if fields.length() == 1 {
+            arities.set(name, fields[0]);
+        }
+    }
+    if arities.keys().length() == 0 {
+        return body;
+    }
+    let twinsOf = new Map<String, Array<String>>();
+    let arityNames = arities.sortedKeys();
+    let wi = 0;
+    while wi < arityNames.length() {
+        let wrong = arityNames[wi];
+        wi = wi + 1;
+        let localsVal = localByCanonical.get(wrong);
+        if localsVal == null {
+            continue;
+        }
+        let locals = localsVal as Array<String>;
+        let twins: Array<String> = [];
+        let ti = 0;
+        while ti < arityNames.length() {
+            let candidate = arityNames[ti];
+            ti = ti + 1;
+            if candidate == wrong {
+                continue;
+            }
+            let candVal = localByCanonical.get(candidate);
+            if candVal == null {
+                continue;
+            }
+            let candLocals = candVal as Array<String>;
+            let disjoint = true;
+            let li2 = 0;
+            while li2 < candLocals.length() {
+                if containsStr(locals, candLocals[li2]) {
+                    disjoint = false;
+                }
+                li2 = li2 + 1;
+            }
+            if !disjoint {
+                twins.push(candidate);
+            }
+        }
+        if twins.length() != 0 {
+            twinsOf.set(wrong, twins);
+        }
+    }
+    if twinsOf.keys().length() == 0 {
+        return body;
+    }
+    let newChunkLines: Array<Array<String>> = [];
+    let ki = 0;
+    while ki < chunks.length() {
+        let chunk = chunks[ki];
+        ki = ki + 1;
+        let text0 = chunk.lines.join("\n");
+        let text = text0;
+        for wrong2 in twinsOf.sortedKeys() {
+            if !text.contains(wrong2) {
+                continue;
+            }
+            let calls = bareCtorCallArities(text, wrong2);
+            if calls.length() == 0 {
+                continue;
+            }
+            let wrongArityVal = arities.get(wrong2);
+            let anyMatches = false;
+            let c2 = 0;
+            while c2 < calls.length() {
+                if wrongArityVal != null && calls[c2] == (wrongArityVal as Int) {
+                    anyMatches = true;
+                }
+                c2 = c2 + 1;
+            }
+            if anyMatches {
+                continue;
+            }
+            let distinct = new Set<Int>();
+            let c3 = 0;
+            while c3 < calls.length() {
+                distinct.add(calls[c3]);
+                c3 = c3 + 1;
+            }
+            let distinctSorted = distinct.sortedValues();
+            if distinctSorted.length() != 1 {
+                continue;
+            }
+            let wanted = distinctSorted[0];
+            let twinsList = twinsOf.get(wrong2) as Array<String>;
+            let candidates: Array<String> = [];
+            let t2 = 0;
+            while t2 < twinsList.length() {
+                let av = arities.get(twinsList[t2]);
+                if av != null && (av as Int) == wanted {
+                    candidates.push(twinsList[t2]);
+                }
+                t2 = t2 + 1;
+            }
+            if candidates.length() != 1 {
+                continue;
+            }
+            let renameMap = new Map<String, String>();
+            renameMap.set(wrong2, candidates[0]);
+            text = renameIdentifiers(text, renameMap, new Map<String, String>(), [], []);
+        }
+        newChunkLines.push(text.split("\n"));
+    }
+    let parts: Array<String> = [];
+    let oi = 0;
+    while oi < newChunkLines.length() {
+        let chunkLines = newChunkLines[oi];
+        oi = oi + 1;
+        let e = 0;
+        while e < chunkLines.length() {
+            parts.push(chunkLines[e]);
+            parts.push("\n");
+            e = e + 1;
+        }
+    }
+    return parts.join("");
+}
+
+fn structDeclPrefix(line: String): String? {
+    let trimmed = trimStartText(line);
+    if trimmed.startsWith("export struct ") {
+        return "export";
+    }
+    if trimmed.startsWith("pub struct ") {
+        return "pub";
+    }
+    return null;
+}
+
+fn structDeclName(line: String): String? {
+    let prefix = structDeclPrefix(line);
+    if prefix == null {
+        return null;
+    }
+    let trimmed = trimStartText(line);
+    let head = (prefix as String) + " struct ";
+    if !trimmed.startsWith(head) {
+        return null;
+    }
+    let rest = trimmed.slice(head.length(), trimmed.length());
+    let name = trimText(trimEndText(trimEndOfBraces(rest)));
+    if name.length() == 0 {
+        return null;
+    }
+    return name;
+}
+
+fn trimEndOfBraces(s: String): String {
+    let out = s;
+    while out.endsWith(" \{") {
+        out = out.slice(0, out.length() - 2);
+    }
+    return out;
+}
+
+fn replaceDoubledClassesWithStructs(body: String): String {
+    let allLines = linesOf(body);
+    let structs = new Set<String>();
+    let si = 0;
+    while si < allLines.length() {
+        let nm = structDeclName(allLines[si]);
+        si = si + 1;
+        if nm != null {
+            structs.add(nm as String);
+        }
+    }
+    let classes = new Set<String>();
+    let ci = 0;
+    while ci < allLines.length() {
+        let trimmed = trimStartText(allLines[ci]);
+        ci = ci + 1;
+        if trimmed.startsWith("export class ") {
+            let rest = trimmed.slice("export class ".length(), trimmed.length());
+            let nm2 = trimText(trimEndOfBraces(rest));
+            if nm2.length() != 0 {
+                classes.add(nm2);
+            }
+        }
+    }
+    let pairs = new Map<String, String>();
+    for className in classes.sortedValues() {
+        for base in structs.sortedValues() {
+            if className.startsWith(base) && className.length() > base.length() && base.endsWith(className.slice(base.length(), className.length())) {
+                if pairs.get(className) == null {
+                    pairs.set(className, base);
+                }
+                break;
+            }
+        }
+    }
+    if pairs.keys().length() == 0 {
+        return body;
+    }
+    let blockRanges = new Map<String, Array<Int>>();
+    let bi = 0;
+    while bi < allLines.length() {
+        let line = allLines[bi];
+        let prefix = structDeclPrefix(line);
+        if prefix != null {
+            let candidateVal = structDeclName(line);
+            if candidateVal != null {
+                let candidate = candidateVal as String;
+                if structs.has(candidate) && blockRanges.get(candidate) == null && trimStartText(line) == (prefix as String) + " struct " + candidate + " \{" {
+                    let end0 = allLines.length();
+                    let end = end0;
+                    let oi = bi;
+                    while oi < allLines.length() {
+                        if trimText(allLines[oi]) == "}" {
+                            end = oi + 1;
+                            break;
+                        }
+                        oi = oi + 1;
+                    }
+                    blockRanges.set(candidate, [bi, end]);
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    let parts: Array<String> = [];
+    let index = 0;
+    while index < allLines.length() {
+        let line = allLines[index];
+        index = index + 1;
+        let trimmedLine = trimStartText(line);
+        let classNameVal: String? = null;
+        if trimmedLine.startsWith("export class ") && trimmedLine.endsWith(" \{") {
+            classNameVal = trimText(trimmedLine.slice("export class ".length(), trimmedLine.length() - 2));
+        }
+        let replacementBase: String? = null;
+        let rangeStart = -1;
+        let rangeEnd = -1;
+        if classNameVal != null {
+            let baseVal = pairs.get(classNameVal as String);
+            if baseVal != null {
+                let rangeVal = blockRanges.get(baseVal as String);
+                if rangeVal != null {
+                    replacementBase = baseVal as String;
+                    let range = rangeVal as Array<Int>;
+                    rangeStart = range[0];
+                    rangeEnd = range[1];
+                }
+            }
+        }
+        if replacementBase != null && classNameVal != null {
+            let base = replacementBase as String;
+            let className = classNameVal as String;
+            let blockParts: Array<String> = [];
+            let r = rangeStart;
+            while r < rangeEnd {
+                blockParts.push(allLines[r]);
+                blockParts.push("\n");
+                r = r + 1;
+            }
+            let blockText = blockParts.join("");
+            let prefixVal = structDeclPrefix(allLines[rangeStart]);
+            let prefix = prefixVal == null? "pub": (prefixVal as String);
+            let needle = prefix + " struct " + base + " \{";
+            let replacement = prefix + " struct " + className + " \{";
+            parts.push(replaceFirst(blockText, needle, replacement));
+            let depth = 1;
+            while depth > 0 && index < allLines.length() {
+                let next = allLines[index];
+                index = index + 1;
+                let opens = countChar(next, 123);
+                let closes = countChar(next, 125);
+                depth = depth + opens - closes;
+                if depth < 0 {
+                    depth = 0;
+                }
+            }
+            continue;
+        }
+        parts.push(line);
+        parts.push("\n");
+    }
+    return parts.join("");
+}
+
+fn countChar(s: String, code: Int): Int {
+    let count = 0;
+    let i = 0;
+    while i < s.length() {
+        if s.charCodeAt(i) == code {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+export class DeclHeaderWord {
+    let word: String;
+    let name: String;
+
+    init(word: String, name: String) {
+        this.word = word;
+        this.name = name;
+    }
+}
+
+fn declHeaderWord(line: String): DeclHeaderWord? {
+    if line.length() != 0 && isWsCode(line.charCodeAt(0)) {
+        return null;
+    }
+    let name = declarationName(line, ["class ", "struct ", "enum ", "trait ", "interface ", "record "]);
+    if name == null {
+        return null;
+    }
+    let trimmed = trimText(line);
+    let rest = trimmed;
+    if trimmed.startsWith("export ") {
+        rest = trimmed.slice(7, trimmed.length());
+    } else if trimmed.startsWith("pub ") {
+        rest = trimmed.slice(4, trimmed.length());
+    }
+    let restTrimmed = trimStartText(rest);
+    let end = 0;
+    while end < restTrimmed.length() && !isWsCode(restTrimmed.charCodeAt(end)) {
+        end = end + 1;
+    }
+    if end == 0 {
+        return null;
+    }
+    return new DeclHeaderWord(restTrimmed.slice(0, end), name as String);
+}
+
+export class DeclEntry {
+    let kind: String;
+    let variants: Array<String>;
+
+    init(kind: String, variants: Array<String>) {
+        this.kind = kind;
+        this.variants = variants;
+    }
+}
+
+export class LineSpan {
+    let start: Int;
+    let end: Int;
+
+    init(start: Int, end: Int) {
+        this.start = start;
+        this.end = end;
+    }
+}
+
+export class DeclSpans {
+    let decls: Map<String, Array<DeclEntry>>;
+    let spans: Map<String, Array<LineSpan>>;
+
+    init(decls: Map<String, Array<DeclEntry>>, spans: Map<String, Array<LineSpan>>) {
+        this.decls = decls;
+        this.spans = spans;
+    }
+}
+
+fn sourceDeclsAndSpans(source: String): DeclSpans {
+    let out = new Map<String, Array<DeclEntry>>();
+    let spans = new Map<String, Array<LineSpan>>();
+    let lines = linesOf(source);
+    let inComment = false;
+    let i = 0;
+    while i < lines.length() {
+        let headerWord = declHeaderWord(lines[i]);
+        if headerWord == null {
+            let bd0 = braceDelta(lines[i], inComment);
+            inComment = bd0.inBlockComment;
+            i = i + 1;
+            continue;
+        }
+        let hw = headerWord as DeclHeaderWord;
+        let header = i;
+        let bd = braceDelta(lines[i], inComment);
+        inComment = bd.inBlockComment;
+        let mutDepth = bd.delta;
+        let variantsSet = new Set<String>();
+        if mutDepth > 0 {
+            i = i + 1;
+            let depth = mutDepth;
+            while i < lines.length() && depth > 0 {
+                let before = depth;
+                let bd2 = braceDelta(lines[i], inComment);
+                inComment = bd2.inBlockComment;
+                depth = depth + bd2.delta;
+                if hw.word == "enum" && before == 1 {
+                    let variant = takeIdent(trimText(lines[i]), 0);
+                    if variant.length() != 0 && isUpperCode(variant.charCodeAt(0)) {
+                        variantsSet.add(variant);
+                    }
+                }
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+        let spanList = spans.get(hw.name);
+        if spanList == null {
+            spans.set(hw.name, [new LineSpan(header, i)]);
+        } else {
+            (spanList as Array<LineSpan>).push(new LineSpan(header, i));
+        }
+        let entryList = out.get(hw.name);
+        let entry = new DeclEntry(hw.word, variantsSet.sortedValues());
+        if entryList == null {
+            out.set(hw.name, [entry]);
+        } else {
+            (entryList as Array<DeclEntry>).push(entry);
+        }
+    }
+    return new DeclSpans(out, spans);
+}
+
+fn hasVariantAccess(probe: String, name: String, variants: Array<String>): Bool {
+    let needle = name + ".";
+    let search = 0;
+    let scanFrom = search;
+    let done = false;
+    while !done {
+        let rel = indexOfFrom(probe, needle, scanFrom);
+        if rel < 0 {
+            done = true;
+            break;
+        }
+        let start = rel;
+        let beforeOk = start == 0 || !(isIdentCode(probe.charCodeAt(start - 1)) || probe.charCodeAt(start - 1) == 46);
+        if beforeOk {
+            let rest = probe.slice(start + needle.length(), probe.length());
+            let variant = takeIdent(rest, 0);
+            if containsStr(variants, variant) {
+                return true;
+            }
+        }
+        scanFrom = start + 1;
+    }
+    return false;
+}
+
+fn hasClassUse(probe: String, name: String): Bool {
+    if probe.contains(name + ".wrap(") || probe.contains("new " + name + "(") {
+        return true;
+    }
+    let needle = name + "(";
+    let scanFrom = 0;
+    let done = false;
+    while !done {
+        let rel = indexOfFrom(probe, needle, scanFrom);
+        if rel < 0 {
+            done = true;
+            break;
+        }
+        let start = rel;
+        let beforeOk = start == 0 || !(isIdentCode(probe.charCodeAt(start - 1)) || probe.charCodeAt(start - 1) == 46);
+        if beforeOk {
+            return true;
+        }
+        scanFrom = start + 1;
+    }
+    return false;
+}
+
+fn splitBlockSegments(body: String): Array<String> {
+    let segments: Array<String> = [];
+    let current: Array<String> = [];
+    let depth = 0;
+    let inComment = false;
+    let currentIsBlock = false;
+    let lines = linesOf(body);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        let isHeader = depth == 0 && !(line.length() != 0 && isWsCode(line.charCodeAt(0))) && (declHeaderWord(line) != null || line.startsWith("fn ") || line.startsWith("fn ") || line.startsWith("pub fn "));
+        if isHeader && current.length() != 0 {
+            segments.push(current.join("\n"));
+            current = [];
+            currentIsBlock = false;
+        }
+        if isHeader {
+            currentIsBlock = true;
+        }
+        current.push(line);
+        let bd = braceDelta(line, inComment);
+        inComment = bd.inBlockComment;
+        depth = depth + bd.delta;
+        if depth <= 0 {
+            depth = 0;
+            if currentIsBlock {
+                segments.push(current.join("\n"));
+                current = [];
+                currentIsBlock = false;
+            }
+        }
+    }
+    if current.length() != 0 {
+        segments.push(current.join("\n"));
+    }
+    return segments;
+}
+
+fn rewriteVariantBlocks(body: String, local: String, canonical: String, variants: Array<String>): String {
+    let map = new Map<String, String>();
+    map.set(local, canonical);
+    let parts: Array<String> = [];
+    let segments = splitBlockSegments(body);
+    let i = 0;
+    while i < segments.length() {
+        let segment = segments[i];
+        i = i + 1;
+        if hasVariantAccess(segment, local, variants) && !hasClassUse(segment, local) {
+            parts.push(renameIdentifiers(segment, map, new Map<String, String>(), variants, []));
+        } else {
+            parts.push(segment);
+        }
+        parts.push("\n");
+    }
+    return parts.join("");
+}
+
+fn enumVariantNames(source: String): Array<String> {
+    let out = new Set<String>();
+    let inEnum = false;
+    let lines = linesOf(source);
+    let i = 0;
+    while i < lines.length() {
+        let trimmed = trimText(lines[i]);
+        i = i + 1;
+        if trimmed.startsWith("pub enum ") || trimmed.startsWith("export enum ") {
+            inEnum = true;
+            continue;
+        }
+        if !inEnum {
+            continue;
+        }
+        if trimmed == "}" {
+            inEnum = false;
+            continue;
+        }
+        let noComma = trimmed;
+        while noComma.endsWith(",") {
+            noComma = noComma.slice(0, noComma.length() - 1);
+        }
+        let variantParts = splitOnCharSet(noComma, [40, 44, 32, 9, 10, 13]);
+        let variant = variantParts.length() == 0? "": variantParts[0];
+        if variant.length() != 0 && isUpperCode(variant.charCodeAt(0)) {
+            out.add(variant);
+        }
+    }
+    return out.sortedValues();
+}
+
+fn renameIdentifiers(source: String, map: Map<String, String>, fnMap: Map<String, String>, enumVariants: Array<String>, preserved: Array<String>): String {
+    let parts: Array<String> = [];
+    let state = 0;
+    let afterDot = false;
+    let lastWasRenamed = false;
+    let inExportList = false;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let enumPending = false;
+    let inEnum = false;
+    let enumBrace = 0;
+    let expectVariant = false;
+    let i = 0;
+    let n = source.length();
+    while i < n {
+        let c = source.charCodeAt(i);
+        if state == 0 {
+            if c == 47 && i + 1 < n && source.charCodeAt(i + 1) == 47 {
+                parts.push("//");
+                i = i + 2;
+                state = 1;
+                continue;
+            }
+            if c == 47 && i + 1 < n && source.charCodeAt(i + 1) == 42 {
+                parts.push("/*");
+                i = i + 2;
+                state = 2;
+                continue;
+            }
+            if c == 34 {
+                parts.push("\"");
+                i = i + 1;
+                state = 3;
+                continue;
+            }
+            if c == 39 {
+                parts.push("'");
+                i = i + 1;
+                state = 4;
+                continue;
+            }
+            if isIdentCode(c) {
+                let start = i;
+                while i < n && isIdentCode(source.charCodeAt(i)) {
+                    i = i + 1;
+                }
+                let token = source.slice(start, i);
+                let nextNonspace = -1;
+                let j = i;
+                while j < n {
+                    if !isWsCode(source.charCodeAt(j)) {
+                        nextNonspace = source.charCodeAt(j);
+                        break;
+                    }
+                    j = j + 1;
+                }
+                let isCall = nextNonspace == 40;
+                let inEnumVariant = inEnum && braceDepth == enumBrace + 1 && parenDepth == 0 && expectVariant;
+                let renamed = token;
+                if containsStr(preserved, token) {
+                    renamed = token;
+                } else if inEnumVariant || (afterDot && containsStr(enumVariants, token)) {
+                    renamed = token;
+                } else if afterDot {
+                    if lastWasRenamed {
+                        let mv = map.get(token);
+                        if mv != null {
+                            renamed = mv as String;
+                        }
+                    }
+                } else {
+                    let mv2 = map.get(token);
+                    if mv2 != null {
+                        renamed = mv2 as String;
+                    } else if isCall || inExportList {
+                        let fv = fnMap.get(token);
+                        if fv != null {
+                            renamed = fv as String;
+                        }
+                    }
+                }
+                lastWasRenamed = renamed != token;
+                if inEnumVariant {
+                    expectVariant = false;
+                } else if !afterDot && token == "enum" {
+                    enumPending = true;
+                } else if token == "export" && nextNonspace == 123 {
+                    inExportList = true;
+                }
+                parts.push(renamed);
+                afterDot = false;
+                continue;
+            }
+            if c == 123 {
+                if enumPending {
+                    inEnum = true;
+                    enumBrace = braceDepth;
+                    enumPending = false;
+                    expectVariant = true;
+                }
+                braceDepth = braceDepth + 1;
+            } else if c == 125 {
+                braceDepth = braceDepth > 0? braceDepth - 1: 0;
+                inExportList = false;
+                if inEnum && braceDepth == enumBrace {
+                    inEnum = false;
+                    expectVariant = false;
+                }
+            } else if inEnum && braceDepth == enumBrace + 1 {
+                if c == 40 {
+                    parenDepth = parenDepth + 1;
+                } else if c == 41 {
+                    parenDepth = parenDepth > 0? parenDepth - 1: 0;
+                } else if c == 44 && parenDepth == 0 {
+                    expectVariant = true;
+                }
+            }
+            afterDot = c == 46;
+            parts.push(source.slice(i, i + 1));
+            i = i + 1;
+        } else if state == 1 {
+            parts.push(source.slice(i, i + 1));
+            i = i + 1;
+            if c == 10 {
+                state = 0;
+            }
+        } else if state == 2 {
+            parts.push(source.slice(i, i + 1));
+            i = i + 1;
+            if c == 42 && i < n && source.charCodeAt(i) == 47 {
+                parts.push("/");
+                i = i + 1;
+                state = 0;
+            }
+        } else {
+            parts.push(source.slice(i, i + 1));
+            i = i + 1;
+            if c == 92 && i < n {
+                parts.push(source.slice(i, i + 1));
+                i = i + 1;
+            } else if (state == 3 && c == 34) || (state == 4 && c == 39) {
+                state = 0;
+            }
+        }
+    }
+    return parts.join("");
+}
+
+export class TwinFact {
+    let variantUse: Bool;
+    let classUse: Bool;
+    let structUse: Bool;
+
+    init(variantUse: Bool, classUse: Bool, structUse: Bool) {
+        this.variantUse = variantUse;
+        this.classUse = classUse;
+        this.structUse = structUse;
+    }
+}
+
+export class TwinFacts {
+    let byName: Map<String, TwinFact>;
+    let names: Array<String>;
+    let variants: Array<Array<String>>;
+    let trieChildren: Array<Map<Int, Int>>;
+    let trieTerminal: Array<Int>;
+
+    init(byName: Map<String, TwinFact>, names: Array<String>, variants: Array<Array<String>>, trieChildren: Array<Map<Int, Int>>, trieTerminal: Array<Int>) {
+        this.byName = byName;
+        this.names = names;
+        this.variants = variants;
+        this.trieChildren = trieChildren;
+        this.trieTerminal = trieTerminal;
+    }
+}
+
+export class TwinHits {
+    let variantHits: Array<Int>;
+    let classHits: Array<Int>;
+    let structHits: Array<Int>;
+
+    init(variantHits: Array<Int>, classHits: Array<Int>, structHits: Array<Int>) {
+        this.variantHits = variantHits;
+        this.classHits = classHits;
+        this.structHits = structHits;
+    }
+}
+
+fn intSetSorted(set: Set<Int>): Array<Int> {
+    return set.sortedValues();
+}
+
+fn scanTwinLines(lines: Array<String>, trieChildren: Array<Map<Int, Int>>, trieTerminal: Array<Int>, variants: Array<Array<String>>): TwinHits {
+    let variantHits = new Set<Int>();
+    let classHits = new Set<Int>();
+    let structHits = new Set<Int>();
+    let li = 0;
+    while li < lines.length() {
+        let line = lines[li];
+        li = li + 1;
+        let n = line.length();
+        let pos = 0;
+        while pos < n {
+            if !isIdentCode(line.charCodeAt(pos)) {
+                pos = pos + 1;
+                continue;
+            }
+            let start = pos;
+            while pos < n && isIdentCode(line.charCodeAt(pos)) {
+                pos = pos + 1;
+            }
+            let end = pos;
+            let node0 = 0;
+            let node = node0;
+            let cursor0 = end;
+            let cursor = cursor0;
+            let cur = cursor;
+            let nodeNow = node;
+            let c2 = cur;
+            while c2 > start {
+                c2 = c2 - 1;
+                let code = line.charCodeAt(c2);
+                let nextVal = trieChildren[nodeNow].get(code);
+                if nextVal == null {
+                    break;
+                }
+                nodeNow = nextVal as Int;
+                let candidate = trieTerminal[nodeNow];
+                if candidate < 0 {
+                    continue;
+                }
+                let prevOk = c2 == 0 || !(isIdentCode(line.charCodeAt(c2 - 1)) || line.charCodeAt(c2 - 1) == 46);
+                if end < n && line.charCodeAt(end) == 40 {
+                    if c2 >= 4 && line.slice(c2 - 4, c2) == "new " {
+                        classHits.add(candidate);
+                    } else if prevOk {
+                        structHits.add(candidate);
+                    }
+                }
+                if startsWithAt(line, end, ".wrap(") {
+                    classHits.add(candidate);
+                }
+                if prevOk && end < n && line.charCodeAt(end) == 46 {
+                    let variantStart = end + 1;
+                    let variant = takeIdent(line, variantStart);
+                    if variant.length() != 0 && containsStr(variants[candidate], variant) {
+                        variantHits.add(candidate);
+                    }
+                }
+            }
+        }
+    }
+    let vh: Array<Int> = [];
+    let ch: Array<Int> = [];
+    let sh: Array<Int> = [];
+    for v in variantHits.sortedValues() {
+        vh.push(v);
+    }
+    for v2 in classHits.sortedValues() {
+        ch.push(v2);
+    }
+    for v3 in structHits.sortedValues() {
+        sh.push(v3);
+    }
+    return new TwinHits(vh, ch, sh);
+}
+
+fn stripTypePrefix(key: String): String {
+    let out = key;
+    while out.startsWith("type:") {
+        out = out.slice(5, out.length());
+    }
+    return out;
+}
+
+fn buildTwinProbeFacts(chunks: Array<LayoutChunk>, groups: Map<String, Array<Int>>, winners: Map<String, Int>, structKeys: Array<String>): TwinFacts? {
+    let names: Array<String> = [];
+    let ski = 0;
+    while ski < structKeys.length() {
+        let structKey = structKeys[ski];
+        ski = ski + 1;
+        let name = stripTypePrefix(structKey);
+        if winners.get("class:" + name) == null {
+            continue;
+        }
+        if name.length() == 0 {
+            return null;
+        }
+        let allIdent = true;
+        let ni = 0;
+        while ni < name.length() {
+            if !isIdentCode(name.charCodeAt(ni)) {
+                allIdent = false;
+            }
+            ni = ni + 1;
+        }
+        if !allIdent {
+            return null;
+        }
+        names.push(name);
+    }
+    if names.length() == 0 {
+        let emptyChildren: Array<Map<Int, Int>> = [new Map<Int, Int>()];
+        return new TwinFacts(new Map<String, TwinFact>(), [], [], emptyChildren, [-1]);
+    }
+    let variants: Array<Array<String>> = [];
+    let vi = 0;
+    while vi < names.length() {
+        let nm = names[vi];
+        vi = vi + 1;
+        let set = new Set<String>();
+        let winnerVal = winners.get("type:" + nm);
+        if winnerVal != null {
+            let winnerChunk = chunks[winnerVal as Int];
+            if winnerChunk.isDecl {
+                let li2 = 0;
+                while li2 < winnerChunk.lines.length() {
+                    let line = winnerChunk.lines[li2];
+                    li2 = li2 + 1;
+                    if declarationKindAndName(line) != null {
+                        continue;
+                    }
+                    let variant = takeIdent(trimText(line), 0);
+                    if variant.length() == 0 || !isUpperCode(variant.charCodeAt(0)) {
+                        continue;
+                    }
+                    set.add(variant);
+                }
+            }
+        }
+        variants.push(set.sortedValues());
+    }
+    let trieChildren: Array<Map<Int, Int>> = [new Map<Int, Int>()];
+    let trieTerminal: Array<Int> = [-1];
+    let ti = 0;
+    while ti < names.length() {
+        let nm2 = names[ti];
+        ti = ti + 1;
+        let node = 0;
+        let bi = nm2.length() - 1;
+        while bi >= 0 {
+            let code = nm2.charCodeAt(bi);
+            let existing = trieChildren[node].get(code);
+            let next = 0;
+            if existing == null {
+                next = trieChildren.length();
+                trieChildren[node].set(code, next);
+                trieChildren.push(new Map<Int, Int>());
+                trieTerminal.push(-1);
+            } else {
+                next = existing as Int;
+            }
+            node = next;
+            bi = bi - 1;
+        }
+        trieTerminal[node] = ti - 1;
+    }
+    let hitsPerChunk: Array<TwinHits> = [];
+    let ci = 0;
+    while ci < chunks.length() {
+        hitsPerChunk.push(scanTwinLines(chunks[ci].lines, trieChildren, trieTerminal, variants));
+        ci = ci + 1;
+    }
+    let twinSets: Array<Array<Int>> = [];
+    let si2 = 0;
+    while si2 < names.length() {
+        let nm3 = names[si2];
+        si2 = si2 + 1;
+        let setInts = new Set<Int>();
+        let typeIdx = groups.get("type:" + nm3);
+        if typeIdx != null {
+            let arr = typeIdx as Array<Int>;
+            let e = 0;
+            while e < arr.length() {
+                setInts.add(arr[e]);
+                e = e + 1;
+            }
+        }
+        let classIdx = groups.get("class:" + nm3);
+        if classIdx != null {
+            let arr2 = classIdx as Array<Int>;
+            let e2 = 0;
+            while e2 < arr2.length() {
+                setInts.add(arr2[e2]);
+                e2 = e2 + 1;
+            }
+        }
+        let sortedInts: Array<Int> = [];
+        for v in setInts.sortedValues() {
+            sortedInts.push(v);
+        }
+        twinSets.push(sortedInts);
+    }
+    let variantUse: Array<Bool> = [];
+    let classUse: Array<Bool> = [];
+    let structUse: Array<Bool> = [];
+    let zi = 0;
+    while zi < names.length() {
+        variantUse.push(false);
+        classUse.push(false);
+        structUse.push(false);
+        zi = zi + 1;
+    }
+    let hi = 0;
+    while hi < hitsPerChunk.length() {
+        let hits = hitsPerChunk[hi];
+        let vi2 = 0;
+        while vi2 < hits.variantHits.length() {
+            let cand = hits.variantHits[vi2];
+            vi2 = vi2 + 1;
+            if !containsInt(twinSets[cand], hi) {
+                variantUse[cand] = true;
+            }
+        }
+        let ci2 = 0;
+        while ci2 < hits.classHits.length() {
+            let cand2 = hits.classHits[ci2];
+            ci2 = ci2 + 1;
+            if !containsInt(twinSets[cand2], hi) {
+                classUse[cand2] = true;
+            }
+        }
+        let si3 = 0;
+        while si3 < hits.structHits.length() {
+            let cand3 = hits.structHits[si3];
+            si3 = si3 + 1;
+            if !containsInt(twinSets[cand3], hi) {
+                structUse[cand3] = true;
+            }
+        }
+        hi = hi + 1;
+    }
+    let byName = new Map<String, TwinFact>();
+    let bi2 = 0;
+    while bi2 < names.length() {
+        byName.set(names[bi2], new TwinFact(variantUse[bi2], classUse[bi2], structUse[bi2]));
+        bi2 = bi2 + 1;
+    }
+    return new TwinFacts(byName, names, variants, trieChildren, trieTerminal);
+}
+
+fn containsInt(values: Array<Int>, needle: Int): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn probeLineOk(line: String, start: Int): Bool {
+    return start == 0 || !(isIdentCode(line.charCodeAt(start - 1)) || line.charCodeAt(start - 1) == 46);
+}
+
+fn largestOfKind(chunks: Array<LayoutChunk>, indices: Array<Int>, want: String): Int {
+    let best = -1;
+    let bestLen = -1;
+    let i = 0;
+    while i < indices.length() {
+        let index = indices[i];
+        i = i + 1;
+        let kind = declBlockKind(chunks, index);
+        if kind != null && (kind as String) == want {
+            let len = chunks[index].isDecl? chunks[index].lines.length(): 0;
+            if len >= bestLen {
+                bestLen = len;
+                best = index;
+            }
+        }
+    }
+    return best;
+}
+
+fn dedupeNamedDeclarations(body: String): DedupeResult {
+    return dedupeNamedDeclarationsParallel(body, false);
+}
+
+fn dedupeNamedDeclarationsParallel(body: String, parallel: Bool): DedupeResult {
+    let lines = linesOf(body);
+    let chunks = buildChunks(lines);
+    let keep: Array<Bool> = [];
+    let ki0 = 0;
+    while ki0 < chunks.length() {
+        keep.push(true);
+        ki0 = ki0 + 1;
+    }
+    let dropped: Array<String> = [];
+    let droppedSet = new Set<String>();
+    let groups = new Map<String, Array<Int>>();
+    let gi = 0;
+    while gi < chunks.length() {
+        let chunk = chunks[gi];
+        gi = gi + 1;
+        if chunk.isDecl {
+            let existing = groups.get(chunk.key);
+            if existing == null {
+                groups.set(chunk.key, [gi - 1]);
+            } else {
+                (existing as Array<Int>).push(gi - 1);
+            }
+        }
+    }
+    let winners = new Map<String, Int>();
+    for key in groups.sortedKeys() {
+        let indices = groups.get(key) as Array<Int>;
+        let winner = indices[0];
+        let wi = 1;
+        while wi < indices.length() {
+            let index = indices[wi];
+            wi = wi + 1;
+            let len = chunks[index].isDecl? chunks[index].lines.length(): 0;
+            let winnerLen = chunks[winner].isDecl? chunks[winner].lines.length(): 0;
+            if len > winnerLen {
+                winner = index;
+            }
+        }
+        if key.startsWith("type:") && indices.length() > 1 {
+            let name = stripTypePrefix(key);
+            let variantNames = new Set<String>();
+            let structArities = new Set<Int>();
+            let kinds: Array<String> = [];
+            let hasKinds: Array<Bool> = [];
+            let ki2 = 0;
+            while ki2 < indices.length() {
+                let knd = declBlockKind(chunks, indices[ki2]);
+                kinds.push(knd == null? "": (knd as String));
+                hasKinds.push(knd != null);
+                ki2 = ki2 + 1;
+            }
+            let anyStruct = containsStr(kinds, "struct");
+            let anyEnum = containsStr(kinds, "enum");
+            if anyStruct && anyEnum {
+                let gi2 = 0;
+                while gi2 < indices.length() {
+                    let index2 = indices[gi2];
+                    let kind2 = kinds[gi2];
+                    gi2 = gi2 + 1;
+                    let chunk2 = chunks[index2];
+                    if !chunk2.isDecl {
+                        continue;
+                    }
+                    if kind2 == "enum" {
+                        let li2 = 0;
+                        while li2 < chunk2.lines.length() {
+                            let line = chunk2.lines[li2];
+                            li2 = li2 + 1;
+                            if declarationKindAndName(line) != null {
+                                continue;
+                            }
+                            let variant = takeIdent(trimText(line), 0);
+                            if variant.length() != 0 && isUpperCode(variant.charCodeAt(0)) {
+                                variantNames.add(variant);
+                            }
+                        }
+                    } else if kind2 == "struct" {
+                        let sa = structDeclArity(chunk2.lines);
+                        if sa != null {
+                            structArities.add((sa as StructArity).fields);
+                        }
+                    }
+                }
+                let groupSet = new Set<Int>();
+                let ge = 0;
+                while ge < indices.length() {
+                    groupSet.add(indices[ge]);
+                    ge = ge + 1;
+                }
+                let variantUse0 = false;
+                let structUse0 = false;
+                let variantUse = variantUse0;
+                let structUse = structUse0;
+                let variantNamesList = variantNames.sortedValues();
+                let pi = 0;
+                while pi < chunks.length() {
+                    if groupSet.has(pi) {
+                        pi = pi + 1;
+                        continue;
+                    }
+                    let probeLines = chunks[pi].lines;
+                    if !variantUse && variantNamesList.length() != 0 {
+                        let vi2 = 0;
+                        let done = false;
+                        while vi2 < variantNamesList.length() && !done {
+                            let needle = name + "." + variantNamesList[vi2];
+                            vi2 = vi2 + 1;
+                            let pli = 0;
+                            while pli < probeLines.length() {
+                                let probeLine = probeLines[pli];
+                                pli = pli + 1;
+                                let searchFrom = 0;
+                                let scanFrom = searchFrom;
+                                while true {
+                                    let rel = indexOfFrom(probeLine, needle, scanFrom);
+                                    if rel < 0 {
+                                        break;
+                                    }
+                                    if probeLineOk(probeLine, rel) {
+                                        variantUse = true;
+                                        done = true;
+                                        break;
+                                    }
+                                    scanFrom = rel + 1;
+                                }
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !structUse && structArities.sortedValues().length() != 0 {
+                        let text = probeLines.join("\n");
+                        let aritiesList = bareCtorCallArities(text, name);
+                        let ai2 = 0;
+                        while ai2 < aritiesList.length() {
+                            if structArities.has(aritiesList[ai2]) {
+                                structUse = true;
+                            }
+                            ai2 = ai2 + 1;
+                        }
+                    }
+                    if variantUse && structUse {
+                        break;
+                    }
+                    pi = pi + 1;
+                }
+                if variantUse && !structUse {
+                    let enumWinner = largestOfKind(chunks, indices, "enum");
+                    if enumWinner >= 0 {
+                        winner = enumWinner;
+                    }
+                } else if structUse && !variantUse {
+                    let structWinner = largestOfKind(chunks, indices, "struct");
+                    if structWinner >= 0 {
+                        winner = structWinner;
+                    }
+                }
+            }
+        }
+        winners.set(key, winner);
+        let ii = 0;
+        while ii < indices.length() {
+            if indices[ii] != winner {
+                keep[indices[ii]] = false;
+            }
+            ii = ii + 1;
+        }
+        if indices.length() > 1 && !(key.startsWith("class:") || key.startsWith("type:")) && !droppedSet.has(key) {
+            droppedSet.add(key);
+            dropped.push(key);
+        }
+    }
+    for key2 in groups.sortedKeys() {
+        let indices2 = groups.get(key2) as Array<Int>;
+        if indices2.length() < 2 || !(key2.startsWith("class:") || key2.startsWith("type:")) {
+            continue;
+        }
+        let winner2 = winners.get(key2) as Int;
+        let winnerKind = declBlockKind(chunks, winner2);
+        let sameKind: Array<Int> = [];
+        let si = 0;
+        while si < indices2.length() {
+            let idx = indices2[si];
+            si = si + 1;
+            let knd = declBlockKind(chunks, idx);
+            let eq = (knd == null && winnerKind == null) || (knd != null && winnerKind != null && (knd as String) == (winnerKind as String));
+            if eq {
+                sameKind.push(idx);
+            }
+        }
+        let otherKind = sameKind.length() != indices2.length();
+        let losers: Array<Int> = [];
+        let si2 = 0;
+        while si2 < sameKind.length() {
+            if sameKind[si2] != winner2 {
+                losers.push(sameKind[si2]);
+            }
+            si2 = si2 + 1;
+        }
+        let merged = mergeIntoWinner(chunks, winner2, losers);
+        if (merged.conflict || otherKind) && !droppedSet.has(key2) {
+            droppedSet.add(key2);
+            dropped.push(key2);
+        }
+    }
+    let structKeys: Array<String> = [];
+    for gk in groups.sortedKeys() {
+        if gk.startsWith("type:") {
+            structKeys.push(gk);
+        }
+    }
+    sortStringsInPlace(structKeys);
+    let twinFacts = buildTwinProbeFacts(chunks, groups, winners, structKeys);
+    let appendedVariantNames = new Set<String>();
+    let appendedClassNames = new Set<String>();
+    let appendedStructNames = new Set<String>();
+    let ski = 0;
+    while ski < structKeys.length() {
+        let structKey = structKeys[ski];
+        ski = ski + 1;
+        let name = stripTypePrefix(structKey);
+        let classKey = "class:" + name;
+        let classWinnerVal = winners.get(classKey);
+        if classWinnerVal == null {
+            continue;
+        }
+        let classWinner = classWinnerVal as Int;
+        let structIndices = groups.get(structKey) as Array<Int>;
+        let structBlocks: Array<Int> = [];
+        let sbi = 0;
+        while sbi < structIndices.length() {
+            let idx = structIndices[sbi];
+            sbi = sbi + 1;
+            let knd = declBlockKind(chunks, idx);
+            if knd != null && (knd as String) == "struct" {
+                structBlocks.push(idx);
+            }
+        }
+        if structBlocks.length() != structIndices.length() {
+            let classIndices = groups.get(classKey) as Array<Int>;
+            let twinSet = new Set<Int>();
+            let te = 0;
+            while te < classIndices.length() {
+                twinSet.add(classIndices[te]);
+                te = te + 1;
+            }
+            let te2 = 0;
+            while te2 < structIndices.length() {
+                twinSet.add(structIndices[te2]);
+                te2 = te2 + 1;
+            }
+            let factsHit: TwinFact? = null;
+            if twinFacts != null {
+                let fh = (twinFacts as TwinFacts).byName.get(name);
+                if fh != null {
+                    factsHit = fh as TwinFact;
+                }
+            }
+            let variantUse = false;
+            let classUse = false;
+            let structUse = false;
+            if factsHit != null {
+                let fh2 = factsHit as TwinFact;
+                variantUse = fh2.variantUse || appendedVariantNames.has(name);
+                classUse = fh2.classUse || appendedClassNames.has(name);
+                structUse = fh2.structUse || appendedStructNames.has(name);
+            } else {
+                let winnerChunk = chunks[winners.get(structKey) as Int];
+                let winnerLines = winnerChunk.isDecl? winnerChunk.lines: [];
+                let vFound = false;
+                let vli = 0;
+                while vli < winnerLines.length() && !vFound {
+                    let wline = winnerLines[vli];
+                    vli = vli + 1;
+                    if declarationKindAndName(wline) != null {
+                        continue;
+                    }
+                    let variant = takeIdent(trimText(wline), 0);
+                    if variant.length() == 0 || !isUpperCode(variant.charCodeAt(0)) {
+                        continue;
+                    }
+                    let needle2 = name + "." + variant;
+                    let ci3 = 0;
+                    while ci3 < chunks.length() && !vFound {
+                        if twinSet.has(ci3) {
+                            ci3 = ci3 + 1;
+                            continue;
+                        }
+                        let probeLines2 = chunks[ci3].lines;
+                        ci3 = ci3 + 1;
+                        let pli2 = 0;
+                        while pli2 < probeLines2.length() {
+                            let probeLine = probeLines2[pli2];
+                            pli2 = pli2 + 1;
+                            let from2 = 0;
+                            while true {
+                                let rel = indexOfFrom(probeLine, needle2, from2);
+                                if rel < 0 {
+                                    break;
+                                }
+                                let endPos = rel + needle2.length();
+                                let afterOk = endPos >= probeLine.length() || !isIdentCode(probeLine.charCodeAt(endPos));
+                                if probeLineOk(probeLine, rel) && afterOk {
+                                    vFound = true;
+                                    break;
+                                }
+                                from2 = rel + 1;
+                            }
+                            if vFound {
+                                break;
+                            }
+                        }
+                    }
+                }
+                variantUse = vFound;
+                let wrapNeedle = name + ".wrap(";
+                let newNeedle = "new " + name + "(";
+                let cFound = false;
+                let ci4 = 0;
+                while ci4 < chunks.length() && !cFound {
+                    if !twinSet.has(ci4) {
+                        let probeLines3 = chunks[ci4].lines;
+                        let pli3 = 0;
+                        while pli3 < probeLines3.length() {
+                            if probeLines3[pli3].contains(wrapNeedle) || probeLines3[pli3].contains(newNeedle) {
+                                cFound = true;
+                                break;
+                            }
+                            pli3 = pli3 + 1;
+                        }
+                    }
+                    ci4 = ci4 + 1;
+                }
+                classUse = cFound;
+                let needle3 = name + "(";
+                let sFound = false;
+                let ci5 = 0;
+                while ci5 < chunks.length() && !sFound {
+                    if !twinSet.has(ci5) {
+                        let probeLines4 = chunks[ci5].lines;
+                        let pli4 = 0;
+                        while pli4 < probeLines4.length() {
+                            let probeLine4 = probeLines4[pli4];
+                            pli4 = pli4 + 1;
+                            let from4 = 0;
+                            while true {
+                                let rel = indexOfFrom(probeLine4, needle3, from4);
+                                if rel < 0 {
+                                    break;
+                                }
+                                let prefixedNew = rel >= 4 && probeLine4.slice(rel - 4, rel) == "new ";
+                                if probeLineOk(probeLine4, rel) && !prefixedNew {
+                                    sFound = true;
+                                    break;
+                                }
+                                from4 = rel + 1;
+                            }
+                            if sFound {
+                                break;
+                            }
+                        }
+                    }
+                    ci5 = ci5 + 1;
+                }
+                structUse = sFound;
+            }
+            if (variantUse || structUse) && !classUse {
+                let ke = 0;
+                while ke < classIndices.length() {
+                    keep[classIndices[ke]] = false;
+                    ke = ke + 1;
+                }
+                if !droppedSet.has(classKey) {
+                    droppedSet.add(classKey);
+                    dropped.push(classKey);
+                }
+            } else if classUse && !variantUse && !structUse {
+                let ke2 = 0;
+                while ke2 < structIndices.length() {
+                    keep[structIndices[ke2]] = false;
+                    ke2 = ke2 + 1;
+                }
+                if !droppedSet.has(structKey) {
+                    droppedSet.add(structKey);
+                    dropped.push(structKey);
+                }
+            } else if !droppedSet.has(structKey) {
+                droppedSet.add(structKey);
+                dropped.push(structKey);
+            }
+            continue;
+        }
+        let dropClassTwin = false;
+        let classIndices2Val = groups.get(classKey);
+        let classIndices2: Array<Int> = classIndices2Val == null? []: (classIndices2Val as Array<Int>);
+        let classChunk = chunks[classWinner];
+        let classHasMethods = false;
+        if classChunk.isDecl {
+            let mkeys = declMemberKeys(classChunk.lines);
+            if mkeys != null {
+                let mk = mkeys as Array<String>;
+                let mi2 = 0;
+                while mi2 < mk.length() {
+                    if mk[mi2].startsWith("fn:") && mk[mi2] != "fn:wrap" {
+                        classHasMethods = true;
+                    }
+                    mi2 = mi2 + 1;
+                }
+            }
+        }
+        let structFieldCount = 0;
+        if !classHasMethods {
+            let swChunk = chunks[winners.get(structKey) as Int];
+            if swChunk.isDecl {
+                let mkeys2 = declMemberKeys(swChunk.lines);
+                if mkeys2 != null {
+                    let mk2 = mkeys2 as Array<String>;
+                    let mi3 = 0;
+                    while mi3 < mk2.length() {
+                        if mk2[mi3].startsWith("let:") {
+                            structFieldCount = structFieldCount + 1;
+                        }
+                        mi3 = mi3 + 1;
+                    }
+                }
+            }
+        }
+        let structCtorUse = false;
+        let classHandleUse = false;
+        if structFieldCount >= 2 && !classHasMethods {
+            let twinSet2 = new Set<Int>();
+            let te3 = 0;
+            while te3 < classIndices2.length() {
+                twinSet2.add(classIndices2[te3]);
+                te3 = te3 + 1;
+            }
+            let te4 = 0;
+            while te4 < structIndices.length() {
+                twinSet2.add(structIndices[te4]);
+                te4 = te4 + 1;
+            }
+            let probeDone = false;
+            let ci6 = 0;
+            while ci6 < chunks.length() && !probeDone {
+                if twinSet2.has(ci6) {
+                    ci6 = ci6 + 1;
+                    continue;
+                }
+                let probeLines5 = chunks[ci6].lines;
+                ci6 = ci6 + 1;
+                let pli5 = 0;
+                while pli5 < probeLines5.length() && !probeDone {
+                    let line5 = probeLines5[pli5];
+                    pli5 = pli5 + 1;
+                    let occurrences: Array<Int> = [];
+                    let from5 = 0;
+                    while true {
+                        let rel = indexOfFrom(line5, name, from5);
+                        if rel < 0 {
+                            break;
+                        }
+                        occurrences.push(rel);
+                        from5 = rel + 1;
+                    }
+                    if !classHandleUse {
+                        let oi5 = 0;
+                        while oi5 < occurrences.length() {
+                            let start5 = occurrences[oi5];
+                            oi5 = oi5 + 1;
+                            let endPos5 = start5 + name.length();
+                            if startsWithAt(line5, endPos5, ".wrap(") || (start5 >= 4 && line5.slice(start5 - 4, start5) == "new " && endPos5 < line5.length() && line5.charCodeAt(endPos5) == 40) {
+                                classHandleUse = true;
+                                break;
+                            }
+                        }
+                    }
+                    let takenEnd = -1;
+                    let oi6 = 0;
+                    while oi6 < occurrences.length() {
+                        let start6 = occurrences[oi6];
+                        oi6 = oi6 + 1;
+                        let endPos6 = start6 + name.length();
+                        if takenEnd >= 0 && start6 < takenEnd {
+                            continue;
+                        }
+                        takenEnd = endPos6;
+                        if !probeLineOk(line5, start6) {
+                            continue;
+                        }
+                        let aheadPos = endPos6;
+                        while aheadPos < line5.length() && (line5.charCodeAt(aheadPos) == 32 || line5.charCodeAt(aheadPos) == 9) {
+                            aheadPos = aheadPos + 1;
+                        }
+                        if aheadPos >= line5.length() || line5.charCodeAt(aheadPos) != 40 {
+                            continue;
+                        }
+                        let depth0 = 1;
+                        let depth = depth0;
+                        let commas = 0;
+                        let any = false;
+                        let closed = false;
+                        let bpos = aheadPos + 1;
+                        while bpos < line5.length() {
+                            let bc = line5.charCodeAt(bpos);
+                            bpos = bpos + 1;
+                            if bc == 40 || bc == 91 || bc == 123 {
+                                depth = depth + 1;
+                                any = true;
+                            } else if bc == 41 || bc == 93 || bc == 125 {
+                                depth = depth - 1;
+                                if depth == 0 {
+                                    closed = true;
+                                    break;
+                                }
+                                any = true;
+                            } else if bc == 44 && depth == 1 {
+                                commas = commas + 1;
+                                any = true;
+                            } else if bc == 32 || bc == 9 {} else {
+                                any = true;
+                            }
+                        }
+                        if closed && any && commas + 1 == structFieldCount {
+                            structCtorUse = true;
+                            probeDone = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if structCtorUse && !classHandleUse {
+            let ke3 = 0;
+            while ke3 < classIndices2.length() {
+                keep[classIndices2[ke3]] = false;
+                ke3 = ke3 + 1;
+            }
+            if !droppedSet.has(classKey) {
+                droppedSet.add(classKey);
+                dropped.push(classKey);
+            }
+            dropClassTwin = true;
+        }
+        if dropClassTwin {
+            continue;
+        }
+        let twinMerged = mergeIntoWinner(chunks, classWinner, structIndices);
+        if twinFacts != null {
+            let facts = twinFacts as TwinFacts;
+            let ai3 = 0;
+            while ai3 < twinMerged.appended.length() {
+                let member = twinMerged.appended[ai3];
+                ai3 = ai3 + 1;
+                let hits = scanTwinLines(member, facts.trieChildren, facts.trieTerminal, facts.variants);
+                let vhi = 0;
+                while vhi < hits.variantHits.length() {
+                    appendedVariantNames.add(facts.names[hits.variantHits[vhi]]);
+                    vhi = vhi + 1;
+                }
+                let chi = 0;
+                while chi < hits.classHits.length() {
+                    appendedClassNames.add(facts.names[hits.classHits[chi]]);
+                    chi = chi + 1;
+                }
+                let shi = 0;
+                while shi < hits.structHits.length() {
+                    appendedStructNames.add(facts.names[hits.structHits[shi]]);
+                    shi = shi + 1;
+                }
+            }
+        }
+        if twinMerged.conflict && !droppedSet.has(structKey) {
+            droppedSet.add(structKey);
+            dropped.push(structKey);
+        }
+    }
+    let byDeclName = new Map<String, Array<Int>>();
+    for gk2 in groups.sortedKeys() {
+        let colonAt = gk2.indexOf(":");
+        let declName = colonAt >= 0? gk2.slice(colonAt + 1, gk2.length()): gk2;
+        let idxs = groups.get(gk2) as Array<Int>;
+        let existing2 = byDeclName.get(declName);
+        if existing2 == null {
+            let copyList: Array<Int> = [];
+            let e5 = 0;
+            while e5 < idxs.length() {
+                copyList.push(idxs[e5]);
+                e5 = e5 + 1;
+            }
+            byDeclName.set(declName, copyList);
+        } else {
+            let list2 = existing2 as Array<Int>;
+            let e6 = 0;
+            while e6 < idxs.length() {
+                list2.push(idxs[e6]);
+                e6 = e6 + 1;
+            }
+        }
+    }
+    let restoredNames = new Set<String>();
+    for declName2 in byDeclName.sortedKeys() {
+        let idxs2 = byDeclName.get(declName2) as Array<Int>;
+        let anyKept = false;
+        let ai4 = 0;
+        while ai4 < idxs2.length() {
+            if keep[idxs2[ai4]] {
+                anyKept = true;
+            }
+            ai4 = ai4 + 1;
+        }
+        if anyKept {
+            continue;
+        }
+        let winnerBest = idxs2[0];
+        let bestLen2 = -1;
+        let bi3 = 0;
+        while bi3 < idxs2.length() {
+            let idx = idxs2[bi3];
+            bi3 = bi3 + 1;
+            let len = chunks[idx].isDecl? chunks[idx].lines.length(): 0;
+            if len >= bestLen2 {
+                bestLen2 = len;
+                winnerBest = idx;
+            }
+        }
+        keep[winnerBest] = true;
+        restoredNames.add(declName2);
+    }
+    if restoredNames.sortedValues().length() != 0 {
+        let retained: Array<String> = [];
+        let di2 = 0;
+        while di2 < dropped.length() {
+            let key3 = dropped[di2];
+            di2 = di2 + 1;
+            let colonAt2 = key3.indexOf(":");
+            let dropName = colonAt2 >= 0? key3.slice(colonAt2 + 1, key3.length()): key3;
+            let dropRestored = colonAt2 >= 0 && restoredNames.has(dropName);
+            if !dropRestored {
+                retained.push(key3);
+            }
+        }
+        dropped = retained;
+    }
+    let order: Array<Int> = [];
+    let oi7 = 0;
+    while oi7 < chunks.length() {
+        if keep[oi7] {
+            order.push(oi7);
+        }
+        oi7 = oi7 + 1;
+    }
+    let structKeysOut: Array<String> = [];
+    for gk3 in groups.sortedKeys() {
+        if gk3.startsWith("type:") {
+            structKeysOut.push(gk3);
+        }
+    }
+    let soi = 0;
+    while soi < structKeysOut.length() {
+        let structKey2 = structKeysOut[soi];
+        soi = soi + 1;
+        let nm4 = stripTypePrefix(structKey2);
+        let classKey2 = "class:" + nm4;
+        let swVal = winners.get(structKey2);
+        let cwVal = winners.get(classKey2);
+        if swVal == null || cwVal == null {
+            continue;
+        }
+        let sw = swVal as Int;
+        let cw = cwVal as Int;
+        if !keep[sw] || !keep[cw] {
+            continue;
+        }
+        let swKind = declBlockKind(chunks, sw);
+        if swKind == null || (swKind as String) != "struct" {
+            continue;
+        }
+        let fromPos = -1;
+        let toPos = -1;
+        let opi = 0;
+        while opi < order.length() {
+            if order[opi] == sw {
+                fromPos = opi;
+            }
+            if order[opi] == cw {
+                toPos = opi;
+            }
+            opi = opi + 1;
+        }
+        if fromPos < 0 || toPos < 0 {
+            continue;
+        }
+        if fromPos > toPos {
+            let rebuiltOrder: Array<Int> = [];
+            let rbi = 0;
+            while rbi < order.length() {
+                if rbi == toPos {
+                    rebuiltOrder.push(sw);
+                }
+                if rbi != fromPos {
+                    rebuiltOrder.push(order[rbi]);
+                }
+                rbi = rbi + 1;
+            }
+            order = rebuiltOrder;
+        }
+    }
+    let outParts: Array<String> = [];
+    let ooi = 0;
+    while ooi < order.length() {
+        let chunkLines = chunks[order[ooi]].lines;
+        ooi = ooi + 1;
+        let e7 = 0;
+        while e7 < chunkLines.length() {
+            outParts.push(chunkLines[e7]);
+            outParts.push("\n");
+            e7 = e7 + 1;
+        }
+    }
+    let repaired = repairClassCtorCalls(outParts.join(""));
+    return new DedupeResult(repaired, dropped);
+}
+
+export class ManifestAlias {
+    let local: String;
+    let declared: String;
+
+    init(local: String, declared: String) {
+        this.local = local;
+        this.declared = declared;
+    }
+}
+
+export class ManifestEntry {
+    let owner: String;
+    let types: Array<String>;
+    let aliases: Array<ManifestAlias>;
+
+    init(owner: String, types: Array<String>, aliases: Array<ManifestAlias>) {
+        this.owner = owner;
+        this.types = types;
+        this.aliases = aliases;
+    }
+}
+
+export class WrapperFile {
+    let name: String;
+    let path: String;
+
+    init(name: String, path: String) {
+        this.name = name;
+        this.path = path;
+    }
+}
+
+fn collectWrapperFiles(base: String, dir: String, out: Array<WrapperFile>): Void {
+    let names = readDirSortedNames(dir);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(dir, names[i]);
+        i = i + 1;
+        if fs.isDir(path) {
+            collectWrapperFiles(base, path, out);
+        } else if path.endsWith(".rnx") {
+            let rel = path;
+            if path.startsWith(base) {
+                rel = path.slice(base.length(), path.length());
+                if rel.startsWith("/") {
+                    rel = rel.slice(1, rel.length());
+                }
+            }
+            let noExt = rel.slice(0, rel.length() - 4);
+            out.push(new WrapperFile(noExt.replaceAll("\\", "/"), path));
+        }
+    }
+}
+
+fn readManifest(wrapperDir: String): Map<String, ManifestEntry> {
+    let manifest = new Map<String, ManifestEntry>();
+    let r = fs.readText(joinTwo(wrapperDir, "_manifest.tsv"));
+    if r.isErr() {
+        return manifest;
+    }
+    let lines = linesOf(r.unwrap());
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        let fields = line.split("\t");
+        if fields.length() >= 2 {
+            let module = fields[0];
+            let owner = fields[1];
+            if module.length() != 0 && owner.length() != 0 {
+                let types: Array<String> = [];
+                let aliases: Array<ManifestAlias> = [];
+                let third = fields.length() >= 3? fields[2]: "";
+                let entries = third.split(",");
+                let ei = 0;
+                while ei < entries.length() {
+                    let entry = entries[ei];
+                    ei = ei + 1;
+                    if entry.length() == 0 {
+                        continue;
+                    }
+                    let eq = entry.indexOf("=");
+                    if eq > 0 && eq + 1 < entry.length() {
+                        aliases.push(new ManifestAlias(entry.slice(0, eq), entry.slice(eq + 1, entry.length())));
+                    } else {
+                        types.push(entry);
+                    }
+                }
+                manifest.set(module, new ManifestEntry(owner, types, aliases));
+            }
+        }
+    }
+    return manifest;
+}
+
+fn importAliasLine(line: String): String? {
+    let trimmed = trimText(line);
+    let at = lastIndexOfStr(trimmed, " as ");
+    if at < 0 {
+        return null;
+    }
+    let alias = trimmed.slice(at + 4, trimmed.length());
+    while alias.endsWith(",") {
+        alias = alias.slice(0, alias.length() - 1);
+    }
+    alias = trimText(alias);
+    if alias.length() == 0 {
+        return null;
+    }
+    return alias;
+}
+
+export class ImportSplit {
+    let imports: Array<Array<String>>;
+    let body: String;
+
+    init(imports: Array<Array<String>>, body: String) {
+        this.imports = imports;
+        this.body = body;
+    }
+}
+
+fn splitImports(source: String): ImportSplit {
+    let imports: Array<Array<String>> = [];
+    let bodyLines: Array<String> = [];
+    let inImport = false;
+    let lines = linesOf(source);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if inImport {
+            if imports.length() != 0 {
+                imports[imports.length() - 1].push(line);
+            }
+            if line.contains("from ") {
+                inImport = false;
+            }
+            continue;
+        }
+        if trimStartText(line).startsWith("import ") {
+            imports.push([line]);
+            if !line.contains("from ") {
+                inImport = true;
+            }
+            continue;
+        }
+        bodyLines.push(line);
+    }
+    return new ImportSplit(imports, bodyLines.join("\n"));
+}
+
+fn splitImportLines(source: String): Array<Array<String>> {
+    let imports: Array<Array<String>> = [];
+    let inImport = false;
+    let lines = linesOf(source);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        i = i + 1;
+        if inImport {
+            if imports.length() != 0 {
+                imports[imports.length() - 1].push(line);
+            }
+            if line.contains("from ") {
+                inImport = false;
+            }
+            continue;
+        }
+        if trimStartText(line).startsWith("import ") {
+            imports.push([line]);
+            if !line.contains("from ") {
+                inImport = true;
+            }
+        }
+    }
+    return imports;
+}
+
+export class ShimEntry {
+    let unique: String;
+    let original: String;
+
+    init(unique: String, original: String) {
+        this.unique = unique;
+        this.original = original;
+    }
+}
+
+export class SourceText {
+    let module: String;
+    let text: String;
+
+    init(module: String, text: String) {
+        this.module = module;
+        this.text = text;
+    }
+}
+
+export class EnumBlocked {
+    let canonical: String;
+    let variants: Array<String>;
+
+    init(canonical: String, variants: Array<String>) {
+        this.canonical = canonical;
+        this.variants = variants;
+    }
+}
+
+export class ModuleRename {
+    let module: String;
+    let imports: Array<Array<String>>;
+    let body: String;
+    let hasFacade: Bool;
+    let shimEntries: Array<ShimEntry>;
+    let aliasNotes: Array<String>;
+
+    init(module: String, imports: Array<Array<String>>, body: String, hasFacade: Bool, shimEntries: Array<ShimEntry>, aliasNotes: Array<String>) {
+        this.module = module;
+        this.imports = imports;
+        this.body = body;
+        this.hasFacade = hasFacade;
+        this.shimEntries = shimEntries;
+        this.aliasNotes = aliasNotes;
+    }
+}
+
+fn ownerLookupOf(manifest: Map<String, ManifestEntry>, module: String): String {
+    let entry = manifest.get(module);
+    if entry != null {
+        return (entry as ManifestEntry).owner;
+    }
+    let slash = module.indexOf("/");
+    if slash >= 0 {
+        return module.slice(0, slash);
+    }
+    return module;
+}
+
+fn countOccurrences(haystack: String, needle: String): Int {
+    if needle.length() == 0 {
+        return 0;
+    }
+    let count = 0;
+    let scanFrom = 0;
+    let done = false;
+    while !done {
+        let rel = indexOfFrom(haystack, needle, scanFrom);
+        if rel < 0 {
+            done = true;
+            break;
+        }
+        count = count + 1;
+        scanFrom = rel + needle.length();
+    }
+    return count;
+}
+
+fn strSetsEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if !containsStr(b, a[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn copyUnsupported(base: String, dir: String, staged: String): Result<Bool, String> {
+    let names = readDirSortedNames(dir);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(dir, names[i]);
+        i = i + 1;
+        if fs.isDir(path) {
+            let r = copyUnsupported(base, path, staged);
+            if r.isErr() {
+                return r;
+            }
+        } else if baseNameOf(path).endsWith(".unsupported.md") {
+            let rel = path;
+            if path.startsWith(base) {
+                rel = path.slice(base.length(), path.length());
+                if rel.startsWith("/") {
+                    rel = rel.slice(1, rel.length());
+                }
+            }
+            let target = joinTwo(staged, rel);
+            let parent = parentPathOf(target);
+            if parent.length() != 0 {
+                fs.mkdirAll(parent);
+            }
+            let bytesRes = fs.readBytes(path);
+            if bytesRes.isErr() {
+                return Result.Err<Bool, String>("cannot copy unsupported report: " + errOfBytes(bytesRes));
+            }
+            let written = fs.writeBytes(target, ByteBuffer.fromArray(bytesRes.unwrap().toArray()), .Overwrite);
+            if written.isErr() {
+                return Result.Err<Bool, String>("cannot copy unsupported report: " + errOfInt(written));
+            }
+        }
+    }
+    return Result.Ok<Bool, String>(true);
+}
+
+fn aliasPairLess(a: ManifestAlias, b: ManifestAlias): Bool {
+    if a.local != b.local {
+        return cmpStr(a.local, b.local) < 0;
+    }
+    return cmpStr(a.declared, b.declared) < 0;
+}
+
+fn generateBuildLayout(wrapperDir: String, digest: String, used: Array<String>, hasUsed: Bool, preserved: Array<String>): Result<String, String> {
+    let root = buildsRoot();
+    let dir = joinTwo(root, digest);
+    if fs.isDir(dir) {
+        writeBuildGenerationStamp(dir);
+        return Result.Ok<String, String>(dir);
+    }
+    let staged = stagingPath(root, "." + digest);
+    let created = fs.mkdirAll(staged);
+    if created.isErr() {
+        return Result.Err<String, String>("cannot create bridge build staging directory: " + errOfBool(created));
+    }
+    let files: Array<WrapperFile> = [];
+    collectWrapperFiles(wrapperDir, wrapperDir, files);
+    let manifest = readManifest(wrapperDir);
+    let allTexts: Array<String> = [];
+    let allOk: Array<Bool> = [];
+    let fi0 = 0;
+    while fi0 < files.length() {
+        let r = fs.readText(files[fi0].path);
+        fi0 = fi0 + 1;
+        if r.isOk() {
+            allTexts.push(r.unwrap());
+            allOk.push(true);
+        } else {
+            allTexts.push("");
+            allOk.push(false);
+        }
+    }
+    let globalNames = new Map<String, Array<String>>();
+    let fi = 0;
+    while fi < files.length() {
+        let file = files[fi];
+        let sourceOk = allOk[fi];
+        let sourceTextEntry = allTexts[fi];
+        fi = fi + 1;
+        if !sourceOk {
+            continue;
+        }
+        let source = sourceTextEntry;
+        let owner = ownerLookupOf(manifest, file.name);
+        let namesSet = new Set<String>();
+        let declared = declaredTypeNames(source);
+        let di = 0;
+        while di < declared.length() {
+            namesSet.add(declared[di]);
+            di = di + 1;
+        }
+        let ment = manifest.get(file.name);
+        if ment != null {
+            let mtypes = (ment as ManifestEntry).types;
+            let ti = 0;
+            while ti < mtypes.length() {
+                namesSet.add(mtypes[ti]);
+                ti = ti + 1;
+            }
+        }
+        let prefix = tag(owner);
+        for nm in namesSet.sortedValues() {
+            if nm.startsWith("Tuple_") {
+                continue;
+            }
+            let canonical = containsStr(preserved, nm)? nm: prefix + nm;
+            let existing = globalNames.get(nm);
+            if existing == null {
+                globalNames.set(nm, [canonical]);
+            } else {
+                let list = existing as Array<String>;
+                if !containsStr(list, canonical) {
+                    list.push(canonical);
+                }
+            }
+        }
+    }
+    let sources: Array<SourceText> = [];
+    let si0 = 0;
+    while si0 < files.length() {
+        let file2 = files[si0];
+        let okFlag = allOk[si0];
+        let text2 = allTexts[si0];
+        si0 = si0 + 1;
+        if hasUsed && used.length() != 0 {
+            let usedOwners = new Set<String>();
+            let ui2 = 0;
+            while ui2 < used.length() {
+                usedOwners.add(ownerLookupOf(manifest, used[ui2]));
+                ui2 = ui2 + 1;
+            }
+            if !usedOwners.has(ownerLookupOf(manifest, file2.name)) {
+                continue;
+            }
+        }
+        if !okFlag {
+            return Result.Err<String, String>("cannot read generated wrapper: " + file2.path);
+        }
+        sources.push(new SourceText(file2.name, text2));
+    }
+    let aliasOwners = new Map<String, Array<String>>();
+    let aliasSymbols = new Map<String, Array<String>>();
+    let asi = 0;
+    while asi < sources.length() {
+        let src = sources[asi];
+        asi = asi + 1;
+        let moduleImports = splitImportLines(src.text);
+        let bi = 0;
+        while bi < moduleImports.length() {
+            let block = moduleImports[bi];
+            bi = bi + 1;
+            let li3 = 0;
+            while li3 < block.length() {
+                let line = block[li3];
+                li3 = li3 + 1;
+                let alias = importAliasLine(line);
+                if alias != null {
+                    let al = alias as String;
+                    let ownersExisting = aliasOwners.get(al);
+                    if ownersExisting == null {
+                        aliasOwners.set(al, [src.module]);
+                    } else {
+                        let olist = ownersExisting as Array<String>;
+                        if !containsStr(olist, src.module) {
+                            olist.push(src.module);
+                        }
+                    }
+                    let trimmedLine = trimText(line);
+                    if trimmedLine.startsWith("fn ") {
+                        let rest = trimmedLine.slice(3, trimmedLine.length());
+                        let parenAt = rest.indexOf("(");
+                        if parenAt >= 0 {
+                            let symbol = trimText(rest.slice(0, parenAt));
+                            let symExisting = aliasSymbols.get(al);
+                            if symExisting == null {
+                                aliasSymbols.set(al, [symbol]);
+                            } else {
+                                let slist = symExisting as Array<String>;
+                                if !containsStr(slist, symbol) {
+                                    slist.push(symbol);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let globalAliasRenames = new Map<String, String>();
+    let takenCanonicals = new Set<String>();
+    for aliasKey2 in aliasOwners.sortedKeys() {
+        let ownersList2 = (aliasOwners.get(aliasKey2) as Array<String>);
+        if ownersList2.length <= 1 {
+            continue;
+        }
+        let symbolsVal2 = aliasSymbols.get(aliasKey2);
+        if symbolsVal2 == null {
+            continue;
+        }
+        let symbolsList2 = symbolsVal2 as Array<String>;
+        if symbolsList2.length != 1 {
+            continue;
+        }
+        let firstOwner = sortedStrings(ownersList2)[0];
+        let canonical3 = aliasKey2 + tag(firstOwner);
+        let existingSym2 = aliasSymbols.get(canonical3);
+        if existingSym2 != null && !strSetsEqual(existingSym2 as Array<String>, symbolsList2) {
+            continue;
+        }
+        if takenCanonicals.has(canonical3) {
+            continue;
+        }
+        takenCanonicals.add(canonical3);
+        globalAliasRenames.set(aliasKey2, canonical3);
+    }
+    let declsByModule = new Map<String, Map<String, Array<DeclEntry>>>();
+    let spansByModule = new Map<String, Map<String, Array<LineSpan>>>();
+    let dsi = 0;
+    while dsi < sources.length() {
+        let src2 = sources[dsi];
+        dsi = dsi + 1;
+        let ds = sourceDeclsAndSpans(src2.text);
+        declsByModule.set(src2.module, ds.decls);
+        spansByModule.set(src2.module, ds.spans);
+    }
+    let globalEnumVariants = new Set<String>();
+    for modKey in declsByModule.sortedKeys() {
+        let declsMap = declsByModule.get(modKey) as Map<String, Array<DeclEntry>>;
+        for declNameKey in declsMap.sortedKeys() {
+            let entries = declsMap.get(declNameKey) as Array<DeclEntry>;
+            let ei2 = 0;
+            while ei2 < entries.length() {
+                let entry = entries[ei2];
+                ei2 = ei2 + 1;
+                if entry.kind == "enum" {
+                    let vi3 = 0;
+                    while vi3 < entry.variants.length() {
+                        globalEnumVariants.add(entry.variants[vi3]);
+                        vi3 = vi3 + 1;
+                    }
+                }
+            }
+        }
+    }
+    let enumCollapse = new Map<String, String>();
+    let enumBlocked = new Map<String, EnumBlocked>();
+    let enumSets = new Map<String, Array<Array<String>>>();
+    let enumOwners = new Map<String, Array<String>>();
+    let nonenumKinds = new Map<String, Array<String>>();
+    for modKey2 in declsByModule.sortedKeys() {
+        let owner2 = ownerLookupOf(manifest, modKey2);
+        let declsMap2 = declsByModule.get(modKey2) as Map<String, Array<DeclEntry>>;
+        for declNameKey2 in declsMap2.sortedKeys() {
+            let entries2 = declsMap2.get(declNameKey2) as Array<DeclEntry>;
+            let ei3 = 0;
+            while ei3 < entries2.length() {
+                let entry2 = entries2[ei3];
+                ei3 = ei3 + 1;
+                if entry2.kind == "enum" {
+                    let setsExisting = enumSets.get(declNameKey2);
+                    if setsExisting == null {
+                        enumSets.set(declNameKey2, [entry2.variants]);
+                    } else {
+                        let setsList = setsExisting as Array<Array<String>>;
+                        let dup = false;
+                        let si3 = 0;
+                        while si3 < setsList.length() {
+                            if strSetsEqual(setsList[si3], entry2.variants) {
+                                dup = true;
+                            }
+                            si3 = si3 + 1;
+                        }
+                        if !dup {
+                            setsList.push(entry2.variants);
+                        }
+                    }
+                    let ownersExisting2 = enumOwners.get(declNameKey2);
+                    if ownersExisting2 == null {
+                        enumOwners.set(declNameKey2, [owner2]);
+                    } else {
+                        let olist2 = ownersExisting2 as Array<String>;
+                        if !containsStr(olist2, owner2) {
+                            olist2.push(owner2);
+                        }
+                    }
+                } else {
+                    let kindsExisting = nonenumKinds.get(declNameKey2);
+                    if kindsExisting == null {
+                        nonenumKinds.set(declNameKey2, [entry2.kind]);
+                    } else {
+                        let klist = kindsExisting as Array<String>;
+                        if !containsStr(klist, entry2.kind) {
+                            klist.push(entry2.kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let candidateNames: Array<String> = [];
+    let candidateVariants: Array<Array<String>> = [];
+    let candidateOwners: Array<String> = [];
+    for enumName in enumSets.sortedKeys() {
+        let setsList2 = enumSets.get(enumName) as Array<Array<String>>;
+        if setsList2.length != 1 || containsStr(preserved, enumName) {
+            continue;
+        }
+        let variants2 = setsList2[0];
+        if variants2.length() == 0 {
+            continue;
+        }
+        let kindsVal = nonenumKinds.get(enumName);
+        if kindsVal == null {
+            continue;
+        }
+        let kindsList = kindsVal as Array<String>;
+        if kindsList.length != 1 || kindsList[0] != "class" {
+            continue;
+        }
+        let ownersList3 = enumOwners.get(enumName) as Array<String>;
+        candidateNames.push(enumName);
+        candidateVariants.push(variants2);
+        candidateOwners.push(sortedStrings(ownersList3)[0]);
+    }
+    let variantAccessBy: Array<Bool> = [];
+    let classUseBy: Array<Bool> = [];
+    let czi = 0;
+    while czi < candidateNames.length() {
+        variantAccessBy.push(false);
+        classUseBy.push(false);
+        czi = czi + 1;
+    }
+    let psi = 0;
+    while psi < sources.length() {
+        let src3 = sources[psi];
+        psi = psi + 1;
+        let declsVal = declsByModule.get(src3.module);
+        let spansVal = spansByModule.get(src3.module);
+        if declsVal == null || spansVal == null {
+            continue;
+        }
+        let declsMap3 = declsVal as Map<String, Array<DeclEntry>>;
+        let spansMap3 = spansVal as Map<String, Array<LineSpan>>;
+        let relevant: Array<Int> = [];
+        let cri = 0;
+        while cri < candidateNames.length() {
+            let entriesVal = declsMap3.get(candidateNames[cri]);
+            if entriesVal != null {
+                let entries3 = entriesVal as Array<DeclEntry>;
+                let anyNonEnum = false;
+                let ei4 = 0;
+                while ei4 < entries3.length() {
+                    if entries3[ei4].kind != "enum" {
+                        anyNonEnum = true;
+                    }
+                    ei4 = ei4 + 1;
+                }
+                if anyNonEnum {
+                    relevant.push(cri);
+                }
+            }
+            cri = cri + 1;
+        }
+        if relevant.length() == 0 {
+            continue;
+        }
+        let lineStarts: Array<Int> = [0];
+        let bi3 = 0;
+        while bi3 < src3.text.length() {
+            if src3.text.charCodeAt(bi3) == 10 {
+                lineStarts.push(bi3 + 1);
+            }
+            bi3 = bi3 + 1;
+        }
+        let rei = 0;
+        while rei < relevant.length() {
+            let candIndex = relevant[rei];
+            rei = rei + 1;
+            let candName = candidateNames[candIndex];
+            let candVariants = candidateVariants[candIndex];
+            let excludedVal = spansMap3.get(candName);
+            let excluded: Array<LineSpan> = excludedVal == null? []: (excludedVal as Array<LineSpan>);
+            let variantAccess = false;
+            let needle4 = candName + ".";
+            let from6 = 0;
+            while true {
+                let rel = indexOfFrom(src3.text, needle4, from6);
+                if rel < 0 {
+                    break;
+                }
+                let searchNext = rel + 1;
+                from6 = searchNext;
+                if !probeLineOk(src3.text, rel) {
+                    continue;
+                }
+                let lineNo = lineOfOffset(lineStarts, rel);
+                if spanContainsLine(excluded, lineNo) {
+                    continue;
+                }
+                let variantTok = takeIdent(src3.text, rel + needle4.length());
+                if variantTok.length() != 0 && containsStr(candVariants, variantTok) {
+                    variantAccess = true;
+                    break;
+                }
+            }
+            let classUse2 = false;
+            let probeNeedles = [candName + ".wrap(", "new " + candName + "("];
+            let pni = 0;
+            while pni < probeNeedles.length() && !classUse2 {
+                let pn = probeNeedles[pni];
+                pni = pni + 1;
+                let from7 = 0;
+                while true {
+                    let rel2 = indexOfFrom(src3.text, pn, from7);
+                    if rel2 < 0 {
+                        break;
+                    }
+                    from7 = rel2 + 1;
+                    if !spanContainsLine(excluded, lineOfOffset(lineStarts, rel2)) {
+                        classUse2 = true;
+                        break;
+                    }
+                }
+            }
+            if !classUse2 {
+                let needle5 = candName + "(";
+                let from8 = 0;
+                while true {
+                    let rel3 = indexOfFrom(src3.text, needle5, from8);
+                    if rel3 < 0 {
+                        break;
+                    }
+                    from8 = rel3 + 1;
+                    if probeLineOk(src3.text, rel3) && !spanContainsLine(excluded, lineOfOffset(lineStarts, rel3)) {
+                        classUse2 = true;
+                        break;
+                    }
+                }
+            }
+            if variantAccess {
+                variantAccessBy[candIndex] = true;
+            }
+            if classUse2 {
+                classUseBy[candIndex] = true;
+            }
+        }
+    }
+    let cai = 0;
+    while cai < candidateNames.length() {
+        if variantAccessBy[cai] && !classUseBy[cai] {
+            enumCollapse.set(candidateNames[cai], tag(candidateOwners[cai]) + candidateNames[cai]);
+        } else if variantAccessBy[cai] {
+            enumBlocked.set(candidateNames[cai], new EnumBlocked(tag(candidateOwners[cai]) + candidateNames[cai], candidateVariants[cai]));
+        }
+        cai = cai + 1;
+    }
+    let renamedParts: Array<ModuleRename> = [];
+    let rsi = 0;
+    while rsi < sources.length() {
+        let src4 = sources[rsi];
+        rsi = rsi + 1;
+        let split = splitImports(src4.text);
+        let moduleImports2 = split.imports;
+        let bodyText = split.body;
+        let aliasRenames = new Map<String, String>();
+        for ark in globalAliasRenames.sortedKeys() {
+            aliasRenames.set(ark, globalAliasRenames.get(ark) as String);
+        }
+        let abi2 = 0;
+        while abi2 < moduleImports2.length() {
+            let block2 = moduleImports2[abi2];
+            abi2 = abi2 + 1;
+            let bli = 0;
+            while bli < block2.length() {
+                let alias2 = importAliasLine(block2[bli]);
+                if alias2 != null {
+                    let al2 = alias2 as String;
+                    let ownersVal = aliasOwners.get(al2);
+                    if ownersVal != null && (ownersVal as Array<String>).length() > 1 {
+                        let globalVal = globalAliasRenames.get(al2);
+                        let renamedAlias = globalVal != null? (globalVal as String): al2 + tag(src4.module);
+                        if globalVal == null {
+                            aliasRenames.set(al2, renamedAlias);
+                        }
+                        block2[bli] = replaceFirst(block2[bli], " as " + al2, " as " + renamedAlias);
+                    }
+                }
+                bli = bli + 1;
+            }
+        }
+        bodyText = replaceCallAliases(bodyText, aliasRenames);
+        let owner3 = ownerLookupOf(manifest, src4.module);
+        let prefix3 = tag(owner3);
+        let renameMap2 = new Map<String, String>();
+        for gname in globalNames.sortedKeys() {
+            if containsStr(preserved, gname) {
+                continue;
+            }
+            let canonicalSet = globalNames.get(gname) as Array<String>;
+            if canonicalSet.length() == 1 {
+                renameMap2.set(gname, canonicalSet[0]);
+            } else {
+                let own = prefix3 + gname;
+                if containsStr(canonicalSet, own) {
+                    renameMap2.set(gname, own);
+                } else {
+                    let best = "";
+                    let bestCount = 0;
+                    let hasBest = false;
+                    let ci7 = 0;
+                    while ci7 < canonicalSet.length() {
+                        let candidate7 = canonicalSet[ci7];
+                        ci7 = ci7 + 1;
+                        if !candidate7.endsWith(gname) {
+                            continue;
+                        }
+                        let candPrefix = candidate7.slice(0, candidate7.length() - gname.length());
+                        if candPrefix.length() == 0 {
+                            continue;
+                        }
+                        let cnt = countOccurrences(src4.text, candPrefix);
+                        if cnt > bestCount {
+                            bestCount = cnt;
+                            best = candidate7;
+                            hasBest = true;
+                        }
+                    }
+                    if hasBest {
+                        renameMap2.set(gname, best);
+                    }
+                }
+            }
+        }
+        let declsVal2 = declsByModule.get(src4.module);
+        if declsVal2 != null {
+            let declsMap4 = declsVal2 as Map<String, Array<DeclEntry>>;
+            for collapseName in enumCollapse.sortedKeys() {
+                if declsMap4.get(collapseName) != null {
+                    renameMap2.set(collapseName, enumCollapse.get(collapseName) as String);
+                }
+            }
+        }
+        let fnRename = new Map<String, String>();
+        let exportedFns = exportedFnNames(src4.text);
+        let ffi = 0;
+        while ffi < exportedFns.length() {
+            let fname = exportedFns[ffi];
+            ffi = ffi + 1;
+            if renameMap2.get(fname) == null {
+                fnRename.set(fname, prefix3 + fname);
+            }
+        }
+        let reverseMap = new Map<String, String>();
+        for rk in renameMap2.sortedKeys() {
+            reverseMap.set(renameMap2.get(rk) as String, rk);
+        }
+        for rk2 in fnRename.sortedKeys() {
+            reverseMap.set(fnRename.get(rk2) as String, rk2);
+        }
+        let enumVariantsSet = new Set<String>();
+        for gev in globalEnumVariants.sortedValues() {
+            enumVariantsSet.add(gev);
+        }
+        let localEnumVariants = enumVariantNames(src4.text);
+        let levi = 0;
+        while levi < localEnumVariants.length() {
+            enumVariantsSet.add(localEnumVariants[levi]);
+            levi = levi + 1;
+        }
+        let renamedBody = renameIdentifiers(bodyText, renameMap2, fnRename, enumVariantsSet.sortedValues(), preserved);
+        renamedBody = replaceDoubledClassesWithStructs(renamedBody);
+        for blockedName in enumBlocked.sortedKeys() {
+            let blocked = enumBlocked.get(blockedName) as EnumBlocked;
+            let localVal = renameMap2.get(blockedName);
+            if localVal != null && (localVal as String) != blocked.canonical {
+                renamedBody = rewriteVariantBlocks(renamedBody, localVal as String, blocked.canonical, blocked.variants);
+            }
+        }
+        let hasFacade = renamedBody.contains("export class ") && renamedBody.contains("let tag: Int;");
+        let shimNames = new Set<String>();
+        let exportedRenamed = exportedNames(renamedBody);
+        let eri = 0;
+        while eri < exportedRenamed.length() {
+            shimNames.add(exportedRenamed[eri]);
+            eri = eri + 1;
+        }
+        let ment2 = manifest.get(src4.module);
+        if ment2 != null {
+            let mtypes2 = (ment2 as ManifestEntry).types;
+            let mti = 0;
+            while mti < mtypes2.length() {
+                let typeName2 = mtypes2[mti];
+                mti = mti + 1;
+                let renamedType = renameMap2.get(typeName2);
+                shimNames.add(renamedType != null? (renamedType as String): typeName2);
+            }
+        }
+        let shimEntries: Array<ShimEntry> = [];
+        for shimName in shimNames.sortedValues() {
+            let originalVal = reverseMap.get(shimName);
+            let original = originalVal != null? (originalVal as String): shimName;
+            shimEntries.push(new ShimEntry(shimName, original));
+            if containsStr(preserved, shimName) && original != shimName {
+                shimEntries.push(new ShimEntry(shimName, shimName));
+            }
+        }
+        let aliasNotes: Array<String> = [];
+        if ment2 != null {
+            let aliasesList = (ment2 as ManifestEntry).aliases;
+            let sortedAliases: Array<ManifestAlias> = [];
+            let ali = 0;
+            while ali < aliasesList.length() {
+                sortedAliases.push(aliasesList[ali]);
+                ali = ali + 1;
+            }
+            let sai = 1;
+            while sai < sortedAliases.length() {
+                let av = sortedAliases[sai];
+                let saj = sai;
+                while saj > 0 && aliasPairLess(av, sortedAliases[saj - 1]) {
+                    sortedAliases[saj] = sortedAliases[saj - 1];
+                    saj = saj - 1;
+                }
+                sortedAliases[saj] = av;
+                sai = sai + 1;
+            }
+            let ali2 = 0;
+            while ali2 < sortedAliases.length() {
+                let aliasPair = sortedAliases[ali2];
+                ali2 = ali2 + 1;
+                if aliasPair.local == aliasPair.declared {
+                    continue;
+                }
+                let uniqueVal = renameMap2.get(aliasPair.declared);
+                let unique = uniqueVal != null? (uniqueVal as String): aliasPair.declared;
+                if unique == aliasPair.local {
+                    continue;
+                }
+                let collision = false;
+                let sei = 0;
+                while sei < shimEntries.length() {
+                    if shimEntries[sei].original == aliasPair.local {
+                        collision = true;
+                    }
+                    sei = sei + 1;
+                }
+                if collision {
+                    aliasNotes.push("alias-collision:" + src4.module + "::" + aliasPair.local);
+                    continue;
+                }
+                shimEntries.push(new ShimEntry(unique, aliasPair.local));
+            }
+        }
+        renamedParts.push(new ModuleRename(src4.module, moduleImports2, renamedBody, hasFacade, shimEntries, aliasNotes));
+    }
+    let importsOut: Array<String> = [];
+    let seenImports = new Set<String>();
+    let seenImportLines = new Set<String>();
+    let bodies: Array<ModuleRename> = [];
+    let shims = new Map<String, Array<ShimEntry>>();
+    let aliasNotesAll: Array<String> = [];
+    let rpi = 0;
+    while rpi < renamedParts.length() {
+        let part = renamedParts[rpi];
+        rpi = rpi + 1;
+        let ani = 0;
+        while ani < part.aliasNotes.length() {
+            aliasNotesAll.push(part.aliasNotes[ani]);
+            ani = ani + 1;
+        }
+        let imi = 0;
+        while imi < part.imports.length() {
+            let block3 = part.imports[imi];
+            imi = imi + 1;
+            let footer = block3.length() == 0? "": block3[block3.length() - 1];
+            let hadFn = false;
+            let hfi = 0;
+            while hfi < block3.length() {
+                if trimText(block3[hfi]).startsWith("fn ") {
+                    hadFn = true;
+                }
+                hfi = hfi + 1;
+            }
+            let kept: Array<String> = [];
+            let kli = 0;
+            while kli < block3.length() {
+                let line3 = block3[kli];
+                kli = kli + 1;
+                if trimText(line3).startsWith("fn ") {
+                    let keyLine = footer + "\n" + trimEndText(trimText(line3));
+                    while keyLine.endsWith(",") {
+                        keyLine = keyLine.slice(0, keyLine.length() - 1);
+                    }
+                    if seenImportLines.has(keyLine) {
+                        continue;
+                    }
+                    seenImportLines.add(keyLine);
+                }
+                kept.push(line3);
+            }
+            if hadFn {
+                let anyFn = false;
+                let afi = 0;
+                while afi < kept.length() {
+                    if trimText(kept[afi]).startsWith("fn ") {
+                        anyFn = true;
+                    }
+                    afi = afi + 1;
+                }
+                if !anyFn {
+                    continue;
+                }
+            }
+            let blockKey = kept.join("\n");
+            if !seenImports.has(blockKey) {
+                seenImports.add(blockKey);
+                let eki = 0;
+                while eki < kept.length() {
+                    importsOut.push(kept[eki]);
+                    eki = eki + 1;
+                }
+            }
+        }
+        bodies.push(part);
+        let existingShims = shims.get(part.module);
+        if existingShims == null {
+            shims.set(part.module, part.shimEntries);
+        } else {
+            let list3 = existingShims as Array<ShimEntry>;
+            let sei2 = 0;
+            while sei2 < part.shimEntries.length() {
+                list3.push(part.shimEntries[sei2]);
+                sei2 = sei2 + 1;
+            }
+        }
+    }
+    let sortedBodies = sortBodiesForLayout(bodies, manifest);
+    let combinedParts: Array<String> = [];
+    let cbi = 0;
+    while cbi < sortedBodies.length() {
+        combinedParts.push(sortedBodies[cbi].body);
+        combinedParts.push("\n");
+        cbi = cbi + 1;
+    }
+    let dedupeResult = dedupeNamedDeclarationsParallel(combinedParts.join(""), false);
+    let deduped = dedupeResult.text;
+    let droppedDecls: Array<String> = [];
+    let ddi = 0;
+    while ddi < dedupeResult.dropped.length() {
+        droppedDecls.push(dedupeResult.dropped[ddi]);
+        ddi = ddi + 1;
+    }
+    let sortedNotes = sortedStrings(aliasNotesAll);
+    let dedupedNotes: Array<String> = [];
+    let dni = 0;
+    while dni < sortedNotes.length() {
+        if dedupedNotes.length() == 0 || dedupedNotes[dedupedNotes.length() - 1] != sortedNotes[dni] {
+            dedupedNotes.push(sortedNotes[dni]);
+        }
+        dni = dni + 1;
+    }
+    let nni = 0;
+    while nni < dedupedNotes.length() {
+        droppedDecls.push(dedupedNotes[nni]);
+        nni = nni + 1;
+    }
+    let localByCanonical = new Map<String, Array<String>>();
+    for localName in globalNames.sortedKeys() {
+        let canonicals = globalNames.get(localName) as Array<String>;
+        let cni = 0;
+        while cni < canonicals.length() {
+            let canon = canonicals[cni];
+            cni = cni + 1;
+            let existing3 = localByCanonical.get(canon);
+            if existing3 == null {
+                localByCanonical.set(canon, [localName]);
+            } else {
+                let llist = existing3 as Array<String>;
+                if !containsStr(llist, localName) {
+                    llist.push(localName);
+                }
+            }
+        }
+    }
+    let bridgeParts: Array<String> = [];
+    bridgeParts.push("// Generated by rnx. One namespace for all Rust wrappers.\n");
+    let ioi = 0;
+    while ioi < importsOut.length() {
+        bridgeParts.push(importsOut[ioi]);
+        bridgeParts.push("\n");
+        ioi = ioi + 1;
+    }
+    let twinRepaired = repairTwinCtorCalls(deduped, localByCanonical);
+    bridgeParts.push(repairWrapArity(twinRepaired));
+    bridgeParts.push("\n");
+    let bridgeText = bridgeParts.join("");
+    let availableSet = new Set<String>();
+    let availTypes = declaredTypeNames(bridgeText);
+    let ati = 0;
+    while ati < availTypes.length() {
+        availableSet.add(availTypes[ati]);
+        ati = ati + 1;
+    }
+    let availFns = exportedFnNames(bridgeText);
+    let afi2 = 0;
+    while afi2 < availFns.length() {
+        availableSet.add(availFns[afi2]);
+        afi2 = afi2 + 1;
+    }
+    let finalShims = new Map<String, Array<ShimEntry>>();
+    for shimModule in shims.sortedKeys() {
+        let entries4 = shims.get(shimModule) as Array<ShimEntry>;
+        let keptEntries: Array<ShimEntry> = [];
+        let kei = 0;
+        while kei < entries4.length() {
+            if availableSet.has(entries4[kei].unique) {
+                keptEntries.push(entries4[kei]);
+            }
+            kei = kei + 1;
+        }
+        let sortedEntries = sortShimEntries(keptEntries);
+        let dedupedEntries: Array<ShimEntry> = [];
+        let dei = 0;
+        while dei < sortedEntries.length() {
+            let entry4 = sortedEntries[dei];
+            dei = dei + 1;
+            let isDup = false;
+            let dti = 0;
+            while dti < dedupedEntries.length() {
+                if dedupedEntries[dti].unique == entry4.unique && dedupedEntries[dti].original == entry4.original {
+                    isDup = true;
+                }
+                dti = dti + 1;
+            }
+            if !isDup {
+                dedupedEntries.push(entry4);
+            }
+        }
+        if dedupedEntries.length() != 0 {
+            finalShims.set(shimModule, dedupedEntries);
+        }
+    }
+    let bridgeWritten = fs.writeText(joinTwo(staged, "bridge.rnx"), bridgeText, .Overwrite);
+    if bridgeWritten.isErr() {
+        return Result.Err<String, String>("cannot write bridge.rnx: " + errOfInt(bridgeWritten));
+    }
+    if droppedDecls.length() != 0 {
+        let reportParts: Array<String> = ["Duplicate declarations dropped during bridge merge (largest block kept):\n\n"];
+        let dri = 0;
+        while dri < droppedDecls.length() {
+            reportParts.push("- " + droppedDecls[dri] + "\n");
+            dri = dri + 1;
+        }
+        let reportWritten = fs.writeText(joinTwo(staged, "dedupe.unsupported.md"), reportParts.join(""), .Overwrite);
+        if reportWritten.isErr() {
+            return Result.Err<String, String>("cannot write dedupe.unsupported.md: " + errOfInt(reportWritten));
+        }
+    }
+    let copyResult = copyUnsupported(wrapperDir, wrapperDir, staged);
+    if copyResult.isErr() {
+        return Result.Err<String, String>(errOfBool(copyResult));
+    }
+    for shimModule2 in finalShims.sortedKeys() {
+        let entries5 = finalShims.get(shimModule2) as Array<ShimEntry>;
+        let depth2 = countChar(shimModule2, 47);
+        let bridgePath = "./bridge.rnx";
+        if depth2 != 0 {
+            let ups: Array<String> = [];
+            let upi = 0;
+            while upi < depth2 {
+                ups.push("../");
+                upi = upi + 1;
+            }
+            bridgePath = ups.join("") + "bridge.rnx";
+        }
+        let shimParts: Array<String> = ["// Generated by rnx. Thin module shim.\n"];
+        let sei3 = 0;
+        while sei3 < entries5.length() {
+            shimParts.push("export \{ " + entries5[sei3].unique + " as " + entries5[sei3].original + " } from \"" + bridgePath + "\"\n");
+            sei3 = sei3 + 1;
+        }
+        let shimPath = joinTwo(staged, shimModule2 + ".rnx");
+        let shimParent = parentPathOf(shimPath);
+        if shimParent.length() != 0 {
+            fs.mkdirAll(shimParent);
+        }
+        let shimWritten = fs.writeText(shimPath, shimParts.join(""), .Overwrite);
+        if shimWritten.isErr() {
+            return Result.Err<String, String>("cannot write bridge shim: " + errOfInt(shimWritten));
+        }
+    }
+    let published = publishDir(staged, dir);
+    if published.isErr() {
+        return Result.Err<String, String>(errOfBool(published));
+    }
+    writeBuildGenerationStamp(dir);
+    return Result.Ok<String, String>(dir);
+}
+
+fn lineOfOffset(lineStarts: Array<Int>, offset: Int): Int {
+    let line = 0;
+    let i = 0;
+    while i < lineStarts.length() {
+        if lineStarts[i] <= offset {
+            line = i;
+        }
+        i = i + 1;
+    }
+    return line;
+}
+
+fn spanContainsLine(spans: Array<LineSpan>, line: Int): Bool {
+    let i = 0;
+    while i < spans.length() {
+        if line >= spans[i].start && line < spans[i].end {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn byteLenOf(s: String): Int {
+    return ByteBuffer.fromString(s).toArray().length();
+}
+
+fn bodySortKeyLess(aOwner: Bool, aFacade: Bool, aLen: Int, bOwner: Bool, bFacade: Bool, bLen: Int): Bool {
+    if aOwner != bOwner {
+        return aOwner;
+    }
+    if aFacade != bFacade {
+        return aFacade;
+    }
+    return aLen > bLen;
+}
+
+fn sortBodiesForLayout(bodies: Array<ModuleRename>, manifest: Map<String, ManifestEntry>): Array<ModuleRename> {
+    let out: Array<ModuleRename> = [];
+    let i = 0;
+    while i < bodies.length() {
+        out.push(bodies[i]);
+        i = i + 1;
+    }
+    let ownerFlags: Array<Bool> = [];
+    let facadeFlags: Array<Bool> = [];
+    let lens: Array<Int> = [];
+    let oi = 0;
+    while oi < out.length() {
+        let b = out[oi];
+        oi = oi + 1;
+        let owner = ownerLookupOf(manifest, b.module);
+        ownerFlags.push(b.module == owner || b.module.startsWith(owner + "/"));
+        facadeFlags.push(b.hasFacade);
+        lens.push(byteLenOf(b.body));
+    }
+    let a = 1;
+    while a < out.length() {
+        let value = out[a];
+        let vOwner = ownerFlags[a];
+        let vFacade = facadeFlags[a];
+        let vLen = lens[a];
+        let j = a;
+        while j > 0 && bodySortKeyLess(vOwner, vFacade, vLen, ownerFlags[j - 1], facadeFlags[j - 1], lens[j - 1]) {
+            out[j] = out[j - 1];
+            ownerFlags[j] = ownerFlags[j - 1];
+            facadeFlags[j] = facadeFlags[j - 1];
+            lens[j] = lens[j - 1];
+            j = j - 1;
+        }
+        out[j] = value;
+        ownerFlags[j] = vOwner;
+        facadeFlags[j] = vFacade;
+        lens[j] = vLen;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sortShimEntries(entries: Array<ShimEntry>): Array<ShimEntry> {
+    let out: Array<ShimEntry> = [];
+    let i = 0;
+    while i < entries.length() {
+        out.push(entries[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let value = out[a];
+        let j = a;
+        while j > 0 && shimEntryLess(value, out[j - 1]) {
+            out[j] = out[j - 1];
+            j = j - 1;
+        }
+        out[j] = value;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn shimEntryLess(a: ShimEntry, b: ShimEntry): Bool {
+    if a.unique != b.unique {
+        return cmpStr(a.unique, b.unique) < 0;
+    }
+    return cmpStr(a.original, b.original) < 0;
+}
+
+export class WrapperIndex {
+    let digest: String;
+    let preserved: Array<String>;
+
+    init(digest: String, preserved: Array<String>) {
+        this.digest = digest;
+        this.preserved = preserved;
+    }
+}
+
+fn wrapperIndexDirPath(): String {
+    return joinTwo(wrappersRootPath(), "_index");
+}
+
+fn readWrapperIndex(fingerprint: String): WrapperIndex? {
+    let r = fs.readText(joinTwo(wrapperIndexDirPath(), fingerprint));
+    if r.isErr() {
+        return null;
+    }
+    let lines = linesOf(r.unwrap());
+    if lines.length() == 0 {
+        return null;
+    }
+    let digest = trimText(lines[0]);
+    if !validWrapperDigest(digest) {
+        return null;
+    }
+    let preserved: Array<String> = [];
+    let i = 1;
+    while i < lines.length() {
+        let t = trimText(lines[i]);
+        i = i + 1;
+        if t.length() != 0 {
+            preserved.push(t);
+        }
+    }
+    return new WrapperIndex(digest, preserved);
+}
+
+fn writeWrapperIndex(fingerprint: String, digest: String, preserved: Array<String>): Void {
+    let dir = wrapperIndexDirPath();
+    fs.mkdirAll(dir);
+    let parts: Array<String> = [digest, "\n"];
+    let sorted = sortedStrings(preserved);
+    let i = 0;
+    while i < sorted.length() {
+        parts.push(sorted[i]);
+        parts.push("\n");
+        i = i + 1;
+    }
+    let staged = stagingPath(dir, fingerprint);
+    let written = fs.writeText(staged, parts.join(""), .Overwrite);
+    if written.isOk() {
+        fs.rename(staged, joinTwo(dir, fingerprint));
+        fs.remove(staged);
+    }
+}
+
+fn collectStoreFiles(dir: String, out: Array<String>): Void {
+    let names = readDirSortedNames(dir);
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(dir, names[i]);
+        i = i + 1;
+        if fs.isDir(path) {
+            collectStoreFiles(path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn linkWrappersInto(roots: Array<String>, global: String): Void {
+    let files: Array<String> = [];
+    collectStoreFiles(global, files);
+    let rels: Array<String> = [];
+    let fi3 = 0;
+    while fi3 < files.length() {
+        let source = files[fi3];
+        fi3 = fi3 + 1;
+        let rel = source;
+        if source.startsWith(global) {
+            rel = source.slice(global.length(), source.length());
+            if rel.startsWith("/") {
+                rel = rel.slice(1, rel.length());
+            }
+        }
+        rels.push(rel);
+    }
+    let ri2 = 0;
+    while ri2 < roots.length() {
+        let rootDir = roots[ri2];
+        ri2 = ri2 + 1;
+        let fi4 = 0;
+        while fi4 < files.length() {
+            let srcPath = files[fi4];
+            let target = joinTwo(rootDir, rels[fi4]);
+            fi4 = fi4 + 1;
+            fs.remove(target);
+            let parent = parentPathOf(target);
+            if parent.length() != 0 {
+                fs.mkdirAll(parent);
+            }
+            let linked = fs.symlink(srcPath, target);
+            if linked.isErr() {
+                let bytesRes = fs.readBytes(srcPath);
+                if bytesRes.isOk() {
+                    fs.writeBytes(target, ByteBuffer.fromArray(bytesRes.unwrap().toArray()), .Overwrite);
+                }
+            }
+        }
+    }
+}
+
+fn stableWrappersDirPath(root: String): String {
+    return bridgeDir(root, "wrappers");
+}
+
+fn restoreWrapperLinks(root: String, key: String, wrapperDigest: String): Bool {
+    let global = joinTwo(wrappersRootPath(), wrapperDigest);
+    if !fs.isFile(joinTwo(global, "_manifest.tsv")) {
+        return false;
+    }
+    let localDir = joinTwo(bridgeDir(root, key), "wrappers");
+    linkWrappersInto([localDir, stableWrappersDirPath(root)], global);
+    return true;
+}
+
+fn recordModuleSpec(spec: String, modules: Array<String>, out: Set<String>): Void {
+    if spec.length() == 0 || spec.contains("::") {
+        return;
+    }
+    let i = 0;
+    while i < modules.length() {
+        let dep = modules[i];
+        i = i + 1;
+        if spec == dep {
+            out.add(dep);
+        } else if spec.startsWith(dep + "/") {
+            let tail = spec.slice(dep.length() + 1, spec.length());
+            if tail.length() != 0 {
+                out.add(dep);
+                out.add(spec);
+            }
+        }
+    }
+}
+
+fn collectImportSpecs(source: String): Array<String> {
+    let specs = new Set<String>();
+    let n = source.length();
+    let i = 0;
+    let lastIdent = "";
+    let lastIdentEnd = -1;
+    while i < n {
+        let c = source.charCodeAt(i);
+        if c == 47 && i + 1 < n && source.charCodeAt(i + 1) == 47 {
+            while i < n && source.charCodeAt(i) != 10 {
+                i = i + 1;
+            }
+            continue;
+        }
+        if c == 47 && i + 1 < n && source.charCodeAt(i + 1) == 42 {
+            i = i + 2;
+            while i + 1 < n && !(source.charCodeAt(i) == 42 && source.charCodeAt(i + 1) == 47) {
+                i = i + 1;
+            }
+            i = i + 2;
+            continue;
+        }
+        if c == 34 {
+            let onlyWs = true;
+            let gapCheck = lastIdentEnd;
+            while gapCheck >= 0 && gapCheck < i {
+                if !isWsCode(source.charCodeAt(gapCheck)) {
+                    onlyWs = false;
+                }
+                gapCheck = gapCheck + 1;
+            }
+            let start = i + 1;
+            let j = start;
+            let hasEscape = false;
+            while j < n && source.charCodeAt(j) != 34 {
+                if source.charCodeAt(j) == 92 && j + 1 < n {
+                    hasEscape = true;
+                    j = j + 2;
+                } else {
+                    j = j + 1;
+                }
+            }
+            if onlyWs && (lastIdent == "from" || lastIdent == "import") {
+                if !hasEscape {
+                    specs.add(source.slice(start, j));
+                } else {
+                    let textParts: Array<String> = [];
+                    let k = start;
+                    while k < j {
+                        if source.charCodeAt(k) == 92 && k + 1 < j {
+                            let esc = source.charCodeAt(k + 1);
+                            if esc == 34 {
+                                textParts.push("\"");
+                            } else if esc == 92 {
+                                textParts.push("\\");
+                            } else if esc == 110 {
+                                textParts.push("\n");
+                            } else {
+                                textParts.push(source.slice(k, k + 2));
+                            }
+                            k = k + 2;
+                        } else {
+                            textParts.push(source.slice(k, k + 1));
+                            k = k + 1;
+                        }
+                    }
+                    specs.add(textParts.join(""));
+                }
+            }
+            i = j + 1;
+            lastIdent = "";
+            lastIdentEnd = -1;
+            continue;
+        }
+        if isIdentStartCode(c) {
+            let start2 = i;
+            while i < n && isIdentCode(source.charCodeAt(i)) {
+                i = i + 1;
+            }
+            lastIdent = source.slice(start2, i);
+            lastIdentEnd = i;
+            continue;
+        }
+        i = i + 1;
+    }
+    return specs.sortedValues();
+}
+
+fn scanDirForUsage(root: String, modules: Array<String>, out: Set<String>, visited: Array<String>): Void {
+    let canonRes = fs.canonicalize(root);
+    if canonRes.isErr() {
+        return;
+    }
+    let canon = canonRes.unwrap();
+    if containsStr(visited, canon) {
+        return;
+    }
+    visited.push(canon);
+    let names = readDirSortedNames(root);
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        i = i + 1;
+        if name == ".rnx-cache" || name == "target" || name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let path = joinTwo(root, name);
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        let isDirPath = false;
+        if st.isLink {
+            let canonTarget = fs.canonicalize(path);
+            if canonTarget.isOk() {
+                isDirPath = fs.isDir(canonTarget.unwrap());
+            }
+        } else {
+            isDirPath = st.isDir;
+        }
+        if isDirPath {
+            scanDirForUsage(path, modules, out, visited);
+            continue;
+        }
+        if !hasRnxExtension(name) {
+            continue;
+        }
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            continue;
+        }
+        let specs = collectImportSpecs(readRes.unwrap());
+        let si4 = 0;
+        while si4 < specs.length() {
+            recordModuleSpec(specs[si4], modules, out);
+            si4 = si4 + 1;
+        }
+    }
+}
+
+fn hasRnxExtension(name: String): Bool {
+    let dot = lastIndexOfStr(name, ".");
+    if dot <= 0 {
+        return false;
+    }
+    return name.slice(dot + 1, name.length()) == "rnx";
+}
+
+fn importedWrapperPaths(root: String, modules: Array<String>): Array<String> {
+    let roots: Array<String> = [root];
+    let vendor = Env.get("RNX_VENDOR_DIR");
+    if vendor.length() != 0 {
+        roots.push(vendor);
+    }
+    let found = new Set<String>();
+    let seenRoots = new Set<String>();
+    let visited: Array<String> = [];
+    let ri3 = 0;
+    while ri3 < roots.length() {
+        let candidate = roots[ri3];
+        ri3 = ri3 + 1;
+        if seenRoots.has(candidate) {
+            continue;
+        }
+        seenRoots.add(candidate);
+        scanDirForUsage(candidate, modules, found, visited);
+    }
+    return found.sortedValues();
+}
+
+fn layoutUsedPaths(root: String, itemModules: Array<String>, declared: Array<String>): Array<String> {
+    let usedSet = new Set<String>();
+    let imported = importedWrapperPaths(root, itemModules);
+    let i = 0;
+    while i < imported.length() {
+        usedSet.add(imported[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < declared.length() {
+        usedSet.add(declared[j]);
+        j = j + 1;
+    }
+    return usedSet.sortedValues();
+}

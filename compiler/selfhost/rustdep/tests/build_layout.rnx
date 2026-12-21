@@ -1,0 +1,811 @@
+//! Ported tests from `compiler/frontend/src/rustdep/build_layout.rs`
+//! plus the `usage.rs` import-scan tests that
+//! `layoutUsedPaths` depends on.
+//!
+//! Deviations: the parallel-map test asserts the serial and
+//! parallel-flagged dedupe agree (the port is serial; the Rust
+//! parallel paths preserve order by construction). Fixture
+//! digests carry the test pid, as the Rust suite does, because
+//! layouts land in the global build store.
+import {
+    BridgeInputs,
+    BridgeProfile,
+    LtoMode,
+    buildDigest,
+    buildGenerationCurrent,
+    declaredTypeNames,
+    dedupeNamedDeclarations,
+    dedupeNamedDeclarationsParallel,
+    exportedFnNames,
+    generateBuildLayout,
+    layoutUsedPaths,
+    importedWrapperPaths,
+    linkWrappersInto,
+    publishDir,
+    renameIdentifiers,
+    repairTwinCtorCalls,
+    repairWrapArity,
+    replaceCallAliases,
+    stagingPath,
+    wrapDeclArities,
+    writeBuildGenerationStamp
+} from "../lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn strInList(values: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-rustdep7e-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeFixture(path: String, text: String): Void {
+    let slash = -1;
+    let i = path.length() - 1;
+    while i >= 0 {
+        if slash < 0 && path.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i - 1;
+    }
+    if slash > 0 {
+        fs.mkdirAll(path.slice(0, slash));
+    }
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "fixture write " + path);
+}
+
+fn readFixture(path: String): String {
+    let r = fs.readText(path);
+    assert(r.isOk(), "fixture read " + path);
+    return r.unwrap();
+}
+
+fn countOccurrences(haystack: String, needle: String): Int {
+    let count = 0;
+    let scanFrom = 0;
+    let done = false;
+    while !done {
+        let rel = -1;
+        if scanFrom < haystack.length() {
+            rel = haystack.slice(scanFrom, haystack.length()).indexOf(needle);
+        }
+        if rel < 0 {
+            done = true;
+            break;
+        }
+        count = count + 1;
+        scanFrom = scanFrom + rel + needle.length();
+    }
+    return count;
+}
+
+fn containsText(haystack: String, needle: String): Bool {
+    return haystack.contains(needle);
+}
+
+fn makeLayoutInputs(profile: BridgeProfile, lto: LtoMode): BridgeInputs {
+    return new BridgeInputs([], "rustc-test", "llvm-test", "host-test", profile, lto, [], false, 0);
+}
+
+test fn wrapDeclAritiesToleratesMultibyteCharAtWindowEdge() {
+    let body0 = "export class Foo \{ static fn wrap(a: Int, b: Int): Int ";
+    let body = body0;
+    while body.length() < 4016 {
+        body = body + "a";
+    }
+    body = body + "\u{2192}";
+    body = body + " }";
+    let arities = wrapDeclArities(body);
+    let foo = arities.get("Foo");
+    assert(foo != null && (foo as Int) == 2, "Foo arity 2");
+}
+
+test fn declaredRustDependenciesAreLayoutUsedEvenWithoutImports() {
+    let savedVendor = withoutVendorDir();
+    let root = scratchDir("layout-used-declared");
+    writeFixture(root + "/main.rnx", "export fn main(): Int \{ return 0 }\n");
+    let used = layoutUsedPaths(root, [], ["probe"]);
+    assert(strInList(used, "probe"), "declared dependency must get a shim");
+    restoreVendorDir(savedVendor);
+}
+
+test fn cascadingAliasRenamesDoNotRewriteEachOther() {
+    let renames = new Map<String, String>();
+    renames.set("rustBufferSlice", "rustBufferSliceBuffer");
+    renames.set("rustBufferSliceBuffer", "rustBufferSliceBufferBuffer");
+    let body = "rustBufferSlice(this, a, b)\nrustBufferSliceBuffer(this)\nrnx_wgpu_Buffer_destroy(this)\n";
+    let replaced = replaceCallAliases(body, renames);
+    assert(replaced == "rustBufferSliceBuffer(this, a, b)\nrustBufferSliceBufferBuffer(this)\nrnx_wgpu_Buffer_destroy(this)\n", "cascading renames");
+}
+
+test fn layoutDigestIgnoresProfileAndLto() {
+    let surfaces = new Map<String, String>();
+    let monomorphs = new Map<String, Array<Array<String>>>();
+    let devInputs = makeLayoutInputs(BridgeProfile.Dev, LtoMode.Off);
+    let dev = buildDigest("wrapper", surfaces, monomorphs, [], [], devInputs);
+    let release = buildDigest("wrapper", surfaces, monomorphs, [], [], makeLayoutInputs(BridgeProfile.Release, LtoMode.Fat));
+    assert(dev == release, "profile and lto ignored");
+    let preservedDigest = buildDigest("wrapper", surfaces, monomorphs, [], ["Token"], devInputs);
+    assert(dev != preservedDigest, "preserved changes digest");
+    let usedDigest = buildDigest("wrapper", surfaces, monomorphs, ["probe"], [], devInputs);
+    assert(dev != usedDigest, "used changes digest");
+}
+
+test fn stagingPathsAreUniqueWithinAProcess() {
+    let root = "staging";
+    let first = stagingPath(root, "probe");
+    let second = stagingPath(root, "probe");
+    assert(first != second, "staging paths differ");
+    assert(first.startsWith("staging/"), "staging under root");
+}
+
+test fn freeFunctionRenamesSkipParametersAndFields() {
+    let source = "fn origin(x: Int): Int \{\n    return x\n}\nfn make(origin: Int): Int \{\n    return origin\n}\nexport \{ make }\n";
+    let fnMap = new Map<String, String>();
+    fnMap.set("origin", "Wgpuorigin");
+    let out = renameIdentifiers(source, new Map<String, String>(), fnMap, [], []);
+    assert(out.contains("fn Wgpuorigin("), "declaration renamed");
+    assert(out.contains("fn make(origin: Int)"), "parameter kept");
+    assert(out.contains("return origin"), "field use kept");
+}
+
+test fn generationStampRoundTrips() {
+    let dir = scratchDir("layout-gen-stamp");
+    let written = writeBuildGenerationStamp(dir);
+    assert(written.isOk(), "stamp written");
+    assert(buildGenerationCurrent(dir), "stamp current");
+    assert(readFixture(dir + "/_layout-gen").startsWith("gen:"), "stamp text");
+}
+
+test fn dedupeMergesStructFieldsIntoSameNameClass() {
+    let body = "pub struct Recording \{\n    let commands: Int\n}\n\nexport class Recording \{\n    let handle: Int\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(result.text.contains("pub struct Recording"), "struct kept");
+    assert(result.text.contains("export class Recording"), "class kept");
+    assert(result.text.contains("let handle: Int"), "handle kept");
+    assert(result.text.contains("let commands: Int"), "commands merged");
+}
+
+test fn dedupeMergesStructTwinFieldsIntoOpaqueClassTwin() {
+    let structure = "export struct Caps \{\n    let formats: Array<Int>\n    let format_capabilities: Array<Int>\n}\n";
+    let opaque = "export class Caps \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Caps \{ return new Caps(handle) }\n    fn colorSpaces(format: Int): Int \{ return 0 }\n}\n";
+    let result = dedupeNamedDeclarations(structure + opaque);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(countOccurrences(result.text, "class Caps") == 1, "one class");
+    assert(result.text.contains("let formats: Array<Int>"), "formats merged");
+    assert(result.text.contains("let format_capabilities: Array<Int>"), "capabilities merged");
+    assert(result.text.contains("let handle: Int"), "handle kept");
+    assert(result.text.contains("fn colorSpaces(format: Int): Int"), "method kept");
+}
+
+test fn dedupeMergeCarriesStructDefaultMemberAcrossTwins() {
+    let plain = "pub struct Features \{\n    let features_wgpu: Int\n    let features_webgpu: Int\n}\n";
+    let withDefault = "pub struct Features \{\n    let features_wgpu: Int\n    let features_webgpu: Int\n    static fn default_(): Features \{\n        let out_slots = ByteBuffer.allocate(16)\n        unsafe \{ rustFeaturesDefault(out_slots.handle) }\n        return Features(out_slots.readInt64LE(0), out_slots.readInt64LE(8))\n    }\n}\n";
+    let result = dedupeNamedDeclarations(plain + withDefault);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(countOccurrences(result.text, "pub struct Features") == 1, "one struct");
+    assert(countOccurrences(result.text, "static fn default_(): Features") == 1, "one default");
+    assert(result.text.contains("let features_wgpu: Int"), "wgpu field");
+    assert(result.text.contains("let features_webgpu: Int"), "webgpu field");
+}
+
+test fn dedupeClassTwinDefaultWinsOverStructTwinDefault() {
+    let loser = "export class FontContext \{\n    let handle: Int;\n    static fn default_(): FontContext \{\n        let result = 0\n        unsafe \{ result = rustFontContextDefault() }\n        return FontContext.wrap(result)\n    }\n}\n";
+    let winner = "export class FontContext \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): FontContext \{ return new FontContext(handle) }\n    static fn default_(): FontContext \{\n        let result = 0\n        unsafe \{ result = rustFontContextCreate() }\n        return FontContext.wrap(result)\n    }\n    fn collectionName(): Int \{ return 0 }\n}\n";
+    let result = dedupeNamedDeclarations(loser + winner);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(countOccurrences(result.text, "class FontContext \{") == 1, "one class");
+    assert(result.text.contains("rustFontContextCreate"), "winner default kept");
+    assert(!result.text.contains("rustFontContextDefault"), "loser default dropped");
+}
+
+test fn dedupeMergesClassTwinsFieldsAndMethods() {
+    let fieldTwin = "export class Caps \{\n    let handle: Int;\n    let formats: Array<Int>\n    init(handle: Int) \{ this.handle = handle }\n}\n";
+    let methodTwin = "export class Caps \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Caps \{ return new Caps(handle) }\n    fn colorSpaces(format: Int): Int \{\n        return 0\n    }\n}\n";
+    let result = dedupeNamedDeclarations(fieldTwin + methodTwin);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(countOccurrences(result.text, "export class Caps") == 1, "one class");
+    assert(result.text.contains("let formats: Array<Int>"), "formats merged");
+    assert(result.text.contains("static fn wrap(handle: Int): Caps"), "wrap merged");
+    assert(result.text.contains("fn colorSpaces(format: Int): Int"), "method merged");
+}
+
+test fn dedupeRewritesSingleArgCtorCallForClassOnlyTwin() {
+    let body = "export class Caps \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Caps \{ return new Caps(handle) }\n}\n\nfn make(slot: Int): Caps \{\n    return Caps(slot)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(result.text.contains("return Caps.wrap(slot)"), "ctor rewritten to wrap");
+    assert(result.text.contains("return new Caps(handle)"), "new kept");
+}
+
+test fn dedupeDoesNotRewriteEnumVariantDeclarationAsCtorCall() {
+    let body = "export class WgpuCreateSurfaceError \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): WgpuCreateSurfaceError \{ return new WgpuCreateSurfaceError(handle) }\n}\n\nexport class VelloCreateSurfaceError \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): VelloCreateSurfaceError \{ return new VelloCreateSurfaceError(handle) }\n}\n\npub enum VelloError \{\n    WgpuCreateSurfaceError(VelloCreateSurfaceError),\n    Unsupported,\n}\n\nfn make(slot: Int): WgpuCreateSurfaceError \{\n    return WgpuCreateSurfaceError(slot)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(result.text.contains("    WgpuCreateSurfaceError(VelloCreateSurfaceError),"), "variant declaration kept");
+    assert(result.text.contains("return WgpuCreateSurfaceError.wrap(slot)"), "ctor rewritten");
+}
+
+test fn dedupeKeepsCtorCallWhenStructTwinExists() {
+    let body = "pub struct Caps \{\n    let value: Int\n}\n\nexport class Caps \{\n    let handle: Int;\n}\n\nfn make(slot: Int): Caps \{\n    return Caps(slot)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(result.text.contains("return Caps(slot)"), "ctor call kept");
+    assert(!result.text.contains("Caps.wrap(slot)"), "not rewritten to wrap");
+}
+
+test fn dedupeKeepsStructTwinWhenCtorCallsUseIt() {
+    let body = "pub struct ExperimentalFeatures \{\n    let features_wgpu: Int\n    let features_webgpu: Int\n    static fn default_(): ExperimentalFeatures \{\n        return ExperimentalFeatures(0, 0)\n    }\n}\n\nexport class ExperimentalFeatures \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): ExperimentalFeatures \{ return new ExperimentalFeatures(handle) }\n}\n\nfn decode(slot: Int): ExperimentalFeatures \{\n    return ExperimentalFeatures(slot, slot)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.text.contains("pub struct ExperimentalFeatures"), "struct kept");
+    assert(!result.text.contains("export class ExperimentalFeatures"), "class dropped");
+    assert(result.text.contains("return ExperimentalFeatures(slot, slot)"), "ctor call kept");
+}
+
+test fn dedupeDropsMethodlessClassTwinWhenStructCtorCallsUseIt() {
+    let body = "pub struct Pair \{\n    let width: Int\n    let height: Int\n}\n\nexport class Pair \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Pair \{ return new Pair(handle) }\n    let width: Int\n    let height: Int\n}\n\nfn make(): Pair \{\n    return Pair(1, 2)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(strInList(result.dropped, "class:Pair"), "class twin dropped");
+    assert(result.text.contains("pub struct Pair"), "struct kept");
+    assert(!result.text.contains("export class Pair"), "class gone");
+    assert(result.text.contains("return Pair(1, 2)"), "ctor call kept");
+}
+
+test fn dedupeKeepsClassTwinWithMethodsDespiteStructCtorCalls() {
+    let body = "pub struct Pair \{\n    let width: Int\n    let height: Int\n}\n\nexport class Pair \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Pair \{ return new Pair(handle) }\n    fn area(): Int \{ return 0 }\n}\n\nfn make(): Pair \{\n    return Pair(1, 2)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(!strInList(result.dropped, "class:Pair"), "class twin kept");
+    assert(result.text.contains("export class Pair"), "class kept");
+    assert(result.text.contains("fn area(): Int"), "method kept");
+}
+
+test fn dedupeRepairsTwinStructCtorCallsViaWrapBlock() {
+    let body = "pub struct Pair \{\n    let width: Int\n    let height: Int\n    static fn default_(): Pair \{\n        return Pair(3, 4)\n    }\n}\n\nexport class Pair \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Pair \{ return new Pair(handle) }\n    fn area(): Int \{ return 0 }\n}\n\nfn make(): Pair \{\n    return Pair(1, 2)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(!result.text.contains("return Pair(1, 2)"), "make call repaired");
+    assert(!result.text.contains("return Pair(3, 4)"), "default call repaired");
+    assert(result.text.contains("return Pair.__rnx_from_fields(1, 2)"), "make via helper");
+    assert(result.text.contains("return Pair.__rnx_from_fields(3, 4)"), "default via helper");
+    assert(result.text.contains("static fn __rnx_from_fields(width: Int, height: Int): Pair"), "helper declared");
+    assert(result.text.contains("let __v = Pair.wrap(0)"), "helper wraps");
+    assert(result.text.contains("__v.width = width"), "width assigned");
+    assert(result.text.contains("__v.height = height"), "height assigned");
+    assert(!result.text.contains("__rnx_twin_"), "no twin marker");
+    assert(result.text.contains("export class Pair"), "class kept");
+    assert(result.text.contains("pub struct Pair"), "struct kept");
+}
+
+test fn dedupeRepairsTwinCtorCallsToNewWhenInitMatchesFields() {
+    let body = "pub struct Rect \{\n    let x0: Float\n    let y0: Float\n    let x1: Float\n    let y1: Float\n    static fn default_(): Rect \{\n        return Rect(0.0, 0.0, 1.0, 1.0)\n    }\n}\n\nexport class Rect \{\n    let handle: Int;\n    init(x0: Float, y0: Float, x1: Float, y1: Float) \{ this.handle = 0 }\n    static fn wrap(handle: Int): Rect \{ return new Rect(0.0, 0.0, 0.0, 0.0) }\n    fn area(): Float \{ return 0.0 }\n}\n\nfn make(): Rect \{\n    return Rect(1.0, 2.0, 3.0, 4.0)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.text.contains("return new Rect(1.0, 2.0, 3.0, 4.0)"), "make via new");
+    assert(result.text.contains("return new Rect(0.0, 0.0, 1.0, 1.0)"), "default via new");
+    assert(!result.text.contains("return Rect(1.0, 2.0, 3.0, 4.0)"), "bare call gone");
+    assert(!result.text.contains("__rnx_twin_"), "no twin marker");
+}
+
+test fn dedupeMergesEnumTwinsByVariantUnion() {
+    let body = "pub enum DeviceType \{\n    Speaker,\n    Microphone,\n    Headphones,\n    Headset,\n    Earpiece,\n    Handset,\n    HearingAid,\n    Dock,\n    Tuner,\n    Virtual,\n    Unknown,\n}\n\npub enum DeviceType \{\n    Other,\n    IntegratedGpu,\n    DiscreteGpu,\n    VirtualGpu,\n    Cpu,\n}\n\nfn make(): DeviceType \{\n    return DeviceType.Other\n}\n\nfn hear(): DeviceType \{\n    return DeviceType.Speaker\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(countOccurrences(result.text, "pub enum DeviceType") == 1, "one enum");
+    assert(result.text.contains("    Speaker,"), "speaker kept");
+    assert(result.text.contains("    Other,"), "other merged");
+    assert(result.text.contains("    IntegratedGpu,"), "integrated merged");
+    assert(result.text.contains("    Cpu,"), "cpu merged");
+}
+
+test fn dedupePrefersTypedArrayMemberOverIntFallback() {
+    let untyped = "export class Cluster \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Cluster \{ return new Cluster(handle) }\n    fn glyphs(): Array<Int> \{\n    let out: Array<Int> = []\n    return out\n    }\n    fn baseline(): Float \{ return 0.0 }\n}\n";
+    let typed = "export class Cluster \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Cluster \{ return new Cluster(handle) }\n    fn glyphs(): Array<Glyph> \{\n    let out: Array<Glyph> = []\n    return out\n    }\n}\n";
+    let result = dedupeNamedDeclarations(untyped + typed);
+    assert(countOccurrences(result.text, "export class Cluster") == 1, "one class");
+    assert(result.text.contains("fn glyphs(): Array<Glyph>"), "typed member wins");
+    assert(!result.text.contains("fn glyphs(): Array<Int>"), "int fallback gone");
+    assert(result.text.contains("fn baseline(): Float"), "baseline merged");
+}
+
+test fn dedupeOrdersStructTwinBeforeClassTwin() {
+    let body = "export class Pair \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Pair \{ return new Pair(handle) }\n    fn area(): Int \{ return 0 }\n}\n\npub struct Pair \{\n    let width: Int\n    let height: Int\n}\n\nfn make(): Pair \{\n    return Pair(1, 2)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    let structAt = result.text.indexOf("pub struct Pair");
+    let classAt = result.text.indexOf("export class Pair");
+    assert(structAt >= 0 && classAt >= 0 && structAt < classAt, "struct ordered first");
+    assert(result.text.contains("return Pair.__rnx_from_fields(1, 2)"), "call via helper");
+}
+
+test fn dedupePicksEnumTwinWhenVariantUsesDominate() {
+    let body = "pub struct Size \{\n    let width: Int\n    let height: Int\n    let depth: Int\n    let extra: Int\n    static fn default_(): Size \{\n        return Size(0, 0, 0, 0)\n    }\n}\n\npub enum Size \{\n    Physical(Int),\n    Logical(Float),\n}\n\nfn make(): Size \{\n    return Size.Physical(3)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.text.contains("pub enum Size"), "enum kept");
+    assert(!result.text.contains("pub struct Size"), "struct dropped");
+    assert(strInList(result.dropped, "type:Size"), "type dropped note");
+}
+
+test fn dedupePicksStructTwinWhenCtorUsesDominate() {
+    let body = "pub struct Size \{\n    let width: Int\n    let height: Int\n}\n\npub enum Size \{\n    Physical(Int),\n    Logical(Float),\n    Other(Int),\n    More(Int),\n    EvenMore(Int),\n    Extra(Int),\n}\n\nfn make(): Size \{\n    return Size(1, 2)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.text.contains("pub struct Size"), "struct kept");
+    assert(!result.text.contains("pub enum Size"), "enum dropped");
+}
+
+test fn dedupeMergeSkipsLoserWithMalformedMember() {
+    let winner = "export class Caps \{\n    let handle: Int;\n    fn a(): Int \{ return 1 }\n    fn b(): Int \{ return 2 }\n    fn c(): Int \{ return 3 }\n}\n";
+    let loser = "export class Caps \{\n    let formats: Array<Int>\n    somethingElse()\n}\n";
+    let result = dedupeNamedDeclarations(winner + loser);
+    assert(strInList(result.dropped, "class:Caps"), "conflict reported");
+    assert(countOccurrences(result.text, "export class Caps") == 1, "one class");
+    assert(!result.text.contains("let formats: Array<Int>"), "malformed loser skipped");
+    assert(!result.text.contains("somethingElse"), "malformed member gone");
+}
+
+test fn dedupeDropsClassTwinWhenVariantConstructionsUseTheEnum() {
+    let body = "export class Handle \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Handle \{ return new Handle(handle) }\n}\n\npub enum Handle \{\n    UiKit(Int),\n    AppKit(Int),\n}\n\nfn make(slot: Int): Handle \{\n    return Handle.UiKit(slot)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(strInList(result.dropped, "class:Handle"), "class dropped note");
+    assert(countOccurrences(result.text, "pub enum Handle") == 1, "one enum");
+    assert(!result.text.contains("export class Handle"), "class gone");
+    assert(result.text.contains("return Handle.UiKit(slot)"), "variant call kept");
+}
+
+test fn dedupeDropsEnumTwinWhenWrapCallsUseTheClass() {
+    let body = "export class Handle \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Handle \{ return new Handle(handle) }\n}\n\npub enum Handle \{\n    UiKit(Int),\n    AppKit(Int),\n}\n\nfn make(slot: Int): Handle \{\n    return Handle.wrap(slot)\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(strInList(result.dropped, "type:Handle"), "type dropped note");
+    assert(countOccurrences(result.text, "export class Handle") == 1, "one class");
+    assert(!result.text.contains("pub enum Handle"), "enum gone");
+    assert(result.text.contains("return Handle.wrap(slot)"), "wrap call kept");
+}
+
+test fn dedupeMergeReportsConflictingFieldTypesLoudly() {
+    let body = "export class Caps \{\n    let formats: Int\n    fn a(): Int \{ return 1 }\n    fn b(): Int \{ return 2 }\n    fn c(): Int \{ return 3 }\n}\n\nexport class Caps \{\n    let formats: String\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(strInList(result.dropped, "class:Caps"), "conflict reported");
+    assert(countOccurrences(result.text, "export class Caps") == 1, "one class");
+    assert(result.text.contains("let formats: Int"), "winner field kept");
+    assert(!result.text.contains("let formats: String"), "loser field gone");
+}
+
+test fn mergeRepairsWrapArityToTheWinningDeclaration() {
+    let facade = "export class DisplayHandle \{\n    let handle: Int;\n    let tag: Int;\n    init(handle: Int, tag: Int) \{ this.handle = handle; this.tag = tag }\n    static fn wrap(handle: Int, tag: Int): DisplayHandle \{ return new DisplayHandle(handle, tag) }\n    fn asRaw(): Int \{ return this.handle }\n}\n";
+    let concrete = "export class DisplayHandle \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): DisplayHandle \{ return new DisplayHandle(handle) }\n    static fn android(): DisplayHandle \{\n    let result = 0\n    unsafe \{ result = rustDisplayHandleAndroid() }\n    return DisplayHandle.wrap(result, 0)\n    }\n    fn asRaw(): Int \{ return this.handle }\n}\n";
+    let caller = "fn displayHandle(): DisplayHandle \{\n    let out_slots = ByteBuffer.allocate(8) // \u{b2} test\n    return DisplayHandle.wrap(out_slots.readInt64LE(0), 0)\n}\n";
+    let combined = facade + concrete + caller;
+    let deduped = dedupeNamedDeclarations(combined);
+    assert(deduped.dropped.length() == 1 && deduped.dropped[0] == "class:DisplayHandle", "dropped note");
+    let merged = repairWrapArity(deduped.text);
+    assert(countOccurrences(merged, "export class DisplayHandle") == 1, "one class");
+    assert(merged.contains("static fn wrap(handle: Int): DisplayHandle"), "winner wrap kept");
+    assert(merged.contains("DisplayHandle.wrap(result)"), "arity repaired call");
+    assert(merged.contains("DisplayHandle.wrap(out_slots.readInt64LE(0))"), "caller repaired");
+    assert(!merged.contains("DisplayHandle.wrap(result, 0)"), "old call gone");
+    assert(!merged.contains("DisplayHandle.wrap(out_slots.readInt64LE(0), 0)"), "old caller gone");
+}
+
+test fn dedupeKeepsTheLargerDuplicateClass() {
+    let body = "export class WindowHandle \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): WindowHandle \{ return new WindowHandle(handle) }\n}\n\nexport class WindowHandle \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): WindowHandle \{ return new WindowHandle(handle) }\n    fn asRaw(): Int \{\n        return this.handle\n    }\n}\n";
+    let result = dedupeNamedDeclarations(body);
+    assert(result.dropped.length() == 0, "nothing dropped");
+    assert(countOccurrences(result.text, "export class WindowHandle") == 1, "one class");
+    assert(result.text.contains("fn asRaw()"), "larger body kept");
+}
+
+test fn qualifiedEnumRenamesDeclarationFallbackAndAnnotationTogether() {
+    let body = "pub enum FfmpegContext \{\n    Input(Int),\n}\n\nfn make(value: FfmpegContext?): FfmpegContext \{\n    return (value ?? FfmpegContext.Input(0))\n}\n";
+    let rename = new Map<String, String>();
+    rename.set("FfmpegContext", "FfmpegContextEnum");
+    let out = renameIdentifiers(body, rename, new Map<String, String>(), [], []);
+    assert(out.contains("pub enum FfmpegContextEnum \{"), "declaration renamed");
+    assert(out.contains("value: FfmpegContextEnum?"), "annotation renamed");
+    assert(out.contains("FfmpegContextEnum.Input(0)"), "fallback renamed");
+}
+
+test fn exportedFnNamesExcludesClassMethods() {
+    let source = "export fn free(): Int \{\n    return 1\n}\nexport class Holder \{\n    static fn wrap(): Holder \{\n        return new Holder()\n    }\n}\n";
+    let names = exportedFnNames(source);
+    assert(strInList(names, "free"), "free fn present");
+    assert(!strInList(names, "wrap"), "method excluded");
+}
+
+fn withoutVendorDir(): String {
+    let saved = Env.get("RNX_VENDOR_DIR");
+    Env.set("RNX_VENDOR_DIR", "");
+    return saved;
+}
+
+fn restoreVendorDir(saved: String): Void {
+    Env.set("RNX_VENDOR_DIR", saved);
+}
+
+fn layoutScratch(tag: String): String {
+    let base = scratchDir(tag);
+    Env.set("RNX_CACHE_HOME", base + "/global-cache");
+    fs.mkdirAll(base + "/global-cache");
+    return base;
+}
+
+fn runGenerateLayout(wrapperDir: String, digestTag: String): String {
+    let digest = digestTag + "-" + Process.pid().toString();
+    let result = generateBuildLayout(wrapperDir, digest, [], false, []);
+    if result.isErr() {
+        assert(false, "generateBuildLayout failed for " + digestTag);
+        return "";
+    }
+    return result.unwrap();
+}
+
+test fn layoutCanonicalizesSingleSymbolAliasAcrossImportAndDeclOnlyChunks() {
+    let base = layoutScratch("layout-alias-canonical");
+    let wrapperDir = base + "/wrappers";
+    let decl = "pub struct Descriptor \{\n    let width: Int\n    static fn default_(): Descriptor \{\n        let out_slots = ByteBuffer.allocate(8)\n        unsafe \{ rustParleyDescriptorDefault(out_slots.handle) }\n        return Descriptor(out_slots.readInt64LE(0))\n    }\n}\n";
+    let importBlock = "import \{\n    fn rnx_parley_style_Descriptor_default(out_slots: Int): Void as rustParleyDescriptorDefault,\n} from native \"rnx_rust_bridge\"\n\n";
+    writeFixture(wrapperDir + "/_manifest.tsv", "wgpu\twgpu\tDescriptor\nstyle/Descriptor\tparley\tDescriptor\nother\tother\tDescriptor\n");
+    writeFixture(wrapperDir + "/wgpu.rnx", importBlock + decl);
+    let styleBlock = "import \{\n    fn rnx_parley_style_other(out_slots: Int): Void as rustParleyOther,\n    fn rnx_parley_style_Descriptor_default(out_slots: Int): Void as rustParleyDescriptorDefault\n} from native \"rnx_rust_bridge\"\n\n";
+    writeFixture(wrapperDir + "/style/Descriptor.rnx", styleBlock + decl);
+    writeFixture(wrapperDir + "/other.rnx", decl);
+    let dir = runGenerateLayout(wrapperDir, "alias-canonical");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(countOccurrences(bridge, "as rustParleyDescriptorDefaultStyleDescriptor") == 1, "canonical alias once");
+    assert(bridge.contains("rustParleyDescriptorDefaultStyleDescriptor(out_slots.handle)"), "call renamed");
+    assert(!bridge.contains("rustParleyDescriptorDefault("), "old alias call gone");
+    assert(!bridge.contains("rustParleyDescriptorDefaultWgpu("), "wgpu alias gone");
+    assert(!bridge.contains("rustParleyDescriptorDefaultOther("), "other alias gone");
+}
+
+test fn layoutRenamesBorrowedTypeRefsByDominantSymbolPrefix() {
+    let base = layoutScratch("layout-borrowed-ref-canonical");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "wgpu\twgpu\tComputePipeline\nvello\tvello\tComputePipeline\nnokhwa\tnokhwa\tComputePass\n");
+    let pipelineDecl = "export class ComputePipeline \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n}\n";
+    writeFixture(wrapperDir + "/wgpu.rnx", pipelineDecl);
+    writeFixture(wrapperDir + "/vello.rnx", pipelineDecl);
+    let passBlock = "export class ComputePass \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    fn setPipeline(pipeline: ComputePipeline): Void \{\n    unsafe \{ rustComputePassSetPipelineWgpu(this.handle, pipeline.handle) }\n    return this\n    }\n}\n";
+    writeFixture(wrapperDir + "/nokhwa.rnx", passBlock);
+    let dir = runGenerateLayout(wrapperDir, "borrowed-ref-canonical");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pipeline: WgpuComputePipeline"), "borrowed ref renamed");
+    assert(!bridge.contains("pipeline: ComputePipeline"), "old ref gone");
+}
+
+test fn shimsExportNamesPresentInTheBridge() {
+    let base = layoutScratch("layout-shim-symmetry");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "wgpu\twgpu\t\n");
+    writeFixture(wrapperDir + "/wgpu.rnx", "export fn isBrowserWebgpuSupported(): Bool \{\n    return true\n}\nfn newInstanceWithWebgpuDetection(): Int \{\n    return 1\n}\nexport \{ newInstanceWithWebgpuDetection }\n");
+    let dir = runGenerateLayout(wrapperDir, "shim-symmetry");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    let shim = readFixture(dir + "/wgpu.rnx");
+    assert(bridge.contains("export fn WgpuisBrowserWebgpuSupported(): Bool"), "bridge fn renamed");
+    assert(shim.contains("export \{ WgpuisBrowserWebgpuSupported as isBrowserWebgpuSupported }"), "shim fn export");
+    assert(shim.contains("export \{ WgpunewInstanceWithWebgpuDetection as newInstanceWithWebgpuDetection }"), "shim second export");
+}
+
+test fn layoutShimExportsRoutedLocalAlias() {
+    let base = layoutScratch("layout-routed-local-alias");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "vello_cpu\tvello_cpu\tKurboAffine,Affine=KurboAffine\n");
+    writeFixture(wrapperDir + "/vello_cpu.rnx", "pub struct KurboAffine \{\n    let a: Float\n    let b: Float\n    let c: Float\n    let d: Float\n    let e: Float\n    let f: Float\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "routed-local-alias");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pub struct VelloCpuKurboAffine \{"), "bridge struct renamed");
+    let shim = readFixture(dir + "/vello_cpu.rnx");
+    assert(shim.contains("as KurboAffine }"), "canonical shim export");
+    assert(shim.contains("as Affine }"), "alias shim export");
+}
+
+test fn layoutShimAliasCollisionIsLoudAndKeepsCanonical() {
+    let base = layoutScratch("layout-routed-alias-collision");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "vello_cpu\tvello_cpu\tKurboAffine,Affine,Affine=KurboAffine\n");
+    writeFixture(wrapperDir + "/vello_cpu.rnx", "pub struct KurboAffine \{\n    let a: Float\n}\n\npub struct Affine \{\n    let x: Float\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "routed-alias-collision");
+    let shim = readFixture(dir + "/vello_cpu.rnx");
+    assert(shim.contains("as Affine }"), "affine shim present");
+    assert(!shim.contains("VelloCpuKurboAffine as Affine"), "collision alias not exported");
+    assert(shim.contains("as KurboAffine }"), "kurbo shim present");
+    let reportRes = fs.readText(dir + "/dedupe.unsupported.md");
+    assert(reportRes.isOk() && reportRes.unwrap().contains("alias-collision:vello_cpu::Affine"), "collision reported");
+}
+
+test fn layoutSameLocalNameDistinctTypesKeepDefinedShimExports() {
+    let base = layoutScratch("layout-distinct-local-names");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tImageFormat\nbeta\tbeta\tImageFormat\ngamma\tgamma\tImageFormat\n");
+    writeFixture(wrapperDir + "/alpha.rnx", "pub enum ImageFormat \{\n    Rgba8,\n}\n\nfn makeAlpha(): ImageFormat \{\n    return ImageFormat.Rgba8\n}\n");
+    writeFixture(wrapperDir + "/beta.rnx", "export class ImageFormat \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): ImageFormat \{ return new ImageFormat(handle) }\n}\n\nexport fn allBits(): Int \{\n    return 1\n}\n\nexport \{ allBits as all }\n");
+    writeFixture(wrapperDir + "/gamma.rnx", "pub struct ImageFormat \{\n    let width: Int\n}\n\nfn makeGamma(): ImageFormat \{\n    return ImageFormat(1)\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "distinct-local-names");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pub enum AlphaImageFormat"), "alpha enum renamed");
+    assert(bridge.contains("export class BetaImageFormat"), "beta class renamed");
+    assert(bridge.contains("pub struct GammaImageFormat"), "gamma struct renamed");
+    let defined = new Set<String>();
+    let definedTypes = declaredTypeNames(bridge);
+    let dti = 0;
+    while dti < definedTypes.length() {
+        defined.add(definedTypes[dti]);
+        dti = dti + 1;
+    }
+    let definedFns = exportedFnNames(bridge);
+    let dfi = 0;
+    while dfi < definedFns.length() {
+        defined.add(definedFns[dfi]);
+        dfi = dfi + 1;
+    }
+    let modules = ["alpha", "beta", "gamma"];
+    let mi = 0;
+    while mi < modules.length() {
+        let shim = readFixture(dir + "/" + modules[mi] + ".rnx");
+        assert(shim.contains("as ImageFormat }"), "shim export for " + modules[mi]);
+        mi = mi + 1;
+    }
+    let betaShim = readFixture(dir + "/beta.rnx");
+    assert(!betaShim.contains("export \{ all as all }"), "identity alias dropped");
+}
+
+test fn layoutRetargetsTwinCtorCallsByDeclaredShape() {
+    let base = layoutScratch("layout-twin-ctor-retarget");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tLimits,Holder\nbeta\tbeta\tLimits,Holder\n");
+    writeFixture(wrapperDir + "/alpha.rnx", "pub struct Limits \{\n    let a: Int\n    let b: Int\n    let c: Int\n}\n\npub struct Holder \{\n    let lim: Limits\n    static fn default_(): Holder \{\n        return Holder(Limits(1, 2, 3))\n    }\n}\n");
+    writeFixture(wrapperDir + "/beta.rnx", "pub struct Limits \{\n    let bytes: Int\n}\n\npub struct Holder \{\n    let lim: Limits?\n    static fn default_(): Holder \{\n        let held: Limits? = null\n        held = Limits(1, 2, 3)\n        return Holder(held)\n    }\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "twin-ctor-retarget");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pub struct AlphaLimits"), "alpha limits renamed");
+    assert(bridge.contains("pub struct BetaLimits"), "beta limits renamed");
+    assert(bridge.contains("let lim: AlphaLimits?"), "beta holder retargeted annotation");
+    assert(bridge.contains("held = AlphaLimits(1, 2, 3)"), "beta ctor retargeted");
+    assert(!bridge.contains("BetaLimits(1, 2, 3)"), "old call gone");
+    assert(bridge.contains("AlphaLimits(1, 2, 3)"), "alpha call kept");
+}
+
+test fn layoutCollapsesClassTwinToTheCanonicalEnumOfTheSameLocalName() {
+    let base = layoutScratch("layout-enum-collapse");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tBlendFactor\ngamma\tgamma\tZero\nbeta\tbeta\tBlendFactor\n");
+    writeFixture(wrapperDir + "/alpha.rnx", "pub enum BlendFactor \{\n    Zero,\n    One,\n}\n\nfn makeAlpha(): BlendFactor \{\n    return BlendFactor.One\n}\n");
+    writeFixture(wrapperDir + "/beta.rnx", "export class BlendFactor \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): BlendFactor \{ return new BlendFactor(handle) }\n}\n\npub struct Holder \{\n    let factor: BlendFactor\n}\n\nfn readBeta(): BlendFactor \{\n    return BlendFactor.Zero\n}\n");
+    writeFixture(wrapperDir + "/gamma.rnx", "pub struct Zero \{\n    let value: Int\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "enum-collapse");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(countOccurrences(bridge, "pub enum AlphaBlendFactor") == 1, "one alpha enum");
+    assert(!bridge.contains("class AlphaBlendFactor"), "alpha class gone");
+    assert(!bridge.contains("BetaBlendFactor"), "beta twin gone");
+    assert(bridge.contains("return AlphaBlendFactor.Zero"), "variant call retargeted");
+    assert(bridge.contains("return AlphaBlendFactor.One"), "alpha call retargeted");
+    assert(bridge.contains("let factor: AlphaBlendFactor"), "annotation retargeted");
+    assert(!bridge.contains("AlphaBlendFactor.GammaZero"), "no gamma variant");
+}
+
+test fn layoutKeepsClassTwinWhenClassUseReachesTheTypeOutsideItsDecl() {
+    let base = layoutScratch("layout-enum-collapse-guard");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tThing\nbeta\tbeta\tThing\n");
+    writeFixture(wrapperDir + "/alpha.rnx", "pub enum Thing \{\n    A,\n    B,\n}\n");
+    writeFixture(wrapperDir + "/beta.rnx", "export class Thing \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Thing \{ return new Thing(handle) }\n}\n\nfn make(): Thing \{\n    return Thing.wrap(1)\n}\n\nfn read(): Thing \{\n    return Thing.A\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "enum-collapse-guard");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pub enum AlphaThing"), "alpha enum kept");
+    assert(bridge.contains("export class BetaThing"), "beta class kept");
+    assert(bridge.contains("return BetaThing.wrap(1)"), "wrap call kept");
+    assert(bridge.contains("return AlphaThing.A"), "variant retargeted");
+}
+
+test fn layoutRetargetsVariantBlocksWhenTheLocalNameCollidesWithAClass() {
+    let base = layoutScratch("layout-enum-blocked");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\tBuffer\nbeta\tbeta\tBuffer,Binding,Holder\n");
+    writeFixture(wrapperDir + "/alpha.rnx", "pub enum Buffer \{\n    Default,\n    Fixed(Int),\n}\n");
+    writeFixture(wrapperDir + "/beta.rnx", "export class Buffer \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Buffer \{ return new Buffer(handle) }\n}\n\nexport class Binding \{\n    let size: Buffer\n    fn get(): Buffer \{ return Buffer.wrap(1) }\n}\n\npub struct Holder \{\n    let buffer: Buffer\n    static fn make(): Holder \{\n        let value = Buffer.Default\n        return Holder(value)\n    }\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "enum-blocked");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pub enum AlphaBuffer"), "alpha enum kept");
+    assert(bridge.contains("export class BetaBuffer"), "beta class kept");
+    assert(bridge.contains("let size: BetaBuffer"), "binding annotation kept");
+    assert(bridge.contains("return BetaBuffer.wrap(1)"), "wrap kept");
+    assert(bridge.contains("let buffer: AlphaBuffer"), "holder annotation retargeted");
+    assert(bridge.contains("let value = AlphaBuffer.Default"), "variant block retargeted");
+    assert(!bridge.contains("let value = BetaBuffer.Default"), "variant not on class");
+}
+
+test fn layoutKeepsOwnerCanonicalClassRefsFromASameNamedEnumChunk() {
+    let base = layoutScratch("layout-owner-canonical-opaque");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "ffmpeg\tffmpeg\tLevel,RenderSettings\nvello_cpu\tvello_cpu\tLevel,RenderSettings\n");
+    writeFixture(wrapperDir + "/ffmpeg.rnx", "pub enum Level \{\n    Quiet,\n    Trace,\n}\n\npub struct RenderSettings \{\n    let level: VelloCpuLevel\n    let num_threads: Int\n    static fn default_(): RenderSettings \{\n        let out_slots = ByteBuffer.allocate(16)\n        return RenderSettings(VelloCpuLevel.wrap(out_slots.readInt64LE(0)), out_slots.readInt64LE(8))\n    }\n}\n\nfn current(): Level \{\n    return Level.Trace\n}\n");
+    writeFixture(wrapperDir + "/vello_cpu.rnx", "export class Level \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Level \{ return new Level(handle) }\n}\n");
+    let dir = runGenerateLayout(wrapperDir, "owner-canonical-opaque");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    assert(bridge.contains("pub enum FfmpegLevel"), "ffmpeg enum kept");
+    assert(bridge.contains("export class VelloCpuLevel"), "vello class kept");
+    assert(bridge.contains("let level: VelloCpuLevel"), "owner ref kept");
+    assert(bridge.contains("return FfmpegRenderSettings(VelloCpuLevel.wrap(out_slots.readInt64LE(0)), out_slots.readInt64LE(8))"), "owner ctor kept");
+    assert(bridge.contains("return FfmpegLevel.Trace"), "enum variant retargeted");
+    assert(!bridge.contains("FfmpegLevel.wrap("), "no wrap on enum");
+    assert(!bridge.contains("FfmpegLevel(out_slots"), "no ctor on enum");
+}
+
+test fn publishDirReplacesOnlyMissingTargets() {
+    let base = scratchDir("layout-publish");
+    let staged = stagingPath(base, "stage");
+    writeFixture(staged + "/bridge.rnx", "one");
+    let target = base + "/target";
+    let first = publishDir(staged, target);
+    assert(first.isOk(), "first publish");
+    assert(readFixture(target + "/bridge.rnx") == "one", "first content");
+    let stagedAgain = stagingPath(base, "stage");
+    writeFixture(stagedAgain + "/bridge.rnx", "two");
+    let second = publishDir(stagedAgain, target);
+    assert(second.isOk(), "second publish keeps target");
+    assert(readFixture(target + "/bridge.rnx") == "one", "content kept");
+    assert(!fs.exists(stagedAgain), "staged cleaned");
+}
+
+test fn linkWrappersIntoMaterializesEveryFileInBothRoots() {
+    let base = scratchDir("layout-link-wrappers");
+    let global = base + "/global";
+    let i = 0;
+    while i < 20 {
+        let dir = global + "/sub" + (i % 3).toString();
+        writeFixture(dir + "/file" + i.toString() + ".rnx", "content " + i.toString() + "\n");
+        i = i + 1;
+    }
+    let rootA = base + "/a";
+    let rootB = base + "/b";
+    writeFixture(rootA + "/sub0/file0.rnx", "stale\n");
+    linkWrappersInto([rootA, rootB], global);
+    let j = 0;
+    while j < 20 {
+        let relative = "sub" + (j % 3).toString() + "/file" + j.toString() + ".rnx";
+        assert(readFixture(rootA + "/" + relative) == "content " + j.toString() + "\n", "root A file " + relative);
+        assert(readFixture(rootB + "/" + relative) == "content " + j.toString() + "\n", "root B file " + relative);
+        j = j + 1;
+    }
+    let st = fs.stat(rootA + "/sub0/file0.rnx");
+    assert(st.isOk() && st.unwrap().isLink, "warm-hit linking symlinks");
+}
+
+test fn parallelDedupeMatchesSerialOnLargeBody() {
+    let bodyParts: Array<String> = [];
+    let i = 0;
+    while i < 4000 {
+        bodyParts.push("export class Solo" + i.toString() + " \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Solo" + i.toString() + " \{ return new Solo" + i.toString() + "(handle) }\n    fn value" + i.toString() + "(): Int \{ return " + i.toString() + " }\n}\n");
+        bodyParts.push("export class Shared \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n}\n");
+        bodyParts.push("pub struct Twin \{\n    let width: Int\n    let height: Int\n}\n\nexport class Twin \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Twin \{ return new Twin(handle) }\n}\n\nfn useTwin(): Twin \{\n    return Twin(1, 2)\n}\n");
+        bodyParts.push("pub enum Mode \{\n    On,\n    Off,\n}\n\nexport class Mode \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): Mode \{ return new Mode(handle) }\n}\n\nfn readMode(): Mode \{\n    return Mode.On\n}\n");
+        i = i + 1;
+    }
+    let body = bodyParts.join("");
+    let serial = dedupeNamedDeclarationsParallel(body, false);
+    let parallel = dedupeNamedDeclarationsParallel(body, true);
+    assert(parallel.text == serial.text, "parallel output matches serial");
+    assert(parallel.dropped.length() == serial.dropped.length(), "parallel dropped matches serial");
+    let di = 0;
+    while di < serial.dropped.length() {
+        assert(parallel.dropped[di] == serial.dropped[di], "dropped entry matches");
+        di = di + 1;
+    }
+    assert(serial.text.contains("pub struct Twin"), "struct twin kept");
+    assert(!serial.text.contains("export class Twin"), "class twin dropped for struct ctor calls");
+    assert(countOccurrences(serial.text, "export class Shared") == 1, "shared deduped");
+    assert(!serial.text.contains("export class Mode"), "class twin dropped for variant use");
+}
+
+test fn repairTwinCtorCallsRetargetsOnLargeBody() {
+    let body0 = "pub struct AlphaLimits \{\n    let a: Int\n    let b: Int\n    let c: Int\n}\n\npub struct BetaLimits \{\n    let bytes: Int\n}\n\npub struct BetaHolder \{\n    let lim: BetaLimits?\n    static fn default_(): BetaHolder \{\n        let held: BetaLimits? = null\n        held = BetaLimits(1, 2, 3)\n        return BetaHolder(held)\n    }\n}\n";
+    let parts: Array<String> = [body0];
+    let i = 0;
+    while i < 34000 {
+        parts.push("pub struct Filler" + i.toString() + " \{\n    let value: Int\n}\n");
+        i = i + 1;
+    }
+    let localByCanonical = new Map<String, Array<String>>();
+    localByCanonical.set("AlphaLimits", ["Limits"]);
+    localByCanonical.set("BetaLimits", ["Limits"]);
+    let repaired = repairTwinCtorCalls(parts.join(""), localByCanonical);
+    assert(repaired.contains("held = AlphaLimits(1, 2, 3)"), "retargeted call missing");
+    assert(!repaired.contains("BetaLimits(1, 2, 3)"), "old call kept");
+}
+
+test fn layoutThreeLargeFilesKeepCanonicalNamesAndShims() {
+    let base = layoutScratch("layout-three-large-files");
+    let wrapperDir = base + "/wrappers";
+    writeFixture(wrapperDir + "/_manifest.tsv", "alpha\talpha\t\nbeta\tbeta\t\ngamma\tgamma\t\n");
+    let modules = ["alpha", "beta", "gamma"];
+    let mi = 0;
+    while mi < modules.length() {
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < 300 {
+            parts.push("pub struct Item" + i.toString() + " \{\n    let value: Int\n}\n\nfn make" + i.toString() + "(): Item" + i.toString() + " \{\n    return Item" + i.toString() + "(0)\n}\n");
+            i = i + 1;
+        }
+        writeFixture(wrapperDir + "/" + modules[mi] + ".rnx", parts.join(""));
+        mi = mi + 1;
+    }
+    let dir = runGenerateLayout(wrapperDir, "three-large-files");
+    let bridge = readFixture(dir + "/bridge.rnx");
+    let prefixes = ["Alpha", "Beta", "Gamma"];
+    let pi = 0;
+    while pi < prefixes.length() {
+        assert(bridge.contains("pub struct " + prefixes[pi] + "Item0"), prefixes[pi] + " first decl missing");
+        assert(bridge.contains("pub struct " + prefixes[pi] + "Item299"), prefixes[pi] + " last decl missing");
+        pi = pi + 1;
+    }
+    let mi2 = 0;
+    while mi2 < modules.length() {
+        let shim = readFixture(dir + "/" + modules[mi2] + ".rnx");
+        assert(shim.contains("as Item299 }"), "shim for " + modules[mi2]);
+        mi2 = mi2 + 1;
+    }
+}
+
+test fn collectDirectAndNestedWrapperPaths() {
+    let savedVendor = withoutVendorDir();
+    let dir = scratchDir("wrapper-usage");
+    writeFixture(dir + "/main.rnx", "import \{ a } from \"probe\"\nimport \{ b } from \"probe/nested/widget\"\nimport \{ c } from \"@std/bytes\"\n");
+    let found = importedWrapperPaths(dir, ["probe"]);
+    assert(strInList(found, "probe"), "direct wrapper path");
+    assert(strInList(found, "probe/nested/widget"), "nested wrapper path");
+    assert(!strInList(found, "@std/bytes"), "stdlib ignored");
+    restoreVendorDir(savedVendor);
+}
+
+test fn collectMultilineImportClause() {
+    let savedVendor = withoutVendorDir();
+    let dir = scratchDir("wrapper-usage-multiline");
+    writeFixture(dir + "/main.rnx", "import \{\n    a,\n    b\n} from \"probe\"\n");
+    let found = importedWrapperPaths(dir, ["probe"]);
+    assert(strInList(found, "probe"), "multiline import found");
+    restoreVendorDir(savedVendor);
+}
+
+test fn stringsOutsideImportSourcesAreIgnored() {
+    let savedVendor = withoutVendorDir();
+    let dir = scratchDir("wrapper-usage-false-positive");
+    writeFixture(dir + "/main.rnx", "export default \{ name: \"probe\" }\n");
+    let found = importedWrapperPaths(dir, ["probe"]);
+    assert(found.length() == 0, "no false positive");
+    restoreVendorDir(savedVendor);
+}
+
+test fn symlinkCycleTerminates() {
+    let savedVendor = withoutVendorDir();
+    let dir = scratchDir("wrapper-usage-cycle");
+    writeFixture(dir + "/main.rnx", "import \{ a } from \"probe\"\n");
+    let linked = fs.symlink(dir, dir + "/loop");
+    assert(linked.isOk(), "cycle fixture link");
+    let found = importedWrapperPaths(dir, ["probe"]);
+    assert(strInList(found, "probe"), "cycle scan terminates");
+    restoreVendorDir(savedVendor);
+}
