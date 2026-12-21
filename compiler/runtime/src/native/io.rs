@@ -844,6 +844,187 @@ pub unsafe extern "C" fn rnx_file_tell(handle: *mut u8) -> i64 {
     file_tell_impl(handle)
 }
 
+std::thread_local! {
+    static FILE_LOCK_ERR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn file_lock_set_err(msg: String) {
+    FILE_LOCK_ERR.with(|e| *e.borrow_mut() = msg);
+}
+
+pub fn file_lock_err_impl() -> String {
+    FILE_LOCK_ERR.with(|e| e.borrow().clone())
+}
+
+pub fn file_lock_impl(handle: *mut u8, blocking: bool) -> i64 {
+    let file = match file_of(handle) {
+        Some(f) => f,
+        None => {
+            file_lock_set_err("lockExclusive failed: closed handle".to_string());
+            return -1;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        let op = if blocking {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
+        loop {
+            if unsafe { libc::flock(fd, op) } == 0 {
+                file_lock_set_err(String::new());
+                return 0;
+            }
+            let err = std::io::Error::last_os_error();
+            if blocking && err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            let would_block = !blocking
+                && (err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN));
+            file_lock_set_err(format!("lockExclusive failed: {err}"));
+            return if would_block { 1 } else { -1 };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0002;
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0001;
+        #[cfg(windows)]
+        unsafe extern "system" {
+            fn LockFileEx(
+                h_file: *mut std::ffi::c_void,
+                flags: u32,
+                reserved: u32,
+                lock_low: u32,
+                lock_high: u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let h = file.as_handle().as_raw_handle();
+        let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+        if !blocking {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        let mut overlapped = [0u8; 32];
+        let ok = unsafe { LockFileEx(h, flags, 0, 1, 0, overlapped.as_mut_ptr().cast()) } != 0;
+        if ok {
+            file_lock_set_err(String::new());
+            return 0;
+        }
+        let err = std::io::Error::last_os_error();
+        if !blocking && err.raw_os_error() == Some(33) {
+            file_lock_set_err(format!("lockExclusive failed: {err}"));
+            return 1;
+        }
+        file_lock_set_err(format!("lockExclusive failed: {err}"));
+        -1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = blocking;
+        file_lock_set_err("lockExclusive failed: file locking is not supported on this platform".to_string());
+        -1
+    }
+}
+
+pub fn file_unlock_impl(handle: *mut u8) -> i64 {
+    let file = match file_of(handle) {
+        Some(f) => f,
+        None => {
+            file_lock_set_err("unlockExclusive failed: closed handle".to_string());
+            return -1;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+            file_lock_set_err(String::new());
+            return 0;
+        }
+        let err = std::io::Error::last_os_error();
+        file_lock_set_err(format!("unlockExclusive failed: {err}"));
+        return -1;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        #[cfg(windows)]
+        unsafe extern "system" {
+            fn UnlockFileEx(
+                h_file: *mut std::ffi::c_void,
+                reserved: u32,
+                unlock_low: u32,
+                unlock_high: u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let h = file.as_handle().as_raw_handle();
+        let mut overlapped = [0u8; 32];
+        if unsafe { UnlockFileEx(h, 0, 1, 0, overlapped.as_mut_ptr().cast()) } != 0 {
+            file_lock_set_err(String::new());
+            return 0;
+        }
+        let err = std::io::Error::last_os_error();
+        file_lock_set_err(format!("unlockExclusive failed: {err}"));
+        return -1;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        file_lock_set_err("unlockExclusive failed: file locking is not supported on this platform".to_string());
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_lock(handle: *mut u8, blocking: i64) -> i64 {
+    file_lock_impl(handle, blocking != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_unlock(handle: *mut u8) -> i64 {
+    file_unlock_impl(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_lock_err(_handle: *mut u8) -> *mut u8 {
+    alloc_str(&file_lock_err_impl())
+}
+
+#[cfg(test)]
+mod file_lock_tests {
+    use super::*;
+
+    #[test]
+    fn flock_try_second_handle_blocks_until_unlock_and_close() {
+        let dir = crate::scratch::dir("file-lock");
+        let path = dir.join("lock.bin");
+        std::fs::write(&path, "x").unwrap();
+        let ps = path.to_string_lossy().into_owned();
+        let first = file_open_impl(&ps, 3);
+        let second = file_open_impl(&ps, 3);
+        assert!(!first.is_null() && !second.is_null());
+        assert_eq!(file_lock_impl(first, false), 0);
+        assert_eq!(file_lock_impl(second, false), 1);
+        assert_eq!(file_unlock_impl(first), 0);
+        assert_eq!(file_lock_impl(second, false), 0);
+        unsafe { rnx_file_close(second) };
+        let third = file_open_impl(&ps, 3);
+        assert!(!third.is_null());
+        assert_eq!(file_lock_impl(third, false), 0);
+        assert_eq!(file_unlock_impl(third), 0);
+        unsafe { rnx_file_close(first) };
+        unsafe { rnx_file_close(third) };
+        assert_eq!(file_lock_impl(std::ptr::null_mut(), false), -1);
+        assert!(!file_lock_err_impl().is_empty());
+    }
+}
+
 pub(crate) static STDIO_HANDLES: std::sync::LazyLock<
     std::sync::RwLock<std::collections::BTreeMap<usize, i64>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::BTreeMap::new()));

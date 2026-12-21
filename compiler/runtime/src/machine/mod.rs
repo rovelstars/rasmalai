@@ -41,6 +41,7 @@ pub struct Machine<'a> {
     owned_pool: Vec<BTreeSet<Local>>,
     ever_owned_pool: Vec<BTreeSet<Local>>,
     defers_pool: Vec<Vec<std::sync::Arc<[Instr]>>>,
+    copy_retain: Vec<Option<std::collections::BTreeMap<(usize, usize), bool>>>,
     lit_strs: std::collections::BTreeMap<usize, std::sync::Arc<str>>,
     arena_tracked: std::collections::BTreeMap<i64, Vec<Value>>,
     arena_tokens: std::collections::BTreeMap<i64, (Value, i64)>,
@@ -71,6 +72,7 @@ fn heap_alias(a: &Value, b: &Value) -> bool {
                 && a.payload.len() == b.payload.len()
                 && a.payload.iter().zip(b.payload.iter()).all(|(x, y)| heap_alias(x, y))
         }
+        (Value::Closure(a), Value::Closure(b)) => std::sync::Arc::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -80,6 +82,7 @@ struct Frame {
     locals: Vec<Value>,
     defers: Vec<std::sync::Arc<[Instr]>>,
     bb: BlockId,
+    instr: usize,
     owned: BTreeSet<Local>,
     ever_owned: BTreeSet<Local>,
     nborrowed: usize,
@@ -212,6 +215,7 @@ impl<'a> Machine<'a> {
             lit_strs,
             arena_tracked: std::collections::BTreeMap::new(),
             arena_tokens: std::collections::BTreeMap::new(),
+            copy_retain: vec![None; module.functions.len()],
         }
     }
 
@@ -439,6 +443,7 @@ impl<'a> Machine<'a> {
             locals,
             defers,
             bb: 0,
+            instr: 0,
             owned,
             ever_owned,
             nborrowed,
@@ -489,7 +494,8 @@ impl<'a> Machine<'a> {
     fn run_block(&mut self, fr: &mut Frame) -> Result<Flow, ExecError> {
         let module = self.module;
         let block = &module.functions[fr.func].blocks[fr.bb];
-        for ins in &block.instrs {
+        for (ii, ins) in block.instrs.iter().enumerate() {
+            fr.instr = ii;
             self.note_span(ins.span());
             if let Err(e) = self.exec(fr, ins) {
                 self.note_error(ins.span());
@@ -515,6 +521,8 @@ impl<'a> Machine<'a> {
 
 
     fn drain_defers(&mut self, fr: &mut Frame, keep: usize) -> Result<(), ExecError> {
+        let prev_instr = fr.instr;
+        fr.instr = usize::MAX;
         while fr.defers.len() > keep {
             let body = fr.defers.pop().unwrap_or_default();
             for ins in body.iter() {
@@ -522,10 +530,12 @@ impl<'a> Machine<'a> {
                 if let Err(e) = self.exec(fr, ins) {
                     self.note_error(ins.span());
                     self.note_func(fr);
+                    fr.instr = prev_instr;
                     return Err(e);
                 }
             }
         }
+        fr.instr = prev_instr;
         Ok(())
     }
 
@@ -685,31 +695,94 @@ impl<'a> Machine<'a> {
     }
 
 
+    fn copy_retain_site(&mut self, func: usize, bb: usize, instr: usize) -> Option<bool> {
+        if instr == usize::MAX || func >= self.copy_retain.len() {
+            return None;
+        }
+        if self.copy_retain[func].is_none() {
+            let module = self.module;
+            let f = &module.functions[func];
+            let mut stack = vec![false; f.locals.len()];
+            for block in &f.blocks {
+                for ins in &block.instrs {
+                    if let Instr::StackAlloc { dst, .. } = ins {
+                        if (*dst as usize) < stack.len() {
+                            stack[*dst as usize] = true;
+                        }
+                    }
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for block in &f.blocks {
+                    for ins in &block.instrs {
+                        if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = ins {
+                            for (a, b) in [(dst, src), (src, dst)] {
+                                let (ai, bi) = (*a as usize, *b as usize);
+                                if ai < stack.len()
+                                    && bi < stack.len()
+                                    && stack[bi]
+                                    && !stack[ai]
+                                {
+                                    stack[ai] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (_, retains, ..) =
+                lir::temp_sweep::release_old_sites(module, f, &stack, usize::MAX);
+            self.copy_retain[func] = Some(retains);
+        }
+        self.copy_retain[func]
+            .as_ref()
+            .and_then(|m| m.get(&(bb, instr)).copied())
+    }
+
     fn copy_heap(&mut self, fr: &mut Frame, dst: Local, src: Local) -> Result<(), ExecError> {
-        // A copy moves ownership from the source to the destination. When the
-        // source is unowned (a borrowed parameter or alias), the destination
-        // takes its own reference, mirroring the native backends. Without
-        // that retain, an explicit release of the copy frees memory the copy
-        // does not own.
+        // The native backends' per-site analysis (`release_old_sites`)
+        // marks copies whose source is read again: those retain here, so
+        // the destination holds its own counted reference. Every other
+        // copy keeps the interpreter's move/borrowed-retain fallback.
+        // Moving unconditionally left the source as an uncounted alias,
+        // and a later drop of the destination (overwrite, release, or
+        // frame exit) freed the value under the source.
         if dst == src {
             return Ok(());
         }
+        let site = self.copy_retain_site(fr.func, fr.bb, fr.instr);
         let alias = heap_alias(&fr.locals[dst as usize], &fr.locals[src as usize]);
-        if fr.owned.contains(&dst) && !alias {
+        if fr.owned.contains(&dst) {
+            if alias {
+                let v = fr.locals[src as usize].clone();
+                fr.locals[dst as usize] = v;
+                return Ok(());
+            }
             self.drop_local(fr, dst)?;
         }
-        let borrowed = !fr.owned.contains(&src);
         let v = fr.locals[src as usize].clone();
         fr.locals[dst as usize] = v;
         if (dst as usize) < fr.nborrowed {
             // A borrowed destination cannot own the reference, so the source keeps its root.
             return Ok(());
         }
-        fr.owned.remove(&src);
-        fr.ever_owned.remove(&src);
-        if borrowed {
-            let v = fr.locals[dst as usize].clone();
-            fr.locals[dst as usize] = self.shared(v);
+        match site {
+            Some(true) => {
+                let v = fr.locals[dst as usize].clone();
+                fr.locals[dst as usize] = self.shared(v);
+            }
+            _ => {
+                let borrowed = !fr.owned.contains(&src);
+                fr.owned.remove(&src);
+                fr.ever_owned.remove(&src);
+                if borrowed {
+                    let v = fr.locals[dst as usize].clone();
+                    fr.locals[dst as usize] = self.shared(v);
+                }
+            }
         }
         self.own(fr, dst);
         Ok(())
@@ -724,9 +797,29 @@ impl<'a> Machine<'a> {
 
 
     fn drop_frame_roots(&mut self, fr: &mut Frame, ret: &[Local]) -> Result<(), ExecError> {
+        // A copy can move ownership of the returned value to a different
+        // local than the one named by the return, leaving the returned
+        // local unowned. Spare one owned alias per such return so its
+        // reference escapes to the caller instead of being dropped here;
+        // other owned aliases still drop their retained references.
+        let mut spared: BTreeSet<Local> = BTreeSet::new();
+        for r in ret {
+            if fr.owned.contains(r) || (*r as usize) < fr.nborrowed {
+                continue;
+            }
+            let rv = fr.locals[*r as usize].clone();
+            if let Some(l) = fr
+                .owned
+                .iter()
+                .copied()
+                .find(|l| !ret.contains(l) && !spared.contains(l) && heap_alias(&fr.locals[*l as usize], &rv))
+            {
+                spared.insert(l);
+            }
+        }
         let live: Vec<Local> = fr.ever_owned.iter().copied().collect();
         for l in live {
-            if ret.contains(&l) {
+            if ret.contains(&l) || spared.contains(&l) {
                 continue;
             }
             self.drop_local(fr, l)?;

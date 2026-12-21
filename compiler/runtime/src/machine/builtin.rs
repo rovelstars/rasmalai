@@ -238,6 +238,9 @@ enum BuiltinId {
     RnxFileFlush,
     RnxFileSeek,
     RnxFileTell,
+    RnxFileLock,
+    RnxFileUnlock,
+    RnxFileLockErr,
     RnxIoReadLine,
     RnxIoIsTty,
     RnxIoWarnMissingArg,
@@ -309,6 +312,8 @@ enum BuiltinId {
     RnxFsGlobErr,
     RnxFsReadLink,
     RnxFsReadLinkErr,
+    RnxFsCanonicalize,
+    RnxFsCanonicalizeErr,
     RnxFsRemove,
     RnxFsRemoveErr,
     RnxFsRemoveAll,
@@ -615,6 +620,9 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_file_flush", BuiltinId::RnxFileFlush),
     ("__rnx_file_seek", BuiltinId::RnxFileSeek),
     ("__rnx_file_tell", BuiltinId::RnxFileTell),
+    ("__rnx_file_lock", BuiltinId::RnxFileLock),
+    ("__rnx_file_unlock", BuiltinId::RnxFileUnlock),
+    ("__rnx_file_lock_err", BuiltinId::RnxFileLockErr),
     ("__rnx_io_read_line", BuiltinId::RnxIoReadLine),
     ("__rnx_io_is_tty", BuiltinId::RnxIoIsTty),
     ("__rnx_io_warn_missing_arg", BuiltinId::RnxIoWarnMissingArg),
@@ -686,6 +694,8 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_fs_glob_err", BuiltinId::RnxFsGlobErr),
     ("__rnx_fs_read_link", BuiltinId::RnxFsReadLink),
     ("__rnx_fs_read_link_err", BuiltinId::RnxFsReadLinkErr),
+    ("__rnx_fs_canonicalize", BuiltinId::RnxFsCanonicalize),
+    ("__rnx_fs_canonicalize_err", BuiltinId::RnxFsCanonicalizeErr),
     ("__rnx_fs_remove", BuiltinId::RnxFsRemove),
     ("__rnx_fs_remove_err", BuiltinId::RnxFsRemoveErr),
     ("__rnx_fs_remove_all", BuiltinId::RnxFsRemoveAll),
@@ -1336,6 +1346,25 @@ impl<'a> Machine<'a> {
                 }
                 _ => Err(ExecError::Fatal("__rnx_file_tell(handle) only".to_string())),
             },
+            Some(BuiltinId::RnxFileLock) => match args.as_slice() {
+                [Value::Int(handle), Value::Int(blocking)] => Ok(Value::Int(crate::native::file_lock_impl(
+                    *handle as usize as *mut u8,
+                    *blocking != 0,
+                ))),
+                _ => Err(ExecError::Fatal("__rnx_file_lock(handle, blocking) only".to_string())),
+            },
+            Some(BuiltinId::RnxFileUnlock) => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Int(crate::native::file_unlock_impl(
+                    *handle as usize as *mut u8,
+                ))),
+                _ => Err(ExecError::Fatal("__rnx_file_unlock(handle) only".to_string())),
+            },
+            Some(BuiltinId::RnxFileLockErr) => match args.as_slice() {
+                [Value::Int(_handle)] => Ok(Value::Str(std::sync::Arc::from(
+                    crate::native::file_lock_err_impl(),
+                ))),
+                _ => Err(ExecError::Fatal("__rnx_file_lock_err(handle) only".to_string())),
+            },
             Some(BuiltinId::RnxIoReadLine) => {
                 if !args.is_empty() {
                     return Err(self.native_arity_error(span));
@@ -1848,6 +1877,19 @@ impl<'a> Machine<'a> {
             },
             Some(BuiltinId::RnxFsReadLinkErr) => match args.as_slice() {
                 [Value::Str(path)] => match crate::native::fs_read_link_impl(path) {
+                    Ok(_) => Ok(Value::Str(std::sync::Arc::from(String::new()))),
+                    Err(e) => Ok(Value::Str(std::sync::Arc::from(e))),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxFsCanonicalize) => match args.as_slice() {
+                [Value::Str(path)] => Ok(Value::Str(std::sync::Arc::from(
+                    crate::native::fs_canonicalize_impl(path).unwrap_or_default(),
+                ))),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxFsCanonicalizeErr) => match args.as_slice() {
+                [Value::Str(path)] => match crate::native::fs_canonicalize_impl(path) {
                     Ok(_) => Ok(Value::Str(std::sync::Arc::from(String::new()))),
                     Err(e) => Ok(Value::Str(std::sync::Arc::from(e))),
                 },
@@ -4188,7 +4230,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 374);
+        assert_eq!(BUILTIN_NAMES.len(), 379);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

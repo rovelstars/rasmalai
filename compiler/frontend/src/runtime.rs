@@ -319,6 +319,9 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_file_read_text_err", "fs", &["Int"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_file_seek", "fs", &["Int", "Int"], "Int", &[]),
     d("__rnx_file_tell", "fs", &["Int"], "Int", &[]),
+    d("__rnx_file_lock", "fs", &["Int", "Int"], "Int", &[]),
+    d("__rnx_file_unlock", "fs", &["Int"], "Int", &[]),
+    d("__rnx_file_lock_err", "fs", &["Int"], "String", &[]),
     d(
         "__rnx_file_write_bytes",
         "fs",
@@ -372,6 +375,8 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_fs_read_dir_err", "fs", &["String"], "String", &[Sink::FsReadDirArg(0)]),
     d("__rnx_fs_read_link", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_read_link_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
+    d("__rnx_fs_canonicalize", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
+    d("__rnx_fs_canonicalize_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_read_text", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_read_text_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_remove", "fs", &["String"], "Bool", &[Sink::FsWriteArg(0)]),

@@ -886,7 +886,9 @@ impl<M: Module> FnLower<'_, M> {
                         if &**n == "__rnx_fs_mmap"
                             || &**n == "__rnx_fs_mmap_anon"
                             || &**n == "__rnx_fs_mmap_addr"
-                            || &**n == "__rnx_fs_mmap_len" =>
+                            || &**n == "__rnx_fs_mmap_len"
+                            || &**n == "__rnx_file_lock"
+                            || &**n == "__rnx_file_unlock" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -923,6 +925,9 @@ impl<M: Module> FnLower<'_, M> {
                             || &**n == "__rnx_fs_glob_err"
                             || &**n == "__rnx_fs_read_link"
                             || &**n == "__rnx_fs_read_link_err"
+                            || &**n == "__rnx_fs_canonicalize"
+                            || &**n == "__rnx_fs_canonicalize_err"
+                            || &**n == "__rnx_file_lock_err"
                             || &**n == "__rnx_fs_remove_err"
                             || &**n == "__rnx_fs_remove_all_err"
                             || &**n == "__rnx_fs_mkdir_err"

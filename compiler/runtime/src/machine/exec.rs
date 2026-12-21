@@ -920,7 +920,13 @@ impl<'a> Machine<'a> {
                         if fr.owned.contains(dst) {
                             self.drop_local(fr, *dst)?;
                         }
-                        fr.locals[*dst as usize] = fr.locals[*src as usize].clone();
+                        if (*dst as usize) < fr.nborrowed {
+                            fr.locals[*dst as usize] = fr.locals[*src as usize].clone();
+                        } else {
+                            let v = fr.locals[*src as usize].clone();
+                            fr.locals[*dst as usize] = self.shared(v);
+                            self.own(fr, *dst);
+                        }
                     } else if dst_heap || src_heap {
                         self.copy_heap(fr, *dst, *src)?;
                     } else {

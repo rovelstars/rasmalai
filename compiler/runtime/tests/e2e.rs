@@ -592,6 +592,90 @@ fn std_collections_map_e2e() {
 }
 
 #[test]
+fn aliased_return_value_survives_frame_exit() {
+    let src = r#"
+import { Map } from "@std/collections";
+
+class Inner {
+    let fields: Map<String, Any> = new Map<String, Any>();
+    fn len(): Int { return this.fields.len(); }
+    fn set(key: String, value: Any): Void { this.fields.set(key, value); }
+    fn text(key: String): String? { return this.fields.get(key) as String; }
+}
+
+class Maker {
+    let dummy: Array<String> = [];
+    fn makeChild(): Inner {
+        let c = new Inner();
+        c.set("port", 8080);
+        return c;
+    }
+    fn makeOverwritten(): Inner {
+        let root = new Inner();
+        let current = root;
+        current = this.makeChild();
+        current.set("name", "demo");
+        return root;
+    }
+    fn make(): Inner {
+        let root = new Inner();
+        let current = root;
+        current.set("name", "demo");
+        current.set("port", 8080);
+        return root;
+    }
+    fn makeVia(): Inner { return this.make(); }
+}
+
+class Outer {
+    static fn go(): Inner {
+        let m = new Maker();
+        return m.makeVia();
+    }
+}
+
+fn Main(): Int {
+    let doc = Outer.go();
+    if doc.len() != 2 { return 0; }
+    if (doc.text("name") ?? "") != "demo" { return 0; }
+    let m = new Maker();
+    let root = m.makeOverwritten();
+    if root.len() != 0 { return 0; }
+    root.set("name", "demo");
+    if (root.text("name") ?? "") != "demo" { return 0; }
+    return 42;
+}
+"#;
+    let mut module = module_of(src, "aliasret");
+    lir::opt::optimize_lir(&mut module, 1, "Main");
+    assert!(lir::verify::verify(&module).is_empty());
+    let leaked: &'static lir::instr::Module = Box::leak(Box::new(module));
+    let mut machine = Machine::new(leaked);
+    assert_eq!(machine.call("Main", vec![]).unwrap(), Value::Int(42));
+}
+
+#[test]
+fn std_config_parse_toml_result_survives_interpreter_frames() {
+    let dir = scratch_dir("stdtoml");
+    let main = dir.join("main.rnx");
+    std::fs::write(
+        &main,
+        "import { Config } from \"@std/config\";\nfn Main(): Int { let doc = Config.parseToml(\"name = \\\"demo\\\"\\nport = 8080\\n\"); if doc.len() != 2 { return 0; } if (doc.text(\"name\") ?? \"\") != \"demo\" { return 0; } if doc.number(\"port\") != 8080 { return 0; } let headed = Config.parseToml(\"[package]\\nname = \\\"demo\\\"\\n[server]\\nport = 8080\\n\"); if headed.len() != 2 { return 0; } if (headed.object(\"package\")?.text(\"name\") ?? \"\") != \"demo\" { return 0; } if headed.object(\"server\")?.number(\"port\") != 8080 { return 0; } println!(doc.text(\"name\")); return 42; }\n",
+    )
+    .unwrap();
+    let g = frontend::modules::ModuleGraph::build(&main).unwrap();
+    let mut m = g.resolve().unwrap();
+    assert!(frontend::desugar::desugar(&mut m).is_empty());
+    let mut out = lir::lower::lower(&m).unwrap();
+    lir::opt::optimize_lir(&mut out, 1, "Main");
+    assert!(lir::verify::verify(&out).is_empty());
+    let leaked: &'static lir::instr::Module = Box::leak(Box::new(out));
+    let mut machine = Machine::new(leaked);
+    assert_eq!(machine.call("Main", vec![]).unwrap(), Value::Int(42));
+    assert!(machine.output.iter().any(|l| l.contains("demo")), "{:?}", machine.output);
+}
+
+#[test]
 fn std_sync_atomic_channel_e2e() {
     let dir = scratch_dir("stdsync");
     let main = dir.join("main.rnx");

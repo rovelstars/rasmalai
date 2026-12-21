@@ -560,6 +560,18 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_file_tell as *const () as usize,
             ),
             (
+                "rnx_file_lock",
+                runtime::native::rnx_file_lock as *const () as usize,
+            ),
+            (
+                "rnx_file_unlock",
+                runtime::native::rnx_file_unlock as *const () as usize,
+            ),
+            (
+                "rnx_file_lock_err",
+                runtime::native::rnx_file_lock_err as *const () as usize,
+            ),
+            (
                 "rnx_file_from_handle",
                 runtime::native::rnx_file_from_handle as *const () as usize,
             ),
@@ -878,6 +890,14 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_fs_read_link_err",
                 runtime::native::rnx_fs_read_link_err as *const () as usize,
+            ),
+            (
+                "rnx_fs_canonicalize",
+                runtime::native::rnx_fs_canonicalize as *const () as usize,
+            ),
+            (
+                "rnx_fs_canonicalize_err",
+                runtime::native::rnx_fs_canonicalize_err as *const () as usize,
             ),
             (
                 "rnx_fs_remove",
@@ -2234,6 +2254,8 @@ const RT_READWRITE_NOFREE: &[&str] = &[
     "rnx_debug_live_count",
     "rnx_fs_mmap_addr",
     "rnx_fs_mmap_len",
+    "rnx_file_lock",
+    "rnx_file_unlock",
     "rnx_error_kind",
     "rnx_error_origin",
     "rnx_error_frame_count",

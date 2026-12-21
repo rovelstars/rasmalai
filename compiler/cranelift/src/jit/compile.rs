@@ -233,6 +233,9 @@ impl Jit {
         builder.symbol("rnx_file_flush", runtime::native::rnx_file_flush as *const u8);
         builder.symbol("rnx_file_seek", runtime::native::rnx_file_seek as *const u8);
         builder.symbol("rnx_file_tell", runtime::native::rnx_file_tell as *const u8);
+        builder.symbol("rnx_file_lock", runtime::native::rnx_file_lock as *const u8);
+        builder.symbol("rnx_file_unlock", runtime::native::rnx_file_unlock as *const u8);
+        builder.symbol("rnx_file_lock_err", runtime::native::rnx_file_lock_err as *const u8);
         builder.symbol("rnx_file_from_handle", runtime::native::rnx_file_from_handle as *const u8);
         builder.symbol("rnx_io_is_tty", runtime::native::rnx_io_is_tty as *const u8);
         builder.symbol("rnx_io_pretty", runtime::native::rnx_io_pretty as *const u8);
@@ -279,6 +282,8 @@ impl Jit {
             ("rnx_fs_glob_err", runtime::native::rnx_fs_glob_err as *const u8),
             ("rnx_fs_read_link", runtime::native::rnx_fs_read_link as *const u8),
             ("rnx_fs_read_link_err", runtime::native::rnx_fs_read_link_err as *const u8),
+            ("rnx_fs_canonicalize", runtime::native::rnx_fs_canonicalize as *const u8),
+            ("rnx_fs_canonicalize_err", runtime::native::rnx_fs_canonicalize_err as *const u8),
             ("rnx_fs_remove", runtime::native::rnx_fs_remove as *const u8),
             ("rnx_fs_remove_err", runtime::native::rnx_fs_remove_err as *const u8),
             ("rnx_fs_remove_all", runtime::native::rnx_fs_remove_all as *const u8),
@@ -1140,6 +1145,11 @@ impl Jit {
             ("rnx_fs_glob_err", &str1_sig),
             ("rnx_fs_read_link", &str1_sig),
             ("rnx_fs_read_link_err", &str1_sig),
+            ("rnx_fs_canonicalize", &str1_sig),
+            ("rnx_fs_canonicalize_err", &str1_sig),
+            ("rnx_file_lock", &str2_sig),
+            ("rnx_file_unlock", &str1_sig),
+            ("rnx_file_lock_err", &str1_sig),
             ("rnx_fs_remove_err", &str1_sig),
             ("rnx_fs_remove_all_err", &str1_sig),
             ("rnx_fs_fsync_err", &str1_sig),

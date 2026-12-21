@@ -1743,6 +1743,51 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if &**n == "__rnx_file_lock" {
+                    let raw = load(cx, args[0])?;
+                    let hp = as_ptr(cx, raw)?;
+                    let blocking = load(cx, args[1])?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.file_lock, &[hp.into(), blocking.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: file lock returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_file_unlock" {
+                    let raw = load(cx, args[0])?;
+                    let hp = as_ptr(cx, raw)?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.file_unlock, &[hp.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: file unlock returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 if &**n == "__rnx_file_from_handle" {
                     let fd = load(cx, args[0])?;
                     let readable = load(cx, args[1])?;
@@ -2031,6 +2076,9 @@ pub(super) fn lower_calls(
                     || &**n == "__rnx_fs_glob_err"
                     || &**n == "__rnx_fs_read_link"
                     || &**n == "__rnx_fs_read_link_err"
+                    || &**n == "__rnx_fs_canonicalize"
+                    || &**n == "__rnx_fs_canonicalize_err"
+                    || &**n == "__rnx_file_lock_err"
                     || &**n == "__rnx_fs_remove_err"
                     || &**n == "__rnx_fs_remove_all_err"
                     || &**n == "__rnx_fs_fsync_err"
@@ -2056,6 +2104,12 @@ pub(super) fn lower_calls(
                         cx.fs_read_link
                     } else if &**n == "__rnx_fs_read_link_err" {
                         cx.fs_read_link_err
+                    } else if &**n == "__rnx_fs_canonicalize" {
+                        cx.fs_canonicalize
+                    } else if &**n == "__rnx_fs_canonicalize_err" {
+                        cx.fs_canonicalize_err
+                    } else if &**n == "__rnx_file_lock_err" {
+                        cx.file_lock_err
                     } else if &**n == "__rnx_fs_remove_err" {
                         cx.fs_remove_err
                     } else if &**n == "__rnx_fs_remove_all_err" {

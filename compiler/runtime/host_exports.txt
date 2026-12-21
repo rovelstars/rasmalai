@@ -173,6 +173,9 @@ rnx_file_read_text
 rnx_file_read_text_err
 rnx_file_seek
 rnx_file_tell
+rnx_file_lock
+rnx_file_unlock
+rnx_file_lock_err
 rnx_file_write_bytes
 rnx_file_write_text
 rnx_float_fma
@@ -212,6 +215,8 @@ rnx_fs_read_dir
 rnx_fs_read_dir_err
 rnx_fs_read_link
 rnx_fs_read_link_err
+rnx_fs_canonicalize
+rnx_fs_canonicalize_err
 rnx_fs_read_text
 rnx_fs_read_text_err
 rnx_fs_remove

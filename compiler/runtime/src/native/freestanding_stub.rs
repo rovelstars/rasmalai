@@ -1805,6 +1805,12 @@ pub unsafe extern "C" fn rnx_file_seek(handle: *mut u8, pos: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_file_tell(handle: *mut u8) -> i64 { 0 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_lock(handle: *mut u8, blocking: i64) -> i64 { let _ = (handle, blocking); -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_unlock(handle: *mut u8) -> i64 { let _ = handle; -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_lock_err(handle: *mut u8) -> *mut u8 { let _ = handle; core::ptr::null_mut() }
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_io_is_tty(fd: i64) -> bool { false }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_io_winsize() -> *mut u8 { core::ptr::null_mut() }
@@ -1932,6 +1938,10 @@ pub unsafe extern "C" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8 { core::
 pub unsafe extern "C" fn rnx_fs_read_link(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_canonicalize(path: *const u8) -> *mut u8 { let _ = path; core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_canonicalize_err(path: *const u8) -> *mut u8 { let _ = path; core::ptr::null_mut() }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_mkdir_err(path: *const u8, recursive: i64) -> *mut u8 { core::ptr::null_mut() }
 #[unsafe(no_mangle)]

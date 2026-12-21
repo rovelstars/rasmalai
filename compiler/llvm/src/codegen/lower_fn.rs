@@ -745,6 +745,13 @@ pub(super) fn build_module_subset<'ctx>(
     );
     module.add_function("rnx_file_tell", i64t.fn_type(&[ptr_t.into()], false), None);
     module.add_function(
+        "rnx_file_lock",
+        i64t.fn_type(&[ptr_t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function("rnx_file_unlock", i64t.fn_type(&[ptr_t.into()], false), None);
+    module.add_function("rnx_file_lock_err", ptr_t.fn_type(&[ptr_t.into()], false), None);
+    module.add_function(
         "rnx_file_from_handle",
         i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into()], false),
         None,
@@ -944,6 +951,16 @@ pub(super) fn build_module_subset<'ctx>(
     );
     module.add_function(
         "rnx_fs_read_link_err",
+        ptr_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_fs_canonicalize",
+        ptr_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_fs_canonicalize_err",
         ptr_t.fn_type(&[ptr_t.into()], false),
         None,
     );
@@ -2806,6 +2823,9 @@ struct RuntimeSymbols<'a> {
     file_flush: FunctionValue<'a>,
     file_seek: FunctionValue<'a>,
     file_tell: FunctionValue<'a>,
+    file_lock: FunctionValue<'a>,
+    file_unlock: FunctionValue<'a>,
+    file_lock_err: FunctionValue<'a>,
     file_from_handle: FunctionValue<'a>,
     io_is_tty: FunctionValue<'a>,
     io_winsize: FunctionValue<'a>,
@@ -2831,6 +2851,8 @@ struct RuntimeSymbols<'a> {
     fs_glob_err: FunctionValue<'a>,
     fs_read_link: FunctionValue<'a>,
     fs_read_link_err: FunctionValue<'a>,
+    fs_canonicalize: FunctionValue<'a>,
+    fs_canonicalize_err: FunctionValue<'a>,
     fs_remove: FunctionValue<'a>,
     fs_remove_err: FunctionValue<'a>,
     fs_remove_all: FunctionValue<'a>,
@@ -3140,6 +3162,9 @@ fn resolve_runtime_symbols<'a>(
     let file_flush = runtime_fn("rnx_file_flush")?;
     let file_seek = runtime_fn("rnx_file_seek")?;
     let file_tell = runtime_fn("rnx_file_tell")?;
+    let file_lock = runtime_fn("rnx_file_lock")?;
+    let file_unlock = runtime_fn("rnx_file_unlock")?;
+    let file_lock_err = runtime_fn("rnx_file_lock_err")?;
     let file_from_handle = runtime_fn("rnx_file_from_handle")?;
     let io_is_tty = runtime_fn("rnx_io_is_tty")?;
     let io_winsize = runtime_fn("rnx_io_winsize")?;
@@ -3165,6 +3190,8 @@ fn resolve_runtime_symbols<'a>(
     let fs_glob_err = runtime_fn("rnx_fs_glob_err")?;
     let fs_read_link = runtime_fn("rnx_fs_read_link")?;
     let fs_read_link_err = runtime_fn("rnx_fs_read_link_err")?;
+    let fs_canonicalize = runtime_fn("rnx_fs_canonicalize")?;
+    let fs_canonicalize_err = runtime_fn("rnx_fs_canonicalize_err")?;
     let fs_remove = runtime_fn("rnx_fs_remove")?;
     let fs_remove_err = runtime_fn("rnx_fs_remove_err")?;
     let fs_remove_all = runtime_fn("rnx_fs_remove_all")?;
@@ -3463,6 +3490,9 @@ fn resolve_runtime_symbols<'a>(
         file_flush,
         file_seek,
         file_tell,
+        file_lock,
+        file_unlock,
+        file_lock_err,
         file_from_handle,
         io_is_tty,
         io_winsize,
@@ -3488,6 +3518,8 @@ fn resolve_runtime_symbols<'a>(
         fs_glob_err,
         fs_read_link,
         fs_read_link_err,
+        fs_canonicalize,
+        fs_canonicalize_err,
         fs_remove,
         fs_remove_err,
         fs_remove_all,
@@ -3949,10 +3981,10 @@ fn lower_fn<'a>(
         join_err, task_val, task_err, pool_new, submit_handle, submit_closure, parallel_closure,
         fatal_span, release_array, thread_spawn, thread_join, clock_mono, clock_wall, dev_tick, crypto_random, prng_seed,
         prng_next, file_open, file_close, file_read, file_read_err, file_write, file_flush, file_seek,
-        file_tell, file_from_handle, io_is_tty, io_winsize, io_read_line, io_set_raw, io_warn_missing_arg, uefi_println,
+        file_tell, file_lock, file_unlock, file_lock_err, file_from_handle, io_is_tty, io_winsize, io_read_line, io_set_raw, io_warn_missing_arg, uefi_println,
         uefi_write, wasi_println, wasi_eprintln, wasi_write, wasi_ewrite, path_exists, path_remove, fs_exists,
         fs_is_file, fs_is_dir, fs_stat, fs_stat_err, fs_read_dir, fs_read_dir_err, fs_glob, fs_glob_err,
-        fs_read_link, fs_read_link_err, fs_remove, fs_remove_err, fs_remove_all, fs_remove_all_err, fs_mkdir_err, fs_copy_err,
+        fs_read_link, fs_read_link_err, fs_canonicalize, fs_canonicalize_err, fs_remove, fs_remove_err, fs_remove_all, fs_remove_all_err, fs_mkdir_err, fs_copy_err,
         fs_move_err, fs_rename_err, fs_truncate_err, fs_chmod_err, fs_symlink_err, fs_fsync_err, fs_read_text, fs_read_text_err,
         fs_write_text, fs_write_text_err, fs_read_bytes, fs_read_bytes_err, fs_write_bytes, fs_write_bytes_err, fs_mmap, fs_mmap_err,
         fs_mmap_anon, fs_mmap_anon_err, fs_mmap_addr, fs_mmap_len, fs_mmap_flush, fs_mmap_close, test_assert, test_check, test_event,
@@ -4147,6 +4179,9 @@ fn lower_fn<'a>(
         file_flush,
         file_seek,
         file_tell,
+        file_lock,
+        file_unlock,
+        file_lock_err,
         file_from_handle,
         io_is_tty,
         io_winsize,
@@ -4172,6 +4207,8 @@ fn lower_fn<'a>(
         fs_glob_err,
         fs_read_link,
         fs_read_link_err,
+        fs_canonicalize,
+        fs_canonicalize_err,
         fs_remove,
         fs_remove_err,
         fs_remove_all,

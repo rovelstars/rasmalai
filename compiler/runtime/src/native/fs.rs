@@ -295,6 +295,28 @@ pub unsafe extern "C" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8 {
     }
 }
 
+pub fn fs_canonicalize_impl(path: &str) -> Result<String, String> {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| format!("canonicalize failed for `{path}`: {e}"))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_canonicalize(path: *const u8) -> *mut u8 {
+    match fs_canonicalize_impl(&native_str(path)) {
+        Ok(p) => alloc_str(&p),
+        Err(_) => alloc_str(""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_canonicalize_err(path: *const u8) -> *mut u8 {
+    match fs_canonicalize_impl(&native_str(path)) {
+        Ok(_) => alloc_str(""),
+        Err(e) => alloc_str(&e),
+    }
+}
+
 pub fn fs_read_link_impl(path: &str) -> Result<String, String> {
     match std::fs::read_link(path) {
         Ok(target) => Ok(target.to_string_lossy().into_owned()),
@@ -1261,6 +1283,26 @@ mod fs_tests {
             assert_eq!(rnx_fs_mmap_len(h), 16);
             rnx_fs_mmap_close(h);
             assert!(rnx_fs_mmap_anon(0).is_null());
+        }
+    }
+
+    #[test]
+    fn canonicalize_resolves_existing_and_errs_missing() {
+        let dir = case_dir("canon");
+        let file = case_str(&dir, "c.txt");
+        std::fs::write(&file, "x").unwrap();
+        let got = fs_canonicalize_impl(&file).unwrap();
+        assert!(std::path::Path::new(&got).is_absolute());
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "x");
+        let missing = case_str(&dir, "gone.txt");
+        assert!(fs_canonicalize_impl(&missing).is_err());
+        let p = mortal(&file);
+        unsafe {
+            assert!(!str_bytes(rnx_fs_canonicalize(p)).is_empty());
+            assert_eq!(str_bytes(rnx_fs_canonicalize_err(p)), b"");
+            let q = mortal(&missing);
+            assert_eq!(str_bytes(rnx_fs_canonicalize(q)), b"");
+            assert!(!str_bytes(rnx_fs_canonicalize_err(q)).is_empty());
         }
     }
 
