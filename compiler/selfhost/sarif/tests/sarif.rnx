@@ -1,0 +1,11 @@
+import {
+    SarifResult,
+    sarifReport
+} from "../lib";
+
+test fn sarifReportEscapesMessageAndFile() {
+    let results = [new SarifResult("we\"ird\npath.rnx", 3, 7, "L001", "unused \"x\"\n\\done\t")];
+    let report = sarifReport(results);
+    let expected = "\{\"ruleId\":\"L001\",\"level\":\"warning\",\"message\":\{\"text\":\"unused \\\"x\\\"\\n\\\\done\\t\"},\"locations\":[\{\"physicalLocation\":\{\"artifactLocation\":\{\"uri\":\"we\\\"ird\\npath.rnx\"},\"region\":\{\"startLine\":3,\"startColumn\":7}}}]}";
+    assert(report.indexOf(expected) >= 0, "missing escaped result in " + report);
+}

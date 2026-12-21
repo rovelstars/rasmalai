@@ -1,0 +1,74 @@
+import { highlightLine } from "../lib";
+import { AuraTheme } from "../../diagnostics/lib";
+
+fn __richTheme(): AuraTheme {
+    return new AuraTheme(true, true);
+}
+
+test fn keywordsTypesAndLiteralsColored() {
+    let theme = __richTheme();
+    let out = highlightLine(theme, "let rate: Float = 42;");
+    assert(out.indexOf("\u{1b}[38;2;162;119;255mlet\u{1b}[0m") >= 0, out);
+    assert(out.indexOf("\u{1b}[38;2;246;148;255mFloat\u{1b}[0m") >= 0, out);
+    assert(out.indexOf("\u{1b}[38;2;255;202;133m42\u{1b}[0m") >= 0, out);
+}
+
+test fn plainThemePassesThrough() {
+    let theme = AuraTheme.plain();
+    let line = "fn add(a: Int, b: Int): Int \{ return a + b; }";
+    assert(highlightLine(theme, line) == line, line);
+}
+
+test fn unlexableLinePassesThrough() {
+    let theme = __richTheme();
+    let line = "let s = \"unclosed;";
+    assert(highlightLine(theme, line) == line, line);
+}
+
+test fn docCommentPaintedGreenWithCyanTags() {
+    let theme = __richTheme();
+    let out = highlightLine(theme, "/** @param x the value */");
+    assert(out.indexOf("\u{1b}[38;2;130;226;255m@param\u{1b}[0m") >= 0, out);
+    assert(out.indexOf("\u{1b}[38;2;97;255;202m") >= 0, out);
+}
+
+test fn moduleDocLinePaintedGreen() {
+    let theme = __richTheme();
+    assert(highlightLine(theme, "//! Module docs.") == "\u{1b}[38;2;97;255;202m//! Module docs.\u{1b}[0m", "module doc");
+}
+
+test fn tripleSlashStaysPlain() {
+    let theme = __richTheme();
+    let line = "/// Subtracts one.";
+    assert(highlightLine(theme, line) == line, line);
+}
+
+test fn oracleKeywordsShareKeywordColor() {
+    let theme = __richTheme();
+    for word in["export", "pass", "interface", "extension", "new"] {
+        let out = highlightLine(theme, word);
+        assert(out.indexOf("\u{1b}[38;2;162;119;255m" + word + "\u{1b}[0m") >= 0, word + ": " + out);
+    }
+    let out = highlightLine(theme, "super");
+    assert(out.indexOf("\u{1b}[38;2;237;236;238msuper\u{1b}[0m") >= 0, out);
+}
+
+test fn runtimeKeywordIsPurple() {
+    let theme = __richTheme();
+    let out = highlightLine(theme, "import \{ fn len(): Int } from runtime \"core\";");
+    assert(out.indexOf("\u{1b}[38;2;162;119;255mruntime\u{1b}[0m") >= 0, out);
+}
+
+test fn macrosAttributesAndFunctionsAreCyan() {
+    let theme = __richTheme();
+    let out = highlightLine(theme, "#[Macro] fn run() \{ println!(1); }");
+    for word in["Macro", "run", "println"] {
+        assert(out.indexOf("\u{1b}[38;2;130;226;255m" + word + "\u{1b}[0m") >= 0, word + ": " + out);
+    }
+}
+
+test fn optionHighlightedAsType() {
+    let theme = __richTheme();
+    let out = highlightLine(theme, "let o: Option = 0;");
+    assert(out.indexOf("\u{1b}[38;2;246;148;255mOption\u{1b}[0m") >= 0, out);
+}

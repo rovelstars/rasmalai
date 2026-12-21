@@ -1,0 +1,4 @@
+export {
+    SarifResult,
+    sarifReport
+} from "./core";
