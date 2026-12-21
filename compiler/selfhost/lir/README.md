@@ -704,3 +704,206 @@ artifact (the harness must run from `compiler/selfhost` with
 fixtures exposed it because it made the merge block falsely
 reachable and tripped the finish reachability ICE. Fixed in
 `builder.rnx`.
+
+## Survey of the remaining deferred forms (phase 8e, recorded before coding)
+
+Rust tree at HEAD `6ab5d14`, deferred forms still named in
+`walker.rnx`/`builder.rnx` after 8d:
+
+- `lower/stmt.rs`: `lower_switch_expr` plus `lower_switch_arm_value`
+  (line 3198 onward, shared pattern machinery with the statement
+  switch already ported), `lower_collect_block`/`lower_spread`
+  (line 462 onward) with the collect-sink guards scattered through
+  `lower_stmt_return`/`break`/`continue`/`defer`/`throw` and the
+  child-sink arm of `lower_stmt_expr`, `lower_stmt_var_static`
+  (line 738 onward, `StaticAlloc` in `mod.rs` line 253,
+  `collect_statics` in `mod.rs` line 2631, backing-slot handling in
+  the identifier arm of `lower_stmt_assign`), and
+  `lower_stmt_destructure_tuple` (line 1060, unreachable in 8d
+  because no landed form produced a `tuples` entry).
+- `lower/expr.rs`: `lower_expr_call` trailing-block dispatch
+  (line 1026: `collect_target` at line 1212, `push_block_arg`, then
+  the child-sink path through `check_child_receiver`/
+  `lower_add_child` in `calls/mod.rs` line 240), the
+  collect-sink throwing-call guards (`call_throws` line 1058,
+  `new_throws`, and the `Call`/`New`/`Propagate`/`OptCall` arms),
+  `lower_expr_tuple`/`lower_expr_tuple_get` (line 763),
+  array-spread elements in `lower_array_elems`/`finish_array`
+  (line 587, `emit_array_extend` itself already ported),
+  range indexing in `lower_expr_index` (line 1333), and
+  `lower_op_hook` (line 1846, used by binary `op_add`/`op_sub`/
+  `op_mul`/`op_div`, unary `op_neg`, `op_index`, and
+  `op_index_set`).
+- `lower/mod.rs`: multi-slot `bind_params` arms and
+  `lower_return_value` tuple/range expansion (line 3458
+  `expand_value`), plus `call_fn_ex` tuple/range grouping in
+  `calls/mod.rs` (line 1961) and the tuple/range arm of
+  `lower_iface_dispatch`.
+- `lower/views.rs`: `wrap_union_array` (line 801) and the
+  union/enum arms of `coerce_to_slot` (line 401), the
+  array-element erase/box branches of `emit_copy` in
+  `builder.rs` (line 409), and `record_to_str` in `expr.rs`
+  (line 1752, needed by forced-hint array literals).
+- `lower/mod.rs` `genref_invalidate_classes` (line 1802): the
+  unrestricted scan (type scans over fields, enum payloads,
+  statics, interface methods, foreign signatures, and function
+  locals/params/returns, plus `GenRefOf`/`GenRefGet`/`Cast`/
+  `Call`/`InlineAsm` instruction scans) and, when the module has
+  a `Main`/`main` entry, a restricted reachability pass that
+  first computes the live function/class/enum/interface/slot/
+  foreign sets from the entry points and scans only those.
+- Generic seed channel: `resolve_call_args` in `calls/mod.rs`
+  (line 1716 onward) builds the seed from `closure_ret_seed`
+  calls keyed by `closure_hint_for` (`closures.rs`), and
+  `solve_generic` consumes it. The 8d port has `closureRetSeed`
+  but no `closureHintFor`/`extHintTarget`/
+  `erasesGenericRet`, and `ResolveRes` carries no seed.
+
+## Phase 8e boundary
+
+In, in land order (top-down, byte-verified per area, whole areas
+deferred rather than half-ported):
+
+1. Switch expressions (`lowerSwitchExprW`/
+   `lowerSwitchArmValueW`) and trailing-block calls
+   (`collectTargetOf`/`lowerCollectBlockW`/`pushBlockArgW`, the
+   `collect`/`childSink` builder state, `checkChildReceiverW`/
+   `lowerAddChildW`, `lowerStmtExprW` collect and child-sink
+   arms, `lowerSpreadW`, and the collect-sink guards in
+   return/break/continue/defer/throw plus the throwing
+   call/constructor guards via `callThrowsOf`/`newThrowsOf`).
+2. Statics (`collectStatics` in `lower.rnx`, `lowerVarStaticW`
+   with a forced destination in `lowerVarInnerForced`, and the
+   backing-slot arms of identifier assignment), tuple/range
+   expressions, tuple `get`, multi-slot `bind_params`,
+   tuple/range return values, tuple/range grouping in
+   `callFnEx`, tuple/range interface dispatch
+   (`lowerIfaceDispatchW`), tuple destructuring, the union
+   array wrap and enum coercion arms of `coerceToSlot`
+   (`wrapUnionArray` in `builder.rnx`), and the array element
+   erase/box branches of `emitCopy`.
+3. Array spread in literals (with the forced element hint,
+   including the `Array<Any>` hint in `lowerValueArgInner` and
+   `recordToStrW`), range index, range `stride`, and operator
+   hooks (`op_add`/`op_sub`/`op_mul`/`op_div`, `op_neg`,
+   `op_index`, `op_index_set`).
+4. The GenRef-invalidation scan: the unrestricted scan is
+   ported (`genrefScanUnrestricted` in `lower.rnx`). The
+   restricted reachability pass for modules with a
+   `Main`/`main` entry is not ported; those modules keep the
+   fail-loud gate (evidence below).
+5. `closureRetSeed` wiring: not landed. It does not fall out
+   naturally: `closureHintFor` and friends were never ported,
+   `ResolveRes` has no seed channel, and threading a seed
+   through `solveGeneric`/`callFnEx` touches every call site
+   that resolves arguments. The 8d empty-seed deviation stands
+   unchanged.
+
+Out, still failing loud with named E108 diagnostics (8f):
+prelude-enum/vector/float-static/JSON method tables, thread/
+pool/CPU/hardware/asm intrinsics, channel send, arena
+construction, asm labels, macros (lowering-side forms),
+incremental reuse, `lower_parallel`, the restricted GenRef
+reachability scan, and the generic seed channel.
+
+## Phase 8e results (switch expressions, trailing blocks, statics, tuples, spread/range/hooks, GenRef scan)
+
+Landed, in land order: switch expressions (int/range/enum/Is
+patterns, guards, block arms, exhaustiveness, scrutinee
+retyping, and the arm-yield type check, sharing the statement
+switch pattern machinery); trailing-block calls in both forms
+(collection blocks with named slots and spread, and the legacy
+child-sink form with explicit `addChild` statements allowed);
+statics (persistent cells with init-flag slots allocated by a
+`collectStatics` walk in declaration order, counted in
+`Module.statics`, assignments writing through to the backing
+slot); tuple/range values, tuple access, multi-slot parameters,
+tuple/range returns, tuple/range call grouping, tuple/range
+interface dispatch, and tuple destructuring (now reachable:
+tuple literals, tuple/range parameters, and tuple/range call
+results all produce `tuples`/`ranges` entries); the union array
+wrap plus the union/enum coercion arms of `coerceToSlot` and
+the float-array conversions in variable and assignment
+positions; the `emitCopy` array element erase/box branches;
+array spread in literals; range indexing on arrays and strings;
+range `stride`; operator hooks for `+`/`-`/`*`/`/` on objects,
+unary `-`, `op_index`, and `op_index_set`; and the unrestricted
+GenRef-invalidation scan.
+
+Deferred whole, failing loud with named E108 diagnostics: the
+8f list above. Two boundary calls, with evidence: the
+restricted GenRef scan stays gated because the reachability
+pass (live sets computed by walking call targets, `Dyn`
+suffix matches, closure/thread/pool function references, and
+class-method closure over parents and interfaces) is a second
+large scan whose extractors do not exist yet; forcing it would
+risk silent dtor differences in every entry-point module to
+land one fixture shape. The unrestricted scan (modules with no
+`Main`/`main`) is landed and byte-verified. The
+`closureRetSeed` wiring stays unwired for the reasons in the
+boundary section; a generic call whose type parameter is
+inferable only from a closure argument's return still fails
+loud with the Rust "cannot infer type parameter" diagnostic.
+
+Equivalence: fixtures f31_switchexpr, f32_trailing,
+f33_statics, f34_tuples, f35_spread_range_op, f36_unionarray,
+f37_emitcopy_arrays, f38_genref, and f39_genref_erased are
+byte-identical against the Rust oracle, as are the error
+fixtures e14_collect_return, e15_switchyield, e16_static_tuple,
+and e17_collect_throws. e18_genref_entry differs by design:
+the oracle lowers it (Widget3's dtor invalidates); the rnx
+side fails loud at the restricted-scan gate. All 8b-8d
+fixtures (f01-f30, e01-e13, and the generated `biggen`) are
+still byte-identical; the comparison is against the 8d oracle
+dump directory file by file. Oracle dumps are under
+`/tmp/opencode/8e-rust`, rnx dumps under `/tmp/opencode/8e-rnx`,
+fixture sources under `/tmp/opencode/8e-fixtures`. Several
+Rust `lower.rs` tests are covered here in dump form (the
+collection-block, child-block, spread, and static-let tests
+map to f32/f33; the GenRef dtor tests map to f38/f39);
+the dump comparison checks every instruction, block, and
+local, which is strictly stronger than those tests'
+inspect-and-count assertions. Shapes from those tests that
+stay deferred are the throwing-call-in-collection-block
+rejections beyond the two error fixtures above and the
+interface/extension throwing-call variants (the guards are
+ported; only the fixture coverage is thinner).
+
+Perf (lower plus dump, 10 iterations, identical 1,666,910-byte
+dumps on both sides): Rust oracle 23 ms, rnx (JIT, gated
+`perfEvidence` test) 396-473 ms across runs, about 17-20x
+slower, in line with the 8d baseline (about 16x); the spread
+is run-to-run noise on this machine.
+
+Deviations specific to 8e: trailing-block collection calls
+synthesize `CallArg` values naming the `$headN`/`$blockN`
+locals instead of carrying `ReadyArg` values through an
+`ArgList` trait; the lowering is a lookup either way and the
+dumps are byte-identical, but argument re-lowering in
+`resolveCallArgs` sees synthesized identifiers rather than
+the original expressions (observable only if a head argument
+expression's re-lowering would emit instructions, which the
+Rust `ReadyArg` path also avoids by construction).
+`moduleHasGenRef` now also scans statics, interface methods,
+foreign signatures, and function params/returns, so the gate
+triggers on GenRef mentions the 8b check missed; modules
+gated on those mentions previously lowered with a wrong
+(incomplete) invalidation set. The restricted-scan gate
+message now reads phase 8e; the builder deferred message for
+all remaining forms also moved from phase 8d to phase 8e (no
+byte-verified fixture dump contains either string).
+
+New stage-0 findings: a `switch` over `callee.node` extracted
+from a `Spanned<CallArg>`-style payload fails with "payload of
+non-enum" exactly like the earlier extractions; the affected
+dispatch (`isExplicitChildAttachW`) goes through
+`attachMemberCheckW`, which takes the callee `Expr` as a
+parameter. `lowerExtCall` takes `Array<CallArg>`, not the
+spanned-expression list the Rust `ArgList` trait accepts, so
+the operator-hook extension path converts. The builder's
+`arrayBoxedElem` missed `String` (Rust includes it); the
+`emitCopy` erase branch and ternary fixture exposed it, and
+the predicate now matches Rust. `rnx fmt --check` flagged
+only the new `bindParams` branch indentation in
+`walker.rnx`; the formatter was applied to that file and the
+result re-verified byte-identical.

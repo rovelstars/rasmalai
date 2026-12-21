@@ -99,6 +99,7 @@ import {
     tupleItemsOf,
     lirTypeEq,
     unionVariantFor,
+    isUnionEnum,
     typeKey,
 } from "./instr";
 import {
@@ -130,7 +131,8 @@ import {
     CatchCtx,
     OptLocal,
     OptLirList,
-    ScopeEntry
+    ScopeEntry,
+    switchTyName
 } from "./builder";
 import { identOfExpr } from "./signatures";
 import { Map } from "@std/collections";
@@ -438,15 +440,17 @@ fn lowerExpr(b: Builder, e: Expr, span: Span): ExprRes {
         case.Postfix(_, _):
         b.deferred("postfix expression", span);
         return new ExprRes(-1, Simple.Other);
-        case.Tuple(_):
-        b.deferred("tuple expression", span);
-        return new ExprRes(-1, Simple.Other);
-        case.TupleGet(_, _):
-        b.deferred("tuple access", span);
-        return new ExprRes(-1, Simple.Other);
-        case.Switch(_, _, _):
-        b.deferred("switch expression", span);
-        return new ExprRes(-1, Simple.Other);
+        case.Tuple(itemsT):
+        return lowerTupleExprW(b, itemsT, span);
+        case.TupleGet(baseT, indexT):
+        return lowerTupleGetW(b, baseT, indexT, span);
+        case.Switch(scrutSE, casesSE, defSE):
+        let defPresentSE = defSE != null;
+        let defBodySE = SwitchExprBody.Expr(new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        if defPresentSE {
+            defBodySE = defSE as SwitchExprBody;
+        }
+        return lowerSwitchExprW(b, scrutSE, casesSE, defPresentSE, defBodySE, span);
     }
     return new ExprRes(-1, Simple.Other);
 }
@@ -700,8 +704,56 @@ fn lowerBinary(b: Builder, op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, sp
         return lowerBinaryString(b, op, l, r, lty, rty, span);
     }
     if lirTypeTag(lty) == TAG_OBJ {
-        b.deferred("operator hook binary operation", span);
-        return new ExprRes(-1, Simple.Other);
+        let hookName = "";
+        let hookSym = "";
+        let isAddOp = false;
+        let isSubOp = false;
+        let isMulOp = false;
+        let isDivOp = false;
+        switch op {
+            case.Add: isAddOp = true;
+            pass;
+            case.Sub: isSubOp = true;
+            pass;
+            case.Mul: isMulOp = true;
+            pass;
+            case.Div: isDivOp = true;
+            pass;
+            case.Mod: pass;
+            case.Eq: pass;
+            case.NotEq: pass;
+            case.Lt: pass;
+            case.LtEq: pass;
+            case.Gt: pass;
+            case.GtEq: pass;
+            case.BitAnd: pass;
+            case.BitOr: pass;
+            case.BitXor: pass;
+            case.Shl: pass;
+            case.Shr: pass;
+            case.Zshr: pass;
+            case.And: pass;
+            case.Or: pass;
+        }
+        pass;
+        if isAddOp {
+            hookName = "op_add";
+            hookSym = "+";
+        } else if isSubOp {
+            hookName = "op_sub";
+            hookSym = "-";
+        } else if isMulOp {
+            hookName = "op_mul";
+            hookSym = "*";
+        } else if isDivOp {
+            hookName = "op_div";
+            hookSym = "/";
+        }
+        if hookName.length() > 0 {
+            let rhsExprs: Array<Spanned<Expr>> = [rhs];
+            let rhsLocals: Array<Int> = [r];
+            return lowerOpHookW(b, l, hookName, hookSym, rhsExprs, rhsLocals, span);
+        }
     }
     let uintIntMix = (simpleEq(ls, Simple.UInt) && simpleEq(rs, Simple.Int)) || (simpleEq(ls, Simple.Int) && simpleEq(rs, Simple.UInt));
     if uintIntMix {
@@ -1659,8 +1711,9 @@ fn lowerUnary(b: Builder, op: UnOp, rhs: Spanned<Expr>, span: Span): ExprRes {
         return new ExprRes(-1, Simple.Other);
     }
     if isNeg && lirTypeTag(b.localTy(v)) == TAG_OBJ {
-        b.deferred("operator hook unary operation", span);
-        return new ExprRes(-1, Simple.Other);
+        let noExprs: Array<Spanned<Expr>> = [];
+        let noLocals: Array<Int> = [];
+        return lowerOpHookW(b, v, "op_neg", "-", noExprs, noLocals, span);
     }
     if isAddrOf {
         if b.unsafeDepth == 0 {
@@ -1810,19 +1863,24 @@ fn lowerBlockStmts(b: Builder, stmts: Array<Spanned<Stmt>>): Void {
 fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
     switch st {
         case.Var(_, isStatic, name, tyOpt, value):
-        if isStatic {
-            b.deferred("static variable", span);
-            return;
-        }
         let hasTy = tyOpt != null;
         let tyDummy = Type.named("Any");
         if hasTy {
             tyDummy = tyOpt as Type;
         }
+        if isStatic {
+            lowerVarStaticW(b, name, hasTy, tyDummy, value, span);
+            return;
+        }
         lowerVarInner(b, name, hasTy, tyDummy, value, span);
         pass;
-        case.DestructureTuple(_, _, _):
-        b.deferred("tuple destructure statement", span);
+        case.DestructureTuple(tnames, ttyOpt, tvalue):
+        let thasTy = ttyOpt != null;
+        let ttyDummy = Type.named("Any");
+        if thasTy {
+            ttyDummy = ttyOpt as Type;
+        }
+        lowerDestructureTupleW(b, tnames, thasTy, ttyDummy, tvalue);
         pass;
         case.DestructureRecord(recFields, recRest, recValue):
         let recRestPresent = recRest != null;
@@ -1844,7 +1902,7 @@ fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
         lowerAssign(b, target, op, value, span);
         pass;
         case.Expr(e):
-        lowerExprSpanned(b, e);
+        lowerStmtExprW(b, e);
         pass;
         case.Assert(e):
         lowerAssert(b, e, span);
@@ -1912,8 +1970,8 @@ fn lowerStmt(b: Builder, st: Stmt, span: Span): Void {
         case.Slot(_, _):
         b.failDiag(b.err(Code.E108, "a slot is only valid directly inside a collection block", span));
         pass;
-        case.Spread(_):
-        b.deferred("spread statement", span);
+        case.Spread(svalue):
+        lowerSpreadW(b, svalue);
         pass;
     }
     pass;
@@ -2062,6 +2120,10 @@ fn lowerDoWhile(b: Builder, body: Block, cond: Spanned<Expr>, span: Span): Void 
 }
 
 fn lowerBreak(b: Builder, span: Span): Void {
+    if b.hasCollect && b.collectFloor >= 0 && b.loopStack.length() <= b.collectFloor {
+        b.failDiag(b.err(Code.E108, "`break` cannot leave a collection block", span));
+        return;
+    }
     if b.loopStack.length() == 0 {
         b.failDiag(b.err(Code.E108, "`break` outside loop", span));
         return;
@@ -2072,6 +2134,10 @@ fn lowerBreak(b: Builder, span: Span): Void {
 }
 
 fn lowerContinue(b: Builder, span: Span): Void {
+    if b.hasCollect && b.collectFloor >= 0 && b.loopStack.length() <= b.collectFloor {
+        b.failDiag(b.err(Code.E108, "`continue` cannot leave a collection block", span));
+        return;
+    }
     if b.loopStack.length() == 0 {
         b.failDiag(b.err(Code.E108, "`continue` outside loop", span));
         return;
@@ -2200,6 +2266,10 @@ fn zeroLitOf(t: LirType): Lit {
 }
 
 fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned<Expr>, span: Span): VarRes {
+    return lowerVarInnerForced(b, name, hasTy, ty, value, span, false, -1);
+}
+
+fn lowerVarInnerForced(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned<Expr>, span: Span, hasForced: Bool, forcedDst: Int): VarRes {
     if hasTy && nubTy(ty) {
         b.deferred("nullable primitive variable", span);
         return new VarRes(-1, LirType.Any);
@@ -2218,7 +2288,13 @@ fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned
             }
             if tried.present {
                 let et = LirType.Enum(ei);
-                let dstE = b.localOf(et);
+                let dstE = -1;
+                if hasForced {
+                    b.func.locals[forcedDst] = et;
+                    dstE = forcedDst;
+                } else {
+                    dstE = b.localOf(et);
+                }
                 b.emitCopy(dstE, tried.first, value.span);
                 let oaE = optionArg(ty);
                 if oaE.present {
@@ -2237,7 +2313,21 @@ fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned
             }
         }
     }
+    let savedHintHas = b.hasElemHint;
+    let savedHint = b.elemHint;
+    if hasTy {
+        let rtHint = b.resolveHere(ty);
+        if lirTypeTag(rtHint) == TAG_ARRAY {
+            let innerHint = innerOf(rtHint);
+            if lirTypeTag(innerHint) == TAG_ENUM && isUnionEnum(b.state.out, enumIdOf(innerHint)) {
+                b.hasElemHint = true;
+                b.elemHint = innerHint;
+            }
+        }
+    }
     let r = lowerExprSpanned(b, value);
+    b.hasElemHint = savedHintHas;
+    b.elemHint = savedHint;
     if b.failed {
         return new VarRes(-1, LirType.Any);
     }
@@ -2270,10 +2360,26 @@ fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned
         }
     }
     if b.tuples.has(v) {
-        b.deferred("tuple variable value", span);
-        return new VarRes(-1, LirType.Any);
+        let elemsV = b.tuples.get(v) as Array<Int>;
+        let vtys: Array<LirType> = [];
+        let tei = 0;
+        while tei < elemsV.length() {
+            vtys.push(b.localTy(elemsV[tei]));
+            tei = tei + 1;
+        }
+        let vtTuple = LirType.Tuple(vtys);
+        if !lirTypeEq(t, vtTuple) {
+            b.failDiag(b.err(Code.E108, "tuple value does not match the declared tuple type", span));
+            return new VarRes(-1, LirType.Any);
+        }
     }
-    let dst = b.localOf(t);
+    let dst = -1;
+    if hasForced {
+        b.func.locals[forcedDst] = t;
+        dst = forcedDst;
+    } else {
+        dst = b.localOf(t);
+    }
     if hasTy {
         let tt = b.typeTargs(ty);
         if tt.present {
@@ -2307,8 +2413,10 @@ fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned
             let haTag = lirTypeTag(ha);
             let waTag = lirTypeTag(wa);
             if (haTag == TAG_F64 && waTag == TAG_F32) || (haTag == TAG_F32 && waTag == TAG_F64) {
-                b.deferred("float array variable conversion", span);
-                return new VarRes(-1, LirType.Any);
+                v2 = b.coerceToSlot(v, t, value.span);
+                if b.failed {
+                    return new VarRes(-1, LirType.Any);
+                }
             }
         }
     }
@@ -2330,6 +2438,9 @@ fn lowerVarInner(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned
         sDef = simple;
     }
     b.def(name, dst, sDef, t);
+    if b.closureThrows.has(v) {
+        b.closureThrows.set(dst, b.closureThrows.get(v) as Bool);
+    }
     if hasTy {
         let oa = optionArg(ty);
         if oa.present {
@@ -2687,6 +2798,11 @@ fn lowerAssignIdent(b: Builder, n: String, target: Spanned<Expr>, op: AssignOp, 
         return;
     }
     let dst = entry.local;
+    let hasBacking = b.staticBacking.has(dst);
+    let backingSlot = -1;
+    if hasBacking {
+        backingSlot = b.staticBacking.get(dst) as Int;
+    }
     let isEq = false;
     switch op {
         case.Eq: isEq = true;
@@ -2716,6 +2832,14 @@ fn lowerAssignIdent(b: Builder, n: String, target: Spanned<Expr>, op: AssignOp, 
         if !b.checkArrayView(vt, dt, fresh, value.span, "value assigned to `" + n + "`") {
             return;
         }
+        let backingOld = -1;
+        let hasBackingOld = false;
+        if hasBacking {
+            let oldL = b.localOf(dt);
+            b.emit(Instr.StaticLoad(span, oldL, backingSlot));
+            backingOld = oldL;
+            hasBackingOld = true;
+        }
         if b.nubHas(dst) {
             b.deferred("nullable assignment", span);
             return;
@@ -2730,11 +2854,15 @@ fn lowerAssignIdent(b: Builder, n: String, target: Spanned<Expr>, op: AssignOp, 
             let ha = innerOf(vt2);
             let wa = innerOf(dt2);
             if (lirTypeTag(ha) == TAG_F64 && lirTypeTag(wa) == TAG_F32) || (lirTypeTag(ha) == TAG_F32 && lirTypeTag(wa) == TAG_F64) {
-                b.deferred("float array assignment conversion", span);
-                return;
+                v3 = b.coerceToSlot(v2, dt2, span);
             }
         }
         b.emitCopy(dst, v3, span);
+        if hasBacking && hasBackingOld {
+            emitStaticRetainW(b, dst, dt, span);
+            emitStaticReleaseW(b, backingOld, dt, span);
+            b.emit(Instr.StaticStore(span, backingSlot, dst));
+        }
         return;
     }
     let arith = compoundArithOf(op);
@@ -2767,8 +2895,21 @@ fn lowerAssignIdent(b: Builder, n: String, target: Spanned<Expr>, op: AssignOp, 
     }
     pass;
     if isPlusEq && (lirTypeTag(dt3) == TAG_STR || lirTypeTag(vt3) == TAG_STR) {
+        let backingOldS = -1;
+        let hasBackingOldS = false;
+        if hasBacking {
+            let oldS = b.localOf(dt3);
+            b.emit(Instr.StaticLoad(span, oldS, backingSlot));
+            backingOldS = oldS;
+            hasBackingOldS = true;
+        }
         let sum = strConcat(b, dst, v4, span);
         b.emitCopy(dst, sum, span);
+        if hasBacking && hasBackingOldS {
+            emitStaticRetainW(b, dst, dt3, span);
+            emitStaticReleaseW(b, backingOldS, dt3, span);
+            b.emit(Instr.StaticStore(span, backingSlot, dst));
+        }
         return;
     }
     if lirTypeTag(dt3) == TAG_ANY {
@@ -2788,6 +2929,9 @@ fn lowerAssignIdent(b: Builder, n: String, target: Spanned<Expr>, op: AssignOp, 
         return;
     }
     b.emit(Instr.Arith(span, arith, kindState, dst, dst, v4));
+    if hasBacking {
+        b.emit(Instr.StaticStore(span, backingSlot, dst));
+    }
 }
 
 fn compoundArithOf(op: AssignOp): ArithOp {
@@ -2860,6 +3004,10 @@ fn strConcat(b: Builder, lhs: Int, rhs: Int, span: Span): Int {
 }
 
 fn lowerReturn(b: Builder, v: Spanned<Expr>?, span: Span): Void {
+    if b.hasCollect {
+        b.failDiag(b.err(Code.E108, "`return` cannot leave a collection block", span));
+        return;
+    }
     let vals: Array<Int> = [];
     if v != null {
         let e = v as Spanned<Expr>;
@@ -2958,12 +3106,29 @@ fn lowerReturn(b: Builder, v: Spanned<Expr>?, span: Span): Void {
 fn lowerReturnValue(b: Builder, v: Int, span: Span): Array<Int> {
     let out: Array<Int> = [];
     let rt = b.func.ret;
-    if b.tuples.has(v) {
-        b.deferred("tuple return value", span);
-        return out;
-    }
-    if b.ranges.has(v) {
-        b.deferred("range return value", span);
+    if b.tuples.has(v) || b.ranges.has(v) {
+        let wantTuple = b.tuples.has(v);
+        let wantRange = b.ranges.has(v);
+        let rtTag0 = lirTypeTag(rt);
+        if wantTuple && rtTag0 != 16 {
+            b.failDiag(b.err(Code.E108, "tuple value cannot be used in a return value", span));
+            return out;
+        }
+        if wantRange && rtTag0 != TAG_RANGE {
+            b.failDiag(b.err(Code.E108, "range value cannot be used in a return value", span));
+            return out;
+        }
+        let slots = flatSig(rt);
+        let elems = expandValueW(b, v);
+        if elems.length() != slots.length() {
+            b.failDiag(b.err(Code.E108, "multi-value return has " + elems.length().toString() + " values but the signature needs " + slots.length().toString(), span));
+            return out;
+        }
+        let zi = 0;
+        while zi < elems.length() {
+            out.push(b.coerceToSlot(elems[zi], slots[zi], span));
+            zi = zi + 1;
+        }
         return out;
     }
     if lirTypeTag(rt) == 16 {
@@ -3018,43 +3183,65 @@ fn bindParams(b: Builder, params: Array<Param>): Void {
             ty = b.resolveHere(tyType);
         }
         let flat = flatSig(ty);
-        if flat.length() != 1 {
-            b.deferred("multi-slot parameter", p.span);
-            return;
-        }
-        let flat0 = flat[0];
-        b.def(p.name, idx, simpleOf(flat0), flat0);
-        if hasTy {
-            let tt = b.typeTargs(tyType);
-            if tt.present {
-                b.localTargs.set(idx, tt.list);
-            }
-            let oa = optionArg(tyType);
-            if oa.present {
-                b.precise.set(idx, b.resolveHere(oa.ty));
-            }
-            let rea = resultErrArg(tyType);
-            if rea.present {
-                b.preciseErr.set(idx, b.resolveHere(rea.ty));
-            }
-            let chain = b.resultChain(tyType);
-            if chain.length() > 0 {
-                b.payloadChain.set(idx, chain);
-            }
-            if nubTy(tyType) {
-                b.nubMark(idx);
-            }
-            if tyType.fnSig != null {
-                let psig = tyType.fnSig as FnType;
-                if psig.ret != null {
-                    let pret = b.resolveHere(psig.ret as Type);
-                    if b.anyBoxTag(pret) >= 0 {
-                        b.closureRet.set(idx, pret);
+        if flat.length() == 1 {
+            let flat0 = flat[0];
+            b.def(p.name, idx, simpleOf(flat0), flat0);
+            if hasTy {
+                let tt = b.typeTargs(tyType);
+                if tt.present {
+                    b.localTargs.set(idx, tt.list);
+                }
+                let oa = optionArg(tyType);
+                if oa.present {
+                    b.precise.set(idx, b.resolveHere(oa.ty));
+                }
+                let rea = resultErrArg(tyType);
+                if rea.present {
+                    b.preciseErr.set(idx, b.resolveHere(rea.ty));
+                }
+                let chain = b.resultChain(tyType);
+                if chain.length() > 0 {
+                    b.payloadChain.set(idx, chain);
+                }
+                if nubTy(tyType) {
+                    b.nubMark(idx);
+                }
+                if tyType.fnSig != null {
+                    let psig = tyType.fnSig as FnType;
+                    if psig.ret != null {
+                        let pret = b.resolveHere(psig.ret as Type);
+                        if b.anyBoxTag(pret) >= 0 {
+                            b.closureRet.set(idx, pret);
+                        }
                     }
                 }
             }
+            idx = idx + 1;
+        } else if lirTypeTag(ty) == TAG_RANGE {
+            let loR = idx;
+            let hiR = idx + 1;
+            let inclR = idx + 2;
+            let stepR = idx + 3;
+            idx = idx + 4;
+            let markerR = b.localOf(ty);
+            b.ranges.set(markerR, loR);
+            b.rangeLo.set(markerR, loR);
+            b.rangeHi.set(markerR, hiR);
+            b.rangeIncl.set(markerR, inclR);
+            b.rangeStep.set(markerR, stepR);
+            b.def(p.name, markerR, Simple.Other, ty);
+        } else {
+            let elemsP: Array<Int> = [];
+            let epi = 0;
+            while epi < flat.length() {
+                elemsP.push(idx);
+                idx = idx + 1;
+                epi = epi + 1;
+            }
+            let markerT = b.localOf(ty);
+            b.tuples.set(markerT, elemsP);
+            b.def(p.name, markerT, Simple.Other, ty);
         }
-        idx = idx + 1;
         i = i + 1;
     }
 }
@@ -3516,6 +3703,16 @@ fn lowerValueArg(b: Builder, hasDecl: Bool, decl: Type, value: Spanned<Expr>): E
 fn lowerValueArgInner(b: Builder, hasDecl: Bool, decl: Type, value: Spanned<Expr>): ExprRes {
     if hasDecl {
         let slot = b.resolveHere(decl);
+        if lirTypeTag(slot) == TAG_ARRAY && lirTypeTag(innerOf(slot)) == TAG_ANY && isArrayOrBytesNode(value) {
+            let savedHintHas2 = b.hasElemHint;
+            let savedHint2 = b.elemHint;
+            b.hasElemHint = true;
+            b.elemHint = LirType.Any;
+            let outAny = lowerExprSpanned(b, value);
+            b.hasElemHint = savedHintHas2;
+            b.elemHint = savedHint2;
+            return outAny;
+        }
         if lirTypeTag(slot) == TAG_ENUM {
             let tried = tryLowerImplicitEnum(b, enumIdOf(slot), value);
             if b.failed {
@@ -3939,38 +4136,91 @@ fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: 
         }
         spi = spi + 1;
     }
-    if sawTuple {
-        b.deferred("tuple/range signature call", span);
-        return new ExprRes(-1, Simple.Other);
-    }
-    let grouped: Array<Int> = [];
-    let gi = 0;
-    while gi < argv.length() {
-        let a = argv[gi];
-        if !b.denyTuple(a, "as a call argument", span) {
-            return new ExprRes(-1, Simple.Other);
-        }
-        let pty: LirType = LirType.Any;
-        if gi < funcRec.sigParams.length() {
-            pty = funcRec.sigParams[gi];
-        }
-        let isSelf = hasSelfArg && a == selfArg;
-        if !isSelf && !b.freshArrays.has(a) {
-            let aty = b.localTy(a);
-            if lirTypeTag(aty) == TAG_ARRAY && lirTypeTag(pty) == TAG_ARRAY {
-                if !b.checkArrayView(aty, pty, false, span, "argument " + (grouped.length() + 1).toString() + " of `" + fname + "`") {
-                    return new ExprRes(-1, Simple.Other);
-                }
-            }
-        }
-        grouped.push(a);
-        gi = gi + 1;
-    }
     let ptys: Array<ParamTy> = [];
     let hasPtys = false;
     if b.state.paramTys.has(fname) {
         ptys = b.state.paramTys.get(fname) as Array<ParamTy>;
         hasPtys = true;
+    }
+    let sigLen = funcRec.sigParams.length();
+    if argv.length() != sigLen && sawTuple {
+        b.failDiag(b.err(Code.E108, "call to `" + fname + "` takes " + sigLen.toString() + " arguments but " + argv.length().toString() + " were given", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let grouped: Array<Int> = [];
+    if argv.length() == sigLen {
+        let gi = 0;
+        while gi < argv.length() {
+            let a = argv[gi];
+            let pty = funcRec.sigParams[gi];
+            let ptag = lirTypeTag(pty);
+            if ptag == TAG_TUPLE || ptag == TAG_RANGE {
+                sawTuple = true;
+                let wantRange = ptag == TAG_RANGE;
+                let hasIt = false;
+                if wantRange {
+                    hasIt = b.ranges.has(a);
+                } else {
+                    hasIt = b.tuples.has(a);
+                }
+                if !hasIt {
+                    let msgT = "tuple parameter needs a tuple argument";
+                    if wantRange {
+                        msgT = "range parameter needs a range argument";
+                    }
+                    b.failDiag(b.err(Code.E108, msgT, span));
+                    return new ExprRes(-1, Simple.Other);
+                }
+                let elemsA = expandValueW(b, a);
+                let slotsA = flatSig(pty);
+                if elemsA.length() != slotsA.length() {
+                    b.failDiag(b.err(Code.E108, "tuple argument has " + elemsA.length().toString() + " values but the parameter needs " + slotsA.length().toString(), span));
+                    return new ExprRes(-1, Simple.Other);
+                }
+                let ei3 = 0;
+                while ei3 < elemsA.length() {
+                    grouped.push(b.coerceToSlot(elemsA[ei3], slotsA[ei3], span));
+                    ei3 = ei3 + 1;
+                }
+            } else {
+                if !b.denyTuple(a, "as a call argument", span) {
+                    return new ExprRes(-1, Simple.Other);
+                }
+                let poff = 0;
+                if funcRec.methodSelf {
+                    poff = 1;
+                }
+                let genericArray = false;
+                let pk = gi - poff;
+                if pk >= 0 && hasPtys && pk < ptys.length() {
+                    genericArray = genericArrayParamW(b, fname, ptys[pk].ty);
+                }
+                let isSelf = hasSelfArg && a == selfArg;
+                if !isSelf && !b.freshArrays.has(a) && !genericArray {
+                    let aty = b.localTy(a);
+                    if lirTypeTag(aty) == TAG_ARRAY && lirTypeTag(pty) == TAG_ARRAY {
+                        if !b.checkArrayView(aty, pty, false, span, "argument " + (grouped.length() + 1).toString() + " of `" + fname + "`") {
+                            return new ExprRes(-1, Simple.Other);
+                        }
+                    }
+                }
+                grouped.push(a);
+            }
+            gi = gi + 1;
+        }
+    } else {
+        let gi2 = 0;
+        while gi2 < argv.length() {
+            if !b.denyTuple(argv[gi2], "as a call argument", span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            grouped.push(argv[gi2]);
+            gi2 = gi2 + 1;
+        }
+    }
+    if sawTuple && grouped.length() != funcRec.params.length() {
+        b.failDiag(b.err(Code.E108, "call to `" + fname + "` passes " + grouped.length().toString() + " values but the signature needs " + funcRec.params.length().toString(), span));
+        return new ExprRes(-1, Simple.Other);
     }
     let syncOrigs: Array<Int> = [];
     let syncCopies: Array<Int> = [];
@@ -4019,22 +4269,51 @@ fn callFnEx(b: Builder, id: Int, targs: Array<Type>, argv: Array<Int>, selfArg: 
         b.emit(Instr.Const(span, dstV, Lit.Null));
         return new ExprRes(dstV, Simple.Other);
     }
-    let dst = b.localOf(funcRec.ret);
-    let dsts: Array<Int> = [dst];
-    if b.state.retTys.has(fname) {
-        let rt0 = b.state.retTys.get(fname) as Type;
-        let tt = b.typeTargs(rt0);
-        if tt.present {
-            b.localTargs.set(dst, tt.list);
+    let isTupleRet = lirTypeTag(funcRec.ret) == TAG_TUPLE;
+    let isRangeRet = lirTypeTag(funcRec.ret) == TAG_RANGE;
+    let dsts: Array<Int> = [];
+    if isTupleRet || isRangeRet {
+        let flatRet = flatSig(funcRec.ret);
+        let fri = 0;
+        while fri < flatRet.length() {
+            dsts.push(b.localOf(flatRet[fri]));
+            fri = fri + 1;
         }
-        if nubTy(rt0) {
-            b.nubMark(dst);
+    } else {
+        let dst0 = b.localOf(funcRec.ret);
+        dsts.push(dst0);
+        if b.state.retTys.has(fname) {
+            let rt0 = b.state.retTys.get(fname) as Type;
+            let tt = b.typeTargs(rt0);
+            if tt.present {
+                b.localTargs.set(dst0, tt.list);
+            }
+            if nubTy(rt0) {
+                b.nubMark(dst0);
+            }
         }
     }
     if !emitCheckedCall(b, id, dsts, outArgs, span) {
         return new ExprRes(-1, Simple.Other);
     }
     emitArraySyncs(b, syncOrigs, syncCopies, syncElems, span);
+    if isTupleRet {
+        let markerR = b.localOf(funcRec.ret);
+        b.tuples.set(markerR, dsts);
+        return new ExprRes(markerR, Simple.Other);
+    }
+    if isRangeRet {
+        let markerR2 = b.localOf(LirType.Range);
+        if dsts.length() == 4 {
+            b.ranges.set(markerR2, dsts[0]);
+            b.rangeLo.set(markerR2, dsts[0]);
+            b.rangeHi.set(markerR2, dsts[1]);
+            b.rangeIncl.set(markerR2, dsts[2]);
+            b.rangeStep.set(markerR2, dsts[3]);
+        }
+        return new ExprRes(markerR2, Simple.Other);
+    }
+    let dst = dsts[0];
     let rtPresent = false;
     let rt = Type.named("Any");
     if b.state.retTys.has(fname) {
@@ -4522,6 +4801,10 @@ fn lowerVecNew(b: Builder, kindTag: Int, args: Array<CallArg>, span: Span): Expr
 }
 
 fn lowerNewExpr(b: Builder, target: String, targs: Array<Type>, args: Array<CallArg>, span: Span): ExprRes {
+    if b.hasCollect && newThrowsOf(b, target) {
+        b.failDiag(b.err(Code.E108, "a throwing constructor cannot appear in a collection block; hoist it above the block", span));
+        return new ExprRes(-1, Simple.Other);
+    }
     if targs.length() > 0 {
         b.deferred("generic-specialized construction", span);
         return new ExprRes(-1, Simple.Other);
@@ -5314,10 +5597,6 @@ fn lowerIfaceCall(b: Builder, obj: Int, ii: Int, method: String, targs: Array<Ty
         b.failDiag(b.err(Code.E108, "interface `" + desc.name + "` has no implementations", span));
         return new ExprRes(-1, Simple.Other);
     }
-    if lirTypeTag(mdesc) == TAG_TUPLE || lirTypeTag(mdesc) == TAG_RANGE {
-        b.deferred("tuple/range interface dispatch", span);
-        return new ExprRes(-1, Simple.Other);
-    }
     let resolved: Array<Int> = [];
     let firstMid = -1;
     if b.state.out.classes[cis[0]].methods.has(method) {
@@ -5340,7 +5619,47 @@ fn lowerIfaceCall(b: Builder, obj: Int, ii: Int, method: String, targs: Array<Ty
             ai = ai + 1;
         }
     }
-    let shared = b.localOf(mdesc);
+    return lowerIfaceDispatchW(b, obj, ii, method, resolved, targs, span);
+}
+
+fn lowerIfaceDispatchW(b: Builder, obj: Int, ii: Int, method: String, resolved: Array<Int>, targs: Array<Type>, span: Span): ExprRes {
+    let desc = b.state.out.interfaces[ii];
+    if !desc.methodIndex.has(method) {
+        b.failDiag(b.err(Code.E108, "unknown method `" + method + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let mi = desc.methodIndex.get(method) as Int;
+    let mdesc = desc.methods[mi].ret;
+    let cis = b.implementors(ii);
+    if cis.length() == 0 {
+        b.failDiag(b.err(Code.E108, "interface `" + desc.name + "` has no implementations", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let isTupleRet = lirTypeTag(mdesc) == TAG_TUPLE;
+    let isRangeRet = lirTypeTag(mdesc) == TAG_RANGE;
+    let shared = -1;
+    if isTupleRet || isRangeRet {
+        let flatRet = flatSig(mdesc);
+        let elemsS: Array<Int> = [];
+        let fri = 0;
+        while fri < flatRet.length() {
+            elemsS.push(b.localOf(flatRet[fri]));
+            fri = fri + 1;
+        }
+        let markerS = b.localOf(mdesc);
+        if isTupleRet {
+            b.tuples.set(markerS, elemsS);
+        } else if elemsS.length() == 4 {
+            b.ranges.set(markerS, elemsS[0]);
+            b.rangeLo.set(markerS, elemsS[0]);
+            b.rangeHi.set(markerS, elemsS[1]);
+            b.rangeIncl.set(markerS, elemsS[2]);
+            b.rangeStep.set(markerS, elemsS[3]);
+        }
+        shared = markerS;
+    } else {
+        shared = b.localOf(mdesc);
+    }
     let cls = b.localOf(LirType.I64);
     let noErr: Int? = null;
     b.emit(Instr.Call(new CallData(span, [cls], noErr, CallTarget.Builtin("__rnx_obj_class"), [obj])));
@@ -5377,7 +5696,15 @@ fn lowerIfaceCall(b: Builder, obj: Int, ii: Int, method: String, targs: Array<Ty
         if b.failed {
             return new ExprRes(-1, Simple.Other);
         }
-        if b.nubHas(got.local) {
+        if isTupleRet || isRangeRet {
+            let dstsE = expandValueW(b, shared);
+            let srcsE = expandValueW(b, got.local);
+            let zi = 0;
+            while zi < dstsE.length() && zi < srcsE.length() {
+                b.emitCopy(dstsE[zi], srcsE[zi], span);
+                zi = zi + 1;
+            }
+        } else if b.nubHas(got.local) {
             b.nubUnmark(got.local);
             b.emit(Instr.Copy(span, shared, got.local));
         } else {
@@ -5933,9 +6260,35 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
         b.failDiag(b.err(Code.E108, "`" + field + "` needs a Float receiver", span));
         return new ExprRes(-1, Simple.Other);
     }
-    if field == "stride" && b.ranges.has(obj) {
-        b.deferred("range stride", span);
-        return new ExprRes(-1, Simple.Other);
+    if field == "stride" && b.ranges.has(obj) && b.rangeLo.has(obj) && b.rangeHi.has(obj) && b.rangeIncl.has(obj) {
+        if args.length() != 1 {
+            b.failDiag(b.err(Code.E108, "`stride` takes 1 arg", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let sv = argv[0];
+        if !b.denyTuple(sv, "in `stride`", args[0].value.span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let stTag = lirTypeTag(b.localTy(sv));
+        let step = sv;
+        if stTag == TAG_I64 {
+            step = sv;
+        } else if stTag == TAG_ANY {
+            step = b.unboxOperand(sv, args[0].value.span);
+        } else {
+            b.failDiag(b.err(Code.E108, "`stride` needs an Int step", args[0].value.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+        let rloS = b.rangeLo.get(obj) as Int;
+        let rhiS = b.rangeHi.get(obj) as Int;
+        let rinclS = b.rangeIncl.get(obj) as Int;
+        let markerS = b.localOf(LirType.Range);
+        b.ranges.set(markerS, rloS);
+        b.rangeLo.set(markerS, rloS);
+        b.rangeHi.set(markerS, rhiS);
+        b.rangeIncl.set(markerS, rinclS);
+        b.rangeStep.set(markerS, step);
+        return new ExprRes(markerS, Simple.Other);
     }
     if ttag == TAG_ARRAY && field == "push" {
         if args.length() != 1 {
@@ -6010,13 +6363,71 @@ fn lowerCallMember(b: Builder, base: Spanned<Expr>, calleeSpan: Span, field: Str
 }
 
 fn lowerCallExpr(b: Builder, callee: Spanned<Expr>, targs: Array<Type>, args: Array<CallArg>, trailing: Block?, span: Span): ExprRes {
+    if b.hasCollect {
+        let calleeNode0 = callee.node;
+        if callThrowsOf(b, calleeNode0) {
+            b.failDiag(b.err(Code.E108, "a throwing call cannot appear in a collection block; hoist it above the block", span));
+            return new ExprRes(-1, Simple.Other);
+        }
+    }
     return lowerCallExprNode(b, callee.node, callee.span, targs, args, trailing, span);
 }
 
 fn lowerCallExprNode(b: Builder, node: Expr, calleeSpan: Span, targs: Array<Type>, args: Array<CallArg>, trailing: Block?, span: Span): ExprRes {
     if trailing != null {
-        b.deferred("trailing-block call", span);
-        return new ExprRes(-1, Simple.Other);
+        let blkT = trailing as Block;
+        let ct = collectTargetOf(b, node, calleeSpan, args, span);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if ct.present {
+            let slots = lowerCollectBlockW(b, blkT, ct.elem, ct.pname, ct.arrayNames, ct.arrayElems, span);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let allArgs: Array<ReadyArgW> = [];
+            let hi2 = 0;
+            while hi2 < ct.head.length() {
+                allArgs.push(ct.head[hi2]);
+                hi2 = hi2 + 1;
+            }
+            let sli = 0;
+            while sli < slots.slotNames.length() {
+                pushBlockArgW(b, allArgs, slots.slotNames[sli], slots.slotLocals[sli], span);
+                sli = sli + 1;
+            }
+            pushBlockArgW(b, allArgs, ct.pname, slots.arr, span);
+            let synthArgs: Array<CallArg> = [];
+            let sai = 0;
+            while sai < allArgs.length() {
+                let ra = allArgs[sai];
+                let nmArg: String? = null;
+                if ra.hasName {
+                    nmArg = ra.name;
+                }
+                synthArgs.push(new CallArg(nmArg, new Spanned<Expr>(Expr.Ident(ra.identName), ra.span)));
+                sai = sai + 1;
+            }
+            return lowerCallExprNode(b, node, calleeSpan, targs, synthArgs, null, span);
+        }
+        let resT = lowerCallExprNode(b, node, calleeSpan, targs, args, null, span);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !checkChildReceiverW(b, resT.local, span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let savedSink = b.childSink;
+        let savedHasSink = b.hasChildSink;
+        b.childSink = resT.local;
+        b.hasChildSink = true;
+        lowerBlock(b, blkT);
+        b.childSink = savedSink;
+        b.hasChildSink = savedHasSink;
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        return resT;
     }
     switch node {
         case.Super:
@@ -6209,11 +6620,66 @@ fn lowerIndexExpr(b: Builder, base: Spanned<Expr>, index: Spanned<Expr>, span: S
     }
     let baseTy = b.localTy(arr);
     if lirTypeTag(baseTy) == TAG_OBJ && !ixIsRange {
-        b.deferred("operator index hook", span);
-        return new ExprRes(-1, Simple.Other);
+        let idxExprs: Array<Spanned<Expr>> = [index];
+        let idxLocals: Array<Int> = [ix];
+        return lowerOpHookW(b, arr, "op_index", "[]", idxExprs, idxLocals, span);
     }
-    if ixIsRange {
-        b.deferred("range index", span);
+    if ixIsRange && b.rangeLo.has(ix) && b.rangeHi.has(ix) && b.rangeIncl.has(ix) {
+        let rloR = b.rangeLo.get(ix) as Int;
+        let rhiR = b.rangeHi.get(ix) as Int;
+        let rinclR = b.rangeIncl.get(ix) as Int;
+        let baseTagR = lirTypeTag(baseTy);
+        if baseTagR == TAG_ARRAY {
+            let elemR = innerOf(baseTy);
+            let esR = elemSize(elemR);
+            let elemTagR = lirTypeTag(elemR);
+            let retainR = 0;
+            if elemTagR == TAG_STR || elemTagR == TAG_OBJ || elemTagR == TAG_ARRAY || elemTagR == TAG_ENUM || elemTagR == TAG_ANY {
+                retainR = 1;
+            }
+            let dstR = b.localOf(LirType.Array(elemR));
+            let inclFlagR = b.localOf(LirType.I64);
+            let tBbR = b.newBlock();
+            let fBbR = b.newBlock();
+            let mBbR = b.newBlock();
+            b.setTerm(Terminator.BrIf(span, rinclR, tBbR, fBbR));
+            b.setCurrent(tBbR);
+            b.emit(Instr.Const(span, inclFlagR, Lit.Int(1)));
+            b.setTerm(Terminator.Br(mBbR));
+            b.setCurrent(fBbR);
+            b.emit(Instr.Const(span, inclFlagR, Lit.Int(0)));
+            b.setTerm(Terminator.Br(mBbR));
+            b.setCurrent(mBbR);
+            let esArgR = b.constInt(esR, span);
+            let retainArgR = b.constInt(retainR, span);
+            let sliceArgs: Array<Int> = [arr, rloR, rhiR, inclFlagR, esArgR, retainArgR];
+            let noErrSR: Int? = null;
+            b.emit(Instr.Call(new CallData(span, [dstR], noErrSR, CallTarget.Builtin("__rnx_array_slice"), sliceArgs)));
+            return new ExprRes(dstR, Simple.Other);
+        }
+        if baseTagR == TAG_STR {
+            let endR = b.localOf(LirType.I64);
+            let oneR = b.constInt(1, span);
+            let endPlusR = b.localOf(LirType.I64);
+            b.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, endPlusR, rhiR, oneR));
+            let tBbS = b.newBlock();
+            let fBbS = b.newBlock();
+            let mBbS = b.newBlock();
+            b.setTerm(Terminator.BrIf(span, rinclR, tBbS, fBbS));
+            b.setCurrent(tBbS);
+            b.emitCopy(endR, endPlusR, span);
+            b.setTerm(Terminator.Br(mBbS));
+            b.setCurrent(fBbS);
+            b.emitCopy(endR, rhiR, span);
+            b.setTerm(Terminator.Br(mBbS));
+            b.setCurrent(mBbS);
+            let dstS = b.localOf(LirType.Str);
+            let sliceArgsS: Array<Int> = [arr, rloR, endR];
+            let noErrSS: Int? = null;
+            b.emit(Instr.Call(new CallData(span, [dstS], noErrSS, CallTarget.Builtin("__rnx_string_slice"), sliceArgsS)));
+            return new ExprRes(dstS, Simple.Other);
+        }
+        b.failDiag(b.err(Code.E108, "range index needs an Array or String target", base.span));
         return new ExprRes(-1, Simple.Other);
     }
     let es = b.elemSizeOf(arr);
@@ -6228,7 +6694,16 @@ fn lowerIndexExpr(b: Builder, base: Spanned<Expr>, index: Spanned<Expr>, span: S
 }
 
 fn lowerArrayLiteral(b: Builder, elems: Array<ArrayElem>, span: Span): ExprRes {
+    let forcedHas = b.hasElemHint;
+    let forcedTy: LirType = LirType.Any;
+    if forcedHas {
+        forcedTy = b.elemHint;
+    }
+    b.hasElemHint = false;
     let elemTy: LirType = LirType.Any;
+    if forcedHas {
+        elemTy = forcedTy;
+    }
     let lowered: Array<ArrLower> = [];
     let i = 0;
     while i < elems.length() {
@@ -6238,22 +6713,37 @@ fn lowerArrayLiteral(b: Builder, elems: Array<ArrayElem>, span: Span): ExprRes {
             return new ExprRes(-1, Simple.Other);
         }
         let v = rr.local;
+        if forcedHas && b.records.has(v) {
+            v = recordToStrW(b, v, e.expr.span);
+        }
+        if forcedHas && lirTypeTag(b.localTy(v)) == TAG_STR {
+            let emptyS = b.localOf(LirType.Str);
+            b.emit(Instr.Const(e.expr.span, emptyS, Lit.Str("")));
+            let copyS = b.localOf(LirType.Str);
+            b.emit(Instr.Concat(e.expr.span, copyS, emptyS, v));
+            v = copyS;
+        }
         if !b.denyTuple(v, "in an array literal", e.expr.span) {
             return new ExprRes(-1, Simple.Other);
         }
         if e.spread {
-            if lirTypeTag(b.localTy(v)) != TAG_ARRAY {
+            let vtS = b.localTy(v);
+            if lirTypeTag(vtS) != TAG_ARRAY {
                 b.failDiag(b.err(Code.E108, "spread `...` needs an Array value", e.expr.span));
                 return new ExprRes(-1, Simple.Other);
             }
-            b.deferred("spread in array literal", e.expr.span);
-            return new ExprRes(-1, Simple.Other);
+            let innerS = innerOf(vtS);
+            if !forcedHas && lirTypeTag(elemTy) == TAG_ANY && lirTypeTag(innerS) != TAG_ANY {
+                elemTy = innerS;
+            }
+            lowered.push(new ArrLower(v, true, e.expr.span));
+        } else {
+            let vt = b.localTy(v);
+            if !forcedHas && lirTypeTag(elemTy) == TAG_ANY && lirTypeTag(vt) != TAG_ANY {
+                elemTy = vt;
+            }
+            lowered.push(new ArrLower(v, false, e.expr.span));
         }
-        let vt = b.localTy(v);
-        if lirTypeTag(elemTy) == TAG_ANY && lirTypeTag(vt) != TAG_ANY {
-            elemTy = vt;
-        }
-        lowered.push(new ArrLower(v, false, e.expr.span));
         i = i + 1;
     }
     let dst = b.localOf(LirType.Array(elemTy));
@@ -6274,8 +6764,13 @@ fn lowerArrayLiteral(b: Builder, elems: Array<ArrayElem>, span: Span): ExprRes {
     let pi = 0;
     while pi < lowered.length() {
         let item = lowered[pi];
-        let v2 = b.coerceToSlot(item.local, elemTy, item.span);
-        b.emit(Instr.ArrayPush(span, dst, v2, es));
+        if item.isSpread {
+            let zeroS = b.constInt(0, item.span);
+            b.emitArrayExtend(dst, item.local, elemTy, zeroS, item.span);
+        } else {
+            let v2 = b.coerceToSlot(item.local, elemTy, item.span);
+            b.emit(Instr.ArrayPush(span, dst, v2, es));
+        }
         pi = pi + 1;
     }
     return new ExprRes(dst, Simple.Other);
@@ -6752,7 +7247,12 @@ fn lowerAssignIndex(b: Builder, base: Spanned<Expr>, index: Spanned<Expr>, op: A
     pass;
     if isEq {
         if arrTag == TAG_OBJ {
-            b.deferred("operator index assignment", span);
+            if !b.denyTuple(v, "in an index store", value.span) {
+                return;
+            }
+            let setExprs: Array<Spanned<Expr>> = [index, value];
+            let setLocals: Array<Int> = [ix, v];
+            let hr = lowerOpHookW(b, arr, "op_index_set", "[]=", setExprs, setLocals, span);
             return;
         }
         let es = b.elemSizeOf(arr);
@@ -8599,6 +9099,10 @@ fn catchTargetExcludingLast(b: Builder): CatchTarget {
 }
 
 fn lowerDeferStmt(b: Builder, blk: Block, span: Span): Void {
+    if b.hasCollect {
+        b.failDiag(b.err(Code.E108, "`defer` cannot appear in a collection block", span));
+        return;
+    }
     let saveCur = b.current;
     let saveTerm = b.terminated;
     let tmp = b.newBlock();
@@ -8723,6 +9227,10 @@ fn lowerTryStmt(b: Builder, body: Block, catchPresent: Bool, catchName: String, 
 }
 
 fn lowerThrowStmt(b: Builder, v: Spanned<Expr>?, span: Span): Void {
+    if b.hasCollect {
+        b.failDiag(b.err(Code.E108, "`throw` cannot appear in a collection block", span));
+        return;
+    }
     if v != null {
         let e = v as Spanned<Expr>;
         let r = lowerExprSpanned(b, e);
@@ -10219,5 +10727,1774 @@ fn lowerArrayMethod(b: Builder, obj: Int, elem: LirType, field: String, args: Ar
         return new ExprRes(out, Simple.Other);
     }
     b.failDiag(b.err(Code.E108, "unknown method `" + field + "` on `Array`", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+// Phase 8e: switch expressions, trailing-block calls (collect and
+// child-sink machinery), statics, tuple/range signatures, tuple
+// destructuring, union-array wrap wiring, array spread, range
+// index/stride, and operator hooks. Ported from `lower/stmt.rs`,
+// `lower/expr.rs`, `lower/calls/mod.rs`, and `lower/views.rs`.
+// Forms still listed as deferred in README.md fail loud through
+// `Builder.deferred` instead of emitting approximate IR.
+
+fn containsStrW(xs: Array<String>, s: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn childTypeNameW(ty: LirType): String {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 {
+        return "Int";
+    }
+    if tag == TAG_U64 {
+        return "UInt";
+    }
+    if tag == TAG_I8 {
+        return "Byte";
+    }
+    if tag == 3 {
+        return "Float";
+    }
+    if tag == 4 {
+        return "Float32";
+    }
+    if tag == TAG_BOOL {
+        return "Bool";
+    }
+    if tag == TAG_STR {
+        return "String";
+    }
+    if tag == 7 {
+        return "Null";
+    }
+    if tag == TAG_ANY {
+        return "Any";
+    }
+    if tag == TAG_OBJ {
+        return shortName(objNameOf(ty));
+    }
+    if tag == TAG_ARRAY {
+        return "Array<" + childTypeNameW(innerOf(ty)) + ">";
+    }
+    if tag == 16 {
+        let items = tupleItemsOf(ty);
+        let names: Array<String> = [];
+        let i = 0;
+        while i < items.length() {
+            names.push(childTypeNameW(items[i]));
+            i = i + 1;
+        }
+        return "(" + names.join(", ") + ")";
+    }
+    if tag == TAG_CLOSURE {
+        return "fn";
+    }
+    return typeKey(ty);
+}
+
+fn receiverClassOf(b: Builder, base: Expr): StrRes {
+    switch base {
+        case.Ident(n):
+        let entry = b.lookup(n);
+        if entry.found && lirTypeTag(entry.ty) == TAG_OBJ {
+            return new StrRes(true, objNameOf(entry.ty));
+        }
+        return new StrRes(false, "");
+        case.This:
+        if b.hasSelfLocal && lirTypeTag(b.localTy(b.selfLocal)) == TAG_OBJ {
+            return new StrRes(true, objNameOf(b.localTy(b.selfLocal)));
+        }
+        return new StrRes(false, "");
+        case.Super: return new StrRes(false, "");
+        case.Bool(_): return new StrRes(false, "");
+        case.Null: return new StrRes(false, "");
+        case.Int(_): return new StrRes(false, "");
+        case.UInt(_): return new StrRes(false, "");
+        case.Bytes(_): return new StrRes(false, "");
+        case.Float(_): return new StrRes(false, "");
+        case.Interp(_): return new StrRes(false, "");
+        case.Array(_): return new StrRes(false, "");
+        case.Record(_): return new StrRes(false, "");
+        case.MapLiteral(_): return new StrRes(false, "");
+        case.Binary(_, _, _): return new StrRes(false, "");
+        case.Unary(_, _): return new StrRes(false, "");
+        case.Postfix(_, _): return new StrRes(false, "");
+        case.Ternary(_, _, _): return new StrRes(false, "");
+        case.Coalesce(_, _): return new StrRes(false, "");
+        case.OptChain(_, _): return new StrRes(false, "");
+        case.OptCall(_, _, _): return new StrRes(false, "");
+        case.Range(_, _, _): return new StrRes(false, "");
+        case.Call(_, _, _, _): return new StrRes(false, "");
+        case.New(_, _, _): return new StrRes(false, "");
+        case.Index(_, _): return new StrRes(false, "");
+        case.Member(_, _): return new StrRes(false, "");
+        case.Cast(_, _): return new StrRes(false, "");
+        case.Is(_, _): return new StrRes(false, "");
+        case.ImplicitMember(_): return new StrRes(false, "");
+        case.Macro(_, _, _): return new StrRes(false, "");
+        case.Closure(_, _, _, _, _, _): return new StrRes(false, "");
+        case.UnsafeBlock(_): return new StrRes(false, "");
+        case.Await(_): return new StrRes(false, "");
+        case.Propagate(_): return new StrRes(false, "");
+        case.Tuple(_): return new StrRes(false, "");
+        case.TupleGet(_, _): return new StrRes(false, "");
+        case.Switch(_, _, _): return new StrRes(false, "");
+        case.RegexLit(_, _, _): return new StrRes(false, "");
+        case.Markup(_): return new StrRes(false, "");
+    }
+    return new StrRes(false, "");
+}
+
+fn receiverClassOfSpanned(b: Builder, se: Spanned<Expr>): StrRes {
+    let node = se.node;
+    return receiverClassOf(b, node);
+}
+
+fn classMethodQOf(b: Builder, className: String, field: String): StrRes {
+    let full = className + "." + field;
+    if b.state.out.fnIndex.has(full) {
+        return new StrRes(true, full);
+    }
+    let q = shortName(className) + "." + field;
+    if b.state.out.fnIndex.has(q) {
+        return new StrRes(true, q);
+    }
+    return new StrRes(false, "");
+}
+
+fn baseTypeOf(b: Builder, e: Expr): OptLirRes {
+    switch e {
+        case.Ident(n):
+        let entry = b.lookup(n);
+        if entry.found {
+            return new OptLirRes(true, entry.ty);
+        }
+        return new OptLirRes(false, LirType.Any);
+        case.This:
+        if b.hasSelfLocal {
+            return new OptLirRes(true, b.localTy(b.selfLocal));
+        }
+        return new OptLirRes(false, LirType.Any);
+        case.Interp(_): return new OptLirRes(true, LirType.Str);
+        case.Int(_): return new OptLirRes(true, LirType.I64);
+        case.UInt(_): return new OptLirRes(true, LirType.U64);
+        case.Bool(_): return new OptLirRes(true, LirType.Bool);
+        case.Float(_): return new OptLirRes(true, LirType.F64(FloatKind.Strict));
+        case.Array(_): return new OptLirRes(true, LirType.Array(LirType.Any));
+        case.Bytes(_): return new OptLirRes(true, LirType.Array(LirType.Any));
+        case.Super: return new OptLirRes(false, LirType.Any);
+        case.Null: return new OptLirRes(false, LirType.Any);
+        case.Record(_): return new OptLirRes(false, LirType.Any);
+        case.MapLiteral(_): return new OptLirRes(false, LirType.Any);
+        case.Binary(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Unary(_, _): return new OptLirRes(false, LirType.Any);
+        case.Postfix(_, _): return new OptLirRes(false, LirType.Any);
+        case.Ternary(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Coalesce(_, _): return new OptLirRes(false, LirType.Any);
+        case.OptChain(_, _): return new OptLirRes(false, LirType.Any);
+        case.OptCall(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Range(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Call(_, _, _, _): return new OptLirRes(false, LirType.Any);
+        case.New(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Index(_, _): return new OptLirRes(false, LirType.Any);
+        case.Member(_, _): return new OptLirRes(false, LirType.Any);
+        case.Cast(_, _): return new OptLirRes(false, LirType.Any);
+        case.Is(_, _): return new OptLirRes(false, LirType.Any);
+        case.ImplicitMember(_): return new OptLirRes(false, LirType.Any);
+        case.Macro(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Closure(_, _, _, _, _, _): return new OptLirRes(false, LirType.Any);
+        case.UnsafeBlock(_): return new OptLirRes(false, LirType.Any);
+        case.Await(_): return new OptLirRes(false, LirType.Any);
+        case.Propagate(_): return new OptLirRes(false, LirType.Any);
+        case.Tuple(_): return new OptLirRes(false, LirType.Any);
+        case.TupleGet(_, _): return new OptLirRes(false, LirType.Any);
+        case.Switch(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.RegexLit(_, _, _): return new OptLirRes(false, LirType.Any);
+        case.Markup(_): return new OptLirRes(false, LirType.Any);
+    }
+    return new OptLirRes(false, LirType.Any);
+}
+
+fn baseTypeOfSpanned(b: Builder, se: Spanned<Expr>): OptLirRes {
+    let node = se.node;
+    return baseTypeOf(b, node);
+}
+
+fn methodMayThrowOf(b: Builder, base: Spanned<Expr>, field: String): Bool {
+    let rc = receiverClassOfSpanned(b, base);
+    if rc.present {
+        let q = classMethodQOf(b, rc.text, field);
+        if q.present {
+            let id = b.state.out.fnIndex.get(q.text) as Int;
+            return b.state.out.functions[id].throwsFlag;
+        }
+        let ii = -1;
+        if b.state.out.interfaceIndex.has(rc.text) {
+            ii = b.state.out.interfaceIndex.get(rc.text) as Int;
+        } else if b.state.out.interfaceIndex.has(shortName(rc.text)) {
+            ii = b.state.out.interfaceIndex.get(shortName(rc.text)) as Int;
+        }
+        if ii >= 0 {
+            let desc = b.state.out.interfaces[ii];
+            if desc.methodIndex.has(field) {
+                let mi = desc.methodIndex.get(field) as Int;
+                return desc.methods[mi].throwsFlag;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn newThrowsOf(b: Builder, target: String): Bool {
+    let q = target + ".init";
+    if b.state.out.fnIndex.has(q) {
+        let id = b.state.out.fnIndex.get(q) as Int;
+        return b.state.out.functions[id].throwsFlag;
+    }
+    return false;
+}
+
+fn callThrowsOf(b: Builder, callee: Expr): Bool {
+    switch callee {
+        case.Ident(n):
+        let entry = b.lookup(n);
+        if entry.found {
+            if lirTypeTag(entry.ty) == TAG_CLOSURE {
+                if b.closureThrows.has(entry.local) {
+                    return b.closureThrows.get(entry.local) as Bool;
+                }
+                return true;
+            }
+            return false;
+        }
+        let q = n;
+        if b.state.out.classIndex.has(n) {
+            q = n + ".init";
+        }
+        if b.state.out.fnIndex.has(q) {
+            let id = b.state.out.fnIndex.get(q) as Int;
+            return b.state.out.functions[id].throwsFlag;
+        }
+        return false;
+        case.Member(baseM3, fieldM3):
+        if exprIsSuper(baseM3.node) {
+            return true;
+        }
+        let rootRes = identNameOfValue(baseM3);
+        if rootRes.present {
+            let q2 = rootRes.text + "." + fieldM3;
+            if b.state.out.fnIndex.has(q2) {
+                let id2 = b.state.out.fnIndex.get(q2) as Int;
+                return b.state.out.functions[id2].throwsFlag;
+            }
+        }
+        let rc2 = receiverClassOfSpanned(b, baseM3);
+        if rc2.present {
+            let q3 = classMethodQOf(b, rc2.text, fieldM3);
+            if q3.present {
+                let id3 = b.state.out.fnIndex.get(q3.text) as Int;
+                return b.state.out.functions[id3].throwsFlag;
+            }
+        }
+        let bt = baseTypeOfSpanned(b, baseM3);
+        if bt.present {
+            let eid = findExtensionOf(b, bt.ty, fieldM3);
+            if eid >= 0 {
+                return b.state.out.functions[eid].throwsFlag;
+            }
+        }
+        return methodMayThrowOf(b, baseM3, fieldM3);
+        case.New(targetN, _, _):
+        return newThrowsOf(b, targetN);
+        case.Closure(_, _, _, _, throwsC9, _):
+        return throwsC9;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.Call(_, _, _, _): return false;
+        case.Index(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn expandValueW(b: Builder, v: Int): Array<Int> {
+    if b.tuples.has(v) {
+        let elems = b.tuples.get(v) as Array<Int>;
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < elems.length() {
+            let sub = expandValueW(b, elems[i]);
+            let j = 0;
+            while j < sub.length() {
+                out.push(sub[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    if b.ranges.has(v) && b.rangeLo.has(v) && b.rangeHi.has(v) && b.rangeIncl.has(v) && b.rangeStep.has(v) {
+        let lo = b.rangeLo.get(v) as Int;
+        let hi = b.rangeHi.get(v) as Int;
+        let incl = b.rangeIncl.get(v) as Int;
+        let step = b.rangeStep.get(v) as Int;
+        return[lo, hi, incl, step];
+    }
+    let single: Array<Int> = [v];
+    return single;
+}
+
+fn calleeTparamsW(b: Builder, fname: String): Array<String> {
+    let out: Array<String> = [];
+    if b.state.genericFns.has(fname) {
+        let g = b.state.genericFns.get(fname) as GenericSig;
+        let i = 0;
+        while i < g.tparams.length() {
+            out.push(g.tparams[i]);
+            i = i + 1;
+        }
+    }
+    if b.state.extSelf.has(fname) {
+        let target = b.state.extSelf.get(fname) as Type;
+        let ai = 0;
+        while ai < target.args.length() {
+            let a = target.args[ai];
+            if a.fnSig == null && a.args.length() == 0 && a.tuple.length() == 0 && a.path.length() == 1 && !containsStrW(out, a.path[0]) {
+                out.push(a.path[0]);
+            }
+            ai = ai + 1;
+        }
+    }
+    let dot = -1;
+    let di = 0;
+    while di < fname.length() {
+        if fname.charCodeAt(di) == 46 {
+            dot = di;
+        }
+        di = di + 1;
+    }
+    if dot >= 0 {
+        let className = fname.slice(0, dot);
+        if b.state.out.classIndex.has(className) {
+            let ci = b.state.out.classIndex.get(className) as Int;
+            let tps = b.state.out.classes[ci].typeParams;
+            let ti = 0;
+            while ti < tps.length() {
+                if !containsStrW(out, tps[ti]) {
+                    out.push(tps[ti]);
+                }
+                ti = ti + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn genericArrayParamW(b: Builder, fname: String, t: Type): Bool {
+    if t.path.length() == 0 {
+        return false;
+    }
+    if shortName(t.path[t.path.length() - 1]) != "Array" {
+        return false;
+    }
+    if t.args.length() == 0 {
+        return false;
+    }
+    let arg = t.args[0];
+    if arg.fnSig != null || arg.tuple.length() > 0 || arg.args.length() > 0 || arg.path.length() != 1 {
+        return false;
+    }
+    let tps = calleeTparamsW(b, fname);
+    if tps.length() == 0 {
+        return false;
+    }
+    let name = arg.path[0];
+    let short = shortName(name);
+    let i = 0;
+    while i < tps.length() {
+        if tps[i] == name || tps[i] == short {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn strConstLocalW(b: Builder, text: String, span: Span): Int {
+    let dst = b.localOf(LirType.Str);
+    b.emit(Instr.Const(span, dst, Lit.Str(text)));
+    return dst;
+}
+
+fn recordFieldStrW(b: Builder, fl: Int, span: Span): Int {
+    let ty = b.localTy(fl);
+    let tag = lirTypeTag(ty);
+    if tag == TAG_STR {
+        let open = strConstLocalW(b, "\"", span);
+        let inner = strConcat(b, open, fl, span);
+        let shut = strConstLocalW(b, "\"", span);
+        return strConcat(b, inner, shut, span);
+    }
+    if tag == TAG_BOOL || tag == TAG_I64 || tag == 3 {
+        let dst = b.localOf(LirType.Str);
+        emitToStr(b, dst, fl, span);
+        return dst;
+    }
+    if tag == TAG_CLOSURE {
+        return strConstLocalW(b, "<fn>", span);
+    }
+    if tag == 7 {
+        return strConstLocalW(b, "null", span);
+    }
+    if tag == 16 {
+        return recordToStrW(b, fl, span);
+    }
+    let av = b.coerceToSlot(fl, LirType.Any, span);
+    let dst2 = b.localOf(LirType.Str);
+    b.emit(Instr.ToStr(span, dst2, av));
+    return dst2;
+}
+
+fn recordToStrW(b: Builder, marker: Int, span: Span): Int {
+    let names: Array<String> = [];
+    if b.records.has(marker) {
+        names = b.records.get(marker) as Array<String>;
+    }
+    let out = strConstLocalW(b, "\u{7b} ", span);
+    let i = 0;
+    while i < names.length() {
+        if i > 0 {
+            let sep = strConstLocalW(b, ", ", span);
+            out = strConcat(b, out, sep, span);
+        }
+        let label = strConstLocalW(b, names[i] + ": ", span);
+        out = strConcat(b, out, label, span);
+        let key = marker.toString() + "\u{1}" + names[i];
+        let fl = -1;
+        if b.recordLocals.has(key) {
+            fl = b.recordLocals.get(key) as Int;
+        }
+        if fl >= 0 {
+            let vs = recordFieldStrW(b, fl, span);
+            out = strConcat(b, out, vs, span);
+        }
+        i = i + 1;
+    }
+    let close = strConstLocalW(b, " }", span);
+    out = strConcat(b, out, close, span);
+    return out;
+}
+
+export class SwitchDst {
+    let present: Bool;
+    let local: Int;
+    let ty: LirType;
+
+    init(present: Bool, local: Int, ty: LirType) {
+        this.present = present;
+        this.local = local;
+        this.ty = ty;
+    }
+}
+
+fn stmtExprValue(node: Stmt): OptSpannedRes {
+    switch node {
+        case.Expr(e):
+        return new OptSpannedRes(true, e);
+        case.Var(_, _, _, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.DestructureTuple(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.DestructureRecord(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.DestructureArray(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Assign(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Assert(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.If(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.While(_, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.DoWhile(_, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.For(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Switch(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Return(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Break: return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Continue: return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Pass: return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Empty: return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Fallthrough: return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Defer(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Guard(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Try(_, _, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.UnsafeBlock(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.ArenaBlock(_, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Throw(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Slot(_, _): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+        case.Spread(_): return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+    }
+    return new OptSpannedRes(false, new Spanned<Expr>(Expr.Null, Span(0, 0)));
+}
+
+fn lowerSwitchArmValue(b: Builder, scrutNode: Expr, patPresent: Bool, patInfo: Pattern, guardPresent: Bool, guardExpr: Spanned<Expr>, body: SwitchExprBody, sv: Int, scrutTy: LirType, scrutSpan: Span, origSv: Int, caseBb: Int, gnext: Int, merge: Int, dst: SwitchDst, span: Span): Void {
+    b.setCurrent(caseBb);
+    b.pushScope();
+    if patPresent {
+        let isPat = patternIsType(patInfo);
+        if isPat.present && exprIsIdentNode(scrutNode) {
+            narrowForIs(b, scrutNode, isPat.ty, scrutSpan);
+        }
+        let enumPat = patternEnumData(patInfo);
+        if enumPat.present {
+            let resolved = variantOfPathTypedRes(b, enumPat.path, scrutTy);
+            let payloadTys: Array<LirType> = [];
+            if resolved.present {
+                let plist = b.state.out.enums[resolved.first].variants[resolved.second].payload;
+                let edi = 0;
+                while edi < plist.length() {
+                    payloadTys.push(plist[edi]);
+                    edi = edi + 1;
+                }
+            }
+            let overrideRes = new OptLirRes(false, LirType.Any);
+            if resolved.present && b.state.out.enums[resolved.first].name == "std.prelude.Result" {
+                let vname2 = b.state.out.enums[resolved.first].variants[resolved.second].name;
+                if vname2 == "Ok" {
+                    if b.precise.has(origSv) {
+                        overrideRes = new OptLirRes(true, b.precise.get(origSv) as LirType);
+                    } else if b.localTargs.has(origSv) {
+                        let targs2 = b.localTargs.get(origSv) as Array<LirType>;
+                        if targs2.length() > 0 {
+                            overrideRes = new OptLirRes(true, targs2[0]);
+                        }
+                    }
+                } else if vname2 == "Err" {
+                    if b.preciseErr.has(origSv) {
+                        overrideRes = new OptLirRes(true, b.preciseErr.get(origSv) as LirType);
+                    } else if b.localTargs.has(origSv) {
+                        let targs3 = b.localTargs.get(origSv) as Array<LirType>;
+                        if targs3.length() > 1 {
+                            overrideRes = new OptLirRes(true, targs3[1]);
+                        }
+                    }
+                }
+            }
+            let ai = 0;
+            while ai < enumPat.args.length() {
+                let idName = patternLiteralIdent(enumPat.args[ai]);
+                if idName.present {
+                    let slot: LirType = LirType.Any;
+                    if ai < payloadTys.length() {
+                        slot = payloadTys[ai];
+                    }
+                    let ty2: LirType = slot;
+                    if ai == 0 && overrideRes.present {
+                        ty2 = overrideRes.ty;
+                    }
+                    let dstLocal = b.localOf(ty2);
+                    let tyTag2 = lirTypeTag(ty2);
+                    let primTy = tyTag2 == TAG_I64 || tyTag2 == TAG_BOOL || tyTag2 == TAG_F64 || tyTag2 == TAG_F32 || tyTag2 == TAG_STR;
+                    if !lirTypeEq(ty2, slot) && primTy {
+                        let raw = b.localOf(slot);
+                        b.emit(Instr.EnumPayload(scrutSpan, raw, sv, ai));
+                        b.emitAnyUnbox(dstLocal, raw, scrutSpan);
+                    } else {
+                        b.emit(Instr.EnumPayload(scrutSpan, dstLocal, sv, ai));
+                    }
+                    b.def(idName.text, dstLocal, simpleOf(ty2), ty2);
+                }
+                ai = ai + 1;
+            }
+        }
+    }
+    if guardPresent {
+        let gr = lowerExprSpanned(b, guardExpr);
+        if b.failed {
+            return;
+        }
+        let gbody = b.newBlock();
+        let failBb = b.newBlock();
+        b.setTerm(Terminator.BrIf(guardExpr.span, gr.local, gbody, failBb));
+        b.setCurrent(failBb);
+        b.emitScopeReleases();
+        b.setTerm(Terminator.Br(gnext));
+        b.setCurrent(gbody);
+    }
+    let tv = -1;
+    switch body {
+        case.Expr(e2):
+        let er = lowerExprSpanned(b, e2);
+        if b.failed {
+            return;
+        }
+        tv = er.local;
+        pass;
+        case.Block(blk):
+        if blk.stmts.length() == 0 {
+            b.failDiag(b.err(Code.E108, "case block must end with a value expression", span));
+            return;
+        }
+        let si = 0;
+        while si < blk.stmts.length() - 1 {
+            let st = blk.stmts[si];
+            let node2 = st.node;
+            lowerStmt(b, node2, st.span);
+            if b.failed {
+                return;
+            }
+            si = si + 1;
+        }
+        let lastSt = blk.stmts[blk.stmts.length() - 1];
+        let lastNode = lastSt.node;
+        let lastExpr = stmtExprValue(lastNode);
+        if !lastExpr.present {
+            b.failDiag(b.err(Code.E108, "case block must end with a value expression", span));
+            return;
+        }
+        let lr2 = lowerExprSpanned(b, lastExpr.expr);
+        if b.failed {
+            return;
+        }
+        tv = lr2.local;
+        pass;
+    }
+    pass;
+    if b.failed {
+        return;
+    }
+    let tvTy = b.localTy(tv);
+    if !dst.present {
+        let d = b.localOf(tvTy);
+        dst.present = true;
+        dst.local = d;
+        dst.ty = tvTy;
+        b.emitCopy(d, tv, span);
+        if b.precise.has(tv) {
+            b.precise.set(d, b.precise.get(tv) as LirType);
+        }
+        if b.preciseErr.has(tv) {
+            b.preciseErr.set(d, b.preciseErr.get(tv) as LirType);
+        }
+    } else if lirTypeEq(dst.ty, tvTy) {
+        b.emitCopy(dst.local, tv, span);
+    } else {
+        b.failDiag(b.err(Code.E108, "`switch` arms yield `" + switchTyName(dst.ty) + "` and `" + switchTyName(tvTy) + "`", span));
+        return;
+    }
+    b.popScope();
+    if !b.terminated {
+        b.setTerm(Terminator.Br(merge));
+        b.setCurrent(merge);
+    }
+}
+
+fn lowerSwitchExprW(b: Builder, scrut: Spanned<Expr>, cases: Array<SwitchExprCase>, defPresent: Bool, defBody: SwitchExprBody, span: Span): ExprRes {
+    let sr = lowerExprSpanned(b, scrut);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let sv0 = sr.local;
+    if !b.denyTuple(sv0, "as a switch scrutinee", scrut.span) {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let scrutTy0 = b.localTy(sv0);
+    let origSv = sv0;
+    let sv = sv0;
+    if lirTypeTag(scrutTy0) == TAG_ANY {
+        sv = b.unboxOperand(sv0, scrut.span);
+    }
+    let caseBbs: Array<Int> = [];
+    let pats: Array<SwitchPat> = [];
+    let ci = 0;
+    while ci < cases.length() {
+        caseBbs.push(b.newBlock());
+        let pr = lowerPattern(b, cases[ci].pattern, origSv, scrutTy0);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        pats.push(pr.pat);
+        ci = ci + 1;
+    }
+    let scrutTy = scrutTy0;
+    let retyped = retypeEnumScrutinee(b, origSv, scrutTy0, pats, scrut.span);
+    if retyped.present {
+        sv = retyped.local;
+        scrutTy = retyped.ty;
+        while pats.length() > 0 {
+            let keptPats: Array<SwitchPat> = [];
+            let ki2 = 0;
+            while ki2 < pats.length() - 1 {
+                keptPats.push(pats[ki2]);
+                ki2 = ki2 + 1;
+            }
+            pats = keptPats;
+        }
+        let ci2 = 0;
+        while ci2 < cases.length() {
+            let pr2 = lowerPattern(b, cases[ci2].pattern, origSv, scrutTy);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            pats.push(pr2.pat);
+            ci2 = ci2 + 1;
+        }
+    }
+    if !defPresent {
+        if lirTypeTag(scrutTy) == TAG_ENUM {
+            let enu = enumIdOf(scrutTy);
+            let ename = b.state.out.enums[enu].name;
+            let covered: Array<Bool> = [];
+            let wi = 0;
+            while wi < b.state.out.enums[enu].variants.length() {
+                covered.push(false);
+                wi = wi + 1;
+            }
+            let ci3 = 0;
+            while ci3 < cases.length() {
+                if cases[ci3].guardExpr == null {
+                    let pe = patEnumOf(pats[ci3]);
+                    if pe.present && pe.first == enu {
+                        covered[pe.second] = true;
+                    }
+                    let pv = patEnumVarOf(pats[ci3]);
+                    if pv.present && pv.first == enu {
+                        covered[pv.second] = true;
+                    }
+                }
+                ci3 = ci3 + 1;
+            }
+            let missing: Array<String> = [];
+            let mi = 0;
+            while mi < covered.length() {
+                if !covered[mi] {
+                    missing.push(b.state.out.enums[enu].variants[mi].name);
+                }
+                mi = mi + 1;
+            }
+            if missing.length() > 0 {
+                b.failDiag(b.err(Code.E108, "non-exhaustive expression `switch` over `" + ename + "`; missing: " + missing.join(", "), scrut.span));
+                return new ExprRes(-1, Simple.Other);
+            }
+        } else {
+            b.failDiag(b.err(Code.E108, "expression `switch` must be exhaustive or have a `default` arm", scrut.span));
+            return new ExprRes(-1, Simple.Other);
+        }
+    }
+    let merge = b.newBlock();
+    let defaultBb = b.newBlock();
+    let lirCases: Array<SwitchCase> = [];
+    let zi = 0;
+    while zi < cases.length() {
+        lirCases.push(new SwitchCase(pats[zi], caseBbs[zi]));
+        zi = zi + 1;
+    }
+    b.setTerm(Terminator.Switch(scrut.span, sv, lirCases, defaultBb));
+    let dst = new SwitchDst(false, -1, LirType.Any);
+    let scrutNode = scrut.node;
+    let i = 0;
+    while i < cases.length() {
+        let gnext = defaultBb;
+        if i + 1 < caseBbs.length() {
+            gnext = caseBbs[i + 1];
+        }
+        let guardPresent = cases[i].guardExpr != null;
+        let guardExpr = new Spanned<Expr>(Expr.Null, Span(0, 0));
+        if guardPresent {
+            guardExpr = cases[i].guardExpr as Spanned<Expr>;
+        }
+        lowerSwitchArmValue(b, scrutNode, true, cases[i].pattern, guardPresent, guardExpr, cases[i].body, sv, scrutTy, scrut.span, origSv, caseBbs[i], gnext, merge, dst, span);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        i = i + 1;
+    }
+    if defPresent {
+        lowerSwitchArmValue(b, scrutNode, false, Pattern.Wildcard, false, new Spanned<Expr>(Expr.Null, Span(0, 0)), defBody, sv, scrutTy, scrut.span, origSv, defaultBb, defaultBb, merge, dst, span);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+    } else {
+        b.setCurrent(defaultBb);
+        b.setTerm(Terminator.Br(merge));
+    }
+    b.setCurrent(merge);
+    if dst.present {
+        return new ExprRes(dst.local, simpleOf(dst.ty));
+    }
+    b.failDiag(b.err(Code.E108, "empty `switch` yields no value", span));
+    return new ExprRes(-1, Simple.Other);
+}
+
+export class ReadyArgW {
+    let hasName: Bool;
+    let name: String;
+    let local: Int;
+    let simple: Simple;
+    let span: Span;
+    let identName: String;
+
+    init(hasName: Bool, name: String, local: Int, simple: Simple, span: Span, identName: String) {
+        this.hasName = hasName;
+        this.name = name;
+        this.local = local;
+        this.simple = simple;
+        this.span = span;
+        this.identName = identName;
+    }
+}
+
+export class CollectRes {
+    let present: Bool;
+    let pname: String;
+    let elem: LirType;
+    let head: Array<ReadyArgW>;
+    let arrayNames: Array<String>;
+    let arrayElems: Array<LirType>;
+
+    init(present: Bool, pname: String, elem: LirType, head: Array<ReadyArgW>, arrayNames: Array<String>, arrayElems: Array<LirType>) {
+        this.present = present;
+        this.pname = pname;
+        this.elem = elem;
+        this.head = head;
+        this.arrayNames = arrayNames;
+        this.arrayElems = arrayElems;
+    }
+}
+
+fn collectTargetOf(b: Builder, calleeNode: Expr, calleeSpan: Span, args: Array<CallArg>, span: Span): CollectRes {
+    let noArrays: Array<String> = [];
+    let noElems: Array<LirType> = [];
+    let noHead: Array<ReadyArgW> = [];
+    let q = "";
+    let hasQ = false;
+    switch calleeNode {
+        case.Ident(n2):
+        if b.state.out.fnIndex.has(n2) {
+            let id0 = b.state.out.fnIndex.get(n2) as Int;
+            q = b.state.out.functions[id0].name;
+            hasQ = true;
+        }
+        pass;
+        case.Member(baseC, fieldC):
+        let rootRes = identNameOfValue(baseC);
+        let direct = "";
+        let hasDirect = false;
+        if rootRes.present {
+            let cand = rootRes.text + "." + fieldC;
+            if b.state.out.fnIndex.has(cand) {
+                direct = cand;
+                hasDirect = true;
+            }
+        }
+        if hasDirect {
+            q = direct;
+            hasQ = true;
+        } else {
+            let rc = receiverClassOfSpanned(b, baseC);
+            if rc.present {
+                let mq = classMethodQOf(b, rc.text, fieldC);
+                if mq.present {
+                    q = mq.text;
+                    hasQ = true;
+                }
+            }
+        }
+        pass;
+        case.This: pass;
+        case.Super: pass;
+        case.Bool(_): pass;
+        case.Null: pass;
+        case.Int(_): pass;
+        case.UInt(_): pass;
+        case.Bytes(_): pass;
+        case.Float(_): pass;
+        case.Interp(_): pass;
+        case.Array(_): pass;
+        case.Record(_): pass;
+        case.MapLiteral(_): pass;
+        case.Binary(_, _, _): pass;
+        case.Unary(_, _): pass;
+        case.Postfix(_, _): pass;
+        case.Ternary(_, _, _): pass;
+        case.Coalesce(_, _): pass;
+        case.OptChain(_, _): pass;
+        case.OptCall(_, _, _): pass;
+        case.Range(_, _, _): pass;
+        case.Call(_, _, _, _): pass;
+        case.New(_, _, _): pass;
+        case.Index(_, _): pass;
+        case.Cast(_, _): pass;
+        case.Is(_, _): pass;
+        case.ImplicitMember(_): pass;
+        case.Macro(_, _, _): pass;
+        case.Closure(_, _, _, _, _, _): pass;
+        case.UnsafeBlock(_): pass;
+        case.Await(_): pass;
+        case.Propagate(_): pass;
+        case.Tuple(_): pass;
+        case.TupleGet(_, _): pass;
+        case.Switch(_, _, _): pass;
+        case.RegexLit(_, _, _): pass;
+        case.Markup(_): pass;
+    }
+    pass;
+    if !hasQ {
+        return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+    }
+    if !b.state.paramTys.has(q) {
+        return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+    }
+    let ptys = b.state.paramTys.get(q) as Array<ParamTy>;
+    let arrayNames: Array<String> = [];
+    let arrayElems: Array<LirType> = [];
+    let pi = 0;
+    while pi < ptys.length() {
+        let rt = b.resolveHere(ptys[pi].ty);
+        if lirTypeTag(rt) == TAG_ARRAY {
+            arrayNames.push(ptys[pi].name);
+            arrayElems.push(innerOf(rt));
+        }
+        pi = pi + 1;
+    }
+    if ptys.length() == 0 {
+        return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+    }
+    let pname = ptys[ptys.length() - 1].name;
+    let finalElem: LirType = LirType.Any;
+    let hasFinal = false;
+    let fi2 = 0;
+    while fi2 < arrayNames.length() {
+        if arrayNames[fi2] == pname {
+            finalElem = arrayElems[fi2];
+            hasFinal = true;
+        }
+        fi2 = fi2 + 1;
+    }
+    if !hasFinal {
+        return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+    }
+    if b.state.genericFns.has(q) {
+        b.failDiag(b.err(Code.E108, "collection blocks do not support generic array parameters yet", span));
+        return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+    }
+    let ai3 = 0;
+    while ai3 < args.length() {
+        if args[ai3].name != null && (args[ai3].name as String) == pname {
+            b.failDiag(b.err(Code.E108, "`" + pname + "` is already provided; remove it or the trailing block", span));
+            return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+        }
+        ai3 = ai3 + 1;
+    }
+    let head: Array<ReadyArgW> = [];
+    let positional = 0;
+    let ai4 = 0;
+    while ai4 < args.length() {
+        let a = args[ai4];
+        let hasDecl = false;
+        let decl = Type.named("Any");
+        if a.name != null {
+            let nm = a.name as String;
+            let di = 0;
+            while di < ptys.length() {
+                if ptys[di].name == nm {
+                    decl = ptys[di].ty;
+                    hasDecl = true;
+                }
+                di = di + 1;
+            }
+        } else {
+            if positional < ptys.length() {
+                decl = ptys[positional].ty;
+                hasDecl = true;
+            }
+            positional = positional + 1;
+        }
+        let rr = lowerValueArg(b, hasDecl, decl, a.value);
+        if b.failed {
+            return new CollectRes(false, "", LirType.Any, noHead, noArrays, noElems);
+        }
+        let ty0 = b.localTy(rr.local);
+        let tmp = "$head" + b.synthSeq.toString();
+        b.synthSeq = b.synthSeq + 1;
+        b.def(tmp, rr.local, rr.simple, ty0);
+        let hasName = a.name != null;
+        let nm2 = "";
+        if hasName {
+            nm2 = a.name as String;
+        }
+        head.push(new ReadyArgW(hasName, nm2, rr.local, rr.simple, a.value.span, tmp));
+        ai4 = ai4 + 1;
+    }
+    return new CollectRes(true, pname, finalElem, head, arrayNames, arrayElems);
+}
+
+export class SlotRes {
+    let arr: Int;
+    let slotNames: Array<String>;
+    let slotLocals: Array<Int>;
+
+    init(arr: Int, slotNames: Array<String>, slotLocals: Array<Int>) {
+        this.arr = arr;
+        this.slotNames = slotNames;
+        this.slotLocals = slotLocals;
+    }
+}
+
+fn lowerCollectBlockW(b: Builder, blk: Block, elem: LirType, finalName: String, slotNames: Array<String>, slotElems: Array<LirType>, span: Span): SlotRes {
+    let arr = b.localOf(LirType.Array(elem));
+    b.freshArrays.set(arr, true);
+    if blk.stmts.length() == 0 {
+        b.emptyArrays.set(arr, true);
+    }
+    let es = elemSize(elem);
+    b.emit(Instr.ArrayNew(span, arr, blk.stmts.length(), es));
+    let savedFloor = b.collectFloor;
+    let savedHasFloor = b.collectFloor >= 0;
+    let savedHas = b.hasCollect;
+    let savedArr = b.collectArr;
+    let savedElem = b.collectElem;
+    b.hasCollect = true;
+    b.collectArr = arr;
+    b.collectElem = elem;
+    b.collectFloor = b.loopStack.length();
+    b.pushScope();
+    let names: Array<String> = [];
+    let locals2: Array<Int> = [];
+    let si = 0;
+    while si < blk.stmts.length() {
+        let st = blk.stmts[si];
+        let nodeS = st.node;
+        let slotNameOpt = slotNameOf(nodeS);
+        if slotNameOpt.present {
+            let sname = slotNameOpt.text;
+            let sbody = slotBodyOf(nodeS);
+            if sname == finalName {
+                b.failDiag(b.err(Code.E108, "`" + sname + "` is already filled by the unnamed block", st.span));
+                b.popScope();
+                b.hasCollect = savedHas;
+                b.collectArr = savedArr;
+                b.collectElem = savedElem;
+                if savedHasFloor {
+                    b.collectFloor = savedFloor;
+                } else {
+                    b.collectFloor = -1;
+                }
+                return new SlotRes(arr, names, locals2);
+            }
+            if containsStrW(names, sname) {
+                b.failDiag(b.err(Code.E108, "duplicate slot `" + sname + "`", st.span));
+                b.popScope();
+                b.hasCollect = savedHas;
+                b.collectArr = savedArr;
+                b.collectElem = savedElem;
+                if savedHasFloor {
+                    b.collectFloor = savedFloor;
+                } else {
+                    b.collectFloor = -1;
+                }
+                return new SlotRes(arr, names, locals2);
+            }
+            let slotElem: LirType = LirType.Any;
+            let hasSlotElem = false;
+            let qi = 0;
+            while qi < slotNames.length() {
+                if slotNames[qi] == sname {
+                    slotElem = slotElems[qi];
+                    hasSlotElem = true;
+                }
+                qi = qi + 1;
+            }
+            if !hasSlotElem {
+                b.failDiag(b.err(Code.E108, "slot `" + sname + "` is not an array parameter", st.span));
+                b.popScope();
+                b.hasCollect = savedHas;
+                b.collectArr = savedArr;
+                b.collectElem = savedElem;
+                if savedHasFloor {
+                    b.collectFloor = savedFloor;
+                } else {
+                    b.collectFloor = -1;
+                }
+                return new SlotRes(arr, names, locals2);
+            }
+            let slotArr = b.localOf(LirType.Array(slotElem));
+            b.freshArrays.set(slotArr, true);
+            if sbody.stmts.length() == 0 {
+                b.emptyArrays.set(slotArr, true);
+            }
+            let slotEs = elemSize(slotElem);
+            b.emit(Instr.ArrayNew(st.span, slotArr, sbody.stmts.length(), slotEs));
+            let prevArr = b.collectArr;
+            let prevElem = b.collectElem;
+            b.collectArr = slotArr;
+            b.collectElem = slotElem;
+            lowerBlock(b, sbody);
+            b.collectArr = prevArr;
+            b.collectElem = prevElem;
+            if b.failed {
+                return new SlotRes(arr, names, locals2);
+            }
+            names.push(sname);
+            locals2.push(slotArr);
+        } else {
+            lowerStmt(b, nodeS, st.span);
+            if b.failed {
+                return new SlotRes(arr, names, locals2);
+            }
+        }
+        si = si + 1;
+    }
+    b.popScope();
+    b.hasCollect = savedHas;
+    b.collectArr = savedArr;
+    b.collectElem = savedElem;
+    if savedHasFloor {
+        b.collectFloor = savedFloor;
+    } else {
+        b.collectFloor = -1;
+    }
+    return new SlotRes(arr, names, locals2);
+}
+
+fn slotNameOf(node: Stmt): StrRes {
+    switch node {
+        case.Slot(nm, _):
+        return new StrRes(true, nm);
+        case.Var(_, _, _, _, _): return new StrRes(false, "");
+        case.DestructureTuple(_, _, _): return new StrRes(false, "");
+        case.DestructureRecord(_, _, _): return new StrRes(false, "");
+        case.DestructureArray(_, _, _): return new StrRes(false, "");
+        case.Assign(_, _, _): return new StrRes(false, "");
+        case.Expr(_): return new StrRes(false, "");
+        case.Assert(_): return new StrRes(false, "");
+        case.If(_, _, _): return new StrRes(false, "");
+        case.While(_, _): return new StrRes(false, "");
+        case.DoWhile(_, _): return new StrRes(false, "");
+        case.For(_, _, _): return new StrRes(false, "");
+        case.Switch(_, _, _): return new StrRes(false, "");
+        case.Return(_): return new StrRes(false, "");
+        case.Break: return new StrRes(false, "");
+        case.Continue: return new StrRes(false, "");
+        case.Pass: return new StrRes(false, "");
+        case.Empty: return new StrRes(false, "");
+        case.Fallthrough: return new StrRes(false, "");
+        case.Defer(_): return new StrRes(false, "");
+        case.Guard(_, _, _): return new StrRes(false, "");
+        case.Try(_, _, _): return new StrRes(false, "");
+        case.UnsafeBlock(_): return new StrRes(false, "");
+        case.ArenaBlock(_, _): return new StrRes(false, "");
+        case.Throw(_): return new StrRes(false, "");
+        case.Spread(_): return new StrRes(false, "");
+    }
+    return new StrRes(false, "");
+}
+
+fn slotBodyOf(node: Stmt): Block {
+    switch node {
+        case.Slot(_, blk):
+        return blk;
+        case.Var(_, _, _, _, _): return new Block([], []);
+        case.DestructureTuple(_, _, _): return new Block([], []);
+        case.DestructureRecord(_, _, _): return new Block([], []);
+        case.DestructureArray(_, _, _): return new Block([], []);
+        case.Assign(_, _, _): return new Block([], []);
+        case.Expr(_): return new Block([], []);
+        case.Assert(_): return new Block([], []);
+        case.If(_, _, _): return new Block([], []);
+        case.While(_, _): return new Block([], []);
+        case.DoWhile(_, _): return new Block([], []);
+        case.For(_, _, _): return new Block([], []);
+        case.Switch(_, _, _): return new Block([], []);
+        case.Return(_): return new Block([], []);
+        case.Break: return new Block([], []);
+        case.Continue: return new Block([], []);
+        case.Pass: return new Block([], []);
+        case.Empty: return new Block([], []);
+        case.Fallthrough: return new Block([], []);
+        case.Defer(_): return new Block([], []);
+        case.Guard(_, _, _): return new Block([], []);
+        case.Try(_, _, _): return new Block([], []);
+        case.UnsafeBlock(_): return new Block([], []);
+        case.ArenaBlock(_, _): return new Block([], []);
+        case.Throw(_): return new Block([], []);
+        case.Spread(_): return new Block([], []);
+    }
+    return new Block([], []);
+}
+
+fn pushBlockArgW(b: Builder, all: Array<ReadyArgW>, name: String, local: Int, span: Span): Void {
+    let tmp = "$block" + b.synthSeq.toString();
+    b.synthSeq = b.synthSeq + 1;
+    let ty = b.localTy(local);
+    b.def(tmp, local, Simple.Other, ty);
+    all.push(new ReadyArgW(true, name, local, Simple.Other, span, tmp));
+}
+
+fn checkChildReceiverW(b: Builder, obj: Int, span: Span): Bool {
+    let ty = b.localTy(obj);
+    let tag = lirTypeTag(ty);
+    let ok = false;
+    if tag == TAG_ANY {
+        ok = true;
+    } else if tag == TAG_OBJ {
+        let nm = objNameOf(ty);
+        if b.state.out.classIndex.has(nm) {
+            let ci = b.state.out.classIndex.get(nm) as Int;
+            ok = b.state.out.classes[ci].methods.has("addChild");
+        } else if b.state.out.interfaceIndex.has(nm) {
+            let ii = b.state.out.interfaceIndex.get(nm) as Int;
+            ok = b.state.out.interfaces[ii].methodIndex.has("addChild");
+        }
+    }
+    if ok {
+        return true;
+    }
+    b.failDiag(b.err(Code.E108, "unknown method `addChild` on `" + childTypeNameW(ty) + "`", span));
+    return false;
+}
+
+fn coerceChildValueW(b: Builder, mid: Int, value: Int, span: Span): Int {
+    let fname = b.state.out.functions[mid].name;
+    if b.state.paramTys.has(fname) {
+        let ptys = b.state.paramTys.get(fname) as Array<ParamTy>;
+        if ptys.length() > 0 {
+            let slot = b.resolveHere(ptys[0].ty);
+            return b.coerceToSlot(value, slot, span);
+        }
+    }
+    return value;
+}
+
+fn lowerAddChildW(b: Builder, obj: Int, value: Int, span: Span): Bool {
+    let ty = b.localTy(obj);
+    let tag = lirTypeTag(ty);
+    if tag == TAG_ANY {
+        let dst = b.localOf(LirType.Any);
+        let noErr: Int? = null;
+        let dynArgs: Array<Int> = [value];
+        b.emit(Instr.Call(new CallData(span, [dst], noErr, CallTarget.Dyn(obj, "addChild"), dynArgs)));
+        return true;
+    }
+    if tag == TAG_OBJ {
+        let nm = objNameOf(ty);
+        if b.state.out.classIndex.has(nm) {
+            let ci = b.state.out.classIndex.get(nm) as Int;
+            let mid = b.checkMethod(ci, "addChild", span);
+            if b.failed {
+                return false;
+            }
+            let v2 = coerceChildValueW(b, mid, value, span);
+            let full: Array<Int> = [obj, v2];
+            let r = callFnEx(b, mid, [], full, obj, true, span);
+            return !b.failed;
+        }
+        if b.state.out.interfaceIndex.has(nm) {
+            let ii = b.state.out.interfaceIndex.get(nm) as Int;
+            let desc = b.state.out.interfaces[ii];
+            if !desc.methodIndex.has("addChild") {
+                b.failDiag(b.err(Code.E108, "unknown method `addChild` on `" + childTypeNameW(ty) + "`", span));
+                return false;
+            }
+            let mi = desc.methodIndex.get("addChild") as Int;
+            if desc.methods[mi].params.length() != 1 {
+                b.failDiag(b.err(Code.E108, "`addChild` takes 1 argument but `" + desc.name + "` declares " + desc.methods[mi].params.length().toString(), span));
+                return false;
+            }
+            let v3 = value;
+            let impls = b.implementors(ii);
+            if impls.length() > 0 {
+                let fci = impls[0];
+                if b.state.out.classes[fci].methods.has("addChild") {
+                    let mid2 = (b.state.out.classes[fci].methods.get("addChild") as MethodRef).id;
+                    v3 = coerceChildValueW(b, mid2, value, span);
+                }
+            }
+            let vals: Array<Int> = [v3];
+            let r2 = lowerIfaceDispatchW(b, obj, ii, "addChild", vals, [], span);
+            return !b.failed;
+        }
+        b.failDiag(b.err(Code.E108, "unknown method `addChild` on `" + childTypeNameW(ty) + "`", span));
+        return false;
+    }
+    b.failDiag(b.err(Code.E108, "unknown method `addChild` on `" + childTypeNameW(ty) + "`", span));
+    return false;
+}
+
+fn attachMemberCheckW(b: Builder, cnode: Expr): Bool {
+    switch cnode {
+        case.Member(baseA, fieldA):
+        if fieldA != "addChild" {
+            return false;
+        }
+        let bt = baseTypeOfSpanned(b, baseA);
+        if bt.present && lirTypeTag(bt.ty) == TAG_OBJ {
+            let mq = classMethodQOf(b, objNameOf(bt.ty), fieldA);
+            return mq.present;
+        }
+        return false;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+        case.Call(_, _, _, _): return false;
+    }
+    return false;
+}
+
+fn isExplicitChildAttachW(b: Builder, e: Expr): Bool {
+    switch e {
+        case.Call(callee, _, _, _):
+        let cnode = callee.node;
+        return attachMemberCheckW(b, cnode);
+        pass;
+        case.Ident(_): return false;
+        case.This: return false;
+        case.Super: return false;
+        case.Bool(_): return false;
+        case.Null: return false;
+        case.Int(_): return false;
+        case.UInt(_): return false;
+        case.Bytes(_): return false;
+        case.Float(_): return false;
+        case.Interp(_): return false;
+        case.Array(_): return false;
+        case.Record(_): return false;
+        case.MapLiteral(_): return false;
+        case.Binary(_, _, _): return false;
+        case.Unary(_, _): return false;
+        case.Postfix(_, _): return false;
+        case.Ternary(_, _, _): return false;
+        case.Coalesce(_, _): return false;
+        case.OptChain(_, _): return false;
+        case.OptCall(_, _, _): return false;
+        case.Range(_, _, _): return false;
+        case.New(_, _, _): return false;
+        case.Index(_, _): return false;
+        case.Member(_, _): return false;
+        case.Cast(_, _): return false;
+        case.Is(_, _): return false;
+        case.ImplicitMember(_): return false;
+        case.Macro(_, _, _): return false;
+        case.Closure(_, _, _, _, _, _): return false;
+        case.UnsafeBlock(_): return false;
+        case.Await(_): return false;
+        case.Propagate(_): return false;
+        case.Tuple(_): return false;
+        case.TupleGet(_, _): return false;
+        case.Switch(_, _, _): return false;
+        case.RegexLit(_, _, _): return false;
+        case.Markup(_): return false;
+    }
+    return false;
+}
+
+fn lowerStmtExprW(b: Builder, e: Spanned<Expr>): Void {
+    let r = lowerExprSpanned(b, e);
+    if b.failed {
+        return;
+    }
+    let v0 = r.local;
+    if b.hasCollect {
+        let have = b.localTy(v0);
+        let elemNow = b.collectElem;
+        if !lirTypeEq(have, elemNow) && lirTypeTag(elemNow) != TAG_ANY {
+            b.failDiag(b.err(Code.E108, "collection block element is `" + childTypeNameW(have) + "`, expected `" + childTypeNameW(elemNow) + "`", e.span));
+            return;
+        }
+        let v2 = b.coerceToSlot(v0, elemNow, e.span);
+        let es = b.elemSizeOf(b.collectArr);
+        b.emit(Instr.ArrayPush(e.span, b.collectArr, v2, es));
+        if v2 != v0 && lirTypeTag(elemNow) == TAG_ANY {
+            b.emit(Instr.Release(e.span, v2, false));
+        }
+        return;
+    }
+    let ty = b.localTy(v0);
+    let ttag = lirTypeTag(ty);
+    let enode = e.node;
+    if isExplicitChildAttachW(b, enode) && ttag == TAG_VOID {
+        return;
+    }
+    if b.hasChildSink {
+        if ttag == TAG_VOID || ttag == 7 {
+            b.failDiag(b.err(Code.E108, "a block statement must produce a Node; this call returns Void", e.span));
+            return;
+        }
+        lowerAddChildW(b, b.childSink, v0, e.span);
+    }
+}
+
+fn lowerSpreadW(b: Builder, value: Spanned<Expr>): Void {
+    if !b.hasCollect {
+        b.failDiag(b.err(Code.E108, "spread `...` is only valid directly inside a collection block", value.span));
+        return;
+    }
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return;
+    }
+    let have = b.localTy(r.local);
+    if lirTypeTag(have) != TAG_ARRAY {
+        b.failDiag(b.err(Code.E108, "spread `...` needs an Array value", value.span));
+        return;
+    }
+    let inner = innerOf(have);
+    let elemNow = b.collectElem;
+    if !lirTypeEq(inner, elemNow) {
+        b.failDiag(b.err(Code.E108, "spread element is `" + childTypeNameW(inner) + "`, expected `" + childTypeNameW(elemNow) + "`", value.span));
+        return;
+    }
+    let zero = b.constInt(0, value.span);
+    b.emitArrayExtend(b.collectArr, r.local, elemNow, zero, value.span);
+}
+
+fn emitStaticRetainW(b: Builder, dst: Int, t: LirType, span: Span): Void {
+    b.emitRetain(dst, span);
+    let tag = lirTypeTag(t);
+    if tag == TAG_CLOSURE || tag == 20 {
+        b.emit(Instr.Retain(span, dst, false));
+    }
+}
+
+fn emitStaticReleaseW(b: Builder, l: Int, t: LirType, span: Span): Void {
+    let tag = lirTypeTag(t);
+    if tag == TAG_OBJ {
+        let nm = objNameOf(t);
+        if b.state.out.classIndex.has(nm) {
+            let ci = b.state.out.classIndex.get(nm) as Int;
+            if !b.state.out.classes[ci].isStruct {
+                b.emit(Instr.Release(span, l, false));
+            }
+        } else if b.state.out.interfaceIndex.has(nm) {
+            let ii = b.state.out.interfaceIndex.get(nm) as Int;
+            b.emitIfaceRelease(l, ii, span);
+        }
+        return;
+    }
+    if tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_ANY || tag == 20 || tag == TAG_ENUM || tag == TAG_CLOSURE {
+        b.emit(Instr.Release(span, l, false));
+    }
+}
+
+fn checkStaticTypeW(b: Builder, t: LirType, span: Span): Bool {
+    let tag = lirTypeTag(t);
+    let bad = "";
+    if tag == 16 {
+        bad = "tuple";
+    } else if tag == TAG_RANGE {
+        bad = "range";
+    } else if tag == TAG_VEC4F {
+        bad = "Vec4f";
+    } else if tag == TAG_VEC4I {
+        bad = "Vec4i";
+    } else if tag == TAG_VOID {
+        bad = "void";
+    } else if tag == TAG_OBJ {
+        let nm = objNameOf(t);
+        if b.state.out.classIndex.has(nm) {
+            let ci = b.state.out.classIndex.get(nm) as Int;
+            if b.state.out.classes[ci].isStruct {
+                bad = "struct";
+            }
+        }
+    }
+    if bad.length() > 0 {
+        b.failDiag(b.err(Code.E108, "`static let` of " + bad + " type is not supported", span));
+        return false;
+    }
+    return true;
+}
+
+fn lowerVarStaticW(b: Builder, name: String, hasTy: Bool, ty: Type, value: Spanned<Expr>, span: Span): Void {
+    let slotPair = b.state.staticAlloc.slotFor(b.func.name, span.start, span.end, name);
+    let slot = slotPair.value;
+    let flagSlot = slotPair.flag;
+    let dst = b.localOf(LirType.Any);
+    let flag = b.localOf(LirType.I64);
+    b.emit(Instr.StaticLoad(span, flag, flagSlot));
+    let zero = b.constInt(0, span);
+    let ready = b.localOf(LirType.Bool);
+    b.emit(Instr.Cmp(span, CmpOp.NotEq, NumKind.Int, ready, flag, zero));
+    let loadBb = b.newBlock();
+    let initBb = b.newBlock();
+    let mergeBb = b.newBlock();
+    b.setTerm(Terminator.BrIf(span, ready, loadBb, initBb));
+    b.setCurrent(initBb);
+    let res = lowerVarInnerForced(b, name, hasTy, ty, value, span, true, dst);
+    if b.failed {
+        return;
+    }
+    if res.local != dst {
+        b.iceNote("static variable destination mismatch", true, span);
+        return;
+    }
+    let t = res.ty;
+    if !checkStaticTypeW(b, t, span) {
+        return;
+    }
+    b.state.staticAlloc.setType(slot, t);
+    b.staticBacking.set(dst, slot);
+    if !b.terminated {
+        emitStaticRetainW(b, dst, t, span);
+        b.emit(Instr.StaticStore(span, slot, dst));
+        let one = b.constInt(1, span);
+        b.emit(Instr.StaticStore(span, flagSlot, one));
+        b.setTerm(Terminator.Br(mergeBb));
+    }
+    b.setCurrent(loadBb);
+    b.emit(Instr.StaticLoad(span, dst, slot));
+    emitStaticRetainW(b, dst, t, span);
+    b.setTerm(Terminator.Br(mergeBb));
+    b.setCurrent(mergeBb);
+}
+
+fn lowerDestructureTupleW(b: Builder, names: Array<String>, hasTy: Bool, ty: Type, value: Spanned<Expr>): Void {
+    let r = lowerExprSpanned(b, value);
+    if b.failed {
+        return;
+    }
+    let v = r.local;
+    if !b.tuples.has(v) {
+        b.failDiag(b.err(Code.E108, "cannot destructure non-tuple value", value.span));
+        return;
+    }
+    let elems = b.tuples.get(v) as Array<Int>;
+    if elems.length() != names.length() {
+        b.failDiag(b.err(Code.E108, "tuple pattern binds " + names.length().toString() + " names but value has " + elems.length().toString() + " elements", value.span));
+        return;
+    }
+    let declared: Array<LirType> = [];
+    let hasDeclared = hasTy;
+    if hasTy {
+        let resolvedTy = resolveTy(b.state.out, ty);
+        if lirTypeTag(resolvedTy) == 16 {
+            declared = tupleItemsOf(resolvedTy);
+        }
+        let rtTag = lirTypeTag(resolvedTy);
+        if !(rtTag == 16 && declared.length() == names.length()) {
+            b.failDiag(b.err(Code.E108, "tuple annotation must list one type per name", value.span));
+            return;
+        }
+    }
+    let elemTys: Array<LirType> = [];
+    let vTy = b.localTy(v);
+    if lirTypeTag(vTy) == 16 {
+        elemTys = tupleItemsOf(vTy);
+    } else {
+        let ai2 = 0;
+        while ai2 < names.length() {
+            elemTys.push(LirType.Any);
+            ai2 = ai2 + 1;
+        }
+    }
+    let i = 0;
+    while i < names.length() {
+        let want: LirType = LirType.Any;
+        if hasDeclared && i < declared.length() {
+            want = declared[i];
+        } else if i < elemTys.length() {
+            want = elemTys[i];
+        }
+        let dst = b.localOf(want);
+        b.emitCopy(dst, elems[i], value.span);
+        b.def(names[i], dst, simpleOf(want), want);
+        i = i + 1;
+    }
+}
+
+fn lowerTupleExprW(b: Builder, items: Array<Spanned<Expr>>, span: Span): ExprRes {
+    if items.length() < 2 {
+        b.failDiag(b.err(Code.E108, "tuple needs at least 2 elements", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let elems: Array<Int> = [];
+    let tys: Array<LirType> = [];
+    let i = 0;
+    while i < items.length() {
+        let rr = lowerExprSpanned(b, items[i]);
+        if b.failed {
+            return new ExprRes(-1, Simple.Other);
+        }
+        if !b.denyTuple(rr.local, "tuple element", items[i].span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        tys.push(b.localTy(rr.local));
+        elems.push(rr.local);
+        i = i + 1;
+    }
+    let marker = b.localOf(LirType.Tuple(tys));
+    b.tuples.set(marker, elems);
+    return new ExprRes(marker, Simple.Other);
+}
+
+fn lowerTupleGetW(b: Builder, base: Spanned<Expr>, index: Int, span: Span): ExprRes {
+    let rr = lowerExprSpanned(b, base);
+    if b.failed {
+        return new ExprRes(-1, Simple.Other);
+    }
+    let bv = rr.local;
+    if !b.tuples.has(bv) {
+        b.failDiag(b.err(Code.E108, "tuple index on non-tuple value", base.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let elems = b.tuples.get(bv) as Array<Int>;
+    let arity = elems.length();
+    let elemTy: LirType = LirType.Any;
+    let bTy = b.localTy(bv);
+    if lirTypeTag(bTy) == 16 {
+        let items = tupleItemsOf(bTy);
+        if index >= 0 && index < items.length() {
+            elemTy = items[index];
+        }
+    }
+    if index < 0 || index >= elems.length() {
+        b.failDiag(b.err(Code.E108, "tuple index `" + index.toString() + "` out of bounds for " + arity.toString() + "-tuple", base.span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let dst = b.localOf(elemTy);
+    b.emitCopy(dst, elems[index], span);
+    return new ExprRes(dst, Simple.Other);
+}
+
+fn opHookArityOk(b: Builder, mid: Int, sym: String, want: Int, span: Span): Bool {
+    if b.state.out.functions[mid].sigParams.length() != want {
+        b.failDiag(b.err(Code.E108, "operator `" + sym + "` needs " + want.toString() + " parameters", span));
+        return false;
+    }
+    let mname = b.state.out.functions[mid].name;
+    if b.state.paramInfo.has(mname) {
+        let info = b.state.paramInfo.get(mname) as Array<ParamInfoEntry>;
+        let i = 0;
+        while i < info.length() {
+            if info[i].hasDefault {
+                b.failDiag(b.err(Code.E108, "operator `" + sym + "` cannot have default parameters", span));
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+fn lowerOpHookW(b: Builder, obj: Int, opName: String, sym: String, argExprs: Array<Spanned<Expr>>, argLocals: Array<Int>, span: Span): ExprRes {
+    let ty = b.localTy(obj);
+    let tag = lirTypeTag(ty);
+    if tag != TAG_OBJ {
+        let disp = "value";
+        if tag == TAG_I64 {
+            disp = "Int";
+        } else if tag == 3 {
+            disp = "Float";
+        } else if tag == TAG_BOOL {
+            disp = "Bool";
+        } else if tag == TAG_STR {
+            disp = "String";
+        } else if tag == TAG_ARRAY {
+            disp = "Array";
+        } else if tag == TAG_RANGE {
+            disp = "Range";
+        }
+        b.failDiag(b.err(Code.E108, "operator `" + sym + "` is not defined for type `" + disp + "`", span));
+        return new ExprRes(-1, Simple.Other);
+    }
+    let cname = objNameOf(ty);
+    if b.state.out.classIndex.has(cname) {
+        let ci = b.state.out.classIndex.get(cname) as Int;
+        if b.state.out.classes[ci].methods.has(opName) {
+            let mid = b.checkMethod(ci, opName, span);
+            if b.failed {
+                return new ExprRes(-1, Simple.Other);
+            }
+            if !opHookArityOk(b, mid, sym, argLocals.length() + 1, span) {
+                return new ExprRes(-1, Simple.Other);
+            }
+            let full: Array<Int> = [obj];
+            let i = 0;
+            while i < argLocals.length() {
+                full.push(argLocals[i]);
+                i = i + 1;
+            }
+            return callFnEx(b, mid, [], full, obj, true, span);
+        }
+    }
+    let eid = findExtensionOf(b, ty, opName);
+    if eid >= 0 {
+        if !opHookArityOk(b, eid, sym, argLocals.length() + 1, span) {
+            return new ExprRes(-1, Simple.Other);
+        }
+        let callArgsE: Array<CallArg> = [];
+        let cei = 0;
+        while cei < argExprs.length() {
+            let noNameE: String? = null;
+            callArgsE.push(new CallArg(noNameE, argExprs[cei]));
+            cei = cei + 1;
+        }
+        return lowerExtCall(b, eid, obj, callArgsE, argLocals, [], span);
+    }
+    b.failDiag(b.err(Code.E108, "operator `" + sym + "` is not defined for type `" + shortName(cname) + "`", span));
     return new ExprRes(-1, Simple.Other);
 }

@@ -65,6 +65,9 @@ import {
     TAG_I8,
     MethodRef,
     elemSize,
+    isUnionEnum,
+    unionVariantFor,
+    lirTypeEq,
 } from "./instr";
 import {
     LowerState,
@@ -292,6 +295,15 @@ export class Builder {
     let rangeIncl: Map<Int, Int>;
     let rangeStep: Map<Int, Int>;
     let synthSeq: Int;
+    let collectArr: Int;
+    let collectElem: LirType;
+    let hasCollect: Bool;
+    let collectFloor: Int;
+    let childSink: Int;
+    let hasChildSink: Bool;
+    let staticBacking: Map<Int, Int>;
+    let elemHint: LirType;
+    let hasElemHint: Bool;
     let enclosing: String;
     let hasEnclosing: Bool;
     let fnTparams: Array<String>;
@@ -373,6 +385,15 @@ export class Builder {
         this.rangeIncl = new Map<Int, Int>();
         this.rangeStep = new Map<Int, Int>();
         this.synthSeq = 0;
+        this.collectArr = -1;
+        this.collectElem = LirType.Any;
+        this.hasCollect = false;
+        this.collectFloor = -1;
+        this.childSink = -1;
+        this.hasChildSink = false;
+        this.staticBacking = new Map<Int, Int>();
+        this.elemHint = LirType.Any;
+        this.hasElemHint = false;
         this.fnTparams = [];
         this.deferCount = 0;
         this.unsafeDepth = 0;
@@ -397,7 +418,7 @@ export class Builder {
     }
 
     fn deferred(what: String, span: Span): Void {
-        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8d)", span));
+        this.failDiag(this.err(Code.E108, "lowering of " + what + " is deferred in the selfhost port (phase 8e)", span));
     }
 
     fn iceNote(msg: String, hasSpan: Bool, span: Span): Void {
@@ -918,14 +939,16 @@ export class Builder {
                     if this.emptyArrays.has(src) {
                         this.func.locals[src] = LirType.Array(wIn);
                     } else if arrayBoxedElem(wIn) {
-                        this.deferred("array element erase in emit_copy", span);
+                        let out = this.eraseAnyArray(src, wIn, span);
+                        this.emit(Instr.Copy(span, dst, out));
                         return;
                     }
                 } else if lirTypeTag(hIn) != TAG_ANY && lirTypeTag(wIn) == TAG_ANY && arrayBoxedElem(hIn) {
                     if this.emptyArrays.has(src) {
                         this.func.locals[src] = LirType.Array(wIn);
                     } else {
-                        this.deferred("array element box in emit_copy", span);
+                        let out = this.boxAnyArray(src, hIn, span);
+                        this.emit(Instr.Copy(span, dst, out));
                         return;
                     }
                 }
@@ -995,6 +1018,14 @@ export class Builder {
         if vtag == TAG_ARRAY && stag == TAG_ARRAY {
             let have = innerOf(vt);
             let want = innerOf(slot);
+            let wantUnion = lirTypeTag(want) == TAG_ENUM && isUnionEnum(this.state.out, enumIdOf(want));
+            if wantUnion && !lirTypeEq(have, want) && lirTypeTag(have) != TAG_ANY {
+                if this.emptyArrays.has(v) {
+                    this.func.locals[v] = slot;
+                    return v;
+                }
+                return this.wrapUnionArray(v, have, want, span);
+            }
             let hAny = lirTypeTag(have) == TAG_ANY;
             let wAny = lirTypeTag(want) == TAG_ANY;
             if hAny && !wAny {
@@ -1020,10 +1051,6 @@ export class Builder {
                     return v;
                 }
                 return this.boxAnyArray(v, have, span);
-            }
-            if stag == TAG_ARRAY && lirTypeTag(want) == TAG_ENUM {
-                this.deferred("union array wrap in coerce_to_slot", span);
-                return v;
             }
         }
         if vtag == 4 && stag == 3 {
@@ -1056,8 +1083,38 @@ export class Builder {
         }
         if stag == TAG_ENUM {
             if vtag != TAG_ENUM || enumIdOf(vt) != enumIdOf(slot) {
-                this.deferred("enum coercion in coerce_to_slot", span);
-                return v;
+                let enu = enumIdOf(slot);
+                let variant = unionVariantFor(this.state.out, enu, vt);
+                if variant >= 0 {
+                    let dst = this.localOf(slot);
+                    let payload: Array<Int> = [v];
+                    this.emit(Instr.EnumNew(span, dst, enu, variant, payload));
+                    return dst;
+                }
+                if vtag == TAG_I64 && isUnionEnum(this.state.out, enu) {
+                    let floatVariant = -1;
+                    let floatKind: FloatKind = FloatKind.Strict;
+                    let vsi = 0;
+                    while vsi < this.state.out.enums[enu].variants.length() {
+                        let pl = this.state.out.enums[enu].variants[vsi].payload;
+                        if pl.length() > 0 && lirTypeTag(pl[0]) == TAG_F64 {
+                            floatVariant = vsi;
+                            if floatKindTextOf(pl[0]) == "Fast" {
+                                floatKind = FloatKind.Fast;
+                            }
+                            break;
+                        }
+                        vsi = vsi + 1;
+                    }
+                    if floatVariant >= 0 {
+                        let fv = this.localOf(LirType.F64(floatKind));
+                        this.emit(Instr.Convert(span, fv, v, ConvertKind.IntToFloat(floatKind)));
+                        let dst2 = this.localOf(slot);
+                        let payload2: Array<Int> = [fv];
+                        this.emit(Instr.EnumNew(span, dst2, enu, floatVariant, payload2));
+                        return dst2;
+                    }
+                }
             }
             return v;
         }
@@ -1207,6 +1264,37 @@ export class Builder {
         this.emitCopy(idx0, next, span);
         this.setTerm(Terminator.Br(head));
         this.setCurrent(exit);
+    }
+
+    fn wrapUnionArray(src: Int, haveElem: LirType, wantElem: LirType, span: Span): Int {
+        let out = this.localOf(LirType.Array(wantElem));
+        let es = elemSize(wantElem);
+        this.emit(Instr.ArrayNew(span, out, 0, es));
+        let len = this.localOf(LirType.I64);
+        this.emit(Instr.ArrayLen(span, len, src));
+        let idx0 = this.localOf(LirType.I64);
+        this.emit(Instr.Const(span, idx0, Lit.Int(0)));
+        let head = this.newBlock();
+        let body = this.newBlock();
+        let exit = this.newBlock();
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(head);
+        let cond = this.localOf(LirType.Bool);
+        this.emit(Instr.Cmp(span, CmpOp.Lt, NumKind.Int, cond, idx0, len));
+        this.setTerm(Terminator.BrIf(span, cond, body, exit));
+        this.setCurrent(body);
+        let raw = this.localOf(haveElem);
+        this.emit(Instr.ArrayGet(span, raw, src, idx0, elemSize(haveElem), true));
+        let item = this.coerceToSlot(raw, wantElem, span);
+        this.emit(Instr.ArrayPush(span, out, item, es));
+        this.nubRelease(item, span);
+        let one = this.constInt(1, span);
+        let next = this.localOf(LirType.I64);
+        this.emit(Instr.Arith(span, ArithOp.Add, NumKind.Int, next, idx0, one));
+        this.emitCopy(idx0, next, span);
+        this.setTerm(Terminator.Br(head));
+        this.setCurrent(exit);
+        return out;
     }
 
     fn implementors(ii: Int): Array<Int> {
@@ -1501,7 +1589,7 @@ fn isReleasableTy(ty: LirType): Bool {
 
 fn arrayBoxedElem(elem: LirType): Bool {
     let tag = lirTypeTag(elem);
-    return tag == TAG_I64 || tag == 2 || tag == TAG_BOOL || tag == 3 || tag == 4;
+    return tag == TAG_I64 || tag == 2 || tag == TAG_BOOL || tag == 3 || tag == 4 || tag == TAG_STR;
 }
 
 fn isResultTy2(t: Type): Bool {
