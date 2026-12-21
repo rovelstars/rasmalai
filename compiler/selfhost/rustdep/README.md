@@ -95,6 +95,25 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/toolchain.rnx`, `tests/bridge.rnx`, `tests/graph.rnx` -
   the ported `toolchain.rs`, `bridge.rs`, and `graph.rs` test
   suites (see Deviations for the three shim tests).
+- `abi.rnx` - the narrowed-profile ABI lowering core from
+  `abi.rs`: `BridgeFn`, payload and slot layouts, `TypeIndexes`
+  built once per pass, `collectStructs` / `collectEnums` /
+  `collectOpaques`, `payloadLayout` with `payloadToBits` /
+  `payloadFromBits`, simple callback types, and `lowerItems`
+  for the shapes below. See Deviations for the boundary.
+- `wrapper.rnx` - the legacy C export lowering from
+  `wrapper.rs`: signature-string classification, `CExport`
+  records, `bridgeCExports`, and `wrapperRnxSource` text
+  emission.
+- `tests/abi.rnx`, `tests/wrapper.rnx` - the ported `abi.rs`
+  and `wrapper.rs` test subsets for the narrowed profile.
+- `tests/abi_dump_evidence.rnx` - gated equivalence harness.
+  With `RNX_ABI_DUMP_DIR` set it writes per-case BridgeFn /
+  CExport dumps plus bridge and wrapper sources for comparison
+  with the Rust oracle; without the variable both tests are
+  no-ops. The harness lives in a test because the interpreter
+  path (`rnx run`) and the S501 fuel limit on `rnx build` both
+  reject a program of this size today (see Performance).
 - `tools/bridge-dump.rnx` - 7b equivalence harness with `cases`,
   `lock`, `toolchain`, `projects`, and `probe` modes mirroring the
   Rust oracle output format.
@@ -165,6 +184,29 @@ an unreadable function pointer: the Rust code formats the serde
 branch; it needs a function-pointer type missing its signature or
 header.
 
+Phase 7c equivalence uses a temporary Rust binary in
+`/tmp/opencode/rustdep7c-oracle/` with a path dependency on
+`compiler/frontend`, calling `lower_items`, `collect_*`, and
+`exports_from_items` directly on synthetic items, and the gated
+`abiDumpEvidence` test on this side over the same items. Dumps
+cover BridgeFn fields (symbol, alias, facade parameters, native
+args, prelude, buffer types, plain/async/static flags), import
+lines, bridge Rust source, wrapper bodies, the collect maps,
+CExport records, and the final wrapper rnx source. Evidence
+lives in `/tmp/opencode/rustdep7c-evidence/`. Of 23 fixture
+cases (scalar, string, owned string, slice, vector result,
+bool/char/float mix, void, unit, Result return, tuple return,
+struct return/param/borrow, enum return/param, option-scalar
+param, opaque param by value and by reference, opaque return,
+method on an inferred owner, and three callback shapes), 22
+are byte-identical on both sides. The exception is
+`resultparam` (`Result` as a parameter), which takes the
+buffer-slot tagged path in Rust and is deferred here; ours
+reports it unsupported instead of emitting the buffer form.
+Generic monomorph lowering is covered by unit tests on both
+text shapes (turbofish call, suffix naming) rather than the
+dump, because the oracle dump path takes no monomorphs.
+
 ## Performance
 
 Conversion wall time on spike_huge (7.9 MB, includes dump
@@ -179,12 +221,53 @@ over 2 GB RSS on a 20 MB document) is not approached at 7.9 MB;
 linear extrapolation puts a 20 MB document near 4.5 s, so the
 margin is real but not wide.
 
+Phase 7c lowering over 2000 synthetic scalar functions (in-process
+time, both sides, generated bridge plus wrapper bytes identical
+at 519560):
+
+- Rust oracle (`lower_items`, release build): 24 ms
+- rnx JIT (`lowerItems` under `rnx test`): 470 ms
+
+That is roughly twenty times slower, past the spike two-times
+criterion for JIT execution. A compiled-binary number is not
+available yet: `rnx build` on the dump entry exhausts S501
+capability fuel, and `rnx run` hits a parser-package compile
+error when `RnxTy.Named` is constructed in the entry program.
+Both are compiler-side limits outside this package; the gated
+evidence test is the current harness until they lift.
+
 ## Deviations and deferred work
 
 Deferred to later Phase 7 slices, with their tests:
 
-- `abi.rs` (the whole 30k-line Rust surface), `wrapper.rs`,
-  `infer.rs`, and the rustdoc orchestration in `rustdoc.rs`.
+- `infer.rs` and the rustdoc orchestration in `rustdoc.rs`.
+- `abi.rs` beyond the narrowed profile below. In profile:
+  scalar, string, and numeric slice/vector parameters; structs
+  with all-public fields of scalar, string, borrowed-string,
+  view, and nested-struct kinds (parameters flatten to slots,
+  returns go through `out_slots`); enums whose variant fields
+  are scalars (tag-plus-payload slots both ways); `Result` and
+  tuple returns; option-scalar and option-borrowed-string
+  parameters; opaque handles (non-public structs, method
+  owners with no shape item, by-value and borrowed forms, with
+  destroy functions); simple callbacks (scalar and
+  borrowed-string inputs, scalar/string/unit outputs, `Fn` and
+  `FnMut`); and generic free functions over monomorph
+  substitutions. Out of profile, each reported unsupported
+  with a reason rather than emitted differently: bitflags and
+  std scalar conversions, fixed arrays, enum-slice and
+  payload-slice layouts, tuple-view strides, `Result` and
+  other tagged parameters whose variants carry strings or
+  aggregates (the buffer-slot path), option returns, trait
+  adapters and facade class declarations, methods on owners
+  with a shape item, default/deref constructor synthesis,
+  opaque constructor and method tables from project config,
+  async promises, and `abi.rs` state globals (call-site hints,
+  seeded bitflags, type identities). The unsupported reason
+  for a deferred lowering reuses the Rust signature shape
+  (`signature \`<sig>\` uses an unsupported type`) where the
+  Rust side succeeds; that is a deliberate fail-loud deferral,
+  not a claim that Rust rejects the construct.
 - The shim-import merge inside `requests_from_config` (`shim.rs`
   is a separate module outside the three 7b files) and the three
   `graph.rs` shim signature tests. Measurable effect: descriptor

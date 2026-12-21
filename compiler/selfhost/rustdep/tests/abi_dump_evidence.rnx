@@ -1,0 +1,374 @@
+//! Phase 7c equivalence harness: constructs the same synthetic
+//! items as the Rust oracle in `/tmp/opencode/rustdep7c-oracle/`,
+//! lowers them with this port, and prints the same dump format
+//! (BridgeFn lines, collect dumps, CExport lines, bridge and
+//! wrapper sources) for byte comparison.
+//! Run via the abiDumpEvidence test with RNX_ABI_DUMP_DIR set.
+import {
+    CallbackKind,
+    EnumVariant,
+    FnSig,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TypeShape,
+    makeRustItem,
+    tyText
+} from "../types";
+import {
+    Map
+} from "@std/collections";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { Clock } from "@std/time";
+import {
+    EnumInfo,
+    StructInfo,
+    slotIsFloat,
+    fieldKindDebugText,
+    lowerItems,
+    collectEnums,
+    collectStructs
+} from "../abi";
+import {
+    AbiType,
+    ParamKind,
+    CExport,
+    bridgeCExports,
+    exportsFromItems,
+    wrapperRnxSource
+} from "../wrapper";
+
+fn named(name: String): RnxTy {
+    return RnxTy.Named([name], []);
+}
+
+fn sig(params: Array<NamedTy>, result: RnxTy?): FnSig {
+    return new FnSig(params, result);
+}
+
+fn item(name: String, signature: String, doc: String, kind: RustItemKind, owner: String?, typed: FnSig?): RustItem {
+    let it = makeRustItem(name, kind);
+    it.doc = doc;
+    it.signature = signature;
+    it.owner = owner;
+    it.typedSignature = typed;
+    return it;
+}
+
+fn pointItem(): RustItem {
+    let st = item("Point", "struct Point", "A point.", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("label", named("String"))], true);
+    st.path = ["Point"];
+    return st;
+}
+
+fn pointScalarItem(): RustItem {
+    let st = item("Point", "struct Point", "", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32)], true);
+    st.path = ["Point"];
+    return st;
+}
+
+fn colorItem(): RustItem {
+    let en = item("Color", "enum Color", "", RustItemKind.Enum, null, null);
+    en.shape = TypeShape.Enum([], [new EnumVariant("Red", []), new EnumVariant("Rgb", [RnxTy.U8, RnxTy.U8, RnxTy.U8])], new Map<String, Array<String>>());
+    en.path = ["Color"];
+    return en;
+}
+
+fn deviceItem(): RustItem {
+    let st = item("Device", "struct Device", "", RustItemKind.Struct, null, null);
+    st.shape = TypeShape.Struct([], [new NamedTy("id", RnxTy.U64)], false);
+    st.path = ["Device"];
+    return st;
+}
+
+fn q(s: String): String {
+    return "\"" + s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n").replaceAll("\t", "\\t") + "\"";
+}
+
+fn listDebug(xs: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(q(xs[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn optDebug(s: String?): String {
+    if s == null {
+        return "None";
+    }
+    return "Some(" + q(s as String) + ")";
+}
+
+fn boolText(b: Bool): String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn fieldsDebugOf(items: Array<RustItem>): String {
+    return "";
+}
+
+fn paramKindDebug(kind: ParamKind): String {
+    switch kind {
+        case.Scalar(ty):
+        if ty == AbiType.Float {
+            return "Scalar(Float)";
+        }
+        if ty == AbiType.Handle {
+            return "Scalar(Handle)";
+        }
+        return "Scalar(Int)";
+
+        case.Handle(name): return "Handle(" + q(name) + ")";
+        case.Str: return "Str";
+        case.Slice(elem): return "Slice(" + q(elem) + ")";
+        case.Vec(elem): return "Vec(" + q(elem) + ")";
+        default: return "Str";
+    }
+}
+
+fn dumpText(label: String, items: Array<RustItem>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===" + "\n");
+    let pair = lowerItems("probe", items, []);
+    parts.push("--unsupported " + pair.unsupported.length().toString() + "--" + "\n");
+    let ui = 0;
+    while ui < pair.unsupported.length() {
+        let u = pair.unsupported[ui];
+        ui = ui + 1;
+        parts.push("U " + listDebug(u.modulePath) + " " + u.name + " " + u.reason + "\n");
+    }
+    parts.push("--fns " + pair.fns.length().toString() + "--" + "\n");
+    let fi = 0;
+    while fi < pair.fns.length() {
+        let f = pair.fns[fi];
+        fi = fi + 1;
+        let facadeParts: Array<String> = [];
+        let fpi = 0;
+        while fpi < f.facadeParams.length() {
+            let fp = f.facadeParams[fpi];
+            fpi = fpi + 1;
+            facadeParts.push("(" + q(fp.name) + ", " + q(fp.rnxType) + ", " + q(fp.slotName) + ")");
+        }
+        let tparams = "{}";
+        let resultTp = "None";
+        if f.hasFacadeResultTypeParam {
+            resultTp = "Some(" + f.facadeResultTypeParam.toString() + ")";
+        }
+        parts.push("FN symbol=" + f.symbol + " rnx_name=" + f.rnxName + " module_path=" + listDebug(f.modulePath) + " owner=" + optDebug(f.owner) + " doc=" + q(f.doc) + " keep=" + listDebug(f.keepSymbols) + " buffer=" + listDebug(f.bufferTypes) + " plain=" + boolText(f.needsPlainFn) + " async_shim=" + boolText(f.needsAsyncShim) + " static=" + boolText(f.isStatic) + " facade_params=[" + facadeParts.join(", ") + "] facade_tparams=" + tparams + " facade_result_tp=" + resultTp + " facade_result_type=" + f.facadeResultType + " native_alias=" + f.nativeAlias + " native_args=" + listDebug(f.nativeArgs) + " prelude=" + listDebug(f.preludeLines) + " tuple_result=None async_promise=" + boolText(f.isAsyncPromise) + "\n");
+        parts.push("---import---\n" + f.importLine + "\n");
+        parts.push("---bridge_code---\n" + f.bridgeCode + "\n");
+        parts.push("---wrapper_body---\n" + f.wrapperBody + "\n");
+    }
+    let enums = collectEnums("probe", items);
+    parts.push("--enums " + enums.len().toString() + "--" + "\n");
+    let enumKeys = enums.sortedKeys();
+    let ei = 0;
+    while ei < enumKeys.length() {
+        let key = enumKeys[ei];
+        ei = ei + 1;
+        let e = enums.get(key) as EnumInfo;
+        let variantParts: Array<String> = [];
+        let vi = 0;
+        while vi < e.variants.length() {
+            let variant = e.variants[vi];
+            vi = vi + 1;
+            let fieldTexts: Array<String> = [];
+            let fj = 0;
+            while fj < variant.fields.length() {
+                fieldTexts.push(tyText(variant.fields[fj]));
+                fj = fj + 1;
+            }
+            variantParts.push("(" + q(variant.name) + ", [" + fieldTexts.join(", ") + "])");
+        }
+        parts.push("E " + key + " rnx=" + e.rnxName + " rust=" + e.rustPath + " mod=" + listDebug(e.modulePath) + " tparams=" + listDebug(e.typeParams) + " variants=[" + variantParts.join(", ") + "] fields={} doc=" + q(e.doc) + " partial=" + boolText(e.partial) + "\n");
+    }
+    let structsPair = collectStructs("probe", items, [], enums);
+    parts.push("--structs " + structsPair.structs.len().toString() + " uns " + structsPair.unsupported.length().toString() + "--" + "\n");
+    let sui = 0;
+    while sui < structsPair.unsupported.length() {
+        let u2 = structsPair.unsupported[sui];
+        sui = sui + 1;
+        parts.push("SU " + listDebug(u2.modulePath) + " " + u2.name + " " + u2.reason + "\n");
+    }
+    let structKeys = structsPair.structs.sortedKeys();
+    let si = 0;
+    while si < structKeys.length() {
+        let key2 = structKeys[si];
+        si = si + 1;
+        let st = structsPair.structs.get(key2) as StructInfo;
+        let fieldParts: Array<String> = [];
+        let fj2 = 0;
+        while fj2 < st.fields.length() {
+            let field = st.fields[fj2];
+            fj2 = fj2 + 1;
+            let slotName = "Int";
+            if slotIsFloat(field.slot) {
+                slotName = "Float";
+            }
+            fieldParts.push("StructField \{ name: " + q(field.name) + ", rnx_type: " + q(field.rnxType) + ", slot: " + slotName + ", kind: " + fieldKindDebugText(field.kind) + " }");
+        }
+        parts.push("S " + key2 + " rnx=" + st.rnxName + " rust=" + st.rustPath + " mod=" + listDebug(st.modulePath) + " doc=" + q(st.doc) + " gen=" + listDebug(st.genericArgs) + " default=" + boolText(st.hasDefaultCtor) + " convert=None bitflags=None fields=[" + fieldParts.join(", ") + "]" + "\n");
+    }
+    let cpair = exportsFromItems("probe", items, []);
+    parts.push("--cexports " + cpair.exports.length().toString() + " uns " + cpair.unsupported.length().toString() + "--" + "\n");
+    let ci = 0;
+    while ci < cpair.unsupported.length() {
+        let u3 = cpair.unsupported[ci];
+        ci = ci + 1;
+        parts.push("CU " + listDebug(u3.modulePath) + " " + u3.name + " " + u3.reason + "\n");
+    }
+    let cei = 0;
+    while cei < cpair.exports.length() {
+        let e2 = cpair.exports[cei];
+        cei = cei + 1;
+        parts.push("CE symbol=" + e2.symbol + " rust_call=" + e2.rustCall + " alias=" + e2.alias + " rnx_name=" + e2.rnxName + " mod=" + listDebug(e2.modulePath) + " params=" + paramsDebug(e2) + " result=" + optKindDebug(e2.result) + " doc=" + q(e2.doc) + "\n");
+    }
+    parts.push("---bridge_c_exports---\n" + bridgeCExports(cpair.exports) + "\n");
+    parts.push("---wrapper_rnx_source---\n" + wrapperRnxSource(cpair.exports) + "\n");
+    return parts.join("");
+}
+
+fn paramsDebug(e: CExport): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < e.params.length() {
+        let p = e.params[i];
+        i = i + 1;
+        parts.push("CParam \{ name: " + q(p.name) + ", kind: " + paramKindDebug(p.kind) + ", rust_type: " + q(p.rustType) + ", by_ref: " + boolText(p.byRef) + ", mutable: " + boolText(p.mutable) + " }");
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn optKindDebug(kind: ParamKind?): String {
+    if kind == null {
+        return "None";
+    }
+    return "Some(" + paramKindDebug(kind as ParamKind) + ")";
+}
+
+fn casesFor(which: String): Array<RustItem> {
+    if which == "scalar" {
+        return[item("add_numbers", "fn add_numbers(a: i32, b: i32) -> i32", "Adds two numbers.", RustItemKind.Function, null, sig([new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.I32)], RnxTy.I32))];
+    }
+    if which == "string" {
+        return[item("greet", "fn greet(name: &str) -> String", "", RustItemKind.Function, null, sig([new NamedTy("name", RnxTy.Ref(false, RnxTy.Str))], named("String")))];
+    }
+    if which == "slice" {
+        return[item("sum", "fn sum(values: &[i32]) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("values", RnxTy.Ref(false, RnxTy.Slice(RnxTy.I32)))], RnxTy.I32))];
+    }
+    if which == "vecret" {
+        return[item("values", "fn values() -> Vec<f64>", "", RustItemKind.Function, null, sig([], RnxTy.Vec(RnxTy.F64)))];
+    }
+    if which == "result" {
+        return[item("parse_it", "fn parse_it(text: &str) -> Result<i32, String>", "", RustItemKind.Function, null, sig([new NamedTy("text", RnxTy.Ref(false, RnxTy.Str))], RnxTy.Result(RnxTy.I32, named("String"))))];
+    }
+    if which == "callback" {
+        return[item("on_event", "fn on_event(cb: fn(i32) -> i32)", "", RustItemKind.Function, null, sig([new NamedTy("cb", RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], RnxTy.I32))], null))];
+    }
+    if which == "structfn" {
+        return[pointItem(), item("origin", "fn origin() -> Point", "", RustItemKind.Function, null, sig([], named("Point")))];
+    }
+    if which == "enumfn" {
+        return[colorItem(), item("fav", "fn fav() -> Color", "", RustItemKind.Function, null, sig([], named("Color")))];
+    }
+    if which == "handle" {
+        let m = item("write_buffer", "fn write_buffer(self: &mut Self, data: &[u8]) -> i32", "", RustItemKind.Method, "StagingBelt", sig([new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("data", RnxTy.Ref(false, RnxTy.Slice(RnxTy.U8)))], RnxTy.I32));
+        m.path = ["util"];
+        return[m];
+    }
+    if which == "structparam" {
+        return[pointItem(), item("move_point", "fn move_point(p: Point) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("p", named("Point"))], RnxTy.I32))];
+    }
+    if which == "enumparam" {
+        return[colorItem(), item("paint", "fn paint(c: Color) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("c", named("Color"))], RnxTy.I32))];
+    }
+    if which == "ownedstr" {
+        return[item("shout", "fn shout(text: String) -> String", "", RustItemKind.Function, null, sig([new NamedTy("text", named("String"))], named("String")))];
+    }
+    if which == "boolchar" {
+        return[item("mix", "fn mix(flag: bool, ch: char, x: f64) -> bool", "", RustItemKind.Function, null, sig([new NamedTy("flag", RnxTy.Bool), new NamedTy("ch", RnxTy.Char), new NamedTy("x", RnxTy.F64)], RnxTy.Bool))];
+    }
+    if which == "tupleret" {
+        return[item("pair", "fn pair() -> (i32, String)", "", RustItemKind.Function, null, sig([], RnxTy.Tuple([RnxTy.I32, named("String")])))];
+    }
+    if which == "voidfn" {
+        return[item("reset", "fn reset()", "", RustItemKind.Function, null, sig([], null))];
+    }
+    if which == "unitret" {
+        return[item("reset", "fn reset() -> ()", "", RustItemKind.Function, null, sig([], RnxTy.Unit))];
+    }
+    if which == "structborrow" {
+        return[pointScalarItem(), item("get_x", "fn get_x(p: &Point) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("p", RnxTy.Ref(false, named("Point")))], RnxTy.I32))];
+    }
+    if which == "optscalar" {
+        return[item("maybe", "fn maybe(v: Option<i32>) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("v", RnxTy.Option(RnxTy.I32))], RnxTy.I32))];
+    }
+    if which == "resultparam" {
+        return[item("unwrap_it", "fn unwrap_it(r: Result<i32, String>) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("r", RnxTy.Result(RnxTy.I32, named("String")))], RnxTy.I32))];
+    }
+    if which == "cbstr" {
+        return[item("on_text", "fn on_text(cb: fn(&str) -> String)", "", RustItemKind.Function, null, sig([new NamedTy("cb", RnxTy.Callback(CallbackKind.Fn, [RnxTy.Ref(false, RnxTy.Str)], named("String")))], null))];
+    }
+    if which == "cbvoid" {
+        return[item("on_tick", "fn on_tick(cb: fn(i32))", "", RustItemKind.Function, null, sig([new NamedTy("cb", RnxTy.Callback(CallbackKind.FnMut, [RnxTy.I32], null))], null))];
+    }
+    if which == "opaqueparam" {
+        return[deviceItem(), item("use_dev", "fn use_dev(d: &Device) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("d", RnxTy.Ref(false, named("Device")))], RnxTy.I32)), item("make_dev", "fn make_dev() -> Device", "", RustItemKind.Function, null, sig([], named("Device")))];
+    }
+    if which == "opaquevalue" {
+        return[deviceItem(), item("take_dev", "fn take_dev(d: Device) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("d", named("Device"))], RnxTy.I32))];
+    }
+    return[];
+}
+
+test fn abiDumpEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const caseNames: Array<String> = ["scalar", "string", "slice", "vecret", "result", "callback", "structfn", "enumfn", "handle", "structparam", "enumparam", "ownedstr", "boolchar", "tupleret", "voidfn", "unitret", "structborrow", "optscalar", "resultparam", "cbstr", "cbvoid", "opaqueparam", "opaquevalue"];
+    let ci = 0;
+    while ci < caseNames.length() {
+        let caseName = caseNames[ci];
+        ci = ci + 1;
+        let text = dumpText(caseName, casesFor(caseName));
+        fs.writeText(dir + "/rnx-" + caseName + ".txt", text, .Overwrite);
+    }
+    assert(true, "evidence written");
+}
+
+test fn abiPerfEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    let items: Array<RustItem> = [];
+    let i = 0;
+    while i < 2000 {
+        let name = "fn_" + i.toString();
+        items.push(item(name, "fn " + name + "(a: i32, b: f64) -> i32", "", RustItemKind.Function, null, sig([new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.F64)], RnxTy.I32)));
+        i = i + 1;
+    }
+    let t0 = Clock.mono().nanos;
+    let pair = lowerItems("probe", items, []);
+    let ms = (Clock.mono().nanos - t0) / 1000000;
+    let outLen = 0;
+    let fi = 0;
+    while fi < pair.fns.length() {
+        outLen = outLen + pair.fns[fi].bridgeCode.length() + pair.fns[fi].wrapperBody.length();
+        fi = fi + 1;
+    }
+    let text = "perf fns=" + pair.fns.length().toString() + " uns=" + pair.unsupported.length().toString() + " bytes=" + outLen.toString() + " ms=" + ms.toString() + "\n";
+    fs.writeText(dir + "/rnx-perf.txt", text, .Overwrite);
+    assert(true, "perf written");
+}

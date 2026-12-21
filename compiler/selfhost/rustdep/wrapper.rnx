@@ -1,0 +1,1066 @@
+//! Legacy C export lowering, ported from
+//! `compiler/frontend/src/rustdep/wrapper.rs` (production surface).
+//!
+//! Field and variant order matches the Rust definitions. Rust
+//! `Option<ParamKind>` becomes `ParamKind?`. The generated bridge
+//! Rust source and wrapper rnx source are byte-identical to the
+//! oracle output on the narrowed-profile fixtures.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    RustItem,
+    RustItemKind,
+    docsToRnx,
+    rnxFunctionName,
+    rnxTypeName,
+    compareStrings,
+    compareStrLists
+} from "./types";
+import {
+    BRIDGE_CRATE_NAME
+} from "./graph";
+
+export enum AbiType {
+    Int,
+    Float,
+    Handle
+}
+
+export enum ParamKind {
+    Scalar(AbiType),
+    Handle(String),
+    Str,
+    Slice(String),
+    Vec(String)
+}
+
+export class CParam {
+    let name: String;
+    let kind: ParamKind;
+    let rustType: String;
+    let byRef: Bool;
+    let mutable: Bool;
+
+    init(name: String, kind: ParamKind, rustType: String, byRef: Bool, mutable: Bool) {
+        this.name = name;
+        this.kind = kind;
+        this.rustType = rustType;
+        this.byRef = byRef;
+        this.mutable = mutable;
+    }
+}
+
+export class CExport {
+    let symbol: String;
+    let rustCall: String;
+    let alias: String;
+    let rnxName: String;
+    let modulePath: Array<String>;
+    let params: Array<CParam>;
+    let result: ParamKind?;
+    let doc: String;
+
+    init(symbol: String, rustCall: String, alias: String, rnxName: String, modulePath: Array<String>, params: Array<CParam>, result: ParamKind?, doc: String) {
+        this.symbol = symbol;
+        this.rustCall = rustCall;
+        this.alias = alias;
+        this.rnxName = rnxName;
+        this.modulePath = modulePath;
+        this.params = params;
+        this.result = result;
+        this.doc = doc;
+    }
+}
+
+export class UnsupportedItemW {
+    let modulePath: Array<String>;
+    let name: String;
+    let reason: String;
+
+    init(modulePath: Array<String>, name: String, reason: String) {
+        this.modulePath = modulePath;
+        this.name = name;
+        this.reason = reason;
+    }
+}
+
+fn trimStr(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn isAlnumUs(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+fn isAlpha(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn abiTypeText(ty: AbiType): String {
+    switch ty {
+        case.Float: return "f64";
+        default: return "i64";
+    }
+}
+
+fn rnxTypeText(ty: AbiType): String {
+    switch ty {
+        case.Float: return "Float";
+        default: return "Int";
+    }
+}
+
+fn scalarOpt(text: String): AbiType? {
+    let t = trimStr(text);
+    if t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "bool" {
+        return AbiType.Int;
+    }
+    if t == "f32" || t == "f64" {
+        return AbiType.Float;
+    }
+    return null;
+}
+
+fn isStrText(text: String): Bool {
+    let t = trimStr(text);
+    return t == "String" || t == "&str" || t == "&String" || t == "&mut String";
+}
+
+fn sliceElementOpt(text: String): String? {
+    let t = trimStr(text);
+    if t.startsWith("Vec<") && t.endsWith(">") {
+        return trimStr(t.slice(4, t.length() - 1));
+    }
+    if t.startsWith("&[") {
+        let inner = t.slice(2, t.length());
+        if inner.endsWith("]") {
+            return trimStr(inner.slice(0, inner.length() - 1));
+        }
+        return null;
+    }
+    if t.startsWith("[") && t.endsWith("]") {
+        return trimStr(t.slice(1, t.length() - 1));
+    }
+    return null;
+}
+
+fn numericViewRust(text: String): String? {
+    let t = trimStr(text);
+    if t == "i8" || t == "u8" {
+        return t;
+    }
+    if t == "i16" || t == "u16" || t == "i32" || t == "u32" || t == "i64" || t == "u64" || t == "isize" || t == "usize" || t == "f32" || t == "f64" {
+        return t;
+    }
+    return null;
+}
+
+fn numericViewName(rustTy: String): String? {
+    let t = trimStr(rustTy);
+    if t == "i8" || t == "u8" {
+        return "UInt8View";
+    }
+    if t == "i16" || t == "u16" {
+        return "UInt16View";
+    }
+    if t == "i32" || t == "u32" {
+        return "UInt32View";
+    }
+    if t == "i64" || t == "u64" || t == "isize" || t == "usize" {
+        return "UInt64View";
+    }
+    if t == "f32" {
+        return "Float32View";
+    }
+    if t == "f64" {
+        return "Float64View";
+    }
+    return null;
+}
+
+fn bufferReadText(elem: String, handle: String): String {
+    return "std::slice::from_raw_parts(rnx_bytes_data(" + handle + " as *mut u8) as *const " + elem + ", (rnx_bytes_len(" + handle + " as *mut u8) as usize) / std::mem::size_of::<" + elem + ">())";
+}
+
+fn firstWord(s: String): String {
+    let t = trimStr(s);
+    let i = 0;
+    let out = "";
+    let idx = 0;
+    while idx < t.length() {
+        let c = t.charCodeAt(idx);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            break;
+        }
+        out = out + t.slice(idx, idx + 1);
+        idx = idx + 1;
+    }
+    return out;
+}
+
+fn handleTargetOpt(text: String): String? {
+    let t = trimStr(text);
+    const prefixes: Array<String> = ["*mut ", "*const ", "&mut ", "&"];
+    let pi = 0;
+    while pi < prefixes.length() {
+        let prefix = prefixes[pi];
+        if t.startsWith(prefix) {
+            let rest0 = t.slice(prefix.length(), t.length());
+            let rest1 = firstWord(trimStr(rest0));
+            let rest = trimStr(rest1);
+            let stripped = rest;
+            let si = 0;
+            let s2 = stripped;
+            while si < s2.length() && s2.charCodeAt(si) == 39 {
+                si = si + 1;
+            }
+            const outRest = "";
+            let after = s2.slice(si, s2.length());
+            if after.length() == 0 {
+                return null;
+            }
+            return after;
+        }
+        pi = pi + 1;
+    }
+    if t == "Self" || t.startsWith("Self<") {
+        return null;
+    }
+    if t.startsWith("_") || t.contains("<") || t.contains("(") {
+        return null;
+    }
+    if t.length() != 0 && isAlpha(t.charCodeAt(0)) {
+        let i = 0;
+        while i < t.length() {
+            let c = t.charCodeAt(i);
+            let ok = isAlpha(c) || (c >= 48 && c <= 57) || c == 95 || c == 58;
+            if !ok {
+                return null;
+            }
+            i = i + 1;
+        }
+        return t;
+    }
+    return null;
+}
+
+fn isConcreteSignature(signature: String): Bool {
+    let words: Array<String> = [];
+    let cur = "";
+    let i = 0;
+    while i <= signature.length() {
+        if i == signature.length() {
+            words.push(cur);
+            cur = "";
+            break;
+        }
+        let c = signature.charCodeAt(i);
+        if isAlnumUs(c) {
+            cur = cur + signature.slice(i, i + 1);
+        } else {
+            words.push(cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < words.length() {
+        let w = words[j];
+        if w == "Self" || w.startsWith("_") {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn classifyOpt(text: String): ParamKind? {
+    let t = trimStr(text);
+    let sc = scalarOpt(t);
+    if sc != null {
+        return ParamKind.Scalar(sc as AbiType);
+    }
+    if isStrText(t) {
+        return ParamKind.Str;
+    }
+    let elem = sliceElementOpt(t);
+    if elem != null {
+        let e = elem as String;
+        let nv = numericViewRust(e);
+        if nv == null {
+            return null;
+        }
+        if t.startsWith("Vec<") {
+            return ParamKind.Vec(nv as String);
+        }
+        return ParamKind.Slice(nv as String);
+    }
+    if t.startsWith("Result<") || t == "()" || t.length() == 0 || t == "_" {
+        return null;
+    }
+    let ht = handleTargetOpt(t);
+    if ht != null {
+        return ParamKind.Handle(ht as String);
+    }
+    return null;
+}
+
+fn lastIndexOfDoubleColon(s: String): Int {
+    let idx = -1;
+    let i = 0;
+    while i + 1 < s.length() {
+        if s.slice(i, i + 2) == "::" {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn typeSuffixText(rustType: String): String {
+    let cleaned = rustType;
+    let cc = lastIndexOfDoubleColon(cleaned);
+    if cc >= 0 {
+        cleaned = cleaned.slice(cc + 2, cleaned.length());
+    }
+    let buf = "";
+    let i = 0;
+    while i < cleaned.length() {
+        let ch = cleaned.slice(i, i + 1);
+        if ch == "<" || ch == ">" || ch == "," || ch == " " || ch == "&" || ch == "*" {
+            i = i + 1;
+            continue;
+        }
+        buf = buf + ch;
+        i = i + 1;
+    }
+    cleaned = buf;
+    if cleaned == "i32" {
+        return "I32";
+    }
+    if cleaned == "u32" {
+        return "U32";
+    }
+    if cleaned == "i64" {
+        return "I64";
+    }
+    if cleaned == "u64" {
+        return "U64";
+    }
+    if cleaned == "f32" {
+        return "F32";
+    }
+    if cleaned == "f64" {
+        return "F64";
+    }
+    if cleaned == "bool" {
+        return "Bool";
+    }
+    if cleaned == "str" || cleaned == "String" {
+        return "String";
+    }
+    return rnxTypeName(cleaned);
+}
+
+fn monomorphSuffixText(types: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < types.length() {
+        out = out + typeSuffixText(types[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn substituteSignature(signature: String, params: Array<String>, types: Array<String>): String {
+    if params.length() == 0 {
+        return signature;
+    }
+    let parts: Array<String> = [];
+    let rest = signature;
+    while rest.length() != 0 {
+        let index = -1;
+        let i = 0;
+        while i < rest.length() {
+            if isAlnumUs(rest.charCodeAt(i)) {
+                index = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if index < 0 {
+            parts.push(rest);
+            break;
+        }
+        parts.push(rest.slice(0, index));
+        rest = rest.slice(index, rest.length());
+        let len = 0;
+        let j = 0;
+        while j < rest.length() && isAlnumUs(rest.charCodeAt(j)) {
+            len = j + 1;
+            j = j + 1;
+        }
+        let word = rest.slice(0, len);
+        let replacement = word;
+        let k = 0;
+        let found = false;
+        while k < params.length() && k < types.length() {
+            if word == params[k] {
+                replacement = types[k];
+                found = true;
+                break;
+            }
+            k = k + 1;
+        }
+        parts.push(replacement);
+        rest = rest.slice(len, rest.length());
+    }
+    return parts.join("");
+}
+
+class SigParse {
+    let params: Array<CParam>;
+    let result: ParamKind?;
+    let ok: Bool;
+
+    init(params: Array<CParam>, result: ParamKind?, ok: Bool) {
+        this.params = params;
+        this.result = result;
+        this.ok = ok;
+    }
+}
+
+fn parseSignature(signature: String): SigParse {
+    let fail = new SigParse([], null, false);
+    if !signature.startsWith("fn ") {
+        return fail;
+    }
+    let body = signature.slice(3, signature.length());
+    let open = body.indexOf("(");
+    if open < 0 {
+        return fail;
+    }
+    let close = body.indexOf(")");
+    if close < 0 {
+        return fail;
+    }
+    let paramsText = body.slice(open + 1, close);
+    let afterClose = trimStr(body.slice(close + 1, body.length()));
+    let resultText: String? = null;
+    if afterClose.startsWith("->") {
+        let rt = trimStr(afterClose.slice(2, afterClose.length()));
+        if rt.length() != 0 {
+            resultText = rt;
+        }
+    }
+    let params: Array<CParam> = [];
+    if trimStr(paramsText).length() != 0 {
+        let parts = paramsText.split(",");
+        let i = 0;
+        while i < parts.length() {
+            let part = parts[i];
+            let colon = part.indexOf(":");
+            if colon < 0 {
+                return fail;
+            }
+            let ty = trimStr(part.slice(colon + 1, part.length()));
+            let name = trimStr(part.slice(0, colon));
+            if name == "self" {
+                name = "handle";
+            }
+            let kind = classifyOpt(ty);
+            if kind == null {
+                return fail;
+            }
+            params.push(new CParam(name, kind as ParamKind, ty, ty.startsWith("&"), ty.startsWith("&mut") || ty.startsWith("*mut")));
+            i = i + 1;
+        }
+    }
+    let result: ParamKind? = null;
+    if resultText != null {
+        result = classifyOpt(resultText as String);
+    }
+    return new SigParse(params, result, true);
+}
+
+fn moduleSegments(module: String, item: RustItem): Array<String> {
+    let segments: Array<String> = [module];
+    let itemPath: Array<String> = [];
+    let i = 0;
+    while i < item.path.length() {
+        itemPath.push(item.path[i]);
+        i = i + 1;
+    }
+    if item.owner == null && itemPath.length() != 0 {
+        itemPath.pop();
+    }
+    let j = 0;
+    while j < itemPath.length() {
+        let part = itemPath[j];
+        let last = "";
+        if segments.length() != 0 {
+            last = segments[segments.length() - 1];
+        }
+        if segments.length() == 0 || last != part {
+            segments.push(part);
+        }
+        j = j + 1;
+    }
+    return segments;
+}
+
+fn callPath(module: String, item: RustItem): String {
+    let segments: Array<String> = ["crate"];
+    let ms = moduleSegments(module, item);
+    let i = 0;
+    while i < ms.length() {
+        segments.push(ms[i]);
+        i = i + 1;
+    }
+    if item.owner != null {
+        let owner = item.owner as String;
+        if segments.length() == 0 || segments[segments.length() - 1] != owner {
+            segments.push(owner);
+        }
+    }
+    return segments.join("::");
+}
+
+fn symbolPath(module: String, item: RustItem): String {
+    let segments = moduleSegments(module, item);
+    if item.owner != null {
+        let owner = item.owner as String;
+        if segments.length() == 0 || segments[segments.length() - 1] != owner {
+            segments.push(owner);
+        }
+    }
+    return segments.join("_");
+}
+
+fn capitalizeWord(word: String): String {
+    if word.length() == 0 {
+        return "";
+    }
+    let c = word.charCodeAt(0);
+    if c >= 97 && c <= 122 {
+        let upCode = c - 32;
+        let upCh = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(upCode - 65, upCode - 64);
+        return upCh + word.slice(1, word.length());
+    }
+    return word;
+}
+
+class ExportsPair {
+    let exports: Array<CExport>;
+    let unsupported: Array<UnsupportedItemW>;
+
+    init(exports: Array<CExport>, unsupported: Array<UnsupportedItemW>) {
+        this.exports = exports;
+        this.unsupported = unsupported;
+    }
+}
+
+fn copyStrList(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn replaceAllStr(s: String, needle: String, owner: String): String {
+    let out = "";
+    let rest = s;
+    while true {
+        let idx = rest.indexOf(needle);
+        if idx < 0 {
+            out = out + rest;
+            break;
+        }
+        out = out + rest.slice(0, idx) + owner;
+        rest = rest.slice(idx + needle.length(), rest.length());
+    }
+    return out;
+}
+
+fn exportsFromItemsWithPromise(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>, asyncPromise: Bool): ExportsPair {
+    let out: Array<CExport> = [];
+    let unsupported: Array<UnsupportedItemW> = [];
+    let ii = 0;
+    while ii < items.length() {
+        let item = items[ii];
+        ii = ii + 1;
+        let isFn = item.kind == RustItemKind.Function;
+        let isMeth = item.kind == RustItemKind.Method;
+        if !isFn && !isMeth {
+            continue;
+        }
+        if item.isAsync && !asyncPromise {
+            unsupported.push(new UnsupportedItemW(moduleSegments(module, item), item.name, "async functions need an explicit block_on policy"));
+            continue;
+        }
+        if item.signature == null {
+            continue;
+        }
+        let signature = item.signature as String;
+        let concreteBase = signature;
+        if item.owner != null {
+            concreteBase = replaceAllStr(signature, "Self", item.owner as String);
+        }
+        if !item.isGeneric && !isConcreteSignature(concreteBase) {
+            unsupported.push(new UnsupportedItemW(moduleSegments(module, item), item.name, "signature uses generic or unresolved types"));
+            continue;
+        }
+        let symbols: Array<String> = [];
+        let rustCalls: Array<String> = [];
+        let rnxNames: Array<String> = [];
+        let subsList: Array<Array<String>> = [];
+        if item.isGeneric {
+            let mi = 0;
+            while mi < monomorphs.length() {
+                let types = monomorphs[mi];
+                mi = mi + 1;
+                if types.length() != item.typeParams.length() {
+                    continue;
+                }
+                let suffix = monomorphSuffixText(types);
+                symbols.push("rnx_" + symbolPath(module, item) + "_" + item.name + suffix);
+                rustCalls.push(callPath(module, item) + "::" + item.name + "::<" + types.join(", ") + ">");
+                rnxNames.push(rnxFunctionName(item.name) + suffix);
+                subsList.push(copyStrList(types));
+            }
+        } else {
+            symbols.push("rnx_" + symbolPath(module, item) + "_" + item.name);
+            rustCalls.push(callPath(module, item) + "::" + item.name);
+            rnxNames.push(rnxFunctionName(item.name));
+            subsList.push([]);
+        }
+        let vi = 0;
+        while vi < symbols.length() {
+            let symbol = symbols[vi];
+            let rustCall = rustCalls[vi];
+            let rnxName = rnxNames[vi];
+            let substitutions = subsList[vi];
+            vi = vi + 1;
+            let concrete = substituteSignature(concreteBase, item.typeParams, substitutions);
+            let parsed = parseSignature(concrete);
+            if !parsed.ok {
+                unsupported.push(new UnsupportedItemW(moduleSegments(module, item), item.name, "signature `" + concrete + "` uses an unsupported type"));
+                continue;
+            }
+            let result = parsed.result;
+            let badResult = false;
+            if result != null {
+                let rk = result as ParamKind;
+                let allowed = false;
+                let rtag = kindTag(rk);
+                if rtag == 0 || rtag == 4 {
+                    allowed = true;
+                }
+                if !allowed {
+                    badResult = true;
+                }
+            }
+            if badResult {
+                unsupported.push(new UnsupportedItemW(moduleSegments(module, item), item.name, "return values must be scalars or owned numeric vectors; borrowed aggregates need explicit marshalling"));
+                continue;
+            }
+            out.push(new CExport(symbol, rustCall, "rust" + capitalizeWord(rnxName), rnxName, moduleSegments(module, item), parsed.params, result, item.doc));
+        }
+    }
+    let seen = new Set<String>();
+    let deduped: Array<CExport> = [];
+    let di = 0;
+    while di < out.length() {
+        let e = out[di];
+        di = di + 1;
+        if !seen.has(e.symbol) {
+            seen.add(e.symbol);
+            deduped.push(e);
+        }
+    }
+    let sorted = deduped;
+    let a = 0;
+    while a < sorted.length() {
+        let b = a + 1;
+        while b < sorted.length() {
+            if compareStrings(sorted[b].symbol, sorted[a].symbol) < 0 {
+                let t = sorted[a];
+                sorted[a] = sorted[b];
+                sorted[b] = t;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let ua = 0;
+    while ua < unsupported.length() {
+        let ub = ua + 1;
+        while ub < unsupported.length() {
+            let cmp = compareStrLists(unsupported[ub].modulePath, unsupported[ua].modulePath);
+            let swap = false;
+            if cmp < 0 {
+                swap = true;
+            } else if cmp == 0 && compareStrings(unsupported[ub].name, unsupported[ua].name) < 0 {
+                swap = true;
+            }
+            if swap {
+                let t = unsupported[ua];
+                unsupported[ua] = unsupported[ub];
+                unsupported[ub] = t;
+            }
+            ub = ub + 1;
+        }
+        ua = ua + 1;
+    }
+    return new ExportsPair(sorted, unsupported);
+}
+
+fn exportsFromItems(module: String, items: Array<RustItem>, monomorphs: Array<Array<String>>): ExportsPair {
+    return exportsFromItemsWithPromise(module, items, monomorphs, false);
+}
+
+fn paramKindIsScalar(kind: ParamKind): Bool {
+    switch kind {
+        case.Scalar(_): return true;
+        default: return false;
+    }
+}
+
+fn scalarOf(kind: ParamKind): AbiType {
+    switch kind {
+        case.Scalar(ty): return ty;
+        default: return AbiType.Int;
+    }
+}
+
+fn kindTag(kind: ParamKind): Int {
+    switch kind {
+        case.Scalar(_): return 0;
+        case.Handle(_): return 1;
+        case.Str: return 2;
+        case.Slice(_): return 3;
+        case.Vec(_): return 4;
+        default: return -1;
+    }
+}
+
+fn kindElem(kind: ParamKind): String {
+    switch kind {
+        case.Slice(elem): return elem;
+        case.Vec(elem): return elem;
+        default: return "";
+    }
+}
+
+fn bridgeCExports(exports: Array<CExport>): String {
+    if exports.length() == 0 {
+        return "";
+    }
+    let parts: Array<String> = ["// Generated C ABI exports for rnx wrappers.\n"];
+    let ei = 0;
+    while ei < exports.length() {
+        let e = exports[ei];
+        ei = ei + 1;
+        let args: Array<String> = [];
+        let pi = 0;
+        while pi < e.params.length() {
+            let param = e.params[pi];
+            pi = pi + 1;
+            let tag = kindTag(param.kind);
+            if tag == 0 {
+                args.push(param.name + ": " + abiTypeText(scalarOf(param.kind)));
+            } else if tag == 2 {
+                args.push(param.name + ": i64");
+                args.push(param.name + "_len: i64");
+            } else {
+                args.push(param.name + ": i64");
+            }
+        }
+        let resultText = "";
+        if e.result != null {
+            let rk = e.result as ParamKind;
+            let rtag = kindTag(rk);
+            if rtag == 0 {
+                resultText = " -> " + abiTypeText(scalarOf(rk));
+            } else if rtag == 1 || rtag == 4 {
+                resultText = " -> i64";
+            }
+        }
+        parts.push("#[no_mangle]\npub unsafe extern \"C\" fn " + e.symbol + "(" + args.join(", ") + ")" + resultText + " \{\n");
+        let callArgs: Array<String> = [];
+        let pj = 0;
+        while pj < e.params.length() {
+            let param = e.params[pj];
+            pj = pj + 1;
+            let tag = kindTag(param.kind);
+            if tag == 0 {
+                if param.rustType == "bool" {
+                    callArgs.push(param.name + " != 0");
+                } else {
+                    callArgs.push(param.name + " as " + param.rustType);
+                }
+            } else if tag == 1 {
+                if param.byRef && param.mutable {
+                    callArgs.push("&mut *((" + param.name + " as usize) as *mut _)");
+                } else if param.byRef {
+                    callArgs.push("&*((" + param.name + " as usize) as *const _)");
+                } else {
+                    callArgs.push("std::ptr::read((" + param.name + " as usize) as *const _)");
+                }
+            } else if tag == 2 {
+                callArgs.push("std::str::from_utf8_unchecked(std::slice::from_raw_parts(" + param.name + " as *const u8, " + param.name + "_len as usize))");
+            } else if tag == 3 {
+                callArgs.push(bufferReadText(kindElem(param.kind), param.name));
+            } else if tag == 4 {
+                callArgs.push(bufferReadText(kindElem(param.kind), param.name) + ".to_vec()");
+            }
+        }
+        let call = e.rustCall + "(" + callArgs.join(", ") + ")";
+        let body = "";
+        if e.result != null {
+            let rk = e.result as ParamKind;
+            let rtag = kindTag(rk);
+            if rtag == 0 {
+                body = "    (" + call + ") as " + abiTypeText(scalarOf(rk)) + "\n";
+            } else if rtag == 1 {
+                body = "    (&raw const (" + call + ")) as i64\n";
+            } else if rtag == 4 {
+                body = "    let value = " + call + ";\n    let byte_len = value.len() * std::mem::size_of::<" + kindElem(rk) + ">();\n    let handle = rnx_bytes_alloc(byte_len as i64);\n    if handle.is_null() \{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }\n    std::ptr::copy_nonoverlapping(value.as_ptr() as *const u8, rnx_bytes_data(handle), byte_len);\n    handle as i64\n";
+            }
+        }
+        parts.push(body);
+        parts.push("}\n\n");
+    }
+    return parts.join("");
+}
+
+fn bufferViewOpt(kind: ParamKind): String? {
+    switch kind {
+        case.Slice(elem): return numericViewName(elem);
+        case.Vec(elem): return numericViewName(elem);
+        default: return null;
+    }
+}
+
+fn nativeResultText(e: CExport): String {
+    if e.result == null {
+        return "";
+    }
+    let rk = e.result as ParamKind;
+    switch rk {
+        case.Scalar(ty): return ": " + rnxTypeText(ty);
+        case.Handle(_): return ": Int";
+        case.Vec(_): return ": Int";
+        default: return "";
+    }
+}
+
+fn rnxResultText(e: CExport): String {
+    if e.result == null {
+        return ": Void";
+    }
+    let rk = e.result as ParamKind;
+    switch rk {
+        case.Scalar(ty): return ": " + rnxTypeText(ty);
+        case.Handle(_): return ": Int";
+        case.Vec(_):
+        let v = bufferViewOpt(rk);
+        if v == null {
+            return ": Void";
+        }
+        return ": " + (v as String);
+
+        default: return ": Void";
+    }
+}
+
+fn bufferTypesOf(e: CExport): Array<String> {
+    const set = new Set<String>();
+    let pi = 0;
+    while pi < e.params.length() {
+        let v = bufferViewOpt(e.params[pi].kind);
+        pi = pi + 1;
+        if v != null {
+            set.add(v as String);
+        }
+    }
+    if e.result != null {
+        let v = bufferViewOpt(e.result as ParamKind);
+        if v != null {
+            set.add(v as String);
+        }
+    }
+    let keys = set.sortedValues();
+    let snap: Array<String> = [];
+    let ki = 0;
+    while ki < keys.length() {
+        snap.push(keys[ki]);
+        ki = ki + 1;
+    }
+    return snap;
+}
+
+fn nativeImportLine(e: CExport): String {
+    let params: Array<String> = [];
+    let pi = 0;
+    while pi < e.params.length() {
+        let param = e.params[pi];
+        pi = pi + 1;
+        let tag = kindTag(param.kind);
+        if tag == 0 {
+            params.push(param.name + ": " + rnxTypeText(scalarOf(param.kind)));
+        } else if tag == 2 {
+            params.push(param.name + ": Int");
+            params.push(param.name + "_len: Int");
+        } else {
+            params.push(param.name + ": Int");
+        }
+    }
+    return "    fn " + e.symbol + "(" + params.join(", ") + ")" + nativeResultText(e) + " as " + e.alias;
+}
+
+fn wrapperFnSource(e: CExport): String {
+    let parts: Array<String> = [];
+    if e.doc.length() != 0 {
+        parts.push(docsToRnx(e.doc));
+    }
+    let params: Array<String> = [];
+    let prelude: Array<String> = [];
+    let args: Array<String> = [];
+    let pi = 0;
+    while pi < e.params.length() {
+        let param = e.params[pi];
+        pi = pi + 1;
+        let tag = kindTag(param.kind);
+        if tag == 0 {
+            params.push(param.name + ": " + rnxTypeText(scalarOf(param.kind)));
+            args.push(param.name);
+        } else if tag == 1 {
+            params.push(param.name + ": Int");
+            args.push(param.name);
+        } else if tag == 2 {
+            params.push(param.name + ": Int");
+            params.push(param.name + "_len: Int");
+            args.push(param.name);
+            args.push(param.name + "_len");
+        } else {
+            let viewOpt = bufferViewOpt(param.kind);
+            let view = "UInt8View";
+            if viewOpt != null {
+                view = viewOpt as String;
+            }
+            params.push(param.name + ": " + view);
+            let handle = param.name + "_handle";
+            prelude.push("let " + handle + ": Int = " + param.name + ".handle()");
+            args.push(handle);
+        }
+    }
+    let visibility = "export fn";
+    if bufferTypesOf(e).length() != 0 {
+        visibility = "fn";
+    }
+    parts.push(visibility + " " + e.rnxName + "(" + params.join(", ") + ")" + rnxResultText(e) + " \{\n");
+    let li = 0;
+    while li < prelude.length() {
+        parts.push("    " + prelude[li] + "\n");
+        li = li + 1;
+    }
+    let call = e.alias + "(" + args.join(", ") + ")";
+    if e.result == null {
+        parts.push("    unsafe \{ " + call + " }\n");
+    } else {
+        let rk = e.result as ParamKind;
+        let rtag = kindTag(rk);
+        let isVec = rtag == 4;
+        let isFloat = false;
+        if rtag == 0 {
+            let sty = scalarOf(rk);
+            isFloat = sty == AbiType.Float;
+        }
+        if isVec {
+            let elem = kindElem(rk);
+            let viewOpt2 = numericViewName(elem);
+            let view = "UInt8View";
+            if viewOpt2 != null {
+                view = viewOpt2 as String;
+            }
+            parts.push("    let result = 0\n");
+            parts.push("    unsafe \{ result = " + call + " }\n");
+            parts.push("    return " + view + ".fromHandle(result)\n");
+        } else {
+            let zero = "0";
+            if isFloat {
+                zero = "0.0";
+            }
+            parts.push("    let result = " + zero + "\n");
+            parts.push("    unsafe \{ result = " + call + " }\n");
+            parts.push("    return result\n");
+        }
+    }
+    parts.push("}\n\n");
+    return parts.join("");
+}
+
+fn wrapperRnxSource(exports: Array<CExport>): String {
+    let out = "// Generated by rnx from rustdoc JSON. Do not edit.\n";
+    let imports: Array<String> = [];
+    let ei = 0;
+    while ei < exports.length() {
+        imports.push(nativeImportLine(exports[ei]));
+        ei = ei + 1;
+    }
+    if imports.length() == 0 {
+        return out;
+    }
+    let viewsSet = new Set<String>();
+    let ej = 0;
+    while ej < exports.length() {
+        let bts = bufferTypesOf(exports[ej]);
+        let bi = 0;
+        while bi < bts.length() {
+            viewsSet.add(bts[bi]);
+            bi = bi + 1;
+        }
+        ej = ej + 1;
+    }
+    let viewKeys = viewsSet.sortedValues();
+    if viewKeys.length() != 0 {
+        let viewList: Array<String> = [];
+        let vi = 0;
+        while vi < viewKeys.length() {
+            viewList.push(viewKeys[vi]);
+            vi = vi + 1;
+        }
+        out = out + "import \{ " + viewList.join(", ") + " } from \"@std/bytes\";\n\n";
+    }
+    out = out + "import \{\n" + imports.join(",\n") + "\n} from native \"" + BRIDGE_CRATE_NAME + "\"\n\n";
+    let ek = 0;
+    while ek < exports.length() {
+        out = out + wrapperFnSource(exports[ek]);
+        ek = ek + 1;
+    }
+    return out;
+}

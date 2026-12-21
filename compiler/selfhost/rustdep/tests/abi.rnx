@@ -1,0 +1,252 @@
+//! Ported tests from `compiler/frontend/src/rustdep/abi.rs`
+//! (`#[cfg(test)]` subset exercising the narrowed profile:
+//! scalar, string, slice, vector-result, Result-result, struct
+//! and enum parameters and results, opaque handles, simple
+//! callbacks, and generic monomorph lowering), plus the
+//! `collectStructs` / `collectEnums` / `collectOpaques`
+//! registration shapes.
+import {
+    CallbackKind,
+    EnumVariant,
+    FnSig,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TypeShape,
+    makeRustItem
+} from "../lib";
+import {
+    AbiSlot,
+    EnumInfo,
+    OpaqueInfo,
+    StructInfo,
+    TypeIndexes,
+    callbackTypeOf,
+    collectEnums,
+    collectOpaques,
+    collectStructs,
+    PayloadLayout,
+    CallbackTypeInfo,
+    ScalarInfo,
+    TypeIndexes as AbiTypeIndexes,
+    lowerItems,
+    payloadLayout,
+    payloadSlotCount,
+    rustScalar,
+    scalarExpr,
+    tySuffix
+} from "../abi";
+import {
+    Map
+} from "@std/collections";
+
+fn item(name: String, signature: String, doc: String, kind: RustItemKind): RustItem {
+    let it = makeRustItem(name, kind);
+    it.doc = doc;
+    it.signature = signature;
+    return it;
+}
+
+fn named(name: String): RnxTy {
+    return RnxTy.Named([name], []);
+}
+
+fn sig(params: Array<NamedTy>, result: RnxTy?): FnSig {
+    return new FnSig(params, result);
+}
+
+fn pointItem(): RustItem {
+    let st = item("Point", "struct Point", "A point.", RustItemKind.Struct);
+    st.shape = TypeShape.Struct([], [new NamedTy("x", RnxTy.I32), new NamedTy("label", named("String"))], true);
+    st.path = ["Point"];
+    return st;
+}
+
+fn colorItem(): RustItem {
+    let en = item("Color", "enum Color", "", RustItemKind.Enum);
+    en.shape = TypeShape.Enum([], [new EnumVariant("Red", []), new EnumVariant("Rgb", [RnxTy.U8, RnxTy.U8, RnxTy.U8])], new Map<String, Array<String>>());
+    en.path = ["Color"];
+    return en;
+}
+
+test fn rustScalarCoversScalars() {
+    let i32Info = rustScalar(RnxTy.I32);
+    assert(i32Info != null, "i32 scalar");
+    assert((i32Info as ScalarInfo).rustTy == "i32" && (i32Info as ScalarInfo).rnxTy == "Int" && (i32Info as ScalarInfo).slot == AbiSlot.Int, "i32 mapping");
+    let f64Info = rustScalar(RnxTy.F64);
+    assert(f64Info != null && (f64Info as ScalarInfo).slot == AbiSlot.Float && (f64Info as ScalarInfo).rnxTy == "Float", "f64 mapping");
+    let boolInfo = rustScalar(RnxTy.Bool);
+    assert(boolInfo != null && (boolInfo as ScalarInfo).rnxTy == "Bool", "bool mapping");
+    assert(rustScalar(named("Nope")) == null, "named is not scalar");
+    assert(scalarExpr("flag", "bool") == "flag != 0", "bool expr");
+    assert(scalarExpr("x", "i32") == "x as i32", "int expr");
+}
+
+test fn typeSuffixIsDeterministic() {
+    assert(tySuffix(RnxTy.I32) == "I32", "i32 suffix");
+    assert(tySuffix(RnxTy.Vec(RnxTy.F64)) == "VecF64", "vec suffix");
+    assert(tySuffix(named("String")) == "String", "named suffix");
+}
+
+test fn lowersScalarFunction() {
+    let f = item("add_numbers", "fn add_numbers(a: i32, b: i32) -> i32", "Adds two numbers.", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.I32)], RnxTy.I32);
+    let pair = lowerItems("probe", [f], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let fn0 = pair.fns[0];
+    assert(fn0.symbol == "rnx_probe_add_numbers", "symbol");
+    assert(fn0.rnxName == "addNumbers", "rnx name");
+    assert(fn0.importLine == "    fn rnx_probe_add_numbers(a: Int, b: Int): Int as rustAddNumbers", "import line");
+    assert(fn0.bridgeCode.contains("(crate::probe::add_numbers(a as i32, b as i32)) as i64"), "bridge call");
+    assert(fn0.wrapperBody.contains("export fn addNumbers(a: Int, b: Int): Int \{"), "wrapper fn");
+    assert(fn0.nativeAlias == "rustAddNumbers", "alias");
+    assert(fn0.facadeResultType == "Int", "facade result");
+}
+
+test fn lowersStringFunction() {
+    let f = item("greet", "fn greet(name: &str) -> String", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("name", RnxTy.Ref(false, RnxTy.Str))], named("String"));
+    let pair = lowerItems("probe", [f], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let fn0 = pair.fns[0];
+    assert(fn0.symbol == "rnx_probe_greet", "symbol");
+    assert(fn0.importLine == "    fn rnx_probe_greet(name_ptr: Int, name_len: Int): Int as rustGreet", "import line");
+    assert(fn0.bridgeCode.contains("rnx_bytes_alloc(bytes.len() as i64)"), "string alloc");
+    assert(fn0.wrapperBody.contains("fn greet(name: String): String \{"), "wrapper fn");
+    assert(fn0.wrapperBody.contains("return result_buf.readString(0, result_buf.length())"), "string read");
+    assert(fn0.needsPlainFn, "plain fn needed");
+    assert(fn0.bufferTypes.length() == 1 && fn0.bufferTypes[0] == "ByteBuffer", "byte buffer type");
+}
+
+test fn lowersSliceAndVecFunctions() {
+    let sum = item("sum", "fn sum(values: &[i32]) -> i32", "", RustItemKind.Function);
+    sum.typedSignature = sig([new NamedTy("values", RnxTy.Ref(false, RnxTy.Slice(RnxTy.I32)))], RnxTy.I32);
+    let values = item("values", "fn values() -> Vec<f64>", "", RustItemKind.Function);
+    values.typedSignature = sig([], RnxTy.Vec(RnxTy.F64));
+    let pair = lowerItems("probe", [sum, values], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 2, "two fns");
+}
+
+test fn lowersResultFunction() {
+    let f = item("parse_it", "fn parse_it(text: &str) -> Result<i32, String>", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("text", RnxTy.Ref(false, RnxTy.Str))], RnxTy.Result(RnxTy.I32, named("String")));
+    let pair = lowerItems("probe", [f], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let fn0 = pair.fns[0];
+    assert(fn0.bridgeCode.contains("std::result::Result::Ok(__v0)"), "ok arm");
+    assert(fn0.bridgeCode.contains("std::result::Result::Err(__v0)"), "err arm");
+    assert(fn0.wrapperBody.contains("return Result.Ok(out_slots.readInt64LE(0))"), "ok decode");
+    assert(fn0.wrapperBody.contains("return Result.Err(__v1_0_buf.readString(0, __v1_0_buf.length()))"), "err decode");
+    assert(fn0.facadeResultType == "Int", "facade result");
+}
+
+test fn lowersStructReturnAndParam() {
+    let origin = item("origin", "fn origin() -> Point", "", RustItemKind.Function);
+    origin.typedSignature = sig([], named("Point"));
+    let movePt = item("move_point", "fn move_point(p: Point) -> i32", "", RustItemKind.Function);
+    movePt.typedSignature = sig([new NamedTy("p", named("Point"))], RnxTy.I32);
+    let pair = lowerItems("probe", [pointItem(), origin, movePt], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 2, "two fns");
+    let pointStructs = collectStructs("probe", [pointItem()], [], collectEnums("probe", [pointItem()]));
+    assert(pointStructs.structs.has("Point"), "point key");
+    assert(pointStructs.structs.has("crate::probe::Point"), "crate point key");
+    assert(pointStructs.structs.has("probe::Point"), "module point key");
+    let pointInfo = pointStructs.structs.get("Point");
+    assert(pointInfo != null, "point info");
+    assert((pointInfo as StructInfo).fields.length() == 2, "two fields");
+    assert((pointInfo as StructInfo).fields[0].rnxType == "Int", "x type");
+    assert((pointInfo as StructInfo).fields[1].rnxType == "String", "label type");
+}
+
+test fn lowersEnumReturnAndParam() {
+    let fav = item("fav", "fn fav() -> Color", "", RustItemKind.Function);
+    fav.typedSignature = sig([], named("Color"));
+    let paint = item("paint", "fn paint(c: Color) -> i32", "", RustItemKind.Function);
+    paint.typedSignature = sig([new NamedTy("c", named("Color"))], RnxTy.I32);
+    let items: Array<RustItem> = [colorItem(), fav, paint];
+    let pair = lowerItems("probe", items, []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 2, "two fns");
+    let enums = collectEnums("probe", items);
+    assert(enums.has("Color"), "color key");
+    assert(enums.has("crate::probe::Color"), "crate color key");
+    assert(enums.has("probe::Color"), "module color key");
+}
+
+test fn lowersCallbackFunction() {
+    let f = item("on_event", "fn on_event(cb: fn(i32) -> i32)", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("cb", RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], RnxTy.I32))], null);
+    let pair = lowerItems("probe", [f], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 1, "one fn");
+    let fn0 = pair.fns[0];
+    assert(fn0.importLine == "    fn rnx_probe_on_event(cb_ctx: Any): Void as rustOnEvent", "import line");
+    assert(fn0.bridgeCode.contains("let __cb0 = move |__a0: i32| -> i32 \{"), "closure");
+    assert(fn0.wrapperBody.contains("fn onEvent(cb: fn(Int): Int): Void \{"), "wrapper fn");
+}
+
+test fn lowersOpaqueHandles() {
+    let method = item("write_buffer", "fn write_buffer(self: &mut Self, data: &[u8]) -> i32", "", RustItemKind.Method);
+    method.owner = "StagingBelt";
+    method.path = ["util"];
+    method.typedSignature = sig([new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("data", RnxTy.Ref(false, RnxTy.Slice(RnxTy.U8)))], RnxTy.I32);
+    let pair = lowerItems("probe", [method], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 2, "method plus destroy");
+    let opaques = collectOpaques("probe", [method], new Map<String, StructInfo>(), new Map<String, EnumInfo>());
+    assert(opaques.has("StagingBelt"), "opaque registered");
+}
+
+test fn lowersGenericMonomorphs() {
+    let g = item("scale", "fn scale(value: T, by: i32) -> T", "Scales a value.", RustItemKind.Function);
+    g.isGeneric = true;
+    g.typeParams = ["T"];
+    g.typedSignature = sig([new NamedTy("value", named("T")), new NamedTy("by", RnxTy.I32)], named("T"));
+    let pair = lowerItems("probe", [g], [["i32"], ["f64"]]);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.fns.length() == 2, "two monomorphs");
+    assert(pair.fns[0].symbol == "rnx_probe_scaleF64", "f64 symbol first");
+    assert(pair.fns[1].symbol == "rnx_probe_scaleI32", "i32 symbol second");
+    assert(pair.fns[1].bridgeCode.contains("crate::probe::scale::<i32>(value as i32, by as i32)"), "turbofish call");
+}
+
+test fn payloadLayoutsCoverProfile() {
+    let enums = collectEnums("probe", [colorItem()]);
+    let structsPair = collectStructs("probe", [pointItem()], [], enums);
+    let indexes = new TypeIndexes(structsPair.structs, enums, new Map<String, OpaqueInfo>());
+    let pointLayout = payloadLayout(named("Point"), indexes, 0);
+    assert(pointLayout != null, "point layout");
+    assert(payloadSlotCount((pointLayout as PayloadLayout).kind) == 2, "point slots");
+    let stringLayout = payloadLayout(named("String"), indexes, 0);
+    assert(stringLayout != null && (stringLayout as PayloadLayout).rnxType == "String", "string layout");
+    let resultLayout = payloadLayout(RnxTy.Result(RnxTy.I32, named("String")), indexes, 0);
+    assert(resultLayout != null, "result layout");
+    assert((resultLayout as PayloadLayout).rnxType == "Result<Int, String>", "result rnx type");
+}
+
+test fn unsupportedShapesFailLoudly() {
+    let f = item("bad", "fn bad(x: Option<String>) -> i32", "", RustItemKind.Function);
+    f.typedSignature = sig([new NamedTy("x", RnxTy.Option(named("String")))], RnxTy.I32);
+    let pair = lowerItems("probe", [f], []);
+    assert(pair.fns.length() == 0, "option string param deferred");
+    assert(pair.unsupported.length() == 1, "option string reported");
+    let g = item("bad2", "fn bad2(x: fn(i32) -> Vec<i32>)", "", RustItemKind.Function);
+    g.typedSignature = sig([new NamedTy("x", RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], RnxTy.Vec(RnxTy.I32)))], null);
+    let pair2 = lowerItems("probe", [g], []);
+    assert(pair2.fns.length() == 0, "complex callback deferred");
+    assert(pair2.unsupported.length() == 1, "deferred reported");
+    assert(pair2.unsupported[0].reason.contains("uses an unsupported type"), "reason shape");
+}
+
+test fn probeCallbackType() {
+    let indexes = new TypeIndexes(new Map<String, StructInfo>(), new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    let ct = callbackTypeOf(RnxTy.I32, indexes);
+    assert(ct != null, "callback type");
+    assert((ct as CallbackTypeInfo).rnx == "Int", "callback rnx");
+}

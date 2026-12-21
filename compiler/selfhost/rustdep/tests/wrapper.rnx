@@ -1,0 +1,151 @@
+//! Ported tests from `compiler/frontend/src/rustdep/wrapper.rs`
+//! (`#[cfg(test)]` subset): documented function lowering, full
+//! module paths, handle/string marshalling, receiver mutability,
+//! vector results, void declarations, unsupported reporting,
+//! generic monomorph naming, and deterministic type suffixes.
+//! The Rust-side parser acceptance asserts are dropped: the rnx
+//! test runner has no module parser handle here, and the generated
+//! source is compared byte-for-byte instead.
+import {
+    RustItem,
+    RustItemKind,
+    makeRustItem
+} from "../lib";
+import {
+    bridgeCExports,
+    exportsFromItems,
+    typeSuffixText,
+    wrapperRnxSource
+} from "../wrapper";
+
+fn item(name: String, signature: String, doc: String): RustItem {
+    let it = makeRustItem(name, RustItemKind.Function);
+    it.doc = doc;
+    it.signature = signature;
+    return it;
+}
+
+test fn lowersADocumentedFunctionToCAndRnx() {
+    let items: Array<RustItem> = [item("add_numbers", "fn add_numbers(a: i32, b: i32) -> i32", "Adds two numbers.")];
+    let pair = exportsFromItems("probe", items, []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    assert(pair.exports.length() == 1, "one export");
+    assert(pair.exports[0].symbol == "rnx_probe_add_numbers", "symbol");
+    assert(pair.exports[0].rnxName == "addNumbers", "rnx name");
+    let rust = bridgeCExports(pair.exports);
+    assert(rust.contains("pub unsafe extern \"C\" fn rnx_probe_add_numbers(a: i64, b: i64) -> i64"), "rust signature");
+    assert(rust.contains("crate::probe::add_numbers(a as i32, b as i32)"), "rust call");
+    let rnx = wrapperRnxSource(pair.exports);
+    assert(rnx.contains("fn rnx_probe_add_numbers(a: Int, b: Int): Int as rustAddNumbers"), "rnx import");
+    assert(rnx.contains("/**\n * Adds two numbers.\n */"), "rnx doc");
+    assert(rnx.contains("export fn addNumbers(a: Int, b: Int): Int \{"), "rnx fn");
+    assert(rnx.contains("result = rustAddNumbers(a, b)"), "rnx call");
+}
+
+test fn preservesFullModulePath() {
+    let nested = item("layout", "fn layout(text: &str, width: f64) -> i32", "");
+    nested.path = ["util", "belt", "layout"];
+    let pair = exportsFromItems("wgpu", [nested], []);
+    assert(pair.exports.length() == 1, "one export");
+    assert(pair.exports[0].symbol == "rnx_wgpu_util_belt_layout", "symbol");
+    let rust = bridgeCExports(pair.exports);
+    assert(rust.contains("crate::wgpu::util::belt::layout("), "call path");
+}
+
+test fn marshalsHandlesAndStrings() {
+    let method = item("write_buffer", "fn write_buffer(self: &mut Self, data: &[u8]) -> i32", "");
+    method.kind = RustItemKind.Method;
+    method.owner = "StagingBelt";
+    method.path = ["util"];
+    let pair = exportsFromItems("wgpu", [method], []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let rust = bridgeCExports(pair.exports);
+    assert(rust.contains("crate::wgpu::util::StagingBelt::write_buffer("), "call");
+    assert(rust.contains("rnx_bytes_data(data as *mut u8) as *const u8"), "buffer read");
+    assert(rust.contains("rnx_bytes_len(data as *mut u8)"), "buffer len");
+    let rnx = wrapperRnxSource(pair.exports);
+    assert(rnx.contains("import \{ UInt8View } from \"@std/bytes\";"), "view import");
+    assert(rnx.contains("fn writeBuffer(handle: Int, data: UInt8View): Int \{"), "rnx fn");
+    assert(rnx.contains("let data_handle: Int = data.handle()"), "handle prelude");
+}
+
+test fn receiverMutabilityIsPreservedInCExports() {
+    let shared = item("poll", "fn poll(self: &Self) -> i32", "");
+    shared.kind = RustItemKind.Method;
+    shared.owner = "Loop";
+    let pair = exportsFromItems("probe", [shared], []);
+    assert(pair.unsupported.length() == 0, "shared supported");
+    let rust = bridgeCExports(pair.exports);
+    assert(rust.contains("&*((handle as usize) as *const _)"), "shared ref");
+    assert(!rust.contains("&mut *((handle as usize)"), "no mut ref");
+
+    let exclusive = item("poll", "fn poll(self: &mut Self) -> i32", "");
+    exclusive.kind = RustItemKind.Method;
+    exclusive.owner = "Loop";
+    let pair2 = exportsFromItems("probe", [exclusive], []);
+    assert(pair2.unsupported.length() == 0, "exclusive supported");
+    let rust2 = bridgeCExports(pair2.exports);
+    assert(rust2.contains("&mut *((handle as usize) as *mut _)"), "mut ref");
+}
+
+test fn legacyVecResultReturnsATypedView() {
+    let items: Array<RustItem> = [item("values", "fn values() -> Vec<f64>", "")];
+    let pair = exportsFromItems("probe", items, []);
+    assert(pair.unsupported.length() == 0, "no unsupported");
+    let rust = bridgeCExports(pair.exports);
+    assert(rust.contains("rnx_bytes_alloc(byte_len as i64)"), "alloc");
+    assert(rust.contains("std::mem::size_of::<f64>()"), "elem size");
+    let rnx = wrapperRnxSource(pair.exports);
+    assert(rnx.contains("fn values(): Float64View \{"), "view result");
+    assert(rnx.contains("return Float64View.fromHandle(result)"), "from handle");
+}
+
+test fn voidFunctionsDeclareACReturnType() {
+    let pair = exportsFromItems("probe", [item("reset", "fn reset()", "")], []);
+    let rnx = wrapperRnxSource(pair.exports);
+    assert(rnx.contains("export fn reset(): Void \{"), "void fn");
+}
+
+test fn reportsUnsupportedItems() {
+    let asyncFn = item("is_ready", "fn is_ready() -> bool", "");
+    asyncFn.isAsync = true;
+    let pair = exportsFromItems("probe", [asyncFn], []);
+    assert(pair.exports.length() == 0, "no exports");
+    assert(pair.unsupported[0].reason == "async functions need an explicit block_on policy", "reason");
+}
+
+test fn monomorphizesNativeGenericsWithStableNames() {
+    let generic = item("scale", "fn scale(value: T, by: i32) -> T", "Scales a value.");
+    generic.isGeneric = true;
+    generic.typeParams = ["T"];
+    let monomorphs: Array<Array<String>> = [["i32"], ["f64"]];
+    let pair = exportsFromItems("probe", [generic], monomorphs);
+    assert(pair.exports.length() == 2, "two exports");
+    let names: Array<String> = [];
+    let i = 0;
+    while i < pair.exports.length() {
+        names.push(pair.exports[i].rnxName);
+        i = i + 1;
+    }
+    assert(names[0] == "scaleF64" && names[1] == "scaleI32", "sorted names");
+    let rust = bridgeCExports(pair.exports);
+    assert(rust.contains("crate::probe::scale::<i32>(value as i32, by as i32)"), "turbofish call");
+    let rnx = wrapperRnxSource(pair.exports);
+    assert(rnx.contains("export fn scaleI32(value: Int, by: Int): Int \{"), "monomorph fn");
+    let empty = exportsFromItems("probe", [], monomorphs);
+    assert(empty.exports.length() == 0, "empty items");
+}
+
+test fn skipsUnsupportedSignatures() {
+    let items: Array<RustItem> = [item("no_sig", "not-a-signature", "")];
+    let pair = exportsFromItems("probe", items, []);
+    assert(pair.exports.length() == 0, "no exports");
+    assert(pair.unsupported.length() == 1, "one unsupported");
+}
+
+test fn typeSuffixIsDeterministic() {
+    assert(typeSuffixText("i32") == "I32", "i32");
+    assert(typeSuffixText("f64") == "F64", "f64");
+    assert(typeSuffixText("std::string::String") == "String", "String");
+    assert(typeSuffixText("Vec<T>") == "VecT", "Vec<T>");
+}
