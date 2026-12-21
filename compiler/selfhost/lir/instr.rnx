@@ -1,0 +1,2328 @@
+//! LIR instruction/type model, ported from `compiler/lir/src/instr.rs`.
+//!
+//! Rust enums with payloads become rnx enums with positional payloads in
+//! the same field order; the leading `Span` of most instructions is kept
+//! as the first payload. `Arc<str>` becomes `String`, `Arc<[T]>` and
+//! `Vec<T>` become `Array<T>`, `BTreeMap` becomes `Map` (iteration uses
+//! `sortedKeys()` snapshots, matching `BTreeMap` lexicographic order).
+//! `Local` and `BlockId` are plain `Int` here. `Module.specializations`,
+//! keyed by a `(String, String)` pair in Rust, is stored under
+//! `specKey(a, b)` keys. Optional index fields are nullable and are
+//! initialized to `null` by every descriptor constructor.
+import { Span } from "../diagnostics/lib";
+import { Map } from "@std/collections";
+
+export const UNKNOWN_SPAN_START: Int = 0;
+export const HEADER_SIZE: Int = 16;
+export const SLOT_SIZE: Int = 8;
+
+fn unknownSpan(): Span {
+    return Span(0, 0);
+}
+
+fn spanEq(a: Span, b: Span): Bool {
+    return a.start == b.start && a.end == b.end;
+}
+
+fn fieldOffset(index: Int): Int {
+    return HEADER_SIZE + index * SLOT_SIZE;
+}
+
+fn instanceSize(nfields: Int): Int {
+    return HEADER_SIZE + nfields * SLOT_SIZE;
+}
+
+export enum FloatKind {
+    Strict,
+    Fast
+}
+
+export enum LirType {
+    I64,
+    U64,
+    I8,
+    F64(FloatKind),
+    F32(FloatKind),
+    Bool,
+    Str,
+    Null,
+    Any,
+    Obj(String),
+    Enum(Int),
+    Pointer(LirType),
+    Pool,
+    Vec4f,
+    Vec4i,
+    Array(LirType),
+    Tuple(Array<LirType>),
+    Closure,
+    GenRef(String?),
+    Range,
+    Error,
+    Void
+}
+
+export enum Lit {
+    Int(Int),
+    UInt(Int),
+    Float(Float, FloatKind),
+    Bool(Bool),
+    Str(String),
+    Null
+}
+
+export enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Zshr
+}
+
+export enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq
+}
+
+export enum NumKind {
+    Int,
+    UInt,
+    Float(FloatKind)
+}
+
+export enum ConvertKind {
+    IntToFloat(FloatKind),
+    FloatToInt,
+    F32ToF64,
+    F64ToF32
+}
+
+export enum VecKind {
+    F,
+    I
+}
+
+export enum VecOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max
+}
+
+export enum VecUnaryOp {
+    Sqrt
+}
+
+export enum AsmRegKind {
+    Reg,
+    WReg,
+    VReg
+}
+
+export enum IsDecision {
+    Const(Bool),
+    Tag(Int),
+    Class(Int),
+    Iface(Int),
+    EnumVar(Int, Int)
+}
+
+export enum AsmOperand {
+    Reg(Int, Int, Int, Int, AsmRegKind),
+    Imm(Int),
+    Mem(Int),
+    Sym(String),
+    Label(String)
+}
+
+export class InlineAsmData {
+    let span: Span;
+    let arch: String;
+    let mnemonic: String;
+    let operands: Array<AsmOperand>;
+    let implicitTail: Int;
+
+    init(span: Span, arch: String, mnemonic: String, operands: Array<AsmOperand>, implicitTail: Int) {
+        this.span = span;
+        this.arch = arch;
+        this.mnemonic = mnemonic;
+        this.operands = operands;
+        this.implicitTail = implicitTail;
+    }
+}
+
+export enum CallTarget {
+    Fn(Int),
+    Method(Int, Int),
+    Dyn(Int, String),
+    Builtin(String),
+    Value(Int),
+    Foreign(String, String)
+}
+
+export class CallData {
+    let span: Span;
+    let dsts: Array<Int>;
+    let err: Int?;
+    let target: CallTarget;
+    let args: Array<Int>;
+
+    init(span: Span, dsts: Array<Int>, err: Int?, target: CallTarget, args: Array<Int>) {
+        this.span = span;
+        this.dsts = dsts;
+        this.err = err;
+        this.target = target;
+        this.args = args;
+    }
+}
+
+export enum Instr {
+    Const(Span, Int, Lit),
+    Copy(Span, Int, Int),
+    Cast(Span, Int, Int),
+    Convert(Span, Int, Int, ConvertKind),
+    Arith(Span, ArithOp, NumKind, Int, Int, Int),
+    Fma(Span, Int, Int, Int, Int),
+    Cmp(Span, CmpOp, NumKind, Int, Int, Int),
+    Not(Span, Int, Int),
+    Neg(Span, NumKind, Int, Int),
+    Concat(Span, Int, Int, Int),
+    ToStr(Span, Int, Int),
+    Range(Span, Int, Int, Int, Bool),
+    Stride(Span, Int, Int, Int),
+    ArrayNew(Span, Int, Int, Int),
+    ArrayPush(Span, Int, Int, Int),
+    ArrayPop(Span, Int, Int),
+    ArrayLen(Span, Int, Int),
+    ArrayGet(Span, Int, Int, Int, Int, Bool),
+    ArraySet(Span, Int, Int, Int, Int, Bool),
+    ObjNew(Span, Int, Int, Int),
+    ObjNewArena(Span, Int, Int, Int, Int),
+    StackAlloc(Span, Int, Int, Int),
+    EnumNew(Span, Int, Int, Int, Array<Int>),
+    EnumPayload(Span, Int, Int, Int),
+    EnumTag(Span, Int, Int),
+    Extract(Span, Int, Int, Int, String),
+    AddrOf(Span, Int, Int),
+    PtrLoad(Span, Int, Int, Bool),
+    PtrStore(Span, Int, Int, Bool),
+    RangeLo(Span, Int, Int),
+    RangeHi(Span, Int, Int),
+    RangeStep(Span, Int, Int),
+    GetField(Span, Int, Int, Int),
+    GetFieldByName(Span, Int, Int, String),
+    SetField(Span, Int, Int, Int),
+    SetFieldByName(Span, Int, String, Int),
+    ClosureNew(Span, Int, Int, Array<Int>, Bool, Bool),
+    Call(CallData),
+    GenRefOf(Span, Int, Int),
+    GenRefEmpty(Span, Int),
+    GenRefGet(Span, Int, Int),
+    GenRefInvalidate(Span, Int),
+    ThreadSpawn(Span, Int, Int, Int?, Int),
+    ThreadJoin(Span, Int, Int),
+    PoolInit(Span, Int, Int, Int),
+    PoolSubmit(Span, Int, Int, Int, Int?, Int?, Int),
+    PoolParallelFor(Span, Int, Int, Int, Int, Int, Int?),
+    PoolJoin(Span, Int),
+    PoolShutdown(Span, Int),
+    VecNew(Span, Int, VecKind, Int, Int, Int, Int),
+    VecSplat(Span, Int, VecKind, Int),
+    VecExtract(Span, Int, Int, Int),
+    VecInsert(Span, Int, Int, Int, Int),
+    VecArith(Span, Int, VecOp, VecKind, Int, Int),
+    VecUnary(Span, Int, VecUnaryOp, Int),
+    VecDot(Span, Int, Int, Int),
+    ReleaseField(Span, Int, Int, Bool),
+    Retain(Span, Int, Bool),
+    Release(Span, Int, Bool),
+    ReleaseAs(Span, Int, Int, Bool),
+    Defer(Span, Array<Instr>),
+    RunDefers(Span, Int),
+    Assert(Span, Int, Int),
+    Panic(Span, Int),
+    StaticLoad(Span, Int, Int),
+    StaticStore(Span, Int, Int),
+    InlineAsm(InlineAsmData),
+    AsmLabel(Span, String)
+}
+
+export enum SwitchPat {
+    Int(Int),
+    Is(String, Int, IsDecision),
+    Range(Int, Int, Bool),
+    Enum(Int, Int)
+}
+
+export class SwitchCase {
+    let pat: SwitchPat;
+    let bb: Int;
+
+    init(pat: SwitchPat, bb: Int) {
+        this.pat = pat;
+        this.bb = bb;
+    }
+}
+
+export class CatchBinding {
+    let bb: Int;
+    let local: Int;
+    let depth: Int;
+
+    init(bb: Int, local: Int, depth: Int) {
+        this.bb = bb;
+        this.local = local;
+        this.depth = depth;
+    }
+}
+
+export enum Terminator {
+    Ret(Array<Int>),
+    Br(Int),
+    BrIf(Span, Int, Int, Int),
+    BrErr(Span, Int, Int, Int, Int, Int),
+    Switch(Span, Int, Array<SwitchCase>, Int),
+    Throw(Span, Int, CatchBinding?),
+    Rethrow(Span, Int, Int, Int),
+    Unreachable(Span)
+}
+
+export class Block {
+    let instrs: Array<Instr>;
+    let term: Terminator;
+
+    init(instrs: Array<Instr>, term: Terminator) {
+        this.instrs = instrs;
+        this.term = term;
+    }
+}
+
+export class Function {
+    let name: String;
+    let params: Array<LirType>;
+    let sigParams: Array<LirType>;
+    let ret: LirType;
+    let throwsFlag: Bool;
+    let isUnsafe: Bool;
+    let methodSelf: Bool;
+    let isPub: Bool;
+    let isClosure: Bool;
+    let targetFeatures: Array<String>;
+    let naked: Bool;
+    let section: String;
+    let align: Int;
+    let asmExport: String?;
+    let locals: Array<LirType>;
+    let blocks: Array<Block>;
+
+    init(name: String, params: Array<LirType>, sigParams: Array<LirType>, ret: LirType, throwsFlag: Bool, isUnsafe: Bool, methodSelf: Bool, isPub: Bool, isClosure: Bool, targetFeatures: Array<String>, naked: Bool, section: String, align: Int, asmExport: String?, locals: Array<LirType>, blocks: Array<Block>) {
+        this.name = name;
+        this.params = params;
+        this.sigParams = sigParams;
+        this.ret = ret;
+        this.throwsFlag = throwsFlag;
+        this.isUnsafe = isUnsafe;
+        this.methodSelf = methodSelf;
+        this.isPub = isPub;
+        this.isClosure = isClosure;
+        this.targetFeatures = targetFeatures;
+        this.naked = naked;
+        this.section = section;
+        this.align = align;
+        this.asmExport = asmExport;
+        this.locals = locals;
+        this.blocks = blocks;
+    }
+}
+
+export class FieldDesc {
+    let name: String;
+    let ty: LirType;
+    let priv: Bool;
+    let owner: String;
+
+    init(name: String, ty: LirType, priv: Bool, owner: String) {
+        this.name = name;
+        this.ty = ty;
+        this.priv = priv;
+        this.owner = owner;
+    }
+}
+
+export class MethodRef {
+    let id: Int;
+    let priv: Bool;
+    let owner: String;
+
+    init(id: Int, priv: Bool, owner: String) {
+        this.id = id;
+        this.priv = priv;
+        this.owner = owner;
+    }
+}
+
+export class ClassDesc {
+    let name: String;
+    let isStruct: Bool;
+    let typeParams: Array<String>;
+    let fields: Array<FieldDesc>;
+    let fieldIndex: Map<String, Int>;
+    let methods: Map<String, MethodRef>;
+    let deinitFn: Int?;
+    let dtor: Int?;
+    let ifaces: Array<Int>;
+    let parent: Int?;
+
+    init(name: String, isStruct: Bool, typeParams: Array<String>, fields: Array<FieldDesc>, fieldIndex: Map<String, Int>, methods: Map<String, MethodRef>, deinitFn: Int?, dtor: Int?, ifaces: Array<Int>, parent: Int?) {
+        this.name = name;
+        this.isStruct = isStruct;
+        this.typeParams = typeParams;
+        this.fields = fields;
+        this.fieldIndex = fieldIndex;
+        this.methods = methods;
+        this.deinitFn = deinitFn;
+        this.dtor = dtor;
+        this.ifaces = ifaces;
+        this.parent = parent;
+    }
+}
+
+export class IfaceMethod {
+    let name: String;
+    let params: Array<LirType>;
+    let ret: LirType;
+    let throwsFlag: Bool;
+
+    init(name: String, params: Array<LirType>, ret: LirType, throwsFlag: Bool) {
+        this.name = name;
+        this.params = params;
+        this.ret = ret;
+        this.throwsFlag = throwsFlag;
+    }
+}
+
+export class InterfaceDesc {
+    let name: String;
+    let typeParams: Array<String>;
+    let methods: Array<IfaceMethod>;
+    let methodIndex: Map<String, Int>;
+
+    init(name: String, typeParams: Array<String>, methods: Array<IfaceMethod>, methodIndex: Map<String, Int>) {
+        this.name = name;
+        this.typeParams = typeParams;
+        this.methods = methods;
+        this.methodIndex = methodIndex;
+    }
+}
+
+export class VariantDesc {
+    let name: String;
+    let payload: Array<LirType>;
+
+    init(name: String, payload: Array<LirType>) {
+        this.name = name;
+        this.payload = payload;
+    }
+}
+
+export class EnumDesc {
+    let name: String;
+    let variants: Array<VariantDesc>;
+    let variantIndex: Map<String, Int>;
+    let dtor: Int?;
+
+    init(name: String, variants: Array<VariantDesc>, variantIndex: Map<String, Int>, dtor: Int?) {
+        this.name = name;
+        this.variants = variants;
+        this.variantIndex = variantIndex;
+        this.dtor = dtor;
+    }
+}
+
+export enum NsKind {
+    Function,
+    Class,
+    Enum,
+    Const(Lit)
+}
+
+export class NsExport {
+    let name: String;
+    let kind: NsKind;
+
+    init(name: String, kind: NsKind) {
+        this.name = name;
+        this.kind = kind;
+    }
+}
+
+export class NamespaceDesc {
+    let alias: String;
+    let key: String;
+    let exports: Array<NsExport>;
+
+    init(alias: String, key: String, exports: Array<NsExport>) {
+        this.alias = alias;
+        this.key = key;
+        this.exports = exports;
+    }
+}
+
+export class ForeignFn {
+    let local: String;
+    let lib: String;
+    let symbol: String;
+    let params: Array<LirType>;
+    let ret: LirType;
+
+    init(local: String, lib: String, symbol: String, params: Array<LirType>, ret: LirType) {
+        this.local = local;
+        this.lib = lib;
+        this.symbol = symbol;
+        this.params = params;
+        this.ret = ret;
+    }
+}
+
+export enum ReceiptKind {
+    AccumV1,
+    AccumPeel,
+    BceVersioned
+}
+
+export class TransformReceipt {
+    let func: String;
+    let kind: ReceiptKind;
+    let span: Span;
+
+    init(func: String, kind: ReceiptKind, span: Span) {
+        this.func = func;
+        this.kind = kind;
+        this.span = span;
+    }
+}
+
+export enum PerfCode {
+    P101,
+    P102,
+    P201,
+    P202,
+    P203
+}
+
+export enum MissedReason {
+    Alias,
+    ZeroInit,
+    CostGate,
+    SubscriptRole
+}
+
+export class MissedReduction {
+    let func: String;
+    let reason: MissedReason;
+    let span: Span;
+    let innerTrip: Int;
+    let alloc: Span?;
+
+    init(func: String, reason: MissedReason, span: Span, innerTrip: Int, alloc: Span?) {
+        this.func = func;
+        this.reason = reason;
+        this.span = span;
+        this.innerTrip = innerTrip;
+        this.alloc = alloc;
+    }
+}
+
+export class PerfLint {
+    let func: String;
+    let code: PerfCode;
+    let span: Span;
+    let message: String;
+    let hint: String;
+
+    init(func: String, code: PerfCode, span: Span, message: String, hint: String) {
+        this.func = func;
+        this.code = code;
+        this.span = span;
+        this.message = message;
+        this.hint = hint;
+    }
+}
+
+export class Module {
+    let classes: Array<ClassDesc>;
+    let classIndex: Map<String, Int>;
+    let specializations: Map<String, String>;
+    let interfaces: Array<InterfaceDesc>;
+    let interfaceIndex: Map<String, Int>;
+    let enums: Array<EnumDesc>;
+    let enumIndex: Map<String, Int>;
+    let functions: Array<Function>;
+    let fnIndex: Map<String, Int>;
+    let arrayDtors: Map<String, Int>;
+    let foreign: Array<ForeignFn>;
+    let foreignIndex: Map<String, Int>;
+    let namespaces: Map<String, NamespaceDesc>;
+    let statics: Array<LirType>;
+    let transformReceipts: Array<TransformReceipt>;
+    let missedReductions: Array<MissedReduction>;
+    let perfLints: Array<PerfLint>;
+
+    init() {
+        this.classes = [];
+        this.classIndex = new Map<String, Int>();
+        this.specializations = new Map<String, String>();
+        this.interfaces = [];
+        this.interfaceIndex = new Map<String, Int>();
+        this.enums = [];
+        this.enumIndex = new Map<String, Int>();
+        this.functions = [];
+        this.fnIndex = new Map<String, Int>();
+        this.arrayDtors = new Map<String, Int>();
+        this.foreign = [];
+        this.foreignIndex = new Map<String, Int>();
+        this.namespaces = new Map<String, NamespaceDesc>();
+        this.statics = [];
+        this.transformReceipts = [];
+        this.missedReductions = [];
+        this.perfLints = [];
+    }
+
+    fn fnId(name: String): Int {
+        if !this.fnIndex.has(name) {
+            return -1;
+        }
+        let v = this.fnIndex.get(name);
+        if v == null {
+            return -1;
+        }
+        return v as Int;
+    }
+}
+
+fn specKey(a: String, b: String): String {
+    return a + "\u{1}" + b;
+}
+
+fn specKeyPart0(key: String): String {
+    let i = 0;
+    while i < key.length() {
+        if key.charCodeAt(i) == 1 {
+            return key.slice(0, i);
+        }
+        i = i + 1;
+    }
+    return key;
+}
+
+fn specKeyPart1(key: String): String {
+    let i = 0;
+    while i < key.length() {
+        if key.charCodeAt(i) == 1 {
+            return key.slice(i + 1, key.length());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn shortName(name: String): String {
+    let i = name.length() - 1;
+    while i >= 0 {
+        if name.charCodeAt(i) == 46 {
+            return name.slice(i + 1, name.length());
+        }
+        i = i - 1;
+    }
+    return name;
+}
+
+fn startsWithStr(s: String, prefix: String): Bool {
+    if prefix.length() > s.length() {
+        return false;
+    }
+    return s.slice(0, prefix.length()) == prefix;
+}
+
+fn endsWithStr(s: String, suffix: String): Bool {
+    if suffix.length() > s.length() {
+        return false;
+    }
+    return s.slice(s.length() - suffix.length(), s.length()) == suffix;
+}
+
+export const TAG_I64: Int = 0;
+export const TAG_U64: Int = 1;
+export const TAG_I8: Int = 2;
+export const TAG_F64: Int = 3;
+export const TAG_F32: Int = 4;
+export const TAG_BOOL: Int = 5;
+export const TAG_STR: Int = 6;
+export const TAG_NULL: Int = 7;
+export const TAG_ANY: Int = 8;
+export const TAG_OBJ: Int = 9;
+export const TAG_ENUM: Int = 10;
+export const TAG_POINTER: Int = 11;
+export const TAG_POOL: Int = 12;
+export const TAG_VEC4F: Int = 13;
+export const TAG_VEC4I: Int = 14;
+export const TAG_ARRAY: Int = 15;
+export const TAG_TUPLE: Int = 16;
+export const TAG_CLOSURE: Int = 17;
+export const TAG_GENREF: Int = 18;
+export const TAG_RANGE: Int = 19;
+export const TAG_ERROR: Int = 20;
+export const TAG_VOID: Int = 21;
+
+fn lirTypeTag(ty: LirType): Int {
+    switch ty {
+        case.I64: return TAG_I64;
+        case.U64: return TAG_U64;
+        case.I8: return TAG_I8;
+        case.F64(_): return TAG_F64;
+        case.F32(_): return TAG_F32;
+        case.Bool: return TAG_BOOL;
+        case.Str: return TAG_STR;
+        case.Null: return TAG_NULL;
+        case.Any: return TAG_ANY;
+        case.Obj(_): return TAG_OBJ;
+        case.Enum(_): return TAG_ENUM;
+        case.Pointer(_): return TAG_POINTER;
+        case.Pool: return TAG_POOL;
+        case.Vec4f: return TAG_VEC4F;
+        case.Vec4i: return TAG_VEC4I;
+        case.Array(_): return TAG_ARRAY;
+        case.Tuple(_): return TAG_TUPLE;
+        case.Closure: return TAG_CLOSURE;
+        case.GenRef(_): return TAG_GENREF;
+        case.Range: return TAG_RANGE;
+        case.Error: return TAG_ERROR;
+        case.Void: return TAG_VOID;
+    }
+}
+
+fn objNameOf(ty: LirType): String {
+    switch ty {
+        case.Obj(n): return n;
+        case.I64: return "";
+        case.U64: return "";
+        case.I8: return "";
+        case.F64(_): return "";
+        case.F32(_): return "";
+        case.Bool: return "";
+        case.Str: return "";
+        case.Null: return "";
+        case.Any: return "";
+        case.Enum(_): return "";
+        case.Pointer(_): return "";
+        case.Pool: return "";
+        case.Vec4f: return "";
+        case.Vec4i: return "";
+        case.Array(_): return "";
+        case.Tuple(_): return "";
+        case.Closure: return "";
+        case.GenRef(_): return "";
+        case.Range: return "";
+        case.Error: return "";
+        case.Void: return "";
+    }
+}
+
+fn enumIdOf(ty: LirType): Int {
+    switch ty {
+        case.Enum(id): return id;
+        case.I64: return -1;
+        case.U64: return -1;
+        case.I8: return -1;
+        case.F64(_): return -1;
+        case.F32(_): return -1;
+        case.Bool: return -1;
+        case.Str: return -1;
+        case.Null: return -1;
+        case.Any: return -1;
+        case.Obj(_): return -1;
+        case.Pointer(_): return -1;
+        case.Pool: return -1;
+        case.Vec4f: return -1;
+        case.Vec4i: return -1;
+        case.Array(_): return -1;
+        case.Tuple(_): return -1;
+        case.Closure: return -1;
+        case.GenRef(_): return -1;
+        case.Range: return -1;
+        case.Error: return -1;
+        case.Void: return -1;
+    }
+}
+
+fn innerOf(ty: LirType): LirType {
+    switch ty {
+        case.Array(inner): return inner;
+        case.Pointer(inner): return inner;
+        case.I64: return ty;
+        case.U64: return ty;
+        case.I8: return ty;
+        case.F64(_): return ty;
+        case.F32(_): return ty;
+        case.Bool: return ty;
+        case.Str: return ty;
+        case.Null: return ty;
+        case.Any: return ty;
+        case.Obj(_): return ty;
+        case.Enum(_): return ty;
+        case.Pool: return ty;
+        case.Vec4f: return ty;
+        case.Vec4i: return ty;
+        case.Tuple(_): return ty;
+        case.Closure: return ty;
+        case.GenRef(_): return ty;
+        case.Range: return ty;
+        case.Error: return ty;
+        case.Void: return ty;
+    }
+}
+
+fn tupleItemsOf(ty: LirType): Array<LirType> {
+    let empty: Array<LirType> = [];
+    switch ty {
+        case.Tuple(items):
+        let copied: Array<LirType> = [];
+        let ci3 = 0;
+        while ci3 < items.length() {
+            copied.push(items[ci3]);
+            ci3 = ci3 + 1;
+        }
+        return copied;
+        case.I64: return empty;
+        case.U64: return empty;
+        case.I8: return empty;
+        case.F64(_): return empty;
+        case.F32(_): return empty;
+        case.Bool: return empty;
+        case.Str: return empty;
+        case.Null: return empty;
+        case.Any: return empty;
+        case.Obj(_): return empty;
+        case.Enum(_): return empty;
+        case.Pointer(_): return empty;
+        case.Pool: return empty;
+        case.Vec4f: return empty;
+        case.Vec4i: return empty;
+        case.Array(_): return empty;
+        case.Closure: return empty;
+        case.GenRef(_): return empty;
+        case.Range: return empty;
+        case.Error: return empty;
+        case.Void: return empty;
+    }
+}
+
+fn floatKindTextOf(ty: LirType): String {
+    switch ty {
+        case.F64(k): return floatKindText(k);
+        case.F32(k): return floatKindText(k);
+        case.I64: return "";
+        case.U64: return "";
+        case.I8: return "";
+        case.Bool: return "";
+        case.Str: return "";
+        case.Null: return "";
+        case.Any: return "";
+        case.Obj(_): return "";
+        case.Enum(_): return "";
+        case.Pointer(_): return "";
+        case.Pool: return "";
+        case.Vec4f: return "";
+        case.Vec4i: return "";
+        case.Array(_): return "";
+        case.Tuple(_): return "";
+        case.Closure: return "";
+        case.GenRef(_): return "";
+        case.Range: return "";
+        case.Error: return "";
+        case.Void: return "";
+    }
+}
+
+fn genRefStateOf(ty: LirType): Int {
+    switch ty {
+        case.GenRef(c):
+        if c == null {
+            return 1;
+        }
+        return 2;
+        case.I64: return 0;
+        case.U64: return 0;
+        case.I8: return 0;
+        case.F64(_): return 0;
+        case.F32(_): return 0;
+        case.Bool: return 0;
+        case.Str: return 0;
+        case.Null: return 0;
+        case.Any: return 0;
+        case.Obj(_): return 0;
+        case.Enum(_): return 0;
+        case.Pointer(_): return 0;
+        case.Pool: return 0;
+        case.Vec4f: return 0;
+        case.Vec4i: return 0;
+        case.Array(_): return 0;
+        case.Tuple(_): return 0;
+        case.Closure: return 0;
+        case.Range: return 0;
+        case.Error: return 0;
+        case.Void: return 0;
+    }
+}
+
+fn genRefNameOf(ty: LirType): String {
+    switch ty {
+        case.GenRef(c):
+        if c == null {
+            return "";
+        }
+        return c as String;
+        case.I64: return "";
+        case.U64: return "";
+        case.I8: return "";
+        case.F64(_): return "";
+        case.F32(_): return "";
+        case.Bool: return "";
+        case.Str: return "";
+        case.Null: return "";
+        case.Any: return "";
+        case.Obj(_): return "";
+        case.Enum(_): return "";
+        case.Pointer(_): return "";
+        case.Pool: return "";
+        case.Vec4f: return "";
+        case.Vec4i: return "";
+        case.Array(_): return "";
+        case.Tuple(_): return "";
+        case.Closure: return "";
+        case.Range: return "";
+        case.Error: return "";
+        case.Void: return "";
+    }
+}
+
+fn lirTypeEq(a: LirType, b: LirType): Bool {
+    let ta = lirTypeTag(a);
+    let tb = lirTypeTag(b);
+    if ta != tb {
+        return false;
+    }
+    if ta == TAG_OBJ {
+        return objNameOf(a) == objNameOf(b);
+    }
+    if ta == TAG_ENUM {
+        return enumIdOf(a) == enumIdOf(b);
+    }
+    if ta == TAG_F64 || ta == TAG_F32 {
+        return floatKindTextOf(a) == floatKindTextOf(b);
+    }
+    if ta == TAG_ARRAY || ta == TAG_POINTER {
+        return lirTypeEq(innerOf(a), innerOf(b));
+    }
+    if ta == TAG_TUPLE {
+        let ia = tupleItemsOf(a);
+        let ib = tupleItemsOf(b);
+        if ia.length() != ib.length() {
+            return false;
+        }
+        let i = 0;
+        while i < ia.length() {
+            if !lirTypeEq(ia[i], ib[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if ta == TAG_GENREF {
+        let sa = genRefStateOf(a);
+        let sb = genRefStateOf(b);
+        if sa != sb {
+            return false;
+        }
+        if sa == 1 {
+            return true;
+        }
+        return genRefNameOf(a) == genRefNameOf(b);
+    }
+    return true;
+}
+
+fn floatKindEq(a: FloatKind, b: FloatKind): Bool {
+    return floatKindText(a) == floatKindText(b);
+}
+
+fn lirTyMatches(want: LirType, have: LirType): Bool {
+    let tw = lirTypeTag(want);
+    let th = lirTypeTag(have);
+    if tw == TAG_OBJ && th == TAG_OBJ {
+        let w = objNameOf(want);
+        let h = objNameOf(have);
+        return w == h || shortName(w) == shortName(h);
+    }
+    if tw == TAG_F64 && th == TAG_F64 {
+        return true;
+    }
+    if tw == TAG_F32 && th == TAG_F32 {
+        return true;
+    }
+    if tw == TAG_ARRAY && th == TAG_ARRAY {
+        return lirTyMatches(innerOf(want), innerOf(have));
+    }
+    if tw == TAG_POINTER && th == TAG_POINTER {
+        return lirTyMatches(innerOf(want), innerOf(have));
+    }
+    if tw == TAG_TUPLE && th == TAG_TUPLE {
+        let iw = tupleItemsOf(want);
+        let ih = tupleItemsOf(have);
+        if iw.length() != ih.length() {
+            return false;
+        }
+        let i = 0;
+        while i < iw.length() {
+            if !lirTyMatches(iw[i], ih[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    return lirTypeEq(want, have);
+}
+
+fn enumMaxPayloads(desc: EnumDesc): Int {
+    let best = 0;
+    let i = 0;
+    while i < desc.variants.length() {
+        let n = desc.variants[i].payload.length();
+        if n > best {
+            best = n;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn enumInstanceSize(desc: EnumDesc): Int {
+    return instanceSize(1 + enumMaxPayloads(desc));
+}
+
+fn flatSig(ty: LirType): Array<LirType> {
+    let out: Array<LirType> = [];
+    flatSigInto(ty, out);
+    return out;
+}
+
+fn flatSigInto(ty: LirType, out: Array<LirType>): Void {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_TUPLE {
+        let items = tupleItemsOf(ty);
+        let i = 0;
+        while i < items.length() {
+            flatSigInto(items[i], out);
+            i = i + 1;
+        }
+        return;
+    }
+    if tag == TAG_RANGE {
+        out.push(LirType.I64);
+        out.push(LirType.I64);
+        out.push(LirType.Bool);
+        out.push(LirType.I64);
+        return;
+    }
+    out.push(ty);
+}
+
+export const INSTR_TAG_DEFER: Int = 9000;
+
+fn instrTag(ins: Instr): Int {
+    switch ins {
+        case.Const(_, _, _): return 1;
+        case.Copy(_, _, _): return 2;
+        case.Cast(_, _, _): return 3;
+        case.Convert(_, _, _, _): return 4;
+        case.Arith(_, _, _, _, _, _): return 5;
+        case.Fma(_, _, _, _, _): return 6;
+        case.Cmp(_, _, _, _, _, _): return 7;
+        case.Not(_, _, _): return 8;
+        case.Neg(_, _, _, _): return 9;
+        case.Concat(_, _, _, _): return 10;
+        case.ToStr(_, _, _): return 11;
+        case.Range(_, _, _, _, _): return 12;
+        case.Stride(_, _, _, _): return 13;
+        case.ArrayNew(_, _, _, _): return 14;
+        case.ArrayPush(_, _, _, _): return 15;
+        case.ArrayPop(_, _, _): return 16;
+        case.ArrayLen(_, _, _): return 17;
+        case.ArrayGet(_, _, _, _, _, _): return 18;
+        case.ArraySet(_, _, _, _, _, _): return 19;
+        case.ObjNew(_, _, _, _): return 20;
+        case.ObjNewArena(_, _, _, _, _): return 21;
+        case.StackAlloc(_, _, _, _): return 22;
+        case.EnumNew(_, _, _, _, _): return 23;
+        case.EnumPayload(_, _, _, _): return 24;
+        case.EnumTag(_, _, _): return 25;
+        case.Extract(_, _, _, _, _): return 26;
+        case.AddrOf(_, _, _): return 27;
+        case.PtrLoad(_, _, _, _): return 28;
+        case.PtrStore(_, _, _, _): return 29;
+        case.RangeLo(_, _, _): return 30;
+        case.RangeHi(_, _, _): return 31;
+        case.RangeStep(_, _, _): return 32;
+        case.GetField(_, _, _, _): return 33;
+        case.GetFieldByName(_, _, _, _): return 34;
+        case.SetField(_, _, _, _): return 35;
+        case.SetFieldByName(_, _, _, _): return 36;
+        case.ClosureNew(_, _, _, _, _, _): return 37;
+        case.Call(_): return 38;
+        case.GenRefOf(_, _, _): return 39;
+        case.GenRefEmpty(_, _): return 40;
+        case.GenRefGet(_, _, _): return 41;
+        case.GenRefInvalidate(_, _): return 42;
+        case.ThreadSpawn(_, _, _, _, _): return 43;
+        case.ThreadJoin(_, _, _): return 44;
+        case.PoolInit(_, _, _, _): return 45;
+        case.PoolSubmit(_, _, _, _, _, _, _): return 46;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return 47;
+        case.PoolJoin(_, _): return 48;
+        case.PoolShutdown(_, _): return 49;
+        case.VecNew(_, _, _, _, _, _, _): return 50;
+        case.VecSplat(_, _, _, _): return 51;
+        case.VecExtract(_, _, _, _): return 52;
+        case.VecInsert(_, _, _, _, _): return 53;
+        case.VecArith(_, _, _, _, _, _): return 54;
+        case.VecUnary(_, _, _, _): return 55;
+        case.VecDot(_, _, _, _): return 56;
+        case.ReleaseField(_, _, _, _): return 57;
+        case.Retain(_, _, _): return 58;
+        case.Release(_, _, _): return 59;
+        case.ReleaseAs(_, _, _, _): return 60;
+        case.Defer(_, _): return INSTR_TAG_DEFER;
+        case.RunDefers(_, _): return 62;
+        case.Assert(_, _, _): return 63;
+        case.Panic(_, _): return 64;
+        case.StaticLoad(_, _, _): return 65;
+        case.StaticStore(_, _, _): return 66;
+        case.InlineAsm(_): return 67;
+        case.AsmLabel(_, _): return 68;
+    }
+}
+
+fn deferBodyOf(ins: Instr): Array<Instr> {
+    let empty: Array<Instr> = [];
+    switch ins {
+        case.Defer(_, body):
+        let copiedBody: Array<Instr> = [];
+        let di3 = 0;
+        while di3 < body.length() {
+            copiedBody.push(body[di3]);
+            di3 = di3 + 1;
+        }
+        return copiedBody;
+        case.Const(_, _, _): return empty;
+        case.Copy(_, _, _): return empty;
+        case.Cast(_, _, _): return empty;
+        case.Convert(_, _, _, _): return empty;
+        case.Arith(_, _, _, _, _, _): return empty;
+        case.Fma(_, _, _, _, _): return empty;
+        case.Cmp(_, _, _, _, _, _): return empty;
+        case.Not(_, _, _): return empty;
+        case.Neg(_, _, _, _): return empty;
+        case.Concat(_, _, _, _): return empty;
+        case.ToStr(_, _, _): return empty;
+        case.Range(_, _, _, _, _): return empty;
+        case.Stride(_, _, _, _): return empty;
+        case.ArrayNew(_, _, _, _): return empty;
+        case.ArrayPush(_, _, _, _): return empty;
+        case.ArrayPop(_, _, _): return empty;
+        case.ArrayLen(_, _, _): return empty;
+        case.ArrayGet(_, _, _, _, _, _): return empty;
+        case.ArraySet(_, _, _, _, _, _): return empty;
+        case.ObjNew(_, _, _, _): return empty;
+        case.ObjNewArena(_, _, _, _, _): return empty;
+        case.StackAlloc(_, _, _, _): return empty;
+        case.EnumNew(_, _, _, _, _): return empty;
+        case.EnumPayload(_, _, _, _): return empty;
+        case.EnumTag(_, _, _): return empty;
+        case.Extract(_, _, _, _, _): return empty;
+        case.AddrOf(_, _, _): return empty;
+        case.PtrLoad(_, _, _, _): return empty;
+        case.PtrStore(_, _, _, _): return empty;
+        case.RangeLo(_, _, _): return empty;
+        case.RangeHi(_, _, _): return empty;
+        case.RangeStep(_, _, _): return empty;
+        case.GetField(_, _, _, _): return empty;
+        case.GetFieldByName(_, _, _, _): return empty;
+        case.SetField(_, _, _, _): return empty;
+        case.SetFieldByName(_, _, _, _): return empty;
+        case.ClosureNew(_, _, _, _, _, _): return empty;
+        case.Call(_): return empty;
+        case.GenRefOf(_, _, _): return empty;
+        case.GenRefEmpty(_, _): return empty;
+        case.GenRefGet(_, _, _): return empty;
+        case.GenRefInvalidate(_, _): return empty;
+        case.ThreadSpawn(_, _, _, _, _): return empty;
+        case.ThreadJoin(_, _, _): return empty;
+        case.PoolInit(_, _, _, _): return empty;
+        case.PoolSubmit(_, _, _, _, _, _, _): return empty;
+        case.PoolParallelFor(_, _, _, _, _, _, _): return empty;
+        case.PoolJoin(_, _): return empty;
+        case.PoolShutdown(_, _): return empty;
+        case.VecNew(_, _, _, _, _, _, _): return empty;
+        case.VecSplat(_, _, _, _): return empty;
+        case.VecExtract(_, _, _, _): return empty;
+        case.VecInsert(_, _, _, _, _): return empty;
+        case.VecArith(_, _, _, _, _, _): return empty;
+        case.VecUnary(_, _, _, _): return empty;
+        case.VecDot(_, _, _, _): return empty;
+        case.ReleaseField(_, _, _, _): return empty;
+        case.Retain(_, _, _): return empty;
+        case.Release(_, _, _): return empty;
+        case.ReleaseAs(_, _, _, _): return empty;
+        case.RunDefers(_, _): return empty;
+        case.Assert(_, _, _): return empty;
+        case.Panic(_, _): return empty;
+        case.StaticLoad(_, _, _): return empty;
+        case.StaticStore(_, _, _): return empty;
+        case.InlineAsm(_): return empty;
+        case.AsmLabel(_, _): return empty;
+    }
+}
+
+fn flattenInstrs(instrs: Array<Instr>): Array<Instr> {
+    let out: Array<Instr> = [];
+    flattenInto(instrs, out);
+    return out;
+}
+
+fn flattenInto(instrs: Array<Instr>, out: Array<Instr>): Void {
+    let i = 0;
+    while i < instrs.length() {
+        let ins: Instr = instrs[i];
+        out.push(ins);
+        if instrTag(ins) == INSTR_TAG_DEFER {
+            flattenInto(deferBodyOf(ins), out);
+        }
+        i = i + 1;
+    }
+}
+
+fn isUnionEnum(module: Module, enu: Int): Bool {
+    if enu < 0 || enu >= module.enums.length() {
+        return false;
+    }
+    let short = shortName(module.enums[enu].name);
+    return startsWithStr(short, "__rnx_union_");
+}
+
+fn unionVariantFor(module: Module, enu: Int, ty: LirType): Int {
+    if !isUnionEnum(module, enu) {
+        return -1;
+    }
+    let variants = module.enums[enu].variants;
+    let i = 0;
+    while i < variants.length() {
+        let payload = variants[i].payload;
+        if payload.length() == 1 && lirTyMatches(payload[0], ty) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn primTagOf(ty: LirType): Int {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 || tag == TAG_U64 {
+        return 0;
+    }
+    if tag == TAG_BOOL {
+        return 1;
+    }
+    if tag == TAG_F64 || tag == TAG_F32 {
+        return 2;
+    }
+    if tag == TAG_STR {
+        return 3;
+    }
+    return -1;
+}
+
+fn classIdxByName(module: Module, name: String): Result<Int, String> {
+    if module.classIndex.has(name) {
+        let v = module.classIndex.get(name);
+        if v != null {
+            return Result.Ok(v as Int);
+        }
+    }
+    let short = shortName(name);
+    let found = -1;
+    let i = 0;
+    while i < module.classes.length() {
+        if shortName(module.classes[i].name) == short {
+            if found != -1 {
+                return Result.Err("ambiguous type `" + name + "`");
+            }
+            found = i;
+        }
+        i = i + 1;
+    }
+    if found == -1 {
+        return Result.Err("unknown type `" + name + "`");
+    }
+    return Result.Ok(found);
+}
+
+fn ifaceIdxByName(module: Module, name: String): Result<Int, String> {
+    if module.interfaceIndex.has(name) {
+        let v = module.interfaceIndex.get(name);
+        if v != null {
+            return Result.Ok(v as Int);
+        }
+    }
+    let short = shortName(name);
+    let found = -1;
+    let i = 0;
+    while i < module.interfaces.length() {
+        if shortName(module.interfaces[i].name) == short {
+            if found != -1 {
+                return Result.Err("ambiguous type `" + name + "`");
+            }
+            found = i;
+        }
+        i = i + 1;
+    }
+    if found == -1 {
+        return Result.Err("unknown type `" + name + "`");
+    }
+    return Result.Ok(found);
+}
+
+fn containsInt(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ancestorsOf(module: Module, ci: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let steps = 0;
+    let cur = ci;
+    let done = false;
+    while !done && cur >= 0 && cur < module.classes.length() {
+        let p = module.classes[cur].parent;
+        if p == null {
+            done = true;
+        } else {
+            let parent: Int = p as Int;
+            if steps > module.classes.length() {
+                done = true;
+            } else {
+                steps = steps + 1;
+                if containsInt(out, parent) {
+                    done = true;
+                } else {
+                    out.push(parent);
+                    cur = parent;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn isSubclassOf(module: Module, child: Int, ancestor: Int): Bool {
+    return child == ancestor || containsInt(ancestorsOf(module, child), ancestor);
+}
+
+fn subclassesOf(module: Module, ancestor: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < module.classes.length() {
+        if i != ancestor && isSubclassOf(module, i, ancestor) {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn isAnyTy(ty: LirType): Bool {
+    return lirTypeTag(ty) == TAG_ANY;
+}
+
+fn isObjLikeForIs(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_OBJ || tag == TAG_ANY || tag == TAG_ERROR;
+}
+
+fn resolveIs(module: Module, scrutTy: LirType, target: LirType): Result<IsDecision, String> {
+    let targetTag = lirTypeTag(target);
+    let scrutTag = lirTypeTag(scrutTy);
+    if targetTag == TAG_ANY {
+        return Result.Ok(IsDecision.Const(true));
+    }
+    if scrutTag == TAG_ENUM {
+        let enu = enumIdOf(scrutTy);
+        let variant = unionVariantFor(module, enu, target);
+        if variant != -1 {
+            return Result.Ok(IsDecision.EnumVar(enu, variant));
+        }
+        if isUnionEnum(module, enu) && !lirTypeEq(target, scrutTy) {
+            return Result.Ok(IsDecision.Const(false));
+        }
+    }
+    let pt = primTagOf(target);
+    if pt != -1 {
+        let st = primTagOf(scrutTy);
+        if st != -1 {
+            return Result.Ok(IsDecision.Const(st == pt));
+        }
+        if scrutTag == TAG_ANY {
+            return Result.Ok(IsDecision.Tag(pt));
+        }
+        return Result.Ok(IsDecision.Const(false));
+    }
+    if targetTag == TAG_OBJ {
+        let name = objNameOf(target);
+        let ifaceRes = ifaceIdxByName(module, name);
+        if ifaceRes.isOk() {
+            if isObjLikeForIs(scrutTy) {
+                return Result.Ok(IsDecision.Iface(ifaceRes.unwrap()));
+            }
+            return Result.Ok(IsDecision.Const(false));
+        }
+        let classRes = classIdxByName(module, name);
+        if classRes.isErr() {
+            return Result.Err(resultIntErr(classRes));
+        }
+        if isObjLikeForIs(scrutTy) {
+            return Result.Ok(IsDecision.Class(classRes.unwrap()));
+        }
+        return Result.Ok(IsDecision.Const(false));
+    }
+    if targetTag == TAG_ARRAY {
+        if scrutTag == TAG_ARRAY {
+            return Result.Ok(IsDecision.Const(true));
+        }
+        if scrutTag == TAG_ANY {
+            return Result.Err("cannot test `is Array` on `Any`; bind to a typed local first");
+        }
+        return Result.Ok(IsDecision.Const(false));
+    }
+    if targetTag == TAG_ENUM {
+        if scrutTag == TAG_ENUM {
+            return Result.Ok(IsDecision.Const(enumIdOf(target) == enumIdOf(scrutTy)));
+        }
+        if scrutTag == TAG_ANY {
+            return Result.Err("cannot test `is Enum` on `Any`; bind to a typed local first");
+        }
+        return Result.Ok(IsDecision.Const(false));
+    }
+    if targetTag == TAG_TUPLE {
+        if scrutTag == TAG_TUPLE {
+            return Result.Ok(IsDecision.Const(lirTypeEq(target, scrutTy)));
+        }
+        if scrutTag == TAG_ANY {
+            return Result.Err("cannot test `is Tuple` on `Any`; bind to a typed local first");
+        }
+        return Result.Ok(IsDecision.Const(false));
+    }
+    if targetTag == TAG_RANGE {
+        if scrutTag == TAG_RANGE {
+            return Result.Ok(IsDecision.Const(true));
+        }
+        if scrutTag == TAG_ANY {
+            return Result.Err("cannot test `is Range` on `Any`; bind to a typed local first");
+        }
+        return Result.Ok(IsDecision.Const(false));
+    }
+    if lirTypeEq(scrutTy, target) {
+        return Result.Ok(IsDecision.Const(true));
+    }
+    if scrutTag == TAG_ANY {
+        return Result.Err("cannot test that type on `Any`; bind to a typed local first");
+    }
+    return Result.Ok(IsDecision.Const(false));
+}
+
+fn resultIntErr(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn resultDecisionErr(r: Result<IsDecision, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn resolveIsText(module: Module, scrutTy: LirType, target: LirType): String {
+    let res = resolveIs(module, scrutTy, target);
+    if res.isErr() {
+        return "Err(" + resultDecisionErr(res) + ")";
+    }
+    return isDecisionText(res.unwrap());
+}
+
+fn isDecisionText(d: IsDecision): String {
+    switch d {
+        case.Const(b): return "Const(" + boolText(b) + ")";
+        case.Tag(t): return "Tag(" + t.toString() + ")";
+        case.Class(c): return "Class(" + c.toString() + ")";
+        case.Iface(c): return "Iface(" + c.toString() + ")";
+        case.EnumVar(e, v): return "EnumVar(" + e.toString() + "," + v.toString() + ")";
+    }
+}
+
+fn boolText(b: Bool): String {
+    if b {
+        return "true";
+    }
+    return "false";
+}
+
+fn containsStr(xs: Array<String>, v: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sortStrings(xs: Array<String>): Void {
+    let i = 0;
+    while i < xs.length() {
+        let j = i + 1;
+        while j < xs.length() {
+            if xs[j] < xs[i] {
+                let tmp = xs[i];
+                xs[i] = xs[j];
+                xs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn indexOfChar(s: String, ch: String): Int {
+    let i = 0;
+    while i < s.length() {
+        if s.slice(i, i + 1) == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn usedNativeSymbolsPairs(module: Module): Array<String> {
+    let seen: Array<String> = [];
+    let out: Array<String> = [];
+    let fi = 0;
+    while fi < module.functions.length() {
+        let f = module.functions[fi];
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let ins = f.blocks[bi].instrs;
+            let ii = 0;
+            while ii < ins.length() {
+                let cur: Instr = ins[ii];
+                if instrTag(cur) == 38 {
+                    let call = callDataOf(cur);
+                    let pair = foreignPairOf(call.target);
+                    if pair != "" && !containsStr(seen, pair) {
+                        seen.push(pair);
+                        out.push(pair);
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+        fi = fi + 1;
+    }
+    sortStrings(out);
+    return out;
+}
+
+fn callDataOf(ins: Instr): CallData {
+    switch ins {
+        case.Call(call): return call;
+        case.Const(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Copy(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Cast(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Convert(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Arith(_, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Fma(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Cmp(_, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Not(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Neg(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Concat(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ToStr(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Range(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Stride(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ArrayNew(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ArrayPush(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ArrayPop(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ArrayLen(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ArrayGet(_, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ArraySet(_, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ObjNew(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ObjNewArena(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.StackAlloc(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.EnumNew(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.EnumPayload(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.EnumTag(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Extract(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.AddrOf(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PtrLoad(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PtrStore(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.RangeLo(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.RangeHi(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.RangeStep(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.GetField(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.GetFieldByName(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.SetField(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.SetFieldByName(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ClosureNew(_, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.GenRefOf(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.GenRefEmpty(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.GenRefGet(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.GenRefInvalidate(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ThreadSpawn(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ThreadJoin(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PoolInit(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PoolSubmit(_, _, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PoolParallelFor(_, _, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PoolJoin(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.PoolShutdown(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecNew(_, _, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecSplat(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecExtract(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecInsert(_, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecArith(_, _, _, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecUnary(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.VecDot(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ReleaseField(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Retain(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Release(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.ReleaseAs(_, _, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Defer(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.RunDefers(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Assert(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.Panic(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.StaticLoad(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.StaticStore(_, _, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.InlineAsm(_): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+        case.AsmLabel(_, _): return new CallData(unknownSpan(), [], null, CallTarget.Fn(-1), []);
+    }
+}
+
+fn foreignPairOf(target: CallTarget): String {
+    switch target {
+        case.Foreign(lib, symbol): return lib + "\u{1}" + symbol;
+        case.Fn(_): return "";
+        case.Method(_, _): return "";
+        case.Dyn(_, _): return "";
+        case.Builtin(_): return "";
+        case.Value(_): return "";
+    }
+}
+
+fn usedNativeSymbols(module: Module, lib: String): Array<String> {
+    let pairs = usedNativeSymbolsPairs(module);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < pairs.length() {
+        let key = pairs[i];
+        let sep = indexOfChar(key, "\u{1}");
+        if sep >= 0 && key.slice(0, sep) == lib {
+            out.push(key.slice(sep + 1, key.length()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn nativeLibs(module: Module): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < module.foreign.length() {
+        let lib = module.foreign[i].lib;
+        if !containsStr(out, lib) {
+            out.push(lib);
+        }
+        i = i + 1;
+    }
+    sortStrings(out);
+    let kept: Array<String> = [];
+    let j = 0;
+    while j < out.length() {
+        if out[j] != "c" {
+            kept.push(out[j]);
+        }
+        j = j + 1;
+    }
+    return kept;
+}
+
+fn cleanNativeLib(lib: String): String {
+    let s = lib;
+    if startsWithStr(s, "local:") {
+        s = s.slice(6, s.length());
+    }
+    if startsWithStr(s, "lib") {
+        s = s.slice(3, s.length());
+    }
+    return s;
+}
+
+fn isCAbi(ty: LirType): Bool {
+    let tag = lirTypeTag(ty);
+    return tag == TAG_I64 || tag == TAG_U64 || tag == TAG_I8 || tag == TAG_F64 || tag == TAG_BOOL || tag == TAG_POINTER || tag == TAG_ANY;
+}
+
+fn elemSize(ty: LirType): Int {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_ARRAY {
+        return elemSize(innerOf(ty));
+    }
+    if tag == TAG_F32 {
+        return 4;
+    }
+    return 8;
+}
+
+fn prettyKind(ty: LirType): String {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 || tag == TAG_I8 {
+        return "int";
+    }
+    if tag == TAG_U64 {
+        return "uint";
+    }
+    if tag == TAG_BOOL {
+        return "bool";
+    }
+    if tag == TAG_F64 || tag == TAG_F32 {
+        return "float";
+    }
+    if tag == TAG_STR {
+        return "str";
+    }
+    if tag == TAG_ANY {
+        return "any";
+    }
+    if tag == TAG_ARRAY {
+        return "array";
+    }
+    if tag == TAG_OBJ {
+        return "obj";
+    }
+    if tag == TAG_ENUM {
+        return "enum:" + enumIdOf(ty).toString();
+    }
+    return "other";
+}
+
+fn prettyKindCode(ty: LirType): Array<Int> {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 || tag == TAG_I8 {
+        return[1, 0];
+    }
+    if tag == TAG_U64 {
+        return[10, 0];
+    }
+    if tag == TAG_BOOL {
+        return[2, 0];
+    }
+    if tag == TAG_F64 {
+        return[3, 0];
+    }
+    if tag == TAG_STR {
+        return[4, 0];
+    }
+    if tag == TAG_ANY {
+        return[5, 0];
+    }
+    if tag == TAG_ARRAY {
+        return[6, 0];
+    }
+    if tag == TAG_OBJ {
+        return[7, 0];
+    }
+    if tag == TAG_ENUM {
+        return[8, enumIdOf(ty)];
+    }
+    return[9, 0];
+}
+
+fn prettyFieldDesc(c: ClassDesc): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < c.fields.length() {
+        parts.push(c.fields[i].name + ":" + prettyKind(c.fields[i].ty));
+        i = i + 1;
+    }
+    return parts.join(",");
+}
+
+fn prettyVariantDesc(variant: VariantDesc): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < variant.payload.length() {
+        parts.push(prettyKind(variant.payload[i]));
+        i = i + 1;
+    }
+    let kinds = parts.join(",");
+    if kinds.length() == 0 {
+        return variant.name;
+    }
+    return variant.name + ":" + kinds;
+}
+
+fn nsEscape(s: String): String {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let ch = s.slice(i, i + 1);
+        if ch == "\\" {
+            out.push("\\\\");
+        } else if ch == "|" {
+            out.push("\\p");
+        } else if ch == ";" {
+            out.push("\\s");
+        } else if ch == ":" {
+            out.push("\\c");
+        } else if ch == "," {
+            out.push("\\m");
+        } else if ch == "=" {
+            out.push("\\e");
+        } else {
+            out.push(ch);
+        }
+        i = i + 1;
+    }
+    return out.join("");
+}
+
+fn nsUnescape(s: String): String {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let ch = s.slice(i, i + 1);
+        if ch == "\\" && i + 1 < s.length() {
+            let nxt = s.slice(i + 1, i + 2);
+            if nxt == "p" {
+                out.push("|");
+            } else if nxt == "s" {
+                out.push(";");
+            } else if nxt == "c" {
+                out.push(":");
+            } else if nxt == "m" {
+                out.push(",");
+            } else if nxt == "e" {
+                out.push("=");
+            } else if nxt == "\\" {
+                out.push("\\");
+            } else {
+                out.push("\\");
+                out.push(nxt);
+            }
+            i = i + 2;
+        } else {
+            out.push(ch);
+            i = i + 1;
+        }
+    }
+    return out.join("");
+}
+
+fn nsSplit(s: String, sep: String): Array<String> {
+    let parts: Array<String> = [];
+    let cur: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let ch = s.slice(i, i + 1);
+        if ch == "\\" && i + 1 < s.length() {
+            cur.push("\\");
+            cur.push(s.slice(i + 1, i + 2));
+            i = i + 2;
+        } else if ch == sep {
+            parts.push(cur.join(""));
+            cur = [];
+            i = i + 1;
+        } else {
+            cur.push(ch);
+            i = i + 1;
+        }
+    }
+    parts.push(cur.join(""));
+    return parts;
+}
+
+fn floatKindText(k: FloatKind): String {
+    switch k {
+        case.Strict: return "Strict";
+        case.Fast: return "Fast";
+    }
+}
+
+fn litText(lit: Lit): String {
+    switch lit {
+        case.Int(v): return "int=" + v.toString();
+        case.UInt(v): return "uint=" + v.toString();
+        case.Bool(v): return "bool=" + boolText(v);
+        case.Float(v, kind): return "float=" + floatKindText(kind) + ":" + u64BitsText(v.toBits());
+        case.Str(v): return "str=" + nsEscape(v);
+        case.Null: return "null";
+    }
+}
+
+fn prettyNamespaceDesc(ns: NamespaceDesc): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < ns.exports.length() {
+        let e = ns.exports[i];
+        parts.push(nsEscape(e.name) + ":" + nsKindText(e.kind));
+        i = i + 1;
+    }
+    return nsEscape(ns.alias) + "|" + parts.join(",");
+}
+
+fn nsKindText(kind: NsKind): String {
+    switch kind {
+        case.Function: return "fn";
+        case.Class: return "class";
+        case.Enum: return "enum";
+        case.Const(lit):
+        switch lit {
+            case.Float(v, _): return "float=" + u64BitsText(v.toBits());
+            case.Int(v2): return litText(Lit.Int(v2));
+            case.UInt(v2): return litText(Lit.UInt(v2));
+            case.Bool(v2): return litText(Lit.Bool(v2));
+            case.Str(v2): return litText(Lit.Str(v2));
+            case.Null: return litText(Lit.Null);
+        }
+    }
+}
+
+export class NsParseResult {
+    let ok: Bool;
+    let alias: String;
+    let exports: Array<NsExport>;
+
+    init(ok: Bool, alias: String, exports: Array<NsExport>) {
+        this.ok = ok;
+        this.alias = alias;
+        this.exports = exports;
+    }
+}
+
+fn parseNamespaceDesc(text: String): NsParseResult {
+    let bar = indexOfChar(text, "|");
+    if bar < 0 {
+        return new NsParseResult(false, "", []);
+    }
+    let alias = nsUnescape(text.slice(0, bar));
+    let rest = text.slice(bar + 1, text.length());
+    let out: Array<NsExport> = [];
+    if trimStr(rest).length() == 0 {
+        return new NsParseResult(true, alias, out);
+    }
+    let parts = nsSplit(rest, ",");
+    let i = 0;
+    while i < parts.length() {
+        let part = parts[i];
+        if trimStr(part).length() == 0 {
+            i = i + 1;
+            continue;
+        }
+        let colon = indexOfChar(part, ":");
+        if colon < 0 {
+            return new NsParseResult(false, "", []);
+        }
+        let name = nsUnescape(part.slice(0, colon));
+        let kindText = part.slice(colon + 1, part.length());
+        let parsed = parseNsKind(kindText);
+        if parsed == null {
+            i = i + 1;
+            continue;
+        }
+        out.push(new NsExport(name, parsed as NsKind));
+        i = i + 1;
+    }
+    return new NsParseResult(true, alias, out);
+}
+
+fn trimStr(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end && isSpaceChar(s.slice(start, start + 1)) {
+        start = start + 1;
+    }
+    while end > start && isSpaceChar(s.slice(end - 1, end)) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+fn isSpaceChar(ch: String): Bool {
+    return ch == " " || ch == "\t" || ch == "\n" || ch.charCodeAt(0) == 13;
+}
+
+fn parseNsKind(kindText: String): NsKind? {
+    if kindText == "fn" {
+        return NsKind.Function;
+    }
+    if kindText == "class" {
+        return NsKind.Class;
+    }
+    if kindText == "enum" {
+        return NsKind.Enum;
+    }
+    if kindText == "null" {
+        return NsKind.Const(Lit.Null);
+    }
+    if startsWithStr(kindText, "int=") {
+        let v = parseI64Text(kindText.slice(4, kindText.length()));
+        if !v.ok {
+            return null;
+        }
+        return NsKind.Const(Lit.Int(v.value));
+    }
+    if startsWithStr(kindText, "uint=") {
+        let v = u64BitsParse(kindText.slice(5, kindText.length()));
+        if !v.ok {
+            return null;
+        }
+        return NsKind.Const(Lit.UInt(v.value));
+    }
+    if startsWithStr(kindText, "bool=") {
+        let rest = kindText.slice(5, kindText.length());
+        if rest == "true" {
+            return NsKind.Const(Lit.Bool(true));
+        }
+        if rest == "false" {
+            return NsKind.Const(Lit.Bool(false));
+        }
+        return null;
+    }
+    if startsWithStr(kindText, "float=") {
+        let v = u64BitsParse(kindText.slice(6, kindText.length()));
+        if !v.ok {
+            return null;
+        }
+        return NsKind.Const(Lit.Float(floatFromBits(v.value), FloatKind.Strict));
+    }
+    if startsWithStr(kindText, "str=") {
+        return NsKind.Const(Lit.Str(nsUnescape(kindText.slice(4, kindText.length()))));
+    }
+    return null;
+}
+
+fn floatFromBits(bits: Int): Float {
+    return Float.fromBits(bits);
+}
+
+fn u64BitsText(bits: Int): String {
+    if bits >= 0 {
+        return bits.toString();
+    }
+    if bits.toString() == "-9223372036854775808" {
+        return "9223372036854775808";
+    }
+    let mag = -bits;
+    let digits = "18446744073709551616";
+    let out: Array<String> = [];
+    let carry = 0;
+    let i = digits.length() - 1;
+    let m = mag;
+    while i >= 0 {
+        let d = digits.charCodeAt(i) - 48;
+        let sub = (m % 10) + carry;
+        m = m / 10;
+        let r = d - sub;
+        if r < 0 {
+            r = r + 10;
+            carry = 1;
+        } else {
+            carry = 0;
+        }
+        out.push("0123456789".slice(r, r + 1));
+        i = i - 1;
+    }
+    let rev: Array<String> = [];
+    let j = out.length() - 1;
+    while j >= 0 {
+        rev.push(out[j]);
+        j = j - 1;
+    }
+    let joined = rev.join("");
+    let start = 0;
+    while start < joined.length() - 1 && joined.charCodeAt(start) == 48 {
+        start = start + 1;
+    }
+    return joined.slice(start, joined.length());
+}
+
+fn u64BitsParse(s: String): IntParseResult {
+    if s.length() == 0 {
+        return new IntParseResult(false, 0);
+    }
+    if s.length() > 20 {
+        return new IntParseResult(false, 0);
+    }
+    if s.length() == 20 && s > "18446744073709551615" {
+        return new IntParseResult(false, 0);
+    }
+    let hi = 0;
+    let lo = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return new IntParseResult(false, 0);
+        }
+        let d = c - 48;
+        lo = lo * 10 + d;
+        hi = hi * 10 + lo / 4294967296;
+        lo = lo % 4294967296;
+        hi = hi % 4294967296;
+        i = i + 1;
+    }
+    if hi >= 2147483648 {
+        return new IntParseResult(true, lo - (4294967296 - hi) * 4294967296);
+    }
+    return new IntParseResult(true, hi * 4294967296 + lo);
+}
+
+export class IntParseResult {
+    let ok: Bool;
+    let value: Int;
+
+    init(ok: Bool, value: Int) {
+        this.ok = ok;
+        this.value = value;
+    }
+}
+
+fn parseI64Text(s: String): IntParseResult {
+    if s.length() == 0 {
+        return new IntParseResult(false, 0);
+    }
+    let i = 0;
+    let neg = false;
+    if s.slice(0, 1) == "-" {
+        neg = true;
+        i = 1;
+        if s.length() == 1 {
+            return new IntParseResult(false, 0);
+        }
+    }
+    let v = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return new IntParseResult(false, 0);
+        }
+        let d = c - 48;
+        if neg {
+            if v > 922337203685477580 || (v == 922337203685477580 && d > 8) {
+                return new IntParseResult(false, 0);
+            }
+        } else {
+            if v > 922337203685477580 || (v == 922337203685477580 && d > 7) {
+                return new IntParseResult(false, 0);
+            }
+        }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        return new IntParseResult(true, -v);
+    }
+    return new IntParseResult(true, v);
+}
+
+fn typeKey(ty: LirType): String {
+    let tag = lirTypeTag(ty);
+    if tag == TAG_I64 {
+        return "i64";
+    }
+    if tag == TAG_U64 {
+        return "u64";
+    }
+    if tag == TAG_I8 {
+        return "i8";
+    }
+    if tag == TAG_F64 {
+        return "f64:" + floatKindTextOf(ty);
+    }
+    if tag == TAG_F32 {
+        return "f32:" + floatKindTextOf(ty);
+    }
+    if tag == TAG_BOOL {
+        return "bool";
+    }
+    if tag == TAG_STR {
+        return "str";
+    }
+    if tag == TAG_NULL {
+        return "null";
+    }
+    if tag == TAG_ANY {
+        return "any";
+    }
+    if tag == TAG_OBJ {
+        return "obj:" + objNameOf(ty);
+    }
+    if tag == TAG_ENUM {
+        return "enum:" + enumIdOf(ty).toString();
+    }
+    if tag == TAG_POINTER {
+        return "ptr";
+    }
+    if tag == TAG_POOL {
+        return "pool";
+    }
+    if tag == TAG_VEC4F {
+        return "vec4f";
+    }
+    if tag == TAG_VEC4I {
+        return "vec4i";
+    }
+    if tag == TAG_ARRAY {
+        return "array<" + typeKey(innerOf(ty)) + ">";
+    }
+    if tag == TAG_TUPLE {
+        let items = tupleItemsOf(ty);
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < items.length() {
+            parts.push(typeKey(items[i]));
+            i = i + 1;
+        }
+        return "tuple<" + parts.join(",") + ">";
+    }
+    if tag == TAG_CLOSURE {
+        return "closure";
+    }
+    if tag == TAG_GENREF {
+        if genRefStateOf(ty) == 1 {
+            return "genref:any";
+        }
+        return "genref:" + genRefNameOf(ty);
+    }
+    if tag == TAG_RANGE {
+        return "range";
+    }
+    if tag == TAG_ERROR {
+        return "error";
+    }
+    return "void";
+}
+
+fn instrSpan(ins: Instr): Span {
+    switch ins {
+        case.Const(s, _, _): return s;
+        case.Copy(s, _, _): return s;
+        case.Cast(s, _, _): return s;
+        case.Convert(s, _, _, _): return s;
+        case.Arith(s, _, _, _, _, _): return s;
+        case.Fma(s, _, _, _, _): return s;
+        case.Cmp(s, _, _, _, _, _): return s;
+        case.Not(s, _, _): return s;
+        case.Neg(s, _, _, _): return s;
+        case.Concat(s, _, _, _): return s;
+        case.ToStr(s, _, _): return s;
+        case.Range(s, _, _, _, _): return s;
+        case.Stride(s, _, _, _): return s;
+        case.ArrayNew(s, _, _, _): return s;
+        case.ArrayPush(s, _, _, _): return s;
+        case.ArrayPop(s, _, _): return s;
+        case.ArrayLen(s, _, _): return s;
+        case.ArrayGet(s, _, _, _, _, _): return s;
+        case.ArraySet(s, _, _, _, _, _): return s;
+        case.ObjNew(s, _, _, _): return s;
+        case.ObjNewArena(s, _, _, _, _): return s;
+        case.StackAlloc(s, _, _, _): return s;
+        case.EnumNew(s, _, _, _, _): return s;
+        case.EnumPayload(s, _, _, _): return s;
+        case.EnumTag(s, _, _): return s;
+        case.Extract(s, _, _, _, _): return s;
+        case.AddrOf(s, _, _): return s;
+        case.PtrLoad(s, _, _, _): return s;
+        case.PtrStore(s, _, _, _): return s;
+        case.RangeLo(s, _, _): return s;
+        case.RangeHi(s, _, _): return s;
+        case.RangeStep(s, _, _): return s;
+        case.GetField(s, _, _, _): return s;
+        case.GetFieldByName(s, _, _, _): return s;
+        case.SetField(s, _, _, _): return s;
+        case.SetFieldByName(s, _, _, _): return s;
+        case.ClosureNew(s, _, _, _, _, _): return s;
+        case.GenRefOf(s, _, _): return s;
+        case.GenRefEmpty(s, _): return s;
+        case.GenRefGet(s, _, _): return s;
+        case.GenRefInvalidate(s, _): return s;
+        case.ThreadSpawn(s, _, _, _, _): return s;
+        case.ThreadJoin(s, _, _): return s;
+        case.PoolInit(s, _, _, _): return s;
+        case.PoolSubmit(s, _, _, _, _, _, _): return s;
+        case.PoolParallelFor(s, _, _, _, _, _, _): return s;
+        case.PoolJoin(s, _): return s;
+        case.PoolShutdown(s, _): return s;
+        case.VecNew(s, _, _, _, _, _, _): return s;
+        case.VecSplat(s, _, _, _): return s;
+        case.VecExtract(s, _, _, _): return s;
+        case.VecInsert(s, _, _, _, _): return s;
+        case.VecArith(s, _, _, _, _, _): return s;
+        case.VecUnary(s, _, _, _): return s;
+        case.VecDot(s, _, _, _): return s;
+        case.ReleaseField(s, _, _, _): return s;
+        case.Retain(s, _, _): return s;
+        case.Release(s, _, _): return s;
+        case.ReleaseAs(s, _, _, _): return s;
+        case.Defer(s, _): return s;
+        case.RunDefers(s, _): return s;
+        case.Assert(s, _, _): return s;
+        case.StaticLoad(s, _, _): return s;
+        case.StaticStore(s, _, _): return s;
+        case.Panic(s, _): return s;
+        case.AsmLabel(s, _): return s;
+        case.Call(call): return call.span;
+        case.InlineAsm(data): return data.span;
+    }
+}

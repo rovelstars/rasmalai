@@ -1,0 +1,607 @@
+//! Canonical text dump for the LIR model. The Rust crate has no dump
+//! surface, so this format is defined here and mirrored line by line by
+//! the Rust oracle used for phase 8a equivalence evidence (which calls
+//! the crate's own `type_key`, `pretty_namespace_desc` and friends where
+//! they exist). One record per line; maps print in sorted-key order;
+//! optional indices print as `-1`, optional names/locals as `-`.
+import {
+    Module,
+    ClassDesc,
+    InterfaceDesc,
+    EnumDesc,
+    Function,
+    Block,
+    Instr,
+    Terminator,
+    LirType,
+    Lit,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
+    AsmRegKind,
+    AsmOperand,
+    CallTarget,
+    CallData,
+    InlineAsmData,
+    SwitchPat,
+    SwitchCase,
+    CatchBinding,
+    IsDecision,
+    ReceiptKind,
+    PerfCode,
+    MissedReason,
+    TransformReceipt,
+    MissedReduction,
+    PerfLint,
+    MethodRef,
+    NamespaceDesc,
+    typeKey,
+    boolText,
+    floatKindText,
+    u64BitsText,
+    prettyNamespaceDesc,
+    specKeyPart0,
+    specKeyPart1
+} from "./instr";
+import { Map } from "@std/collections";
+import {
+    Code,
+    Diagnostic,
+    Span
+} from "../diagnostics/lib";
+
+fn spanText(s: Span): String {
+    return s.start.toString() + ".." + s.end.toString();
+}
+
+fn locText(v: Int): String {
+    return "%" + v.toString();
+}
+
+fn locList(xs: Array<Int>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(locText(xs[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+fn intList(xs: Array<Int>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(xs[i].toString());
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+fn strList(xs: Array<String>): String {
+    return "[" + xs.join(",") + "]";
+}
+
+fn typeList(xs: Array<LirType>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(typeKey(xs[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+fn litDump(lit: Lit): String {
+    switch lit {
+        case.Int(v): return "Int(" + v.toString() + ")";
+        case.UInt(v): return "UInt(" + u64BitsText(v) + ")";
+        case.Float(v, kind): return "Float(" + u64BitsText(v.toBits()) + "," + floatKindText(kind) + ")";
+        case.Bool(v): return "Bool(" + boolText(v) + ")";
+        case.Str(v): return "Str(\"" + v + "\")";
+        case.Null: return "Null";
+    }
+}
+
+fn arithOpText(op: ArithOp): String {
+    switch op {
+        case.Add: return "Add";
+        case.Sub: return "Sub";
+        case.Mul: return "Mul";
+        case.Div: return "Div";
+        case.Mod: return "Mod";
+        case.BitAnd: return "BitAnd";
+        case.BitOr: return "BitOr";
+        case.BitXor: return "BitXor";
+        case.Shl: return "Shl";
+        case.Shr: return "Shr";
+        case.Zshr: return "Zshr";
+    }
+}
+
+fn cmpOpText(op: CmpOp): String {
+    switch op {
+        case.Eq: return "Eq";
+        case.NotEq: return "NotEq";
+        case.Lt: return "Lt";
+        case.LtEq: return "LtEq";
+        case.Gt: return "Gt";
+        case.GtEq: return "GtEq";
+    }
+}
+
+fn numKindText(kind: NumKind): String {
+    switch kind {
+        case.Int: return "Int";
+        case.UInt: return "UInt";
+        case.Float(k): return "Float(" + floatKindText(k) + ")";
+    }
+}
+
+fn convertKindText(kind: ConvertKind): String {
+    switch kind {
+        case.IntToFloat(k): return "IntToFloat(" + floatKindText(k) + ")";
+        case.FloatToInt: return "FloatToInt";
+        case.F32ToF64: return "F32ToF64";
+        case.F64ToF32: return "F64ToF32";
+    }
+}
+
+fn vecKindText(kind: VecKind): String {
+    switch kind {
+        case.F: return "F";
+        case.I: return "I";
+    }
+}
+
+fn vecOpText(op: VecOp): String {
+    switch op {
+        case.Add: return "Add";
+        case.Sub: return "Sub";
+        case.Mul: return "Mul";
+        case.Div: return "Div";
+        case.Min: return "Min";
+        case.Max: return "Max";
+    }
+}
+
+fn vecUnaryOpText(op: VecUnaryOp): String {
+    switch op {
+        case.Sqrt: return "Sqrt";
+    }
+}
+
+fn asmRegKindText(kind: AsmRegKind): String {
+    switch kind {
+        case.Reg: return "Reg";
+        case.WReg: return "WReg";
+        case.VReg: return "VReg";
+    }
+}
+
+fn isDecisionDump(d: IsDecision): String {
+    switch d {
+        case.Const(b): return "Const(" + boolText(b) + ")";
+        case.Tag(t): return "Tag(" + t.toString() + ")";
+        case.Class(c): return "Class(" + c.toString() + ")";
+        case.Iface(c): return "Iface(" + c.toString() + ")";
+        case.EnumVar(e, v): return "EnumVar(" + e.toString() + "," + v.toString() + ")";
+    }
+}
+
+fn callTargetDump(target: CallTarget): String {
+    switch target {
+        case.Fn(id): return "Fn(" + id.toString() + ")";
+        case.Method(klass, method): return "Method(" + klass.toString() + "," + method.toString() + ")";
+        case.Dyn(obj, method): return "Dyn(" + locText(obj) + "," + method + ")";
+        case.Builtin(name): return "Builtin(" + name + ")";
+        case.Value(v): return "Value(" + locText(v) + ")";
+        case.Foreign(lib, symbol): return "Foreign(" + lib + "," + symbol + ")";
+    }
+}
+
+fn callDump(call: CallData): String {
+    let errText = "-";
+    if call.err != null {
+        errText = "%" + (call.err as Int).toString();
+    }
+    return "Call span=" + spanText(call.span) + " dsts=" + locList(call.dsts) + " err=" + errText + " target=" + callTargetDump(call.target) + " args=" + locList(call.args);
+}
+
+fn asmOperandDump(op: AsmOperand): String {
+    switch op {
+        case.Reg(idx, reg, src, out, kind): return "Reg(idx=" + locText(idx) + ",reg=" + reg.toString() + ",src=" + locText(src) + ",out=" + locText(out) + ",kind=" + asmRegKindText(kind) + ")";
+        case.Imm(src): return "Imm(" + locText(src) + ")";
+        case.Mem(addr): return "Mem(" + locText(addr) + ")";
+        case.Sym(name): return "Sym(" + name + ")";
+        case.Label(name): return "Label(" + name + ")";
+    }
+}
+
+fn inlineAsmDump(data: InlineAsmData): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < data.operands.length() {
+        parts.push(asmOperandDump(data.operands[i]));
+        i = i + 1;
+    }
+    return "InlineAsm span=" + spanText(data.span) + " arch=" + data.arch + " mnemonic=" + data.mnemonic + " operands=[" + parts.join(",") + "] tail=" + data.implicitTail.toString();
+}
+
+fn instrDump(ins: Instr): String {
+    switch ins {
+        case.Const(s, dst, lit): return "Const span=" + spanText(s) + " dst=" + locText(dst) + " lit=" + litDump(lit);
+        case.Copy(s, dst, src): return "Copy span=" + spanText(s) + " dst=" + locText(dst) + " src=" + locText(src);
+        case.Cast(s, dst, src): return "Cast span=" + spanText(s) + " dst=" + locText(dst) + " src=" + locText(src);
+        case.Convert(s, dst, src, kind): return "Convert span=" + spanText(s) + " dst=" + locText(dst) + " src=" + locText(src) + " kind=" + convertKindText(kind);
+        case.Arith(s, op, kind, dst, lhs, rhs): return "Arith span=" + spanText(s) + " op=" + arithOpText(op) + " kind=" + numKindText(kind) + " dst=" + locText(dst) + " lhs=" + locText(lhs) + " rhs=" + locText(rhs);
+        case.Fma(s, dst, a, b, c): return "Fma span=" + spanText(s) + " dst=" + locText(dst) + " a=" + locText(a) + " b=" + locText(b) + " c=" + locText(c);
+        case.Cmp(s, op, kind, dst, lhs, rhs): return "Cmp span=" + spanText(s) + " op=" + cmpOpText(op) + " kind=" + numKindText(kind) + " dst=" + locText(dst) + " lhs=" + locText(lhs) + " rhs=" + locText(rhs);
+        case.Not(s, dst, src): return "Not span=" + spanText(s) + " dst=" + locText(dst) + " src=" + locText(src);
+        case.Neg(s, kind, dst, src): return "Neg span=" + spanText(s) + " kind=" + numKindText(kind) + " dst=" + locText(dst) + " src=" + locText(src);
+        case.Concat(s, dst, lhs, rhs): return "Concat span=" + spanText(s) + " dst=" + locText(dst) + " lhs=" + locText(lhs) + " rhs=" + locText(rhs);
+        case.ToStr(s, dst, src): return "ToStr span=" + spanText(s) + " dst=" + locText(dst) + " src=" + locText(src);
+        case.Range(s, dst, lo, hi, inclusive): return "Range span=" + spanText(s) + " dst=" + locText(dst) + " lo=" + locText(lo) + " hi=" + locText(hi) + " inclusive=" + boolText(inclusive);
+        case.Stride(s, dst, range, step): return "Stride span=" + spanText(s) + " dst=" + locText(dst) + " range=" + locText(range) + " step=" + locText(step);
+        case.ArrayNew(s, dst, cap, elemSize): return "ArrayNew span=" + spanText(s) + " dst=" + locText(dst) + " cap=" + cap.toString() + " elem_size=" + elemSize.toString();
+        case.ArrayPush(s, arr, value, elemSize): return "ArrayPush span=" + spanText(s) + " arr=" + locText(arr) + " value=" + locText(value) + " elem_size=" + elemSize.toString();
+        case.ArrayPop(s, dst, arr): return "ArrayPop span=" + spanText(s) + " dst=" + locText(dst) + " arr=" + locText(arr);
+        case.ArrayLen(s, dst, arr): return "ArrayLen span=" + spanText(s) + " dst=" + locText(dst) + " arr=" + locText(arr);
+        case.ArrayGet(s, dst, arr, index, elemSize, unchecked): return "ArrayGet span=" + spanText(s) + " dst=" + locText(dst) + " arr=" + locText(arr) + " index=" + locText(index) + " elem_size=" + elemSize.toString() + " unchecked=" + boolText(unchecked);
+        case.ArraySet(s, arr, index, value, elemSize, unchecked): return "ArraySet span=" + spanText(s) + " arr=" + locText(arr) + " index=" + locText(index) + " value=" + locText(value) + " elem_size=" + elemSize.toString() + " unchecked=" + boolText(unchecked);
+        case.ObjNew(s, dst, klass, size): return "ObjNew span=" + spanText(s) + " dst=" + locText(dst) + " class=" + klass.toString() + " size=" + size.toString();
+        case.ObjNewArena(s, dst, arena, klass, size): return "ObjNewArena span=" + spanText(s) + " dst=" + locText(dst) + " arena=" + locText(arena) + " class=" + klass.toString() + " size=" + size.toString();
+        case.StackAlloc(s, dst, klass, size): return "StackAlloc span=" + spanText(s) + " dst=" + locText(dst) + " class=" + klass.toString() + " size=" + size.toString();
+        case.EnumNew(s, dst, enu, variant, payload): return "EnumNew span=" + spanText(s) + " dst=" + locText(dst) + " enum=" + enu.toString() + " variant=" + variant.toString() + " payload=" + locList(payload);
+        case.EnumPayload(s, dst, scrut, index): return "EnumPayload span=" + spanText(s) + " dst=" + locText(dst) + " scrut=" + locText(scrut) + " index=" + index.toString();
+        case.EnumTag(s, dst, scrut): return "EnumTag span=" + spanText(s) + " dst=" + locText(dst) + " scrut=" + locText(scrut);
+        case.Extract(s, dst, base, index, field): return "Extract span=" + spanText(s) + " dst=" + locText(dst) + " base=" + locText(base) + " index=" + index.toString() + " field=" + field;
+        case.AddrOf(s, dst, src): return "AddrOf span=" + spanText(s) + " dst=" + locText(dst) + " src=" + locText(src);
+        case.PtrLoad(s, dst, ptr, vol): return "PtrLoad span=" + spanText(s) + " dst=" + locText(dst) + " ptr=" + locText(ptr) + " volatile=" + boolText(vol);
+        case.PtrStore(s, ptr, val, vol): return "PtrStore span=" + spanText(s) + " ptr=" + locText(ptr) + " val=" + locText(val) + " volatile=" + boolText(vol);
+        case.RangeLo(s, dst, range): return "RangeLo span=" + spanText(s) + " dst=" + locText(dst) + " range=" + locText(range);
+        case.RangeHi(s, dst, range): return "RangeHi span=" + spanText(s) + " dst=" + locText(dst) + " range=" + locText(range);
+        case.RangeStep(s, dst, range): return "RangeStep span=" + spanText(s) + " dst=" + locText(dst) + " range=" + locText(range);
+        case.GetField(s, dst, obj, field): return "GetField span=" + spanText(s) + " dst=" + locText(dst) + " obj=" + locText(obj) + " field=" + field.toString();
+        case.GetFieldByName(s, dst, obj, field): return "GetFieldByName span=" + spanText(s) + " dst=" + locText(dst) + " obj=" + locText(obj) + " field=" + field;
+        case.SetField(s, obj, field, value): return "SetField span=" + spanText(s) + " obj=" + locText(obj) + " field=" + field.toString() + " value=" + locText(value);
+        case.SetFieldByName(s, obj, field, value): return "SetFieldByName span=" + spanText(s) + " obj=" + locText(obj) + " field=" + field + " value=" + locText(value);
+        case.ClosureNew(s, dst, func, captures, decay, decayThis): return "ClosureNew span=" + spanText(s) + " dst=" + locText(dst) + " func=" + func.toString() + " captures=" + locList(captures) + " decay=" + boolText(decay) + " decay_this=" + boolText(decayThis);
+        case.Call(call): return callDump(call);
+        case.GenRefOf(s, dst, obj): return "GenRefOf span=" + spanText(s) + " dst=" + locText(dst) + " obj=" + locText(obj);
+        case.GenRefEmpty(s, dst): return "GenRefEmpty span=" + spanText(s) + " dst=" + locText(dst);
+        case.GenRefGet(s, dst, gref): return "GenRefGet span=" + spanText(s) + " dst=" + locText(dst) + " gref=" + locText(gref);
+        case.GenRefInvalidate(s, obj): return "GenRefInvalidate span=" + spanText(s) + " obj=" + locText(obj);
+        case.ThreadSpawn(s, dst, func, closure, retTag):
+        let closureText = "-";
+        if closure != null {
+            closureText = "%" + (closure as Int).toString();
+        }
+        return "ThreadSpawn span=" + spanText(s) + " dst=" + locText(dst) + " func=" + func.toString() + " closure=" + closureText + " ret_tag=" + retTag.toString();
+        case.ThreadJoin(s, dst, handle): return "ThreadJoin span=" + spanText(s) + " dst=" + locText(dst) + " handle=" + locText(handle);
+        case.PoolInit(s, dst, id, workers): return "PoolInit span=" + spanText(s) + " dst=" + locText(dst) + " id=" + locText(id) + " workers=" + locText(workers);
+        case.PoolSubmit(s, dst, pool, func, arg, closure, retTag):
+        let argText = "-";
+        if arg != null {
+            argText = "%" + (arg as Int).toString();
+        }
+        let closureText2 = "-";
+        if closure != null {
+            closureText2 = "%" + (closure as Int).toString();
+        }
+        return "PoolSubmit span=" + spanText(s) + " dst=" + locText(dst) + " pool=" + locText(pool) + " func=" + func.toString() + " arg=" + argText + " closure=" + closureText2 + " ret_tag=" + retTag.toString();
+        case.PoolParallelFor(s, pool, start, end, chunk, func, closure):
+        let closureText3 = "-";
+        if closure != null {
+            closureText3 = "%" + (closure as Int).toString();
+        }
+        return "PoolParallelFor span=" + spanText(s) + " pool=" + locText(pool) + " start=" + locText(start) + " end=" + locText(end) + " chunk=" + locText(chunk) + " func=" + func.toString() + " closure=" + closureText3;
+        case.PoolJoin(s, pool): return "PoolJoin span=" + spanText(s) + " pool=" + locText(pool);
+        case.PoolShutdown(s, pool): return "PoolShutdown span=" + spanText(s) + " pool=" + locText(pool);
+        case.VecNew(s, dst, kind, x, y, z, w): return "VecNew span=" + spanText(s) + " dst=" + locText(dst) + " kind=" + vecKindText(kind) + " x=" + locText(x) + " y=" + locText(y) + " z=" + locText(z) + " w=" + locText(w);
+        case.VecSplat(s, dst, kind, val): return "VecSplat span=" + spanText(s) + " dst=" + locText(dst) + " kind=" + vecKindText(kind) + " val=" + locText(val);
+        case.VecExtract(s, dst, vec, lane): return "VecExtract span=" + spanText(s) + " dst=" + locText(dst) + " vec=" + locText(vec) + " lane=" + locText(lane);
+        case.VecInsert(s, dst, vec, lane, val): return "VecInsert span=" + spanText(s) + " dst=" + locText(dst) + " vec=" + locText(vec) + " lane=" + lane.toString() + " val=" + locText(val);
+        case.VecArith(s, dst, op, kind, lhs, rhs): return "VecArith span=" + spanText(s) + " dst=" + locText(dst) + " op=" + vecOpText(op) + " kind=" + vecKindText(kind) + " lhs=" + locText(lhs) + " rhs=" + locText(rhs);
+        case.VecUnary(s, dst, op, src): return "VecUnary span=" + spanText(s) + " dst=" + locText(dst) + " op=" + vecUnaryOpText(op) + " src=" + locText(src);
+        case.VecDot(s, dst, lhs, rhs): return "VecDot span=" + spanText(s) + " dst=" + locText(dst) + " lhs=" + locText(lhs) + " rhs=" + locText(rhs);
+        case.ReleaseField(s, obj, field, local): return "ReleaseField span=" + spanText(s) + " obj=" + locText(obj) + " field=" + field.toString() + " local=" + boolText(local);
+        case.Retain(s, obj, local): return "Retain span=" + spanText(s) + " obj=" + locText(obj) + " local=" + boolText(local);
+        case.Release(s, obj, local): return "Release span=" + spanText(s) + " obj=" + locText(obj) + " local=" + boolText(local);
+        case.ReleaseAs(s, obj, klass, local): return "ReleaseAs span=" + spanText(s) + " obj=" + locText(obj) + " class=" + klass.toString() + " local=" + boolText(local);
+        case.RunDefers(s, keep): return "RunDefers span=" + spanText(s) + " keep=" + keep.toString();
+        case.Assert(s, cond, message): return "Assert span=" + spanText(s) + " cond=" + locText(cond) + " message=" + locText(message);
+        case.Panic(s, message): return "Panic span=" + spanText(s) + " message=" + locText(message);
+        case.StaticLoad(s, dst, slot): return "StaticLoad span=" + spanText(s) + " dst=" + locText(dst) + " slot=" + slot.toString();
+        case.StaticStore(s, slot, src): return "StaticStore span=" + spanText(s) + " slot=" + slot.toString() + " src=" + locText(src);
+        case.InlineAsm(data): return inlineAsmDump(data);
+        case.AsmLabel(s, name): return "AsmLabel span=" + spanText(s) + " name=" + name;
+        case.Defer(s, body):
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < body.length() {
+            parts.push(instrDump(body[i]));
+            i = i + 1;
+        }
+        return "Defer span=" + spanText(s) + " body=[" + parts.join(" | ") + "]";
+    }
+}
+
+fn switchPatDump(pat: SwitchPat): String {
+    switch pat {
+        case.Int(v): return "Int(" + v.toString() + ")";
+        case.Is(tag, source, check): return "Is(" + tag + "," + locText(source) + "," + isDecisionDump(check) + ")";
+        case.Range(lo, hi, inclusive): return "Range(" + lo.toString() + "," + hi.toString() + "," + boolText(inclusive) + ")";
+        case.Enum(enu, variant): return "Enum(" + enu.toString() + "," + variant.toString() + ")";
+    }
+}
+
+fn termDump(term: Terminator): String {
+    switch term {
+        case.Ret(v): return "Ret " + locList(v);
+        case.Br(bb): return "Br " + bb.toString();
+        case.BrIf(s, cond, thenBb, elseBb): return "BrIf span=" + spanText(s) + " cond=" + locText(cond) + " then=" + thenBb.toString() + " else=" + elseBb.toString();
+        case.BrErr(s, err, catchBb, catchBind, nextBb, depth): return "BrErr span=" + spanText(s) + " err=" + locText(err) + " catch=" + catchBb.toString() + " bind=" + locText(catchBind) + " next=" + nextBb.toString() + " depth=" + depth.toString();
+        case.Switch(s, scrut, cases, defBb):
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < cases.length() {
+            parts.push(switchPatDump(cases[i].pat) + "->" + cases[i].bb.toString());
+            i = i + 1;
+        }
+        return "Switch span=" + spanText(s) + " scrut=" + locText(scrut) + " cases=[" + parts.join(",") + "] default=" + defBb.toString();
+        case.Throw(s, src, catchBind):
+        let catchText = "-";
+        if catchBind != null {
+            let cb2: CatchBinding = catchBind as CatchBinding;
+            catchText = "(" + cb2.bb.toString() + "," + locText(cb2.local) + "," + cb2.depth.toString() + ")";
+        }
+        return "Throw span=" + spanText(s) + " src=" + locText(src) + " catch=" + catchText;
+        case.Rethrow(s, catchBb, err, depth): return "Rethrow span=" + spanText(s) + " catch=" + catchBb.toString() + " err=" + locText(err) + " depth=" + depth.toString();
+        case.Unreachable(s): return "Unreachable span=" + spanText(s);
+    }
+}
+
+fn receiptKindText(kind: ReceiptKind): String {
+    switch kind {
+        case.AccumV1: return "AccumV1";
+        case.AccumPeel: return "AccumPeel";
+        case.BceVersioned: return "BceVersioned";
+    }
+}
+
+fn perfCodeText(code: PerfCode): String {
+    switch code {
+        case.P101: return "P101";
+        case.P102: return "P102";
+        case.P201: return "P201";
+        case.P202: return "P202";
+        case.P203: return "P203";
+    }
+}
+
+fn missedReasonText(reason: MissedReason): String {
+    switch reason {
+        case.Alias: return "Alias";
+        case.ZeroInit: return "ZeroInit";
+        case.CostGate: return "CostGate";
+        case.SubscriptRole: return "SubscriptRole";
+    }
+}
+
+fn intMapText(map: Map<String, Int>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        let v = map.get(keys[i]);
+        let n = -2;
+        if v != null {
+            n = v as Int;
+        }
+        parts.push(keys[i] + "=" + n.toString());
+        i = i + 1;
+    }
+    return "\u{7b}" + parts.join(",") + "\u{7d}";
+}
+
+fn classDump(index: Int, c: ClassDesc): String {
+    let fields: Array<String> = [];
+    let i = 0;
+    while i < c.fields.length() {
+        let f = c.fields[i];
+        fields.push(f.name + ":" + typeKey(f.ty) + ":" + boolText(f.priv) + ":" + f.owner);
+        i = i + 1;
+    }
+    let methodKeys = c.methods.sortedKeys();
+    let methods: Array<String> = [];
+    let mi = 0;
+    while mi < methodKeys.length() {
+        let mr = c.methods.get(methodKeys[mi]) as MethodRef;
+        methods.push(methodKeys[mi] + "=" + mr.id.toString() + ":" + boolText(mr.priv) + ":" + mr.owner);
+        mi = mi + 1;
+    }
+    let deinitText = "-1";
+    if c.deinitFn != null {
+        deinitText = (c.deinitFn as Int).toString();
+    }
+    let dtorText = "-1";
+    if c.dtor != null {
+        dtorText = (c.dtor as Int).toString();
+    }
+    let parentText = "-1";
+    if c.parent != null {
+        parentText = (c.parent as Int).toString();
+    }
+    return "class " + index.toString() + " name=" + c.name + " struct=" + boolText(c.isStruct) + " tparams=" + strList(c.typeParams) + " fields=[" + fields.join(",") + "] field_index=" + intMapText(c.fieldIndex) + " methods=\u{7b}" + methods.join(",") + "\u{7d} deinit=" + deinitText + " dtor=" + dtorText + " ifaces=" + intList(c.ifaces) + " parent=" + parentText;
+}
+
+fn ifaceDump(index: Int, it: InterfaceDesc): String {
+    let methods: Array<String> = [];
+    let i = 0;
+    while i < it.methods.length() {
+        let m = it.methods[i];
+        methods.push(m.name + ":(" + typeKeyList(m.params) + ")->" + typeKey(m.ret) + ":" + boolText(m.throwsFlag));
+        i = i + 1;
+    }
+    return "interface " + index.toString() + " name=" + it.name + " tparams=" + strList(it.typeParams) + " methods=[" + methods.join(",") + "] method_index=" + intMapText(it.methodIndex);
+}
+
+fn typeKeyList(xs: Array<LirType>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(typeKey(xs[i]));
+        i = i + 1;
+    }
+    return parts.join(";");
+}
+
+fn enumDump(index: Int, e: EnumDesc): String {
+    let vars: Array<String> = [];
+    let i = 0;
+    while i < e.variants.length() {
+        vars.push(e.variants[i].name + ":(" + typeKeyList(e.variants[i].payload) + ")");
+        i = i + 1;
+    }
+    let dtorText2 = "-1";
+    if e.dtor != null {
+        dtorText2 = (e.dtor as Int).toString();
+    }
+    return "enum " + index.toString() + " name=" + e.name + " variants=[" + vars.join(",") + "] variant_index=" + intMapText(e.variantIndex) + " dtor=" + dtorText2;
+}
+
+fn fnDump(index: Int, f: Function): String {
+    let asmText = "-";
+    if f.asmExport != null {
+        asmText = f.asmExport as String;
+    }
+    let head = "fn " + index.toString() + " name=" + f.name + " params=" + typeList(f.params) + " sig_params=" + typeList(f.sigParams) + " ret=" + typeKey(f.ret) + " throws=" + boolText(f.throwsFlag) + " unsafe=" + boolText(f.isUnsafe) + " self=" + boolText(f.methodSelf) + " pub=" + boolText(f.isPub) + " closure=" + boolText(f.isClosure) + " features=" + strList(f.targetFeatures) + " naked=" + boolText(f.naked) + " section=" + f.section + " align=" + f.align.toString() + " asm_export=" + asmText + " locals=" + typeList(f.locals);
+    let lines: Array<String> = [head];
+    let bi = 0;
+    while bi < f.blocks.length() {
+        lines.push(" block " + bi.toString() + ":");
+        let b: Block = f.blocks[bi];
+        let ii = 0;
+        while ii < b.instrs.length() {
+            lines.push("  " + instrDump(b.instrs[ii]));
+            ii = ii + 1;
+        }
+        lines.push("  term " + termDump(b.term));
+        bi = bi + 1;
+    }
+    return lines.join("\n");
+}
+
+fn dumpModule(module: Module): String {
+    let lines: Array<String> = ["module"];
+    let i = 0;
+    while i < module.classes.length() {
+        lines.push(classDump(i, module.classes[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < module.interfaces.length() {
+        lines.push(ifaceDump(i, module.interfaces[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < module.enums.length() {
+        lines.push(enumDump(i, module.enums[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < module.functions.length() {
+        lines.push(fnDump(i, module.functions[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < module.foreign.length() {
+        let f = module.foreign[i];
+        lines.push("foreign " + i.toString() + " local=" + f.local + " lib=" + f.lib + " symbol=" + f.symbol + " params=" + typeList(f.params) + " ret=" + typeKey(f.ret));
+        i = i + 1;
+    }
+    lines.push("class_index=" + intMapText(module.classIndex));
+    lines.push("interface_index=" + intMapText(module.interfaceIndex));
+    lines.push("enum_index=" + intMapText(module.enumIndex));
+    lines.push("fn_index=" + intMapText(module.fnIndex));
+    lines.push("foreign_index=" + intMapText(module.foreignIndex));
+    lines.push("array_dtors=" + intMapText(module.arrayDtors));
+    let specKeys = module.specializations.sortedKeys();
+    let specs: Array<String> = [];
+    let si = 0;
+    while si < specKeys.length() {
+        let v = module.specializations.get(specKeys[si]) as String;
+        specs.push(specKeyPart0(specKeys[si]) + "=" + specKeyPart1(specKeys[si]) + "->" + v);
+        si = si + 1;
+    }
+    lines.push("specializations=\u{7b}" + specs.join(",") + "\u{7d}");
+    lines.push("statics=" + typeList(module.statics));
+    let nsKeys = module.namespaces.sortedKeys();
+    let ni = 0;
+    while ni < nsKeys.length() {
+        let ns = module.namespaces.get(nsKeys[ni]) as NamespaceDesc;
+        lines.push("namespace " + nsKeys[ni] + ":" + prettyNamespaceDesc(ns));
+        ni = ni + 1;
+    }
+    i = 0;
+    while i < module.transformReceipts.length() {
+        let r: TransformReceipt = module.transformReceipts[i];
+        lines.push("receipt func=" + r.func + " kind=" + receiptKindText(r.kind) + " span=" + spanText(r.span));
+        i = i + 1;
+    }
+    i = 0;
+    while i < module.missedReductions.length() {
+        let r: MissedReduction = module.missedReductions[i];
+        let allocText = "-";
+        if r.alloc != null {
+            allocText = spanText(r.alloc as Span);
+        }
+        lines.push("missed func=" + r.func + " reason=" + missedReasonText(r.reason) + " span=" + spanText(r.span) + " trip=" + r.innerTrip.toString() + " alloc=" + allocText);
+        i = i + 1;
+    }
+    i = 0;
+    while i < module.perfLints.length() {
+        let r: PerfLint = module.perfLints[i];
+        lines.push("perf func=" + r.func + " code=" + perfCodeText(r.code) + " span=" + spanText(r.span) + " msg=" + r.message + " hint=" + r.hint);
+        i = i + 1;
+    }
+    lines.push("end");
+    return lines.join("\n") + "\n";
+}
+
+fn dumpDiags(diags: Array<Diagnostic>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < diags.length() {
+        let d = diags[i];
+        parts.push(diagLine(d));
+        i = i + 1;
+    }
+    if parts.length() == 0 {
+        return "";
+    }
+    return parts.join("\n") + "\n";
+}
+
+fn diagLine(d: Diagnostic): String {
+    let kind = "error";
+    if d.code.isPerfNote() {
+        kind = "note";
+    } else if d.code.isWarning() {
+        kind = "warning";
+    }
+    let out = kind + "[" + d.code.asStr() + "]: " + d.message;
+    if d.span != null {
+        let sp = d.span as Span;
+        out = out + " (" + sp.start.toString() + ".." + sp.end.toString() + ")";
+    }
+    if d.hint != null {
+        out = out + " hint: " + (d.hint as String);
+    }
+    return out;
+}

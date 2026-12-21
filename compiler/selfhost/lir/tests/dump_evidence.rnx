@@ -1,0 +1,711 @@
+//! Phase 8a equivalence harness. With `RNX_8A_DUMP_DIR` set, writes the
+//! dumps the Rust oracle in `/tmp/opencode/lir8a-oracle` produces for
+//! byte comparison (kitchen module, helper outputs, one verify module
+//! per diagnostic area, and a generated big module); without the
+//! variable every test here is a no-op beyond always-on assertions.
+import {
+    Module,
+    ClassDesc,
+    InterfaceDesc,
+    EnumDesc,
+    Function,
+    Block,
+    FieldDesc,
+    MethodRef,
+    IfaceMethod,
+    VariantDesc,
+    NsExport,
+    NamespaceDesc,
+    ForeignFn,
+    TransformReceipt,
+    MissedReduction,
+    PerfLint,
+    CallData,
+    InlineAsmData,
+    SwitchCase,
+    CatchBinding,
+    Span,
+    LirType,
+    Lit,
+    Instr,
+    Terminator,
+    SwitchPat,
+    CallTarget,
+    AsmOperand,
+    AsmRegKind,
+    IsDecision,
+    ArithOp,
+    CmpOp,
+    NumKind,
+    ConvertKind,
+    VecKind,
+    VecOp,
+    VecUnaryOp,
+    FloatKind,
+    ReceiptKind,
+    PerfCode,
+    MissedReason,
+    NsKind,
+    specKey,
+    typeKey,
+    prettyKind,
+    prettyKindCode,
+    flatSig,
+    resolveIsText,
+    classIdxByName,
+    ifaceIdxByName,
+    ancestorsOf,
+    isSubclassOf,
+    subclassesOf,
+    prettyFieldDesc,
+    prettyVariantDesc,
+    usedNativeSymbolsPairs,
+    usedNativeSymbols,
+    nativeLibs,
+    cleanNativeLib,
+    fieldOffset,
+    instanceSize,
+    enumMaxPayloads,
+    enumInstanceSize,
+    lirTyMatches,
+    isCAbi,
+    elemSize,
+    prettyNamespaceDesc,
+    parseNamespaceDesc,
+    nsKindText,
+    nsEscape,
+    parseI64Text,
+    IntParseResult,
+    u64BitsParse,
+    u64BitsText,
+    flattenInstrs,
+    boolText,
+    isUnionEnum,
+    verify,
+    verifyParallel,
+    dumpModule,
+    dumpDiags,
+    instrDump
+} from "../lib";
+import { Map } from "@std/collections";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+import fs from "@std/fs";
+
+fn sp(a: Int, b: Int): Span {
+    return Span(a, b);
+}
+
+fn dumpDir(): String {
+    return Env.get("RNX_8A_DUMP_DIR");
+}
+
+fn writeDump(name: String, text: String): Void {
+    let dir = dumpDir();
+    fs.mkdirAll(dir);
+    let r = fs.writeText(dir + "/" + name, text, .Overwrite);
+    assert(r.isOk(), "dump write " + name);
+}
+
+fn intMapOf(pairs: Array<String>): Map<String, Int> {
+    let m = new Map<String, Int>();
+    let i = 0;
+    while i < pairs.length() {
+        let kv = pairs[i];
+        let eq = indexOfCharLocal(kv, "=");
+        m.set(kv.slice(0, eq), parseI64Text(kv.slice(eq + 1, kv.length())).value);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn indexOfCharLocal(s: String, ch: String): Int {
+    let i = 0;
+    while i < s.length() {
+        if s.slice(i, i + 1) == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn simpleFn(name: String, locals: Array<LirType>, blocks: Array<Block>): Function {
+    return new Function(name, [], [], LirType.Void, false, false, false, false, false, [], false, "", 0, null, locals, blocks);
+}
+
+fn buildKitchen(): Module {
+    let m = new Module();
+    let pointFieldIndex = intMapOf(["x=0", "y=1"]);
+    let pointMethods = new Map<String, MethodRef>();
+    pointMethods.set("move", new MethodRef(5, false, "app.Point"));
+    pointMethods.set("secret", new MethodRef(7, true, "app.Point"));
+    m.classes.push(new ClassDesc("app.Point", false, ["T"], [new FieldDesc("x", LirType.I64, false, "app.Point"), new FieldDesc("y", LirType.F64(FloatKind.Strict), true, "app.Point")], pointFieldIndex, pointMethods, 9, null, [0], 1));
+    m.classes.push(new ClassDesc("app.Base", true, [], [], new Map<String, Int>(), new Map<String, MethodRef>(), null, null, [], null));
+    m.classes.push(new ClassDesc("other.Point", true, [], [new FieldDesc("z", LirType.Str, false, "other.Point")], intMapOf(["z=0"]), new Map<String, MethodRef>(), null, 2, [], null));
+    m.classIndex.set("app.Point", 0);
+    m.classIndex.set("app.Base", 1);
+    m.classIndex.set("other.Point", 2);
+    m.interfaces.push(new InterfaceDesc("app.Draw", ["T"], [new IfaceMethod("draw", [LirType.I64, LirType.Str], LirType.Bool, false), new IfaceMethod("fail", [], LirType.Void, true)], intMapOf(["draw=0", "fail=1"])));
+    m.interfaceIndex.set("app.Draw", 0);
+    m.enums.push(new EnumDesc("app.Color", [new VariantDesc("Red", []), new VariantDesc("Pair", [LirType.I64, LirType.Str])], intMapOf(["Red=0", "Pair=1"]), null));
+    m.enums.push(new EnumDesc("mod.__rnx_union_val", [new VariantDesc("VInt", [LirType.I64]), new VariantDesc("VStr", [LirType.Str])], intMapOf(["VInt=0", "VStr=1"]), 4));
+    m.enumIndex.set("app.Color", 0);
+    m.enumIndex.set("mod.__rnx_union_val", 1);
+    let s = sp(10, 20);
+    let mainInstrs: Array<Instr> = [];
+    mainInstrs.push(Instr.Const(s, 2, Lit.Int(-42)));
+    mainInstrs.push(Instr.Const(s, 3, Lit.Str("hi|there;x")));
+    mainInstrs.push(Instr.Const(s, 5, Lit.Float(-1.5, FloatKind.Fast)));
+    mainInstrs.push(Instr.Const(s, 7, Lit.UInt(9)));
+    mainInstrs.push(Instr.Const(s, 4, Lit.Bool(true)));
+    mainInstrs.push(Instr.Const(s, 18, Lit.Null));
+    mainInstrs.push(Instr.Copy(s, 0, 1));
+    mainInstrs.push(Instr.Cast(s, 0, 1));
+    mainInstrs.push(Instr.Convert(s, 0, 1, ConvertKind.IntToFloat(FloatKind.Strict)));
+    mainInstrs.push(Instr.Convert(s, 0, 1, ConvertKind.FloatToInt));
+    mainInstrs.push(Instr.Convert(s, 0, 1, ConvertKind.F32ToF64));
+    mainInstrs.push(Instr.Convert(s, 0, 1, ConvertKind.F64ToF32));
+    mainInstrs.push(Instr.Arith(s, ArithOp.Shl, NumKind.Float(FloatKind.Fast), 5, 5, 6));
+    mainInstrs.push(Instr.Arith(s, ArithOp.Zshr, NumKind.UInt, 0, 1, 2));
+    mainInstrs.push(Instr.Fma(s, 5, 5, 6, 0));
+    mainInstrs.push(Instr.Cmp(s, CmpOp.GtEq, NumKind.Int, 4, 0, 1));
+    mainInstrs.push(Instr.Not(s, 4, 4));
+    mainInstrs.push(Instr.Neg(s, NumKind.Int, 0, 1));
+    mainInstrs.push(Instr.Concat(s, 3, 3, 3));
+    mainInstrs.push(Instr.ToStr(s, 3, 0));
+    mainInstrs.push(Instr.Range(s, 15, 0, 1, true));
+    mainInstrs.push(Instr.Stride(s, 15, 15, 1));
+    mainInstrs.push(Instr.ArrayNew(s, 10, 4, 8));
+    mainInstrs.push(Instr.ArrayPush(s, 10, 0, 8));
+    mainInstrs.push(Instr.ArrayPop(s, 0, 10));
+    mainInstrs.push(Instr.ArrayLen(s, 0, 10));
+    mainInstrs.push(Instr.ArrayGet(s, 0, 10, 1, 8, false));
+    mainInstrs.push(Instr.ArraySet(s, 10, 1, 0, 4, true));
+    mainInstrs.push(Instr.ObjNew(s, 11, 0, 32));
+    mainInstrs.push(Instr.ObjNewArena(s, 11, 21, 0, 32));
+    mainInstrs.push(Instr.StackAlloc(s, 11, 1, 16));
+    mainInstrs.push(Instr.EnumNew(s, 12, 0, 1, [0, 3]));
+    mainInstrs.push(Instr.EnumPayload(s, 0, 12, 1));
+    mainInstrs.push(Instr.EnumTag(s, 0, 12));
+    mainInstrs.push(Instr.Extract(s, 0, 9, 0, "0"));
+    mainInstrs.push(Instr.AddrOf(s, 20, 0));
+    mainInstrs.push(Instr.PtrLoad(s, 0, 20, true));
+    mainInstrs.push(Instr.PtrStore(s, 20, 0, false));
+    mainInstrs.push(Instr.RangeLo(s, 0, 15));
+    mainInstrs.push(Instr.RangeHi(s, 0, 15));
+    mainInstrs.push(Instr.RangeStep(s, 0, 15));
+    mainInstrs.push(Instr.GetField(s, 0, 11, 1));
+    mainInstrs.push(Instr.GetFieldByName(s, 0, 11, "x"));
+    mainInstrs.push(Instr.SetField(s, 11, 0, 0));
+    mainInstrs.push(Instr.SetFieldByName(s, 11, "y", 5));
+    mainInstrs.push(Instr.ClosureNew(s, 24, 1, [0, 3], true, false));
+    mainInstrs.push(Instr.Call(new CallData(s, [0], 16, CallTarget.Fn(1), [0, 1])));
+    mainInstrs.push(Instr.Call(new CallData(s, [], null, CallTarget.Method(0, 5), [11])));
+    mainInstrs.push(Instr.Call(new CallData(s, [3], null, CallTarget.Dyn(11, "draw"), [])));
+    mainInstrs.push(Instr.Call(new CallData(s, [0], null, CallTarget.Builtin("__rnx_len"), [10])));
+    mainInstrs.push(Instr.Call(new CallData(s, [24], null, CallTarget.Value(24), [0])));
+    mainInstrs.push(Instr.Call(new CallData(s, [0], null, CallTarget.Foreign("c", "puts"), [20])));
+    mainInstrs.push(Instr.GenRefOf(s, 13, 11));
+    mainInstrs.push(Instr.GenRefEmpty(s, 14));
+    mainInstrs.push(Instr.GenRefGet(s, 11, 13));
+    mainInstrs.push(Instr.GenRefInvalidate(s, 11));
+    mainInstrs.push(Instr.ThreadSpawn(s, 21, 1, null, 3));
+    mainInstrs.push(Instr.ThreadJoin(s, 0, 21));
+    mainInstrs.push(Instr.PoolInit(s, 21, 0, 1));
+    mainInstrs.push(Instr.PoolSubmit(s, 0, 21, 1, 1, 24, 4));
+    mainInstrs.push(Instr.PoolParallelFor(s, 21, 0, 1, 2, 1, null));
+    mainInstrs.push(Instr.PoolJoin(s, 21));
+    mainInstrs.push(Instr.PoolShutdown(s, 21));
+    mainInstrs.push(Instr.VecNew(s, 22, VecKind.F, 5, 6, 0, 1));
+    mainInstrs.push(Instr.VecSplat(s, 23, VecKind.I, 0));
+    mainInstrs.push(Instr.VecExtract(s, 0, 22, 1));
+    mainInstrs.push(Instr.VecInsert(s, 22, 22, 2, 0));
+    mainInstrs.push(Instr.VecArith(s, 22, VecOp.Add, VecKind.F, 22, 22));
+    mainInstrs.push(Instr.VecUnary(s, 22, VecUnaryOp.Sqrt, 22));
+    mainInstrs.push(Instr.VecDot(s, 5, 22, 22));
+    mainInstrs.push(Instr.ReleaseField(s, 11, 0, false));
+    mainInstrs.push(Instr.Retain(s, 11, true));
+    mainInstrs.push(Instr.Release(s, 11, false));
+    mainInstrs.push(Instr.ReleaseAs(s, 11, 0, false));
+    mainInstrs.push(Instr.Defer(s, [Instr.Copy(s, 1, 0), Instr.Retain(s, 11, false)]));
+    mainInstrs.push(Instr.RunDefers(s, 2));
+    mainInstrs.push(Instr.Assert(s, 4, 3));
+    mainInstrs.push(Instr.Panic(s, 3));
+    mainInstrs.push(Instr.StaticLoad(s, 0, 1));
+    mainInstrs.push(Instr.StaticStore(s, 0, 3));
+    mainInstrs.push(Instr.InlineAsm(new InlineAsmData(s, "x86_64", "add", [AsmOperand.Reg(0, 1, 1, 2, AsmRegKind.WReg), AsmOperand.Imm(3), AsmOperand.Mem(20), AsmOperand.Sym("ext_sym"), AsmOperand.Label("lp")], 7)));
+    mainInstrs.push(Instr.AsmLabel(s, "top"));
+    let mainLocals: Array<LirType> = [
+        LirType.I64, LirType.I64, LirType.I64, LirType.Str, LirType.Bool,
+        LirType.F64(FloatKind.Strict), LirType.F64(FloatKind.Fast), LirType.U64, LirType.I8,
+        LirType.Tuple([LirType.I64, LirType.Bool]),
+        LirType.Array(LirType.I64),
+        LirType.Obj("app.Point"),
+        LirType.Enum(0),
+        LirType.GenRef("app.Point"),
+        LirType.GenRef(null),
+        LirType.Range, LirType.Error, LirType.Void, LirType.Null, LirType.Any,
+        LirType.Pointer(LirType.I64),
+        LirType.Pool, LirType.Vec4f, LirType.Vec4i, LirType.Closure, LirType.F32(FloatKind.Fast)];
+        let switchCases: Array<SwitchCase> = [
+            new SwitchCase(SwitchPat.Int(3), 1),
+            new SwitchCase(SwitchPat.Is("I64", 19, IsDecision.Tag(0)), 2),
+            new SwitchCase(SwitchPat.Range(0, 9, true), 3),
+            new SwitchCase(SwitchPat.Enum(0, 1), 1)];
+            let mainFn = new Function("main.main", [], [], LirType.I64, true, false, false, true, false, ["avx2"], false, ".text", 8, "main_export", mainLocals, [
+                new Block(mainInstrs, Terminator.Switch(s, 0, switchCases, 0)),
+                new Block([], Terminator.Ret([0])),
+                new Block([Instr.Const(s, 0, Lit.Int(1))], Terminator.Br(3)),
+                new Block([], Terminator.BrIf(s, 4, 1, 2))]);
+                m.functions.push(mainFn);
+                let moveFn = new Function("app.Point.move", [LirType.Obj("app.Point")], [LirType.Obj("app.Point"), LirType.I64], LirType.Void, false, true, true, false, false, [], false, "", 0, null, [LirType.Obj("app.Point"), LirType.I64], [
+                    new Block([Instr.Copy(s, 1, 0)], Terminator.BrErr(s, 1, 1, 1, 2, 3)),
+                    new Block([], Terminator.Rethrow(s, 2, 1, 1)),
+                    new Block([], Terminator.Throw(s, 1, null))]);
+                    m.functions.push(moveFn);
+                    let closureFn = new Function("main.closure0", [LirType.I64], [LirType.I64], LirType.I64, false, false, false, false, true, [], true, ".rodata", 4, null, [LirType.I64, LirType.I64], [
+                        new Block([Instr.Copy(s, 1, 0)], Terminator.Unreachable(sp(5, 9)))]);
+                        m.functions.push(closureFn);
+                        m.fnIndex.set("main.main", 0);
+                        m.fnIndex.set("app.Point.move", 1);
+                        m.fnIndex.set("main.closure0", 2);
+                        m.foreign.push(new ForeignFn("puts_wrap", "c", "puts", [LirType.Pointer(LirType.I64)], LirType.I64));
+                        m.foreign.push(new ForeignFn("sin_wrap", "local:libm", "sin", [LirType.F64(FloatKind.Strict)], LirType.F64(FloatKind.Fast)));
+                        m.foreignIndex.set("puts_wrap", 0);
+                        m.foreignIndex.set("sin_wrap", 1);
+                        m.arrayDtors.set("I64", 3);
+                        m.specializations.set(specKey("app.Point", "I64"), "app.Point.I64");
+                        m.specializations.set(specKey("Vec", "Str"), "VecStr");
+                        m.statics.push(LirType.I64);
+                        m.statics.push(LirType.Str);
+                        let nsExports: Array<NsExport> = [
+                            new NsExport("main", NsKind.Function),
+                            new NsExport("Point", NsKind.Class),
+                            new NsExport("Color", NsKind.Enum),
+                            new NsExport("PI", NsKind.Const(Lit.Float(3.5, FloatKind.Fast))),
+                            new NsExport("NAME", NsKind.Const(Lit.Str("a|b;c:d,e=f\\g"))),
+                            new NsExport("NEG", NsKind.Const(Lit.Int(-7))),
+                            new NsExport("BIG", NsKind.Const(Lit.UInt(9))),
+                            new NsExport("ON", NsKind.Const(Lit.Bool(true))),
+                            new NsExport("ZERO", NsKind.Const(Lit.Null))];
+                            m.namespaces.set("app", new NamespaceDesc("app", "app", nsExports));
+                            m.transformReceipts.push(new TransformReceipt("main.main", ReceiptKind.AccumV1, sp(1, 2)));
+                            m.transformReceipts.push(new TransformReceipt("main.main", ReceiptKind.BceVersioned, sp(3, 4)));
+                            m.missedReductions.push(new MissedReduction("app.Point.move", MissedReason.Alias, sp(5, 6), 128, sp(7, 8)));
+                            m.missedReductions.push(new MissedReduction("app.Point.move", MissedReason.CostGate, sp(9, 10), 0, null));
+                            m.perfLints.push(new PerfLint("main.main", PerfCode.P202, sp(11, 12), "search in loop", "hoist it"));
+                            m.perfLints.push(new PerfLint("main.main", PerfCode.P101, sp(13, 14), "restructured", ""));
+                            return m;
+}
+
+fn buildV1(): Module {
+    let m = new Module();
+    m.functions.push(simpleFn("f", [], []));
+    return m;
+}
+
+fn buildV2(): Module {
+    let m = new Module();
+    let s = sp(1, 3);
+    m.functions.push(simpleFn("f", [LirType.I64], [
+        new Block([Instr.Const(s, 5, Lit.Int(1)), Instr.Copy(s, 9, 8)], Terminator.Ret([7, 1]))]));
+        return m;
+}
+
+fn buildV3(): Module {
+    let m = new Module();
+    let s = sp(1, 3);
+    m.functions.push(simpleFn("br", [LirType.I64], [new Block([], Terminator.Br(9))]));
+    m.functions.push(simpleFn("brif", [LirType.I64], [new Block([], Terminator.BrIf(s, 9, 8, 7))]));
+    m.functions.push(simpleFn("brerr", [LirType.I64], [new Block([], Terminator.BrErr(s, 9, 8, 7, 6, 0))]));
+    let cases: Array<SwitchCase> = [
+        new SwitchCase(SwitchPat.Int(1), 8),
+        new SwitchCase(SwitchPat.Is("x", 10, IsDecision.Const(true)), 7)];
+        m.functions.push(simpleFn("sw", [LirType.I64], [new Block([], Terminator.Switch(s, 9, cases, 6))]));
+        m.functions.push(simpleFn("thr", [LirType.I64], [
+            new Block([], Terminator.Throw(s, 9, new CatchBinding(8, 7, 0))),
+            new Block([], Terminator.Throw(s, 0, null))]));
+            m.functions.push(simpleFn("rthr", [LirType.I64], [new Block([], Terminator.Rethrow(s, 5, 9, 0))]));
+            return m;
+}
+
+fn buildV4(): Module {
+    let m = new Module();
+    let s = sp(1, 3);
+    m.enums.push(new EnumDesc("E", [new VariantDesc("Red", []), new VariantDesc("Pair", [LirType.I64, LirType.Str])], intMapOf(["Red=0", "Pair=1"]), null));
+    m.classes.push(new ClassDesc("P", false, [], [new FieldDesc("x", LirType.I64, false, "P"), new FieldDesc("y", LirType.I64, false, "P")], intMapOf(["x=0", "y=1"]), new Map<String, MethodRef>(), null, null, [], null));
+    m.functions.push(simpleFn("f", [LirType.I64, LirType.I64, LirType.I64], [
+        new Block([
+            Instr.EnumNew(s, 0, 9, 0, []),
+            Instr.EnumNew(s, 0, 0, 9, []),
+            Instr.EnumNew(s, 0, 0, 1, [7]),
+            Instr.EnumNew(s, 0, 0, 1, [9, 8]),
+            Instr.ObjNew(s, 0, 9, 16),
+            Instr.ObjNew(s, 0, 0, 999),
+            Instr.ObjNewArena(s, 0, 9, 0, 32),
+            Instr.StackAlloc(s, 0, 0, 16)], Terminator.Ret([]))]));
+            return m;
+}
+
+fn buildV5(): Module {
+    let m = new Module();
+    let s = sp(1, 3);
+    m.classes.push(new ClassDesc("P", false, [], [], new Map<String, Int>(), new Map<String, MethodRef>(), null, null, [], null));
+    m.statics.push(LirType.I64);
+    m.functions.push(simpleFn("g", [], [new Block([], Terminator.Ret([]))]));
+    m.functions.push(simpleFn("f", [LirType.I64], [
+        new Block([
+            Instr.ClosureNew(s, 0, 9, [8], false, false),
+            Instr.Call(new CallData(s, [9], 9, CallTarget.Fn(9), [8])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Method(9, 0), [])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Value(9), [])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Dyn(9, "m"), [])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Builtin("b"), [])),
+            Instr.Call(new CallData(s, [], null, CallTarget.Foreign("c", "s"), [])),
+            Instr.StaticLoad(s, 0, 9),
+            Instr.StaticStore(s, 9, 8),
+            Instr.ThreadJoin(s, 0, 9),
+            Instr.ThreadSpawn(s, 9, 0, null, 0),
+            Instr.PoolSubmit(s, 0, 9, 0, 8, null, 0)], Terminator.Ret([]))]));
+            return m;
+}
+
+fn buildV6(): Module {
+    let m = new Module();
+    let s = sp(1, 3);
+    let asmOps: Array<AsmOperand> = [
+        AsmOperand.Reg(9, 0, 8, 7, AsmRegKind.Reg),
+        AsmOperand.Imm(6),
+        AsmOperand.Mem(5),
+        AsmOperand.Sym("s"),
+        AsmOperand.Label("l")];
+        m.functions.push(simpleFn("f", [LirType.I64, LirType.I64], [
+            new Block([
+                Instr.InlineAsm(new InlineAsmData(s, "x86_64", "nop", asmOps, 0)),
+                Instr.Assert(s, 9, 8),
+                Instr.Panic(s, 9),
+                Instr.Defer(s, [Instr.Const(s, 9, Lit.Int(0))]),
+                Instr.RunDefers(s, 0)], Terminator.Unreachable(sp(0, 0)))]));
+                return m;
+}
+
+fn buildV7(): Module {
+    let m = new Module();
+    let s = sp(1, 3);
+    m.functions.push(simpleFn("f", [LirType.Tuple([LirType.I64]), LirType.I64], [
+        new Block([
+            Instr.Copy(s, 1, 0),
+            Instr.Arith(s, ArithOp.Add, NumKind.Int, 1, 0, 1),
+            Instr.Defer(s, [Instr.Copy(s, 1, 0)])], Terminator.Ret([0, 1]))]));
+            return m;
+}
+
+fn buildBig(): Module {
+    let m = new Module();
+    let i = 0;
+    while i < 200 {
+        let blocks: Array<Block> = [];
+        let b = 0;
+        while b < 5 {
+            let instrs: Array<Instr> = [];
+            let j = 0;
+            while j < 20 {
+                let start = i * 100 + b * 10 + j;
+                instrs.push(Instr.Arith(sp(start, start + 1), ArithOp.Add, NumKind.Int, j % 4, (j + 1) % 4, (j + 2) % 4));
+                j = j + 1;
+            }
+            let term: Terminator;
+            if b == 4 {
+                term = Terminator.Ret([0]);
+            } else {
+                term = Terminator.Br(b + 1);
+            }
+            blocks.push(new Block(instrs, term));
+            b = b + 1;
+        }
+        let f = new Function("gen.f" + i.toString(), [], [], LirType.I64, false, false, false, false, false, [], false, "", 0, null, [LirType.I64, LirType.I64, LirType.I64, LirType.I64], blocks);
+        m.functions.push(f);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn typeListSemi(xs: Array<LirType>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(typeKey(xs[i]));
+        i = i + 1;
+    }
+    return parts.join(";");
+}
+
+fn idxTextOk(v: Int): String {
+    return "Ok(" + v.toString() + ")";
+}
+
+fn resultIntText(r: Result<Int, String>): String {
+    switch r {
+        case.Ok(v): return "Ok(" + v.toString() + ")";
+        case.Err(e): return "Err(" + e + ")";
+    }
+}
+
+fn optParseText(v: IntParseResult): String {
+    if !v.ok {
+        return "None";
+    }
+    return "Some(" + v.value.toString() + ")";
+}
+
+fn optU64Text(v: IntParseResult): String {
+    if !v.ok {
+        return "None";
+    }
+    return "Some(" + u64BitsText(v.value) + ")";
+}
+
+fn intListText(xs: Array<Int>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(xs[i].toString());
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+fn buildHelpers(m: Module): String {
+    let lines: Array<String> = [];
+    let types: Array<LirType> = [
+        LirType.I64, LirType.U64, LirType.I8,
+        LirType.F64(FloatKind.Strict), LirType.F32(FloatKind.Fast),
+        LirType.Bool, LirType.Str, LirType.Null, LirType.Any,
+        LirType.Obj("app.Point"), LirType.Enum(0),
+        LirType.Pointer(LirType.Array(LirType.I64)),
+        LirType.Pool, LirType.Vec4f, LirType.Vec4i,
+        LirType.Array(LirType.Tuple([LirType.I64, LirType.Range])),
+        LirType.Tuple([LirType.I64, LirType.Tuple([LirType.Bool, LirType.Str])]),
+        LirType.Closure, LirType.GenRef("app.Point"), LirType.GenRef(null),
+        LirType.Range, LirType.Error, LirType.Void];
+        let ti = 0;
+        while ti < types.length() {
+            let t = types[ti];
+            let kc = prettyKindCode(t);
+            lines.push("type " + typeKey(t) + " kind=" + prettyKind(t) + " code=" + kc[0].toString() + "/" + kc[1].toString() + " cabi=" + boolText(isCAbi(t)) + " elem=" + elemSize(t).toString());
+            ti = ti + 1;
+        }
+    let flatA = flatSig(LirType.Range);
+    lines.push("flatsig range = [" + typeListSemi(flatA) + "]");
+    let flatB = flatSig(LirType.Tuple([LirType.I64, LirType.Tuple([LirType.Bool, LirType.Str]), LirType.Range]));
+    lines.push("flatsig tuple<i64,tuple<bool,str>,range> = [" + typeListSemi(flatB) + "]");
+    let scrutList: Array<LirType> = [
+        LirType.Any, LirType.I64, LirType.I64, LirType.Any, LirType.Str, LirType.Bool,
+        LirType.F64(FloatKind.Fast), LirType.I64, LirType.Any,
+        LirType.Obj("app.Point"), LirType.Obj("app.Point"), LirType.I64, LirType.Any,
+        LirType.Array(LirType.I64), LirType.Any, LirType.Enum(0), LirType.Enum(0), LirType.Any,
+        LirType.Tuple([LirType.I64]), LirType.Any, LirType.Range, LirType.Any,
+        LirType.Enum(1), LirType.Enum(1), LirType.Enum(1), LirType.Enum(1),
+        LirType.Obj("app.Point"), LirType.Any, LirType.Pool, LirType.Error];
+        let targetList: Array<LirType> = [
+            LirType.Any, LirType.I64, LirType.U64, LirType.I64, LirType.Any, LirType.F64(FloatKind.Strict),
+            LirType.F64(FloatKind.Strict), LirType.I8, LirType.I8,
+            LirType.Obj("app.Point"), LirType.Obj("app.Draw"), LirType.Obj("app.Point"), LirType.Obj("app.Point"),
+            LirType.Array(LirType.Str), LirType.Array(LirType.I64), LirType.Enum(0), LirType.Enum(1), LirType.Enum(0),
+            LirType.Tuple([LirType.I64]), LirType.Tuple([LirType.I64]), LirType.Range, LirType.Range,
+            LirType.I64, LirType.Str, LirType.Bool, LirType.Enum(1),
+            LirType.Obj("app.Nope"), LirType.Pointer(LirType.I64), LirType.Pool, LirType.Obj("app.Point")];
+            let pi = 0;
+            while pi < scrutList.length() {
+                lines.push("is " + typeKey(scrutList[pi]) + " ? " + typeKey(targetList[pi]) + " = " + resolveIsText(m, scrutList[pi], targetList[pi]));
+                pi = pi + 1;
+            }
+    lines.push("class app.Point = " + resultIntText(classIdxByName(m, "app.Point")));
+    lines.push("class Point = " + resultIntText(classIdxByName(m, "Point")));
+    lines.push("class Nope = " + resultIntText(classIdxByName(m, "Nope")));
+    lines.push("iface app.Draw = " + resultIntText(ifaceIdxByName(m, "app.Draw")));
+    lines.push("iface Draw = " + resultIntText(ifaceIdxByName(m, "Draw")));
+    lines.push("iface Nope = " + resultIntText(ifaceIdxByName(m, "Nope")));
+    lines.push("ancestors(0) = " + intListText(ancestorsOf(m, 0)));
+    lines.push("subclass(0,1) = " + boolText(isSubclassOf(m, 0, 1)));
+    lines.push("subclasses(1) = " + intListText(subclassesOf(m, 1)));
+    lines.push("fielddesc(Point) = " + prettyFieldDesc(m.classes[0]));
+    let ei = 0;
+    while ei < m.enums.length() {
+        let vi = 0;
+        while vi < m.enums[ei].variants.length() {
+            lines.push("variant " + m.enums[ei].variants[vi].name + " = " + prettyVariantDesc(m.enums[ei].variants[vi]));
+            vi = vi + 1;
+        }
+        ei = ei + 1;
+    }
+    let pairs = usedNativeSymbolsPairs(m);
+    let pairParts: Array<String> = [];
+    let ui = 0;
+    while ui < pairs.length() {
+        let key = pairs[ui];
+        let sep = indexOfCharLocal(key, "\u{1}");
+        pairParts.push(key.slice(0, sep) + "/" + key.slice(sep + 1, key.length()));
+        ui = ui + 1;
+    }
+    lines.push("used_pairs = [" + pairParts.join(",") + "]");
+    lines.push("used_c = [" + usedNativeSymbols(m, "c").join(",") + "]");
+    lines.push("native_libs = [" + nativeLibs(m).join(",") + "]");
+    lines.push("clean(local:libfoo) = " + cleanNativeLib("local:libfoo"));
+    lines.push("clean(libbar) = " + cleanNativeLib("libbar"));
+    lines.push("clean(plain) = " + cleanNativeLib("plain"));
+    lines.push("clean(lib) = " + cleanNativeLib("lib"));
+    lines.push("field_offset(0) = " + fieldOffset(0).toString() + " field_offset(3) = " + fieldOffset(3).toString());
+    lines.push("instance_size(0) = " + instanceSize(0).toString() + " instance_size(3) = " + instanceSize(3).toString());
+    lines.push("enum_max(Color) = " + enumMaxPayloads(m.enums[0]).toString() + " enum_size(Color) = " + enumInstanceSize(m.enums[0]).toString());
+    lines.push("fn_id(main.main) = " + m.fnId("main.main").toString());
+    lines.push("fn_id(nope) = " + m.fnId("nope").toString());
+    lines.push("ty_matches(obj:mod.Point,obj:app.Point) = " + boolText(lirTyMatches(LirType.Obj("mod.Point"), LirType.Obj("app.Point"))));
+    lines.push("ty_matches(array<obj:x>,array<obj:y>) = " + boolText(lirTyMatches(LirType.Array(LirType.Obj("x.Point")), LirType.Array(LirType.Obj("y.Point")))));
+    lines.push("ty_matches(f64:Fast,f64:Strict) = " + boolText(lirTyMatches(LirType.F64(FloatKind.Fast), LirType.F64(FloatKind.Strict))));
+    lines.push("ty_matches(tuple<i64>,tuple<i64,bool>) = " + boolText(lirTyMatches(LirType.Tuple([LirType.I64]), LirType.Tuple([LirType.I64, LirType.Bool]))));
+    let nsKeys = m.namespaces.sortedKeys();
+    if nsKeys.length() != 0 {
+        let ns = m.namespaces.get(nsKeys[0]) as NamespaceDesc;
+        let text = prettyNamespaceDesc(ns);
+        lines.push("ns_pretty = " + text);
+        let parsed = parseNamespaceDesc(text);
+        if parsed.ok {
+            let parts: Array<String> = [];
+            let xi = 0;
+            while xi < parsed.exports.length() {
+                parts.push(parsed.exports[xi].name + ":" + nsKindText(parsed.exports[xi].kind));
+                xi = xi + 1;
+            }
+            lines.push("ns_parse = " + nsEscape(parsed.alias) + "|[" + parts.join(",") + "]");
+        } else {
+            lines.push("ns_parse = None");
+        }
+    }
+    let probes: Array<String> = ["plain|", "nope", "a|fn", "a|bad", "a|int=3,foo=bar", "a|x:str=hi\\p"];
+    let qi = 0;
+    while qi < probes.length() {
+        let txt = probes[qi];
+        let parsed2 = parseNamespaceDesc(txt);
+        if parsed2.ok {
+            let parts2: Array<String> = [];
+            let yi = 0;
+            while yi < parsed2.exports.length() {
+                parts2.push(parsed2.exports[yi].name + ":" + nsKindText(parsed2.exports[yi].kind));
+                yi = yi + 1;
+            }
+            lines.push("ns_parse(" + txt + ") = Some(" + nsEscape(parsed2.alias) + "|[" + parts2.join(",") + "])");
+        } else {
+            lines.push("ns_parse(" + txt + ") = None");
+        }
+        qi = qi + 1;
+    }
+    lines.push("floatbits = " + u64BitsText(1.5.toBits()));
+    lines.push("floatbits = " + u64BitsText((-1.5).toBits()));
+    lines.push("floatbits = " + u64BitsText(0.0.toBits()));
+    lines.push("floatbits = " + u64BitsText((0.0 * -1.0).toBits()));
+    lines.push("floatbits = " + u64BitsText(3.5.toBits()));
+    lines.push("i64parse(-42) = " + optParseText(parseI64Text("-42")));
+    lines.push("i64parse(9223372036854775808) = " + optParseText(parseI64Text("9223372036854775808")));
+    lines.push("i64parse(12x) = " + optParseText(parseI64Text("12x")));
+    lines.push("i64parse() = " + optParseText(parseI64Text("")));
+    lines.push("u64parse(18446744073709551615) = " + optU64Text(u64BitsParse("18446744073709551615")));
+    lines.push("u64parse(18446744073709551616) = " + optU64Text(u64BitsParse("18446744073709551616")));
+    let flat = flattenInstrs(m.functions[0].blocks[0].instrs);
+    lines.push("flatten_count = " + flat.length().toString());
+    let fi2 = 0;
+    while fi2 < flat.length() {
+        lines.push("flat: " + instrDump(flat[fi2]));
+        fi2 = fi2 + 1;
+    }
+    return lines.join("\n") + "\n";
+}
+
+fn gated(): Bool {
+    return dumpDir() != "";
+}
+
+test fn kitchenDumpEvidence() {
+    if !gated() {
+        return;
+    }
+    let m = buildKitchen();
+    writeDump("kitchen.dump", dumpModule(m));
+    writeDump("kitchen.diags", dumpDiags(verify(m)));
+    writeDump("helpers.dump", buildHelpers(m));
+    writeDump("empty.dump", dumpModule(new Module()));
+}
+
+test fn verifyDumpEvidence() {
+    if !gated() {
+        return;
+    }
+    let cases: Array<Module> = [];
+    let names: Array<String> = [];
+    cases.push(buildV1());
+    names.push("v1-noblocks");
+    cases.push(buildV2());
+    names.push("v2-locals");
+    cases.push(buildV3());
+    names.push("v3-blocks");
+    cases.push(buildV4());
+    names.push("v4-enumobj");
+    cases.push(buildV5());
+    names.push("v5-call");
+    cases.push(buildV6());
+    names.push("v6-asm");
+    cases.push(buildV7());
+    names.push("v7-tuple");
+    let i = 0;
+    while i < cases.length() {
+        let text = dumpModule(cases[i]) + "---diags---\n" + dumpDiags(verify(cases[i]));
+        writeDump(names[i] + ".dump", text);
+        i = i + 1;
+    }
+}
+
+test fn bigDumpEvidence() {
+    if !gated() {
+        return;
+    }
+    let m = buildBig();
+    writeDump("big.dump", dumpModule(m));
+    writeDump("big.diags", dumpDiags(verify(m)));
+}
+
+test fn perfEvidence() {
+    if !gated() {
+        return;
+    }
+    let m = buildBig();
+    let t0 = Clock.mono().nanos;
+    let total = 0;
+    let it = 0;
+    while it < 10 {
+        let diags = verify(m);
+        let text = dumpModule(m);
+        total = total + diags.length() + text.length();
+        it = it + 1;
+    }
+    let ms = (Clock.mono().nanos - t0) / 1000000;
+    writeDump("perf.txt", "perf iters=10 ms=" + ms.toString() + " total=" + total.toString() + "\n");
+}
+
+test fn alwaysOnAssertions() {
+    let m = buildKitchen();
+    assert(verify(m).length() == 1, "kitchen has exactly the tuple-escape diagnostic");
+    assert(verifyParallel(m, 4).length() == 1, "verifyParallel matches verify");
+    let v2 = buildV2();
+    assert(verify(v2).length() == 5, "v2 diag count");
+    let v7 = buildV7();
+    assert(verify(v7).length() == 4, "v7 diag count");
+    assert(isUnionEnum(m, 1) == true, "union enum detected");
+    assert(isUnionEnum(m, 0) == false, "plain enum not union");
+    assert(resolveIsText(m, LirType.Enum(1), LirType.I64) == "EnumVar(1,0)", "union resolve");
+    assert(resolveIsText(m, LirType.Any, LirType.Array(LirType.I64)) == "Err(cannot test `is Array` on `Any`; bind to a typed local first)", "any array resolve");
+    assert(typeKey(LirType.Tuple([LirType.I64, LirType.Range])) == "tuple<i64,range>", "typeKey tuple");
+    assert(prettyKind(LirType.Enum(3)) == "enum:3", "prettyKind enum");
+    let empty = new Module();
+    assert(verify(empty).length() == 0, "empty verify");
+}

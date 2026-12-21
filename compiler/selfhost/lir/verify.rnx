@@ -1,0 +1,594 @@
+//! LIR verifier, ported from `compiler/lir/src/verify.rs`.
+//!
+//! Every diagnostic uses `Code.E108`; the Rust verifier never attaches a
+//! span (it constructs bare `Diagnostic::new` values), so messages here
+//! are built identically, including the `block_ok` message that repeats
+//! the function name. Emission order matches the Rust: for each function
+//! in order, per-block instruction checks then the terminator check,
+//! then the tuple-escape check for that function. `verifyParallel`
+//! runs sequentially: the Rust parallel version concatenates
+//! per-function results in function order, so output is identical.
+import {
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Module,
+    Function,
+    Instr,
+    Terminator,
+    CallTarget,
+    CallData,
+    SwitchPat,
+    AsmOperand,
+    CatchBinding,
+    instanceSize,
+    lirTypeTag,
+    TAG_TUPLE,
+    spanEq,
+    unknownSpan
+} from "./instr";
+import {
+    instrReads,
+    termReads
+} from "./reads";
+
+fn verify(module: Module): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let fi = 0;
+    while fi < module.functions.length() {
+        let f = module.functions[fi];
+        if f.blocks.length() == 0 {
+            diags.push(new Diagnostic(Code.E108, "function `" + f.name + "` has no blocks"));
+            fi = fi + 1;
+            continue;
+        }
+        let bi = 0;
+        while bi < f.blocks.length() {
+            let b = f.blocks[bi];
+            let ii = 0;
+            while ii < b.instrs.length() {
+                checkInstr(module, fi, b.instrs[ii], f.locals.length(), diags);
+                ii = ii + 1;
+            }
+            checkTerm(module, f, b.term, diags);
+            bi = bi + 1;
+        }
+        checkNoTupleEscape(f, diags);
+        fi = fi + 1;
+    }
+    return diags;
+}
+
+fn verifyParallel(module: Module, jobs: Int): Array<Diagnostic> {
+    return verify(module);
+}
+
+fn verifyOne(module: Module, fi: Int): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let f = module.functions[fi];
+    if f.blocks.length() == 0 {
+        diags.push(new Diagnostic(Code.E108, "function `" + f.name + "` has no blocks"));
+        return diags;
+    }
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let b = f.blocks[bi];
+        let ii = 0;
+        while ii < b.instrs.length() {
+            checkInstr(module, fi, b.instrs[ii], f.locals.length(), diags);
+            ii = ii + 1;
+        }
+        checkTerm(module, f, b.term, diags);
+        bi = bi + 1;
+    }
+    checkNoTupleEscape(f, diags);
+    return diags;
+}
+
+fn localOk(n: Int, l: Int, ctx: String, fname: String, diags: Array<Diagnostic>): Void {
+    if l >= n {
+        diags.push(new Diagnostic(Code.E108, "local %" + l.toString() + " out of range in " + ctx + "`" + fname + "`"));
+    }
+}
+
+fn blockOk(f: Function, bb: Int, fname: String, diags: Array<Diagnostic>): Void {
+    if bb >= f.blocks.length() {
+        diags.push(new Diagnostic(Code.E108, "block " + bb.toString() + " out of range in terminator in `" + fname + "` of `" + fname + "`"));
+    }
+}
+
+fn checkInstr(module: Module, fi: Int, ins: Instr, nlocals: Int, diags: Array<Diagnostic>): Void {
+    let fname = module.functions[fi].name;
+    switch ins {
+        case.Const(_, dst, _):
+        localOk(nlocals, dst, "", fname, diags);
+        return;
+        case.Copy(_, dst, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.Cast(_, dst, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.Convert(_, dst, src, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.Arith(_, _, _, dst, lhs, rhs):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, lhs, "", fname, diags);
+        localOk(nlocals, rhs, "", fname, diags);
+        return;
+        case.Cmp(_, _, _, dst, lhs, rhs):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, lhs, "", fname, diags);
+        localOk(nlocals, rhs, "", fname, diags);
+        return;
+        case.Fma(_, dst, a, b, c):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, a, "", fname, diags);
+        localOk(nlocals, b, "", fname, diags);
+        localOk(nlocals, c, "", fname, diags);
+        return;
+        case.Not(_, dst, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.Neg(_, _, dst, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.ToStr(_, dst, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.Concat(_, dst, lhs, rhs):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, lhs, "", fname, diags);
+        localOk(nlocals, rhs, "", fname, diags);
+        return;
+        case.Range(_, dst, lo, hi, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, lo, "", fname, diags);
+        localOk(nlocals, hi, "", fname, diags);
+        return;
+        case.Stride(_, dst, range, step):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, range, "", fname, diags);
+        localOk(nlocals, step, "", fname, diags);
+        return;
+        case.ArrayNew(_, dst, _, _):
+        localOk(nlocals, dst, "", fname, diags);
+        return;
+        case.ArrayPush(_, arr, value, _):
+        localOk(nlocals, arr, "", fname, diags);
+        localOk(nlocals, value, "", fname, diags);
+        return;
+        case.ArrayPop(_, dst, arr):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, arr, "", fname, diags);
+        return;
+        case.ArrayLen(_, dst, arr):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, arr, "", fname, diags);
+        return;
+        case.ArrayGet(_, dst, arr, index, _, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, arr, "", fname, diags);
+        localOk(nlocals, index, "", fname, diags);
+        return;
+        case.ArraySet(_, arr, index, value, _, _):
+        localOk(nlocals, arr, "", fname, diags);
+        localOk(nlocals, index, "", fname, diags);
+        localOk(nlocals, value, "", fname, diags);
+        return;
+        case.EnumNew(_, dst, enu, variant, payload):
+        localOk(nlocals, dst, "", fname, diags);
+        checkEnumNew(module, enu, variant, payload, diags);
+        let pi = 0;
+        while pi < payload.length() {
+            localOk(nlocals, payload[pi], "", fname, diags);
+            pi = pi + 1;
+        }
+        return;
+        case.EnumPayload(_, dst, scrut, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, scrut, "", fname, diags);
+        return;
+        case.EnumTag(_, dst, scrut):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, scrut, "", fname, diags);
+        return;
+        case.Extract(_, dst, base, _, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, base, "", fname, diags);
+        return;
+        case.AddrOf(_, dst, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.PtrLoad(_, dst, ptr, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, ptr, "", fname, diags);
+        return;
+        case.PtrStore(_, ptr, val, _):
+        localOk(nlocals, ptr, "", fname, diags);
+        localOk(nlocals, val, "", fname, diags);
+        return;
+        case.ObjNew(_, dst, klass, size):
+        localOk(nlocals, dst, "", fname, diags);
+        checkInstanceSize(module, klass, size, diags);
+        return;
+        case.ObjNewArena(_, dst, arena, klass, size):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, arena, "", fname, diags);
+        checkInstanceSize(module, klass, size, diags);
+        return;
+        case.StackAlloc(_, dst, klass, size):
+        localOk(nlocals, dst, "", fname, diags);
+        checkInstanceSize(module, klass, size, diags);
+        return;
+        case.RangeLo(_, dst, range):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, range, "", fname, diags);
+        return;
+        case.RangeHi(_, dst, range):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, range, "", fname, diags);
+        return;
+        case.RangeStep(_, dst, range):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, range, "", fname, diags);
+        return;
+        case.GetField(_, dst, obj, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.GetFieldByName(_, dst, obj, _):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.SetField(_, obj, _, value):
+        localOk(nlocals, obj, "", fname, diags);
+        localOk(nlocals, value, "", fname, diags);
+        return;
+        case.SetFieldByName(_, obj, _, value):
+        localOk(nlocals, obj, "", fname, diags);
+        localOk(nlocals, value, "", fname, diags);
+        return;
+        case.ClosureNew(_, dst, func, captures, _, _):
+        localOk(nlocals, dst, "", fname, diags);
+        if func >= module.functions.length() {
+            diags.push(new Diagnostic(Code.E108, "closure func out of range"));
+        }
+        let ci2 = 0;
+        while ci2 < captures.length() {
+            localOk(nlocals, captures[ci2], "", fname, diags);
+            ci2 = ci2 + 1;
+        }
+        return;
+        case.Call(call):
+        checkCall(module, call, nlocals, fname, diags);
+        return;
+        case.GenRefOf(_, dst, obj):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.GenRefEmpty(_, dst):
+        localOk(nlocals, dst, "", fname, diags);
+        return;
+        case.GenRefGet(_, dst, gref):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, gref, "", fname, diags);
+        return;
+        case.Retain(_, obj, _):
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.Release(_, obj, _):
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.ReleaseAs(_, obj, _, _):
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.GenRefInvalidate(_, obj):
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.ThreadSpawn(_, dst, _, _, _):
+        localOk(nlocals, dst, "", fname, diags);
+        return;
+        case.ThreadJoin(_, dst, handle):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, handle, "", fname, diags);
+        return;
+        case.PoolInit(_, dst, id, workers):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, id, "", fname, diags);
+        localOk(nlocals, workers, "", fname, diags);
+        return;
+        case.PoolSubmit(_, _, pool, _, arg, _, _):
+        localOk(nlocals, pool, "", fname, diags);
+        if arg != null {
+            localOk(nlocals, arg as Int, "", fname, diags);
+        }
+        return;
+        case.PoolParallelFor(_, pool, start, end, chunk, _, _):
+        localOk(nlocals, pool, "", fname, diags);
+        localOk(nlocals, start, "", fname, diags);
+        localOk(nlocals, end, "", fname, diags);
+        localOk(nlocals, chunk, "", fname, diags);
+        return;
+        case.PoolJoin(_, pool):
+        localOk(nlocals, pool, "", fname, diags);
+        return;
+        case.PoolShutdown(_, pool):
+        localOk(nlocals, pool, "", fname, diags);
+        return;
+        case.VecNew(_, dst, _, x, y, z, w):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, x, "", fname, diags);
+        localOk(nlocals, y, "", fname, diags);
+        localOk(nlocals, z, "", fname, diags);
+        localOk(nlocals, w, "", fname, diags);
+        return;
+        case.VecSplat(_, dst, _, val):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, val, "", fname, diags);
+        return;
+        case.VecExtract(_, dst, vec, lane):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, vec, "", fname, diags);
+        localOk(nlocals, lane, "", fname, diags);
+        return;
+        case.VecInsert(_, dst, vec, _, val):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, vec, "", fname, diags);
+        localOk(nlocals, val, "", fname, diags);
+        return;
+        case.VecArith(_, dst, _, _, lhs, rhs):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, lhs, "", fname, diags);
+        localOk(nlocals, rhs, "", fname, diags);
+        return;
+        case.VecUnary(_, dst, _, src):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.VecDot(_, dst, lhs, rhs):
+        localOk(nlocals, dst, "", fname, diags);
+        localOk(nlocals, lhs, "", fname, diags);
+        localOk(nlocals, rhs, "", fname, diags);
+        return;
+        case.ReleaseField(_, obj, _, _):
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.Defer(_, body):
+        let di = 0;
+        while di < body.length() {
+            checkInstr(module, fi, body[di], nlocals, diags);
+            di = di + 1;
+        }
+        return;
+        case.RunDefers(_, _):
+        return;
+        case.Assert(_, cond, message):
+        localOk(nlocals, cond, "", fname, diags);
+        localOk(nlocals, message, "", fname, diags);
+        return;
+        case.Panic(_, message):
+        localOk(nlocals, message, "", fname, diags);
+        return;
+        case.StaticLoad(_, dst, slot):
+        localOk(nlocals, dst, "", fname, diags);
+        if slot >= module.statics.length() {
+            diags.push(new Diagnostic(Code.E108, "static slot out of range"));
+        }
+        return;
+        case.StaticStore(_, slot, src):
+        localOk(nlocals, src, "", fname, diags);
+        if slot >= module.statics.length() {
+            diags.push(new Diagnostic(Code.E108, "static slot out of range"));
+        }
+        return;
+        case.InlineAsm(data):
+        checkAsmOperands(data.operands, nlocals, fname, diags);
+        return;
+        case.AsmLabel(_, _):
+        return;
+    }
+}
+
+fn checkEnumNew(module: Module, enu: Int, variant: Int, payload: Array<Int>, diags: Array<Diagnostic>): Void {
+    if enu < 0 || enu >= module.enums.length() {
+        diags.push(new Diagnostic(Code.E108, "enum id out of range"));
+        return;
+    }
+    let e = module.enums[enu];
+    if variant < 0 || variant >= e.variants.length() {
+        diags.push(new Diagnostic(Code.E108, "enum id out of range"));
+        return;
+    }
+    if payload.length() != e.variants[variant].payload.length() {
+        diags.push(new Diagnostic(Code.E108, "enum payload arity mismatch"));
+    }
+}
+
+fn checkInstanceSize(module: Module, klass: Int, size: Int, diags: Array<Diagnostic>): Void {
+    if klass < 0 || klass >= module.classes.length() {
+        diags.push(new Diagnostic(Code.E108, "class id out of range"));
+        return;
+    }
+    if size != instanceSize(module.classes[klass].fields.length()) {
+        diags.push(new Diagnostic(Code.E108, "instance size mismatch"));
+    }
+}
+
+fn checkCall(module: Module, call: CallData, nlocals: Int, fname: String, diags: Array<Diagnostic>): Void {
+    let dsts = call.dsts;
+    let target = call.target;
+    let args = call.args;
+    let i = 0;
+    while i < dsts.length() {
+        localOk(nlocals, dsts[i], "", fname, diags);
+        i = i + 1;
+    }
+    if call.err != null {
+        localOk(nlocals, call.err as Int, "", fname, diags);
+    }
+    checkCallTarget(module, target, nlocals, fname, diags);
+    let ai = 0;
+    while ai < args.length() {
+        localOk(nlocals, args[ai], "", fname, diags);
+        ai = ai + 1;
+    }
+}
+
+fn checkCallTarget(module: Module, target: CallTarget, nlocals: Int, fname: String, diags: Array<Diagnostic>): Void {
+    switch target {
+        case.Fn(id):
+        if id >= module.functions.length() {
+            diags.push(new Diagnostic(Code.E108, "call target out of range"));
+        }
+        return;
+        case.Method(klass, _):
+        if klass >= module.classes.length() {
+            diags.push(new Diagnostic(Code.E108, "method class out of range"));
+        }
+        return;
+        case.Value(v):
+        localOk(nlocals, v, "", fname, diags);
+        return;
+        case.Dyn(obj, _):
+        localOk(nlocals, obj, "", fname, diags);
+        return;
+        case.Builtin(_):
+        return;
+        case.Foreign(_, _):
+        return;
+    }
+}
+
+fn checkAsmOperands(operands: Array<AsmOperand>, nlocals: Int, fname: String, diags: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < operands.length() {
+        checkAsmOperand(operands[i], nlocals, fname, diags);
+        i = i + 1;
+    }
+}
+
+fn checkAsmOperand(op: AsmOperand, nlocals: Int, fname: String, diags: Array<Diagnostic>): Void {
+    switch op {
+        case.Reg(idx, _, src, out, _):
+        localOk(nlocals, idx, "", fname, diags);
+        localOk(nlocals, src, "", fname, diags);
+        localOk(nlocals, out, "", fname, diags);
+        return;
+        case.Imm(src):
+        localOk(nlocals, src, "", fname, diags);
+        return;
+        case.Mem(addr):
+        localOk(nlocals, addr, "", fname, diags);
+        return;
+        case.Sym(_):
+        return;
+        case.Label(_):
+        return;
+    }
+}
+
+fn checkTerm(module: Module, f: Function, term: Terminator, diags: Array<Diagnostic>): Void {
+    let fname = f.name;
+    let n = f.locals.length();
+    switch term {
+        case.Ret(v):
+        let i = 0;
+        while i < v.length() {
+            localOk(n, v[i], "terminator in ", fname, diags);
+            i = i + 1;
+        }
+        return;
+        case.Br(bb):
+        blockOk(f, bb, fname, diags);
+        return;
+        case.BrIf(_, cond, thenBb, elseBb):
+        localOk(n, cond, "terminator in ", fname, diags);
+        blockOk(f, thenBb, fname, diags);
+        blockOk(f, elseBb, fname, diags);
+        return;
+        case.BrErr(_, err, catchBb, catchBind, nextBb, _):
+        localOk(n, err, "terminator in ", fname, diags);
+        localOk(n, catchBind, "terminator in ", fname, diags);
+        blockOk(f, catchBb, fname, diags);
+        blockOk(f, nextBb, fname, diags);
+        return;
+        case.Switch(_, scrut, cases, defBb):
+        localOk(n, scrut, "terminator in ", fname, diags);
+        let ci = 0;
+        while ci < cases.length() {
+            let src = switchPatSource(cases[ci].pat);
+            if src != -1 {
+                localOk(n, src, "terminator in ", fname, diags);
+            }
+            blockOk(f, cases[ci].bb, fname, diags);
+            ci = ci + 1;
+        }
+        blockOk(f, defBb, fname, diags);
+        return;
+        case.Throw(_, src, catchBind):
+        localOk(n, src, "terminator in ", fname, diags);
+        if catchBind != null {
+            let cb: CatchBinding = catchBind as CatchBinding;
+            blockOk(f, cb.bb, fname, diags);
+            localOk(n, cb.local, "terminator in ", fname, diags);
+        }
+        return;
+        case.Rethrow(_, catchBb, err, _):
+        blockOk(f, catchBb, fname, diags);
+        localOk(n, err, "terminator in ", fname, diags);
+        return;
+        case.Unreachable(span):
+        if spanEq(span, unknownSpan()) {
+            diags.push(new Diagnostic(Code.E108, "unreachable terminator without a source span in `" + f.name + "`"));
+        }
+        return;
+    }
+}
+
+fn switchPatSource(pat: SwitchPat): Int {
+    switch pat {
+        case.Is(_, source, _): return source;
+        case.Int(_): return -1;
+        case.Range(_, _, _): return -1;
+        case.Enum(_, _): return -1;
+    }
+}
+
+fn checkNoTupleEscape(f: Function, diags: Array<Diagnostic>): Void {
+    let bi = 0;
+    while bi < f.blocks.length() {
+        let b = f.blocks[bi];
+        let ii = 0;
+        while ii < b.instrs.length() {
+            let tmp: Array<Int> = [];
+            instrReads(b.instrs[ii], tmp);
+            checkTupleLocals(f, tmp, diags);
+            ii = ii + 1;
+        }
+        let tmp2: Array<Int> = [];
+        termReads(b.term, tmp2);
+        checkTupleLocals(f, tmp2, diags);
+        bi = bi + 1;
+    }
+}
+
+fn checkTupleLocals(f: Function, locals: Array<Int>, diags: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < locals.length() {
+        let l = locals[i];
+        if l >= 0 && l < f.locals.length() && lirTypeTag(f.locals[l]) == TAG_TUPLE {
+            diags.push(new Diagnostic(Code.E108, "tuple value cannot be used here; destructure it or index an element first"));
+        }
+        i = i + 1;
+    }
+}

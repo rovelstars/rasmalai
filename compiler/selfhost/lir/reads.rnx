@@ -1,0 +1,351 @@
+//! Read-set helpers for instructions and terminators, ported from
+//! `instr_reads` and `term_reads` in `compiler/lir/src/opt.rs`
+//! (lines 887-1077). The optimization pass that hosts them in Rust is
+//! deferred to a later 8x slice; `verify.rs` needs these two helpers for
+//! its tuple-escape check, so they are ported here unchanged in
+//! behavior. The Rust second match (appending `Assert`/`Panic` reads
+//! after the main match) is folded into those two cases, which the main
+//! match treats as no-reads, so the resulting order is identical.
+import {
+    Instr,
+    Terminator,
+    SwitchPat,
+    AsmOperand,
+    InlineAsmData,
+    CallTarget
+} from "./instr";
+
+fn instrReads(ins: Instr, out: Array<Int>): Void {
+    switch ins {
+        case.Const(_, _, _):
+        return;
+        case.GenRefEmpty(_, _):
+        return;
+        case.StaticLoad(_, _, _):
+        return;
+        case.RunDefers(_, _):
+        return;
+        case.ThreadSpawn(_, _, _, _, _):
+        return;
+        case.ObjNew(_, _, _, _):
+        return;
+        case.StackAlloc(_, _, _, _):
+        return;
+        case.ArrayNew(_, _, _, _):
+        return;
+        case.AsmLabel(_, _):
+        return;
+        case.InlineAsm(data):
+        inlineAsmReads(data, out);
+        return;
+        case.Copy(_, _, src):
+        out.push(src);
+        return;
+        case.Cast(_, _, src):
+        out.push(src);
+        return;
+        case.Not(_, _, src):
+        out.push(src);
+        return;
+        case.ToStr(_, _, src):
+        out.push(src);
+        return;
+        case.AddrOf(_, _, src):
+        out.push(src);
+        return;
+        case.PtrLoad(_, _, src, _):
+        out.push(src);
+        return;
+        case.RangeLo(_, _, src):
+        out.push(src);
+        return;
+        case.RangeHi(_, _, src):
+        out.push(src);
+        return;
+        case.RangeStep(_, _, src):
+        out.push(src);
+        return;
+        case.GenRefOf(_, _, src):
+        out.push(src);
+        return;
+        case.GenRefInvalidate(_, src):
+        out.push(src);
+        return;
+        case.Retain(_, src, _):
+        out.push(src);
+        return;
+        case.Release(_, src, _):
+        out.push(src);
+        return;
+        case.ReleaseAs(_, src, _, _):
+        out.push(src);
+        return;
+        case.ThreadJoin(_, _, src):
+        out.push(src);
+        return;
+        case.ObjNewArena(_, _, arena, _, _):
+        out.push(arena);
+        return;
+        case.Convert(_, _, src, _):
+        out.push(src);
+        return;
+        case.Neg(_, _, _, src):
+        out.push(src);
+        return;
+        case.EnumTag(_, _, src):
+        out.push(src);
+        return;
+        case.PoolInit(_, _, id, workers):
+        out.push(id);
+        out.push(workers);
+        return;
+        case.PoolSubmit(_, _, pool, _, arg, _, _):
+        out.push(pool);
+        if arg != null {
+            out.push(arg as Int);
+        }
+        return;
+        case.PoolParallelFor(_, pool, start, end, chunk, _, _):
+        out.push(pool);
+        out.push(start);
+        out.push(end);
+        out.push(chunk);
+        return;
+        case.PoolJoin(_, pool):
+        out.push(pool);
+        return;
+        case.PoolShutdown(_, pool):
+        out.push(pool);
+        return;
+        case.VecNew(_, _, _, x, y, z, w):
+        out.push(x);
+        out.push(y);
+        out.push(z);
+        out.push(w);
+        return;
+        case.VecSplat(_, _, _, val):
+        out.push(val);
+        return;
+        case.VecExtract(_, _, vec, lane):
+        out.push(vec);
+        out.push(lane);
+        return;
+        case.VecInsert(_, _, vec, _, val):
+        out.push(vec);
+        out.push(val);
+        return;
+        case.VecArith(_, _, _, _, lhs, rhs):
+        out.push(lhs);
+        out.push(rhs);
+        return;
+        case.VecUnary(_, _, _, src):
+        out.push(src);
+        return;
+        case.VecDot(_, _, lhs, rhs):
+        out.push(lhs);
+        out.push(rhs);
+        return;
+        case.Arith(_, _, _, _, lhs, rhs):
+        out.push(lhs);
+        out.push(rhs);
+        return;
+        case.Cmp(_, _, _, _, lhs, rhs):
+        out.push(lhs);
+        out.push(rhs);
+        return;
+        case.Concat(_, _, lhs, rhs):
+        out.push(lhs);
+        out.push(rhs);
+        return;
+        case.Fma(_, _, a, b, c):
+        out.push(a);
+        out.push(b);
+        out.push(c);
+        return;
+        case.Range(_, _, lo, hi, _):
+        out.push(lo);
+        out.push(hi);
+        return;
+        case.Stride(_, _, range, step):
+        out.push(range);
+        out.push(step);
+        return;
+        case.ArrayPush(_, arr, value, _):
+        out.push(arr);
+        out.push(value);
+        return;
+        case.ArrayPop(_, _, arr):
+        out.push(arr);
+        return;
+        case.ArrayLen(_, _, arr):
+        out.push(arr);
+        return;
+        case.ArrayGet(_, _, arr, index, _, _):
+        out.push(arr);
+        out.push(index);
+        return;
+        case.ArraySet(_, arr, index, value, _, _):
+        out.push(arr);
+        out.push(index);
+        out.push(value);
+        return;
+        case.EnumNew(_, _, _, _, payload):
+        let pi = 0;
+        while pi < payload.length() {
+            out.push(payload[pi]);
+            pi = pi + 1;
+        }
+        return;
+        case.EnumPayload(_, _, scrut, _):
+        out.push(scrut);
+        return;
+        case.Extract(_, _, base, _, _):
+        out.push(base);
+        return;
+        case.GetField(_, _, obj, _):
+        out.push(obj);
+        return;
+        case.GetFieldByName(_, _, obj, _):
+        out.push(obj);
+        return;
+        case.ReleaseField(_, _, obj, _):
+        out.push(obj);
+        return;
+        case.SetField(_, obj, _, value):
+        out.push(obj);
+        out.push(value);
+        return;
+        case.SetFieldByName(_, obj, _, value):
+        out.push(obj);
+        out.push(value);
+        return;
+        case.PtrStore(_, ptr, val, _):
+        out.push(ptr);
+        out.push(val);
+        return;
+        case.ClosureNew(_, _, _, captures, _, _):
+        let ci = 0;
+        while ci < captures.length() {
+            out.push(captures[ci]);
+            ci = ci + 1;
+        }
+        return;
+        case.Call(call):
+        callReads(call.target, call.args, out);
+        return;
+        case.GenRefGet(_, _, gref):
+        out.push(gref);
+        return;
+        case.Defer(_, body):
+        let bi = 0;
+        while bi < body.length() {
+            instrReads(body[bi], out);
+            bi = bi + 1;
+        }
+        return;
+        case.StaticStore(_, _, src):
+        out.push(src);
+        return;
+        case.Assert(_, cond, message):
+        out.push(cond);
+        out.push(message);
+        return;
+        case.Panic(_, message):
+        out.push(message);
+        return;
+    }
+}
+
+fn callReads(target: CallTarget, args: Array<Int>, out: Array<Int>): Void {
+    switch target {
+        case.Value(l):
+        out.push(l);
+        return;
+        case.Dyn(obj, _):
+        out.push(obj);
+        return;
+        case.Fn(_):
+        return;
+        case.Method(_, _):
+        return;
+        case.Builtin(_):
+        return;
+        case.Foreign(_, _):
+        return;
+    }
+}
+
+fn inlineAsmReads(data: InlineAsmData, out: Array<Int>): Void {
+    let i = 0;
+    while i < data.operands.length() {
+        inlineAsmOperandReads(data.operands[i], out);
+        i = i + 1;
+    }
+}
+
+fn inlineAsmOperandReads(op: AsmOperand, out: Array<Int>): Void {
+    switch op {
+        case.Reg(idx, _, src, _, _):
+        out.push(idx);
+        out.push(src);
+        return;
+        case.Imm(src):
+        out.push(src);
+        return;
+        case.Mem(addr):
+        out.push(addr);
+        return;
+        case.Sym(_):
+        return;
+        case.Label(_):
+        return;
+    }
+}
+
+fn switchPatSource(pat: SwitchPat): Int {
+    switch pat {
+        case.Is(_, source, _): return source;
+        case.Int(_): return -1;
+        case.Range(_, _, _): return -1;
+        case.Enum(_, _): return -1;
+    }
+}
+
+fn termReads(term: Terminator, out: Array<Int>): Void {
+    switch term {
+        case.Ret(v):
+        let i = 0;
+        while i < v.length() {
+            out.push(v[i]);
+            i = i + 1;
+        }
+        return;
+        case.Br(_):
+        return;
+        case.Unreachable(_):
+        return;
+        case.BrIf(_, cond, _, _):
+        out.push(cond);
+        return;
+        case.BrErr(_, err, _, _, _, _):
+        out.push(err);
+        return;
+        case.Switch(_, scrut, cases, _):
+        out.push(scrut);
+        let ci = 0;
+        while ci < cases.length() {
+            let src = switchPatSource(cases[ci].pat);
+            if src != -1 {
+                out.push(src);
+            }
+            ci = ci + 1;
+        }
+        return;
+        case.Throw(_, src, _):
+        out.push(src);
+        return;
+        case.Rethrow(_, _, err, _):
+        out.push(err);
+        return;
+    }
+}
