@@ -1,0 +1,207 @@
+//! Corpus equivalence harness: prints the same key material the
+//! Rust oracle prints (pack digests, content hashes, fixture dirs,
+//! build outputs, verify results), so the two outputs diff
+//! byte-for-byte. Usage:
+//!   equivalence fixture <dir> <triple>
+//!   equivalence digest <dir>
+//!   equivalence content-hash <dir>
+//!   equivalence verify <dir>
+//!   equivalence build <triple> <out> <runtime|-|-> <from>...
+import {
+    Pack,
+    PackError,
+    BuiltPack,
+    contentHash,
+    readManifest,
+    canonicalManifestBytes,
+    targetParse,
+    tierNumber,
+    build,
+    BuildOptions
+} from "../lib";
+import { Diagnostic } from "../../diagnostics/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn hexBytes(bytes: Array<Int>): String {
+    let hex = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        let hi = b >>> 4;
+        let lo = b & 15;
+        out = out + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn canonicalMode(dir: String): Int {
+    let manifest = readManifest(dir).unwrap();
+    let canonical = canonicalManifestBytes(manifest);
+    println!("canonical " + dir + " " + hexBytes(canonical));
+    return 0;
+}
+
+fn manifestJson(triple: String): String {
+    let target = targetParse(triple).unwrap();
+    let caps: Array<String> = [];
+    let i = 0;
+    while i < target.capabilities.length() {
+        caps.push("\"" + target.capabilities[i] + "\"");
+        i = i + 1;
+    }
+    let lib = "lib/rustlib/" + triple + "/lib";
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push("  \"version\": 2,\n");
+    parts.push("  \"target\": \"" + triple + "\",\n");
+    parts.push("  \"arch\": \"" + target.arch.asStr() + "\",\n");
+    parts.push("  \"os\": \"" + target.os.asStr() + "\",\n");
+    parts.push("  \"env\": \"" + target.env.asStr() + "\",\n");
+    parts.push("  \"object\": \"" + target.object.asStr() + "\",\n");
+    parts.push("  \"libc\": \"" + target.libc.asStr() + "\",\n");
+    parts.push("  \"pointer_width\": " + target.pointerWidth.toString() + ",\n");
+    parts.push("  \"endian\": \"" + target.endian.asStr() + "\",\n");
+    parts.push("  \"tier\": " + tierNumber(target.tier).toString() + ",\n");
+    parts.push("  \"capabilities\": [" + caps.join(", ") + "],\n");
+    parts.push("  \"cpu\": \{\"model\": \"generic\", \"features\": \"\"},\n");
+    parts.push("  \"loader\": null,\n");
+    parts.push("  \"kernel_min\": null,\n");
+    parts.push("  \"glibc_baseline\": null,\n");
+    parts.push("  \"prelude\": \"@std/prelude\",\n");
+    parts.push("  \"link\": \{\n");
+    parts.push("    \"search\": [\"" + lib + "\"],\n");
+    parts.push("    \"crt\": \{\"static\": [\"crt1.o\"]},\n");
+    parts.push("    \"crt_end\": \{\"static\": [\"crtn.o\"]},\n");
+    parts.push("    \"libs\": \{\"c\": \"libc.a\"},\n");
+    parts.push("    \"builtins\": null,\n");
+    parts.push("    \"runtime\": \"libruntime_native.a\"\n");
+    parts.push("  },\n");
+    parts.push("  \"runtime\": \{\"abi\": 1, \"file\": \"libruntime_native.a\", \"sha256\": null},\n");
+    parts.push("  \"integrity\": \{\"algorithm\": \"sha256\", \"digest\": \"sha256:" + "0".repeat(64) + "\"}\n");
+    parts.push("}\n");
+    return parts.join("");
+}
+
+fn fixtureMode(dir: String, triple: String): Int {
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    let lib = dir + "/lib/rustlib/" + triple + "/lib";
+    fs.mkdirAll(lib);
+    fs.writeText(lib + "/crt1.o", "crt1", .Overwrite);
+    fs.writeText(lib + "/crtn.o", "crtn", .Overwrite);
+    fs.writeText(lib + "/libc.a", "libc", .Overwrite);
+    fs.writeText(lib + "/libruntime_native.a", "runtime", .Overwrite);
+    fs.writeText(dir + "/sysroot.json", manifestJson(triple), .Overwrite);
+    let digest = Pack.digest(dir).unwrap();
+    let body = manifestJson(triple).replaceAll("0".repeat(64), digest.slice(7, digest.length()));
+    fs.writeText(dir + "/sysroot.json", body, .Overwrite);
+    println!("fixture " + dir + " " + digest);
+    return 0;
+}
+
+fn digestErrText(res: Result<String, PackError>): String {
+    switch res {
+        case.Ok(v): return "";
+        case.Err(e): return e.toString();
+    }
+}
+
+fn verifyErrText(res: Result<Pack, PackError>): String {
+    switch res {
+        case.Ok(v): return "";
+        case.Err(e): return e.toString();
+    }
+}
+
+fn digestMode(dir: String): Int {
+    let res = Pack.digest(dir);
+    if res.isOk() {
+        println!("digest " + dir + " " + res.unwrap());
+    } else {
+        println!("digest " + dir + " ERR " + digestErrText(res));
+    }
+    return 0;
+}
+
+fn contentHashMode(dir: String): Int {
+    println!("content-hash " + dir + " " + contentHash(dir));
+    return 0;
+}
+
+fn verifyMode(dir: String): Int {
+    let loaded = Pack.load(dir);
+    if loaded.isOk() {
+        println!("verify " + dir + " OK " + loaded.unwrap().manifest.integrity.digest);
+    } else {
+        println!("verify " + dir + " ERR " + verifyErrText(loaded));
+    }
+    return 0;
+}
+
+fn buildErrMsg(res: Result<BuiltPack, Diagnostic>): String {
+    switch res {
+        case.Ok(v): return "";
+        case.Err(e): return e.message;
+    }
+}
+
+fn buildMode(triple: String, out: String, runtimeArg: String, roots: Array<String>): Int {
+    let target = targetParse(triple).unwrap();
+    let runtimePath: String? = null;
+    if runtimeArg != "-" {
+        runtimePath = runtimeArg;
+    }
+    let options = new BuildOptions(roots, runtimePath, null, null, null, null, null, 0, false);
+    let built = build(target, out, options);
+    if built.isOk() {
+        let value = built.unwrap();
+        println!("build " + triple + " OK " + value.dir + " " + value.digest);
+    } else {
+        println!("build " + triple + " ERR " + buildErrMsg(built));
+    }
+    return 0;
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    if args.length < 2 {
+        println!("usage: equivalence <fixture|digest|content-hash|verify|build> ...");
+        return 2;
+    }
+    let mode = args[1];
+    let rest: Array<String> = [];
+    let i = 2;
+    while i < args.length {
+        rest.push(args[i]);
+        i = i + 1;
+    }
+    if mode == "fixture" {
+        return fixtureMode(rest[0], rest[1]);
+    }
+    if mode == "digest" {
+        return digestMode(rest[0]);
+    }
+    if mode == "content-hash" {
+        return contentHashMode(rest[0]);
+    }
+    if mode == "canonical" {
+        return canonicalMode(rest[0]);
+    }
+    if mode == "verify" {
+        return verifyMode(rest[0]);
+    }
+    if mode == "build" {
+        let roots: Array<String> = [];
+        let j = 3;
+        while j < rest.length {
+            roots.push(rest[j]);
+            j = j + 1;
+        }
+        return buildMode(rest[0], rest[1], rest[2], roots);
+    }
+    println!("unknown mode " + mode);
+    return 2;
+}

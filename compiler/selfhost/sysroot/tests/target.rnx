@@ -1,0 +1,421 @@
+//! Ported target-descriptor tests from `compiler/sysroot/src/target.rs`
+//! and the target-facing `lib.rs` tests. Each case mirrors the Rust
+//! `#[cfg(test)]` function one for one; the `active_target_is_process_global`
+//! reference-identity assertion becomes value equality because rnx has no
+//! leaked `&'static Target` references.
+import {
+    targetAll,
+    targetParse,
+    targetHost,
+    targetEquals,
+    acceptedTriples,
+    supportedTargets,
+    isSupportedTarget,
+    familyOf,
+    linkMapFor,
+    targetDeclaresLib,
+    interpFor,
+    sysLibFile,
+    sharedLibFile,
+    selectTarget,
+    setActiveTarget,
+    activeTarget,
+    activeTargetRef,
+    capabilityFacilities,
+    capabilityFromStr,
+    facilityFromStr,
+    optionalStrEq,
+    Arch,
+    Os,
+    Env,
+    ObjectFormat,
+    Libc,
+    Tier,
+    Endian,
+    Capability,
+    Facility,
+    Family,
+    Target,
+    TargetError,
+    LinkMap
+} from "../lib";
+import { Process } from "@std/process";
+import { OS } from "@std/os";
+
+fn targetErrMessage(res: Result<Target, TargetError>): String {
+    switch res {
+        case.Ok(v): return "";
+        case.Err(e): return e.message;
+    }
+}
+
+fn familyName(triple: String): String {
+    let f = familyOf(triple);
+    if f == null {
+        return "none";
+    }
+    let fam = f as Family;
+    switch fam {
+        case.Family.Gnu: return "gnu";
+        case.Family.Musl: return "musl";
+    }
+}
+
+test fn descriptorsParseAndRoundTrip() {
+    let all = targetAll();
+    let i = 0;
+    while i < all.length() {
+        let t = all[i];
+        let parsed = targetParse(t.triple);
+        assert(parsed.isOk(), "built-in descriptor parses");
+        let value = parsed.unwrap();
+        assert(targetEquals(value, t), "round trip " + t.triple);
+        assert(value.toString() == value.triple, "display is the triple");
+        i = i + 1;
+    }
+}
+
+test fn descriptorsAreSortedByTriple() {
+    let all = targetAll();
+    let triples: Array<String> = [];
+    let i = 0;
+    while i < all.length() {
+        triples.push(all[i].triple);
+        i = i + 1;
+    }
+    let sorted: Array<String> = [];
+    let j = 0;
+    while j < triples.length() {
+        sorted.push(triples[j]);
+        j = j + 1;
+    }
+    sortStrings(sorted);
+    assert(listsEqual(triples, sorted), "table is sorted by triple");
+}
+
+fn sortStrings(xs: Array<String>): Void {
+    let i = 0;
+    while i < xs.length() {
+        let j = i + 1;
+        while j < xs.length() {
+            if xs[j] < xs[i] {
+                let tmp = xs[i];
+                xs[i] = xs[j];
+                xs[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn listsEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn unknownTripleNamesTheAcceptedList() {
+    let res = targetParse("x86_64-pc-windows-msvc");
+    assert(res.isErr(), "msvc is not built in");
+    let msg = targetErrMessage(res);
+    assert(msg.contains("x86_64-pc-windows-msvc"), "names the rejected triple");
+    let accepted = acceptedTriples();
+    let i = 0;
+    while i < accepted.length() {
+        assert(msg.contains(accepted[i]), "missing " + accepted[i]);
+        i = i + 1;
+    }
+}
+
+test fn riscv64TripleIsRejectedWithTheAcceptedList() {
+    let triples = ["riscv64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"];
+    let t = 0;
+    while t < triples.length() {
+        let triple = triples[t];
+        let res = targetParse(triple);
+        assert(res.isErr(), "riscv64 has no built-in descriptor");
+        let msg = targetErrMessage(res);
+        assert(msg.contains("unsupported target `" + triple + "`"), "names the triple");
+        let accepted = acceptedTriples();
+        let i = 0;
+        while i < accepted.length() {
+            assert(msg.contains(accepted[i]), "missing " + accepted[i]);
+            assert(!accepted[i].startsWith("riscv"), "no riscv entry");
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+}
+
+test fn hostReturnsASupportedDescriptor() {
+    let host = targetHost();
+    assert(host.isOk(), "host target is supported");
+    let value = host.unwrap();
+    let parsed = targetParse(value.triple);
+    assert(parsed.isOk(), "host parses");
+    assert(targetEquals(parsed.unwrap(), value), "host round trip");
+}
+
+test fn muslHostEnvSelectsTheMuslDescriptor() {
+    if OS.platform() != "linux" {
+        return;
+    }
+    let previous = Process.env("RNX_TARGET_ENV");
+    Process.setEnv("RNX_TARGET_ENV", "musl");
+    let host = targetHost();
+    if previous == null {
+        Process.removeEnv("RNX_TARGET_ENV");
+    } else {
+        Process.setEnv("RNX_TARGET_ENV", previous ?? "");
+    }
+    assert(host.isOk(), "musl host target is supported");
+    let value = host.unwrap();
+    let l: Libc = value.libc;
+    let e: Env = value.env;
+    assert(l == Libc.Musl, "libc is musl");
+    assert(e == Env.Musl, "env is musl");
+    assert(value.triple.endsWith("-unknown-linux-musl"), "triple ends with -unknown-linux-musl");
+}
+
+test fn tiersAndFacilitiesMatchThePlan() {
+    let linux = targetParse("x86_64-unknown-linux-gnu").unwrap();
+    let lt: Tier = linux.tier;
+    assert(lt == Tier.One, "linux is tier 1");
+    assert(linux.facilities.join(",") == "alloc,console,clock,random,fs,net-client,sockets,listen-host,dns,process,threads,c-ffi,raw-pointers,native-host,process-exit", "linux facilities");
+    assert(linux.capabilities.join(",") == "alloc,console,clock,fs,log,net,process,random,threads", "linux capabilities");
+    let arm = targetParse("aarch64-unknown-linux-gnu").unwrap();
+    let at: Tier = arm.tier;
+    assert(at == Tier.Two, "arm is tier 2");
+    assert(listsEqual(arm.facilities, linux.facilities), "arm facilities match linux");
+    let uefi = targetParse("x86_64-unknown-uefi").unwrap();
+    let ut: Tier = uefi.tier;
+    assert(ut == Tier.Three, "uefi is tier 3");
+    assert(uefi.facilities.join(",") == "alloc,console,clock,random,firmware", "uefi facilities");
+    assert(uefi.capabilities.join(",") == "alloc,console,clock,random,firmware", "uefi capabilities");
+    let wasi = targetParse("wasm32-unknown-wasi").unwrap();
+    let wt: Tier = wasi.tier;
+    assert(wt == Tier.Three, "wasi is tier 3");
+    assert(wasi.facilities.join(",") == "alloc,console,clock,random,fs", "wasi facilities");
+    assert(wasi.capabilities.join(",") == "alloc,console,clock,fs,log,random", "wasi capabilities");
+    let x86None = targetParse("x86_64-unknown-none").unwrap();
+    let nt: Tier = x86None.tier;
+    assert(nt == Tier.Three, "x86_64-none is tier 3");
+    assert(x86None.facilities.join(",") == "alloc,hardware", "x86_64-none facilities");
+    assert(x86None.capabilities.join(",") == "alloc,hardware", "x86_64-none capabilities");
+    let armNone = targetParse("aarch64-unknown-none").unwrap();
+    let ant: Tier = armNone.tier;
+    assert(ant == Tier.Three, "aarch64-none is tier 3");
+    assert(armNone.facilities.join(",") == "alloc,hardware", "aarch64-none facilities");
+    assert(armNone.capabilities.join(",") == "alloc,hardware", "aarch64-none capabilities");
+}
+
+test fn facilityAndCapabilityNames() {
+    let netClient = facilityFromStr("net-client");
+    assert(netClient.isOk(), "net-client parses");
+    let fc: Facility = netClient.unwrap();
+    assert(fc == Facility.NetClient, "net-client variant");
+    let cffi = facilityFromStr("c-ffi").unwrap();
+    assert(cffi == Facility.CFfi, "c-ffi variant");
+    let hardware = facilityFromStr("hardware").unwrap();
+    assert(hardware == Facility.Hardware, "hardware variant");
+    let hardwareCap = capabilityFromStr("hardware").unwrap();
+    assert(hardwareCap == Capability.Hardware, "hardware capability variant");
+    assert(listsEqual(capabilityFacilities(Capability.Hardware), ["hardware"]), "hardware facilities");
+    assert(listsEqual(capabilityFacilities(Capability.Net), ["net-client", "sockets", "listen-host", "dns"]), "net facilities");
+    assert(listsEqual(capabilityFacilities(Capability.Log), ["console"]), "log maps to console");
+}
+
+test fn freestandingDescriptorsParseExact() {
+    let x86 = targetParse("x86_64-unknown-none").unwrap();
+    assert(x86.arch == Arch.X86_64, "x86_64 arch");
+    assert(x86.os == Os.None, "none os");
+    assert(x86.env == Env.None, "none env");
+    assert(x86.object == ObjectFormat.Elf, "elf object");
+    assert(x86.libc == Libc.None, "none libc");
+    assert(x86.pointerWidth == 64, "64-bit pointer");
+    assert(x86.endian == Endian.Little, "little endian");
+    assert(x86.loader == null, "no loader");
+    assert(x86.cpu.model == "x86-64", "cpu model");
+    assert(x86.cpu.features == "-red-zone", "cpu features");
+    assert(x86.link.libs.length() == 0, "no libs");
+    assert(x86.link.crt.length() == 0, "no crt");
+    assert(x86.link.crtEnd.length() == 0, "no crt_end");
+    assert(x86.link.builtins == null, "no builtins");
+    assert(x86.prelude == "@std/freestanding", "freestanding prelude");
+    let osNone: Os = Os.None;
+    assert(osNone.asStr() == "none", "none as_str");
+
+    let arm = targetParse("aarch64-unknown-none").unwrap();
+    assert(arm.arch == Arch.Aarch64, "aarch64 arch");
+    assert(arm.os == Os.None, "none os");
+    assert(arm.env == Env.None, "none env");
+    assert(arm.object == ObjectFormat.Elf, "elf object");
+    assert(arm.libc == Libc.None, "none libc");
+    assert(arm.pointerWidth == 64, "64-bit pointer");
+    assert(arm.endian == Endian.Little, "little endian");
+    assert(arm.loader == null, "no loader");
+    assert(arm.cpu.model == "generic", "generic model");
+    assert(arm.cpu.features == "", "empty features");
+    assert(arm.link.libs.length() == 0, "no libs");
+    assert(arm.link.crt.length() == 0, "no crt");
+    assert(arm.link.crtEnd.length() == 0, "no crt_end");
+    assert(arm.link.builtins == null, "no builtins");
+    assert(arm.prelude == "@std/freestanding", "freestanding prelude");
+}
+
+test fn selectTargetCoversEveryProjectCase() {
+    let requested = "aarch64-unknown-linux-musl";
+    let listed = ["aarch64-unknown-linux-musl"];
+    let picked = selectTarget(requested, listed);
+    assert(picked.isOk(), "listed target accepted");
+    assert(picked.unwrap().triple == "aarch64-unknown-linux-musl", "triple picked");
+
+    let unlisted = selectTarget(requested, ["x86_64-unknown-linux-gnu"]);
+    assert(unlisted.isErr(), "unlisted target is rejected");
+    let umsg = targetErrMessage(unlisted);
+    assert(umsg.contains("aarch64-unknown-linux-musl"), "names the requested triple");
+    assert(umsg.contains("x86_64-unknown-linux-gnu"), "names the allowed list");
+
+    let single = selectTarget(null, ["x86_64-unknown-uefi"]);
+    assert(single.isOk(), "single project target picked");
+    assert(single.unwrap().triple == "x86_64-unknown-uefi", "uefi triple");
+
+    let multiple = selectTarget(null, ["x86_64-unknown-linux-gnu", "x86_64-unknown-uefi"]);
+    assert(multiple.isErr(), "multiple targets need an explicit choice");
+    let mmsg = targetErrMessage(multiple);
+    assert(mmsg.contains("x86_64-unknown-linux-gnu"), "names first target");
+    assert(mmsg.contains("x86_64-unknown-uefi"), "names second target");
+    assert(mmsg.contains("--target"), "names the flag");
+
+    let host = selectTarget(null, []);
+    assert(host.isOk(), "host fallback");
+    let expected = targetHost().unwrap();
+    assert(targetEquals(host.unwrap(), expected), "host fallback matches");
+}
+
+test fn builtInTargetsDefaultToTheStockPrelude() {
+    let all = targetAll();
+    let i = 0;
+    while i < all.length() {
+        let t = all[i];
+        if t.triple == "wasm32-unknown-wasi" {
+            assert(t.prelude == "@std/wasi", "wasi prelude for " + t.triple);
+            i = i + 1;
+            continue;
+        }
+        if t.triple == "x86_64-unknown-uefi" {
+            assert(t.prelude == "@std/uefi", "uefi prelude for " + t.triple);
+            i = i + 1;
+            continue;
+        }
+        let o: Os = t.os;
+        if o == Os.None {
+            assert(t.prelude == "@std/freestanding", "freestanding prelude for " + t.triple);
+            i = i + 1;
+            continue;
+        }
+        assert(t.prelude == "@std/prelude", "stock prelude for " + t.triple);
+        i = i + 1;
+    }
+}
+
+test fn peTargetsCarryTheirSubsystemAndEntry() {
+    let uefi = targetParse("x86_64-unknown-uefi").unwrap();
+    assert(uefi.peSubsystem() == 10, "uefi subsystem");
+    assert(uefi.peEntry() == "efi_main", "uefi entry");
+    let windows = targetParse("x86_64-pc-windows-gnu").unwrap();
+    assert(windows.peSubsystem() == 3, "windows subsystem");
+    assert(windows.peEntry() == "mainCRTStartup", "windows entry");
+}
+
+test fn activeTargetIsProcessGlobal() {
+    let custom = targetParse("wasm32-unknown-wasi").unwrap();
+    setActiveTarget(custom);
+    assert(targetEquals(activeTarget(), custom), "active is custom");
+    let customRef = activeTargetRef();
+    let host = targetHost().unwrap();
+    setActiveTarget(host);
+    assert(targetEquals(activeTarget(), host), "active is host");
+    assert(targetEquals(customRef, custom), "old reference keeps the old value");
+    setActiveTarget(custom);
+    assert(targetEquals(activeTarget(), custom), "active is custom again");
+    assert(targetEquals(customRef, activeTargetRef()), "re-selected target returns the served instance");
+    setActiveTarget(host);
+}
+
+test fn familyClassificationIsTripleDriven() {
+    assert(familyName("x86_64-unknown-linux-gnu") == "gnu", "x86_64 gnu family");
+    assert(familyName("aarch64-unknown-linux-gnu") == "gnu", "aarch64 gnu family");
+    assert(familyName("x86_64-unknown-linux-musl") == "musl", "x86_64 musl family");
+    assert(familyName("x86_64-pc-windows-msvc") == "none", "msvc has no family");
+    assert(familyName("wasm32-unknown-unknown") == "none", "unknown wasm has no family");
+}
+
+test fn supportedTargetsMatchTheDescriptorTable() {
+    let all = targetAll();
+    let builtins: Array<String> = [];
+    let i = 0;
+    while i < all.length() {
+        builtins.push(all[i].triple);
+        i = i + 1;
+    }
+    let expected = supportedTargets();
+    assert(listsEqual(expected, builtins), "supported targets match the table");
+    let j = 0;
+    while j < expected.length() {
+        assert(isSupportedTarget(expected[j]), "supported: " + expected[j]);
+        j = j + 1;
+    }
+}
+
+test fn linkEntriesAreExposedPerTarget() {
+    assert(targetDeclaresLib("x86_64-unknown-linux-gnu", "c"), "gnu declares c");
+    assert(targetDeclaresLib("x86_64-unknown-linux-gnu", "m"), "gnu declares m");
+    assert(targetDeclaresLib("x86_64-unknown-linux-musl", "c"), "musl declares c");
+    assert(targetDeclaresLib("aarch64-unknown-linux-gnu", "pthread"), "gnu declares pthread");
+    assert(!targetDeclaresLib("x86_64-unknown-none", "c"), "none declares no c");
+    assert(!targetDeclaresLib("x86_64-unknown-none", "m"), "none declares no m");
+    assert(!targetDeclaresLib("aarch64-unknown-none", "c"), "aarch64 none declares no c");
+    assert(!targetDeclaresLib("x86_64-pc-windows-msvc", "c"), "msvc has no descriptor");
+    let none = linkMapFor("x86_64-unknown-none");
+    assert(none != null, "none descriptor exists");
+    let link = none as LinkMap;
+    assert(link.libs.length() == 0, "none has no libs");
+    assert(link.crt.length() == 0, "none has no crt");
+    assert(link.crtEnd.length() == 0, "none has no crt_end");
+    assert(link.builtins == null, "none has no builtins");
+    let gnu = linkMapFor("x86_64-unknown-linux-gnu");
+    assert(gnu != null, "gnu descriptor exists");
+    let gnuLink = gnu as LinkMap;
+    assert(targetDeclaresLib("x86_64-unknown-linux-gnu", "c"), "gnu c");
+    assert(targetDeclaresLib("x86_64-unknown-linux-gnu", "m"), "gnu m");
+    assert(linkMapFor("x86_64-pc-windows-msvc") == null, "msvc has no link map");
+}
+
+test fn loaderPathsAreBakedPerTarget() {
+    assert(optionalStrEq(interpFor("x86_64-unknown-linux-gnu"), "/lib64/ld-linux-x86-64.so.2"), "gnu x86_64 loader");
+    assert(optionalStrEq(interpFor("x86_64-unknown-linux-musl"), "/lib/ld-musl-x86_64.so.1"), "musl x86_64 loader");
+    assert(optionalStrEq(interpFor("aarch64-unknown-linux-gnu"), "/lib/ld-linux-aarch64.so.1"), "gnu aarch64 loader");
+    assert(interpFor("x86_64-pc-windows-msvc") == null, "msvc has no loader");
+}
+
+test fn muslNeverSelectsSharedObjects() {
+    assert(sharedLibFile(Family.Musl, "c") == null, "musl c has no shared file");
+    assert(sharedLibFile(Family.Musl, "m") == null, "musl m has no shared file");
+    assert(optionalStrEq(sharedLibFile(Family.Gnu, "c"), "libc.so.6"), "gnu c shared");
+    assert(optionalStrEq(sharedLibFile(Family.Gnu, "m"), "libm.so.6"), "gnu m shared");
+    assert(optionalStrEq(sharedLibFile(Family.Gnu, "gcc_s"), "libgcc_s.so.1"), "gnu gcc_s shared");
+    assert(optionalStrEq(sysLibFile(Family.Musl, "pthread"), "libc.a"), "musl pthread static");
+    assert(optionalStrEq(sysLibFile(Family.Gnu, "pthread"), "libc.a"), "gnu pthread static");
+    assert(optionalStrEq(sysLibFile(Family.Musl, "m"), "libm.a"), "musl m static");
+    assert(sysLibFile(Family.Gnu, "rt") == null, "gnu rt has no static file");
+}

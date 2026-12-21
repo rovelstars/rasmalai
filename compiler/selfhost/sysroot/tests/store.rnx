@@ -1,0 +1,294 @@
+//! Ported `compiler/sysroot/src/store.rs` tests: install/list/current/
+//! verify/remove, deterministic digests, corruption detection, prune,
+//! traversal rejection, and the stale-tmp cleanup rules.
+import {
+    Store,
+    Pack,
+    isDigest,
+    isUniqueName,
+    treeNewestMtime,
+    targetParse,
+    tierNumber,
+    nowSecs,
+    STALE_TMP_SECS,
+    optionalStrEq
+} from "../lib";
+import { Code } from "../../diagnostics/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-sysroot-store-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn manifestJson(triple: String): String {
+    let target = targetParse(triple).unwrap();
+    let caps: Array<String> = [];
+    let i = 0;
+    while i < target.capabilities.length() {
+        caps.push("\"" + target.capabilities[i] + "\"");
+        i = i + 1;
+    }
+    let lib = "lib/rustlib/" + triple + "/lib";
+    let parts: Array<String> = [];
+    parts.push("\{\"version\": 2, \"target\": \"" + triple + "\", \"arch\": \"" + target.arch.asStr() + "\", \"os\": \"" + target.os.asStr() + "\", \"env\": \"" + target.env.asStr() + "\", \"object\": \"" + target.object.asStr() + "\", \"libc\": \"" + target.libc.asStr() + "\", \"pointer_width\": " + target.pointerWidth.toString() + ", \"endian\": \"" + target.endian.asStr() + "\", \"tier\": " + tierNumber(target.tier).toString() + ", \"capabilities\": [" + caps.join(", ") + "], \"cpu\": \{\"model\": \"generic\", \"features\": \"\"}, \"loader\": null, \"kernel_min\": null, \"glibc_baseline\": null, \"prelude\": \"@std/prelude\", \"link\": \{\"search\": [\"" + lib + "\"], \"crt\": \{\"static\": [\"crt1.o\"]}, \"crt_end\": \{}, \"libs\": \{}, \"builtins\": null, \"runtime\": \"libruntime_native.a\"}, \"runtime\": \{\"abi\": 1, \"file\": \"libruntime_native.a\", \"sha256\": null}, \"integrity\": \{\"algorithm\": \"sha256\", \"digest\": \"sha256:" + "0".repeat(64) + "\"}}");
+    return parts.join("");
+}
+
+fn writePack(dir: String, triple: String, runtimeBody: String): Void {
+    let lib = dir + "/lib/rustlib/" + triple + "/lib";
+    fs.mkdirAll(lib);
+    fs.writeText(lib + "/crt1.o", "crt1", .Overwrite);
+    fs.writeText(lib + "/libruntime_native.a", runtimeBody, .Overwrite);
+    fs.writeText(dir + "/sysroot.json", manifestJson(triple), .Overwrite);
+    let digest = Pack.digest(dir).unwrap();
+    let body = manifestJson(triple).replaceAll("0".repeat(64), digest.slice(7, digest.length()));
+    fs.writeText(dir + "/sysroot.json", body, .Overwrite);
+}
+
+fn packFixture(tag: String, triple: String, runtimeBody: String): String {
+    let dir = scratchDir(tag);
+    writePack(dir, triple, runtimeBody);
+    return dir;
+}
+
+fn muslLib(triple: String): String {
+    return "lib/rustlib/" + triple + "/lib";
+}
+
+fn setMtime(path: String, secs: Int): Void {
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed for " + path);
+}
+
+test fn installListCurrentVerifyRemove() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let fixture = packFixture("one", "x86_64-unknown-linux-musl", "runtime-1");
+    let installed = store.installFromDir(fixture, null).unwrap();
+    assert(isDigest(installed.digest), "digest spelling");
+    assert(installed.triple == "x86_64-unknown-linux-musl", "triple");
+    assert(installed.tier == "2", "tier");
+    assert(installed.current, "current flag");
+
+    let listed = store.list();
+    assert(listed.length() == 1, "one entry");
+    assert(listed[0].digest == installed.digest, "listed digest");
+    assert(listed[0].current, "listed current");
+    assert(optionalStrEq(store.currentDigest("x86_64-unknown-linux-musl"), installed.digest), "current digest");
+    assert(optionalStrEq(store.pathFor("x86_64-unknown-linux-musl", installed.digest), installed.path), "path for");
+    store.verify("x86_64-unknown-linux-musl").unwrap();
+    assert(store.remove("x86_64-unknown-linux-musl").unwrap() == 1, "remove count");
+    assert(store.list().length() == 0, "empty after remove");
+    assert(store.verify("x86_64-unknown-linux-musl").isErr(), "verify after remove fails");
+    fs.removeAll(home);
+    fs.removeAll(fixture);
+}
+
+test fn installIsDeterministicAndReusesTheSameDigest() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let fixture = packFixture("det", "aarch64-unknown-linux-musl", "runtime");
+    let first = store.installFromDir(fixture, null).unwrap();
+    let second = store.installFromDir(fixture, null).unwrap();
+    assert(first.digest == second.digest, "same digest");
+    assert(first.path == second.path, "same path");
+    assert(store.list().length() == 1, "one entry");
+
+    let otherHome = scratchDir("other");
+    let other = Store.at(otherHome);
+    let third = other.installFromDir(fixture, null).unwrap();
+    assert(first.digest == third.digest, "digest independent of store home");
+    fs.removeAll(home);
+    fs.removeAll(otherHome);
+    fs.removeAll(fixture);
+}
+
+test fn corruptStoreEntryFailsVerify() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let fixture = packFixture("corrupt", "x86_64-unknown-linux-musl", "runtime");
+    let installed = store.installFromDir(fixture, null).unwrap();
+    fs.writeText(installed.path + "/" + muslLib("x86_64-unknown-linux-musl") + "/crt1.o", "bad", .Overwrite);
+    let verified = store.verify("x86_64-unknown-linux-musl");
+    assert(verified.isErr(), "corrupt entry fails verify");
+    switch verified {
+        case.Ok(v): assert(false, "verify must fail");
+        pass;
+        case.Err(e):
+        assert(e.code() == Code.E124, "E124 code");
+        assert(e.toString().contains("integrity digest mismatch"), "mismatch message");
+        pass;
+    }
+    fs.removeAll(home);
+    fs.removeAll(fixture);
+}
+
+test fn expectedDigestMustMatch() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let fixture = packFixture("expect", "x86_64-unknown-linux-musl", "runtime");
+    let installed = store.installFromDir(fixture, "sha256:" + "0".repeat(64));
+    assert(installed.isErr(), "mismatched expected digest fails");
+    switch installed {
+        case.Ok(v): assert(false, "install must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("digest mismatch"), "mismatch message");
+        pass;
+    }
+    assert(store.list().length() == 0, "nothing installed");
+    fs.removeAll(home);
+    fs.removeAll(fixture);
+}
+
+test fn pruneKeepsCurrentAndDropsOldDigests() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let first = packFixture("first", "x86_64-unknown-linux-musl", "one");
+    let second = packFixture("second", "x86_64-unknown-linux-musl", "two");
+    let a = store.installFromDir(first, null).unwrap();
+    let b = store.installFromDir(second, null).unwrap();
+    assert(a.digest != b.digest, "different runtimes give different digests");
+    assert(store.list().length() == 2, "two entries");
+    let removed = store.prune(1).unwrap();
+    assert(removed == 1, "one removed");
+    let left = store.list();
+    assert(left.length() == 1, "one entry left");
+    assert(left[0].digest == b.digest, "current kept");
+    assert(left[0].current, "kept entry is current");
+    fs.removeAll(home);
+    fs.removeAll(first);
+    fs.removeAll(second);
+}
+
+test fn installRejectsTraversalAndSymlinks() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let fixture = packFixture("bad", "x86_64-unknown-linux-musl", "runtime");
+    let linked = fs.symlink("lib", fixture + "/alias");
+    assert(linked.isOk(), "symlink created");
+    let installed = store.installFromDir(fixture, null);
+    assert(installed.isErr(), "symlink rejected");
+    switch installed {
+        case.Ok(v): assert(false, "install must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("symlink"), "names symlink");
+        pass;
+    }
+    assert(!fs.exists(store.root + "/../escape"), "no escape");
+    fs.removeAll(home);
+    fs.removeAll(fixture);
+}
+
+test fn removeRejectsPathTraversal() {
+    let home = scratchDir("home");
+    let store = Store.at(home);
+    let triples = ["../x", "a/b", "", "."];
+    let t = 0;
+    while t < triples.length() {
+        let removed = store.remove(triples[t]);
+        assert(removed.isErr(), "traversal rejected");
+        switch removed {
+            case.Ok(v): assert(false, "remove must fail");
+            pass;
+            case.Err(e): assert(e.code() == Code.E124, "E124 code");
+            pass;
+        }
+        t = t + 1;
+    }
+    fs.removeAll(home);
+}
+
+test fn uniqueNamePatternMatchesStagingNamesOnly() {
+    assert(isUniqueName("1234-0-1720000000000000000"), "staging name");
+    assert(!isUniqueName("keepme"), "foreign name");
+    assert(!isUniqueName("1-2"), "two parts");
+    assert(!isUniqueName("1-2-3-4"), "four parts");
+    assert(!isUniqueName("a-b-c"), "non-digit parts");
+    assert(!isUniqueName("-2-3"), "empty first part");
+    assert(!isUniqueName(""), "empty name");
+}
+
+test fn staleTmpCleanupSparesLiveAndForeignEntries() {
+    let home = scratchDir("stale");
+    let store = Store.at(home);
+    let now = nowSecs();
+    let old = now - STALE_TMP_SECS - 60;
+    let tmp = store.tmpRoot();
+    fs.mkdirAll(tmp);
+
+    let orphan = tmp + "/4242-0-111";
+    fs.mkdirAll(orphan);
+    fs.writeText(orphan + "/payload", "x", .Overwrite);
+    setMtime(orphan + "/payload", old);
+    setMtime(orphan, old);
+
+    let young = tmp + "/4242-1-222";
+    fs.mkdirAll(young);
+    fs.writeText(young + "/payload", "y", .Overwrite);
+
+    let live = tmp + "/4242-2-333";
+    fs.mkdirAll(live + "/nested");
+    fs.writeText(live + "/nested/payload", "z", .Overwrite);
+    setMtime(live, old);
+
+    let foreign = tmp + "/keepme";
+    fs.mkdirAll(foreign);
+    fs.writeText(foreign + "/payload", "w", .Overwrite);
+    setMtime(foreign + "/payload", old);
+    setMtime(foreign, old);
+
+    let triple = store.root + "/x86_64-unknown-linux-musl";
+    fs.mkdirAll(triple);
+    let stage = triple + "/.stage-4242-3-444";
+    fs.mkdirAll(stage);
+    fs.writeText(stage + "/payload", "s", .Overwrite);
+    setMtime(stage + "/payload", old);
+    setMtime(stage, old);
+    let currentTmp = triple + "/.current-4242-4-555";
+    fs.writeText(currentTmp, "sha256:x\n", .Overwrite);
+    setMtime(currentTmp, old);
+
+    let fresh = store.stagingDir().unwrap();
+    assert(fs.isDir(fresh), "fresh staging dir");
+    assert(!fs.exists(orphan), "orphaned staging dir removed");
+    assert(fs.isDir(young), "young staging dir kept");
+    assert(fs.isDir(live), "dir with fresh nested writes kept");
+    assert(fs.isDir(foreign), "foreign dir kept");
+    assert(!fs.exists(stage), "orphaned .stage dir removed");
+    assert(!fs.exists(currentTmp), "orphaned .current file removed");
+    fs.removeAll(home);
+}
+
+test fn treeNewestMtimeSeesNestedWrites() {
+    let home = scratchDir("newest");
+    let now = nowSecs();
+    let old = now - STALE_TMP_SECS - 60;
+    let dir = home + "/tree";
+    fs.mkdirAll(dir + "/a/b");
+    fs.writeText(dir + "/a/b/leaf", "leaf", .Overwrite);
+    setMtime(dir + "/a/b", old);
+    setMtime(dir + "/a", old);
+    setMtime(dir, old);
+    let newest = treeNewestMtime(dir);
+    assert(newest != null, "tree mtime readable");
+    let newestSecs = newest ?? 0;
+    assert(newestSecs > old, "nested leaf is newer than its parents");
+    assert(now - newestSecs < STALE_TMP_SECS, "nested leaf is fresh");
+    fs.removeAll(home);
+}

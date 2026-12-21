@@ -1,0 +1,153 @@
+//! Ported `compiler/sysroot/src/lib.rs` tests: discovery precedence,
+//! manifest validation, identity stability, and the content-hash
+//! framing cross-check.
+import {
+    Sysroot,
+    contentHash,
+    optionalStrEq
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+import { Sha256 } from "../../checksum/lib";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-sysroot-lib-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeManifest(root: String, extra: String): Void {
+    let body = "\{\"version\": 1" + extra + "}";
+    fs.writeText(root + "/sysroot.json", body, .Overwrite);
+}
+
+fn u64Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        out.push((v >>> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+test fn discoveryPrefersExplicitOverEnvOverHost() {
+    let explicit = scratchDir("explicit");
+    writeManifest(explicit, "");
+    let fromEnv = scratchDir("env");
+    writeManifest(fromEnv, "");
+    Process.setEnv("RNX_SYSROOT", fromEnv);
+    let found = Sysroot.discover(explicit);
+    assert(optionalStrEq(found.rootPath(), explicit), "explicit wins");
+    let found2 = Sysroot.discover(null);
+    assert(optionalStrEq(found2.rootPath(), fromEnv), "env wins over host");
+    Process.removeEnv("RNX_SYSROOT");
+    let found3 = Sysroot.discover(null);
+    assert(found3.isHost(), "host fallback");
+    fs.removeAll(explicit);
+    fs.removeAll(fromEnv);
+}
+
+test fn customSysrootRequiresAVersionedManifest() {
+    let root = scratchDir("manifest");
+    let bad = Sysroot.custom(root);
+    assert(bad.validate().isErr(), "missing manifest fails");
+    fs.writeText(root + "/sysroot.json", "\{\"version\": 999}", .Overwrite);
+    assert(bad.validate().isErr(), "bad version fails");
+    fs.writeText(root + "/sysroot.json", "\{\"version\": 1, \"std_version\": \"9.9.9\", \"targets\": [\"b\", \"a\", \"b\"]}", .Overwrite);
+    let manifest = bad.validate().unwrap();
+    assert(manifest.version == 1, "version 1 accepted");
+    assert(manifest.contentHash == null, "no content hash for legacy manifest");
+    assert(bad.targetLibDir("x86_64-unknown-linux-musl") == null, "missing lib dir");
+    fs.mkdirAll(root + "/lib/rustlib/x86_64-unknown-linux-musl/lib");
+    assert(bad.targetLibDir("x86_64-unknown-linux-musl") != null, "lib dir found");
+    fs.removeAll(root);
+}
+
+test fn identityIgnoresMtimesAndManifestItself() {
+    let root = scratchDir("identity");
+    writeManifest(root, "");
+    let payload = root + "/lib/a.a";
+    fs.mkdirAll(root + "/lib");
+    fs.writeText(payload, "bytes", .Overwrite);
+    let first = Sysroot.custom(root).identity();
+    assert(first.startsWith("sha256:"), "identity is a sha256 digest");
+    fs.writeText(root + "/sysroot.json", "\{\"version\": 1, \"note\": \"changed\"}", .Overwrite);
+    assert(Sysroot.custom(root).identity() == first, "manifest rewrite keeps identity");
+    let later = nowSecs() + 3600;
+    let touched = Process.run("touch", ["-d", "@" + later.toString(), payload]);
+    assert(touched.exitCode == 0, "touch payload");
+    assert(Sysroot.custom(root).identity() == first, "mtime keeps identity");
+    fs.writeText(payload, "other", .Overwrite);
+    assert(Sysroot.custom(root).identity() != first, "payload change moves identity");
+    assert(Sysroot.host().identity() == "host", "host identity");
+    fs.removeAll(root);
+}
+
+fn nowSecs(): Int {
+    let marker = scratchDir("now-marker");
+    fs.writeText(marker + "/clock", "x", .Overwrite);
+    let st = fs.stat(marker + "/clock");
+    assert(st.isOk(), "stat marker");
+    let secs = st.unwrap().modified;
+    fs.removeAll(marker);
+    return secs;
+}
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+test fn contentHashMatchesOneShotConstruction() {
+    let root = scratchDir("content-hash-stream");
+    writeManifest(root, "");
+    let small = "bytes";
+    fs.writeText(root + "/a.txt", small, .Overwrite);
+    let big: Array<Int> = [];
+    let i = 0;
+    while i < 200001 {
+        big.push(i % 251);
+        i = i + 1;
+    }
+    let bigPath = root + "/lib/big.a";
+    fs.mkdirAll(root + "/lib");
+    fs.writeBytes(bigPath, ByteBuffer.fromArray(big), .Overwrite);
+    let out: Array<Int> = [];
+    u64Le(out, 2);
+    let rels = ["a.txt", "lib/big.a"];
+    let bodies: Array<Array<Int>> = [bytesOf(small), big];
+    let r = 0;
+    while r < rels.length() {
+        let rel = rels[r];
+        u64Le(out, rel.length());
+        let relBytes = bytesOf(rel);
+        let k = 0;
+        while k < relBytes.length() {
+            out.push(relBytes[k]);
+            k = k + 1;
+        }
+        let bodyBytes = bodies[r];
+        u64Le(out, bodyBytes.length());
+        let j = 0;
+        while j < bodyBytes.length() {
+            out.push(bodyBytes[j]);
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    let expected = "sha256:" + Sha256.hexdigest(out);
+    assert(contentHash(root) == expected, "streamed content hash matches one-shot");
+    fs.removeAll(root);
+}

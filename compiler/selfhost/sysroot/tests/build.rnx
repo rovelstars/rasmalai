@@ -1,0 +1,266 @@
+//! Ported `compiler/sysroot/src/build.rs` tests: sealing a pack from a
+//! flat source, force handling, runtime requirements, failed-build
+//! cleanup, name collisions, runtime-only targets, and the CRT discovery
+//! rules for libc-less targets.
+import {
+    build,
+    BuildOptions,
+    BuiltPack,
+    Stager,
+    discoverCrt,
+    CrtGroup,
+    LibEntry,
+    Libc,
+    Pack,
+    fileSha256,
+    targetParse,
+    optionalStrEq
+} from "../lib";
+import { Diagnostic } from "../../diagnostics/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-sysroot-build-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn touch(dir: String, name: String, body: String): Void {
+    fs.writeText(dir + "/" + name, body, .Overwrite);
+}
+
+fn muslSource(sc: String): String {
+    let source = sc + "/source";
+    fs.mkdirAll(source);
+    let names = ["crt1.o", "crti.o", "crtn.o", "libc.a", "libruntime_native.a", "libunwind.a", "libgcc_eh.a"];
+    let i = 0;
+    while i < names.length() {
+        touch(source, names[i], names[i]);
+        i = i + 1;
+    }
+    touch(source, "libclang_rt.builtins-x86_64.a", "builtins");
+    return source;
+}
+
+fn buildErrText(res: Result<BuiltPack, Diagnostic>): String {
+    switch res {
+        case.Ok(v): return "";
+        case.Err(e): return e.message;
+    }
+}
+
+fn crtGroupOf(groups: Array<CrtGroup>, mode: String): Array<String>? {
+    let i = 0;
+    while i < groups.length() {
+        if groups[i].mode == mode {
+            return groups[i].paths;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn libFileOf(entries: Array<LibEntry>, name: String): String? {
+    let i = 0;
+    while i < entries.length() {
+        if entries[i].name == name {
+            return entries[i].file;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn listsEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn buildSealsAPackFromAFlatSource() {
+    let sc = scratchDir("flat");
+    let source = muslSource(sc);
+    let out = sc + "/pack";
+    let target = targetParse("x86_64-unknown-linux-musl").unwrap();
+    let options = new BuildOptions([source], source + "/libruntime_native.a", null, null, null, null, null, 0, false);
+    let built = build(target, out, options);
+    assert(built.isOk(), "build succeeds");
+    let value = built.unwrap();
+    assert(value.target == target.triple, "target triple");
+    let pack = Pack.load(out).unwrap();
+    let staticGroup = crtGroupOf(pack.manifest.link.crt, "static");
+    assert(staticGroup != null, "static crt group");
+    let staticList = staticGroup as Array<String>;
+    assert(listsEqual(staticList, ["crt1.o", "crti.o"]), "musl static crt");
+    let endGroup = crtGroupOf(pack.manifest.link.crtEnd, "static");
+    assert(endGroup != null, "static crt_end group");
+    let endList = endGroup as Array<String>;
+    assert(listsEqual(endList, ["crtn.o"]), "crt_end fallback to last name");
+    assert(optionalStrEq(libFileOf(pack.manifest.link.libs, "c"), "libc.a"), "libc entry");
+    assert(optionalStrEq(libFileOf(pack.manifest.link.libs, "m"), "libc.a"), "m falls back to libc");
+    assert(optionalStrEq(libFileOf(pack.manifest.link.libs, "gcc_s"), "libunwind.a"), "musl unwinder");
+    let runtimePath = out + "/lib/rustlib/x86_64-unknown-linux-musl/lib/libruntime_native.a";
+    assert(optionalStrEq(pack.manifest.runtimeSpec.sha256, fileSha256(runtimePath).unwrap()), "runtime sha256 recorded");
+    assert(pack.manifest.integrity.digest == value.digest, "integrity digest");
+    fs.removeAll(sc);
+}
+
+test fn buildRefusesToOverwriteWithoutForce() {
+    let sc = scratchDir("force");
+    let source = muslSource(sc);
+    let out = sc + "/pack";
+    let target = targetParse("x86_64-unknown-linux-musl").unwrap();
+    let options = new BuildOptions([source], source + "/libruntime_native.a", null, null, null, null, null, 0, false);
+    let first = build(target, out, options);
+    assert(first.isOk(), "first build succeeds");
+    let second = build(target, out, options);
+    assert(second.isErr(), "overwrite refused");
+    assert(buildErrText(second).contains("--force"), "names --force");
+    let forced = new BuildOptions([source], source + "/libruntime_native.a", null, null, null, null, null, 0, true);
+    let third = build(target, out, forced);
+    assert(third.isOk(), "forced build succeeds");
+    fs.removeAll(sc);
+}
+
+test fn buildRequiresARuntime() {
+    let sc = scratchDir("runtime");
+    let target = targetParse("x86_64-unknown-linux-musl").unwrap();
+    let options = BuildOptions.defaultOptions();
+    let built = build(target, sc + "/pack", options);
+    assert(built.isErr(), "missing runtime fails");
+    assert(buildErrText(built).contains("--runtime"), "names --runtime");
+    fs.removeAll(sc);
+}
+
+test fn failedBuildLeavesNoOutputDirectory() {
+    let sc = scratchDir("failed-cleanup");
+    let target = targetParse("x86_64-unknown-none").unwrap();
+    let out = sc + "/pack";
+    let built = build(target, out, BuildOptions.defaultOptions());
+    assert(built.isErr(), "missing runtime fails");
+    assert(buildErrText(built).contains("--runtime"), "names --runtime");
+    assert(!fs.exists(out), "failed build left no output");
+    fs.removeAll(sc);
+}
+
+test fn buildRejectsConflictingFileNames() {
+    let sc = scratchDir("collision");
+    let one = sc + "/one";
+    let two = sc + "/two";
+    fs.mkdirAll(one);
+    fs.mkdirAll(two);
+    touch(one, "libc.a", "one");
+    touch(two, "libc.a", "two");
+    touch(one, "libruntime_native.a", "runtime");
+    let target = targetParse("x86_64-unknown-linux-musl").unwrap();
+    let options = new BuildOptions([one], one + "/libruntime_native.a", two + "/libc.a", null, null, null, null, 0, false);
+    let built = build(target, sc + "/pack", options);
+    assert(built.isErr(), "collision fails");
+    assert(buildErrText(built).contains("two different files"), "names the collision");
+    fs.removeAll(sc);
+}
+
+test fn buildHandlesRuntimeOnlyTargets() {
+    let sc = scratchDir("uefi");
+    touch(sc, "libruntime_native.a", "uefi runtime");
+    let target = targetParse("x86_64-unknown-uefi").unwrap();
+    let options = new BuildOptions([], sc + "/libruntime_native.a", null, null, null, null, null, 0, false);
+    let built = build(target, sc + "/pack", options);
+    assert(built.isOk(), "uefi build succeeds");
+    let value = built.unwrap();
+    let pack = Pack.load(value.dir).unwrap();
+    assert(pack.manifest.link.crt.length() == 0, "no crt");
+    assert(pack.manifest.link.libs.length() == 0, "no libs");
+    assert(pack.manifest.runtimeSpec.file == "libruntime_native.a", "runtime file");
+    fs.removeAll(sc);
+}
+
+test fn discoverCrtNeverProbesHostCrtForLibcNoneTargets() {
+    let sc = scratchDir("crt-none");
+    let source = sc + "/source";
+    fs.mkdirAll(source);
+    let names = ["crt1.o", "crti.o", "crtbeginT.o", "crtbegin.o", "crtend.o", "crtn.o", "Scrt1.o", "crtbeginS.o", "crt2.o"];
+    let i = 0;
+    while i < names.length() {
+        touch(source, names[i], names[i]);
+        i = i + 1;
+    }
+    let stager = new Stager(sc + "/staged");
+    fs.mkdirAll(sc + "/staged");
+    let triples = ["x86_64-unknown-none", "aarch64-unknown-none", "x86_64-unknown-uefi", "wasm32-unknown-wasi"];
+    let t = 0;
+    while t < triples.length() {
+        let triple = triples[t];
+        let target = targetParse(triple).unwrap();
+        assert(target.libc == Libc.None, triple + " has no libc");
+        let roots = [source];
+        try {
+            let pair = discoverCrt(roots, target, stager);
+            assert(pair.crt.length() == 0, triple + ": no crt");
+            assert(pair.crtEnd.length() == 0, triple + ": no crt_end");
+        } catch (err) {
+            assert(false, "discoverCrt failed for " + triple);
+        }
+        t = t + 1;
+    }
+    assert(stager.staged.len() == 0, "nothing staged");
+    fs.removeAll(sc);
+}
+
+test fn buildForNoneTargetStagesNoHostCrt() {
+    let sc = scratchDir("none-pack");
+    let source = sc + "/source";
+    fs.mkdirAll(source);
+    let names = ["crt1.o", "crti.o", "crtbeginT.o", "crtend.o", "crtn.o", "libc.a", "libm.a"];
+    let i = 0;
+    while i < names.length() {
+        touch(source, names[i], names[i]);
+        i = i + 1;
+    }
+    touch(source, "libruntime_native.a", "freestanding runtime");
+    let triples = ["x86_64-unknown-none", "aarch64-unknown-none"];
+    let t = 0;
+    while t < triples.length() {
+        let triple = triples[t];
+        let target = targetParse(triple).unwrap();
+        let out = sc + "/pack-" + triple;
+        let options = new BuildOptions([source], source + "/libruntime_native.a", null, null, null, null, null, 0, false);
+        let built = build(target, out, options);
+        assert(built.isOk(), "build succeeds for " + triple);
+        let pack = Pack.load(out).unwrap();
+        assert(pack.manifest.link.crt.length() == 0, triple + ": no crt");
+        assert(pack.manifest.link.crtEnd.length() == 0, triple + ": no crt_end");
+        assert(pack.manifest.link.libs.length() == 0, triple + ": no libs");
+        let libDir = out + "/lib/rustlib/" + triple + "/lib";
+        let staged = ["crt1.o", "crti.o", "crtbeginT.o", "crtend.o", "crtn.o", "libc.a", "libm.a"];
+        let s = 0;
+        while s < staged.length() {
+            assert(!fs.exists(libDir + "/" + staged[s]), triple + " staged " + staged[s]);
+            s = s + 1;
+        }
+        t = t + 1;
+    }
+    fs.removeAll(sc);
+}

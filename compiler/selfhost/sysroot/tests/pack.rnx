@@ -1,0 +1,358 @@
+//! Ported `compiler/sysroot/src/pack.rs` tests: seal/load/verify,
+//! digest stability and sensitivity, manifest validation against the
+//! descriptor table, and the streaming-vs-one-shot digest cross-check.
+import {
+    Pack,
+    isDigest,
+    readManifest,
+    fileSha256,
+    packFiles,
+    canonicalManifestBytes,
+    digestDomainBytes,
+    appendU64Le,
+    appendBytes,
+    targetParse,
+    targetEquals,
+    tierNumber,
+    Endian
+} from "../lib";
+import { Code } from "../../diagnostics/lib";
+import { Sha256 } from "../../checksum/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-sysroot-pack-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn manifestJson(triple: String): String {
+    let target = targetParse(triple).unwrap();
+    let caps: Array<String> = [];
+    let i = 0;
+    while i < target.capabilities.length() {
+        caps.push("\"" + target.capabilities[i] + "\"");
+        i = i + 1;
+    }
+    let lib = "lib/rustlib/" + triple + "/lib";
+    let parts: Array<String> = [];
+    parts.push("\{\n");
+    parts.push("  \"version\": 2,\n");
+    parts.push("  \"target\": \"" + triple + "\",\n");
+    parts.push("  \"arch\": \"" + target.arch.asStr() + "\",\n");
+    parts.push("  \"os\": \"" + target.os.asStr() + "\",\n");
+    parts.push("  \"env\": \"" + target.env.asStr() + "\",\n");
+    parts.push("  \"object\": \"" + target.object.asStr() + "\",\n");
+    parts.push("  \"libc\": \"" + target.libc.asStr() + "\",\n");
+    parts.push("  \"pointer_width\": " + target.pointerWidth.toString() + ",\n");
+    parts.push("  \"endian\": \"" + target.endian.asStr() + "\",\n");
+    parts.push("  \"tier\": " + tierNumber(target.tier).toString() + ",\n");
+    parts.push("  \"capabilities\": [" + caps.join(", ") + "],\n");
+    parts.push("  \"cpu\": \{\"model\": \"generic\", \"features\": \"\"},\n");
+    parts.push("  \"loader\": null,\n");
+    parts.push("  \"kernel_min\": null,\n");
+    parts.push("  \"glibc_baseline\": null,\n");
+    parts.push("  \"prelude\": \"@std/prelude\",\n");
+    parts.push("  \"link\": \{\n");
+    parts.push("    \"search\": [\"" + lib + "\"],\n");
+    parts.push("    \"crt\": \{\"static\": [\"crt1.o\"]},\n");
+    parts.push("    \"crt_end\": \{\"static\": [\"crtn.o\"]},\n");
+    parts.push("    \"libs\": \{\"c\": \"libc.a\"},\n");
+    parts.push("    \"builtins\": null,\n");
+    parts.push("    \"runtime\": \"libruntime_native.a\"\n");
+    parts.push("  },\n");
+    parts.push("  \"runtime\": \{\"abi\": 1, \"file\": \"libruntime_native.a\", \"sha256\": null},\n");
+    parts.push("  \"integrity\": \{\"algorithm\": \"sha256\", \"digest\": \"sha256:" + "0".repeat(64) + "\"}\n");
+    parts.push("}\n");
+    return parts.join("");
+}
+
+fn seal(dir: String, triple: String): Void {
+    let digest = Pack.digest(dir).unwrap();
+    let body = manifestJson(triple).replaceAll("0".repeat(64), digest.slice(7, digest.length()));
+    fs.writeText(dir + "/sysroot.json", body, .Overwrite);
+}
+
+fn writePack(tag: String, triple: String): String {
+    let fixture = scratchDir(tag);
+    let lib = fixture + "/lib/rustlib/" + triple + "/lib";
+    fs.mkdirAll(lib);
+    fs.writeText(lib + "/crt1.o", "crt1", .Overwrite);
+    fs.writeText(lib + "/crtn.o", "crtn", .Overwrite);
+    fs.writeText(lib + "/libc.a", "libc", .Overwrite);
+    fs.writeText(lib + "/libruntime_native.a", "runtime", .Overwrite);
+    fs.writeText(fixture + "/sysroot.json", manifestJson(triple), .Overwrite);
+    seal(fixture, triple);
+    return fixture;
+}
+
+fn muslLib(triple: String): String {
+    return "lib/rustlib/" + triple + "/lib";
+}
+
+test fn packLoadsAndReportsItsTarget() {
+    let fixture = writePack("load", "x86_64-unknown-linux-musl");
+    let loaded = Pack.load(fixture);
+    assert(loaded.isOk(), "pack loads");
+    let pack = loaded.unwrap();
+    assert(pack.target.triple == "x86_64-unknown-linux-musl", "triple");
+    assert(pack.manifest.integrity.digest == Pack.digest(fixture).unwrap(), "digest matches");
+    let expected = targetParse("x86_64-unknown-linux-musl").unwrap();
+    assert(targetEquals(pack.target, expected), "target matches the descriptor");
+    assert(pack.target.endian == Endian.Little, "little endian");
+    fs.removeAll(fixture);
+}
+
+test fn digestIsStableAcrossRunsAndMtimes() {
+    let fixture = writePack("stable", "aarch64-unknown-linux-musl");
+    let first = Pack.digest(fixture).unwrap();
+    let second = Pack.digest(fixture).unwrap();
+    assert(first == second, "digest stable across runs");
+    let crt = fixture + "/" + muslLib("aarch64-unknown-linux-musl") + "/crt1.o";
+    let later = nowSecs() + 3600;
+    let touched = Process.run("touch", ["-d", "@" + later.toString(), crt]);
+    assert(touched.exitCode == 0, "touch crt");
+    assert(Pack.digest(fixture).unwrap() == first, "mtime does not move the digest");
+    fs.removeAll(fixture);
+}
+
+fn nowSecs(): Int {
+    let marker = scratchDir("now-marker-pack");
+    fs.writeText(marker + "/clock", "x", .Overwrite);
+    let st = fs.stat(marker + "/clock");
+    assert(st.isOk(), "stat marker");
+    let secs = st.unwrap().modified;
+    fs.removeAll(marker);
+    return secs;
+}
+
+test fn digestChangesWithFileBytes() {
+    let fixture = writePack("bytes", "x86_64-unknown-linux-musl");
+    let first = Pack.digest(fixture).unwrap();
+    let libc = fixture + "/" + muslLib("x86_64-unknown-linux-musl") + "/libc.a";
+    fs.writeText(libc, "tampered", .Overwrite);
+    assert(Pack.digest(fixture).unwrap() != first, "bytes change the digest");
+    fs.removeAll(fixture);
+}
+
+test fn loadRejectsACorruptFile() {
+    let fixture = writePack("corrupt", "x86_64-unknown-linux-musl");
+    let libc = fixture + "/" + muslLib("x86_64-unknown-linux-musl") + "/libc.a";
+    fs.writeText(libc, "tampered", .Overwrite);
+    let loaded = Pack.load(fixture);
+    assert(loaded.isErr(), "corrupt pack fails");
+    switch loaded {
+        case.Ok(v): assert(false, "corrupt pack must not load");
+        pass;
+        case.Err(e):
+        assert(e.code() == Code.E124, "E124 code");
+        assert(e.toString().contains("integrity digest mismatch"), "mismatch message");
+        assert(e.toString().contains(fixture), "names the pack dir");
+        pass;
+    }
+    fs.removeAll(fixture);
+}
+
+test fn structuralLoadIgnoresPayloadBytesUntilVerify() {
+    let fixture = writePack("structural", "x86_64-unknown-linux-musl");
+    let libc = fixture + "/" + muslLib("x86_64-unknown-linux-musl") + "/libc.a";
+    let bytesRes = fs.readBytes(libc);
+    assert(bytesRes.isOk(), "read libc");
+    let bytes = bytesRes.unwrap().toArray();
+    bytes[0] = bytes[0] ^ 255;
+    fs.writeBytes(libc, ByteBuffer.fromArray(bytes), .Overwrite);
+    let structural = Pack.loadStructural(fixture);
+    assert(structural.isOk(), "structural load succeeds");
+    let pack = structural.unwrap();
+    assert(pack.target.triple == "x86_64-unknown-linux-musl", "triple");
+    let verified = pack.verifyIntegrity();
+    assert(verified.isErr(), "verify fails");
+    switch verified {
+        case.Ok(v): assert(false, "verify must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("integrity digest mismatch"), "mismatch message");
+        pass;
+    }
+    assert(Pack.digest(fixture).unwrap() != pack.manifest.integrity.digest, "digest moved");
+    assert(Pack.load(fixture).isErr(), "full load fails");
+    fs.removeAll(fixture);
+}
+
+test fn manifestPathsMustBeRelativeToAndNormalized() {
+    let tags = ["absolute", "parent", "empty", "dot"];
+    let searches = ["[\"/usr/lib\"]", "[\"lib/../out\"]", "[\"lib//rustlib\"]", "[\"./lib\"]"];
+    let t = 0;
+    while t < tags.length() {
+        let fixture = scratchDir(tags[t]);
+        let body = manifestJson("x86_64-unknown-linux-musl").replaceAll(
+            "\"search\": [\"" + muslLib("x86_64-unknown-linux-musl") + "\"]",
+            "\"search\": " + searches[t]);
+            fs.writeText(fixture + "/sysroot.json", body, .Overwrite);
+            let loaded = Pack.load(fixture);
+            assert(loaded.isErr(), tags[t] + " search rejected");
+            switch loaded {
+                case.Ok(v): assert(false, tags[t] + " must fail");
+                pass;
+                case.Err(e):
+                assert(e.code() == Code.E124, tags[t] + " code");
+                let text = e.toString();
+                assert(text.contains("absolute") || text.contains("normalized") || text.contains("empty segment"), tags[t] + " message: " + text);
+                pass;
+            }
+        fs.removeAll(fixture);
+        t = t + 1;
+    }
+}
+
+test fn manifestRejectsMissingFilesAndSymlinks() {
+    let fixture = writePack("missing", "x86_64-unknown-linux-musl");
+    fs.remove(fixture + "/" + muslLib("x86_64-unknown-linux-musl") + "/libc.a");
+    let loaded = Pack.load(fixture);
+    assert(loaded.isErr(), "missing file rejected");
+    switch loaded {
+        case.Ok(v): assert(false, "missing file must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("libc.a"), "names the missing file");
+        pass;
+    }
+    fs.removeAll(fixture);
+
+    let fixture2 = writePack("symlink", "x86_64-unknown-linux-musl");
+    let linked = fs.symlink("rustlib", fixture2 + "/alias.a");
+    assert(linked.isOk(), "symlink created");
+    let loaded2 = Pack.load(fixture2);
+    assert(loaded2.isErr(), "symlink rejected");
+    switch loaded2 {
+        case.Ok(v): assert(false, "symlink must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("symlink"), "names symlink");
+        pass;
+    }
+    fs.removeAll(fixture2);
+}
+
+test fn manifestMustAgreeWithTheDescriptor() {
+    let fixture = writePack("drift", "x86_64-unknown-linux-musl");
+    let body = fs.readText(fixture + "/sysroot.json").unwrap().replaceAll("\"libc\": \"musl\"", "\"libc\": \"glibc\"");
+    fs.writeText(fixture + "/sysroot.json", body, .Overwrite);
+    let loaded = Pack.load(fixture);
+    assert(loaded.isErr(), "libc drift rejected");
+    switch loaded {
+        case.Ok(v): assert(false, "drift must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("libc"), "names libc");
+        pass;
+    }
+    fs.removeAll(fixture);
+
+    let fixture2 = writePack("unknown", "x86_64-unknown-linux-musl");
+    let body2 = fs.readText(fixture2 + "/sysroot.json").unwrap().replaceAll("\"target\": \"x86_64-unknown-linux-musl\"", "\"target\": \"riscv64-unknown-linux-gnu\"");
+    fs.writeText(fixture2 + "/sysroot.json", body2, .Overwrite);
+    let loaded2 = Pack.load(fixture2);
+    assert(loaded2.isErr(), "unknown target rejected");
+    switch loaded2 {
+        case.Ok(v): assert(false, "unknown target must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("unsupported target"), "names unsupported");
+        pass;
+    }
+    fs.removeAll(fixture2);
+}
+
+test fn runtimeHashIsCheckedWhenRecorded() {
+    let fixture = writePack("runtime", "x86_64-unknown-linux-musl");
+    let runtimePath = fixture + "/" + muslLib("x86_64-unknown-linux-musl") + "/libruntime_native.a";
+    let recorded = fileSha256(runtimePath).unwrap();
+    let before = fs.readText(fixture + "/sysroot.json").unwrap();
+    let previous = readManifest(fixture).unwrap().integrity.digest;
+    let body = before.replaceAll("\"sha256\": null", "\"sha256\": \"" + recorded + "\"");
+    fs.writeText(fixture + "/sysroot.json", body, .Overwrite);
+    let digest = Pack.digest(fixture).unwrap();
+    let sealed = fs.readText(fixture + "/sysroot.json").unwrap().replaceAll(previous, digest);
+    fs.writeText(fixture + "/sysroot.json", sealed, .Overwrite);
+    let loaded = Pack.load(fixture);
+    assert(loaded.isOk(), "sealed runtime hash loads");
+    fs.writeText(runtimePath, "swapped", .Overwrite);
+    let loaded2 = Pack.load(fixture);
+    assert(loaded2.isErr(), "swapped runtime rejected");
+    switch loaded2 {
+        case.Ok(v): assert(false, "swapped runtime must fail");
+        pass;
+        case.Err(e): assert(e.toString().contains("runtime sha256"), "names runtime sha256");
+        pass;
+    }
+    fs.removeAll(fixture);
+}
+
+test fn streamingDigestsMatchOneShot() {
+    let fixture = writePack("streaming", "x86_64-unknown-linux-musl");
+    let crt = fixture + "/" + muslLib("x86_64-unknown-linux-musl") + "/crt1.o";
+    let big: Array<Int> = [];
+    let i = 0;
+    while i < 200001 {
+        big.push(i % 251);
+        i = i + 1;
+    }
+    fs.writeBytes(crt, ByteBuffer.fromArray(big), .Overwrite);
+    assert(fileSha256(crt).unwrap() == "sha256:" + Sha256.hexdigest(big), "file digest matches one-shot");
+    seal(fixture, "x86_64-unknown-linux-musl");
+    let manifest = readManifest(fixture).unwrap();
+    let canonical = canonicalManifestBytes(manifest);
+    let out: Array<Int> = [];
+    appendBytes(out, digestDomainBytes());
+    appendU64Le(out, canonical.length());
+    appendBytes(out, canonical);
+    let files: Array<String> = [];
+    try {
+        files = packFiles(fixture);
+    } catch (err) {
+        assert(false, "packFiles failed");
+    }
+    let payload: Array<String> = [];
+    let f = 0;
+    while f < files.length() {
+        if files[f] != "sysroot.json" {
+            payload.push(files[f]);
+        }
+        f = f + 1;
+    }
+    appendU64Le(out, payload.length());
+    let p = 0;
+    while p < payload.length() {
+        let rel = payload[p];
+        let bytes = fs.readBytes(fixture + "/" + rel).unwrap().toArray();
+        appendU64Le(out, rel.length());
+        appendBytes(out, ByteBuffer.fromString(rel).toArray());
+        appendU64Le(out, bytes.length());
+        appendBytes(out, bytes);
+        p = p + 1;
+    }
+    let expected = "sha256:" + Sha256.hexdigest(out);
+    assert(Pack.digest(fixture).unwrap() == expected, "digest matches one-shot framing");
+    let loaded = Pack.load(fixture);
+    assert(loaded.isOk(), "sealed pack loads");
+    assert(loaded.unwrap().manifest.integrity.digest == expected, "manifest digest matches");
+    fs.removeAll(fixture);
+}
+
+test fn digestSpellingIsStrict() {
+    assert(isDigest("sha256:" + "ab".repeat(32)), "lowercase hex accepted");
+    assert(!isDigest("sha256:" + "AB".repeat(32)), "uppercase rejected");
+    assert(!isDigest("sha256:abc"), "short rejected");
+    assert(!isDigest(""), "empty rejected");
+}
