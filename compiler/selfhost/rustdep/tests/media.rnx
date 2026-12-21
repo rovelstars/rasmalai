@@ -1,0 +1,50 @@
+//! Ported tests from `compiler/frontend/src/rustdep/media_state.rs`.
+import {
+    FnSig,
+    MediaBinding,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TypeShape,
+    mediaStateFromItems,
+    namedTy
+} from "../lib";
+
+fn mediaItem(name: String, shape: TypeShape?): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.shape = shape;
+    item.kind = RustItemKind.Struct;
+    return item;
+}
+
+test fn strippedStructIsAnOpaqueHandle() {
+    let model = mediaStateFromItems([mediaItem("Stream", TypeShape.Struct([], [], false))]);
+    assert(model.get("Stream") == MediaBinding.OpaqueHandle, "opaque handle");
+}
+
+test fn threadStateIsDetectedFromFieldTypes() {
+    let item = mediaItem("Core", TypeShape.Struct([], [new NamedTy("queue", namedTy("VecDeque"))], true));
+    let model = mediaStateFromItems([item]);
+    assert(model.get("Core") == MediaBinding.QueueState, "queue state");
+}
+
+test fn callbackSignaturesAreDetected() {
+    let item = new RustItem();
+    item.name = "set_callback";
+    item.kind = RustItemKind.Function;
+    item.typedSignature = new FnSig([new NamedTy("callback", namedTy("FnMut"))], null);
+    let model = mediaStateFromItems([item]);
+    assert(model.get("set_callback") == MediaBinding.Callback, "callback");
+}
+
+test fn classificationIsDeterministic() {
+    let model = mediaStateFromItems([
+        mediaItem("B", TypeShape.Struct([], [], true)),
+        mediaItem("A", TypeShape.Struct([], [], false))]);
+        let names = model.names();
+        assert(names.length() == 2 && names[0] == "A" && names[1] == "B", "sorted names");
+        assert(model.get("A") == MediaBinding.OpaqueHandle, "a opaque");
+        assert(model.get("B") == MediaBinding.Value, "b value");
+}

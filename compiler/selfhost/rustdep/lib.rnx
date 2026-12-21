@@ -1,0 +1,108 @@
+//! Rustdoc JSON conversion to native rustdep items, ported from
+//! `compiler/frontend/src/rustdep/docs.rs`, `identity.rs`, and
+//! `media_state.rs`. The pipeline is `parseRustdocJson` (and
+//! `parseRustdocJsonWithDropped`): one convert-once pass over the
+//! document into `RustItem` values, with the path collection, impl
+//! scans, type conversion, bitflags index, and alias handling
+//! folded into it. `parseTraitDefs` and the referenced-external
+//! harvesters run over the same converted document. This tree is
+//! compiler-internal code.
+export {
+    RustItemKind,
+    CallbackKind,
+    TraitSetKind,
+    TraitBound,
+    RnxTy,
+    FnSig,
+    NamedTy,
+    EnumVariant,
+    TypeShape,
+    ImplBound,
+    RustItem,
+    ItemId,
+    AliasDef,
+    ExternalModule,
+    TraitMethodDef,
+    TraitDef,
+    DroppedItem,
+    EXTERNAL_PREFIX,
+    KEY_SEP,
+    rustItemKindName,
+    rustItemKindRank,
+    traitBoundShortName,
+    traitBoundKeyText,
+    traitBoundEquals,
+    tyText,
+    tyEquals,
+    isUnsupportedTy,
+    implTraitTy,
+    traitSetNames,
+    namedTy,
+    fnSigTyText,
+    makeRustItem,
+    itemIdEquals,
+    compareItemIds,
+    itemIdKey,
+    markExternalItems,
+    itemExternalCrate,
+    definedTypeNames,
+    docsToRnx,
+    rnxIdent,
+    rnxFunctionName,
+    rnxTypeName,
+    monomorphSuffix,
+    specializationTypeName,
+    canonicalSpecializationName,
+    dedupeNames,
+    tupleKey2,
+    tupleKey3,
+    compareStrings,
+    compareStrLists
+} from "./types";
+export {
+    TypeInstance,
+    Registry,
+    typeInstanceShortName,
+    typeInstanceKey,
+    typeInstanceEquals,
+    compareTypeInstances
+} from "./identity";
+export {
+    MediaBinding,
+    MediaStateModel,
+    mediaBindingName,
+    mediaStateFromItems
+} from "./media";
+export {
+    AliasEntry,
+    ImplInfo,
+    ImplMaps,
+    TraitImplInfo,
+    ParseOutcome,
+    CallbackRetention,
+    BitflagsIndex,
+    parseRustdocJson,
+    parseRustdocJsonWithDropped,
+    parseTypeParamDefaults,
+    parseTypeParamDefaultsFromValue,
+    typeParamDefaultsByItem,
+    applyTypeParamDefaults,
+    defaultImplPathMatches
+} from "./docs";
+export {
+    TraitDefsAndDefaults,
+    ExtInfo,
+    parseTraitDefs,
+    parseTraitDefsFromValue,
+    parseTraitDefsAndDefaultsFromValue,
+    promoteDeclaredBitflags,
+    promoteDeclaredBitflagsValue,
+    resolveItemAliasesFromMap,
+    aliasMapFromValue,
+    resolveAliasesFromValue,
+    resolveAliasesFromJson,
+    externalItemIds,
+    referencedExternalCrates,
+    referencedExternalCratesValue,
+    referencedExternalKindsValue
+} from "./externals";

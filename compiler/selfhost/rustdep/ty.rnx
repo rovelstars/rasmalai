@@ -1,0 +1,1199 @@
+//! Rust type expression conversion (`parse_ty` and its helpers) from
+//! `compiler/frontend/src/rustdep/docs.rs`.
+//!
+//! Input is one rustdoc type node as an `@std/json` value. The
+//! `qualified` map is the resolved-path rewrite table built by
+//! `jsondoc.rnx`: when a `resolved_path` node carries an id present
+//! in the map, its qualified path text replaces the node's own
+//! `path` text, exactly as the Rust tree rewrite did before parsing.
+import {
+    JSON
+} from "@std/json";
+import {
+    Map,
+    sortBy
+} from "@std/collections";
+import {
+    CallbackKind,
+    RnxTy,
+    TraitBound,
+    TraitSetKind
+} from "./types";
+import {
+    compareStrings,
+    traitBoundEquals,
+    traitBoundKeyText,
+    traitBoundShortName,
+    tyEquals,
+    tyText,
+    isUnsupportedTy,
+    implTraitTy,
+    namedTy
+} from "./types";
+import {
+    jArr,
+    jBool,
+    jHasStr,
+    jIsNull,
+    jObj,
+    jStr,
+    idOf,
+    lastSeg,
+    mArr,
+    mBool,
+    mGet,
+    mHas,
+    mHasStr,
+    mObj,
+    mStr,
+    parseUintStr,
+    splitPath,
+    splitPathNonEmpty
+} from "./jsondoc";
+
+export class GenericParams {
+    let names: Array<String>;
+    let lifetimes: Int;
+    let unsupported: Bool;
+
+    init(names: Array<String>, lifetimes: Int, unsupported: Bool) {
+        this.names = names;
+        this.lifetimes = lifetimes;
+        this.unsupported = unsupported;
+    }
+}
+
+fn genericParams(params: Array<Any>): GenericParams {
+    let names: Array<String> = [];
+    let lifetimes = 0;
+    let unsupported = false;
+    let i = 0;
+    while i < params.length() {
+        let pm = jObj(params[i]);
+        let name = "";
+        if mHasStr(pm, "name") {
+            name = mStr(pm, "name");
+        } else if pm != null && mHas(pm, "type") && jHasStr(mGet(pm, "type")) {
+            name = mStr(pm, "type");
+        }
+        let kind = mObj(pm, "kind");
+        let isLifetime = false;
+        if kind != null && mHas(kind, "lifetime") {
+            isLifetime = true;
+        }
+        if pm != null && mHas(pm, "lifetime") {
+            isLifetime = true;
+        }
+        if name.startsWith("'") {
+            isLifetime = true;
+        }
+        if isLifetime {
+            lifetimes = lifetimes + 1;
+            i = i + 1;
+            continue;
+        }
+        let synthetic = false;
+        let kindTy = mObj(kind, "type");
+        if kindTy != null && mBool(kindTy, "is_synthetic") {
+            synthetic = true;
+        }
+        if synthetic {
+            i = i + 1;
+            continue;
+        }
+        let isType = false;
+        if kindTy != null {
+            isType = true;
+        }
+        if pm != null && mHas(pm, "type") {
+            isType = true;
+        }
+        if name.length() != 0 {
+            isType = true;
+        }
+        if isType && name.length() != 0 {
+            names.push(name);
+        } else {
+            unsupported = true;
+        }
+        i = i + 1;
+    }
+    return new GenericParams(names, lifetimes, unsupported);
+}
+
+fn validRustParamIdent(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    if name == "_" {
+        return false;
+    }
+    let c0 = name.charCodeAt(0);
+    let firstOk = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+    if !firstOk {
+        return false;
+    }
+    let i = 1;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pathArgs(value: Any, qualified: Map<String, String>): Array<RnxTy> {
+    return pathArgsFromMap(jObj(value), qualified);
+}
+
+fn pathArgsFromMap(vm: Map<String, Any>?, qualified: Map<String, String>): Array<RnxTy> {
+    let out: Array<RnxTy> = [];
+    let argsObj = mObj(vm, "args");
+    let angled = mObj(argsObj, "angle_bracketed");
+    let list = mArr(angled, "args");
+    let i = 0;
+    while i < list.length() {
+        let am = jObj(list[i]);
+        if am != null && mHas(am, "type") {
+            out.push(parseTy(mGet(am, "type"), qualified));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn boundTrait(bound: Any): Any {
+    let bm = jObj(bound);
+    let tb = mObj(bm, "trait_bound");
+    if tb != null && mHas(tb, "trait") {
+        return mGet(tb, "trait");
+    }
+    if bm != null && mHas(bm, "trait") {
+        return mGet(bm, "trait");
+    }
+    let none: Any = null;
+    return none;
+}
+
+fn traitPathOf(traitValue: Any): String {
+    let tm = jObj(traitValue);
+    return mStr(tm, "path");
+}
+
+fn traitBoundFromValue(bound: Any, qualified: Map<String, String>): TraitBound? {
+    let traitValue = boundTrait(bound);
+    let tm = jObj(traitValue);
+    if tm == null || !mHasStr(tm, "path") {
+        return null;
+    }
+    let args = pathArgsFromMap(tm, qualified);
+    return new TraitBound(splitPathNonEmpty(mStr(tm, "path")), args);
+}
+
+fn isAutoTraitBound(bound: Any): Bool {
+    let tvMap = jObj(boundTrait(bound));
+    if tvMap == null {
+        return false;
+    }
+    let short = lastSeg(mStr(tvMap, "path"));
+    return short == "Send" || short == "Sync" || short == "Unpin" || short == "RefUnwindSafe" || short == "UnwindSafe" || short == "WasmNotSend" || short == "WasmNotSendSync" || short == "MaybeSend" || short == "MaybeSync";
+}
+
+fn autoTraitNamesOf(bounds: Array<Any>): Array<String> {
+    let names: Array<String> = [];
+    let i = 0;
+    while i < bounds.length() {
+        if isAutoTraitBound(bounds[i]) {
+            let tv = boundTrait(bounds[i]);
+            names.push(lastSeg(traitPathOf(tv)));
+        }
+        i = i + 1;
+    }
+    let sorted = sortBy<String>(names, (a: String, b: String): Int => compareStrings(a, b));
+    let out: Array<String> = [];
+    let j = 0;
+    while j < sorted.length() {
+        if out.length() == 0 || out[out.length() - 1] != sorted[j] {
+            out.push(sorted[j]);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn canonicalTraitBounds(bounds: Array<TraitBound>): Array<TraitBound> {
+    let sorted = sortBy<TraitBound>(bounds, (a: TraitBound, b: TraitBound): Int => compareStrings(traitBoundKeyText(a), traitBoundKeyText(b)));
+    let out: Array<TraitBound> = [];
+    let i = 0;
+    while i < sorted.length() {
+        if out.length() == 0 || !traitBoundEquals(out[out.length() - 1], sorted[i]) {
+            out.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn canonicalAutoTraits(names: Array<String>): Array<String> {
+    let sorted = sortBy<String>(names, (a: String, b: String): Int => compareStrings(a, b));
+    let out: Array<String> = [];
+    let i = 0;
+    while i < sorted.length() {
+        if out.length() == 0 || out[out.length() - 1] != sorted[i] {
+            out.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dynBounds(vm: Map<String, Any>?): Array<Any> {
+    if vm == null || !mHas(vm, "dyn_trait") {
+        return[];
+    }
+    let dt: Any = mGet(vm, "dyn_trait");
+    let dm = jObj(dt);
+    if dm != null {
+        return mArr(dm, "traits");
+    }
+    return jArr(dt);
+}
+
+fn dynLifetimeOf(vm: Map<String, Any>?): String? {
+    if vm == null || !mHas(vm, "dyn_trait") {
+        return null;
+    }
+    let dt: Any = mGet(vm, "dyn_trait");
+    let dm = jObj(dt);
+    if dm != null {
+        if mHasStr(dm, "lifetime") {
+            return mStr(dm, "lifetime");
+        }
+        return null;
+    }
+    let bounds = jArr(dt);
+    let i = 0;
+    while i < bounds.length() {
+        let bm = jObj(bounds[i]);
+        if bm != null && mHas(bm, "outlives") {
+            let ov: Any = mGet(bm, "outlives");
+            if jHasStr(ov) {
+                return ov as String;
+            }
+            let om = jObj(ov);
+            if om != null && mHasStr(om, "lifetime") {
+                return mStr(om, "lifetime");
+            }
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn dynTraitNames(vm: Map<String, Any>?): Array<String> {
+    let bounds = dynBounds(vm);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < bounds.length() {
+        if jObj(boundTrait(bounds[i])) != null && !isAutoTraitBound(bounds[i]) {
+            out.push(lastSeg(traitPathOf(boundTrait(bounds[i]))));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+export class CallableArgs {
+    let inputs: Array<RnxTy>;
+    let output: RnxTy?;
+
+    init(inputs: Array<RnxTy>, output: RnxTy?) {
+        this.inputs = inputs;
+        this.output = output;
+    }
+}
+
+fn namedPath(value: Any, qualified: Map<String, String>): RnxTy? {
+    return namedPathFromMap(jObj(value), qualified);
+}
+
+fn namedPathFromMap(vm: Map<String, Any>?, qualified: Map<String, String>): RnxTy? {
+    let rawPath: String? = null;
+    if vm != null && mHasStr(vm, "path") {
+        rawPath = mStr(vm, "path");
+    } else {
+        let rp = mObj(vm, "resolved_path");
+        if rp != null && mHasStr(rp, "path") {
+            rawPath = mStr(rp, "path");
+        }
+    }
+    if rawPath != null {
+        let segments = splitPath(rawPath as String);
+        if segments.length() != 0 {
+            return RnxTy.Named(segments, []);
+        }
+    }
+    let implBounds = mArr(vm, "impl_trait");
+    let i = 0;
+    while i < implBounds.length() {
+        let btMap = jObj(boundTrait(implBounds[i]));
+        if btMap != null {
+            let inner = namedPathFromMap(btMap, qualified);
+            if inner != null {
+                return inner;
+            }
+        }
+        i = i + 1;
+    }
+    let db = dynBounds(vm);
+    let j = 0;
+    while j < db.length() {
+        let btMap2 = jObj(boundTrait(db[j]));
+        if btMap2 != null {
+            let inner2 = namedPathFromMap(btMap2, qualified);
+            if inner2 != null {
+                return inner2;
+            }
+        }
+        j = j + 1;
+    }
+    return null;
+}
+
+fn opaqueCallableInput(value: Any, qualified: Map<String, String>): RnxTy? {
+    let vm = jObj(value);
+    return opaqueCallableInputFromMap(vm, value, qualified);
+}
+
+fn opaqueCallableInputFromMap(vm: Map<String, Any>?, value: Any, qualified: Map<String, String>): RnxTy? {
+    let reference = mObj(vm, "borrowed_ref");
+    if reference == null {
+        reference = mObj(vm, "ref");
+    }
+    if reference != null {
+        if !mHas(reference, "type") {
+            return null;
+        }
+        let inner = namedPath(mGet(reference, "type"), qualified);
+        if inner == null {
+            return null;
+        }
+        let mutable = mBool(reference, "is_mutable") || mStr(reference, "mutability") == "mut";
+        return RnxTy.Ref(mutable, inner as RnxTy);
+    }
+    return namedPathFromMap(vm, qualified);
+}
+
+fn callableArgsFromMap(tm: Map<String, Any>?, qualified: Map<String, String>): CallableArgs? {
+    let argsObj = mObj(tm, "args");
+    let paren = mObj(argsObj, "parenthesized");
+    if paren == null {
+        return null;
+    }
+    if !mHas(paren, "inputs") {
+        return null;
+    }
+    let rawInputs = mArr(paren, "inputs");
+    let inputs: Array<RnxTy> = [];
+    let i = 0;
+    while i < rawInputs.length() {
+        let ty = parseTy(rawInputs[i], qualified);
+        let useOpaque = false;
+        if isUnsupportedTy(ty) {
+            useOpaque = true;
+        } else {
+            switch ty {
+                case.ImplTrait(_, _, _, _, _, _):
+                let iv = jObj(rawInputs[i]);
+                if iv != null && mHas(iv, "dyn_trait") {
+                    useOpaque = true;
+                }
+                pass;
+
+                default: pass;
+            }
+        }
+        if useOpaque {
+            let alt = opaqueCallableInput(rawInputs[i], qualified);
+            if alt == null {
+                return null;
+            }
+            inputs.push(alt as RnxTy);
+        } else {
+            inputs.push(ty);
+        }
+        i = i + 1;
+    }
+    if !mHas(paren, "output") {
+        return null;
+    }
+    let outValue: Any = mGet(paren, "output");
+    let output: RnxTy? = null;
+    if !jIsNull(outValue) {
+        let oty = parseTy(outValue, qualified);
+        if isUnsupportedTy(oty) {
+            return null;
+        }
+        output = oty;
+    }
+    return new CallableArgs(inputs, output);
+}
+
+fn parseCallableBound(bound: Any, qualified: Map<String, String>): RnxTy? {
+    let tv = boundTrait(bound);
+    let tm2 = jObj(tv);
+    if tm2 == null {
+        return null;
+    }
+    let path = mStr(tm2, "path");
+    let name = lastSeg(path);
+    let kind: CallbackKind;
+    if name == "Fn" {
+        kind = CallbackKind.Fn;
+    } else if name == "FnMut" {
+        kind = CallbackKind.FnMut;
+    } else if name == "FnOnce" {
+        kind = CallbackKind.FnOnce;
+    } else {
+        return null;
+    }
+    let ca = callableArgsFromMap(tm2, qualified);
+    if ca == null {
+        return null;
+    }
+    let c = ca as CallableArgs;
+    return RnxTy.Callback(kind, c.inputs, c.output);
+}
+
+fn dynCallableTy(vm: Map<String, Any>?, qualified: Map<String, String>): RnxTy? {
+    let bounds = dynBounds(vm);
+    let callback: RnxTy? = null;
+    let i = 0;
+    while i < bounds.length() {
+        if jObj(boundTrait(bounds[i])) == null || isAutoTraitBound(bounds[i]) {
+            i = i + 1;
+            continue;
+        }
+        let parsed = parseCallableBound(bounds[i], qualified);
+        if parsed == null {
+            return null;
+        }
+        if callback != null {
+            return null;
+        }
+        callback = parsed;
+        i = i + 1;
+    }
+    return callback;
+}
+
+fn dynUnsupportedTy(vm: Map<String, Any>?): RnxTy {
+    let names = dynTraitNames(vm);
+    let description = "trait object";
+    if names.length() != 0 {
+        description = "trait object dyn " + names.join(" + ");
+    }
+    return RnxTy.Unsupported(description + " has no concrete callable signature");
+}
+
+fn dynSingleTraitTy(vm: Map<String, Any>?, qualified: Map<String, String>): RnxTy? {
+    let bounds = dynBounds(vm);
+    let autoTraits = autoTraitNamesOf(bounds);
+    let traits: Array<TraitBound> = [];
+    let i = 0;
+    while i < bounds.length() {
+        if jObj(boundTrait(bounds[i])) != null && !isAutoTraitBound(bounds[i]) {
+            let tb = traitBoundFromValue(bounds[i], qualified);
+            if tb != null {
+                traits.push(tb as TraitBound);
+            }
+        }
+        i = i + 1;
+    }
+    if traits.length() == 0 {
+        return null;
+    }
+    let ti = 0;
+    while ti < traits.length() {
+        let sn = traitBoundShortName(traits[ti]);
+        if sn == "Fn" || sn == "FnMut" || sn == "FnOnce" {
+            return null;
+        }
+        ti = ti + 1;
+    }
+    let canon = canonicalTraitBounds(traits);
+    let traitName = traitBoundShortName(canon[0]);
+    return implTraitTy(TraitSetKind.Dyn, canon, autoTraits, dynLifetimeOf(vm), RnxTy.Named([traitName], []));
+}
+
+fn boxedCallableTy(pathValue: Any, qualified: Map<String, String>): RnxTy? {
+    let pm = jObj(pathValue);
+    if pm == null || !mHasStr(pm, "path") {
+        return null;
+    }
+    let name = mStr(pm, "path");
+    if lastSeg(name) != "Box" {
+        return null;
+    }
+    let argsObj = mObj(pm, "args");
+    let angled = mObj(argsObj, "angle_bracketed");
+    let list = mArr(angled, "args");
+    if list.length() != 1 {
+        return null;
+    }
+    let argMap = jObj(list[0]);
+    if argMap == null || !mHas(argMap, "type") {
+        return null;
+    }
+    let inner: Any = mGet(argMap, "type");
+    let innerMap = jObj(inner);
+    if innerMap == null || !mHas(innerMap, "dyn_trait") {
+        return null;
+    }
+    let callback = dynCallableTy(innerMap, qualified);
+    if callback != null {
+        return callback;
+    }
+    let traitTy = dynSingleTraitTy(innerMap, qualified);
+    if traitTy != null {
+        return RnxTy.Named(["Box"], [traitTy as RnxTy]);
+    }
+    return dynUnsupportedTy(innerMap);
+}
+
+fn parseFunctionPointer(vm: Map<String, Any>?, qualified: Map<String, String>): RnxTy? {
+    let pointer = mObj(vm, "function_pointer");
+    if pointer == null {
+        return null;
+    }
+    let sig = mObj(pointer, "sig");
+    let header = mObj(pointer, "header");
+    if sig == null || header == null {
+        return null;
+    }
+    if mBool(header, "is_unsafe") || mBool(header, "is_async") || mBool(header, "is_const") || mBool(sig, "is_c_variadic") {
+        return RnxTy.Unsupported("unsafe, const, async, or variadic function pointer");
+    }
+    if !mHas(header, "abi") {
+        return null;
+    }
+    let abi = mObj(header, "abi");
+    let cAbi = abi != null && mHas(abi, "C");
+    let rawInputs = mArr(sig, "inputs");
+    let inputs: Array<RnxTy> = [];
+    let i = 0;
+    while i < rawInputs.length() {
+        let pair = jArr(rawInputs[i]);
+        if pair.length() >= 2 {
+            inputs.push(parseTy(pair[1], qualified));
+        }
+        i = i + 1;
+    }
+    let k = 0;
+    while k < inputs.length() {
+        if isUnsupportedTy(inputs[k]) {
+            return RnxTy.Unsupported("function pointer parameter does not lower");
+        }
+        k = k + 1;
+    }
+    if !mHas(sig, "output") {
+        return null;
+    }
+    let outValue: Any = mGet(sig, "output");
+    let output: RnxTy? = null;
+    if !jIsNull(outValue) {
+        let oty = parseTy(outValue, qualified);
+        if isUnsupportedTy(oty) {
+            return RnxTy.Unsupported("function pointer result does not lower");
+        }
+        output = oty;
+    }
+    if !cAbi {
+        return RnxTy.Unsupported("Rust ABI function pointer is not supported; use extern \"C\"");
+    }
+    return RnxTy.Callback(CallbackKind.ExternC, inputs, output);
+}
+
+fn wellKnownStdTy(fullPath: String, args: Array<RnxTy>): RnxTy? {
+    if !fullPath.startsWith("std::") && !fullPath.startsWith("core::") && !fullPath.startsWith("alloc::") {
+        return null;
+    }
+    let name = lastSeg(fullPath);
+    if fullPath.startsWith("core::ffi::primitives::") || fullPath.startsWith("std::ffi::primitives::") {
+        return RnxTy.Named(["std", "ffi", name], []);
+    }
+    if name == "NonZero" && args.length() == 1 {
+        let mapped = "";
+        switch args[0] {
+            case.U8: mapped = "NonZeroU8";
+            pass;
+            case.U16: mapped = "NonZeroU16";
+            pass;
+            case.U32: mapped = "NonZeroU32";
+            pass;
+            case.U64: mapped = "NonZeroU64";
+            pass;
+            case.Usize: mapped = "NonZeroUsize";
+            pass;
+            case.I8: mapped = "NonZeroI8";
+            pass;
+            case.I16: mapped = "NonZeroI16";
+            pass;
+            case.I32: mapped = "NonZeroI32";
+            pass;
+            case.I64: mapped = "NonZeroI64";
+            pass;
+            case.Isize: mapped = "NonZeroIsize";
+            pass;
+            default: pass;
+        }
+        if mapped.length() != 0 {
+            return RnxTy.Named(["std", "num", mapped], []);
+        }
+    }
+    let p: Array<String> = [];
+    if name == "Instant" {
+        p = ["std", "time", "Instant"];
+    } else if name == "NonZeroU32" {
+        p = ["std", "num", "NonZeroU32"];
+    } else if name == "NonZeroUsize" {
+        p = ["std", "num", "NonZeroUsize"];
+    } else if name == "NonZeroIsize" {
+        p = ["std", "num", "NonZeroIsize"];
+    } else if name == "NonNull" {
+        let hasCVoid = false;
+        let i = 0;
+        while i < args.length() {
+            switch args[i] {
+                case.Named(ap, _):
+                if ap.length() != 0 && ap[ap.length() - 1] == "c_void" {
+                    hasCVoid = true;
+                }
+                pass;
+
+                default: pass;
+            }
+            i = i + 1;
+        }
+        if hasCVoid {
+            p = ["std", "ptr", "NonNullCVoid"];
+        }
+    }
+    if p.length() == 0 {
+        return null;
+    }
+    return RnxTy.Named(p, []);
+}
+
+fn concreteRangeBounds(args: Array<RnxTy>): Array<String>? {
+    if args.length() != 1 {
+        return null;
+    }
+    switch args[0] {
+        case.I8: pass;
+        case.I16: pass;
+        case.I32: pass;
+        case.I64: pass;
+        case.Isize: pass;
+        case.U8: pass;
+        case.U16: pass;
+        case.U32: pass;
+        case.U64: pass;
+        case.Usize: pass;
+        default: return null;
+    }
+    let unused: Array<String>? = ["std", "ops", "Range"];
+    return unused;
+}
+
+fn parseTy(value: Any, qualified: Map<String, String>): RnxTy {
+    let vm = jObj(value);
+    if vm == null {
+        return RnxTy.Unsupported("unknown type");
+    }
+    let vm2 = vm as Map<String, Any>;
+    if mHasStr(vm2, "primitive") {
+        let prim = mStr(vm2, "primitive");
+        if prim == "i8" {
+            return RnxTy.I8;
+        }
+        if prim == "i16" {
+            return RnxTy.I16;
+        }
+        if prim == "i32" {
+            return RnxTy.I32;
+        }
+        if prim == "i64" {
+            return RnxTy.I64;
+        }
+        if prim == "isize" {
+            return RnxTy.Isize;
+        }
+        if prim == "u8" {
+            return RnxTy.U8;
+        }
+        if prim == "u16" {
+            return RnxTy.U16;
+        }
+        if prim == "u32" {
+            return RnxTy.U32;
+        }
+        if prim == "u64" {
+            return RnxTy.U64;
+        }
+        if prim == "usize" {
+            return RnxTy.Usize;
+        }
+        if prim == "bool" {
+            return RnxTy.Bool;
+        }
+        if prim == "f32" {
+            return RnxTy.F32;
+        }
+        if prim == "f64" {
+            return RnxTy.F64;
+        }
+        if prim == "char" {
+            return RnxTy.Char;
+        }
+        if prim == "str" {
+            return RnxTy.Str;
+        }
+        if prim == "never" {
+            return RnxTy.Never;
+        }
+        return RnxTy.Named([prim], []);
+    }
+    if mHasStr(vm2, "generic") {
+        return RnxTy.Named([mStr(vm2, "generic")], []);
+    }
+    if mHas(vm2, "resolved_path") {
+        let pathObj = mObj(vm2, "resolved_path");
+        let pm = pathObj as Map<String, Any>;
+        let mutName = "_";
+        if pm != null && mHasStr(pm, "path") {
+            mutName = mStr(pm, "path");
+        }
+        let qid = idOf(mGet(pm, "id"));
+        if qid.length() != 0 {
+            let q = qualified.get(qid);
+            if q != null {
+                mutName = q as String;
+            }
+        }
+        let name2 = mutName;
+        if name2 == "std::collections::hash::map::HashMap" {
+            name2 = "std::collections::HashMap";
+        } else if name2 == "std::collections::hash::set::HashSet" {
+            name2 = "std::collections::HashSet";
+        } else if name2 == "core::mem::maybe_uninit::MaybeUninit" {
+            name2 = "core::mem::MaybeUninit";
+        } else if name2 == "std::mem::maybe_uninit::MaybeUninit" {
+            name2 = "std::mem::MaybeUninit";
+        }
+        let args = pathArgs(mGet(vm2, "resolved_path"), qualified);
+        let last = lastSeg(name2);
+        let boxed = boxedCallableTy(mGet(vm2, "resolved_path"), qualified);
+        if boxed != null {
+            return boxed as RnxTy;
+        }
+        let wk = wellKnownStdTy(name2, args);
+        if wk != null {
+            return wk as RnxTy;
+        }
+        if (last == "String" || last == "str") && args.length() == 0 {
+            return RnxTy.Named(["String"], []);
+        }
+        if last == "Vec" && args.length() == 1 {
+            return RnxTy.Vec(args[0]);
+        }
+        if last == "Option" && args.length() == 1 {
+            return RnxTy.Option(args[0]);
+        }
+        if last == "Result" && args.length() == 2 {
+            return RnxTy.Result(args[0], args[1]);
+        }
+        if last == "Result" && args.length() == 1 && (name2.endsWith("::io::Result") || name2.endsWith("::io::error::Result")) {
+            return RnxTy.Result(args[0], RnxTy.Named(["std", "io", "Error"], []));
+        }
+        return RnxTy.Named(splitPath(name2), args);
+    }
+    if mHas(vm2, "borrowed_ref") {
+        let reference = mObj(vm2, "borrowed_ref");
+        let inner: RnxTy;
+        if reference != null && mHas(reference, "type") {
+            inner = parseTy(mGet(reference, "type"), qualified);
+        } else {
+            inner = RnxTy.Unsupported("ref");
+        }
+        let mutable = mBool(reference, "is_mutable");
+        switch inner {
+            case.Str: return RnxTy.Ref(mutable, RnxTy.Str);
+            default: return RnxTy.Ref(mutable, inner);
+        }
+    }
+    if mHas(vm2, "qualified_path") {
+        let q = mObj(vm2, "qualified_path");
+        let qname = "?";
+        if q != null && mHasStr(q, "name") {
+            qname = mStr(q, "name");
+        }
+        let selfTy: RnxTy;
+        if q != null && mHas(q, "self_type") {
+            selfTy = parseTy(mGet(q, "self_type"), qualified);
+        } else {
+            selfTy = RnxTy.Unsupported("unknown self type");
+        }
+        let traitPath: Array<String> = [];
+        let traitArgs: Array<RnxTy> = [];
+        if q != null && mHas(q, "trait") {
+            let tv: Any = mGet(q, "trait");
+            let tm = jObj(tv);
+            traitPath = splitPath(mStr(tm, "path"));
+            traitArgs = pathArgs(tv, qualified);
+        }
+        let qargs: Array<RnxTy> = [];
+        let aObj = mObj(q, "args");
+        let angled = mObj(aObj, "angle_bracketed");
+        let alist = mArr(angled, "args");
+        let ai = 0;
+        while ai < alist.length() {
+            let am = jObj(alist[ai]);
+            if am != null && mHas(am, "type") {
+                qargs.push(parseTy(mGet(am, "type"), qualified));
+            }
+            ai = ai + 1;
+        }
+        return RnxTy.Assoc(selfTy, traitPath, traitArgs, qname, qargs);
+    }
+    if mHas(vm2, "raw_pointer") {
+        let pointer = mObj(vm2, "raw_pointer");
+        let inner: RnxTy;
+        if pointer != null && mHas(pointer, "type") {
+            inner = parseTy(mGet(pointer, "type"), qualified);
+        } else {
+            inner = RnxTy.Unsupported("ptr");
+        }
+        let mutable = false;
+        if pointer != null {
+            if mHas(pointer, "is_mutable") {
+                mutable = mBool(pointer, "is_mutable");
+            } else {
+                mutable = mStr(pointer, "mutability") == "mut";
+            }
+        }
+        return RnxTy.Ptr(mutable, inner);
+    }
+    if mHas(vm2, "slice") {
+        return RnxTy.Slice(parseTy(mGet(vm2, "slice"), qualified));
+    }
+    if mHas(vm2, "tuple") && JSON.stringify(mGet(vm2, "tuple")).startsWith("[") {
+        let tuple = mArr(vm2, "tuple");
+        if tuple.length() == 0 {
+            return RnxTy.Unit;
+        }
+        let items: Array<RnxTy> = [];
+        let i = 0;
+        while i < tuple.length() {
+            items.push(parseTy(tuple[i], qualified));
+        }
+        return RnxTy.Tuple(items);
+    }
+    if mHas(vm2, "array") {
+        let array = mObj(vm2, "array");
+        let inner: RnxTy;
+        if array != null && mHas(array, "type") {
+            inner = parseTy(mGet(array, "type"), qualified);
+        } else {
+            inner = RnxTy.Unsupported("array");
+        }
+        let len = 0;
+        if array != null && mHasStr(array, "len") {
+            len = parseUintStr(mStr(array, "len"));
+        }
+        return RnxTy.Array(inner, len);
+    }
+    if mHas(vm2, "function_pointer") {
+        let fp = parseFunctionPointer(vm2, qualified);
+        if fp != null {
+            return fp as RnxTy;
+        }
+        return RnxTy.Unsupported("unreadable function pointer: " + JSON.stringify(mGet(vm2, "function_pointer")));
+    }
+    if mHas(vm2, "impl_trait") {
+        let bounds = mArr(vm2, "impl_trait");
+        return parseImplTraitBounds(bounds, qualified);
+    }
+    if mHas(vm2, "dyn_trait") {
+        let cb = dynCallableTy(vm2, qualified);
+        if cb != null {
+            return cb as RnxTy;
+        }
+        let st = dynSingleTraitTy(vm2, qualified);
+        if st != null {
+            return st as RnxTy;
+        }
+        return dynUnsupportedTy(vm2);
+    }
+    return RnxTy.Unsupported("unknown type");
+}
+
+fn boundTraitPath(bound: Any): String {
+    let tb = mObj(jObj(bound), "trait_bound");
+    let tm = jObj(mGet(tb, "trait"));
+    if tm != null && mHasStr(tm, "path") {
+        return mStr(tm, "path");
+    }
+    return "";
+}
+
+fn angleArgsList(traitValue: Any): Array<Any> {
+    let tm = jObj(traitValue);
+    let aObj = mObj(tm, "args");
+    let angled = mObj(aObj, "angle_bracketed");
+    return mArr(angled, "args");
+}
+
+fn angleArgTypes(argsList: Array<Any>, qualified: Map<String, String>): Array<RnxTy> {
+    let out: Array<RnxTy> = [];
+    let i = 0;
+    while i < argsList.length() {
+        let am = jObj(argsList[i]);
+        if am != null && mHas(am, "type") {
+            out.push(parseTy(mGet(am, "type"), qualified));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn constraintItemType(traitValue: Any, assocName: String, qualified: Map<String, String>): RnxTy? {
+    return constraintItemTypeFromMap(jObj(traitValue), assocName, qualified);
+}
+
+fn constraintItemTypeFromMap(tm: Map<String, Any>?, assocName: String, qualified: Map<String, String>): RnxTy? {
+    let aObj = mObj(tm, "args");
+    let angled = mObj(aObj, "angle_bracketed");
+    let constraints = mArr(angled, "constraints");
+    let i = 0;
+    while i < constraints.length() {
+        let cm = jObj(constraints[i]);
+        if cm != null && mStr(cm, "name") == assocName {
+            let binding = mObj(cm, "binding");
+            let equality = mObj(binding, "equality");
+            if equality != null && mHas(equality, "type") {
+                return parseTy(mGet(equality, "type"), qualified);
+            }
+            return null;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn parseImplTraitBounds(boundsRaw: Array<Any>, qualified: Map<String, String>): RnxTy {
+    let autoTraits = autoTraitNamesOf(boundsRaw);
+    let bounds: Array<Any> = [];
+    let i = 0;
+    while i < boundsRaw.length() {
+        if jObj(boundTrait(boundsRaw[i])) != null && !isAutoTraitBound(boundsRaw[i]) {
+            bounds.push(boundsRaw[i]);
+        }
+        i = i + 1;
+    }
+    let callbacks: Array<Any> = [];
+    let ci = 0;
+    while ci < bounds.length() {
+        let p = boundTraitPath(bounds[ci]);
+        let nm = lastSeg(p);
+        if nm == "Fn" || nm == "FnMut" || nm == "FnOnce" {
+            callbacks.push(bounds[ci]);
+        }
+        ci = ci + 1;
+    }
+    if callbacks.length() != 0 {
+        if bounds.length() != 1 {
+            let names: Array<String> = [];
+            let ni = 0;
+            while ni < bounds.length() {
+                let p2 = boundTraitPath(bounds[ni]);
+                names.push(p2.length() == 0? "?": p2);
+                ni = ni + 1;
+            }
+            return RnxTy.Unsupported("callback bound combined with other bounds " + names.join(" + "));
+        }
+        let cb = parseCallableBound(callbacks[0], qualified);
+        if cb != null {
+            return cb as RnxTy;
+        }
+        return RnxTy.Unsupported("callback signature does not lower");
+    }
+    let asRefStr = false;
+    let ai = 0;
+    while ai < bounds.length() {
+        let p3 = boundTraitPath(bounds[ai]);
+        let isAsRef = lastSeg(p3) == "AsRef";
+        let tb = mObj(jObj(bounds[ai]), "trait_bound");
+        let tm2 = jObj(mGet(tb, "trait"));
+        let argTys = angleArgTypes(angleArgsList(mGet(tb, "trait")), qualified);
+        let hasStr = false;
+        let hi = 0;
+        while hi < argTys.length() {
+            switch argTys[hi] {
+                case.Str: hasStr = true;
+                pass;
+                default: pass;
+            }
+            hi = hi + 1;
+        }
+        if isAsRef && hasStr {
+            asRefStr = true;
+        }
+        ai = ai + 1;
+    }
+    if asRefStr && bounds.length() == 1 {
+        return RnxTy.Str;
+    }
+    let iterNames = ["Iterator", "ExactSizeIterator", "DoubleEndedIterator", "FusedIterator"];
+    let bi = 0;
+    while bi < bounds.length() {
+        let p4 = boundTraitPath(bounds[bi]);
+        let nm2 = lastSeg(p4);
+        let isIter = false;
+        let ii = 0;
+        while ii < iterNames.length() {
+            if nm2 == iterNames[ii] {
+                isIter = true;
+            }
+            ii = ii + 1;
+        }
+        if isIter {
+            let tb2 = mObj(jObj(bounds[bi]), "trait_bound");
+            let itemTy = constraintItemType(mGet(tb2, "trait"), "Item", qualified);
+            if itemTy != null && !isUnsupportedTy(itemTy as RnxTy) {
+                return RnxTy.Iterator(itemTy as RnxTy);
+            }
+        }
+        bi = bi + 1;
+    }
+    let ii2 = 0;
+    while ii2 < bounds.length() {
+        let p5 = boundTraitPath(bounds[ii2]);
+        if lastSeg(p5) == "IntoIterator" {
+            let tb3 = mObj(jObj(bounds[ii2]), "trait_bound");
+            let itemTy2 = constraintItemType(mGet(tb3, "trait"), "Item", qualified);
+            if itemTy2 != null && !isUnsupportedTy(itemTy2 as RnxTy) {
+                return implTraitTy(
+                    TraitSetKind.Impl,
+                    [new TraitBound(["IntoIterator"], [])],
+                    autoTraits,
+                    null,
+                    RnxTy.Vec(itemTy2 as RnxTy));
+            }
+        }
+        ii2 = ii2 + 1;
+    }
+    if bounds.length() == 1 {
+        let bound = bounds[0];
+        let path = boundTraitPath(bound);
+        let traitName = lastSeg(path);
+        let tb4 = mObj(jObj(bound), "trait_bound");
+        let argTys2 = angleArgTypes(angleArgsList(mGet(tb4, "trait")), qualified);
+        if traitName == "Into" {
+            if argTys2.length() != 0 && !isUnsupportedTy(argTys2[0]) {
+                let target = argTys2[0];
+                return implTraitTy(TraitSetKind.Impl, [new TraitBound([traitName], [target])], autoTraits, null, target);
+            }
+            return RnxTy.Unsupported("impl " + path + " has no concrete type binding");
+        } else if traitName == "RangeBounds" {
+            let rbPath = concreteRangeBounds(argTys2);
+            if rbPath != null {
+                let target2 = RnxTy.Named(rbPath as Array<String>, [argTys2[0]]);
+                return implTraitTy(TraitSetKind.Impl, [new TraitBound([traitName], argTys2)], autoTraits, null, target2);
+            }
+        } else if traitName == "ToString" {
+            return implTraitTy(
+                TraitSetKind.Impl,
+                [new TraitBound([traitName], [])],
+                autoTraits,
+                null,
+                RnxTy.Named(["std", "string", "String"], []));
+        } else if traitName == "AsRef" {
+            if argTys2.length() != 0 {
+                let arg = argTys2[0];
+                let concrete: RnxTy? = null;
+                switch arg {
+                    case.Str: concrete = RnxTy.Named(["std", "string", "String"], []);
+                    pass;
+                    case.Named(ap2, aa2):
+                    if aa2.length() == 0 && ap2.length() != 0 && ap2[ap2.length() - 1] == "Path" {
+                        concrete = RnxTy.Named(["std", "path", "PathBuf"], []);
+                    }
+                    pass;
+
+                    case.Slice(inner2):
+                    switch inner2 {
+                        case.U8: concrete = RnxTy.Vec(RnxTy.U8);
+                        pass;
+                        default: pass;
+                    }
+                    pass;
+                    default: pass;
+                }
+                if concrete != null {
+                    return implTraitTy(TraitSetKind.Impl, [new TraitBound([traitName], argTys2)], autoTraits, null, concrete as RnxTy);
+                }
+            }
+        }
+        if traitName == "RangeBounds" || traitName == "Into" || traitName == "AsRef" {
+            return RnxTy.Unsupported("impl " + path + " has no concrete type binding");
+        }
+        let boundObj = new TraitBound(splitPathNonEmpty(path), argTys2);
+        return implTraitTy(
+            TraitSetKind.Impl,
+            [boundObj],
+            autoTraits,
+            null,
+            RnxTy.Named([traitName], []));
+    }
+    let names: Array<String> = [];
+    let ni2 = 0;
+    while ni2 < bounds.length() {
+        let p6 = boundTraitPath(bounds[ni2]);
+        names.push(p6.length() == 0? "?": p6);
+        ni2 = ni2 + 1;
+    }
+    if bounds.length() == 0 {
+        return RnxTy.Unsupported("impl trait bounds have no non-auto trait");
+    }
+    let hasSpecial = false;
+    let si = 0;
+    while si < bounds.length() {
+        let nm3 = lastSeg(boundTraitPath(bounds[si]));
+        if nm3 == "Into" || nm3 == "RangeBounds" || nm3 == "ToString" || nm3 == "AsRef" {
+            hasSpecial = true;
+        }
+        si = si + 1;
+    }
+    if hasSpecial {
+        return RnxTy.Unsupported("impl trait bounds " + names.join(" + ") + " have no concrete type binding");
+    }
+    let traitList: Array<TraitBound> = [];
+    let ti2 = 0;
+    while ti2 < bounds.length() {
+        let tb5 = traitBoundFromValue(bounds[ti2], qualified);
+        if tb5 != null {
+            traitList.push(tb5 as TraitBound);
+        }
+        ti2 = ti2 + 1;
+    }
+    let canon = canonicalTraitBounds(traitList);
+    let first = "";
+    if canon.length() != 0 {
+        first = traitBoundShortName(canon[0]);
+    }
+    return implTraitTy(TraitSetKind.Impl, canon, autoTraits, null, RnxTy.Named([first], []));
+}

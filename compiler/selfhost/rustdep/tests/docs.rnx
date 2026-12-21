@@ -1,0 +1,920 @@
+//! Ported conversion tests from `compiler/frontend/src/rustdep/docs.rs`
+//! (`#[cfg(test)]` subset exercising the JSON-to-native conversion:
+//! public-path filtering, signatures, generics, bitflags shapes,
+//! alias and projection resolution, callable and dyn lowering,
+//! well-known std types, and the external-id harvesters).
+//!
+//! Deferred from the Rust suite, with their features: the
+//! `pub_use_routes` and resolved-routes tests (bridge slice), the
+//! rustdoc value-cache and resolved-slot tests (Rust-side caching
+//! only), `referenced_external_values` tests (bridge slice), and
+//! the synthetic style/range/grapheme item tests (`style_value_items`
+//! and friends are abi-slice data).
+import {
+    CallbackKind,
+    DroppedItem,
+    EnumVariant,
+    FnSig,
+    ItemId,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitBound,
+    TraitSetKind,
+    TypeShape,
+    dedupeNames,
+    definedTypeNames,
+    docsToRnx,
+    canonicalSpecializationName,
+    implTraitTy,
+    itemExternalCrate,
+    makeRustItem,
+    markExternalItems,
+    monomorphSuffix,
+    namedTy,
+    rnxFunctionName,
+    rnxIdent,
+    rnxTypeName,
+    specializationTypeName,
+    traitBoundShortName,
+    traitSetNames,
+    tupleKey2,
+    tupleKey3,
+    tyEquals,
+    tyText
+} from "../lib";
+import {
+    AliasEntry,
+    applyTypeParamDefaults,
+    associatedConstNamesIndexed,
+    buildBitflagsIndex,
+    callbackBoundsQ,
+    collectImplMaps,
+    defaultImplPathMatches,
+    dropRecord,
+    foreignTraitBoundArgs,
+    foreignTraitBounds,
+    handleShapedTraitImpl,
+    opaqueStructOwners,
+    resolveAlias,
+    staticCallbackParams,
+    typeParamDefaultsByItem
+} from "../docs";
+import {
+    parseTy
+} from "../ty";
+import {
+    DOC_RAW,
+    RustdocDoc,
+    buildDocFromText,
+    collectPublicPaths,
+    jObj
+} from "../jsondoc";
+import {
+    parseRustdocJson,
+    parseRustdocJsonWithDropped,
+    parseTypeParamDefaults,
+    parseTraitDefs,
+    externalItemIds,
+    promoteDeclaredBitflagsValue,
+    resolveAliasesFromValue
+} from "../lib";
+import { JSON } from "@std/json";
+import {
+    Map,
+    Set
+} from "@std/collections";
+
+fn findItem(items: Array<RustItem>, name: String): RustItem {
+    let i = 0;
+    while i < items.length() {
+        if items[i].name == name {
+            return items[i];
+        }
+        i = i + 1;
+    }
+    assert(false, "missing item " + name);
+    return new RustItem();
+}
+
+fn parseOk(text: String): Array<RustItem> {
+    let r = parseRustdocJson(text);
+    switch r {
+        case.Ok(items): return items;
+        case.Err(e):
+        assert(false, "parse failed: " + e);
+        return[];
+        default: return[];
+    }
+}
+
+fn parseTyJson(text: String): RnxTy {
+    let v: Any = JSON.parse(text);
+    return parseTy(v, new Map<String, String>());
+}
+
+fn strEq(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn shapeIsStruct(shape: TypeShape?): Bool {
+    if shape == null {
+        return false;
+    }
+    switch shape as TypeShape {
+        case.Struct(_, _, _): return true;
+        default: return false;
+    }
+}
+
+fn shapeIsBitflags(shape: TypeShape?): Bool {
+    if shape == null {
+        return false;
+    }
+    switch shape as TypeShape {
+        case.BitFlags(_, _, _): return true;
+        default: return false;
+    }
+}
+
+fn bitflagsDoc(bits: String): String {
+    let text = "\{\n          \"root\": \"0:1\",\n          \"index\": \{\n            \"0:1\": \{ \"id\": \"0:1\", \"name\": \"probe\", \"visibility\": \"public\", \"kind\": \{\"module\": null},\n              \"inner\": \{\"module\": \{\"items\": [\"0:2\"]}} },\n            \"0:2\": \{ \"id\": \"0:2\", \"name\": \"Perm\", \"visibility\": \"public\", \"kind\": \{\"struct\": null},\n              \"inner\": \{\"struct\": \{\"kind\": \{\"tuple\": [\"0:3\"]}, \"generics\": \{\"params\": []}, \"impls\": [\"0:4\"]}} },\n            \"0:3\": \{ \"id\": \"0:3\", \"name\": null, \"visibility\": \"default\",\n              \"inner\": \{\"struct_field\": \{\"primitive\": \"";
+    text = text + bits + "\"}} },\n            \"0:4\": \{ \"id\": \"0:4\", \"name\": null, \"visibility\": \"default\",\n              \"inner\": \{\"impl\": \{\"trait\": null, \"generics\": \{\"params\": []},\n                \"for\": \{\"resolved_path\": \{\"path\": \"Perm\", \"id\": \"0:2\"}},\n                \"items\": [\"0:5\", \"0:6\", \"0:7\", \"0:8\"]}} },\n            \"0:5\": \{ \"id\": \"0:5\", \"name\": \"READ\", \"visibility\": \"public\",\n              \"inner\": \{\"constant\": \{\"type\": \{\"primitive\": \"";
+    text = text + bits + "\"}, \"const\": \{\"expression\": \"_\", \"value\": null}}} },\n            \"0:6\": \{ \"id\": \"0:6\", \"name\": \"WRITE\", \"visibility\": \"public\",\n              \"inner\": \{\"constant\": \{\"type\": \{\"primitive\": \"";
+    text = text + bits + "\"}, \"const\": \{\"expression\": \"_\", \"value\": null}}} },\n            \"0:7\": \{ \"id\": \"0:7\", \"name\": \"bits\", \"visibility\": \"public\",\n              \"inner\": \{\"function\": \{\"sig\": \{\"inputs\": [\{\"name\": \"self\"}],\n                \"output\": \{\"primitive\": \"";
+    text = text + "\"}}}} },\n            \"0:8\": \{ \"id\": \"0:8\", \"name\": \"from_bits_truncate\", \"visibility\": \"public\",\n              \"inner\": \{\"function\": \{\"sig\": \{\"inputs\": [\{\"name\": \"bits\"}],\n                \"output\": \{\"resolved_path\": \{\"path\": \"Perm\", \"id\": \"0:2\"}}}}} }\n          }\n        }";
+    return text;
+}
+
+test fn derefTargetsComeFromTheAssociatedType() {
+    let json = "\{\n          \"format_version\": 60,\n          \"index\": \{\n            \"0:1\": \{\"id\": \"0:1\", \"name\": \"BufferView\", \"visibility\": \"public\",\n                    \"inner\": \{\"struct\": \{\"kind\": \{\"plain\": \{}}, \"generics\": \{\"params\": []}, \"fields\": [], \"fields_stripped\": true}}},\n            \"0:2\": \{\"id\": \"0:2\", \"name\": \"Target\", \"visibility\": \"default\",\n                    \"inner\": \{\"assoc_type\": \{\"generics\": \{\"params\": []}, \"type\": \{\"slice\": \{\"primitive\": \"u8\"}}}}},\n            \"0:3\": \{\"id\": \"0:3\", \"name\": \"impl\", \"visibility\": \"public\",\n                    \"inner\": \{\"impl\": \{\"trait\": \{\"path\": \"core::ops::deref::Deref\"},\n                                       \"for\": \{\"resolved_path\": \{\"path\": \"BufferView\", \"id\": \"0:1\"}},\n                                       \"items\": [\"0:2\"], \"generics\": \{\"params\": []}}}}\n          }\n        }";
+    let items = parseOk(json);
+    let view = findItem(items, "BufferView");
+    assert(view.derefTargets.has("[U8]"), "deref target [U8]");
+}
+
+test fn declaredBitflagsPromotesStrippedTupleStruct() {
+    let json = "\{\n          \"format_version\": 61,\n          \"index\": \{\n            \"0:1\": \{\n              \"id\": \"0:1\", \"name\": \"Flags\", \"visibility\": \"public\",\n              \"inner\": \{\"struct\": \{\"kind\": \{\"tuple\": [null]}, \"generics\": \{\"params\": []}}}\n            },\n            \"0:2\": \{\n              \"id\": \"0:2\", \"name\": \"READ\", \"visibility\": \"public\",\n              \"inner\": \{\"assoc_const\": \{\"type\": \{\"generic\": \"Self\"}, \"value\": \"_\"}}\n            },\n            \"0:3\": \{\n              \"id\": \"0:3\", \"name\": \"impl\", \"visibility\": \"public\",\n              \"inner\": \{\"impl\": \{\"for\": \{\"resolved_path\": \{\"path\": \"Flags\", \"id\": \"0:1\"}}, \"items\": [\"0:2\"]}}\n            }\n          }\n        }";
+    let items = parseOk(json);
+    let names = new Set<String>();
+    names.add("Flags");
+    let parsed: Any = JSON.parse(json);
+    promoteDeclaredBitflagsValue(parsed, names, items);
+    let flags = findItem(items, "Flags");
+    assert(shapeIsBitflags(flags.shape), "promoted to bitflags");
+}
+
+test fn bitflagsShapeUsesTheTupleFieldWidth() {
+    let cases = ["u8", "u16", "u64"];
+    let wants: Array<RnxTy> = [RnxTy.U8, RnxTy.U16, RnxTy.U64];
+    let ci = 0;
+    while ci < cases.length() {
+        let items = parseOk(bitflagsDoc(cases[ci]));
+        let shape = findItem(items, "Perm").shape;
+        assert(shape != null, "shape present");
+        switch shape as TypeShape {
+            case.BitFlags(_, bits, flags):
+            assert(tyEquals(bits, wants[ci]), "bits width");
+            assert(strEq(flags, ["READ", "WRITE"]), "flags");
+            pass;
+            default: assert(false, "did not lower to bitflags");
+            pass;
+        }
+        ci = ci + 1;
+    }
+}
+
+test fn associatedConstsDoNotBleedBetweenSameNamedTypes() {
+    let json = "\{\n          \"index\": \{\n            \"0:1\": \{\"id\":\"0:1\",\"name\":\"Flags\",\"inner\":\{\"struct\":\{\"kind\":\{\"tuple\":[\"0:2\"]}}}},\n            \"0:2\": \{\"id\":\"0:2\",\"inner\":\{\"struct_field\":\{\"primitive\":\"u32\"}}},\n            \"0:3\": \{\"id\":\"0:3\",\"inner\":\{\"impl\":\{\"trait\":null,\"for\":\{\"resolved_path\":\{\"path\":\"Flags\",\"id\":\"0:1\"}},\"items\":[\"0:4\"]}}},\n            \"0:4\": \{\"id\":\"0:4\",\"name\":\"UNALIGNED\",\"visibility\":\"public\",\"inner\":\{\"assoc_const\":\{}}},\n            \"0:5\": \{\"id\":\"0:5\",\"name\":\"Flags\",\"inner\":\{\"struct\":\{\"kind\":\{\"tuple\":[\"0:6\"]}}}},\n            \"0:6\": \{\"id\":\"0:6\",\"inner\":\{\"struct_field\":\{\"primitive\":\"u32\"}}},\n            \"0:7\": \{\"id\":\"0:7\",\"inner\":\{\"impl\":\{\"trait\":null,\"for\":\{\"resolved_path\":\{\"path\":\"Flags\",\"id\":\"0:5\"}},\"items\":[\"0:8\"]}}},\n            \"0:8\": \{\"id\":\"0:8\",\"name\":\"BILINEAR\",\"visibility\":\"public\",\"inner\":\{\"assoc_const\":\{}}}\n          }\n        }";
+    let docOpt = buildDocFromText(json, DOC_RAW);
+    assert(docOpt != null, "doc built");
+    let doc = docOpt as RustdocDoc;
+    let impls = buildBitflagsIndex(doc);
+    assert(strEq(associatedConstNamesIndexed(doc, impls, "0:1", "Flags"), ["UNALIGNED"]), "first Flags consts");
+    assert(strEq(associatedConstNamesIndexed(doc, impls, "0:5", "Flags"), ["BILINEAR"]), "second Flags consts");
+}
+
+test fn bitflagsImplsWithoutTargetIdMatchByNameOnly() {
+    let docJson = bitflagsDoc("u32").replaceAll("\"path\": \"Perm\", \"id\": \"0:2\"", "\"path\": \"Perm\"");
+    let items = parseOk(docJson);
+    let shape = findItem(items, "Perm").shape;
+    assert(shape != null, "shape present");
+    switch shape as TypeShape {
+        case.BitFlags(_, _, flags): assert(strEq(flags, ["READ", "WRITE"]), "fallback flags");
+        pass;
+        default: assert(false, "fallback impl did not lower to bitflags");
+        pass;
+    }
+    let json2 = "\{\n          \"index\": \{\n            \"0:1\": \{\"id\":\"0:1\",\"name\":\"Flags\",\"inner\":\{\"struct\":\{\"kind\":\{\"tuple\":[\"0:2\"]}}}},\n            \"0:2\": \{\"id\":\"0:2\",\"inner\":\{\"struct_field\":\{\"primitive\":\"u32\"}}},\n            \"0:3\": \{\"id\":\"0:3\",\"inner\":\{\"impl\":\{\"trait\":null,\"for\":\{\"resolved_path\":\{\"path\":\"Flags\"}},\"items\":[\"0:4\",\"0:5\"]}}},\n            \"0:4\": \{\"id\":\"0:4\",\"name\":\"A\",\"visibility\":\"public\",\"inner\":\{\"assoc_const\":\{}}},\n            \"0:5\": \{\"id\":\"0:5\",\"name\":\"SECRET\",\"visibility\":\"crate\",\"inner\":\{\"assoc_const\":\{}}},\n            \"0:6impl\": \{\"id\":\"0:6impl\",\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"Tr\"},\"for\":\{\"resolved_path\":\{\"path\":\"Flags\",\"id\":\"0:1\"}},\"items\":[\"0:6\"]}}},\n            \"0:6\": \{\"id\":\"0:6\",\"name\":\"B\",\"visibility\":\"public\",\"inner\":\{\"constant\":\{}}},\n            \"0:9\": \{\"id\":\"0:9\",\"name\":\"Other\",\"inner\":\{\"struct\":\{\"kind\":\{\"plain\":\{\"fields\":[]}}}}},\n            \"0:10\": \{\"id\":\"0:10\",\"inner\":\{\"impl\":\{\"trait\":null,\"for\":\{\"resolved_path\":\{\"path\":\"Other\",\"id\":\"0:9\"}},\"items\":[\"0:7\"]}}},\n            \"0:7\": \{\"id\":\"0:7\",\"name\":\"UNRELATED\",\"visibility\":\"public\",\"inner\":\{\"assoc_const\":\{}}}\n          }\n        }";
+    let docOpt = buildDocFromText(json2, DOC_RAW);
+    assert(docOpt != null, "doc2 built");
+    let doc = docOpt as RustdocDoc;
+    let impls = buildBitflagsIndex(doc);
+    assert(strEq(associatedConstNamesIndexed(doc, impls, "0:1", "Flags"), ["A", "B"]), "name-only consts");
+    assert(strEq(associatedConstNamesIndexed(doc, impls, "0:9", "Other"), ["UNRELATED"]), "other consts");
+}
+
+test fn constantCarrierTupleStructIsNotBitflags() {
+    let json = bitflagsDoc("u8").replaceAll("\"items\": [\"0:5\", \"0:6\", \"0:7\", \"0:8\"]", "\"items\": [\"0:5\", \"0:6\"]");
+    let items = parseOk(json);
+    assert(shapeIsStruct(findItem(items, "Perm").shape), "stays struct");
+}
+
+test fn tupleStructWithoutAssociatedConstsStaysStruct() {
+    let json = bitflagsDoc("u8").replaceAll("\"items\": [\"0:5\", \"0:6\", \"0:7\", \"0:8\"]", "\"items\": []");
+    let items = parseOk(json);
+    assert(shapeIsStruct(findItem(items, "Perm").shape), "stays struct");
+}
+
+test fn filtersPublicItemsAndRendersSignatures() {
+    let json = "\{\n      \"format_version\": 1,\n      \"index\": \{\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"request_device\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Requests a `Device`.\\n\\nReturns a future.\",\n          \"inner\": \{\"function\": \{\"decl\": \{\n            \"inputs\": [[\"adapter\", \{\"primitive\": \"u32\"}], [\"label\", \{\"resolved_path\": \{\"name\": \"String\", \"id\": \"0:2\"}}]],\n            \"output\": \{\"resolved_path\": \{\"name\": \"Device\", \"id\": \"0:3\"}}\n          }, \"generics\": \{}, \"header\": \{}}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": \"Device\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"A GPU device.\"\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"internal_secret\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [\"#[doc(hidden)]\"], \"docs\": \"Hidden.\"\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"private_fn\", \"visibility\": \"crate\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Not public.\"\n        },\n        \"0:5\": \{\n          \"id\": \"0:5\", \"name\": \"send\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Sends a value.\",\n          \"inner\": \{\"function\": \{\n            \"decl\": \{\"inputs\": [[\"value\", \{\"generic\": \"T\"}]], \"output\": null},\n            \"generics\": \{}, \"header\": \{\"method\": \"send\"}\n          }}\n        }\n      }\n    }";
+    let items = parseOk(json);
+    let names: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        names.push(items[i].name);
+        i = i + 1;
+    }
+    assert(namesContains(names, "request_device"), "has request_device");
+    assert(namesContains(names, "Device"), "has Device");
+    assert(namesContains(names, "send"), "has send");
+    assert(!namesContains(names, "internal_secret"), "hidden filtered");
+    assert(!namesContains(names, "private_fn"), "private filtered");
+    let funcItem = findItem(items, "request_device");
+    assert(funcItem.signature == "fn request_device(adapter: u32, label: String) -> Device", "signature");
+    let method = findItem(items, "send");
+    assert(method.kind == RustItemKind.Method, "send is method");
+}
+
+test fn convertsInlineDocs() {
+    let json = "\{\n      \"format_version\": 1,\n      \"index\": \{\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"request_device\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Requests a `Device`.\\n\\nReturns a future.\",\n          \"inner\": \{\"function\": \{\"decl\": \{\n            \"inputs\": [[\"adapter\", \{\"primitive\": \"u32\"}], [\"label\", \{\"resolved_path\": \{\"name\": \"String\", \"id\": \"0:2\"}}]],\n            \"output\": \{\"resolved_path\": \{\"name\": \"Device\", \"id\": \"0:3\"}}\n          }, \"generics\": \{}, \"header\": \{}}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": \"Device\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"A GPU device.\"\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"internal_secret\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [\"#[doc(hidden)]\"], \"docs\": \"Hidden.\"\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"private_fn\", \"visibility\": \"crate\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Not public.\"\n        },\n        \"0:5\": \{\n          \"id\": \"0:5\", \"name\": \"send\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Sends a value.\",\n          \"inner\": \{\"function\": \{\n            \"decl\": \{\"inputs\": [[\"value\", \{\"generic\": \"T\"}]], \"output\": null},\n            \"generics\": \{}, \"header\": \{\"method\": \"send\"}\n          }}\n        }\n      }\n    }";
+    let items = parseOk(json);
+    let device = findItem(items, "Device");
+    assert(docsToRnx(device.doc) == "/**\n * A GPU device.\n */\n", "docs to rnx");
+    assert(docsToRnx("ends with */ marker") == "/**\n * ends with * / marker\n */\n", "marker escaped");
+}
+
+fn namesContains(names: Array<String>, want: String): Bool {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == want {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn genericInherentImplMethodsAreExtracted() {
+    let json = "\{\n      \"root\": \"0:10\",\n      \"index\": \{\n        \"0:10\": \{\n          \"id\": \"0:10\", \"name\": \"probe\", \"visibility\": \"public\", \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:1\", \"0:9\"]}}\n        },\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"Counting\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"A counted value.\",\n          \"inner\": \{\"struct\": \{\"generics\": \{\"params\": [\n            \{\"name\": \"'a\", \"kind\": \{\"lifetime\": \{\"outlives\": []}}},\n            \{\"name\": \"T\", \"kind\": \{\"type\": \{\"bounds\": [], \"default\": null}}}\n          ]}, \"kind\": \{\"plain\": \{\"fields\": [], \"has_stripped_fields\": true}}}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": null, \"visibility\": \"default\", \"attrs\": [],\n          \"inner\": \{\"impl\": \{\"trait\": null, \"is_synthetic\": false,\n            \"generics\": \{\"params\": [\n              \{\"name\": \"'b\", \"kind\": \{\"lifetime\": \{\"outlives\": []}}},\n              \{\"name\": \"T\", \"kind\": \{\"type\": \{\"bounds\": [], \"default\": null}}}\n            ]},\n            \"for\": \{\"resolved_path\": \{\"path\": \"Counting\", \"id\": \"0:1\", \"args\": \{\"angle_bracketed\": \{\"args\": [\n              \{\"lifetime\": \"'b\"}, \{\"type\": \{\"generic\": \"T\"}}\n            ]}}}},\n            \"items\": [\"0:3\", \"0:4\", \"0:7\"]\n          }}\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"new\", \"visibility\": \"public\", \"attrs\": [], \"docs\": \"Creates a value.\",\n          \"inner\": \{\"function\": \{\"sig\": \{\"inputs\": [[\"value\", \{\"generic\": \"T\"}]], \"output\": \{\"generic\": \"Self\"}}, \"generics\": \{}, \"header\": \{}}}\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"value\", \"visibility\": \"public\", \"attrs\": [], \"docs\": \"Reads the value.\",\n          \"inner\": \{\"function\": \{\"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"type\": \{\"generic\": \"Self\"}}}]], \"output\": \{\"generic\": \"T\"}}, \"generics\": \{}, \"header\": \{}}}\n        },\n        \"0:7\": \{\n          \"id\": \"0:7\", \"name\": \"convert\", \"visibility\": \"public\", \"attrs\": [], \"docs\": \"Converts a value.\",\n          \"inner\": \{\"function\": \{\"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"type\": \{\"generic\": \"Self\"}}}], [\"value\", \{\"generic\": \"U\"}]], \"output\": \{\"generic\": \"U\"}}, \"generics\": \{\"params\": [\{\"name\": \"U\", \"kind\": \{\"type\": \{\"bounds\": [], \"default\": null}}}]}, \"header\": \{}}}\n        },\n        \"0:5\": \{\n          \"id\": \"0:5\", \"name\": null, \"visibility\": \"default\", \"attrs\": [],\n          \"inner\": \{\"impl\": \{\"trait\": \{\"path\": \"Clone\", \"id\": \"0:9\"}, \"is_synthetic\": false,\n            \"generics\": \{\"params\": []},\n            \"for\": \{\"resolved_path\": \{\"path\": \"Counting\", \"id\": \"0:1\"}},\n            \"items\": [\"0:6\"]\n          }}\n        },\n        \"0:6\": \{\n          \"id\": \"0:6\", \"name\": \"clone\", \"visibility\": \"public\", \"attrs\": [],\n          \"inner\": \{\"function\": \{\"sig\": \{\"inputs\": [[\"self\", \{\"generic\": \"Self\"}]], \"output\": \{\"generic\": \"Self\"}}, \"generics\": \{}, \"header\": \{}}}\n        },\n        \"0:9\": \{\n          \"id\": \"0:9\", \"name\": \"Clone\", \"visibility\": \"public\", \"kind\": \{\"trait\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"trait\": \{\"items\": []}}\n        }\n      }\n    }";
+    let items = parseOk(json);
+    let cloneItem = findItem(items, "clone");
+    assert(cloneItem.owner == "Counting", "clone owner");
+    assert(cloneItem.implTrait == "Clone", "clone trait");
+    let ctor = findItem(items, "new");
+    assert(ctor.owner == "Counting", "ctor owner");
+    assert(strEq(ctor.typeParams, ["T"]), "ctor type params");
+    assert(ctor.genericLifetimes == 1, "ctor lifetimes");
+    assert(ctor.isGeneric, "ctor generic");
+    let method = findItem(items, "value");
+    assert(strEq(method.typeParams, ["T"]), "method type params");
+    assert(method.genericLifetimes == 1, "method lifetimes");
+    let convert = findItem(items, "convert");
+    assert(strEq(convert.typeParams, ["T"]), "convert type params");
+    assert(strEq(convert.fnTypeParams, ["U"]), "convert fn type params");
+    assert(convert.isGeneric, "convert generic");
+    let shapeItem = findItem(items, "Counting");
+    assert(shapeItem.shape != null, "shape present");
+    switch shapeItem.shape as TypeShape {
+        case.Struct(tp, _, _): assert(strEq(tp, ["T"]), "shape type params");
+        pass;
+        default: assert(false, "Counting shape is struct");
+        pass;
+    }
+}
+
+test fn namingFollowsLanguageRules() {
+    assert(rnxFunctionName("request_device") == "requestDevice", "fn name camel");
+    assert(rnxFunctionName("render") == "render", "fn name plain");
+    assert(rnxFunctionName("new") == "create", "fn name new");
+    assert(rnxIdent("new") == "create", "ident new");
+    assert(rnxIdent("is") == "is_", "ident keyword");
+    assert(rnxIdent("default") == "default_", "ident default");
+    assert(rnxIdent("value") == "value", "ident plain");
+    assert(rnxTypeName("texture_format") == "TextureFormat", "type name");
+    assert(monomorphSuffix("requestDevice", ["i32"]) == "requestDeviceI32", "monomorph suffix");
+    assert(specializationTypeName("i32") == "Int32", "spec i32");
+    assert(specializationTypeName("i64") == "Int64", "spec i64");
+    assert(specializationTypeName("u32") == "UInt32", "spec u32");
+    assert(specializationTypeName("f64") == "Float", "spec f64");
+    assert(specializationTypeName("Vec<u8>") == "VecUInt8", "spec vec");
+    assert(specializationTypeName("std::io::BufReader<std::fs::File>") == "BufReaderFile", "spec reader");
+    assert(canonicalSpecializationName("Int") == "Int64", "canon int");
+    assert(canonicalSpecializationName("Int64") == "Int64", "canon int64");
+    assert(canonicalSpecializationName("UInt") == "UInt64", "canon uint");
+    assert(canonicalSpecializationName("Float") == "Float", "canon float");
+    assert(strEq(dedupeNames(["open", "open", "open"]), ["open", "open1", "open2"]), "dedupe names");
+}
+
+test fn implAsRefStrLowersToAStringParameter() {
+    let v = parseTyJson("\{\"impl_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"AsRef\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"primitive\": \"str\"}}]}}}}}] }");
+    assert(tyEquals(v, RnxTy.Str), "asref str lowers");
+}
+
+test fn tupleStructsWithStrippedFieldsBecomeOpaqueShapes() {
+    let json = "\{\n          \"format_version\": 1,\n          \"index\": \{\n            \"0:1\": \{\n              \"id\": \"0:1\", \"name\": \"NodeId\", \"visibility\": \"public\",\n              \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"\",\n              \"inner\": \{\"struct\": \{\"kind\": \{\"tuple\": [null]}, \"generics\": \{\"params\": []}}}\n            }\n          }\n        }";
+    let items = parseOk(json);
+    assert(items.length() == 1, "one item");
+    switch items[0].shape as TypeShape {
+        case.Struct(tp, fields, allPublic):
+        assert(tp.length() == 0 && fields.length() == 0 && !allPublic, "opaque shape");
+        pass;
+        default: assert(false, "struct shape");
+        pass;
+    }
+}
+
+test fn privateStructFieldsAreNotKeptAsAccessibleShapeFields() {
+    let json = "\{\n          \"format_version\": 1,\n          \"root\": \"0:0\",\n          \"index\": \{\n            \"0:1\": \{\n              \"id\": \"0:1\", \"name\": \"Size\", \"visibility\": \"public\",\n              \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"\",\n              \"inner\": \{\"struct\": \{\n                \"generics\": \{\"params\": []},\n                \"kind\": \{\"plain\": \{\"fields\": [\"0:2\", \"0:3\"], \"has_stripped_fields\": false}}\n              }}\n            },\n            \"0:2\": \{\n              \"id\": \"0:2\", \"name\": \"width\", \"visibility\": \"private\",\n              \"kind\": \{\"struct_field\": null}, \"attrs\": [], \"docs\": \"\",\n              \"inner\": \{\"struct_field\": \{\"primitive\": \"f64\"}}\n            },\n            \"0:3\": \{\n              \"id\": \"0:3\", \"name\": \"height\", \"visibility\": \"default\",\n              \"kind\": \{\"struct_field\": null}, \"attrs\": [], \"docs\": \"\",\n              \"inner\": \{\"struct_field\": \{\"primitive\": \"f64\"}}\n            }\n          }\n        }";
+    let items = parseOk(json);
+    let size = findItem(items, "Size");
+    switch size.shape as TypeShape {
+        case.Struct(tp, fields, allPublic):
+        assert(tp.length() == 0 && fields.length() == 0 && !allPublic, "opaque private shape");
+        pass;
+        default: assert(false, "struct shape");
+        pass;
+    }
+}
+
+test fn externalTypeIdsResolveToQualifiedPaths() {
+    let json = "\{\n          \"format_version\": 1,\n          \"paths\": \{\n            \"1257\": \{\"crate_id\": 2, \"path\": [\"core\", \"time\", \"Duration\"], \"kind\": \"struct\"}\n          },\n          \"external_crates\": \{\n            \"2\": \{\"name\": \"core\", \"html_root_url\": \"https://doc.rust-lang.org/\"}\n          },\n          \"index\": \{\n            \"0:5\": \{\n              \"id\": \"0:5\", \"name\": \"wait\", \"visibility\": \"public\",\n              \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n              \"inner\": \{\"function\": \{\"sig\": \{\n                \"inputs\": [[\"timeout\", \{\"resolved_path\": \{\"path\": \"Duration\", \"id\": 1257, \"args\": null}}]],\n                \"output\": null\n              }, \"generics\": \{\"params\": []}}}\n            }\n          }\n        }";
+    let items = parseOk(json);
+    assert(items.length() == 1, "one item");
+    let sig = items[0].typedSignature;
+    assert(sig != null, "sig present");
+    let s = sig as FnSig;
+    assert(s.params.length() == 1 && s.params[0].name == "timeout", "param name");
+    assert(tyText(s.params[0].ty) == "core::time::Duration", "param qualified");
+}
+
+test fn externalItemIdsKeepCrateAndFullDefinitionPath() {
+    let json = "\{\n          \"format_version\": 1,\n          \"paths\": \{\n            \"5056\": \{\"crate_id\": 2, \"path\": [\"wgpu_types\", \"texture\", \"TextureDescriptor\"], \"kind\": \"struct\"},\n            \"9\": \{\"crate_id\": 0, \"path\": [\"wgpu\", \"Texture\"], \"kind\": \"struct\"}\n          },\n          \"external_crates\": \{\n            \"2\": \{\"name\": \"wgpu_types\", \"html_root_url\": \"\"}\n          },\n          \"index\": \{}\n        }";
+    let ids = externalItemIds(json);
+    assert(ids.len() == 1, "one external id");
+    let hit = ids.get("5056");
+    assert(hit != null, "has 5056");
+    let entry = hit as ItemId;
+    assert(entry.crateName == "wgpu_types", "crate name");
+    assert(strEq(entry.path, ["wgpu_types", "texture", "TextureDescriptor"]), "path");
+    assert(strEq(entry.definition, ["wgpu_types", "texture", "TextureDescriptor"]), "definition");
+}
+
+test fn externalItemsCarryACratePrefix() {
+    let item = makeRustItem("PrimitiveState", RustItemKind.Enum);
+    item.rustDefPath = ["render", "PrimitiveState"];
+    let items: Array<RustItem> = [item];
+    markExternalItems(items, "wgpu_types");
+    assert(itemExternalCrate(items[0]) == "wgpu_types", "external crate");
+    assert(strEq(items[0].rustDefPath, ["$external", "wgpu_types", "render", "PrimitiveState"]), "def path");
+    let local = makeRustItem("Local", RustItemKind.Enum);
+    assert(itemExternalCrate(local) == null, "local has no crate");
+}
+
+test fn foreignHandleTraitImplIsRecognizedByItsResultShape() {
+    let indexJson = "\{\n          \"0:1\": \{\"id\": \"0:1\", \"name\": \"Window\", \"visibility\": \"public\",\n                  \"inner\": \{\"struct\": \{\"kind\": \{\"plain\": \{\"has_stripped_fields\": true}}, \"generics\": \{\"params\": []}}}},\n          \"0:2\": \{\"id\": \"0:2\", \"name\": \"window_handle\", \"visibility\": \"default\",\n                  \"inner\": \{\"function\": \{\"sig\": \{\"output\": \{\"resolved_path\": \{\n                    \"path\": \"Result\", \"name\": \"Result\", \"id\": 0,\n                    \"args\": \{\"angle_bracketed\": \{\"args\": [\n                      \{\"type\": \{\"resolved_path\": \{\"path\": \"rwh_06::WindowHandle\", \"name\": \"WindowHandle\", \"id\": 7,\n                        \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"lifetime\": \"'_\"}]}}}}},\n                      \{\"type\": \{\"resolved_path\": \{\"path\": \"rwh_06::HandleError\", \"name\": \"HandleError\", \"id\": 8}}}\n                    ]}}\n                  }}}}}}\n        }";
+    let docJson = "\{\"index\": " + indexJson + "}";
+    let docOpt = buildDocFromText(docJson, DOC_RAW);
+    assert(docOpt != null, "doc built");
+    let doc = docOpt as RustdocDoc;
+    let opaque = opaqueStructOwners(doc);
+    let impAny: Any = JSON.parse("\{\n          \"trait\": \{\"path\": \"rwh_06::HasWindowHandle\", \"id\": \"0:3\"},\n          \"for\": \{\"resolved_path\": \{\"path\": \"Window\", \"id\": \"0:1\"}},\n          \"items\": [\"0:2\"], \"generics\": \{\"params\": []}\n        }");
+    let impMap = jObj(impAny);
+    assert(impMap != null, "imp map");
+    assert(handleShapedTraitImpl(doc, impMap as Map<String, Any>, opaque), "handle shaped");
+    let nonAny: Any = JSON.parse("\{\n          \"trait\": \{\"path\": \"rwh_06::HasWindowHandle\", \"id\": \"0:3\"},\n          \"for\": \{\"resolved_path\": \{\"path\": \"Window\", \"id\": \"0:1\"}},\n          \"items\": [], \"generics\": \{\"params\": []}\n        }");
+    assert(!handleShapedTraitImpl(doc, jObj(nonAny) as Map<String, Any>, opaque), "non handle");
+}
+
+test fn iteratorTraitBoundReadsTheItemAssociation() {
+    let v = parseTyJson("\{\"impl_trait\":[\{\"trait_bound\":\{\"trait\":\{\"path\":\"ExactSizeIterator\",\"args\":\{\"angle_bracketed\":\{\"args\":[],\"constraints\":[\{\"name\":\"Item\",\"binding\":\{\"equality\":\{\"type\":\{\"resolved_path\":\{\"path\":\"parley::layout::Line\",\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"lifetime\":\"'_\"},\{\"type\":\{\"generic\":\"B\"}}]}}}}}}}]}}}}},\{\"outlives\":\"'_\"},\{\"trait_bound\":\{\"trait\":\{\"path\":\"Clone\",\"args\":null}}}]}");
+    assert(tyEquals(v, RnxTy.Iterator(RnxTy.Named(["parley", "layout", "Line"], [namedTy("B")]))), "iterator item");
+}
+
+test fn rangeBoundsUsizeBindsToAConcreteRange() {
+    let v = parseTyJson("\{\"impl_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"RangeBounds\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"primitive\": \"usize\"}}]}}}}}] }");
+    let want = implTraitTy(TraitSetKind.Impl, [new TraitBound(["RangeBounds"], [RnxTy.Usize])], [], null, RnxTy.Named(["std", "ops", "Range"], [RnxTy.Usize]));
+    assert(tyEquals(v, want), "range bounds");
+    let unbound = parseTyJson("\{\"impl_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"RangeBounds\", \"args\": \{\"angle_bracketed\": \{\"args\": []}}}}}] }");
+    assert(isUnsupportedT(unbound), "unbound unsupported");
+}
+
+fn isUnsupportedT(ty: RnxTy): Bool {
+    switch ty {
+        case.Unsupported(_): return true;
+        default: return false;
+    }
+}
+
+fn parenthesizedBound(path: String, inputsJson: String, outputJson: String): String {
+    return "\{\"trait_bound\": \{\"trait\": \{\"path\": \"" + path + "\", \"args\": \{\"parenthesized\": \{\"inputs\": " + inputsJson + ", \"output\": " + outputJson + "}}}}}";
+}
+
+test fn callbackParamsWithStaticOutlivesAreDetected() {
+    let inputs1 = "[[\"cb\", \{\"impl_trait\": [" + parenthesizedBound("FnOnce", "[\{\"primitive\": \"i32\"}]", "null") + ", \{\"outlives\": \"'static\"}]}]]";
+    let deferred = "\{\"inner\": \{\"function\": \{\"sig\": \{\"inputs\": " + inputs1 + "}, \"generics\": null}}}";
+    let dAny: Any = JSON.parse(deferred);
+    let dMap = jObj(dAny) as Map<String, Any>;
+    let got = staticCallbackParams(dMap, new Map<String, String>());
+    assert(got.has("cb") && got.len() == 1, "static detected");
+    let inputs2 = "[[\"cb\", \{\"impl_trait\": [" + parenthesizedBound("FnOnce", "[\{\"primitive\": \"i32\"}]", "null") + "]}]]";
+    let scoped = "\{\"inner\": \{\"function\": \{\"sig\": \{\"inputs\": " + inputs2 + "}, \"generics\": null}}}";
+    let sAny: Any = JSON.parse(scoped);
+    let scopedGot = staticCallbackParams(jObj(sAny) as Map<String, Any>, new Map<String, String>());
+    assert(scopedGot.len() == 0, "scoped not static");
+    let inputs3 = "[[\"callback\", \{\"generic\": \"F\"}]]";
+    let generics3 = "\{\"params\": [], \"where_predicates\": [\{\"bound_predicate\": \{\"type\": \{\"generic\": \"F\"}, \"bounds\": [" + parenthesizedBound("FnOnce", "[\{\"primitive\": \"i32\"}]", "null") + ", \{\"outlives\": \"'static\"}]}}]}";
+    let deferredG = "\{\"inner\": \{\"function\": \{\"sig\": \{\"inputs\": " + inputs3 + "}, \"generics\": " + generics3 + "}}}";
+    let gAny: Any = JSON.parse(deferredG);
+    let gotG = staticCallbackParams(jObj(gAny) as Map<String, Any>, new Map<String, String>());
+    assert(gotG.has("callback") && gotG.len() == 1, "generic static detected");
+}
+
+test fn rustdocCallableFormsUseParenthesizedTraitArgs() {
+    let cb = parseTyJson("\{\"impl_trait\": [" + parenthesizedBound("Fn", "[\{\"primitive\": \"i32\"}]", "\{\"primitive\": \"i32\"}") + "]}");
+    assert(tyEquals(cb, RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], RnxTy.I32)), "fn callback");
+    let unit = parseTyJson("\{\"impl_trait\": [" + parenthesizedBound("core::ops::FnMut", "[\{\"primitive\": \"i32\"}]", "null") + "]}");
+    assert(tyEquals(unit, RnxTy.Callback(CallbackKind.FnMut, [RnxTy.I32], null)), "fnmut unit");
+    let once = parseTyJson("\{\"impl_trait\": [" + parenthesizedBound("FnOnce", "[\{\"primitive\": \"i32\"}]", "null") + "]}");
+    assert(tyEquals(once, RnxTy.Callback(CallbackKind.FnOnce, [RnxTy.I32], null)), "fnonce unit");
+    let pointer = parseTyJson("\{\"function_pointer\": \{\"sig\": \{\"inputs\": [[\"_\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false}, \"generic_params\": [], \"header\": \{\"abi\": \{\"C\": \{\"unwind\": false}}, \"is_const\": false, \"is_unsafe\": false, \"is_async\": false}}}");
+    assert(tyEquals(pointer, RnxTy.Callback(CallbackKind.ExternC, [RnxTy.I32], RnxTy.I32)), "extern c pointer");
+    let rustPointer = parseTyJson("\{\"function_pointer\": \{\"sig\": \{\"inputs\": [], \"output\": null, \"is_c_variadic\": false}, \"generic_params\": [], \"header\": \{\"abi\": \"Rust\", \"is_const\": false, \"is_unsafe\": false, \"is_async\": false}}}");
+    assert(isUnsupportedT(rustPointer) && unsupportedReason(rustPointer).contains("Rust ABI function pointer"), "rust abi unsupported");
+    let mixed = parseTyJson("\{\"impl_trait\": [" + parenthesizedBound("Fn", "[]", "null") + ", \{\"trait_bound\": \{\"trait\": \{\"path\": \"Send\"}}}]}");
+    switch mixed {
+        case.Callback(k, _, _): assert(k == CallbackKind.Fn, "mixed kind");
+        pass;
+        default: assert(false, "mixed with Send is callback");
+        pass;
+    }
+}
+
+fn unsupportedReason(ty: RnxTy): String {
+    switch ty {
+        case.Unsupported(r): return r;
+        default: return "";
+    }
+}
+
+fn boxedDynJson(path: String, traitName: String, inputsJson: String, outputJson: String, extraJson: String): String {
+    let extra = "";
+    if extraJson.length() != 0 {
+        extra = ", " + extraJson;
+    }
+    return "\{\"resolved_path\": \{\"path\": \"" + path + "\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"dyn_trait\": [" + parenthesizedBound(traitName, inputsJson, outputJson) + extra + "]}}]}}}}";
+}
+
+fn boxedDynTraitsJson(traitsJson: String, lifetime: String): String {
+    return "\{\"resolved_path\": \{\"path\": \"Box\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"dyn_trait\": \{\"traits\": " + traitsJson + ", \"lifetime\": \"" + lifetime + "\"}}}]}}}}";
+}
+
+test fn boxedCallableTraitObjectsLowerToCallbacks() {
+    let v1 = parseTyJson(boxedDynJson("alloc::boxed::Box", "Fn", "[\{\"primitive\": \"i32\"}]", "\{\"primitive\": \"i32\"}", ""));
+    assert(tyEquals(v1, RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], RnxTy.I32)), "boxed fn");
+    let v2 = parseTyJson(boxedDynJson("std::boxed::Box", "FnMut", "[\{\"primitive\": \"u32\"}]", "null", "\{\"trait_bound\": \{\"trait\": \{\"path\": \"Send\"}}}"));
+    assert(tyEquals(v2, RnxTy.Callback(CallbackKind.FnMut, [RnxTy.U32], null)), "boxed fnmut");
+    let v3 = parseTyJson(boxedDynJson("Box", "FnOnce", "[]", "null", ""));
+    assert(tyEquals(v3, RnxTy.Callback(CallbackKind.FnOnce, [], null)), "boxed fnonce");
+}
+
+test fn dynFnWithLifetimeAndUnshapedInputKeepsItsCallbackSignature() {
+    let traits = "[\{\"trait\": \{\"path\": \"Fn\", \"args\": \{\"parenthesized\": \{\"inputs\": [\{\"borrowed_ref\": \{\"is_mutable\": false, \"type\": \{\"resolved_path\": \{\"path\": \"XErrorEvent\"}}}}], \"output\": null}}}, \"generic_params\": []}]";
+    let v = parseTyJson(boxedDynTraitsJson(traits, "'static"));
+    assert(tyEquals(v, RnxTy.Callback(CallbackKind.Fn, [RnxTy.Ref(false, namedTy("XErrorEvent"))], null)), "dyn fn unshaped input");
+}
+
+test fn dynFnWithLifetimeBoundStillParses() {
+    let traits = "[\{\"trait\": \{\"path\": \"Fn\", \"args\": \{\"parenthesized\": \{\"inputs\": [\{\"primitive\": \"i32\"}], \"output\": null}}}, \"generic_params\": []}]";
+    let v = parseTyJson(boxedDynTraitsJson(traits, "'a"));
+    assert(tyEquals(v, RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], null)), "dyn fn lifetime");
+    let v2 = parseTyJson(boxedDynJson("Box", "Fn", "[\{\"primitive\": \"i32\"}]", "null", "\{\"outlives\": \"'static\"}"));
+    assert(tyEquals(v2, RnxTy.Callback(CallbackKind.Fn, [RnxTy.I32], null)), "dyn fn outlives bound");
+}
+
+test fn unsupportedCallableInputWithAPathBecomesAnOpaqueHandle() {
+    let traits = "[\{\"trait\": \{\"path\": \"Fn\", \"args\": \{\"parenthesized\": \{\"inputs\": [\{\"dyn_trait\": \{\"traits\": [\{\"trait\": \{\"path\": \"XErrorEvent\"}, \"generic_params\": []}], \"lifetime\": null}}], \"output\": null}}}, \"generic_params\": []}]";
+    let v = parseTyJson(boxedDynTraitsJson(traits, "'static"));
+    assert(tyEquals(v, RnxTy.Callback(CallbackKind.Fn, [namedTy("XErrorEvent")], null)), "opaque input");
+}
+
+test fn callableInputWithoutAUsablePathStillRejects() {
+    let v = parseTyJson(boxedDynJson("Box", "Fn", "[\{\"unrecognized\": true}]", "null", ""));
+    assert(isUnsupportedT(v) && unsupportedReason(v).contains("trait object dyn Fn"), "rejects unusable input");
+}
+
+test fn dynPrincipalWithAutosAndLifetimeObjectForm() {
+    let v = parseTyJson("\{\"dyn_trait\": \{\"traits\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"std::error::Error\"}}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Send\"}}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Sync\"}}}], \"lifetime\": \"'static\"}}");
+    let want = implTraitTy(TraitSetKind.Dyn, [new TraitBound(["std", "error", "Error"], [])], ["Send", "Sync"], "'static", namedTy("Error"));
+    assert(tyEquals(v, want), "dyn principal");
+}
+
+test fn dynTwoNonAutoTraitsParseAsASet() {
+    let v = parseTyJson("\{\"dyn_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Alpha\"}}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Beta\"}}}]}");
+    assert(strEq(traitSetNames(v), ["Alpha", "Beta"]), "dyn trait set names");
+}
+
+test fn implMultiGenericBoundsBecomeATraitSet() {
+    let v = parseTyJson("\{\"impl_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Logger\"}}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Handler\"}}}]}");
+    assert(strEq(traitSetNames(v), ["Handler", "Logger"]), "impl trait set names");
+    switch v {
+        case.ImplTrait(k, _, _, _, _, _): assert(k == TraitSetKind.Impl, "impl kind");
+        pass;
+        default: assert(false, "impl trait kind");
+        pass;
+    }
+}
+
+test fn implAsRefStrWithAnotherBoundIsUnsupported() {
+    let v = parseTyJson("\{\"impl_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"AsRef\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"primitive\": \"str\"}}]}}}}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Handler\"}}}]}");
+    assert(isUnsupportedT(v) && unsupportedReason(v).contains("AsRef") && unsupportedReason(v).contains("Handler"), "asref multi unsupported");
+}
+
+test fn nonCallableTraitObjectsStayUnsupportedWithAReason() {
+    let v = parseTyJson("\{\"dyn_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"std::error::Error\"}}}]}");
+    let want = implTraitTy(TraitSetKind.Dyn, [new TraitBound(["std", "error", "Error"], [])], [], null, namedTy("Error"));
+    assert(tyEquals(v, want), "single dyn trait");
+    let v2 = parseTyJson(boxedDynJson("alloc::boxed::Box", "Fn", "[\{\"primitive\": \"i32\"}]", "null", "\{\"trait_bound\": \{\"trait\": \{\"path\": \"Clone\"}}}"));
+    assert(isUnsupportedT(v2) && unsupportedReason(v2).contains("trait object"), "multi dyn unsupported");
+    let v3 = parseTyJson("\{\"dyn_trait\": [" + parenthesizedBound("Fn", "[]", "null") + "]}");
+    assert(tyEquals(v3, RnxTy.Callback(CallbackKind.Fn, [], null)), "dyn fn callback");
+}
+
+test fn boxedSingleTraitObjectBecomesBoxedImplTrait() {
+    let v = parseTyJson("\{\"resolved_path\": \{\"path\": \"alloc::boxed::Box\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"dyn_trait\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"std::error::Error\"}}}]}}]}}}}");
+    let inner = implTraitTy(TraitSetKind.Dyn, [new TraitBound(["std", "error", "Error"], [])], [], null, namedTy("Error"));
+    assert(tyEquals(v, RnxTy.Named(["Box"], [inner])), "boxed impl trait");
+}
+
+test fn genericFnBoundIsRecordedAsACallbackType() {
+    let genericsJson = "\{\"params\": [\{\"name\": \"F\", \"kind\": \{\"type\": \{\"bounds\": [" + parenthesizedBound("FnMut", "[\{\"primitive\": \"i32\"}]", "\{\"primitive\": \"i32\"}") + "], \"default\": null, \"is_synthetic\": false}}}], \"where_predicates\": []}";
+    let gAny: Any = JSON.parse(genericsJson);
+    let bounds = callbackBoundsQ(JSON.asMap(gAny), new Map<String, String>());
+    let got = bounds.get("F");
+    assert(got != null && tyEquals(got as RnxTy, RnxTy.Callback(CallbackKind.FnMut, [RnxTy.I32], RnxTy.I32)), "generic fn bound");
+}
+
+test fn traitDefinitionsAndBoundsComeFromRustdocJson() {
+    let json = "\{\n      \"root\": \"0:1\",\n      \"index\": \{\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"probe\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:2\", \"0:5\"]}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": \"Handler\", \"visibility\": \"public\",\n          \"kind\": \{\"trait\": null}, \"attrs\": [], \"docs\": \"A handler.\",\n          \"inner\": \{\"trait\": \{\n            \"items\": [\"0:3\", \"0:4\"],\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"bounds\": []\n          }}\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"on_start\", \"visibility\": \"default\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Start.\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"Self\"}}}], [\"count\", \{\"primitive\": \"i32\"}]], \"output\": null, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"header\": \{\"is_unsafe\": false, \"is_async\": false}\n          }}\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"on_tick\", \"visibility\": \"default\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Tick.\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"Self\"}}}], [\"count\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"header\": \{\"is_unsafe\": false, \"is_async\": false}\n          }}\n        },\n        \"0:5\": \{\n          \"id\": \"0:5\", \"name\": \"drive\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"Drive.\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"handler\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"H\"}}}], [\"times\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [\{\"name\": \"H\", \"kind\": \{\"type\": \{\"bounds\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Handler\", \"id\": \"0:2\", \"args\": null}}}]}}}]},\n            \"header\": \{}\n          }}\n        }\n      }\n    }";
+    let tr = parseTraitDefs(json);
+    switch tr {
+        case.Ok(traits):
+        assert(traits.length() == 1, "one trait");
+        let handler = traits[0];
+        assert(handler.name == "Handler", "handler name");
+        assert(handler.rustPath == "crate::Handler", "handler rust path");
+        assert(handler.methods.length() == 2, "handler methods");
+        assert(handler.methods[0].name == "on_start", "first method");
+        assert(handler.methods[1].sig.result != null, "second result");
+        pass;
+        case.Err(e): assert(false, "trait defs parse: " + e);
+        pass;
+        default: pass;
+    }
+    let items = parseOk(json);
+    let drive = findItem(items, "drive");
+    let hb = drive.traitBounds.get("H");
+    assert(hb != null && strEq(hb as Array<String>, ["Handler"]), "drive bounds");
+    assert(drive.callbackParams.len() == 0, "drive callbacks empty");
+}
+
+test fn traitImplAssociatedTypeSubstitutesSelfItem() {
+    let json = "\{\"format_version\":60,\"root\":\"0\",\"index\":\{\"0\":\{\"id\":\"0\",\"crate_id\":0,\"name\":\"\",\"kind\":\"module\",\"visibility\":\"public\",\"inner\":\{\"module\":\{\"is_crate\":true,\"items\":[\"1\",\"2\",\"3\"]}}},\"1\":\{\"id\":\"1\",\"crate_id\":0,\"name\":\"Decoder\",\"kind\":\"struct\",\"visibility\":\"public\",\"inner\":\{\"struct\":\{\"kind\":\{\"plain\":\{\"fields\":[],\"has_stripped_fields\":true}},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"impls\":[\"3\"]}}},\"2\":\{\"id\":\"2\",\"crate_id\":0,\"name\":\"Iterator\",\"kind\":\"trait\",\"visibility\":\"public\",\"inner\":\{\"trait\":\{\"generics\":\{\"params\":[],\"where_predicates\":[]},\"bounds\":[],\"items\":[]}}},\"3\":\{\"id\":\"3\",\"crate_id\":0,\"kind\":\"impl\",\"visibility\":\"public\",\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"Iterator\",\"id\":\"2\",\"args\":null},\"for\":\{\"resolved_path\":\{\"path\":\"Decoder\",\"id\":\"1\",\"args\":null}},\"generics\":\{\"params\":[\{\"name\":\"Item\",\"kind\":\{\"type\":\{\"binding\":\{\"equality\":\{\"type\":\{\"primitive\":\"f32\"}}},\"bounds\":[],\"default\":null}}}],\"where_predicates\":[]},\"items\":[\"4\"],\"is_synthetic\":false}}},\"4\":\{\"id\":\"4\",\"crate_id\":0,\"name\":\"next\",\"kind\":\"function\",\"visibility\":\"public\",\"inner\":\{\"function\":\{\"header\":\{},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"sig\":\{\"inputs\":[[\"self\",\{\"borrowed_ref\":\{\"type\":\{\"generic\":\"Self\"},\"is_mutable\":true}}]],\"output\":\{\"resolved_path\":\{\"path\":\"Option\",\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"qualified_path\":\{\"name\":\"Item\",\"self_type\":\{\"generic\":\"Self\"},\"trait\":\{\"path\":\"Iterator\",\"id\":\"2\"}}}}],\"constraints\":[]}}}},\"is_c_variadic\":false}}}}},\"external_crates\":\{},\"paths\":\{}}";
+    let items = parseOk(json);
+    let next = findItem(items, "next");
+    assert(next.implTrait == "Iterator", "impl trait");
+    let sig = next.typedSignature;
+    assert(sig != null, "sig present");
+    let result = (sig as FnSig).result;
+    assert(result != null && tyEquals(result as RnxTy, RnxTy.Option(RnxTy.F32)), "result substituted");
+}
+
+test fn intoIteratorImplAssociatedTypeSubstitutesSelfIntoIter() {
+    let json = "\{\"format_version\":60,\"root\":\"0\",\"index\":\{\"0\":\{\"id\":\"0\",\"crate_id\":0,\"name\":\"\",\"kind\":\"module\",\"visibility\":\"public\",\"inner\":\{\"module\":\{\"is_crate\":true,\"items\":[\"1\",\"2\",\"3\"]}}},\"1\":\{\"id\":\"1\",\"crate_id\":0,\"name\":\"Decoder\",\"kind\":\"struct\",\"visibility\":\"public\",\"inner\":\{\"struct\":\{\"kind\":\{\"plain\":\{\"fields\":[],\"has_stripped_fields\":true}},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"impls\":[\"3\"]}}},\"2\":\{\"id\":\"2\",\"crate_id\":0,\"name\":\"IntoIterator\",\"kind\":\"trait\",\"visibility\":\"public\",\"inner\":\{\"trait\":\{\"generics\":\{\"params\":[],\"where_predicates\":[]},\"bounds\":[],\"items\":[]}}},\"3\":\{\"id\":\"3\",\"crate_id\":0,\"kind\":\"impl\",\"visibility\":\"public\",\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"IntoIterator\",\"id\":\"2\",\"args\":null},\"for\":\{\"resolved_path\":\{\"path\":\"Decoder\",\"id\":\"1\",\"args\":null}},\"generics\":\{\"params\":[\{\"name\":\"IntoIter\",\"kind\":\{\"type\":\{\"binding\":\{\"equality\":\{\"type\":\{\"primitive\":\"f32\"}}},\"bounds\":[],\"default\":null}}}],\"where_predicates\":[]},\"items\":[\"4\"],\"is_synthetic\":false}}},\"4\":\{\"id\":\"4\",\"crate_id\":0,\"name\":\"into_iter\",\"kind\":\"function\",\"visibility\":\"public\",\"inner\":\{\"function\":\{\"header\":\{},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"sig\":\{\"inputs\":[[\"self\",\{\"borrowed_ref\":\{\"type\":\{\"generic\":\"Self\"},\"is_mutable\":false}}]],\"output\":\{\"qualified_path\":\{\"name\":\"IntoIter\",\"self_type\":\{\"generic\":\"Self\"},\"trait\":\{\"path\":\"IntoIterator\",\"id\":\"2\"}}},\"is_c_variadic\":false}}}}},\"external_crates\":\{},\"paths\":\{}}";
+    let items = parseOk(json);
+    let intoIter = findItem(items, "into_iter");
+    assert(intoIter.implTrait == "IntoIterator", "impl trait");
+    let sig = intoIter.typedSignature;
+    assert(sig != null, "sig present");
+    let result = (sig as FnSig).result;
+    assert(result != null && tyEquals(result as RnxTy, RnxTy.F32), "result substituted");
+}
+
+test fn intoIteratorConstraintFromWherePredicates() {
+    let genericsJson = "\{\"params\": [], \"where_predicates\": [\{\"bound_predicate\": \{\"type\": \{\"generic\": \"I\"}, \"bounds\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"IntoIterator\", \"args\": \{\"angle_bracketed\": \{\"args\": [], \"constraints\": [\{\"name\": \"Item\", \"binding\": \{\"equality\": \{\"type\": \{\"primitive\": \"i32\"}}}}]}}}, \"generic_params\": []}}]}}]}";
+    let gAny: Any = JSON.parse(genericsJson);
+    let args = foreignTraitBoundArgs(gAny, new Map<String, String>());
+    let got = args.get(tupleKey2("I", "IntoIterator"));
+    assert(got != null && (got as Array<RnxTy>).length() == 1 && tyEquals((got as Array<RnxTy>)[0], RnxTy.I32), "intoiterator constraint");
+}
+
+test fn multiBoundParamsKeepPerTraitArgs() {
+    let genericsJson = "\{\"params\": [\{\"name\": \"P\", \"kind\": \{\"type\": \{\"bounds\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Clone\", \"args\": null}, \"generic_params\": []}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Into\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"resolved_path\": \{\"path\": \"Position\", \"args\": null}}}], \"constraints\": []}}}, \"generic_params\": []}}], \"default\": null}}}], \"where_predicates\": []}";
+    let gAny: Any = JSON.parse(genericsJson);
+    let args = foreignTraitBoundArgs(gAny, new Map<String, String>());
+    assert(args.len() == 1, "one bound arg entry");
+    assert(args.has(tupleKey2("P", "Into")), "into key present");
+}
+
+test fn concreteOwnerArgImplIsReportedAsDropped() {
+    let json = "\{\"format_version\":60,\"root\":\"0\",\"index\":\{\"0\":\{\"id\":\"0\",\"crate_id\":0,\"name\":\"\",\"kind\":\"module\",\"visibility\":\"public\",\"inner\":\{\"module\":\{\"is_crate\":true,\"items\":[\"1\",\"2\"]}}},\"1\":\{\"id\":\"1\",\"crate_id\":0,\"name\":\"Window\",\"kind\":\"struct\",\"visibility\":\"public\",\"inner\":\{\"struct\":\{\"kind\":\{\"plain\":\{\"fields\":[],\"has_stripped_fields\":true}},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"impls\":[\"2\"]}}},\"2\":\{\"id\":\"2\",\"crate_id\":0,\"kind\":\"impl\",\"visibility\":\"public\",\"inner\":\{\"impl\":\{\"trait\":null,\"for\":\{\"resolved_path\":\{\"path\":\"Window\",\"id\":\"1\",\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"primitive\":\"f64\"}}],\"constraints\":[]}}}},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"items\":[],\"is_synthetic\":false}}}},\"external_crates\":\{},\"paths\":\{}}";
+    let r = parseRustdocJsonWithDropped(json);
+    switch r {
+        case.Ok(outcome):
+        let found = false;
+        let i = 0;
+        while i < outcome.dropped.length() {
+            if outcome.dropped[i].name == "Window" && outcome.dropped[i].reason.contains("concrete owner type argument") {
+                found = true;
+            }
+            i = i + 1;
+        }
+        assert(found, "dropped record");
+        pass;
+        case.Err(e): assert(false, "parse: " + e);
+        pass;
+        default: pass;
+    }
+}
+
+test fn concreteProjectionResolvesThroughTheImplBinding() {
+    let json = "\{\"format_version\":60,\"root\":\"0\",\"index\":\{\"0\":\{\"id\":\"0\",\"crate_id\":0,\"name\":\"\",\"kind\":\"module\",\"visibility\":\"public\",\"inner\":\{\"module\":\{\"is_crate\":true,\"items\":[\"1\",\"2\",\"3\",\"4\"]}}},\"1\":\{\"id\":\"1\",\"crate_id\":0,\"name\":\"Decoder\",\"kind\":\"struct\",\"visibility\":\"public\",\"inner\":\{\"struct\":\{\"kind\":\{\"plain\":\{\"fields\":[],\"has_stripped_fields\":true}},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"impls\":[\"3\"]}}},\"2\":\{\"id\":\"2\",\"crate_id\":0,\"name\":\"Iterator\",\"kind\":\"trait\",\"visibility\":\"public\",\"inner\":\{\"trait\":\{\"generics\":\{\"params\":[],\"where_predicates\":[]},\"bounds\":[],\"items\":[]}}},\"3\":\{\"id\":\"3\",\"crate_id\":0,\"kind\":\"impl\",\"visibility\":\"public\",\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"Iterator\",\"id\":\"2\",\"args\":null},\"for\":\{\"resolved_path\":\{\"path\":\"Decoder\",\"id\":\"1\",\"args\":null}},\"generics\":\{\"params\":[\{\"name\":\"Item\",\"kind\":\{\"type\":\{\"binding\":\{\"equality\":\{\"type\":\{\"primitive\":\"f32\"}}},\"bounds\":[],\"default\":null}}}],\"where_predicates\":[]},\"items\":[],\"is_synthetic\":false}}},\"4\":\{\"id\":\"4\",\"crate_id\":0,\"name\":\"first_item\",\"kind\":\"function\",\"visibility\":\"public\",\"inner\":\{\"function\":\{\"header\":\{},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"sig\":\{\"inputs\":[],\"output\":\{\"qualified_path\":\{\"name\":\"Item\",\"self_type\":\{\"resolved_path\":\{\"path\":\"Decoder\",\"id\":\"1\",\"args\":null}},\"trait\":\{\"path\":\"Iterator\",\"id\":\"2\"}}},\"is_c_variadic\":false}}}}},\"external_crates\":\{},\"paths\":\{}}";
+    let items = parseOk(json);
+    let first = findItem(items, "first_item");
+    let sig = first.typedSignature;
+    assert(sig != null, "sig present");
+    let result = (sig as FnSig).result;
+    assert(result != null && tyEquals(result as RnxTy, RnxTy.F32), "projection resolved");
+}
+
+test fn qualifiedPathsPreserveTheProjection() {
+    let v = parseTyJson("\{\"qualified_path\": \{\"name\": \"Item\", \"self_type\": \{\"resolved_path\": \{\"path\": \"Vec\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"primitive\": \"i32\"}}], \"constraints\": []}}}}, \"trait\": \{\"path\": \"IntoIterator\", \"args\": null}, \"args\": null}}");
+    let want = RnxTy.Assoc(RnxTy.Vec(RnxTy.I32), ["IntoIterator"], [], "Item", []);
+    assert(tyEquals(v, want), "assoc shape");
+    assert(tyText(v) == "<Vec<I32> as IntoIterator>::Item", "assoc text");
+}
+
+test fn traitDefaultsAndCallSiteBindingsComeFromRustdocJson() {
+    let text = "\{\"format_version\":60,\"root\":\"0\",\"index\":\{\"0\":\{\"id\":\"0\",\"crate_id\":0,\"name\":\"\",\"kind\":\"module\",\"inner\":\{\"module\":\{\"is_crate\":true,\"items\":[\"1\",\"3\"]}}},\"1\":\{\"id\":\"1\",\"crate_id\":0,\"name\":\"Handler\",\"kind\":\"trait\",\"visibility\":\"public\",\"inner\":\{\"trait\":\{\"generics\":\{\"params\":[\{\"name\":\"T\",\"kind\":\{\"type\":\{\"bounds\":[],\"default\":\{\"tuple\":[]},\"is_synthetic\":false}}}],\"where_predicates\":[]},\"bounds\":[],\"items\":[\"2\"]}}},\"2\":\{\"id\":\"2\",\"crate_id\":0,\"name\":\"on_start\",\"kind\":\"function\",\"visibility\":\"public\",\"inner\":\{\"function\":\{\"header\":\{},\"generics\":\{\"params\":[],\"where_predicates\":[]},\"sig\":\{\"inputs\":[[\"self\",\{\"generic\":\"Self\"}],[\"value\",\{\"generic\":\"T\"}]],\"output\":null}}}},\"3\":\{\"id\":\"3\",\"crate_id\":0,\"name\":\"drive\",\"kind\":\"function\",\"visibility\":\"public\",\"inner\":\{\"function\":\{\"header\":\{},\"generics\":\{\"params\":[\{\"name\":\"H\",\"kind\":\{\"type\":\{\"bounds\":[\{\"trait_bound\":\{\"trait\":\{\"path\":\"Handler\",\"id\":\"1\",\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"primitive\":\"i32\"}}],\"constraints\":[]}}},\"generic_params\":[],\"modifier\":\"none\"}}],\"default\":null,\"is_synthetic\":false}}}],\"where_predicates\":[]},\"sig\":\{\"inputs\":[[\"handler\",\{\"generic\":\"H\"}]],\"output\":null}}}}},\"paths\":\{\"1\":[\"Handler\"],\"2\":[\"Handler\",\"on_start\"],\"3\":[\"drive\"]}}";
+    let tr = parseTraitDefs(text);
+    switch tr {
+        case.Ok(traits):
+        assert(traits.length() == 1, "one trait");
+        assert(strEq(traits[0].typeParams, ["T"]), "trait params");
+        assert(traits[0].typeParamDefaults.length() == 1, "one default");
+        let d0 = traits[0].typeParamDefaults[0];
+        assert(d0 != null && tyEquals(d0 as RnxTy, RnxTy.Unit), "unit default");
+        pass;
+        case.Err(e): assert(false, "trait defs: " + e);
+        pass;
+        default: pass;
+    }
+    let items = parseOk(text);
+    let drive = findItem(items, "drive");
+    let hb = drive.traitBounds.get("H");
+    assert(hb != null && strEq(hb as Array<String>, ["Handler"]), "drive bounds");
+    let ba = drive.traitBoundArgs.get(tupleKey2("H", "Handler"));
+    assert(ba != null && (ba as Array<RnxTy>).length() == 1 && tyEquals((ba as Array<RnxTy>)[0], RnxTy.I32), "drive bound args");
+}
+
+test fn wherePredicateBoundsRecoverGenericParamsInTraitArgs() {
+    let genericsJson = "\{\"params\":[\{\"name\":\"'a\",\"kind\":\{\"lifetime\":\{\"outlives\":[]}}},\{\"name\":\"BG\",\"kind\":\{\"type\":\{\"bounds\":[],\"default\":null,\"is_synthetic\":false}}}],\"where_predicates\":[\{\"bound_predicate\":\{\"type\":\{\"resolved_path\":\{\"path\":\"Option\",\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"borrowed_ref\":\{\"lifetime\":\"'a\",\"is_mutable\":false,\"type\":\{\"resolved_path\":\{\"path\":\"BindGroup\",\"args\":null}}}}}],\"constraints\":[]}}}},\"bounds\":[\{\"trait_bound\":\{\"trait\":\{\"path\":\"From\",\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"generic\":\"BG\"}}],\"constraints\":[]}}},\"generic_params\":[],\"modifier\":\"none\"}}],\"generic_params\":[]}}]}";
+    let gAny: Any = JSON.parse(genericsJson);
+    let bounds = foreignTraitBounds(gAny);
+    let got = bounds.get("BG");
+    assert(got != null && strEq(got as Array<String>, ["From"]), "where predicate bounds");
+}
+
+test fn wellKnownStdTypesHaveValueShapes() {
+    let paths = ["std::time::Instant", "std::num::NonZeroU32", "std::num::NonZeroUsize", "std::num::NonZeroIsize"];
+    let i = 0;
+    while i < paths.length() {
+        let v = parseTyJson("\{\"resolved_path\": \{\"path\": \"" + paths[i] + "\"}}");
+        switch v {
+            case.Named(p, a):
+            assert(p.join("::") == paths[i], "well known path");
+            assert(a.length() == 0, "well known no args");
+            pass;
+            default: assert(false, "named type");
+            pass;
+        }
+        i = i + 1;
+    }
+    let nn = parseTyJson("\{\"resolved_path\": \{\"path\": \"std::ptr::NonNull\", \"args\": \{\"angle_bracketed\": \{\"args\": [\{\"type\": \{\"resolved_path\": \{\"path\": \"std::ffi::c_void\"}}}]}}}}");
+    switch nn {
+        case.Named(p, a):
+        assert(p.join("::") == "std::ptr::NonNullCVoid", "nonnull cvoid");
+        assert(a.length() == 0, "nonnull no args");
+        pass;
+        default: assert(false, "nonnull named");
+        pass;
+    }
+}
+
+test fn autoTraitsAreIgnoredInCallableAndTraitBounds() {
+    let callable = parseTyJson("\{\"impl_trait\": [" + parenthesizedBound("FnMut", "[]", "null") + ", \{\"trait_bound\": \{\"trait\": \{\"path\": \"Send\"}}}]}");
+    switch callable {
+        case.Callback(k, _, _): assert(k == CallbackKind.FnMut, "fnmut kind");
+        pass;
+        default: assert(false, "callable with Send");
+        pass;
+    }
+    let genericsJson = "\{\"params\": [\{\"name\": \"H\", \"kind\": \{\"type\": \{\"bounds\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Handler\"}}}, \{\"trait_bound\": \{\"trait\": \{\"path\": \"Send\"}}}]}}}], \"where_predicates\": []}";
+    let gAny: Any = JSON.parse(genericsJson);
+    let bounds = foreignTraitBounds(gAny);
+    let got = bounds.get("H");
+    assert(got != null && strEq(got as Array<String>, ["Handler"]), "auto ignored bounds");
+    let other = parseTyJson("\{\"impl_trait\": [" + parenthesizedBound("Fn", "[]", "null") + ", \{\"trait_bound\": \{\"trait\": \{\"path\": \"Clone\"}}}]}");
+    assert(isUnsupportedT(other) && unsupportedReason(other).contains("other bounds"), "other bounds unsupported");
+}
+
+test fn typeParamDefaultsBecomeRustMonomorphTuples() {
+    let text = "\{\"format_version\":1,\"root\":\"0:0\",\"index\":\{\"0:1\":\{\"id\":\"0:1\",\"name\":\"LayoutContext\",\"visibility\":\"public\",\"kind\":\{\"struct\":null},\"inner\":\{\"struct\":\{\"generics\":\{\"params\":[\{\"name\":\"B\",\"kind\":\{\"type\":\{\"bounds\":[\{\"trait_bound\":\{\"trait\":\{\"path\":\"Brush\"}}}],\"default\":\{\"array\":\{\"type\":\{\"primitive\":\"u8\"}},\"len\":\"4\"}}}}]}}}},\"0:2\":\{\"id\":\"0:2\",\"name\":\"NoDefault\",\"visibility\":\"public\",\"kind\":\{\"struct\":null},\"inner\":\{\"struct\":\{\"generics\":\{\"params\":[\{\"name\":\"T\",\"kind\":\{\"type\":\{\"bounds\":[],\"default\":null}}}]}}}}}}";
+    let defaults = parseTypeParamDefaults(text);
+    let got = defaults.get("LayoutContext");
+    assert(got != null && strEq(got as Array<String>, ["i32"]), "layout defaults");
+    assert(!defaults.has("NoDefault"), "no default absent");
+}
+
+test fn enumVariantFieldUsesDefaultedTypeParam() {
+    let text = "\{\"format_version\":1,\"root\":\"0:0\",\"index\":\{\"0:1\":\{\"id\":\"0:1\",\"name\":\"Key\",\"visibility\":\"public\",\"kind\":\{\"enum\":null},\"attrs\":[],\"docs\":\"\",\"inner\":\{\"enum\":\{\"generics\":\{\"params\":[\{\"name\":\"Str\",\"kind\":\{\"type\":\{\"bounds\":[],\"default\":\{\"resolved_path\":\{\"path\":\"smol_str::SmolStr\",\"name\":\"SmolStr\",\"id\":0,\"args\":null}}}}}]},\"variants\":[\"0:2\",\"0:4\"]}}},\"0:2\":\{\"id\":\"0:2\",\"name\":\"Character\",\"visibility\":\"default\",\"kind\":\{\"variant\":null},\"attrs\":[],\"docs\":\"\",\"inner\":\{\"variant\":\{\"kind\":\{\"tuple\":[\"0:3\"]}}}},\"0:3\":\{\"id\":\"0:3\",\"name\":null,\"visibility\":\"default\",\"kind\":\{\"struct_field\":null},\"attrs\":[],\"docs\":\"\",\"inner\":\{\"struct_field\":\{\"generic\":\"Str\"}}},\"0:4\":\{\"id\":\"0:4\",\"name\":\"Enter\",\"visibility\":\"default\",\"kind\":\{\"variant\":null},\"attrs\":[],\"docs\":\"\",\"inner\":\{\"variant\":\{\"kind\":\"plain\"}}}}}";
+    let items = parseOk(text);
+    let defaults = typeParamDefaultsByItem(text);
+    let keyDefaults = defaults.get("Key");
+    assert(keyDefaults != null, "key defaults present");
+    let kd = keyDefaults as Map<String, RnxTy>;
+    let strTy = kd.get("Str");
+    assert(strTy != null && tyEquals(strTy as RnxTy, RnxTy.Named(["smol_str", "SmolStr"], [])), "str default");
+    let key = findItem(items, "Key");
+    switch key.shape as TypeShape {
+        case.Enum(tp, variants, fieldNames):
+        assert(strEq(tp, ["Str"]), "enum params");
+        assert(variants.length() == 2, "two variants");
+        assert(variants[0].name == "Character" && variants[1].name == "Enter", "variant names");
+        assert(variants[0].fields.length() == 1 && tyEquals(variants[0].fields[0], RnxTy.Named(["smol_str", "SmolStr"], [])), "variant field defaulted");
+        assert(variants[1].fields.length() == 0, "plain variant");
+        assert(fieldNames.len() == 0, "no field names");
+        pass;
+        default: assert(false, "enum shape");
+        pass;
+    }
+}
+
+test fn fieldWithoutADefaultStaysGeneric() {
+    let text = "\{\"format_version\":1,\"root\":\"0:0\",\"index\":\{\"0:1\":\{\"id\":\"0:1\",\"name\":\"EventLoopClosed\",\"visibility\":\"public\",\"kind\":\{\"struct\":null},\"attrs\":[],\"docs\":\"\",\"inner\":\{\"struct\":\{\"generics\":\{\"params\":[\{\"name\":\"T\",\"kind\":\{\"type\":\{\"bounds\":[],\"default\":null}}}]},\"kind\":\{\"plain\":\{\"fields\":[\"0:2\"],\"has_stripped_fields\":false}}}}},\"0:2\":\{\"id\":\"0:2\",\"name\":\"error\",\"visibility\":\"public\",\"kind\":\{\"struct_field\":null},\"attrs\":[],\"docs\":\"\",\"inner\":\{\"struct_field\":\{\"resolved_path\":\{\"path\":\"Result\",\"name\":\"Result\",\"id\":0,\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"tuple\":[]}},\{\"type\":\{\"resolved_path\":\{\"path\":\"EventLoopClosed\",\"name\":\"EventLoopClosed\",\"id\":0,\"args\":\{\"angle_bracketed\":\{\"args\":[\{\"type\":\{\"generic\":\"T\"}}]}}}}}]}}}}}}}}";
+    let items = parseOk(text);
+    let closed = findItem(items, "EventLoopClosed");
+    switch closed.shape as TypeShape {
+        case.Struct(tp, fields, allPublic):
+        assert(strEq(tp, ["T"]), "params");
+        assert(fields.length() == 1 && fields[0].name == "error", "field present");
+        let want = RnxTy.Result(RnxTy.Unit, RnxTy.Named(["EventLoopClosed"], [namedTy("T")]));
+        assert(tyEquals(fields[0].ty, want), "field type generic");
+        assert(allPublic, "all public");
+        pass;
+        default: assert(false, "struct shape");
+        pass;
+    }
+}
+
+test fn typeParamDefaultsApplyRecursivelyAndSkipMissingOnes() {
+    let defaults = new Map<String, RnxTy>();
+    defaults.set("Str", RnxTy.Named(["smol_str", "SmolStr"], []));
+    let ty = RnxTy.Result(RnxTy.Tuple([namedTy("Str")]), RnxTy.Option(namedTy("T")));
+    let got = applyTypeParamDefaults(ty, defaults);
+    let want = RnxTy.Result(RnxTy.Tuple([RnxTy.Named(["smol_str", "SmolStr"], [])]), RnxTy.Option(namedTy("T")));
+    assert(tyEquals(got, want), "defaults recursive");
+}
+
+test fn globReexportsUseTheReexportingModulePath() {
+    let json = "\{\n      \"root\": \"0:1\",\n      \"index\": \{\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"vello_cpu\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:2\", \"0:9\", \"0:20\"]}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": null, \"visibility\": \"public\",\n          \"kind\": \{\"use\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"use\": \{\"source\": \"vello_common::reexports::cpu\", \"name\": \"cpu\", \"id\": \"0:3\", \"is_glob\": true}}\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"cpu\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:4\", \"0:6\", \"0:8\"]}}\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"Rect\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"struct\": \{\"kind\": \{\"plain\": \{\"fields\": [], \"has_stripped_fields\": true}}, \"generics\": \{\"params\": []}}}\n        },\n        \"0:6\": \{\n          \"id\": \"0:6\", \"name\": \"platform_impl\", \"visibility\": \"crate\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:7\"]}}\n        },\n        \"0:7\": \{\n          \"id\": \"0:7\", \"name\": \"Hidden\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"struct\": \{\"kind\": \{\"plain\": \{\"fields\": [], \"has_stripped_fields\": true}}, \"generics\": \{\"params\": []}}}\n        },\n        \"0:8\": \{\n          \"id\": \"0:8\", \"name\": null, \"visibility\": \"public\",\n          \"kind\": \{\"use\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"use\": \{\"source\": \"self::platform_impl\", \"name\": \"platform_impl\", \"id\": \"0:6\", \"is_glob\": true}}\n        },\n        \"0:9\": \{\n          \"id\": \"0:9\", \"name\": \"color\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:10\", \"0:21\"]}}\n        },\n        \"0:10\": \{\n          \"id\": \"0:10\", \"name\": null, \"visibility\": \"public\",\n          \"kind\": \{\"use\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"use\": \{\"source\": \"palette\", \"name\": \"palette\", \"id\": \"0:11\", \"is_glob\": true}}\n        },\n        \"0:11\": \{\n          \"id\": \"0:11\", \"name\": \"palette\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:12\"]}}\n        },\n        \"0:12\": \{\n          \"id\": \"0:12\", \"name\": \"Rgba8\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"struct\": \{\"kind\": \{\"plain\": \{\"fields\": [], \"has_stripped_fields\": true}}, \"generics\": \{\"params\": []}}}\n        },\n        \"0:15\": \{\n          \"id\": \"0:15\", \"name\": \"extra\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:16\"]}}\n        },\n        \"0:16\": \{\n          \"id\": \"0:16\", \"name\": \"Extra\", \"visibility\": \"public\",\n          \"kind\": \{\"struct\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"struct\": \{\"kind\": \{\"plain\": \{\"fields\": [], \"has_stripped_fields\": true}}, \"generics\": \{\"params\": []}}}\n        },\n        \"0:20\": \{\n          \"id\": \"0:20\", \"name\": null, \"visibility\": \"public\",\n          \"kind\": \{\"use\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"use\": \{\"source\": \"extra\", \"name\": \"extra\", \"id\": \"0:15\", \"is_glob\": true}}\n        },\n        \"0:21\": \{\n          \"id\": \"0:21\", \"name\": null, \"visibility\": \"public\",\n          \"kind\": \{\"use\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"use\": \{\"source\": \"crate::extra\", \"name\": \"extra\", \"id\": \"0:15\", \"is_glob\": true}}\n        }\n      }\n    }";
+    let docOpt = buildDocFromText(json, DOC_RAW);
+    assert(docOpt != null, "doc built");
+    let doc = docOpt as RustdocDoc;
+    let paths = collectPublicPaths(doc);
+    let p4 = paths.get("0:4");
+    assert(p4 != null && strEq(p4 as Array<String>, ["Rect"]), "rect glob path");
+    let p12 = paths.get("0:12");
+    assert(p12 != null && strEq(p12 as Array<String>, ["color", "Rgba8"]), "rgba glob path");
+    let p16 = paths.get("0:16");
+    assert(p16 != null && strEq(p16 as Array<String>, ["color", "Extra"]), "extra glob path");
+    assert(!paths.has("0:7"), "hidden has no path");
+    let items = parseOk(json);
+    assert(strEq(findItem(items, "Rect").path, ["Rect"]), "rect item path");
+    assert(strEq(findItem(items, "Rgba8").path, ["color", "Rgba8"]), "rgba item path");
+    assert(findItem(items, "Hidden").path.length() == 0, "hidden item path empty");
+}
+
+test fn crossCrateAliasResolutionKeepsLocallyDefinedTypeArg() {
+    let rootText = "\{\"root\":\"0:0\",\"index\":\{\"0:0\":\{\"id\":\"0:0\",\"name\":\"core\",\"visibility\":\"public\",\"inner\":\{\"module\":\{\"items\":[\"0:1\"]}}},\"0:1\":\{\"id\":\"0:1\",\"name\":\"SubmissionIndex\",\"visibility\":\"public\",\"inner\":\{\"type_alias\":\{\"type\":\{\"resolved_path\":\{\"path\":\"hal::FenceValue\",\"name\":\"FenceValue\",\"id\":\"9:9\",\"args\":null}},\"generics\":\{\"params\":[],\"where_predicates\":[]}}}}},\"paths\":\{\"0:1\":\{\"crate_id\":0,\"path\":[\"core\",\"SubmissionIndex\"]}},\"external_crates\":\{}}";
+    let rootAny: Any = JSON.parse(rootText);
+    let indexStruct = makeRustItem("SubmissionIndex", RustItemKind.Struct);
+    indexStruct.shape = TypeShape.Struct([], [], true);
+    let poll = new RustItem();
+    poll.name = "poll";
+    poll.kind = RustItemKind.Method;
+    poll.owner = "Device";
+    poll.typedSignature = new FnSig([new NamedTy("poll_type", RnxTy.Named(["wgpu_types", "PollType"], [namedTy("SubmissionIndex")]))], null);
+    let items: Array<RustItem> = [indexStruct, poll];
+    resolveAliasesFromValue(items, rootAny);
+    let sig1 = items[1].typedSignature as FnSig;
+    assert(tyEquals(sig1.params[0].ty, RnxTy.Named(["wgpu_types", "PollType"], [namedTy("SubmissionIndex")])), "local arg kept");
+    let poll2 = new RustItem();
+    poll2.name = "poll";
+    poll2.kind = RustItemKind.Method;
+    poll2.owner = "Device";
+    poll2.typedSignature = new FnSig([new NamedTy("poll_type", RnxTy.Named(["wgpu_types", "PollType"], [namedTy("SubmissionIndex")]))], null);
+    let items2: Array<RustItem> = [poll2];
+    let rootAny2: Any = JSON.parse(rootText);
+    resolveAliasesFromValue(items2, rootAny2);
+    let sig2 = items2[0].typedSignature as FnSig;
+    assert(tyEquals(sig2.params[0].ty, RnxTy.Named(["wgpu_types", "PollType"], [RnxTy.Named(["hal", "FenceValue"], [])])), "alias resolved without local");
+    pass;
+}
+
+test fn collectImplMapsMergesBindingsTraitImplsAndDerefTargets() {
+    let indexJson = "\{\"0:deref\":\{\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"std::ops::Deref\",\"id\":\"0:t\"},\"for\":\{\"resolved_path\":\{\"path\":\"Wrapper\",\"id\":\"0:w\"}},\"items\":[\"0:a\"]}}},\"0:a\":\{\"name\":\"Target\",\"inner\":\{\"assoc_type\":\{\"type\":\{\"primitive\":\"u32\"}}}},\"0:trait\":\{\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"mytrait::MyTrait\",\"id\":\"0:t2\"},\"for\":\{\"resolved_path\":\{\"path\":\"Wrapper\",\"id\":\"0:w\"}},\"items\":[\"0:b\"]}}},\"0:b\":\{\"name\":\"Out\",\"inner\":\{\"assoc_type\":\{\"type\":\{\"primitive\":\"bool\"}}}},\"0:prim\":\{\"inner\":\{\"impl\":\{\"trait\":\{\"path\":\"Clone\",\"id\":\"0:t3\"},\"for\":\{\"primitive\":\"u32\"},\"items\":[]}}},\"0:inherent\":\{\"inner\":\{\"impl\":\{\"trait\":null,\"for\":\{\"resolved_path\":\{\"path\":\"Wrapper\",\"id\":\"0:w\"}},\"items\":[]}}}}";
+    let docJson = "\{\"index\": " + indexJson + "}";
+    let docOpt = buildDocFromText(docJson, DOC_RAW);
+    assert(docOpt != null, "doc built");
+    let doc = docOpt as RustdocDoc;
+    let maps = collectImplMaps(doc);
+    let b1 = maps.bindings.get(tupleKey3("0:w", "MyTrait", "Out"));
+    assert(b1 != null && tyEquals(b1 as RnxTy, RnxTy.Bool), "binding out bool");
+    let b2 = maps.bindings.get(tupleKey3("0:w", "Deref", "Target"));
+    assert(b2 != null && tyEquals(b2 as RnxTy, RnxTy.U32), "binding target u32");
+    assert(maps.traitAssocImpls.get(tupleKey3("MyTrait", "Wrapper", "Out")) == "Bool", "assoc impl text");
+    let dt = maps.derefTargets.get("Wrapper");
+    assert(dt != null && (dt as Set<String>).has("U32") && (dt as Set<String>).len() == 1, "deref targets");
+    assert(maps.traitImpls.has(tupleKey2("Clone", "u32")), "clone prim impl");
+    assert(maps.traitImpls.has(tupleKey2("Deref", "Wrapper")), "deref impl");
+    let anyEmpty = false;
+    for e in maps.traitImpls.values() {
+        let seg = e.split("\u{1f}");
+        if seg[0].length() == 0 {
+            anyEmpty = true;
+        }
+    }
+    assert(!anyEmpty, "no empty trait names");
+}
+
+test fn defaultImplPathsMatchRelativeAndCrateQualifiedTypes() {
+    let defaults = new Set<String>();
+    defaults.add("format::context::Context");
+    defaults.add("format::context::ContextImpl");
+    defaults.add("Instance");
+    assert(defaultImplPathMatches("crate::ffmpeg::format::context::Context", defaults), "ctx match");
+    assert(defaultImplPathMatches("crate::wgpu::Instance", defaults), "instance match");
+    assert(!defaultImplPathMatches("crate::ffmpeg::codec::context::Context", defaults), "codec ctx no match");
+    let colorOnly = new Set<String>();
+    colorOnly.add("Color");
+    assert(!defaultImplPathMatches("crate::vello::peniko::Color", colorOnly), "color no match");
+    let pathOnly = new Set<String>();
+    pathOnly.add("Path");
+    assert(!defaultImplPathMatches("usvg::Path", pathOnly), "path no match");
+    let affine = new Set<String>();
+    affine.add("kurbo::affine::Affine");
+    assert(defaultImplPathMatches("crate::vello_cpu::kurbo::Affine", affine), "affine match");
+    let ffmpegNext = new Set<String>();
+    ffmpegNext.add("ffmpeg_next::codec::context::Context");
+    assert(!defaultImplPathMatches("crate::ffmpeg::format::context::Context", ffmpegNext), "ffmpeg next no match");
+}
+
+test fn dropRecordDedupsWithoutGrowing() {
+    let dropped: Array<DroppedItem> = [];
+    dropRecord(dropped, "item", "reason");
+    dropRecord(dropped, "item", "reason");
+    dropRecord(dropped, "other", "reason");
+    assert(dropped.length() == 2, "two records");
+    assert(dropped[0].name == "item" && dropped[1].name == "other", "record order");
+}
+
+test fn resolveAliasBareNameAndEmptyMap() {
+    let aliases = new Map<String, AliasEntry>();
+    aliases.set("Alias", new AliasEntry([], RnxTy.U32));
+    let ty = resolveAlias(namedTy("Alias"), aliases);
+    assert(tyEquals(ty, RnxTy.U32), "alias resolved");
+    let ty2 = resolveAlias(namedTy("Alias"), new Map<String, AliasEntry>());
+    assert(tyEquals(ty2, namedTy("Alias")), "empty map unchanged");
+}

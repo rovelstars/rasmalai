@@ -1,0 +1,160 @@
+//! Type identity registry, ported from
+//! `compiler/frontend/src/rustdep/identity.rs`.
+//!
+//! `TypeInstance` identity is structural: crate name, path, and type
+//! arguments. Two instances with the same short type name but
+//! different paths are distinct entries. `Registry<T>` keeps the exact
+//! instances in deterministic sorted order (the Rust `BTreeMap` order
+//! over `(crate_name, path, args)`), plus a short-name index whose
+//! first entry in that order answers `getShort`.
+//!
+//! rnx maps key on `String`, so the exact map is keyed by an encoded
+//! form of the instance (`typeInstanceKey`, parts joined with
+//! `\u{1f}`, sections split by `\u{1e}`). Kind names never contain
+//! those separators, so the encoding is injective here. Generic
+//! `Registry<T>` takes the value type as a type argument, as in the
+//! Rust code.
+import {
+    Map,
+    Set,
+    sortBy
+} from "@std/collections";
+import {
+    compareStrings,
+    compareStrLists
+} from "./types";
+
+export class TypeInstance {
+    let crateName: String;
+    let path: Array<String>;
+    let args: Array<String>;
+
+    init(crateName: String, path: Array<String>, args: Array<String>) {
+        this.crateName = crateName;
+        this.path = path;
+        this.args = args;
+    }
+}
+
+fn typeInstanceShortName(id: TypeInstance): String {
+    if id.path.length() == 0 {
+        return "";
+    }
+    return id.path[id.path.length() - 1];
+}
+
+fn typeInstanceKey(id: TypeInstance): String {
+    let base = id.crateName + "::" + id.path.join("::");
+    if id.args.length() == 0 {
+        return base;
+    }
+    return base + "<" + id.args.join(", ") + ">";
+}
+
+fn typeInstanceEncodedKey(id: TypeInstance): String {
+    return id.crateName + "\u{1e}" + id.path.join("\u{1f}") + "\u{1e}" + id.args.join("\u{1f}");
+}
+
+fn compareTypeInstances(a: TypeInstance, b: TypeInstance): Int {
+    let c = compareStrings(a.crateName, b.crateName);
+    if c != 0 {
+        return c;
+    }
+    c = compareStrLists(a.path, b.path);
+    if c != 0 {
+        return c;
+    }
+    return compareStrLists(a.args, b.args);
+}
+
+fn typeInstanceEquals(a: TypeInstance, b: TypeInstance): Bool {
+    return compareTypeInstances(a, b) == 0;
+}
+
+export class Registry<T> {
+    let exact: Map<String, T>;
+    let exactIds: Map<String, TypeInstance>;
+    let byShort: Map<String, Set<String>>;
+
+    init() {
+        this.exact = new Map<String, T>();
+        this.exactIds = new Map<String, TypeInstance>();
+        this.byShort = new Map<String, Set<String>>();
+    }
+
+    fn insert(id: TypeInstance, value: T) {
+        let encoded = typeInstanceEncodedKey(id);
+        let short = typeInstanceShortName(id);
+        let bucket = this.byShort.get(short);
+        if bucket == null {
+            let created = new Set<String>();
+            created.add(encoded);
+            this.byShort.set(short, created);
+        } else {
+            (bucket as Set<String>).add(encoded);
+        }
+        this.exact.set(encoded, value);
+        this.exactIds.set(encoded, id);
+    }
+
+    fn getExact(id: TypeInstance): T? {
+        return this.exact.get(typeInstanceEncodedKey(id));
+    }
+
+    fn sortedIdsFor(name: String): Array<TypeInstance> {
+        let bucket = this.byShort.get(name);
+        if bucket == null {
+            return[];
+        }
+        let set = bucket as Set<String>;
+        let out: Array<TypeInstance> = [];
+        for encoded in set.values() {
+            let id = this.exactIds.get(encoded);
+            if id != null {
+                out.push(id as TypeInstance);
+            }
+        }
+        return sortBy<TypeInstance>(out, (a: TypeInstance, b: TypeInstance): Int => compareTypeInstances(a, b));
+    }
+
+    fn getShort(name: String): T? {
+        let ids = this.sortedIdsFor(name);
+        if ids.length() == 0 {
+            return null;
+        }
+        return this.exact.get(typeInstanceEncodedKey(ids[0]));
+    }
+
+    fn idsFor(name: String): Array<TypeInstance> {
+        return this.sortedIdsFor(name);
+    }
+
+    fn len(): Int {
+        return this.exact.len();
+    }
+
+    fn isEmpty(): Bool {
+        return this.exact.len() == 0;
+    }
+
+    fn values(): Array<T> {
+        let ids: Array<TypeInstance> = [];
+        for k in this.exactIds.keys() {
+            let id = this.exactIds.get(k);
+            if id != null {
+                ids.push(id as TypeInstance);
+            }
+        }
+        let sorted = sortBy<TypeInstance>(ids, (a: TypeInstance, b: TypeInstance): Int => compareTypeInstances(a, b));
+        let out: Array<T> = [];
+        let i = 0;
+        while i < sorted.length() {
+            let v = this.exact.get(typeInstanceEncodedKey(sorted[i]));
+            if v != null {
+                out.push(v as T);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+}

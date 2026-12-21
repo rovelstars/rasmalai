@@ -1,0 +1,187 @@
+//! Media-state classification over converted rustdoc items, ported
+//! from `compiler/frontend/src/rustdep/media_state.rs`.
+//!
+//! This pass is pure over the native `RustItem` data, so it sits
+//! directly on top of the conversion pass: a stripped struct is an
+//! opaque handle, a struct field of a thread-state type makes the
+//! struct queue state, any other struct (or enum / bitflags shape) is
+//! a plain value, and a signature mentioning a callback type is a
+//! callback. Iteration is in name order, matching the Rust
+//! `BTreeMap` walk.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    RnxTy,
+    RustItem,
+    FnSig,
+    TypeShape
+} from "./types";
+
+export enum MediaBinding {
+    OpaqueHandle,
+    Value,
+    QueueState,
+    Callback
+}
+
+fn mediaBindingName(binding: MediaBinding): String {
+    switch binding {
+        case.OpaqueHandle: return "OpaqueHandle";
+        case.Value: return "Value";
+        case.QueueState: return "QueueState";
+        case.Callback: return "Callback";
+        default: return "Value";
+    }
+}
+
+export class MediaStateModel {
+    let bindings: Map<String, MediaBinding>;
+
+    init(bindings: Map<String, MediaBinding>) {
+        this.bindings = bindings;
+    }
+
+    fn get(name: String): MediaBinding? {
+        return this.bindings.get(name);
+    }
+
+    fn names(): Array<String> {
+        return this.bindings.sortedKeys();
+    }
+}
+
+fn containsName(ty: RnxTy, names: Set<String>): Bool {
+    switch ty {
+        case.Named(path, args):
+        let i = 0;
+        while i < path.length() {
+            if names.has(path[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < args.length() {
+            if containsName(args[j], names) {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+
+        case.Ref(_, inner): return containsName(inner, names) || false;
+        case.Ptr(_, inner): return containsName(inner, names) || false;
+        case.Slice(inner): return containsName(inner, names) || false;
+        case.Array(inner, _): return containsName(inner, names) || false;
+        case.Vec(inner): return containsName(inner, names) || false;
+        case.Option(inner): return containsName(inner, names) || false;
+        case.Future(inner): return containsName(inner, names) || false;
+        case.Iterator(inner): return containsName(inner, names) || false;
+        case.Result(ok, err): return containsName(ok, names) || containsName(err, names);
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            if containsName(items[i], names) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+
+        case.Callback(_, inputs, output):
+        let i = 0;
+        while i < inputs.length() {
+            if containsName(inputs[i], names) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if output == null {
+            return false;
+        }
+        let outTy: RnxTy = output as RnxTy;
+        return containsName(outTy, names) || false;
+
+        case.ImplTrait(_, _, traits, _, _, target):
+        let i = 0;
+        while i < traits.length() {
+            let j = 0;
+            while j < traits[i].args.length() {
+                if containsName(traits[i].args[j], names) {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return containsName(target, names) || false;
+
+        default: return false;
+    }
+}
+
+fn setOf(values: Array<String>): Set<String> {
+    let out = new Set<String>();
+    let i = 0;
+    while i < values.length() {
+        out.add(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn classifyItem(item: RustItem): MediaBinding? {
+    let shape = item.shape;
+    if shape != null {
+        let shapeVal = shape as TypeShape;
+        switch shapeVal {
+            case.Struct(_, fields, allPublic):
+            if !allPublic {
+                return MediaBinding.OpaqueHandle;
+            }
+            let names = setOf(["Mutex", "Condvar", "VecDeque", "AtomicUsize", "AtomicBool", "RwLock"]);
+            let i = 0;
+            while i < fields.length() {
+                if containsName(fields[i].ty, names) {
+                    return MediaBinding.QueueState;
+                }
+                i = i + 1;
+            }
+            return MediaBinding.Value;
+
+            default: return MediaBinding.Value;
+        }
+    }
+    let sig = item.typedSignature;
+    if sig != null {
+        let names = setOf(["Fn", "FnMut", "FnOnce", "Callback"]);
+        let s = sig as FnSig;
+        let i = 0;
+        while i < s.params.length() {
+            if containsName(s.params[i].ty, names) {
+                return MediaBinding.Callback;
+            }
+            i = i + 1;
+        }
+        if s.result != null && containsName(s.result as RnxTy, names) {
+            return MediaBinding.Callback;
+        }
+    }
+    return null;
+}
+
+fn mediaStateFromItems(items: Array<RustItem>): MediaStateModel {
+    let bindings = new Map<String, MediaBinding>();
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        let binding = classifyItem(item);
+        if binding != null {
+            bindings.set(item.name, binding as MediaBinding);
+        }
+        i = i + 1;
+    }
+    return new MediaStateModel(bindings);
+}

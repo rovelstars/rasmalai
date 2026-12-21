@@ -1,0 +1,1299 @@
+//! Native rustdep data types, ported from the type definitions in
+//! `compiler/frontend/src/rustdep/docs.rs` (plus `identity.rs` helpers
+//! that ride on `ItemId`).
+//!
+//! Field and variant order matches the Rust definitions exactly.
+//! rnx enum payloads are positional, so Rust struct variants become
+//! positional payloads in the same field order. Rust `Option<T>`
+//! becomes `T?` and `Box<T>` recursion is a plain class reference.
+//! Rust tuple-keyed maps and sets (`BTreeMap<(String, String), _>`,
+//! `BTreeSet<(String, String)>`) have no rnx tuple key: the parts are
+//! joined with a `\u{1f}` separator into one `String` key (see
+//! `tupleKey2` / `tupleKey3` and the matching splitters in `docs.rnx`).
+//! Rust `Vec<(String, RnxTy)>` pairs become `NamedTy` records and
+//! `Vec<(String, Vec<RnxTy>)>` enum variants become `EnumVariant`.
+//! The `Arc<...>` sharing on `RustItem` is Rust-side only: the shared
+//! sets are plain `Set` / `Map` values here.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    keyword
+} from "../lexer/lib";
+
+export const KEY_SEP: String = "\u{1f}";
+
+fn tupleKey2(a: String, b: String): String {
+    return a + KEY_SEP + b;
+}
+
+fn tupleKey3(a: String, b: String, c: String): String {
+    return a + KEY_SEP + b + KEY_SEP + c;
+}
+
+fn compareStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length() == 0 {
+        return s.length();
+    }
+    let i = s.length() - needle.length();
+    while i >= 0 {
+        if s.slice(i, i + needle.length()) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn strListEquals(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn compareStrLists(a: Array<String>, b: Array<String>): Int {
+    let n = a.length() < b.length()? a.length(): b.length();
+    let i = 0;
+    while i < n {
+        let c = compareStrings(a[i], b[i]);
+        if c != 0 {
+            return c;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortedStrList(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < out.length() {
+        let k = j + 1;
+        while k < out.length() {
+            if compareStrings(out[k], out[j]) < 0 {
+                let t = out[j];
+                out[j] = out[k];
+                out[k] = t;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+export enum RustItemKind {
+    Function,
+    Method,
+    Struct,
+    Enum,
+    Trait,
+    Constant,
+    TypeAlias,
+    Module,
+    Other
+}
+
+fn rustItemKindName(kind: RustItemKind): String {
+    switch kind {
+        case.Function: return "Function";
+        case.Method: return "Method";
+        case.Struct: return "Struct";
+        case.Enum: return "Enum";
+        case.Trait: return "Trait";
+        case.Constant: return "Constant";
+        case.TypeAlias: return "TypeAlias";
+        case.Module: return "Module";
+        case.Other: return "Other";
+        default: return "Other";
+    }
+}
+
+fn rustItemKindRank(kind: RustItemKind): Int {
+    switch kind {
+        case.Struct: return 0;
+        case.Enum: return 0;
+        case.Trait: return 0;
+        case.TypeAlias: return 0;
+        case.Function: return 1;
+        case.Method: return 1;
+        case.Constant: return 2;
+        case.Module: return 3;
+        default: return 4;
+    }
+}
+
+export enum CallbackKind {
+    Fn,
+    FnMut,
+    FnOnce,
+    ExternC
+}
+
+fn callbackKindRank(kind: CallbackKind): Int {
+    switch kind {
+        case.Fn: return 0;
+        case.FnMut: return 1;
+        case.FnOnce: return 2;
+        case.ExternC: return 3;
+        default: return 0;
+    }
+}
+
+export enum TraitSetKind {
+    Impl,
+    Dyn
+}
+
+export class TraitBound {
+    let path: Array<String>;
+    let args: Array<RnxTy>;
+
+    init(path: Array<String>, args: Array<RnxTy>) {
+        this.path = path;
+        this.args = args;
+    }
+}
+
+fn traitBoundShortName(bound: TraitBound): String {
+    if bound.path.length() == 0 {
+        return "";
+    }
+    return bound.path[bound.path.length() - 1];
+}
+
+fn traitBoundKeyText(bound: TraitBound): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bound.args.length() {
+        parts.push(tyText(bound.args[i]));
+        i = i + 1;
+    }
+    let args = parts.join(", ");
+    let joined = bound.path.join("::");
+    if args.length() == 0 {
+        return joined;
+    }
+    return joined + "<" + args + ">";
+}
+
+fn traitBoundEquals(a: TraitBound, b: TraitBound): Bool {
+    if !strListEquals(a.path, b.path) {
+        return false;
+    }
+    if a.args.length() != b.args.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.args.length() {
+        if !tyEquals(a.args[i], b.args[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+export enum RnxTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    Bool,
+    F32,
+    F64,
+    Char,
+    Str,
+    Unit,
+    Never,
+    Slice(RnxTy),
+    Array(RnxTy, Int),
+    Vec(RnxTy),
+    Option(RnxTy),
+    Result(RnxTy, RnxTy),
+    Tuple(Array<RnxTy>),
+    Ref(Bool, RnxTy),
+    Ptr(Bool, RnxTy),
+    Future(RnxTy),
+    Iterator(RnxTy),
+    Callback(CallbackKind, Array<RnxTy>, RnxTy?),
+    Named(Array<String>, Array<RnxTy>),
+    Assoc(RnxTy, Array<String>, Array<RnxTy>, String, Array<RnxTy>),
+    ImplTrait(TraitSetKind, String, Array<TraitBound>, Array<String>, String?, RnxTy),
+    Unsupported(String)
+}
+
+fn tyText(ty: RnxTy): String {
+    switch ty {
+        case.Named(path, args):
+        let joined = path.join("::");
+        if args.length() == 0 {
+            return joined;
+        }
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < args.length() {
+            parts.push(tyText(args[i]));
+            i = i + 1;
+        }
+        return joined + "<" + parts.join(", ") + ">";
+
+        case.Slice(inner): return "[" + tyText(inner) + "]";
+        case.Array(inner, n): return "[" + tyText(inner) + "; " + n.toString() + "]";
+        case.Vec(inner): return "Vec<" + tyText(inner) + ">";
+        case.Option(inner): return "Option<" + tyText(inner) + ">";
+        case.Result(ok, err): return "Result<" + tyText(ok) + ", " + tyText(err) + ">";
+        case.Tuple(items):
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < items.length() {
+            parts.push(tyText(items[i]));
+            i = i + 1;
+        }
+        return "(" + parts.join(", ") + ")";
+
+        case.Ref(_, inner): return "&" + tyText(inner);
+        case.Ptr(_, inner): return "*" + tyText(inner);
+        case.Future(inner): return "Future<" + tyText(inner) + ">";
+        case.Iterator(inner): return "Iterator<Item = " + tyText(inner) + ">";
+        case.Callback(_, inputs, output):
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < inputs.length() {
+            parts.push(tyText(inputs[i]));
+            i = i + 1;
+        }
+        let args = parts.join(", ");
+        if output == null {
+            return "fn(" + args + ")";
+        }
+        return "fn(" + args + ") -> " + tyText(output as RnxTy);
+
+        case.Assoc(selfTy, traitPath, traitArgs, name, args):
+        let traitText = "";
+        if traitPath.length() != 0 {
+            if traitArgs.length() == 0 {
+                traitText = " as " + traitPath.join("::");
+            } else {
+                let tp: Array<String> = [];
+                let ti = 0;
+                while ti < traitArgs.length() {
+                    tp.push(tyText(traitArgs[ti]));
+                    ti = ti + 1;
+                }
+                traitText = " as " + traitPath.join("::") + "<" + tp.join(", ") + ">";
+            }
+        }
+        let argsText = "";
+        if args.length() != 0 {
+            let ap: Array<String> = [];
+            let ai = 0;
+            while ai < args.length() {
+                ap.push(tyText(args[ai]));
+                ai = ai + 1;
+            }
+            argsText = "<" + ap.join(", ") + ">";
+        }
+        return "<" + tyText(selfTy) + traitText + ">::" + name + argsText;
+
+        case.ImplTrait(_, traitName, traits, _, _, target):
+        let names = traitName;
+        if traits.length() != 0 {
+            let parts: Array<String> = [];
+            let i = 0;
+            while i < traits.length() {
+                parts.push(traitBoundShortName(traits[i]));
+                i = i + 1;
+            }
+            names = parts.join(" + ");
+        }
+        return "impl " + names + " -> " + tyText(target);
+
+        case.Unsupported(reason): return "unsupported(" + reason + ")";
+        case.I8: return "I8";
+        case.I16: return "I16";
+        case.I32: return "I32";
+        case.I64: return "I64";
+        case.Isize: return "Isize";
+        case.U8: return "U8";
+        case.U16: return "U16";
+        case.U32: return "U32";
+        case.U64: return "U64";
+        case.Usize: return "Usize";
+        case.Bool: return "Bool";
+        case.F32: return "F32";
+        case.F64: return "F64";
+        case.Char: return "Char";
+        case.Str: return "Str";
+        case.Unit: return "Unit";
+        case.Never: return "Never";
+        default: return "Unsupported";
+    }
+}
+
+fn tyListEquals(a: Array<RnxTy>, b: Array<RnxTy>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if !tyEquals(a[i], b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tyEquals(a: RnxTy, b: RnxTy): Bool {
+    switch a {
+        case.I8: switch b {
+            case.I8: return true;
+            default: return false;
+        }
+        pass;
+        case.I16: switch b {
+            case.I16: return true;
+            default: return false;
+        }
+        pass;
+        case.I32: switch b {
+            case.I32: return true;
+            default: return false;
+        }
+        pass;
+        case.I64: switch b {
+            case.I64: return true;
+            default: return false;
+        }
+        pass;
+        case.Isize: switch b {
+            case.Isize: return true;
+            default: return false;
+        }
+        pass;
+        case.U8: switch b {
+            case.U8: return true;
+            default: return false;
+        }
+        pass;
+        case.U16: switch b {
+            case.U16: return true;
+            default: return false;
+        }
+        pass;
+        case.U32: switch b {
+            case.U32: return true;
+            default: return false;
+        }
+        pass;
+        case.U64: switch b {
+            case.U64: return true;
+            default: return false;
+        }
+        pass;
+        case.Usize: switch b {
+            case.Usize: return true;
+            default: return false;
+        }
+        pass;
+        case.Bool: switch b {
+            case.Bool: return true;
+            default: return false;
+        }
+        pass;
+        case.F32: switch b {
+            case.F32: return true;
+            default: return false;
+        }
+        pass;
+        case.F64: switch b {
+            case.F64: return true;
+            default: return false;
+        }
+        pass;
+        case.Char: switch b {
+            case.Char: return true;
+            default: return false;
+        }
+        pass;
+        case.Str: switch b {
+            case.Str: return true;
+            default: return false;
+        }
+        pass;
+        case.Unit: switch b {
+            case.Unit: return true;
+            default: return false;
+        }
+        pass;
+        case.Never: switch b {
+            case.Never: return true;
+            default: return false;
+        }
+        pass;
+        case.Slice(x): switch b {
+            case.Slice(y): return tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Array(x, n): switch b {
+            case.Array(y, m): return n == m && tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Vec(x): switch b {
+            case.Vec(y): return tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Option(x): switch b {
+            case.Option(y): return tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Result(x1, x2): switch b {
+            case.Result(y1, y2): return tyEquals(x1, y1) && tyEquals(x2, y2);
+            default: return false;
+        }
+        pass;
+        case.Tuple(xs):
+        switch b {
+            case.Tuple(ys):
+            if xs.length() != ys.length() {
+                return false;
+            }
+            let ti = 0;
+            while ti < xs.length() {
+                if !tyEquals(xs[ti], ys[ti]) {
+                    return false;
+                }
+                ti = ti + 1;
+            }
+            return true;
+            default: return false;
+        }
+        pass;
+        case.Ref(m1, x): switch b {
+            case.Ref(m2, y): return m1 == m2 && tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Ptr(m1, x): switch b {
+            case.Ptr(m2, y): return m1 == m2 && tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Future(x): switch b {
+            case.Future(y): return tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Iterator(x): switch b {
+            case.Iterator(y): return tyEquals(x, y);
+            default: return false;
+        }
+        pass;
+        case.Callback(k1, xs, o1): switch b {
+            case.Callback(k2, ys, o2):
+            if callbackKindRank(k1) != callbackKindRank(k2) {
+                return false;
+            }
+            if xs.length() != ys.length() {
+                return false;
+            }
+            let cbi = 0;
+            while cbi < xs.length() {
+                if !tyEquals(xs[cbi], ys[cbi]) {
+                    return false;
+                }
+                cbi = cbi + 1;
+            }
+            if o1 == null && o2 == null {
+                return true;
+            }
+            if o1 == null || o2 == null {
+                return false;
+            }
+            return tyEquals(o1 as RnxTy, o2 as RnxTy);
+            default: return false;
+        }
+        pass;
+        case.Named(p1, xs):
+        switch b {
+            case.Named(p2, ys):
+            if !strListEquals(p1, p2) || xs.length() != ys.length() {
+                return false;
+            }
+            let nbi = 0;
+            while nbi < xs.length() {
+                if !tyEquals(xs[nbi], ys[nbi]) {
+                    return false;
+                }
+                nbi = nbi + 1;
+            }
+            return true;
+            default: return false;
+        }
+        pass;
+        case.Assoc(s1, p1, xs, n1, zs):
+        switch b {
+            case.Assoc(s2, p2, ys, n2, ws):
+            if !tyEquals(s1, s2) || !strListEquals(p1, p2) || n1 != n2 || xs.length() != ys.length() || zs.length() != ws.length() {
+                return false;
+            }
+            let abi = 0;
+            while abi < xs.length() {
+                if !tyEquals(xs[abi], ys[abi]) {
+                    return false;
+                }
+                abi = abi + 1;
+            }
+            let abi2 = 0;
+            while abi2 < zs.length() {
+                if !tyEquals(zs[abi2], ws[abi2]) {
+                    return false;
+                }
+                abi2 = abi2 + 1;
+            }
+            return true;
+            default: return false;
+        }
+        pass;
+        case.ImplTrait(k1, n1, t1, a1, l1, g1): switch b {
+            case.ImplTrait(k2, n2, t2, a2, l2, g2):
+            if (k1 == TraitSetKind.Impl) != (k2 == TraitSetKind.Impl) {
+                return false;
+            }
+            if n1 != n2 || !strListEquals(a1, a2) {
+                return false;
+            }
+            if (l1 == null) != (l2 == null) {
+                return false;
+            }
+            if l1 != null && l2 != null && (l1 as String) != (l2 as String) {
+                return false;
+            }
+            if t1.length() != t2.length() {
+                return false;
+            }
+            let i = 0;
+            while i < t1.length() {
+                if !traitBoundEquals(t1[i], t2[i]) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return tyEquals(g1, g2);
+            default: return false;
+        }
+        pass;
+        case.Unsupported(r1): switch b {
+            case.Unsupported(r2): return r1 == r2;
+            default: return false;
+        }
+        pass;
+        default: return false;
+    }
+}
+
+fn isUnsupportedTy(ty: RnxTy): Bool {
+    switch ty {
+        case.Unsupported(_): return true;
+        default: return false;
+    }
+}
+
+fn implTraitTy(kind: TraitSetKind, traits: Array<TraitBound>, autoTraits: Array<String>, lifetime: String?, target: RnxTy): RnxTy {
+    let traitName = "";
+    if traits.length() != 0 {
+        traitName = traitBoundShortName(traits[0]);
+    }
+    return RnxTy.ImplTrait(kind, traitName, traits, autoTraits, lifetime, target);
+}
+
+fn traitSetNames(ty: RnxTy): Array<String> {
+    switch ty {
+        case.ImplTrait(_, traitName, traits, _, _, _):
+        if traits.length() != 0 {
+            let out: Array<String> = [];
+            let i = 0;
+            while i < traits.length() {
+                out.push(traitBoundShortName(traits[i]));
+                i = i + 1;
+            }
+            return out;
+        }
+        return[traitName];
+
+        default: return[];
+    }
+}
+
+fn namedTy(name: String): RnxTy {
+    return RnxTy.Named([name], []);
+}
+
+export class NamedTy {
+    let name: String;
+    let ty: RnxTy;
+
+    init(name: String, ty: RnxTy) {
+        this.name = name;
+        this.ty = ty;
+    }
+}
+
+export class EnumVariant {
+    let name: String;
+    let fields: Array<RnxTy>;
+
+    init(name: String, fields: Array<RnxTy>) {
+        this.name = name;
+        this.fields = fields;
+    }
+}
+
+export class FnSig {
+    let params: Array<NamedTy>;
+    let result: RnxTy?;
+
+    init(params: Array<NamedTy>, result: RnxTy?) {
+        this.params = params;
+        this.result = result;
+    }
+}
+
+fn fnSigTyText(sig: FnSig): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < sig.params.length() {
+        parts.push(sig.params[i].name + ": " + tyText(sig.params[i].ty));
+        i = i + 1;
+    }
+    let params = parts.join(", ");
+    if sig.result == null {
+        return "fn(" + params + ")";
+    }
+    return "fn(" + params + ") -> " + tyText(sig.result as RnxTy);
+}
+
+export enum TypeShape {
+    Struct(Array<String>, Array<NamedTy>, Bool),
+    BitFlags(Array<String>, RnxTy, Array<String>),
+    Enum(Array<String>, Array<EnumVariant>, Map<String, Array<String>>)
+}
+
+export class ImplBound {
+    let name: String;
+    let traits: Array<String>;
+
+    init(name: String, traits: Array<String>) {
+        this.name = name;
+        this.traits = traits;
+    }
+}
+
+export class RustItem {
+    let name: String;
+    let typedSignature: FnSig?;
+    let shape: TypeShape?;
+    let path: Array<String>;
+    let owner: String?;
+    let implTrait: String?;
+    let kind: RustItemKind;
+    let doc: String;
+    let signature: String?;
+    let isGeneric: Bool;
+    let isAsync: Bool;
+    let typeParams: Array<String>;
+    let fnTypeParams: Array<String>;
+    let genericLifetimes: Int;
+    let implBounds: Array<ImplBound>;
+    let callbackParams: Map<String, RnxTy>;
+    let boxedCallbackParams: Set<String>;
+    let persistentCallbackParams: Set<String>;
+    let traitBounds: Map<String, Array<String>>;
+    let traitBoundArgs: Map<String, Array<RnxTy>>;
+    let assocBindings: Map<String, RnxTy>;
+    let traitImpls: Set<String>;
+    let defaultImplPaths: Set<String>;
+    let traitAssocImpls: Map<String, String>;
+    let derefTargets: Set<String>;
+    let forwardedOwner: String?;
+    let aliasTarget: String?;
+    let ownerArgs: Array<String>;
+    let rustDefPath: Array<String>;
+    let routedPath: Array<String>;
+    let itemId: String;
+    let ownerId: String?;
+    let reachable: Bool;
+
+    init() {
+        this.name = "";
+        this.typedSignature = null;
+        this.shape = null;
+        this.path = [];
+        this.owner = null;
+        this.implTrait = null;
+        this.kind = RustItemKind.Function;
+        this.doc = "";
+        this.signature = null;
+        this.isGeneric = false;
+        this.isAsync = false;
+        this.typeParams = [];
+        this.fnTypeParams = [];
+        this.genericLifetimes = 0;
+        this.implBounds = [];
+        this.callbackParams = new Map<String, RnxTy>();
+        this.boxedCallbackParams = new Set<String>();
+        this.persistentCallbackParams = new Set<String>();
+        this.traitBounds = new Map<String, Array<String>>();
+        this.traitBoundArgs = new Map<String, Array<RnxTy>>();
+        this.assocBindings = new Map<String, RnxTy>();
+        this.traitImpls = new Set<String>();
+        this.defaultImplPaths = new Set<String>();
+        this.traitAssocImpls = new Map<String, String>();
+        this.derefTargets = new Set<String>();
+        this.forwardedOwner = null;
+        this.aliasTarget = null;
+        this.ownerArgs = [];
+        this.rustDefPath = [];
+        this.routedPath = [];
+        this.itemId = "";
+        this.ownerId = null;
+        this.reachable = true;
+    }
+}
+
+fn makeRustItem(name: String, kind: RustItemKind): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = kind;
+    return item;
+}
+
+export class ItemId {
+    let crateName: String;
+    let path: Array<String>;
+    let definition: Array<String>;
+
+    init(crateName: String, path: Array<String>, definition: Array<String>) {
+        this.crateName = crateName;
+        this.path = path;
+        this.definition = definition;
+    }
+}
+
+fn itemIdEquals(a: ItemId, b: ItemId): Bool {
+    return a.crateName == b.crateName && strListEquals(a.path, b.path) && strListEquals(a.definition, b.definition);
+}
+
+fn compareItemIds(a: ItemId, b: ItemId): Int {
+    let c = compareStrings(a.crateName, b.crateName);
+    if c != 0 {
+        return c;
+    }
+    c = compareStrLists(a.path, b.path);
+    if c != 0 {
+        return c;
+    }
+    return compareStrLists(a.definition, b.definition);
+}
+
+fn itemIdKey(id: ItemId): String {
+    return id.crateName + "\u{1e}" + id.path.join("\u{1f}") + "\u{1e}" + id.definition.join("\u{1f}");
+}
+
+export class AliasDef {
+    let params: Array<String>;
+    let target: RnxTy;
+
+    init(params: Array<String>, target: RnxTy) {
+        this.params = params;
+        this.target = target;
+    }
+}
+
+export class ExternalModule {
+    let name: String;
+    let items: Array<RustItem>;
+    let ids: Map<String, Int>;
+    let byShort: Map<String, Array<String>>;
+    let aliases: Map<String, AliasDef>;
+    let aliasByShort: Map<String, Array<String>>;
+    let defaults: Map<String, Array<String>>;
+    let usedArgs: Set<String>;
+
+    init(name: String) {
+        this.name = name;
+        this.items = [];
+        this.ids = new Map<String, Int>();
+        this.byShort = new Map<String, Array<String>>();
+        this.aliases = new Map<String, AliasDef>();
+        this.aliasByShort = new Map<String, Array<String>>();
+        this.defaults = new Map<String, Array<String>>();
+        this.usedArgs = new Set<String>();
+    }
+}
+
+export class TraitMethodDef {
+    let name: String;
+    let sig: FnSig;
+    let doc: String;
+    let callbackParams: Map<String, RnxTy>;
+    let hasBody: Bool;
+
+    init(name: String, sig: FnSig, doc: String, callbackParams: Map<String, RnxTy>, hasBody: Bool) {
+        this.name = name;
+        this.sig = sig;
+        this.doc = doc;
+        this.callbackParams = callbackParams;
+        this.hasBody = hasBody;
+    }
+}
+
+export class TraitDef {
+    let crateName: String?;
+    let name: String;
+    let path: Array<String>;
+    let rustPath: String;
+    let typeParams: Array<String>;
+    let typeParamDefaults: Array<RnxTy? >;
+    let lifetimes: Int;
+    let methods: Array<TraitMethodDef>;
+    let assocTypes: Array<String>;
+    let supertraits: Array<TraitBound>;
+    let doc: String;
+
+    init() {
+        this.crateName = null;
+        this.name = "";
+        this.path = [];
+        this.rustPath = "";
+        this.typeParams = [];
+        this.typeParamDefaults = [];
+        this.lifetimes = 0;
+        this.methods = [];
+        this.assocTypes = [];
+        this.supertraits = [];
+        this.doc = "";
+    }
+}
+
+export class DroppedItem {
+    let name: String;
+    let reason: String;
+
+    init(name: String, reason: String) {
+        this.name = name;
+        this.reason = reason;
+    }
+}
+
+export const EXTERNAL_PREFIX: String = "$external";
+
+fn markExternalItems(items: Array<RustItem>, crateName: String) {
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        if item.itemId.length() != 0 && !item.itemId.contains(":") {
+            item.itemId = crateName + ":" + item.itemId;
+        }
+        if item.ownerId != null {
+            let oid = item.ownerId as String;
+            if oid.length() != 0 && !oid.contains(":") {
+                item.ownerId = crateName + ":" + oid;
+            }
+        }
+        if item.rustDefPath.length() != 0 && item.rustDefPath[0] == EXTERNAL_PREFIX {
+            i = i + 1;
+            continue;
+        }
+        let next: Array<String> = [EXTERNAL_PREFIX, crateName];
+        let j = 0;
+        while j < item.rustDefPath.length() {
+            next.push(item.rustDefPath[j]);
+            j = j + 1;
+        }
+        item.rustDefPath = next;
+        i = i + 1;
+    }
+}
+
+fn itemExternalCrate(item: RustItem): String? {
+    if item.rustDefPath.length() == 0 || item.rustDefPath[0] != EXTERNAL_PREFIX {
+        return null;
+    }
+    if item.rustDefPath.length() < 2 {
+        return null;
+    }
+    return item.rustDefPath[1];
+}
+
+fn definedTypeNames(items: Array<RustItem>): Set<String> {
+    let out = new Set<String>();
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        if item.owner == null && (item.shape != null || item.kind == RustItemKind.TypeAlias) {
+            out.add(item.name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn docsToRnx(doc: String): String {
+    let cleaned = doc.replaceAll("*/", "* /");
+    let out = "/**\n";
+    if cleaned.length() == 0 {
+        return out + " */\n";
+    }
+    let lines = cleaned.split("\n");
+    if lines.length() != 0 && lines[lines.length() - 1].length() == 0 && cleaned.charCodeAt(cleaned.length() - 1) == 10 {
+        let trimmedLines: Array<String> = [];
+        let ti = 0;
+        while ti < lines.length() - 1 {
+            trimmedLines.push(lines[ti]);
+            ti = ti + 1;
+        }
+        lines = trimmedLines;
+    }
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        let e = line.length();
+        while e > 0 {
+            let c = line.charCodeAt(e - 1);
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+                e = e - 1;
+            } else {
+                break;
+            }
+        }
+        out = out + " * " + line.slice(0, e) + "\n";
+        i = i + 1;
+    }
+    return out + " */\n";
+}
+
+fn upperFirst(word: String): String {
+    if word.length() == 0 {
+        return "";
+    }
+    let c = word.charCodeAt(0);
+    if c >= 97 && c <= 122 {
+        let first = word.slice(0, 1);
+        let upCode = c - 32;
+        let upCh = "";
+        if upCode >= 65 && upCode <= 90 {
+            upCh = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(upCode - 65, upCode - 64);
+        }
+        return upCh + word.slice(1, word.length());
+    }
+    return word;
+}
+
+fn capitalizeWord(word: String): String {
+    return upperFirst(word);
+}
+
+fn rnxIdent(name: String): String {
+    if name == "new" {
+        return "create";
+    }
+    let kw = keyword(name);
+    if kw != null {
+        return name + "_";
+    }
+    return name;
+}
+
+fn rnxFunctionName(rust: String): String {
+    let parts: Array<String> = [];
+    let raw = rust.split("_");
+    let i = 0;
+    while i < raw.length() {
+        if raw[i].length() != 0 {
+            parts.push(raw[i]);
+        }
+        i = i + 1;
+    }
+    if parts.length() == 0 {
+        return rnxIdent(rust);
+    }
+    let out = parts[0];
+    let j = 1;
+    while j < parts.length() {
+        out = out + capitalizeWord(parts[j]);
+        j = j + 1;
+    }
+    return rnxIdent(out);
+}
+
+fn rnxTypeName(rust: String): String {
+    let base = rust;
+    let lt = rust.indexOf("<");
+    if lt >= 0 {
+        base = rust.slice(0, lt);
+    }
+    let cleaned = "";
+    let i = 0;
+    while i < base.length() {
+        let c = base.charCodeAt(i);
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            cleaned = cleaned + base.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    let parts = cleaned.split("_");
+    let out = "";
+    let j = 0;
+    while j < parts.length() {
+        if parts[j].length() != 0 {
+            out = out + capitalizeWord(parts[j]);
+        }
+        j = j + 1;
+    }
+    return rnxIdent(out);
+}
+
+fn monomorphSuffix(base: String, typeNames: Array<String>): String {
+    let out = base;
+    let i = 0;
+    while i < typeNames.length() {
+        out = out + rnxTypeName(typeNames[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pascalIdent(name: String): String? {
+    if name.length() == 0 {
+        return null;
+    }
+    let c = name.charCodeAt(0);
+    let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    if !alpha {
+        return null;
+    }
+    let i = 0;
+    while i < name.length() {
+        let ch = name.charCodeAt(i);
+        let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+        if !ok {
+            return null;
+        }
+        i = i + 1;
+    }
+    return upperFirst(name);
+}
+
+fn trimStr(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn specializationTypeName(rustIn: String): String? {
+    let rust = trimStr(rustIn);
+    let primitive = "";
+    if rust == "i8" {
+        primitive = "Int8";
+    } else if rust == "i16" {
+        primitive = "Int16";
+    } else if rust == "i32" {
+        primitive = "Int32";
+    } else if rust == "i64" || rust == "isize" {
+        primitive = "Int64";
+    } else if rust == "u8" {
+        primitive = "UInt8";
+    } else if rust == "u16" {
+        primitive = "UInt16";
+    } else if rust == "u32" {
+        primitive = "UInt32";
+    } else if rust == "u64" || rust == "usize" {
+        primitive = "UInt64";
+    } else if rust == "f32" {
+        primitive = "Float32";
+    } else if rust == "f64" {
+        primitive = "Float";
+    } else if rust == "bool" {
+        primitive = "Bool";
+    } else if rust == "char" {
+        primitive = "Int";
+    } else if rust == "str" || rust == "String" {
+        primitive = "String";
+    }
+    if primitive.length() != 0 {
+        return primitive;
+    }
+    let base = rust;
+    let argsText: String? = null;
+    let lt = rust.indexOf("<");
+    if lt >= 0 {
+        let gt = -1;
+        let k = rust.length() - 1;
+        while k >= 0 {
+            if rust.charCodeAt(k) == 62 {
+                gt = k;
+                break;
+            }
+            k = k - 1;
+        }
+        if gt < 0 {
+            return null;
+        }
+        base = rust.slice(0, lt);
+        argsText = rust.slice(lt + 1, gt);
+    }
+    let lastSeg = base;
+    let cc = lastIndexOfStr(base, "::");
+    if cc >= 0 {
+        lastSeg = base.slice(cc + 2, base.length());
+    }
+    let p = pascalIdent(lastSeg);
+    if p == null {
+        return null;
+    }
+    let out = p as String;
+    if argsText != null {
+        let args = argsText as String;
+        let parts: Array<String> = [];
+        let depth = 0;
+        let current = "";
+        let i = 0;
+        while i < args.length() {
+            let ch = args.charCodeAt(i);
+            if ch == 60 {
+                depth = depth + 1;
+                current = current + args.slice(i, i + 1);
+            } else if ch == 62 {
+                if depth > 0 {
+                    depth = depth - 1;
+                }
+                current = current + args.slice(i, i + 1);
+            } else if ch == 44 && depth == 0 {
+                parts.push(current);
+                current = "";
+            } else {
+                current = current + args.slice(i, i + 1);
+            }
+            i = i + 1;
+        }
+        if trimStr(current).length() != 0 {
+            parts.push(current);
+        }
+        if parts.length() == 0 {
+            return null;
+        }
+        let j = 0;
+        while j < parts.length() {
+            let sub = specializationTypeName(trimStr(parts[j]));
+            if sub == null {
+                return null;
+            }
+            out = out + (sub as String);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+fn canonicalSpecializationName(name: String): String {
+    let last = name;
+    let dot = lastIndexOfStr(name, ".");
+    if dot >= 0 {
+        last = name.slice(dot + 1, name.length());
+    }
+    if last == "Int" {
+        return "Int64";
+    }
+    if last == "UInt" {
+        return "UInt64";
+    }
+    return last;
+}
+
+fn dedupeNames(names: Array<String>): Array<String> {
+    let seen = new Map<String, Int>();
+    let out: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let count: Int = seen.get(name) ?? 0;
+        let suffix = "";
+        if count != 0 {
+            suffix = count.toString();
+        }
+        seen.set(name, count + 1);
+        out.push(name + suffix);
+        i = i + 1;
+    }
+    return out;
+}

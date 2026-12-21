@@ -1,0 +1,146 @@
+# rustdep (selfhost port)
+
+rnx port of the rustdoc JSON conversion in
+`compiler/frontend/src/rustdep/docs.rs`, plus the pure neighbours
+`identity.rs` and `media_state.rs`. It turns a rustdoc JSON document
+into the native item model (`RustItem`, `RnxTy`, `TypeShape`, and
+friends) with the same decisions as the Rust oracle. This tree is
+compiler-internal code. It is not a published `@std` package.
+
+Run the tests from this directory:
+
+```sh
+RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
+```
+
+## Layout
+
+- `types.rnx` - the native data types ported from `docs.rs` with
+  identical fields and variants, plus `tyText` (the Rust `ty_text`
+  rendering), structural type equality, `ItemId` ordering, the
+  external-item marking helpers, and the rnx naming helpers
+  (`docsToRnx`, `rnxFunctionName`, `rnxTypeName`,
+  `specializationTypeName`, `dedupeNames`, and friends). Rust
+  tuple-keyed maps and sets travel as `String` keys joined with a
+  `\u{1f}` separator (`tupleKey2`, `tupleKey3`); Rust
+  `Vec<(String, RnxTy)>` pairs are `NamedTy` records.
+- `jsondoc.rnx` - the convert-once JSON access layer. One pass
+  materializes the document `index` into a hash map, snapshots its
+  ids sorted once, reads `paths` and `external_crates` once, and
+  computes the public and canonical path maps (the breadth-first
+  walks with `(id, path, via_glob, via_use)` seen-sets, depth
+  capped at 24). The Rust tree rewrite of `resolved_path` nodes
+  becomes the `qualified` map (id to fully qualified path text),
+  applied while type nodes convert and wherever else the Rust code
+  reads a rewritten `path` field.
+- `ty.rnx` - `parseTy` and its helpers: primitive, generic, and
+  resolved paths (with the well-known std remapping), references,
+  pointers, slices, arrays, tuples, qualified paths, function
+  pointers, callable bounds, `dyn` trait objects, boxed callables,
+  and the `impl Trait` special cases (`Into`, `RangeBounds`,
+  `ToString`, `AsRef`, iterators).
+- `docs.rnx` - the conversion pass proper: generic parameter and
+  bound harvesting, callback retention, type aliases and alias
+  resolution, the bitflags index and `shapeOf`, inherent and trait
+  method extraction, the impl maps (associated-type bindings,
+  trait impls, deref targets), default-impl paths, and
+  `parseRustdocJsonWithDropped` (with `parseRustdocJson` on top).
+  `RnxTy` transforms are functional rebuilds; rnx enum values are
+  immutable, so each pass returns the rewritten type instead of
+  mutating in place.
+- `externals.rnx` - trait definitions (`parseTraitDefs`, with and
+  without type-parameter defaults), declared-bitflags promotion,
+  the alias-map APIs (`aliasMapFromValue`,
+  `resolveAliasesFromValue`, `resolveAliasesFromJson`),
+  `externalItemIds`, and the referenced-external-crates/kinds
+  harvesters.
+- `identity.rnx` - `TypeInstance` and the generic `Registry<T>`
+  from `identity.rs`, keyed by an encoded instance key with
+  deterministic sorted iteration.
+- `media.rnx` - `MediaStateModel` from `media_state.rs`, a pure
+  classification over converted items. It is included because it
+  consumes only the native types from `types.rnx`.
+- `tests/docs.rnx` - the ported `docs.rs` test subset (see below).
+- `tests/identity.rnx`, `tests/media.rnx` - the full `identity.rs`
+  and `media_state.rs` test suites.
+- `tools/dump.rnx` - corpus harness: `dump --out <file> <json>...`
+  writes the canonical dump (count, global sets, dropped list, one
+  tab-separated line per item) for byte comparison with the Rust
+  oracle.
+
+JSON handles from `@std/json` are consumed exactly once per access
+path: a handle variable that has been wrapped with `asMap` is not
+wrapped again. Helpers thread the wrapped `Map` through instead of
+re-wrapping the same `Any` value, since a second wrap of a moved
+handle reads as null. Fresh handles from `Map.get` or array access
+are fine to wrap each time.
+
+## Equivalence evidence
+
+Corpora are the spike files in `/tmp/opencode/rustdep-spike/`
+(rustdoc format 61): the real crates itoa (76 KB), ryu (81 KB),
+semver (271 KB), and memchr (899 KB), and the synthetic generics
+crates spike (742 KB, 969 index entries), spike_big (2.4 MB, 3484
+entries), and spike_huge (7.9 MB, 11547 entries). A temporary Rust
+binary in `/tmp/opencode/rustdep-oracle/` with a path dependency on
+`compiler/frontend` dumps `parse_rustdoc_json_with_dropped` output
+in the same format as `tools/dump.rnx`.
+
+All seven dumps are byte-identical between the Rust oracle and
+this port (312 items across the real crates, 2084 on spike_huge),
+through both `rnx run` and the compiled binary. The dump covers
+kind, name, path, owner, impl trait, docs, rendered and typed
+signatures, the full type shape, generic parameters and lifetimes,
+impl and trait bounds with arguments, callback parameters and
+retention sets, associated bindings, deref targets, alias target,
+owner arguments, definition and routed paths, item and owner ids,
+reachability, the shared trait-impl/default-impl/trait-assoc sets,
+and the dropped-item list.
+
+The one rendering that can differ is the `Unsupported` reason for
+an unreadable function pointer: the Rust code formats the serde
+`Value` debug representation, this port renders canonical JSON
+(`JSON.stringify`) for the same node. No corpus item reaches that
+branch; it needs a function-pointer type missing its signature or
+header.
+
+## Performance
+
+Conversion wall time on spike_huge (7.9 MB, includes dump
+formatting and file IO on both sides), median of three runs:
+
+- Rust oracle (release build): 0.32 s wall, 0.30 s in `parse_rustdoc_json_with_dropped`, 188 MB RSS
+- rnx compiled binary (`rnx build` on `tools/dump.rnx`): 1.88 s wall, 1.72 s in `parseRustdocJsonWithDropped`, 88 MB RSS
+
+The port is roughly six times slower than the Rust oracle and uses
+half the memory. The spike kill criterion (over 5 s compiled or
+over 2 GB RSS on a 20 MB document) is not approached at 7.9 MB;
+linear extrapolation puts a 20 MB document near 4.5 s, so the
+margin is real but not wide.
+
+## Deviations and deferred work
+
+Deferred to later Phase 7 slices, with their tests:
+
+- `abi.rs` (the whole 30k-line Rust surface), `wrapper.rs`,
+  `infer.rs`, and the rustdoc orchestration in `rustdoc.rs`.
+- `pub_use_routes` and the resolved-routes family, and
+  `referenced_external_values` (bridge inputs), including their
+  tests.
+- The synthetic style/range/grapheme value items
+  (`style_value_items`, `grapheme_value_items`,
+  `range_value_item`, `style_value_exclusions`) and their tests.
+- The rustdoc value cache and resolved-slot tests. Those cover
+  Rust-side caching of a shared serde tree; the convert-once
+  design has no cache to test.
+
+Invalid-input error text also differs. The Rust oracle reports
+`invalid rustdoc JSON: <serde error>` and this port reports
+`invalid rustdoc JSON: <@std/json error>`; the messages name the
+same failure at generally different offsets. The no-`index`
+error (`rustdoc JSON has no \u0060index\u0060 object`) matches
+byte for byte.
+
+Test count: 63 passing (56 docs-conversion tests ported from the
+81 Rust tests, minus the deferred groups above, plus the 3
+identity and 4 media tests).

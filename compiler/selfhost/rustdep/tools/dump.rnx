@@ -1,0 +1,331 @@
+//! Corpus dump harness: converts each rustdoc JSON argument with
+//! `parseRustdocJsonWithDropped` and writes one canonical line per
+//! item (plus global set headers and the dropped list) so output
+//! can be compared byte-for-byte with the Rust oracle, which
+//! implements the same format over `frontend::rustdep::docs`.
+//! Usage: dump --out <out-file> <json>...
+//! The format is tab-separated; text fields are backslash-escaped
+//! (`\\`, `\t`, `\n`, `\r`). Type texts are the Rust `ty_text`
+//! rendering. Tuple-keyed entries are decoded from their
+//! separator-joined keys and re-joined with `/` and `=` here, in
+//! the same sorted order the Rust `BTreeMap` keys give.
+import {
+    RustItem,
+    FnSig,
+    RnxTy,
+    TypeShape,
+    tyText,
+    fnSigTyText,
+    rustItemKindName
+} from "../lib";
+import {
+    parseRustdocJsonWithDropped
+} from "../lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Clock } from "@std/time";
+import {
+    Map,
+    Set
+} from "@std/collections";
+
+class Sink {
+    let outPath: String;
+    let parts: Array<String>;
+
+    init(outPath: String) {
+        this.outPath = outPath;
+        this.parts = [];
+    }
+
+    fn line(text: String): Void {
+        this.parts.push(text);
+        if this.parts.length() >= 512 {
+            this.flush();
+        }
+    }
+
+    fn flush(): Void {
+        if this.parts.length() == 0 {
+            return;
+        }
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < this.parts.length() {
+            let lb = ByteBuffer.fromString(this.parts[i]).toArray();
+            let k = 0;
+            while k < lb.length() {
+                bytes.push(lb[k]);
+                k = k + 1;
+            }
+            bytes.push(10);
+            i = i + 1;
+        }
+        let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+        let r = fs.writeText(this.outPath, text, .Append);
+        if r.isErr() {
+            println!("dump write failed");
+        }
+        this.parts = [];
+    }
+}
+
+fn esc(s: String): String {
+    let out = "";
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 92 {
+            out = out + "\\\\";
+        } else if c == 9 {
+            out = out + "\\t";
+        } else if c == 10 {
+            out = out + "\\n";
+        } else if c == 13 {
+            out = out + "\\r";
+        } else {
+            out = out + s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn optText(v: String?): String {
+    if v == null {
+        return "-";
+    }
+    return esc(v as String);
+}
+
+fn boolText(b: Bool): String {
+    if b {
+        return "1";
+    }
+    return "0";
+}
+
+fn shapeText(item: RustItem): String {
+    let shape = item.shape;
+    if shape == null {
+        return "-";
+    }
+    let shapeVal = shape as TypeShape;
+    switch shapeVal {
+        case.Struct(tp, fields, allPublic):
+        let fieldParts: Array<String> = [];
+        let i = 0;
+        while i < fields.length() {
+            fieldParts.push(esc(fields[i].name) + ":" + tyText(fields[i].ty));
+            i = i + 1;
+        }
+        return "Struct<" + tp.join(",") + "|" + fieldParts.join(",") + "|" + boolText(allPublic) + ">";
+        case.BitFlags(tp, bits, flags):
+        return "BitFlags<" + tp.join(",") + "|" + tyText(bits) + "|" + flags.join(",") + ">";
+        case.Enum(tp, variants, fieldNames):
+        let varParts: Array<String> = [];
+        let vi = 0;
+        while vi < variants.length() {
+            let tys: Array<String> = [];
+            let ti = 0;
+            while ti < variants[vi].fields.length() {
+                tys.push(tyText(variants[vi].fields[ti]));
+                ti = ti + 1;
+            }
+            varParts.push(esc(variants[vi].name) + "(" + tys.join(",") + ")");
+            vi = vi + 1;
+        }
+        let fnParts: Array<String> = [];
+        for k in fieldNames.sortedKeys() {
+            let vals = fieldNames.get(k) as Array<String>;
+            fnParts.push(esc(k) + "=" + vals.join(","));
+        }
+        return "Enum<" + tp.join(",") + "|" + varParts.join(";") + "|" + fnParts.join(";") + ">";
+        default: return "-";
+    }
+}
+
+fn mapTyText(m: Map<String, RnxTy>): String {
+    let parts: Array<String> = [];
+    for k in m.sortedKeys() {
+        parts.push(esc(k) + "=" + tyText(m.get(k) as RnxTy));
+    }
+    return parts.join(";");
+}
+
+fn boundArgsText(item: RustItem): String {
+    let parts: Array<String> = [];
+    for k in item.traitBoundArgs.sortedKeys() {
+        let seg = k.split("\u{1f}");
+        let tys: Array<String> = [];
+        let list = item.traitBoundArgs.get(k) as Array<RnxTy>;
+        let i = 0;
+        while i < list.length() {
+            tys.push(tyText(list[i]));
+            i = i + 1;
+        }
+        parts.push(esc(seg[0]) + "/" + (seg.length() > 1? esc(seg[1]): "") + "=" + tys.join(","));
+    }
+    return parts.join(";");
+}
+
+fn assocText(item: RustItem): String {
+    let parts: Array<String> = [];
+    for k in item.assocBindings.sortedKeys() {
+        let seg = k.split("\u{1f}");
+        let p0 = esc(seg[0]);
+        let p1 = seg.length() > 1? esc(seg[1]): "";
+        let p2 = seg.length() > 2? esc(seg[2]): "";
+        parts.push(p0 + "/" + p1 + "/" + p2 + "=" + tyText(item.assocBindings.get(k) as RnxTy));
+    }
+    return parts.join(";");
+}
+
+fn traitBoundsText(item: RustItem): String {
+    let parts: Array<String> = [];
+    for k in item.traitBounds.sortedKeys() {
+        let vals = item.traitBounds.get(k) as Array<String>;
+        parts.push(esc(k) + "=" + vals.join("+"));
+    }
+    return parts.join(";");
+}
+
+fn implBoundsText(item: RustItem): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < item.implBounds.length() {
+        parts.push(esc(item.implBounds[i].name) + "=" + item.implBounds[i].traits.join("+"));
+        i = i + 1;
+    }
+    return parts.join(";");
+}
+
+fn itemLine(item: RustItem): String {
+    let sigText = "-";
+    if item.typedSignature != null {
+        sigText = fnSigTyText(item.typedSignature as FnSig);
+    }
+    let cols: Array<String> = [
+        "item",
+        rustItemKindName(item.kind),
+        esc(item.name),
+        esc(item.path.join("::")),
+        optText(item.owner),
+        optText(item.implTrait),
+        esc(item.doc),
+        optText(item.signature),
+        sigText,
+        shapeText(item),
+        boolText(item.isGeneric),
+        boolText(item.isAsync),
+        item.typeParams.join(","),
+        item.fnTypeParams.join(","),
+        item.genericLifetimes.toString(),
+        implBoundsText(item),
+        mapTyText(item.callbackParams),
+        item.boxedCallbackParams.sortedValues().join(","),
+        item.persistentCallbackParams.sortedValues().join(","),
+        traitBoundsText(item),
+        boundArgsText(item),
+        assocText(item),
+        item.derefTargets.sortedValues().join(","),
+        optText(item.forwardedOwner),
+        optText(item.aliasTarget),
+        item.ownerArgs.join(","),
+        esc(item.rustDefPath.join("::")),
+        esc(item.routedPath.join("::")),
+        esc(item.itemId),
+        optText(item.ownerId),
+        boolText(item.reachable)];
+        return cols.join("\t");
+}
+
+fn Main(): Int {
+    let allArgs = Env.args();
+    let args: Array<String> = [];
+    let ai = 0;
+    let seenOut = false;
+    while ai < allArgs.length() {
+        if allArgs[ai] == "--out" {
+            seenOut = true;
+        } else if seenOut || args.length() > 0 {
+            args.push(allArgs[ai]);
+        }
+        ai = ai + 1;
+    }
+    if args.length() < 2 {
+        println!("usage: dump --out <out-file> <json>...");
+        return 2;
+    }
+    let sink = new Sink(args[0]);
+    fs.remove(args[0]);
+    let fi = 1;
+    while fi < args.length() {
+        let path = args[fi];
+        fi = fi + 1;
+        sink.line("===FILE " + esc(path));
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            sink.line("READERR");
+            continue;
+        }
+        let text = readRes.unwrap();
+        let t0 = Clock.mono().nanos;
+        let r = parseRustdocJsonWithDropped(text);
+        let ms = (Clock.mono().nanos - t0) / 1000000;
+        switch r {
+            case.Ok(outcome):
+            sink.line("count\t" + outcome.items.length().toString());
+            let traitImpls: Set<String> = new Set<String>();
+            let defaultPaths: Set<String> = new Set<String>();
+            let traitAssoc = new Map<String, String>();
+            if outcome.items.length() != 0 {
+                traitImpls = outcome.items[0].traitImpls;
+                defaultPaths = outcome.items[0].defaultImplPaths;
+                traitAssoc = outcome.items[0].traitAssocImpls;
+            }
+            let tiParts: Array<String> = [];
+            for k2 in traitImpls.sortedValues() {
+                let seg2 = k2.split("\u{1f}");
+                tiParts.push(esc(seg2[0]) + "=" + (seg2.length() > 1? esc(seg2[1]): ""));
+            }
+            sink.line("global\ttraitImpls\t" + tiParts.join(","));
+            let dpParts: Array<String> = [];
+            for k3 in defaultPaths.sortedValues() {
+                dpParts.push(esc(k3));
+            }
+            sink.line("global\tdefaultImplPaths\t" + dpParts.join(","));
+            let taParts: Array<String> = [];
+            for k4 in traitAssoc.sortedKeys() {
+                let seg4 = k4.split("\u{1f}");
+                let q0 = esc(seg4[0]);
+                let q1 = seg4.length() > 1? esc(seg4[1]): "";
+                let q2 = seg4.length() > 2? esc(seg4[2]): "";
+                taParts.push(q0 + "/" + q1 + "/" + q2 + "=" + esc(traitAssoc.get(k4) as String));
+            }
+            sink.line("global\ttraitAssocImpls\t" + taParts.join(","));
+            let dropParts: Array<String> = [];
+            let di = 0;
+            while di < outcome.dropped.length() {
+                dropParts.push(esc(outcome.dropped[di].name) + "=" + esc(outcome.dropped[di].reason));
+                di = di + 1;
+            }
+            sink.line("global\tdropped\t" + dropParts.join(";"));
+            let ii = 0;
+            while ii < outcome.items.length() {
+                sink.line(itemLine(outcome.items[ii]));
+                ii = ii + 1;
+            }
+            println!("file=", path, " bytes=", text.length(), " ms=", ms, " items=", outcome.items.length());
+            pass;
+            case.Err(e):
+            sink.line("ERR\t" + esc(e));
+            println!("file=", path, " bytes=", text.length(), " ms=", ms, " ERR=", e);
+            pass;
+            default: pass;
+        }
+    }
+    sink.flush();
+    return 0;
+}

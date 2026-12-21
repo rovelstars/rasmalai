@@ -1,0 +1,751 @@
+//! Convert-once access layer over a rustdoc JSON document.
+//!
+//! The Rust oracle walks one shared `serde_json::Value` tree with
+//! ten or more scans. This port instead converts the document once
+//! into a `RustdocDoc`: the `index` object is materialized into a
+//! hash map and its ids sorted once, after which every pass reads
+//! native maps and arrays. The tape handles returned by `@std/json`
+//! are opaque (`Unknown`), so array and object nodes are told apart
+//! by the first byte of their canonical rendering. That rendering is
+//! only requested on the small schema-shaped subtrees the walks
+//! visit (type nodes, impls, items), never on the whole document.
+//!
+//! `rewrite_resolved_paths` from the Rust code rewrote every
+//! `resolved_path.path` string in the tree before the scans ran.
+//! Here the same rewrite is a plain map (`qualified`): id to fully
+//! qualified path text, applied when a type node converts. The
+//! `paths` and `external_crates` objects are read once during the
+//! build and then dropped, mirroring `prune_resolved_aux`.
+import {
+    JSON
+} from "@std/json";
+import {
+    Map,
+    Set,
+    sortBy
+} from "@std/collections";
+import {
+    compareStrings
+} from "./types";
+
+export const DOC_RAW: Int = 0;
+export const DOC_EXTERNAL: Int = 1;
+export const DOC_FULLY: Int = 2;
+
+fn jIsNull(v: Any): Bool {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return false;
+    }
+    return JSON.stringify(v) == "null";
+}
+
+fn jObj(v: Any): Map<String, Any>? {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return null;
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 || s.charCodeAt(0) != 123 {
+        return null;
+    }
+    return JSON.asMap(v);
+}
+
+fn jArr(v: Any): Array<Any> {
+    let t = typeOf(v);
+    if t == "String" || t == "Int" || t == "Float" || t == "Bool" {
+        return[];
+    }
+    let s = JSON.stringify(v);
+    if s.length() == 0 || s.charCodeAt(0) != 91 {
+        return[];
+    }
+    return v as Array<Any>;
+}
+
+fn jStr(v: Any): String {
+    if typeOf(v) == "String" {
+        return v as String;
+    }
+    return "";
+}
+
+fn jHasStr(v: Any): Bool {
+    return typeOf(v) == "String";
+}
+
+fn jBool(v: Any): Bool {
+    if typeOf(v) == "Bool" {
+        return v as Bool;
+    }
+    return false;
+}
+
+fn jIntOr(v: Any, fallback: Int): Int {
+    let t = typeOf(v);
+    if t == "Int" {
+        return v as Int;
+    }
+    if t == "Float" {
+        return fallback;
+    }
+    return fallback;
+}
+
+fn mGet(m: Map<String, Any>?, k: String): Any {
+    if m == null {
+        let none: Any = null;
+        return none;
+    }
+    let v: Any = (m as Map<String, Any>).get(k);
+    return v;
+}
+
+fn mHas(m: Map<String, Any>?, k: String): Bool {
+    if m == null {
+        return false;
+    }
+    return (m as Map<String, Any>).has(k);
+}
+
+fn mFieldIsNull(m: Map<String, Any>?, k: String): Bool {
+    if !mHas(m, k) {
+        return false;
+    }
+    return jIsNull(mGet(m, k));
+}
+
+fn mStr(m: Map<String, Any>?, k: String): String {
+    return jStr(mGet(m, k));
+}
+
+fn mHasStr(m: Map<String, Any>?, k: String): Bool {
+    if !mHas(m, k) {
+        return false;
+    }
+    return jHasStr(mGet(m, k));
+}
+
+fn mBool(m: Map<String, Any>?, k: String): Bool {
+    if !mHas(m, k) {
+        return false;
+    }
+    return jBool(mGet(m, k));
+}
+
+fn mArr(m: Map<String, Any>?, k: String): Array<Any> {
+    if !mHas(m, k) {
+        return[];
+    }
+    return jArr(mGet(m, k));
+}
+
+fn mObj(m: Map<String, Any>?, k: String): Map<String, Any>? {
+    if !mHas(m, k) {
+        return null;
+    }
+    return jObj(mGet(m, k));
+}
+
+fn idOf(v: Any): String {
+    let t = typeOf(v);
+    if t == "String" {
+        return v as String;
+    }
+    if t == "Int" {
+        return (v as Int).toString();
+    }
+    return "";
+}
+
+fn parseUintStr(s: String): Int {
+    if s.length() == 0 {
+        return 0;
+    }
+    let out = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        out = out * 10 + (c - 48);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn splitPath(s: String): Array<String> {
+    if s.length() == 0 {
+        return[""];
+    }
+    return s.split("::");
+}
+
+fn splitPathNonEmpty(s: String): Array<String> {
+    let raw = s.split("::");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < raw.length() {
+        if raw[i].length() != 0 {
+            out.push(raw[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    if needle.length() == 0 {
+        return s.length();
+    }
+    let i = s.length() - needle.length();
+    while i >= 0 {
+        if s.slice(i, i + needle.length()) == needle {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn lastSeg(s: String): String {
+    let idx = lastIndexOfStr(s, "::");
+    if idx < 0 {
+        return s;
+    }
+    return s.slice(idx + 2, s.length());
+}
+
+fn stripAngle(s: String): String {
+    let a = s.replaceAll("<", "");
+    return a.replaceAll(">", "");
+}
+
+fn containsStr(list: Array<String>, x: String): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pushPath(path: Array<String>, name: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < path.length() {
+        out.push(path[i]);
+        i = i + 1;
+    }
+    if out.length() != 0 && out[out.length() - 1] == name {
+        return out;
+    }
+    out.push(name);
+    return out;
+}
+
+export class RustdocDoc {
+    let rootMap: Map<String, Any>;
+    let indexMap: Map<String, Any>;
+    let ids: Array<String>;
+    let pathsMap: Map<String, Array<String>>;
+    let canonicalMap: Map<String, Array<String>>;
+    let qualified: Map<String, String>;
+    let hasRoot: Bool;
+    let rootId: String;
+    let itemCache: Map<String, Map<String, Any>>;
+    let innerCache: Map<String, Map<String, Any>>;
+    let defPathById: Map<String, Array<String>>;
+    let defCrateById: Map<String, Int>;
+    let hasDefPaths: Bool;
+    let externalNameById: Map<String, String>;
+
+    init(rootMap: Map<String, Any>, indexMap: Map<String, Any>, ids: Array<String>) {
+        this.rootMap = rootMap;
+        this.indexMap = indexMap;
+        this.ids = ids;
+        this.pathsMap = new Map<String, Array<String>>();
+        this.canonicalMap = new Map<String, Array<String>>();
+        this.qualified = new Map<String, String>();
+        this.hasRoot = false;
+        this.rootId = "";
+        this.itemCache = new Map<String, Map<String, Any>>();
+        this.innerCache = new Map<String, Map<String, Any>>();
+        this.defPathById = new Map<String, Array<String>>();
+        this.defCrateById = new Map<String, Int>();
+        this.hasDefPaths = false;
+        this.externalNameById = new Map<String, String>();
+    }
+}
+
+fn docItem(doc: RustdocDoc, id: String): Map<String, Any>? {
+    let cached = doc.itemCache.get(id);
+    if cached != null {
+        return cached;
+    }
+    if !doc.indexMap.has(id) {
+        return null;
+    }
+    let raw: Any = doc.indexMap.get(id);
+    let m = jObj(raw);
+    if m == null {
+        return null;
+    }
+    let item = m as Map<String, Any>;
+    doc.itemCache.set(id, item);
+    return item;
+}
+
+fn docInner(doc: RustdocDoc, id: String): Map<String, Any>? {
+    let cached = doc.innerCache.get(id);
+    if cached != null {
+        return cached;
+    }
+    let item = docItem(doc, id);
+    if item == null {
+        return null;
+    }
+    let inner = mObj(item, "inner");
+    if inner == null {
+        return null;
+    }
+    let m = inner as Map<String, Any>;
+    doc.innerCache.set(id, m);
+    return m;
+}
+
+fn docInnerOf(doc: RustdocDoc, item: Map<String, Any>): Map<String, Any>? {
+    return mObj(item, "inner");
+}
+
+fn isHiddenItem(item: Map<String, Any>?): Bool {
+    let attrs = mArr(item, "attrs");
+    let i = 0;
+    while i < attrs.length() {
+        let a = attrs[i];
+        if jHasStr(a) && (a as String).contains("doc(hidden)") {
+            return true;
+        }
+        let am = jObj(a);
+        if am != null && mStr(am, "other").contains("doc(hidden)") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn isVisibleItem(item: Map<String, Any>?): Bool {
+    return mStr(item, "visibility") == "public" && !isHiddenItem(item);
+}
+
+fn bfsSeenKey(id: String, path: Array<String>, viaGlob: Bool, viaUse: Bool): String {
+    return id + "\u{1f}" + path.join("\u{1f}") + "\u{1f}" + (viaGlob? "1": "0") + (viaUse? "1": "0");
+}
+
+fn collectPublicPaths(doc: RustdocDoc): Map<String, Array<String>> {
+    let paths = new Map<String, Array<String>>();
+    if doc.rootId.length() == 0 {
+        return paths;
+    }
+    let qId: Array<String> = [doc.rootId];
+    let qPath: Array<Array<String>> = [[]];
+    let qGlob: Array<Bool> = [false];
+    let qUse: Array<Bool> = [false];
+    let head = 0;
+    let seen = new Set<String>();
+    while head < qId.length() {
+        let id = qId[head];
+        let path = qPath[head];
+        let viaGlob = qGlob[head];
+        let viaUse = qUse[head];
+        head = head + 1;
+        if path.length() > 24 {
+            continue;
+        }
+        let sk = bfsSeenKey(id, path, viaGlob, viaUse);
+        if seen.has(sk) {
+            continue;
+        }
+        seen.add(sk);
+        let item = docItem(doc, id);
+        if item == null || !isVisibleItem(item) {
+            continue;
+        }
+        let inner = docInner(doc, id);
+        let isModule = inner != null && mHas(inner, "module");
+        if mHasStr(item, "name") {
+            let name = mStr(item, "name");
+            let candidate: Array<String>;
+            if viaUse && ((viaGlob && isModule) || !viaGlob) {
+                candidate = path;
+            } else {
+                candidate = pushPath(path, name);
+            }
+            let entry = paths.get(id);
+            if entry == null || (entry as Array<String>).length() < candidate.length() {
+                paths.set(id, candidate);
+            }
+        }
+        if inner == null || !mHas(inner, "module") {
+            continue;
+        }
+        let module = mObj(inner, "module");
+        let children = mArr(module, "items");
+        let ci = 0;
+        while ci < children.length() {
+            let cid = idOf(children[ci]);
+            ci = ci + 1;
+            if cid.length() == 0 {
+                continue;
+            }
+            let citem = docItem(doc, cid);
+            if citem == null || !isVisibleItem(citem) {
+                continue;
+            }
+            let cinner = docInner(doc, cid);
+            if cinner != null && mHas(cinner, "module") {
+                if mHasStr(citem, "name") {
+                    let next: Array<String> = [];
+                    let pi = 0;
+                    while pi < path.length() {
+                        next.push(path[pi]);
+                        pi = pi + 1;
+                    }
+                    next.push(mStr(citem, "name"));
+                    qId.push(cid);
+                    qPath.push(next);
+                    qGlob.push(false);
+                    qUse.push(false);
+                }
+            } else if cinner != null && mHas(cinner, "use") {
+                let useItem = mObj(cinner, "use");
+                let target = idOf(mGet(useItem, "id"));
+                if target.length() == 0 {
+                    continue;
+                }
+                if mBool(useItem, "is_glob") {
+                    qId.push(target);
+                    qPath.push(path);
+                    qGlob.push(true);
+                    qUse.push(true);
+                    continue;
+                }
+                let next: Array<String> = [];
+                let pi = 0;
+                while pi < path.length() {
+                    next.push(path[pi]);
+                    pi = pi + 1;
+                }
+                if mHasStr(useItem, "name") {
+                    next.push(mStr(useItem, "name"));
+                }
+                qId.push(target);
+                qPath.push(next);
+                qGlob.push(false);
+                qUse.push(true);
+            } else if mHasStr(citem, "name") {
+                let candidate: Array<String> = [];
+                let pi = 0;
+                while pi < path.length() {
+                    candidate.push(path[pi]);
+                    pi = pi + 1;
+                }
+                candidate.push(mStr(citem, "name"));
+                let entry = paths.get(cid);
+                if entry == null || (entry as Array<String>).length() < candidate.length() {
+                    paths.set(cid, candidate);
+                }
+            }
+        }
+    }
+    return paths;
+}
+
+fn collectCanonicalPaths(doc: RustdocDoc): Map<String, Array<String>> {
+    let paths = new Map<String, Array<String>>();
+    if doc.rootId.length() == 0 {
+        return paths;
+    }
+    let localCrate: Int? = null;
+    let rootItem = docItem(doc, doc.rootId);
+    if rootItem != null && mHas(rootItem, "crate_id") {
+        localCrate = jIntOr(mGet(rootItem, "crate_id"), -1);
+        if (localCrate as Int) < 0 {
+            localCrate = null;
+        }
+    }
+    let qId: Array<String> = [doc.rootId];
+    let qPath: Array<Array<String>> = [[]];
+    let qGlob: Array<Bool> = [false];
+    let qUse: Array<Bool> = [false];
+    let head = 0;
+    let seen = new Set<String>();
+    while head < qId.length() {
+        let id = qId[head];
+        let path = qPath[head];
+        let viaGlob = qGlob[head];
+        let viaUse = qUse[head];
+        head = head + 1;
+        if path.length() > 24 {
+            continue;
+        }
+        let sk = bfsSeenKey(id, path, viaGlob, viaUse);
+        if seen.has(sk) {
+            continue;
+        }
+        seen.add(sk);
+        if doc.hasDefPaths {
+            let itemCrate = doc.defCrateById.get(id);
+            if itemCrate != null && localCrate != null && (itemCrate as Int) != (localCrate as Int) {
+                continue;
+            }
+        }
+        let item = docItem(doc, id);
+        if item == null {
+            continue;
+        }
+        let visible = isVisibleItem(item);
+        if !visible && !viaUse {
+            continue;
+        }
+        let inner = docInner(doc, id);
+        let isModule = inner != null && mHas(inner, "module");
+        if visible && mHasStr(item, "name") {
+            let name = mStr(item, "name");
+            let candidate: Array<String>;
+            if viaUse && ((viaGlob && isModule) || !viaGlob) {
+                candidate = path;
+            } else {
+                candidate = pushPath(path, name);
+            }
+            let entry = paths.get(id);
+            if entry == null || (entry as Array<String>).length() == 0 || candidate.length() < (entry as Array<String>).length() {
+                paths.set(id, candidate);
+            }
+        }
+        if inner == null || !mHas(inner, "module") {
+            continue;
+        }
+        let module = mObj(inner, "module");
+        let children = mArr(module, "items");
+        let ci = 0;
+        while ci < children.length() {
+            let cid = idOf(children[ci]);
+            ci = ci + 1;
+            if cid.length() == 0 {
+                continue;
+            }
+            if doc.hasDefPaths {
+                let cc = doc.defCrateById.get(cid);
+                if cc != null && localCrate != null && (cc as Int) != (localCrate as Int) {
+                    continue;
+                }
+            }
+            let citem = docItem(doc, cid);
+            if citem == null || !isVisibleItem(citem) {
+                continue;
+            }
+            let cinner = docInner(doc, cid);
+            if cinner != null && mHas(cinner, "module") {
+                if mHasStr(citem, "name") {
+                    let next: Array<String> = [];
+                    let pi = 0;
+                    while pi < path.length() {
+                        next.push(path[pi]);
+                        pi = pi + 1;
+                    }
+                    next.push(mStr(citem, "name"));
+                    qId.push(cid);
+                    qPath.push(next);
+                    qGlob.push(false);
+                    qUse.push(false);
+                }
+            } else if cinner != null && mHas(cinner, "use") {
+                let useItem = mObj(cinner, "use");
+                let target = idOf(mGet(useItem, "id"));
+                if target.length() == 0 {
+                    continue;
+                }
+                if doc.hasDefPaths {
+                    let tc = doc.defCrateById.get(target);
+                    if tc != null && localCrate != null && (tc as Int) != (localCrate as Int) {
+                        continue;
+                    }
+                }
+                if mBool(useItem, "is_glob") {
+                    qId.push(target);
+                    qPath.push(path);
+                    qGlob.push(true);
+                    qUse.push(true);
+                    continue;
+                }
+                let next: Array<String> = [];
+                let pi = 0;
+                while pi < path.length() {
+                    next.push(path[pi]);
+                    pi = pi + 1;
+                }
+                if mHasStr(useItem, "name") {
+                    next.push(mStr(useItem, "name"));
+                }
+                qId.push(target);
+                qPath.push(next);
+                qGlob.push(false);
+                qUse.push(true);
+            } else if mHasStr(citem, "name") {
+                let candidate: Array<String> = [];
+                let pi = 0;
+                while pi < path.length() {
+                    candidate.push(path[pi]);
+                    pi = pi + 1;
+                }
+                candidate.push(mStr(citem, "name"));
+                let entry = paths.get(cid);
+                if entry == null || (entry as Array<String>).length() == 0 || candidate.length() < (entry as Array<String>).length() {
+                    paths.set(cid, candidate);
+                }
+            }
+        }
+    }
+    return paths;
+}
+
+fn externalQualifiedPaths(doc: RustdocDoc): Map<String, String> {
+    let qualified = new Map<String, String>();
+    if !doc.hasDefPaths {
+        return qualified;
+    }
+    for id in doc.defCrateById.keys() {
+        let crateId = doc.defCrateById.get(id) as Int;
+        if crateId == 0 {
+            continue;
+        }
+        let crateName: String = doc.externalNameById.get(crateId.toString()) ?? "";
+        if crateName.length() == 0 {
+            continue;
+        }
+        let segments = doc.defPathById.get(id);
+        if segments == null {
+            continue;
+        }
+        let segs: Array<String> = segments as Array<String>;
+        if segs.length() == 0 || segs[0] != crateName {
+            continue;
+        }
+        qualified.set(id, segs.join("::"));
+    }
+    return qualified;
+}
+
+fn buildDocFromRoot(rootAny: Any, mode: Int): RustdocDoc? {
+    let rootMap = jObj(rootAny);
+    if rootMap == null {
+        return null;
+    }
+    let root = rootMap as Map<String, Any>;
+    if !root.has("index") {
+        return null;
+    }
+    let indexMap = jObj(root.get("index"));
+    if indexMap == null {
+        return null;
+    }
+    let index = indexMap as Map<String, Any>;
+    let ids = index.sortedKeys();
+    let doc = new RustdocDoc(root, index, ids);
+    if root.has("root") {
+        let rv: Any = root.get("root");
+        doc.rootId = idOf(rv);
+        doc.hasRoot = !jIsNull(rv);
+    }
+    let pathsObj = mObj(root, "paths");
+    if pathsObj != null {
+        doc.hasDefPaths = true;
+        let pm = pathsObj as Map<String, Any>;
+        let pkeys = pm.sortedKeys();
+        let i = 0;
+        while i < pkeys.length() {
+            let id = pkeys[i];
+            let entry = jObj(pm.get(id));
+            if entry != null {
+                let em = entry as Map<String, Any>;
+                if em.has("crate_id") {
+                    doc.defCrateById.set(id, jIntOr(em.get("crate_id"), -1));
+                }
+                let parr = mArr(em, "path");
+                let segs: Array<String> = [];
+                let j = 0;
+                while j < parr.length() {
+                    if jHasStr(parr[j]) {
+                        segs.push(parr[j] as String);
+                    }
+                    j = j + 1;
+                }
+                doc.defPathById.set(id, segs);
+            }
+            i = i + 1;
+        }
+    }
+    let extObj = mObj(root, "external_crates");
+    if extObj != null {
+        let em2 = extObj as Map<String, Any>;
+        let ekeys = em2.sortedKeys();
+        let i = 0;
+        while i < ekeys.length() {
+            let kid = ekeys[i];
+            let info = jObj(em2.get(kid));
+            if info != null {
+                doc.externalNameById.set(kid, mStr(info, "name"));
+            }
+            i = i + 1;
+        }
+    }
+    doc.pathsMap = collectPublicPaths(doc);
+    doc.canonicalMap = collectCanonicalPaths(doc);
+    if mode == DOC_EXTERNAL {
+        doc.qualified = externalQualifiedPaths(doc);
+    } else if mode == DOC_FULLY {
+        let qualified = externalQualifiedPaths(doc);
+        let cids = doc.canonicalMap.sortedKeys();
+        let i = 0;
+        while i < cids.length() {
+            let id = cids[i];
+            if id == doc.rootId {
+                i = i + 1;
+                continue;
+            }
+            let cparts = doc.canonicalMap.get(id) as Array<String>;
+            let p = doc.pathsMap.get(id);
+            let parts: Array<String>;
+            if p != null && (p as Array<String>).length() != 0 {
+                parts = p as Array<String>;
+            } else {
+                parts = cparts;
+            }
+            if parts.length() != 0 {
+                qualified.set(id, parts.join("::"));
+            }
+            i = i + 1;
+        }
+        doc.qualified = qualified;
+    }
+    return doc;
+}
+
+fn buildDocFromText(text: String, mode: Int): RustdocDoc? {
+    let parsed = JSON.tryParse(text);
+    if parsed.isErr() {
+        return null;
+    }
+    let rootAny: Any = parsed.unwrap();
+    return buildDocFromRoot(rootAny, mode);
+}
+
+fn sortedCopy(xs: Array<String>): Array<String> {
+    return sortBy<String>(xs, (a: String, b: String): Int => compareStrings(a, b));
+}

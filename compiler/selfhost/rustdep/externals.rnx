@@ -1,0 +1,769 @@
+//! Trait definitions and external-crate harvesters over a rustdoc
+//! document, ported from the corresponding passes in
+//! `compiler/frontend/src/rustdep/docs.rs`: `parse_trait_defs`,
+//! `promote_declared_bitflags`, the alias-map APIs,
+//! `external_item_ids`, and the referenced-external-crates/kinds
+//! scans. The `pub_use_routes` family and
+//! `referenced_external_values` are not here; they belong to the
+//! bridge slice (see the package README).
+import { JSON } from "@std/json";
+import {
+    Map,
+    Set,
+    sortBy
+} from "@std/collections";
+import {
+    CallbackKind,
+    DroppedItem,
+    FnSig,
+    ItemId,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitBound,
+    TraitDef,
+    TraitMethodDef,
+    TypeShape,
+    compareStrings,
+    compareStrLists,
+    definedTypeNames,
+    isUnsupportedTy,
+    traitBoundShortName,
+    tyText
+} from "./types";
+import {
+    DOC_EXTERNAL,
+    DOC_RAW,
+    RustdocDoc,
+    buildDocFromRoot,
+    buildDocFromText,
+    docInner,
+    docItem,
+    idOf,
+    isHiddenItem,
+    isVisibleItem,
+    jArr,
+    jBool,
+    jHasStr,
+    jIsNull,
+    jObj,
+    jStr,
+    lastSeg,
+    mArr,
+    mBool,
+    mGet,
+    mHas,
+    mHasStr,
+    mObj,
+    mStr
+} from "./jsondoc";
+import {
+    GenericParams,
+    canonicalTraitBounds,
+    genericParams,
+    parseTy,
+    traitBoundFromValue
+} from "./ty";
+import {
+    AliasEntry,
+    BitflagsIndex,
+    associatedConstNamesIndexed,
+    buildBitflagsIndex,
+    callbackBoundsQ,
+    fnGenericsOf,
+    kindOf,
+    parseTypeParamDefaultsFromDoc,
+    resolveAlias,
+    resolveAliasExcept,
+    typeAliases,
+    typeAliasesWithPaths,
+    typedSignature
+} from "./docs";
+
+export class TraitDefsAndDefaults {
+    let traits: Array<TraitDef>;
+    let defaults: Map<String, Array<String>>;
+
+    init(traits: Array<TraitDef>, defaults: Map<String, Array<String>>) {
+        this.traits = traits;
+        this.defaults = defaults;
+    }
+}
+
+fn parseTraitDefsFromDoc(doc: RustdocDoc): Result<Array<TraitDef>, String> {
+    let aliases = typeAliases(doc);
+    let out: Array<TraitDef> = [];
+    let i = 0;
+    while i < doc.ids.length() {
+        let id = doc.ids[i];
+        let item = docItem(doc, id);
+        i = i + 1;
+        if item == null || kindOf(item) != RustItemKind.Trait || !isVisibleItem(item) {
+            continue;
+        }
+        let inner = docInner(doc, id);
+        let def = mObj(inner, "trait");
+        if def == null || !mHasStr(item, "name") {
+            continue;
+        }
+        let defMap = def as Map<String, Any>;
+        let name = mStr(item, "name");
+        let generics = mObj(defMap, "generics");
+        let paramValues = mArr(generics, "params");
+        let gp = genericParams(paramValues);
+        let filteredDefaults: Array<RnxTy? > = [];
+        let pi = 0;
+        while pi < paramValues.length() {
+            let pm = jObj(paramValues[pi]);
+            pi = pi + 1;
+            if pm == null {
+                continue;
+            }
+            let pname = mStr(pm, "name");
+            if pname.startsWith("'") {
+                continue;
+            }
+            let kindTy = mObj(mObj(pm, "kind"), "type");
+            if kindTy == null {
+                continue;
+            }
+            if mBool(kindTy, "is_synthetic") {
+                continue;
+            }
+            let defVal: RnxTy? = null;
+            if mHas(kindTy, "default") {
+                defVal = resolveAlias(parseTy(mGet(kindTy, "default"), doc.qualified), aliases);
+            }
+            filteredDefaults.push(defVal);
+        }
+        while filteredDefaults.length() < gp.names.length() {
+            filteredDefaults.push(null);
+        }
+        if filteredDefaults.length() > gp.names.length() {
+            let trimmed: Array<RnxTy? > = [];
+            let ti = 0;
+            while ti < gp.names.length() {
+                trimmed.push(filteredDefaults[ti]);
+                ti = ti + 1;
+            }
+            filteredDefaults = trimmed;
+        }
+        let methods: Array<TraitMethodDef> = [];
+        let assocTypes: Array<String> = [];
+        let rawItems = mArr(defMap, "items");
+        let mi = 0;
+        while mi < rawItems.length() {
+            let mid = idOf(rawItems[mi]);
+            mi = mi + 1;
+            if mid.length() == 0 {
+                continue;
+            }
+            let method = docItem(doc, mid);
+            if method == null {
+                continue;
+            }
+            if kindOf(method) != RustItemKind.Function {
+                let minner = docInner(doc, mid);
+                if minner != null && mHas(minner, "assoc_type") && !isHiddenItem(method) && mHasStr(method, "name") {
+                    assocTypes.push(mStr(method, "name"));
+                }
+                continue;
+            }
+            if isHiddenItem(method) || !mHasStr(method, "name") {
+                continue;
+            }
+            let mname = mStr(method, "name");
+            let minner2 = docInner(doc, mid);
+            let func = mObj(minner2, "function");
+            let header = mObj(func, "header");
+            if (header != null && mBool(header, "is_unsafe")) || (header != null && mBool(header, "is_async")) {
+                continue;
+            }
+            let mGenerics: Any = mGet(func, "generics");
+            let mgp = genericParams(mArr(jObj(mGenerics), "params"));
+            let callbacks = callbackBoundsQ(jObj(mGenerics), doc.qualified);
+            let unsupportedMethod = mgp.unsupported;
+            let ci = 0;
+            while ci < mgp.names.length() {
+                if !callbacks.has(mgp.names[ci]) {
+                    unsupportedMethod = true;
+                }
+                ci = ci + 1;
+            }
+            if unsupportedMethod {
+                continue;
+            }
+            let sig = typedSignature(method, doc.qualified);
+            if sig == null {
+                continue;
+            }
+            let s = sig as FnSig;
+            let mappedParams: Array<NamedTy> = [];
+            let si = 0;
+            while si < s.params.length() {
+                mappedParams.push(new NamedTy(s.params[si].name, resolveAlias(s.params[si].ty, aliases)));
+                si = si + 1;
+            }
+            s.params = mappedParams;
+            if s.result != null {
+                s.result = resolveAlias(s.result as RnxTy, aliases);
+            }
+            let hasBody = false;
+            if func != null && mHas(func, "has_body") {
+                hasBody = mBool(func, "has_body");
+            }
+            methods.push(new TraitMethodDef(mname, s, mStr(method, "docs"), callbacks, hasBody));
+        }
+        let pathHit = doc.pathsMap.get(id);
+        let pathArr: Array<String> = [name];
+        if pathHit != null {
+            pathArr = pathHit as Array<String>;
+        }
+        if gp.unsupported {
+            continue;
+        }
+        let sortedAssoc = sortBy<String>(assocTypes, (a: String, b: String): Int => compareStrings(a, b));
+        let dedupedAssoc: Array<String> = [];
+        let ai = 0;
+        while ai < sortedAssoc.length() {
+            if dedupedAssoc.length() == 0 || dedupedAssoc[dedupedAssoc.length() - 1] != sortedAssoc[ai] {
+                dedupedAssoc.push(sortedAssoc[ai]);
+            }
+            ai = ai + 1;
+        }
+        let rawBounds = mArr(defMap, "bounds");
+        let supertraits: Array<TraitBound> = [];
+        let bi = 0;
+        while bi < rawBounds.length() {
+            let tb = traitBoundFromValue(rawBounds[bi], doc.qualified);
+            if tb != null && traitBoundShortName(tb as TraitBound) != "Sized" {
+                supertraits.push(tb as TraitBound);
+            }
+            bi = bi + 1;
+        }
+        let traitDef = new TraitDef();
+        traitDef.crateName = null;
+        traitDef.name = name;
+        traitDef.path = pathArr;
+        traitDef.rustPath = "crate::" + pathArr.join("::");
+        traitDef.typeParams = gp.names;
+        traitDef.typeParamDefaults = filteredDefaults;
+        traitDef.lifetimes = gp.lifetimes;
+        traitDef.methods = methods;
+        traitDef.assocTypes = dedupedAssoc;
+        traitDef.supertraits = canonicalTraitBounds(supertraits);
+        traitDef.doc = mStr(item, "docs");
+        out.push(traitDef);
+    }
+    let sorted = sortBy<TraitDef>(out, (a: TraitDef, b: TraitDef): Int => {
+        let c = compareStrLists(a.path, b.path);
+        if c != 0 {
+            return c;
+        }
+        return compareStrings(a.name, b.name);
+    });
+    return Result.Ok<Array<TraitDef>, String>(sorted);
+}
+
+fn parseTraitDefs(text: String): Result<Array<TraitDef>, String> {
+    let parsed = JSON.tryParse(text);
+    if parsed.isErr() {
+        let errText = "";
+        switch parsed {
+            case.Err(e): errText = e;
+            pass;
+            default: pass;
+        }
+        return Result.Err<Array<TraitDef>, String>("invalid rustdoc JSON: " + errText);
+    }
+    let rootAny: Any = parsed.unwrap();
+    let doc = buildDocFromRoot(rootAny, DOC_EXTERNAL);
+    if doc == null {
+        return Result.Err<Array<TraitDef>, String>("rustdoc JSON has no `index` object");
+    }
+    return parseTraitDefsFromDoc(doc as RustdocDoc);
+}
+
+fn parseTraitDefsFromValue(root: Any): Result<Array<TraitDef>, String> {
+    let doc = buildDocFromRoot(root, DOC_EXTERNAL);
+    if doc == null {
+        return Result.Err<Array<TraitDef>, String>("rustdoc JSON has no `index` object");
+    }
+    return parseTraitDefsFromDoc(doc as RustdocDoc);
+}
+
+fn parseTraitDefsAndDefaultsFromValue(root: Any): Result<TraitDefsAndDefaults, String> {
+    let doc = buildDocFromRoot(root, DOC_EXTERNAL);
+    if doc == null {
+        return Result.Err<TraitDefsAndDefaults, String>("rustdoc JSON has no `index` object");
+    }
+    let d = doc as RustdocDoc;
+    let traitsResult = parseTraitDefsFromDoc(d);
+    switch traitsResult {
+        case.Ok(traits): return Result.Ok<TraitDefsAndDefaults, String>(new TraitDefsAndDefaults(traits, parseTypeParamDefaultsFromDoc(d)));
+        case.Err(e): return Result.Err<TraitDefsAndDefaults, String>(e);
+        default: return Result.Err<TraitDefsAndDefaults, String>("rustdoc JSON has no `index` object");
+    }
+}
+
+fn promoteDeclaredBitflagsIndexed(doc: RustdocDoc, impls: BitflagsIndex, names: Set<String>, items: Array<RustItem>) {
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        i = i + 1;
+        if !names.has(item.name) {
+            continue;
+        }
+        let shape = item.shape;
+        if shape == null {
+            continue;
+        }
+        let typeParams: Array<String>? = null;
+        let shapeVal = shape as TypeShape;
+        switch shapeVal {
+            case.Struct(tp, _, _): typeParams = tp;
+            pass;
+            default: pass;
+        }
+        if typeParams == null {
+            continue;
+        }
+        let firstId = impls.firstIdByName.get(item.name);
+        let flags: Array<String> = [];
+        if firstId != null {
+            flags = associatedConstNamesIndexed(doc, impls, firstId as String, item.name);
+        }
+        if flags.length() == 0 {
+            continue;
+        }
+        item.shape = TypeShape.BitFlags(typeParams as Array<String>, RnxTy.U32, flags);
+    }
+}
+
+fn promoteDeclaredBitflagsValue(root: Any, names: Set<String>, items: Array<RustItem>) {
+    if names.len() == 0 {
+        return;
+    }
+    let doc = buildDocFromRoot(root, DOC_RAW);
+    if doc == null {
+        return;
+    }
+    let d = doc as RustdocDoc;
+    promoteDeclaredBitflagsIndexed(d, buildBitflagsIndex(d), names, items);
+}
+
+fn promoteDeclaredBitflags(text: String, names: Set<String>, items: Array<RustItem>) {
+    if names.len() == 0 {
+        return;
+    }
+    let parsed = JSON.tryParse(text);
+    if parsed.isErr() {
+        return;
+    }
+    let rootAny: Any = parsed.unwrap();
+    promoteDeclaredBitflagsValue(rootAny, names, items);
+}
+
+fn resolveItemAliasesFromMap(item: RustItem, aliases: Map<String, AliasEntry>, skipNames: Set<String>) {
+    let sig = item.typedSignature;
+    if sig != null {
+        let s = sig as FnSig;
+        let mapped: Array<NamedTy> = [];
+        let i = 0;
+        while i < s.params.length() {
+            let wasCb = false;
+            switch s.params[i].ty {
+                case.Callback(_, _, _): wasCb = true;
+                pass;
+                default: pass;
+            }
+            let resolvedTy = resolveAliasExcept(s.params[i].ty, aliases, skipNames);
+            if !wasCb {
+                switch resolvedTy {
+                    case.Callback(k, _, _):
+                    if k == CallbackKind.Fn || k == CallbackKind.FnMut || k == CallbackKind.FnOnce {
+                        item.boxedCallbackParams.add(s.params[i].name);
+                        item.persistentCallbackParams.add(s.params[i].name);
+                    }
+                    pass;
+
+                    default: pass;
+                }
+            }
+            mapped.push(new NamedTy(s.params[i].name, resolvedTy));
+            i = i + 1;
+        }
+        s.params = mapped;
+        if s.result != null {
+            s.result = resolveAliasExcept(s.result as RnxTy, aliases, skipNames);
+        }
+    }
+    let keys1 = item.traitBoundArgs.sortedKeys();
+    let ki = 0;
+    while ki < keys1.length() {
+        let k = keys1[ki];
+        let oldList = item.traitBoundArgs.get(k) as Array<RnxTy>;
+        let newList: Array<RnxTy> = [];
+        let li = 0;
+        while li < oldList.length() {
+            newList.push(resolveAliasExcept(oldList[li], aliases, skipNames));
+            li = li + 1;
+        }
+        item.traitBoundArgs.set(k, newList);
+        ki = ki + 1;
+    }
+    let keys2 = item.assocBindings.sortedKeys();
+    let ki2 = 0;
+    while ki2 < keys2.length() {
+        let k2 = keys2[ki2];
+        item.assocBindings.set(k2, resolveAliasExcept(item.assocBindings.get(k2) as RnxTy, aliases, skipNames));
+        ki2 = ki2 + 1;
+    }
+}
+
+fn aliasMapFromDoc(doc: RustdocDoc): Map<String, AliasEntry> {
+    let aliases = typeAliasesWithPaths(doc, true);
+    let crateName = "";
+    if doc.rootId.length() != 0 {
+        let rootItem = docItem(doc, doc.rootId);
+        if rootItem != null {
+            crateName = mStr(rootItem, "name");
+        }
+    }
+    if crateName.length() == 0 {
+        return aliases;
+    }
+    let extras = new Map<String, AliasEntry>();
+    let i = 0;
+    while i < doc.ids.length() {
+        let id = doc.ids[i];
+        let inner = docInner(doc, id);
+        let item = docItem(doc, id);
+        i = i + 1;
+        if inner == null || !mHas(inner, "type_alias") || item == null || !mHasStr(item, "name") {
+            continue;
+        }
+        let name = mStr(item, "name");
+        let entry = aliases.get(name);
+        if entry == null {
+            continue;
+        }
+        let e = entry as AliasEntry;
+        extras.set(crateName + "::" + name, e);
+        let canon = doc.canonicalMap.get(id);
+        if canon != null && (canon as Array<String>).length() != 0 {
+            extras.set(crateName + "::" + (canon as Array<String>).join("::"), e);
+        }
+        let defParts = doc.defPathById.get(id);
+        if defParts != null && (defParts as Array<String>).length() != 0 {
+            extras.set((defParts as Array<String>).join("::"), e);
+        }
+    }
+    for k in extras.sortedKeys() {
+        aliases.set(k, extras.get(k) as AliasEntry);
+    }
+    return aliases;
+}
+
+fn aliasMapFromValue(root: Any): Map<String, AliasEntry> {
+    let empty = new Map<String, AliasEntry>();
+    let doc = buildDocFromRoot(root, DOC_RAW);
+    if doc == null {
+        return empty;
+    }
+    return aliasMapFromDoc(doc as RustdocDoc);
+}
+
+fn resolveAliasesFromValue(items: Array<RustItem>, root: Any) {
+    let doc = buildDocFromRoot(root, DOC_RAW);
+    if doc == null {
+        return;
+    }
+    let d = doc as RustdocDoc;
+    let aliases = aliasMapFromDoc(d);
+    let skipNames = definedTypeNames(items);
+    let i = 0;
+    while i < items.length() {
+        resolveItemAliasesFromMap(items[i], aliases, skipNames);
+        i = i + 1;
+    }
+}
+
+fn resolveAliasesFromJson(items: Array<RustItem>, declaredText: String) {
+    let parsed = JSON.tryParse(declaredText);
+    if parsed.isErr() {
+        return;
+    }
+    let rootAny: Any = parsed.unwrap();
+    resolveAliasesFromValue(items, rootAny);
+}
+
+fn externalItemIds(text: String): Map<String, ItemId> {
+    let out = new Map<String, ItemId>();
+    let parsed = JSON.tryParse(text);
+    if parsed.isErr() {
+        return out;
+    }
+    let rootAny: Any = parsed.unwrap();
+    let rootMap = jObj(rootAny);
+    if rootMap == null {
+        return out;
+    }
+    let root = rootMap as Map<String, Any>;
+    let pathsObj = mObj(root, "paths");
+    let extObj = mObj(root, "external_crates");
+    if pathsObj == null || extObj == null {
+        return out;
+    }
+    let pm = pathsObj as Map<String, Any>;
+    let em = extObj as Map<String, Any>;
+    let ids = pm.sortedKeys();
+    let i = 0;
+    while i < ids.length() {
+        let id = ids[i];
+        let entry = jObj(pm.get(id));
+        i = i + 1;
+        if entry == null || !mHas(entry, "crate_id") {
+            continue;
+        }
+        let crateIdVal: Any = mGet(entry, "crate_id");
+        let crateId = -1;
+        if typeOf(crateIdVal) == "Int" {
+            crateId = crateIdVal as Int;
+        } else {
+            continue;
+        }
+        if crateId == 0 {
+            continue;
+        }
+        let info = jObj(em.get(crateId.toString()));
+        if info == null || !mHasStr(info, "name") {
+            continue;
+        }
+        let crateName = mStr(info, "name");
+        let parr = mArr(entry, "path");
+        if !mHas(entry, "path") {
+            continue;
+        }
+        let segs: Array<String> = [];
+        let j = 0;
+        while j < parr.length() {
+            if jHasStr(parr[j]) {
+                segs.push(parr[j] as String);
+            }
+            j = j + 1;
+        }
+        if segs.length() == 0 {
+            continue;
+        }
+        out.set(id, new ItemId(crateName, segs, segs));
+    }
+    return out;
+}
+
+fn collectResolvedIds(value: Any, out: Set<String>) {
+    let om = jObj(value);
+    if om != null {
+        let m = om as Map<String, Any>;
+        let rp = mObj(m, "resolved_path");
+        if rp != null && mHas(rp, "id") {
+            let rid = idOf(mGet(rp, "id"));
+            if rid.length() != 0 {
+                out.add(rid);
+            }
+        }
+        let keys = m.sortedKeys();
+        let i = 0;
+        while i < keys.length() {
+            let raw: Any = m.get(keys[i]);
+            collectResolvedIds(raw, out);
+            i = i + 1;
+        }
+        return;
+    }
+    let arr = jArr(value);
+    let j = 0;
+    while j < arr.length() {
+        collectResolvedIds(arr[j], out);
+        j = j + 1;
+    }
+}
+
+fn rootParts(root: Any): Array<Map<String, Any>? > {
+    let rootMap = jObj(root);
+    if rootMap == null {
+        return[null, null, null];
+    }
+    let rm = rootMap as Map<String, Any>;
+    return[mObj(rm, "paths"), mObj(rm, "external_crates"), mObj(rm, "index")];
+}
+
+fn referencedExternalCratesValue(root: Any): Set<String> {
+    let out = new Set<String>();
+    let parts = rootParts(root);
+    let pathsObj = parts[0];
+    let extObj = parts[1];
+    let indexObj = parts[2];
+    if pathsObj == null || extObj == null || indexObj == null {
+        return out;
+    }
+    let pm = pathsObj as Map<String, Any>;
+    let em = extObj as Map<String, Any>;
+    let im = indexObj as Map<String, Any>;
+    let referenced = new Set<String>();
+    let idxKeys = im.sortedKeys();
+    let i = 0;
+    while i < idxKeys.length() {
+        let raw: Any = im.get(idxKeys[i]);
+        let item = jObj(raw);
+        i = i + 1;
+        if item == null || mStr(item, "visibility") != "public" {
+            continue;
+        }
+        collectResolvedIds(raw, referenced);
+    }
+    for rid in referenced.sortedValues() {
+        let entry = jObj(pm.get(rid));
+        if entry == null || !mHas(entry, "crate_id") {
+            continue;
+        }
+        let cv: Any = mGet(entry, "crate_id");
+        if typeOf(cv) != "Int" {
+            continue;
+        }
+        let crateId = cv as Int;
+        if crateId == 0 {
+            continue;
+        }
+        let info = jObj(em.get(crateId.toString()));
+        if info == null || !mHasStr(info, "name") {
+            continue;
+        }
+        let cname = mStr(info, "name");
+        if cname != "std" && cname != "core" && cname != "alloc" {
+            out.add(cname);
+        }
+    }
+    return out;
+}
+
+fn referencedExternalCrates(text: String): Set<String> {
+    let parsed = JSON.tryParse(text);
+    if parsed.isErr() {
+        return new Set<String>();
+    }
+    let rootAny: Any = parsed.unwrap();
+    return referencedExternalCratesValue(rootAny);
+}
+
+export class ExtInfo {
+    let kind: String;
+    let crateName: String;
+    let short: String;
+
+    init(kind: String, crateName: String, short: String) {
+        this.kind = kind;
+        this.crateName = crateName;
+        this.short = short;
+    }
+}
+
+fn referencedExternalKindsValue(root: Any): Map<String, Map<String, String>> {
+    let out = new Map<String, Map<String, String>>();
+    let parts = rootParts(root);
+    let pathsObj = parts[0];
+    let extObj = parts[1];
+    let indexObj = parts[2];
+    if pathsObj == null || extObj == null || indexObj == null {
+        return out;
+    }
+    let pm = pathsObj as Map<String, Any>;
+    let em = extObj as Map<String, Any>;
+    let im = indexObj as Map<String, Any>;
+    let infoById = new Map<String, ExtInfo>();
+    let pkeys = pm.sortedKeys();
+    let pi = 0;
+    while pi < pkeys.length() {
+        let id = pkeys[pi];
+        let entry = jObj(pm.get(id));
+        pi = pi + 1;
+        if entry == null || !mHas(entry, "crate_id") || !mHasStr(entry, "kind") {
+            continue;
+        }
+        let cv: Any = mGet(entry, "crate_id");
+        if typeOf(cv) != "Int" {
+            continue;
+        }
+        let crateId = cv as Int;
+        if crateId == 0 {
+            continue;
+        }
+        let info = jObj(em.get(crateId.toString()));
+        if info == null || !mHasStr(info, "name") {
+            continue;
+        }
+        let parr = mArr(entry, "path");
+        if parr.length() == 0 || !jHasStr(parr[parr.length() - 1]) {
+            continue;
+        }
+        let short = parr[parr.length() - 1] as String;
+        infoById.set(id, new ExtInfo(mStr(entry, "kind"), mStr(info, "name"), short));
+    }
+    let referenced = new Set<String>();
+    let idxKeys = im.sortedKeys();
+    let i = 0;
+    while i < idxKeys.length() {
+        let raw: Any = im.get(idxKeys[i]);
+        let item = jObj(raw);
+        i = i + 1;
+        if item == null {
+            continue;
+        }
+        let visibility = mStr(item, "visibility");
+        let hasVisibility = mHasStr(item, "visibility");
+        let handleMethod = false;
+        if hasVisibility && visibility == "default" {
+            let inner = mObj(item, "inner");
+            let func = mObj(inner, "function");
+            let sig = mObj(func, "sig");
+            if func != null && sig != null && mHas(sig, "output") {
+                let outIds = new Set<String>();
+                let ov: Any = mGet(sig, "output");
+                collectResolvedIds(ov, outIds);
+                for oid in outIds.values() {
+                    let inf = infoById.get(oid);
+                    if inf != null && (inf as ExtInfo).kind == "struct" {
+                        handleMethod = true;
+                    }
+                }
+            }
+        }
+        if (!hasVisibility || visibility != "public") && !handleMethod {
+            continue;
+        }
+        collectResolvedIds(raw, referenced);
+    }
+    for rid in referenced.sortedValues() {
+        let inf = infoById.get(rid);
+        if inf == null {
+            continue;
+        }
+        let info = inf as ExtInfo;
+        if info.kind != "enum" && info.kind != "struct" && info.kind != "type_alias" {
+            continue;
+        }
+        let innerMap = out.get(info.crateName);
+        let target: Map<String, String>;
+        if innerMap == null {
+            target = new Map<String, String>();
+            out.set(info.crateName, target);
+        } else {
+            target = innerMap as Map<String, String>;
+        }
+        if !target.has(info.short) {
+            target.set(info.short, info.kind);
+        }
+    }
+    return out;
+}

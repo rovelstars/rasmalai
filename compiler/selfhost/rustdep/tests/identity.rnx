@@ -1,0 +1,44 @@
+//! Ported tests from `compiler/frontend/src/rustdep/identity.rs`.
+import {
+    Registry,
+    TypeInstance,
+    typeInstanceKey
+} from "../lib";
+
+test fn sameShortNameFromDifferentPathsAreDistinct() {
+    let registry = new Registry<Int>();
+    let media = new TypeInstance("ffmpeg", ["media", "Type"], []);
+    let stereo = new TypeInstance("ffmpeg", ["stereo3d", "Type"], []);
+    registry.insert(media, 1);
+    registry.insert(stereo, 2);
+    assert(registry.len() == 2, "two entries");
+    assert(registry.getExact(media) == 1, "media exact");
+    assert(registry.getExact(stereo) == 2, "stereo exact");
+    assert(registry.getShort("Type") == 1, "short first");
+}
+
+test fn genericArgumentsArePartOfTheIdentity() {
+    let registry = new Registry<Int>();
+    let u32Instance = new TypeInstance("taffy", ["Size"], ["u32"]);
+    let f64Instance = new TypeInstance("taffy", ["Size"], ["f64"]);
+    registry.insert(u32Instance, 1);
+    registry.insert(f64Instance, 2);
+    assert(registry.getExact(u32Instance) == 1, "u32 exact");
+    assert(registry.getExact(f64Instance) == 2, "f64 exact");
+    assert(typeInstanceKey(u32Instance) != typeInstanceKey(f64Instance), "keys differ");
+}
+
+test fn iterationOrderIsDeterministic() {
+    let registry = new Registry<Int>();
+    registry.insert(new TypeInstance("b", ["B"], []), 1);
+    registry.insert(new TypeInstance("a", ["A"], []), 2);
+    let first = registry.values();
+    let second = registry.values();
+    assert(first.length() == second.length(), "same length");
+    let i = 0;
+    while i < first.length() {
+        assert(first[i] == second[i], "same order twice");
+        i = i + 1;
+    }
+    assert(first.length() == 2 && first[0] == 2 && first[1] == 1, "sorted values");
+}
