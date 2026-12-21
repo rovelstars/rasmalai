@@ -254,7 +254,7 @@ fn collect_local_packages(
     visited.insert(root_canon.clone());
     packages.insert(root_cfg.name.clone(), (root.to_path_buf(), root_cfg.clone()));
     queue.push((root.to_path_buf(), root_cfg));
-    if let Some(ws_root) = frontend::project::find_workspace_root_strict(root) {
+    if let Some(ws_root) = frontend::project::find_workspace_root(root) {
         if let Ok(Some(manifest)) = frontend::project::load_manifest(&ws_root)
             && let Some(ws) = &manifest.workspace
             && let Ok(members) = frontend::project::resolve_workspace_members(&ws_root, ws)

@@ -4468,7 +4468,7 @@ pub fn resolve_doc_targets(
     no_deps: bool,
 ) -> Result<DocTargets, diagnostics::Diagnostic> {
     use diagnostics::{Code, Diagnostic};
-    if let Some(ws_root) = frontend::project::find_workspace_root_strict(cwd) {
+    if let Some(ws_root) = workspace_scope_of(cwd) {
         let manifest = frontend::project::load_manifest(&ws_root)?.ok_or_else(|| {
             Diagnostic::new(Code::E108, "workspace has no Project.config".to_string())
         })?;
@@ -4737,7 +4737,7 @@ pub fn resolve_pack_targets(
     package: Option<&str>,
 ) -> Result<PackTargets, diagnostics::Diagnostic> {
     use diagnostics::{Code, Diagnostic};
-    if let Some(ws_root) = frontend::project::find_workspace_root_strict(cwd) {
+    if let Some(ws_root) = workspace_scope_of(cwd) {
         let manifest = frontend::project::load_manifest(&ws_root)?.ok_or_else(|| {
             Diagnostic::new(Code::E108, "workspace has no Project.config".to_string())
         })?;
@@ -5758,6 +5758,12 @@ fn no_manifest() -> Diagnostic {
 
 fn scope_of(start: &std::path::Path) -> Result<std::path::PathBuf, Diagnostic> {
     frontend::project::find_workspace_root(&start).ok_or_else(no_manifest)
+}
+
+fn workspace_scope_of(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let scope = frontend::project::find_workspace_root(start)?;
+    let manifest = frontend::project::load_manifest(&scope).ok()??;
+    manifest.workspace.is_some().then_some(scope)
 }
 
 pub fn resolve_member(

@@ -4908,7 +4908,7 @@ fn workspace_sibling(
     proj_root: &Path,
     pkg: &str,
 ) -> Result<Option<(PathBuf, Arc<ProjectConfig>)>, Diagnostic> {
-    let ws_root = match project::find_workspace_root_strict(proj_root) {
+    let ws_root = match project::find_workspace_root(proj_root) {
         Some(r) => r,
         None => return Ok(None),
     };
@@ -5137,7 +5137,7 @@ fn dep_expected_root(
         return std::fs::canonicalize(&dir).ok();
     }
     if kind == KIND_WORKSPACE {
-        let ws_root = project::find_workspace_root_strict(entry_root)?;
+        let ws_root = project::find_workspace_root(entry_root)?;
         let manifest = project::load_manifest(&ws_root).ok()??;
         let members = project::resolve_workspace_members(&ws_root, &manifest.workspace?).ok()?;
         let (member_root, _) = members.get(pkg)?;

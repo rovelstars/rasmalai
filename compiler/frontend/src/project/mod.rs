@@ -499,10 +499,54 @@ pub fn find_workspace_root_strict(start: &Path) -> Option<PathBuf> {
     }
 }
 
+fn workspace_member_roots(ws_root: &Path, ws: &WorkspaceConfig) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for pattern in &ws.members {
+        if let Some(prefix) = pattern.strip_suffix("/*") {
+            let base = ws_root.join(prefix);
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.is_dir()
+                            && path.join(MANIFEST_FILE).is_file()
+                    })
+                    .collect();
+                paths.sort();
+                roots.extend(paths);
+            }
+        } else {
+            roots.push(ws_root.join(pattern));
+        }
+    }
+    roots
+}
+
 pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
-    match find_workspace_root_strict(start) {
-        Some(r) => Some(r),
-        None => find_project_root(start),
+    let proj_root = find_project_root(start)?;
+    let Some(ws_root) = find_workspace_root_strict(start) else {
+        return Some(proj_root);
+    };
+    if proj_root == ws_root || !proj_root.starts_with(&ws_root) {
+        return Some(proj_root);
+    }
+    let manifest = match load_manifest(&ws_root) {
+        Ok(Some(manifest)) => manifest,
+        _ => return Some(ws_root),
+    };
+    let Some(ws) = &manifest.workspace else {
+        return Some(ws_root);
+    };
+    let is_member = workspace_member_roots(&ws_root, ws).iter().any(|root| {
+        root == &proj_root
+            || std::fs::canonicalize(root)
+                .is_ok_and(|canon| canon == proj_root)
+    });
+    if is_member {
+        Some(ws_root)
+    } else {
+        Some(proj_root)
     }
 }
 
@@ -5201,6 +5245,64 @@ mod tests {
         let manifest = load_manifest(&dir).unwrap().unwrap();
         assert!(manifest.project.is_none());
         assert!(manifest.workspace.is_some());
+    }
+
+    fn write_project(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            format!(
+                "export default {{\n    project: {{ name: \"{name}\", version: \"0.1.0\" }}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn workspace_root_wins_for_members_but_not_nested_projects() {
+        let ws = crate::scratch::dir("pcfg-ws-scope");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join(MANIFEST_FILE),
+            "export default {\n    workspace: { members: [\"alpha\"] }\n}\n",
+        )
+        .unwrap();
+        let alpha = ws.join("alpha");
+        write_project(&alpha, "alpha");
+        let alpha_src = alpha.join("src");
+        std::fs::create_dir_all(&alpha_src).unwrap();
+        let demo = alpha.join("examples").join("demo");
+        write_project(&demo, "demo");
+        let demo_src = demo.join("src");
+        std::fs::create_dir_all(&demo_src).unwrap();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert_eq!(find_workspace_root(&ws), Some(canon(&ws)));
+        assert_eq!(find_workspace_root(&alpha), Some(canon(&ws)));
+        assert_eq!(find_workspace_root(&alpha_src), Some(canon(&ws)));
+        assert_eq!(find_workspace_root(&demo), Some(canon(&demo)));
+        assert_eq!(find_workspace_root(&demo_src), Some(canon(&demo)));
+        assert_eq!(
+            find_workspace_root_strict(&demo),
+            Some(canon(&ws))
+        );
+    }
+
+    #[test]
+    fn workspace_root_wins_for_glob_members_but_not_nested_projects() {
+        let ws = crate::scratch::dir("pcfg-ws-glob-scope");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join(MANIFEST_FILE),
+            "export default {\n    workspace: { members: [\"crates/*\"] }\n}\n",
+        )
+        .unwrap();
+        let one = ws.join("crates").join("one");
+        write_project(&one, "one");
+        let tool = one.join("tool");
+        write_project(&tool, "tool");
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert_eq!(find_workspace_root(&one), Some(canon(&ws)));
+        assert_eq!(find_workspace_root(&tool), Some(canon(&tool)));
     }
 
     #[test]

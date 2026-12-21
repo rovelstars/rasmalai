@@ -22,7 +22,7 @@ const GLOBAL_CHUNK_INFLIGHT: usize = 32;
 const POOL_MAX_PER_HOST: usize = 16;
 
 pub fn cache_anchor(proj_root: &Path) -> PathBuf {
-    project::find_workspace_root_strict(proj_root).unwrap_or_else(|| proj_root.to_path_buf())
+    project::find_workspace_root(proj_root).unwrap_or_else(|| proj_root.to_path_buf())
 }
 
 fn override_marks() -> &'static std::sync::Mutex<BTreeSet<String>> {

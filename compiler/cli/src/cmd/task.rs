@@ -45,7 +45,7 @@ fn select_project(package: Option<&str>) -> Result<cli::task::TaskProject, diagn
                 )
             })?;
             let scope_root =
-                frontend::project::find_workspace_root_strict(&dir).unwrap_or_else(|| dir.clone());
+                frontend::project::find_workspace_root(&dir).unwrap_or_else(|| dir.clone());
             cli::task::TaskProject::load(dir, scope_root)
         }
     }
