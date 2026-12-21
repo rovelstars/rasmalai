@@ -161,6 +161,7 @@ pub fn fresh_builtin(name: &str) -> bool {
     matches!(
         name,
         "__rnx_json_parse"
+            | "__rnx_json_parse_err"
             | "__rnx_json_parse_typed"
             | "__rnx_json_stringify"
             | "__rnx_string_concat"

@@ -1523,6 +1523,11 @@ pub(super) fn build_module_subset<'ctx>(
         ptr_t.fn_type(&[i64t.into()], false),
         None,
     );
+    module.add_function(
+        "rnx_json_parse_err",
+        ptr_t.fn_type(&[i64t.into()], false),
+        None,
+    );
     module.add_function("rnx_json_unwrap", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function(
         "rnx_dns_lookup_start",
@@ -2991,6 +2996,7 @@ struct RuntimeSymbols<'a> {
     gmap_next_key: FunctionValue<'a>,
     gmap_key_at: FunctionValue<'a>,
     json_parse: FunctionValue<'a>,
+    json_parse_err: FunctionValue<'a>,
     json_parse_typed: FunctionValue<'a>,
     json_stringify_into: FunctionValue<'a>,
     json_stringify: FunctionValue<'a>,
@@ -3330,6 +3336,7 @@ fn resolve_runtime_symbols<'a>(
     let gmap_next_key = runtime_fn("rnx_gmap_next_key")?;
     let gmap_key_at = runtime_fn("rnx_gmap_key_at")?;
     let json_parse = runtime_fn("rnx_json_parse")?;
+    let json_parse_err = runtime_fn("rnx_json_parse_err")?;
     let json_parse_typed = runtime_fn("rnx_json_parse_typed")?;
     let json_stringify_into = runtime_fn("rnx_json_stringify_into")?;
     let json_stringify = runtime_fn("rnx_json_stringify")?;
@@ -3658,6 +3665,7 @@ fn resolve_runtime_symbols<'a>(
         gmap_next_key,
         gmap_key_at,
         json_parse,
+        json_parse_err,
         json_parse_typed,
         json_stringify_into,
         json_stringify,
@@ -3997,7 +4005,7 @@ fn lower_fn<'a>(
         proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_features, cpu_has, hw_register, hw_register_code, hw_enable, hw_disable, hw_enabled, hw_end, port_in, port_out, asm_wait, asm_pause, asm_barrier, sysreg_read, sysreg_write, msr_read, msr_write, cpuid, rdtsc, cr3_read, cr3_write, invlpg, dc_cvac, ic_ivau, asm_dsb, asm_dmb, asm_isb,
         map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
-        gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
+        gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_err, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
         dns_lookup_start, dns_lookup_wait, dns_lookup_get, dns_lookup_error, sync_atomic_get, black_box, sync_atomic_set, sync_atomic_fetch_add,
         sync_atomic_cas, ptr_atomic_load_i64, ptr_atomic_store_i64, ptr_atomic_fetch_add_i64, ptr_atomic_cas_i64, ptr_atomic_load_i8, ptr_atomic_store_i8, ptr_atomic_fetch_add_i8, ptr_atomic_cas_i8, array_sync_from_any, sync_channel_send, sync_channel_send_str, sync_channel_send_obj, sync_channel_send_array, sync_channel_recv, sync_channel_try_recv, sync_channel_len,
         fs_pool_depth, sync_channel_drop, debug_live, defer_push, defer_pop, defer_len, any_tag, obj_class,
@@ -4357,6 +4365,7 @@ fn lower_fn<'a>(
         gmap_next_key,
         gmap_key_at,
         json_parse,
+        json_parse_err,
         json_parse_typed,
         json_stringify_into,
         json_stringify,

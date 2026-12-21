@@ -78,6 +78,23 @@ reports `json parse error: <reason> at offset <n>`. Text after the top-level
 value is an error too. More than 64 levels of nesting reports
 `json max depth exceeded`.
 
-Because a failure aborts, treat parsing as an operation on trusted input.
-Check a document that comes from a user or the network before you parse it.
-There is no `Result` form of the parser.
+Because a failure aborts, treat `parse()` as an operation on trusted input.
+For input from a user or the network, use `JSON.tryParse()` instead. It
+returns `Result<Any, String>`: `Ok` holds the decoded value, and `Err` holds
+the same message `parse()` aborts with, offset included.
+
+```rnx
+import { JSON } from "@std/json";
+
+let r = JSON.tryParse("[1,");
+println!(r.isErr());
+switch r {
+case .Ok(v): println!(JSON.stringify(v)); pass;
+case .Err(e): println!(e); pass;
+}
+```
+
+```text
+true
+json parse error: unexpected end at offset 3
+```

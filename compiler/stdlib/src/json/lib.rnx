@@ -47,6 +47,7 @@ import {
 } from runtime "core";
 import {
     fn __rnx_json_parse(text: String): Any,
+    fn __rnx_json_parse_err(text: String): String,
     fn __rnx_json_stringify(value: Any): String,
     fn __rnx_json_stringify_into(value: Any, buf: Int, pos: Int): Int,
     fn __rnx_json_unwrap(handle: Int): Int,
@@ -107,6 +108,28 @@ class JSON {
     */
     static fn parse(text: String): Any {
         return __rnx_json_parse(text);
+    }
+
+    /**
+    * Parses a JSON document like `parse`, but reports malformed input
+    * as an `Err` instead of aborting. The error is the same message
+    * `parse` aborts with: `json parse error: <reason> at offset <n>`,
+    * or `json max depth exceeded` past 64 levels of nesting.
+    * @param text JSON source text.
+    * @returns `Ok` holding the decoded value as `Any`, or `Err`
+    * holding the parse error message.
+    * @example
+    * import { JSON } from "@std/json";
+    *
+    * println!(JSON.tryParse("[1, 2]").isOk());
+    * println!(JSON.tryParse("[1,").isErr());
+    */
+    static fn tryParse(text: String): Result<Any, String> {
+        let e = __rnx_json_parse_err(text);
+        if e.len() != 0 {
+            return Result.Err<Any, String>(e);
+        }
+        return Result.Ok<Any, String>(__rnx_json_parse(text));
     }
 
     /**

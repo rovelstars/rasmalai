@@ -30,8 +30,8 @@ an existing handle as a map and takes the handle over. Read fields with
 `Map.get()`, `has()`, `len()`, `keys()`, and `values()`.
 
 Documents may nest 64 levels deep. A repeated key keeps its last value.
-Malformed input aborts with a parse message and offset rather than returning
-an error value.
+Malformed input aborts with a parse message and offset. `JSON.tryParse()`
+returns that message as an `Err` instead of aborting.
 
 For structs and classes, `JSON.parse<T>()` and `JSON.decode<T>()` read an
 object document straight into `T` without a tape or a map. Keys are matched
@@ -40,7 +40,7 @@ keys decode as null.
 
 ## The JSON class
 
-- `JSON`: `parse()`, `parse<T>()`, `decode<T>()`, `stringify()`,
+- `JSON`: `parse()`, `tryParse()`, `parse<T>()`, `decode<T>()`, `stringify()`,
   `stringifyInto()`, `parseObject()`, `asMap()`.
 
 ## Guides

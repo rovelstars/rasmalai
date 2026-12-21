@@ -4037,6 +4037,36 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if &**n == "__rnx_json_parse_err" {
+                    let v = load(cx, args[0])?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.json_parse_err, &[v.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(p) => {
+                            if let Some(d) = dst {
+                                let h = cx
+                                    .builder
+                                    .build_ptr_to_int(
+                                        p.into_pointer_value(),
+                                        cx.context.i64_type(),
+                                        "",
+                                    )
+                                    .map_err(err)?;
+                                store(cx, *d, h.into())?;
+                                own(cx, *d);
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: json parse err returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 if &**n == "__rnx_json_stringify" {
                     let v = load(cx, args[0])?;
                     let site = cx

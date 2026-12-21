@@ -262,6 +262,7 @@ rnx_io_warn_missing_arg
 rnx_io_winsize
 rnx_irq_dispatch
 rnx_json_parse
+rnx_json_parse_err
 rnx_json_parse_typed
 rnx_json_proxy_release
 rnx_json_release_elem

@@ -458,6 +458,7 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_io_read_line", "io", &[], "String", &[Sink::TermRead]),
     d("__rnx_io_winsize", "io", &[], "Array<Int>", &[Sink::TermRead]),
     d("__rnx_json_parse", "json", &["String"], "Any", &[]),
+    d("__rnx_json_parse_err", "json", &["String"], "String", &[]),
     d("__rnx_json_parse_typed", "json", &["String", "String"], "Array", &[]),
     d("__rnx_json_stringify", "json", &["Any"], "String", &[]),
     d("__rnx_json_stringify_into", "json", &["Any", "Int", "Int"], "Int", &[]),

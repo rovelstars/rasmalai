@@ -7,7 +7,7 @@ use super::super::io::*;
 use super::super::json_tape::{
     array_count, array_iter, bool_at, float_at, int_at, key_at, object_count, object_iter,
     parse_tape, parse_typed, split_typed_desc, str_at, tape_handle_id, tape_is_handle,
-    tape_key_eq, tape_materialize, tape_materialize_fast, tape_release, tape_release_fast, tape_resolve, tape_resolve_fast, tape_tag, tape_upgrade_get,
+    tape_handle_magic, tape_key_eq, tape_materialize, tape_materialize_fast, tape_release, tape_release_fast, tape_resolve, tape_resolve_fast, tape_retain, tape_tag, tape_upgrade_get,
     tape_upgrade_set, tape_write_doc, JsonDoc, TypedVal, TAPE_ARRAY, TAPE_BOOL, TAPE_FLOAT,
     TAPE_INT, TAPE_NULL, TAPE_STR,
 };
@@ -880,6 +880,12 @@ pub unsafe extern "C" fn rnx_gmap_free(map: *mut u8) {
     }
 }
 
+fn tape_retain_if_handle(bits: u64) {
+    if tape_handle_magic(bits) {
+        tape_retain(bits);
+    }
+}
+
 unsafe fn tape_read(handle: u64, key: u64) -> Option<u64> {
     let up = tape_upgrade_get(handle);
     if !up.is_null() {
@@ -1184,7 +1190,11 @@ unsafe fn tape_upgrade(handle: u64) -> *mut u8 {
             let vb = tape_to_any(&t.doc, v);
             rnx_gmap_set(map, kb, vb);
             rnx_any_release(kb);
-            rnx_any_release(vb);
+            if tape_handle_magic(vb) {
+                tape_release_elem(vb);
+            } else {
+                rnx_any_release(vb);
+            }
         }
         map
     }
@@ -1318,6 +1328,21 @@ unsafe fn json_deep_free_map(map: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_json_parse_err(text: *const u8) -> *mut u8 {
+    let bytes = str_bytes(text);
+    match parse_tape(bytes) {
+        Ok(_) => alloc_str(""),
+        Err(e) => {
+            if e.is_depth {
+                alloc_str("json max depth exceeded")
+            } else {
+                alloc_str(&format!("json parse error: {} at offset {}", e.msg, e.offset))
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_json_parse(text: *const u8) -> u64 {
     let bytes = str_bytes(text);
     let doc = match parse_tape(bytes) {
@@ -1346,6 +1371,7 @@ pub unsafe extern "C" fn rnx_json_unwrap(any: u64) -> u64 {
         }
     }
     if json_map_contains(any) || tape_is_handle(any) {
+        tape_retain_if_handle(any);
         return any;
     }
     let tracked = heap_tracked(any);
@@ -2128,6 +2154,43 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn json_upgraded_map_repeated_get_free_cycles_do_not_drift() {
+        unsafe {
+            let text = alloc_str("{\"a\":{\"b\":42},\"z\":1}");
+            let root = rnx_json_unwrap(rnx_json_parse(text));
+            rnx_release_str(text);
+            let keys = rnx_gmap_keys(root as *const u8);
+            assert!(!keys.is_null());
+            assert_eq!(rnx_array_len(keys as *const u8), 2);
+            rnx_release_array(keys, 8, None);
+            let ka = json_box_str("a");
+            let kb = json_box_str("b");
+            for _ in 0..1000 {
+                let a_alias = rnx_gmap_get(root as *mut u8, ka);
+                assert!(tape_is_handle(a_alias));
+                let a = rnx_json_unwrap(a_alias);
+                let a_again = rnx_json_unwrap(a_alias);
+                assert_eq!(a, a_again);
+                let v = rnx_gmap_get(a as *mut u8, kb);
+                let s = rnx_json_stringify(v);
+                assert_eq!(str_bytes(s), b"42");
+                rnx_release_str(s);
+                rnx_any_release(v);
+                rnx_gmap_free(a_again as *mut u8);
+                rnx_gmap_free(a as *mut u8);
+            }
+            let z = rnx_gmap_get(root as *mut u8, json_box_str("z"));
+            let zs = rnx_json_stringify(z);
+            assert_eq!(str_bytes(zs), b"1");
+            rnx_release_str(zs);
+            rnx_any_release(z);
+            rnx_any_release(ka);
+            rnx_any_release(kb);
+            rnx_gmap_free(root as *mut u8);
+        }
     }
 
     #[test]
@@ -10101,6 +10164,29 @@ fn tape_resolve(handle: u64) -> Option<TapeRef> {
     Some(TapeRef { doc: e.doc.clone(), root, upgraded })
 }
 
+fn tape_handle_magic(handle: u64) -> bool {
+    handle >> 56 == 0x54
+}
+
+fn tape_retain(handle: u64) -> bool {
+    let id = tape_handle_id(handle);
+    if !tape_id_ok(id) {
+        return false;
+    }
+    if let Some(entry) = tls_fast_entry(id) {
+        entry.refs.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let docs = TAPE_DOCS_FS.lock();
+    match docs.get(&id) {
+        Some(e) => {
+            e.refs.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
 fn tape_release_fast(handle: u64) -> bool {
     let entry = match tls_fast_entry(tape_handle_id(handle)) {
         Some(e) => e,
@@ -10570,6 +10656,12 @@ fn split_typed_desc(desc: &str) -> Vec<(Vec<u8>, u8)> {
     out
 }
 
+fn tape_retain_if_handle(bits: u64) {
+    if tape_handle_magic(bits) {
+        tape_retain(bits);
+    }
+}
+
 unsafe fn tape_read(handle: u64, key: u64) -> Option<u64> {
     let up = tape_upgrade_get(handle);
     if !up.is_null() {
@@ -10726,7 +10818,11 @@ unsafe fn tape_upgrade(handle: u64) -> *mut u8 {
             let vb = tape_to_any(&t.doc, v);
             rnx_gmap_set(map, kb, vb);
             rnx_any_release(kb);
-            rnx_any_release(vb);
+            if tape_handle_magic(vb) {
+                tape_release_elem(vb);
+            } else {
+                rnx_any_release(vb);
+            }
         }
         map
     }
@@ -10859,6 +10955,21 @@ unsafe fn json_deep_free_map(map: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_json_parse_err(text: *const u8) -> *mut u8 {
+    let bytes = str_bytes(text);
+    match parse_tape(bytes) {
+        Ok(_) => alloc_str(""),
+        Err(e) => {
+            if e.is_depth {
+                alloc_str("json max depth exceeded")
+            } else {
+                alloc_str(&format!("json parse error: {} at offset {}", e.msg, e.offset))
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_json_parse(text: *const u8) -> u64 {
     let bytes = str_bytes(text);
     let doc = match parse_tape(bytes) {
@@ -10887,6 +10998,7 @@ pub unsafe extern "C" fn rnx_json_unwrap(any: u64) -> u64 {
         }
     }
     if json_map_contains(any) || tape_is_handle(any) {
+        tape_retain_if_handle(any);
         return any;
     }
     let tracked = heap_tracked(any);

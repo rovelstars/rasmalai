@@ -44,3 +44,49 @@ test fn missingKeyAndNonFiniteStringify() {
     assert(JSON.stringify(Math.sqrt(0.0 - 1.0)) == "null", "NaN renders as null");
     assert(JSON.stringify(m.get("a")) == "1", "present key still reads after missing lookups");
 }
+
+test fn multiPassAfterKeysUpgrade() {
+    let root = JSON.parseObject("\{\"a\": \{\"b\": \{\"c\": 42, \"name\": \"hello\"}}, \"z\": 1}");
+    assert(root.keys().join(",") == "a,z", "keys upgrade before traversal");
+    let i = 0;
+    while i < 300 {
+        let a = JSON.asMap(root.get("a"));
+        let b = JSON.asMap(a.get("b"));
+        assert(JSON.stringify(b.get("c")) == "42", "multi-pass nested int reads back");
+        assert(JSON.stringify(b.get("name")) == "\"hello\"", "multi-pass nested string reads back");
+        i = i + 1;
+    }
+    assert(JSON.stringify(root.get("z")) == "1", "root still reads after traversal");
+}
+
+test fn tryParseOkAndErr() {
+    let ok = JSON.tryParse("[1, 2]");
+    assert(ok.isOk(), "tryParse accepts valid input");
+    assert(JSON.stringify(ok.unwrap()) == "[1,2]", "tryParse value matches parse");
+    let bad = JSON.tryParse("[1,");
+    assert(bad.isErr(), "tryParse rejects malformed input without aborting");
+    switch bad {
+    case .Ok(v): assert(false, "tryParse malformed must not be Ok"); pass;
+    case .Err(e): assert(e == "json parse error: unexpected end at offset 3", "tryParse error carries offset"); pass;
+    }
+}
+
+test fn tryParseDepthError() {
+    let text = "";
+    let i = 0;
+    while i < 70 {
+        text = text + "[";
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 70 {
+        text = text + "]";
+        j = j + 1;
+    }
+    let r = JSON.tryParse(text);
+    assert(r.isErr(), "tryParse reports depth overflow as Err");
+    switch r {
+    case .Ok(v): assert(false, "depth overflow must not be Ok"); pass;
+    case .Err(e): assert(e == "json max depth exceeded", "depth error message"); pass;
+    }
+}

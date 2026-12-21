@@ -43,6 +43,7 @@ impl<'a> Machine<'a> {
             _ => {
                 let h = self.gmaps.alloc();
                 self.json_maps.insert(h);
+                self.json_refs.insert(h, 1);
                 for (k, v) in object_iter(&doc.nodes, idx) {
                     let key = match std::str::from_utf8(key_at(doc, k)) {
                         Ok(s) => s.to_string(),
@@ -79,11 +80,37 @@ impl<'a> Machine<'a> {
     }
 
 
-    pub(super) fn json_free_deep(&mut self, h: i64, _st: &mut crate::value::GenericMapState) -> Result<(), ExecError> {
-        // Only untrack h itself. Child object handles can be returned by
-        // Map.get and outlive this map, so freeing them here would leave
-        // live Pointer values pointing at deleted maps.
+    pub(super) fn json_retain_ref(&mut self, h: i64) {
+        if let Some(r) = self.json_refs.get_mut(&h) {
+            *r += 1;
+        }
+    }
+
+    pub(super) fn json_release_ref(&mut self, h: i64) -> Result<(), ExecError> {
+        if !self.json_maps.contains(&h) {
+            return Ok(());
+        }
+        let refs = self.json_refs.get_mut(&h);
+        match refs {
+            Some(r) if *r > 1 => {
+                *r -= 1;
+                return Ok(());
+            }
+            Some(r) => *r = 0,
+            None => {}
+        }
         self.json_maps.remove(&h);
+        self.json_refs.remove(&h);
+        if let Some(mut st) = self.gmaps.remove(h) {
+            for v in st.drain() {
+                match v {
+                    Value::Pointer(ph) if self.json_maps.contains(&ph) => {
+                        self.json_release_ref(ph)?;
+                    }
+                    other => self.drop_value(other)?,
+                }
+            }
+        }
         Ok(())
     }
 

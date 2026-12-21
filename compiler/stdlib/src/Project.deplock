@@ -131,7 +131,7 @@ export default {
             name: "@std/json",
             version: "0.5.1",
             source: "path:json",
-            checksum: "3e1978a1209dfb61d8f64d9111362538786868d01d2b42c13c67897b6748d61c",
+            checksum: "46f1bdecc162bf1073ea6bcfa272915cef93c5fde8a56736d98e3a7a0f1508ff",
             license: "unknown",
             link: "static",
             dependencies: [],

@@ -271,6 +271,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) gmap_next_key: FunctionValue<'ctx>,
     pub(super) gmap_key_at: FunctionValue<'ctx>,
     pub(super) json_parse: FunctionValue<'ctx>,
+    pub(super) json_parse_err: FunctionValue<'ctx>,
     pub(super) json_parse_typed: FunctionValue<'ctx>,
     pub(super) json_stringify_into: FunctionValue<'ctx>,
     pub(super) json_stringify: FunctionValue<'ctx>,

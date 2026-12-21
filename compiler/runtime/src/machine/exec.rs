@@ -351,6 +351,11 @@ impl<'a> Machine<'a> {
                 if fr.owned.contains(dst) {
                     self.drop_local(fr, *dst)?;
                 }
+                if let Value::Pointer(ph) = &v {
+                    if self.json_maps.contains(ph) {
+                        self.json_retain_ref(*ph);
+                    }
+                }
                 fr.locals[*dst as usize] = self.shared(v);
                 if heap_owning_ty(self.local_ty(fr, *dst)) {
                     self.own(fr, *dst);

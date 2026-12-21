@@ -514,6 +514,7 @@ enum BuiltinId {
     RnxRegexReplace,
     RnxRegexSplit,
     RnxJsonParse,
+    RnxJsonParseErr,
     RnxJsonStringify,
     RnxJsonStringifyInto,
     RnxJsonParseTyped,
@@ -896,6 +897,7 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_regex_replace", BuiltinId::RnxRegexReplace),
     ("__rnx_regex_split", BuiltinId::RnxRegexSplit),
     ("__rnx_json_parse", BuiltinId::RnxJsonParse),
+    ("__rnx_json_parse_err", BuiltinId::RnxJsonParseErr),
     ("__rnx_json_stringify", BuiltinId::RnxJsonStringify),
     ("__rnx_json_stringify_into", BuiltinId::RnxJsonStringifyInto),
     ("__rnx_json_parse_typed", BuiltinId::RnxJsonParseTyped),
@@ -3229,9 +3231,12 @@ impl<'a> Machine<'a> {
                 Ok(Value::Int(self.gmaps.alloc()))
             }
             Some(BuiltinId::RnxGmapFree) => match args.as_slice() {
+                [Value::Int(h)] if self.json_maps.contains(h) => {
+                    self.json_release_ref(*h)?;
+                    Ok(Value::Null)
+                }
                 [Value::Int(h)] => match self.gmaps.remove(*h) {
                     Some(mut st) => {
-                        self.json_free_deep(*h, &mut st)?;
                         for v in st.drain() {
                             self.drop_value(v)?;
                         }
@@ -3260,7 +3265,14 @@ impl<'a> Machine<'a> {
                 [Value::Int(h), k] => {
                     let key = Self::gmap_key(k)?;
                     match self.gmaps.with(*h, |m| m.get(&key)) {
-                        Some(Some(v)) => Ok(self.shared(v)),
+                        Some(Some(v)) => {
+                            if let Value::Pointer(ph) = &v {
+                                if self.json_maps.contains(ph) {
+                                    self.json_retain_ref(*ph);
+                                }
+                            }
+                            Ok(self.shared(v))
+                        }
                         Some(None) => Ok(Value::Null),
                         None => Err(ExecError::Fatal("get on dead map".to_string())),
                     }
@@ -3321,7 +3333,16 @@ impl<'a> Machine<'a> {
             },
             Some(BuiltinId::RnxGmapValues) => match args.as_slice() {
                 [Value::Int(h)] => match self.gmaps.with(*h, |m| m.live_vals()) {
-                    Some(v) => Ok(self.new_array(v)),
+                    Some(v) => {
+                        for x in &v {
+                            if let Value::Pointer(ph) = x {
+                                if self.json_maps.contains(ph) {
+                                    self.json_retain_ref(*ph);
+                                }
+                            }
+                        }
+                        Ok(self.new_array(v))
+                    }
                     None => Err(ExecError::Fatal("values on dead map".to_string())),
                 },
                 _ => Err(self.native_value_error(span)),
@@ -3462,6 +3483,22 @@ impl<'a> Machine<'a> {
                             }
                         }
                     }
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxJsonParseErr) => match args.as_slice() {
+                [Value::Str(s)] => {
+                    let msg = match crate::native::json_tape::parse_tape(s.as_bytes()) {
+                        Ok(_) => String::new(),
+                        Err(e) => {
+                            if e.is_depth {
+                                "json max depth exceeded".to_string()
+                            } else {
+                                format!("json parse error: {} at offset {}", e.msg, e.offset)
+                            }
+                        }
+                    };
+                    Ok(Value::Str(std::sync::Arc::from(msg)))
                 }
                 _ => Err(self.native_value_error(span)),
             },
@@ -4230,7 +4267,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 379);
+        assert_eq!(BUILTIN_NAMES.len(), 380);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

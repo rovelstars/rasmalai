@@ -1472,6 +1472,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_json_stringify as *const () as usize,
             ),
             (
+                "rnx_json_parse_err",
+                runtime::native::rnx_json_parse_err as *const () as usize,
+            ),
+            (
                 "rnx_json_unwrap",
                 runtime::native::rnx_json_unwrap as *const () as usize,
             ),

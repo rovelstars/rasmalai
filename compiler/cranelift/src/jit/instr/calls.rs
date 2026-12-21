@@ -354,6 +354,7 @@ impl<M: Module> FnLower<'_, M> {
                     }
                     CallTarget::Builtin(n)
                         if &**n == "__rnx_json_parse"
+                            || &**n == "__rnx_json_parse_err"
                             || &**n == "__rnx_json_parse_typed"
                             || &**n == "__rnx_json_stringify"
                             || &**n == "__rnx_json_stringify_into"

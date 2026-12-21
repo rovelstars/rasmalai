@@ -1046,6 +1046,29 @@ pub fn tape_resolve(handle: u64) -> Option<TapeRef> {
     Some(TapeRef { doc: e.doc.clone(), root, upgraded })
 }
 
+pub fn tape_handle_magic(handle: u64) -> bool {
+    handle >> 56 == 0x54
+}
+
+pub fn tape_retain(handle: u64) -> bool {
+    let id = tape_handle_id(handle);
+    if !tape_id_ok(id) {
+        return false;
+    }
+    if let Some(entry) = tls_fast_entry(id) {
+        entry.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    let docs = TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner());
+    match docs.by_id.get(&id) {
+        Some(e) => {
+            e.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn tape_release_fast(handle: u64) -> bool {
     let entry = match tls_fast_entry(tape_handle_id(handle)) {
         Some(e) => e,
@@ -1746,5 +1769,19 @@ mod tests {
         assert!(tape_resolve(h3).is_some());
         assert!(tape_release(h3).is_some());
         assert!(tape_release(h_other).is_some());
+    }
+
+    #[test]
+    fn retain_keeps_doc_alive_until_balanced_release() {
+        let d = Arc::new(parse_tape(b"{\"a\":1}").unwrap());
+        let h = tape_materialize(&d, 0);
+        assert!(tape_handle_magic(h));
+        assert!(!tape_handle_magic(0));
+        assert!(tape_retain(h));
+        assert!(tape_release(h).is_none());
+        assert!(tape_is_handle(h));
+        assert!(tape_release(h).is_some());
+        assert!(!tape_is_handle(h));
+        assert!(!tape_retain(h));
     }
 }
