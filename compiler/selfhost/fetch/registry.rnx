@@ -1,0 +1,798 @@
+//! Registry wire protocol from the Rust `fetch` module: discovery,
+//! the resolve request/response JSON shapes, and the HTTP transport.
+//!
+//! Transport mapping: Rust uses a hand-rolled HTTP/1.1 client for
+//! plain http and an HTTP/2 client (installed by the CLI) for https.
+//! This port uses `@std/web` `fetch`, which is HTTP/1.1 over TCP or
+//! TLS with manual redirects and no connection reuse. Bodies are
+//! buffered whole in memory and size caps are checked after the
+//! read instead of during it; a server that only speaks HTTP/2
+//! fails closed with a named transport error. Retries on retryable
+//! statuses happen without the Rust backoff sleep.
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    fetch,
+    RequestOptions,
+    Response
+} from "@std/web";
+import { ByteBuffer } from "@std/bytes";
+import {
+    parseJson,
+    jsonEscape,
+    jsonStringField,
+    JsonVal
+} from "./json";
+import {
+    decompressGzip
+} from "./gzip";
+import {
+    HaveEntry,
+    RegistryAuth,
+    authFailure,
+    isValidRange,
+    isFastFailOffline,
+    offlineDiagnostic,
+    REGISTRY_SPEC,
+    ENGINE_VERSION,
+    MAX_DOWNLOAD_BYTES,
+    MAX_CHUNK_BYTES,
+    MAX_CHUNK_ENTRIES
+} from "./fetch";
+import {
+    trimText,
+    trimEndChar,
+    lowerAscii,
+    joinPath,
+    isHex64,
+    containsString
+} from "./util";
+
+export class ReqEntry {
+    let name: String;
+    let range: String;
+
+    init(name: String, range: String) {
+        this.name = name;
+        this.range = range;
+    }
+}
+
+export class ChunkEntry {
+    let name: String;
+    let size: Int;
+    let dir: Bool;
+    let chunks: Array<String>;
+
+    init(name: String, size: Int, dir: Bool, chunks: Array<String>) {
+        this.name = name;
+        this.size = size;
+        this.dir = dir;
+        this.chunks = chunks;
+    }
+}
+
+export class ResolveNode {
+    let full: String;
+    let version: String;
+    let path: String;
+    let integrity: String;
+    let engineRange: String;
+    let deps: Array<String>;
+    let yanked: Bool;
+    let artifactDigest: String;
+    let hasArtifact: Bool;
+    let entries: Array<ChunkEntry>;
+    let hasEntries: Bool;
+
+    init(full: String, version: String, path: String, integrity: String, engineRange: String, deps: Array<String>, yanked: Bool, artifactDigest: String, hasArtifact: Bool, entries: Array<ChunkEntry>, hasEntries: Bool) {
+        this.full = full;
+        this.version = version;
+        this.path = path;
+        this.integrity = integrity;
+        this.engineRange = engineRange;
+        this.deps = deps;
+        this.yanked = yanked;
+        this.artifactDigest = artifactDigest;
+        this.hasArtifact = hasArtifact;
+        this.entries = entries;
+        this.hasEntries = hasEntries;
+    }
+}
+
+export class ResolveResponse {
+    let resolved: Array<ReqEntry>;
+    let base: String;
+    let levels: Array<Array<ResolveNode>>;
+
+    init(resolved: Array<ReqEntry>, base: String, levels: Array<Array<ResolveNode>>) {
+        this.resolved = resolved;
+        this.base = base;
+        this.levels = levels;
+    }
+}
+
+export class Discovery {
+    let spec: Int;
+    let capabilities: Array<String>;
+    let registry: String;
+
+    init(spec: Int, capabilities: Array<String>, registry: String) {
+        this.spec = spec;
+        this.capabilities = capabilities;
+        this.registry = registry;
+    }
+}
+
+export class RegistryReply {
+    let status: Int;
+    let specHeader: String;
+    let body: Array<Int>;
+    let contentEncoding: String;
+
+    init(status: Int, specHeader: String, body: Array<Int>, contentEncoding: String) {
+        this.status = status;
+        this.specHeader = specHeader;
+        this.body = body;
+        this.contentEncoding = contentEncoding;
+    }
+}
+
+export class FetchedPackage {
+    let name: String;
+    let version: String;
+    let dir: String;
+
+    init(name: String, version: String, dir: String) {
+        this.name = name;
+        this.version = version;
+        this.dir = dir;
+    }
+}
+
+fn replaceAllText(text: String, needle: String, repl: String): String {
+    if needle == "" {
+        return text;
+    }
+    let parts: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i + needle.length() <= text.length() {
+        if text.slice(i, i + needle.length()) == needle {
+            parts.push(text.slice(start, i));
+            parts.push(repl);
+            i = i + needle.length();
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    parts.push(text.slice(start, text.length()));
+    return parts.join("");
+}
+
+fn retryableStatus(status: Int): Bool {
+    return status == 429 || status == 502 || status == 503 || status == 504;
+}
+
+fn resolveRetryDelayMs(attempt: Int): Int {
+    let capped = attempt;
+    if capped > 4 {
+        capped = 4;
+    }
+    let v = 150;
+    let i = 0;
+    while i < capped {
+        v = v * 2;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn transportOnce(url: String, what: String, auth: RegistryAuth, isPost: Bool, postBody: String, manifestGet: Bool): Result<RegistryReply, Diagnostic> {
+    let opts = new RequestOptions(isPost? "POST": "GET");
+    let bearer = auth.bearerHeader();
+    if bearer != null {
+        opts.headers.set("Authorization", bearer as String);
+    }
+    if isPost {
+        opts.headers.set("Content-Type", "application/json");
+        opts.headers.set("Accept", "application/json");
+        opts.body = postBody;
+    } else {
+        opts.headers.set("Accept", "application/json");
+    }
+    if manifestGet {
+        opts.headers.set("Accept-Encoding", "gzip");
+    }
+    let waited = fetch(url, opts).wait();
+    if waited.isErr() {
+        return Result.Err<RegistryReply, Diagnostic>(new Diagnostic(Code.E108, "registry request failed: " + errTextOfWait(waited)));
+    }
+    let resp = waited.unwrap();
+    let body = respBodyBytesOf(resp);
+    if body.length() > MAX_DOWNLOAD_BYTES + 1 {
+        return Result.Err<RegistryReply, Diagnostic>(new Diagnostic(Code.E108, "registry response too large"));
+    }
+    let specHeader = respHeaderOf(resp, "rnx-registry-spec");
+    let enc = respHeaderOf(resp, "content-encoding");
+    return Result.Ok<RegistryReply, Diagnostic>(new RegistryReply(respStatusOf(resp), specHeader, body, enc));
+}
+
+fn errTextOfWait(r: Result<Response, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn respStatusOf(resp: Response): Int {
+    return resp.status;
+}
+
+fn respHeaderOf(resp: Response, name: String): String {
+    return resp.headers.get(name) ?? "";
+}
+
+fn respBodyBytesOf(resp: Response): Array<Int> {
+    return resp.bytes().toArray();
+}
+
+fn httpVia(url: String, what: String, auth: RegistryAuth, isPost: Bool, postBody: String, manifestGet: Bool): Result<RegistryReply, Diagnostic> {
+    let attempt = 0;
+    while true {
+        let got: Result<RegistryReply, Diagnostic> = transportOnce(url, what, auth, isPost, postBody, manifestGet);
+        if got.isOk() {
+            let reply = got.unwrap();
+            if retryableStatus(reply.status) && attempt < 3 {
+                attempt = attempt + 1;
+                continue;
+            }
+            return Result.Ok<RegistryReply, Diagnostic>(reply);
+        }
+        let e = errOfReply(got);
+        if isFastFailOffline(e.message) {
+            let detail = replaceAllText(e.message, url, "<registry>");
+            return Result.Err<RegistryReply, Diagnostic>(offlineDiagnostic(what, detail));
+        }
+        if attempt < 3 {
+            attempt = attempt + 1;
+            continue;
+        }
+        let wrapped = new Diagnostic(Code.E108, what + " failed: " + e.message);
+        if e.hint != null {
+            wrapped.withHint(e.hint as String);
+        }
+        return Result.Err<RegistryReply, Diagnostic>(wrapped);
+    }
+    return Result.Err<RegistryReply, Diagnostic>(new Diagnostic(Code.E108, "internal error"));
+}
+
+fn errOfReply(r: Result<RegistryReply, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn registryGet(url: String, what: String, auth: RegistryAuth): Result<RegistryReply, Diagnostic> {
+    return httpVia(url, what, auth, false, "", false);
+}
+
+fn registryManifestGet(url: String, what: String, auth: RegistryAuth): Result<RegistryReply, Diagnostic> {
+    return httpVia(url, what, auth, false, "", true);
+}
+
+fn registryPostJson(url: String, body: String, what: String, auth: RegistryAuth): Result<RegistryReply, Diagnostic> {
+    return httpVia(url, what, auth, true, body, false);
+}
+
+fn parseU64Text(s: String): Int {
+    let t = trimText(s);
+    if t == "" {
+        return -1;
+    }
+    let n = 0;
+    let i = 0;
+    while i < t.length() {
+        let c = t.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn discoverRegistry(base: String, auth: RegistryAuth): Result<Discovery, Diagnostic> {
+    let url = trimEndChar(base, "/") + "/api/version";
+    let replyRes: Result<RegistryReply, Diagnostic> = registryGet(url, "registry discovery", auth);
+    if replyRes.isErr() {
+        return Result.Err<Discovery, Diagnostic>(errOfDiscovery(replyRes));
+    }
+    let reply = replyRes.unwrap();
+    if reply.status == 401 {
+        return Result.Err<Discovery, Diagnostic>(authFailure("registry discovery", auth));
+    }
+    if reply.status != 200 {
+        return Result.Err<Discovery, Diagnostic>(new Diagnostic(Code.E108, "registry discovery failed: " + url + " returned HTTP " + reply.status.toString()));
+    }
+    let parsed = parseJson(reply.body);
+    if parsed.isErr() {
+        return Result.Err<Discovery, Diagnostic>(new Diagnostic(Code.E108, "registry discovery failed: " + url + " returned invalid JSON"));
+    }
+    let value = parsed.unwrap();
+    let specVal = value.get("spec");
+    let spec = -1;
+    if specVal != null {
+        spec = (specVal as JsonVal).asU64Or(-1);
+    }
+    if spec < 0 {
+        return Result.Err<Discovery, Diagnostic>(new Diagnostic(Code.E108, "registry discovery failed: " + url + " returned no `spec` number"));
+    }
+    if spec != REGISTRY_SPEC {
+        return Result.Err<Discovery, Diagnostic>(specMismatch(spec));
+    }
+    if reply.specHeader != "" {
+        let hn = parseU64Text(reply.specHeader);
+        if hn >= 0 && hn != REGISTRY_SPEC {
+            return Result.Err<Discovery, Diagnostic>(specMismatch(hn));
+        }
+    }
+    let caps: Array<String> = [];
+    let capsVal = value.get("capabilities");
+    if capsVal != null {
+        let cv = capsVal as JsonVal;
+        if cv.kind == "arr" {
+            let i = 0;
+            while i < cv.items.length() {
+                let item = cv.items[i];
+                if item.kind == "str" {
+                    caps.push(item.text);
+                }
+                i = i + 1;
+            }
+        }
+    }
+    let registryName = jsonStringField(value, "registry");
+    return Result.Ok<Discovery, Diagnostic>(new Discovery(REGISTRY_SPEC, caps, registryName));
+}
+
+fn errOfDiscovery(r: Result<RegistryReply, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn specMismatch(got: Int): Diagnostic {
+    return new Diagnostic(Code.E108, "registry speaks spec " + got.toString() + ", this CLI supports " + REGISTRY_SPEC.toString());
+}
+
+fn resolveRequestBody(requirements: Array<ReqEntry>, have: Array<HaveEntry>, inlineChunks: Bool): String {
+    let parts: Array<String> = ["\{\"requirements\": \{"];
+    let i = 0;
+    while i < requirements.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push("\"" + jsonEscape(requirements[i].name) + "\": \"" + jsonEscape(requirements[i].range) + "\"");
+        i = i + 1;
+    }
+    parts.push("}, \"have\": [");
+    let j = 0;
+    while j < have.length() {
+        if j > 0 {
+            parts.push(",");
+        }
+        let h = have[j];
+        parts.push("\{\"full\": \"" + jsonEscape(h.full) + "\", \"version\": \"" + jsonEscape(h.version) + "\", \"integrity\": \"" + jsonEscape(h.integrity) + "\"}");
+        j = j + 1;
+    }
+    parts.push("]");
+    parts.push(", \"engine\": \"" + jsonEscape(ENGINE_VERSION) + "\"");
+    if inlineChunks {
+        parts.push(", \"chunks\": true");
+    }
+    parts.push("}");
+    return parts.join("");
+}
+
+fn resolveKnownStatuses(): Array<Int> {
+    return[400, 404, 409, 410, 422, 429, 500, 502, 503, 504];
+}
+
+fn resolveStatusError(status: Int, body: Array<Int>): Diagnostic {
+    let codeStr = "";
+    let message = "";
+    let parsed = parseJson(body);
+    if parsed.isOk() {
+        let v = parsed.unwrap();
+        codeStr = jsonStringField(v, "code");
+        message = jsonStringField(v, "message");
+    }
+    let known = false;
+    let knownList = resolveKnownStatuses();
+    let i = 0;
+    while i < knownList.length() {
+        if knownList[i] == status {
+            known = true;
+        }
+        i = i + 1;
+    }
+    if !known {
+        let text = "registry replied HTTP " + status.toString() + ", which this client version does not understand - update the client";
+        if message != "" {
+            text = text + ": " + message;
+        } else if codeStr != "" {
+            text = text + " (code " + codeStr + ")";
+        }
+        return new Diagnostic(Code.E108, text);
+    }
+    if message != "" {
+        return new Diagnostic(Code.E108, message);
+    }
+    if codeStr != "" {
+        return new Diagnostic(Code.E108, "registry resolve failed (" + codeStr + ")");
+    }
+    return new Diagnostic(Code.E108, "registry resolve failed with HTTP " + status.toString());
+}
+
+fn badResolve(): Diagnostic {
+    return new Diagnostic(Code.E108, "registry resolve returned malformed JSON");
+}
+
+fn checkChunkEntryCap(count: Int, full: String, version: String): Result<String, Diagnostic> {
+    if count > MAX_CHUNK_ENTRIES {
+        let d = new Diagnostic(Code.E116, "chunk manifest of `" + full + "@" + version + "` lists " + count.toString() + " entries, over the " + MAX_CHUNK_ENTRIES.toString() + "-per-version limit");
+        d.withHint("the registry refuses versions over 4096 entries; run `rnx update` to move past this version or ask the maintainer to split the package");
+        return Result.Err<String, Diagnostic>(d);
+    }
+    return Result.Ok<String, Diagnostic>("");
+}
+
+fn parseEntries(items: Array<JsonVal>, full: String, version: String, badMsg: String): Result<Array<ChunkEntry>, Diagnostic> {
+    let cap = checkChunkEntryCap(items.length(), full, version);
+    if cap.isErr() {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(errOfCap(cap));
+    }
+    let out: Array<ChunkEntry> = [];
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        if item.kind != "obj" {
+            return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+        }
+        let nameVal = item.get("name");
+        if nameVal == null || (nameVal as JsonVal).kind != "str" {
+            return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+        }
+        let name = (nameVal as JsonVal).text;
+        let sizeVal = item.get("size");
+        if sizeVal == null {
+            return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+        }
+        let size = (sizeVal as JsonVal).asU64Or(-1);
+        if size < 0 {
+            return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+        }
+        let dirFlag = false;
+        let dirVal = item.get("dir");
+        if dirVal != null && (dirVal as JsonVal).kind == "bool" {
+            dirFlag = (dirVal as JsonVal).text == "true";
+        }
+        let chunksVal = item.get("chunks");
+        if chunksVal == null || (chunksVal as JsonVal).kind != "arr" {
+            return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+        }
+        let hashes: Array<String> = [];
+        let cv = chunksVal as JsonVal;
+        let j = 0;
+        while j < cv.items.length() {
+            let hitem = cv.items[j];
+            if hitem.kind != "str" {
+                return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+            }
+            hashes.push(hitem.text);
+            j = j + 1;
+        }
+        out.push(new ChunkEntry(name, size, dirFlag, hashes));
+        i = i + 1;
+    }
+    return Result.Ok<Array<ChunkEntry>, Diagnostic>(out);
+}
+
+fn errOfCap(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn parseNode(value: JsonVal): Result<ResolveNode, Diagnostic> {
+    if value.kind != "obj" {
+        return Result.Err<ResolveNode, Diagnostic>(badResolve());
+    }
+    let deps: Array<String> = [];
+    let depsVal = value.get("deps");
+    if depsVal != null {
+        let dv = depsVal as JsonVal;
+        if dv.kind != "arr" {
+            return Result.Err<ResolveNode, Diagnostic>(badResolve());
+        }
+        let i = 0;
+        while i < dv.items.length() {
+            let it = dv.items[i];
+            if it.kind != "str" {
+                return Result.Err<ResolveNode, Diagnostic>(badResolve());
+            }
+            deps.push(it.text);
+            i = i + 1;
+        }
+    }
+    let yanked = false;
+    let yankVal = value.get("yanked");
+    if yankVal != null && (yankVal as JsonVal).kind == "bool" {
+        yanked = (yankVal as JsonVal).text == "true";
+    }
+    let fullVal = value.get("full");
+    let versionVal = value.get("version");
+    let pathVal = value.get("path");
+    let integrityVal = value.get("integrity");
+    if fullVal == null || (fullVal as JsonVal).kind != "str" || versionVal == null || (versionVal as JsonVal).kind != "str" || pathVal == null || (pathVal as JsonVal).kind != "str" || integrityVal == null || (integrityVal as JsonVal).kind != "str" {
+        return Result.Err<ResolveNode, Diagnostic>(badResolve());
+    }
+    let full = (fullVal as JsonVal).text;
+    let version = (versionVal as JsonVal).text;
+    let entries: Array<ChunkEntry> = [];
+    let hasEntries = false;
+    let entriesVal = value.get("entries");
+    if entriesVal != null && (entriesVal as JsonVal).kind == "arr" {
+        let parsed = parseEntries((entriesVal as JsonVal).items, full, version, "registry resolve returned malformed chunk entries");
+        if parsed.isErr() {
+            return Result.Err<ResolveNode, Diagnostic>(errOfEntries(parsed));
+        }
+        entries = parsed.unwrap();
+        hasEntries = true;
+    }
+    let engineRange = jsonStringField(value, "engineRange");
+    let artifactDigest = jsonStringField(value, "artifactDigest");
+    let artVal = value.get("artifactDigest");
+    let hasArtifact = artVal != null && (artVal as JsonVal).kind == "str";
+    return Result.Ok<ResolveNode, Diagnostic>(new ResolveNode(full, version, (pathVal as JsonVal).text, (integrityVal as JsonVal).text, engineRange, deps, yanked, artifactDigest, hasArtifact, entries, hasEntries));
+}
+
+fn errOfEntries(r: Result<Array<ChunkEntry>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn parseResolve(body: Array<Int>): Result<ResolveResponse, Diagnostic> {
+    let parsed = parseJson(body);
+    if parsed.isErr() {
+        return Result.Err<ResolveResponse, Diagnostic>(badResolve());
+    }
+    let value = parsed.unwrap();
+    if value.kind != "obj" {
+        return Result.Err<ResolveResponse, Diagnostic>(badResolve());
+    }
+    let resolved: Array<ReqEntry> = [];
+    let resVal = value.get("resolved");
+    if resVal == null || (resVal as JsonVal).kind != "obj" {
+        return Result.Err<ResolveResponse, Diagnostic>(badResolve());
+    }
+    let rv = resVal as JsonVal;
+    let i = 0;
+    while i < rv.fieldNames.length() {
+        let item = rv.fieldVals[i];
+        if item.kind != "str" {
+            return Result.Err<ResolveResponse, Diagnostic>(badResolve());
+        }
+        resolved.push(new ReqEntry(rv.fieldNames[i], item.text));
+        i = i + 1;
+    }
+    let base = jsonStringField(value, "base");
+    let levels: Array<Array<ResolveNode>> = [];
+    let levelsVal = value.get("levels");
+    if levelsVal == null || (levelsVal as JsonVal).kind != "arr" {
+        return Result.Err<ResolveResponse, Diagnostic>(badResolve());
+    }
+    let lv = levelsVal as JsonVal;
+    let li = 0;
+    while li < lv.items.length() {
+        let row = lv.items[li];
+        if row.kind != "arr" {
+            return Result.Err<ResolveResponse, Diagnostic>(badResolve());
+        }
+        let nodes: Array<ResolveNode> = [];
+        let ni = 0;
+        while ni < row.items.length() {
+            let nodeRes = parseNode(row.items[ni]);
+            if nodeRes.isErr() {
+                return Result.Err<ResolveResponse, Diagnostic>(errOfNode(nodeRes));
+            }
+            nodes.push(nodeRes.unwrap());
+            ni = ni + 1;
+        }
+        levels.push(nodes);
+        li = li + 1;
+    }
+    return Result.Ok<ResolveResponse, Diagnostic>(new ResolveResponse(resolved, base, levels));
+}
+
+fn errOfNode(r: Result<ResolveNode, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn resolveRequirements(base: String, requirements: Array<ReqEntry>, have: Array<HaveEntry>, inlineChunks: Bool, auth: RegistryAuth): Result<ResolveResponse, Diagnostic> {
+    let i = 0;
+    while i < requirements.length() {
+        let req = requirements[i];
+        if !isValidRange(req.range) {
+            return Result.Err<ResolveResponse, Diagnostic>(new Diagnostic(Code.E108, "requirement for `" + req.name + "` is not a valid range (*, latest, X.Y.Z, ^, ~, >=)"));
+        }
+        i = i + 1;
+    }
+    let body = resolveRequestBody(requirements, have, inlineChunks);
+    let url = trimEndChar(base, "/") + "/api/v0/resolve";
+    let replyRes: Result<RegistryReply, Diagnostic> = registryPostJson(url, body, "registry resolve", auth);
+    if replyRes.isErr() {
+        return Result.Err<ResolveResponse, Diagnostic>(errOfResolveReply(replyRes));
+    }
+    let reply = replyRes.unwrap();
+    if reply.status == 401 {
+        return Result.Err<ResolveResponse, Diagnostic>(authFailure("registry resolve", auth));
+    }
+    if reply.status == 200 {
+        return parseResolve(reply.body);
+    }
+    return Result.Err<ResolveResponse, Diagnostic>(resolveStatusError(reply.status, reply.body));
+}
+
+fn errOfResolveReply(r: Result<RegistryReply, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn decodeChunkManifestBody(body: Array<Int>, encoding: String, full: String, version: String): Result<Array<Int>, Diagnostic> {
+    let tag = trimText(encoding);
+    if tag == "" || lowerAscii(tag) == "identity" {
+        return Result.Ok<Array<Int>, Diagnostic>(body);
+    }
+    if lowerAscii(tag) == "gzip" {
+        let outRes = decompressGzip(body);
+        if outRes.isErr() {
+            let inner = errOfGzip(outRes);
+            return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + full + "@" + version + "` claims gzip content encoding but cannot be decoded: " + inner.message));
+        }
+        let out = outRes.unwrap();
+        if out.length() > MAX_DOWNLOAD_BYTES {
+            return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + full + "@" + version + "` exceeds size limits"));
+        }
+        return Result.Ok<Array<Int>, Diagnostic>(out);
+    }
+    return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + full + "@" + version + "` uses unsupported content encoding `" + tag + "`"));
+}
+
+fn errOfGzip(r: Result<Array<Int>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn chunkFetchError(status: Int, body: Array<Int>, full: String, version: String): Diagnostic {
+    if status == 404 {
+        let codeStr = "";
+        let parsed = parseJson(body);
+        if parsed.isOk() {
+            codeStr = jsonStringField(parsed.unwrap(), "code");
+        }
+        if codeStr == "no-file-index" {
+            return new Diagnostic(Code.E108, "package `" + full + "@" + version + "` ships no file index");
+        }
+        return new Diagnostic(Code.E108, "package `" + full + "@" + version + "` does not exist");
+    }
+    if status == 410 {
+        let reason = "";
+        let parsed2 = parseJson(body);
+        if parsed2.isOk() {
+            reason = jsonStringField(parsed2.unwrap(), "reason");
+        }
+        if reason == "" {
+            return new Diagnostic(Code.E108, "package `" + full + "@" + version + "` was withdrawn; upgrade to a newer version");
+        }
+        return new Diagnostic(Code.E108, "package `" + full + "@" + version + "` was withdrawn (" + reason + "); upgrade to a newer version");
+    }
+    let message = "";
+    let parsed3 = parseJson(body);
+    if parsed3.isOk() {
+        message = jsonStringField(parsed3.unwrap(), "message");
+    }
+    if message == "" {
+        return new Diagnostic(Code.E108, "fetch of `" + full + "@" + version + "` failed with HTTP " + status.toString());
+    }
+    return new Diagnostic(Code.E108, message);
+}
+
+fn directUrl(url: String, direct: Bool): String {
+    if !direct {
+        return url;
+    }
+    if url.indexOf("?") >= 0 {
+        return url + "&origin-direct=1";
+    }
+    return url + "?origin-direct=1";
+}
+
+fn hexDigestOfBytes(bytes: Array<Int>): String {
+    let h = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        parts.push(h.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(h.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn isValidChunkHash(hash: String): Bool {
+    return hash.length() == 64 && isHex64(hash);
+}
+
+fn sortedReqs(reqs: Array<ReqEntry>): Array<ReqEntry> {
+    let out: Array<ReqEntry> = [];
+    let i = 0;
+    while i < reqs.length() {
+        let existing = -1;
+        let j = 0;
+        while j < out.length() {
+            if out[j].name == reqs[i].name {
+                existing = j;
+            }
+            j = j + 1;
+        }
+        if existing >= 0 {
+            out[existing] = reqs[i];
+        } else {
+            out.push(reqs[i]);
+        }
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let v = out[a];
+        let b = a;
+        while b > 0 && out[b - 1].name > v.name {
+            out[b] = out[b - 1];
+            b = b - 1;
+        }
+        out[b] = v;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn containsCapability(caps: Array<String>, needle: String): Bool {
+    return containsString(caps, needle);
+}
+
+fn bodyTextOf(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn pathJoin2(a: String, b: String): String {
+    return joinPath(a, b);
+}

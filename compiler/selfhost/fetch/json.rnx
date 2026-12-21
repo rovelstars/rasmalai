@@ -1,0 +1,589 @@
+//! JSON value tree and parser, ported from the `JsonValue` parser
+//! in the Rust `fetch` module. Numbers keep their source text;
+//! `asU64` reproduces the Rust f64-backed check (finite, >= 0,
+//! integral) with integer arithmetic.
+import { ByteBuffer } from "@std/bytes";
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    lowerAscii,
+    trimText
+} from "./util";
+
+export class JsonVal {
+    let kind: String;
+    let text: String;
+    let items: Array<JsonVal>;
+    let fieldNames: Array<String>;
+    let fieldVals: Array<JsonVal>;
+
+    init(kind: String, text: String, items: Array<JsonVal>, fieldNames: Array<String>, fieldVals: Array<JsonVal>) {
+        this.kind = kind;
+        this.text = text;
+        this.items = items;
+        this.fieldNames = fieldNames;
+        this.fieldVals = fieldVals;
+    }
+
+    fn isObject(): Bool {
+        return this.kind == "obj";
+    }
+
+    fn isArray(): Bool {
+        return this.kind == "arr";
+    }
+
+    fn get(key: String): JsonVal? {
+        if this.kind != "obj" {
+            return null;
+        }
+        let i = 0;
+        while i < this.fieldNames.length() {
+            if this.fieldNames[i] == key {
+                return this.fieldVals[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn asStrOr(dflt: String): String {
+        if this.kind == "str" {
+            return this.text;
+        }
+        return dflt;
+    }
+
+    fn asBoolOr(dflt: Bool): Bool {
+        if this.kind == "bool" {
+            return this.text == "true";
+        }
+        return dflt;
+    }
+
+    fn asU64Or(dflt: Int): Int {
+        if this.kind != "num" {
+            return dflt;
+        }
+        let v = numberTextToU64(this.text);
+        if v < 0 {
+            return dflt;
+        }
+        return v;
+    }
+}
+
+fn nullVal(): JsonVal {
+    return new JsonVal("null", "", [], [], []);
+}
+
+fn numberTextToU64(text: String): Int {
+    let s = text;
+    let neg = false;
+    if s.startsWith("-") {
+        neg = true;
+        s = s.slice(1, s.length());
+    }
+    let expPart = 0;
+    let eAt = -1;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 101 || c == 69 {
+            eAt = i;
+        }
+        i = i + 1;
+    }
+    let mant = s;
+    if eAt >= 0 {
+        mant = s.slice(0, eAt);
+        let es = s.slice(eAt + 1, s.length());
+        let eneg = false;
+        if es.startsWith("+") {
+            es = es.slice(1, es.length());
+        } else if es.startsWith("-") {
+            eneg = true;
+            es = es.slice(1, es.length());
+        }
+        let ev = 0;
+        let j = 0;
+        while j < es.length() {
+            let d = es.charCodeAt(j) - 48;
+            if d < 0 || d > 9 {
+                return -1;
+            }
+            ev = ev * 10 + d;
+            j = j + 1;
+        }
+        if eneg {
+            expPart = 0 - ev;
+        } else {
+            expPart = ev;
+        }
+    }
+    let dotAt = mant.indexOf(".");
+    let intPart = mant;
+    let fracPart = "";
+    if dotAt >= 0 {
+        intPart = mant.slice(0, dotAt);
+        fracPart = mant.slice(dotAt + 1, mant.length());
+    }
+    let digits = "";
+    let k = 0;
+    while k < intPart.length() {
+        digits = digits + intPart.slice(k, k + 1);
+        k = k + 1;
+    }
+    k = 0;
+    while k < fracPart.length() {
+        digits = digits + fracPart.slice(k, k + 1);
+        k = k + 1;
+    }
+    let scale = expPart - fracPart.length();
+    let value = 0;
+    k = 0;
+    while k < digits.length() {
+        let d = digits.charCodeAt(k) - 48;
+        if d < 0 || d > 9 {
+            return -1;
+        }
+        value = value * 10 + d;
+        k = k + 1;
+    }
+    if scale >= 0 {
+        let m = 0;
+        while m < scale {
+            value = value * 10;
+            m = m + 1;
+        }
+    } else {
+        let drop = 0 - scale;
+        let m = 0;
+        while m < drop {
+            if value % 10 != 0 {
+                return -1;
+            }
+            value = value / 10;
+            m = m + 1;
+        }
+    }
+    if neg && value != 0 {
+        return -1;
+    }
+    return value;
+}
+
+fn bad(): Diagnostic {
+    return new Diagnostic(Code.E108, "registry returned malformed JSON");
+}
+
+fn hexVal(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return -1;
+}
+
+fn appendUtf8(out: Array<Int>, cp: Int): Void {
+    if cp < 128 {
+        out.push(cp);
+    } else if cp < 2048 {
+        out.push(192 | (cp >> 6));
+        out.push(128 | (cp & 63));
+    } else if cp < 65536 {
+        out.push(224 | (cp >> 12));
+        out.push(128 | ((cp >> 6) & 63));
+        out.push(128 | (cp & 63));
+    } else {
+        out.push(240 | (cp >> 18));
+        out.push(128 | ((cp >> 12) & 63));
+        out.push(128 | ((cp >> 6) & 63));
+        out.push(128 | (cp & 63));
+    }
+}
+
+class JsonParser {
+    let bytes: Array<Int>;
+    let pos: Int;
+
+    init(bytes: Array<Int>) {
+        this.bytes = bytes;
+        this.pos = 0;
+    }
+
+    fn skipWs(): Void {
+        while this.pos < this.bytes.length() {
+            let b = this.bytes[this.pos];
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                this.pos = this.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(): Int throws {
+        if this.pos >= this.bytes.length() {
+            throw "malformed";
+        }
+        return this.bytes[this.pos];
+    }
+
+    fn literal(word: String, kind: String, text: String): JsonVal throws {
+        let wb = ByteBuffer.fromString(word).toArray();
+        if this.pos + wb.length() > this.bytes.length() {
+            throw "malformed";
+        }
+        let i = 0;
+        while i < wb.length() {
+            if this.bytes[this.pos + i] != wb[i] {
+                throw "malformed";
+            }
+            i = i + 1;
+        }
+        this.pos = this.pos + wb.length();
+        return new JsonVal(kind, text, [], [], []);
+    }
+
+    fn string(): String throws {
+        if this.peek() != 34 {
+            throw "malformed";
+        }
+        this.pos = this.pos + 1;
+        let out: Array<Int> = [];
+        while true {
+            if this.pos >= this.bytes.length() {
+                throw "malformed";
+            }
+            let b = this.bytes[this.pos];
+            this.pos = this.pos + 1;
+            if b == 34 {
+                break;
+            } else if b == 92 {
+                if this.pos >= this.bytes.length() {
+                    throw "malformed";
+                }
+                let e = this.bytes[this.pos];
+                this.pos = this.pos + 1;
+                if e == 34 {
+                    out.push(34);
+                } else if e == 92 {
+                    out.push(92);
+                } else if e == 47 {
+                    out.push(47);
+                } else if e == 98 {
+                    out.push(8);
+                } else if e == 102 {
+                    out.push(12);
+                } else if e == 110 {
+                    out.push(10);
+                } else if e == 114 {
+                    out.push(13);
+                } else if e == 116 {
+                    out.push(9);
+                } else if e == 117 {
+                    if this.pos + 4 > this.bytes.length() {
+                        throw "malformed";
+                    }
+                    let code = 0;
+                    let i = 0;
+                    while i < 4 {
+                        let hv = hexVal(this.bytes[this.pos + i]);
+                        if hv < 0 {
+                            throw "malformed";
+                        }
+                        code = code * 16 + hv;
+                        i = i + 1;
+                    }
+                    this.pos = this.pos + 4;
+                    if code >= 55296 && code <= 57343 {
+                        throw "malformed";
+                    }
+                    appendUtf8(out, code);
+                } else {
+                    throw "malformed";
+                }
+            } else if b < 32 {
+                throw "malformed";
+            } else if b < 128 {
+                out.push(b);
+            } else {
+                let need = 0;
+                let cp = 0;
+                if b >= 194 && b <= 223 {
+                    need = 1;
+                    cp = b & 31;
+                } else if b >= 224 && b <= 239 {
+                    need = 2;
+                    cp = b & 15;
+                } else if b >= 240 && b <= 244 {
+                    need = 3;
+                    cp = b & 7;
+                } else {
+                    throw "malformed";
+                }
+                let seq: Array<Int> = [b];
+                let i = 0;
+                while i < need {
+                    if this.pos >= this.bytes.length() {
+                        throw "malformed";
+                    }
+                    let cb = this.bytes[this.pos];
+                    if cb < 128 || cb > 191 {
+                        throw "malformed";
+                    }
+                    seq.push(cb);
+                    cp = (cp << 6) | (cb & 63);
+                    this.pos = this.pos + 1;
+                    i = i + 1;
+                }
+                if need == 1 && cp < 128 {
+                    throw "malformed";
+                }
+                if need == 2 && cp < 2048 {
+                    throw "malformed";
+                }
+                if need == 3 && cp < 65536 {
+                    throw "malformed";
+                }
+                if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                    throw "malformed";
+                }
+                let j = 0;
+                while j < seq.length() {
+                    out.push(seq[j]);
+                    j = j + 1;
+                }
+            }
+        }
+        return ByteBuffer.fromArray(out).readString(0, out.length());
+    }
+
+    fn value(): JsonVal throws {
+        let b = this.peek();
+        if b == 110 {
+            return this.literal("null", "null", "");
+        }
+        if b == 116 {
+            return this.literal("true", "bool", "true");
+        }
+        if b == 102 {
+            return this.literal("false", "bool", "false");
+        }
+        if b == 34 {
+            return new JsonVal("str", this.string(), [], [], []);
+        }
+        if b == 91 {
+            return this.array();
+        }
+        if b == 123 {
+            return this.object();
+        }
+        if b == 45 || (b >= 48 && b <= 57) {
+            return this.number();
+        }
+        throw "malformed";
+    }
+
+    fn array(): JsonVal throws {
+        this.pos = this.pos + 1;
+        let items: Array<JsonVal> = [];
+        this.skipWs();
+        if this.peek() == 93 {
+            this.pos = this.pos + 1;
+            return new JsonVal("arr", "", items, [], []);
+        }
+        while true {
+            this.skipWs();
+            items.push(this.value());
+            this.skipWs();
+            let b = this.peek();
+            if b == 44 {
+                this.pos = this.pos + 1;
+            } else if b == 93 {
+                this.pos = this.pos + 1;
+                break;
+            } else {
+                throw "malformed";
+            }
+        }
+        return new JsonVal("arr", "", items, [], []);
+    }
+
+    fn object(): JsonVal throws {
+        this.pos = this.pos + 1;
+        let names: Array<String> = [];
+        let vals: Array<JsonVal> = [];
+        this.skipWs();
+        if this.peek() == 125 {
+            this.pos = this.pos + 1;
+            return new JsonVal("obj", "", [], names, vals);
+        }
+        while true {
+            this.skipWs();
+            let key = this.string();
+            this.skipWs();
+            if this.peek() != 58 {
+                throw "malformed";
+            }
+            this.pos = this.pos + 1;
+            this.skipWs();
+            names.push(key);
+            vals.push(this.value());
+            this.skipWs();
+            let b = this.peek();
+            if b == 44 {
+                this.pos = this.pos + 1;
+            } else if b == 125 {
+                this.pos = this.pos + 1;
+                break;
+            } else {
+                throw "malformed";
+            }
+        }
+        return new JsonVal("obj", "", [], names, vals);
+    }
+
+    fn number(): JsonVal throws {
+        let start = this.pos;
+        if this.bytes[this.pos] == 45 {
+            this.pos = this.pos + 1;
+        }
+        if this.pos < this.bytes.length() && this.bytes[this.pos] == 48 {
+            this.pos = this.pos + 1;
+            if this.pos < this.bytes.length() {
+                let d = this.bytes[this.pos];
+                if d >= 48 && d <= 57 {
+                    throw "malformed";
+                }
+            }
+        } else {
+            while this.pos < this.bytes.length() && this.bytes[this.pos] >= 48 && this.bytes[this.pos] <= 57 {
+                this.pos = this.pos + 1;
+            }
+        }
+        if this.pos == start || (this.bytes[start] == 45 && this.pos == start + 1) {
+            throw "malformed";
+        }
+        if this.pos < this.bytes.length() && this.bytes[this.pos] == 46 {
+            this.pos = this.pos + 1;
+            let digits = 0;
+            while this.pos < this.bytes.length() && this.bytes[this.pos] >= 48 && this.bytes[this.pos] <= 57 {
+                this.pos = this.pos + 1;
+                digits = digits + 1;
+            }
+            if digits == 0 {
+                throw "malformed";
+            }
+        }
+        if this.pos < this.bytes.length() && (this.bytes[this.pos] == 101 || this.bytes[this.pos] == 69) {
+            this.pos = this.pos + 1;
+            if this.pos < this.bytes.length() && (this.bytes[this.pos] == 43 || this.bytes[this.pos] == 45) {
+                this.pos = this.pos + 1;
+            }
+            let digits = 0;
+            while this.pos < this.bytes.length() && this.bytes[this.pos] >= 48 && this.bytes[this.pos] <= 57 {
+                this.pos = this.pos + 1;
+                digits = digits + 1;
+            }
+            if digits == 0 {
+                throw "malformed";
+            }
+        }
+        let raw: Array<Int> = [];
+        let i = start;
+        while i < this.pos {
+            raw.push(this.bytes[i]);
+            i = i + 1;
+        }
+        let text = ByteBuffer.fromArray(raw).readString(0, raw.length());
+        return new JsonVal("num", text, [], [], []);
+    }
+}
+
+fn parseOrThrow(bytes: Array<Int>): JsonVal throws {
+    let p = new JsonParser(bytes);
+    p.skipWs();
+    let v = p.value();
+    p.skipWs();
+    if p.pos != bytes.length() {
+        throw "malformed";
+    }
+    return v;
+}
+
+fn parseJson(bytes: Array<Int>): Result<JsonVal, Diagnostic> {
+    try {
+        return Result.Ok<JsonVal, Diagnostic>(parseOrThrow(bytes));
+    } catch (err) {
+        return Result.Err<JsonVal, Diagnostic>(bad());
+    }
+}
+
+fn parseJsonText(text: String): Result<JsonVal, Diagnostic> {
+    return parseJson(ByteBuffer.fromString(text).toArray());
+}
+
+fn jsonEscape(text: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c < 32 {
+            parts.push("\\u" + hex4(c));
+        } else {
+            parts.push(text.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn hex4(c: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 12;
+    while shift >= 0 {
+        out = out + digits.slice((c >> shift) & 15, ((c >> shift) & 15) + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn jsonStringField(v: JsonVal, key: String): String {
+    let f = v.get(key);
+    if f == null {
+        return "";
+    }
+    let fv = f as JsonVal;
+    if fv.kind == "str" {
+        return fv.text;
+    }
+    return "";
+}
+
+fn lowerText(s: String): String {
+    return lowerAscii(s);
+}
+
+fn trimmedText(s: String): String {
+    return trimText(s);
+}

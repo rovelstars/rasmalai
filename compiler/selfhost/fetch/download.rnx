@@ -1,0 +1,2162 @@
+//! Chunk download, tree assembly, store installation, and the
+//! async `ensure_*` entry points from the Rust `fetch` module.
+//!
+//! Serial where Rust is parallel (chunk and package fetching):
+//! results are identical, only wall time differs. The store index
+//! memo is not kept; store lookups always scan, which the Rust
+//! fallback path also does.
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    Sha256,
+    DigestEntry,
+    Checksum
+} from "../checksum/lib";
+import {
+    MANIFEST_FILE,
+    ProjectConfig,
+    RegistryConfig,
+    DepSpec,
+    loadProjectConfig
+} from "../modules/lib";
+import {
+    RegistryEntry
+} from "../modules/project";
+import {
+    loadDepLock,
+    ProjectDepLock,
+    parseUpdateSelector,
+    stageStdCheckoutPackage,
+    unpinnedStdVersionFor,
+    millisNow
+} from "../cache/lib";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Process } from "@std/process";
+import { Env } from "@std/env";
+import {
+    parseJson,
+    JsonVal
+} from "./json";
+import {
+    ChunkEntry,
+    ResolveNode,
+    ResolveResponse,
+    ReqEntry,
+    FetchedPackage,
+    Discovery,
+    RegistryReply,
+    discoverRegistry,
+    resolveRequirements,
+    registryGet,
+    registryManifestGet,
+    decodeChunkManifestBody,
+    chunkFetchError,
+    parseEntries,
+    directUrl,
+    containsCapability,
+    sortedReqs,
+    isValidChunkHash
+} from "./registry";
+import {
+    HaveEntry,
+    RegistryAuth,
+    authFailure,
+    cacheAnchor,
+    scopeConfigs,
+    resolveAliasSpec,
+    AliasHit,
+    expandRegistryBase,
+    registryBaseFor,
+    registryAuthForBase,
+    isValidRange,
+    engineSatisfied,
+    engineError,
+    sortHave,
+    packageDirUnder,
+    projectRegistryRoot,
+    projectPackageDir,
+    scanHaveUnder,
+    storeHaveUnder,
+    storePkgDirUnder,
+    storePkgsDirUnder,
+    findStorePkgUnder,
+    defaultStoreRoot,
+    offlineFlag,
+    offlinePackageError,
+    isFastFailOffline,
+    withOfflinePackageContext,
+    checkCachedEngine,
+    pinnedCacheHit,
+    cachedArtifactsPresent,
+    cachedArtifactDigest,
+    judgeCached,
+    offlineCacheMiss,
+    resolveLocalOverride,
+    LocalHit,
+    stripCanonicalizePrefix,
+    integrityPathOf,
+    cachedIntegrity,
+    yankedMarkerPath,
+    scanCacheHave,
+    bestCachedVersion,
+    ENGINE_VERSION,
+    MAX_DOWNLOAD_BYTES,
+    MAX_CHUNK_BYTES
+} from "./fetch";
+import {
+    copyTree,
+    vendorCopy,
+    resolveGitDep,
+    scopeDepSpec,
+    scopeAliasTarget,
+    vendorAllIn
+} from "./gitdep";
+import {
+    trimText,
+    trimEndChar,
+    trimStartChar,
+    lowerAscii,
+    joinPath,
+    parentPath,
+    isAbsPath,
+    isHex64,
+    normalizeHex64,
+    containsString,
+    sortStrings,
+    cmpStrings,
+    lineAt
+} from "./util";
+import {
+    ensureArtifactsTitles
+} from "./oci";
+
+export const RESOLVE_INLINE_CHUNKS: String = "resolve-inline-chunks";
+export const REDACTED_VERSION: String = "0.0.0-published";
+
+fn errOf<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfStr<T>(r: Result<T, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn casBlobPathUnder(storeRoot: String, hash: String): String? {
+    let hex = normalizeHex64(hash);
+    if hex == null {
+        return null;
+    }
+    let h = hex as String;
+    return joinPath(joinPath(joinPath(storeRoot, "cas"), h.slice(0, 2)), h.slice(2, h.length()));
+}
+
+fn casGetUnder(storeRoot: String, hash: String): Result<Array<Int>?, Diagnostic> {
+    let pathOpt = casBlobPathUnder(storeRoot, hash);
+    if pathOpt == null {
+        return Result.Err<Array<Int>?, Diagnostic>(new Diagnostic(Code.E108, "bad chunk hash `" + hash + "`"));
+    }
+    let path = pathOpt as String;
+    let r = fs.readBytes(path);
+    if r.isErr() {
+        let readErrText = errOfStr<ByteBuffer>(r);
+        if readErrText.indexOf("No such file") >= 0 || readErrText.indexOf("not found") >= 0 || readErrText.indexOf("Os code 2") >= 0 {
+            return Result.Ok<Array<Int>?, Diagnostic>(null);
+        }
+        return Result.Err<Array<Int>?, Diagnostic>(new Diagnostic(Code.E108, "cannot read chunk `" + hash + "`: " + readErrText));
+    }
+    let bytes = r.unwrap().toArray();
+    if bytes.length() > MAX_CHUNK_BYTES {
+        return Result.Err<Array<Int>?, Diagnostic>(new Diagnostic(Code.E108, "chunk " + hash + " exceeds size limits"));
+    }
+    if Sha256.hexdigest(bytes) != lowerAscii(hash) {
+        return Result.Err<Array<Int>?, Diagnostic>(new Diagnostic(Code.E108, "chunk " + hash + " failed its integrity check"));
+    }
+    return Result.Ok<Array<Int>?, Diagnostic>(bytes);
+}
+
+fn casPutUnder(storeRoot: String, hash: String, bytes: Array<Int>): Result<Bool, Diagnostic> {
+    let pathOpt = casBlobPathUnder(storeRoot, hash);
+    if pathOpt == null {
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "bad chunk hash `" + hash + "`"));
+    }
+    if bytes.length() > MAX_CHUNK_BYTES {
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "chunk " + hash + " exceeds size limits"));
+    }
+    let path = pathOpt as String;
+    let parent = parentPath(path);
+    let m = fs.mkdirAll(parent);
+    if m.isErr() {
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + parent + "`: " + errOfStr<Bool>(m)));
+    }
+    if fs.isFile(path) {
+        return Result.Ok<Bool, Diagnostic>(true);
+    }
+    let tmp = path + ".tmp-" + Process.pid().toString() + "-" + millisNow().toString();
+    let wr = fs.writeBytes(tmp, ByteBuffer.fromArray(bytes), .Overwrite);
+    if wr.isErr() {
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "cannot write chunk `" + hash + "`: " + errOfStr<Int>(wr)));
+    }
+    let mv = fs.rename(tmp, path);
+    if mv.isErr() {
+        fs.remove(tmp);
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "cannot write chunk `" + hash + "`: " + errOfStr<Bool>(mv)));
+    }
+    return Result.Ok<Bool, Diagnostic>(true);
+}
+
+fn warnYanked(full: String, version: String): Void {
+    println!("warning: package `" + full + "@" + version + "` is yanked and should be avoided");
+}
+
+fn checkEngineNode(node: ResolveNode): Result<String, Diagnostic> {
+    let range = trimText(node.engineRange);
+    if range == "" {
+        return Result.Ok<String, Diagnostic>("");
+    }
+    if engineSatisfied(range, ENGINE_VERSION) {
+        return Result.Ok<String, Diagnostic>("");
+    }
+    return Result.Err<String, Diagnostic>(engineError(node.full, node.version, range));
+}
+
+fn fetchChunksManifest(url: String, full: String, version: String, direct: Bool, auth: RegistryAuth): Result<Array<ChunkEntry>, Diagnostic> {
+    let badMsg = "chunk manifest of `" + full + "@" + version + "` is malformed";
+    let fetchedRes: Result<RegistryReply, Diagnostic> = registryManifestGet(directUrl(url, direct), "chunk manifest of `" + full + "@" + version + "`", auth);
+    if fetchedRes.isErr() {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(errOf<RegistryReply>(fetchedRes));
+    }
+    let fetched = fetchedRes.unwrap();
+    if fetched.status == 401 {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(authFailureFor("chunk manifest of `" + full + "@" + version + "`", auth));
+    }
+    if fetched.status != 200 {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(chunkFetchError(fetched.status, fetched.body, full, version));
+    }
+    let rawRes = decodeChunkManifestBody(fetched.body, fetched.contentEncoding, full, version);
+    if rawRes.isErr() {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(errOf<Array<Int>>(rawRes));
+    }
+    let raw = rawRes.unwrap();
+    let parsed = parseJson(raw);
+    if parsed.isErr() {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+    }
+    let value = parsed.unwrap();
+    if value.kind != "obj" {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+    }
+    let entriesVal = value.get("entries");
+    if entriesVal == null || (entriesVal as JsonVal).kind != "arr" {
+        return Result.Err<Array<ChunkEntry>, Diagnostic>(new Diagnostic(Code.E108, badMsg));
+    }
+    return parseEntries((entriesVal as JsonVal).items, full, version, badMsg);
+}
+
+fn authFailureFor(what: String, auth: RegistryAuth): Diagnostic {
+    let parts = what.split(" ");
+    return authFailure(what, auth);
+}
+
+fn fetchChunk(url: String, hash: String, full: String, version: String, direct: Bool, auth: RegistryAuth): Result<Array<Int>, Diagnostic> {
+    if !isValidChunkHash(hash) {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "bad chunk hash `" + hash + "`"));
+    }
+    let replyRes: Result<RegistryReply, Diagnostic> = registryGet(directUrl(url, direct), "chunk " + hash + " of `" + full + "@" + version + "`", auth);
+    if replyRes.isErr() {
+        return Result.Err<Array<Int>, Diagnostic>(errOf<RegistryReply>(replyRes));
+    }
+    let reply = replyRes.unwrap();
+    if reply.status == 401 {
+        return Result.Err<Array<Int>, Diagnostic>(authFailure("chunk " + hash + " of `" + full + "@" + version + "`", auth));
+    }
+    if reply.status != 200 {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk " + hash + " of `" + full + "@" + version + "` is missing"));
+    }
+    if reply.body.length() > MAX_CHUNK_BYTES {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk " + hash + " of `" + full + "@" + version + "` exceeds size limits"));
+    }
+    if Sha256.hexdigest(reply.body) != lowerAscii(hash) {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk " + hash + " of `" + full + "@" + version + "` failed its integrity check"));
+    }
+    return Result.Ok<Array<Int>, Diagnostic>(reply.body);
+}
+
+export class ChunkData {
+    let hash: String;
+    let data: Array<Int>;
+
+    init(hash: String, data: Array<Int>) {
+        this.hash = hash;
+        this.data = data;
+    }
+}
+
+fn findChunk(byHash: Array<ChunkData>, hash: String): ChunkData? {
+    let i = 0;
+    while i < byHash.length() {
+        if byHash[i].hash == hash {
+            return byHash[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn fetchChunksSerial(chunkBase: String, hashes: Array<String>, full: String, version: String, direct: Bool, auth: RegistryAuth, shared: Array<ChunkData>, storeRoot: String): Result<Array<ChunkData>, Diagnostic> {
+    let out: Array<ChunkData> = [];
+    let i = 0;
+    while i < hashes.length() {
+        let hash = hashes[i];
+        let sharedHit = findChunk(shared, hash);
+        if sharedHit != null {
+            out.push(sharedHit as ChunkData);
+        } else {
+            let casRes = casGetUnder(storeRoot, hash);
+            let bytes: Array<Int> = [];
+            let have = false;
+            if casRes.isOk() {
+                let casBytes = casRes.unwrap();
+                if casBytes != null {
+                    bytes = casBytes as Array<Int>;
+                    have = true;
+                }
+            } else {
+                let pathOpt = casBlobPathUnder(storeRoot, hash);
+                if pathOpt != null {
+                    fs.remove(pathOpt as String);
+                }
+            }
+            if !have {
+                let url = chunkBase + "/chunk/" + hash;
+                let fetchedRes: Result<Array<Int>, Diagnostic> = fetchChunk(url, hash, full, version, direct, auth);
+                if fetchedRes.isErr() {
+                    return Result.Err<Array<ChunkData>, Diagnostic>(errOf<Array<Int>>(fetchedRes));
+                }
+                bytes = fetchedRes.unwrap();
+                let putRes = casPutUnder(storeRoot, hash, bytes);
+                if putRes.isErr() {
+                    let e = errOf<Bool>(putRes);
+                }
+            }
+            let cd = new ChunkData(hash, bytes);
+            shared.push(cd);
+            out.push(cd);
+        }
+        i = i + 1;
+    }
+    return Result.Ok<Array<ChunkData>, Diagnostic>(out);
+}
+
+fn verifyManifestDigest(entries: Array<ChunkEntry>, node: ResolveNode): Result<String, Diagnostic> {
+    let digestEntries: Array<DigestEntry> = [];
+    let i = 0;
+    while i < entries.length() {
+        let e = entries[i];
+        digestEntries.push(new DigestEntry(e.name, e.size, e.dir, e.chunks));
+        i = i + 1;
+    }
+    let hexRes = Checksum.manifestDigestHex(digestEntries);
+    if hexRes.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + node.full + "@" + node.version + "` carries a malformed chunk hash"));
+    }
+    let digest = hexRes.unwrap();
+    if lowerAscii(digest) != lowerAscii(node.integrity) {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "checksum mismatch for package `" + node.full + "@" + node.version + "`: download does not match registry integrity"));
+    }
+    return Result.Ok<String, Diagnostic>(digest);
+}
+
+fn octalDigits(value: Int): String {
+    if value == 0 {
+        return "0";
+    }
+    let digits = "01234567";
+    let out = "";
+    let v = value;
+    while v > 0 {
+        out = digits.slice(v & 7, (v & 7) + 1) + out;
+        v = v >> 3;
+    }
+    return out;
+}
+
+fn writeTarOctal(buf: Array<Int>, off: Int, len: Int, value: Int): Void {
+    let digits = ByteBuffer.fromString(octalDigits(value)).toArray();
+    let pad = len - 1 - digits.length();
+    let i = 0;
+    while i < pad {
+        buf[off + i] = 48;
+        i = i + 1;
+    }
+    let j = 0;
+    while j < digits.length() {
+        buf[off + pad + j] = digits[j];
+        j = j + 1;
+    }
+    buf[off + len - 1] = 0;
+}
+
+fn tarEntryHeader(entry: ChunkEntry, full: String, version: String): Result<Array<Int>, Diagnostic> {
+    let nameBytes = ByteBuffer.fromString(entry.name).toArray();
+    if nameBytes.length() > 100 {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + full + "@" + version + "` has an overlong file name `" + entry.name + "`"));
+    }
+    let head: Array<Int> = [];
+    let z = 0;
+    while z < 512 {
+        head.push(0);
+        z = z + 1;
+    }
+    let i = 0;
+    while i < nameBytes.length() {
+        head[i] = nameBytes[i];
+        i = i + 1;
+    }
+    writeTarOctal(head, 100, 8, entry.dir? 493: 420);
+    writeTarOctal(head, 108, 8, 0);
+    writeTarOctal(head, 116, 8, 0);
+    writeTarOctal(head, 124, 12, entry.size);
+    writeTarOctal(head, 136, 12, 0);
+    i = 148;
+    while i < 156 {
+        head[i] = 32;
+        i = i + 1;
+    }
+    head[156] = entry.dir? 53: 48;
+    let magic = ByteBuffer.fromString("ustar").toArray();
+    i = 0;
+    while i < magic.length() {
+        head[257 + i] = magic[i];
+        i = i + 1;
+    }
+    head[262] = 0;
+    head[263] = 48;
+    head[264] = 48;
+    head[265] = 114;
+    head[266] = 110;
+    head[267] = 120;
+    head[297] = 114;
+    head[298] = 110;
+    head[299] = 120;
+    let sum = 0;
+    i = 0;
+    while i < 512 {
+        sum = sum + head[i];
+        i = i + 1;
+    }
+    let text = octalDigits(sum);
+    while text.length() < 6 {
+        text = "0" + text;
+    }
+    if text.length() > 6 {
+        text = text.slice(text.length() - 6, text.length());
+    }
+    let tb = ByteBuffer.fromString(text).toArray();
+    i = 0;
+    while i < 6 {
+        head[148 + i] = tb[i];
+        i = i + 1;
+    }
+    head[154] = 0;
+    head[155] = 32;
+    return Result.Ok<Array<Int>, Diagnostic>(head);
+}
+
+fn tarSafeRel(name: String): Result<String, Diagnostic> {
+    let badName = name;
+    let trimmed = name;
+    if trimmed.endsWith("/") {
+        trimmed = trimmed.slice(0, trimmed.length() - 1);
+    }
+    if trimmed == "" {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name is empty"));
+    }
+    let byteLen = ByteBuffer.fromString(trimmed).length();
+    if byteLen > 255 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name is longer than 255 bytes"));
+    }
+    if trimmed.indexOf("\\") >= 0 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name holds a backslash"));
+    }
+    if trimmed.startsWith("/") {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name is absolute"));
+    }
+    if trimmed.length() >= 2 && trimmed.charCodeAt(1) == 58 {
+        let c0 = trimmed.charCodeAt(0);
+        if (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name carries a drive prefix"));
+        }
+    }
+    let i = 0;
+    while i < trimmed.length() {
+        if trimmed.charCodeAt(i) < 32 {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name holds a control character"));
+        }
+        i = i + 1;
+    }
+    let parts = trimmed.split("/");
+    let j = 0;
+    while j < parts.length() {
+        let part = parts[j];
+        if part == "" {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name holds an empty path component"));
+        }
+        if part == "." || part == ".." {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "unsafe tar path `" + badName + "`: the name holds a `" + part + "` path component"));
+        }
+        j = j + 1;
+    }
+    return Result.Ok<String, Diagnostic>(trimmed);
+}
+
+export class FileData {
+    let name: String;
+    let data: Array<Int>;
+
+    init(name: String, data: Array<Int>) {
+        this.name = name;
+        this.data = data;
+    }
+}
+
+export class TreeChunks {
+    let name: String;
+    let chunks: Array<String>;
+
+    init(name: String, chunks: Array<String>) {
+        this.name = name;
+        this.chunks = chunks;
+    }
+}
+
+export class DirectTree {
+    let files: Array<FileData>;
+    let dirs: Array<String>;
+    let chunkLists: Array<TreeChunks>;
+
+    init(files: Array<FileData>, dirs: Array<String>, chunkLists: Array<TreeChunks>) {
+        this.files = files;
+        this.dirs = dirs;
+        this.chunkLists = chunkLists;
+    }
+}
+
+fn assembleDirectTree(entries: Array<ChunkEntry>, byHash: Array<ChunkData>, full: String, version: String): Result<DirectTree, Diagnostic> {
+    let files: Array<FileData> = [];
+    let dirs: Array<String> = [];
+    let chunkLists: Array<TreeChunks> = [];
+    let hash = new Sha256();
+    let total = 0;
+    let zeros: Array<Int> = [];
+    let zi = 0;
+    while zi < 1024 {
+        zeros.push(0);
+        zi = zi + 1;
+    }
+    let ei = 0;
+    while ei < entries.length() {
+        let e = entries[ei];
+        if e.name == "" {
+            return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + full + "@" + version + "` has a file entry with an empty name"));
+        }
+        let safeRes = tarSafeRel(e.name);
+        if safeRes.isErr() {
+            return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "unsafe file path `" + e.name + "` in chunk manifest of `" + full + "@" + version + "`"));
+        }
+        let path = safeRes.unwrap();
+        if e.dir {
+            if e.chunks.length() > 0 {
+                return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "checksum mismatch for file `" + path + "` of `" + full + "@" + version + "`: directory entry lists content chunks"));
+            }
+            let headRes = tarEntryHeader(e, full, version);
+            if headRes.isErr() {
+                return Result.Err<DirectTree, Diagnostic>(errOf<DirectTree>(headRes));
+            }
+            let head = headRes.unwrap();
+            total = total + head.length();
+            if total > MAX_DOWNLOAD_BYTES {
+                return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "download of `" + full + "@" + version + "` exceeds size limits"));
+            }
+            hash.update(head);
+            if !containsString(dirs, path) {
+                dirs.push(path);
+            }
+        } else {
+            let data: Array<Int> = [];
+            let ci = 0;
+            while ci < e.chunks.length() {
+                let h = e.chunks[ci];
+                let hit = findChunk(byHash, h);
+                if hit == null {
+                    return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "chunk manifest of `" + full + "@" + version + "` failed to reassemble file `" + path + "`: chunk `" + h + "` is missing"));
+                }
+                let hd = (hit as ChunkData).data;
+                let k = 0;
+                while k < hd.length() {
+                    data.push(hd[k]);
+                    k = k + 1;
+                }
+                ci = ci + 1;
+            }
+            if data.length() != e.size {
+                return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "checksum mismatch for file `" + path + "` of `" + full + "@" + version + "`: manifest says " + e.size.toString() + " bytes but chunks hold " + data.length().toString()));
+            }
+            let headRes2 = tarEntryHeader(e, full, version);
+            if headRes2.isErr() {
+                return Result.Err<DirectTree, Diagnostic>(errOf<DirectTree>(headRes2));
+            }
+            let head2 = headRes2.unwrap();
+            total = total + head2.length() + data.length();
+            if total > MAX_DOWNLOAD_BYTES {
+                return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "download of `" + full + "@" + version + "` exceeds size limits"));
+            }
+            hash.update(head2);
+            hash.update(data);
+            let pad = (512 - (e.size % 512)) % 512;
+            if pad > 0 {
+                total = total + pad;
+                if total > MAX_DOWNLOAD_BYTES {
+                    return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "download of `" + full + "@" + version + "` exceeds size limits"));
+                }
+                let pz: Array<Int> = [];
+                let pi = 0;
+                while pi < pad {
+                    pz.push(0);
+                    pi = pi + 1;
+                }
+                hash.update(pz);
+            }
+            if e.chunks.length() > 1 {
+                chunkLists.push(new TreeChunks(path, e.chunks));
+            }
+            files.push(new FileData(path, data));
+        }
+        ei = ei + 1;
+    }
+    total = total + 1024;
+    if total > MAX_DOWNLOAD_BYTES {
+        return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "download of `" + full + "@" + version + "` exceeds size limits"));
+    }
+    hash.update(zeros);
+    return Result.Ok<DirectTree, Diagnostic>(new DirectTree(files, dirs, chunkLists));
+}
+
+fn writeDirectTree(tree: DirectTree, full: String, dest: String, storeModes: Bool): Result<String, Diagnostic> {
+    if storeModes {
+        let m0 = fs.mkdirAll(dest);
+        if m0.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dest + "`: " + errOfStr<Bool>(m0)));
+        }
+    }
+    let di = 0;
+    while di < tree.dirs.length() {
+        let dRes = fs.mkdirAll(joinPath(dest, tree.dirs[di]));
+        if dRes.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dest + "`: " + errOfStr<Bool>(dRes)));
+        }
+        di = di + 1;
+    }
+    let parents: Array<String> = [];
+    let fi = 0;
+    while fi < tree.files.length() {
+        let slash = -1;
+        let path = tree.files[fi].name;
+        let k = 0;
+        while k < path.length() {
+            if path.charCodeAt(k) == 47 {
+                slash = k;
+            }
+            k = k + 1;
+        }
+        if slash > 0 {
+            let parent = path.slice(0, slash);
+            if !containsString(parents, parent) {
+                parents.push(parent);
+            }
+        }
+        fi = fi + 1;
+    }
+    sortStrings(parents);
+    let pi = 0;
+    while pi < parents.length() {
+        let pRes = fs.mkdirAll(joinPath(dest, parents[pi]));
+        if pRes.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dest + "`: " + errOfStr<Bool>(pRes)));
+        }
+        pi = pi + 1;
+    }
+    let wi = 0;
+    while wi < tree.files.length() {
+        let f = tree.files[wi];
+        let target = joinPath(dest, f.name);
+        let w = writeBytesTo(target, f.data);
+        if w.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + target + "`: " + errOfStr<Int>(w)));
+        }
+        wi = wi + 1;
+    }
+    if !fs.isFile(joinPath(dest, MANIFEST_FILE)) {
+        fs.removeAll(dest);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "package `" + full + "` from the registry has no Project.config"));
+    }
+    return Result.Ok<String, Diagnostic>(dest);
+}
+
+class VersionScan {
+    let bytes: Array<Int>;
+    let pos: Int;
+
+    init(bytes: Array<Int>) {
+        this.bytes = bytes;
+        this.pos = 0;
+    }
+
+    fn skipWsComments(): Void {
+        while true {
+            let advanced = false;
+            while this.pos < this.bytes.length() {
+                let b = this.bytes[this.pos];
+                if b == 32 || b == 9 || b == 10 || b == 13 {
+                    this.pos = this.pos + 1;
+                    advanced = true;
+                } else {
+                    break;
+                }
+            }
+            if this.pos + 1 < this.bytes.length() && this.bytes[this.pos] == 47 {
+                if this.bytes[this.pos + 1] == 47 {
+                    while this.pos < this.bytes.length() && this.bytes[this.pos] != 10 {
+                        this.pos = this.pos + 1;
+                    }
+                    advanced = true;
+                } else if this.bytes[this.pos + 1] == 42 {
+                    this.pos = this.pos + 2;
+                    while this.pos + 1 < this.bytes.length() && !(this.bytes[this.pos] == 42 && this.bytes[this.pos + 1] == 47) {
+                        this.pos = this.pos + 1;
+                    }
+                    if this.pos + 2 <= this.bytes.length() {
+                        this.pos = this.pos + 2;
+                    } else {
+                        this.pos = this.bytes.length();
+                    }
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                break;
+            }
+        }
+    }
+
+    fn peekKey(): Array<String> {
+        this.skipWsComments();
+        let start = this.pos;
+        if this.pos < this.bytes.length() && this.bytes[this.pos] == 34 {
+            let contentStart = start + 1;
+            let i = contentStart;
+            let simple = true;
+            while i < this.bytes.length() {
+                let b = this.bytes[i];
+                if b == 92 {
+                    if i + 1 >= this.bytes.length() {
+                        return[];
+                    }
+                    simple = false;
+                    i = i + 2;
+                    continue;
+                }
+                if b == 34 {
+                    break;
+                }
+                if b < 32 {
+                    return[];
+                }
+                if b >= 128 {
+                    simple = false;
+                }
+                i = i + 1;
+            }
+            if i >= this.bytes.length() {
+                return[];
+            }
+            let end = i + 1;
+            if !simple {
+                return[];
+            }
+            let raw: Array<Int> = [];
+            let k = contentStart;
+            while k < i {
+                raw.push(this.bytes[k]);
+                k = k + 1;
+            }
+            let key = ByteBuffer.fromArray(raw).readString(0, raw.length());
+            this.pos = end;
+            let res: Array<String> = [key, start.toString(), end.toString()];
+            return res;
+        }
+        let end2 = this.pos;
+        while end2 < this.bytes.length() && isKeyByte(this.bytes[end2]) {
+            end2 = end2 + 1;
+        }
+        if end2 == start {
+            return[];
+        }
+        let raw2: Array<Int> = [];
+        let k2 = start;
+        while k2 < end2 {
+            raw2.push(this.bytes[k2]);
+            k2 = k2 + 1;
+        }
+        let key2 = ByteBuffer.fromArray(raw2).readString(0, raw2.length());
+        this.pos = end2;
+        return[key2, start.toString(), end2.toString()];
+    }
+
+    fn eat(b: Int): Bool {
+        this.skipWsComments();
+        if this.pos < this.bytes.length() && this.bytes[this.pos] == b {
+            this.pos = this.pos + 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn stringSpan(): Array<Int> {
+        this.skipWsComments();
+        if this.pos >= this.bytes.length() || this.bytes[this.pos] != 34 {
+            return[];
+        }
+        let start = this.pos;
+        this.pos = this.pos + 1;
+        while this.pos < this.bytes.length() {
+            let b = this.bytes[this.pos];
+            if b == 92 {
+                this.pos = this.pos + 2;
+                continue;
+            }
+            if b == 34 {
+                this.pos = this.pos + 1;
+                return[start, this.pos];
+            }
+            this.pos = this.pos + 1;
+        }
+        return[];
+    }
+
+    fn skipValue(): Bool {
+        this.skipWsComments();
+        if this.pos >= this.bytes.length() {
+            return false;
+        }
+        let b = this.bytes[this.pos];
+        if b == 34 {
+            return this.stringSpan().length() == 2;
+        }
+        if b == 123 || b == 91 {
+            let closeB = b == 123? 125: 93;
+            this.pos = this.pos + 1;
+            let depth = 1;
+            while this.pos < this.bytes.length() && depth > 0 {
+                let c = this.bytes[this.pos];
+                if c == 34 {
+                    if this.stringSpan().length() != 2 {
+                        return false;
+                    }
+                    continue;
+                }
+                if c == 47 && this.pos + 1 < this.bytes.length() && (this.bytes[this.pos + 1] == 47 || this.bytes[this.pos + 1] == 42) {
+                    this.skipWsComments();
+                    continue;
+                }
+                if c == b {
+                    depth = depth + 1;
+                } else if c == closeB {
+                    depth = depth - 1;
+                }
+                this.pos = this.pos + 1;
+            }
+            return depth == 0;
+        }
+        while this.pos < this.bytes.length() && this.bytes[this.pos] != 44 && this.bytes[this.pos] != 125 && this.bytes[this.pos] != 93 {
+            if this.bytes[this.pos] == 34 {
+                if this.stringSpan().length() != 2 {
+                    return false;
+                }
+                continue;
+            }
+            this.pos = this.pos + 1;
+        }
+        return true;
+    }
+}
+
+fn isKeyByte(b: Int): Bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45;
+}
+
+fn atoiText(s: String): Int {
+    let n = 0;
+    let i = 0;
+    while i < s.length() {
+        n = n * 10 + (s.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn versionSpansInProjectTable(text: String): Result<Array<Array<Int>>, Diagnostic> {
+    let bytes = ByteBuffer.fromString(text).toArray();
+    let scan = new VersionScan(bytes);
+    scan.skipWsComments();
+    let first = scan.peekKey();
+    if first.length() == 3 && first[0] == "export" {
+        let second = scan.peekKey();
+        let secondKey = "";
+        if second.length() == 3 {
+            secondKey = second[0];
+        }
+        if secondKey == "default" {
+            if !scan.eat(123) {
+                return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: expected `\{` after `export default`"));
+            }
+        } else {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: expected `default` after `export`"));
+        }
+    } else {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: expected `export default`"));
+    }
+    let projectStart = -1;
+    let projectEnd = -1;
+    while true {
+        scan.skipWsComments();
+        if scan.pos < bytes.length() && bytes[scan.pos] == 125 {
+            break;
+        }
+        let keyParts = scan.peekKey();
+        if keyParts.length() != 3 {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: malformed top-level table"));
+        }
+        let key = keyParts[0];
+        if !scan.eat(58) && !scan.eat(61) {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: expected `:` after top-level key"));
+        }
+        if key == "project" {
+            scan.skipWsComments();
+            if scan.pos >= bytes.length() || bytes[scan.pos] != 123 {
+                return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: `project` must be a table"));
+            }
+            let start = scan.pos;
+            if !scan.skipValue() {
+                return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: malformed `project` table"));
+            }
+            projectStart = start;
+            projectEnd = scan.pos;
+        } else if !scan.skipValue() {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: malformed top-level value"));
+        }
+        scan.skipWsComments();
+        if scan.pos < bytes.length() && bytes[scan.pos] == 44 {
+            scan.pos = scan.pos + 1;
+        }
+    }
+    if projectStart < 0 {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: no `project` table"));
+    }
+    let inner = new VersionScan(bytes);
+    inner.pos = projectStart + 1;
+    let spans: Array<Array<Int>> = [];
+    while true {
+        inner.skipWsComments();
+        if inner.pos >= projectEnd - 1 {
+            break;
+        }
+        let keyParts2 = inner.peekKey();
+        if keyParts2.length() != 3 {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: malformed `project` table"));
+        }
+        let key2 = keyParts2[0];
+        if !inner.eat(58) && !inner.eat(61) {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: expected `:` after `project` key"));
+        }
+        if key2 == "version" {
+            let span = inner.stringSpan();
+            if span.length() != 2 {
+                return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: `version` must be a string"));
+            }
+            spans.push(span);
+        } else if !inner.skipValue() {
+            return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: malformed `project` value"));
+        }
+        inner.skipWsComments();
+        if inner.pos < bytes.length() && bytes[inner.pos] == 44 {
+            inner.pos = inner.pos + 1;
+        }
+    }
+    if spans.length() == 0 {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(new Diagnostic(Code.E108, "cannot redact Project.config: no `version` in `project` table"));
+    }
+    return Result.Ok<Array<Array<Int>>, Diagnostic>(spans);
+}
+
+fn replaceSpansText(text: String, spans: Array<Array<Int>>, replacement: String): String {
+    let sorted: Array<Array<Int>> = [];
+    let i = 0;
+    while i < spans.length() {
+        sorted.push(spans[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < sorted.length() {
+        let v = sorted[a];
+        let b = a;
+        while b > 0 && sorted[b - 1][0] > v[0] {
+            sorted[b] = sorted[b - 1];
+            b = b - 1;
+        }
+        sorted[b] = v;
+        a = a + 1;
+    }
+    let encoded = ByteBuffer.fromString(text);
+    let parts: Array<String> = [];
+    let cursor = 0;
+    let j = 0;
+    while j < sorted.length() {
+        let s = sorted[j][0];
+        let e = sorted[j][1];
+        parts.push(encoded.readString(cursor, s - cursor));
+        parts.push("\"" + replacement + "\"");
+        cursor = e;
+        j = j + 1;
+    }
+    parts.push(encoded.readString(cursor, encoded.length() - cursor));
+    return parts.join("");
+}
+
+fn rehydrateProjectVersion(text: String, version: String): Result<String, Diagnostic> {
+    let spansRes = versionSpansInProjectTable(text);
+    if spansRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<String>(spansRes));
+    }
+    let spans = spansRes.unwrap();
+    let encoded = ByteBuffer.fromString(text);
+    let i = 0;
+    while i < spans.length() {
+        let s = spans[i][0];
+        let e = spans[i][1];
+        let inner = encoded.readString(s + 1, e - s - 2);
+        if inner != REDACTED_VERSION {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot rehydrate Project.config: version is not the published placeholder"));
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, Diagnostic>(replaceSpansText(text, spans, version));
+}
+
+fn setProjectVersion(text: String, version: String): Result<String, Diagnostic> {
+    let spansRes = versionSpansInProjectTable(text);
+    if spansRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<String>(spansRes));
+    }
+    return Result.Ok<String, Diagnostic>(replaceSpansText(text, spansRes.unwrap(), version));
+}
+
+fn rehydrateManifestVersion(dir: String, full: String, version: String): Result<String, Diagnostic> {
+    let path = joinPath(dir, MANIFEST_FILE);
+    let r = fs.readText(path);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot read `" + path + "`: " + errOfStr<String>(r)));
+    }
+    let reRes = rehydrateProjectVersion(r.unwrap(), version);
+    if reRes.isErr() {
+        let inner = errOf<String>(reRes);
+        let d = new Diagnostic(Code.E108, "package `" + full + "` ships a Project.config without the published version marker");
+        d.withHint(inner.message);
+        return Result.Err<String, Diagnostic>(d);
+    }
+    let w = writeBytesTo(path, ByteBuffer.fromString(reRes.unwrap()).toArray());
+    if w.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + path + "`: " + errOfStr<Int>(w)));
+    }
+    return Result.Ok<String, Diagnostic>(dir);
+}
+
+fn canonicalCached(dir: String): Result<String, Diagnostic> {
+    let r = fs.canonicalize(dir);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot read `" + dir + "`: " + stripCanonicalizePrefix(errOfStr<String>(r), dir)));
+    }
+    return Result.Ok<String, Diagnostic>(r.unwrap());
+}
+
+fn isProtectedConfigPath(path: String): Bool {
+    return path == "Project.config" || path.endsWith("/Project.config");
+}
+
+fn writeBytesTo(path: String, bytes: Array<Int>): Result<Int, String> {
+    if isProtectedConfigPath(path) {
+        let digits = "01234567";
+        let parts: Array<String> = ["printf '"];
+        let i = 0;
+        while i < bytes.length() {
+            let b = bytes[i];
+            let o1 = digits.slice((b >> 6) & 7, ((b >> 6) & 7) + 1);
+            let o2 = digits.slice((b >> 3) & 7, ((b >> 3) & 7) + 1);
+            let o3 = digits.slice(b & 7, (b & 7) + 1);
+            parts.push("\\" + o1 + o2 + o3);
+            i = i + 1;
+        }
+        parts.push("' > '" + path + "'");
+        let script = parts.join("");
+        let run = Process.run("sh", ["-c", script]);
+        if run.exitCode != 0 {
+            return Result.Err<Int, String>(run.stderrText());
+        }
+        return Result.Ok<Int, String>(bytes.length());
+    }
+    return fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+}
+
+fn nodeArtifactsReady(dir: String, hasDigest: Bool, digest: String): Bool {
+    if !hasDigest {
+        return true;
+    }
+    return cachedArtifactDigest(dir) == digest && fs.isDir(joinPath(joinPath(dir, ".rnx-cache"), "artifacts"));
+}
+
+fn storeHitForNode(storeRoot: String, node: ResolveNode): String {
+    let dirOpt = storePkgDirUnder(storeRoot, node.integrity);
+    if dirOpt == null {
+        return "";
+    }
+    let dir = dirOpt as String;
+    if !fs.isFile(joinPath(dir, MANIFEST_FILE)) {
+        return "";
+    }
+    let r = fs.readText(integrityPathOf(dir));
+    if r.isErr() {
+        return "";
+    }
+    let text = r.unwrap();
+    let f = lineAt(text, 0);
+    let v = lineAt(text, 1);
+    let d = trimText(lineAt(text, 2));
+    if f != node.full || v != node.version || lowerAscii(d) != lowerAscii(trimText(node.integrity)) {
+        return "";
+    }
+    if !nodeArtifactsReady(dir, node.hasArtifact, node.artifactDigest) {
+        return "";
+    }
+    return dir;
+}
+
+fn readStoreIdentity(dir: String): Array<String> {
+    let r = fs.readText(integrityPathOf(dir));
+    if r.isErr() {
+        return[];
+    }
+    let text = r.unwrap();
+    let full = lineAt(text, 0);
+    let version = lineAt(text, 1);
+    let integrity = trimText(lineAt(text, 2));
+    if full == "" || version == "" || integrity == "" {
+        return[];
+    }
+    return[full, version, integrity];
+}
+
+fn ensureNodeArtifacts(dir: String, node: ResolveNode, asserted: String): Result<String, Diagnostic> {
+    if node.yanked {
+        warnYanked(node.full, node.version);
+    }
+    let cfgRes = loadProjectConfig(dir);
+    if cfgRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<ProjectConfig? >(cfgRes));
+    }
+    let cfgOpt = cfgRes.unwrap();
+    if cfgOpt == null {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "package `" + node.full + "@" + node.version + "` has no Project.config"));
+    }
+    let cfg = cfgOpt as ProjectConfig;
+    let bare = "";
+    if cfg.artifacts != null {
+        bare = cfg.artifacts as String;
+    }
+    if bare == "" {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "package `" + node.full + "@" + node.version + "` pins artifact " + asserted + " but declares no `artifacts`"));
+    }
+    let titles: Array<String> = [];
+    let di = 0;
+    while di < cfg.dependencies.length() {
+        let spec = cfg.dependencies[di].spec;
+        if spec.kind == "native" && !spec.system && spec.fromTitle != null {
+            let title = spec.fromTitle as String;
+            if !containsString(titles, title) {
+                titles.push(title);
+            }
+        }
+        di = di + 1;
+    }
+    sortStrings(titles);
+    let hasTitles = titles.length() > 0;
+    let ensureRes: Result<Int, Diagnostic> = ensureArtifactsTitles(dir, bare, asserted, "linux", "x86_64", titles, hasTitles);
+    if ensureRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<Int>(ensureRes));
+    }
+    let marker = joinPath(dir, ".rnx-artifact");
+    let w = fs.writeText(marker, asserted + "\n", .Overwrite);
+    if w.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + marker + "`: " + errOfStr<Int>(w)));
+    }
+    return Result.Ok<String, Diagnostic>(dir);
+}
+
+fn adoptStoreTreeAsync(node: ResolveNode, dest: String, storeRoot: String): Result<String, Diagnostic> {
+    let path = joinPath(dest, MANIFEST_FILE);
+    let r = fs.readText(path);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot read `" + path + "`: " + errOfStr<String>(r)));
+    }
+    let restampedRes = setProjectVersion(r.unwrap(), node.version);
+    if restampedRes.isErr() {
+        let inner = errOf<String>(restampedRes);
+        let d = new Diagnostic(Code.E108, "package `" + node.full + "` ships a Project.config without the published version marker");
+        d.withHint(inner.message);
+        return Result.Err<String, Diagnostic>(d);
+    }
+    let w = writeBytesTo(path, ByteBuffer.fromString(restampedRes.unwrap()).toArray());
+    if w.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + path + "`: " + errOfStr<Int>(w)));
+    }
+    let w2 = fs.writeText(integrityPathOf(dest), node.full + "\n" + node.version + "\n" + node.integrity + "\n", .Overwrite);
+    if w2.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dest + "`: " + errOfStr<Int>(w2)));
+    }
+    if node.yanked {
+        let w3 = fs.writeText(yankedMarkerPath(dest), "yanked\n", .Overwrite);
+        if w3.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dest + "`: " + errOfStr<Int>(w3)));
+        }
+    } else {
+        fs.remove(yankedMarkerPath(dest));
+    }
+    if node.hasArtifact {
+        let artRes: Result<String, Diagnostic> = ensureNodeArtifacts(dest, node, node.artifactDigest);
+        if artRes.isErr() {
+            return artRes;
+        }
+    }
+    return canonicalCached(dest);
+}
+
+fn uniqueTmpName(tag: String): String {
+    return ".tmp-" + tag + "-" + Process.pid().toString() + "-" + millisNow().toString();
+}
+
+fn installStoreTreeAsync(node: ResolveNode, tree: DirectTree, storeRoot: String): Result<String, Diagnostic> {
+    let destOpt = storePkgDirUnder(storeRoot, node.integrity);
+    if destOpt == null {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "registry sent a bad integrity digest for `" + node.full + "@" + node.version + "`"));
+    }
+    let dest = destOpt as String;
+    let hit = storeHitForNode(storeRoot, node);
+    if hit != "" {
+        return canonicalCached(hit);
+    }
+    let parent = storePkgsDirUnder(storeRoot);
+    let m = fs.mkdirAll(parent);
+    if m.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + parent + "`: " + errOfStr<Bool>(m)));
+    }
+    let ident = readStoreIdentity(dest);
+    if fs.isDir(dest) && ident.length() == 3 && lowerAscii(ident[2]) == lowerAscii(trimText(node.integrity)) && ident[0] == node.full && fs.isFile(joinPath(dest, MANIFEST_FILE)) {
+        let adopted: Result<String, Diagnostic> = adoptStoreTreeAsync(node, dest, storeRoot);
+        if adopted.isOk() {
+            return adopted;
+        }
+    }
+    if fs.isDir(dest) && ident.length() == 3 && lowerAscii(ident[2]) == lowerAscii(trimText(node.integrity)) && ident[0] != node.full {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "checksum mismatch for package `" + node.full + "@" + node.version + "`: the store holds different bytes under this integrity"));
+    }
+    let staged = joinPath(parent, uniqueTmpName("pkg"));
+    let writeRes = writeDirectTree(tree, node.full, staged, true);
+    if writeRes.isErr() {
+        fs.removeAll(staged);
+        return Result.Err<String, Diagnostic>(errOf<String>(writeRes));
+    }
+    let rehRes = rehydrateManifestVersion(staged, node.full, node.version);
+    if rehRes.isErr() {
+        fs.removeAll(staged);
+        return Result.Err<String, Diagnostic>(errOf<String>(rehRes));
+    }
+    let w = fs.writeText(integrityPathOf(staged), node.full + "\n" + node.version + "\n" + node.integrity + "\n", .Overwrite);
+    if w.isErr() {
+        fs.removeAll(staged);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + staged + "`: " + errOfStr<Int>(w)));
+    }
+    if node.yanked {
+        let w2 = fs.writeText(yankedMarkerPath(staged), "yanked\n", .Overwrite);
+        if w2.isErr() {
+            fs.removeAll(staged);
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + staged + "`: " + errOfStr<Int>(w2)));
+        }
+    }
+    if fs.isDir(dest) {
+        fs.removeAll(dest);
+    }
+    let mv = fs.rename(staged, dest);
+    if mv.isErr() {
+        fs.removeAll(staged);
+        let hit2 = storeHitForNode(storeRoot, node);
+        if hit2 != "" {
+            return canonicalCached(hit2);
+        }
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "checksum mismatch for package `" + node.full + "@" + node.version + "`: the store holds different bytes under this integrity"));
+    }
+    if node.yanked {
+        let w3 = fs.writeText(yankedMarkerPath(dest), "yanked\n", .Overwrite);
+        if w3.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dest + "`: " + errOfStr<Int>(w3)));
+        }
+    } else {
+        fs.remove(yankedMarkerPath(dest));
+    }
+    if node.hasArtifact {
+        let artRes: Result<String, Diagnostic> = ensureNodeArtifacts(dest, node, node.artifactDigest);
+        if artRes.isErr() {
+            return artRes;
+        }
+    }
+    return canonicalCached(dest);
+}
+
+fn isGenerationError(e: Diagnostic): Bool {
+    return e.message.indexOf("checksum mismatch") >= 0 || e.message.indexOf("is missing") >= 0 || e.message.indexOf("failed its integrity check") >= 0 || e.message.indexOf("failed to reassemble") >= 0;
+}
+
+fn originOf(url: String): String {
+    let at = url.indexOf("://");
+    if at >= 0 {
+        let rest = url.slice(at + 3, url.length());
+        let slash = rest.indexOf("/");
+        let host = rest;
+        if slash >= 0 {
+            host = rest.slice(0, slash);
+        }
+        return url.slice(0, at + 3) + host;
+    }
+    return url;
+}
+
+fn apiBaseFor(responseBase: String, requestBase: String): String {
+    let b = trimText(responseBase);
+    if b == "" {
+        return trimEndChar(requestBase, "/") + "/api/v0/packages";
+    }
+    if b.startsWith("/") {
+        return trimEndChar(originOf(requestBase), "/") + "/" + trimText(trimEndChar(trimStartChar(b, "/"), "/"));
+    }
+    return trimEndChar(b, "/");
+}
+
+fn downloadTreeOnceAsync(node: ResolveNode, manifestUrl: String, chunkBase: String, direct: Bool, auth: RegistryAuth, shared: Array<ChunkData>, storeRoot: String): Result<DirectTree, Diagnostic> {
+    let entries: Array<ChunkEntry> = [];
+    if !direct && node.hasEntries {
+        entries = node.entries;
+    } else {
+        let fetchedRes: Result<Array<ChunkEntry>, Diagnostic> = fetchChunksManifest(manifestUrl, node.full, node.version, direct, auth);
+        if fetchedRes.isErr() {
+            return Result.Err<DirectTree, Diagnostic>(errOf<DirectTree>(fetchedRes));
+        }
+        entries = fetchedRes.unwrap();
+    }
+    if entries.length() == 0 {
+        return Result.Err<DirectTree, Diagnostic>(new Diagnostic(Code.E108, "package `" + node.full + "@" + node.version + "` ships no file index"));
+    }
+    let uniq: Array<String> = [];
+    let ei = 0;
+    while ei < entries.length() {
+        let ci = 0;
+        while ci < entries[ei].chunks.length() {
+            let h = entries[ei].chunks[ci];
+            if !containsString(uniq, h) {
+                uniq.push(h);
+            }
+            ci = ci + 1;
+        }
+        ei = ei + 1;
+    }
+    sortStrings(uniq);
+    let byHashRes: Result<Array<ChunkData>, Diagnostic> = fetchChunksSerial(chunkBase, uniq, node.full, node.version, direct, auth, shared, storeRoot);
+    if byHashRes.isErr() {
+        return Result.Err<DirectTree, Diagnostic>(errOf<DirectTree>(byHashRes));
+    }
+    let byHash = byHashRes.unwrap();
+    let verifyRes = verifyManifestDigest(entries, node);
+    if verifyRes.isErr() {
+        return Result.Err<DirectTree, Diagnostic>(errOf<String>(verifyRes));
+    }
+    return assembleDirectTree(entries, byHash, node.full, node.version);
+}
+
+fn ensureNode(cacheRoot: String, storeRoot: String, base: String, apiBase: String, node: ResolveNode, auth: RegistryAuth, shared: Array<ChunkData>): Result<String, Diagnostic> {
+    let global = cacheRoot == storeRoot;
+    if global {
+        let hit = storeHitForNode(storeRoot, node);
+        if hit != "" {
+            let engRes = checkEngineNode(node);
+            if engRes.isErr() {
+                return Result.Err<String, Diagnostic>(errOf<String>(engRes));
+            }
+            if node.yanked {
+                warnYanked(node.full, node.version);
+            }
+            return canonicalCached(hit);
+        }
+    } else {
+        let dir = packageDirUnder(cacheRoot, base, node.full, node.version);
+        let integ = cachedIntegrity(dir);
+        if fs.isFile(joinPath(dir, MANIFEST_FILE)) && integ != null && (integ as String) == node.integrity && nodeArtifactsReady(dir, node.hasArtifact, node.artifactDigest) {
+            let engRes2 = checkEngineNode(node);
+            if engRes2.isErr() {
+                return Result.Err<String, Diagnostic>(errOf<String>(engRes2));
+            }
+            if node.yanked {
+                warnYanked(node.full, node.version);
+            }
+            return canonicalCached(dir);
+        }
+    }
+    let engRes3 = checkEngineNode(node);
+    if engRes3.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<String>(engRes3));
+    }
+    if node.yanked {
+        warnYanked(node.full, node.version);
+    }
+    let manifestUrl = trimEndChar(apiBase, "/") + "/" + trimStartChar(node.path, "/");
+    if !manifestUrl.endsWith("/chunks") {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "registry sent a bad chunk manifest path for `" + node.full + "@" + node.version + "`"));
+    }
+    let chunkBase = manifestUrl.slice(0, manifestUrl.length() - 7);
+    let firstRes: Result<DirectTree, Diagnostic> = downloadTreeOnceAsync(node, manifestUrl, chunkBase, false, auth, shared, storeRoot);
+    let downloaded: Result<DirectTree, Diagnostic> = firstRes;
+    if firstRes.isErr() {
+        let firstErr = errOf<DirectTree>(firstRes);
+        if isGenerationError(firstErr) {
+            downloaded = downloadTreeOnceAsync(node, manifestUrl, chunkBase, true, auth, shared, storeRoot);
+        }
+    }
+    if downloaded.isErr() {
+        let derr = errOf<DirectTree>(downloaded);
+        if derr.message.indexOf("was withdrawn") >= 0 {
+            noteStoreWithdrawn(node.full, node.version, storeRoot);
+        }
+        return Result.Err<String, Diagnostic>(derr);
+    }
+    let tree = downloaded.unwrap();
+    if global {
+        return installStoreTreeAsync(node, tree, storeRoot);
+    }
+    let dir2 = packageDirUnder(cacheRoot, base, node.full, node.version);
+    let parent = parentPath(dir2);
+    if parent != "" {
+        let m = fs.mkdirAll(parent);
+        if m.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + parent + "`: " + errOfStr<Bool>(m)));
+        }
+    }
+    let writeRes = writeDirectTree(tree, node.full, dir2, false);
+    if writeRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<String>(writeRes));
+    }
+    let rehRes = rehydrateManifestVersion(dir2, node.full, node.version);
+    if rehRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<String>(rehRes));
+    }
+    let w = fs.writeText(integrityPathOf(dir2), node.full + "\n" + node.version + "\n" + node.integrity + "\n", .Overwrite);
+    if w.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dir2 + "`: " + errOfStr<Int>(w)));
+    }
+    if node.yanked {
+        let w2 = fs.writeText(yankedMarkerPath(dir2), "yanked\n", .Overwrite);
+        if w2.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dir2 + "`: " + errOfStr<Int>(w2)));
+        }
+    } else {
+        fs.remove(yankedMarkerPath(dir2));
+    }
+    if node.hasArtifact {
+        let artRes: Result<String, Diagnostic> = ensureNodeArtifacts(dir2, node, node.artifactDigest);
+        if artRes.isErr() {
+            return artRes;
+        }
+    }
+    return canonicalCached(dir2);
+}
+
+fn noteStoreWithdrawn(full: String, version: String, storeRoot: String): Void {
+    let have = storeHaveUnder(storeRoot);
+    let i = 0;
+    while i < have.length() {
+        let h = have[i];
+        if h.full == full && h.version == version {
+            let dirOpt = storePkgDirUnder(storeRoot, h.integrity);
+            if dirOpt != null {
+                let dir = dirOpt as String;
+                let ident = readStoreIdentity(dir);
+                if ident.length() == 3 && lowerAscii(ident[2]) == lowerAscii(trimText(h.integrity)) {
+                    fs.writeText(joinPath(dir, ".rnx-withdrawn"), "withdrawn\n", .Overwrite);
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+class BaseGroup {
+    let base: String;
+    let reqs: Array<ReqEntry>;
+
+    init(base: String, reqs: Array<ReqEntry>) {
+        this.base = base;
+        this.reqs = reqs;
+    }
+}
+
+fn ensureRegistryRequirementsIn(cacheRoot: String, storeRoot: String, requirementsIn: Array<ReqEntry>, dflt: RegistryConfig?, overrides: Array<RegistryEntry>, have: Array<HaveEntry>): Result<Array<FetchedPackage>, Diagnostic> {
+    let requirements = sortedReqs(requirementsIn);
+    if offlineFlag() && requirements.length() > 0 {
+        let first = requirements[0];
+        let base0 = registryBaseFor(first.name, dflt, overrides);
+        return Result.Err<Array<FetchedPackage>, Diagnostic>(offlinePackageError(first.name, base0, "offline mode is set (RNX_OFFLINE)"));
+    }
+    let groups: Array<BaseGroup> = [];
+    let ri = 0;
+    while ri < requirements.length() {
+        let req = requirements[ri];
+        if !isValidRange(req.range) {
+            return Result.Err<Array<FetchedPackage>, Diagnostic>(new Diagnostic(Code.E108, "requirement for `" + req.name + "` is not a valid range (*, latest, X.Y.Z, ^, ~, >=)"));
+        }
+        let base = registryBaseFor(req.name, dflt, overrides);
+        let foundAt = -1;
+        let gi = 0;
+        while gi < groups.length() {
+            if groups[gi].base == base {
+                foundAt = gi;
+            }
+            gi = gi + 1;
+        }
+        if foundAt >= 0 {
+            groups[foundAt].reqs.push(req);
+        } else {
+            let one: Array<ReqEntry> = [req];
+            groups.push(new BaseGroup(base, one));
+        }
+        ri = ri + 1;
+    }
+    let gs = 1;
+    while gs < groups.length() {
+        let gv = groups[gs];
+        let gb = gs;
+        while gb > 0 && cmpStrings(groups[gb - 1].base, gv.base) > 0 {
+            groups[gb] = groups[gb - 1];
+            gb = gb - 1;
+        }
+        groups[gb] = gv;
+        gs = gs + 1;
+    }
+    let fetchedOut: Array<FetchedPackage> = [];
+    let shared: Array<ChunkData> = [];
+    let gi2 = 0;
+    while gi2 < groups.length() {
+        let group = groups[gi2];
+        let auth = registryAuthForBase(group.base, dflt, overrides);
+        let discRes = discoverRegistry(group.base, auth);
+        if discRes.isErr() {
+            return Result.Err<Array<FetchedPackage>, Diagnostic>(errOf<Discovery>(discRes));
+        }
+        let discovery = discRes.unwrap();
+        let inlineChunks = containsCapability(discovery.capabilities, RESOLVE_INLINE_CHUNKS);
+        let respRes: Result<ResolveResponse, Diagnostic> = resolveRequirements(group.base, group.reqs, have, inlineChunks, auth);
+        if respRes.isErr() {
+            return Result.Err<Array<FetchedPackage>, Diagnostic>(errOf<ResolveResponse>(respRes));
+        }
+        let response = respRes.unwrap();
+        if !inlineChunks {
+            let li = 0;
+            while li < response.levels.length() {
+                let ni = 0;
+                while ni < response.levels[li].length() {
+                    let node0 = response.levels[li][ni];
+                    response.levels[li][ni] = new ResolveNode(node0.full, node0.version, node0.path, node0.integrity, node0.engineRange, node0.deps, node0.yanked, node0.artifactDigest, node0.hasArtifact, [], false);
+                    ni = ni + 1;
+                }
+                li = li + 1;
+            }
+        }
+        let apiBase = apiBaseFor(response.base, group.base);
+        let ordered: Array<ResolveNode> = [];
+        let li2 = 0;
+        while li2 < response.levels.length() {
+            let ni2 = 0;
+            while ni2 < response.levels[li2].length() {
+                let node = response.levels[li2][ni2];
+                let existingAt = -1;
+                let oi = 0;
+                while oi < ordered.length() {
+                    if ordered[oi].full == node.full && ordered[oi].version == node.version {
+                        existingAt = oi;
+                    }
+                    oi = oi + 1;
+                }
+                if existingAt >= 0 {
+                    ordered[existingAt] = node;
+                } else {
+                    ordered.push(node);
+                }
+                ni2 = ni2 + 1;
+            }
+            li2 = li2 + 1;
+        }
+        let a = 1;
+        while a < ordered.length() {
+            let v = ordered[a];
+            let b = a;
+            while b > 0 && nodeCmp(ordered[b - 1], v) > 0 {
+                ordered[b] = ordered[b - 1];
+                b = b - 1;
+            }
+            ordered[b] = v;
+            a = a + 1;
+        }
+        let oi2 = 0;
+        while oi2 < ordered.length() {
+            let node = ordered[oi2];
+            let dirRes: Result<String, Diagnostic> = ensureNode(cacheRoot, storeRoot, group.base, apiBase, node, auth, shared);
+            if dirRes.isErr() {
+                return Result.Err<Array<FetchedPackage>, Diagnostic>(errOf<String>(dirRes));
+            }
+            fetchedOut.push(new FetchedPackage(node.full, node.version, dirRes.unwrap()));
+            oi2 = oi2 + 1;
+        }
+        let ri2 = 0;
+        while ri2 < response.resolved.length() {
+            let want = response.resolved[ri2];
+            let present = false;
+            let fi = 0;
+            while fi < fetchedOut.length() {
+                if fetchedOut[fi].name == want.name {
+                    present = true;
+                }
+                fi = fi + 1;
+            }
+            if !present {
+                return Result.Err<Array<FetchedPackage>, Diagnostic>(new Diagnostic(Code.E108, "registry resolved `" + want.name + "@" + want.range + "` but sent no download for it"));
+            }
+            ri2 = ri2 + 1;
+        }
+        gi2 = gi2 + 1;
+    }
+    let s = 1;
+    while s < fetchedOut.length() {
+        let v = fetchedOut[s];
+        let b = s;
+        while b > 0 && cmpStrings(fetchedOut[b - 1].name, v.name) > 0 {
+            fetchedOut[b] = fetchedOut[b - 1];
+            b = b - 1;
+        }
+        fetchedOut[b] = v;
+        s = s + 1;
+    }
+    let deduped: Array<FetchedPackage> = [];
+    let d = 0;
+    while d < fetchedOut.length() {
+        if deduped.length() == 0 || deduped[deduped.length() - 1].name != fetchedOut[d].name {
+            deduped.push(fetchedOut[d]);
+        }
+        d = d + 1;
+    }
+    return Result.Ok<Array<FetchedPackage>, Diagnostic>(deduped);
+}
+
+fn nodeCmp(a: ResolveNode, b: ResolveNode): Int {
+    let c = cmpStrings(a.full, b.full);
+    if c != 0 {
+        return c;
+    }
+    return cmpStrings(a.version, b.version);
+}
+
+fn ensureRegistryRequirements(requirements: Array<ReqEntry>, dflt: RegistryConfig?, overrides: Array<RegistryEntry>, have: Array<HaveEntry>): Result<Array<FetchedPackage>, Diagnostic> {
+    let storeRoot = defaultStoreRoot();
+    return ensureRegistryRequirementsIn(storeRoot, storeRoot, requirements, dflt, overrides, have);
+}
+
+fn downloadPackages(requirements: Array<ReqEntry>, dflt: RegistryConfig?, overrides: Array<RegistryEntry>, scopeRoot: String): Result<Array<FetchedPackage>, Diagnostic> {
+    let storeRoot = defaultStoreRoot();
+    let root = storeRoot;
+    let have: Array<HaveEntry> = [];
+    if scopeRoot != "" {
+        root = projectRegistryRoot(scopeRoot);
+        have = scanCacheHave();
+        let extra = scanHaveUnder(root);
+        let i = 0;
+        while i < extra.length() {
+            have.push(extra[i]);
+            i = i + 1;
+        }
+        have = sortHave(have);
+    } else {
+        have = scanCacheHave();
+    }
+    return ensureRegistryRequirementsIn(root, storeRoot, requirements, dflt, overrides, have);
+}
+
+fn resolveRegistryPackage(pkg: String, range: String, dflt: RegistryConfig?, overrides: Array<RegistryEntry>, pinned: String, have: Array<HaveEntry>, anchor: String, patchVendorRoot: String, storeRoot: String): Result<LocalHit, Diagnostic> {
+    if anchor != "" {
+        let localRes = resolveLocalOverride(pkg, range, pinned, anchor, patchVendorRoot);
+        if localRes.isErr() {
+            return Result.Err<LocalHit, Diagnostic>(errOf<LocalHit? >(localRes));
+        }
+        let localOpt = localRes.unwrap();
+        if localOpt != null {
+            return Result.Ok<LocalHit, Diagnostic>(localOpt as LocalHit);
+        }
+    }
+    if pinned != "" {
+        let base = registryBaseFor(pkg, dflt, overrides);
+        if anchor != "" {
+            let dir = projectPackageDir(anchor, base, pkg, pinned);
+            let hit = pinnedCacheHit(dir, pinned);
+            if hit != null {
+                let hh = hit as LocalHit;
+                let engRes = checkCachedEngine(hh.config, pkg, pinned);
+                if engRes.isErr() {
+                    return Result.Err<LocalHit, Diagnostic>(errOf<String>(engRes));
+                }
+                if cachedIsYankedLocal(hh.dir) {
+                    warnYanked(pkg, pinned);
+                }
+                return Result.Ok<LocalHit, Diagnostic>(hh);
+            }
+        }
+        let storeDir = findStorePkgUnder(storeRoot, base, pkg, pinned);
+        if storeDir != "" {
+            let hit2 = pinnedCacheHit(storeDir, pinned);
+            if hit2 != null {
+                let hh2 = hit2 as LocalHit;
+                let engRes2 = checkCachedEngine(hh2.config, pkg, pinned);
+                if engRes2.isErr() {
+                    return Result.Err<LocalHit, Diagnostic>(errOf<String>(engRes2));
+                }
+                if cachedIsYankedLocal(hh2.dir) {
+                    warnYanked(pkg, pinned);
+                }
+                return Result.Ok<LocalHit, Diagnostic>(hh2);
+            }
+        }
+    }
+    let base2 = registryBaseFor(pkg, dflt, overrides);
+    let requirement = range;
+    if pinned != "" {
+        requirement = pinned;
+    }
+    let reqs: Array<ReqEntry> = [new ReqEntry(pkg, requirement)];
+    let fetchedRes: Result<Array<FetchedPackage>, Diagnostic> = ensureRegistryRequirementsIn(storeRoot, storeRoot, reqs, dflt, overrides, have);
+    if fetchedRes.isOk() {
+        let fetched = fetchedRes.unwrap();
+        let i = 0;
+        while i < fetched.length() {
+            if fetched[i].name == pkg {
+                let found = fetched[i];
+                let cfgRes = loadProjectConfig(found.dir);
+                if cfgRes.isErr() {
+                    return Result.Err<LocalHit, Diagnostic>(errOf<ProjectConfig? >(cfgRes));
+                }
+                let cfgOpt = cfgRes.unwrap();
+                if cfgOpt == null {
+                    return Result.Err<LocalHit, Diagnostic>(new Diagnostic(Code.E108, "package `" + pkg + "` has no Project.config"));
+                }
+                return Result.Ok<LocalHit, Diagnostic>(new LocalHit(found.dir, cfgOpt as ProjectConfig, found.version));
+            }
+            i = i + 1;
+        }
+        return Result.Err<LocalHit, Diagnostic>(new Diagnostic(Code.E108, "registry resolved no version for package `" + pkg + "`"));
+    }
+    let fetchErr = errOf<Array<FetchedPackage>>(fetchedRes);
+    if pinned == "" && (fetchErr.code == Code.E113 || isFastFailOffline(fetchErr.message)) {
+        let verdict = judgeCached(pkg, range, storeRoot);
+        if verdict.hasPick {
+            return Result.Ok<LocalHit, Diagnostic>(new LocalHit(verdict.pickDir, verdict.pickConfig as ProjectConfig, verdict.pickVersion));
+        }
+        return Result.Err<LocalHit, Diagnostic>(offlineCacheMiss(pkg, range, base2, verdict));
+    }
+    return Result.Err<LocalHit, Diagnostic>(withOfflinePackageContext(fetchErr, pkg, base2));
+}
+
+fn cachedIsYankedLocal(dir: String): Bool {
+    return fs.isFile(joinPath(dir, ".rnx-yanked"));
+}
+
+fn lockedRegistryVersion(scopeRoot: String, pkg: String): String {
+    let lockRes = loadDepLock(scopeRoot);
+    if lockRes.isErr() {
+        return "";
+    }
+    let lockOpt = lockRes.unwrap();
+    if lockOpt == null {
+        return "";
+    }
+    let lock = lockOpt as ProjectDepLock;
+    let i = 0;
+    while i < lock.packages.length() {
+        let entry = lock.packages[i];
+        if entry.name == pkg && entry.source.startsWith("registry:") {
+            let rest = entry.source.slice(9, entry.source.length());
+            let at = -1;
+            let j = 0;
+            while j < rest.length() {
+                if rest.charCodeAt(j) == 64 {
+                    at = j;
+                }
+                j = j + 1;
+            }
+            if at >= 0 {
+                let full = rest.slice(0, at);
+                let version = rest.slice(at + 1, rest.length());
+                if full == pkg && version != "" {
+                    return version;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn findStdlibCheckout(start: String): String {
+    let dir = start;
+    if fs.isFile(dir) {
+        dir = parentPath(dir);
+    }
+    while true {
+        let cand = joinPath(joinPath(dir, "compiler"), "stdlib/src");
+        cand = joinPath(cand, "prelude");
+        if fs.isFile(joinPath(cand, "lib.rnx")) {
+            let src = joinPath(joinPath(joinPath(dir, "compiler"), "stdlib"), "src");
+            return src;
+        }
+        let parent = parentPath(dir);
+        if parent == dir || parent == "" {
+            break;
+        }
+        dir = parent;
+    }
+    return "";
+}
+
+fn checkoutVendorRoot(scopeRoot: String, name: String, range: String): String {
+    if !name.startsWith("@std/") {
+        return "";
+    }
+    let srcRoot = findStdlibCheckout(scopeRoot);
+    if srcRoot == "" {
+        return "";
+    }
+    let locked = lockedRegistryVersion(scopeRoot, name);
+    if locked != "" {
+        if locked == ENGINE_VERSION {
+            return srcRoot;
+        }
+        return "";
+    }
+    if engineSatisfied(range, ENGINE_VERSION) {
+        return srcRoot;
+    }
+    return "";
+}
+
+fn vendorRegistryPackage(scopeRoot: String, dest: String, name: String, range: String, dflt: RegistryConfig?, overrides: Array<RegistryEntry>, storeRoot: String, patchVendorRoot: String): Result<String, Diagnostic> {
+    let checkoutRoot = checkoutVendorRoot(scopeRoot, name, range);
+    if checkoutRoot != "" {
+        let out = joinPath(dest, name);
+        fs.removeAll(out);
+        let stagedRes = stageStdCheckoutPackage(checkoutRoot, name, out, ENGINE_VERSION);
+        if stagedRes.isOk() {
+            let cfgRes = loadProjectConfig(out);
+            if cfgRes.isOk() {
+                let cfgOpt = cfgRes.unwrap();
+                if cfgOpt != null && (cfgOpt as ProjectConfig).name == name {
+                    return Result.Ok<String, Diagnostic>(name + "@" + stagedRes.unwrap());
+                }
+            }
+        }
+        fs.removeAll(out);
+    }
+    let anchor = cacheAnchorOf(scopeRoot);
+    let haveAll: Array<HaveEntry> = [];
+    let baseHave = storeHaveUnder(storeRoot);
+    let hi = 0;
+    while hi < baseHave.length() {
+        haveAll.push(baseHave[hi]);
+        hi = hi + 1;
+    }
+    let projHave = scanHaveUnder(projectRegistryRoot(scopeRoot));
+    let hj = 0;
+    while hj < projHave.length() {
+        haveAll.push(projHave[hj]);
+        hj = hj + 1;
+    }
+    let have = sortHave(haveAll);
+    let pinned = lockedRegistryVersion(scopeRoot, name);
+    if pinned == "" && name.startsWith("@std/") {
+        let pinVer = unpinnedStdVersionFor(scopeRoot, name, ENGINE_VERSION);
+        if engineSatisfied(range, pinVer) {
+            pinned = pinVer;
+        }
+    }
+    if pinned == "" {
+        pinned = bestCachedVersion(have, name, range);
+    }
+    let resolvedRes: Result<LocalHit, Diagnostic> = resolveRegistryPackage(name, range, dflt, overrides, pinned, have, anchor, patchVendorRoot, storeRoot);
+    if resolvedRes.isErr() {
+        let firstErr = errOf<LocalHit>(resolvedRes);
+        let srcRoot = findStdlibCheckout(scopeRoot);
+        if srcRoot == "" || !name.startsWith("@std/") {
+            return Result.Err<String, Diagnostic>(firstErr);
+        }
+        let out2 = joinPath(dest, name);
+        fs.removeAll(out2);
+        let stagedRes2 = stageStdCheckoutPackage(srcRoot, name, out2, ENGINE_VERSION);
+        if stagedRes2.isErr() {
+            fs.removeAll(out2);
+            return Result.Err<String, Diagnostic>(firstErr);
+        }
+        let cfgRes2 = loadProjectConfig(out2);
+        if cfgRes2.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot stage `" + name + "`: " + errOf<ProjectConfig? >(cfgRes2).message));
+        }
+        let cfgOpt2 = cfgRes2.unwrap();
+        if cfgOpt2 == null {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "package `" + name + "` has no Project.config"));
+        }
+        return Result.Ok<String, Diagnostic>(name + "@" + stagedRes2.unwrap());
+    }
+    let hit = resolvedRes.unwrap();
+    let copied = vendorCopy(hit.dir, dest, name);
+    if copied.isErr() {
+        return Result.Err<String, Diagnostic>(errOf<String>(copied));
+    }
+    return Result.Ok<String, Diagnostic>(name + "@" + hit.version);
+}
+
+fn cacheAnchorOf(scopeRoot: String): String {
+    return cacheAnchor(scopeRoot);
+}
+
+fn vendorPackages(scopeRoot: String, dest: String, names: Array<String>, dflt: RegistryConfig?, overrides: Array<RegistryEntry>, storeRoot: String, patchVendorRoot: String): Result<Array<String>, Diagnostic> {
+    if names.length() == 0 {
+        return vendorAllIn(scopeRoot, dest);
+    }
+    let done: Array<String> = [];
+    let ni = 0;
+    while ni < names.length() {
+        let raw = names[ni];
+        let parsedRes = parseUpdateSelector(raw);
+        if parsedRes.isErr() {
+            return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "bad vendor target `" + raw + "`: expected `name` or `name@range`"));
+        }
+        let parsed = parsedRes.unwrap();
+        let name = parsed.name;
+        let range = "*";
+        if parsed.selector != null {
+            range = parsed.selector as String;
+        }
+        if !isValidRange(range) {
+            return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "requirement for `" + name + "` is not a valid range (*, latest, X.Y.Z, ^, ~, >=)"));
+        }
+        let specOpt = scopeDepSpec(scopeRoot, name);
+        let handled = false;
+        if specOpt != null {
+            let spec = specOpt as DepSpec;
+            if spec.kind == "path" {
+                let dir = spec.path;
+                if !isAbsPath(dir) {
+                    dir = joinPath(scopeRoot, dir);
+                }
+                let cfgRes = loadProjectConfig(dir);
+                if cfgRes.isErr() {
+                    return Result.Err<Array<String>, Diagnostic>(errOf<ProjectConfig? >(cfgRes));
+                }
+                let cfgOpt = cfgRes.unwrap();
+                if cfgOpt == null {
+                    return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "local source for `" + name + "` at `" + dir + "` has no Project.config"));
+                }
+                let cfg = cfgOpt as ProjectConfig;
+                if cfg.name != name {
+                    return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "local source at `" + dir + "` names package `" + cfg.name + "` but `" + name + "` was requested"));
+                }
+                let copied = vendorCopy(dir, dest, name);
+                if copied.isErr() {
+                    return Result.Err<Array<String>, Diagnostic>(errOf<String>(copied));
+                }
+                done.push(name + "@" + cfg.version);
+                handled = true;
+            } else if spec.kind == "git" {
+                let srcRes = resolveGitDep(scopeRoot, name, spec.gitUrl, spec.rev);
+                if srcRes.isErr() {
+                    return Result.Err<Array<String>, Diagnostic>(errOf<String>(srcRes));
+                }
+                let copied2 = vendorCopy(srcRes.unwrap(), dest, name);
+                if copied2.isErr() {
+                    return Result.Err<Array<String>, Diagnostic>(errOf<String>(copied2));
+                }
+                done.push(name + "#" + spec.rev);
+                handled = true;
+            } else if spec.kind == "alias" {
+                let target = scopeAliasTarget(scopeRoot, name);
+                if target != null {
+                    let hit = target as AliasHit;
+                    let real = hit.realName;
+                    let resolvedSpec = hit.spec;
+                    if resolvedSpec.kind == "path" {
+                        let dir2 = resolvedSpec.path;
+                        if !isAbsPath(dir2) {
+                            dir2 = joinPath(scopeRoot, dir2);
+                        }
+                        let cfgRes2 = loadProjectConfig(dir2);
+                        if cfgRes2.isErr() {
+                            return Result.Err<Array<String>, Diagnostic>(errOf<ProjectConfig? >(cfgRes2));
+                        }
+                        if cfgRes2.unwrap() == null {
+                            return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "local source for `" + real + "` at `" + dir2 + "` has no Project.config"));
+                        }
+                        let cfg2 = cfgRes2.unwrap() as ProjectConfig;
+                        let copied3 = vendorCopy(dir2, dest, real);
+                        if copied3.isErr() {
+                            return Result.Err<Array<String>, Diagnostic>(errOf<String>(copied3));
+                        }
+                        done.push(real + "@" + cfg2.version);
+                    } else if resolvedSpec.kind == "git" {
+                        let srcRes2 = resolveGitDep(scopeRoot, real, resolvedSpec.gitUrl, resolvedSpec.rev);
+                        if srcRes2.isErr() {
+                            return Result.Err<Array<String>, Diagnostic>(errOf<String>(srcRes2));
+                        }
+                        let copied4 = vendorCopy(srcRes2.unwrap(), dest, real);
+                        if copied4.isErr() {
+                            return Result.Err<Array<String>, Diagnostic>(errOf<String>(copied4));
+                        }
+                        done.push(real + "#" + resolvedSpec.rev);
+                    } else if resolvedSpec.kind == "semver" {
+                        let vrRes: Result<String, Diagnostic> = vendorRegistryPackage(scopeRoot, dest, real, resolvedSpec.version, dflt, overrides, storeRoot, patchVendorRoot);
+                        if vrRes.isErr() {
+                            return Result.Err<Array<String>, Diagnostic>(errOf<String>(vrRes));
+                        }
+                        done.push(vrRes.unwrap());
+                    }
+                    handled = true;
+                }
+            }
+        }
+        if !handled {
+            let vrRes2: Result<String, Diagnostic> = vendorRegistryPackage(scopeRoot, dest, name, range, dflt, overrides, storeRoot, patchVendorRoot);
+            if vrRes2.isErr() {
+                return Result.Err<Array<String>, Diagnostic>(errOf<String>(vrRes2));
+            }
+            done.push(vrRes2.unwrap());
+        }
+        ni = ni + 1;
+    }
+    sortStrings(done);
+    return Result.Ok<Array<String>, Diagnostic>(done);
+}
+
+fn fetchAllRegistryDeps(scopeRoot: String, storeRoot: String, patchVendorRoot: String): Result<Array<ReqEntry>, Diagnostic> {
+    let cfgsRes = scopeConfigs(scopeRoot);
+    if cfgsRes.isErr() {
+        return Result.Err<Array<ReqEntry>, Diagnostic>(errOf<Array<ProjectConfig>>(cfgsRes));
+    }
+    let cfgs = cfgsRes.unwrap();
+    let have = storeHaveUnder(storeRoot);
+    let outNames: Array<String> = [];
+    let outVersions: Array<String> = [];
+    let ci = 0;
+    while ci < cfgs.length() {
+        let cfg = cfgs[ci];
+        let reqs: Array<ReqEntry> = [];
+        let di = 0;
+        while di < cfg.dependencies.length() {
+            let entry = cfg.dependencies[di];
+            let depName = entry.name;
+            let spec = entry.spec;
+            if spec.kind == "alias" {
+                let aliasRes = resolveAliasSpec(scopeRoot, cfg, entry.name);
+                if aliasRes.isErr() {
+                    return Result.Err<Array<ReqEntry>, Diagnostic>(errOf<AliasHit>(aliasRes));
+                }
+                let hit = aliasRes.unwrap();
+                depName = hit.realName;
+                spec = hit.spec;
+            }
+            if spec.kind == "semver" {
+                reqs.push(new ReqEntry(depName, spec.version));
+            }
+            di = di + 1;
+        }
+        if reqs.length() > 0 {
+            let fetchedRes: Result<Array<FetchedPackage>, Diagnostic> = ensureRegistryRequirementsIn(storeRoot, storeRoot, reqs, cfg.registry, cfg.registries, have);
+            if fetchedRes.isErr() {
+                return Result.Err<Array<ReqEntry>, Diagnostic>(errOf<Array<FetchedPackage>>(fetchedRes));
+            }
+            let fetched = fetchedRes.unwrap();
+            let fi = 0;
+            while fi < fetched.length() {
+                let at = -1;
+                let oi = 0;
+                while oi < outNames.length() {
+                    if outNames[oi] == fetched[fi].name {
+                        at = oi;
+                    }
+                    oi = oi + 1;
+                }
+                if at >= 0 {
+                    outVersions[at] = fetched[fi].version;
+                } else {
+                    outNames.push(fetched[fi].name);
+                    outVersions.push(fetched[fi].version);
+                }
+                fi = fi + 1;
+            }
+            have = storeHaveUnder(storeRoot);
+        }
+        ci = ci + 1;
+    }
+    let out: Array<ReqEntry> = [];
+    let oi2 = 1;
+    while oi2 < outNames.length() {
+        let v = outNames[oi2];
+        let b = oi2;
+        while b > 0 && cmpStrings(outNames[b - 1], v) > 0 {
+            outNames[b] = outNames[b - 1];
+            outVersions[b] = outVersions[b - 1];
+            b = b - 1;
+        }
+        outNames[b] = v;
+        oi2 = oi2 + 1;
+    }
+    let oi3 = 0;
+    while oi3 < outNames.length() {
+        out.push(new ReqEntry(outNames[oi3], outVersions[oi3]));
+        oi3 = oi3 + 1;
+    }
+    return Result.Ok<Array<ReqEntry>, Diagnostic>(out);
+}

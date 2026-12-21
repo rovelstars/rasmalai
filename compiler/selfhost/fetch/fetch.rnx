@@ -1,0 +1,1382 @@
+//! Dependency resolution semantics from the Rust `fetch` module:
+//! registry base expansion and auth selection, semver ranges,
+//! local vendor overrides, alias chains, the store/cache inventory,
+//! and the offline cached-selection judgement. Network transport
+//! lives in `registry.rnx`; git fetching in `gitdep.rnx`.
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    MANIFEST_FILE,
+    ProjectConfig,
+    RegistryConfig,
+    DepSpec,
+    loadProjectConfig,
+    loadManifest,
+    findWorkspaceRoot,
+    resolveWorkspaceMembers,
+    Manifest,
+    WorkspaceConfig,
+    WorkspaceMember
+} from "../modules/lib";
+import {
+    RegistryEntry
+} from "../modules/project";
+import {
+    loadDepLock,
+    globalCacheDir,
+    ProjectDepLock
+} from "../cache/lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import {
+    cmpStrings,
+    sortStrings,
+    containsString,
+    trimText,
+    lowerAscii,
+    trimEndChar,
+    joinPath,
+    parentPath,
+    isAbsPath,
+    sanitizeSegment,
+    sanitizeFull,
+    hostOf,
+    isHex64,
+    normalizeHex64,
+    lineAt
+} from "./util";
+
+export const REGISTRY_SPEC: Int = 0;
+export const DEFAULT_REGISTRY_DOMAIN: String = "rasmalai.rovelstars.com";
+export const LOCAL_VENDOR_ENV: String = "RNX_VENDOR_DIR";
+export const VENDOR_DIR: String = ".vendor";
+export const ENGINE_VERSION: String = "0.5.1";
+export const MAX_DOWNLOAD_BYTES: Int = 8388608;
+export const MAX_CHUNK_BYTES: Int = 1048576;
+export const MAX_CHUNK_ENTRIES: Int = 4096;
+
+fn cacheAnchor(projRoot: String): String {
+    let ws = findWorkspaceRoot(projRoot);
+    if ws == null {
+        return projRoot;
+    }
+    return ws as String;
+}
+
+fn defaultStoreRoot(): String {
+    return joinPath(globalCacheDir(), "store");
+}
+
+fn offlineFlag(): Bool {
+    let v = Env.get("RNX_OFFLINE");
+    return v.length > 0 && v != "0";
+}
+
+fn registryScope(full: String): String {
+    if !full.startsWith("@") {
+        return "";
+    }
+    let rest = full.slice(1, full.length());
+    let end = rest.indexOf("/");
+    if end == 0 || end + 1 >= full.length() {
+        return "";
+    }
+    return full.slice(0, end + 1);
+}
+
+fn expandRegistryBase(raw: String): String {
+    let trimmed = trimEndChar(trimText(raw), "/");
+    if trimmed == "" {
+        return "https://" + DEFAULT_REGISTRY_DOMAIN;
+    }
+    let suffixes = ["/api/v0/packages", "/api/packages"];
+    let si = 0;
+    while si < suffixes.length() {
+        let suf = suffixes[si];
+        if trimmed.endsWith(suf) {
+            trimmed = trimEndChar(trimmed.slice(0, trimmed.length() - suf.length()), "/");
+            break;
+        }
+        si = si + 1;
+    }
+    if trimmed.indexOf("://") >= 0 {
+        return trimmed;
+    }
+    return "https://" + trimmed;
+}
+
+export class RegistryAuth {
+    let base: String;
+    let tokenEnv: String?;
+    let caCert: String?;
+
+    init(base: String, tokenEnv: String?, caCert: String?) {
+        this.base = base;
+        this.tokenEnv = tokenEnv;
+        this.caCert = caCert;
+    }
+
+    fn bearerHeader(): String? {
+        if this.tokenEnv == null {
+            return null;
+        }
+        let name = this.tokenEnv as String;
+        let token = Env.get(name);
+        if trimText(token) == "" {
+            return null;
+        }
+        let trimmed = trimText(token);
+        let i = 0;
+        while i < trimmed.length() {
+            let c = trimmed.charCodeAt(i);
+            if c < 32 || c == 127 {
+                return null;
+            }
+            i = i + 1;
+        }
+        return "Bearer " + trimmed;
+    }
+}
+
+fn registryAuthNone(base: String): RegistryAuth {
+    return new RegistryAuth(base, null, null);
+}
+
+fn authFromCfg(base: String, cfg: RegistryConfig): RegistryAuth {
+    return new RegistryAuth(base, cfg.tokenEnv, cfg.caCert);
+}
+
+fn registryBaseFor(full: String, dflt: RegistryConfig?, overrides: Array<RegistryEntry>): String {
+    let scope = registryScope(full);
+    if scope != "" {
+        let i = 0;
+        while i < overrides.length() {
+            if overrides[i].scope == scope && trimText(overrides[i].config.url) != "" {
+                return expandRegistryBase(overrides[i].config.url);
+            }
+            i = i + 1;
+        }
+    }
+    if dflt != null {
+        let d = dflt as RegistryConfig;
+        if trimText(d.url) != "" {
+            return expandRegistryBase(d.url);
+        }
+    }
+    return expandRegistryBase("");
+}
+
+fn registryAuthFor(full: String, dflt: RegistryConfig?, overrides: Array<RegistryEntry>): RegistryAuth {
+    let scope = registryScope(full);
+    if scope != "" {
+        let i = 0;
+        while i < overrides.length() {
+            if overrides[i].scope == scope && trimText(overrides[i].config.url) != "" {
+                return authFromCfg(expandRegistryBase(overrides[i].config.url), overrides[i].config);
+            }
+            i = i + 1;
+        }
+    }
+    if dflt != null {
+        let d = dflt as RegistryConfig;
+        if trimText(d.url) != "" {
+            return authFromCfg(expandRegistryBase(d.url), d);
+        }
+    }
+    return registryAuthNone(expandRegistryBase(""));
+}
+
+fn registryAuthForBase(base: String, dflt: RegistryConfig?, overrides: Array<RegistryEntry>): RegistryAuth {
+    let i = 0;
+    while i < overrides.length() {
+        let cfg = overrides[i].config;
+        if trimText(cfg.url) != "" && expandRegistryBase(cfg.url) == base {
+            return authFromCfg(base, cfg);
+        }
+        i = i + 1;
+    }
+    if dflt != null {
+        let d = dflt as RegistryConfig;
+        if trimText(d.url) != "" && expandRegistryBase(d.url) == base {
+            return authFromCfg(base, d);
+        }
+    }
+    return registryAuthNone(base);
+}
+
+fn tokenEnvIsSet(name: String): Bool {
+    return trimText(Env.get(name)) != "";
+}
+
+fn authFailure(what: String, auth: RegistryAuth): Diagnostic {
+    if auth.tokenEnv != null {
+        let name = auth.tokenEnv as String;
+        if tokenEnvIsSet(name) {
+            let d = new Diagnostic(Code.E108, what + " failed: registry `" + auth.base + "` rejected the token in `" + name + "` (HTTP 401)");
+            d.withHint("check the value of `" + name + "`; the token itself is never logged");
+            return d;
+        }
+        let d2 = new Diagnostic(Code.E108, what + " failed: registry `" + auth.base + "` needs authentication (HTTP 401) but `" + name + "` is not set");
+        d2.withHint("set `" + name + "` to the registry token and retry");
+        return d2;
+    }
+    let d3 = new Diagnostic(Code.E108, what + " failed: registry `" + auth.base + "` needs authentication (HTTP 401)");
+    d3.withHint("set `token_env` for this registry to the env var holding the token");
+    return d3;
+}
+
+fn caCertFsPath(raw: String): String {
+    if isAbsPath(raw) {
+        return raw;
+    }
+    let cwd = Env.cwd();
+    if cwd == "." {
+        return "./" + raw;
+    }
+    return joinPath(cwd, raw);
+}
+
+export class Semver {
+    let major: Int;
+    let minor: Int;
+    let patch: Int;
+    let pre: String;
+    let ok: Bool;
+
+    init(major: Int, minor: Int, patch: Int, pre: String, ok: Bool) {
+        this.major = major;
+        this.minor = minor;
+        this.patch = patch;
+        this.pre = pre;
+        this.ok = ok;
+    }
+}
+
+fn badSemver(): Semver {
+    return new Semver(0, 0, 0, "", false);
+}
+
+fn parseSemver(v: String): Semver {
+    let core = v;
+    let pre = "";
+    let dash = v.indexOf("-");
+    if dash >= 0 {
+        core = v.slice(0, dash);
+        pre = v.slice(dash + 1, v.length());
+    }
+    let parts = core.split(".");
+    if parts.length != 3 {
+        return badSemver();
+    }
+    let nums: Array<Int> = [];
+    let i = 0;
+    while i < 3 {
+        let p = parts[i];
+        if p == "" {
+            return badSemver();
+        }
+        let n = 0;
+        let j = 0;
+        while j < p.length() {
+            let c = p.charCodeAt(j);
+            if c < 48 || c > 57 {
+                return badSemver();
+            }
+            n = n * 10 + (c - 48);
+            j = j + 1;
+        }
+        nums.push(n);
+        i = i + 1;
+    }
+    if pre != "" {
+        let k = 0;
+        while k < pre.length() {
+            let c = pre.charCodeAt(k);
+            let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46;
+            if !okc {
+                return badSemver();
+            }
+            k = k + 1;
+        }
+        let segs = pre.split(".");
+        let m = 0;
+        while m < segs.length() {
+            if segs[m] == "" {
+                return badSemver();
+            }
+            m = m + 1;
+        }
+    }
+    return new Semver(nums[0], nums[1], nums[2], pre, true);
+}
+
+fn parseU64Segment(s: String): Int {
+    if s == "" {
+        return -1;
+    }
+    let n = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn cmpPre(a: String, b: String): Int {
+    if a == b {
+        return 0;
+    }
+    if a == "" {
+        return 1;
+    }
+    if b == "" {
+        return -1;
+    }
+    let pa = a.split(".");
+    let pb = b.split(".");
+    let n = pa.length();
+    if pb.length() > n {
+        n = pb.length();
+    }
+    let i = 0;
+    while i < n {
+        if i >= pa.length() {
+            return -1;
+        }
+        if i >= pb.length() {
+            return 1;
+        }
+        let x = pa[i];
+        let y = pb[i];
+        if x == y {
+            i = i + 1;
+            continue;
+        }
+        let nx = parseU64Segment(x);
+        let ny = parseU64Segment(y);
+        if nx >= 0 && ny >= 0 {
+            if nx != ny {
+                if nx < ny {
+                    return -1;
+                }
+                return 1;
+            }
+        } else {
+            if cmpStrings(x, y) < 0 {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cmpSemver(a: Semver, b: Semver): Int {
+    if a.major != b.major {
+        return a.major < b.major? -1: 1;
+    }
+    if a.minor != b.minor {
+        return a.minor < b.minor? -1: 1;
+    }
+    if a.patch != b.patch {
+        return a.patch < b.patch? -1: 1;
+    }
+    return cmpPre(a.pre, b.pre);
+}
+
+fn isValidRange(range: String): Bool {
+    let r = trimText(range);
+    if r == "" || r == "*" || r == "latest" {
+        return true;
+    }
+    if r.startsWith("^") || r.startsWith("~") {
+        return parseSemver(trimText(r.slice(1, r.length()))).ok;
+    }
+    if r.startsWith(">=") {
+        return parseSemver(trimText(r.slice(2, r.length()))).ok;
+    }
+    return parseSemver(r).ok;
+}
+
+fn rangeBase(range: String): Semver {
+    let r = trimText(range);
+    if r.startsWith("^") || r.startsWith("~") {
+        return parseSemver(trimText(r.slice(1, r.length())));
+    }
+    if r.startsWith(">=") {
+        return parseSemver(trimText(r.slice(2, r.length())));
+    }
+    return parseSemver(r);
+}
+
+fn rangeAdmitsPre(range: String, current: Semver): Bool {
+    let r = trimText(range);
+    if r == "" || r == "*" || r == "latest" {
+        return false;
+    }
+    let b = rangeBase(r);
+    if !b.ok || b.pre == "" {
+        return false;
+    }
+    return b.major == current.major && b.minor == current.minor && b.patch == current.patch;
+}
+
+fn engineSatisfied(range: String, current: String): Bool {
+    let v = parseSemver(trimText(current));
+    if !v.ok {
+        return false;
+    }
+    let r = trimText(range);
+    if r == "" || r == "*" || r == "latest" {
+        return v.pre == "";
+    }
+    if v.pre != "" && !rangeAdmitsPre(r, v) {
+        return false;
+    }
+    if r.startsWith("^") {
+        let b = parseSemver(trimText(r.slice(1, r.length())));
+        if !b.ok {
+            return false;
+        }
+        if cmpSemver(v, b) < 0 {
+            return false;
+        }
+        if b.major > 0 {
+            return v.major == b.major;
+        }
+        if b.minor > 0 {
+            return v.major == 0 && v.minor == b.minor;
+        }
+        return v.major == 0 && v.minor == 0 && v.patch == b.patch;
+    }
+    if r.startsWith("~") {
+        let b2 = parseSemver(trimText(r.slice(1, r.length())));
+        if !b2.ok {
+            return false;
+        }
+        if cmpSemver(v, b2) < 0 {
+            return false;
+        }
+        return v.major == b2.major && v.minor == b2.minor;
+    }
+    if r.startsWith(">=") {
+        let b3 = parseSemver(trimText(r.slice(2, r.length())));
+        if !b3.ok {
+            return false;
+        }
+        return cmpSemver(v, b3) >= 0;
+    }
+    let b4 = parseSemver(r);
+    if !b4.ok {
+        return false;
+    }
+    return cmpSemver(v, b4) == 0;
+}
+
+fn bestCachedVersion(have: Array<HaveEntry>, name: String, range: String): String {
+    let bestVer = "";
+    let best: Semver? = null;
+    let i = 0;
+    while i < have.length() {
+        let h = have[i];
+        if h.full == name && engineSatisfied(range, h.version) {
+            let v = parseSemver(h.version);
+            if v.ok {
+                if best == null || cmpSemver(v, best as Semver) > 0 {
+                    best = v;
+                    bestVer = h.version;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return bestVer;
+}
+
+export class HaveEntry {
+    let full: String;
+    let version: String;
+    let integrity: String;
+
+    init(full: String, version: String, integrity: String) {
+        this.full = full;
+        this.version = version;
+        this.integrity = integrity;
+    }
+}
+
+fn sortHave(entries: Array<HaveEntry>): Array<HaveEntry> {
+    let i = 1;
+    while i < entries.length() {
+        let v = entries[i];
+        let j = i;
+        while j > 0 && haveCmp(entries[j - 1], v) > 0 {
+            entries[j] = entries[j - 1];
+            j = j - 1;
+        }
+        entries[j] = v;
+        i = i + 1;
+    }
+    let out: Array<HaveEntry> = [];
+    let k = 0;
+    while k < entries.length() {
+        if out.length() == 0 || out[out.length() - 1].full != entries[k].full || out[out.length() - 1].version != entries[k].version {
+            out.push(entries[k]);
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn haveCmp(a: HaveEntry, b: HaveEntry): Int {
+    let c = cmpStrings(a.full, b.full);
+    if c != 0 {
+        return c;
+    }
+    return cmpStrings(a.version, b.version);
+}
+
+fn integrityPathOf(dir: String): String {
+    return joinPath(dir, ".rnx-integrity");
+}
+
+fn cachedIntegrity(dir: String): String? {
+    let r = fs.readText(integrityPathOf(dir));
+    if r.isErr() {
+        return null;
+    }
+    let text = r.unwrap();
+    let third = lineAt(text, 2);
+    if lineAt(text, 0) == "" && third == "" {
+        return null;
+    }
+    return trimText(third);
+}
+
+fn haveFromSidecar(dir: String): HaveEntry? {
+    let r = fs.readText(integrityPathOf(dir));
+    if r.isErr() {
+        return null;
+    }
+    let text = r.unwrap();
+    let full = lineAt(text, 0);
+    let version = lineAt(text, 1);
+    let integrity = lineAt(text, 2);
+    if full == "" || version == "" || integrity == "" {
+        return null;
+    }
+    return new HaveEntry(full, version, trimText(integrity));
+}
+
+fn packageDirUnder(root: String, base: String, full: String, version: String): String {
+    return joinPath(joinPath(joinPath(root, hostOf(base)), sanitizeFull(full)), sanitizeSegment(version));
+}
+
+fn projectRegistryRoot(scopeRoot: String): String {
+    return joinPath(joinPath(cacheAnchor(scopeRoot), ".rnx-cache"), "registry");
+}
+
+fn projectPackageDir(scopeRoot: String, base: String, full: String, version: String): String {
+    return packageDirUnder(projectRegistryRoot(scopeRoot), base, full, version);
+}
+
+fn scanHaveUnder(root: String): Array<HaveEntry> {
+    let out: Array<HaveEntry> = [];
+    let stack: Array<String> = [root];
+    let stackLen = 1;
+    while stackLen > 0 {
+        let idx = stackLen - 1;
+        let dir = stack[idx];
+        stackLen = stackLen - 1;
+        let namesRes = fs.readDir(dir);
+        if namesRes.isErr() {
+            continue;
+        }
+        let names = namesRes.unwrap();
+        let i = 0;
+        while i < names.length() {
+            let path = joinPath(dir, names[i]);
+            if fs.isDir(path) {
+                if fs.isFile(joinPath(path, MANIFEST_FILE)) {
+                    let h = haveFromSidecar(path);
+                    if h != null {
+                        out.push(h as HaveEntry);
+                    }
+                } else {
+                    if stackLen >= stack.length() {
+                        stack.push(path);
+                    } else if stackLen == stack.length() {
+                        stack.push(path);
+                    } else {
+                        stack[stackLen] = path;
+                    }
+                    stackLen = stackLen + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return sortHave(out);
+}
+
+fn storePkgsDirUnder(storeRoot: String): String {
+    return joinPath(storeRoot, "pkgs");
+}
+
+fn storePkgDirUnder(storeRoot: String, integrityRaw: String): String? {
+    let hex = normalizeHex64(integrityRaw);
+    if hex == null {
+        return null;
+    }
+    return joinPath(storePkgsDirUnder(storeRoot), hex as String);
+}
+
+fn storeHaveUnder(storeRoot: String): Array<HaveEntry> {
+    let root = storePkgsDirUnder(storeRoot);
+    let out: Array<HaveEntry> = [];
+    let namesRes = fs.readDir(root);
+    if namesRes.isErr() {
+        return out;
+    }
+    let names = namesRes.unwrap();
+    sortStrings(names);
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let hex = normalizeHex64(name);
+        if hex != null {
+            let dir = joinPath(root, name);
+            let h = haveFromSidecar(dir);
+            if h != null {
+                let hh = h as HaveEntry;
+                if lowerAscii(trimText(hh.integrity)) == (hex as String) {
+                    out.push(hh);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return sortHave(out);
+}
+
+fn storeIntegrityMatches(dir: String, full: String, version: String, integrity: String): Bool {
+    let h = haveFromSidecar(dir);
+    if h == null {
+        return false;
+    }
+    let hh = h as HaveEntry;
+    return hh.full == full && hh.version == version && lowerAscii(trimText(hh.integrity)) == lowerAscii(trimText(integrity));
+}
+
+fn findStorePkgUnder(storeRoot: String, base: String, full: String, version: String): String {
+    let have = storeHaveUnder(storeRoot);
+    let i = 0;
+    while i < have.length() {
+        let h = have[i];
+        if h.full == full && h.version == version {
+            let dirOpt = storePkgDirUnder(storeRoot, h.integrity);
+            if dirOpt != null {
+                let dir = dirOpt as String;
+                if storeIntegrityMatches(dir, full, version, h.integrity) {
+                    return dir;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let root = storePkgsDirUnder(storeRoot);
+    let namesRes = fs.readDir(root);
+    if namesRes.isErr() {
+        return "";
+    }
+    let names = namesRes.unwrap();
+    sortStrings(names);
+    let j = 0;
+    while j < names.length() {
+        let hex = normalizeHex64(names[j]);
+        if hex != null {
+            let dir = joinPath(root, names[j]);
+            if storeIntegrityMatches(dir, full, version, hex as String) {
+                return dir;
+            }
+        }
+        j = j + 1;
+    }
+    return "";
+}
+
+export class LocalHit {
+    let dir: String;
+    let config: ProjectConfig;
+    let version: String;
+
+    init(dir: String, config: ProjectConfig, version: String) {
+        this.dir = dir;
+        this.config = config;
+        this.version = version;
+    }
+}
+
+fn localOverrideDir(pkg: String, anchor: String, patchVendorRoot: String): String {
+    if patchVendorRoot != "" {
+        let cand = joinPath(patchVendorRoot, pkg);
+        if fs.isFile(joinPath(cand, MANIFEST_FILE)) {
+            return cand;
+        }
+        if pkg.startsWith("@std/") {
+            let flat = joinPath(patchVendorRoot, pkg.slice(5, pkg.length()));
+            if fs.isFile(joinPath(flat, MANIFEST_FILE)) {
+                return flat;
+            }
+        }
+    }
+    let envDir = Env.get(LOCAL_VENDOR_ENV);
+    if trimText(envDir) != "" {
+        let cand2 = joinPath(envDir, pkg);
+        if fs.isFile(joinPath(cand2, MANIFEST_FILE)) {
+            return cand2;
+        }
+    }
+    let cand3 = joinPath(joinPath(anchor, VENDOR_DIR), pkg);
+    if fs.isFile(joinPath(cand3, MANIFEST_FILE)) {
+        return cand3;
+    }
+    if trimText(envDir) != "" && pkg.startsWith("@std/") {
+        let flat2 = joinPath(envDir, pkg.slice(5, pkg.length()));
+        if fs.isFile(joinPath(flat2, MANIFEST_FILE)) {
+            return flat2;
+        }
+    }
+    return "";
+}
+
+fn checkLocalOverrideSilent(pkg: String, dir: String, range: String, pinned: String): Bool {
+    let r = checkLocalOverride(pkg, dir, range, pinned);
+    return r.isOk();
+}
+
+fn checkLocalOverride(pkg: String, dir: String, range: String, pinned: String): Result<LocalHit, Diagnostic> {
+    let cfgRes = loadProjectConfig(dir);
+    if cfgRes.isErr() {
+        return Result.Err<LocalHit, Diagnostic>(fetchErrOfCfg<ProjectConfig? >(cfgRes));
+    }
+    let cfgOpt = cfgRes.unwrap();
+    if cfgOpt == null {
+        return Result.Err<LocalHit, Diagnostic>(new Diagnostic(Code.E108, "local source for `" + pkg + "` at `" + dir + "` has no Project.config"));
+    }
+    let cfg = cfgOpt as ProjectConfig;
+    if cfg.name != pkg {
+        return Result.Err<LocalHit, Diagnostic>(new Diagnostic(Code.E108, "local source at `" + dir + "` names package `" + cfg.name + "` but `" + pkg + "` was requested"));
+    }
+    if !isValidRange(range) {
+        return Result.Err<LocalHit, Diagnostic>(new Diagnostic(Code.E108, "requirement for `" + pkg + "` is not a valid range (*, latest, X.Y.Z, ^, ~, >=)"));
+    }
+    let want = pinned;
+    if want == "" {
+        let ex = exactVersionOf(range);
+        if ex != "" {
+            want = ex;
+        }
+    }
+    if want != "" {
+        if cfg.version != want {
+            let d = new Diagnostic(Code.E108, "local source for `" + pkg + "` is version `" + cfg.version + "` but `" + want + "` is required");
+            d.withHint("update the vendored source or the required version so they agree");
+            return Result.Err<LocalHit, Diagnostic>(d);
+        }
+    } else {
+        if !engineSatisfied(range, cfg.version) {
+            let d2 = new Diagnostic(Code.E108, "local source for `" + pkg + "` is version `" + cfg.version + "` which does not satisfy `" + range + "`");
+            d2.withHint("update the vendored source or the required range so they agree");
+            return Result.Err<LocalHit, Diagnostic>(d2);
+        }
+    }
+    return Result.Ok<LocalHit, Diagnostic>(new LocalHit(dir, cfg, cfg.version));
+}
+
+fn exactVersionOf(range: String): String {
+    let r = trimText(range);
+    if r == "" || r == "*" || r == "latest" {
+        return "";
+    }
+    let c0 = r.charCodeAt(0);
+    if c0 == 94 || c0 == 126 || c0 == 62 || c0 == 60 || c0 == 61 {
+        return "";
+    }
+    if parseSemver(r).ok {
+        return r;
+    }
+    return "";
+}
+
+fn fetchErrOfCfg<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn stripCanonicalizePrefix(msg: String, dir: String): String {
+    let needle = "`" + dir + "`: ";
+    let at = msg.indexOf(needle);
+    if at >= 0 {
+        return msg.slice(at + needle.length(), msg.length());
+    }
+    return msg;
+}
+
+fn canonicalDirOrErr(dir: String): Result<String, Diagnostic> {
+    let r = fs.canonicalize(dir);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot read `" + dir + "`: " + stripCanonicalizePrefix(errOfStr<String>(r), dir)));
+    }
+    return Result.Ok<String, Diagnostic>(r.unwrap());
+}
+
+fn errOfStr<T>(r: Result<T, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn resolveLocalOverride(pkg: String, range: String, pinned: String, anchor: String, patchVendorRoot: String): Result<LocalHit?, Diagnostic> {
+    let dir = localOverrideDir(pkg, anchor, patchVendorRoot);
+    if dir == "" {
+        return Result.Ok<LocalHit?, Diagnostic>(null);
+    }
+    let checked = checkLocalOverride(pkg, dir, range, pinned);
+    if checked.isErr() {
+        return Result.Err<LocalHit?, Diagnostic>(fetchErrOfHit(checked));
+    }
+    let hit = checked.unwrap();
+    let canon = canonicalDirOrErr(dir);
+    if canon.isErr() {
+        return Result.Err<LocalHit?, Diagnostic>(fetchErrOfStrDiag(canon));
+    }
+    return Result.Ok<LocalHit?, Diagnostic>(new LocalHit(canon.unwrap(), hit.config, hit.version));
+}
+
+fn fetchErrOfHit(r: Result<LocalHit, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn fetchErrOfStrDiag(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+export class AliasHit {
+    let realName: String;
+    let spec: DepSpec;
+
+    init(realName: String, spec: DepSpec) {
+        this.realName = realName;
+        this.spec = spec;
+    }
+}
+
+fn cloneSpec(s: DepSpec): DepSpec {
+    return new DepSpec(s.kind, s.version, s.path, s.gitUrl, s.rev, s.url, s.checksum, s.link, s.lib, s.system, s.nativePath, s.versionReq, s.fromTitle, s.packageName, s.aliasPackage, s.aliasVersion, s.rustSourceKind, s.rustSourceValue, s.rustRev, s.rustVersion, s.features, s.defaultFeatures, s.asyncPromise, s.mainClass, s.opaquePaths, s.opaquePathValues);
+}
+
+fn semverSpec(range: String): DepSpec {
+    return new DepSpec("semver", range, "", "", "", "", null, "auto", "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []);
+}
+
+fn lockedAliasVersion(scopeRoot: String, aliasName: String, pkg: String): String {
+    let lockRes = loadDepLock(scopeRoot);
+    if lockRes.isErr() {
+        return "";
+    }
+    let lockOpt = lockRes.unwrap();
+    if lockOpt == null {
+        return "";
+    }
+    let lock = lockOpt as ProjectDepLock;
+    let i = 0;
+    while i < lock.packages.length() {
+        let entry = lock.packages[i];
+        if entry.name == aliasName {
+            if entry.alias != null && (entry.alias as String) != pkg {
+                return "";
+            }
+            let src = entry.source;
+            if !src.startsWith("registry:") {
+                return "";
+            }
+            let rest = src.slice(9, src.length());
+            let at = -1;
+            let j = 0;
+            while j < rest.length() {
+                if rest.charCodeAt(j) == 64 {
+                    at = j;
+                }
+                j = j + 1;
+            }
+            if at < 0 {
+                return "";
+            }
+            let full = rest.slice(0, at);
+            let version = rest.slice(at + 1, rest.length());
+            if full == pkg && version != "" {
+                return version;
+            }
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn aliasChainText(seen: Array<String>, tail: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < seen.length() {
+        parts.push(seen[i]);
+        i = i + 1;
+    }
+    parts.push(tail);
+    return parts.join(" -> ");
+}
+
+fn resolveAliasSpec(scopeRoot: String, cfg: ProjectConfig, name: String): Result<AliasHit, Diagnostic> {
+    let seen: Array<String> = [];
+    return resolveAliasInner(scopeRoot, cfg, name, seen);
+}
+
+fn resolveAliasInner(scopeRoot: String, cfg: ProjectConfig, name: String, seen: Array<String>): Result<AliasHit, Diagnostic> {
+    if containsString(seen, name) {
+        return Result.Err<AliasHit, Diagnostic>(new Diagnostic(Code.E108, "dependency alias cycle: " + aliasChainText(seen, name)));
+    }
+    if seen.length >= 16 {
+        return Result.Err<AliasHit, Diagnostic>(new Diagnostic(Code.E108, "dependency alias chain exceeds 16 links: " + aliasChainText(seen, name)));
+    }
+    let specOpt = cfg.dependencyNamed(name);
+    if specOpt == null {
+        return Result.Err<AliasHit, Diagnostic>(new Diagnostic(Code.E108, "unknown package dependency `" + name + "`"));
+    }
+    let sp = specOpt as DepSpec;
+    if sp.kind != "alias" {
+        return Result.Ok<AliasHit, Diagnostic>(new AliasHit(name, cloneSpec(sp)));
+    }
+    let seen2: Array<String> = [];
+    let i = 0;
+    while i < seen.length() {
+        seen2.push(seen[i]);
+        i = i + 1;
+    }
+    seen2.push(name);
+    if cfg.dependencyNamed(sp.aliasPackage) != null {
+        return resolveAliasInner(scopeRoot, cfg, sp.aliasPackage, seen2);
+    }
+    if sp.aliasVersion != null {
+        return Result.Ok<AliasHit, Diagnostic>(new AliasHit(sp.aliasPackage, semverSpec(sp.aliasVersion as String)));
+    }
+    let locked = lockedAliasVersion(scopeRoot, name, sp.aliasPackage);
+    if locked != "" {
+        return Result.Ok<AliasHit, Diagnostic>(new AliasHit(sp.aliasPackage, semverSpec(locked)));
+    }
+    let d = new Diagnostic(Code.E115, "dependency alias `" + name + "` targets `" + sp.aliasPackage + "`, which is not declared in `dependencies` and has no locked version");
+    d.withHint("add `version` to the alias or run `rnx lock` to pin it");
+    return Result.Err<AliasHit, Diagnostic>(d);
+}
+
+fn scopeConfigs(scopeRoot: String): Result<Array<ProjectConfig>, Diagnostic> {
+    let mRes = loadManifest(scopeRoot);
+    if mRes.isErr() {
+        return Result.Err<Array<ProjectConfig>, Diagnostic>(errOfManifest(mRes));
+    }
+    let mOpt = mRes.unwrap();
+    if mOpt == null {
+        return Result.Err<Array<ProjectConfig>, Diagnostic>(new Diagnostic(Code.E108, "No file specified and no Project.config found"));
+    }
+    let m = mOpt as Manifest;
+    let out: Array<ProjectConfig> = [];
+    if m.workspace != null {
+        let ws = m.workspace as WorkspaceConfig;
+        let membersRes = resolveWorkspaceMembers(scopeRoot, ws);
+        if membersRes.isErr() {
+            return Result.Err<Array<ProjectConfig>, Diagnostic>(errOfMembers(membersRes));
+        }
+        let members = membersRes.unwrap();
+        let i = 0;
+        while i < members.length() {
+            out.push(members[i].config);
+            i = i + 1;
+        }
+    } else {
+        if m.project == null {
+            return Result.Err<Array<ProjectConfig>, Diagnostic>(new Diagnostic(Code.E108, "No file specified and no Project.config found"));
+        }
+        out.push(m.project as ProjectConfig);
+    }
+    let i2 = 1;
+    while i2 < out.length() {
+        let v = out[i2];
+        let j = i2;
+        while j > 0 && cmpStrings(out[j - 1].name, v.name) > 0 {
+            out[j] = out[j - 1];
+            j = j - 1;
+        }
+        out[j] = v;
+        i2 = i2 + 1;
+    }
+    return Result.Ok<Array<ProjectConfig>, Diagnostic>(out);
+}
+
+fn errOfManifest(r: Result<Manifest?, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfMembers(r: Result<Array<WorkspaceMember>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn engineError(full: String, version: String, range: String): Diagnostic {
+    let d = new Diagnostic(Code.E114, "`" + full + "@" + version + "` needs engine " + range + ", have " + ENGINE_VERSION);
+    d.withHint("run `rnx update` to move to a compatible version, or `rnx download` to re-seed the cache");
+    return d;
+}
+
+fn checkCachedEngine(cfg: ProjectConfig, full: String, version: String): Result<String, Diagnostic> {
+    let range = trimText(cfg.engine);
+    if range == "" {
+        return Result.Ok<String, Diagnostic>("");
+    }
+    if engineSatisfied(range, ENGINE_VERSION) {
+        return Result.Ok<String, Diagnostic>("");
+    }
+    return Result.Err<String, Diagnostic>(engineError(full, version, range));
+}
+
+fn yankedMarkerPath(dir: String): String {
+    return joinPath(dir, ".rnx-yanked");
+}
+
+fn cachedIsYanked(dir: String): Bool {
+    return fs.isFile(yankedMarkerPath(dir));
+}
+
+fn withdrawnMarkerPath(dir: String): String {
+    return joinPath(dir, ".rnx-withdrawn");
+}
+
+fn cachedIsWithdrawn(dir: String): Bool {
+    return fs.isFile(withdrawnMarkerPath(dir));
+}
+
+fn cachedArtifactDigest(dir: String): String {
+    let r = fs.readText(joinPath(dir, ".rnx-artifact"));
+    if r.isErr() {
+        return "";
+    }
+    let digest = trimText(lineAt(r.unwrap(), 0));
+    if isArtifactDigestText(digest) {
+        return digest;
+    }
+    return "";
+}
+
+fn isArtifactDigestText(value: String): Bool {
+    if value.length() != 71 || !value.startsWith("sha256:") {
+        return false;
+    }
+    let hex = value.slice(7, value.length());
+    let i = 0;
+    while i < hex.length() {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cachedArtifactsPresent(dir: String): Bool {
+    return cachedArtifactDigest(dir) != "" && fs.isDir(joinPath(joinPath(dir, ".rnx-cache"), "artifacts"));
+}
+
+fn pinnedCacheHit(dir: String, pin: String): LocalHit? {
+    if !fs.isFile(joinPath(dir, MANIFEST_FILE)) {
+        return null;
+    }
+    if cachedIntegrity(dir) == null {
+        return null;
+    }
+    let canonRes = fs.canonicalize(dir);
+    if canonRes.isErr() {
+        return null;
+    }
+    let canon = canonRes.unwrap();
+    let cfgRes = loadProjectConfig(canon);
+    if cfgRes.isErr() {
+        return null;
+    }
+    let cfgOpt = cfgRes.unwrap();
+    if cfgOpt == null {
+        return null;
+    }
+    let cfg = cfgOpt as ProjectConfig;
+    if cfg.artifacts == null || cachedArtifactsPresent(canon) {
+        return new LocalHit(canon, cfg, pin);
+    }
+    return null;
+}
+
+export class CachedVerdict {
+    let pickDir: String;
+    let pickName: String;
+    let pickVersion: String;
+    let pickConfig: ProjectConfig?;
+    let hasPick: Bool;
+    let seen: Array<String>;
+    let engineBlockedVersions: Array<String>;
+    let engineBlockedRanges: Array<String>;
+    let yankedSkipped: Array<String>;
+    let withdrawnSkipped: Array<String>;
+
+    init() {
+        this.pickDir = "";
+        this.pickName = "";
+        this.pickVersion = "";
+        this.pickConfig = null;
+        this.hasPick = false;
+        this.seen = [];
+        this.engineBlockedVersions = [];
+        this.engineBlockedRanges = [];
+        this.yankedSkipped = [];
+        this.withdrawnSkipped = [];
+    }
+}
+
+class CachedTree {
+    let version: String;
+    let dir: String;
+    let config: ProjectConfig;
+    let yanked: Bool;
+    let withdrawn: Bool;
+
+    init(version: String, dir: String, config: ProjectConfig, yanked: Bool, withdrawn: Bool) {
+        this.version = version;
+        this.dir = dir;
+        this.config = config;
+        this.yanked = yanked;
+        this.withdrawn = withdrawn;
+    }
+}
+
+fn cachedSelectionInventory(pkg: String, storeRoot: String): Array<CachedTree> {
+    let out: Array<CachedTree> = [];
+    let seenVersions: Array<String> = [];
+    let have = storeHaveUnder(storeRoot);
+    let i = 0;
+    while i < have.length() {
+        let h = have[i];
+        if h.full == pkg && !containsString(seenVersions, h.version) {
+            seenVersions.push(h.version);
+            let dirOpt = storePkgDirUnder(storeRoot, h.integrity);
+            if dirOpt != null {
+                let raw = dirOpt as String;
+                let hit = pinnedCacheHit(raw, h.version);
+                if hit != null {
+                    let hh = hit as LocalHit;
+                    if hh.config.name == pkg {
+                        out.push(new CachedTree(h.version, hh.dir, hh.config, cachedIsYanked(raw), cachedIsWithdrawn(raw)));
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn judgeCached(pkg: String, range: String, storeRoot: String): CachedVerdict {
+    let verdict = new CachedVerdict();
+    let trees = cachedSelectionInventory(pkg, storeRoot);
+    let best: Semver? = null;
+    let bestDir = "";
+    let bestCfg: ProjectConfig? = null;
+    let bestVersion = "";
+    let i = 0;
+    while i < trees.length() {
+        let tree = trees[i];
+        verdict.seen.push(tree.version);
+        let v = parseSemver(trimText(tree.version));
+        if v.ok && engineSatisfied(range, tree.version) {
+            let engineRange = trimText(tree.config.engine);
+            if engineRange != "" && !engineSatisfied(engineRange, ENGINE_VERSION) {
+                verdict.engineBlockedVersions.push(tree.version);
+                verdict.engineBlockedRanges.push(engineRange);
+            } else if tree.withdrawn {
+                verdict.withdrawnSkipped.push(tree.version);
+            } else if tree.yanked {
+                verdict.yankedSkipped.push(tree.version);
+            } else {
+                if best == null || cmpSemver(v, best as Semver) > 0 {
+                    best = v;
+                    bestDir = tree.dir;
+                    bestCfg = tree.config;
+                    bestVersion = tree.version;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if best != null {
+        verdict.hasPick = true;
+        verdict.pickDir = bestDir;
+        verdict.pickConfig = bestCfg;
+        verdict.pickVersion = bestVersion;
+        verdict.pickName = pkg;
+    }
+    return verdict;
+}
+
+fn offlinePackageError(pkg: String, base: String, detail: String): Diagnostic {
+    let d = new Diagnostic(Code.E113, "cannot fetch `" + pkg + "` from registry `" + base + "` while offline: " + detail);
+    d.withHint("run `rnx download` to seed the cache (or check the network)");
+    return d;
+}
+
+fn offlineDiagnostic(what: String, detail: String): Diagnostic {
+    let d = new Diagnostic(Code.E113, what + " failed: the registry is unreachable (" + detail + "); check the network or seed the cache");
+    d.withHint("run `rnx download` to seed the cache (or check the network)");
+    return d;
+}
+
+fn isFastFailOffline(message: String): Bool {
+    let lower = lowerAscii(message);
+    let needles = ["cannot reach registry", "connection refused", "dns error", "failed to resolve", "network is unreachable", "no route to host", "name or service not known", "temporary failure in name resolution", "no such host is known"];
+    let i = 0;
+    while i < needles.length() {
+        if lower.indexOf(needles[i]) >= 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn withOfflinePackageContext(err: Diagnostic, pkg: String, base: String): Diagnostic {
+    if err.message.indexOf("while offline:") >= 0 {
+        return err;
+    }
+    if err.code == Code.E113 || isFastFailOffline(err.message) {
+        return offlinePackageError(pkg, base, err.message);
+    }
+    return err;
+}
+
+fn offlineCacheMiss(pkg: String, range: String, base: String, verdict: CachedVerdict): Diagnostic {
+    if verdict.seen.length() == 0 {
+        return offlinePackageError(pkg, base, "no cached version of `" + pkg + "`");
+    }
+    let cached = verdict.seen.join(", ");
+    if verdict.engineBlockedVersions.length() > 0 {
+        let d = new Diagnostic(Code.E113, "cannot resolve `" + pkg + "` offline from registry `" + base + "`: no cached version satisfies `" + range + "` for engine " + ENGINE_VERSION + " (cached: " + cached + ")");
+        d.withHint("upgrade the toolchain to a version the range admits, or run `rnx download` once online to seed a compatible version");
+        return d;
+    }
+    let notes: Array<String> = [];
+    if verdict.withdrawnSkipped.length() > 0 {
+        notes.push("skipped withdrawn: " + verdict.withdrawnSkipped.join(", "));
+    }
+    if verdict.yankedSkipped.length() > 0 {
+        notes.push("skipped yanked: " + verdict.yankedSkipped.join(", "));
+    }
+    let message = "cannot resolve `" + pkg + "` offline from registry `" + base + "`: no cached version satisfies `" + range + "` (cached: " + cached + ")";
+    if notes.length() > 0 {
+        message = message + " (" + notes.join("; ") + ")";
+    }
+    let d2 = new Diagnostic(Code.E113, message);
+    d2.withHint("run `rnx download` to seed the cache (or check the network)");
+    return d2;
+}
+
+export class CacheProbe {
+    let requested: String;
+    let range: String;
+    let resolved: String;
+    let cachedVersions: Array<String>;
+    let engineBlocked: Array<String>;
+
+    init(requested: String, range: String, resolved: String, cachedVersions: Array<String>, engineBlocked: Array<String>) {
+        this.requested = requested;
+        this.range = range;
+        this.resolved = resolved;
+        this.cachedVersions = cachedVersions;
+        this.engineBlocked = engineBlocked;
+    }
+}
+
+fn probeCache(name: String, rangeRaw: String, storeRoot: String): CacheProbe {
+    let range = trimText(rangeRaw);
+    if range == "" {
+        range = "*";
+    }
+    let trees = cachedSelectionInventory(name, storeRoot);
+    let versions: Array<String> = [];
+    let i = 0;
+    while i < trees.length() {
+        if !containsString(versions, trees[i].version) {
+            versions.push(trees[i].version);
+        }
+        i = i + 1;
+    }
+    sortStrings(versions);
+    let verdict = judgeCached(name, range, storeRoot);
+    let blocked: Array<String> = [];
+    let j = 0;
+    while j < verdict.engineBlockedVersions.length() {
+        blocked.push(verdict.engineBlockedVersions[j] + " (needs engine " + verdict.engineBlockedRanges[j] + ")");
+        j = j + 1;
+    }
+    let resolved = "";
+    if verdict.hasPick {
+        resolved = verdict.pickVersion;
+    }
+    return new CacheProbe(name, range, resolved, versions, blocked);
+}
+
+fn storeHave(): Array<HaveEntry> {
+    return storeHaveUnder(defaultStoreRoot());
+}
+
+fn findStorePkg(base: String, full: String, version: String): String {
+    return findStorePkgUnder(defaultStoreRoot(), base, full, version);
+}
+
+fn scanCacheHave(): Array<HaveEntry> {
+    return storeHave();
+}
+
+fn trimEndSlashes(s: String): String {
+    return trimEndChar(s, "/");
+}
+
+fn parentDirOf(p: String): String {
+    return parentPath(p);
+}

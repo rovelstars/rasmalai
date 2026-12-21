@@ -1,0 +1,410 @@
+//! Corpus equivalence harness for the fetch port. Prints resolution
+//! results in a canonical line format the Rust oracle mirrors.
+//! Usage:
+//!   dump resolve <scopeRoot>
+//!   dump git <scopeRoot>
+//!   dump semver <range> <version>...
+//!   dump registry <full> <defaultUrlOrDash> <baseArg>...
+//!   dump probe <pkg> <range>
+//!   dump oci-index <bare> <tag> <file>
+//!   dump oci-assemble
+//!   dump download <base> <full> <range> <cacheRoot>
+//!   dump gunzip <file>
+//!   dump gzip <file>
+import {
+    Diagnostic,
+    Code
+} from "../../diagnostics/lib";
+import {
+    Manifest,
+    ProjectConfig,
+    RegistryConfig,
+    loadProjectConfig
+} from "../../modules/lib";
+import { RegistryEntry } from "../../modules/project";
+import {
+    engineSatisfied,
+    expandRegistryBase,
+    registryBaseFor,
+    resolveRegistryPackage,
+    resolveAliasSpec,
+    scopeConfigs,
+    cacheAnchor,
+    defaultStoreRoot,
+    storeHaveUnder,
+    probeCache,
+    scanCacheHave,
+    canonicalDirOrErr,
+    lockedRegistryVersion,
+    AliasHit,
+    LocalHit
+} from "../lib";
+import {
+    fetchAllGitDeps,
+    resolveGitDep,
+    GitDepHit
+} from "../gitdep";
+import {
+    ensureRegistryRequirementsIn
+} from "../download";
+import {
+    FetchedPackage,
+    ReqEntry
+} from "../registry";
+import {
+    parseIndex,
+    assembleIndex,
+    AssembleInput,
+    AnnEntry,
+    assemblyBlobHexes,
+    OciIndex,
+    OciDescriptor,
+    Assembly
+} from "../oci";
+import {
+    compressGzip,
+    decompressGzip
+} from "../gzip";
+import { Sha256 } from "../../checksum/lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import { Process } from "@std/process";
+
+fn errLine(prefix: String, d: Diagnostic): String {
+    let hint = "-";
+    if d.hint != null {
+        hint = d.hint as String;
+    }
+    return prefix + " ERR " + d.code.asStr() + " \"" + d.message + "\" hint=\"" + hint + "\"";
+}
+
+fn errOf<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errTextOf<T>(r: Result<T, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn hexOf(bytes: Array<Int>): String {
+    return Sha256.hexOf(bytes);
+}
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn printLine(s: String): Void {
+    println!(s);
+}
+
+fn resolveMode(scopeRoot: String): Int {
+    let cfgsRes = scopeConfigs(scopeRoot);
+    if cfgsRes.isErr() {
+        printLine(errLine("SCOPE", errOf<Array<ProjectConfig>>(cfgsRes)));
+        return 1;
+    }
+    let cfgs = cfgsRes.unwrap();
+    let anchor = cacheAnchor(scopeRoot);
+    let have = scanCacheHave();
+    let ci = 0;
+    while ci < cfgs.length() {
+        let cfg = cfgs[ci];
+        printLine("== " + cfg.name);
+        let di = 0;
+        while di < cfg.dependencies.length() {
+            let entry = cfg.dependencies[di];
+            let depKey = entry.name;
+            let spec = entry.spec;
+            let depName = depKey;
+            if spec.kind == "alias" {
+                let aliasRes = resolveAliasSpec(scopeRoot, cfg, depKey);
+                if aliasRes.isErr() {
+                    printLine(errLine("DEP " + depKey, errOf<AliasHit>(aliasRes)));
+                    di = di + 1;
+                    continue;
+                }
+                let hit = aliasRes.unwrap();
+                depName = hit.realName;
+                spec = hit.spec;
+            }
+            if spec.kind == "path" {
+                let dirIn = spec.path;
+                let dirpath = dirIn;
+                if !dirpath.startsWith("/") {
+                    dirpath = scopeRoot + "/" + dirpath;
+                }
+                let canonRes = canonicalDirOrErr(dirpath);
+                if canonRes.isErr() {
+                    printLine(errLine("DEP " + depName, errOf<String>(canonRes)));
+                } else {
+                    let dir = canonRes.unwrap();
+                    let cfgRes = loadProjectConfig(dir);
+                    if cfgRes.isErr() {
+                        printLine(errLine("DEP " + depName, errOf<ProjectConfig? >(cfgRes)));
+                    } else if cfgRes.unwrap() == null {
+                        printLine("DEP " + depName + " ERR E108 \"local source for `" + depName + "` at `" + dir + "` has no Project.config\" hint=\"-\"");
+                    } else {
+                        let depCfg = cfgRes.unwrap() as ProjectConfig;
+                        printLine("DEP " + depName + " path " + dir + " " + depCfg.version);
+                    }
+                }
+            } else if spec.kind == "semver" {
+                let pinned = lockedRegistryVersion(scopeRoot, depName);
+                let resolvedRes = resolveRegistryPackage(depName, spec.version, cfg.registry, cfg.registries, pinned, have, anchor, "", defaultStoreRoot());
+                if resolvedRes.isErr() {
+                    printLine(errLine("DEP " + depName, errOf<LocalHit>(resolvedRes)));
+                } else {
+                    let hit = resolvedRes.unwrap();
+                    printLine("DEP " + depName + " semver " + hit.dir + " " + hit.version);
+                }
+            } else if spec.kind == "git" {
+                let gitRes = resolveGitDep(anchor, depName, spec.gitUrl, spec.rev);
+                if gitRes.isErr() {
+                    printLine(errLine("DEP " + depName, errOf<String>(gitRes)));
+                } else {
+                    printLine("DEP " + depName + " git " + gitRes.unwrap() + " " + spec.rev);
+                }
+            } else if spec.kind == "url" {
+                let d = new Diagnostic(Code.E108, "cannot resolve package `" + depName + "`: tarball `" + spec.url + "` fetch is not implemented yet");
+                printLine(errLine("DEP " + depName, d));
+            } else if spec.kind == "native" {
+                let d = new Diagnostic(Code.E108, "cannot import native system dependency `" + depName + "` (`" + spec.lib + "`) as a module; call it with `from native \"" + spec.lib + "\"`");
+                printLine(errLine("DEP " + depName, d));
+            } else {
+                printLine("DEP " + depName + " " + spec.kind + " SKIP");
+            }
+            di = di + 1;
+        }
+        ci = ci + 1;
+    }
+    return 0;
+}
+
+fn gitMode(scopeRoot: String): Int {
+    let res = fetchAllGitDeps(scopeRoot);
+    if res.isErr() {
+        printLine(errLine("GITALL", errOf<Array<GitDepHit>>(res)));
+        return 1;
+    }
+    let hits = res.unwrap();
+    let i = 0;
+    while i < hits.length() {
+        printLine("GIT " + hits[i].name + " " + hits[i].gitUrl + " " + hits[i].rev);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn semverMode(range: String, versions: Array<String>): Int {
+    let i = 0;
+    while i < versions.length() {
+        let v = versions[i];
+        printLine("SAT " + v + " " + (engineSatisfied(range, v)? "1": "0"));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn registryMode(args: Array<String>): Int {
+    let full = args[0];
+    let dflt: RegistryConfig? = null;
+    if args[1] != "-" {
+        dflt = new RegistryConfig(args[1], null, null);
+    }
+    let i = 2;
+    while i < args.length() {
+        let raw = args[i];
+        printLine("EXPAND " + raw + " -> " + expandRegistryBase(raw));
+        i = i + 1;
+    }
+    printLine("BASE " + full + " -> " + registryBaseFor(full, dflt, []));
+    return 0;
+}
+
+fn probeMode(pkg: String, range: String): Int {
+    let probe = probeCache(pkg, range, defaultStoreRoot());
+    printLine("PROBE requested=" + probe.requested + " range=" + probe.range + " resolved=" + probe.resolved);
+    let i = 0;
+    while i < probe.cachedVersions.length() {
+        printLine("CACHED " + probe.cachedVersions[i]);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < probe.engineBlocked.length() {
+        printLine("BLOCKED " + probe.engineBlocked[j]);
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn ociIndexMode(bare: String, tag: String, file: String): Int {
+    let readRes = fs.readBytes(file);
+    if readRes.isErr() {
+        printLine("ERR cannot read file");
+        return 1;
+    }
+    let bytes = readRes.unwrap().toArray();
+    let asserted = "sha256:" + Sha256.hexdigest(bytes);
+    let parsed = parseIndex(bare, tag, bytes, asserted);
+    if parsed.isErr() {
+        printLine(errLine("INDEX", errOf<OciIndex>(parsed)));
+        return 1;
+    }
+    let index = parsed.unwrap();
+    printLine("INDEX digest=" + index.digest + " tag=" + index.tag);
+    let i = 0;
+    while i < index.descriptors.length() {
+        let d = index.descriptors[i];
+        let osText = "-";
+        if d.hasOs {
+            osText = d.os;
+        }
+        let archText = "-";
+        if d.hasArch {
+            archText = d.architecture;
+        }
+        printLine("DESC " + d.digest + " " + d.kind + " " + d.role + " " + d.title + " " + d.target + " " + osText + " " + archText);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ociAssembleMode(): Int {
+    let up1 = "sqlite3@sha256:" + Sha256.hexdigest(bytesOf("up-one"));
+    let up2 = "sqlite3@sha256:" + Sha256.hexdigest(bytesOf("up-two"));
+    let inputs: Array<AssembleInput> = [
+        new AssembleInput("runtime", "libsqlite3.so", "binary", "x86_64-unknown-linux-gnu", true, "linux", "amd64", "rnx 0.5.1", up1, "", false, bytesOf("blob-one"), [], "", false),
+        new AssembleInput("bindgen", "sqlite3.h", "bindings", "x86_64-unknown-linux-gnu", true, "linux", "amd64", "rnx 0.5.1", up2, "", false, bytesOf("blob-two"), [new AnnEntry("org.example.note", "hi")], "", false)];
+        let assembled = assembleIndex(inputs);
+        if assembled.isErr() {
+            printLine(errLine("ASSEMBLE", errOf<Assembly>(assembled)));
+            return 1;
+        }
+    let asm = assembled.unwrap();
+    printLine("ASSEMBLY digest=" + asm.digest);
+    printLine("INDEXHEX " + hexOf(asm.indexBytes));
+    let i = 0;
+    while i < asm.manifests.length() {
+        printLine("MANIFEST " + asm.manifests[i].digest + " " + hexOf(asm.manifests[i].bytes));
+        i = i + 1;
+    }
+    let hexes = assemblyBlobHexes(asm);
+    let j = 0;
+    while j < hexes.length() {
+        printLine("BLOBHEX " + hexes[j]);
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn downloadMode(base: String, full: String, range: String, cacheRoot: String): Int {
+    let storeRoot = defaultStoreRoot();
+    let dflt = new RegistryConfig(base, null, null);
+    let reqs: Array<ReqEntry> = [new ReqEntry(full, range)];
+    let have = storeHaveUnder(storeRoot);
+    let fetchedRes = ensureRegistryRequirementsIn(cacheRoot, storeRoot, reqs, dflt, [], have);
+    if fetchedRes.isErr() {
+        printLine(errLine("DOWNLOAD", errOf<Array<FetchedPackage>>(fetchedRes)));
+        return 1;
+    }
+    let fetched = fetchedRes.unwrap();
+    let i = 0;
+    while i < fetched.length() {
+        printLine("FETCHED " + fetched[i].name + " " + fetched[i].version + " " + fetched[i].dir);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn gunzipMode(file: String): Int {
+    let readRes = fs.readBytes(file);
+    if readRes.isErr() {
+        printLine("ERR cannot read file");
+        return 1;
+    }
+    let outRes = decompressGzip(readRes.unwrap().toArray());
+    if outRes.isErr() {
+        printLine(errLine("GUNZIP", errOf<Array<Int>>(outRes)));
+        return 1;
+    }
+    printLine("BYTES " + hexOf(outRes.unwrap()));
+    return 0;
+}
+
+fn gzipMode(file: String): Int {
+    let readRes = fs.readBytes(file);
+    if readRes.isErr() {
+        printLine("ERR cannot read file");
+        return 1;
+    }
+    let gz = compressGzip(readRes.unwrap().toArray());
+    printLine("GZ " + hexOf(gz));
+    let back = decompressGzip(gz);
+    if back.isErr() {
+        printLine("ROUNDTRIP ERR");
+        return 1;
+    }
+    printLine("ROUNDTRIP " + hexOf(back.unwrap()));
+    return 0;
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    if args.length < 2 {
+        println!("usage: dump <mode> ...");
+        return 2;
+    }
+    let mode = args[1];
+    let rest: Array<String> = [];
+    let i = 2;
+    while i < args.length() {
+        rest.push(args[i]);
+        i = i + 1;
+    }
+    if mode == "resolve" {
+        return resolveMode(rest[0]);
+    }
+    if mode == "git" {
+        return gitMode(rest[0]);
+    }
+    if mode == "semver" {
+        let versions: Array<String> = [];
+        let j = 1;
+        while j < rest.length() {
+            versions.push(rest[j]);
+            j = j + 1;
+        }
+        return semverMode(rest[0], versions);
+    }
+    if mode == "registry" {
+        return registryMode(rest);
+    }
+    if mode == "probe" {
+        return probeMode(rest[0], rest[1]);
+    }
+    if mode == "oci-index" {
+        return ociIndexMode(rest[0], rest[1], rest[2]);
+    }
+    if mode == "oci-assemble" {
+        return ociAssembleMode();
+    }
+    if mode == "download" {
+        return downloadMode(rest[0], rest[1], rest[2], rest[3]);
+    }
+    if mode == "gunzip" {
+        return gunzipMode(rest[0]);
+    }
+    if mode == "gzip" {
+        return gzipMode(rest[0]);
+    }
+    println!("unknown mode " + mode);
+    return 2;
+}

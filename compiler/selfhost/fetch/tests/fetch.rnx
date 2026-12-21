@@ -1,0 +1,409 @@
+import {
+    expandRegistryBase,
+    registryScope,
+    registryBaseFor,
+    registryAuthFor,
+    RegistryAuth,
+    engineSatisfied,
+    isValidRange,
+    parseSemver,
+    cmpSemver,
+    localOverrideDir,
+    checkLocalOverride,
+    resolveLocalOverride,
+    storeHaveUnder,
+    findStorePkgUnder,
+    judgeCached,
+    probeCache,
+    packageDirUnder,
+    projectPackageDir,
+    scanHaveUnder,
+    sortHave,
+    HaveEntry,
+    resolveAliasSpec,
+    LocalHit
+} from "../fetch";
+import {
+    parseJsonText,
+    jsonEscape,
+    JsonVal
+} from "../json";
+import {
+    parseResolve,
+    resolveRequestBody,
+    ReqEntry,
+    resolveStatusError,
+    decodeChunkManifestBody,
+    chunkFetchError,
+    directUrl,
+    parseEntries
+} from "../registry";
+import {
+    fetchGitDependency,
+    fetchAllGitDeps,
+    resolveGitDep,
+    GitDepHit
+} from "../gitdep";
+import {
+    Diagnostic
+} from "../../diagnostics/lib";
+import {
+    RegistryConfig,
+    loadManifest,
+    Manifest,
+    ProjectConfig
+} from "../../modules/lib";
+import {
+    RegistryEntry
+} from "../../modules/project";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+import { Sha256 } from "../../checksum/lib";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-fetch-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn sh(script: String): Void {
+    let run = Process.run("sh", ["-c", script]);
+    assert(run.exitCode == 0, "fixture script failed: " + script + " stderr: " + run.stderrText());
+}
+
+fn writePkg(dir: String, name: String, version: String, engine: String) {
+    let engineField = "";
+    if engine != "" {
+        engineField = ",\n        engine: \"" + engine + "\"";
+    }
+    let script = "mkdir -p '" + dir + "/src'\n"
+    + "cat > '" + dir + "/Project.config' <<'EOF'\n"
+    + "export default \{\n    project: \{\n        name: \"" + name + "\",\n        version: \"" + version + "\"" + engineField + "\n    }\n}\n"
+    + "EOF\n"
+    + "cat > '" + dir + "/src/main.rnx' <<'EOF'\nexport fn hello(): Int \{ return 1; }\nEOF\n";
+    sh(script);
+}
+
+test fn registryBaseExpansion() {
+    assert(expandRegistryBase("") == "https://rasmalai.rovelstars.com", "empty base is default domain");
+    assert(expandRegistryBase("example.com") == "https://example.com", "bare host gets https");
+    assert(expandRegistryBase("example.com/") == "https://example.com", "trailing slash trimmed");
+    assert(expandRegistryBase("https://example.com/api/packages") == "https://example.com", "legacy packages path stripped");
+    assert(expandRegistryBase("https://example.com/api/v0/packages/") == "https://example.com", "v0 packages path stripped");
+    assert(expandRegistryBase("http://127.0.0.1:8080") == "http://127.0.0.1:8080", "scheme kept");
+    assert(registryScope("@acme/widget") == "@acme", "scope extracted without slash");
+    assert(registryScope("widget") == "", "unscoped has no scope");
+    assert(registryScope("@/widget") == "", "empty scope rejected");
+}
+
+test fn registryBaseSelectionPrefersScopeOverride() {
+    let dflt = new RegistryConfig("default.example.com", null, null);
+    let over = new RegistryEntry("@acme", new RegistryConfig("acme.example.com/api/packages", "ACME_TOKEN", null));
+    assert(registryBaseFor("@acme/widget", dflt, [over]) == "https://acme.example.com", "scope override wins");
+    assert(registryBaseFor("@other/widget", dflt, [over]) == "https://default.example.com", "default used otherwise");
+    assert(registryBaseFor("widget", null, []) == "https://rasmalai.rovelstars.com", "fallback default domain");
+    let auth = registryAuthFor("@acme/widget", dflt, [over]);
+    assert(auth.base == "https://acme.example.com", "auth base from override");
+    let tok: String? = auth.tokenEnv;
+    assert(tok != null && (tok as String) == "ACME_TOKEN", "auth token env carried");
+}
+
+test fn bearerHeaderRules() {
+    let saved = Env.get("RNX_FETCH_TEST_TOKEN");
+    Env.set("RNX_FETCH_TEST_TOKEN", "  secret  ");
+    let auth = new RegistryAuth("https://example.com", "RNX_FETCH_TEST_TOKEN", null);
+    let header = auth.bearerHeader();
+    assert(header != null && (header as String) == "Bearer secret", "bearer trims token");
+    Env.set("RNX_FETCH_TEST_TOKEN", "bad\u{1}token");
+    assert(auth.bearerHeader() == null, "control char token rejected");
+    Env.set("RNX_FETCH_TEST_TOKEN", saved);
+    let none = new RegistryAuth("https://example.com", null, null);
+    assert(none.bearerHeader() == null, "no token env no header");
+}
+
+test fn semverRanges() {
+    assert(isValidRange("*"), "star valid");
+    assert(isValidRange("latest"), "latest valid");
+    assert(isValidRange("^1.2.0"), "caret valid");
+    assert(isValidRange("~1.2.0"), "tilde valid");
+    assert(isValidRange(">=1.2.0"), "gte valid");
+    assert(isValidRange("1.2.0-beta.1"), "prerelease valid");
+    assert(!isValidRange("1.2"), "short version invalid");
+    assert(!isValidRange("^latest"), "caret latest invalid");
+    assert(isValidRange(""), "empty range string is valid star in rust helper");
+}
+
+test fn semverSatisfaction() {
+    assert(engineSatisfied("*", "1.2.3"), "star admits release");
+    assert(!engineSatisfied("*", "1.2.3-beta"), "star rejects prerelease");
+    assert(engineSatisfied("^1.2.0", "1.9.9"), "caret major kept");
+    assert(!engineSatisfied("^1.2.0", "2.0.0"), "caret major boundary");
+    assert(!engineSatisfied("^1.2.0", "1.1.9"), "caret below base");
+    assert(engineSatisfied("^0.2.3", "0.2.9"), "caret 0.x minor kept");
+    assert(!engineSatisfied("^0.2.3", "0.3.0"), "caret 0.x minor boundary");
+    assert(engineSatisfied("^0.0.3", "0.0.3"), "caret 0.0.x exact patch");
+    assert(!engineSatisfied("^0.0.3", "0.0.4"), "caret 0.0.x patch boundary");
+    assert(engineSatisfied("~1.2.0", "1.2.9"), "tilde same minor");
+    assert(!engineSatisfied("~1.2.0", "1.3.0"), "tilde minor boundary");
+    assert(engineSatisfied(">=1.2.0", "9.0.0"), "gte admits above");
+    assert(!engineSatisfied(">=1.2.0", "1.1.0"), "gte rejects below");
+    assert(engineSatisfied("1.2.3", "1.2.3"), "exact matches");
+    assert(!engineSatisfied("1.2.3", "1.2.4"), "exact rejects other");
+    assert(engineSatisfied("^1.2.3-beta", "1.2.3-beta.2"), "prerelease base admits same core pre");
+    assert(!engineSatisfied("^1.2.0", "1.5.0-beta"), "prerelease rejected without pre base");
+    assert(!engineSatisfied("not-a-range", "1.2.3"), "bad range rejects");
+}
+
+test fn semverOrdering() {
+    let a = parseSemver("1.2.3-alpha");
+    let b = parseSemver("1.2.3-alpha.1");
+    let c = parseSemver("1.2.3");
+    assert(a.ok && b.ok && c.ok, "parse ok");
+    assert(cmpSemver(a, b) < 0, "alpha before alpha.1");
+    assert(cmpSemver(b, c) < 0, "prerelease before release");
+    assert(cmpSemver(parseSemver("1.2.3-2"), parseSemver("1.2.3-10")) < 0, "numeric pre segments compare numerically");
+    assert(cmpSemver(parseSemver("2.0.0"), parseSemver("1.9.9")) > 0, "major dominates");
+}
+
+test fn jsonParserAndEscape() {
+    let parsed = parseJsonText("\{\"a\": [1, true, null, \"x\\n\\u0041\"], \"b\": \{}}");
+    assert(parsed.isOk(), "json parses");
+    let v = parsed.unwrap();
+    assert(v.kind == "obj", "root object");
+    let arrVal = v.get("a");
+    assert(arrVal != null, "field a present");
+    let arr = arrVal as JsonVal;
+    assert(arr.kind == "arr" && arr.items.length() == 4, "array shape");
+    assert(arr.items[3].text == "x\nA", "string escapes decoded");
+    assert(parseJsonText("\{bad").isErr(), "malformed rejected");
+    assert(parseJsonText("\{\"a\":1} trailing").isErr(), "trailing junk rejected");
+    assert(parseJsonText("[01]").isErr(), "leading zero rejected");
+    assert(jsonEscape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd", "escape matches rust");
+}
+
+test fn resolveRequestBodyShape() {
+    let reqs = [new ReqEntry("@acme/widget", "^1.0.0"), new ReqEntry("lib", "*")];
+    let have = [new HaveEntry("lib", "1.0.0", "abc")];
+    let body = resolveRequestBody(reqs, have, true);
+    assert(body == "\{\"requirements\": \{\"@acme/widget\": \"^1.0.0\",\"lib\": \"*\"}, \"have\": [\{\"full\": \"lib\", \"version\": \"1.0.0\", \"integrity\": \"abc\"}], \"engine\": \"0.5.1\", \"chunks\": true}", "resolve body shape");
+    let body2 = resolveRequestBody(reqs, [], false);
+    assert(body2.indexOf("\"chunks\"") < 0, "no chunks flag when inline off");
+}
+
+test fn resolveResponseParsing() {
+    let body = "\{\"resolved\": \{\"@acme/widget\": \"1.2.0\"}, \"base\": \"\", \"levels\": [[\{\"full\": \"@acme/widget\", \"version\": \"1.2.0\", \"path\": \"@acme/widget@1.2.0/chunks\", \"integrity\": \"deadbeef\", \"engineRange\": \">=0.5.0\", \"deps\": [], \"yanked\": false}]]}";
+    let parsed = parseResolve(bytesOf(body));
+    assert(parsed.isOk(), "resolve parses");
+    let resp = parsed.unwrap();
+    assert(resp.resolved.length() == 1 && resp.resolved[0].range == "1.2.0", "resolved map");
+    assert(resp.levels[0][0].full == "@acme/widget" && resp.levels[0][0].integrity == "deadbeef", "node fields");
+    assert(parseResolve(bytesOf("\{\"resolved\": \{}}")).isErr(), "missing levels rejected");
+    let err = resolveStatusError(418, bytesOf("\{\"code\": \"teapot\", \"message\": \"short and stout\"}"));
+    assert(err.message.indexOf("does not understand") >= 0, "unknown status named");
+    let err2 = resolveStatusError(404, bytesOf("\{\"code\": \"not-found\", \"message\": \"no such package\"}"));
+    assert(err2.message == "no such package", "known status surfaces message");
+    let err3 = resolveStatusError(500, bytesOf("\{}"));
+    assert(err3.message == "registry resolve failed with HTTP 500", "empty body falls back to status");
+}
+
+test fn chunkManifestDecoding() {
+    let entriesBody = "\{\"entries\": [\{\"name\": \"Project.config\", \"size\": 4, \"dir\": false, \"chunks\": [\"abc\"]}]}";
+    let parsed = parseJsonText(entriesBody);
+    assert(parsed.isOk(), "manifest parses");
+    let entriesVal = parsed.unwrap().get("entries") as JsonVal;
+    let entriesRes = parseEntries(entriesVal.items, "pkg", "1.0.0", "bad");
+    assert(entriesRes.isOk() && entriesRes.unwrap()[0].name == "Project.config", "entries parse");
+    let decoded = decodeChunkManifestBody(bytesOf(entriesBody), "identity", "pkg", "1.0.0");
+    assert(decoded.isOk(), "identity encoding passes");
+    let unsupported = decodeChunkManifestBody(bytesOf(entriesBody), "br", "pkg", "1.0.0");
+    assert(unsupported.isErr(), "unsupported encoding rejected");
+    let fetchErr = chunkFetchError(404, bytesOf("\{\"code\": \"no-file-index\"}"), "pkg", "1.0.0");
+    assert(fetchErr.message == "package `pkg@1.0.0` ships no file index", "no file index message");
+    let fetchErr2 = chunkFetchError(410, bytesOf("\{\"reason\": \"bad signing\"}"), "pkg", "1.0.0");
+    assert(fetchErr2.message == "package `pkg@1.0.0` was withdrawn (bad signing); upgrade to a newer version", "withdrawn message");
+    assert(directUrl("http://x/y", true) == "http://x/y?origin-direct=1", "direct url adds query");
+    assert(directUrl("http://x/y?a=1", true) == "http://x/y?a=1&origin-direct=1", "direct url appends query");
+}
+
+test fn localOverrideResolution() {
+    let root = scratchDir("override");
+    let anchor = root + "/proj";
+    fs.mkdirAll(anchor);
+    writePkg(anchor + "/.vendor/@acme/widget", "@acme/widget", "1.2.0", "");
+    assert(localOverrideDir("@acme/widget", anchor, "") == anchor + "/.vendor/@acme/widget", "vendor dir found");
+    let hitRes = resolveLocalOverride("@acme/widget", "^1.0.0", "", anchor, "");
+    assert(hitRes.isOk(), "override resolves");
+    let hit = hitRes.unwrap() as LocalHit;
+    assert(hit.version == "1.2.0", "override version");
+    let mismatch = checkLocalOverride("@acme/widget", anchor + "/.vendor/@acme/widget", "2.0.0", "");
+    assert(mismatch.isErr(), "exact mismatch rejected");
+    let rangeMiss = checkLocalOverride("@acme/widget", anchor + "/.vendor/@acme/widget", "^2.0.0", "");
+    assert(rangeMiss.isErr(), "range mismatch rejected");
+    fs.removeAll(root);
+}
+
+fn integrityFor(name: String, version: String): String {
+    return Sha256.hexdigest(bytesOf(name + "@" + version));
+}
+
+fn plantStorePkg(storeRoot: String, full: String, version: String, engine: String, yanked: Bool): String {
+    let integrity = integrityFor(full, version);
+    let dir = storeRoot + "/pkgs/" + integrity;
+    writePkg(dir, full, version, engine);
+    sh("printf '%s\\n%s\\n%s\\n' '" + full + "' '" + version + "' '" + integrity + "' > '" + dir + "/.rnx-integrity'\n");
+    if yanked {
+        sh("printf 'yanked\\n' > '" + dir + "/.rnx-yanked'\n");
+    }
+    return dir;
+}
+
+test fn storeInventoryAndOfflinePick() {
+    let root = scratchDir("store");
+    let storeRoot = root + "/store";
+    plantStorePkg(storeRoot, "@acme/widget", "1.0.0", "", false);
+    plantStorePkg(storeRoot, "@acme/widget", "1.5.0", "", false);
+    plantStorePkg(storeRoot, "@acme/widget", "2.0.0", ">=99.0.0", false);
+    plantStorePkg(storeRoot, "@acme/widget", "1.9.0", "", true);
+    let have = storeHaveUnder(storeRoot);
+    assert(have.length() == 4, "store have scans sidecars");
+    let verdict = judgeCached("@acme/widget", "^1.0.0", storeRoot);
+    assert(verdict.hasPick && verdict.pickVersion == "1.5.0", "offline pick is max compatible non-yanked");
+    let probe = probeCache("@acme/widget", "^1.0.0", storeRoot);
+    assert(probe.resolved == "1.5.0", "probe resolved matches");
+    assert(probe.cachedVersions.length() == 4, "probe lists cached versions");
+    let found = findStorePkgUnder(storeRoot, "", "@acme/widget", "1.0.0");
+    assert(found != "", "store pkg found by scan");
+    let missing = judgeCached("@acme/nope", "*", storeRoot);
+    assert(!missing.hasPick && missing.seen.length() == 0, "missing package has empty verdict");
+    fs.removeAll(root);
+}
+
+test fn projectPackageDirLayout() {
+    let dir = packageDirUnder("/tmp/root", "https://Example.com:443/x", "@acme/widget", "1.0.0");
+    assert(dir == "/tmp/root/Example.com_443/@acme/widget/1.0.0", "package dir layout sanitizes host");
+    let scoped = projectPackageDir("/tmp/proj", "https://rasmalai.rovelstars.com", "@std/fs", "0.5.1");
+    assert(scoped == "/tmp/proj/.rnx-cache/registry/rasmalai.rovelstars.com/@std/fs/0.5.1", "project package dir under cache anchor");
+}
+
+test fn aliasChainResolution() {
+    let root = scratchDir("alias");
+    let proj = root + "/proj";
+    let script = "mkdir -p '" + proj + "'\n"
+    + "cat > '" + proj + "/Project.config' <<'EOF'\n"
+    + "export default \{\n    project: \{\n        name: \"app\",\n        version: \"0.1.0\"\n    },\n    dependencies: \{\n        widget: \{ alias: \"@acme/widget\", version: \"^1.0.0\" },\n        gadget: \{ alias: \"widget\" }\n    }\n}\n"
+    + "EOF\n";
+    sh(script);
+    let manifestRes = loadManifest(proj);
+    assert(manifestRes.isOk(), "manifest loads");
+    let manifest = manifestRes.unwrap() as Manifest;
+    let cfg = manifest.project as ProjectConfig;
+    let direct = resolveAliasSpec(proj, cfg, "widget");
+    assert(direct.isOk(), "alias with version resolves");
+    let d = direct.unwrap();
+    assert(d.realName == "@acme/widget" && d.spec.kind == "semver" && d.spec.version == "^1.0.0", "alias target spec");
+    let chained = resolveAliasSpec(proj, cfg, "gadget");
+    assert(chained.isOk() && chained.unwrap().realName == "@acme/widget", "alias chain resolves");
+    fs.removeAll(root);
+}
+
+test fn gitDependencyFromLocalRepo() {
+    let root = scratchDir("git");
+    let repo = root + "/repo";
+    let script = "mkdir -p '" + repo + "/src'\n"
+    + "cat > '" + repo + "/Project.config' <<'EOF'\n"
+    + "export default \{\n    project: \{\n        name: \"gitpkg\",\n        version: \"0.3.0\"\n    }\n}\n"
+    + "EOF\n"
+    + "printf 'export fn x(): Int \\\{ return 3; \\}\\n' > '" + repo + "/src/lib.rnx'\n"
+    + "git -C '" + repo + "' init -q -b main\n"
+    + "git -C '" + repo + "' add -A\n"
+    + "git -C '" + repo + "' -c user.email=t@t -c user.name=t commit -qm init\n"
+    + "git -C '" + repo + "' tag v0.3.0\n";
+    sh(script);
+    let cacheDir = root + "/cache";
+    let fetched = fetchGitDependency("gitpkg", repo, "v0.3.0", cacheDir);
+    assert(fetched.isOk(), "git fetch from local repo succeeds");
+    let dir = fetched.unwrap();
+    assert(fs.isFile(dir + "/Project.config"), "cloned manifest present");
+    let again = fetchGitDependency("gitpkg", repo, "v0.3.0", cacheDir);
+    assert(again.isOk(), "second git fetch succeeds");
+    if again.isOk() {
+        assert(again.unwrap() == dir, "marker cache hit same dir");
+    }
+    let anchor = root + "/anchor";
+    fs.mkdirAll(anchor);
+    let resolved = resolveGitDep(anchor, "gitpkg", repo, "v0.3.0");
+    assert(resolved.isOk(), "resolve git dep clones into anchor cache");
+    fs.removeAll(root);
+}
+
+fn errTextGit(r: Result<String, Diagnostic>): String {
+    switch r {
+        case.Err(e): return e.message;
+        case.Ok(v): return "";
+    }
+}
+
+test fn fetchAllGitDepsCollects() {
+    let root = scratchDir("gitall");
+    let repo = root + "/repo";
+    let script = "mkdir -p '" + repo + "/src'\n"
+    + "cat > '" + repo + "/Project.config' <<'EOF'\n"
+    + "export default \{\n    project: \{\n        name: \"gitpkg\",\n        version: \"0.3.0\"\n    }\n}\n"
+    + "EOF\n"
+    + "printf 'x\\n' > '" + repo + "/src/lib.rnx'\n"
+    + "git -C '" + repo + "' init -q -b main\n"
+    + "git -C '" + repo + "' add -A\n"
+    + "git -C '" + repo + "' -c user.email=t@t -c user.name=t commit -qm init\n"
+    + "git -C '" + repo + "' tag v0.3.0\n";
+    sh(script);
+    let proj = root + "/proj";
+    let anchorDir = proj;
+    let script2 = "mkdir -p '" + proj + "'\n"
+    + "cat > '" + proj + "/Project.config' <<'EOF'\n"
+    + "export default \{\n    project: \{\n        name: \"app\",\n        version: \"0.1.0\"\n    },\n    dependencies: \{\n        gitpkg: \{ git: \"" + repo + "\", rev: \"v0.3.0\" }\n    }\n}\n"
+    + "EOF\n";
+    sh(script2);
+    let all = fetchAllGitDeps(anchorDir);
+    assert(all.isOk(), "fetch all git deps succeeds");
+    let hits = all.unwrap();
+    assert(hits.length() == 1 && hits[0].name == "gitpkg" && hits[0].rev == "v0.3.0", "git dep collected");
+    fs.removeAll(root);
+}
+
+fn errTextGitAll(r: Result<Array<GitDepHit>, Diagnostic>): String {
+    switch r {
+        case.Err(e): return e.message;
+        case.Ok(v): return "";
+    }
+}
+
+test fn scanHaveUnderProjectRoot() {
+    let root = scratchDir("scanhave");
+    let pkgDir = root + "/reg/host/@acme/widget/1.0.0";
+    writePkg(pkgDir, "@acme/widget", "1.0.0", "");
+    let integrity = integrityFor("@acme/widget", "1.0.0");
+    sh("printf '@acme/widget\\n1.0.0\\n" + integrity + "\\n' > '" + pkgDir + "/.rnx-integrity'\n");
+    let have = scanHaveUnder(root + "/reg");
+    assert(have.length() == 1 && have[0].version == "1.0.0", "scan have under finds sidecar");
+    let sorted = sortHave([new HaveEntry("b", "1.0.0", "x"), new HaveEntry("a", "2.0.0", "x"), new HaveEntry("a", "1.0.0", "x"), new HaveEntry("a", "1.0.0", "y")]);
+    assert(sorted.length() == 3 && sorted[0].full == "a" && sorted[0].version == "1.0.0", "sort dedups by full and version");
+    fs.removeAll(root);
+}

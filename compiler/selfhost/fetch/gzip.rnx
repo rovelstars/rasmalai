@@ -1,0 +1,503 @@
+//! Gzip framing, ported from `compiler/frontend/src/gzip.rs`.
+//!
+//! Compression uses DEFLATE stored blocks. The Rust encoder is
+//! flate2 at best compression, so compressed bytes differ from the
+//! Rust output; the gzip header (mtime 0, XFL 2, OS 255), the CRC32
+//! and ISIZE trailer, and decompressability match. Decompression is
+//! a full DEFLATE inflate (stored, fixed Huffman, and dynamic
+//! Huffman blocks), so streams written by the Rust encoder read
+//! back exactly.
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+
+fn crcTable(): Array<Int> {
+    let table: Array<Int> = [];
+    let i = 0;
+    while i < 256 {
+        table.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 256 {
+        let c = i;
+        let k = 0;
+        while k < 8 {
+            if (c & 1) == 1 {
+                c = 3988292384 ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            }
+            k = k + 1;
+        }
+        table[i] = c;
+        i = i + 1;
+    }
+    return table;
+}
+
+fn crc32Bytes(data: Array<Int>): Int {
+    let table = crcTable();
+    let crc = 4294967295;
+    let i = 0;
+    while i < data.length() {
+        crc = table[(crc ^ data[i]) & 255] ^ (crc >> 8);
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+
+fn crc32(data: Array<Int>): Int {
+    return crc32Bytes(data);
+}
+
+fn appendU16Le(out: Array<Int>, v: Int): Void {
+    out.push(v & 255);
+    out.push((v >> 8) & 255);
+}
+
+fn appendU32Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 4 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn compressGzip(data: Array<Int>): Array<Int> {
+    let out: Array<Int> = [31, 139, 8, 0, 0, 0, 0, 0, 2, 255];
+    let pos = 0;
+    if data.length() == 0 {
+        out.push(1);
+        appendU16Le(out, 0);
+        appendU16Le(out, 65535);
+    }
+    while pos < data.length() {
+        let remaining = data.length() - pos;
+        let take = 65535;
+        if remaining < take {
+            take = remaining;
+        }
+        let last = pos + take >= data.length();
+        out.push(last? 1: 0);
+        appendU16Le(out, take);
+        appendU16Le(out, take ^ 65535);
+        let i = 0;
+        while i < take {
+            out.push(data[pos + i]);
+            i = i + 1;
+        }
+        pos = pos + take;
+    }
+    appendU32Le(out, crc32Bytes(data));
+    appendU32Le(out, data.length() & 4294967295);
+    return out;
+}
+
+class BitReader {
+    let data: Array<Int>;
+    let bitPos: Int;
+    let startByte: Int;
+
+    init(data: Array<Int>, startByte: Int) {
+        this.data = data;
+        this.bitPos = startByte * 8;
+        this.startByte = startByte;
+    }
+
+    fn readBit(): Int throws {
+        let byteIdx = this.bitPos >> 3;
+        if byteIdx >= this.data.length() {
+            throw "unexpected end of deflate stream";
+        }
+        let bit = (this.data[byteIdx] >> (this.bitPos & 7)) & 1;
+        this.bitPos = this.bitPos + 1;
+        return bit;
+    }
+
+    fn readBits(count: Int): Int throws {
+        let v = 0;
+        let i = 0;
+        while i < count {
+            v = v | (this.readBit() << i);
+            i = i + 1;
+        }
+        return v;
+    }
+
+    fn alignByte(): Void {
+        let rem = this.bitPos & 7;
+        if rem != 0 {
+            this.bitPos = this.bitPos + (8 - rem);
+        }
+    }
+
+    fn bytePos(): Int {
+        return this.bitPos >> 3;
+    }
+}
+
+class Huffman {
+    let counts: Array<Int>;
+    let symbols: Array<Int>;
+    let bad: Bool;
+
+    init(lengths: Array<Int>) {
+        this.counts = [];
+        this.symbols = [];
+        this.bad = false;
+        let i = 0;
+        while i < 16 {
+            this.counts.push(0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < lengths.length() {
+            if lengths[i] < 0 || lengths[i] > 15 {
+                this.bad = true;
+            } else {
+                this.counts[lengths[i]] = this.counts[lengths[i]] + 1;
+            }
+            i = i + 1;
+        }
+        this.counts[0] = 0;
+        let offs: Array<Int> = [];
+        i = 0;
+        while i < 16 {
+            offs.push(0);
+            i = i + 1;
+        }
+        i = 1;
+        while i < 15 {
+            offs[i + 1] = offs[i] + this.counts[i];
+            i = i + 1;
+        }
+        let j = 0;
+        while j < lengths.length() {
+            this.symbols.push(0);
+            j = j + 1;
+        }
+        while j < lengths.length() {
+            this.symbols[j] = j;
+            j = j + 1;
+        }
+        let fill: Array<Int> = [];
+        i = 0;
+        while i < 16 {
+            fill.push(offs[i]);
+            i = i + 1;
+        }
+        this.symbols = [];
+        while this.symbols.length() < lengths.length() {
+            this.symbols.push(0);
+        }
+        i = 0;
+        while i < lengths.length() {
+            if lengths[i] != 0 {
+                this.symbols[fill[lengths[i]]] = i;
+                fill[lengths[i]] = fill[lengths[i]] + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn decode(reader: BitReader): Int throws {
+        if this.bad {
+            throw "bad code length in deflate stream";
+        }
+        let code = 0;
+        let first = 0;
+        let index = 0;
+        let len = 1;
+        while len <= 15 {
+            code = code | reader.readBit();
+            let count = this.counts[len];
+            if code - first < count {
+                return this.symbols[index + (code - first)];
+            }
+            index = index + count;
+            first = (first + count) << 1;
+            code = code << 1;
+            len = len + 1;
+        }
+        throw "invalid huffman code in deflate stream";
+    }
+}
+
+fn lengthBaseTable(): Array<Int> {
+    return[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+}
+
+fn lengthExtraTable(): Array<Int> {
+    return[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+}
+
+fn distBaseTable(): Array<Int> {
+    return[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+}
+
+fn distExtraTable(): Array<Int> {
+    return[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+}
+
+fn inflateBlock(reader: BitReader, out: Array<Int>, lit: Huffman, dist: Huffman): Bool throws {
+    let lengthBase = lengthBaseTable();
+    let lengthExtra = lengthExtraTable();
+    let distBase = distBaseTable();
+    let distExtra = distExtraTable();
+    while true {
+        let sym = lit.decode(reader);
+        if sym < 256 {
+            out.push(sym);
+        } else if sym == 256 {
+            return true;
+        } else {
+            let li = sym - 257;
+            if li < 0 || li >= lengthBase.length() {
+                throw "bad length symbol in deflate stream";
+            }
+            let length = lengthBase[li] + reader.readBits(lengthExtra[li]);
+            let dsym = dist.decode(reader);
+            if dsym < 0 || dsym >= distBase.length() {
+                throw "bad distance symbol in deflate stream";
+            }
+            let distance = distBase[dsym] + reader.readBits(distExtra[dsym]);
+            if distance > out.length() {
+                throw "distance too far back in deflate stream";
+            }
+            let i = 0;
+            while i < length {
+                out.push(out[out.length() - distance]);
+                i = i + 1;
+            }
+        }
+    }
+    throw "unreachable inflate state";
+}
+
+fn inflateAll(data: Array<Int>, startByte: Int): Array < Int > throws {
+    let reader = new BitReader(data, startByte);
+    let out: Array<Int> = [];
+    let done = false;
+    while !done {
+        let bfinal = reader.readBit();
+        let btype = reader.readBits(2);
+        if btype == 0 {
+            reader.alignByte();
+            let at = reader.bytePos();
+            if at + 4 > data.length() {
+                throw "truncated stored block in deflate stream";
+            }
+            let len = data[at] | (data[at + 1] << 8);
+            let nlen = data[at + 2] | (data[at + 3] << 8);
+            if (len ^ nlen) != 65535 {
+                throw "stored block length check failed in deflate stream";
+            }
+            if at + 4 + len > data.length() {
+                throw "truncated stored block in deflate stream";
+            }
+            let i = 0;
+            while i < len {
+                out.push(data[at + 4 + i]);
+                i = i + 1;
+            }
+            reader.bitPos = (at + 4 + len) * 8;
+        } else if btype == 1 {
+            let litLens: Array<Int> = [];
+            let i = 0;
+            while i < 288 {
+                if i < 144 {
+                    litLens.push(8);
+                } else if i < 256 {
+                    litLens.push(9);
+                } else if i < 280 {
+                    litLens.push(7);
+                } else {
+                    litLens.push(8);
+                }
+                i = i + 1;
+            }
+            let distLens: Array<Int> = [];
+            i = 0;
+            while i < 32 {
+                distLens.push(5);
+                i = i + 1;
+            }
+            inflateBlock(reader, out, new Huffman(litLens), new Huffman(distLens));
+        } else if btype == 2 {
+            let hlit = reader.readBits(5) + 257;
+            let hdist = reader.readBits(5) + 1;
+            let hclen = reader.readBits(4) + 4;
+            let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+            let codeLengths: Array<Int> = [];
+            let i = 0;
+            while i < 19 {
+                codeLengths.push(0);
+                i = i + 1;
+            }
+            i = 0;
+            while i < hclen {
+                codeLengths[order[i]] = reader.readBits(3);
+                i = i + 1;
+            }
+            let codeHuff = new Huffman(codeLengths);
+            let lengths: Array<Int> = [];
+            while lengths.length() < hlit + hdist {
+                lengths.push(0);
+            }
+            let idx = 0;
+            while idx < hlit + hdist {
+                let sym = codeHuff.decode(reader);
+                if sym < 16 {
+                    lengths[idx] = sym;
+                    idx = idx + 1;
+                } else if sym == 16 {
+                    if idx == 0 {
+                        throw "repeat with no previous length in deflate stream";
+                    }
+                    let prev = lengths[idx - 1];
+                    let rep = 3 + reader.readBits(2);
+                    let k = 0;
+                    while k < rep {
+                        if idx >= lengths.length() {
+                            throw "code length overflow in deflate stream";
+                        }
+                        lengths[idx] = prev;
+                        idx = idx + 1;
+                        k = k + 1;
+                    }
+                } else if sym == 17 {
+                    let rep = 3 + reader.readBits(3);
+                    let k = 0;
+                    while k < rep {
+                        if idx >= lengths.length() {
+                            throw "code length overflow in deflate stream";
+                        }
+                        lengths[idx] = 0;
+                        idx = idx + 1;
+                        k = k + 1;
+                    }
+                } else if sym == 18 {
+                    let rep = 11 + reader.readBits(7);
+                    let k = 0;
+                    while k < rep {
+                        if idx >= lengths.length() {
+                            throw "code length overflow in deflate stream";
+                        }
+                        lengths[idx] = 0;
+                        idx = idx + 1;
+                        k = k + 1;
+                    }
+                } else {
+                    throw "bad code length symbol in deflate stream";
+                }
+            }
+            if lengths[256] == 0 {
+                throw "missing end-of-block code in deflate stream";
+            }
+            let litLens2: Array<Int> = [];
+            let distLens2: Array<Int> = [];
+            let i2 = 0;
+            while i2 < hlit {
+                litLens2.push(lengths[i2]);
+                i2 = i2 + 1;
+            }
+            i2 = 0;
+            while i2 < hdist {
+                distLens2.push(lengths[hlit + i2]);
+                i2 = i2 + 1;
+            }
+            inflateBlock(reader, out, new Huffman(litLens2), new Huffman(distLens2));
+        } else {
+            throw "reserved block type in deflate stream";
+        }
+        if bfinal == 1 {
+            done = true;
+        }
+    }
+    reader.alignByte();
+    let nextByte = reader.bytePos();
+    let result: Array<Int> = [];
+    let i = 0;
+    while i < out.length() {
+        result.push(out[i]);
+        i = i + 1;
+    }
+    let trailer: Array<Int> = [];
+    while trailer.length() < 4 {
+        trailer.push(nextByte + trailer.length() < data.length()? data[nextByte + trailer.length()]: 0);
+    }
+    result.push(0 - nextByte);
+    return result;
+}
+
+fn decompressOrThrow(data: Array<Int>): Array < Int > throws {
+    if data.length() < 18 || data[0] != 31 || data[1] != 139 || data[2] != 8 {
+        throw "not a gzip archive";
+    }
+    let flg = data[3];
+    let pos = 10;
+    if (flg & 4) != 0 {
+        if pos + 2 > data.length() {
+            throw "truncated gzip header";
+        }
+        let xlen = data[pos] | (data[pos + 1] << 8);
+        pos = pos + 2 + xlen;
+    }
+    if (flg & 8) != 0 {
+        while pos < data.length() && data[pos] != 0 {
+            pos = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if (flg & 16) != 0 {
+        while pos < data.length() && data[pos] != 0 {
+            pos = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    if (flg & 2) != 0 {
+        pos = pos + 2;
+    }
+    if pos > data.length() {
+        throw "truncated gzip header";
+    }
+    let raw = inflateAll(data, pos);
+    let outLen = 0 - raw[raw.length() - 1];
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < raw.length() - 1 {
+        out.push(raw[i]);
+        i = i + 1;
+    }
+    if outLen + 8 > data.length() {
+        throw "truncated gzip trailer";
+    }
+    let wantCrc = data[outLen] | (data[outLen + 1] << 8) | (data[outLen + 2] << 16) | (data[outLen + 3] << 24);
+    wantCrc = wantCrc & 4294967295;
+    let wantSize = data[outLen + 4] | (data[outLen + 5] << 8) | (data[outLen + 6] << 16) | (data[outLen + 7] << 24);
+    wantSize = wantSize & 4294967295;
+    if wantCrc != crc32Bytes(out) {
+        throw "gzip decompress failed: crc mismatch";
+    }
+    if wantSize != (out.length() & 4294967295) {
+        throw "gzip decompress failed: size mismatch";
+    }
+    return out;
+}
+
+fn decompressGzip(data: Array<Int>): Result<Array<Int>, Diagnostic> {
+    try {
+        return Result.Ok<Array<Int>, Diagnostic>(decompressOrThrow(data));
+    } catch (err) {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, err as String));
+    }
+}
+
+fn gunzipBytes(data: Array<Int>): Array < Int > throws {
+    if data.length() >= 2 && data[0] == 31 && data[1] == 139 {
+        return decompressOrThrow(data);
+    }
+    return data;
+}

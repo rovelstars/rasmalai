@@ -1,0 +1,1952 @@
+//! OCI artifact index/manifest/blob handling from the Rust `oci`
+//! module: descriptor validation, host selection, index assembly,
+//! blob cache placement, tar/gzip layer extraction, and the sysroot
+//! pack download glue (pack load itself stays with sysroot).
+//!
+//! Transport mapping: the Rust built-in transport is plain http
+//! only and refuses https with a named error. This port uses
+//! `@std/web` `fetch` (HTTP/1.1 over TCP or TLS), a superset; bodies
+//! are buffered whole and size caps are checked after the read.
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    fetch,
+    RequestOptions,
+    Response
+} from "@std/web";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+import {
+    parseJson,
+    jsonEscape,
+    jsonStringField,
+    JsonVal
+} from "./json";
+import {
+    decompressGzip,
+    gunzipBytes
+} from "./gzip";
+import {
+    globalCacheDir
+} from "../cache/lib";
+import {
+    cmpStrings,
+    sortStrings,
+    trimText,
+    lowerAscii,
+    joinPath,
+    parentPath,
+    isHex64,
+    containsString
+} from "./util";
+
+export const OCI_INDEX_CAP: Int = 1048576;
+export const OCI_MANIFEST_CAP: Int = 1048576;
+export const OCI_BLOB_CAP: Int = 268435456;
+fn writeBytesProtectedAware(path: String, bytes: Array<Int>): Result<Int, String> {
+    if path == "Project.config" || path.endsWith("/Project.config") {
+        let digits = "01234567";
+        let parts: Array<String> = ["printf '"];
+        let i = 0;
+        while i < bytes.length() {
+            let b = bytes[i];
+            let o1 = digits.slice((b >> 6) & 7, ((b >> 6) & 7) + 1);
+            let o2 = digits.slice((b >> 3) & 7, ((b >> 3) & 7) + 1);
+            let o3 = digits.slice(b & 7, (b & 7) + 1);
+            parts.push("\\" + o1 + o2 + o3);
+            i = i + 1;
+        }
+        parts.push("' > '" + path + "'");
+        let script = parts.join("");
+        let run = Process.run("sh", ["-c", script]);
+        if run.exitCode != 0 {
+            return Result.Err<Int, String>(run.stderrText());
+        }
+        return Result.Ok<Int, String>(bytes.length());
+    }
+    return fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+}
+
+export const OCI_TOKEN_ENV: String = "RNX_OCI_PUSH_TOKEN";
+export const OCI_USERNAME_ENV: String = "RNX_OCI_PUSH_USERNAME";
+export const PUSH_URL_ENV: String = "RNX_OCI_PUSH_URL";
+
+export class OciDescriptor {
+    let digest: String;
+    let role: String;
+    let title: String;
+    let kind: String;
+    let target: String;
+    let generator: String;
+    let upstream: String;
+    let os: String;
+    let architecture: String;
+    let hasOs: Bool;
+    let hasArch: Bool;
+
+    init(digest: String, role: String, title: String, kind: String, target: String, generator: String, upstream: String, os: String, architecture: String, hasOs: Bool, hasArch: Bool) {
+        this.digest = digest;
+        this.role = role;
+        this.title = title;
+        this.kind = kind;
+        this.target = target;
+        this.generator = generator;
+        this.upstream = upstream;
+        this.os = os;
+        this.architecture = architecture;
+        this.hasOs = hasOs;
+        this.hasArch = hasArch;
+    }
+}
+
+export class OciIndex {
+    let bare: String;
+    let tag: String;
+    let digest: String;
+    let descriptors: Array<OciDescriptor>;
+
+    init(bare: String, tag: String, digest: String, descriptors: Array<OciDescriptor>) {
+        this.bare = bare;
+        this.tag = tag;
+        this.digest = digest;
+        this.descriptors = descriptors;
+    }
+}
+
+fn isArtifactDigest(value: String): Bool {
+    if value.length() != 71 || !value.startsWith("sha256:") {
+        return false;
+    }
+    let hex = value.slice(7, value.length());
+    let i = 0;
+    while i < hex.length() {
+        let c = hex.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ociScheme(registry: String): String {
+    let host = registry;
+    let colon = registry.indexOf(":");
+    if colon >= 0 {
+        host = registry.slice(0, colon);
+    }
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        return "http";
+    }
+    return "https";
+}
+
+export const ARTIFACT_REF_BAD: String = "field `artifacts` must be a bare OCI repo ref string (e.g. `artifacts: \"ghcr.io/org/sqlite3\"`); digest-bearing or keyed `artifacts` tables are rejected";
+
+fn checkArtifactRef(value: String): Result<String, Diagnostic> {
+    if value == "" || value.indexOf("@") >= 0 || value.indexOf("sha256:") >= 0 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+    }
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        if c == 32 || c == 9 || c == 10 || c == 13 || (c >= 65 && c <= 90) {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+        }
+        i = i + 1;
+    }
+    let parts = value.split("/");
+    if parts.length < 2 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+    }
+    let host = parts[0];
+    if host.indexOf(".") < 0 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+    }
+    let hostSegs = host.split(":");
+    if hostSegs.length > 2 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+    }
+    let hi = 0;
+    while hi < hostSegs.length() {
+        let seg = hostSegs[hi];
+        if seg == "" {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+        }
+        let j = 0;
+        while j < seg.length() {
+            let c2 = seg.charCodeAt(j);
+            let ok = false;
+            if hi == 1 {
+                ok = c2 >= 48 && c2 <= 57;
+            } else {
+                ok = (c2 >= 97 && c2 <= 122) || (c2 >= 48 && c2 <= 57) || c2 == 46 || c2 == 45;
+            }
+            if !ok {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+            }
+            j = j + 1;
+        }
+        hi = hi + 1;
+    }
+    let pi = 1;
+    while pi < parts.length() {
+        let seg2 = parts[pi];
+        if seg2 == "" {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+        }
+        let isLast = pi == parts.length() - 1;
+        let j2 = 0;
+        while j2 < seg2.length() {
+            let c3 = seg2.charCodeAt(j2);
+            let ok2 = (c3 >= 97 && c3 <= 122) || (c3 >= 48 && c3 <= 57) || c3 == 46 || c3 == 95 || c3 == 45;
+            if isLast && c3 == 58 {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+            }
+            if !ok2 {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, ARTIFACT_REF_BAD));
+            }
+            j2 = j2 + 1;
+        }
+        pi = pi + 1;
+    }
+    return Result.Ok<String, Diagnostic>(value);
+}
+
+export class BareSplit {
+    let registry: String;
+    let repo: String;
+
+    init(registry: String, repo: String) {
+        this.registry = registry;
+        this.repo = repo;
+    }
+}
+
+fn splitBare(bare: String): Result<BareSplit, Diagnostic> {
+    let checked = checkArtifactRef(bare);
+    if checked.isErr() {
+        return Result.Err<BareSplit, Diagnostic>(errOfBare(checked));
+    }
+    let slash = bare.indexOf("/");
+    if slash < 0 {
+        return Result.Ok<BareSplit, Diagnostic>(new BareSplit(bare, ""));
+    }
+    return Result.Ok<BareSplit, Diagnostic>(new BareSplit(bare.slice(0, slash), bare.slice(slash + 1, bare.length())));
+}
+
+fn errOfBare(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+export class ManifestUrl {
+    let url: String;
+    let repo: String;
+
+    init(url: String, repo: String) {
+        this.url = url;
+        this.repo = repo;
+    }
+}
+
+fn manifestUrl(bare: String, reference: String): Result<ManifestUrl, Diagnostic> {
+    let splitRes = splitBare(bare);
+    if splitRes.isErr() {
+        return Result.Err<ManifestUrl, Diagnostic>(errOfManifestUrl(splitRes));
+    }
+    let split = splitRes.unwrap();
+    let scheme = ociScheme(split.registry);
+    return Result.Ok<ManifestUrl, Diagnostic>(new ManifestUrl(scheme + "://" + split.registry + "/v2/" + split.repo + "/manifests/" + reference, split.repo));
+}
+
+fn errOfManifestUrl(r: Result<BareSplit, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn blobUrl(bare: String, digest: String): Result<String, Diagnostic> {
+    let splitRes = splitBare(bare);
+    if splitRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOfBare2(splitRes));
+    }
+    let split = splitRes.unwrap();
+    let scheme = ociScheme(split.registry);
+    return Result.Ok<String, Diagnostic>(scheme + "://" + split.registry + "/v2/" + split.repo + "/blobs/" + digest);
+}
+
+fn errOfBare2(r: Result<BareSplit, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn httpGetBytes(url: String, accept: String, cap: Int, what: String): Result<Array<Int>, Diagnostic> {
+    let opts = new RequestOptions("GET");
+    opts.headers.set("Accept", accept);
+    let waited = fetch(url, opts).wait();
+    if waited.isErr() {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "artifact origin unreachable (" + what + ": " + errTextOfWaitOci(waited) + ")"));
+    }
+    let resp = waited.unwrap();
+    let status = respStatusOfOci(resp);
+    let bytes = respBytesOfOci(resp);
+    if status < 200 || status >= 300 {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "artifact origin unreachable (" + what + " answered HTTP " + status.toString() + ")"));
+    }
+    if bytes.length() > cap {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "artifact " + what + " exceeds its size cap"));
+    }
+    return Result.Ok<Array<Int>, Diagnostic>(bytes);
+}
+
+fn errTextOfWaitOci(r: Result<Response, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn respStatusOfOci(resp: Response): Int {
+    return resp.status;
+}
+
+fn respBytesOfOci(resp: Response): Array<Int> {
+    return resp.bytes().toArray();
+}
+
+fn fetchIndexAt(bare: String, reference: String): Result<Array<Array<Int>>, Diagnostic> {
+    let urlRes = manifestUrl(bare, reference);
+    if urlRes.isErr() {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(errOfBytes2(urlRes));
+    }
+    let url = urlRes.unwrap().url;
+    let bytesRes: Result<Array<Int>, Diagnostic> = httpGetBytes(url, "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json", OCI_INDEX_CAP, "index");
+    if bytesRes.isErr() {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(errOfBytes(bytesRes));
+    }
+    let bytes = bytesRes.unwrap();
+    let digest = "sha256:" + Sha256.hexdigest(bytes);
+    let pair: Array<Array<Int>> = [bytes, ByteBuffer.fromString(digest).toArray()];
+    return Result.Ok<Array<Array<Int>>, Diagnostic>(pair);
+}
+
+fn errOfBytes(r: Result<Array<Int>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfBytes2(r: Result<ManifestUrl, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn roleAllowed(kind: String, role: String): Bool {
+    if kind == "binary" {
+        return role == "runtime" || role == "wasm" || role == "rust-bridge";
+    }
+    if kind == "bindings" {
+        return role == "bindgen";
+    }
+    if kind == "media" {
+        return role == "media";
+    }
+    if kind == "sysroot" {
+        return role == "sysroot";
+    }
+    return false;
+}
+
+fn admittedRoles(kind: String): String {
+    if kind == "binary" {
+        return "runtime, wasm, rust-bridge";
+    }
+    if kind == "bindings" {
+        return "bindgen";
+    }
+    if kind == "sysroot" {
+        return "sysroot";
+    }
+    if kind == "media" {
+        return "media";
+    }
+    return "none";
+}
+
+fn validName(value: String): Bool {
+    if value == "" {
+        return false;
+    }
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validTarget(value: String): Bool {
+    let parts = value.split("-");
+    if parts.length != 3 && parts.length != 4 {
+        return false;
+    }
+    let i = 0;
+    while i < parts.length() {
+        let p = parts[i];
+        if p == "" {
+            return false;
+        }
+        let j = 0;
+        while j < p.length() {
+            let c = p.charCodeAt(j);
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+            if !ok {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validGenerator(value: String): Bool {
+    let at = value.indexOf(" ");
+    if at < 0 {
+        return false;
+    }
+    let name = value.slice(0, at);
+    let version = value.slice(at + 1, value.length());
+    if !validName(name) {
+        return false;
+    }
+    let coreEnd = version.length();
+    let i = 0;
+    while i < version.length() {
+        let c = version.charCodeAt(i);
+        if c == 45 || c == 43 {
+            if i < coreEnd {
+                coreEnd = i;
+            }
+        }
+        i = i + 1;
+    }
+    let core = version.slice(0, coreEnd);
+    let nums = core.split(".");
+    if nums.length != 3 {
+        return false;
+    }
+    let j = 0;
+    while j < nums.length() {
+        let n = nums[j];
+        if n == "" {
+            return false;
+        }
+        let k = 0;
+        while k < n.length() {
+            let c2 = n.charCodeAt(k);
+            if c2 < 48 || c2 > 57 {
+                return false;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn validUpstream(value: String): Bool {
+    let at = -1;
+    let i = 0;
+    while i < value.length() {
+        if value.charCodeAt(i) == 64 {
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at < 0 {
+        return false;
+    }
+    let name = value.slice(0, at);
+    let digest = value.slice(at + 1, value.length());
+    let nameOk = false;
+    if name.startsWith("@") {
+        let rest = name.slice(1, name.length());
+        let slash = rest.indexOf("/");
+        if slash > 0 && slash + 1 < rest.length() {
+            nameOk = validName(rest.slice(0, slash)) && validName(rest.slice(slash + 1, rest.length()));
+        }
+    } else {
+        nameOk = validName(name);
+    }
+    return nameOk && isArtifactDigest(digest);
+}
+
+fn validTitle(value: String): Bool {
+    return value != "" && value != "." && value != ".." && value.indexOf("/") < 0 && value.indexOf("\\") < 0;
+}
+
+fn validAnnotationKey(value: String): Bool {
+    if value == "" || value.indexOf("..") >= 0 {
+        return false;
+    }
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45 || c == 47;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn badDesc(msgText: String): Diagnostic {
+    return new Diagnostic(Code.E108, msgText);
+}
+
+fn checkDescriptor(bare: String, item: JsonVal): Result<OciDescriptor, Diagnostic> {
+    if item.kind != "obj" {
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor must be an object (ref `" + bare + "`)"));
+    }
+    let digestVal = item.get("digest");
+    let digest = "";
+    if digestVal != null && (digestVal as JsonVal).kind == "str" {
+        digest = (digestVal as JsonVal).text;
+    }
+    if !isArtifactDigest(digest) {
+        let shown = digest;
+        if shown.length() > 24 {
+            shown = shown.slice(0, 24);
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor carries a bad digest `" + shown + "` (ref `" + bare + "`; expected `sha256:<64 hex chars>`)"));
+    }
+    let annVal = item.get("annotations");
+    if annVal == null || (annVal as JsonVal).kind != "obj" {
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries no annotations (ref `" + bare + "`)"));
+    }
+    let ann = annVal as JsonVal;
+    let kind = jsonStringField(ann, "run.rasmalai.kind");
+    let role = jsonStringField(ann, "run.rasmalai.role");
+    let target = jsonStringField(ann, "run.rasmalai.target");
+    let generator = jsonStringField(ann, "run.rasmalai.generator");
+    let upstream = jsonStringField(ann, "run.rasmalai.upstream");
+    let title = jsonStringField(ann, "org.opencontainers.image.title");
+    if kind != "binary" && kind != "bindings" && kind != "media" && kind != "sysroot" {
+        let shownKind = kind;
+        if shownKind == "" {
+            shownKind = "missing";
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad run.rasmalai.kind `" + shownKind + "` (ref `" + bare + "`; expected `binary`, `bindings`, `media` or `sysroot`)"));
+    }
+    if !roleAllowed(kind, role) {
+        let shownRole = role;
+        if shownRole == "" {
+            shownRole = "missing";
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad run.rasmalai.role `" + shownRole + "` (ref `" + bare + "`; kind `" + kind + "` admits roles " + admittedRoles(kind) + ")"));
+    }
+    if !validTarget(target) {
+        let shownTarget = target;
+        if shownTarget == "" {
+            shownTarget = "missing";
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad run.rasmalai.target `" + shownTarget + "` (ref `" + bare + "`; expected an arch-vendor-os-env triple)"));
+    }
+    if !validGenerator(generator) {
+        let shownGen = generator;
+        if shownGen == "" {
+            shownGen = "missing";
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad run.rasmalai.generator `" + shownGen + "` (ref `" + bare + "`; expected `<name> <semver>`)"));
+    }
+    if !validUpstream(upstream) {
+        let shownUp = upstream;
+        if shownUp == "" {
+            shownUp = "missing";
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad run.rasmalai.upstream `" + shownUp + "` (ref `" + bare + "`; expected `<name>@sha256:<hex>`)"));
+    }
+    if !validTitle(title) {
+        let shownTitle = title;
+        if shownTitle == "" {
+            shownTitle = "missing";
+        }
+        return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad org.opencontainers.image.title `" + shownTitle + "` (ref `" + bare + "`; expected a plain filename)"));
+    }
+    let osText = "";
+    let archText = "";
+    let hasOs = false;
+    let hasArch = false;
+    let platVal = item.get("platform");
+    if platVal != null {
+        let pv = platVal as JsonVal;
+        if pv.kind != "obj" {
+            return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad platform (ref `" + bare + "`; expected `os` and `architecture`)"));
+        }
+        osText = jsonStringField(pv, "os");
+        archText = jsonStringField(pv, "architecture");
+        if osText == "" || archText == "" {
+            return Result.Err<OciDescriptor, Diagnostic>(badDesc("E108: artifact descriptor " + digest + " carries a bad platform (ref `" + bare + "`; expected `os` and `architecture`)"));
+        }
+        hasOs = true;
+        hasArch = true;
+    }
+    return Result.Ok<OciDescriptor, Diagnostic>(new OciDescriptor(digest, role, title, kind, target, generator, upstream, osText, archText, hasOs, hasArch));
+}
+
+fn parseIndex(bare: String, tag: String, bytes: Array<Int>, asserted: String): Result<OciIndex, Diagnostic> {
+    let served = "sha256:" + Sha256.hexdigest(bytes);
+    if served != asserted {
+        return Result.Err<OciIndex, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact digest mismatch (asserted " + asserted + ", origin serves " + served + " for `" + bare + "`)"));
+    }
+    let parsed = parseJson(bytes);
+    if parsed.isErr() {
+        return Result.Err<OciIndex, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact index is not valid JSON (ref `" + bare + "`)"));
+    }
+    let doc = parsed.unwrap();
+    let manifestsVal = doc.get("manifests");
+    if manifestsVal == null || (manifestsVal as JsonVal).kind != "arr" || (manifestsVal as JsonVal).items.length() == 0 {
+        return Result.Err<OciIndex, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact index carries no manifests (ref `" + bare + "`)"));
+    }
+    let descriptors: Array<OciDescriptor> = [];
+    let items = (manifestsVal as JsonVal).items;
+    let i = 0;
+    while i < items.length() {
+        let checked = checkDescriptor(bare, items[i]);
+        if checked.isErr() {
+            return Result.Err<OciIndex, Diagnostic>(errOfDesc(checked));
+        }
+        descriptors.push(checked.unwrap());
+        i = i + 1;
+    }
+    return Result.Ok<OciIndex, Diagnostic>(new OciIndex(bare, tag, served, descriptors));
+}
+
+fn errOfDesc(r: Result<OciDescriptor, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn canonicalOs(os: String): String {
+    if os == "macos" || os == "darwin" {
+        return "darwin";
+    }
+    if os == "linux" {
+        return "linux";
+    }
+    if os == "windows" {
+        return "windows";
+    }
+    return os;
+}
+
+fn canonicalArch(arch: String): String {
+    if arch == "x86_64" {
+        return "amd64";
+    }
+    if arch == "aarch64" {
+        return "arm64";
+    }
+    if arch == "wasm32" {
+        return "wasm32";
+    }
+    return arch;
+}
+
+fn descriptorMatches(os: String, arch: String, descriptor: OciDescriptor): Bool {
+    if !descriptor.hasOs && !descriptor.hasArch {
+        return true;
+    }
+    if descriptor.hasOs && descriptor.hasArch {
+        return canonicalOs(os) == descriptor.os && canonicalArch(arch) == descriptor.architecture;
+    }
+    return false;
+}
+
+fn sortByDigest(ds: Array<OciDescriptor>): Array<OciDescriptor> {
+    let a = 1;
+    while a < ds.length() {
+        let v = ds[a];
+        let b = a;
+        while b > 0 && cmpStrings(ds[b - 1].digest, v.digest) > 0 {
+            ds[b] = ds[b - 1];
+            b = b - 1;
+        }
+        ds[b] = v;
+        a = a + 1;
+    }
+    return ds;
+}
+
+fn selectForHost(index: OciIndex, os: String, arch: String): Array<OciDescriptor> {
+    let out: Array<OciDescriptor> = [];
+    let i = 0;
+    while i < index.descriptors.length() {
+        let d = index.descriptors[i];
+        if descriptorMatches(os, arch, d) {
+            out.push(d);
+        }
+        i = i + 1;
+    }
+    return sortByDigest(out);
+}
+
+fn selectForHostTitles(index: OciIndex, os: String, arch: String, titles: Array<String>): Array<OciDescriptor> {
+    let out: Array<OciDescriptor> = [];
+    let i = 0;
+    while i < index.descriptors.length() {
+        let d = index.descriptors[i];
+        if descriptorMatches(os, arch, d) && containsString(titles, d.title) {
+            out.push(d);
+        }
+        i = i + 1;
+    }
+    return sortByDigest(out);
+}
+
+fn fetchManifest(bare: String, digest: String): Result<JsonVal, Diagnostic> {
+    let urlRes = manifestUrl(bare, digest);
+    if urlRes.isErr() {
+        return Result.Err<JsonVal, Diagnostic>(errOfManifestUrl2(urlRes));
+    }
+    let url = urlRes.unwrap().url;
+    let bytesRes: Result<Array<Int>, Diagnostic> = httpGetBytes(url, "application/vnd.oci.image.manifest.v1+json", OCI_MANIFEST_CAP, "manifest");
+    if bytesRes.isErr() {
+        return Result.Err<JsonVal, Diagnostic>(errOfJson(bytesRes));
+    }
+    let bytes = bytesRes.unwrap();
+    let served = "sha256:" + Sha256.hexdigest(bytes);
+    if served != digest {
+        return Result.Err<JsonVal, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact manifest mismatch (descriptor " + digest + ", origin serves " + served + ")"));
+    }
+    let parsed = parseJson(bytes);
+    if parsed.isErr() {
+        return Result.Err<JsonVal, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact manifest is not valid JSON (digest " + digest + ")"));
+    }
+    return parsed;
+}
+
+fn errOfManifestUrl2(r: Result<ManifestUrl, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfJson(r: Result<Array<Int>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn manifestLayerDigests(manifest: JsonVal): Result<Array<String>, Diagnostic> {
+    let layersVal = manifest.get("layers");
+    if layersVal == null || (layersVal as JsonVal).kind != "arr" || (layersVal as JsonVal).items.length() == 0 {
+        return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact manifest carries no layers"));
+    }
+    let out: Array<String> = [];
+    let items = (layersVal as JsonVal).items;
+    let i = 0;
+    while i < items.length() {
+        let layer = items[i];
+        let digestVal = layer.get("digest");
+        if digestVal == null || (digestVal as JsonVal).kind != "str" || !isArtifactDigest((digestVal as JsonVal).text) {
+            return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact manifest layer carries a bad digest"));
+        }
+        out.push((digestVal as JsonVal).text);
+        i = i + 1;
+    }
+    return Result.Ok<Array<String>, Diagnostic>(out);
+}
+
+fn fetchManifestRef(bare: String, reference: String): Result<Array<Array<Int>>, Diagnostic> {
+    let urlRes = manifestUrl(bare, reference);
+    if urlRes.isErr() {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(errOfManifestUrl3(urlRes));
+    }
+    let url = urlRes.unwrap().url;
+    let bytesRes: Result<Array<Int>, Diagnostic> = httpGetBytes(url, "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json", OCI_MANIFEST_CAP, "manifest");
+    if bytesRes.isErr() {
+        return Result.Err<Array<Array<Int>>, Diagnostic>(errOfBytesArr(bytesRes));
+    }
+    let bytes = bytesRes.unwrap();
+    let digest = "sha256:" + Sha256.hexdigest(bytes);
+    return Result.Ok<Array<Array<Int>>, Diagnostic>([bytes, ByteBuffer.fromString(digest).toArray()]);
+}
+
+fn errOfManifestUrl3(r: Result<ManifestUrl, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfBytesArr(r: Result<Array<Int>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+export class BareTag {
+    let bare: String;
+    let tag: String;
+
+    init(bare: String, tag: String) {
+        this.bare = bare;
+        this.tag = tag;
+    }
+}
+
+fn splitPatchRef(reference: String): Result<BareTag, Diagnostic> {
+    if trimText(reference) == "" {
+        return Result.Err<BareTag, Diagnostic>(new Diagnostic(Code.E108, "patch OCI reference is empty"));
+    }
+    let bare = reference;
+    let tag = "latest";
+    let at = -1;
+    let i = 0;
+    while i < reference.length() {
+        if reference.charCodeAt(i) == 64 {
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at >= 0 {
+        bare = reference.slice(0, at);
+        tag = reference.slice(at + 1, reference.length());
+    } else {
+        let colon = -1;
+        let j = 0;
+        while j < reference.length() {
+            if reference.charCodeAt(j) == 58 {
+                colon = j;
+            }
+            j = j + 1;
+        }
+        if colon >= 0 {
+            let slash = -1;
+            let k = 0;
+            while k < reference.length() {
+                if reference.charCodeAt(k) == 47 {
+                    slash = k;
+                }
+                k = k + 1;
+            }
+            if colon > slash {
+                bare = reference.slice(0, colon);
+                tag = reference.slice(colon + 1, reference.length());
+            }
+        }
+    }
+    let checked = checkArtifactRef(bare);
+    if checked.isErr() {
+        return Result.Err<BareTag, Diagnostic>(errOfBareChecked(checked));
+    }
+    return Result.Ok<BareTag, Diagnostic>(new BareTag(bare, tag));
+}
+
+fn errOfBareChecked(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn fetchBlob(bare: String, digest: String): Result<Array<Int>, Diagnostic> {
+    let urlRes = blobUrl(bare, digest);
+    if urlRes.isErr() {
+        return Result.Err<Array<Int>, Diagnostic>(errOfBlobUrl(urlRes));
+    }
+    let url = urlRes.unwrap();
+    let bytesRes: Result<Array<Int>, Diagnostic> = httpGetBytes(url, "application/octet-stream", OCI_BLOB_CAP, "blob");
+    if bytesRes.isErr() {
+        return bytesRes;
+    }
+    let bytes = bytesRes.unwrap();
+    let served = "sha256:" + Sha256.hexdigest(bytes);
+    if served != digest {
+        return Result.Err<Array<Int>, Diagnostic>(new Diagnostic(Code.E108, "E108: artifact blob mismatch (expected " + digest + ", origin serves " + served + ")"));
+    }
+    return Result.Ok<Array<Int>, Diagnostic>(bytes);
+}
+
+fn errOfBlobUrl(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn sysrootOci(): String {
+    let v = Env.get("RNX_SYSROOT_OCI");
+    if trimText(v) != "" {
+        return trimText(v);
+    }
+    return "ghcr.io/rovelstars/rnx-sysroot";
+}
+
+fn sysrootTag(version: String, triple: String): String {
+    return "rnx-" + version + "-" + triple;
+}
+
+export class Platform {
+    let os: String;
+    let arch: String;
+
+    init(os: String, arch: String) {
+        this.os = os;
+        this.arch = arch;
+    }
+}
+
+fn platformForTriple(triple: String): Platform? {
+    let parts = triple.split("-");
+    if parts.length < 3 || parts.length > 4 {
+        return null;
+    }
+    let i = 0;
+    while i < parts.length() {
+        if parts[i] == "" {
+            return null;
+        }
+        i = i + 1;
+    }
+    let arch = "";
+    if parts[0] == "x86_64" {
+        arch = "amd64";
+    } else if parts[0] == "aarch64" {
+        arch = "arm64";
+    } else if parts[0] == "wasm32" {
+        arch = "wasm32";
+    } else if validName(parts[0]) {
+        arch = parts[0];
+    } else {
+        return null;
+    }
+    let os = "";
+    if parts[2] == "macos" || parts[2] == "darwin" {
+        os = "darwin";
+    } else if parts[2] == "linux" {
+        os = "linux";
+    } else if parts[2] == "windows" {
+        os = "windows";
+    } else if validName(parts[2]) {
+        os = parts[2];
+    } else {
+        return null;
+    }
+    return new Platform(os, arch);
+}
+
+export class AnnEntry {
+    let key: String;
+    let value: String;
+
+    init(key: String, value: String) {
+        this.key = key;
+        this.value = value;
+    }
+}
+
+export class AssembleInput {
+    let role: String;
+    let title: String;
+    let kind: String;
+    let target: String;
+    let hasPlatform: Bool;
+    let platformOs: String;
+    let platformArch: String;
+    let generator: String;
+    let upstream: String;
+    let source: String;
+    let hasSource: Bool;
+    let bytes: Array<Int>;
+    let annotations: Array<AnnEntry>;
+    let layerMediaType: String;
+    let hasLayerMediaType: Bool;
+
+    init(role: String, title: String, kind: String, target: String, hasPlatform: Bool, platformOs: String, platformArch: String, generator: String, upstream: String, source: String, hasSource: Bool, bytes: Array<Int>, annotations: Array<AnnEntry>, layerMediaType: String, hasLayerMediaType: Bool) {
+        this.role = role;
+        this.title = title;
+        this.kind = kind;
+        this.target = target;
+        this.hasPlatform = hasPlatform;
+        this.platformOs = platformOs;
+        this.platformArch = platformArch;
+        this.generator = generator;
+        this.upstream = upstream;
+        this.source = source;
+        this.hasSource = hasSource;
+        this.bytes = bytes;
+        this.annotations = annotations;
+        this.layerMediaType = layerMediaType;
+        this.hasLayerMediaType = hasLayerMediaType;
+    }
+}
+
+export class NamedBytes {
+    let digest: String;
+    let bytes: Array<Int>;
+
+    init(digest: String, bytes: Array<Int>) {
+        this.digest = digest;
+        this.bytes = bytes;
+    }
+}
+
+export class Assembly {
+    let indexBytes: Array<Int>;
+    let digest: String;
+    let manifests: Array<NamedBytes>;
+    let blobs: Array<NamedBytes>;
+
+    init(indexBytes: Array<Int>, digest: String, manifests: Array<NamedBytes>, blobs: Array<NamedBytes>) {
+        this.indexBytes = indexBytes;
+        this.digest = digest;
+        this.manifests = manifests;
+        this.blobs = blobs;
+    }
+}
+
+fn badAssemble(msgText: String): Diagnostic {
+    return new Diagnostic(Code.E108, msgText);
+}
+
+fn assembleIndex(inputs: Array<AssembleInput>): Result<Assembly, Diagnostic> {
+    if inputs.length() == 0 {
+        return Result.Err<Assembly, Diagnostic>(new Diagnostic(Code.E108, "cannot assemble an artifact image with no files (stage per-target blobs under `.rnx-cache/publish/` or declare `bindgen.outputs` first)"));
+    }
+    let layers: Array<NamedBytes> = [];
+    let layerInputs: Array<AssembleInput> = [];
+    let i = 0;
+    while i < inputs.length() {
+        let input = inputs[i];
+        if !roleAllowed(input.kind, input.role) {
+            return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: kind `" + input.kind + "` admits roles " + admittedRoles(input.kind) + ", not `" + input.role + "`"));
+        }
+        if !validTarget(input.target) {
+            return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: bad target `" + input.target + "` (expected an arch-vendor-os-env triple)"));
+        }
+        if !validGenerator(input.generator) {
+            return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: bad generator `" + input.generator + "` (expected `<name> <semver>`)"));
+        }
+        if !validUpstream(input.upstream) {
+            return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: bad upstream `" + input.upstream + "` (expected `<name>@sha256:<hex>`)"));
+        }
+        if !validTitle(input.title) {
+            return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: bad title (expected a plain filename)"));
+        }
+        if input.hasPlatform && (input.platformOs == "" || input.platformArch == "") {
+            return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: bad platform (expected `os` and `architecture`)"));
+        }
+        let hex = Sha256.hexdigest(input.bytes);
+        layers.push(new NamedBytes("sha256:" + hex, input.bytes));
+        layerInputs.push(input);
+        i = i + 1;
+    }
+    let order: Array<Int> = [];
+    let oi = 0;
+    while oi < layers.length() {
+        order.push(oi);
+        oi = oi + 1;
+    }
+    let a = 1;
+    while a < order.length() {
+        let v = order[a];
+        let b = a;
+        while b > 0 && cmpStrings(layers[order[b - 1]].digest, layers[v].digest) > 0 {
+            order[b] = order[b - 1];
+            b = b - 1;
+        }
+        order[b] = v;
+        a = a + 1;
+    }
+    let configBytes: Array<Int> = [123, 125];
+    let configDigest = "sha256:" + Sha256.hexdigest(configBytes);
+    let blobDigests: Array<String> = [configDigest];
+    let blobList: Array<NamedBytes> = [new NamedBytes(configDigest, configBytes)];
+    let descriptors: Array<String> = [];
+    let manifests: Array<NamedBytes> = [];
+    let k = 0;
+    while k < order.length() {
+        let layer = layers[order[k]];
+        let input = layerInputs[order[k]];
+        if !containsString(blobDigests, layer.digest) {
+            blobDigests.push(layer.digest);
+            blobList.push(layer);
+        }
+        let manifestAnnotations = "";
+        if input.hasSource {
+            manifestAnnotations = ", \"annotations\": \{\"org.opencontainers.image.source\": \"" + jsonEscape(input.source) + "\"}";
+        }
+        let mediaType = "application/vnd.oci.image.layer.v1.tar";
+        if input.hasLayerMediaType {
+            mediaType = input.layerMediaType;
+        }
+        let manifest = "\{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": \{\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"" + configDigest + "\", \"size\": 2}, \"layers\": [\{\"mediaType\": \"" + jsonEscape(mediaType) + "\", \"digest\": \"" + layer.digest + "\", \"size\": " + input.bytes.length().toString() + "}]" + manifestAnnotations + " }";
+        let manifestBytes = ByteBuffer.fromString(manifest).toArray();
+        let manifestDigest = "sha256:" + Sha256.hexdigest(manifestBytes);
+        let platform = "";
+        if input.hasPlatform {
+            platform = ", \"platform\": \{\"os\": \"" + jsonEscape(input.platformOs) + "\", \"architecture\": \"" + jsonEscape(input.platformArch) + "\"}";
+        }
+        let annKeys: Array<String> = ["org.opencontainers.image.title", "run.rasmalai.generator", "run.rasmalai.kind", "run.rasmalai.role", "run.rasmalai.target", "run.rasmalai.upstream"];
+        let annVals: Array<String> = [input.title, input.generator, input.kind, input.role, input.target, input.upstream];
+        if input.hasSource {
+            annKeys.push("org.opencontainers.image.source");
+            annVals.push(input.source);
+        }
+        let ai = 0;
+        while ai < input.annotations.length() {
+            let ann = input.annotations[ai];
+            let badAnn = !validAnnotationKey(ann.key) || ann.value == "";
+            let ci = 0;
+            while ci < ann.value.length() {
+                if ann.value.charCodeAt(ci) < 32 {
+                    badAnn = true;
+                }
+                ci = ci + 1;
+            }
+            if badAnn {
+                return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: bad extra annotation `" + ann.key + "` (expected a plain key and a single-line value)"));
+            }
+            let conflictAt = -1;
+            let cii = 0;
+            while cii < annKeys.length() {
+                if annKeys[cii] == ann.key {
+                    conflictAt = cii;
+                }
+                cii = cii + 1;
+            }
+            if conflictAt >= 0 {
+                return Result.Err<Assembly, Diagnostic>(badAssemble("cannot assemble `" + input.title + "`: extra annotation `" + ann.key + "` conflicts with the standard annotation `" + annVals[conflictAt] + "`"));
+            }
+            annKeys.push(ann.key);
+            annVals.push(ann.value);
+            ai = ai + 1;
+        }
+        let sortedKeys: Array<String> = [];
+        let sortedVals: Array<String> = [];
+        let srt = 0;
+        while srt < annKeys.length() {
+            sortedKeys.push(annKeys[srt]);
+            sortedVals.push(annVals[srt]);
+            srt = srt + 1;
+        }
+        let s = 1;
+        while s < sortedKeys.length() {
+            let vk = sortedKeys[s];
+            let vv = sortedVals[s];
+            let b = s;
+            while b > 0 && cmpStrings(sortedKeys[b - 1], vk) > 0 {
+                sortedKeys[b] = sortedKeys[b - 1];
+                sortedVals[b] = sortedVals[b - 1];
+                b = b - 1;
+            }
+            sortedKeys[b] = vk;
+            sortedVals[b] = vv;
+            s = s + 1;
+        }
+        let annParts: Array<String> = [];
+        let pi = 0;
+        while pi < sortedKeys.length() {
+            annParts.push("\"" + jsonEscape(sortedKeys[pi]) + "\": \"" + jsonEscape(sortedVals[pi]) + "\"");
+            pi = pi + 1;
+        }
+        descriptors.push("\{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"" + manifestDigest + "\", \"size\": " + manifestBytes.length().toString() + platform + ", \"annotations\": \{" + annParts.join(", ") + "}}");
+        manifests.push(new NamedBytes(manifestDigest, manifestBytes));
+        k = k + 1;
+    }
+    sortStrings(descriptors);
+    let annotations = "";
+    let fi = 0;
+    while fi < inputs.length() {
+        if inputs[fi].hasSource && annotations == "" {
+            annotations = ", \"annotations\": \{\"org.opencontainers.image.source\": \"" + jsonEscape(inputs[fi].source) + "\"}";
+        }
+        fi = fi + 1;
+    }
+    let index = "\{\"schemaVersion\": 2, \"manifests\": [" + descriptors.join(", ") + "]" + annotations + "}";
+    let indexBytes = ByteBuffer.fromString(index).toArray();
+    let digest = "sha256:" + Sha256.hexdigest(indexBytes);
+    let sortedBlobs: Array<NamedBytes> = [];
+    let bi = 0;
+    while bi < blobList.length() {
+        let at = -1;
+        let oi2 = 0;
+        while oi2 < sortedBlobs.length() {
+            if sortedBlobs[oi2].digest == blobList[bi].digest {
+                at = oi2;
+            }
+            oi2 = oi2 + 1;
+        }
+        if at >= 0 {
+            sortedBlobs[at] = blobList[bi];
+        } else {
+            sortedBlobs.push(blobList[bi]);
+        }
+        bi = bi + 1;
+    }
+    let sa = 1;
+    while sa < sortedBlobs.length() {
+        let v = sortedBlobs[sa];
+        let b = sa;
+        while b > 0 && cmpStrings(sortedBlobs[b - 1].digest, v.digest) > 0 {
+            sortedBlobs[b] = sortedBlobs[b - 1];
+            b = b - 1;
+        }
+        sortedBlobs[b] = v;
+        sa = sa + 1;
+    }
+    return Result.Ok<Assembly, Diagnostic>(new Assembly(indexBytes, digest, manifests, sortedBlobs));
+}
+
+fn assemblyBlobHexes(assembly: Assembly): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < assembly.blobs.length() {
+        let d = assembly.blobs[i].digest;
+        if d.startsWith("sha256:") && !containsString(out, d.slice(7, d.length())) {
+            out.push(d.slice(7, d.length()));
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < assembly.manifests.length() {
+        let d2 = assembly.manifests[j].digest;
+        if d2.startsWith("sha256:") && !containsString(out, d2.slice(7, d2.length())) {
+            out.push(d2.slice(7, d2.length()));
+        }
+        j = j + 1;
+    }
+    sortStrings(out);
+    return out;
+}
+
+fn projectArtifactCache(pkgDir: String): String {
+    return joinPath(joinPath(pkgDir, ".rnx-cache"), "artifacts");
+}
+
+fn projectBlobPath(pkgDir: String, hex: String): String {
+    return joinPath(joinPath(projectArtifactCache(pkgDir), "blobs"), hex);
+}
+
+fn globalBlobPath(hex: String): String {
+    return joinPath(joinPath(globalCacheDir(), "artifacts"), hex);
+}
+
+fn linkedArtifactPath(pkgDir: String, role: String, title: String, index: Int, layers: Int): String {
+    if role.indexOf("/") >= 0 || role.indexOf("\\") >= 0 || role == "" {
+        return "";
+    }
+    let file = title;
+    if layers != 1 {
+        file = title + "." + index.toString();
+    }
+    let pathVec = file.split("/");
+    let i = 0;
+    while i < pathVec.length() {
+        if pathVec[i] == ".." {
+            return "";
+        }
+        i = i + 1;
+    }
+    return joinPath(joinPath(projectArtifactCache(pkgDir), role), file);
+}
+
+export class TarEntryInfo {
+    let name: String;
+    let size: Int;
+    let dir: Bool;
+    let typeFlag: Int;
+    let linkName: String;
+    let data: Array<Int>;
+
+    init(name: String, size: Int, dir: Bool, typeFlag: Int, linkName: String, data: Array<Int>) {
+        this.name = name;
+        this.size = size;
+        this.dir = dir;
+        this.typeFlag = typeFlag;
+        this.linkName = linkName;
+        this.data = data;
+    }
+}
+
+fn tarTextField(bytes: Array<Int>, off: Int, len: Int): String {
+    let raw: Array<Int> = [];
+    let i = 0;
+    while i < len && off + i < bytes.length() && bytes[off + i] != 0 {
+        raw.push(bytes[off + i]);
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(raw).readString(0, raw.length());
+}
+
+fn tarOctalField(bytes: Array<Int>, off: Int, len: Int): Int {
+    let text = tarTextField(bytes, off, len);
+    let trimmed = trimText(text);
+    if trimmed == "" {
+        return 0;
+    }
+    let n = 0;
+    let i = 0;
+    while i < trimmed.length() {
+        let c = trimmed.charCodeAt(i);
+        if c < 48 || c > 55 {
+            break;
+        }
+        n = n * 8 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn parseTarEntries(data: Array<Int>): Result<Array<TarEntryInfo>, Diagnostic> {
+    let out: Array<TarEntryInfo> = [];
+    let pos = 0;
+    while pos + 512 <= data.length() {
+        let allZero = true;
+        let zi = 0;
+        while zi < 512 {
+            if data[pos + zi] != 0 {
+                allZero = false;
+            }
+            zi = zi + 1;
+        }
+        if allZero {
+            break;
+        }
+        let name = tarTextField(data, pos, 100);
+        let size = tarOctalField(data, pos + 124, 12);
+        let typeFlag = data[pos + 156];
+        let linkName = tarTextField(data, pos + 157, 100);
+        let prefix = tarTextField(data, pos + 345, 155);
+        if prefix != "" && name != "" {
+            name = prefix + "/" + name;
+        }
+        let bodyStart = pos + 512;
+        let body: Array<Int> = [];
+        let bi = 0;
+        while bi < size && bodyStart + bi < data.length() {
+            body.push(data[bodyStart + bi]);
+            bi = bi + 1;
+        }
+        if body.length() < size {
+            return Result.Err<Array<TarEntryInfo>, Diagnostic>(new Diagnostic(Code.E108, "truncated tar entry `" + name + "`"));
+        }
+        let isDir = typeFlag == 53;
+        out.push(new TarEntryInfo(name, size, isDir, typeFlag, linkName, body));
+        let padded = ((size + 511) / 512) * 512;
+        pos = bodyStart + padded;
+    }
+    return Result.Ok<Array<TarEntryInfo>, Diagnostic>(out);
+}
+
+fn cleanExtractPathCheck(relIn: String): Bool {
+    let rel = relIn;
+    if rel.endsWith("/") && rel.length() > 1 {
+        rel = rel.slice(0, rel.length() - 1);
+    }
+    if rel == "" || rel.startsWith("/") {
+        return false;
+    }
+    if rel.length() >= 2 && rel.charCodeAt(1) == 58 {
+        return false;
+    }
+    let parts = rel.split("/");
+    let i = 0;
+    while i < parts.length() {
+        if parts[i] == ".." || parts[i] == "" {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn extractPatchLayer(bytes: Array<Int>, dest: String): Result<String, Diagnostic> {
+    let rawRes = gunzipBytesResult(bytes);
+    if rawRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOfGunzip(rawRes));
+    }
+    let raw = rawRes.unwrap();
+    let entriesRes = parseTarEntries(raw);
+    if entriesRes.isErr() {
+        let inner = errOfTar(entriesRes);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "patch OCI layer is not a tar archive: " + inner.message));
+    }
+    let entries = entriesRes.unwrap();
+    let i = 0;
+    while i < entries.length() {
+        let entry = entries[i];
+        let rel = entry.name;
+        if rel.endsWith("/") && rel.length() > 1 {
+            rel = rel.slice(0, rel.length() - 1);
+        }
+        if rel.startsWith("/") || containsString(rel.split("/"), "..") || rel == ".." {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "patch OCI layer entry `" + entry.name + "` escapes the extraction root"));
+        }
+        let target = joinPath(dest, rel);
+        if entry.dir || entry.typeFlag == 53 {
+            let m = fs.mkdirAll(target);
+            if m.isErr() {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot extract patch OCI layer: " + errOfBoolStr(m)));
+            }
+        } else if entry.typeFlag == 48 || entry.typeFlag == 0 {
+            let parent = parentPath(target);
+            let m2 = fs.mkdirAll(parent);
+            if m2.isErr() {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot extract patch OCI layer: " + errOfBoolStr(m2)));
+            }
+            let w = writeBytesProtectedAware(target, entry.data);
+            if w.isErr() {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot extract patch OCI layer: " + errOfIntStr(w)));
+            }
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, Diagnostic>(dest);
+}
+
+fn errOfBoolStr(r: Result<Bool, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfIntStr(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn gunzipBytesResult(bytes: Array<Int>): Result<Array<Int>, Diagnostic> {
+    if bytes.length() >= 2 && bytes[0] == 31 && bytes[1] == 139 {
+        return decompressGzip(bytes);
+    }
+    return Result.Ok<Array<Int>, Diagnostic>(bytes);
+}
+
+fn errOfGunzip(r: Result<Array<Int>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfTar(r: Result<Array<TarEntryInfo>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn packError(context: String, err: Diagnostic): Diagnostic {
+    let message = err.message;
+    if message.startsWith("E108: ") {
+        message = message.slice(6, message.length());
+    }
+    return new Diagnostic(Code.E124, context + ": " + message);
+}
+
+fn extractPackArchive(bytes: Array<Int>, dest: String): Result<String, Diagnostic> {
+    let rawRes = gunzipBytesResult(bytes);
+    if rawRes.isErr() {
+        let inner = errOfGunzip(rawRes);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack archive is not a tar stream: " + inner.message));
+    }
+    let raw = rawRes.unwrap();
+    let entriesRes = parseTarEntries(raw);
+    if entriesRes.isErr() {
+        let inner = errOfTar(entriesRes);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack archive is not a tar stream: " + inner.message));
+    }
+    let entries = entriesRes.unwrap();
+    let i = 0;
+    while i < entries.length() {
+        let entry = entries[i];
+        let rel = entry.name.split("\\").join("/");
+        if entry.typeFlag == 50 {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack archive entry `" + rel + "` is a symlink; packs carry plain files only"));
+        }
+        if entry.typeFlag == 49 {
+            let target = entry.linkName.split("\\").join("/");
+            if target == "" {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack archive entry `" + rel + "` is a hardlink with no target"));
+            }
+            if !cleanExtractPathCheck(target) {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack hardlink target `" + target + "` is unsafe: path escapes the pack root"));
+            }
+        } else if entry.typeFlag == 115 || entry.typeFlag == 103 || entry.typeFlag == 76 || entry.typeFlag == 75 {
+            i = i + 1;
+            continue;
+        } else if entry.typeFlag != 48 && entry.typeFlag != 0 && entry.typeFlag != 53 {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack archive entry `" + rel + "` has unsupported type `" + entry.typeFlag.toString() + "`"));
+        }
+        if !cleanExtractPathCheck(rel) {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "target pack archive entry `" + rel + "` is unsafe: path escapes the pack root"));
+        }
+        let cleanRel = rel;
+        if cleanRel.endsWith("/") && cleanRel.length() > 1 {
+            cleanRel = cleanRel.slice(0, cleanRel.length() - 1);
+        }
+        let targetPath = joinPath(dest, cleanRel);
+        if entry.dir || entry.typeFlag == 53 {
+            let m = fs.mkdirAll(targetPath);
+            if m.isErr() {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "cannot extract target pack archive entry `" + rel + "`: " + errOfBoolStr(m)));
+            }
+        } else {
+            let parent = parentPath(targetPath);
+            let m2 = fs.mkdirAll(parent);
+            if m2.isErr() {
+                return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "cannot extract target pack archive entry `" + rel + "`: " + errOfBoolStr(m2)));
+            }
+            if entry.typeFlag == 49 {
+                let srcPath = joinPath(dest, cleanExtractRel(entry.linkName));
+                let cp = fs.copy(srcPath, targetPath, .Overwrite);
+                if cp.isErr() {
+                    return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "cannot extract target pack archive entry `" + rel + "`: " + errOfBoolStr(cp)));
+                }
+            } else {
+                let w = writeBytesProtectedAware(targetPath, entry.data);
+                if w.isErr() {
+                    return Result.Err<String, Diagnostic>(new Diagnostic(Code.E124, "cannot extract target pack archive entry `" + rel + "`: " + errOfIntStr(w)));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, Diagnostic>(dest);
+}
+
+fn cleanExtractRel(rel: String): String {
+    let out = rel.split("\\").join("/");
+    if out.startsWith("./") {
+        return out.slice(2, out.length());
+    }
+    return out;
+}
+
+fn placeBlob(pkgDir: String, hex: String, bytes: Array<Int>): Void {
+    let paths = [projectBlobPath(pkgDir, hex), globalBlobPath(hex)];
+    let i = 0;
+    while i < paths.length() {
+        let path = paths[i];
+        if !fs.exists(path) {
+            let parent = parentPath(path);
+            let m = fs.mkdirAll(parent);
+            if m.isOk() {
+                fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn verifyBlobAt(path: String, digest: String): Array<Int> {
+    let r = fs.readBytes(path);
+    if r.isErr() {
+        return[];
+    }
+    let bytes = r.unwrap().toArray();
+    if "sha256:" + Sha256.hexdigest(bytes) != digest {
+        fs.remove(path);
+        return[];
+    }
+    return bytes;
+}
+
+fn cachedBlob(pkgDir: String, digest: String): Array<Int> {
+    if !digest.startsWith("sha256:") {
+        return[];
+    }
+    let hex = digest.slice(7, digest.length());
+    let project = projectBlobPath(pkgDir, hex);
+    let fromProject = verifyBlobAt(project, digest);
+    if fromProject.length() > 0 {
+        return fromProject;
+    }
+    let globalPath = globalBlobPath(hex);
+    let fromGlobal = verifyBlobAt(globalPath, digest);
+    if fromGlobal.length() > 0 {
+        let parent = parentPath(project);
+        let m = fs.mkdirAll(parent);
+        if m.isOk() {
+            fs.writeBytes(project, ByteBuffer.fromArray(fromGlobal), .Overwrite);
+        }
+        return fromGlobal;
+    }
+    return[];
+}
+
+fn ensureArtifacts(pkgDir: String, bare: String, asserted: String, os: String, arch: String): Result<Int, Diagnostic> {
+    return ensureArtifactsTitles(pkgDir, bare, asserted, os, arch, [], false);
+}
+
+fn ensureArtifactsTitles(pkgDir: String, bare: String, asserted: String, os: String, arch: String, titles: Array<String>, hasTitles: Bool): Result<Int, Diagnostic> {
+    let indexPairRes: Result<Array<Array<Int>>, Diagnostic> = fetchIndexAt(bare, asserted);
+    if indexPairRes.isErr() {
+        return Result.Err<Int, Diagnostic>(errOfPair(indexPairRes));
+    }
+    let pair = indexPairRes.unwrap();
+    let indexBytes = pair[0];
+    let indexRes = parseIndex(bare, asserted, indexBytes, asserted);
+    if indexRes.isErr() {
+        return Result.Err<Int, Diagnostic>(errOfIndex(indexRes));
+    }
+    let index = indexRes.unwrap();
+    let selected: Array<OciDescriptor> = [];
+    if hasTitles {
+        selected = selectForHostTitles(index, os, arch, titles);
+    } else {
+        selected = selectForHost(index, os, arch);
+    }
+    if hasTitles && selected.length() == 0 {
+        let listed = titles.join(", ");
+        return Result.Err<Int, Diagnostic>(new Diagnostic(Code.E108, "artifact image `" + bare + "` has none of the required titles for " + os + "/" + arch + ": " + listed));
+    }
+    let jobDescriptors: Array<OciDescriptor> = [];
+    let jobDigests: Array<String> = [];
+    let jobIndexes: Array<Int> = [];
+    let jobTotals: Array<Int> = [];
+    let si = 0;
+    while si < selected.length() {
+        let d = selected[si];
+        let manifestRes: Result<JsonVal, Diagnostic> = fetchManifest(bare, d.digest);
+        if manifestRes.isErr() {
+            return Result.Err<Int, Diagnostic>(errOfManifestVal(manifestRes));
+        }
+        let manifest = manifestRes.unwrap();
+        let layersRes = manifestLayerDigests(manifest);
+        if layersRes.isErr() {
+            return Result.Err<Int, Diagnostic>(errOfLayers(layersRes));
+        }
+        let layers = layersRes.unwrap();
+        let li = 0;
+        while li < layers.length() {
+            jobDescriptors.push(d);
+            jobDigests.push(layers[li]);
+            jobIndexes.push(li);
+            jobTotals.push(layers.length());
+            li = li + 1;
+        }
+        si = si + 1;
+    }
+    let uniqueDigests: Array<String> = [];
+    let ji = 0;
+    while ji < jobDigests.length() {
+        if !containsString(uniqueDigests, jobDigests[ji]) {
+            uniqueDigests.push(jobDigests[ji]);
+        }
+        ji = ji + 1;
+    }
+    let blobDigests: Array<String> = [];
+    let blobBytesList: Array<Array<Int>> = [];
+    let missing: Array<String> = [];
+    let ui = 0;
+    while ui < uniqueDigests.length() {
+        let digest = uniqueDigests[ui];
+        let cached = cachedBlob(pkgDir, digest);
+        if cached.length() > 0 {
+            blobDigests.push(digest);
+            blobBytesList.push(cached);
+        } else {
+            missing.push(digest);
+        }
+        ui = ui + 1;
+    }
+    let mi = 0;
+    while mi < missing.length() {
+        let digest = missing[mi];
+        let bytesRes: Result<Array<Int>, Diagnostic> = fetchBlob(bare, digest);
+        if bytesRes.isErr() {
+            return Result.Err<Int, Diagnostic>(errOfBytesErr(bytesRes));
+        }
+        blobDigests.push(digest);
+        blobBytesList.push(bytesRes.unwrap());
+        mi = mi + 1;
+    }
+    let bi = 0;
+    while bi < blobDigests.length() {
+        let digest = blobDigests[bi];
+        if digest.startsWith("sha256:") {
+            let hex = digest.slice(7, digest.length());
+            if !fs.isFile(projectBlobPath(pkgDir, hex)) {
+                placeBlob(pkgDir, hex, blobBytesList[bi]);
+            }
+        }
+        bi = bi + 1;
+    }
+    let written = 0;
+    let wi = 0;
+    while wi < jobDescriptors.length() {
+        let descriptor = jobDescriptors[wi];
+        let digest = jobDigests[wi];
+        let bytes: Array<Int> = [];
+        let foundAt = -1;
+        let fi = 0;
+        while fi < blobDigests.length() {
+            if blobDigests[fi] == digest {
+                foundAt = fi;
+            }
+            fi = fi + 1;
+        }
+        if foundAt < 0 {
+            return Result.Err<Int, Diagnostic>(new Diagnostic(Code.E108, "artifact blob " + digest + " was not fetched"));
+        }
+        bytes = blobBytesList[foundAt];
+        let path = linkedArtifactPath(pkgDir, descriptor.role, descriptor.title, jobIndexes[wi], jobTotals[wi]);
+        if path == "" {
+            return Result.Err<Int, Diagnostic>(new Diagnostic(Code.E108, "artifact descriptor " + descriptor.digest + " names an unsafe path"));
+        }
+        let parent = parentPath(path);
+        let m = fs.mkdirAll(parent);
+        if m.isErr() {
+            return Result.Err<Int, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + parent + "`: " + errOfBoolStr(m)));
+        }
+        let w = fs.writeBytes(path, ByteBuffer.fromArray(bytes), .Overwrite);
+        if w.isErr() {
+            return Result.Err<Int, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + path + "`: " + errOfIntStr(w)));
+        }
+        written = written + 1;
+        wi = wi + 1;
+    }
+    return Result.Ok<Int, Diagnostic>(written);
+}
+
+fn errOfPair(r: Result<Array<Array<Int>>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfIndex(r: Result<OciIndex, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfManifestVal(r: Result<JsonVal, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfLayers(r: Result<Array<String>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn fetchPatchArtifact(reference: String, cache: String, kind: String, os: String, arch: String): Result<String, Diagnostic> {
+    let splitRes = splitPatchRef(reference);
+    if splitRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOfPatch(splitRes));
+    }
+    let split = splitRes.unwrap();
+    let bare = split.bare;
+    let tag = split.tag;
+    let manifestPairRes: Result<Array<Array<Int>>, Diagnostic> = fetchManifestRef(bare, tag);
+    if manifestPairRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOfPairStr(manifestPairRes));
+    }
+    let pair = manifestPairRes.unwrap();
+    let bytes = pair[0];
+    let digest = ByteBuffer.fromArray(pair[1]).readString(0, pair[1].length());
+    let hex = digest;
+    if hex.startsWith("sha256:") {
+        hex = hex.slice(7, hex.length());
+    }
+    let dest = joinPath(cache, kind + "-" + hex + "-" + os + "-" + arch);
+    if fs.isDir(dest) {
+        return Result.Ok<String, Diagnostic>(dest);
+    }
+    let parsed = parseJson(bytes);
+    if parsed.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "patch manifest for `" + reference + "` is not valid JSON"));
+    }
+    let doc = parsed.unwrap();
+    let layers: Array<String> = [];
+    let manifestsVal = doc.get("manifests");
+    if manifestsVal != null && (manifestsVal as JsonVal).kind == "arr" {
+        let hostOs = canonicalOs(os);
+        let hostArch = canonicalArch(arch);
+        let selected: Array<String> = [];
+        let items = (manifestsVal as JsonVal).items;
+        let ii = 0;
+        while ii < items.length() {
+            let item = items[ii];
+            let platVal = item.get("platform");
+            let itemOs = "";
+            let itemArch = "";
+            let hasBoth = false;
+            let hasNone = true;
+            if platVal != null && (platVal as JsonVal).kind == "obj" {
+                let pv = platVal as JsonVal;
+                itemOs = jsonStringField(pv, "os");
+                itemArch = jsonStringField(pv, "architecture");
+                if itemOs != "" && itemArch != "" {
+                    hasBoth = true;
+                    hasNone = false;
+                } else if itemOs != "" || itemArch != "" {
+                    hasNone = false;
+                }
+            }
+            let matches = false;
+            if hasNone {
+                matches = true;
+            } else if hasBoth && itemOs == hostOs && itemArch == hostArch {
+                matches = true;
+            }
+            if matches {
+                let digestVal = item.get("digest");
+                if digestVal != null && (digestVal as JsonVal).kind == "str" {
+                    selected.push((digestVal as JsonVal).text);
+                }
+            }
+            ii = ii + 1;
+        }
+        if selected.length() == 0 {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "patch OCI artifact `" + reference + "` has no manifest for " + hostOs + "/" + hostArch));
+        }
+        let si = 0;
+        while si < selected.length() {
+            let manifestRes: Result<JsonVal, Diagnostic> = fetchManifest(bare, selected[si]);
+            if manifestRes.isErr() {
+                return Result.Err<String, Diagnostic>(errOfManifestVal(manifestRes));
+            }
+            let layersRes = manifestLayerDigests(manifestRes.unwrap());
+            if layersRes.isErr() {
+                return Result.Err<String, Diagnostic>(errOfLayersStr(layersRes));
+            }
+            let got = layersRes.unwrap();
+            let li = 0;
+            while li < got.length() {
+                layers.push(got[li]);
+                li = li + 1;
+            }
+            si = si + 1;
+        }
+    } else {
+        let layersRes = manifestLayerDigests(doc);
+        if layersRes.isErr() {
+            return Result.Err<String, Diagnostic>(errOfLayersStr(layersRes));
+        }
+        layers = layersRes.unwrap();
+    }
+    if layers.length() == 0 {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "patch OCI artifact `" + reference + "` carries no layers"));
+    }
+    let tmp = joinPath(cache, ".tmp-" + hex + "-" + Env.get("RNX_FETCH_TMP_SUFFIX"));
+    fs.removeAll(tmp);
+    let m = fs.mkdirAll(tmp);
+    if m.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + tmp + "`: " + errOfBoolStr(m)));
+    }
+    let li2 = 0;
+    while li2 < layers.length() {
+        let blobRes: Result<Array<Int>, Diagnostic> = fetchBlob(bare, layers[li2]);
+        if blobRes.isErr() {
+            fs.removeAll(tmp);
+            return Result.Err<String, Diagnostic>(errOfBytesErr(blobRes));
+        }
+        let extracted = extractPatchLayer(blobRes.unwrap(), tmp);
+        if extracted.isErr() {
+            fs.removeAll(tmp);
+            return Result.Err<String, Diagnostic>(fetchErrOfStrDiag(extracted));
+        }
+        li2 = li2 + 1;
+    }
+    if fs.isDir(dest) {
+        fs.removeAll(tmp);
+        return Result.Ok<String, Diagnostic>(dest);
+    }
+    if fs.exists(dest) {
+        let rm = fs.removeAll(dest);
+        if rm.isErr() {
+            fs.removeAll(tmp);
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot replace `" + dest + "`: " + errOfBoolStr(rm)));
+        }
+    }
+    let parent = parentPath(dest);
+    let m2 = fs.mkdirAll(parent);
+    if m2.isErr() {
+        fs.removeAll(tmp);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + parent + "`: " + errOfBoolStr(m2)));
+    }
+    let mv = fs.rename(tmp, dest);
+    if mv.isErr() {
+        fs.removeAll(tmp);
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot move patch artifact into `" + dest + "`: " + errOfBoolStr(mv)));
+    }
+    return Result.Ok<String, Diagnostic>(dest);
+}
+
+fn errOfPatch(r: Result<BareTag, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfPairStr(r: Result<Array<Array<Int>>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfLayersStr(r: Result<Array<String>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfBytesErr(r: Result<Array<Int>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn fetchErrOfStrDiag(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}

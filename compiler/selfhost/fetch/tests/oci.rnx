@@ -1,0 +1,182 @@
+import {
+    isArtifactDigest,
+    ociScheme,
+    splitBare,
+    blobUrl,
+    manifestUrl,
+    validTarget,
+    validTitle,
+    validGenerator,
+    validUpstream,
+    parseIndex,
+    selectForHost,
+    manifestLayerDigests,
+    assembleIndex,
+    AssembleInput,
+    AnnEntry,
+    assemblyBlobHexes,
+    platformForTriple,
+    sysrootTag,
+    sysrootOci,
+    extractPackArchive,
+    parseTarEntries,
+    linkedArtifactPath,
+    projectBlobPath,
+    Platform
+} from "../oci";
+import {
+    compressGzip,
+    decompressGzip
+} from "../gzip";
+import { TarWriter } from "../../tar/lib";
+import { Sha256 } from "../../checksum/lib";
+import { parseJsonText } from "../json";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-oci-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+test fn digestAndScheme() {
+    let hex = "a".repeat(64);
+    assert(isArtifactDigest("sha256:" + hex), "sha256 digest accepted");
+    assert(!isArtifactDigest("sha256:" + "a".repeat(63)), "short digest rejected");
+    assert(!isArtifactDigest("sha256:" + "A".repeat(64)), "uppercase digest rejected");
+    assert(ociScheme("localhost:5000") == "http", "localhost is http");
+    assert(ociScheme("127.0.0.1:5000") == "http", "loopback is http");
+    assert(ociScheme("ghcr.io") == "https", "remote is https");
+}
+
+test fn bareSplitAndUrls() {
+    let split = splitBare("ghcr.io/org/sqlite3");
+    assert(split.isOk(), "bare ref splits");
+    let s = split.unwrap();
+    assert(s.registry == "ghcr.io" && s.repo == "org/sqlite3", "registry and repo parts");
+    assert(splitBare("sqlite3").isErr(), "host without dot rejected");
+    assert(splitBare("ghcr.io/org/SQLITE3").isErr(), "uppercase rejected");
+    let blob = blobUrl("ghcr.io/org/sqlite3", "sha256:" + "b".repeat(64));
+    assert(blob.isOk() && blob.unwrap() == "https://ghcr.io/v2/org/sqlite3/blobs/sha256:" + "b".repeat(64), "blob url shape");
+    let man = manifestUrl("127.0.0.1:5000/org/sqlite3", "latest");
+    assert(man.isOk() && man.unwrap().url == "http://127.0.0.1:5000/v2/org/sqlite3/manifests/latest", "manifest url shape");
+}
+
+test fn descriptorValidators() {
+    assert(validTarget("x86_64-unknown-linux-gnu"), "four part target");
+    assert(validTarget("aarch64-apple-darwin"), "three part target");
+    assert(!validTarget("linux"), "single part rejected");
+    assert(!validTarget("x86_64-unknown-linux-gnu-extra"), "five part rejected");
+    assert(validTitle("libsqlite3.so"), "plain title");
+    assert(!validTitle("a/b"), "path title rejected");
+    assert(!validTitle(".."), "dotdot title rejected");
+    assert(validGenerator("rnx-bindgen 0.5.1"), "generator accepted");
+    assert(!validGenerator("rnx-bindgen"), "generator without version rejected");
+    assert(validUpstream("sqlite3@sha256:" + "c".repeat(64)), "upstream accepted");
+    assert(!validUpstream("sqlite3@sha256:xyz"), "upstream bad digest rejected");
+    let plat = platformForTriple("x86_64-unknown-linux-gnu");
+    assert(plat != null && (plat as Platform).os == "linux" && (plat as Platform).arch == "amd64", "platform from triple");
+    assert(platformForTriple("bogus") == null, "bad triple rejected");
+    assert(sysrootTag("0.5.1", "x86_64-unknown-linux-gnu") == "rnx-0.5.1-x86_64-unknown-linux-gnu", "sysroot tag shape");
+    let defOci = sysrootOci();
+    assert(defOci.length() > 0, "sysroot oci default present");
+}
+
+fn blobDigestHex(seed: String): String {
+    return Sha256.hexdigest(bytesOf(seed));
+}
+
+fn makeInput(title: String, seed: String, role: String, kind: String): AssembleInput {
+    return new AssembleInput(role, title, kind, "x86_64-unknown-linux-gnu", true, "linux", "amd64", "rnx 0.5.1", "sqlite3@sha256:" + blobDigestHex("up-" + seed), "", false, bytesOf("blob-" + seed), [], "", false);
+}
+
+test fn assembleParseSelectRoundtrip() {
+    let inputs = [makeInput("libsqlite3.so", "one", "runtime", "binary"), makeInput("sqlite3.h", "two", "bindgen", "bindings")];
+    let assembled = assembleIndex(inputs);
+    assert(assembled.isOk(), "assembly succeeds");
+    let asm = assembled.unwrap();
+    let hexes = assemblyBlobHexes(asm);
+    assert(hexes.length() == 5, "config plus two blobs plus manifests hexes");
+    let indexRes = parseIndex("ghcr.io/org/sqlite3", "latest", asm.indexBytes, asm.digest);
+    assert(indexRes.isOk(), "assembled index parses back");
+    let index = indexRes.unwrap();
+    assert(index.descriptors.length() == 2, "two descriptors");
+    let selected = selectForHost(index, "linux", "x86_64");
+    assert(selected.length() == 2, "host selection keeps both");
+    let wrongHost = selectForHost(index, "darwin", "aarch64");
+    assert(wrongHost.length() == 0, "other host selects none");
+    let bad = makeInput("evil.so", "three", "bindgen", "binary");
+    assert(assembleIndex([bad]).isErr(), "role kind mismatch rejected");
+    let empty = assembleIndex([]);
+    assert(empty.isErr(), "empty assembly rejected");
+}
+
+test fn manifestLayers() {
+    let d1 = "sha256:" + "d".repeat(64);
+    let text = "\{\"layers\": [\{\"digest\": \"" + d1 + "\"}]}";
+    let parsed = parseJsonText(text);
+    assert(parsed.isOk(), "manifest json parses");
+    let layers = manifestLayerDigests(parsed.unwrap());
+    assert(layers.isOk() && layers.unwrap()[0] == d1, "layer digest extracted");
+    let bad = parseJsonText("\{\"layers\": []}");
+    assert(manifestLayerDigests(bad.unwrap()).isErr(), "empty layers rejected");
+}
+
+test fn artifactPaths() {
+    assert(projectBlobPath("/tmp/pkg", "abc") == "/tmp/pkg/.rnx-cache/artifacts/blobs/abc", "project blob path");
+    assert(linkedArtifactPath("/tmp/pkg", "runtime", "lib.so", 0, 1) == "/tmp/pkg/.rnx-cache/artifacts/runtime/lib.so", "single layer path");
+    assert(linkedArtifactPath("/tmp/pkg", "runtime", "lib.so", 2, 3) == "/tmp/pkg/.rnx-cache/artifacts/runtime/lib.so.2", "multi layer suffix");
+    assert(linkedArtifactPath("/tmp/pkg", "a/b", "lib.so", 0, 1) == "", "role with slash rejected");
+}
+
+test fn packArchiveExtract() throws {
+    let root = scratchDir("pack");
+    let dest = root + "/out";
+    fs.mkdirAll(dest);
+    let tarBytes: Array<Int> = [];
+    let writer = new TarWriter(tarBytes);
+    writer.addDir("lib");
+    writer.addFile("lib/hello.txt", bytesOf("hello pack\n"));
+    writer.addFile("README", bytesOf("read me\n"));
+    writer.finish();
+    let gz = compressGzip(tarBytes);
+    let parsed = parseTarEntries(tarBytes);
+    assert(parsed.isOk() && parsed.unwrap().length() >= 3, "tar entries parse");
+    let extracted = extractPackArchive(gz, dest);
+    assert(extracted.isOk(), "pack extract succeeds");
+    let hello = fs.readText(dest + "/lib/hello.txt");
+    assert(hello.isOk() && hello.unwrap() == "hello pack\n", "nested file extracted");
+    let readme = fs.readText(dest + "/README");
+    assert(readme.isOk() && readme.unwrap() == "read me\n", "root file extracted");
+    let evilTar: Array<Int> = [];
+    let evilWriter = new TarWriter(evilTar);
+    evilWriter.addFile("../escape.txt", bytesOf("no\n"));
+    evilWriter.finish();
+    let evilDest = root + "/evil";
+    fs.mkdirAll(evilDest);
+    let evil = extractPackArchive(evilTar, evilDest);
+    assert(evil.isErr(), "escaping entry rejected");
+    assert(!fs.exists(evilDest + "/../escape.txt"), "no escape write");
+    let roundtrip = decompressGzip(gz);
+    assert(roundtrip.isOk() && roundtrip.unwrap().length() == tarBytes.length(), "gzip of tar roundtrips");
+    fs.removeAll(root);
+}

@@ -1,0 +1,570 @@
+//! Git dependency fetching, ported from the Rust `fetch` module:
+//! `git` subprocesses through `@std/process`, the `.rnx-fetch`
+//! marker cache, vendor copies, and whole-scope git collection.
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import {
+    MANIFEST_FILE,
+    ProjectConfig,
+    DepSpec,
+    loadProjectConfig,
+    loadManifest,
+    resolveWorkspaceMembers,
+    Manifest,
+    WorkspaceConfig,
+    WorkspaceMember
+} from "../modules/lib";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+import {
+    Process
+} from "@std/process";
+import {
+    cmpStrings,
+    sortStrings,
+    trimText,
+    joinPath,
+    parentPath,
+    baseName
+} from "./util";
+import {
+    VENDOR_DIR,
+    cacheAnchor,
+    resolveAliasSpec,
+    AliasHit,
+    canonicalDirOrErr,
+    scopeConfigs
+} from "./fetch";
+
+fn shortRev(rev: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < rev.length() && parts.join("").length() < 12 {
+        let c = rev.charCodeAt(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45;
+        if ok {
+            parts.push(rev.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    let out = parts.join("");
+    if out == "" {
+        return "rev";
+    }
+    return out;
+}
+
+fn gitCmd(argsIn: Array<String>, cwd: String): Result<String, Diagnostic> {
+    let args: Array<String> = [];
+    if cwd != "" {
+        args.push("-C");
+        args.push(cwd);
+    }
+    let ai = 0;
+    while ai < argsIn.length() {
+        args.push(argsIn[ai]);
+        ai = ai + 1;
+    }
+    let outText = "";
+    try {
+        let out = Process.run("git", args);
+        if out.exitCode != 0 {
+            let tail = trimText(out.stderrText());
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "git " + args.join(" ") + " failed: " + tail));
+        }
+        outText = trimText(out.stdoutText());
+        return Result.Ok<String, Diagnostic>(outText);
+    } catch (err) {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "git is not installed or not in PATH"));
+    }
+}
+
+fn gitClone(argsIn: Array<String>, cwd: String): Result<String, Diagnostic> {
+    let args: Array<String> = [];
+    if cwd != "" {
+        args.push("-C");
+        args.push(cwd);
+    }
+    let ai = 0;
+    while ai < argsIn.length() {
+        args.push(argsIn[ai]);
+        ai = ai + 1;
+    }
+    try {
+        let out = Process.run("git", args);
+        if out.exitCode != 0 {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "git clone failed"));
+        }
+        return Result.Ok<String, Diagnostic>(trimText(out.stdoutText()));
+    } catch (err) {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "git is not installed or not in PATH"));
+    }
+}
+
+fn markerMatches(dir: String, gitUrl: String, rev: String): Bool {
+    let r = fs.readText(joinPath(dir, ".rnx-fetch"));
+    if r.isErr() {
+        return false;
+    }
+    let text = r.unwrap();
+    let lines = text.split("\n");
+    if lines.length() < 2 {
+        return false;
+    }
+    let l0 = lines[0];
+    if l0.endsWith("\u{D}") {
+        l0 = l0.slice(0, l0.length() - 1);
+    }
+    let l1 = lines[1];
+    if l1.endsWith("\u{D}") {
+        l1 = l1.slice(0, l1.length() - 1);
+    }
+    return l0 == gitUrl && l1 == rev;
+}
+
+fn writeMarker(dir: String, gitUrl: String, rev: String): Result<String, Diagnostic> {
+    let markerPath = joinPath(dir, ".rnx-fetch");
+    let commitRes = gitCmd(["rev-parse", "HEAD"], dir);
+    if commitRes.isErr() {
+        return Result.Err<String, Diagnostic>(errOfGit(commitRes));
+    }
+    let parts: Array<String> = [gitUrl, "\n", rev, "\n", commitRes.unwrap(), "\n"];
+    let text = parts.join("");
+    let w = fs.writeText(markerPath, text, .Overwrite);
+    if w.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot write `" + dir + "`: " + errOfWrite(w)));
+    }
+    return Result.Ok<String, Diagnostic>(dir);
+}
+
+fn errOfGit(r: Result<String, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfWrite(r: Result<Int, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn fetchGitDependency(name: String, gitUrl: String, rev: String, cacheDir: String): Result<String, Diagnostic> {
+    let dir = joinPath(cacheDir, name + "-" + shortRev(rev));
+    if fs.isFile(joinPath(dir, MANIFEST_FILE)) && markerMatches(dir, gitUrl, rev) {
+        return Result.Ok<String, Diagnostic>(dir);
+    }
+    let parent = parentPath(cacheDir);
+    if parent != "" {
+        let m = fs.mkdirAll(cacheDir);
+        if m.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + cacheDir + "`: " + errOfBool(m)));
+        }
+    }
+    let shallowArgs = ["clone", "--depth", "1", "--branch", rev, gitUrl, dir];
+    let shallow = gitClone(shallowArgs, cacheDir);
+    if shallow.isErr() {
+        let cloneRes = gitCmd(["clone", gitUrl, dir], cacheDir);
+        if cloneRes.isErr() {
+            return Result.Err<String, Diagnostic>(errOfGit(cloneRes));
+        }
+        let coRes = gitCmd(["checkout", rev], dir);
+        if coRes.isErr() {
+            let inner = errOfGit(coRes);
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot reach revision `" + rev + "` of `" + gitUrl + "`: " + inner.message));
+        }
+    }
+    if !fs.isFile(joinPath(dir, MANIFEST_FILE)) {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "package `" + name + "` from `" + gitUrl + "` has no Project.config"));
+    }
+    let marked = writeMarker(dir, gitUrl, rev);
+    if marked.isErr() {
+        return Result.Err<String, Diagnostic>(errOfGit(marked));
+    }
+    let freshDir = joinPath(cacheDir, name + "-" + shortRev(rev));
+    return Result.Ok<String, Diagnostic>(freshDir);
+}
+
+fn errOfBool(r: Result<Bool, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn fetchGitTree(gitUrl: String, rev: String, cacheDir: String, key: String): Result<String, Diagnostic> {
+    let dir = joinPath(cacheDir, key + "-" + shortRev(rev));
+    if fs.isDir(joinPath(dir, ".git")) {
+        return Result.Ok<String, Diagnostic>(dir);
+    }
+    fs.removeAll(dir);
+    let m = fs.mkdirAll(cacheDir);
+    if m.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + cacheDir + "`: " + errOfBool(m)));
+    }
+    let shallowArgs = ["clone", "--depth", "1", "--branch", rev, gitUrl, dir];
+    let shallow = gitClone(shallowArgs, cacheDir);
+    if shallow.isErr() {
+        fs.removeAll(dir);
+        let cloneRes = gitCmd(["clone", gitUrl, dir], cacheDir);
+        if cloneRes.isErr() {
+            return Result.Err<String, Diagnostic>(errOfGit(cloneRes));
+        }
+        let coRes = gitCmd(["checkout", rev], dir);
+        if coRes.isErr() {
+            let inner = errOfGit(coRes);
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot reach revision `" + rev + "` of `" + gitUrl + "`: " + inner.message));
+        }
+    }
+    let freshDir2 = joinPath(cacheDir, key + "-" + shortRev(rev));
+    return Result.Ok<String, Diagnostic>(freshDir2);
+}
+
+fn resolveGitDep(anchor: String, name: String, gitUrl: String, rev: String): Result<String, Diagnostic> {
+    let vendor = joinPath(joinPath(anchor, VENDOR_DIR), name);
+    if fs.isFile(joinPath(vendor, MANIFEST_FILE)) {
+        return canonicalDirOrErr(vendor);
+    }
+    let cacheDir = joinPath(joinPath(joinPath(anchor, ".rnx-cache"), "cache"), "git");
+    let fetched = fetchGitDependency(name, gitUrl, rev, cacheDir);
+    if fetched.isErr() {
+        return Result.Err<String, Diagnostic>(errOfGit(fetched));
+    }
+    return canonicalDirOrErr(fetched.unwrap());
+}
+
+fn excludedDir(name: String): Bool {
+    return name == ".git" || name == "target" || name == "tests" || name == ".rnx-cache";
+}
+
+fn copyTree(srcDir: String, to: String): Result<String, Diagnostic> {
+    let m = fs.mkdirAll(to);
+    if m.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + to + "`: " + errOfBool(m)));
+    }
+    let namesRes = fs.readDir(srcDir);
+    if namesRes.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot read `" + srcDir + "`: " + errOfStrList(namesRes)));
+    }
+    let names = namesRes.unwrap();
+    sortStrings(names);
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        let path = joinPath(srcDir, name);
+        let dest = joinPath(to, name);
+        let isLink = !fs.readLink(path).isErr();
+        if !isLink {
+            if fs.isDir(path) {
+                if !excludedDir(name) {
+                    let sub = copyTree(path, dest);
+                    if sub.isErr() {
+                        return sub;
+                    }
+                }
+            } else if fs.isFile(path) {
+                if name != ".rnx-fetch" {
+                    let bytesRes = fs.readBytes(path);
+                    if bytesRes.isErr() {
+                        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot copy `" + path + "`: " + errOfBytes(bytesRes)));
+                    }
+                    let w = fs.writeBytes(dest, bytesRes.unwrap(), .Overwrite);
+                    if w.isErr() {
+                        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot copy `" + path + "`: " + errOfWrite(w)));
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, Diagnostic>(to);
+}
+
+fn errOfStrList(r: Result<Array<String>, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfBytes(r: Result<ByteBuffer, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+export class GitDepHit {
+    let name: String;
+    let gitUrl: String;
+    let rev: String;
+
+    init(name: String, gitUrl: String, rev: String) {
+        this.name = name;
+        this.gitUrl = gitUrl;
+        this.rev = rev;
+    }
+}
+
+class SeenGit {
+    let name: String;
+    let gitUrl: String;
+    let rev: String;
+
+    init(name: String, gitUrl: String, rev: String) {
+        this.name = name;
+        this.gitUrl = gitUrl;
+        this.rev = rev;
+    }
+}
+
+class WorkItem {
+    let root: String;
+    let config: ProjectConfig;
+
+    init(root: String, config: ProjectConfig) {
+        this.root = root;
+        this.config = config;
+    }
+}
+
+fn fetchAllGitDeps(scopeRoot: String): Result<Array<GitDepHit>, Diagnostic> {
+    let mRes = loadManifest(scopeRoot);
+    if mRes.isErr() {
+        return Result.Err<Array<GitDepHit>, Diagnostic>(errOfManifest(mRes));
+    }
+    let mOpt = mRes.unwrap();
+    if mOpt == null {
+        return Result.Err<Array<GitDepHit>, Diagnostic>(new Diagnostic(Code.E108, "No file specified and no Project.config found"));
+    }
+    let m = mOpt as Manifest;
+    let stack: Array<WorkItem> = [];
+    let stackTop = 0;
+    if m.workspace != null {
+        let ws = m.workspace as WorkspaceConfig;
+        let membersRes = resolveWorkspaceMembers(scopeRoot, ws);
+        if membersRes.isErr() {
+            return Result.Err<Array<GitDepHit>, Diagnostic>(errOfMembers(membersRes));
+        }
+        let members = membersRes.unwrap();
+        let i = 0;
+        while i < members.length() {
+            if stackTop >= stack.length() {
+                stack.push(new WorkItem(members[i].root, members[i].config));
+            } else {
+                stack[stackTop] = new WorkItem(members[i].root, members[i].config);
+            }
+            stackTop = stackTop + 1;
+            i = i + 1;
+        }
+    } else {
+        if m.project == null {
+            return Result.Err<Array<GitDepHit>, Diagnostic>(new Diagnostic(Code.E108, "No file specified and no Project.config found"));
+        }
+        stack.push(new WorkItem(scopeRoot, m.project as ProjectConfig));
+        stackTop = 1;
+    }
+    let seen: Array<SeenGit> = [];
+    while stackTop > 0 {
+        stackTop = stackTop - 1;
+        let item = stack[stackTop];
+        let cfg = item.config;
+        let di = 0;
+        while di < cfg.dependencies.length() {
+            let depEntry = cfg.dependencies[di];
+            let rawSpec = depEntry.spec;
+            let depName = depEntry.name;
+            let spec = rawSpec;
+            if rawSpec.kind == "alias" {
+                let aliasRes = resolveAliasSpec(scopeRoot, cfg, depEntry.name);
+                if aliasRes.isErr() {
+                    return Result.Err<Array<GitDepHit>, Diagnostic>(errOfAlias(aliasRes));
+                }
+                let hit = aliasRes.unwrap();
+                depName = hit.realName;
+                spec = hit.spec;
+            }
+            if spec.kind == "git" {
+                let existingAt = -1;
+                let si = 0;
+                while si < seen.length() {
+                    if seen[si].name == depName {
+                        existingAt = si;
+                    }
+                    si = si + 1;
+                }
+                if existingAt >= 0 {
+                    let ex = seen[existingAt];
+                    if ex.gitUrl != spec.gitUrl || ex.rev != spec.rev {
+                        return Result.Err<Array<GitDepHit>, Diagnostic>(new Diagnostic(Code.E108, "conflicting git sources for package `" + depName + "`"));
+                    }
+                } else {
+                    let anchor = cacheAnchor(item.root);
+                    let dirRes = resolveGitDep(anchor, depName, spec.gitUrl, spec.rev);
+                    if dirRes.isErr() {
+                        return Result.Err<Array<GitDepHit>, Diagnostic>(errOfGit(dirRes));
+                    }
+                    let dir = dirRes.unwrap();
+                    seen.push(new SeenGit(depName, spec.gitUrl, spec.rev));
+                    let depCfgRes = loadProjectConfig(dir);
+                    if depCfgRes.isErr() {
+                        return Result.Err<Array<GitDepHit>, Diagnostic>(fetchErrOfCfg(depCfgRes));
+                    }
+                    let depCfgOpt = depCfgRes.unwrap();
+                    if depCfgOpt == null {
+                        return Result.Err<Array<GitDepHit>, Diagnostic>(new Diagnostic(Code.E108, "package `" + depName + "` has no Project.config"));
+                    }
+                    if stackTop >= stack.length() {
+                        stack.push(new WorkItem(dir, depCfgOpt as ProjectConfig));
+                    } else {
+                        stack[stackTop] = new WorkItem(dir, depCfgOpt as ProjectConfig);
+                    }
+                    stackTop = stackTop + 1;
+                }
+            }
+            di = di + 1;
+        }
+    }
+    let out: Array<GitDepHit> = [];
+    let i2 = 0;
+    while i2 < seen.length() {
+        out.push(new GitDepHit(seen[i2].name, seen[i2].gitUrl, seen[i2].rev));
+        i2 = i2 + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let v = out[a];
+        let b = a;
+        while b > 0 && cmpStrings(out[b - 1].name, v.name) > 0 {
+            out[b] = out[b - 1];
+            b = b - 1;
+        }
+        out[b] = v;
+        a = a + 1;
+    }
+    return Result.Ok<Array<GitDepHit>, Diagnostic>(out);
+}
+
+fn errOfManifest(r: Result<Manifest?, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfMembers(r: Result<Array<WorkspaceMember>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errOfAlias(r: Result<AliasHit, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn fetchErrOfCfg(r: Result<ProjectConfig?, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn vendorAllIn(scopeRoot: String, dest: String): Result<Array<String>, Diagnostic> {
+    let fetchedRes = fetchAllGitDeps(scopeRoot);
+    if fetchedRes.isErr() {
+        return Result.Err<Array<String>, Diagnostic>(errOfGitDeps(fetchedRes));
+    }
+    let fetched = fetchedRes.unwrap();
+    let names: Array<String> = [];
+    let i = 0;
+    while i < fetched.length() {
+        let hit = fetched[i];
+        let out = joinPath(dest, hit.name);
+        fs.removeAll(out);
+        let srcRes = resolveGitDep(scopeRoot, hit.name, hit.gitUrl, hit.rev);
+        if srcRes.isErr() {
+            return Result.Err<Array<String>, Diagnostic>(errOfGit(srcRes));
+        }
+        let copied = copyTree(srcRes.unwrap(), out);
+        if copied.isErr() {
+            return Result.Err<Array<String>, Diagnostic>(errOfGit(copied));
+        }
+        names.push(hit.name);
+        i = i + 1;
+    }
+    sortStrings(names);
+    return Result.Ok<Array<String>, Diagnostic>(names);
+}
+
+fn errOfGitDeps(r: Result<Array<GitDepHit>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn defaultVendorDir(scopeRoot: String): String {
+    return joinPath(scopeRoot, VENDOR_DIR);
+}
+
+fn vendorCopy(src: String, dest: String, name: String): Result<String, Diagnostic> {
+    let out = joinPath(dest, name);
+    fs.removeAll(out);
+    let parent = parentPath(out);
+    if parent != "" {
+        let m = fs.mkdirAll(parent);
+        if m.isErr() {
+            return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot create `" + parent + "`: " + errOfBool(m)));
+        }
+    }
+    return copyTree(src, out);
+}
+
+fn scopeDepSpec(scopeRoot: String, name: String): DepSpec? {
+    let cfgsRes = scopeConfigs(scopeRoot);
+    if cfgsRes.isErr() {
+        return null;
+    }
+    let cfgs = cfgsRes.unwrap();
+    let i = 0;
+    while i < cfgs.length() {
+        let spec = cfgs[i].dependencyNamed(name);
+        if spec != null {
+            return spec;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn scopeAliasTarget(scopeRoot: String, name: String): AliasHit? {
+    let cfgsRes = scopeConfigs(scopeRoot);
+    if cfgsRes.isErr() {
+        return null;
+    }
+    let cfgs = cfgsRes.unwrap();
+    let i = 0;
+    while i < cfgs.length() {
+        if cfgs[i].dependencyNamed(name) != null {
+            let r = resolveAliasSpec(scopeRoot, cfgs[i], name);
+            if r.isErr() {
+                return null;
+            }
+            return r.unwrap();
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn baseNameOf(p: String): String {
+    return baseName(p);
+}

@@ -1,0 +1,104 @@
+import {
+    crc32,
+    compressGzip,
+    decompressGzip
+} from "../gzip";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn textOf(bytes: Array<Int>): String {
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn unhex(s: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i + 1 < s.length() {
+        out.push(hexPair(s.charCodeAt(i), s.charCodeAt(i + 1)));
+        i = i + 2;
+    }
+    return out;
+}
+
+fn hexVal(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return c - 55;
+}
+
+fn hexPair(hi: Int, lo: Int): Int {
+    return hexVal(hi) * 16 + hexVal(lo);
+}
+
+test fn crcKnownVector() {
+    assert(crc32(bytesOf("123456789")) == 3421780262, "crc32 123456789 vector");
+    assert(crc32([]) == 0, "crc32 empty");
+}
+
+fn roundtrip(data: Array<Int>) {
+    let gz = compressGzip(data);
+    assert(gz[0] == 31 && gz[1] == 139 && gz[2] == 8, "gzip magic and method");
+    assert(gz[4] == 0 && gz[5] == 0 && gz[6] == 0 && gz[7] == 0, "gzip mtime zero");
+    assert(gz[8] == 2 && gz[9] == 255, "gzip xfl and os match flate2 best");
+    let back = decompressGzip(gz);
+    assert(back.isOk(), "stored gzip decompresses");
+    let got = back.unwrap();
+    assert(got.length() == data.length(), "roundtrip length");
+    let i = 0;
+    while i < data.length() {
+        assert(got[i] == data[i], "roundtrip bytes");
+        i = i + 1;
+    }
+}
+
+test fn storedRoundtripCases() {
+    roundtrip([]);
+    roundtrip(bytesOf("A"));
+    roundtrip(bytesOf("hello world, hello world, hello world, hello world!"));
+    let pattern: Array<Int> = [];
+    let i = 0;
+    while i < 4096 {
+        pattern.push(i % 251);
+        i = i + 1;
+    }
+    roundtrip(pattern);
+    let same: Array<Int> = [];
+    let j = 0;
+    while j < 3000 {
+        same.push(7);
+        j = j + 1;
+    }
+    roundtrip(same);
+    let big: Array<Int> = [];
+    let k = 0;
+    while k < 70000 {
+        big.push(k % 251);
+        k = k + 1;
+    }
+    roundtrip(big);
+}
+
+test fn readsRustFixedHuffmanFixture() {
+    let payloadText = "hello gzip interop, hello hello hello! fixed and dynamic streams must both read.";
+    let payload = bytesOf(payloadText + payloadText + payloadText);
+    let fixture = unhex("1f8b08000000000002ffcb48cdc9c95748afca2c50c8cc2b492dca2fd051c8008b21918a0a699915a9290a8979290a29957989b999c90ac52545a989b9c50ab9a5c5250a49f925190a407e8a5ec620370f00f85ce08ef0000000");
+    let back = decompressGzip(fixture);
+    assert(back.isOk(), "rust gzip fixture decompresses");
+    assert(textOf(back.unwrap()) == payloadText + payloadText + payloadText, "rust gzip fixture payload matches");
+    assert(payload.length() == 240, "payload length sanity");
+}
+
+test fn rejectsBadMagicAndCrc() {
+    assert(decompressGzip(bytesOf("not gzip at all!!!!!")).isErr(), "bad magic rejected");
+    let gz = compressGzip(bytesOf("hello"));
+    let n = gz.length();
+    gz[n - 8] = gz[n - 8] ^ 255;
+    assert(decompressGzip(gz).isErr(), "bad crc rejected");
+}
