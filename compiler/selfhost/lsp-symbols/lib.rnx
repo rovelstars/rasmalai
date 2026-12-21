@@ -1,0 +1,9 @@
+//! Document symbol extraction for the language server, ported from
+//! `compiler/frontend/src/lsp_symbols.rs`. Built on the sibling
+//! selfhost `lexer` (AST types) and `diagnostics` packages through
+//! relative imports. `symbolsJson` and the `DocumentSymbol` shape live
+//! in `core.rnx`. This tree is compiler-internal code.
+export {
+    DocumentSymbol,
+    symbolsJson
+} from "./core";

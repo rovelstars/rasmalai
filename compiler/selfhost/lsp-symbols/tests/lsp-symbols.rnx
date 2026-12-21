@@ -1,0 +1,72 @@
+//! Ported document-symbol tests. `compiler/frontend/src/lsp_symbols.rs`
+//! carries two `#[cfg(test)]` cases, both ported here. The Rust
+//! assertions inspect the emitted JSON through serde_json; this port
+//! asserts the same facts as exact JSON fragment and order checks over
+//! the emitted string, since the selfhost tree has no JSON parser. The
+//! byte-for-byte equivalence of the JSON shape against the Rust module
+//! is covered by the temporary oracle transcript diff in `/tmp`.
+import { parseModule } from "../../parser/lib";
+import { symbolsJson } from "../lib";
+import { Module } from "../../lexer/lib";
+import { Diagnostic } from "../../diagnostics/lib";
+
+fn symbolsOf(src: String): String {
+    let r: Result<Module, Diagnostic> = parseModule(src);
+    switch r {
+        case.Ok(m):
+        return symbolsJson(m, src);
+        case.Err(e):
+        return "PARSE-ERROR: " + e.message;
+    }
+}
+
+fn findAfter(hay: String, needle: String, fromIndex: Int): Int {
+    let rest = hay.slice(fromIndex, hay.length());
+    let at = rest.indexOf(needle);
+    if at < 0 {
+        return -1;
+    }
+    return fromIndex + at;
+}
+
+test fn streamsAllDeclKindsWithChildren() {
+    let src = "fn plain(): Int \{ return 0; }\ntest fn checked(): Void \{}\nbench \"timed\" \{}\nclass Widget \{\n    let size: Int;\n    fn grow(): Void \{}\n}\nstruct Point \{\n    let x: Float;\n    fn norm(): Float \{ return this.x; }\n}\nrecord Pair(a: Int, b: Int)\ntrait Shape \{\n    fn area(): Int \{}\n}\ninterface Drawable \{\n    fn draw(): Int;\n}\nenum Color \{\n    Red,\n    Blue,\n}\nconst LIMIT: Int = 3;\n";
+    let out = symbolsOf(src);
+    assert(out.indexOf("\{\"name\":\"plain\",\"kind\":") == 1, "plain must be the first symbol");
+    let names = ["plain", "checked", "__rnx_bench_timed", "Widget", "Point", "Pair", "Shape", "Drawable", "Color", "LIMIT"];
+    let at = 0;
+    let i = 0;
+    while i < names.length() {
+        let found = findAfter(out, "\{\"name\":\"" + names[i] + "\",\"kind\":", at);
+        assert(found >= 0, "missing top-level symbol " + names[i]);
+        at = found;
+        i = i + 1;
+    }
+    let limitAt = findAfter(out, "\{\"name\":\"LIMIT\",\"kind\":14", 0);
+    assert(limitAt >= 0, "missing LIMIT");
+    let tail = out.slice(limitAt, out.length());
+    assert(tail.slice(1, tail.length()).indexOf("\{\"name\":\"") < 0, "no symbol may follow LIMIT");
+    assert(out.endsWith("\"children\":[]}]"), "LIMIT children must be empty");
+
+    assert(out.indexOf("\{\"name\":\"checked\",\"kind\":12,\"detail\":\"test\"") >= 0, "checked must carry detail test");
+    assert(out.indexOf("\{\"name\":\"__rnx_bench_timed\",\"kind\":12,\"detail\":\"bench\"") >= 0, "bench must carry detail bench");
+    assert(out.indexOf("\{\"name\":\"plain\",\"kind\":12,\"detail\":null") >= 0, "plain detail must be null");
+    let sizeAt = findAfter(out, "\{\"name\":\"size\",\"kind\":8", 0);
+    let growAt = findAfter(out, "\{\"name\":\"grow\",\"kind\":6", sizeAt);
+    assert(sizeAt >= 0 && growAt > sizeAt, "Widget children must be size then grow");
+    let xAt = findAfter(out, "\{\"name\":\"x\",\"kind\":8", 0);
+    let normAt = findAfter(out, "\{\"name\":\"norm\",\"kind\":6", xAt);
+    assert(xAt >= 0 && normAt > xAt, "Point children must be x then norm");
+    let aAt = findAfter(out, "\{\"name\":\"a\",\"kind\":8", 0);
+    let bAt = findAfter(out, "\{\"name\":\"b\",\"kind\":8", aAt);
+    assert(aAt >= 0 && bAt > aAt, "Pair children must be a then b");
+    assert(out.indexOf("\{\"name\":\"area\",\"kind\":6") >= 0, "Shape children must include area");
+    assert(out.indexOf("\{\"name\":\"draw\",\"kind\":6") >= 0, "Drawable children must include draw");
+    let redAt = findAfter(out, "\{\"name\":\"Red\",\"kind\":22", 0);
+    let blueAt = findAfter(out, "\{\"name\":\"Blue\",\"kind\":22", redAt);
+    assert(redAt >= 0 && blueAt > redAt, "Color children must be Red then Blue");
+}
+
+test fn emptyModuleIsEmptyArray() {
+    assert(symbolsOf("") == "[]", "empty module must render an empty array");
+}
