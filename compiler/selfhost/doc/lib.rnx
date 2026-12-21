@@ -1,0 +1,37 @@
+//! Doc-comment collection and rendering, ported from
+//! `compiler/frontend/src/doc.rs`.
+//!
+//! Built on the sibling selfhost `lexer` (AST types),
+//! `diagnostics` (`escapeJsonInto`), and `parser` packages through
+//! relative imports, and on `@std/fs` and `@std/collections` through
+//! `RNX_VENDOR_DIR`. The collection rules, jsdoc parsing, HTML and
+//! markdown rendering, and byte-exact JSON emission live in
+//! `core.rnx`. This tree is compiler-internal code.
+//!
+//! `docsHtml` is re-exported here only because the ported Rust unit
+//! tests call it directly; the Rust source keeps it private.
+export {
+    DocInput,
+    DocFn,
+    DocField,
+    DocMethod,
+    DocClass,
+    DocEnum,
+    DocVariant,
+    DocConst,
+    DocModuleDoc,
+    DocProject,
+    WorkspaceMember,
+    tyName,
+    collectModule,
+    collectModuleNonPrivate,
+    renderCss,
+    renderModule,
+    renderIndex,
+    pageFile,
+    renderWorkspaceIndex,
+    generatePackageDocs,
+    renderHoverMarkdown,
+    modulesToJson,
+    docsHtml
+} from "./core";

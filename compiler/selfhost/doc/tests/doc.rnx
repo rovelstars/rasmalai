@@ -1,0 +1,182 @@
+//! Ported doc behavior tests. Every case mirrors a `#[cfg(test)]`
+//! test in `compiler/frontend/src/doc.rs`, one per one: the three
+//! collection-mode tests parse synthetic sources through the sibling
+//! parser, the jsdoc rendering tests drive `docsHtml`, and the
+//! hover/JSON tests drive `renderHoverMarkdown` and `toJson`.
+import { parseModule } from "../../parser/lib";
+import { Module } from "../../lexer/lib";
+import {
+    collectModule,
+    collectModuleNonPrivate,
+    DocModuleDoc,
+    DocFn,
+    DocConst,
+    renderHoverMarkdown,
+    docsHtml
+} from "../lib";
+
+fn dummyModule(): Module {
+    return new Module([], [], "", [], false);
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed for: " + src);
+        return dummyModule();
+    }
+    switch r {
+        case.Ok(m): return m;
+        case.Err(d): return dummyModule();
+    }
+}
+
+test fn exportListSurfacesReexportedPrivateFnsAndConsts() {
+    let src = "/** Adds two. */\nfn add(a: Int, b: Int): Int \{ return a + b; }\n/** Hidden. */\nfn hidden(): Int \{ return 0; }\n/** The answer. */\nconst ANSWER: Int = 42\nexport \{\n    add,\n    hidden as shown,\n    ANSWER\n}\n";
+    let module = parseOk(src);
+    let doc = collectModule("probe", module, false);
+    assert(doc.fns.length() == 2, "expected two fns");
+    assert(doc.fns[0].name == "add", "first fn name");
+    assert(doc.fns[1].name == "shown", "second fn name");
+    assert(doc.fns[0].docs == "Adds two.", "add docs");
+    assert(doc.fns[1].docs == "Hidden.", "hidden docs");
+    assert(doc.consts.length() == 1, "expected one const");
+    assert(doc.consts[0].name == "ANSWER", "const name");
+    assert(doc.consts[0].docs == "The answer.", "const docs");
+    let all = collectModule("probe", module, true);
+    let hasHidden = false;
+    let i = 0;
+    while i < all.fns.length() {
+        if all.fns[i].name == "hidden" {
+            hasHidden = true;
+        }
+        i = i + 1;
+    }
+    assert(hasHidden, "all mode keeps hidden");
+}
+
+test fn exportListSurfacesReexportedPrivateClassesAndEnums() {
+    let src = "/** A widget. */\nprivate class Widget \{\n    /** Makes a widget. */\n    export fn make(): Int \{ return 1; }\n    fn helper(): Int \{ return 0; }\n}\n/** Hidden widget. */\nprivate class InternalWidget \{}\n/** A colour. */\nenum Colour \{\n    Red,\n    Blue\n}\nexport \{\n    Widget as Gadget,\n    Colour\n}\n";
+    let module = parseOk(src);
+    let doc = collectModule("probe", module, false);
+    assert(doc.classes.length() == 1, "expected one class");
+    assert(doc.classes[0].name == "Gadget", "class name");
+    assert(doc.classes[0].docs == "A widget.", "class docs");
+    assert(doc.classes[0].methods.length() == 1, "expected one method");
+    assert(doc.classes[0].methods[0].name == "make", "method name");
+    assert(doc.enums.length() == 1, "expected one enum");
+    assert(doc.enums[0].name == "Colour", "enum name");
+    assert(doc.enums[0].variants.length() == 2, "expected two variants");
+    assert(doc.enums[0].variants[0].name == "Blue", "first variant sorted");
+    assert(doc.enums[0].variants[1].name == "Red", "second variant sorted");
+}
+
+test fn nonPrivateCollectionKeepsInternalAndExportButDropsPrivate() {
+    let src = "private fn helper(): Int \{ return 0; }\nfn internal_fn(): Int \{ return 1; }\nexport fn public_fn(): Int \{ return 2; }\nprivate class Hidden \{}\nclass Open \{\n    fn internal_method(): Int \{ return 1; }\n    private fn secret_method(): Int \{ return 0; }\n    export fn public_method(): Int \{ return 2; }\n}\nprivate enum Secret \{\n    A\n}\nconst LEVEL: Int = 1\nprivate const CODE: Int = 2\nexport \{\n    Secret as Shown\n}\n";
+    let module = parseOk(src);
+    let doc = collectModuleNonPrivate("probe", module);
+    assert(doc.fns.length() == 2, "expected two fns");
+    assert(doc.fns[0].name == "internal_fn", "first fn name");
+    assert(doc.fns[1].name == "public_fn", "second fn name");
+    assert(doc.classes.length() == 1, "expected one class");
+    assert(doc.classes[0].name == "Open", "class name");
+    assert(doc.classes[0].methods.length() == 2, "expected two methods");
+    assert(doc.classes[0].methods[0].name == "internal_method", "first method name");
+    assert(doc.classes[0].methods[1].name == "public_method", "second method name");
+    assert(doc.consts.length() == 1, "expected one const");
+    assert(doc.consts[0].name == "LEVEL", "const name");
+    assert(doc.enums.length() == 1, "expected one enum");
+    assert(doc.enums[0].name == "Shown", "enum name");
+}
+
+test fn plainDocsRenderWithoutTagList() {
+    let html = docsHtml("Adds two numbers together.");
+    assert(html.contains("Adds two numbers together."), "description present");
+    assert(!html.contains("<dl"), "no tag list");
+}
+
+test fn paramAndReturnsTagsRender() {
+    let html = docsHtml("Quote for ore.\n@param base price per unit.\n@param demand buyer pressure.\n@returns scaled quote.");
+    assert(html.contains("<p class=\"docs\">Quote for ore.</p>"), "description paragraph");
+    assert(html.contains("<dt><code>base</code></dt><dd>price per unit.</dd>"), "base param");
+    assert(html.contains("<dt><code>demand</code></dt><dd>buyer pressure.</dd>"), "demand param");
+    assert(html.contains("<dt>Returns</dt><dd>scaled quote.</dd>"), "returns tag");
+}
+
+test fn exampleTagRendersVerbatimAndEscapesHtml() {
+    let html = docsHtml("Usage.\n@example\nquote(1.0, 2, <3)");
+    assert(html.contains("<pre><code>quote(1.0, 2, &lt;3)</code></pre>"), "escaped example");
+}
+
+test fn hostExampleMarkerLineIsStrippedFromRendering() {
+    let html = docsHtml("Usage.\n@example\nhost-example: freestanding target only\nquote(1.0)");
+    assert(html.contains("<pre><code>quote(1.0)</code></pre>"), "example after marker");
+    assert(!html.contains("host-example"), "marker stripped");
+}
+
+test fn unknownTagsRenderGenericallyAndNothingDrops() {
+    let html = docsHtml("Old helper.\n@since 1.0.0\n@deprecated use quote instead.");
+    assert(html.contains("@since"), "since tag");
+    assert(html.contains("1.0.0"), "since text");
+    assert(html.contains("@deprecated"), "deprecated tag");
+    assert(html.contains("use quote instead."), "deprecated text");
+}
+
+test fn atSignMidLineStaysDescription() {
+    let html = docsHtml("Ping me at home for help.");
+    assert(!html.contains("<dl"), "no tag list");
+    assert(html.contains("Ping me at home for help."), "description present");
+}
+
+test fn emptyDocsRenderEmpty() {
+    assert(docsHtml("") == "", "empty docs render empty");
+}
+
+test fn hoverRendersTsStyleSections() {
+    let md = renderHoverMarkdown(
+        "fn quote(base: Float, demand: Int): Float",
+        "Quote for one unit of ore.\n@param base price per unit.\n@returns scaled quote.\n@example\nquote(2.0, 3)");
+        assert(md.contains("```rasmalai\nfn quote(base: Float, demand: Int): Float\n```"), "signature fence");
+        assert(md.contains("Quote for one unit of ore."), "description");
+        assert(md.contains("**Parameters**"), "parameters section");
+        assert(md.contains("- `base` — price per unit."), "base param line");
+        assert(md.contains("**Returns**"), "returns section");
+        assert(md.contains("scaled quote."), "returns text");
+        assert(md.contains("**Example**\n\n```rasmalai\nquote(2.0, 3)\n```"), "example section");
+}
+
+test fn hoverWithoutDocsIsSignatureOnly() {
+    let md = renderHoverMarkdown("class Packet", "");
+    assert(md == "```rasmalai\nclass Packet\n```", "signature only");
+}
+
+test fn nestedModulePathUsesSlashes() {
+    let module = parseOk("fn f(): Int \{ return 1; }");
+    let m = collectModule("std.net.http", module, true);
+    assert(m.name == "std.net.http", "module name");
+    assert(m.path == "std/net/http", "module path");
+    let json = m.toJson();
+    assert(json.contains("\"path\":\"std/net/http\""), "json path");
+    let flat = collectModule("ore", module, true);
+    assert(flat.path == "ore", "flat path");
+}
+
+test fn moduleJsonExportsItemsAndJsdocTags() {
+    let m = new DocModuleDoc(
+        "ore",
+        "ore",
+        "Mine docs.",
+        [new DocFn("quote", "fn quote(base: Float): Float", "Quote ore.\n@param base price per unit.\n@returns scaled \"quote\".", null)],
+        [],
+        [],
+        [new DocConst("RATE", "Float", "", null)]);
+        let json = m.toJson();
+        assert(json.contains("\"name\":\"ore\""), "module name");
+        assert(json.contains("\"path\":\"ore\""), "module path");
+        assert(json.contains("\"sig\":\"fn quote(base: Float): Float\""), "fn sig");
+        assert(json.contains("\"kind\":\"param\""), "param tag kind");
+        assert(json.contains("\"name\":\"base\""), "param tag name");
+        assert(json.contains("\"kind\":\"returns\""), "returns tag kind");
+        assert(json.contains("scaled \\\"quote\\\""), "escaped quote in tag text");
+        assert(json.contains("\"constants\":[\{\"name\":\"RATE\""), "constants section");
+}
