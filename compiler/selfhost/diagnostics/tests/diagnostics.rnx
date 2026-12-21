@@ -1,0 +1,296 @@
+import {
+    allCodes,
+    AuraColor,
+    AuraTheme,
+    Code,
+    ColorMode,
+    ContextLine,
+    Diagnostic,
+    FrameOrigin,
+    JsonDiagnostic,
+    Span,
+    StackFrame,
+    TreeHook,
+    codeFromStr,
+    colorMode,
+    escapeJson,
+    escapeJsonInto,
+    lineCol,
+    nativeFrames,
+    render,
+    setColorMode,
+    spanNew
+} from "../lib";
+
+fn __richTheme(): AuraTheme {
+    return new AuraTheme(true, true);
+}
+
+fn __ansiTheme(): AuraTheme {
+    return new AuraTheme(true, false);
+}
+
+fn __sampleHook(): TreeHook {
+    return new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        "fix: append '.0' to form a Float literal ('42.0')",
+        null,
+        [],
+        0);
+}
+
+fn __tracedHook(): TreeHook {
+    let hook = __sampleHook();
+    hook.trace = [
+        StackFrame.rnx("leaf").at("src/main.rnx", 2, 12),
+        StackFrame.nativeFrame("rnx_fatal_span")];
+        hook.footer = null;
+        return hook;
+}
+
+test fn lineColClampsToACharBoundary() {
+    let src = "a\u{d7}b";
+    let at = lineCol(src, 2);
+    assert(at.line == 1, "line stays one");
+    assert(at.col == 2, "col backs off to the char boundary");
+}
+
+test fn escapeJsonIntoMatchesEscapeJson() {
+    let corpus = [
+        "",
+        "plain text",
+        "\"",
+        "\\",
+        "\"\\",
+        "\n\u{d}\t\u{8}\u{c}",
+        "\u{0}\u{1}\u{1f}\u{7f}",
+        "\"\\\n\u{d}\t\u{0}\u{1f}",
+        "h\u{e9}llo \u{d7} \u{1f980} \u{10ffff}",
+        "a\"b\\c\nd\u{2}e"];
+        let i = 0;
+        while i < corpus.length() {
+            let text = corpus[i];
+            let out = escapeJsonInto("[", text) + "]";
+            assert(out == "[" + escapeJson(text) + "]", "into matches plain");
+            i = i + 1;
+        }
+    assert(escapeJson("\u{8}\u{c}\u{7f}") == "\\u0008\\u000c\u{7f}", "control escapes");
+}
+
+test fn lineColCountsLinesAfterNewlines() {
+    let src = "one\ntwo";
+    let at = lineCol(src, 6);
+    assert(at.line == 2, "second line");
+    assert(at.col == 3, "third byte column");
+}
+
+test fn toJsonEscapesHostileFields() {
+    let diag = new JsonDiagnostic("a\"b\\c\nd.rnx", 12, 3, "E\"\\1", "wa\u{d}\t\u{2}rn", "msg \"quoted\" \\path\nline2\u{1f}");
+    assert(diag.toJson() == "\{\"file\":\"a\\\"b\\\\c\\nd.rnx\",\"line\":12,\"col\":3,\"code\":\"E\\\"\\\\1\",\"severity\":\"wa\\r\\t\\u0002rn\",\"message\":\"msg \\\"quoted\\\" \\\\path\\nline2\\u001f\"}", "hostile json");
+}
+
+test fn paletteValuesMatchSpec() {
+    assert(AuraColor.Purple.rgb().r == 162 && AuraColor.Purple.rgb().g == 119 && AuraColor.Purple.rgb().b == 255, "purple rgb");
+    assert(AuraColor.Purple.ansi256() == 141, "purple ansi256");
+    assert(AuraColor.Green.rgb().r == 97 && AuraColor.Green.rgb().g == 255 && AuraColor.Green.rgb().b == 202, "green rgb");
+    assert(AuraColor.Green.ansi256() == 122, "green ansi256");
+    assert(AuraColor.Orange.rgb().r == 255 && AuraColor.Orange.rgb().g == 202 && AuraColor.Orange.rgb().b == 133, "orange rgb");
+    assert(AuraColor.Orange.ansi256() == 216, "orange ansi256");
+    assert(AuraColor.Pink.rgb().r == 246 && AuraColor.Pink.rgb().g == 148 && AuraColor.Pink.rgb().b == 255, "pink rgb");
+    assert(AuraColor.Pink.ansi256() == 213, "pink ansi256");
+    assert(AuraColor.Cyan.rgb().r == 130 && AuraColor.Cyan.rgb().g == 226 && AuraColor.Cyan.rgb().b == 255, "cyan rgb");
+    assert(AuraColor.Cyan.ansi256() == 117, "cyan ansi256");
+    assert(AuraColor.Red.rgb().r == 255 && AuraColor.Red.rgb().g == 103 && AuraColor.Red.rgb().b == 103, "red rgb");
+    assert(AuraColor.Red.ansi256() == 203, "red ansi256");
+    assert(AuraColor.Text.rgb().r == 237 && AuraColor.Text.rgb().g == 236 && AuraColor.Text.rgb().b == 238, "text rgb");
+    assert(AuraColor.Text.ansi256() == 255, "text ansi256");
+    assert(AuraColor.Muted.rgb().r == 109 && AuraColor.Muted.rgb().g == 109 && AuraColor.Muted.rgb().b == 109, "muted rgb");
+    assert(AuraColor.Muted.ansi256() == 242, "muted ansi256");
+}
+
+test fn paintEmitsTruecolorAnd256Sequences() {
+    assert(__richTheme().paint(AuraColor.Red, "x") == "\u{1b}[38;2;255;103;103mx\u{1b}[0m", "truecolor paint");
+    assert(__ansiTheme().paint(AuraColor.Red, "x") == "\u{1b}[38;5;203mx\u{1b}[0m", "ansi256 paint");
+}
+
+test fn plainThemePassesTextThrough() {
+    assert(AuraTheme.plain().paint(AuraColor.Red, "x") == "x", "plain passthrough");
+}
+
+test fn explicitColorModeOverridesTtyDetection() {
+    let previous = colorMode();
+    setColorMode(ColorMode.Always);
+    assert(AuraTheme.active().enabled, "always enables");
+    setColorMode(ColorMode.Never);
+    assert(!AuraTheme.active().enabled, "never disables");
+    setColorMode(previous);
+}
+
+test fn displayShowsOriginAndLocation() {
+    let rnxFrame = StackFrame.rnx("leaf").at("src/main.rnx", 2, 12);
+    assert(rnxFrame.toString() == "leaf (src/main.rnx:2:12)", "rnx frame display");
+    let nat = StackFrame.nativeFrame("rnx_fatal_span");
+    assert(nat.toString() == "[native] rnx_fatal_span", "native frame display");
+}
+
+test fn craftedBacktraceRendersMarkedNativeFrames() {
+    let text = "stack backtrace:\n  0: probe::boom\n  1: poll_task\n";
+    let frames = nativeFrames(text);
+    assert(frames.length() == 2, "two frames");
+    assert(frames[0].toString() == "[native] 0: probe::boom", "first native frame");
+    assert(frames[1].toString() == "[native] 1: poll_task", "second native frame");
+}
+
+test fn nativeFramesAreBoundedAndKeepRustLineText() {
+    let text = "stack backtrace:\n  0: rnx_fatal_span\n  1: <jit code>\n";
+    let frames = nativeFrames(text);
+    assert(frames.length() == 2, "two frames");
+    let allNative = true;
+    let i = 0;
+    while i < frames.length() {
+        if frames[i].origin != FrameOrigin.Native {
+            allNative = false;
+        }
+        i = i + 1;
+    }
+    assert(allNative, "all native origin");
+    assert(frames[0].name == "0: rnx_fatal_span", "rust line text kept");
+    let long = "";
+    let n = 0;
+    while n < 64 {
+        long = long + "  " + n.toString() + ": symbol\n";
+        n = n + 1;
+    }
+    assert(nativeFrames(long).length() == 32, "bounded at thirty two");
+}
+
+test fn plainBoxMatchesSpecStructure() {
+    let out = render(AuraTheme.plain(), __sampleHook());
+    let expected = "┌─ error[E042]: type mismatch in variable assignment\n│  src/miner.rnx:18:24\n│\n│  17 │  fn calculateRate(base: Float): Float \{\n│  18 │      let rate: Float = 42;\n·     │                        ▲\n·     │                        └──┬── got:      Int\n·     │                            └── expected: Float\n│  19 │      return base * rate;\n│\n└─ fix: append '.0' to form a Float literal ('42.0')\n";
+    assert(out == expected, "plain box structure");
+}
+
+test fn pointerAndLabelsColored() {
+    let out = render(__richTheme(), __sampleHook());
+    assert(out.contains("\u{1b}[38;2;255;103;103m▲\u{1b}[0m"), "pointer colored red");
+    assert(out.contains("\u{1b}[38;2;246;148;255mgot:\u{1b}[0m"), "got label colored pink");
+    assert(out.contains("\u{1b}[38;2;130;226;255msrc/miner.rnx:18:24\u{1b}[0m"), "location colored cyan");
+}
+
+test fn minimalHookRenders() {
+    let noContext: Array<ContextLine> = [];
+    let noTrace: Array<StackFrame> = [];
+    let hook = new TreeHook("warning[W201]: unrecognized field", null, noContext, 0, 0, null, null, null, null, noTrace, 0);
+    let out = render(AuraTheme.plain(), hook);
+    assert(out == "┌─ warning[W201]: unrecognized field\n", "minimal hook");
+}
+
+test fn traceRendersStablePlainOutput() {
+    let out = render(AuraTheme.plain(), __tracedHook());
+    assert(out.contains("├─ stack trace (rnx, innermost first):\n"), "trace header");
+    assert(out.contains("│  #0  leaf src/main.rnx:2:12\n"), "rnx frame line");
+    assert(out.contains("│  #1  [native] rnx_fatal_span\n"), "native frame line");
+    assert(out.endsWith("└─ 2 frames shown\n"), "tail line");
+    assert(!out.contains("\u{1b}"), "no escapes plain");
+}
+
+test fn traceOmittedTailCountsFrames() {
+    let hook = __tracedHook();
+    hook.trace = [hook.trace[0]];
+    hook.omittedFrames = 3;
+    let out = render(AuraTheme.plain(), hook);
+    assert(out.endsWith("└─ 1 frame shown, 3 omitted\n"), "omitted tail");
+    assert(!out.contains("#1"), "second frame gone");
+}
+
+test fn emptyTraceKeepsFooterBytes() {
+    let out = render(AuraTheme.plain(), __sampleHook());
+    assert(out.endsWith("└─ fix: append '.0' to form a Float literal ('42.0')\n"), "footer bytes");
+    assert(!out.contains("stack trace"), "no trace section");
+}
+
+test fn traceColoredFramesUseDistinctPalette() {
+    let out = render(__richTheme(), __tracedHook());
+    assert(out.contains("\u{1b}[38;2;130;226;255msrc/main.rnx:2:12\u{1b}[0m"), "frame location cyan");
+    assert(out.contains("\u{1b}[38;2;255;202;133m[native]\u{1b}[0m"), "native tag orange");
+}
+
+test fn registryCoversSpecCodes() {
+    let got: Array<String> = [];
+    let i = 0;
+    while i < allCodes().length() {
+        got.push(allCodes()[i].asStr());
+        i = i + 1;
+    }
+    let sorted: Array<String> = [];
+    let used: Array<Bool> = [];
+    let u = 0;
+    while u < got.length() {
+        used.push(false);
+        u = u + 1;
+    }
+    let placed = 0;
+    while placed < got.length() {
+        let best = -1;
+        let j = 0;
+        while j < got.length() {
+            if !used[j] && (best == -1 || got[j] < got[best]) {
+                best = j;
+            }
+            j = j + 1;
+        }
+        used[best] = true;
+        sorted.push(got[best]);
+        placed = placed + 1;
+    }
+    let expected = ["E005", "E105", "E107", "E108", "E109", "E110", "E111", "E112", "E113", "E114", "E115", "E116", "E117", "E118", "E119", "E120", "E121", "E122", "E123", "E124", "E125", "E201", "E202", "E203", "E204", "E205", "E206", "E302", "E303", "E304", "E305", "E306", "E402", "E501", "P101", "P102", "P201", "P202", "P203", "S101", "S102", "S201", "S301", "S401", "S501", "W104", "W108", "W109", "W110", "W201", "W202", "W204", "W205", "W206", "W207", "W208"];
+    assert(sorted.length() == expected.length(), "registry size");
+    let k = 0;
+    while k < expected.length() {
+        assert(sorted[k] == expected[k], "registry member");
+        k = k + 1;
+    }
+}
+
+test fn codeRoundTripsThroughStr() {
+    let i = 0;
+    while i < allCodes().length() {
+        assert(codeFromStr(allCodes()[i].asStr()) == allCodes()[i], "round trip");
+        i = i + 1;
+    }
+    assert(codeFromStr("E999") == null, "unknown code rejected");
+}
+
+test fn warningsAreWarningsOnly() {
+    let i = 0;
+    while i < allCodes().length() {
+        let c = allCodes()[i];
+        let expectWarning = c == Code.W104 || c == Code.W108 || c == Code.W109 || c == Code.W110 || c == Code.W201 || c == Code.W202 || c == Code.W204 || c == Code.W205 || c == Code.W206 || c == Code.W207 || c == Code.W208 || c == Code.P201 || c == Code.P202 || c == Code.P203;
+        assert(c.isWarning() == expectWarning, "warning flag");
+        i = i + 1;
+    }
+}
+
+test fn spanRejectsInvertedRange() {
+    assert(spanNew(4, 2) == null, "inverted rejected");
+    let same = spanNew(2, 2);
+    assert(same != null, "point span kept");
+    assert(same.start == 2 && same.end == 2, "point span fields");
+}
+
+test fn displayCarriesCodeAndHint() {
+    let d = new Diagnostic(Code.E110, "for (i = 0;;)").withSpan(Span(0, 12)).withHint("use for i in 0..n or while");
+    let s = d.toString();
+    assert(s.contains("error[E110]"), "code in display");
+    assert(s.contains("0..12"), "span in display");
+    assert(s.contains("while"), "hint in display");
+}

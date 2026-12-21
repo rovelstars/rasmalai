@@ -1,0 +1,1487 @@
+//! Rasmalai source formatter, ported from the Rust frontend formatter.
+//!
+//! `Fmt.formatSource` tokenizes the input with its own byte-level
+//! tokenizer and re-emits it with the spacing and layout rules the
+//! stage-0 compiler applies. The output is byte-identical to the Rust
+//! formatter for valid sources, and repeated formatting is a fixed
+//! point. Errors come back as `Err` holding the same message text the
+//! Rust formatter produces.
+import { ByteBuffer } from "@std/bytes";
+
+const FK_WORD: Int = 0;
+const FK_NUM: Int = 1;
+const FK_STR: Int = 2;
+const FK_REGEX: Int = 3;
+const FK_MARKUP: Int = 4;
+const FK_LINE: Int = 5;
+const FK_BLOCK: Int = 6;
+const FK_NEWLINE: Int = 7;
+const FK_LBRACE: Int = 8;
+const FK_RBRACE: Int = 9;
+const FK_LPAREN: Int = 10;
+const FK_RPAREN: Int = 11;
+const FK_LBRACK: Int = 12;
+const FK_RBRACK: Int = 13;
+const FK_COMMA: Int = 14;
+const FK_SEMI: Int = 15;
+const FK_COLON: Int = 16;
+const FK_COLONCOLON: Int = 17;
+const FK_DOT: Int = 18;
+const FK_DOTDOT: Int = 19;
+const FK_OP: Int = 20;
+const FK_QUESTION: Int = 21;
+const FK_QUESTIONQUESTION: Int = 22;
+const FK_QUESTIONDOT: Int = 23;
+const FK_HASH: Int = 24;
+const FK_FATARROW: Int = 25;
+const FK_ARROW: Int = 26;
+
+class ByteText {
+    let buf: ByteBuffer;
+    let bytes: Array<Int>;
+
+    init(text: String) {
+        this.buf = ByteBuffer.fromString(text);
+        this.bytes = this.buf.toArray();
+    }
+
+    fn length(): Int {
+        return this.bytes.length();
+    }
+
+    fn at(i: Int): Int {
+        if i < 0 || i >= this.bytes.length() {
+            return -1;
+        }
+        return this.bytes[i];
+    }
+
+    fn sliceText(s: Int, e: Int): String {
+        let end = e;
+        if end > this.bytes.length() {
+            end = this.bytes.length();
+        }
+        if end <= s {
+            return "";
+        }
+        return this.buf.slice(s, end).readString(0, end - s);
+    }
+
+    fn charAtByte(i: Int): String {
+        let b = this.at(i);
+        if b < 128 {
+            return this.sliceText(i, i + 1);
+        }
+        let pair = ByteBuffer.fromArray([192 + (b >> 6), 128 + (b & 63)]);
+        return pair.readString(0, 2);
+    }
+}
+
+class Ft {
+    let kind: Int;
+    let text: String;
+    let n: Int;
+
+    init(kind: Int, text: String, n: Int) {
+        this.kind = kind;
+        this.text = text;
+        this.n = n;
+    }
+}
+
+fn isTrivia(kind: Int): Bool {
+    return kind == FK_NEWLINE || kind == FK_LINE || kind == FK_BLOCK;
+}
+
+fn isWordStart(b: Int): Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn isWordChar(b: Int): Bool {
+    return isWordStart(b) || (b >= 48 && b <= 57);
+}
+
+fn isDigitByte(b: Int): Bool {
+    return b >= 48 && b <= 57;
+}
+
+fn isHexByte(b: Int): Bool {
+    return isDigitByte(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+}
+
+fn isAlphaByte(b: Int): Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn utf8LenOf(b: Int): Int {
+    if b < 128 {
+        return 1;
+    }
+    if b < 224 {
+        return 2;
+    }
+    if b < 240 {
+        return 3;
+    }
+    return 4;
+}
+
+fn wordInList(w: String, words: Array<String>): Bool {
+    let i = 0;
+    while i < words.length() {
+        if w == words[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fmtRegexOperandExpected(toks: Array<Ft>): Bool {
+    let i = toks.length() - 1;
+    while i >= 0 {
+        if !isTrivia(toks[i].kind) {
+            let prev = toks[i];
+            if prev.kind == FK_WORD {
+                return wordInList(prev.text, ["return", "if", "while", "for", "in", "throw", "case", "await", "let", "const", "else", "do", "guard", "switch", "new"]);
+            }
+            if prev.kind == FK_NUM || prev.kind == FK_STR || prev.kind == FK_REGEX || prev.kind == FK_MARKUP || prev.kind == FK_RPAREN || prev.kind == FK_RBRACK || prev.kind == FK_RBRACE || prev.kind == FK_DOT || prev.kind == FK_QUESTIONDOT {
+                return false;
+            }
+            return true;
+        }
+        i = i - 1;
+    }
+    return true;
+}
+
+fn fmtSkipString(srcs: ByteText, start: Int): Int {
+    let i = start + 1;
+    let depth = 0;
+    while i < srcs.length() {
+        let b = srcs.at(i);
+        if b == 92 {
+            i = i + 2;
+        } else if b == 36 && srcs.at(i + 1) == 123 {
+            i = i + 2;
+            depth = depth + 1;
+        } else if b == 123 && depth > 0 {
+            depth = depth + 1;
+            i = i + 1;
+        } else if b == 125 && depth > 0 {
+            depth = depth - 1;
+            i = i + 1;
+        } else if b == 34 && depth == 0 {
+            return i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return i;
+}
+
+fn fmtSkipBraces(srcs: ByteText, start: Int): Int {
+    let i = start;
+    let depth = 0;
+    while i < srcs.length() {
+        let b = srcs.at(i);
+        if b == 34 {
+            i = fmtSkipString(srcs, i);
+        } else if b == 123 {
+            depth = depth + 1;
+            i = i + 1;
+        } else if b == 125 {
+            depth = depth - 1;
+            i = i + 1;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return i;
+}
+
+fn scanMarkup(srcs: ByteText, start: Int): Int throws {
+    let i = start;
+    let stack: Array<Bool> = [];
+    while true {
+        if i >= srcs.length() {
+            throw "unterminated markup element at byte " + start.toString();
+        }
+        let b = srcs.at(i);
+        if b == 34 {
+            i = fmtSkipString(srcs, i);
+        } else if b == 123 {
+            i = fmtSkipBraces(srcs, i);
+        } else if b == 60 {
+            let next = srcs.at(i + 1);
+            let isClose = next == 47;
+            let tagLike = isClose || next == 62 || (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || next == 95;
+            if !tagLike {
+                i = i + 1;
+            } else {
+                let generic = 0;
+                let j = i + 1;
+                let selfClosing = false;
+                while true {
+                    if j >= srcs.length() {
+                        throw "unterminated markup element at byte " + start.toString();
+                    }
+                    let bj = srcs.at(j);
+                    if bj == 34 {
+                        j = fmtSkipString(srcs, j);
+                    } else if bj == 123 {
+                        j = fmtSkipBraces(srcs, j);
+                    } else if bj == 60 {
+                        generic = generic + 1;
+                        j = j + 1;
+                    } else if bj == 62 {
+                        if generic > 0 {
+                            generic = generic - 1;
+                            j = j + 1;
+                        } else {
+                            selfClosing = srcs.at(j - 1) == 47;
+                            j = j + 1;
+                            break;
+                        }
+                    } else {
+                        j = j + 1;
+                    }
+                }
+                i = j;
+                if isClose {
+                    if stack.length() > 0 {
+                        stack.pop();
+                    }
+                    if stack.length() == 0 {
+                        return i;
+                    }
+                } else if !selfClosing {
+                    stack.push(true);
+                } else if stack.length() == 0 {
+                    return i;
+                }
+            }
+        } else {
+            i = i + utf8LenOf(b);
+        }
+    }
+    return i;
+}
+
+fn tokenize(srcs: ByteText): Array < Ft > throws {
+    let toks: Array<Ft> = [];
+    let i = 0;
+    while i < srcs.length() {
+        let c = srcs.at(i);
+        let operandExpected = fmtRegexOperandExpected(toks);
+        let after = srcs.at(i + 1);
+        let markupAhead = operandExpected && (after == 62 || (after >= 65 && after <= 90) || (after >= 97 && after <= 122) || after == 95);
+        if c == 32 || c == 9 || c == 13 {
+            i = i + 1;
+        } else if c == 10 {
+            let n = 0;
+            while i < srcs.length() && (srcs.at(i) == 10 || srcs.at(i) == 32 || srcs.at(i) == 9 || srcs.at(i) == 13) {
+                if srcs.at(i) == 10 {
+                    n = n + 1;
+                }
+                i = i + 1;
+            }
+            toks.push(new Ft(FK_NEWLINE, "", n));
+        } else if c == 47 && operandExpected && after != 47 && after != 42 && after != 61 {
+            let s = i;
+            let j = i + 1;
+            let inClass = false;
+            let classFirst = 0;
+            let closed = false;
+            while j < srcs.length() {
+                let b = srcs.at(j);
+                if b == 10 || b == 13 {
+                    throw "unterminated regex literal at byte " + s.toString();
+                }
+                if b == 92 {
+                    if j + 1 >= srcs.length() || srcs.at(j + 1) == 10 {
+                        throw "unterminated regex literal at byte " + s.toString();
+                    }
+                    j = j + 2;
+                    continue;
+                }
+                if b == 47 && !inClass {
+                    closed = true;
+                    j = j + 1;
+                    break;
+                }
+                if b == 91 && !inClass {
+                    inClass = true;
+                    classFirst = j + 1;
+                    if srcs.at(classFirst) == 94 {
+                        classFirst = classFirst + 1;
+                    }
+                } else if b == 93 && inClass && j > classFirst {
+                    inClass = false;
+                }
+                j = j + 1;
+            }
+            if !closed {
+                throw "unterminated regex literal at byte " + s.toString();
+            }
+            while j < srcs.length() && isAlphaByte(srcs.at(j)) {
+                j = j + 1;
+            }
+            toks.push(new Ft(FK_REGEX, srcs.sliceText(s, j), 0));
+            i = j;
+        } else if c == 47 && after == 47 {
+            let s = i;
+            while i < srcs.length() && srcs.at(i) != 10 {
+                i = i + 1;
+            }
+            toks.push(new Ft(FK_LINE, srcs.sliceText(s, i), 0));
+        } else if c == 47 && after == 42 {
+            let s = i;
+            let doc = srcs.at(i + 2) == 42 && srcs.at(i + 3) != 47;
+            i = i + 2;
+            if doc {
+                while i + 1 < srcs.length() && !(srcs.at(i) == 42 && srcs.at(i + 1) == 47) {
+                    i = i + 1;
+                }
+                if i + 1 >= srcs.length() {
+                    throw "unterminated block comment at byte " + s.toString();
+                }
+                i = i + 2;
+                toks.push(new Ft(FK_BLOCK, srcs.sliceText(s, i), 0));
+            } else {
+                let depth = 1;
+                while i < srcs.length() && depth > 0 {
+                    if srcs.at(i) == 47 && srcs.at(i + 1) == 42 {
+                        depth = depth + 1;
+                        i = i + 2;
+                    } else if srcs.at(i) == 42 && srcs.at(i + 1) == 47 {
+                        depth = depth - 1;
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                    }
+                }
+                if depth > 0 {
+                    throw "unterminated block comment at byte " + s.toString();
+                }
+                toks.push(new Ft(FK_BLOCK, srcs.sliceText(s, i), 0));
+            }
+        } else if c == 34 {
+            let s = i;
+            i = i + 1;
+            let depth = 0;
+            while i < srcs.length() {
+                let d = srcs.at(i);
+                if d == 92 {
+                    i = i + 2;
+                } else if d == 36 && srcs.at(i + 1) == 123 {
+                    depth = depth + 1;
+                    i = i + 2;
+                } else if d == 123 && depth > 0 {
+                    depth = depth + 1;
+                    i = i + 1;
+                } else if d == 125 && depth > 0 {
+                    depth = depth - 1;
+                    i = i + 1;
+                } else if d == 34 && depth == 0 {
+                    i = i + 1;
+                    break;
+                } else {
+                    i = i + 1;
+                }
+            }
+            let clipped = i;
+            if clipped > srcs.length() {
+                clipped = srcs.length();
+            }
+            if !srcs.sliceText(s, clipped).endsWith("\"") {
+                throw "unterminated string at byte " + s.toString();
+            }
+            toks.push(new Ft(FK_STR, srcs.sliceText(s, i), 0));
+        } else if isDigitByte(c) {
+            let s = i;
+            if c == 48 && (after == 120 || after == 88) {
+                i = i + 2;
+                while i < srcs.length() && (isHexByte(srcs.at(i)) || srcs.at(i) == 95) {
+                    i = i + 1;
+                }
+            } else if c == 48 && (after == 98 || after == 66) {
+                i = i + 2;
+                while i < srcs.length() && (srcs.at(i) == 48 || srcs.at(i) == 49 || srcs.at(i) == 95) {
+                    i = i + 1;
+                }
+            } else {
+                while i < srcs.length() && (isDigitByte(srcs.at(i)) || srcs.at(i) == 95) {
+                    i = i + 1;
+                }
+                if srcs.at(i) == 46 && srcs.at(i + 1) != 46 && isDigitByte(srcs.at(i + 1)) {
+                    i = i + 1;
+                    while i < srcs.length() && (isDigitByte(srcs.at(i)) || srcs.at(i) == 95) {
+                        i = i + 1;
+                    }
+                }
+                if srcs.at(i) == 101 || srcs.at(i) == 69 {
+                    let k = i + 1;
+                    if srcs.at(k) == 43 || srcs.at(k) == 45 {
+                        k = k + 1;
+                    }
+                    let d0 = k;
+                    while k < srcs.length() && (isDigitByte(srcs.at(k)) || srcs.at(k) == 95) {
+                        k = k + 1;
+                    }
+                    if k > d0 {
+                        i = k;
+                    }
+                }
+            }
+            toks.push(new Ft(FK_NUM, srcs.sliceText(s, i), 0));
+        } else if isWordStart(c) {
+            let s = i;
+            while i < srcs.length() && isWordChar(srcs.at(i)) {
+                i = i + 1;
+            }
+            toks.push(new Ft(FK_WORD, srcs.sliceText(s, i), 0));
+        } else if c == 123 {
+            toks.push(new Ft(FK_LBRACE, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 125 {
+            toks.push(new Ft(FK_RBRACE, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 40 {
+            toks.push(new Ft(FK_LPAREN, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 41 {
+            toks.push(new Ft(FK_RPAREN, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 91 {
+            toks.push(new Ft(FK_LBRACK, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 93 {
+            toks.push(new Ft(FK_RBRACK, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 44 {
+            toks.push(new Ft(FK_COMMA, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 59 {
+            toks.push(new Ft(FK_SEMI, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 63 && after == 63 {
+            toks.push(new Ft(FK_QUESTIONQUESTION, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 63 && after == 46 {
+            toks.push(new Ft(FK_QUESTIONDOT, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 63 {
+            toks.push(new Ft(FK_QUESTION, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 35 {
+            toks.push(new Ft(FK_HASH, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 58 && after == 58 {
+            toks.push(new Ft(FK_COLONCOLON, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 58 {
+            toks.push(new Ft(FK_COLON, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 46 && after == 46 {
+            if srcs.at(i + 2) == 61 {
+                toks.push(new Ft(FK_DOTDOT, srcs.sliceText(i, i + 3), 0));
+                i = i + 3;
+            } else {
+                toks.push(new Ft(FK_DOTDOT, srcs.sliceText(i, i + 2), 0));
+                i = i + 2;
+            }
+        } else if c == 46 {
+            toks.push(new Ft(FK_DOT, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 61 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 61 && after == 62 {
+            toks.push(new Ft(FK_FATARROW, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else if c == 33 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 60 && markupAhead {
+            let s = i;
+            let e = scanMarkup(srcs, s);
+            toks.push(new Ft(FK_MARKUP, srcs.sliceText(s, e), 0));
+            i = e;
+        } else if c == 60 && after == 60 {
+            if srcs.at(i + 2) == 61 {
+                toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 3), 0));
+                i = i + 3;
+            } else {
+                toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+                i = i + 2;
+            }
+        } else if c == 62 && after == 62 {
+            if srcs.at(i + 2) == 62 {
+                if srcs.at(i + 3) == 61 {
+                    toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 4), 0));
+                    i = i + 4;
+                } else {
+                    toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 3), 0));
+                    i = i + 3;
+                }
+            } else if srcs.at(i + 2) == 61 {
+                toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 3), 0));
+                i = i + 3;
+            } else {
+                toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+                i = i + 2;
+            }
+        } else if c == 60 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 62 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 43 && after == 43 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 43 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 45 && after == 45 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 45 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 45 && after == 62 {
+            toks.push(new Ft(FK_ARROW, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 42 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 47 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 37 && after == 61 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 38 && after == 38 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 124 && after == 124 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 2), 0));
+            i = i + 2;
+        } else if c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 60 || c == 62 || c == 33 || c == 38 || c == 124 || c == 94 || c == 126 {
+            toks.push(new Ft(FK_OP, srcs.sliceText(i, i + 1), 0));
+            i = i + 1;
+        } else {
+            throw "unexpected character `" + srcs.charAtByte(i) + "` at byte " + i.toString();
+        }
+    }
+    return toks;
+}
+
+fn prevSigIdx(toks: Array<Ft>, i: Int): Int {
+    let j = i;
+    while j > 0 {
+        j = j - 1;
+        if !isTrivia(toks[j].kind) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+fn isControlKeyword(w: String): Bool {
+    return wordInList(w, ["if", "while", "switch", "for", "in", "return", "catch", "throw"]);
+}
+
+fn braceGroupHasTopComma(toks: Array<Ft>, i: Int): Bool {
+    let bdepth = 1;
+    let pdepth = 0;
+    let j = i + 1;
+    while j < toks.length() && bdepth > 0 {
+        let kind = toks[j].kind;
+        if kind == FK_LBRACE {
+            bdepth = bdepth + 1;
+        } else if kind == FK_RBRACE {
+            bdepth = bdepth - 1;
+        } else if kind == FK_LPAREN || kind == FK_LBRACK {
+            pdepth = pdepth + 1;
+        } else if (kind == FK_RPAREN || kind == FK_RBRACK) && pdepth > 0 {
+            pdepth = pdepth - 1;
+        } else if kind == FK_COMMA && bdepth == 1 && pdepth == 0 {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+fn genericDepths(toks: Array<Ft>, generic: Array<Bool>): Array<Int> {
+    let depths: Array<Int> = [];
+    let d = 0;
+    let i = 0;
+    while i < toks.length() {
+        depths.push(d);
+        if generic[i] && toks[i].kind == FK_OP {
+            let text = toks[i].text;
+            if text == "<" {
+                d = d + 1;
+            } else if text == ">" {
+                d = d - 1;
+                if d < 0 {
+                    d = 0;
+                }
+            } else if text == ">>" {
+                d = d - 2;
+                if d < 0 {
+                    d = 0;
+                }
+            } else if text == ">>>" {
+                d = d - 3;
+                if d < 0 {
+                    d = 0;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return depths;
+}
+
+fn braceGroupIsSingleLine(toks: Array<Ft>, i: Int): Bool {
+    let depth = 1;
+    let j = i + 1;
+    while j < toks.length() {
+        let kind = toks[j].kind;
+        if kind == FK_LBRACE {
+            depth = depth + 1;
+        } else if kind == FK_RBRACE {
+            depth = depth - 1;
+            if depth == 0 {
+                return true;
+            }
+        } else if kind == FK_NEWLINE {
+            return false;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+fn genericFollowOk(toks: Array<Ft>, j: Int): Bool {
+    let k = j + 1;
+    while k < toks.length() && isTrivia(toks[k].kind) {
+        k = k + 1;
+    }
+    if k >= toks.length() {
+        return true;
+    }
+    let kind = toks[k].kind;
+    if kind == FK_SEMI || kind == FK_COMMA || kind == FK_RPAREN || kind == FK_RBRACK || kind == FK_RBRACE || kind == FK_LBRACE || kind == FK_LPAREN || kind == FK_COLON || kind == FK_COLONCOLON || kind == FK_DOT || kind == FK_QUESTION || kind == FK_FATARROW || kind == FK_ARROW || kind == FK_NEWLINE {
+        return true;
+    }
+    if kind == FK_WORD {
+        return wordInList(toks[k].text, ["with", "extends", "where", "as"]);
+    }
+    if kind == FK_OP {
+        let text = toks[k].text;
+        return text == "=" || text == ">" || text == ">>" || text == ">>>";
+    }
+    return false;
+}
+
+fn matchGenericBrackets(toks: Array<Ft>): Array<Bool> {
+    let generic: Array<Bool> = [];
+    let i = 0;
+    while i < toks.length() {
+        generic.push(false);
+        i = i + 1;
+    }
+    let a = 0;
+    while a < toks.length() {
+        if toks[a].kind == FK_OP && toks[a].text == "<" {
+            let prev = prevSigIdx(toks, a);
+            let prevOk = prev >= 0 && (toks[prev].kind == FK_WORD || toks[prev].kind == FK_RBRACK || toks[prev].kind == FK_QUESTION);
+            if prevOk {
+                let depth = 1;
+                let paren = 0;
+                let j = a + 1;
+                let close = -1;
+                while j < toks.length() {
+                    let tok = toks[j];
+                    if tok.kind == FK_OP && tok.text == "<" {
+                        depth = depth + 1;
+                    } else if tok.kind == FK_OP && (tok.text == ">" || tok.text == ">>" || tok.text == ">>>") {
+                        let closes = tok.text.length();
+                        if closes >= depth {
+                            close = j;
+                            break;
+                        }
+                        depth = depth - closes;
+                    } else if tok.kind == FK_LPAREN {
+                        paren = paren + 1;
+                    } else if tok.kind == FK_RPAREN && paren > 0 {
+                        paren = paren - 1;
+                    } else if tok.kind == FK_COLON || tok.kind == FK_ARROW {} else if tok.kind == FK_WORD || tok.kind == FK_NUM || tok.kind == FK_COMMA || tok.kind == FK_QUESTION || tok.kind == FK_DOT || tok.kind == FK_DOTDOT || tok.kind == FK_COLONCOLON || tok.kind == FK_LBRACK || tok.kind == FK_RBRACK {} else {
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if close >= 0 && genericFollowOk(toks, close) {
+                    generic[a] = true;
+                    generic[close] = true;
+                }
+            }
+        }
+        a = a + 1;
+    }
+    return generic;
+}
+
+fn matchParens(toks: Array<Ft>): Array<Int> {
+    let m: Array<Int> = [];
+    let i = 0;
+    while i < toks.length() {
+        m.push(-1);
+        i = i + 1;
+    }
+    let stack: Array<Int> = [];
+    let idx = 0;
+    while idx < toks.length() {
+        if toks[idx].kind == FK_LPAREN {
+            stack.push(idx);
+        } else if toks[idx].kind == FK_RPAREN && stack.length() > 0 {
+            let open = stack[stack.length() - 1];
+            stack.pop();
+            m[open] = idx;
+            m[idx] = open;
+        }
+        idx = idx + 1;
+    }
+    return m;
+}
+
+fn splitOnNewline(s: String): Array<String> {
+    let parts: Array<String> = [];
+    let start = 0;
+    while true {
+        let at = s.indexOf("\n", start);
+        if at == -1 {
+            parts.push(s.slice(start, s.length()));
+            return parts;
+        }
+        parts.push(s.slice(start, at));
+        start = at + 1;
+    }
+    return parts;
+}
+
+fn containsInt(xs: Array<Int>, v: Int): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+class OutBuf {
+    let parts: Array<String>;
+    let tail: String;
+    let total: Int;
+
+    init() {
+        this.parts = [];
+        this.tail = "";
+        this.total = 0;
+    }
+
+    fn length(): Int {
+        return this.total;
+    }
+
+    fn push(s: String): Void {
+        if s.length() == 0 {
+            return;
+        }
+        this.parts.push(s);
+        this.total = this.total + s.length();
+        this.tail = this.tail + s;
+        if this.tail.length() > 64 {
+            this.tail = this.tail.slice(this.tail.length() - 64, this.tail.length());
+        }
+    }
+
+    fn endsWith(s: String): Bool {
+        return this.tail.endsWith(s);
+    }
+
+    fn lastChar(): String {
+        if this.tail.length() == 0 {
+            return "";
+        }
+        return this.tail.slice(this.tail.length() - 1, this.tail.length());
+    }
+
+    fn popLastChar(): Void {
+        if this.total <= 0 {
+            return;
+        }
+        this.total = this.total - 1;
+        if this.parts.length() > 0 {
+            let lastIdx = this.parts.length() - 1;
+            let last = this.parts[lastIdx];
+            if last.length() <= 1 {
+                this.parts.pop();
+            } else {
+                this.parts[lastIdx] = last.slice(0, last.length() - 1);
+            }
+        }
+        let rebuilt = "";
+        let idx = this.parts.length() - 1;
+        while idx >= 0 && rebuilt.length() < 64 {
+            rebuilt = this.parts[idx] + rebuilt;
+            idx = idx - 1;
+        }
+        if rebuilt.length() > 64 {
+            rebuilt = rebuilt.slice(rebuilt.length() - 64, rebuilt.length());
+        }
+        this.tail = rebuilt;
+    }
+
+    fn render(): String {
+        return this.parts.join("");
+    }
+}
+
+class FmtStackEntry {
+    let inlineGroup: Bool;
+    let base: Int;
+    let open: Int;
+
+    init(inlineGroup: Bool, base: Int, open: Int) {
+        this.inlineGroup = inlineGroup;
+        this.base = base;
+        this.open = open;
+    }
+}
+
+class FmtEmitter {
+    let toks: Array<Ft>;
+    let m: Array<Int>;
+    let generic: Array<Bool>;
+    let gdepth: Array<Int>;
+    let out: OutBuf;
+    let indent: Int;
+    let start: Bool;
+    let stack: Array<FmtStackEntry>;
+    let stripped: Array<Int>;
+    let strippedFlag: Array<Bool>;
+
+    init(toks: Array<Ft>, m: Array<Int>, generic: Array<Bool>, gdepth: Array<Int>) {
+        this.toks = toks;
+        this.m = m;
+        this.generic = generic;
+        this.gdepth = gdepth;
+        this.out = new OutBuf();
+        this.indent = 0;
+        this.start = true;
+        this.stack = [];
+        this.stripped = [];
+        this.strippedFlag = [];
+        let fi = 0;
+        while fi < toks.length() {
+            this.strippedFlag.push(false);
+            fi = fi + 1;
+        }
+    }
+
+    fn prevSig(i: Int): Int {
+        let j = i;
+        while j > 0 {
+            j = j - 1;
+            if !isTrivia(this.toks[j].kind) && !this.strippedFlag[j] {
+                return j;
+            }
+        }
+        return -1;
+    }
+
+    fn nextSig(i: Int): Int {
+        let j = i + 1;
+        while j < this.toks.length() {
+            if !isTrivia(this.toks[j].kind) && !this.strippedFlag[j] {
+                return j;
+            }
+            j = j + 1;
+        }
+        return -1;
+    }
+
+    fn hasNewlineBetween(i: Int, j: Int): Bool {
+        let k = i + 1;
+        while k < j {
+            if this.toks[k].kind == FK_NEWLINE {
+                return true;
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+
+    fn commaBreaks(i: Int): Bool {
+        if this.gdepth[i] > 0 {
+            return false;
+        }
+        if this.stack.length() == 0 {
+            return false;
+        }
+        let top = this.stack[this.stack.length() - 1];
+        return !top.inlineGroup && this.toks[top.open].kind == FK_LBRACE;
+    }
+
+    fn nl(): Void {
+        while this.out.endsWith(" ") || this.out.endsWith("\t") {
+            this.out.popLastChar();
+        }
+        this.out.push("\n");
+        this.start = true;
+    }
+
+    fn ensureIndent(): Void {
+        if this.start {
+            let k = 0;
+            while k < this.indent {
+                this.out.push("    ");
+                k = k + 1;
+            }
+            this.start = false;
+        }
+    }
+
+    fn sp(): Void {
+        if !this.start && !this.out.endsWith(" ") && !this.out.endsWith("\n") {
+            this.out.push(" ");
+        }
+    }
+
+    fn contLevel(): Int {
+        if this.stack.length() == 0 {
+            return this.indent;
+        }
+        return this.stack[this.stack.length() - 1].base + 1;
+    }
+
+    fn br(): Void {
+        this.nl();
+        this.indent = this.contLevel();
+    }
+
+    fn closerAhead(i: Int): Bool {
+        let n = this.nextSig(i);
+        if n < 0 {
+            return true;
+        }
+        let kind = this.toks[n].kind;
+        return kind == FK_RBRACE || kind == FK_RPAREN || kind == FK_RBRACK;
+    }
+
+    fn rbraceBreaks(i: Int): Bool {
+        let j = i + 1;
+        while j < this.toks.length() && this.strippedFlag[j] {
+            j = j + 1;
+        }
+        if j < this.toks.length() && (this.toks[j].kind == FK_LINE || this.toks[j].kind == FK_BLOCK) {
+            return false;
+        }
+        let n = this.nextSig(i);
+        if n < 0 {
+            return true;
+        }
+        let kind = this.toks[n].kind;
+        let w = this.toks[n].text;
+        if kind == FK_WORD {
+            return !(w == "else" || w == "catch" || w == "finally" || w == "while" || w == "from" || w == "as" || w == "is");
+        }
+        if kind == FK_HASH || kind == FK_LBRACE || kind == FK_NUM || kind == FK_STR || kind == FK_REGEX || kind == FK_MARKUP {
+            return true;
+        }
+        return false;
+    }
+
+    fn importSourceBreaks(i: Int): Bool {
+        if this.toks[i].kind != FK_STR || this.stack.length() != 0 {
+            return false;
+        }
+        let fromOk = false;
+        let prev = this.prevSig(i);
+        if prev >= 0 && this.toks[prev].text == "from" {
+            fromOk = true;
+        } else if prev >= 0 && (this.toks[prev].text == "native" || this.toks[prev].text == "runtime" || this.toks[prev].text == "rust") {
+            let prev2 = this.prevSig(prev);
+            if prev2 >= 0 && this.toks[prev2].text == "from" {
+                fromOk = true;
+            }
+        }
+        if !fromOk {
+            return false;
+        }
+        let next = this.nextSig(i);
+        if next < 0 {
+            return false;
+        }
+        if this.toks[next].kind != FK_WORD {
+            return false;
+        }
+        if !wordInList(this.toks[next].text, ["import", "export", "fn", "class", "struct", "record", "trait", "enum", "native", "const", "static", "pub", "public", "private", "priv", "unsafe", "async", "let"]) {
+            return false;
+        }
+        let k = i + 1;
+        while k < next {
+            if this.toks[k].kind == FK_LINE || this.toks[k].kind == FK_BLOCK {
+                return false;
+            }
+            k = k + 1;
+        }
+        return true;
+    }
+
+    fn isMacroBang(i: Int): Bool {
+        if this.toks[i].kind != FK_OP || this.toks[i].text != "!" {
+            return false;
+        }
+        let prev = this.prevSig(i);
+        if prev < 0 {
+            return false;
+        }
+        let prevKind = this.toks[prev].kind;
+        if prevKind == FK_WORD && isControlKeyword(this.toks[prev].text) {
+            return false;
+        }
+        if !(prevKind == FK_WORD || prevKind == FK_RPAREN || prevKind == FK_RBRACK) {
+            return false;
+        }
+        let next = this.nextSig(i);
+        if next < 0 {
+            return false;
+        }
+        let nextKind = this.toks[next].kind;
+        return (nextKind == FK_LPAREN || nextKind == FK_LBRACK) && !this.hasNewlineBetween(i, next);
+    }
+
+    fn emitWordlike(i: Int): Void {
+        let text = this.toks[i].text;
+        if !this.start {
+            let afterBlock = i > 0 && this.toks[i - 1].kind == FK_BLOCK;
+            let prev = this.prevSig(i);
+            let prevKind = -1;
+            if prev >= 0 {
+                prevKind = this.toks[prev].kind;
+            }
+            if prevKind == FK_WORD || prevKind == FK_NUM || prevKind == FK_STR || prevKind == FK_REGEX || prevKind == FK_MARKUP || prevKind == FK_RPAREN || prevKind == FK_RBRACK || prevKind == FK_RBRACE || prevKind == FK_BLOCK {
+                this.sp();
+            } else {
+                if afterBlock {
+                    this.sp();
+                } else if prev >= 0 && this.toks[prev].kind == FK_OP && (this.toks[prev].text == ">" || this.toks[prev].text == ">>" || this.toks[prev].text == ">>>") && this.generic[prev] {
+                    this.sp();
+                }
+            }
+        }
+        this.ensureIndent();
+        this.out.push(text);
+    }
+
+    fn popStack(): FmtStackEntry {
+        if this.stack.length() == 0 {
+            return new FmtStackEntry(false, 0, 0);
+        }
+        let entry = this.stack[this.stack.length() - 1];
+        this.stack.pop();
+        return entry;
+    }
+
+    fn inStrippedPair(i: Int): Bool {
+        let k = 0;
+        while k + 1 < this.stripped.length() {
+            if this.stripped[k] < i && i < this.stripped[k + 1] {
+                return true;
+            }
+            k = k + 2;
+        }
+        return false;
+    }
+
+    fn run(): Void {
+        let i = 0;
+        while i < this.toks.length() {
+            if this.strippedFlag[i] {
+                i = i + 1;
+                continue;
+            }
+            let kind = this.toks[i].kind;
+            let text = this.toks[i].text;
+            let n = this.toks[i].n;
+            if kind == FK_NEWLINE {
+                if this.inStrippedPair(i) {
+                    this.sp();
+                } else if !this.closerAhead(i) {
+                    let prev = this.prevSig(i);
+                    let prevKind = -1;
+                    if prev >= 0 {
+                        prevKind = this.toks[prev].kind;
+                    }
+                    let blank = n >= 2 && this.out.length() > 0 && prevKind != FK_LBRACE && prevKind != FK_LPAREN && prevKind != FK_LBRACK && prev >= 0;
+                    if !this.start {
+                        this.br();
+                        if blank {
+                            this.nl();
+                        }
+                    } else if blank {
+                        this.nl();
+                    }
+                }
+                i = i + 1;
+            } else if kind == FK_LINE {
+                if !this.start {
+                    this.sp();
+                }
+                this.ensureIndent();
+                this.out.push(text);
+                this.nl();
+                i = i + 1;
+            } else if kind == FK_BLOCK {
+                if !this.start {
+                    this.sp();
+                }
+                this.ensureIndent();
+                let lines = splitOnNewline(text);
+                if lines.length() > 0 {
+                    this.out.push(lines[0]);
+                }
+                let li = 1;
+                while li < lines.length() {
+                    let line = lines[li];
+                    this.nl();
+                    if line.trim().length() == 0 {
+                        li = li + 1;
+                        continue;
+                    }
+                    this.out.push(line);
+                    this.start = false;
+                    li = li + 1;
+                }
+                i = i + 1;
+            } else if kind == FK_LBRACE {
+                if !this.start {
+                    this.sp();
+                }
+                this.ensureIndent();
+                this.out.push("\{");
+                let prev = this.prevSig(i);
+                let inlineGroup = false;
+                if prev >= 0 && this.toks[prev].kind == FK_WORD && wordInList(this.toks[prev].text, ["import", "export", "default"]) {
+                    inlineGroup = !braceGroupHasTopComma(this.toks, i) && braceGroupIsSingleLine(this.toks, i);
+                }
+                this.stack.push(new FmtStackEntry(inlineGroup, this.indent, i));
+                if inlineGroup {
+                    this.sp();
+                } else {
+                    this.indent = this.indent + 1;
+                    let nxt = this.nextSig(i);
+                    if !(nxt >= 0 && this.toks[nxt].kind == FK_RBRACE) {
+                        this.nl();
+                    }
+                }
+                i = i + 1;
+            } else if kind == FK_RBRACE {
+                let entry = this.popStack();
+                this.indent = entry.base;
+                if this.out.endsWith("\{") {
+                    this.out.push("}");
+                    this.start = false;
+                } else if entry.inlineGroup {
+                    while this.out.endsWith(" ") {
+                        this.out.popLastChar();
+                    }
+                    if !this.out.endsWith("\{") {
+                        this.sp();
+                    }
+                    this.out.push("}");
+                    this.start = false;
+                } else {
+                    if !this.start {
+                        this.nl();
+                    }
+                    this.ensureIndent();
+                    this.out.push("}");
+                    this.start = false;
+                }
+                if this.rbraceBreaks(i) {
+                    this.br();
+                }
+                i = i + 1;
+            } else if kind == FK_LPAREN {
+                let stripIt = false;
+                let prev = this.prevSig(i);
+                if prev >= 0 && this.toks[prev].kind == FK_WORD {
+                    let w = this.toks[prev].text;
+                    if (w == "if" || w == "while" || w == "switch") && this.m[i] >= 0 {
+                        let afterClose = this.nextSig(this.m[i]);
+                        if afterClose >= 0 && this.toks[afterClose].kind == FK_LBRACE {
+                            stripIt = true;
+                        }
+                    }
+                }
+                if stripIt {
+                    this.stripped.push(i);
+                    this.stripped.push(this.m[i]);
+                    this.strippedFlag[i] = true;
+                    this.strippedFlag[this.m[i]] = true;
+                    i = i + 1;
+                } else {
+                    if prev >= 0 && this.toks[prev].kind == FK_WORD && isControlKeyword(this.toks[prev].text) {
+                        this.sp();
+                    }
+                    this.ensureIndent();
+                    this.out.push("(");
+                    this.stack.push(new FmtStackEntry(false, this.indent, i));
+                    i = i + 1;
+                }
+            } else if kind == FK_RPAREN || kind == FK_RBRACK {
+                this.popStack();
+                this.ensureIndent();
+                if kind == FK_RPAREN {
+                    this.out.push(")");
+                } else {
+                    this.out.push("]");
+                }
+                i = i + 1;
+            } else if kind == FK_LBRACK {
+                if !this.start {
+                    let prev = this.prevSig(i);
+                    let tight = true;
+                    if prev >= 0 {
+                        let pk = this.toks[prev].kind;
+                        tight = pk == FK_LPAREN || pk == FK_LBRACK || pk == FK_HASH || pk == FK_WORD || pk == FK_NUM || pk == FK_STR || pk == FK_REGEX || pk == FK_RPAREN || pk == FK_RBRACK || pk == FK_RBRACE || this.isMacroBang(prev);
+                    }
+                    if !tight {
+                        this.sp();
+                    }
+                }
+                this.ensureIndent();
+                this.out.push("[");
+                this.stack.push(new FmtStackEntry(false, this.indent, i));
+                i = i + 1;
+            } else if kind == FK_COMMA {
+                this.out.push(",");
+                let nxt = this.nextSig(i);
+                if nxt >= 0 {
+                    let nk = this.toks[nxt].kind;
+                    if nk != FK_RBRACE && nk != FK_RPAREN && nk != FK_RBRACK {
+                        if this.hasNewlineBetween(i, nxt) || this.commaBreaks(i) {
+                            this.br();
+                        } else {
+                            this.sp();
+                        }
+                    }
+                }
+                i = i + 1;
+            } else if kind == FK_SEMI {
+                this.out.push(";");
+                let nxt = this.nextSig(i);
+                let skipNl = false;
+                if nxt >= 0 && (this.toks[nxt].kind == FK_RBRACE || this.toks[nxt].kind == FK_RPAREN) {
+                    skipNl = true;
+                }
+                if nxt < 0 {
+                    skipNl = true;
+                }
+                if !skipNl {
+                    this.nl();
+                }
+                i = i + 1;
+            } else if kind == FK_COLON {
+                this.out.push(":");
+                let nxt = this.nextSig(i);
+                let noSp = false;
+                if nxt < 0 {
+                    noSp = true;
+                } else {
+                    let nk = this.toks[nxt].kind;
+                    if nk == FK_SEMI || nk == FK_COMMA || nk == FK_RPAREN || nk == FK_RBRACK || nk == FK_RBRACE || nk == FK_COLON {
+                        noSp = true;
+                    }
+                }
+                if !noSp {
+                    this.sp();
+                }
+                i = i + 1;
+            } else if kind == FK_COLONCOLON || kind == FK_DOT || kind == FK_DOTDOT {
+                this.ensureIndent();
+                this.out.push(text);
+                i = i + 1;
+            } else if kind == FK_QUESTIONQUESTION {
+                if !this.start {
+                    this.sp();
+                }
+                this.ensureIndent();
+                this.out.push("??");
+                this.sp();
+                i = i + 1;
+            } else if kind == FK_QUESTIONDOT {
+                this.ensureIndent();
+                this.out.push("?.");
+                i = i + 1;
+            } else if kind == FK_QUESTION {
+                this.ensureIndent();
+                this.out.push("?");
+                let nxt = this.nextSig(i);
+                let noSp = false;
+                if nxt < 0 {
+                    noSp = true;
+                } else {
+                    let nk = this.toks[nxt].kind;
+                    if nk == FK_SEMI || nk == FK_COMMA || nk == FK_RPAREN || nk == FK_RBRACK || nk == FK_RBRACE || nk == FK_DOT {
+                        noSp = true;
+                    }
+                }
+                if !noSp {
+                    this.sp();
+                }
+                i = i + 1;
+            } else if kind == FK_HASH {
+                if !this.start {
+                    this.sp();
+                }
+                this.ensureIndent();
+                this.out.push("#");
+                i = i + 1;
+            } else if kind == FK_FATARROW || kind == FK_ARROW {
+                if !this.start {
+                    this.sp();
+                }
+                this.ensureIndent();
+                this.out.push(text);
+                let nxt = this.nextSig(i);
+                let noSp = false;
+                if nxt < 0 {
+                    noSp = true;
+                } else {
+                    let nk = this.toks[nxt].kind;
+                    if nk == FK_SEMI || nk == FK_COMMA || nk == FK_RPAREN || nk == FK_RBRACK || nk == FK_RBRACE {
+                        noSp = true;
+                    }
+                }
+                if !noSp {
+                    this.sp();
+                }
+                i = i + 1;
+            } else if kind == FK_OP {
+                if this.isMacroBang(i) {
+                    this.ensureIndent();
+                    this.out.push("!");
+                    i = i + 1;
+                    continue;
+                }
+                if (text == "<" || text == ">" || text == ">>" || text == ">>>") && this.generic[i] {
+                    this.ensureIndent();
+                    this.out.push(text);
+                    i = i + 1;
+                    continue;
+                }
+                if text == "++" || text == "--" {
+                    let prev = this.prevSig(i);
+                    let postfix = false;
+                    if prev >= 0 {
+                        let pk = this.toks[prev].kind;
+                        postfix = pk == FK_WORD || pk == FK_NUM || pk == FK_STR || pk == FK_REGEX || pk == FK_RPAREN || pk == FK_RBRACK || pk == FK_RBRACE;
+                    }
+                    this.ensureIndent();
+                    if !postfix && !this.start {
+                        let lastCh = this.out.lastChar();
+                        if !(this.out.length() == 0 || lastCh == "(" || lastCh == "[" || lastCh == " ") {
+                            this.sp();
+                        }
+                    }
+                    this.out.push(text);
+                    i = i + 1;
+                    continue;
+                }
+                let prev = this.prevSig(i);
+                let prevIsOperand = false;
+                if prev >= 0 {
+                    let pk = this.toks[prev].kind;
+                    if pk == FK_WORD {
+                        prevIsOperand = !isControlKeyword(this.toks[prev].text);
+                    } else if pk == FK_NUM || pk == FK_STR || pk == FK_REGEX || pk == FK_MARKUP || pk == FK_RPAREN || pk == FK_RBRACK || pk == FK_RBRACE {
+                        prevIsOperand = true;
+                    }
+                }
+                let unary = (text == "-" || text == "!" || text == "&" || text == "~") && !prevIsOperand;
+                if !this.start && !this.out.endsWith("(") && !this.out.endsWith("[") {
+                    this.sp();
+                }
+                this.ensureIndent();
+                this.out.push(text);
+                if !unary {
+                    let nxt = this.nextSig(i);
+                    let noSp = false;
+                    if nxt < 0 {
+                        noSp = true;
+                    } else {
+                        let nk = this.toks[nxt].kind;
+                        if nk == FK_SEMI || nk == FK_COMMA || nk == FK_RPAREN || nk == FK_RBRACK || nk == FK_RBRACE || nk == FK_COLON || nk == FK_DOT || nk == FK_COLONCOLON || nk == FK_QUESTION || nk == FK_DOTDOT {
+                            noSp = true;
+                        }
+                    }
+                    if !noSp {
+                        this.sp();
+                    }
+                }
+                i = i + 1;
+            } else {
+                this.emitWordlike(i);
+                if this.importSourceBreaks(i) {
+                    this.br();
+                }
+                i = i + 1;
+            }
+        }
+    }
+}
+
+fn formatSourceOrThrow(src: String): String throws {
+    let srcs = new ByteText(src);
+    let toks = tokenize(srcs);
+    let m = matchParens(toks);
+    let generic = matchGenericBrackets(toks);
+    let gdepth = genericDepths(toks, generic);
+    let e = new FmtEmitter(toks, m, generic, gdepth);
+    e.run();
+    let out = e.out.render();
+    while out.endsWith(" ") || out.endsWith("\t") {
+        out = out.slice(0, out.length() - 1);
+    }
+    if !out.endsWith("\n") {
+        out = out + "\n";
+    }
+    return out;
+}
+
+export class Fmt {
+    static formatSource(src: String): Result<String, String> {
+        try {
+            return Result.Ok<String, String>(formatSourceOrThrow(src));
+        } catch (err) {
+            return Result.Err<String, String>(err as String);
+        }
+    }
+}

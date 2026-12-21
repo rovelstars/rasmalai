@@ -1,0 +1,61 @@
+import {
+    AuraTheme,
+    Code,
+    ContextLine,
+    Diagnostic,
+    FrameOrigin,
+    Span,
+    StackFrame,
+    TreeHook,
+    escapeJson,
+    lineCol,
+    render
+} from "../lib";
+
+let sample = new TreeHook(
+    "error[E042]: type mismatch in variable assignment",
+    "src/miner.rnx:18:24",
+    [
+        ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+        ContextLine(18, "    let rate: Float = 42;"),
+        ContextLine(19, "    return base * rate;")],
+    18,
+    22,
+    "Int",
+    "Float",
+    "fix: append '.0' to form a Float literal ('42.0')",
+    null,
+    [],
+    0);
+    let traced = new TreeHook(
+        "fatal: boom",
+        "src/main.rnx:4:12",
+        [ContextLine(4, "    return boom()")],
+        4,
+        12,
+        null,
+        null,
+        "note: it broke",
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/main.rnx", 4, 12),
+            new StackFrame(FrameOrigin.Native, "probe::boom", null, null, null)],
+        2);
+        let plain = AuraTheme.plain();
+        let rich = new AuraTheme(true, true);
+        let src = "one\ntwo\u{d}\nthree × four\nfive";
+        let hostile = "msg \"quoted\" \\path\nline2\u{1f} café 🦀";
+        let diag = new Diagnostic(Code.E110, "for (i = 0;;)").withSpan(Span(0, 12)).withHint("use for i in 0..n or while");
+
+        let total = 0;
+        let iter = 0;
+        while iter < 20000 {
+            total = total + render(plain, sample).len();
+            total = total + render(rich, traced).len();
+            let at = lineCol(src, 17);
+            total = total + at.line + at.col;
+            total = total + escapeJson(hostile).len();
+            total = total + diag.toString().len();
+            iter = iter + 1;
+        }
+        println!(total);

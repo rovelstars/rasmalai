@@ -1,0 +1,154 @@
+import { Env } from "@std/env";
+import io from "@std/io";
+import { AtomicInt } from "@std/sync";
+
+export const __FORCE_PLAIN_ID: Int = 773001;
+export const __COLOR_MODE_ID: Int = 773002;
+
+fn forcePlainOutput() {
+    AtomicInt.byId(__FORCE_PLAIN_ID).set(1);
+}
+
+export enum ColorMode {
+    Auto,
+    Always,
+    Never
+}
+
+fn setColorMode(mode: ColorMode) {
+    let code = 0;
+    if mode == ColorMode.Always {
+        code = 1;
+    } else if mode == ColorMode.Never {
+        code = 2;
+    }
+    AtomicInt.byId(__COLOR_MODE_ID).set(code);
+}
+
+fn colorMode(): ColorMode {
+    let code = AtomicInt.byId(__COLOR_MODE_ID).get();
+    if code == 1 {
+        return ColorMode.Always;
+    }
+    if code == 2 {
+        return ColorMode.Never;
+    }
+    return ColorMode.Auto;
+}
+
+export enum Stream {
+    Stdout,
+    Stderr
+}
+
+fn __envTruthy(name: String): Bool {
+    let v = Env.get(name).trim();
+    return v.len() != 0 && v != "0";
+}
+
+fn __envOff(name: String): Bool {
+    return Env.get(name).trim() == "0";
+}
+
+export enum AuraColor {
+    Purple,
+    Green,
+    Orange,
+    Pink,
+    Cyan,
+    Red,
+    Text,
+    Muted
+}
+
+export record Rgb(r: Int, g: Int, b: Int)
+
+extension AuraColor {
+    fn rgb(): Rgb {
+        switch this {
+            case.Purple: return Rgb(162, 119, 255);
+            case.Green: return Rgb(97, 255, 202);
+            case.Orange: return Rgb(255, 202, 133);
+            case.Pink: return Rgb(246, 148, 255);
+            case.Cyan: return Rgb(130, 226, 255);
+            case.Red: return Rgb(255, 103, 103);
+            case.Text: return Rgb(237, 236, 238);
+            case.Muted: return Rgb(109, 109, 109);
+        }
+    }
+
+    fn ansi256(): Int {
+        switch this {
+            case.Purple: return 141;
+            case.Green: return 122;
+            case.Orange: return 216;
+            case.Pink: return 213;
+            case.Cyan: return 117;
+            case.Red: return 203;
+            case.Text: return 255;
+            case.Muted: return 242;
+        }
+    }
+}
+
+export class AuraTheme {
+    let enabled: Bool;
+    let truecolor: Bool;
+
+    init(enabled: Bool, truecolor: Bool) {
+        this.enabled = enabled;
+        this.truecolor = truecolor;
+    }
+
+    static fn plain(): AuraTheme {
+        return new AuraTheme(false, false);
+    }
+
+    static fn active(): AuraTheme {
+        return AuraTheme.forStream(Stream.Stdout);
+    }
+
+    static fn forStream(stream: Stream): AuraTheme {
+        if AtomicInt.byId(__FORCE_PLAIN_ID).get() == 1 {
+            return AuraTheme.plain();
+        }
+        let enabled = false;
+        let mode = colorMode();
+        if mode == ColorMode.Never {
+            enabled = false;
+        } else if mode == ColorMode.Always {
+            enabled = true;
+        } else if Env.has("NO_COLOR") && Env.get("NO_COLOR").len() != 0 {
+            enabled = false;
+        } else if Env.get("TERM") == "dumb" {
+            enabled = false;
+        } else if __envOff("CLICOLOR") {
+            enabled = false;
+        } else if __envTruthy("CLICOLOR_FORCE") || __envTruthy("FORCE_COLOR") {
+            enabled = true;
+        } else {
+            enabled = io.isTTY();
+        }
+        if !enabled {
+            return AuraTheme.plain();
+        }
+        let colorterm = Env.get("COLORTERM");
+        let truecolor = colorterm == "truecolor" || colorterm == "24bit";
+        return new AuraTheme(true, truecolor);
+    }
+
+    fn paintInto(color: AuraColor, text: String, out: String): String {
+        if !this.enabled {
+            return out + text;
+        }
+        if this.truecolor {
+            let c = color.rgb();
+            return out + "\u{1b}[38;2;" + c.r.toString() + ";" + c.g.toString() + ";" + c.b.toString() + "m" + text + "\u{1b}[0m";
+        }
+        return out + "\u{1b}[38;5;" + color.ansi256().toString() + "m" + text + "\u{1b}[0m";
+    }
+
+    fn paint(color: AuraColor, text: String): String {
+        return this.paintInto(color, text, "");
+    }
+}

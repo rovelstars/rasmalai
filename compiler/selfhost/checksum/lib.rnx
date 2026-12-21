@@ -1,0 +1,271 @@
+//! SHA-256 and package checksums, ported from the Rust frontend.
+//!
+//! `Sha256` wraps the incremental hasher from `@std/crypto` behind the
+//! update/finish shape the Rust `checksum` module exposes. The
+//! manifest digest framing (length-prefixed entries with every chunk
+//! hash decoded from hex) and the package checksum walk (sorted
+//! relative paths, a NUL separator after each path, the manifest and
+//! `.rnx` files only, `target`/`tests`/hidden directories excluded)
+//! reproduce the Rust bytes exactly.
+import { ByteBuffer } from "@std/bytes";
+import {
+    Hasher,
+    HashAlgorithm
+} from "@std/crypto";
+import { sortInPlaceBy } from "@std/collections";
+import fs from "@std/fs";
+
+export class Sha256 {
+    let hasher: Hasher;
+
+    init() {
+        this.hasher = new Hasher(HashAlgorithm.Sha256);
+    }
+
+    fn update(bytes: Array<Int>): Void {
+        this.hasher.update(ByteBuffer.fromArray(bytes));
+    }
+
+    fn finish(): Array<Int> {
+        return this.hasher.finish().toArray();
+    }
+
+    static hexOf(digest: Array<Int>): String {
+        let digits = "0123456789abcdef";
+        let out = "";
+        let i = 0;
+        while i < digest.length() {
+            let b = digest[i];
+            out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+            out = out + digits.slice(b & 15, (b & 15) + 1);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    static hexdigest(bytes: Array<Int>): String {
+        let h = new Sha256();
+        h.update(bytes);
+        return Sha256.hexOf(h.finish());
+    }
+}
+
+export class DigestEntry {
+    let name: String;
+    let size: Int;
+    let dir: Bool;
+    let chunks: Array<String>;
+
+    init(name: String, size: Int, dir: Bool, chunks: Array<String>) {
+        this.name = name;
+        this.size = size;
+        this.dir = dir;
+        this.chunks = chunks;
+    }
+}
+
+fn hexDigitValueOf(b: Int): Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return -1;
+}
+
+fn hexByte(hi: Int, lo: Int): Int throws {
+    let hiV = hexDigitValueOf(hi);
+    let loV = hexDigitValueOf(lo);
+    if hiV < 0 || loV < 0 {
+        throw "manifest digest holds a non-hex chunk hash";
+    }
+    return (hiV << 4) | loV;
+}
+
+fn appendBytes(out: Array<Int>, bytes: Array<Int>): Void {
+    let i = 0;
+    while i < bytes.length() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn appendU32Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 4 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn appendU64Le(out: Array<Int>, v: Int): Void {
+    let i = 0;
+    while i < 8 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+}
+
+fn manifestDigestBytesOrThrow(entries: Array<DigestEntry>): Array < Int > throws {
+    let out: Array<Int> = [];
+    let e = 0;
+    while e < entries.length() {
+        let entry = entries[e];
+        let nameBytes = ByteBuffer.fromString(entry.name).toArray();
+        appendU32Le(out, nameBytes.length());
+        appendBytes(out, nameBytes);
+        appendU64Le(out, entry.size);
+        if entry.dir {
+            out.push(1);
+        } else {
+            out.push(0);
+        }
+        appendU32Le(out, entry.chunks.length());
+        let c = 0;
+        while c < entry.chunks.length() {
+            let raw = ByteBuffer.fromString(entry.chunks[c]).toArray();
+            if raw.length() != 64 {
+                throw "manifest digest holds a malformed chunk hash";
+            }
+            let i = 0;
+            while i < 32 {
+                out.push(hexByte(raw[2 * i], raw[2 * i + 1]));
+                i = i + 1;
+            }
+            c = c + 1;
+        }
+        e = e + 1;
+    }
+    return out;
+}
+
+fn compareStrings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn excludedName(name: String): Bool {
+    return name == ".git" || name == "target" || name == "tests" || name.startsWith(".");
+}
+
+fn joinPath(dir: String, name: String): String {
+    if dir == "/" {
+        return "/" + name;
+    }
+    return dir + "/" + name;
+}
+
+fn computePackageChecksumOrThrow(dir: String): String throws {
+    let rootRes = fs.canonicalize(dir);
+    if rootRes.isErr() {
+        throw "cannot read `" + dir + "`";
+    }
+    let root = rootRes.unwrap();
+    let files: Array<String> = [];
+    let paths: Array<String> = [root];
+    let rels: Array<String> = [""];
+    while paths.length() > 0 {
+        let last = paths.length() - 1;
+        let d = paths[last];
+        let rel = rels[last];
+        paths.pop();
+        rels.pop();
+        let namesRes = fs.readDir(d);
+        if namesRes.isErr() {
+            throw "cannot read `" + d + "`";
+        }
+        let names = namesRes.unwrap();
+        let n = 0;
+        while n < names.length() {
+            let name = names[n];
+            let childRel = name;
+            if rel != "" {
+                childRel = rel + "/" + name;
+            }
+            let childPath = joinPath(d, name);
+            if !fs.readLink(childPath).isOk() {
+                if fs.isDir(childPath) {
+                    if !excludedName(name) {
+                        paths.push(childPath);
+                        rels.push(childRel);
+                    }
+                } else if fs.isFile(childPath) {
+                    if name == "Project.config" || name.endsWith(".rnx") {
+                        files.push(childRel);
+                    }
+                }
+            }
+            n = n + 1;
+        }
+    }
+    sortInPlaceBy(files, (a: String, b: String): Int => compareStrings(a, b));
+    let h = new Sha256();
+    let f = 0;
+    while f < files.length() {
+        let rel = files[f];
+        h.update(ByteBuffer.fromString(rel).toArray());
+        h.update([0]);
+        let bytesRes = fs.readBytes(joinPath(root, rel));
+        if bytesRes.isErr() {
+            throw "cannot read `" + rel + "`";
+        }
+        h.update(bytesRes.unwrap().toArray());
+        f = f + 1;
+    }
+    return Sha256.hexOf(h.finish());
+}
+
+export class Checksum {
+    static hexOf(digest: Array<Int>): String {
+        return Sha256.hexOf(digest);
+    }
+
+    static manifestDigestBytes(entries: Array<DigestEntry>): Result<Array<Int>, String> {
+        try {
+            return Result.Ok<Array<Int>, String>(manifestDigestBytesOrThrow(entries));
+        } catch (err) {
+            return Result.Err<Array<Int>, String>(err as String);
+        }
+    }
+
+    static manifestDigestHex(entries: Array<DigestEntry>): Result<String, String> {
+        try {
+            return Result.Ok<String, String>(Sha256.hexdigest(manifestDigestBytesOrThrow(entries)));
+        } catch (err) {
+            return Result.Err<String, String>(err as String);
+        }
+    }
+
+    static manifestDigestHexBorrowed(entries: Array<DigestEntry>): Result<String, String> {
+        return Checksum.manifestDigestHex(entries);
+    }
+
+    static computePackageChecksum(dir: String): Result<String, String> {
+        try {
+            return Result.Ok<String, String>(computePackageChecksumOrThrow(dir));
+        } catch (err) {
+            return Result.Err<String, String>(err as String);
+        }
+    }
+}

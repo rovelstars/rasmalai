@@ -1,0 +1,1286 @@
+//! Token-preserving minifier, ported from the Rust frontend minifier.
+//!
+//! `Minify.minifySource` lexes with a port of the Rust lexer and joins
+//! the token lexemes verbatim, inserting one space only where two
+//! neighbouring bytes would otherwise merge into a different token.
+//! `Minify.verifyAndMinify` mirrors the publish check: the input must
+//! already be formatted, and minifying must round-trip through the
+//! lexer unchanged and be idempotent.
+import { ByteBuffer } from "@std/bytes";
+import { formatSourceOrThrow } from "./lib";
+
+class LexText {
+    let buf: ByteBuffer;
+    let bytes: Array<Int>;
+
+    init(text: String) {
+        this.buf = ByteBuffer.fromString(text);
+        this.bytes = this.buf.toArray();
+    }
+
+    fn length(): Int {
+        return this.bytes.length();
+    }
+
+    fn at(i: Int): Int {
+        if i < 0 || i >= this.bytes.length() {
+            return -1;
+        }
+        return this.bytes[i];
+    }
+
+    fn sliceText(s: Int, e: Int): String {
+        let end = e;
+        if end > this.bytes.length() {
+            end = this.bytes.length();
+        }
+        if end <= s {
+            return "";
+        }
+        return this.buf.slice(s, end).readString(0, end - s);
+    }
+
+    fn charAtByte(i: Int): String {
+        let b = this.at(i);
+        if b < 128 {
+            return this.sliceText(i, i + 1);
+        }
+        let pair = ByteBuffer.fromArray([192 + (b >> 6), 128 + (b & 63)]);
+        return pair.readString(0, 2);
+    }
+}
+
+class Mt {
+    let kind: String;
+    let text: String;
+
+    init(kind: String, text: String) {
+        this.kind = kind;
+        this.text = text;
+    }
+}
+
+class LexFrame {
+    let kind: String;
+    let close: Bool;
+    let generic: Int;
+    let depth: Int;
+    let open: Int;
+
+    init(kind: String, close: Bool, generic: Int, depth: Int, open: Int) {
+        this.kind = kind;
+        this.close = close;
+        this.generic = generic;
+        this.depth = depth;
+        this.open = open;
+    }
+}
+
+fn utf8LenOfByte(b: Int): Int {
+    if b < 128 {
+        return 1;
+    }
+    if b < 224 {
+        return 2;
+    }
+    if b < 240 {
+        return 3;
+    }
+    return 4;
+}
+
+fn isWordByte(b: Int): Bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn isOpByte(b: Int): Bool {
+    return b == 43 || b == 45 || b == 42 || b == 47 || b == 37 || b == 60 || b == 62 || b == 61 || b == 33 || b == 38 || b == 124 || b == 63 || b == 58 || b == 46 || b == 94 || b == 126;
+}
+
+fn needsSpace(prev: Int, next: Int): Bool {
+    return (isWordByte(prev) && isWordByte(next)) || (isOpByte(prev) && isOpByte(next));
+}
+
+fn kindInList(kind: String, kinds: Array<String>): Bool {
+    let i = 0;
+    while i < kinds.length() {
+        if kind == kinds[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn markupOperandExpected(kind: String): Bool {
+    if kind == "" {
+        return true;
+    }
+    return kindInList(kind, ["LParen", "LBracket", "LBrace", "RBrace", "Comma", "Semi", "Colon", "Question", "QuestionQuestion", "DotDot", "DotDotEq", "Ellipsis", "Eq", "PlusEq", "MinusEq", "StarEq", "SlashEq", "PercentEq", "ShlEq", "ShrEq", "ZshrEq", "EqEq", "BangEq", "Plus", "Minus", "Star", "Slash", "Percent", "Bang", "Amp", "AmpAmp", "Pipe", "PipePipe", "Caret", "Tilde", "Lt", "LtEq", "Gt", "GtEq", "Shl", "Shr", "Zshr", "Arrow", "FatArrow", "InterpOpen", "Return", "If", "While", "For", "In", "Throw", "Case", "Await", "Let", "Const", "Else", "Do", "Guard", "Switch", "Unsafe", "Async"]);
+}
+
+fn regexOperandExpected(kind: String): Bool {
+    if kind == "" {
+        return true;
+    }
+    return !kindInList(kind, ["Ident", "Int", "UInt", "Float", "True", "False", "Null", "This", "Super", "RParen", "RBracket", "RBrace", "StrClose", "InterpClose", "PlusPlus", "MinusMinus", "RegexLit", "MarkupText", "Dot", "Eof"]);
+}
+
+fn keywordKind(word: String): String {
+    if word == "true" {
+        return "True";
+    }
+    if word == "false" {
+        return "False";
+    }
+    if word == "null" {
+        return "Null";
+    }
+    if word == "this" {
+        return "This";
+    }
+    if word == "super" {
+        return "Super";
+    }
+    if word == "class" {
+        return "Class";
+    }
+    if word == "struct" {
+        return "Struct";
+    }
+    if word == "record" {
+        return "Record";
+    }
+    if word == "trait" {
+        return "Trait";
+    }
+    if word == "interface" {
+        return "Interface";
+    }
+    if word == "extension" {
+        return "Extension";
+    }
+    if word == "enum" {
+        return "Enum";
+    }
+    if word == "fn" {
+        return "Fn";
+    }
+    if word == "init" {
+        return "Init";
+    }
+    if word == "new" {
+        return "New";
+    }
+    if word == "deinit" {
+        return "Deinit";
+    }
+    if word == "onReload" {
+        return "OnReload";
+    }
+    if word == "extends" {
+        return "Extends";
+    }
+    if word == "with" {
+        return "With";
+    }
+    if word == "let" {
+        return "Let";
+    }
+    if word == "const" {
+        return "Const";
+    }
+    if word == "static" {
+        return "Static";
+    }
+    if word == "if" {
+        return "If";
+    }
+    if word == "else" {
+        return "Else";
+    }
+    if word == "for" {
+        return "For";
+    }
+    if word == "while" {
+        return "While";
+    }
+    if word == "in" {
+        return "In";
+    }
+    if word == "return" {
+        return "Return";
+    }
+    if word == "break" {
+        return "Break";
+    }
+    if word == "continue" {
+        return "Continue";
+    }
+    if word == "try" {
+        return "Try";
+    }
+    if word == "catch" {
+        return "Catch";
+    }
+    if word == "finally" {
+        return "Finally";
+    }
+    if word == "throw" {
+        return "Throw";
+    }
+    if word == "throws" {
+        return "Throws";
+    }
+    if word == "defer" {
+        return "Defer";
+    }
+    if word == "guard" {
+        return "Guard";
+    }
+    if word == "switch" {
+        return "Switch";
+    }
+    if word == "case" {
+        return "Case";
+    }
+    if word == "default" {
+        return "Default";
+    }
+    if word == "do" {
+        return "Do";
+    }
+    if word == "fallthrough" {
+        return "Fallthrough";
+    }
+    if word == "is" {
+        return "Is";
+    }
+    if word == "import" {
+        return "Import";
+    }
+    if word == "export" {
+        return "Export";
+    }
+    if word == "from" {
+        return "From";
+    }
+    if word == "as" {
+        return "As";
+    }
+    if word == "public" || word == "pub" {
+        return "Public";
+    }
+    if word == "private" {
+        return "Private";
+    }
+    if word == "unsafe" {
+        return "Unsafe";
+    }
+    if word == "comptime" {
+        return "Comptime";
+    }
+    if word == "native" {
+        return "Native";
+    }
+    if word == "runtime" {
+        return "Runtime";
+    }
+    if word == "async" {
+        return "Async";
+    }
+    if word == "await" {
+        return "Await";
+    }
+    if word == "pass" {
+        return "Pass";
+    }
+    return "";
+}
+
+fn prevSigKind(toks: Array<Mt>): String {
+    let i = toks.length() - 1;
+    while i >= 0 {
+        let kind = toks[i].kind;
+        if kind != "DocComment" && kind != "DocModule" {
+            return kind;
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn stripUnderscores(s: String): String {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < s.length() {
+        let ch = s.slice(i, i + 1);
+        if ch != "_" {
+            out.push(ch);
+        }
+        i = i + 1;
+    }
+    return out.join("");
+}
+
+fn lexCompare(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn intKindForValue(digits: String, u64Max: String, i64Max: String): String {
+    if digits.length() > u64Max.length() || (digits.length() == u64Max.length() && lexCompare(digits, u64Max) > 0) {
+        return "TooBig";
+    }
+    if digits.length() > i64Max.length() || (digits.length() == i64Max.length() && lexCompare(digits, i64Max) > 0) {
+        return "UInt";
+    }
+    return "Int";
+}
+
+fn classifyHexInt(raw: String): String throws {
+    let cleaned = stripUnderscores(raw);
+    let lowered: Array<String> = [];
+    let i = 0;
+    while i < cleaned.length() {
+        let c = cleaned.charCodeAt(i);
+        if c >= 65 && c <= 70 {
+            c = c + 32;
+        }
+        lowered.push("0123456789abcdef".slice(c - 48, c - 47));
+        i = i + 1;
+    }
+    let digits = lowered.join("");
+    if digits.length() > 16 {
+        throw "hex literal exceeds 64 bits";
+    }
+    let padded = digits;
+    while padded.length() < 16 {
+        padded = "0" + padded;
+    }
+    if lexCompare(padded, "7fffffffffffffff") > 0 {
+        return "UInt";
+    }
+    return "Int";
+}
+
+fn classifyDecInt(raw: String): String throws {
+    let cleaned = stripUnderscores(raw);
+    let digits = cleaned;
+    while digits.length() > 1 && digits.slice(0, 1) == "0" {
+        digits = digits.slice(1, digits.length());
+    }
+    let kind = intKindForValue(digits, "18446744073709551615", "9223372036854775807");
+    if kind == "TooBig" {
+        throw "integer literal exceeds 64 bits";
+    }
+    return kind;
+}
+
+fn classifyBinInt(raw: String): String throws {
+    let cleaned = stripUnderscores(raw);
+    let digits = cleaned;
+    while digits.length() > 1 && digits.slice(0, 1) == "0" {
+        digits = digits.slice(1, digits.length());
+    }
+    if digits.length() > 64 {
+        throw "binary literal exceeds 64 bits";
+    }
+    if digits.length() == 64 {
+        return "UInt";
+    }
+    return "Int";
+}
+
+fn topFrame(frames: Array<LexFrame>): LexFrame {
+    return frames[frames.length() - 1];
+}
+
+fn popFrame(frames: Array<LexFrame>): Void {
+    if frames.length() > 0 {
+        frames.pop();
+    }
+}
+
+fn flushStrText(toks: Array<Mt>, srcs: LexText, segStart: Int, segEnd: Int): Void {
+    if segStart >= 0 && segEnd > segStart {
+        toks.push(new Mt("StrText", srcs.sliceText(segStart, segEnd)));
+    }
+}
+
+fn hexDigitValueOf(b: Int): Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return -1;
+}
+
+fn lexSource(srcs: LexText): Array < Mt > throws {
+    let toks: Array<Mt> = [];
+    let frames: Array<LexFrame> = [new LexFrame("Code", false, 0, 0, 0)];
+    let i = 0;
+    let strSegStart = -1;
+    while i < srcs.length() {
+        let c = srcs.at(i);
+        if topFrame(frames).kind == "Str" {
+            if c == 34 {
+                flushStrText(toks, srcs, strSegStart, i);
+                strSegStart = -1;
+                toks.push(new Mt("StrClose", srcs.sliceText(i, i + 1)));
+                popFrame(frames);
+                i = i + 1;
+            } else if c == 123 {
+                let next = srcs.at(i + 1);
+                if next == 123 || next == 125 {
+                    if strSegStart < 0 {
+                        strSegStart = i;
+                    }
+                    i = i + 2;
+                } else {
+                    flushStrText(toks, srcs, strSegStart, i);
+                    strSegStart = -1;
+                    toks.push(new Mt("InterpOpen", srcs.sliceText(i, i + 1)));
+                    frames.push(new LexFrame("Interp", false, 0, 0, 0));
+                    i = i + 1;
+                }
+            } else if c == 36 {
+                if srcs.at(i + 1) == 123 {
+                    flushStrText(toks, srcs, strSegStart, i);
+                    strSegStart = -1;
+                    toks.push(new Mt("InterpOpen", srcs.sliceText(i, i + 2)));
+                    frames.push(new LexFrame("Interp", false, 0, 0, 0));
+                    i = i + 2;
+                } else {
+                    if strSegStart < 0 {
+                        strSegStart = i;
+                    }
+                    i = i + 1;
+                }
+            } else if c == 92 {
+                if i + 1 >= srcs.length() {
+                    throw "dangling backslash";
+                }
+                let e = srcs.at(i + 1);
+                if e == 110 || e == 116 || e == 34 || e == 92 || e == 123 {
+                    if strSegStart < 0 {
+                        strSegStart = i;
+                    }
+                    i = i + 2;
+                } else if e == 117 {
+                    let hexStart = i + 2;
+                    if srcs.at(hexStart) != 123 {
+                        throw "bad escape \\u (expected \\u\{...})";
+                    }
+                    let j = hexStart + 1;
+                    while j < srcs.length() && hexDigitValueOf(srcs.at(j)) >= 0 {
+                        j = j + 1;
+                    }
+                    if j == hexStart + 1 || j - (hexStart + 1) > 6 || srcs.at(j) != 125 {
+                        throw "bad unicode escape (expected \\u\{1-6 hex digits})";
+                    }
+                    let cp = 0;
+                    let k = hexStart + 1;
+                    while k < j {
+                        cp = cp * 16 + hexDigitValueOf(srcs.at(k));
+                        k = k + 1;
+                    }
+                    if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                        throw "invalid unicode scalar";
+                    }
+                    if strSegStart < 0 {
+                        strSegStart = i;
+                    }
+                    i = j + 1;
+                } else {
+                    let ech = srcs.charAtByte(i + 1);
+                    if e < 128 {
+                        throw "bad escape \\" + ech;
+                    }
+                    throw "bad escape \\" + srcs.sliceText(i + 1, i + 1 + utf8LenOfByte(e));
+                }
+            } else {
+                if strSegStart < 0 {
+                    strSegStart = i;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+        if topFrame(frames).kind == "Markup" {
+            let open = topFrame(frames).open;
+            let start = i;
+            while i < srcs.length() {
+                let b = srcs.at(i);
+                if b == 123 {
+                    break;
+                }
+                if b == 60 {
+                    let next = srcs.at(i + 1);
+                    let tagLike = next == 47 || next == 62 || (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || next == 95;
+                    if tagLike {
+                        break;
+                    }
+                }
+                i = i + utf8LenOfByte(srcs.at(i));
+            }
+            if i >= srcs.length() {
+                throw "unterminated markup element";
+            }
+            let raw = srcs.sliceText(start, i);
+            if raw.trim().length() > 0 {
+                toks.push(new Mt("MarkupText", raw));
+            }
+            if srcs.at(i) == 123 {
+                frames.push(new LexFrame("MarkupExpr", false, 0, 0, open));
+                toks.push(new Mt("LBrace", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            } else {
+                let isClose = srcs.at(i + 1) == 47;
+                frames.push(new LexFrame("MarkupHeader", isClose, 0, 0, i));
+                toks.push(new Mt("Lt", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+            continue;
+        }
+        if topFrame(frames).kind == "MarkupHeader" {
+            if c == 62 {
+                let header = topFrame(frames);
+                let close = header.close;
+                let generic = header.generic;
+                let open = header.open;
+                let selfClosing = prevSigKind(toks) == "Slash";
+                toks.push(new Mt("Gt", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+                if generic > 0 {
+                    let hf = topFrame(frames);
+                    hf.generic = hf.generic - 1;
+                } else {
+                    popFrame(frames);
+                    if close {
+                        if topFrame(frames).kind == "Markup" {
+                            popFrame(frames);
+                        }
+                    } else if !selfClosing {
+                        frames.push(new LexFrame("Markup", false, 0, 0, open));
+                    }
+                }
+                continue;
+            }
+            if c == 60 {
+                let hf2 = topFrame(frames);
+                hf2.generic = hf2.generic + 1;
+                toks.push(new Mt("Lt", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+                continue;
+            }
+            if c == 47 {
+                toks.push(new Mt("Slash", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+                continue;
+            }
+            if c == 123 {
+                frames.push(new LexFrame("MarkupExpr", false, 0, 0, topFrame(frames).open));
+                toks.push(new Mt("LBrace", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+                continue;
+            }
+        }
+        let after = srcs.at(i + 1);
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            i = i + 1;
+        } else if c == 47 && after == 42 {
+            let doc = srcs.at(i + 2) == 42 && srcs.at(i + 3) != 47;
+            let contentStart = i + 2;
+            if doc {
+                contentStart = i + 3;
+            }
+            let j = contentStart;
+            while j + 1 < srcs.length() && !(srcs.at(j) == 42 && srcs.at(j + 1) == 47) {
+                j = j + 1;
+            }
+            if j + 1 >= srcs.length() {
+                throw "unterminated block comment";
+            }
+            if doc {
+                toks.push(new Mt("DocComment", srcs.sliceText(i, j + 2)));
+            }
+            i = j + 2;
+        } else if c == 47 && after == 47 {
+            if srcs.at(i + 2) == 33 {
+                let segStart = i;
+                while srcs.at(i) == 47 && srcs.at(i + 1) == 47 && srcs.at(i + 2) == 33 {
+                    i = i + 3;
+                    while i < srcs.length() && srcs.at(i) != 10 {
+                        i = i + 1;
+                    }
+                    if i < srcs.length() && srcs.at(i) == 10 {
+                        i = i + 1;
+                    }
+                }
+                toks.push(new Mt("DocModule", srcs.sliceText(segStart, i)));
+            } else {
+                while i < srcs.length() && srcs.at(i) != 10 {
+                    i = i + 1;
+                }
+            }
+        } else if c == 34 {
+            toks.push(new Mt("StrOpen", srcs.sliceText(i, i + 1)));
+            frames.push(new LexFrame("Str", false, 0, 0, i));
+            strSegStart = -1;
+            i = i + 1;
+        } else if c == 123 {
+            let topKind = topFrame(frames).kind;
+            if topKind == "Interp" || topKind == "MarkupExpr" {
+                let fr = topFrame(frames);
+                fr.depth = fr.depth + 1;
+            }
+            toks.push(new Mt("LBrace", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 125 {
+            let topKind = topFrame(frames).kind;
+            if topKind == "Interp" && topFrame(frames).depth == 0 {
+                popFrame(frames);
+                toks.push(new Mt("InterpClose", srcs.sliceText(i, i + 1)));
+            } else if topKind == "MarkupExpr" && topFrame(frames).depth == 0 {
+                popFrame(frames);
+                toks.push(new Mt("RBrace", srcs.sliceText(i, i + 1)));
+            } else if topKind == "Interp" || topKind == "MarkupExpr" {
+                let fr = topFrame(frames);
+                fr.depth = fr.depth - 1;
+                toks.push(new Mt("RBrace", srcs.sliceText(i, i + 1)));
+            } else {
+                toks.push(new Mt("RBrace", srcs.sliceText(i, i + 1)));
+            }
+            i = i + 1;
+        } else if c == 40 {
+            toks.push(new Mt("LParen", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 41 {
+            toks.push(new Mt("RParen", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 91 {
+            toks.push(new Mt("LBracket", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 93 {
+            toks.push(new Mt("RBracket", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 44 {
+            toks.push(new Mt("Comma", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 59 {
+            toks.push(new Mt("Semi", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 63 {
+            if after == 63 {
+                toks.push(new Mt("QuestionQuestion", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else if after == 46 {
+                toks.push(new Mt("QuestionDot", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Question", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 35 {
+            toks.push(new Mt("Hash", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 46 {
+            if after == 46 {
+                if srcs.at(i + 2) == 46 {
+                    toks.push(new Mt("Ellipsis", srcs.sliceText(i, i + 3)));
+                    i = i + 3;
+                } else if srcs.at(i + 2) == 61 {
+                    toks.push(new Mt("DotDotEq", srcs.sliceText(i, i + 3)));
+                    i = i + 3;
+                } else {
+                    toks.push(new Mt("DotDot", srcs.sliceText(i, i + 2)));
+                    i = i + 2;
+                }
+            } else {
+                toks.push(new Mt("Dot", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 58 {
+            if after == 58 {
+                throw "'::' is not valid syntax in Rasmalai; use '.' for namespacing and member access";
+            }
+            toks.push(new Mt("Colon", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 61 {
+            if after == 61 {
+                toks.push(new Mt("EqEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else if after == 62 {
+                toks.push(new Mt("FatArrow", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Eq", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 33 {
+            if after == 61 {
+                toks.push(new Mt("BangEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Bang", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 60 {
+            let markupEntry = markupOperandExpected(prevSigKind(toks)) && topFrame(frames).kind != "MarkupHeader" && (after == 62 || (after >= 65 && after <= 90) || (after >= 97 && after <= 122) || after == 95);
+            if markupEntry {
+                frames.push(new LexFrame("MarkupHeader", false, 0, 0, i));
+                toks.push(new Mt("Lt", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            } else if after == 60 {
+                if srcs.at(i + 2) == 61 {
+                    toks.push(new Mt("ShlEq", srcs.sliceText(i, i + 3)));
+                    i = i + 3;
+                } else {
+                    toks.push(new Mt("Shl", srcs.sliceText(i, i + 2)));
+                    i = i + 2;
+                }
+            } else if after == 61 {
+                toks.push(new Mt("LtEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Lt", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 62 {
+            if after == 62 {
+                if srcs.at(i + 2) == 62 {
+                    if srcs.at(i + 3) == 61 {
+                        toks.push(new Mt("ZshrEq", srcs.sliceText(i, i + 4)));
+                        i = i + 4;
+                    } else {
+                        toks.push(new Mt("Zshr", srcs.sliceText(i, i + 3)));
+                        i = i + 3;
+                    }
+                } else if srcs.at(i + 2) == 61 {
+                    toks.push(new Mt("ShrEq", srcs.sliceText(i, i + 3)));
+                    i = i + 3;
+                } else {
+                    toks.push(new Mt("Shr", srcs.sliceText(i, i + 2)));
+                    i = i + 2;
+                }
+            } else if after == 61 {
+                toks.push(new Mt("GtEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Gt", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 43 {
+            if after == 43 {
+                toks.push(new Mt("PlusPlus", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else if after == 61 {
+                toks.push(new Mt("PlusEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Plus", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 45 {
+            if after == 45 {
+                toks.push(new Mt("MinusMinus", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else if after == 61 {
+                toks.push(new Mt("MinusEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else if after == 62 {
+                toks.push(new Mt("Arrow", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Minus", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 42 {
+            if after == 61 {
+                toks.push(new Mt("StarEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Star", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 47 {
+            if after == 61 {
+                toks.push(new Mt("SlashEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else if regexOperandExpected(prevSigKind(toks)) {
+                let s = i;
+                let j = i + 1;
+                let inClass = false;
+                let classFirst = 0;
+                let closed = false;
+                while j < srcs.length() {
+                    let b = srcs.at(j);
+                    if b == 10 || b == 13 {
+                        throw "unterminated regex literal";
+                    }
+                    if b == 92 {
+                        if j + 1 >= srcs.length() || srcs.at(j + 1) == 10 || srcs.at(j + 1) == 13 {
+                            throw "unterminated regex literal";
+                        }
+                        j = j + 2;
+                        continue;
+                    }
+                    if b == 47 && !inClass {
+                        closed = true;
+                        break;
+                    }
+                    if b == 91 && !inClass {
+                        inClass = true;
+                        classFirst = j + 1;
+                        if srcs.at(classFirst) == 94 {
+                            classFirst = classFirst + 1;
+                        }
+                    } else if b == 93 && inClass && j > classFirst {
+                        inClass = false;
+                    }
+                    j = j + 1;
+                }
+                if !closed {
+                    throw "unterminated regex literal";
+                }
+                if j == s + 1 {
+                    throw "empty regex literal is not supported; `//` starts a comment";
+                }
+                let flagStart = j + 1;
+                let k = flagStart;
+                while k < srcs.length() && ((srcs.at(k) >= 65 && srcs.at(k) <= 90) || (srcs.at(k) >= 97 && srcs.at(k) <= 122)) {
+                    k = k + 1;
+                }
+                let seen = "";
+                let fi = flagStart;
+                while fi < k {
+                    let fch = srcs.sliceText(fi, fi + 1);
+                    if fch == "g" {
+                        throw "regex flag `g` is not supported";
+                    }
+                    if fch == "y" {
+                        throw "regex flag `y` is not supported";
+                    }
+                    if !(fch == "i" || fch == "m" || fch == "s" || fch == "x") {
+                        throw "invalid regex flag `" + fch + "`";
+                    }
+                    if seen.indexOf(fch) >= 0 {
+                        throw "duplicate regex flag `" + fch + "`";
+                    }
+                    seen = seen + fch;
+                    fi = fi + 1;
+                }
+                toks.push(new Mt("RegexLit", srcs.sliceText(s, k)));
+                i = k;
+            } else {
+                toks.push(new Mt("Slash", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 37 {
+            if after == 61 {
+                toks.push(new Mt("PercentEq", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Percent", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 38 {
+            if after == 38 {
+                toks.push(new Mt("AmpAmp", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Amp", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 124 {
+            if after == 124 {
+                toks.push(new Mt("PipePipe", srcs.sliceText(i, i + 2)));
+                i = i + 2;
+            } else {
+                toks.push(new Mt("Pipe", srcs.sliceText(i, i + 1)));
+                i = i + 1;
+            }
+        } else if c == 94 {
+            toks.push(new Mt("Caret", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c == 126 {
+            toks.push(new Mt("Tilde", srcs.sliceText(i, i + 1)));
+            i = i + 1;
+        } else if c >= 48 && c <= 57 {
+            let s = i;
+            if c == 48 && (after == 120 || after == 88) {
+                i = i + 2;
+                let d = i;
+                while i < srcs.length() && (hexDigitValueOf(srcs.at(i)) >= 0 || srcs.at(i) == 95) {
+                    i = i + 1;
+                }
+                let raw = srcs.sliceText(d, i);
+                if stripUnderscores(raw).length() == 0 {
+                    throw "bad hex literal";
+                }
+                toks.push(new Mt(classifyHexInt(raw), srcs.sliceText(s, i)));
+            } else if c == 48 && (after == 98 || after == 66) {
+                i = i + 2;
+                let d = i;
+                while i < srcs.length() && (srcs.at(i) == 48 || srcs.at(i) == 49 || srcs.at(i) == 95) {
+                    i = i + 1;
+                }
+                let raw = srcs.sliceText(d, i);
+                if stripUnderscores(raw).length() == 0 {
+                    throw "bad binary literal";
+                }
+                toks.push(new Mt(classifyBinInt(raw), srcs.sliceText(s, i)));
+            } else {
+                while i < srcs.length() && ((srcs.at(i) >= 48 && srcs.at(i) <= 57) || srcs.at(i) == 95) {
+                    i = i + 1;
+                }
+                let isFloatDot = srcs.at(i) == 46 && srcs.at(i + 1) != 46 && srcs.at(i + 1) >= 48 && srcs.at(i + 1) <= 57;
+                let j = i;
+                let fracEnd = i;
+                if isFloatDot {
+                    j = j + 1;
+                    while j < srcs.length() && ((srcs.at(j) >= 48 && srcs.at(j) <= 57) || srcs.at(j) == 95) {
+                        j = j + 1;
+                    }
+                    fracEnd = j;
+                }
+                let expEnd = -1;
+                if srcs.at(j) == 101 || srcs.at(j) == 69 {
+                    let k = j + 1;
+                    if srcs.at(k) == 43 || srcs.at(k) == 45 {
+                        k = k + 1;
+                    }
+                    let d0 = k;
+                    while k < srcs.length() && ((srcs.at(k) >= 48 && srcs.at(k) <= 57) || srcs.at(k) == 95) {
+                        k = k + 1;
+                    }
+                    if k > d0 {
+                        expEnd = k;
+                    }
+                }
+                if isFloatDot || expEnd >= 0 {
+                    if expEnd >= 0 {
+                        i = expEnd;
+                    } else {
+                        i = fracEnd;
+                    }
+                    toks.push(new Mt("Float", srcs.sliceText(s, i)));
+                } else {
+                    let raw = srcs.sliceText(s, i);
+                    toks.push(new Mt(classifyDecInt(raw), srcs.sliceText(s, i)));
+                }
+            }
+        } else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            let s = i;
+            while i < srcs.length() && isWordByte(srcs.at(i)) {
+                i = i + 1;
+            }
+            let word = srcs.sliceText(s, i);
+            let kw = keywordKind(word);
+            if kw != "" {
+                toks.push(new Mt(kw, word));
+            } else {
+                toks.push(new Mt("Ident", word));
+            }
+        } else {
+            let inStr = false;
+            let fi = 0;
+            while fi < frames.length() {
+                if frames[fi].kind == "Str" {
+                    inStr = true;
+                }
+                fi = fi + 1;
+            }
+            let ch = srcs.charAtByte(i);
+            if c >= 128 {
+                ch = srcs.sliceText(i, i + utf8LenOfByte(c));
+            }
+            if inStr {
+                throw "unexpected character `" + ch + "` in `\{...}` interpolation";
+            }
+            throw "unexpected character `" + ch + "`";
+        }
+    }
+    let topKind = topFrame(frames).kind;
+    if topKind == "Markup" || topKind == "MarkupHeader" {
+        throw "unterminated markup element";
+    }
+    if topKind != "Code" {
+        throw "unterminated string";
+    }
+    toks.push(new Mt("Eof", ""));
+    return toks;
+}
+
+fn popMinFrame(frames: Array<LexFrame>): Void {
+    if frames.length() > 0 {
+        frames.pop();
+    }
+}
+
+fn firstByteOf(s: String): Int {
+    if s.length() == 0 {
+        return -1;
+    }
+    let cp = s.charCodeAt(0);
+    if cp >= 128 {
+        return -1;
+    }
+    return cp;
+}
+
+fn minifyTokens(toks: Array<Mt>): String throws {
+    let parts: Array<String> = [];
+    let outLen = 0;
+    let outLastCh = "";
+    let frames: Array<LexFrame> = [new LexFrame("Code", false, 0, 0, 0)];
+    let prevWasRegex = false;
+    let prevKind = "";
+    let idx = 0;
+    while idx < toks.length() {
+        let tok = toks[idx];
+        if tok.kind == "Eof" || tok.kind == "DocComment" || tok.kind == "DocModule" {
+            idx = idx + 1;
+            continue;
+        }
+        let topKind = frames[frames.length() - 1].kind;
+        let inStrText = topKind == "Str" || tok.kind == "MarkupText";
+        let inMarkupChildren = topKind == "Markup";
+        let inMarkupHeader = topKind == "MarkupHeader";
+        let text = tok.text;
+        if text.length() == 0 {
+            throw "minify hit an empty token";
+        }
+        if outLen > 0 && !inStrText && !inMarkupChildren && !(prevWasRegex && text.slice(0, 1) == ".") {
+            let prev = -1;
+            if outLastCh.length() > 0 {
+                let oc = outLastCh.charCodeAt(0);
+                if oc < 128 {
+                    prev = oc;
+                }
+            }
+            let next = firstByteOf(text);
+            if needsSpace(prev, next) && (!inMarkupHeader || (isWordByte(prev) && isWordByte(next))) {
+                parts.push(" ");
+                outLen = outLen + 1;
+                outLastCh = " ";
+            }
+        }
+        prevWasRegex = tok.kind == "RegexLit";
+        parts.push(text);
+        outLen = outLen + text.length();
+        outLastCh = text.slice(text.length() - 1, text.length());
+        let nextKind = "";
+        let ni = idx + 1;
+        while ni < toks.length() {
+            let nk = toks[ni].kind;
+            if nk != "Eof" && nk != "DocComment" && nk != "DocModule" {
+                nextKind = nk;
+                break;
+            }
+            ni = ni + 1;
+        }
+        let topNow = frames[frames.length() - 1];
+        let markupEntry = tok.kind == "Lt" && (topNow.kind == "Code" || topNow.kind == "MarkupExpr") && markupOperandExpected(prevKind) && (nextKind == "Ident" || nextKind == "Gt");
+        let action = "None";
+        let actionClose = false;
+        if topNow.kind == "Markup" {
+            if tok.kind == "Lt" {
+                if nextKind == "Slash" {
+                    action = "PushHeader";
+                    actionClose = true;
+                } else if nextKind == "Ident" || nextKind == "Gt" {
+                    action = "PushHeader";
+                }
+            } else if tok.kind == "LBrace" {
+                action = "PushExpr";
+            }
+        } else if topNow.kind == "MarkupHeader" {
+            if tok.kind == "Lt" {
+                action = "GenericUp";
+            } else if tok.kind == "Gt" {
+                if topNow.generic > 0 {
+                    action = "GenericDown";
+                } else {
+                    action = "HeaderEnd";
+                    actionClose = topNow.close;
+                }
+            } else if tok.kind == "LBrace" {
+                action = "PushExpr";
+            }
+        } else if topNow.kind == "MarkupExpr" {
+            if tok.kind == "LBrace" {
+                action = "ExprUp";
+            } else if tok.kind == "RBrace" {
+                action = "ExprDownOrPop";
+            } else if markupEntry {
+                action = "PushHeader";
+            }
+        } else {
+            if markupEntry {
+                action = "PushHeader";
+            }
+        }
+        if action == "PushHeader" {
+            frames.push(new LexFrame("MarkupHeader", actionClose, 0, 0, 0));
+        } else if action == "PushExpr" {
+            frames.push(new LexFrame("MarkupExpr", false, 0, 0, 0));
+        } else if action == "GenericUp" {
+            let fr = frames[frames.length() - 1];
+            fr.generic = fr.generic + 1;
+        } else if action == "GenericDown" {
+            let fr = frames[frames.length() - 1];
+            fr.generic = fr.generic - 1;
+        } else if action == "HeaderEnd" {
+            popMinFrame(frames);
+            if actionClose {
+                if frames.length() > 0 && frames[frames.length() - 1].kind == "Markup" {
+                    popMinFrame(frames);
+                }
+            } else if prevKind != "Slash" {
+                frames.push(new LexFrame("Markup", false, 0, 0, 0));
+            }
+        } else if action == "ExprUp" {
+            let fr = frames[frames.length() - 1];
+            fr.depth = fr.depth + 1;
+        } else if action == "ExprDownOrPop" {
+            if frames.length() > 0 && frames[frames.length() - 1].kind == "MarkupExpr" && frames[frames.length() - 1].depth == 0 {
+                popMinFrame(frames);
+            } else if frames.length() > 0 {
+                let fr = frames[frames.length() - 1];
+                fr.depth = fr.depth - 1;
+            }
+        }
+        if tok.kind == "StrOpen" {
+            frames.push(new LexFrame("Str", false, 0, 0, 0));
+        } else if tok.kind == "StrClose" {
+            popMinFrame(frames);
+        } else if tok.kind == "InterpOpen" {
+            frames.push(new LexFrame("Interp", false, 0, 0, 0));
+        } else if tok.kind == "InterpClose" {
+            popMinFrame(frames);
+        }
+        prevKind = tok.kind;
+        idx = idx + 1;
+    }
+    return parts.join("");
+}
+
+fn tokenSignature(toks: Array<Mt>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < toks.length() {
+        let tok = toks[i];
+        if tok.kind != "Eof" && tok.kind != "DocComment" && tok.kind != "DocModule" {
+            let payload = "";
+            if tok.kind == "Ident" || tok.kind == "Int" || tok.kind == "UInt" || tok.kind == "Float" || tok.kind == "StrText" || tok.kind == "RegexLit" || tok.kind == "MarkupText" {
+                payload = tok.text;
+            }
+            out.push(tok.kind + "(" + payload + ")");
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn signaturesEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lexForCheck(src: String, rel: String): Array < Mt > throws {
+    try {
+        return lexSource(new LexText(src));
+    } catch (err) {
+        throw "cannot re-lex " + rel + " for the publish check: " + (err as String);
+    }
+}
+
+fn verifyAndMinifyOrThrow(rel: String, src: String): String throws {
+    let formatted = "";
+    try {
+        formatted = formatSourceOrThrow(src);
+    } catch (err) {
+        throw "cannot format " + rel + " for the publish check: " + (err as String);
+    }
+    if formatted != src {
+        throw "refusing to publish unformatted file: " + rel;
+    }
+    let toks = lexForCheck(formatted, rel);
+    let signature = tokenSignature(toks);
+    let min = "";
+    try {
+        min = minifyTokens(toks);
+    } catch (err) {
+        throw "cannot minify " + rel + ": " + (err as String);
+    }
+    let minToks = lexForCheck(min, rel);
+    if !signaturesEqual(tokenSignature(minToks), signature) {
+        throw "refusing to publish " + rel + ": minify round-trip mismatch";
+    }
+    let minAgain = "";
+    try {
+        minAgain = minifyTokens(minToks);
+    } catch (err) {
+        throw "cannot re-minify " + rel + ": " + (err as String);
+    }
+    if minAgain != min {
+        throw "refusing to publish " + rel + ": minify is not idempotent";
+    }
+    return min;
+}
+
+export class Minify {
+    static minifySource(src: String): Result<String, String> {
+        try {
+            let toks = lexSource(new LexText(src));
+            return Result.Ok<String, String>(minifyTokens(toks));
+        } catch (err) {
+            return Result.Err<String, String>(err as String);
+        }
+    }
+
+    static verifyAndMinify(rel: String, src: String): Result<String, String> {
+        try {
+            return Result.Ok<String, String>(verifyAndMinifyOrThrow(rel, src));
+        } catch (err) {
+            return Result.Err<String, String>(err as String);
+        }
+    }
+
+    static isMinifiedRel(rel: String): Bool {
+        return rel.endsWith(".rnx");
+    }
+}

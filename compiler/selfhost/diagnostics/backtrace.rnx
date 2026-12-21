@@ -1,0 +1,60 @@
+export enum FrameOrigin {
+    Rnx,
+    Native
+}
+
+export class StackFrame {
+    let origin: FrameOrigin;
+    let name: String;
+    let file: String?;
+    let line: Int?;
+    let col: Int?;
+
+    init(origin: FrameOrigin, name: String, file: String?, line: Int?, col: Int?) {
+        this.origin = origin;
+        this.name = name;
+        this.file = file;
+        this.line = line;
+        this.col = col;
+    }
+
+    static fn rnx(name: String): StackFrame {
+        return new StackFrame(FrameOrigin.Rnx, name, null, null, null);
+    }
+
+    static fn nativeFrame(name: String): StackFrame {
+        return new StackFrame(FrameOrigin.Native, name, null, null, null);
+    }
+
+    fn at(file: String, line: Int, col: Int): StackFrame {
+        return new StackFrame(this.origin, this.name, file, line, col);
+    }
+
+    fn toString(): String {
+        let out = "";
+        if this.origin == FrameOrigin.Native {
+            out = out + "[native] ";
+        }
+        out = out + this.name;
+        if this.file != null && this.line != null && this.col != null {
+            out = out + " (" + this.file + ":" + (this.line ?? 0).toString() + ":" + (this.col ?? 0).toString() + ")";
+        } else if this.file != null {
+            out = out + " (" + this.file + ")";
+        }
+        return out;
+    }
+}
+
+fn nativeFrames(text: String): Array<StackFrame> {
+    let frames: Array<StackFrame> = [];
+    let lines = text.split("\n");
+    let i = 0;
+    while i < lines.length() && frames.length() < 32 {
+        let line = lines[i].trim();
+        if line.len() != 0 && !line.startsWith("stack backtrace:") {
+            frames.push(StackFrame.nativeFrame(line.slice(0, 120)));
+        }
+        i = i + 1;
+    }
+    return frames;
+}

@@ -1,0 +1,835 @@
+import {
+    AuraTheme,
+    Code,
+    ContextLine,
+    DeclFileEntry,
+    DeclFiles,
+    Diagnostic,
+    FrameOrigin,
+    JsonDiagnostic,
+    LineCol,
+    LineIndex,
+    Span,
+    StackFrame,
+    TreeHook,
+    codeFromStr,
+    declFile,
+    diagnosticsToJson,
+    lineCol,
+    nativeFrames,
+    render,
+    spanNew,
+    tagNew,
+    allCodes
+} from "../lib";
+
+fn __noContext(): Array<ContextLine> {
+    let a: Array<ContextLine> = [];
+    return a;
+}
+
+fn __noTrace(): Array<StackFrame> {
+    let a: Array<StackFrame> = [];
+    return a;
+}
+
+test fn corpusSamplePlain() {
+    let hook = new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        "fix: append '.0' to form a Float literal ('42.0')",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E042]: type mismatch in variable assignment\n│  src/miner.rnx:18:24\n│\n│  17 │  fn calculateRate(base: Float): Float \{\n│  18 │      let rate: Float = 42;\n·     │                        ▲\n·     │                        └──┬── got:      Int\n·     │                            └── expected: Float\n│  19 │      return base * rate;\n│\n└─ fix: append '.0' to form a Float literal ('42.0')\n", "render sample_plain");
+}
+
+test fn corpusSampleRich() {
+    let hook = new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        "fix: append '.0' to form a Float literal ('42.0')",
+        null,
+        __noTrace(),
+        0);
+        assert(render(new AuraTheme(true, true), hook) == "\u{1b}[38;2;109;109;109m┌─ \u{1b}[0merror[E042]: type mismatch in variable assignment\n\u{1b}[38;2;109;109;109m│  \u{1b}[0m\u{1b}[38;2;130;226;255msrc/miner.rnx:18:24\u{1b}[0m\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  17 │  \u{1b}[0mfn calculateRate(base: Float): Float \{\n\u{1b}[38;2;109;109;109m│  18 │  \u{1b}[0m    let rate: Float = 42;\n\u{1b}[38;2;109;109;109m·     │                        \u{1b}[0m\u{1b}[38;2;255;103;103m▲\u{1b}[0m\n\u{1b}[38;2;109;109;109m·     │                        └──┬── \u{1b}[0m\u{1b}[38;2;246;148;255mgot:\u{1b}[0m      \u{1b}[38;2;237;236;238mInt\u{1b}[0m\n\u{1b}[38;2;109;109;109m·     │                            └── \u{1b}[0m\u{1b}[38;2;246;148;255mexpected:\u{1b}[0m \u{1b}[38;2;237;236;238mFloat\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  19 │  \u{1b}[0m    return base * rate;\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m└─ \u{1b}[0mfix: append '.0' to form a Float literal ('42.0')\n", "render sample_rich");
+}
+
+test fn corpusSampleAnsi256() {
+    let hook = new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        "fix: append '.0' to form a Float literal ('42.0')",
+        null,
+        __noTrace(),
+        0);
+        assert(render(new AuraTheme(true, false), hook) == "\u{1b}[38;5;242m┌─ \u{1b}[0merror[E042]: type mismatch in variable assignment\n\u{1b}[38;5;242m│  \u{1b}[0m\u{1b}[38;5;117msrc/miner.rnx:18:24\u{1b}[0m\n\u{1b}[38;5;242m│\u{1b}[0m\n\u{1b}[38;5;242m│  17 │  \u{1b}[0mfn calculateRate(base: Float): Float \{\n\u{1b}[38;5;242m│  18 │  \u{1b}[0m    let rate: Float = 42;\n\u{1b}[38;5;242m·     │                        \u{1b}[0m\u{1b}[38;5;203m▲\u{1b}[0m\n\u{1b}[38;5;242m·     │                        └──┬── \u{1b}[0m\u{1b}[38;5;213mgot:\u{1b}[0m      \u{1b}[38;5;255mInt\u{1b}[0m\n\u{1b}[38;5;242m·     │                            └── \u{1b}[0m\u{1b}[38;5;213mexpected:\u{1b}[0m \u{1b}[38;5;255mFloat\u{1b}[0m\n\u{1b}[38;5;242m│  19 │  \u{1b}[0m    return base * rate;\n\u{1b}[38;5;242m│\u{1b}[0m\n\u{1b}[38;5;242m└─ \u{1b}[0mfix: append '.0' to form a Float literal ('42.0')\n", "render sample_ansi256");
+}
+
+test fn corpusTracedPlain() {
+    let hook = new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/main.rnx", 2, 12),
+            new StackFrame(FrameOrigin.Native, "rnx_fatal_span", null, null, null)],
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E042]: type mismatch in variable assignment\n│  src/miner.rnx:18:24\n│\n│  17 │  fn calculateRate(base: Float): Float \{\n│  18 │      let rate: Float = 42;\n·     │                        ▲\n·     │                        └──┬── got:      Int\n·     │                            └── expected: Float\n│  19 │      return base * rate;\n│\n├─ stack trace (rnx, innermost first):\n│  #0  leaf src/main.rnx:2:12\n│  #1  [native] rnx_fatal_span\n└─ 2 frames shown\n", "render traced_plain");
+}
+
+test fn corpusTracedRich() {
+    let hook = new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/main.rnx", 2, 12),
+            new StackFrame(FrameOrigin.Native, "rnx_fatal_span", null, null, null)],
+        0);
+        assert(render(new AuraTheme(true, true), hook) == "\u{1b}[38;2;109;109;109m┌─ \u{1b}[0merror[E042]: type mismatch in variable assignment\n\u{1b}[38;2;109;109;109m│  \u{1b}[0m\u{1b}[38;2;130;226;255msrc/miner.rnx:18:24\u{1b}[0m\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  17 │  \u{1b}[0mfn calculateRate(base: Float): Float \{\n\u{1b}[38;2;109;109;109m│  18 │  \u{1b}[0m    let rate: Float = 42;\n\u{1b}[38;2;109;109;109m·     │                        \u{1b}[0m\u{1b}[38;2;255;103;103m▲\u{1b}[0m\n\u{1b}[38;2;109;109;109m·     │                        └──┬── \u{1b}[0m\u{1b}[38;2;246;148;255mgot:\u{1b}[0m      \u{1b}[38;2;237;236;238mInt\u{1b}[0m\n\u{1b}[38;2;109;109;109m·     │                            └── \u{1b}[0m\u{1b}[38;2;246;148;255mexpected:\u{1b}[0m \u{1b}[38;2;237;236;238mFloat\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  19 │  \u{1b}[0m    return base * rate;\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m├─ stack trace (rnx, innermost first):\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  #0  \u{1b}[0m\u{1b}[38;2;237;236;238mleaf\u{1b}[0m \u{1b}[38;2;130;226;255msrc/main.rnx:2:12\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  #1  \u{1b}[0m\u{1b}[38;2;255;202;133m[native]\u{1b}[0m \u{1b}[38;2;109;109;109mrnx_fatal_span\u{1b}[0m\n\u{1b}[38;2;109;109;109m└─ 2 frames shown\u{1b}[0m\n", "render traced_rich");
+}
+
+test fn corpusTracedAnsi256() {
+    let hook = new TreeHook(
+        "error[E042]: type mismatch in variable assignment",
+        "src/miner.rnx:18:24",
+        [
+            ContextLine(17, "fn calculateRate(base: Float): Float \{"),
+            ContextLine(18, "    let rate: Float = 42;"),
+            ContextLine(19, "    return base * rate;")],
+        18,
+        22,
+        "Int",
+        "Float",
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/main.rnx", 2, 12),
+            new StackFrame(FrameOrigin.Native, "rnx_fatal_span", null, null, null)],
+        0);
+        assert(render(new AuraTheme(true, false), hook) == "\u{1b}[38;5;242m┌─ \u{1b}[0merror[E042]: type mismatch in variable assignment\n\u{1b}[38;5;242m│  \u{1b}[0m\u{1b}[38;5;117msrc/miner.rnx:18:24\u{1b}[0m\n\u{1b}[38;5;242m│\u{1b}[0m\n\u{1b}[38;5;242m│  17 │  \u{1b}[0mfn calculateRate(base: Float): Float \{\n\u{1b}[38;5;242m│  18 │  \u{1b}[0m    let rate: Float = 42;\n\u{1b}[38;5;242m·     │                        \u{1b}[0m\u{1b}[38;5;203m▲\u{1b}[0m\n\u{1b}[38;5;242m·     │                        └──┬── \u{1b}[0m\u{1b}[38;5;213mgot:\u{1b}[0m      \u{1b}[38;5;255mInt\u{1b}[0m\n\u{1b}[38;5;242m·     │                            └── \u{1b}[0m\u{1b}[38;5;213mexpected:\u{1b}[0m \u{1b}[38;5;255mFloat\u{1b}[0m\n\u{1b}[38;5;242m│  19 │  \u{1b}[0m    return base * rate;\n\u{1b}[38;5;242m│\u{1b}[0m\n\u{1b}[38;5;242m├─ stack trace (rnx, innermost first):\u{1b}[0m\n\u{1b}[38;5;242m│  #0  \u{1b}[0m\u{1b}[38;5;255mleaf\u{1b}[0m \u{1b}[38;5;117msrc/main.rnx:2:12\u{1b}[0m\n\u{1b}[38;5;242m│  #1  \u{1b}[0m\u{1b}[38;5;216m[native]\u{1b}[0m \u{1b}[38;5;242mrnx_fatal_span\u{1b}[0m\n\u{1b}[38;5;242m└─ 2 frames shown\u{1b}[0m\n", "render traced_ansi256");
+}
+
+test fn corpusMinimalTitleOnly() {
+    let hook = new TreeHook(
+        "warning[W201]: unrecognized field",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ warning[W201]: unrecognized field\n", "render minimal_title_only");
+}
+
+test fn corpusLocationOnlyNoContext() {
+    let hook = new TreeHook(
+        "error[E108]: something broke",
+        "a/b.rnx:3:7",
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: something broke\n│  a/b.rnx:3:7\n│\n", "render location_only_no_context");
+}
+
+test fn corpusContextNoLocationPointerMissing() {
+    let hook = new TreeHook(
+        "error[E108]: elsewhere",
+        null,
+        [
+            ContextLine(1, "let a = 1;"),
+            ContextLine(2, "let b = 2;")],
+        99,
+        4,
+        null,
+        null,
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: elsewhere\n│\n│   1 │  let a = 1;\n│   2 │  let b = 2;\n", "render context_no_location_pointer_missing");
+}
+
+test fn corpusGotOnly() {
+    let hook = new TreeHook(
+        "error[E304]: return mismatch",
+        "src/f.rnx:9:5",
+        [
+            ContextLine(9, "    return \"x\";")],
+        9,
+        11,
+        "String",
+        null,
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E304]: return mismatch\n│  src/f.rnx:9:5\n│\n│   9 │      return \"x\";\n·     │             ▲\n·     │             └──┬── got:      String\n", "render got_only");
+}
+
+test fn corpusExpectedOnly() {
+    let hook = new TreeHook(
+        "error[E304]: return mismatch",
+        "src/f.rnx:9:5",
+        [
+            ContextLine(9, "    return \"x\";")],
+        9,
+        11,
+        null,
+        "Int",
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E304]: return mismatch\n│  src/f.rnx:9:5\n│\n│   9 │      return \"x\";\n·     │             ▲\n·     │             └──┬── ·     │             └── expected: Int\n", "render expected_only");
+}
+
+test fn corpusGotExpectedNoFooter() {
+    let hook = new TreeHook(
+        "error[E042]: mismatch",
+        "src/f.rnx:9:5",
+        [
+            ContextLine(9, "    return \"x\";")],
+        9,
+        11,
+        "String",
+        "Int",
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E042]: mismatch\n│  src/f.rnx:9:5\n│\n│   9 │      return \"x\";\n·     │             ▲\n·     │             └──┬── got:      String\n·     │                 └── expected: Int\n", "render got_expected_no_footer");
+}
+
+test fn corpusBothFooters() {
+    let hook = new TreeHook(
+        "error[E108]: broken",
+        "f.rnx:1:1",
+        [
+            ContextLine(1, "let x = ;")],
+        1,
+        8,
+        null,
+        null,
+        "note: extra detail",
+        "fix: do the other thing",
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: broken\n│  f.rnx:1:1\n│\n│   1 │  let x = ;\n·     │          ▲\n│\n└─ note: extra detail\n└─ fix: do the other thing\n", "render both_footers");
+}
+
+test fn corpusBothFootersRich() {
+    let hook = new TreeHook(
+        "error[E108]: broken",
+        "f.rnx:1:1",
+        [
+            ContextLine(1, "let x = ;")],
+        1,
+        8,
+        null,
+        null,
+        "note: extra detail",
+        "fix: do the other thing",
+        __noTrace(),
+        0);
+        assert(render(new AuraTheme(true, true), hook) == "\u{1b}[38;2;109;109;109m┌─ \u{1b}[0merror[E108]: broken\n\u{1b}[38;2;109;109;109m│  \u{1b}[0m\u{1b}[38;2;130;226;255mf.rnx:1:1\u{1b}[0m\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m│   1 │  \u{1b}[0mlet x = ;\n\u{1b}[38;2;109;109;109m·     │          \u{1b}[0m\u{1b}[38;2;255;103;103m▲\u{1b}[0m\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m└─ \u{1b}[0mnote: extra detail\n\u{1b}[38;2;109;109;109m└─ \u{1b}[0mfix: do the other thing\n", "render both_footers_rich");
+}
+
+test fn corpusTraceWithFooter() {
+    let hook = new TreeHook(
+        "fatal: boom",
+        "src/main.rnx:4:12",
+        [
+            ContextLine(4, "    return boom()")],
+        4,
+        12,
+        null,
+        null,
+        "note: it broke",
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/main.rnx", 4, 12),
+            new StackFrame(FrameOrigin.Native, "probe::boom", null, null, null)],
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ fatal: boom\n│  src/main.rnx:4:12\n│\n│   4 │      return boom()\n·     │              ▲\n│\n├─ stack trace (rnx, innermost first):\n│  #0  leaf src/main.rnx:4:12\n│  #1  [native] probe::boom\n├─ 2 frames shown\n│\n└─ note: it broke\n", "render trace_with_footer");
+}
+
+test fn corpusTraceOneFrameOmitted() {
+    let hook = new TreeHook(
+        "fatal: boom",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", null, null, null)],
+        3);
+        assert(render(AuraTheme.plain(), hook) == "┌─ fatal: boom\n│\n├─ stack trace (rnx, innermost first):\n│  #0  leaf\n└─ 1 frame shown, 3 omitted\n", "render trace_one_frame_omitted");
+}
+
+test fn corpusTraceManyOmittedNoFooter() {
+    let hook = new TreeHook(
+        "fatal: boom",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "a", null, null, null),
+            new StackFrame(FrameOrigin.Rnx, "b", null, null, null),
+            new StackFrame(FrameOrigin.Native, "c", null, null, null)],
+        12);
+        assert(render(AuraTheme.plain(), hook) == "┌─ fatal: boom\n│\n├─ stack trace (rnx, innermost first):\n│  #0  a\n│  #1  b\n│  #2  [native] c\n└─ 3 frames shown, 12 omitted\n", "render trace_many_omitted_no_footer");
+}
+
+test fn corpusTraceFileOnlyFrame() {
+    let hook = new TreeHook(
+        "fatal: boom",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/only.rnx", null, null)],
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ fatal: boom\n│\n├─ stack trace (rnx, innermost first):\n│  #0  leaf src/only.rnx\n└─ 1 frame shown\n", "render trace_file_only_frame");
+}
+
+test fn corpusTraceFileLineOnlyFrame() {
+    let hook = new TreeHook(
+        "fatal: boom",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Rnx, "leaf", "src/only.rnx", 7, null)],
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ fatal: boom\n│\n├─ stack trace (rnx, innermost first):\n│  #0  leaf src/only.rnx:7\n└─ 1 frame shown\n", "render trace_file_line_only_frame");
+}
+
+test fn corpusTraceNativeFileFrame() {
+    let hook = new TreeHook(
+        "fatal: boom",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+        [
+            new StackFrame(FrameOrigin.Native, "0: rnx_fatal_span", "src/lib.rs", 10, 3)],
+        0);
+        assert(render(new AuraTheme(true, false), hook) == "\u{1b}[38;5;242m┌─ \u{1b}[0mfatal: boom\n\u{1b}[38;5;242m│\u{1b}[0m\n\u{1b}[38;5;242m├─ stack trace (rnx, innermost first):\u{1b}[0m\n\u{1b}[38;5;242m│  #0  \u{1b}[0m\u{1b}[38;5;216m[native]\u{1b}[0m \u{1b}[38;5;242m0: rnx_fatal_span\u{1b}[0m\n\u{1b}[38;5;242m└─ 1 frame shown\u{1b}[0m\n", "render trace_native_file_frame");
+}
+
+test fn corpusTabInContext() {
+    let hook = new TreeHook(
+        "error[E303]: undefined variable `x`",
+        "t.rnx:2:6",
+        [
+            ContextLine(1, "fn f() \{"),
+            ContextLine(2, "\tlet y = x;"),
+            ContextLine(3, "}")],
+        2,
+        5,
+        null,
+        null,
+        "note: declare x",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E303]: undefined variable `x`\n│  t.rnx:2:6\n│\n│   1 │  fn f() \{\n│   2 │      let y = x;\n·     │       ▲\n│   3 │  }\n│\n└─ note: declare x\n", "render tab_in_context");
+}
+
+test fn corpusWideGutter() {
+    let hook = new TreeHook(
+        "warning[W201]: field",
+        "big.rnx:101:3",
+        [
+            ContextLine(100, "aaa"),
+            ContextLine(101, "bbb"),
+            ContextLine(102, "ccc")],
+        101,
+        1,
+        null,
+        null,
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ warning[W201]: field\n│  big.rnx:101:3\n│\n│  100 │  aaa\n│  101 │  bbb\n·      │   ▲\n│  102 │  ccc\n", "render wide_gutter");
+}
+
+test fn corpusPointerAtColZero() {
+    let hook = new TreeHook(
+        "error[E108]: start",
+        "s.rnx:1:1",
+        [
+            ContextLine(1, "for (;;) \{")],
+        1,
+        0,
+        null,
+        null,
+        null,
+        "fix: use a range",
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: start\n│  s.rnx:1:1\n│\n│   1 │  for (;;) \{\n·     │  ▲\n│\n└─ fix: use a range\n", "render pointer_at_col_zero");
+}
+
+test fn corpusUnicodeTitleAndContext() {
+    let hook = new TreeHook(
+        "error[E303]: undefined variable `λx`",
+        "uni.rnx:1:9",
+        [
+            ContextLine(1, "let café = λx + 🦀;")],
+        1,
+        11,
+        null,
+        null,
+        "note: 변수 선언",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E303]: undefined variable `λx`\n│  uni.rnx:1:9\n│\n│   1 │  let café = λx + 🦀;\n·     │             ▲\n│\n└─ note: 변수 선언\n", "render unicode_title_and_context");
+}
+
+test fn corpusEmptyContextTraceFooter() {
+    let hook = new TreeHook(
+        "fatal: died",
+        null,
+        __noContext(),
+        0,
+        0,
+        null,
+        null,
+        "note: trace below",
+        null,
+        [
+            new StackFrame(FrameOrigin.Native, "dead", null, null, null)],
+        1);
+        assert(render(AuraTheme.plain(), hook) == "┌─ fatal: died\n│\n├─ stack trace (rnx, innermost first):\n│  #0  [native] dead\n├─ 1 frame shown, 1 omitted\n│\n└─ note: trace below\n", "render empty_context_trace_footer");
+}
+
+test fn corpusTrailingSpaceContext() {
+    let hook = new TreeHook(
+        "error[E108]: space",
+        "sp.rnx:1:2",
+        [
+            ContextLine(1, "let x = 1;   ")],
+        1,
+        2,
+        null,
+        null,
+        null,
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: space\n│  sp.rnx:1:2\n│\n│   1 │  let x = 1;   \n·     │    ▲\n", "render trailing_space_context");
+}
+
+test fn corpusLongTitle() {
+    let hook = new TreeHook(
+        "error[E205]: a very long diagnostic message that keeps going and going with `backticks` and 'quotes' and (parens)",
+        "some/deep/path/to/file.rnx:12345:678",
+        [
+            ContextLine(12345, "code();")],
+        12345,
+        4,
+        null,
+        null,
+        "note: long hint line that also keeps going",
+        null,
+        __noTrace(),
+        0);
+        assert(render(new AuraTheme(true, true), hook) == "\u{1b}[38;2;109;109;109m┌─ \u{1b}[0merror[E205]: a very long diagnostic message that keeps going and going with `backticks` and 'quotes' and (parens)\n\u{1b}[38;2;109;109;109m│  \u{1b}[0m\u{1b}[38;2;130;226;255msome/deep/path/to/file.rnx:12345:678\u{1b}[0m\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m│  12345 │  \u{1b}[0mcode();\n\u{1b}[38;2;109;109;109m·        │      \u{1b}[0m\u{1b}[38;2;255;103;103m▲\u{1b}[0m\n\u{1b}[38;2;109;109;109m│\u{1b}[0m\n\u{1b}[38;2;109;109;109m└─ \u{1b}[0mnote: long hint line that also keeps going\n", "render long_title");
+}
+
+test fn corpusCliUndef() {
+    let hook = new TreeHook(
+        "error[E303]: undefined variable `nosuchvar`",
+        "undef.rnx:1:13",
+        [
+            ContextLine(1, "let total = nosuchvar + 1;"),
+            ContextLine(2, "println!(total);")],
+        1,
+        12,
+        null,
+        null,
+        "note: declare the variable with `let` or check the spelling",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E303]: undefined variable `nosuchvar`\n│  undef.rnx:1:13\n│\n│   1 │  let total = nosuchvar + 1;\n·     │              ▲\n│   2 │  println!(total);\n│\n└─ note: declare the variable with `let` or check the spelling\n", "render cli_undef");
+}
+
+test fn corpusCliAssign() {
+    let hook = new TreeHook(
+        "error[E205]: type mismatch: cannot assign value of type `String` to variable `count` of type `Int`",
+        "assign.rnx:2:9",
+        [
+            ContextLine(1, "let count: Int = 0;"),
+            ContextLine(2, "count = \"forty-two\";"),
+            ContextLine(3, "println!(count);")],
+        2,
+        8,
+        null,
+        null,
+        "note: expected `Int`, found `String`",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E205]: type mismatch: cannot assign value of type `String` to variable `count` of type `Int`\n│  assign.rnx:2:9\n│\n│   1 │  let count: Int = 0;\n│   2 │  count = \"forty-two\";\n·     │          ▲\n│   3 │  println!(count);\n│\n└─ note: expected `Int`, found `String`\n", "render cli_assign");
+}
+
+test fn corpusCliConstNoinit() {
+    let hook = new TreeHook(
+        "error[E206]: variable declaration must be initialized with an expression",
+        "const_noinit.rnx:1:17",
+        [
+            ContextLine(1, "const limit: Int;"),
+            ContextLine(2, "println!(limit);")],
+        1,
+        16,
+        null,
+        null,
+        "note: expected `=` followed by an initializer",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E206]: variable declaration must be initialized with an expression\n│  const_noinit.rnx:1:17\n│\n│   1 │  const limit: Int;\n·     │                  ▲\n│   2 │  println!(limit);\n│\n└─ note: expected `=` followed by an initializer\n", "render cli_const_noinit");
+}
+
+test fn corpusCliClassNoNew() {
+    let hook = new TreeHook(
+        "error[E204]: class `Meter` cannot be invoked without `new`",
+        "class_no_new.rnx:5:9",
+        [
+            ContextLine(4, "}"),
+            ContextLine(5, "let m = Meter(20);"),
+            ContextLine(6, "println!(m.v);")],
+        5,
+        8,
+        null,
+        null,
+        "note: use `new Meter(...)` to instantiate it",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E204]: class `Meter` cannot be invoked without `new`\n│  class_no_new.rnx:5:9\n│\n│   4 │  }\n│   5 │  let m = Meter(20);\n·     │          ▲\n│   6 │  println!(m.v);\n│\n└─ note: use `new Meter(...)` to instantiate it\n", "render cli_class_no_new");
+}
+
+test fn corpusCliCFor() {
+    let hook = new TreeHook(
+        "error[E108]: expected declaration, found For",
+        "c_for.rnx:1:1",
+        [
+            ContextLine(1, "for (let i = 0; i < 3; i = i + 1) \{"),
+            ContextLine(2, "    println!(i);")],
+        1,
+        0,
+        null,
+        null,
+        null,
+        "fix: change the construct the message names; E108 reports a shape or type mismatch",
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: expected declaration, found For\n│  c_for.rnx:1:1\n│\n│   1 │  for (let i = 0; i < 3; i = i + 1) \{\n·     │  ▲\n│   2 │      println!(i);\n│\n└─ fix: change the construct the message names; E108 reports a shape or type mismatch\n", "render cli_c_for");
+}
+
+test fn corpusCliBadSyntax() {
+    let hook = new TreeHook(
+        "error[E108]: expected expression, found Semi",
+        "bad_syntax.rnx:1:9",
+        [
+            ContextLine(1, "let x = ;")],
+        1,
+        8,
+        null,
+        null,
+        null,
+        "fix: change the construct the message names; E108 reports a shape or type mismatch",
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E108]: expected expression, found Semi\n│  bad_syntax.rnx:1:9\n│\n│   1 │  let x = ;\n·     │          ▲\n│\n└─ fix: change the construct the message names; E108 reports a shape or type mismatch\n", "render cli_bad_syntax");
+}
+
+test fn corpusCliReturnMismatch() {
+    let hook = new TreeHook(
+        "error[E304]: type mismatch in return statement: expected `Int`, got `String`",
+        "return_mismatch.rnx:1:22",
+        [
+            ContextLine(1, "fn f(): Int \{ return \"text\"; }"),
+            ContextLine(2, "println!(f());")],
+        1,
+        21,
+        null,
+        null,
+        "note: return a value matching the declared return type",
+        null,
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E304]: type mismatch in return statement: expected `Int`, got `String`\n│  return_mismatch.rnx:1:22\n│\n│   1 │  fn f(): Int \{ return \"text\"; }\n·     │                       ▲\n│   2 │  println!(f());\n│\n└─ note: return a value matching the declared return type\n", "render cli_return_mismatch");
+}
+
+test fn corpusCliDoubleColon() {
+    let hook = new TreeHook(
+        "error[E005]: '::' is not valid syntax in Rasmalai; use '.' for namespacing and member access",
+        "double_colon.rnx:1:12",
+        [
+            ContextLine(1, "let x = std::io;"),
+            ContextLine(2, "println!(x);")],
+        1,
+        11,
+        null,
+        null,
+        null,
+        "fix: use . for namespacing and member access; write explicit type arguments as f<T>(x)",
+        __noTrace(),
+        0);
+        assert(render(AuraTheme.plain(), hook) == "┌─ error[E005]: '::' is not valid syntax in Rasmalai; use '.' for namespacing and member access\n│  double_colon.rnx:1:12\n│\n│   1 │  let x = std::io;\n·     │             ▲\n│   2 │  println!(x);\n│\n└─ fix: use . for namespacing and member access; write explicit type arguments as f<T>(x)\n", "render cli_double_colon");
+}
+
+test fn corpusDiagErrorPlain() {
+    let d = new Diagnostic(Code.E303, "undefined variable `x`");
+    assert(d.toString() == "error[E303]: undefined variable `x`", "display diag_error_plain");
+}
+
+test fn corpusDiagWarningSpan() {
+    let d = new Diagnostic(Code.W201, "unrecognized field").withSpan(Span(3, 9));
+    assert(d.toString() == "warning[W201]: unrecognized field (3..9)", "display diag_warning_span");
+}
+
+test fn corpusDiagNoteSpanHint() {
+    let d = new Diagnostic(Code.P101, "restructured").withSpan(Span(0, 4)).withHint("compiler did it");
+    assert(d.toString() == "note[P101]: restructured (0..4) hint: compiler did it", "display diag_note_span_hint");
+}
+
+test fn corpusDiagPerfWarning() {
+    let d = new Diagnostic(Code.P203, "quadratic rebuild").withSpan(Span(10, 20)).withHint("collect pieces once");
+    assert(d.toString() == "warning[P203]: quadratic rebuild (10..20) hint: collect pieces once", "display diag_perf_warning");
+}
+
+test fn corpusDiagSecurityHint() {
+    let d = new Diagnostic(Code.S401, "child process").withHint("approve the grant");
+    assert(d.toString() == "error[S401]: child process hint: approve the grant", "display diag_security_hint");
+}
+
+test fn corpusDiagWithFileDisplay() {
+    let d = new Diagnostic(Code.E110, "for (i = 0;;)").withSpan(Span(0, 12)).withHint("use for i in 0..n or while").withFile("src/x.rnx");
+    assert(d.toString() == "error[E110]: for (i = 0;;) (0..12) hint: use for i in 0..n or while", "display diag_with_file_display");
+}
+
+test fn corpusJsonPlain() {
+    let items = [
+        new JsonDiagnostic("a.rnx", 1, 2, "E303", "error", "undefined variable")];
+        assert(diagnosticsToJson(items) == "[\{\"file\":\"a.rnx\",\"line\":1,\"col\":2,\"code\":\"E303\",\"severity\":\"error\",\"message\":\"undefined variable\"}]", "json json_plain");
+}
+
+test fn corpusJsonEmpty() {
+    let items = [];
+    assert(diagnosticsToJson(items) == "[]", "json json_empty");
+}
+
+test fn corpusJsonTwo() {
+    let items = [
+        new JsonDiagnostic("a.rnx", 1, 2, "E303", "error", "one"),
+        new JsonDiagnostic("b/c.rnx", 30, 400, "W201", "warning", "two \"quoted\" \\path")];
+        assert(diagnosticsToJson(items) == "[\{\"file\":\"a.rnx\",\"line\":1,\"col\":2,\"code\":\"E303\",\"severity\":\"error\",\"message\":\"one\"},\{\"file\":\"b/c.rnx\",\"line\":30,\"col\":400,\"code\":\"W201\",\"severity\":\"warning\",\"message\":\"two \\\"quoted\\\" \\\\path\"}]", "json json_two");
+}
+
+test fn corpusJsonUnicode() {
+    let items = [
+        new JsonDiagnostic("uni.rnx", 7, 1, "E005", "error", "emoji 🦀 and \u{1} control")];
+        assert(diagnosticsToJson(items) == "[\{\"file\":\"uni.rnx\",\"line\":7,\"col\":1,\"code\":\"E005\",\"severity\":\"error\",\"message\":\"emoji 🦀 and \\u0001 control\"}]", "json json_unicode");
+}
+
+test fn corpusLineColOffsets() {
+    let src = "a×b\ncdé\n\nlast\n";
+    let want = [LineCol(1, 1), LineCol(1, 2), LineCol(1, 2), LineCol(1, 4), LineCol(1, 5), LineCol(2, 1), LineCol(2, 2), LineCol(2, 3), LineCol(2, 5), LineCol(3, 1), LineCol(4, 1), LineCol(4, 2), LineCol(5, 1)];
+    let offs = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 9999];
+    let i = 0;
+    while i < offs.length() {
+        let got = lineCol(src, offs[i]);
+        assert(got.line == want[i].line && got.col == want[i].col, "offset golden");
+        i = i + 1;
+    }
+}
+
+test fn corpusLineAtGoldens() {
+    let ix0 = new LineIndex("one\u{d}\ntwo\u{d}\nthree");
+    assert(ix0.lineAt("one\u{d}\ntwo\u{d}\nthree", 0) == null, "lineAt golden");
+    let ix1 = new LineIndex("one\u{d}\ntwo\u{d}\nthree");
+    assert(ix1.lineAt("one\u{d}\ntwo\u{d}\nthree", 1) == "one", "lineAt golden");
+    let ix2 = new LineIndex("one\u{d}\ntwo\u{d}\nthree");
+    assert(ix2.lineAt("one\u{d}\ntwo\u{d}\nthree", 2) == "two", "lineAt golden");
+    let ix3 = new LineIndex("one\u{d}\ntwo\u{d}\nthree");
+    assert(ix3.lineAt("one\u{d}\ntwo\u{d}\nthree", 3) == "three", "lineAt golden");
+    let ix4 = new LineIndex("one\u{d}\ntwo\u{d}\nthree");
+    assert(ix4.lineAt("one\u{d}\ntwo\u{d}\nthree", 4) == null, "lineAt golden");
+    let ix5 = new LineIndex("a\n");
+    assert(ix5.lineAt("a\n", 1) == "a", "lineAt golden");
+    let ix6 = new LineIndex("a\n");
+    assert(ix6.lineAt("a\n", 2) == null, "lineAt golden");
+    let ix7 = new LineIndex("a\n");
+    assert(ix7.lineAt("a\n", 3) == null, "lineAt golden");
+    let ix8 = new LineIndex("");
+    assert(ix8.lineAt("", 0) == null, "lineAt golden");
+    let ix9 = new LineIndex("");
+    assert(ix9.lineAt("", 1) == null, "lineAt golden");
+    let ix10 = new LineIndex("no-newline");
+    assert(ix10.lineAt("no-newline", 1) == "no-newline", "lineAt golden");
+    let ix11 = new LineIndex("no-newline");
+    assert(ix11.lineAt("no-newline", 2) == null, "lineAt golden");
+}
+
+test fn corpusNfTruncateAscii() {
+    let frames = nativeFrames("stack backtrace:\n   xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n");
+    assert(frames.length() == 1, "nf count");
+    assert(frames[0].name == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "nf name");
+    assert(frames[0].toString() == "[native] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "nf display");
+}
+
+test fn corpusNfTruncateUnicode() {
+    let frames = nativeFrames("stack backtrace:\n  ××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××\n");
+    assert(frames.length() == 1, "nf count");
+    assert(frames[0].name == "××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××", "nf name");
+    assert(frames[0].toString() == "[native] ××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××", "nf display");
+}
+
+test fn corpusNfHeaderOnly() {
+    let frames = nativeFrames("stack backtrace:\n\n   \n");
+    assert(frames.length() == 0, "nf count");
+}
+
+test fn corpusNfNoHeader() {
+    let frames = nativeFrames("  alpha\n beta \n\n");
+    assert(frames.length() == 2, "nf count");
+    assert(frames[0].name == "alpha", "nf name");
+    assert(frames[0].toString() == "[native] alpha", "nf display");
+    assert(frames[1].name == "beta", "nf name");
+    assert(frames[1].toString() == "[native] beta", "nf display");
+}
+
+test fn corpusSfNativeLoc() {
+    let fr = new StackFrame(FrameOrigin.Native, "rnx_fatal_span", "src/lib.rs", 10, 3);
+    assert(fr.toString() == "[native] rnx_fatal_span (src/lib.rs:10:3)", "frame display");
+}
+
+test fn corpusSfRnxFileOnly() {
+    let fr = new StackFrame(FrameOrigin.Rnx, "leaf", "src/m.rnx", null, null);
+    assert(fr.toString() == "leaf (src/m.rnx)", "frame display");
+}
+
+test fn corpusSfRnxLineOnly() {
+    let fr = new StackFrame(FrameOrigin.Rnx, "leaf", null, 5, null);
+    assert(fr.toString() == "leaf", "frame display");
+}
+
+test fn corpusSfRnxLineColNoFile() {
+    let fr = new StackFrame(FrameOrigin.Rnx, "leaf", null, 5, 6);
+    assert(fr.toString() == "leaf", "frame display");
+}
+
+test fn corpusSfNativePlain() {
+    let fr = new StackFrame(FrameOrigin.Native, "deep::call", null, null, null);
+    assert(fr.toString() == "[native] deep::call", "frame display");
+}
+
+test fn corpusDeclAndTag() {
+    let files = new DeclFiles([DeclFileEntry(2, 5, "hit.rnx"), DeclFileEntry(9, 9, "other.rnx")]);
+    assert(declFile(files, Span(2, 5)) == "hit.rnx", "decl hit");
+    assert(declFile(files, Span(2, 6)) == null, "decl miss");
+    let ds: Array<Diagnostic> = [new Diagnostic(Code.E303, "a"), new Diagnostic(Code.E303, "b").withFile("keep.rnx"), new Diagnostic(Code.E303, "c")];
+    tagNew(ds, 1, "tagged.rnx");
+    assert(ds[0].file == null, "tag skips before");
+    assert(ds[1].file == "keep.rnx", "tag keeps existing");
+    assert(ds[2].file == "tagged.rnx", "tag sets new");
+}
+
+test fn corpusCodeTitles() {
+    let codes = ["E005", "E105", "E107", "E108", "E109", "E110", "E111", "E112", "E113", "E114", "E115", "E116", "E117", "E118", "E119", "E120", "E121", "E122", "E123", "E124", "E125", "E201", "E202", "E203", "E204", "E205", "E206", "E302", "E303", "E304", "E305", "E306", "E402", "E501", "S101", "S102", "S201", "S301", "S401", "S501", "W104", "W108", "W109", "W110", "W201", "W202", "W204", "W205", "W206", "W207", "W208", "P101", "P102", "P201", "P202", "P203"];
+    let titles = ["removed double-colon syntax", "invalid lambda syntax", "circular module dependency", "general compile error", "await outside async function", "C-style for loop is not supported", "direct poll() invocation", "top-level imperative statement in imported module", "registry unreachable while offline", "engine range mismatch", "floating range with no locked version", "chunk manifest over the entry limit", "comptime fuel exhausted", "comptime call depth exceeded", "macro output node cap exceeded", "macro fixed-point iteration cap exceeded", "macro hygiene collision", "comptime sandbox or file-input violation", "static assertion failed", "target pack unavailable or corrupt", "invalid regex", "call to unsafe function outside unsafe block", "raw pointer use outside unsafe block", "private member accessed outside its class", "class invoked without `new`", "assignment type mismatch", "variable declaration must be initialized with an expression", "intra-procedural ARC cycle", "undefined variable", "return type mismatch", "implicit Float/FastFloat mix", "unsigned integer type or range error", "schema mismatch in typed file import", "missing publisher token", "capability mismatch", "permission ceiling exceeded", "untrusted path mutation", "protected path violation", "unapproved child process execution", "capability analysis timeout", "self-capturing closure", "mutual strong fields", "allowed cycle never cleared", "Rust item cannot be wrapped", "unrecognized manifest section or field", "unneeded unsafe block", "deprecated `pub` visibility", "legacy entries.lib C surface", "implicit C surface fallback", "deprecated API use", "unused must-use result", "compiler-restructured reduction nest", "compiler-versioned bounds checks", "missed reduction restructure", "linear search inside a loop", "quadratic accumulator rebuild in loop"];
+    let i = 0;
+    while i < codes.length() {
+        let c = codeFromStr(codes[i]);
+        assert(c != null, "code parses");
+        assert(c.asStr() == codes[i], "code text");
+        assert(c.title() == titles[i], "code title");
+        i = i + 1;
+    }
+    let all = allCodes();
+    assert(all.length() == codes.length(), "all count");
+}

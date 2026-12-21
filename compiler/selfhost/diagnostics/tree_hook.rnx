@@ -1,0 +1,183 @@
+import {
+    AuraColor,
+    AuraTheme
+} from "./theme";
+import {
+    FrameOrigin,
+    StackFrame
+} from "./backtrace";
+
+export struct ContextLine {
+    let number: Int;
+    let text: String;
+}
+
+export class TreeHook {
+    let title: String;
+    let location: String?;
+    let context: Array<ContextLine>;
+    let pointerLine: Int;
+    let pointerCol: Int;
+    let got: String?;
+    let expected: String?;
+    let footer: String?;
+    let footer2: String?;
+    let trace: Array<StackFrame>;
+    let omittedFrames: Int;
+
+    init(title: String, location: String?, context: Array<ContextLine>, pointerLine: Int, pointerCol: Int, got: String?, expected: String?, footer: String?, footer2: String?, trace: Array<StackFrame>, omittedFrames: Int) {
+        this.title = title;
+        this.location = location;
+        this.context = context;
+        this.pointerLine = pointerLine;
+        this.pointerCol = pointerCol;
+        this.got = got;
+        this.expected = expected;
+        this.footer = footer;
+        this.footer2 = footer2;
+        this.trace = trace;
+        this.omittedFrames = omittedFrames;
+    }
+}
+
+fn __gutterWidth(hook: TreeHook): Int {
+    let width = 1;
+    let i = 0;
+    while i < hook.context.length() {
+        let digits = hook.context[i].number.toString().len();
+        if digits > width {
+            width = digits;
+        }
+        i = i + 1;
+    }
+    if width < 2 {
+        width = 2;
+    }
+    return width;
+}
+
+fn __expandTabs(line: String): String {
+    return line.replaceAll("\t", "    ");
+}
+
+fn __rightAlign(text: String, width: Int): String {
+    let missing = width - text.len();
+    if missing <= 0 {
+        return text;
+    }
+    return " ".repeat(missing) + text;
+}
+
+fn render(theme: AuraTheme, hook: TreeHook): String {
+    let out = theme.paintInto(AuraColor.Muted, "┌─ ", "");
+    out = out + hook.title + "\n";
+    if hook.location != null {
+        out = theme.paintInto(AuraColor.Muted, "│  ", out);
+        out = theme.paintInto(AuraColor.Cyan, hook.location, out);
+        out = out + "\n";
+    }
+    if hook.location != null || hook.context.length() != 0 {
+        out = theme.paintInto(AuraColor.Muted, "│", out);
+        out = out + "\n";
+    }
+    let width = __gutterWidth(hook);
+    let blanks = " ".repeat(width);
+    let ci = 0;
+    while ci < hook.context.length() {
+        let entry = hook.context[ci];
+        let lineno = entry.number;
+        let text = entry.text;
+        out = theme.paintInto(AuraColor.Muted, "│  " + __rightAlign(lineno.toString(), width) + " │  ", out);
+        if text.contains("\t") {
+            out = out + __expandTabs(text);
+        } else {
+            out = out + text;
+        }
+        out = out + "\n";
+        if lineno == hook.pointerLine {
+            let pad = " ".repeat(hook.pointerCol);
+            out = theme.paintInto(AuraColor.Muted, "·  " + blanks + " │  " + pad, out);
+            out = theme.paintInto(AuraColor.Red, "▲", out);
+            out = out + "\n";
+            if hook.got != null || hook.expected != null {
+                out = theme.paintInto(AuraColor.Muted, "·  " + blanks + " │  " + pad + "└──┬── ", out);
+                if hook.got != null {
+                    out = theme.paintInto(AuraColor.Pink, "got:", out);
+                    out = out + "      ";
+                    out = theme.paintInto(AuraColor.Text, hook.got, out);
+                    out = out + "\n";
+                    if hook.expected != null {
+                        out = theme.paintInto(AuraColor.Muted, "·  " + blanks + " │  " + pad + "    └── ", out);
+                    }
+                } else {
+                    out = theme.paintInto(AuraColor.Muted, "·  " + blanks + " │  " + pad + "└── ", out);
+                }
+                if hook.expected != null {
+                    out = theme.paintInto(AuraColor.Pink, "expected:", out);
+                    out = out + " ";
+                    out = theme.paintInto(AuraColor.Text, hook.expected, out);
+                    out = out + "\n";
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+    if hook.trace.length() != 0 {
+        out = theme.paintInto(AuraColor.Muted, "│", out);
+        out = out + "\n";
+        out = theme.paintInto(AuraColor.Muted, "├─ stack trace (rnx, innermost first):", out);
+        out = out + "\n";
+        let fi = 0;
+        while fi < hook.trace.length() {
+            let frame = hook.trace[fi];
+            out = theme.paintInto(AuraColor.Muted, "│  #" + fi.toString() + "  ", out);
+            if frame.origin == FrameOrigin.Rnx {
+                out = theme.paintInto(AuraColor.Text, frame.name, out);
+                if frame.file != null {
+                    out = out + " ";
+                    let location = frame.file;
+                    if frame.line != null && frame.col != null {
+                        location = frame.file + ":" + (frame.line ?? 0).toString() + ":" + (frame.col ?? 0).toString();
+                    } else if frame.line != null {
+                        location = frame.file + ":" + (frame.line ?? 0).toString();
+                    }
+                    out = theme.paintInto(AuraColor.Cyan, location, out);
+                }
+            } else {
+                out = theme.paintInto(AuraColor.Orange, "[native]", out);
+                out = out + " ";
+                out = theme.paintInto(AuraColor.Muted, frame.name, out);
+            }
+            out = out + "\n";
+            fi = fi + 1;
+        }
+        let shown = hook.trace.length();
+        let noun = "frames";
+        if shown == 1 {
+            noun = "frame";
+        }
+        let tail = shown.toString() + " " + noun + " shown";
+        if hook.omittedFrames > 0 {
+            tail = shown.toString() + " " + noun + " shown, " + hook.omittedFrames.toString() + " omitted";
+        }
+        let prefix = "└─ ";
+        if hook.footer != null || hook.footer2 != null {
+            prefix = "├─ ";
+        }
+        out = theme.paintInto(AuraColor.Muted, prefix + tail, out);
+        out = out + "\n";
+    }
+    if hook.footer != null || hook.footer2 != null {
+        out = theme.paintInto(AuraColor.Muted, "│", out);
+        out = out + "\n";
+    }
+    if hook.footer != null {
+        out = theme.paintInto(AuraColor.Muted, "└─ ", out);
+        out = out + hook.footer + "\n";
+    }
+    if hook.footer2 != null {
+        out = theme.paintInto(AuraColor.Muted, "└─ ", out);
+        out = out + hook.footer2 + "\n";
+    }
+    return out;
+}

@@ -1,0 +1,115 @@
+import { Fmt } from "../lib";
+import {
+    Minify,
+    verifyAndMinifyOrThrow
+} from "../minify";
+
+fn fmtOrFail(src: String): String {
+    let r = Fmt.formatSource(src);
+    if r.isErr() {
+        assert(false, "format failed unexpectedly");
+    }
+    return r.unwrap();
+}
+
+fn minOrFail(src: String): String {
+    let r = Minify.minifySource(src);
+    if r.isErr() {
+        assert(false, "minify failed unexpectedly");
+    }
+    return r.unwrap();
+}
+
+fn errText(rel: String, src: String): String {
+    try {
+        verifyAndMinifyOrThrow(rel, src);
+    } catch (err) {
+        return err as String;
+    }
+    return "";
+}
+
+const FIXTURE: String = "// leading comment\n/** Doc for add. */\n//! module docs\npub fn add_one(x: Int): Int \{\n    // increment\n    return x + 1; /* trailing */\n}\n";
+
+test fn minifyExactOutput() {
+    let formatted = fmtOrFail(FIXTURE);
+    let min = minOrFail(formatted);
+    assert(min == "pub fn add_one(x:Int):Int\{return x+1;}", "minified fixture differs");
+}
+
+test fn minifyDropsAllCommentShapes() {
+    let src = "//! module note\n/** Doc for f. */\n// plain line\n/* plain block */\nfn f(): Int \{\n    return 1; // trailing\n}\n";
+    let min = minOrFail(src);
+    assert(min == "fn f():Int\{return 1;}", "comment-shaped minify differs");
+    assert(min.indexOf("//") == -1, "line comment opener survived");
+    assert(min.indexOf("/*") == -1, "block comment opener survived");
+    assert(min.indexOf("*/") == -1, "block comment closer survived");
+    assert(min.indexOf("Doc for") == -1, "doc text survived");
+    assert(min.indexOf("module note") == -1, "module doc survived");
+}
+
+test fn minifyKeepsCommentLikeStringText() {
+    let src = "fn f(): String \{\n    return \"/* not a comment //\";\n}\n";
+    let min = minOrFail(src);
+    assert(min.contains("\"/* not a comment //\""), "string text mangled");
+}
+
+test fn minifyKeepsStringInterpolationExact() {
+    let src = "fn f(name: String): String \{\n    return \"hello $\{" + "name}!\";\n}\n";
+    let min = minOrFail(src);
+    assert(min == "fn f(name:String):String\{return\"hello $\{" + "name}!\";}", "interpolation minified wrong");
+    assert(minOrFail(min) == min, "minify not idempotent on interpolation");
+}
+
+test fn minifyNeedsSpaceBetweenWordTokens() {
+    let min = minOrFail("let x = 1;\n");
+    assert(min == "let x=1;", "word spacing wrong");
+}
+
+test fn minifyNeverJoinsSlashesIntoAComment() {
+    let src = "fn f(x: Int): Int \{\n    return x / 2;\n}\n";
+    let min = minOrFail(src);
+    assert(min == "fn f(x:Int):Int\{return x/2;}", "division minified wrong");
+    let formatted = fmtOrFail(src);
+    let verified = Minify.verifyAndMinify("src/main.rnx", formatted);
+    assert(verified.isOk(), "division verify failed");
+    assert(verified.unwrap() == min, "verify minified division differs");
+}
+
+test fn minifyNeverJoinsDashesIntoDecrement() {
+    let src = "fn f(x: Int): Int \{\n    return x - -1;\n}\n";
+    let min = minOrFail(src);
+    assert(min.contains("- -1"), "dashes joined");
+    let formatted = fmtOrFail(src);
+    assert(Minify.verifyAndMinify("src/main.rnx", formatted).isOk(), "dash verify failed");
+}
+
+test fn formatAcceptsBitwiseOperators() {
+    let src = "fn f(a: Int, b: Int): Int \{\n    return (~a | b) ^ (a & b);\n}\n";
+    let formatted = fmtOrFail(src);
+    let min = Minify.verifyAndMinify("src/main.rnx", formatted);
+    assert(min.isOk(), "bitwise verify failed");
+    let text = min.unwrap();
+    assert(text.contains("|") && text.contains("^") && text.contains("~"), "bitwise operators lost");
+}
+
+test fn verifyRoundTripOnFixture() {
+    let formatted = fmtOrFail(FIXTURE);
+    let min = Minify.verifyAndMinify("src/main.rnx", formatted);
+    assert(min.isOk(), "fixture verify failed");
+    assert(min.unwrap() == "pub fn add_one(x:Int):Int\{return x+1;}", "fixture verified minify differs");
+}
+
+test fn verifyRefusesUnformattedInput() {
+    let err = Minify.verifyAndMinify("src/main.rnx", "fn Main():Int\{return 0;}");
+    assert(err.isErr(), "unformatted input accepted");
+    let msg = errText("src/main.rnx", "fn Main():Int\{return 0;}");
+    assert(msg.contains("src/main.rnx"), "error does not name the file");
+    assert(msg.contains("refusing to publish unformatted file"), "wrong refusal message");
+}
+
+test fn isMinifiedRelMatchesRnxSuffix() {
+    assert(Minify.isMinifiedRel("src/main.rnx"), "rnx rel rejected");
+    assert(!Minify.isMinifiedRel("src/main.txt"), "txt rel accepted");
+    assert(!Minify.isMinifiedRel("src/main.rnx.bak"), "backup rel accepted");
+}

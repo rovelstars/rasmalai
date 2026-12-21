@@ -1,0 +1,150 @@
+import {
+    Sha256,
+    DigestEntry,
+    Checksum
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn bytesOf(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < text.length() {
+        out.push(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hexOfBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1) + digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn sha256MatchesKnownVectors() {
+    assert(Sha256.hexdigest([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty vector");
+    assert(Sha256.hexdigest(bytesOf("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc vector");
+    assert(Sha256.hexdigest(bytesOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "long vector");
+    let h = new Sha256();
+    h.update(bytesOf("a"));
+    h.update(bytesOf("bc"));
+    assert(Sha256.hexOf(h.finish()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "split update vector");
+}
+
+test fn packageChecksumIsDeterministicAndSensitive() {
+    let base = "sum-scratch";
+    fs.removeAll(base);
+    let mk = fs.mkdirAll(base + "/src");
+    assert(mk.isOk(), "scratch mkdir");
+    assert(fs.writeText(base + "/notes.txt", "ignored\n", .Overwrite).isOk(), "scratch notes");
+    assert(fs.writeText(base + "/src/main.rnx", "fn Main(): Int \{ return 1; }\n", .Overwrite).isOk(), "scratch source");
+    let first = Checksum.computePackageChecksum(base);
+    assert(first.isOk(), "first checksum failed");
+    let firstHex = first.unwrap();
+    assert(firstHex.length() == 64, "checksum length");
+    let second = Checksum.computePackageChecksum(base);
+    assert(second.isOk() && second.unwrap() == firstHex, "checksum not deterministic");
+    assert(fs.writeText(base + "/notes.txt", "changed but excluded\n", .Overwrite).isOk(), "scratch notes rewrite");
+    let afterNotes = Checksum.computePackageChecksum(base);
+    assert(afterNotes.isOk() && afterNotes.unwrap() == firstHex, "excluded file changed the checksum");
+    assert(fs.writeText(base + "/src/main.rnx", "fn Main(): Int \{ return 2; }\n", .Overwrite).isOk(), "scratch rewrite");
+    let third = Checksum.computePackageChecksum(base);
+    assert(third.isOk() && third.unwrap() != firstHex, "checksum insensitive to content");
+    fs.removeAll(base);
+}
+
+fn oneData(): DigestEntry {
+    return new DigestEntry("a.txt", 5, false, ["00".repeat(32)]);
+}
+
+fn twoData(): DigestEntry {
+    return new DigestEntry("b/", 0, true, []);
+}
+
+test fn manifestDigestMatchesServerGolden() {
+    let entries: Array<DigestEntry> = [
+        new DigestEntry("Project.config", 7, false, ["ab".repeat(32)]),
+        new DigestEntry("src/main.rnx", 3, false, ["cd".repeat(32), "ef".repeat(32)])];
+        let bytesRes = Checksum.manifestDigestBytes(entries);
+        assert(bytesRes.isOk(), "manifest bytes failed");
+        let bytes = bytesRes.unwrap();
+        let head: Array<Int> = [];
+        let i = 0;
+        while i < 32 && i < bytes.length() {
+            head.push(bytes[i]);
+            i = i + 1;
+        }
+    assert(hexOfBytes(head) == "0e00000050726f6a6563742e636f6e66696707000000000000000001000000ab", "manifest byte prefix");
+    let digest = Checksum.manifestDigestHex(entries);
+    assert(digest.isOk(), "manifest digest failed");
+    assert(digest.unwrap() == "ca56370c89bc36239f29b98d936594fa3ddb6558ae693343511f3bfe8025b1e6", "manifest digest golden");
+}
+
+test fn manifestDigestOrderAndCase() {
+    let fwd = Checksum.manifestDigestHex([oneData(), twoData()]);
+    let rev = Checksum.manifestDigestHex([twoData(), oneData()]);
+    assert(fwd.isOk() && rev.isOk(), "order digests failed");
+    assert(fwd.unwrap() != rev.unwrap(), "order does not matter");
+    let upper = Checksum.manifestDigestHex([new DigestEntry("a.txt", 5, false, ["AB".repeat(32)])]);
+    let lower = Checksum.manifestDigestHex([new DigestEntry("a.txt", 5, false, ["ab".repeat(32)])]);
+    assert(upper.isOk() && lower.isOk() && upper.unwrap() == lower.unwrap(), "hex case matters");
+    let bad = Checksum.manifestDigestHex([new DigestEntry("a.txt", 5, false, ["zz".repeat(32)])]);
+    assert(bad.isErr(), "non-hex chunk accepted");
+}
+
+test fn manifestDigestBorrowedMatchesOwned() {
+    let owned: Array<DigestEntry> = [
+        new DigestEntry("Project.config", 7, false, ["ab".repeat(32)]),
+        new DigestEntry("src/main.rnx", 3, false, ["CD".repeat(32), "ef".repeat(32)]),
+        new DigestEntry("b/", 0, true, []),
+        new DigestEntry("src/\u{fc}\u{ef}e.rnx", 5, false, ["00".repeat(32)])];
+        let a = Checksum.manifestDigestHex(owned);
+        let b = Checksum.manifestDigestHexBorrowed(owned);
+        assert(a.isOk() && b.isOk() && a.unwrap() == b.unwrap(), "borrowed differs from owned");
+        let ea = Checksum.manifestDigestHex([]);
+        let eb = Checksum.manifestDigestHexBorrowed([]);
+        assert(ea.isOk() && eb.isOk() && ea.unwrap() == eb.unwrap(), "empty borrowed differs");
+        let badOwned = Checksum.manifestDigestHex([new DigestEntry("a.txt", 5, false, ["zz".repeat(32)])]);
+        let badBorrowed = Checksum.manifestDigestHexBorrowed([new DigestEntry("a.txt", 5, false, ["zz".repeat(32)])]);
+        assert(badOwned.isErr() && badBorrowed.isErr(), "bad chunk accepted");
+        let shortOwned = Checksum.manifestDigestHex([new DigestEntry("a.txt", 5, false, ["ab".repeat(31)])]);
+        let shortBorrowed = Checksum.manifestDigestHexBorrowed([new DigestEntry("a.txt", 5, false, ["ab".repeat(31)])]);
+        assert(shortOwned.isErr() && shortBorrowed.isErr(), "short chunk accepted");
+}
+
+fn stdlibRoot(): String {
+    let cwd = Env.cwd();
+    let candidates = [cwd + "/../../../stdlib/src", cwd + "/compiler/stdlib/src", cwd + "/../../stdlib/src", cwd + "/stdlib/src"];
+    let i = 0;
+    while i < candidates.length() {
+        if fs.isDir(candidates[i]) {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+test fn deplockGoldensMatch() {
+    let root = stdlibRoot();
+    assert(root != "", "stdlib root not found from cwd " + Env.cwd());
+    let cases = [
+        ["bytes", "dbb8e9498d0fddae738c30d55fd029256ea7172af5ef7c8213c187f210784291"],
+        ["collections", "2cda48d66cb6218a2453c29e0dd38a41c987424f609cab579a273a57dd8f67cd"],
+        ["crypto", "333c5538abce1c3228ad6b1cddf07f79272fca5b3d07b5cd4b4f9715752c511f"],
+        ["async", "7f8f9df7252a1105485186e345c7cd3e531f6f4a5575e208a19806c351ca3736"]];
+        let i = 0;
+        while i < cases.length() {
+            let got = Checksum.computePackageChecksum(root + "/" + cases[i][0]);
+            assert(got.isOk(), "checksum failed for " + cases[i][0]);
+            assert(got.unwrap() == cases[i][1], "deplock golden mismatch for " + cases[i][0]);
+            i = i + 1;
+        }
+}
