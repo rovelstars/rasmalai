@@ -1,0 +1,354 @@
+//! Ported semantic-tokens behavior tests. `compiler/frontend/src/
+//! semantic_tokens.rs` carries no `#[cfg(test)]` block; these cases
+//! cover the ported visitor through the selfhost parser, with exact
+//! spans taken from the Rust oracle byte-equivalence run (see the
+//! package README). The node-count cases hand-build expression trees
+//! so both sides count identical structures.
+import { parameterSpans } from "../lib";
+import { exprNodeCount } from "../core";
+import { parseModule } from "../../parser/lib";
+import {
+    Spanned,
+    sp,
+    Module,
+    Decl,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    Stmt,
+    Expr,
+    Visibility,
+    ArrayElem,
+    RecordEntry,
+    MapEntry,
+    CallArg,
+    BinOp,
+    UnOp,
+    PostfixOp,
+    Type,
+    MarkupExpr,
+    MarkupAttr,
+    MarkupChild,
+    InterpPart,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern
+} from "../../lexer/lib";
+import {
+    Span,
+    Diagnostic
+} from "../../diagnostics/lib";
+
+fn dummyModule(): Module {
+    return new Module([], [], "", [], false);
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed for: " + src);
+        return dummyModule();
+    }
+    switch r {
+        case.Ok(m): return m;
+        case.Err(d): return dummyModule();
+    }
+}
+
+fn spansOf(src: String): Array<Span> {
+    return parameterSpans(parseOk(src));
+}
+
+fn spanText(spans: Array<Span>, i: Int): String {
+    return "(" + spans[i].start.toString() + "," + spans[i].end.toString() + ")";
+}
+
+fn eInt(v: Int): Spanned<Expr> {
+    return sp(Expr.Int(v), Span(0, 1));
+}
+
+fn eIdent(name: String): Spanned<Expr> {
+    return sp(Expr.Ident(name), Span(0, 1));
+}
+
+fn eBinary(lhs: Spanned<Expr>, rhs: Spanned<Expr>): Spanned<Expr> {
+    return sp(Expr.Binary(BinOp.Add, lhs, rhs), Span(0, 1));
+}
+
+fn aArg(v: Spanned<Expr>): CallArg {
+    return new CallArg(null, v);
+}
+
+fn paramNamed(name: String, start: Int, end: Int): Param {
+    return new Param(name, Span(start, end), null, null, false, false, false);
+}
+
+fn fnDeclWith(params: Array<Param>): FnDecl {
+    return new FnDecl(
+        Visibility.Internal,
+        "f",
+        [],
+        params,
+        null,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        FnBody.Block(new Block([], [])),
+        [],
+        "");
+}
+
+fn moduleWithFn(fd: FnDecl): Module {
+    return new Module([], [sp(Decl.Fn(fd), Span(0, 100))], "", [], false);
+}
+
+test fn emptySourceYieldsNoSpans() {
+    let spans = spansOf("");
+    assert(spans.length() == 0, "empty source must yield no spans");
+}
+
+test fn fnParamsAreCollected() {
+    let spans = spansOf("fn f(a: Int, b: Int): Int \{\n    return a;\n}\n");
+    assert(spans.length() == 2, "expected two parameter spans");
+    assert(spanText(spans, 0) == "(5,6)", "first param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(13,14)", "second param span: " + spanText(spans, 1));
+}
+
+test fn closureParamsInsideFnBodyAreCollected() {
+    let spans = spansOf("fn Main(): Int \{\n    let f = (x: Int, y: Int) => x + y;\n    return f(1, 2);\n}\n");
+    assert(spans.length() == 2, "expected two closure parameter spans");
+    assert(spanText(spans, 0) == "(30,31)", "first closure param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(38,39)", "second closure param span: " + spanText(spans, 1));
+}
+
+test fn classMemberParamsAreCollected() {
+    let spans = spansOf("class Point \{\n    let x: Int;\n    init(y: Int) \{\n        this.x = y;\n    }\n    fn double(z: Int): Int \{\n        return z * 2;\n    }\n    onReload(w: Int) \{\n        this.x = w;\n    }\n}\n");
+    assert(spans.length() == 3, "expected init, method, and onReload params");
+    assert(spanText(spans, 0) == "(39,40)", "init param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(89,90)", "method param span: " + spanText(spans, 1));
+    assert(spanText(spans, 2) == "(145,146)", "onReload param span: " + spanText(spans, 2));
+}
+
+test fn traitMethodParamsAreCollected() {
+    let spans = spansOf("trait Calc \{\n    fn compute(x: Int): Int \{\n        return x;\n    }\n}\n");
+    assert(spans.length() == 1, "expected one trait method param");
+    assert(spanText(spans, 0) == "(28,29)", "trait method param span: " + spanText(spans, 0));
+}
+
+test fn structInitParamsAreCollected() {
+    let spans = spansOf("struct Point \{\n    let x: Int;\n    init(x: Int) \{\n        this.x = x;\n    }\n}\n");
+    assert(spans.length() == 1, "expected one struct init param");
+    assert(spanText(spans, 0) == "(40,41)", "struct init param span: " + spanText(spans, 0));
+}
+
+test fn constClosureParamsAreCollected() {
+    let spans = spansOf("const K: Int = (a: Int) => a;\n");
+    assert(spans.length() == 1, "expected one closure param from the const value");
+    assert(spanText(spans, 0) == "(16,17)", "const closure param span: " + spanText(spans, 0));
+}
+
+test fn topLevelStmtDeclIsSkipped() {
+    let spans = spansOf("let top = 1;\nfn f(a: Int): Int \{\n    return a;\n}\n");
+    assert(spans.length() == 1, "module-level statements must not be visited");
+    assert(spanText(spans, 0) == "(18,19)", "fn param span: " + spanText(spans, 0));
+}
+
+test fn interfaceDeclIsSkipped() {
+    let spans = spansOf("interface Calc \{\n    fn compute(x: Int): Int;\n}\n");
+    assert(spans.length() == 0, "interface members must not be visited");
+}
+
+test fn importDeclIsSkipped() {
+    let spans = spansOf("import \{ fn help(p: Int): Int } from rust \"crate::helper\";\nfn user(a: Int): Int \{\n    return a;\n}\n");
+    assert(spans.length() == 1, "import decls must not be visited");
+    assert(spanText(spans, 0) == "(67,68)", "fn param span: " + spanText(spans, 0));
+}
+
+test fn nestedIfElseClosuresAreCollected() {
+    let spans = spansOf("fn Main(): Int \{\n    let g = (a: Int) => a + 1;\n    if true \{\n        let h = (b: Int) => b * 2;\n        return g(h(2));\n    } else \{\n        return 0;\n    }\n}\n");
+    assert(spans.length() == 2, "expected two closure params across if/else");
+    assert(spanText(spans, 0) == "(30,31)", "outer closure param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(79,80)", "inner closure param span: " + spanText(spans, 1));
+}
+
+test fn loopAndSwitchParamsAreCollected() {
+    let spans = spansOf("fn loop(n: Int): Int \{\n    let xs: Array<Int> = [1, 2, 3];\n    for x in xs \{\n        let c = (y: Int) => y;\n        if c(x) > 0 \{\n            continue;\n        }\n    }\n    let i = 0;\n    while i < n \{\n        let d = (z: Int) => z;\n        i = i + 1;\n    }\n    let v = switch n \{\n        case 0: 10,\n        case 1: 20,\n        default: 0,\n    };\n    return v;\n}\n");
+    assert(spans.length() == 3, "expected fn param plus two loop-body closures");
+    assert(spanText(spans, 0) == "(8,9)", "fn param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(94,95)", "for-body closure param span: " + spanText(spans, 1));
+    assert(spanText(spans, 2) == "(218,219)", "while-body closure param span: " + spanText(spans, 2));
+}
+
+test fn tryCatchFinallyGuardParamsAreCollected() {
+    let spans = spansOf("fn risky(a: Int): Int \{\n    try \{\n        let t = (p: Int) => p;\n        if a < 0 \{\n            guard let q = a else \{ return -1; };\n        }\n        return t(a);\n    } catch (err) \{\n        let e = (m: Int) => m;\n        return e(a);\n    } finally \{\n        let f = (n2: Int) => n2;\n        pass;\n    }\n}\n");
+    assert(spans.length() == 4, "expected fn param plus try/catch/finally closures");
+    assert(spanText(spans, 0) == "(9,10)", "fn param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(51,52)", "try-body closure param span: " + spanText(spans, 1));
+    assert(spanText(spans, 2) == "(201,202)", "catch closure param span: " + spanText(spans, 2));
+    assert(spanText(spans, 3) == "(269,271)", "finally closure param span: " + spanText(spans, 3));
+}
+
+test fn fieldDefaultClosureIsVisited() {
+    let spans = spansOf("class Holder \{\n    let g: Any = (a: Int) => a;\n    let plain: Int = 5;\n}\n");
+    assert(spans.length() == 1, "expected one closure param from the field default");
+    assert(spanText(spans, 0) == "(33,34)", "field default closure param span: " + spanText(spans, 0));
+}
+
+test fn paramDefaultClosureIsNotVisited() {
+    let spans = spansOf("fn withDefault(a: Int = (b: Int) => b): Int \{\n    return a(1);\n}\n");
+    assert(spans.length() == 1, "parameter defaults are never visited");
+    assert(spanText(spans, 0) == "(15,16)", "fn param span: " + spanText(spans, 0));
+}
+
+test fn unicodeStringsAndTabsKeepByteOffsets() {
+    let spans = spansOf("fn uniCode(a: Int, b: Int): Int \{\n\tlet s = \"héllo × 🦀\";\n\t// ünïcode comment\n\treturn a + b;\n}\n");
+    assert(spans.length() == 2, "expected two parameter spans");
+    assert(spanText(spans, 0) == "(11,12)", "first param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(19,20)", "second param span: " + spanText(spans, 1));
+}
+
+test fn multiLineParamListSpans() {
+    let spans = spansOf("fn multi(\n    first: Int,\n    second: Int\n): Int \{\n    return first;\n}\n");
+    assert(spans.length() == 2, "expected two parameter spans");
+    assert(spanText(spans, 0) == "(14,19)", "first param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(30,36)", "second param span: " + spanText(spans, 1));
+}
+
+test fn interpClosureParamIsCollected() {
+    let spans = spansOf("fn wrapped(v: Int): Int \{\n    let s = \"pre \{(a: Int) => a} post\";\n    return v;\n}\n");
+    assert(spans.length() == 2, "expected fn param plus interp closure param");
+    assert(spanText(spans, 0) == "(11,12)", "fn param span: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(45,46)", "interp closure param span: " + spanText(spans, 1));
+}
+
+test fn interpIdentDoesNotAddSpans() {
+    let spans = spansOf("fn render(name: Int): Int \{\n    let s = \"hi \{name}\";\n    return name;\n}\n");
+    assert(spans.length() == 1, "only the fn param yields a span");
+    assert(spanText(spans, 0) == "(10,14)", "fn param span: " + spanText(spans, 0));
+}
+
+test fn duplicateSpansAreDeduped() {
+    let fd = fnDeclWith([paramNamed("a", 5, 6), paramNamed("a", 5, 6)]);
+    let spans = parameterSpans(moduleWithFn(fd));
+    assert(spans.length() == 1, "identical spans must dedup to one");
+    assert(spanText(spans, 0) == "(5,6)", "deduped span: " + spanText(spans, 0));
+}
+
+test fn spansAreSortedByStartThenEnd() {
+    let fd = fnDeclWith([paramNamed("a", 20, 21), paramNamed("b", 5, 6)]);
+    let spans = parameterSpans(moduleWithFn(fd));
+    assert(spans.length() == 2, "expected both spans kept");
+    assert(spanText(spans, 0) == "(5,6)", "earliest span first: " + spanText(spans, 0));
+    assert(spanText(spans, 1) == "(20,21)", "latest span last: " + spanText(spans, 1));
+}
+
+test fn leafExpressionsCountOne() {
+    assert(exprNodeCount(Expr.Int(42)) == 1, "int leaf");
+    assert(exprNodeCount(Expr.Ident("x")) == 1, "ident leaf");
+    assert(exprNodeCount(Expr.This) == 1, "this leaf");
+    assert(exprNodeCount(Expr.Bool(true)) == 1, "bool leaf");
+    assert(exprNodeCount(Expr.Null) == 1, "null leaf");
+    assert(exprNodeCount(Expr.UInt(7)) == 1, "uint leaf");
+    assert(exprNodeCount(Expr.Float(1.5)) == 1, "float leaf");
+    assert(exprNodeCount(Expr.Bytes([1, 2, 3])) == 1, "bytes leaf");
+    assert(exprNodeCount(Expr.RegexLit("a", "i", Span(0, 0))) == 1, "regex leaf");
+    assert(exprNodeCount(Expr.ImplicitMember(["a"])) == 1, "implicit member leaf");
+}
+
+test fn twoChildExpressionsCountThree() {
+    assert(exprNodeCount(Expr.Binary(BinOp.Add, eInt(1), eInt(2))) == 3, "binary");
+    assert(exprNodeCount(Expr.Coalesce(eInt(1), eInt(2))) == 3, "coalesce");
+    assert(exprNodeCount(Expr.Range(eInt(0), eInt(9), true)) == 3, "range");
+    assert(exprNodeCount(Expr.Index(eIdent("xs"), eInt(0))) == 3, "index");
+}
+
+test fn oneChildExpressionsCountTwo() {
+    assert(exprNodeCount(Expr.Unary(UnOp.Neg, eInt(1))) == 2, "unary");
+    assert(exprNodeCount(Expr.Postfix(PostfixOp.PostInc, eIdent("x"))) == 2, "postfix");
+    assert(exprNodeCount(Expr.Cast(eInt(1), Type.named("Int"))) == 2, "cast");
+    assert(exprNodeCount(Expr.Is(eIdent("x"), Type.named("Int"))) == 2, "is");
+    assert(exprNodeCount(Expr.OptChain(eIdent("o"), "field")) == 2, "optchain");
+    assert(exprNodeCount(Expr.Member(eIdent("o"), "field")) == 2, "member");
+    assert(exprNodeCount(Expr.TupleGet(eIdent("t"), 0)) == 2, "tuplegate");
+    assert(exprNodeCount(Expr.Await(eInt(1))) == 2, "await");
+    assert(exprNodeCount(Expr.Propagate(eInt(1))) == 2, "propagate");
+}
+
+test fn ternaryAndOptCallCounts() {
+    assert(exprNodeCount(Expr.Ternary(sp(Expr.Bool(true), Span(0, 1)), eInt(1), eInt(2))) == 4, "ternary");
+    assert(exprNodeCount(Expr.OptCall(eIdent("f"), "field", [aArg(eInt(1)), aArg(eInt(2))])) == 4, "optcall");
+}
+
+test fn callTrailingBlockIsCounted() {
+    let stmts: Array<Spanned<Stmt>> = [
+        sp(Stmt.Return(eInt(2)), Span(0, 1)),
+        sp(Stmt.Var(false, false, "v", null, eInt(3)), Span(0, 1))];
+        assert(exprNodeCount(Expr.Call(eIdent("f"), [], [aArg(eInt(1))], new Block([], stmts))) == 7, "call with trailing block");
+        assert(exprNodeCount(Expr.Call(eIdent("f"), [], [aArg(eInt(1))], null)) == 3, "call without trailing block");
+}
+
+test fn newAndMacroCounts() {
+    assert(exprNodeCount(Expr.New("T", [], [aArg(eInt(1)), aArg(eInt(2))])) == 3, "new");
+    assert(exprNodeCount(Expr.Macro("m", [eInt(1), eInt(2)], false)) == 3, "macro");
+}
+
+test fn closureBodyCounts() {
+    let paramA: Array<Param> = [paramNamed("a", 0, 1)];
+    assert(exprNodeCount(Expr.Closure(false, false, paramA, null, false, FnBody.Expr(eInt(1)))) == 2, "closure with expression body");
+    let stmts: Array<Spanned<Stmt>> = [
+        sp(Stmt.Var(false, false, "v", null, eInt(1)), Span(0, 1)),
+        sp(Stmt.Return(eInt(2)), Span(0, 1))];
+        assert(exprNodeCount(Expr.Closure(false, false, paramA, null, false, FnBody.Block(new Block([], stmts)))) == 5, "closure with block body");
+}
+
+test fn unsafeBlockAndTupleCounts() {
+    let stmts: Array<Spanned<Stmt>> = [sp(Stmt.Expr(eInt(1)), Span(0, 1))];
+    assert(exprNodeCount(Expr.UnsafeBlock(new Block([], stmts))) == 3, "unsafe block expression");
+    assert(exprNodeCount(Expr.Tuple([eInt(1), eInt(2)])) == 3, "tuple");
+}
+
+test fn switchExprCountsGuardsAndBodies() {
+    let switchCases: Array<SwitchExprCase> = [
+        new SwitchExprCase(Pattern.Wildcard, eInt(1), SwitchExprBody.Expr(eInt(2))),
+        new SwitchExprCase(Pattern.Wildcard, null, SwitchExprBody.Block(new Block([], [sp(Stmt.Return(eInt(3)), Span(0, 1))])))];
+        let switchExpr = Expr.Switch(eInt(0), switchCases, SwitchExprBody.Expr(eBinary(eInt(4), eInt(5))));
+        assert(exprNodeCount(switchExpr) == 9, "switch expression with guard, block case, and default");
+}
+
+test fn markupCountsCalleeAttrsAndChildren() {
+    let markupAttrs: Array<MarkupAttr> = [
+        new MarkupAttr("class", Span(0, 5), eIdent("c"), Span(0, 7)),
+        new MarkupAttr("id", Span(0, 2), null, Span(0, 4))];
+        let markupChildren: Array<MarkupChild> = [
+            MarkupChild.Text("hi", Span(0, 2)),
+            MarkupChild.Expr(eInt(1)),
+            MarkupChild.Element(eBinary(eInt(2), eInt(3)))];
+            let markupExpr = Expr.Markup(new MarkupExpr(eIdent("div"), [], markupAttrs, markupChildren, false, null));
+            assert(exprNodeCount(markupExpr) == 7, "markup with callee, attr values, and child expressions");
+}
+
+test fn interpArrayRecordMapCounts() {
+    let interpExpr = Expr.Interp([
+        InterpPart.Text("p"),
+        InterpPart.Expr(eInt(1)),
+        InterpPart.Text("q"),
+        InterpPart.Expr(eBinary(eInt(2), eInt(3)))]);
+        assert(exprNodeCount(interpExpr) == 5, "interp with text and expression parts");
+        let arrayExpr = Expr.Array([
+            new ArrayElem(false, eInt(1)),
+            new ArrayElem(true, eBinary(eInt(2), eInt(3)))]);
+            assert(exprNodeCount(arrayExpr) == 5, "array with plain and spread elements");
+            let recordExpr = Expr.Record([
+                RecordEntry.Field("a", eInt(1)),
+                RecordEntry.Spread(eIdent("b"))]);
+                assert(exprNodeCount(recordExpr) == 3, "record with field and spread entries");
+                let mapExpr = Expr.MapLiteral([
+                    MapEntry.Field("k", eInt(1)),
+                    MapEntry.Spread(eInt(2))]);
+                    assert(exprNodeCount(mapExpr) == 3, "map with field and spread entries");
+}

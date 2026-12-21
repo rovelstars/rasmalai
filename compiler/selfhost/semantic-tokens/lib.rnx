@@ -1,0 +1,7 @@
+//! AST parameter-span collection, ported from
+//! `compiler/frontend/src/semantic_tokens.rs`. Built on the sibling
+//! selfhost `lexer` (AST types) and `diagnostics` packages through
+//! relative imports. This tree is compiler-internal code.
+export {
+    parameterSpans
+} from "./core";
