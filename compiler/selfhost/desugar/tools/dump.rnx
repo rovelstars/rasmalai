@@ -1,0 +1,184 @@
+//! Corpus dump harness: parses each argument file, runs the
+//! expand + desugar + async + monomorph pipeline, and writes a
+//! canonical post-pass AST dump plus pipeline diagnostics.
+//! Usage: dump --out <out-file> <src>...
+import {
+    parseModuleAll,
+    moduleDump,
+    runPipeline,
+    escapeTokenString,
+    Module,
+    Span,
+    Code,
+    Diagnostic
+} from "../lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+
+class Sink {
+    let outPath: String;
+    let parts: Array<String>;
+
+    init(outPath: String) {
+        this.outPath = outPath;
+        this.parts = [];
+    }
+
+    fn line(text: String): Void {
+        this.parts.push(text);
+        if this.parts.length() >= 512 {
+            this.flush();
+        }
+    }
+
+    fn flush(): Void {
+        if this.parts.length() == 0 {
+            return;
+        }
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < this.parts.length() {
+            let lb = ByteBuffer.fromString(this.parts[i]).toArray();
+            let k = 0;
+            while k < lb.length() {
+                bytes.push(lb[k]);
+                k = k + 1;
+            }
+            bytes.push(10);
+            i = i + 1;
+        }
+        let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+        let r = fs.writeText(this.outPath, text, .Append);
+        if r.isErr() {
+            println!("dump write failed");
+        }
+        this.parts = [];
+    }
+}
+
+fn errDiagsOf(r: Result<Module, Array<Diagnostic>>): Array<Diagnostic> {
+    switch r {
+        case.Err(ds): return ds;
+        case.Ok(m): return[];
+    }
+}
+
+fn errText(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(t): return "";
+    }
+}
+
+fn diagLine(d: Diagnostic): String {
+    let spanText = "-";
+    let spMaybe: Span? = d.span;
+    if spMaybe != null {
+        let spn = spMaybe as Span;
+        spanText = spn.start.toString() + ".." + spn.end.toString();
+    }
+    let hintText = "-";
+    let hintMaybe: String? = d.hint;
+    if hintMaybe != null {
+        hintText = "\"" + escapeTokenString(hintMaybe as String) + "\"";
+    }
+    return "DIAG " + d.code.asStr() + " " + spanText + " \"" + escapeTokenString(d.message) + "\" hint=" + hintText;
+}
+
+fn errLine(d: Diagnostic): String {
+    let spanText = "-";
+    let spMaybe: Span? = d.span;
+    if spMaybe != null {
+        let spn = spMaybe as Span;
+        spanText = spn.start.toString() + ".." + spn.end.toString();
+    }
+    let hintText = "-";
+    let hintMaybe: String? = d.hint;
+    if hintMaybe != null {
+        hintText = "\"" + escapeTokenString(hintMaybe as String) + "\"";
+    }
+    return "ERR " + d.code.asStr() + " " + spanText + " \"" + escapeTokenString(d.message) + "\" hint=" + hintText;
+}
+
+fn baseDirOf(path: String): String {
+    let bs = ByteBuffer.fromString(path).toArray();
+    let idx = -1;
+    let i = 0;
+    while i < bs.length() {
+        if bs[i] == 47 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx < 0 {
+        return ".";
+    }
+    if idx == 0 {
+        return "/";
+    }
+    return ByteBuffer.fromArray(bs).readString(0, idx);
+}
+
+fn Main(): Int {
+    let allArgs = Env.args();
+    let args: Array<String> = [];
+    let ai = 0;
+    let seenOut = false;
+    while ai < allArgs.length() {
+        if allArgs[ai] == "--out" {
+            seenOut = true;
+        } else if seenOut || args.length() > 0 {
+            args.push(allArgs[ai]);
+        }
+        ai = ai + 1;
+    }
+    if args.length() < 2 {
+        println!("usage: dump --out <out-file> <src>...");
+        return 2;
+    }
+    if args[0].endsWith(".rnx") {
+        println!("refusing a .rnx output path");
+        return 3;
+    }
+    let sink = new Sink(args[0]);
+    fs.remove(args[0]);
+    let fi = 1;
+    while fi < args.length() {
+        let path = args[fi];
+        sink.line("===FILE " + path);
+        let readRes = fs.readText(path);
+        if readRes.isErr() {
+            let readErr = errText(readRes);
+            sink.line("READERR " + escapeTokenString(readErr));
+            fi = fi + 1;
+            continue;
+        }
+        let src = readRes.unwrap();
+        let r = parseModuleAll(src);
+        if r.isOk() {
+            let m = r.unwrap();
+            let diags = runPipeline(m, baseDirOf(path));
+            sink.line("OK");
+            sink.line(moduleDump(m));
+            sink.line("DIAGCOUNT " + diags.length().toString());
+            let di = 0;
+            while di < diags.length() {
+                sink.line(diagLine(diags[di]));
+                di = di + 1;
+            }
+        } else {
+            let diags2: Array<Diagnostic> = errDiagsOf(r);
+            sink.line("ERRCOUNT " + diags2.length().toString());
+            let di3 = 0;
+            while di3 < diags2.length() {
+                sink.line(errLine(diags2[di3]));
+                di3 = di3 + 1;
+            }
+        }
+        fi = fi + 1;
+        sink.flush();
+    }
+    sink.flush();
+    return 0;
+}

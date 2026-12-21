@@ -1,0 +1,462 @@
+//! Ported transform-only cases from the Rust frontend suites:
+//! finally_desugar_regression, passes (fallthrough), union_types,
+//! async_lowering_v2 (AST-shape checks via dump substrings),
+//! markup (desugar cases), regex_literal (desugar cases),
+//! implicit_members, target_cfg (strip-level cases), and the
+//! monomorph unit tests in `compiler/frontend/src/monomorph.rs`.
+//! Semantic-check cases stay in Rust for Phase 5b.
+import {
+    moduleDump,
+    runPipeline,
+    monomorphTypeSuffix
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import {
+    Module,
+    Visibility,
+    FnDecl,
+    FnBody,
+    Block
+} from "../../lexer/lib";
+import {
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import { ByteBuffer } from "@std/bytes";
+
+class IxResult {
+    let m: Module;
+    let diags: Array<Diagnostic>;
+
+    init(m: Module, diags: Array<Diagnostic>) {
+        this.m = m;
+        this.diags = diags;
+    }
+}
+
+fn dummyModule(): Module {
+    return new Module([], [], "", [], false);
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModule();
+    }
+    switch r {
+        case.Ok(m): return m;
+        case.Err(d): return dummyModule();
+    }
+}
+
+fn pipelineOf(src: String): IxResult {
+    let m = parseOk(src);
+    let diags = runPipeline(m, "/tmp");
+    return new IxResult(m, diags);
+}
+
+fn hardCount(diags: Array<Diagnostic>): Int {
+    let n = 0;
+    let i = 0;
+    while i < diags.length() {
+        if !diags[i].code.isWarning() {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn hasCodeMsg(diags: Array<Diagnostic>, code: Code, needle: String): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code == code && diags[i].message.contains(needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn dumpHas(m: Module, needle: String): Bool {
+    return moduleDump(m).contains(needle);
+}
+
+fn countOccurrences(hay: String, needle: String): Int {
+    let hb = ByteBuffer.fromString(hay).toArray();
+    let nb = ByteBuffer.fromString(needle).toArray();
+    if nb.length() == 0 || nb.length() > hb.length() {
+        return 0;
+    }
+    let count = 0;
+    let i = 0;
+    while i + nb.length() <= hb.length() {
+        let ok = true;
+        let j = 0;
+        while j < nb.length() {
+            if hb[i + j] != nb[j] {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        if ok {
+            count = count + 1;
+            i = i + nb.length();
+        } else {
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn fin1Src(): String {
+    return "fn F(): Int \{ try \{ println!(\"body\") } catch (e) \{ println!(\"caught\") } finally \{ println!(\"cleanup\") } println!(\"after\"); return 0; }";
+}
+
+fn fin2Src(): String {
+    return "fn F(): Int throws \{ try \{ return 1; } catch (e) \{ throw \"again\"; } finally \{ println!(\"cleanup\"); } }";
+}
+
+fn fin3Src(): String {
+    return "fn F(): Result<Int, String> \{ try \{ let x = risky()?; return Ok(x); } finally \{ println!(\"cleanup\"); } }";
+}
+
+fn fin4Src(): String {
+    return "fn F(): Int \{ let i = 0; while i < 10 \{ try \{ if i == 3 \{ break; } i = i + 1; } finally \{ println!(\"fin\"); } } return i; }";
+}
+
+fn fin5Src(): String {
+    return "fn F(): Int \{ try \{ try \{ return 7; } finally \{ println!(\"inner\"); } } finally \{ println!(\"outer\"); } }";
+}
+
+fn fin6Src(): String {
+    return "fn F(): Int \{ try \{ throw \"x\"; } catch (e) \{ return 2; } finally \{ println!(\"fin\"); } }";
+}
+
+fn fin7Src(): String {
+    return "fn F(): Int \{ let s = 0; for i in 0..10 \{ try \{ if i == 2 \{ continue; } s = s + i; } finally \{ println!(\"f\"); } } return s; }";
+}
+
+fn fin8Src(): String {
+    return "fn F(): Int \{ try \{ let y = 1; } finally \{ return 9; } }";
+}
+
+fn union1Src(): String {
+    return "fn Pick(v: Int | String): Int \{ let x: Int | Bool = v; return 1; }\nfn Main(): Int \{ let arr: Array<Int | String> = []; return Pick(1); }";
+}
+
+fn union2Src(): String {
+    return "class Box<T> \{ let v: Int | String; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn union3Src(): String {
+    return "fn F(v: Int | Int?): Int \{ return 1; }\nfn G(v: (Int) | String): Int \{ return 2; }\nfn Main(): Int \{ return F(1); }";
+}
+
+fn union4Src(): String {
+    return "fn F(v: fn(Int): Int | String): Int \{ return 1; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn union5Src(): String {
+    return "fn F(v: Int | Int): Int \{ return 1; }\nfn Main(): Int \{ return F(1); }";
+}
+
+fn async1Src(): String {
+    return "async fn one(): Int \{ return 1; }\nasync fn pair(a: Int): Int \{ let x = await one(); let y = await one(); return a + x + y; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn async2Src(): String {
+    return "fn Bad(): Int \{ let x = await one(); return 1; }\nasync fn one(): Int \{ return 1; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn async3Src(): String {
+    return "async fn one(): Int \{ return 1; }\nasync fn Loopy(): Int \{ let s = 0; let i = 0; while i < 3 \{ let x = await one(); s = s + x; i = i + 1; } return s; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn markup1Src(): String {
+    return "fn Box(title: String = \"\", flag: Bool = false, text: String = \"\", children: Array<String> = []): String \{ return title + text; }\nfn Leaf(): String \{ return \"leaf\"; }\nfn Main(): String \{ return <Box title=\"hi\" flag>hello</Box>; }";
+}
+
+fn markup2Src(): String {
+    return "fn Box(title: String = \"\", flag: Bool = false, text: String = \"\", children: Array<String> = []): String \{ return title + text; }\nfn Leaf(): String \{ return \"leaf\"; }\nfn Main(): String \{ return <Box><Leaf /><><Leaf /><Leaf /></></Box>; }";
+}
+
+fn regex1Src(): String {
+    return "class Pattern \{}\nclass RegexOptions \{}\nfn Main(): Int \{\n    let re = /ab/i;\n    return 0;\n}";
+}
+
+fn regex2Src(): String {
+    return "fn Main(): Int \{\n    let re = /ab/;\n    return 0;\n}";
+}
+
+fn implicit1Src(): String {
+    return "enum Color \{ Red Green Blue }\nfn F(): Color \{ return .Red; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn implicit2Src(): String {
+    return "fn F(): Int \{ return .Missing; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn fall1Src(): String {
+    return "fn F(x: Int) \{ switch x \{ case 1: IO.print(\"a\") case 2: return } }";
+}
+
+fn fall2Src(): String {
+    return "fn F(x: Int) \{ switch x \{ case 1: IO.print(\"a\") fallthrough; case 2: return default: return } }";
+}
+
+fn target1Src(): String {
+    return "fn Main(): Int \{\n    if Target.isAarch64 \{\n        return Nope.nope();\n    }\n    return 0;\n}";
+}
+
+fn target2Src(): String {
+    return "#[Target(.isAarch64)]\nfn armOnly(): Int \{ return 1; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn target3Src(): String {
+    return "#[Target(someUnknown)]\nfn f(): Int \{ return 1; }\nfn Main(): Int \{ return f(); }";
+}
+
+fn target4Src(): String {
+    return "fn Main(): Int \{\n    if Target.isX86_64 \{\n        return 5;\n    }\n    return 0;\n}";
+}
+
+fn target5Src(): String {
+    return "fn Main(): Int \{\n    if Target.isAarch64 \{\n        return 1;\n    } else \{\n        return 2;\n    }\n}";
+}
+
+fn target6Src(): String {
+    return "fn Main(): Int \{\n    if Target.isX86_64 \{\n        let x = 1;\n        return x;\n    }\n    return 0;\n}";
+}
+
+fn target7Src(): String {
+    return "fn Main(): Int \{\n    if Target.isAarch64 \{\n        return 1;\n    } else \{\n        let y = 2;\n        return y;\n    }\n}";
+}
+
+fn mono1Src(): String {
+    return "#[Monomorph(Int, Float)]\nfn scale<T>(value: T, by: T): T \{ return value * by; }\nfn Main(): Int \{ return 0; }";
+}
+
+fn mono2Src(): String {
+    return "#[Monomorph(Int, Float, Bool)]\nfn pair<T, U>(a: T, b: U): T \{ return a; }\nfn Main(): Int \{ return 0; }";
+}
+
+test fn finallyFallthroughCleanupIsInline() {
+    let r = pipelineOf(fin1Src());
+    assert(hardCount(r.diags) == 0, "finally1 diags");
+    assert(dumpHas(r.m, "finally: None"), "finally1 consumed");
+    assert(countOccurrences(moduleDump(r.m), "finally: None") == 1, "finally1 one try");
+}
+
+test fn finallyReturnAndThrowArePinned() {
+    let r = pipelineOf(fin2Src());
+    assert(hardCount(r.diags) == 0, "finally2 diags");
+    assert(dumpHas(r.m, "__rnx_finally_ret"), "finally2 return pin");
+    assert(dumpHas(r.m, "__rnx_finally_err"), "finally2 throw pin");
+}
+
+test fn finallyPropagateGetsCleanupArm() {
+    let r = pipelineOf(fin3Src());
+    assert(hardCount(r.diags) == 0, "finally3 diags");
+    assert(dumpHas(r.m, "__rnx_q_ok"), "finally3 ok arm");
+    assert(dumpHas(r.m, "__rnx_q_err"), "finally3 err arm");
+    assert(dumpHas(r.m, "Propagate"), "finally3 propagate reapplied to guarded switch");
+}
+
+test fn finallyBreakInsideLoop() {
+    let r = pipelineOf(fin4Src());
+    assert(hardCount(r.diags) == 0, "finally4 diags");
+    assert(dumpHas(r.m, "finally: None"), "finally4 consumed");
+    assert(dumpHas(r.m, "Break"), "finally4 break stays");
+}
+
+test fn finallyNestedReturn() {
+    let r = pipelineOf(fin5Src());
+    assert(hardCount(r.diags) == 0, "finally5 diags");
+    assert(dumpHas(r.m, "__rnx_finally_ret"), "finally5 nested pin");
+}
+
+test fn finallyCatchReturn() {
+    let r = pipelineOf(fin6Src());
+    assert(hardCount(r.diags) == 0, "finally6 diags");
+    assert(dumpHas(r.m, "__rnx_finally_ret"), "finally6 catch return pin");
+}
+
+test fn finallyContinueInFor() {
+    let r = pipelineOf(fin7Src());
+    assert(hardCount(r.diags) == 0, "finally7 diags");
+    assert(dumpHas(r.m, "finally: None"), "finally7 consumed");
+}
+
+test fn finallyReturnInsideFinallyIsKept() {
+    let r = pipelineOf(fin8Src());
+    assert(hardCount(r.diags) == 0, "finally8 diags");
+    assert(dumpHas(r.m, "finally: None"), "finally8 consumed");
+}
+
+test fn unionParamLocalAndArrayArg() {
+    let r = pipelineOf(union1Src());
+    assert(hardCount(r.diags) == 0, "union1 diags");
+    assert(dumpHas(r.m, "name: \"__rnx_union_0\""), "union1 first shape");
+    assert(dumpHas(r.m, "name: \"__rnx_union_1\""), "union1 second shape");
+}
+
+test fn unionInGenericFieldIsE108() {
+    let r = pipelineOf(union2Src());
+    assert(hasCodeMsg(r.diags, Code.E108, "generic declaration"), "union2 generic E108");
+}
+
+test fn unionNullableMemberIsE108() {
+    let r = pipelineOf(union3Src());
+    assert(hasCodeMsg(r.diags, Code.E108, "cannot be nullable"), "union3 nullable E108");
+}
+
+test fn unionFnTypeArgIsE108() {
+    let r = pipelineOf(union4Src());
+    assert(hasCodeMsg(r.diags, Code.E108, "not allowed inside this type argument"), "union4 fn arg E108");
+}
+
+test fn unionDuplicateMembersCollapse() {
+    let r = pipelineOf(union5Src());
+    assert(hardCount(r.diags) == 0, "union5 diags");
+    assert(!dumpHas(r.m, "__rnx_union_0"), "union5 single member no shape");
+}
+
+test fn asyncTwoAwaitLowersToFrame() {
+    let r = pipelineOf(async1Src());
+    assert(hardCount(r.diags) == 0, "async1 diags");
+    assert(dumpHas(r.m, "__rnx_async_Frame_0"), "async1 frame");
+    assert(dumpHas(r.m, "__rnx_async_resume_1"), "async1 resume 1");
+    assert(dumpHas(r.m, "__rnx_async_resume_2"), "async1 resume 2");
+    assert(dumpHas(r.m, "__rnx_async_resume_3"), "async1 resume 3");
+    assert(dumpHas(r.m, "__rnx_any_box"), "async1 any box import");
+}
+
+test fn asyncAwaitOutsideIsE109() {
+    let r = pipelineOf(async2Src());
+    assert(hasCodeMsg(r.diags, Code.E109, "await is only valid inside async"), "async2 E109");
+}
+
+test fn asyncWhileLoopLowersToLoopContinuation() {
+    let r = pipelineOf(async3Src());
+    assert(hardCount(r.diags) == 0, "async3 diags");
+    assert(dumpHas(r.m, "__rnx_async_Frame_0"), "async3 frame");
+    assert(dumpHas(r.m, "__rnx_async_loop_"), "async3 loop continuation");
+}
+
+test fn asyncLoweringIsDeterministic() {
+    let r1 = pipelineOf(async1Src());
+    let r2 = pipelineOf(async1Src());
+    assert(moduleDump(r1.m) == moduleDump(r2.m), "async determinism");
+}
+
+test fn markupRewritesToNamedCall() {
+    let r = pipelineOf(markup1Src());
+    assert(hardCount(r.diags) == 0, "markup1 diags");
+    assert(!dumpHas(r.m, "Markup"), "markup1 no markup node");
+    assert(dumpHas(r.m, "name: Some(\"title\")"), "markup1 title arg");
+    assert(dumpHas(r.m, "name: Some(\"flag\")"), "markup1 flag arg");
+    assert(dumpHas(r.m, "name: Some(\"text\")"), "markup1 text arg");
+    assert(countOccurrences(moduleDump(r.m), "Bool(true)") == 1, "markup1 bare flag true");
+    assert(dumpHas(r.m, "Ident(\"Box\")"), "markup1 Box callee");
+}
+
+test fn markupChildrenAndFragmentsFlatten() {
+    let r = pipelineOf(markup2Src());
+    assert(hardCount(r.diags) == 0, "markup2 diags");
+    assert(!dumpHas(r.m, "Markup"), "markup2 no markup node");
+    assert(dumpHas(r.m, "name: Some(\"children\")"), "markup2 children arg");
+}
+
+test fn regexLiteralRewritesToCompileCall() {
+    let r = pipelineOf(regex1Src());
+    assert(hardCount(r.diags) == 0, "regex1 diags");
+    assert(!dumpHas(r.m, "RegexLit"), "regex1 no RegexLit");
+    assert(dumpHas(r.m, "field: \"compile\""), "regex1 compile call");
+}
+
+test fn regexMissingPatternIsE108() {
+    let r = pipelineOf(regex2Src());
+    assert(hasCodeMsg(r.diags, Code.E108, "regex literal needs `Pattern`"), "regex2 E108");
+}
+
+test fn implicitEnumMemberResolves() {
+    let r = pipelineOf(implicit1Src());
+    assert(hardCount(r.diags) == 0, "implicit1 diags");
+    assert(!dumpHas(r.m, "ImplicitMember"), "implicit1 resolved");
+    assert(dumpHas(r.m, "Ident(\"Color\")"), "implicit1 qualified base");
+    assert(dumpHas(r.m, "field: \"Red\""), "implicit1 field");
+}
+
+test fn implicitUnknownMemberStaysForSemantic() {
+    let r = pipelineOf(implicit2Src());
+    assert(hardCount(r.diags) == 0, "implicit2 desugar diags");
+    assert(dumpHas(r.m, "ImplicitMember"), "implicit2 unresolved stays");
+}
+
+test fn switchImplicitFallthroughIsE108() {
+    let r = pipelineOf(fall1Src());
+    assert(hasCodeMsg(r.diags, Code.E108, "implicit fallthrough"), "fallthrough1 E108");
+}
+
+test fn switchTerminatedCasesPass() {
+    let r = pipelineOf(fall2Src());
+    assert(hardCount(r.diags) == 0, "fallthrough2 diags");
+}
+
+test fn targetDeadIfBranchIsPrunedOnX86_64() {
+    let r = pipelineOf(target1Src());
+    assert(hardCount(r.diags) == 0, "target1 diags");
+    assert(!dumpHas(r.m, "Nope"), "target1 dead branch gone");
+}
+
+test fn targetAttrStripsAarch64FnOnX86_64() {
+    let r = pipelineOf(target2Src());
+    assert(hardCount(r.diags) == 0, "target2 diags");
+    assert(!dumpHas(r.m, "\"armOnly\""), "target2 fn stripped");
+}
+
+test fn targetUnknownPredicateIsE123() {
+    let r = pipelineOf(target3Src());
+    assert(hasCodeMsg(r.diags, Code.E123, "not a constant predicate"), "target3 E123");
+}
+
+test fn targetLiveIfBranchIsUnwrapped() {
+    let r = pipelineOf(target4Src());
+    assert(hardCount(r.diags) == 0, "target4 diags");
+    assert(dumpHas(r.m, "Int(5)"), "target4 live branch kept");
+    assert(!dumpHas(r.m, "Bool(true)"), "target4 if unwrapped");
+}
+
+test fn targetElseBranchIsTaken() {
+    let r = pipelineOf(target5Src());
+    assert(hardCount(r.diags) == 0, "target5 diags");
+    assert(dumpHas(r.m, "Int(2)"), "target5 else kept");
+    assert(!dumpHas(r.m, "Int(1)"), "target5 then pruned");
+}
+
+test fn targetDeclaringBranchStaysGuarded() {
+    let r = pipelineOf(target6Src());
+    assert(hardCount(r.diags) == 0, "target6 diags");
+    assert(dumpHas(r.m, "Bool(true)"), "target6 declaring branch guarded");
+}
+
+test fn monomorphSpecializesGenericFn() {
+    let r = pipelineOf(mono1Src());
+    assert(hardCount(r.diags) == 0, "mono1 diags");
+    assert(dumpHas(r.m, "name: \"scaleI32\""), "mono1 I32 specialization");
+    assert(dumpHas(r.m, "name: \"scaleF64\""), "mono1 F64 specialization");
+}
+
+test fn monomorphMismatchIsE108() {
+    let r = pipelineOf(mono2Src());
+    assert(hasCodeMsg(r.diags, Code.E108, "2 type parameters"), "mono2 E108");
+    assert(!dumpHas(r.m, "I32"), "mono2 no specialization");
+}
+
+test fn monomorphTypeSuffixes() {
+    assert(monomorphTypeSuffix("Int") == "I32", "suffix Int");
+    assert(monomorphTypeSuffix("Float") == "F64", "suffix Float");
+    assert(monomorphTypeSuffix("Bool") == "Bool", "suffix Bool");
+}

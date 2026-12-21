@@ -1,0 +1,247 @@
+//! Small AST constructors and string helpers shared by the transform
+//! passes. Mirrors the helper functions scattered through the Rust
+//! frontend (`macros.rs`, `desugar.rs`, `async_expand.rs`).
+import {
+    Span
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    sp,
+    Expr,
+    InterpPart,
+    ArrayElem,
+    CallArg,
+    Type,
+    FnType
+} from "../lexer/lib";
+import { ByteBuffer } from "@std/bytes";
+import {
+    typeCopy
+} from "./clone";
+
+fn zeroSpan(): Span {
+    return Span(0, 0);
+}
+
+fn identExpr(name: String, span: Span): Expr {
+    return Expr.Ident(name);
+}
+
+fn identSpan(name: String, span: Span): Spanned<Expr> {
+    return sp(Expr.Ident(name), span);
+}
+
+fn strLitExpr(s: String): Expr {
+    return Expr.Interp([InterpPart.Text(s)]);
+}
+
+fn strLitSpan(s: String, span: Span): Spanned<Expr> {
+    return sp(strLitExpr(s), span);
+}
+
+fn interpPartText(p: InterpPart): String? {
+    switch p {
+        case.Text(t): return t;
+        case.Expr(pe): return null;
+    }
+}
+
+fn asStrLit(e: Expr): String? {
+    switch e {
+        case.Interp(parts):
+        if parts.length() == 1 {
+            return interpPartText(parts[0]);
+        }
+        return null;
+        default: return null;
+    }
+}
+
+fn arrayElemOf(s: Spanned<Expr>): ArrayElem {
+    return new ArrayElem(false, s);
+}
+
+fn arrayOfExpr(items: Array<Spanned<Expr>>): Expr {
+    let elems: Array<ArrayElem> = [];
+    let i = 0;
+    while i < items.length() {
+        elems.push(arrayElemOf(items[i]));
+        i = i + 1;
+    }
+    return Expr.Array(elems);
+}
+
+fn callArgOf(value: Spanned<Expr>): CallArg {
+    return new CallArg(null, value);
+}
+
+fn namedCallArg(name: String, value: Spanned<Expr>): CallArg {
+    return new CallArg(name, value);
+}
+
+fn plainTy(name: String): Type {
+    return Type.named(name);
+}
+
+fn tyWithArgs(name: String, args: Array<Type>): Type {
+    return new Type([name], args, false, null, [], []);
+}
+
+fn tyPath(path: Array<String>, args: Array<Type>, nullable: Bool): Type {
+    return new Type(path, args, nullable, null, [], []);
+}
+
+fn shortName(name: String): String {
+    let idx = -1;
+    let i = 0;
+    let bs = ByteBuffer.fromString(name).toArray();
+    while i < bs.length() {
+        if bs[i] == 46 {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if idx < 0 {
+        return name;
+    }
+    return ByteBuffer.fromArray(bs).readString(idx + 1, bs.length() - idx - 1);
+}
+
+fn tyShort(t: Type): String? {
+    if t.path.length() == 0 {
+        return null;
+    }
+    return shortName(t.path[t.path.length() - 1]);
+}
+
+fn joinStrings(parts: Array<String>, sep: String): String {
+    let bytes: Array<Int> = [];
+    let i = 0;
+    while i < parts.length() {
+        if i > 0 {
+            let sb = ByteBuffer.fromString(sep).toArray();
+            let k = 0;
+            while k < sb.length() {
+                bytes.push(sb[k]);
+                k = k + 1;
+            }
+        }
+        let pb = ByteBuffer.fromString(parts[i]).toArray();
+        let j = 0;
+        while j < pb.length() {
+            bytes.push(pb[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if bytes.length() == 0 {
+        return "";
+    }
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn strsJoinDot(xs: Array<String>): String {
+    return joinStrings(xs, ".");
+}
+
+fn typeToString(ty: Type): String {
+    let out = strsJoinDot(ty.path);
+    if ty.args.length() > 0 {
+        let inner: Array<String> = [];
+        let i = 0;
+        while i < ty.args.length() {
+            inner.push(typeToString(ty.args[i]));
+            i = i + 1;
+        }
+        out = out + "<" + joinStrings(inner, ", ") + ">";
+    }
+    if ty.nullable {
+        out = out + "?";
+    }
+    return out;
+}
+
+fn stringsEqual(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn containsSubstrOf(s: String, needle: String): Bool {
+    if needle.length() == 0 {
+        return true;
+    }
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn strListContains(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn substTypeInto(ty: Type, names: Array<String>, reps: Array<Type>): Void {
+    if ty.path.length() == 1 && ty.args.length() == 0 && ty.fnSig == null && ty.tuple.length() == 0 && ty.union.length() == 0 {
+        let i = 0;
+        while i < names.length() {
+            if names[i] == ty.path[0] {
+                let nullable = ty.nullable;
+                let rep = typeCopy(reps[i]);
+                ty.path = rep.path;
+                ty.args = rep.args;
+                ty.fnSig = rep.fnSig;
+                ty.tuple = rep.tuple;
+                ty.union = rep.union;
+                ty.nullable = nullable || rep.nullable;
+                return;
+            }
+            i = i + 1;
+        }
+    }
+    let a = 0;
+    while a < ty.args.length() {
+        substTypeInto(ty.args[a], names, reps);
+        a = a + 1;
+    }
+    let t = 0;
+    while t < ty.tuple.length() {
+        substTypeInto(ty.tuple[t], names, reps);
+        t = t + 1;
+    }
+    let u = 0;
+    while u < ty.union.length() {
+        substTypeInto(ty.union[u], names, reps);
+        u = u + 1;
+    }
+    if ty.fnSig != null {
+        let sig = ty.fnSig as FnType;
+        let p = 0;
+        while p < sig.params.length() {
+            substTypeInto(sig.params[p], names, reps);
+            p = p + 1;
+        }
+        if sig.ret != null {
+            substTypeInto(sig.ret as Type, names, reps);
+        }
+    }
+}

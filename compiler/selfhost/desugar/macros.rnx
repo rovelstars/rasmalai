@@ -1,0 +1,3739 @@
+//! Macro expansion pipeline, ported from
+//! `compiler/frontend/src/macros.rs`: syntax macros (`vec!`,
+//! `EmbedBytes!`, `EmbedString!`, user `#[Macro]` call macros),
+//! comptime macros (`StaticAssert!`, `CompTime!`, builtin and user
+//! derives), and the const evaluator they share. Target stripping
+//! lives in target.rnx. User comptime calls are not executed: there
+//! is no runner in rnx, matching the Rust `runner = None` paths.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    sp,
+    Module,
+    Attr,
+    Visibility,
+    Decl,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    CatchClause,
+    Stmt,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    ArrayElem,
+    RecordEntry,
+    MapEntry,
+    Expr,
+    MarkupChild,
+    InterpPart,
+    CallArg,
+    BinOp,
+    binOpName,
+    UnOp,
+    unOpName,
+    PostfixOp,
+    postfixOpName,
+    Type,
+    FnType,
+    unsignedDecimal
+} from "../lexer/lib";
+import { Sha256 } from "../checksum/lib";
+import { parseModule } from "../parser/lib";
+import {
+    shortName,
+    typeToString,
+    asStrLit,
+    strLitExpr,
+    joinStrings,
+    plainTy,
+    arrayOfExpr
+} from "./constructors";
+import {
+    exprCopy,
+    fnDeclCopy,
+    typeCopy,
+    paramListCopy,
+    attrListCopy,
+    blockCopy,
+    fnBodyCopy
+} from "./clone";
+import { ByteBuffer } from "@std/bytes";
+import fs from "@std/fs";
+import {
+    evalPredBool,
+    evalPredBoolBare,
+    currentTargetFacts,
+    TargetFacts
+} from "./target";
+
+fn toolchainName(): String {
+    return "rasmalai-macros/0.5.1";
+}
+
+fn contentHash(bytes: Array<Int>): String {
+    return Sha256.hexdigest(bytes);
+}
+
+fn bytesOfString(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn hashStrParts(parts: Array<String>): String {
+    let h = new Sha256();
+    let i = 0;
+    while i < parts.length() {
+        h.update(bytesOfString(parts[i]));
+        h.update([0]);
+        i = i + 1;
+    }
+    return Sha256.hexOf(h.finish());
+}
+
+class MacroOptions {
+    let baseDir: String;
+    let cacheKeys: Array<String>;
+    let cacheExprs: Array<Expr>;
+    let methodKeys: Array<String>;
+    let methodSources: Array<Array<String>>;
+
+    init(baseDir: String) {
+        this.baseDir = baseDir;
+        this.cacheKeys = [];
+        this.cacheExprs = [];
+        this.methodKeys = [];
+        this.methodSources = [];
+    }
+
+    fn cacheKey(macroName: String, argsDebug: String, fileHashes: Array<String>): String {
+        let parts: Array<String> = [macroName, argsDebug, toolchainName()];
+        let i = 0;
+        while i < fileHashes.length() {
+            parts.push(fileHashes[i]);
+            i = i + 1;
+        }
+        return hashStrParts(parts);
+    }
+
+    fn cacheGet(key: String): Expr? {
+        let i = 0;
+        while i < this.cacheKeys.length() {
+            if this.cacheKeys[i] == key {
+                return exprCopy(this.cacheExprs[i]);
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn cacheInsert(key: String, value: Expr): Void {
+        this.cacheKeys.push(key);
+        this.cacheExprs.push(value);
+    }
+
+    fn methodsGet(key: String): Array<String>? {
+        let i = 0;
+        while i < this.methodKeys.length() {
+            if this.methodKeys[i] == key {
+                return this.methodSources[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn methodsInsert(key: String, value: Array<String>): Void {
+        this.methodKeys.push(key);
+        this.methodSources.push(value);
+    }
+}
+
+fn isSyntaxMacro(name: String): Bool {
+    return name == "vec" || name == "EmbedBytes" || name == "EmbedString";
+}
+
+fn u64le(v: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < 8 {
+        out.push((v >> (8 * i)) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hashTag(h: Sha256, tag: Int): Void {
+    h.update([tag]);
+}
+
+fn hashLenStr(h: Sha256, s: String): Void {
+    let bs = bytesOfString(s);
+    h.update(u64le(bs.length()));
+    h.update(bs);
+}
+
+fn hashDebugText(h: Sha256, text: String): Void {
+    hashLenStr(h, text);
+}
+
+fn hashSpan(h: Sha256, span: Span): Void {
+    h.update(u64le(span.start));
+    h.update(u64le(span.end));
+}
+
+fn hashSpanned(h: Sha256, e: Spanned<Expr>): Void {
+    hashSpan(h, e.span);
+    hashExpr(h, e.node);
+}
+
+fn hashCallArgs(h: Sha256, args: Array<CallArg>): Void {
+    h.update(u64le(args.length()));
+    let i = 0;
+    while i < args.length() {
+        let a = args[i];
+        if a.name != null {
+            hashTag(h, 1);
+            hashLenStr(h, a.name as String);
+        } else {
+            hashTag(h, 0);
+        }
+        hashSpanned(h, a.value);
+        i = i + 1;
+    }
+}
+
+fn hashPattern(h: Sha256, p: Pattern): Void {
+    switch p {
+        case.Literal(e):
+        hashTag(h, 0);
+        hashSpanned(h, e);
+        return;
+        case.Range(lo, hi, inclusive):
+        hashTag(h, 1);
+        h.update([boolByte(inclusive)]);
+        hashSpanned(h, lo);
+        hashSpanned(h, hi);
+        return;
+        case.Is(t):
+        hashTag(h, 2);
+        hashDebugText(h, typeToString(t));
+        return;
+        case.Enum(path, args):
+        hashTag(h, 3);
+        h.update(u64le(path.length()));
+        let i = 0;
+        while i < path.length() {
+            hashLenStr(h, path[i]);
+            i = i + 1;
+        }
+        h.update(u64le(args.length()));
+        let j = 0;
+        while j < args.length() {
+            hashPattern(h, args[j]);
+            j = j + 1;
+        }
+        return;
+        case.Wildcard:
+        hashTag(h, 4);
+        return;
+    }
+}
+
+fn boolByte(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn recordEntryValueOf(e: RecordEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+fn mapEntryValueOf(e: MapEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+fn hashExpr(h: Sha256, e: Expr): Void {
+    switch e {
+        case.Ident(s):
+        hashTag(h, 0);
+        hashLenStr(h, s);
+        return;
+        case.This:
+        hashTag(h, 1);
+        return;
+        case.Super:
+        hashTag(h, 2);
+        return;
+        case.Bool(b):
+        hashTag(h, 3);
+        h.update([boolByte(b)]);
+        return;
+        case.Null:
+        hashTag(h, 4);
+        return;
+        case.Int(v):
+        hashTag(h, 5);
+        h.update(u64le(v));
+        return;
+        case.UInt(v):
+        hashTag(h, 35);
+        h.update(u64le(v));
+        return;
+        case.Float(v):
+        hashTag(h, 6);
+        h.update(u64le(v.toBits()));
+        return;
+        case.Interp(parts):
+        hashTag(h, 7);
+        h.update(u64le(parts.length()));
+        let i = 0;
+        while i < parts.length() {
+            hashInterpPart(h, parts[i]);
+            i = i + 1;
+        }
+        return;
+        case.Array(items):
+        hashTag(h, 8);
+        h.update(u64le(items.length()));
+        let i2 = 0;
+        while i2 < items.length() {
+            h.update([boolByte(items[i2].spread)]);
+            hashSpanned(h, items[i2].expr);
+            i2 = i2 + 1;
+        }
+        return;
+        case.Record(entries):
+        hashTag(h, 9);
+        h.update(u64le(entries.length()));
+        let i3 = 0;
+        while i3 < entries.length() {
+            hashRecordEntry(h, entries[i3]);
+            i3 = i3 + 1;
+        }
+        return;
+        case.MapLiteral(entries):
+        hashTag(h, 10);
+        h.update(u64le(entries.length()));
+        let i4 = 0;
+        while i4 < entries.length() {
+            hashMapEntry(h, entries[i4]);
+            i4 = i4 + 1;
+        }
+        return;
+        case.Binary(op2, lhs, rhs):
+        hashTag(h, 11);
+        hashDebugText(h, binOpName(op2));
+        hashSpanned(h, lhs);
+        hashSpanned(h, rhs);
+        return;
+        case.Unary(op2, rhs):
+        hashTag(h, 12);
+        hashDebugText(h, unOpName(op2));
+        hashSpanned(h, rhs);
+        return;
+        case.Postfix(op2, ex):
+        hashTag(h, 13);
+        hashDebugText(h, postfixOpName(op2));
+        hashSpanned(h, ex);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        hashTag(h, 14);
+        hashSpanned(h, cond);
+        hashSpanned(h, thenE);
+        hashSpanned(h, otherwise);
+        return;
+        case.Coalesce(lhs, rhs):
+        hashTag(h, 15);
+        hashSpanned(h, lhs);
+        hashSpanned(h, rhs);
+        return;
+        case.OptChain(base, field):
+        hashTag(h, 16);
+        hashSpanned(h, base);
+        hashLenStr(h, field);
+        return;
+        case.OptCall(base, field, args):
+        hashTag(h, 17);
+        hashSpanned(h, base);
+        hashLenStr(h, field);
+        hashCallArgs(h, args);
+        return;
+        case.Range(lo, hi, inclusive):
+        hashTag(h, 18);
+        h.update([boolByte(inclusive)]);
+        hashSpanned(h, lo);
+        hashSpanned(h, hi);
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        hashTag(h, 19);
+        hashSpanned(h, callee);
+        hashDebugText(h, typeListText(typeArgs));
+        hashCallArgs(h, args);
+        if trailing != null {
+            hashTag(h, 1);
+            hashDebugText(h, "block:" + exprNodeCountOfBlock(trailing as Block).toString());
+        } else {
+            hashTag(h, 0);
+        }
+        return;
+        case.New(target, typeArgs, args):
+        hashTag(h, 20);
+        hashLenStr(h, target);
+        hashDebugText(h, typeListText(typeArgs));
+        hashCallArgs(h, args);
+        return;
+        case.Index(base, index):
+        hashTag(h, 21);
+        hashSpanned(h, base);
+        hashSpanned(h, index);
+        return;
+        case.Member(base, field):
+        hashTag(h, 22);
+        hashSpanned(h, base);
+        hashLenStr(h, field);
+        return;
+        case.Cast(ex, ty):
+        hashTag(h, 23);
+        hashSpanned(h, ex);
+        hashDebugText(h, typeToString(ty));
+        return;
+        case.Is(base, target):
+        hashTag(h, 24);
+        hashSpanned(h, base);
+        hashDebugText(h, typeToString(target));
+        return;
+        case.ImplicitMember(path):
+        hashTag(h, 25);
+        h.update(u64le(path.length()));
+        let i5 = 0;
+        while i5 < path.length() {
+            hashLenStr(h, path[i5]);
+            i5 = i5 + 1;
+        }
+        return;
+        case.Macro(name, args, bracket):
+        hashTag(h, 26);
+        hashLenStr(h, name);
+        h.update([boolByte(bracket)]);
+        h.update(u64le(args.length()));
+        let i6 = 0;
+        while i6 < args.length() {
+            hashSpanned(h, args[i6]);
+            i6 = i6 + 1;
+        }
+        return;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        hashTag(h, 27);
+        h.update([boolByte(decay), boolByte(isAsync), boolByte(isThrows)]);
+        hashDebugText(h, "params:" + paramListCopy(params).length().toString());
+        if ret != null {
+            hashDebugText(h, typeToString(ret as Type));
+        } else {
+            hashDebugText(h, "None");
+        }
+        hashDebugText(h, "body:" + exprNodeCountOfFnBody(body).toString());
+        return;
+        case.UnsafeBlock(b):
+        hashTag(h, 28);
+        hashDebugText(h, "block:" + exprNodeCountOfBlock(b).toString());
+        return;
+        case.Await(x):
+        hashTag(h, 29);
+        hashSpanned(h, x);
+        return;
+        case.Propagate(x):
+        hashTag(h, 30);
+        hashSpanned(h, x);
+        return;
+        case.Tuple(items):
+        hashTag(h, 31);
+        h.update(u64le(items.length()));
+        let i7 = 0;
+        while i7 < items.length() {
+            hashSpanned(h, items[i7]);
+            i7 = i7 + 1;
+        }
+        return;
+        case.TupleGet(base, idx):
+        hashTag(h, 32);
+        hashSpanned(h, base);
+        h.update(u64le(idx));
+        return;
+        case.Bytes(xs):
+        hashTag(h, 34);
+        h.update(u64le(xs.length()));
+        h.update(xs);
+        return;
+        case.RegexLit(pattern, flags, span):
+        hashTag(h, 36);
+        hashLenStr(h, pattern);
+        hashLenStr(h, flags);
+        return;
+        case.Markup(mk):
+        hashTag(h, 37);
+        if mk.callee != null {
+            hashTag(h, 1);
+            hashSpanned(h, mk.callee as Spanned<Expr>);
+        } else {
+            hashTag(h, 0);
+        }
+        h.update(u64le(mk.typeArgs.length()));
+        let ti = 0;
+        while ti < mk.typeArgs.length() {
+            hashDebugText(h, typeToString(mk.typeArgs[ti]));
+            ti = ti + 1;
+        }
+        h.update([boolByte(mk.selfClosing)]);
+        h.update(u64le(mk.attrs.length()));
+        let ai = 0;
+        while ai < mk.attrs.length() {
+            hashLenStr(h, mk.attrs[ai].name);
+            if mk.attrs[ai].value != null {
+                hashTag(h, 1);
+                hashSpanned(h, mk.attrs[ai].value as Spanned<Expr>);
+            } else {
+                hashTag(h, 0);
+            }
+            ai = ai + 1;
+        }
+        h.update(u64le(mk.children.length()));
+        let ci = 0;
+        while ci < mk.children.length() {
+            hashMarkupChild(h, mk.children[ci]);
+            ci = ci + 1;
+        }
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        hashTag(h, 33);
+        hashSpanned(h, scrutinee);
+        h.update(u64le(cases.length()));
+        let si = 0;
+        while si < cases.length() {
+            let c = cases[si];
+            hashPattern(h, c.pattern);
+            if c.guardExpr != null {
+                hashTag(h, 1);
+                hashSpanned(h, c.guardExpr as Spanned<Expr>);
+            } else {
+                hashTag(h, 0);
+            }
+            let _sw5 = switch c.body {
+                case.Expr(x): {
+                    hashTag(h, 0);
+                    hashSpanned(h, x);
+                    0
+                }
+                case.Block(b): {
+                    hashTag(h, 1);
+                    hashDebugText(h, "block:" + exprNodeCountOfBlock(b).toString());
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            si = si + 1;
+        }
+        if defaultBody != null {
+            hashTag(h, 1);
+            let _sw6 = switch defaultBody as SwitchExprBody {
+                case.Expr(x): {
+                    hashTag(h, 0);
+                    hashSpanned(h, x);
+                    0
+                }
+                case.Block(b): {
+                    hashTag(h, 1);
+                    hashDebugText(h, "block:" + exprNodeCountOfBlock(b).toString());
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        } else {
+            hashTag(h, 0);
+        }
+        return;
+    }
+}
+
+fn typeListText(xs: Array<Type>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        parts.push(typeToString(xs[i]));
+        i = i + 1;
+    }
+    return joinStrings(parts, ", ");
+}
+
+fn macroKeyArgs(args: Array<Spanned<Expr>>): String {
+    let h = new Sha256();
+    h.update(u64le(args.length()));
+    let i = 0;
+    while i < args.length() {
+        hashSpanned(h, args[i]);
+        i = i + 1;
+    }
+    return Sha256.hexOf(h.finish());
+}
+
+fn exprNodeCountOfBlock2(b: Block): Int {
+    let n = 0;
+    let i = 0;
+    while i < b.stmts.length() {
+        n = n + stmtNodeCount(b.stmts[i].node);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn exprNodeCountOfBlock(b: Block): Int {
+    return exprNodeCountOfBlock2(b);
+}
+
+fn exprNodeCountOfFnBody(body: FnBody): Int {
+    switch body {
+        case.Block(b): return exprNodeCountOfBlock(b);
+        case.Expr(e): return exprNodeCount(e.node);
+    }
+}
+
+fn stmtNodeCount(stmt: Stmt): Int {
+    let n = 1;
+    switch stmt {
+        case.Var(mutable, isStatic, name, ty, value):
+        n = n + exprNodeCount(value.node);
+        return n;
+        case.DestructureTuple(names, ty, value):
+        n = n + exprNodeCount(value.node);
+        return n;
+        case.DestructureRecord(fields, rest, value):
+        n = n + exprNodeCount(value.node);
+        return n;
+        case.DestructureArray(names, rest, value):
+        n = n + exprNodeCount(value.node);
+        return n;
+        case.Assign(target, op, value):
+        n = n + exprNodeCount(target.node) + exprNodeCount(value.node);
+        return n;
+        case.Expr(e):
+        n = n + exprNodeCount(e.node);
+        return n;
+        case.Assert(e):
+        n = n + exprNodeCount(e.node);
+        return n;
+        case.Return(v):
+        if v != null {
+            n = n + exprNodeCount((v as Spanned<Expr>).node);
+        }
+        return n;
+        case.Throw(v):
+        if v != null {
+            n = n + exprNodeCount((v as Spanned<Expr>).node);
+        }
+        return n;
+        case.If(cond, thenBlock, otherwise):
+        n = n + ifCondNodeCount(cond);
+        n = n + exprNodeCountOfBlock(thenBlock);
+        if otherwise != null {
+            let _swo3 = switch otherwise as Else {
+                case.Block(b): {
+                    n = n + exprNodeCountOfBlock(b);
+                    0
+                }
+                case.If(s): {
+                    n = n + stmtNodeCount(s.node);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return n;
+        case.For(binding, iter, body):
+        n = n + exprNodeCount(iter.node) + exprNodeCountOfBlock(body);
+        return n;
+        case.While(cond, body):
+        n = n + exprNodeCount(cond.node) + exprNodeCountOfBlock(body);
+        return n;
+        case.DoWhile(body, cond):
+        n = n + exprNodeCountOfBlock(body) + exprNodeCount(cond.node);
+        return n;
+        case.Switch(scrutinee, cases, defaultBody):
+        n = n + exprNodeCount(scrutinee.node);
+        let i = 0;
+        while i < cases.length() {
+            if cases[i].guardExpr != null {
+                n = n + exprNodeCount((cases[i].guardExpr as Spanned<Expr>).node);
+            }
+            let j = 0;
+            while j < cases[i].body.length() {
+                n = n + stmtNodeCount(cases[i].body[j].node);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let k = 0;
+            while k < db.length() {
+                n = n + stmtNodeCount(db[k].node);
+                k = k + 1;
+            }
+        }
+        return n;
+        case.Defer(body):
+        n = n + exprNodeCountOfBlock(body);
+        return n;
+        case.UnsafeBlock(body):
+        n = n + exprNodeCountOfBlock(body);
+        return n;
+        case.ArenaBlock(arena, body):
+        n = n + exprNodeCount(arena.node) + exprNodeCountOfBlock(body);
+        return n;
+        case.Guard(name, value, otherwise):
+        n = n + exprNodeCount(value.node) + exprNodeCountOfBlock(otherwise);
+        return n;
+        case.Try(body, catchClause, finallyBlock):
+        n = n + exprNodeCountOfBlock(body);
+        if catchClause != null {
+            n = n + exprNodeCountOfBlock((catchClause as CatchClause).body);
+        }
+        if finallyBlock != null {
+            n = n + exprNodeCountOfBlock(finallyBlock as Block);
+        }
+        return n;
+        case.Slot(name, body):
+        n = n + exprNodeCountOfBlock(body);
+        return n;
+        case.Spread(value):
+        n = n + exprNodeCount(value.node);
+        return n;
+        default:
+        return n;
+    }
+}
+
+fn exprNodeCount(e: Expr): Int {
+    let n = 1;
+    switch e {
+        case.Interp(parts):
+        let i = 0;
+        while i < parts.length() {
+            n = n + interpPartNodeCount(parts[i]);
+            i = i + 1;
+        }
+        return n;
+        case.RegexLit(pattern, flags, span):
+        return n;
+        case.Markup(mk):
+        if mk.callee != null {
+            n = n + exprNodeCount((mk.callee as Spanned<Expr>).node);
+        }
+        let i2 = 0;
+        while i2 < mk.attrs.length() {
+            if mk.attrs[i2].value != null {
+                n = n + exprNodeCount((mk.attrs[i2].value as Spanned<Expr>).node);
+            }
+            i2 = i2 + 1;
+        }
+        let j = 0;
+        while j < mk.children.length() {
+            n = n + markupChildNodeCount(mk.children[j]);
+            j = j + 1;
+        }
+        return n;
+        case.Bytes(xs):
+        return n;
+        case.Array(elems):
+        let i3 = 0;
+        while i3 < elems.length() {
+            n = n + exprNodeCount(elems[i3].expr.node);
+            i3 = i3 + 1;
+        }
+        return n;
+        case.Record(entries):
+        let i4 = 0;
+        while i4 < entries.length() {
+            n = n + exprNodeCount(recordEntryValueOf(entries[i4]).node);
+            i4 = i4 + 1;
+        }
+        return n;
+        case.MapLiteral(entries):
+        let i5 = 0;
+        while i5 < entries.length() {
+            n = n + exprNodeCount(mapEntryValueOf(entries[i5]).node);
+            i5 = i5 + 1;
+        }
+        return n;
+        case.Binary(op2, lhs, rhs):
+        return n + exprNodeCount(lhs.node) + exprNodeCount(rhs.node);
+        case.Coalesce(lhs, rhs):
+        return n + exprNodeCount(lhs.node) + exprNodeCount(rhs.node);
+        case.Range(lo, hi, inclusive):
+        return n + exprNodeCount(lo.node) + exprNodeCount(hi.node);
+        case.Index(base, index):
+        return n + exprNodeCount(base.node) + exprNodeCount(index.node);
+        case.Unary(op2, rhs):
+        return n + exprNodeCount(rhs.node);
+        case.Postfix(op2, ex):
+        return n + exprNodeCount(ex.node);
+        case.Cast(ex, ty):
+        return n + exprNodeCount(ex.node);
+        case.Is(base, target):
+        return n + exprNodeCount(base.node);
+        case.OptChain(base, field):
+        return n + exprNodeCount(base.node);
+        case.Member(base, field):
+        return n + exprNodeCount(base.node);
+        case.TupleGet(base, idx):
+        return n + exprNodeCount(base.node);
+        case.Await(x):
+        return n + exprNodeCount(x.node);
+        case.Propagate(x):
+        return n + exprNodeCount(x.node);
+        case.Ternary(cond, thenE, otherwise):
+        return n + exprNodeCount(cond.node) + exprNodeCount(thenE.node) + exprNodeCount(otherwise.node);
+        case.OptCall(base, field, args):
+        n = n + exprNodeCount(base.node);
+        let i6 = 0;
+        while i6 < args.length() {
+            n = n + exprNodeCount(args[i6].value.node);
+            i6 = i6 + 1;
+        }
+        return n;
+        case.Call(callee, typeArgs, args, trailing):
+        n = n + exprNodeCount(callee.node);
+        let i7 = 0;
+        while i7 < args.length() {
+            n = n + exprNodeCount(args[i7].value.node);
+            i7 = i7 + 1;
+        }
+        if trailing != null {
+            n = n + exprNodeCountOfBlock(trailing as Block);
+        }
+        return n;
+        case.New(target, typeArgs, args):
+        let i8 = 0;
+        while i8 < args.length() {
+            n = n + exprNodeCount(args[i8].value.node);
+            i8 = i8 + 1;
+        }
+        return n;
+        case.Macro(name, args, bracket):
+        let i9 = 0;
+        while i9 < args.length() {
+            n = n + exprNodeCount(args[i9].node);
+            i9 = i9 + 1;
+        }
+        return n;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        return n + exprNodeCountOfFnBody(body);
+        case.UnsafeBlock(body):
+        return n + exprNodeCountOfBlock(body);
+        case.Tuple(items):
+        let i10 = 0;
+        while i10 < items.length() {
+            n = n + exprNodeCount(items[i10].node);
+            i10 = i10 + 1;
+        }
+        return n;
+        case.Switch(scrutinee, cases, defaultBody):
+        n = n + exprNodeCount(scrutinee.node);
+        let i11 = 0;
+        while i11 < cases.length() {
+            if cases[i11].guardExpr != null {
+                n = n + exprNodeCount((cases[i11].guardExpr as Spanned<Expr>).node);
+            }
+            n = n + switchExprBodyNodeCount(cases[i11].body);
+            i11 = i11 + 1;
+        }
+        if defaultBody != null {
+            n = n + switchExprBodyNodeCount(defaultBody as SwitchExprBody);
+        }
+        return n;
+        default:
+        return n;
+    }
+}
+class FnTable {
+    let names: Array<String>;
+    let macros: Array<Bool>;
+    let spans: Array<Span>;
+    let shortNames: Array<String>;
+    let shortFulls: Array<String>;
+
+    init() {
+        this.names = [];
+        this.macros = [];
+        this.spans = [];
+        this.shortNames = [];
+        this.shortFulls = [];
+    }
+
+    fn indexOf(name: String): Int {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn shortOf(short: String): String? {
+        let i = 0;
+        while i < this.shortNames.length() {
+            if this.shortNames[i] == short {
+                return this.shortFulls[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn buildFnTable(module: Module): FnTable {
+    let table = new FnTable();
+    let owners: Array<String> = [];
+    let ownerFull: Array<String> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        let _sw7 = switch decl.node {
+            case.Fn(f): {
+                let idx = table.indexOf(f.name);
+                if idx >= 0 {
+                    table.macros[idx] = f.isMacro;
+                    table.spans[idx] = decl.span;
+                } else {
+                    table.names.push(f.name);
+                    table.macros.push(f.isMacro);
+                    table.spans.push(decl.span);
+                }
+                let short = shortName(f.name);
+                if short != f.name {
+                    let oi = -1;
+                    let k = 0;
+                    while k < owners.length() {
+                        if owners[k] == short {
+                            oi = k;
+                        }
+                        k = k + 1;
+                    }
+                    if oi >= 0 {
+                        ownerFull[oi] = "";
+                    } else {
+                        owners.push(short);
+                        ownerFull.push(f.name);
+                    }
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        di = di + 1;
+    }
+    let oi2 = 0;
+    while oi2 < owners.length() {
+        if ownerFull[oi2] != "" {
+            table.shortNames.push(owners[oi2]);
+            table.shortFulls.push(ownerFull[oi2]);
+        }
+        oi2 = oi2 + 1;
+    }
+    return table;
+}
+
+fn macroAttrsOf(attrs: Array<Attr>): Array<Attr> {
+    let out: Array<Attr> = [];
+    let i = 0;
+    while i < attrs.length() {
+        if attrs[i].name == "Macro" {
+            out.push(attrs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn macroAttrMisuse(attrs: Array<Attr>, where_: String, diags: Array<Diagnostic>): Bool {
+    let found = macroAttrsOf(attrs);
+    if found.length == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < found.length() {
+        if found[i].args.length() > 0 {
+            diags.push(new Diagnostic(Code.E108, "`#[Macro]` takes no arguments").withSpan(found[i].span).withHint("write `#[Macro]` on its own"));
+        }
+        i = i + 1;
+    }
+    if found.length > 1 {
+        diags.push(new Diagnostic(Code.E108, "duplicate `#[Macro]` attribute").withSpan(found[1].span).withHint("mark the function once"));
+    }
+    if where_ != "fn" {
+        diags.push(new Diagnostic(Code.E108, "`#[Macro]` is only valid on a top-level function, not a " + where_).withSpan(found[0].span).withHint("move the macro function to the module scope and export it"));
+    }
+    return true;
+}
+
+fn arrayAnyTy(t: Type): Bool {
+    if t.fnSig != null || t.tuple.length > 0 || t.nullable {
+        return false;
+    }
+    if t.path.length == 0 || shortName(t.path[t.path.length() - 1]) != "Array" {
+        return false;
+    }
+    if t.args.length != 1 {
+        return false;
+    }
+    let inner = t.args[0];
+    return inner.fnSig == null && inner.tuple.length == 0 && !inner.nullable && inner.path.length > 0 && shortName(inner.path[inner.path.length - 1]) == "Any" && inner.args.length == 0;
+}
+
+fn voidOrAnyTy(t: Type): Bool {
+    if t.fnSig != null || t.tuple.length > 0 || t.nullable {
+        return false;
+    }
+    if t.path.length == 0 {
+        return false;
+    }
+    let short = shortName(t.path[t.path.length - 1]);
+    return short == "Void" || short == "Any";
+}
+
+fn validateMacroSignature(f: FnDecl, span: Span, diags: Array<Diagnostic>): Void {
+    let short = shortName(f.name);
+    if f.params.length != 1 || !arrayAnyTy(f.params[0].ty as Type) {
+        let got = "none";
+        if f.params.length > 0 {
+            let parts: Array<String> = [];
+            let i = 0;
+            while i < f.params.length() {
+                if f.params[i].ty != null {
+                    parts.push(typeToString(f.params[i].ty as Type));
+                } else {
+                    parts.push("Any");
+                }
+                i = i + 1;
+            }
+            got = joinStrings(parts, ", ");
+        }
+        diags.push(new Diagnostic(Code.E108, "macro function `" + short + "` needs exactly one parameter of type `Array<Any>`, found (" + got + ")").withSpan(span).withHint("write `fn name(args: Array<Any>)` and read each argument from `args`"));
+    }
+    if f.ret != null && !voidOrAnyTy(f.ret as Type) {
+        diags.push(new Diagnostic(Code.E108, "macro function `" + short + "` must return `Void` or `Any`, found `" + typeToString(f.ret as Type) + "`").withSpan(span).withHint("omit the return type or declare `Void` or `Any`"));
+    }
+}
+
+fn validateMacroMembers(members: Array<Spanned<ClassMember>>, where_: String, diags: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < members.length() {
+        let _sw8 = switch members[i].node {
+            case.Method(f): {
+                macroAttrMisuse(f.attrs, where_, diags);
+                0
+            }
+            case.Field(f): {
+                macroAttrMisuse(f.attrs, "field", diags);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn validateMacroDecls(module: Module, diags: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let _sw9 = switch decl.node {
+            case.Fn(f): {
+                if f.isTest || f.isBench {
+                    if macroAttrsOf(f.attrs).length > 0 {
+                        macroAttrMisuse(f.attrs, "test or bench function", diags);
+                    }
+                } else if macroAttrMisuse(f.attrs, "fn", diags) {
+                    validateMacroSignature(f, decl.span, diags);
+                }
+                0
+            }
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs): {
+                macroAttrMisuse(attrs, "type", diags);
+                validateMacroMembers(members, "method", diags);
+                0
+            }
+            case.Struct(access, name, typeParams, members, attrs, docs): {
+                macroAttrMisuse(attrs, "type", diags);
+                validateMacroMembers(members, "method", diags);
+                0
+            }
+            case.Trait(access, name, members, docs): {
+                validateMacroMembers(members, "method", diags);
+                0
+            }
+            case.Interface(access, name, typeParams, members, docs): {
+                validateMacroMembers(members, "method", diags);
+                0
+            }
+            case.Extension(access, target, members, docs): {
+                validateMacroMembers(members, "method", diags);
+                0
+            }
+            case.Enum(access, name, typeParams, members2, attrs, docs): {
+                macroAttrMisuse(attrs, "enum", diags);
+                0
+            }
+            case.Record(access, name, typeParams, fields, attrs, docs): {
+                macroAttrMisuse(attrs, "record", diags);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+}
+
+class SyntaxCtx {
+    let opts: MacroOptions;
+    let table: FnTable;
+    let checkCalls: Bool;
+    let diags: Array<Diagnostic>;
+    let changed: Bool;
+    let nodeCount: Int;
+    let capped: Bool;
+
+    init(opts: MacroOptions, table: FnTable, checkCalls: Bool) {
+        this.opts = opts;
+        this.table = table;
+        this.checkCalls = checkCalls;
+        this.diags = [];
+        this.changed = false;
+        this.nodeCount = 0;
+        this.capped = false;
+    }
+
+    fn addNodes(count: Int, span: Span): Void {
+        this.nodeCount = this.nodeCount + count;
+        if this.nodeCount > 10000 && !this.capped {
+            this.capped = true;
+            this.diags.push(new Diagnostic(Code.E119, "macro output exceeds 10000 nodes").withSpan(span).withHint("split the expansion across smaller macros"));
+        }
+    }
+}
+
+fn anyNonWarning(diags: Array<Diagnostic>): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if !diags[i].code.isWarning() {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anyCode(diags: Array<Diagnostic>, code: Code): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code == code {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn expandSyntax(module: Module, opts: MacroOptions): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let table = buildFnTable(module);
+    validateMacroDecls(module, diags);
+    if anyNonWarning(diags) {
+        return diags;
+    }
+    let iter = 0;
+    while iter < 8 {
+        let ctx = new SyntaxCtx(opts, table, iter == 0);
+        let di = 0;
+        while di < module.decls.length() {
+            let decl = module.decls[di];
+            let eligible = declEligibleForSyntax(decl.node);
+            if eligible {
+                rewriteDeclA(decl, ctx);
+            }
+            if ctx.capped {
+                break;
+            }
+            di = di + 1;
+        }
+        let ci = 0;
+        while ci < ctx.diags.length() {
+            diags.push(ctx.diags[ci]);
+            ci = ci + 1;
+        }
+        if anyCode(diags, Code.E119) {
+            break;
+        }
+        if !ctx.changed {
+            break;
+        }
+        if iter + 1 >= 8 {
+            diags.push(new Diagnostic(Code.E120, "macro expansion did not reach a fixed point after 8 iterations").withHint("a macro is emitting macros that expand forever"));
+        }
+        iter = iter + 1;
+    }
+    return diags;
+}
+
+fn declEligibleForSyntax(d: Decl): Bool {
+    switch d {
+        case.Class(a1, n1, t1, e1, w1, m1, at1, d1): return true;
+        case.Struct(a2, n2, t2, m2, at2, d2): return true;
+        case.Trait(a3, n3, m3, d3): return true;
+        case.Interface(a4, n4, t4, m4, d4): return true;
+        case.Extension(a5, t5, m5, d5): return true;
+        case.Fn(f): return true;
+        case.Const(a6, n6, t6, v6, d6): return true;
+        case.Stmt(s): return true;
+        default: return false;
+    }
+}
+
+fn rewriteDeclA(decl: Spanned<Decl>, ctx: SyntaxCtx): Void {
+    rewriteDeclAInner(decl, decl.node, ctx);
+}
+
+fn rewriteDeclAInner(decl: Spanned<Decl>, node: Decl, ctx: SyntaxCtx): Void {
+    switch node {
+        case.Class(a1, n1, t1, e1, w1, members, at1, d1):
+        rewriteMembersA(members, ctx);
+        return;
+        case.Struct(a2, n2, t2, members, at2, d2):
+        rewriteMembersA(members, ctx);
+        return;
+        case.Trait(a3, n3, members, d3):
+        rewriteMembersA(members, ctx);
+        return;
+        case.Interface(a4, n4, t4, members, d4):
+        rewriteMembersA(members, ctx);
+        return;
+        case.Extension(a5, t5, members, d5):
+        rewriteMembersA(members, ctx);
+        return;
+        case.Fn(f):
+        rewriteFnA(f, ctx);
+        return;
+        case.Const(a6, n6, t6, value, d6):
+        rewriteExprA(value, value.span, ctx);
+        return;
+        case.Stmt(s):
+        rewriteStmtA(s, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+fn rewriteMembersA(members: Array<Spanned<ClassMember>>, ctx: SyntaxCtx): Void {
+    let i = 0;
+    while i < members.length() {
+        rewriteMemberA(members[i], ctx);
+        i = i + 1;
+    }
+}
+
+fn rewriteMemberA(m: Spanned<ClassMember>, ctx: SyntaxCtx): Void {
+    rewriteMemberAInner(m, m.node, ctx);
+}
+
+fn rewriteMemberAInner(m: Spanned<ClassMember>, node: ClassMember, ctx: SyntaxCtx): Void {
+    switch node {
+        case.Field(f):
+        if f.value != null {
+            let v = f.value as Spanned<Expr>;
+            rewriteExprA(v, v.span, ctx);
+        }
+        return;
+        case.Method(f):
+        rewriteFnA(f, ctx);
+        return;
+        case.Init(params, body):
+        rewriteBlockA(body, ctx);
+        return;
+        case.Deinit(body):
+        rewriteBlockA(body, ctx);
+        return;
+        case.OnReload(params, body):
+        rewriteBlockA(body, ctx);
+        return;
+    }
+}
+
+fn rewriteFnA(f: FnDecl, ctx: SyntaxCtx): Void {
+    switch f.body {
+        case.Block(b): rewriteBlockA(b, ctx);
+        return;
+        case.Expr(e): rewriteExprA(e, e.span, ctx);
+        return;
+    }
+}
+
+fn rewriteBlockA(block: Block, ctx: SyntaxCtx): Void {
+    let i = 0;
+    while i < block.stmts.length() {
+        rewriteStmtA(block.stmts[i], ctx);
+        if ctx.capped {
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn rewriteStmtA(s: Spanned<Stmt>, ctx: SyntaxCtx): Void {
+    if ctx.capped {
+        return;
+    }
+    rewriteStmtAInner(s, s.node, ctx);
+}
+
+fn rewriteStmtAInner(s: Spanned<Stmt>, node: Stmt, ctx: SyntaxCtx): Void {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        rewriteExprA(value, value.span, ctx);
+        return;
+        case.DestructureTuple(names, ty, value):
+        rewriteExprA(value, value.span, ctx);
+        return;
+        case.DestructureRecord(fields, rest, value):
+        rewriteExprA(value, value.span, ctx);
+        return;
+        case.DestructureArray(names, rest, value):
+        rewriteExprA(value, value.span, ctx);
+        return;
+        case.Assign(target, op, value):
+        rewriteExprA(target, target.span, ctx);
+        rewriteExprA(value, value.span, ctx);
+        return;
+        case.Expr(e):
+        rewriteExprA(e, e.span, ctx);
+        return;
+        case.If(cond, thenBlock, otherwise):
+        ifCondRewriteA(cond, ctx);
+        rewriteBlockA(thenBlock, ctx);
+        if otherwise != null {
+            let _swoA = switch otherwise as Else {
+                case.Block(b): {
+                    rewriteBlockA(b, ctx);
+                    0
+                }
+                case.If(inner): {
+                    rewriteStmtA(inner, ctx);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.For(binding, iter, body):
+        rewriteExprA(iter, iter.span, ctx);
+        rewriteBlockA(body, ctx);
+        return;
+        case.While(cond, body):
+        rewriteExprA(cond, cond.span, ctx);
+        rewriteBlockA(body, ctx);
+        return;
+        case.DoWhile(body, cond):
+        rewriteExprA(cond, cond.span, ctx);
+        rewriteBlockA(body, ctx);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        rewriteExprA(scrutinee, scrutinee.span, ctx);
+        let ci = 0;
+        while ci < cases.length() {
+            if cases[ci].guardExpr != null {
+                let g = cases[ci].guardExpr as Spanned<Expr>;
+                rewriteExprA(g, g.span, ctx);
+            }
+            let si = 0;
+            while si < cases[ci].body.length() {
+                rewriteStmtA(cases[ci].body[si], ctx);
+                si = si + 1;
+            }
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let di2 = 0;
+            while di2 < db.length() {
+                rewriteStmtA(db[di2], ctx);
+                di2 = di2 + 1;
+            }
+        }
+        return;
+        case.Return(v):
+        if v != null {
+            let e = v as Spanned<Expr>;
+            rewriteExprA(e, e.span, ctx);
+        }
+        return;
+        case.Assert(e):
+        rewriteExprA(e, e.span, ctx);
+        return;
+        case.Defer(b):
+        rewriteBlockA(b, ctx);
+        return;
+        case.UnsafeBlock(b):
+        rewriteBlockA(b, ctx);
+        return;
+        case.ArenaBlock(arena, body):
+        rewriteExprA(arena, arena.span, ctx);
+        rewriteBlockA(body, ctx);
+        return;
+        case.Guard(name, value, otherwise):
+        rewriteExprA(value, value.span, ctx);
+        rewriteBlockA(otherwise, ctx);
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        rewriteBlockA(body, ctx);
+        if catchClause != null {
+            rewriteBlockA((catchClause as CatchClause).body, ctx);
+        }
+        if finallyBlock != null {
+            rewriteBlockA(finallyBlock as Block, ctx);
+        }
+        return;
+        case.Throw(v):
+        if v != null {
+            let e = v as Spanned<Expr>;
+            rewriteExprA(e, e.span, ctx);
+        }
+        return;
+        case.Slot(name, body):
+        rewriteBlockA(body, ctx);
+        return;
+        case.Spread(value):
+        rewriteExprA(value, value.span, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+fn joinPath(base: String, rel: String): String {
+    if base == "" {
+        return rel;
+    }
+    if endsWithSlash(base) {
+        return base + rel;
+    }
+    return base + "/" + rel;
+}
+
+fn endsWithSlash(s: String): Bool {
+    return s.length() > 0 && s.slice(s.length() - 1, s.length()) == "/";
+}
+
+fn utf8Valid(bs: Array<Int>): Bool {
+    let i = 0;
+    while i < bs.length() {
+        let b = bs[i];
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= bs.length() || bs[i + 1] < 128 || bs[i + 1] > 191 {
+                return false;
+            }
+            i = i + 2;
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= bs.length() || bs[i + 1] < 128 || bs[i + 1] > 191 || bs[i + 2] < 128 || bs[i + 2] > 191 {
+                return false;
+            }
+            i = i + 3;
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= bs.length() || bs[i + 1] < 128 || bs[i + 1] > 191 || bs[i + 2] < 128 || bs[i + 2] > 191 || bs[i + 3] < 128 || bs[i + 3] > 191 {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+class BuiltinResult {
+    let hasValue: Bool;
+    let expr: Expr;
+    let diag: Diagnostic?;
+
+    init(hasValue: Bool, expr: Expr, diag: Diagnostic?) {
+        this.hasValue = hasValue;
+        this.expr = expr;
+        this.diag = diag;
+    }
+}
+
+fn builtinNone(): BuiltinResult {
+    return new BuiltinResult(false, Expr.Int(0), null);
+}
+
+fn builtinSome(e: Expr): BuiltinResult {
+    return new BuiltinResult(true, e, null);
+}
+
+fn builtinErr(d: Diagnostic): BuiltinResult {
+    return new BuiltinResult(false, Expr.Int(0), d);
+}
+
+fn expandBuiltinA(name: String, args: Array<Spanned<Expr>>, useSpan: Span, opts: MacroOptions): BuiltinResult {
+    if name == "vec" {
+        let key = opts.cacheKey(name, macroKeyArgs(args), []);
+        let hit = opts.cacheGet(key);
+        if hit != null {
+            return builtinSome(hit as Expr);
+        }
+        let expanded = arrayOfExpr(args);
+        opts.cacheInsert(key, expanded);
+        return builtinSome(expanded);
+    }
+    if name == "EmbedBytes" || name == "EmbedString" {
+        if args.length() != 1 {
+            return builtinErr(new Diagnostic(Code.E122, "`" + name + "!` takes exactly one path literal").withSpan(useSpan).withHint("example: " + name + "!(\"assets/icon.bin\")"));
+        }
+        let pathText = asStrLit(args[0].node);
+        if pathText == null {
+            return builtinErr(new Diagnostic(Code.E122, "`" + name + "!` path must be a string literal").withSpan(args[0].span).withHint("file contents enter only through a literal path"));
+        }
+        let pt = pathText as String;
+        if isAbsolutePath(pt) {
+            return builtinErr(new Diagnostic(Code.E122, "`" + name + "!` rejects absolute paths").withSpan(args[0].span).withHint("use a crate-relative path"));
+        }
+        if containsSubstr(pt, "..") {
+            return builtinErr(new Diagnostic(Code.E122, "`" + name + "!` rejects parent escapes").withSpan(args[0].span).withHint("keep embedded files inside the crate directory"));
+        }
+        let joined = joinPath(opts.baseDir, pt);
+        let readRes = fs.readBytes(joined);
+        if readRes.isErr() {
+            return builtinErr(new Diagnostic(Code.E122, "`" + name + "!` cannot read `" + pt + "`").withSpan(args[0].span).withHint("the file must exist at build time"));
+        }
+        let bytes = readRes.unwrap().toArray();
+        let fileHash = contentHash(bytes);
+        let key2 = opts.cacheKey(name, macroKeyArgs(args), [fileHash]);
+        let hit2 = opts.cacheGet(key2);
+        if hit2 != null {
+            return builtinSome(hit2 as Expr);
+        }
+        let expanded2: Expr = Expr.Bytes([]);
+        if name == "EmbedString" {
+            if !utf8Valid(bytes) {
+                return builtinErr(new Diagnostic(Code.E122, "`EmbedString!` file `" + pt + "` is not valid UTF-8").withSpan(args[0].span).withHint("EmbedString! embeds text; use EmbedBytes! for binary files"));
+            }
+            let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+            expanded2 = strLitExpr(text);
+        } else {
+            expanded2 = Expr.Bytes(bytes);
+        }
+        opts.cacheInsert(key2, expanded2);
+        return builtinSome(expanded2);
+    }
+    return builtinNone();
+}
+
+fn isAbsolutePath(p: String): Bool {
+    if p.length() > 0 && p.slice(0, 1) == "/" {
+        return true;
+    }
+    return false;
+}
+
+fn containsSubstr(s: String, needle: String): Bool {
+    if needle.length() == 0 {
+        return true;
+    }
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn callMacroExpr(name: String, args: Array<Spanned<Expr>>, span: Span): Expr {
+    let callArgs: Array<CallArg> = [];
+    callArgs.push(new CallArg(null, sp(arrayOfExpr(args), span)));
+    return Expr.Call(sp(Expr.Ident(name), span), [], callArgs, null);
+}
+
+fn rewriteExprA(s: Spanned<Expr>, span: Span, ctx: SyntaxCtx): Void {
+    if ctx.capped {
+        return;
+    }
+    if ctx.checkCalls && !(span.start == 0 && span.end == 0) {
+        let callMacroDiag = false;
+        let _swg = switch s.node {
+            case.Call(callee, typeArgs, args, trailing): {
+                let _swg2 = switch callee.node {
+                    case.Ident(name): {
+                        let idx = ctx.table.indexOf(name);
+                        if idx >= 0 && ctx.table.macros[idx] {
+                            let dspan = ctx.table.spans[idx];
+                            ctx.diags.push(new Diagnostic(Code.E108, "`" + shortName(name) + "` is a call macro; call it with `!`").withSpan(span).withHint("write `" + shortName(name) + "!(...)`; macro function defined at " + dspan.start.toString() + ".." + dspan.end.toString()));
+                            callMacroDiag = true;
+                        }
+                        0
+                    }
+                    default: {
+                        0
+                    }
+                };
+                0
+            }
+            default: {
+                0
+            }
+        };
+        if callMacroDiag {
+            return;
+        }
+    }
+    recurseExprA(s, ctx);
+    if ctx.capped {
+        return;
+    }
+    switch s.node {
+        case.Macro(name, args, bracket):
+        if isSyntaxMacro(name) {
+            let r = expandBuiltinA(name, args, span, ctx.opts);
+            if r.diag != null {
+                ctx.diags.push(r.diag as Diagnostic);
+                return;
+            }
+            if r.hasValue {
+                ctx.addNodes(exprNodeCount(r.expr), span);
+                s.node = r.expr;
+                ctx.changed = true;
+            }
+            return;
+        }
+        let idx2 = ctx.table.indexOf(name);
+        let fullName = name;
+        let defSpan = span;
+        let isMacroFn = false;
+        let found = false;
+        if idx2 >= 0 {
+            found = true;
+            isMacroFn = ctx.table.macros[idx2];
+            defSpan = ctx.table.spans[idx2];
+        } else {
+            let full = ctx.table.shortOf(name);
+            if full != null {
+                let idx3 = ctx.table.indexOf(full as String);
+                if idx3 >= 0 {
+                    found = true;
+                    fullName = full as String;
+                    isMacroFn = ctx.table.macros[idx3];
+                    defSpan = ctx.table.spans[idx3];
+                }
+            }
+        }
+        if !found {
+            return;
+        }
+        if isMacroFn {
+            let newExpr = callMacroExpr(fullName, args, span);
+            ctx.addNodes(exprNodeCount(newExpr), span);
+            s.node = newExpr;
+            ctx.changed = true;
+        } else {
+            let short = shortName(fullName);
+            ctx.diags.push(new Diagnostic(Code.E108, "`" + short + "` is not a call macro; remove `!`").withSpan(span).withHint("write `" + short + "(...)`; defined at " + defSpan.start.toString() + ".." + defSpan.end.toString()));
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn recurseExprA(s: Spanned<Expr>, ctx: SyntaxCtx): Void {
+    recurseExprAInner(s, s.node, ctx);
+}
+
+fn recurseExprAInner(s: Spanned<Expr>, node: Expr, ctx: SyntaxCtx): Void {
+    switch node {
+        case.Array(items):
+        let i = 0;
+        while i < items.length() {
+            rewriteExprA(items[i].expr, items[i].expr.span, ctx);
+            i = i + 1;
+        }
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        rewriteExprA(callee, callee.span, ctx);
+        let i2 = 0;
+        while i2 < args.length() {
+            rewriteExprA(args[i2].value, args[i2].value.span, ctx);
+            i2 = i2 + 1;
+        }
+        if trailing != null {
+            rewriteBlockA(trailing as Block, ctx);
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        rewriteExprA(lhs, lhs.span, ctx);
+        rewriteExprA(rhs, rhs.span, ctx);
+        return;
+        case.Unary(op, rhs):
+        rewriteExprA(rhs, rhs.span, ctx);
+        return;
+        case.Postfix(op, ex):
+        rewriteExprA(ex, ex.span, ctx);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        rewriteExprA(cond, cond.span, ctx);
+        rewriteExprA(thenE, thenE.span, ctx);
+        rewriteExprA(otherwise, otherwise.span, ctx);
+        return;
+        case.Range(lo, hi, inclusive):
+        rewriteExprA(lo, lo.span, ctx);
+        rewriteExprA(hi, hi.span, ctx);
+        return;
+        case.Index(base, index):
+        rewriteExprA(base, base.span, ctx);
+        rewriteExprA(index, index.span, ctx);
+        return;
+        case.Member(base, field):
+        rewriteExprA(base, base.span, ctx);
+        return;
+        case.Cast(ex, ty):
+        rewriteExprA(ex, ex.span, ctx);
+        return;
+        case.Is(base, target):
+        rewriteExprA(base, base.span, ctx);
+        return;
+        case.New(target, typeArgs, args):
+        let i3 = 0;
+        while i3 < args.length() {
+            rewriteExprA(args[i3].value, args[i3].value.span, ctx);
+            i3 = i3 + 1;
+        }
+        return;
+        case.Macro(name, macroArgs, bracket):
+        let i4 = 0;
+        while i4 < macroArgs.length() {
+            rewriteExprA(macroArgs[i4], macroArgs[i4].span, ctx);
+            i4 = i4 + 1;
+        }
+        return;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        let _sw10 = switch body {
+            case.Block(b): {
+                rewriteBlockA(b, ctx);
+                0
+            }
+            case.Expr(e): {
+                rewriteExprA(e, e.span, ctx);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        return;
+        case.Interp(parts):
+        let i5 = 0;
+        while i5 < parts.length() {
+            recurseInterpPart(parts[i5], ctx);
+            i5 = i5 + 1;
+        }
+        return;
+        case.Record(entries):
+        let i6 = 0;
+        while i6 < entries.length() {
+            let v = recordEntryValueOf(entries[i6]);
+            rewriteExprA(v, v.span, ctx);
+            i6 = i6 + 1;
+        }
+        return;
+        case.MapLiteral(entries):
+        let i7 = 0;
+        while i7 < entries.length() {
+            let v2 = mapEntryValueOf(entries[i7]);
+            rewriteExprA(v2, v2.span, ctx);
+            i7 = i7 + 1;
+        }
+        return;
+        case.Tuple(items):
+        let i8 = 0;
+        while i8 < items.length() {
+            rewriteExprA(items[i8], items[i8].span, ctx);
+            i8 = i8 + 1;
+        }
+        return;
+        case.TupleGet(base, idx):
+        rewriteExprA(base, base.span, ctx);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        rewriteExprA(scrutinee, scrutinee.span, ctx);
+        let i9 = 0;
+        while i9 < cases.length() {
+            if cases[i9].guardExpr != null {
+                let g = cases[i9].guardExpr as Spanned<Expr>;
+                rewriteExprA(g, g.span, ctx);
+            }
+            recurseSwitchExprBody(cases[i9].body, ctx);
+            i9 = i9 + 1;
+        }
+        if defaultBody != null {
+            recurseSwitchExprBody(defaultBody as SwitchExprBody, ctx);
+        }
+        return;
+        case.Coalesce(lhs, rhs):
+        rewriteExprA(lhs, lhs.span, ctx);
+        rewriteExprA(rhs, rhs.span, ctx);
+        return;
+        case.OptChain(base, field):
+        rewriteExprA(base, base.span, ctx);
+        return;
+        case.OptCall(base, field, args):
+        rewriteExprA(base, base.span, ctx);
+        let i10 = 0;
+        while i10 < args.length() {
+            rewriteExprA(args[i10].value, args[i10].value.span, ctx);
+            i10 = i10 + 1;
+        }
+        return;
+        case.Markup(mk):
+        let ai = 0;
+        while ai < mk.attrs.length() {
+            if mk.attrs[ai].value != null {
+                let v3 = mk.attrs[ai].value as Spanned<Expr>;
+                rewriteExprA(v3, v3.span, ctx);
+            }
+            ai = ai + 1;
+        }
+        let ci2 = 0;
+        while ci2 < mk.children.length() {
+            recurseMarkupChild(mk.children[ci2], ctx);
+            ci2 = ci2 + 1;
+        }
+        return;
+        case.Await(x):
+        rewriteExprA(x, x.span, ctx);
+        return;
+        case.Propagate(x):
+        rewriteExprA(x, x.span, ctx);
+        return;
+        case.UnsafeBlock(b):
+        rewriteBlockA(b, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+class ConstVal {
+    let kind: Int;
+    let i: Int;
+    let f: Float;
+    let b: Bool;
+    let s: String;
+
+    init(kind: Int, i: Int, f: Float, b: Bool, s: String) {
+        this.kind = kind;
+        this.i = i;
+        this.f = f;
+        this.b = b;
+        this.s = s;
+    }
+
+    fn toExpr(span: Span): Expr {
+        if this.kind == 0 {
+            return Expr.Int(this.i);
+        }
+        if this.kind == 1 {
+            return Expr.Float(this.f);
+        }
+        if this.kind == 2 {
+            return Expr.Bool(this.b);
+        }
+        return strLitExpr(this.s);
+    }
+
+    fn truthy(): Int {
+        if this.kind == 2 {
+            if this.b {
+                return 1;
+            }
+            return 0;
+        }
+        if this.kind == 0 {
+            if this.i != 0 {
+                return 1;
+            }
+            return 0;
+        }
+        if this.kind == 1 {
+            if this.f != 0.0 {
+                return 1;
+            }
+            return 0;
+        }
+        if this.s.length() > 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn equalsConst(other: ConstVal): Bool {
+        if this.kind != other.kind {
+            return false;
+        }
+        if this.kind == 0 {
+            return this.i == other.i;
+        }
+        if this.kind == 1 {
+            return this.f == other.f;
+        }
+        if this.kind == 2 {
+            return this.b == other.b;
+        }
+        return this.s == other.s;
+    }
+}
+
+fn constInt(v: Int): ConstVal {
+    return new ConstVal(0, v, 0.0, false, "");
+}
+
+fn constFloat(v: Float): ConstVal {
+    return new ConstVal(1, 0, v, false, "");
+}
+
+fn constBool(v: Bool): ConstVal {
+    return new ConstVal(2, 0, 0.0, v, "");
+}
+
+fn constStr(v: String): ConstVal {
+    return new ConstVal(3, 0, 0.0, false, v);
+}
+
+class ConstResult {
+    let ok: Bool;
+    let val: ConstVal;
+
+    init(ok: Bool, val: ConstVal) {
+        this.ok = ok;
+        this.val = val;
+    }
+}
+
+fn constFail(): ConstResult {
+    return new ConstResult(false, constInt(0));
+}
+
+fn constOk(v: ConstVal): ConstResult {
+    return new ConstResult(true, v);
+}
+
+fn evalConst(e: Expr): ConstResult {
+    switch e {
+        case.Bool(b): return constOk(constBool(b));
+        case.Int(i): return constOk(constInt(i));
+        case.UInt(v): return constFail();
+        case.Float(f): return constOk(constFloat(f));
+        case.Interp(parts):
+        let lit = asStrLit(e);
+        if lit != null {
+            return constOk(constStr(lit as String));
+        }
+        return constFail();
+        case.Unary(op, rhs):
+        let v = evalConst(rhs.node);
+        if !v.ok {
+            return constFail();
+        }
+        switch op {
+            case.Neg:
+            if v.val.kind == 0 {
+                return constOk(constInt(negWrapInt(v.val.i)));
+            }
+            if v.val.kind == 1 {
+                return constOk(constFloat(0.0 - v.val.f));
+            }
+            return constFail();
+            case.Not:
+            if v.val.kind == 2 {
+                return constOk(constBool(!v.val.b));
+            }
+            return constFail();
+            default:
+            return constFail();
+        }
+        return constFail();
+        case.Binary(op, lhs, rhs):
+        let l = evalConst(lhs.node);
+        if !l.ok {
+            return constFail();
+        }
+        let r = evalConst(rhs.node);
+        if !r.ok {
+            return constFail();
+        }
+        return evalBinaryConst(op, l.val, r.val);
+        default:
+        return constFail();
+    }
+}
+
+fn negWrapInt(v: Int): Int {
+    if v == -9223372036854775807 - 1 {
+        return v;
+    }
+    return 0 - v;
+}
+
+fn evalBinaryConst(op: BinOp, l: ConstVal, r: ConstVal): ConstResult {
+    switch op {
+        case.Add:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constInt(l.i + r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constFloat(l.f + r.f));
+        }
+        if l.kind == 3 && r.kind == 3 {
+            return constOk(constStr(l.s + r.s));
+        }
+        return constFail();
+        case.Sub:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constInt(l.i - r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constFloat(l.f - r.f));
+        }
+        return constFail();
+        case.Mul:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constInt(l.i * r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constFloat(l.f * r.f));
+        }
+        return constFail();
+        case.Div:
+        if l.kind == 0 && r.kind == 0 {
+            if r.i == 0 {
+                return constFail();
+            }
+            return constOk(constInt(divWrapInt(l.i, r.i)));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constFloat(l.f / r.f));
+        }
+        return constFail();
+        case.Mod:
+        if l.kind == 0 && r.kind == 0 {
+            if r.i == 0 {
+                return constFail();
+            }
+            return constOk(constInt(modWrapInt(l.i, r.i)));
+        }
+        return constFail();
+        case.Eq:
+        return constOk(constBool(l.equalsConst(r)));
+        case.NotEq:
+        return constOk(constBool(!l.equalsConst(r)));
+        case.Lt:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constBool(l.i < r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constBool(l.f < r.f));
+        }
+        return constFail();
+        case.LtEq:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constBool(l.i <= r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constBool(l.f <= r.f));
+        }
+        return constFail();
+        case.Gt:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constBool(l.i > r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constBool(l.f > r.f));
+        }
+        return constFail();
+        case.GtEq:
+        if l.kind == 0 && r.kind == 0 {
+            return constOk(constBool(l.i >= r.i));
+        }
+        if l.kind == 1 && r.kind == 1 {
+            return constOk(constBool(l.f >= r.f));
+        }
+        return constFail();
+        case.And:
+        if l.kind == 2 && r.kind == 2 {
+            return constOk(constBool(l.b && r.b));
+        }
+        return constFail();
+        case.Or:
+        if l.kind == 2 && r.kind == 2 {
+            return constOk(constBool(l.b || r.b));
+        }
+        return constFail();
+        default:
+        return constFail();
+    }
+}
+
+fn divWrapInt(a: Int, b: Int): Int {
+    if a == -9223372036854775807 - 1 && b == -1 {
+        return a;
+    }
+    return a / b;
+}
+
+fn modWrapInt(a: Int, b: Int): Int {
+    if b == -1 {
+        return 0;
+    }
+    return a % b;
+}
+class TypeShape {
+    let name: String;
+    let fieldNames: Array<String>;
+    let fieldTys: Array<String>;
+    let fieldSpans: Array<Span>;
+
+    init(name: String, fieldNames: Array<String>, fieldTys: Array<String>, fieldSpans: Array<Span>) {
+        this.name = name;
+        this.fieldNames = fieldNames;
+        this.fieldTys = fieldTys;
+        this.fieldSpans = fieldSpans;
+    }
+}
+
+fn shapeOfDecl(d: Decl): TypeShape? {
+    let name = "";
+    let members: Array<Spanned<ClassMember>> = [];
+    let ok = false;
+    let _sw15 = switch d {
+        case.Struct(access, nm, tp, mem, at, docs): {
+            name = nm;
+            members = mem;
+            ok = true;
+            0
+        }
+        case.Class(access, nm, tp, ext, wl, mem, at, docs): {
+            name = nm;
+            members = mem;
+            ok = true;
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if !ok {
+        return null;
+    }
+    let fnames: Array<String> = [];
+    let ftys: Array<String> = [];
+    let fspans: Array<Span> = [];
+    let i = 0;
+    while i < members.length() {
+        let _sw16 = switch members[i].node {
+            case.Field(f): {
+                fnames.push(f.name);
+                if f.ty != null {
+                    ftys.push(typeToString(f.ty as Type));
+                } else {
+                    ftys.push("Any");
+                }
+                fspans.push(members[i].span);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+    return new TypeShape(name, fnames, ftys, fspans);
+}
+
+class NameSpanEntry {
+    let name: String;
+    let span: Span;
+
+    init(name: String, span: Span) {
+        this.name = name;
+        this.span = span;
+    }
+}
+
+fn memberNamesOf(d: Decl): Array<NameSpanEntry> {
+    let out: Array<NameSpanEntry> = [];
+    let members: Array<Spanned<ClassMember>> = [];
+    let ok = false;
+    let _sw17 = switch d {
+        case.Class(a1, n1, t1, e1, w1, mem, at1, d1): {
+            members = mem;
+            ok = true;
+            0
+        }
+        case.Struct(a2, n2, t2, mem, at2, d2): {
+            members = mem;
+            ok = true;
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if !ok {
+        return out;
+    }
+    let i = 0;
+    while i < members.length() {
+        let _sw18 = switch members[i].node {
+            case.Field(f): {
+                out.push(new NameSpanEntry(f.name, members[i].span));
+                0
+            }
+            case.Method(f): {
+                out.push(new NameSpanEntry(f.name, members[i].span));
+                0
+            }
+            case.Init(params, body): {
+                out.push(new NameSpanEntry("init", members[i].span));
+                0
+            }
+            case.Deinit(body): {
+                out.push(new NameSpanEntry("deinit", members[i].span));
+                0
+            }
+            case.OnReload(params, body): {
+                out.push(new NameSpanEntry("onReload", members[i].span));
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn deriveNamesOf(attr: Attr): Array<NameSpanEntry> {
+    let out: Array<NameSpanEntry> = [];
+    let i = 0;
+    while i < attr.args.length() {
+        let _sw19 = switch attr.args[i].node {
+            case.Ident(n): {
+                out.push(new NameSpanEntry(n, attr.args[i].span));
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn thisMemberExpr(field: String, span: Span): Spanned<Expr> {
+    return sp(Expr.Member(sp(Expr.This, span), field), span);
+}
+
+fn debugMethodOf(shape: TypeShape, useSpan: Span): FnDecl {
+    let parts: Array<InterpPart> = [];
+    parts.push(InterpPart.Text(shape.name + "("));
+    let i = 0;
+    while i < shape.fieldNames.length() {
+        if i > 0 {
+            parts.push(InterpPart.Text(", "));
+        }
+        parts.push(InterpPart.Text(shape.fieldNames[i] + "="));
+        parts.push(InterpPart.Expr(thisMemberExpr(shape.fieldNames[i], useSpan)));
+        i = i + 1;
+    }
+    parts.push(InterpPart.Text(")"));
+    let stmts: Array<Spanned<Stmt>> = [];
+    stmts.push(sp(Stmt.Return(sp(Expr.Interp(parts), useSpan)), useSpan));
+    return new FnDecl(Visibility.Internal, "debug", [], [], plainTy("String"), false, false, false, false, false, false, false, FnBody.Block(new Block([], stmts)), [], "");
+}
+
+fn cloneMethodOf(shape: TypeShape, useSpan: Span, isClass: Bool): FnDecl {
+    let args: Array<CallArg> = [];
+    let i = 0;
+    while i < shape.fieldNames.length() {
+        args.push(new CallArg(null, thisMemberExpr(shape.fieldNames[i], useSpan)));
+        i = i + 1;
+    }
+    let ctor: Expr = Expr.Int(0);
+    if isClass {
+        ctor = Expr.New(shape.name, [], args);
+    } else {
+        ctor = Expr.Call(sp(Expr.Ident(shape.name), useSpan), [], args, null);
+    }
+    let stmts: Array<Spanned<Stmt>> = [];
+    stmts.push(sp(Stmt.Return(sp(ctor, useSpan)), useSpan));
+    return new FnDecl(Visibility.Internal, "clone", [], [], plainTy(shape.name), false, false, false, false, false, false, false, FnBody.Block(new Block([], stmts)), [], "");
+}
+
+fn retagExpr(s: Spanned<Expr>, span: Span): Void {
+    retagExprInner(s, s.node, span);
+}
+
+fn retagExprInner(s: Spanned<Expr>, node: Expr, span: Span): Void {
+    switch node {
+        case.Array(items):
+        let i = 0;
+        while i < items.length() {
+            items[i].expr.span = span;
+            retagExpr(items[i].expr, span);
+            i = i + 1;
+        }
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        callee.span = span;
+        retagExpr(callee, span);
+        let i2 = 0;
+        while i2 < args.length() {
+            args[i2].value.span = span;
+            retagExpr(args[i2].value, span);
+            i2 = i2 + 1;
+        }
+        if trailing != null {
+            retagBlock(trailing as Block, span);
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        lhs.span = span;
+        rhs.span = span;
+        retagExpr(lhs, span);
+        retagExpr(rhs, span);
+        return;
+        case.Unary(op, rhs):
+        rhs.span = span;
+        retagExpr(rhs, span);
+        return;
+        case.Member(base, field):
+        base.span = span;
+        retagExpr(base, span);
+        return;
+        case.Interp(parts):
+        let i3 = 0;
+        while i3 < parts.length() {
+            retagInterpPart(parts[i3], span);
+            i3 = i3 + 1;
+        }
+        return;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        let i4 = 0;
+        while i4 < params.length() {
+            params[i4].span = span;
+            i4 = i4 + 1;
+        }
+        let _sw21 = switch body {
+            case.Block(b): {
+                retagBlock(b, span);
+                0
+            }
+            case.Expr(e): {
+                e.span = span;
+                retagExpr(e, span);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        return;
+        default:
+        return;
+    }
+}
+
+fn retagBlock(block: Block, span: Span): Void {
+    let i = 0;
+    while i < block.stmts.length() {
+        block.stmts[i].span = span;
+        retagStmt(block.stmts[i], span);
+        i = i + 1;
+    }
+}
+
+fn retagStmt(s: Spanned<Stmt>, span: Span): Void {
+    retagStmtInner(s, s.node, span);
+}
+
+fn retagStmtInner(s: Spanned<Stmt>, node: Stmt, span: Span): Void {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        value.span = span;
+        retagExpr(value, span);
+        return;
+        case.Expr(e):
+        e.span = span;
+        retagExpr(e, span);
+        return;
+        case.Assert(e):
+        e.span = span;
+        retagExpr(e, span);
+        return;
+        case.Return(v):
+        if v != null {
+            let e2 = v as Spanned<Expr>;
+            e2.span = span;
+            retagExpr(e2, span);
+        }
+        return;
+        case.If(cond, thenBlock, otherwise):
+        retagBlock(thenBlock, span);
+        if otherwise != null {
+            let _sw22 = switch otherwise as Else {
+                case.Block(b): {
+                    retagBlock(b, span);
+                    0
+                }
+                case.If(inner): {
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn retagFn(f: FnDecl, span: Span): Void {
+    let i = 0;
+    while i < f.params.length() {
+        f.params[i].span = span;
+        i = i + 1;
+    }
+    let _sw23 = switch f.body {
+        case.Block(b): {
+            retagBlock(b, span);
+            0
+        }
+        case.Expr(e): {
+            e.span = span;
+            retagExpr(e, span);
+            0
+        }
+        default: {
+            0
+        }
+    };
+}
+
+class Gensym {
+    let counter: Int;
+
+    init() {
+        this.counter = 0;
+    }
+
+    fn fresh(name: String): String {
+        this.counter = this.counter + 1;
+        return "__m" + this.counter.toString() + "_" + name;
+    }
+}
+
+class ScopePair {
+    let oldName: String;
+    let newName: String;
+
+    init(oldName: String, newName: String) {
+        this.oldName = oldName;
+        this.newName = newName;
+    }
+}
+
+fn scopeLookup(scopes: Array<Array<ScopePair>>, name: String): String? {
+    let si = scopes.length() - 1;
+    while si >= 0 {
+        let scope = scopes[si];
+        let pi = scope.length() - 1;
+        while pi >= 0 {
+            if scope[pi].oldName == name {
+                return scope[pi].newName;
+            }
+            pi = pi - 1;
+        }
+        si = si - 1;
+    }
+    return null;
+}
+
+fn hygienizeFn(f: FnDecl, gensym: Gensym): Void {
+    let scopes: Array<Array<ScopePair>> = [];
+    let top: Array<ScopePair> = [];
+    scopes.push(top);
+    let i = 0;
+    while i < f.params.length() {
+        let fresh = gensym.fresh(f.params[i].name);
+        top.push(new ScopePair(f.params[i].name, fresh));
+        f.params[i].name = fresh;
+        i = i + 1;
+    }
+    let _sw24 = switch f.body {
+        case.Block(b): {
+            hygienizeBlock(b, scopes, gensym);
+            0
+        }
+        case.Expr(e): {
+            hygienizeExpr(e, scopes, gensym);
+            0
+        }
+        default: {
+            0
+        }
+    };
+}
+
+fn hygienizeBlock(block: Block, scopes: Array<Array<ScopePair>>, gensym: Gensym): Void {
+    scopes.push([]);
+    let i = 0;
+    while i < block.stmts.length() {
+        hygienizeStmt(block.stmts[i], scopes, gensym);
+        i = i + 1;
+    }
+    let lastRead = scopes[scopes.length() - 1];
+    scopes.pop();
+}
+
+fn hygienizeStmt(s: Spanned<Stmt>, scopes: Array<Array<ScopePair>>, gensym: Gensym): Void {
+    hygienizeStmtInner(s, s.node, scopes, gensym);
+}
+
+fn hygienizeStmtInner(s: Spanned<Stmt>, node: Stmt, scopes: Array<Array<ScopePair>>, gensym: Gensym): Void {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        hygienizeExpr(value, scopes, gensym);
+        let fresh = gensym.fresh(name);
+        let topIdx = scopes.length() - 1;
+        scopes[topIdx].push(new ScopePair(name, fresh));
+        s.node = Stmt.Var(mutable, isStatic, fresh, ty, value);
+        return;
+        case.Expr(e):
+        hygienizeExpr(e, scopes, gensym);
+        return;
+        case.Return(v):
+        if v != null {
+            hygienizeExpr(v as Spanned<Expr>, scopes, gensym);
+        }
+        return;
+        case.If(cond, thenBlock, otherwise):
+        hygienizeIfStmt(s, cond, thenBlock, otherwise, scopes, gensym);
+        return;
+        case.For(binding, iter, body):
+        hygienizeExpr(iter, scopes, gensym);
+        let pairs: Array<ScopePair> = [];
+        let newBinding = hygienizeForBinding(binding, pairs, gensym);
+        scopes.push(pairs);
+        hygienizeBlock(body, scopes, gensym);
+        let lastRead3 = scopes[scopes.length() - 1];
+        scopes.pop();
+        s.node = Stmt.For(newBinding, iter, body);
+        return;
+        default:
+        return;
+    }
+}
+
+fn hygienizeIfStmt(s: Spanned<Stmt>, cond: IfCond, thenBlock: Block, otherwise: Else?, scopes: Array<Array<ScopePair>>, gensym: Gensym): Void {
+    let heldO: Else? = otherwise;
+    switch cond {
+        case.Expr(e):
+        hygienizeExpr(e, scopes, gensym);
+        hygienizeBlock(thenBlock, scopes, gensym);
+        if heldO != null {
+            let _swo = switch otherwise as Else {
+                case.Block(b): {
+                    hygienizeBlock(b, scopes, gensym);
+                    0
+                }
+                case.If(inner): {
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.Let(name, value):
+        hygienizeExpr(value, scopes, gensym);
+        let fresh2 = gensym.fresh(name);
+        let pair: Array<ScopePair> = [];
+        pair.push(new ScopePair(name, fresh2));
+        scopes.push(pair);
+        let newCond = IfCond.Let(fresh2, value);
+        hygienizeBlock(thenBlock, scopes, gensym);
+        let lastRead2 = scopes[scopes.length() - 1];
+        scopes.pop();
+        if heldO != null {
+            let _swo = switch otherwise as Else {
+                case.Block(b): {
+                    hygienizeBlock(b, scopes, gensym);
+                    0
+                }
+                case.If(inner): {
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        s.node = Stmt.If(newCond, thenBlock, heldO);
+        return;
+    }
+    return;
+}
+
+fn hygienizeExpr(s: Spanned<Expr>, scopes: Array<Array<ScopePair>>, gensym: Gensym): Void {
+    hygienizeExprInner(s, s.node, scopes, gensym);
+}
+
+fn hygienizeExprInner(s: Spanned<Expr>, node: Expr, scopes: Array<Array<ScopePair>>, gensym: Gensym): Void {
+    switch node {
+        case.Ident(name):
+        let fresh = scopeLookup(scopes, name);
+        if fresh != null {
+            s.node = Expr.Ident(fresh as String);
+        }
+        return;
+        case.Array(items):
+        let i = 0;
+        while i < items.length() {
+            hygienizeExpr(items[i].expr, scopes, gensym);
+            i = i + 1;
+        }
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        hygienizeExpr(callee, scopes, gensym);
+        let i2 = 0;
+        while i2 < args.length() {
+            hygienizeExpr(args[i2].value, scopes, gensym);
+            i2 = i2 + 1;
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        hygienizeExpr(lhs, scopes, gensym);
+        hygienizeExpr(rhs, scopes, gensym);
+        return;
+        case.Member(base, field):
+        hygienizeExpr(base, scopes, gensym);
+        return;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        let pairs: Array<ScopePair> = [];
+        let i3 = 0;
+        while i3 < params.length() {
+            let fr = gensym.fresh(params[i3].name);
+            pairs.push(new ScopePair(params[i3].name, fr));
+            params[i3].name = fr;
+            i3 = i3 + 1;
+        }
+        scopes.push(pairs);
+        let _sw26 = switch body {
+            case.Block(b): {
+                hygienizeBlock(b, scopes, gensym);
+                0
+            }
+            case.Expr(e): {
+                hygienizeExpr(e, scopes, gensym);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        let lastRead4 = scopes[scopes.length() - 1];
+        scopes.pop();
+        return;
+        default:
+        return;
+    }
+}
+
+fn knownAttrs(): Array<String> {
+    return["Derive", "CompTime", "Inline", "Layout", "Section", "Allow", "Snapshot", "HotReload", "FastMath", "AllowUnsafe", "PgoScenario", "Macro", "Monomorph", "RustSpecialization", "Target", "TargetFeature", "Deprecated", "MustUse", "InferFrom", "RootASM", "Align", "Export", "Ignore", "ShouldThrow", "Serial", "Concurrent", "BeforeAll", "BeforeEach", "AfterEach", "AfterAll"];
+}
+
+fn checkAttrsClosed(declKind: String, attrs: Array<Attr>, diags: Array<Diagnostic>): Void {
+    let known = knownAttrs();
+    let i = 0;
+    while i < attrs.length() {
+        let a = attrs[i];
+        if !a.inner {
+            let found = false;
+            let j = 0;
+            while j < known.length() {
+                if known[j] == a.name {
+                    found = true;
+                }
+                j = j + 1;
+            }
+            if !found {
+                diags.push(new Diagnostic(Code.E108, "unknown attribute `#[`" + a.name + "]` on " + declKind).withSpan(a.span).withHint("the attribute namespace is closed; user extensions use #[Derive(Name)]"));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn checkMemberAttrs(members: Array<Spanned<ClassMember>>, diags: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < members.length() {
+        let _sw27 = switch members[i].node {
+            case.Field(f): {
+                checkAttrsClosed("field", f.attrs, diags);
+                0
+            }
+            case.Method(f): {
+                checkAttrsClosed("method", f.attrs, diags);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn classInitArity(members: Array<Spanned<ClassMember>>): Int {
+    let i = 0;
+    while i < members.length() {
+        let mnode = members[i].node;
+        i = i + 1;
+        switch mnode {
+            case.Init(params, body): return params.length();
+            default: continue;
+        }
+    }
+    return -1;
+}
+
+class DeriveResult {
+    let did: Bool;
+    let diag: Diagnostic?;
+
+    init(did: Bool, diag: Diagnostic?) {
+        this.did = did;
+        this.diag = diag;
+    }
+}
+
+fn applyBuiltinDerive(decl: Spanned<Decl>, dname: String, shape: TypeShape?, useSpan: Span, gensym: Gensym): DeriveResult {
+    let heldS: TypeShape? = shape;
+    if heldS == null || dname != "Clone" && dname != "Debug" {
+        if heldS == null {
+            return new DeriveResult(false, new Diagnostic(Code.E108, "`#[Derive(" + dname + ")]` needs a struct or class").withSpan(useSpan));
+        }
+    }
+    let sh = heldS as TypeShape;
+    let existing = memberNamesOf(decl.node);
+    let isClass = false;
+    let members: Array<Spanned<ClassMember>> = [];
+    let shapeOk = true;
+    let _sw28 = switch decl.node {
+        case.Class(a1, n1, t1, e1, w1, mem, at1, d1): {
+            isClass = true;
+            members = mem;
+            0
+        }
+        case.Struct(a2, n2, t2, mem, at2, d2): {
+            members = mem;
+            0
+        }
+        default: {
+            shapeOk = false;
+            0
+        }
+    };
+    if !shapeOk {
+        return new DeriveResult(false, new Diagnostic(Code.E108, "`#[Derive(" + dname + ")]` needs a struct or class").withSpan(useSpan));
+    }
+    let method: FnDecl = new FnDecl(Visibility.Internal, "", [], [], null, false, false, false, false, false, false, false, FnBody.Block(new Block([], [])), [], "");
+    if dname == "Debug" {
+        method = debugMethodOf(sh, useSpan);
+    } else if dname == "Clone" {
+        if isClass {
+            let arity = classInitArity(members);
+            if arity >= 0 && arity != sh.fieldNames.length() {
+                return new DeriveResult(false, new Diagnostic(Code.E108, "`#[Derive(Clone)]` needs a positional init matching " + sh.fieldNames.length().toString() + " fields, found " + arity.toString()).withSpan(useSpan));
+            }
+            if arity < 0 {
+                return new DeriveResult(false, new Diagnostic(Code.E108, "`#[Derive(Clone)]` needs an explicit init with positional params").withSpan(useSpan));
+            }
+        }
+        method = cloneMethodOf(sh, useSpan, isClass);
+    } else {
+        return new DeriveResult(false, new Diagnostic(Code.E108, "unknown builtin derive").withSpan(useSpan));
+    }
+    let ei = 0;
+    while ei < existing.length() {
+        if existing[ei].name == method.name {
+            return new DeriveResult(false, new Diagnostic(Code.E121, "derive would collide with existing member `" + method.name + "` (derive at " + useSpan.start.toString() + ".." + useSpan.end.toString() + ")").withSpan(existing[ei].span).withHint("rename the existing member or drop the derive"));
+        }
+        ei = ei + 1;
+    }
+    hygienizeFn(method, gensym);
+    members.push(sp(ClassMember.Method(method), useSpan));
+    return new DeriveResult(true, null);
+}
+
+fn stripConsumedDerives(decl: Spanned<Decl>, consumed: Array<String>): Void {
+    if consumed.length == 0 {
+        return;
+    }
+    let attrs: Array<Attr> = [];
+    let hasAttrs = false;
+    let _sw29 = switch decl.node {
+        case.Class(a1, n1, t1, e1, w1, m1, at, d1): {
+            attrs = at;
+            hasAttrs = true;
+            0
+        }
+        case.Struct(a2, n2, t2, m2, at, d2): {
+            attrs = at;
+            hasAttrs = true;
+            0
+        }
+        case.Record(a3, n3, t3, f3, at, d3): {
+            attrs = at;
+            hasAttrs = true;
+            0
+        }
+        case.Enum(a4, n4, t4, m4, at, d4): {
+            attrs = at;
+            hasAttrs = true;
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if !hasAttrs {
+        return;
+    }
+    let kept: Array<Attr> = [];
+    let i = 0;
+    while i < attrs.length() {
+        let a = attrs[i];
+        if a.name != "Derive" {
+            kept.push(a);
+        } else {
+            let newArgs: Array<Spanned<Expr>> = [];
+            let j = 0;
+            while j < a.args.length() {
+                let keepArg = true;
+                let _sw30 = switch a.args[j].node {
+                    case.Ident(n): {
+                        let k = 0;
+                        while k < consumed.length() {
+                            if consumed[k] == n {
+                                keepArg = false;
+                            }
+                            k = k + 1;
+                        }
+                        0
+                    }
+                    default: {
+                        0
+                    }
+                };
+                if keepArg {
+                    newArgs.push(a.args[j]);
+                }
+                j = j + 1;
+            }
+            a.args = newArgs;
+            if newArgs.length() > 0 {
+                kept.push(a);
+            }
+        }
+        i = i + 1;
+    }
+    switch decl.node {
+        case.Class(a1, n1, t1, e1, w1, m1, at1, d1):
+        decl.node = Decl.Class(a1, n1, t1, e1, w1, m1, kept, d1);
+        return;
+        case.Struct(a2, n2, t2, m2, at2, d2):
+        decl.node = Decl.Struct(a2, n2, t2, m2, kept, d2);
+        return;
+        case.Record(a3, n3, t3, f3, at3, d3):
+        decl.node = Decl.Record(a3, n3, t3, f3, kept, d3);
+        return;
+        case.Enum(a4, n4, t4, m4, at4, d4):
+        decl.node = Decl.Enum(a4, n4, t4, m4, kept, d4);
+        return;
+        default:
+        return;
+    }
+}
+
+class ComptimeCtx {
+    let opts: MacroOptions;
+    let comptimeNames: Array<String>;
+    let comptimeSpans: Array<Span>;
+    let diags: Array<Diagnostic>;
+    let changed: Bool;
+    let nodeCount: Int;
+    let capped: Bool;
+
+    init(opts: MacroOptions, comptimeNames: Array<String>, comptimeSpans: Array<Span>) {
+        this.opts = opts;
+        this.comptimeNames = comptimeNames;
+        this.comptimeSpans = comptimeSpans;
+        this.diags = [];
+        this.changed = false;
+        this.nodeCount = 0;
+        this.capped = false;
+    }
+
+    fn addNodes(count: Int, span: Span): Void {
+        this.nodeCount = this.nodeCount + count;
+        if this.nodeCount > 10000 && !this.capped {
+            this.capped = true;
+            this.diags.push(new Diagnostic(Code.E119, "macro output exceeds 10000 nodes").withSpan(span));
+        }
+    }
+
+    fn comptimeSpanOf(name: String): Span? {
+        let i = 0;
+        while i < this.comptimeNames.length() {
+            if this.comptimeNames[i] == name {
+                return this.comptimeSpans[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn expandComptime(module: Module, opts: MacroOptions): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let comptimeNames: Array<String> = [];
+    let comptimeSpans: Array<Span> = [];
+    let shortCounts: Array<String> = [];
+    let shortCountVals: Array<Int> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        let _sw31 = switch decl.node {
+            case.Fn(f): {
+                let isCt = false;
+                let ai = 0;
+                while ai < f.attrs.length() {
+                    if f.attrs[ai].name == "CompTime" {
+                        isCt = true;
+                    }
+                    ai = ai + 1;
+                }
+                if isCt {
+                    comptimeNames.push(f.name);
+                    comptimeSpans.push(decl.span);
+                    let short = shortName(f.name);
+                    let si = -1;
+                    let k = 0;
+                    while k < shortCounts.length() {
+                        if shortCounts[k] == short {
+                            si = k;
+                        }
+                        k = k + 1;
+                    }
+                    if si >= 0 {
+                        shortCountVals[si] = shortCountVals[si] + 1;
+                    } else {
+                        shortCounts.push(short);
+                        shortCountVals.push(1);
+                    }
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        di = di + 1;
+    }
+    let baseCount = comptimeNames.length;
+    let bi = 0;
+    while bi < baseCount {
+        let full = comptimeNames[bi];
+        let short2 = shortName(full);
+        if short2 != full {
+            let cnt = 0;
+            let k2 = 0;
+            while k2 < shortCounts.length() {
+                if shortCounts[k2] == short2 {
+                    cnt = shortCountVals[k2];
+                }
+                k2 = k2 + 1;
+            }
+            if cnt == 1 {
+                let exists = false;
+                let k3 = 0;
+                while k3 < comptimeNames.length() {
+                    if comptimeNames[k3] == short2 {
+                        exists = true;
+                    }
+                    k3 = k3 + 1;
+                }
+                if !exists {
+                    comptimeNames.push(short2);
+                    comptimeSpans.push(comptimeSpans[bi]);
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    let ci2 = 0;
+    while ci2 < module.decls.length() {
+        let decl2 = module.decls[ci2];
+        let _sw32 = switch decl2.node {
+            case.Class(a1, n1, t1, e1, w1, members, attrs, d1): {
+                checkAttrsClosed("class", attrs, diags);
+                checkMemberAttrs(members, diags);
+                0
+            }
+            case.Struct(a2, n2, t2, members, attrs, d2): {
+                checkAttrsClosed("struct", attrs, diags);
+                checkMemberAttrs(members, diags);
+                0
+            }
+            case.Record(a3, n3, t3, f3, attrs, d3): {
+                checkAttrsClosed("record", attrs, diags);
+                0
+            }
+            case.Enum(a4, n4, t4, m4, attrs, d4): {
+                checkAttrsClosed("enum", attrs, diags);
+                0
+            }
+            case.Fn(f): {
+                checkAttrsClosed("fn", f.attrs, diags);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        ci2 = ci2 + 1;
+    }
+    if anyNonWarning(diags) {
+        return diags;
+    }
+    let gensym = new Gensym();
+    let iter = 0;
+    while iter < 8 {
+        let changed = false;
+        let idx = 0;
+        while idx < module.decls.length() {
+            let decl3 = module.decls[idx];
+            let derives: Array<NameSpanEntry> = [];
+            let _sw33 = switch decl3.node {
+                case.Class(a1, n1, t1, e1, w1, m1, attrs, d1): {
+                    collectDeriveNames(attrs, derives);
+                    0
+                }
+                case.Struct(a2, n2, t2, m2, attrs, d2): {
+                    collectDeriveNames(attrs, derives);
+                    0
+                }
+                case.Record(a3, n3, t3, f3, attrs, d3): {
+                    collectDeriveNames(attrs, derives);
+                    0
+                }
+                case.Enum(a4, n4, t4, m4, attrs, d4): {
+                    collectDeriveNames(attrs, derives);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            if derives.length > 0 {
+                let consumed: Array<String> = [];
+                let ddi = 0;
+                while ddi < derives.length() {
+                    let dname = derives[ddi].name;
+                    let dspan = derives[ddi].span;
+                    if dname == "Clone" || dname == "Debug" {
+                        let shape = shapeOfDecl(module.decls[idx].node);
+                        if shape == null {
+                            diags.push(new Diagnostic(Code.E108, "`#[Derive(" + dname + ")]` needs a struct or class").withSpan(dspan));
+                        } else {
+                            let r = applyBuiltinDerive(module.decls[idx], dname, shape, dspan, gensym);
+                            if r.diag != null {
+                                diags.push(r.diag as Diagnostic);
+                            }
+                            if r.did {
+                                changed = true;
+                                consumed.push(dname);
+                            }
+                        }
+                    } else if dname == "Serde" {
+                        diags.push(new Diagnostic(Code.E108, "`#[Derive(Serde)]` is out of scope for v1; derive Clone or Debug, or a #[CompTime] fn").withSpan(dspan).withHint("Serde is deferred past v1"));
+                    } else {
+                        let shape2 = shapeOfDecl(module.decls[idx].node);
+                        if shape2 == null {
+                            diags.push(new Diagnostic(Code.E108, "`#[Derive(" + dname + ")]` needs a struct, class, or record").withSpan(dspan));
+                        } else if indexOfStr(comptimeNames, dname) < 0 {
+                            diags.push(new Diagnostic(Code.E108, "`#[Derive(" + dname + ")]` resolves to no #[CompTime] fn (crate-local only in v1)").withSpan(dspan).withHint("define a crate-local #[CompTime] fn with that name"));
+                        } else {}
+                    }
+                    ddi = ddi + 1;
+                }
+                if consumed.length > 0 {
+                    stripConsumedDerives(module.decls[idx], consumed);
+                }
+            }
+            idx = idx + 1;
+        }
+        if !changed {
+            break;
+        }
+        if iter + 1 >= 8 {
+            diags.push(new Diagnostic(Code.E120, "derive expansion did not settle after 8 iterations").withHint("a derive is emitting derives that expand forever"));
+        }
+        iter = iter + 1;
+    }
+    let ctx = new ComptimeCtx(opts, comptimeNames, comptimeSpans);
+    let pi2 = 0;
+    while pi2 < module.decls.length() {
+        let decl4 = module.decls[pi2];
+        let eligible = declEligibleForPhaseB(decl4.node);
+        if eligible {
+            rewriteDeclB(decl4, ctx);
+        }
+        if ctx.capped {
+            break;
+        }
+        pi2 = pi2 + 1;
+    }
+    let fi = 0;
+    while fi < ctx.diags.length() {
+        diags.push(ctx.diags[fi]);
+        fi = fi + 1;
+    }
+    return diags;
+}
+
+fn indexOfStr(xs: Array<String>, needle: String): Int {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn collectDeriveNames(attrs: Array<Attr>, out: Array<NameSpanEntry>): Void {
+    let i = 0;
+    while i < attrs.length() {
+        if attrs[i].name == "Derive" {
+            let names = deriveNamesOf(attrs[i]);
+            let j = 0;
+            while j < names.length() {
+                out.push(names[j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn declEligibleForPhaseB(d: Decl): Bool {
+    switch d {
+        case.Fn(f): return true;
+        case.Const(a1, n1, t1, v1, d1): return true;
+        case.Class(a2, n2, t2, e2, w2, m2, at2, d2): return true;
+        case.Struct(a3, n3, t3, m3, at3, d3): return true;
+        case.Stmt(s): return true;
+        default: return false;
+    }
+}
+
+fn rewriteDeclB(decl: Spanned<Decl>, ctx: ComptimeCtx): Void {
+    rewriteDeclBInner(decl, decl.node, ctx);
+}
+
+fn rewriteDeclBInner(decl: Spanned<Decl>, node: Decl, ctx: ComptimeCtx): Void {
+    switch node {
+        case.Fn(f):
+        rewriteFnB(f, ctx);
+        return;
+        case.Const(access, name, ty, value, docs):
+        let vs = value.span;
+        if rewriteComptimeValueB(value, vs, ctx) {
+            ctx.addNodes(exprNodeCount(value.node), vs);
+            ctx.changed = true;
+        }
+        rewriteExprB(value, vs, ctx);
+        return;
+        case.Class(a1, n1, t1, e1, w1, members, at1, d1):
+        rewriteMembersB(members, ctx);
+        return;
+        case.Struct(a2, n2, t2, members, at2, d2):
+        rewriteMembersB(members, ctx);
+        return;
+        case.Stmt(s):
+        rewriteStmtB(s, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+fn rewriteMembersB(members: Array<Spanned<ClassMember>>, ctx: ComptimeCtx): Void {
+    let i = 0;
+    while i < members.length() {
+        let _sw34 = switch members[i].node {
+            case.Field(f): {
+                if f.value != null {
+                    let v = f.value as Spanned<Expr>;
+                    rewriteExprB(v, v.span, ctx);
+                }
+                0
+            }
+            case.Method(f): {
+                rewriteFnB(f, ctx);
+                0
+            }
+            case.Init(params, body): {
+                rewriteBlockB(body, ctx);
+                0
+            }
+            case.Deinit(body): {
+                rewriteBlockB(body, ctx);
+                0
+            }
+            case.OnReload(params, body): {
+                rewriteBlockB(body, ctx);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn rewriteFnB(f: FnDecl, ctx: ComptimeCtx): Void {
+    switch f.body {
+        case.Block(b): rewriteBlockB(b, ctx);
+        return;
+        case.Expr(e): rewriteExprB(e, e.span, ctx);
+        return;
+    }
+}
+
+fn rewriteBlockB(block: Block, ctx: ComptimeCtx): Void {
+    let i = 0;
+    while i < block.stmts.length() {
+        if ctx.capped {
+            return;
+        }
+        let _sw35 = switch block.stmts[i].node {
+            case.Var(mutable, isStatic, name, ty, value): {
+                if isStatic {
+                    let vs = value.span;
+                    if rewriteComptimeValueB(value, vs, ctx) {
+                        ctx.addNodes(exprNodeCount(value.node), vs);
+                        ctx.changed = true;
+                    }
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        rewriteStmtB(block.stmts[i], ctx);
+        i = i + 1;
+    }
+}
+
+fn rewriteStmtB(s: Spanned<Stmt>, ctx: ComptimeCtx): Void {
+    if ctx.capped {
+        return;
+    }
+    rewriteStmtBInner(s, s.node, ctx);
+}
+
+fn rewriteStmtBInner(s: Spanned<Stmt>, node: Stmt, ctx: ComptimeCtx): Void {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        rewriteExprB(value, value.span, ctx);
+        return;
+        case.Expr(e):
+        rewriteExprB(e, e.span, ctx);
+        switch e.node {
+            case.Macro(name, args, bracket):
+            if name == "StaticAssert" {
+                applyStaticAssert(args, e.span, ctx);
+            }
+            return;
+            default:
+            return;
+        }
+        return;
+        case.Return(v):
+        if v != null {
+            let e2 = v as Spanned<Expr>;
+            rewriteExprB(e2, e2.span, ctx);
+        }
+        return;
+        case.If(cond, thenBlock, otherwise):
+        ifCondRewriteB(cond, ctx);
+        rewriteBlockB(thenBlock, ctx);
+        if otherwise != null {
+            let _swoB = switch otherwise as Else {
+                case.Block(b): {
+                    rewriteBlockB(b, ctx);
+                    0
+                }
+                case.If(inner): {
+                    rewriteStmtB(inner, ctx);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.For(binding, iter, body):
+        rewriteExprB(iter, iter.span, ctx);
+        rewriteBlockB(body, ctx);
+        return;
+        case.While(cond, body):
+        rewriteExprB(cond, cond.span, ctx);
+        rewriteBlockB(body, ctx);
+        return;
+        case.DoWhile(body, cond):
+        rewriteExprB(cond, cond.span, ctx);
+        rewriteBlockB(body, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+fn rewriteExprB(s: Spanned<Expr>, span: Span, ctx: ComptimeCtx): Void {
+    rewriteExprBImpl(s, s.node, span, ctx);
+}
+
+fn rewriteExprBImpl(s: Spanned<Expr>, node: Expr, span: Span, ctx: ComptimeCtx): Void {
+    if ctx.capped {
+        return;
+    }
+    let macroName = "";
+    let isMacroNode = false;
+    let _sw36 = switch node {
+        case.Macro(name, args, bracket): {
+            macroName = name;
+            isMacroNode = true;
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if isMacroNode && macroName == "StaticAssert" {
+        switch node {
+            case.Macro(name, args, bracket):
+            let ai = 0;
+            while ai < args.length() {
+                rewriteExprB(args[ai], args[ai].span, ctx);
+                ai = ai + 1;
+            }
+            applyStaticAssert(args, span, ctx);
+            let diagAtSpan = false;
+            let di2 = 0;
+            while di2 < ctx.diags.length() {
+                let dsp = ctx.diags[di2].span;
+                if dsp != null && (dsp as Span).start == span.start && (dsp as Span).end == span.end {
+                    diagAtSpan = true;
+                }
+                di2 = di2 + 1;
+            }
+            if !diagAtSpan {
+                s.node = Expr.Bool(true);
+                ctx.changed = true;
+            }
+            return;
+            default:
+            return;
+        }
+    }
+    if isMacroNode && macroName == "CompTime" {
+        switch node {
+            case.Macro(name, args, bracket):
+            if args.length() > 0 {
+                let first = args[0];
+                let saved = s.node;
+                if rewriteComptimeCallB(s, first, span, ctx) {
+                    ctx.addNodes(exprNodeCount(s.node), span);
+                    ctx.changed = true;
+                    return;
+                }
+                s.node = saved;
+                return;
+            }
+            return;
+            default:
+            return;
+        }
+    }
+    switch node {
+        case.Array(items):
+        let i = 0;
+        while i < items.length() {
+            rewriteExprB(items[i].expr, items[i].expr.span, ctx);
+            i = i + 1;
+        }
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        rewriteExprB(callee, callee.span, ctx);
+        let i2 = 0;
+        while i2 < args.length() {
+            rewriteExprB(args[i2].value, args[i2].value.span, ctx);
+            i2 = i2 + 1;
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        rewriteExprB(lhs, lhs.span, ctx);
+        rewriteExprB(rhs, rhs.span, ctx);
+        return;
+        case.Markup(mk):
+        let ai2 = 0;
+        while ai2 < mk.attrs.length() {
+            if mk.attrs[ai2].value != null {
+                let v = mk.attrs[ai2].value as Spanned<Expr>;
+                rewriteExprB(v, v.span, ctx);
+            }
+            ai2 = ai2 + 1;
+        }
+        let ci3 = 0;
+        while ci3 < mk.children.length() {
+            rewriteMarkupChildB(mk.children[ci3], ctx);
+            ci3 = ci3 + 1;
+        }
+        return;
+        case.Macro(name, macroArgs, bracket):
+        let i3 = 0;
+        while i3 < macroArgs.length() {
+            rewriteExprB(macroArgs[i3], macroArgs[i3].span, ctx);
+            i3 = i3 + 1;
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn applyStaticAssert(args: Array<Spanned<Expr>>, span: Span, ctx: ComptimeCtx): Void {
+    let msg = "static assertion failed";
+    if args.length() > 1 {
+        let lit = asStrLit(args[1].node);
+        if lit != null {
+            msg = lit as String;
+        }
+    }
+    if args.length() == 0 {
+        ctx.diags.push(new Diagnostic(Code.E123, "StaticAssert! needs a condition").withSpan(span));
+        return;
+    }
+    let cv = evalConst(args[0].node);
+    if cv.ok {
+        if cv.val.truthy() != 1 {
+            ctx.diags.push(new Diagnostic(Code.E123, "static assertion failed: " + msg).withSpan(args[0].span).withHint("StaticAssert! evaluates at build time"));
+        }
+        return;
+    }
+    let pr = evalPredBool(args[0].node, currentTargetFacts());
+    if pr.ok {
+        if !pr.v {
+            ctx.diags.push(new Diagnostic(Code.E123, "static assertion failed: " + msg).withSpan(args[0].span).withHint("StaticAssert! evaluates at build time"));
+        }
+        return;
+    }
+    ctx.diags.push(new Diagnostic(Code.E123, "StaticAssert! condition is not constant: " + msg).withSpan(args[0].span).withHint("use literals and constant arithmetic"));
+}
+
+fn rewriteComptimeValueB(s: Spanned<Expr>, span: Span, ctx: ComptimeCtx): Bool {
+    let first: Spanned<Expr>? = null;
+    let _sw37 = switch s.node {
+        case.Macro(name, args, bracket): {
+            if name == "CompTime" && args.length() > 0 {
+                first = args[0];
+            }
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if first != null {
+        let saved = s.node;
+        if rewriteComptimeCallB(s, first as Spanned<Expr>, span, ctx) {
+            return true;
+        }
+        s.node = saved;
+    }
+    return false;
+}
+
+fn rewriteComptimeCallB(s: Spanned<Expr>, inner: Spanned<Expr>, span: Span, ctx: ComptimeCtx): Bool {
+    let cv = evalConst(inner.node);
+    if cv.ok {
+        s.node = cv.val.toExpr(span);
+        return true;
+    }
+    switch inner.node {
+        case.Call(callee, typeArgs, args, trailing):
+        switch callee.node {
+            case.Ident(fname):
+            let cspan = ctx.comptimeSpanOf(fname);
+            if cspan == null {
+                ctx.diags.push(new Diagnostic(Code.E122, "CompTime! calls unknown comptime fn `" + fname + "`").withSpan(inner.span).withHint("only #[CompTime] fns run at build time"));
+                return false;
+            }
+            let ai = 0;
+            while ai < args.length() {
+                let av = evalConst(args[ai].value.node);
+                if !av.ok {
+                    ctx.diags.push(new Diagnostic(Code.E122, "CompTime! arguments must be constant").withSpan(args[ai].value.span));
+                    return false;
+                }
+                ai = ai + 1;
+            }
+            return false;
+            default:
+            ctx.diags.push(new Diagnostic(Code.E122, "CompTime! takes a constant or #[CompTime] call").withSpan(inner.span));
+            return false;
+        }
+        return false;
+        default:
+        ctx.diags.push(new Diagnostic(Code.E122, "CompTime! takes a constant or #[CompTime] call").withSpan(inner.span));
+        return false;
+    }
+}
+
+fn hashInterpPart(h: Sha256, p: InterpPart): Void {
+    switch p {
+        case.Text(t): hashTag(h, 0);
+        hashLenStr(h, t);
+        return;
+        case.Expr(pe): hashTag(h, 1);
+        hashSpanned(h, pe);
+        return;
+    }
+}
+
+fn hashRecordEntry(h: Sha256, e: RecordEntry): Void {
+    switch e {
+        case.Field(n, v): hashTag(h, 0);
+        hashLenStr(h, n);
+        hashSpanned(h, v);
+        return;
+        case.Spread(v): hashTag(h, 1);
+        hashSpanned(h, v);
+        return;
+    }
+}
+
+fn hashMapEntry(h: Sha256, e: MapEntry): Void {
+    switch e {
+        case.Field(n, v): hashTag(h, 0);
+        hashLenStr(h, n);
+        hashSpanned(h, v);
+        return;
+        case.Spread(v): hashTag(h, 1);
+        hashSpanned(h, v);
+        return;
+    }
+}
+
+fn hashMarkupChild(h: Sha256, c: MarkupChild): Void {
+    switch c {
+        case.Text(text, span): hashTag(h, 0);
+        hashLenStr(h, text);
+        return;
+        case.Expr(x): hashTag(h, 1);
+        hashSpanned(h, x);
+        return;
+        case.Element(x): hashTag(h, 2);
+        hashSpanned(h, x);
+        return;
+    }
+}
+
+fn interpPartNodeCount(p: InterpPart): Int {
+    switch p {
+        case.Text(t): return 0;
+        case.Expr(pe): return exprNodeCount(pe.node);
+    }
+}
+
+fn markupChildNodeCount(c: MarkupChild): Int {
+    switch c {
+        case.Text(t, spn): return 0;
+        case.Expr(x): return exprNodeCount(x.node);
+        case.Element(x): return exprNodeCount(x.node);
+    }
+}
+
+fn switchExprBodyNodeCount(b: SwitchExprBody): Int {
+    switch b {
+        case.Expr(x): return exprNodeCount(x.node);
+        case.Block(blk): return exprNodeCountOfBlock(blk);
+    }
+}
+
+fn recurseInterpPart(p: InterpPart, ctx: SyntaxCtx): Void {
+    switch p {
+        case.Text(t): return;
+        case.Expr(e): rewriteExprA(e, e.span, ctx);
+        return;
+    }
+}
+
+fn recurseSwitchExprBody(b: SwitchExprBody, ctx: SyntaxCtx): Void {
+    switch b {
+        case.Expr(e): rewriteExprA(e, e.span, ctx);
+        return;
+        case.Block(blk): rewriteBlockA(blk, ctx);
+        return;
+    }
+}
+
+fn recurseMarkupChild(c: MarkupChild, ctx: SyntaxCtx): Void {
+    switch c {
+        case.Text(t, spn): return;
+        case.Expr(x): rewriteExprA(x, x.span, ctx);
+        return;
+        case.Element(x): rewriteExprA(x, x.span, ctx);
+        return;
+    }
+}
+
+fn retagInterpPart(p: InterpPart, span: Span): Void {
+    switch p {
+        case.Text(t): return;
+        case.Expr(e): e.span = span;
+        retagExpr(e, span);
+        return;
+    }
+}
+
+fn rewriteMarkupChildB(c: MarkupChild, ctx: ComptimeCtx): Void {
+    switch c {
+        case.Text(t, spn): return;
+        case.Expr(x): rewriteExprB(x, x.span, ctx);
+        return;
+        case.Element(x): rewriteExprB(x, x.span, ctx);
+        return;
+    }
+}
+
+fn ifCondNodeCount(c: IfCond): Int {
+    switch c {
+        case.Expr(ce): return exprNodeCount(ce.node);
+        case.Let(ln, lv): return exprNodeCount(lv.node);
+    }
+}
+
+fn ifCondRewriteA(c: IfCond, ctx: SyntaxCtx): Void {
+    switch c {
+        case.Expr(e): rewriteExprA(e, e.span, ctx);
+        return;
+        case.Let(name, value): rewriteExprA(value, value.span, ctx);
+        return;
+    }
+}
+
+fn ifCondRewriteB(c: IfCond, ctx: ComptimeCtx): Void {
+    switch c {
+        case.Expr(e): rewriteExprB(e, e.span, ctx);
+        return;
+        case.Let(name, value): rewriteExprB(value, value.span, ctx);
+        return;
+    }
+}
+
+fn hygienizeForBinding(binding: ForBinding, pairs: Array<ScopePair>, gensym: Gensym): ForBinding {
+    switch binding {
+        case.One(n):
+        let fresh3 = gensym.fresh(n);
+        pairs.push(new ScopePair(n, fresh3));
+        return ForBinding.One(fresh3);
+        case.Many(ns):
+        let i2 = 0;
+        let newNs: Array<String> = [];
+        while i2 < ns.length() {
+            let fr = gensym.fresh(ns[i2]);
+            pairs.push(new ScopePair(ns[i2], fr));
+            newNs.push(fr);
+            i2 = i2 + 1;
+        }
+        return ForBinding.Many(newNs);
+    }
+}

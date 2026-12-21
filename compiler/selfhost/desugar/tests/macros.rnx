@@ -1,0 +1,510 @@
+//! Ported from `compiler/frontend/tests/suites/macros.rs`
+//! (transform-only cases). User-derive runner cases, dump-dir,
+//! and comptime-run counters are deferred: there is no
+//! ComptimeRunner in rnx.
+import {
+    moduleDump,
+    MacroOptions,
+    expandSyntax,
+    expandComptime
+} from "../lib";
+import { parseModule } from "../../parser/lib";
+import {
+    Module,
+    Decl,
+    FnDecl,
+    FnBody,
+    Block,
+    Stmt,
+    Expr,
+    ClassMember,
+    CallArg,
+    Spanned,
+    Visibility
+} from "../../lexer/lib";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+
+class IxResult {
+    let m: Module;
+    let diags: Array<Diagnostic>;
+
+    init(m: Module, diags: Array<Diagnostic>) {
+        this.m = m;
+        this.diags = diags;
+    }
+}
+
+fn dummyModule(): Module {
+    return new Module([], [], "", [], false);
+}
+
+fn parseOk(src: String): Module {
+    let r = parseModule(src);
+    if r.isErr() {
+        assert(false, "parse failed: " + src);
+        return dummyModule();
+    }
+    switch r {
+        case.Ok(m): return m;
+        case.Err(d): return dummyModule();
+    }
+}
+
+fn syntaxOf(src: String, baseDir: String): IxResult {
+    let m = parseOk(src);
+    let opts = new MacroOptions(baseDir);
+    let diags = expandSyntax(m, opts);
+    return new IxResult(m, diags);
+}
+
+fn comptimeOf(src: String, baseDir: String): IxResult {
+    let m = parseOk(src);
+    let opts = new MacroOptions(baseDir);
+    let diags = expandComptime(m, opts);
+    return new IxResult(m, diags);
+}
+
+fn hardCount(diags: Array<Diagnostic>): Int {
+    let n = 0;
+    let i = 0;
+    while i < diags.length() {
+        if !diags[i].code.isWarning() {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn hasCodeMsg(diags: Array<Diagnostic>, code: Code, needle: String): Bool {
+    let i = 0;
+    while i < diags.length() {
+        if diags[i].code == code && diags[i].message.contains(needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fnDeclOf(m: Module, name: String): FnDecl {
+    let i = 0;
+    while i < m.decls.length() {
+        switch m.decls[i].node {
+            case.Fn(f):
+            if f.name == name {
+                return f;
+            }
+            pass;
+            default: {}
+        }
+        i = i + 1;
+    }
+    assert(false, "fn not found: " + name);
+    return new FnDecl(Visibility.Internal, "", [], [], null, false, false, false, false, false, false, false, FnBody.Block(new Block([], [])), [], "");
+}
+
+fn fnBlock(m: Module, name: String): Block {
+    let f = fnDeclOf(m, name);
+    switch f.body {
+        case.Block(b): return b;
+        case.Expr(e): return new Block([], []);
+    }
+}
+
+fn dumpHas(m: Module, needle: String): Bool {
+    return moduleDump(m).contains(needle);
+}
+
+fn embedDir(): String {
+    return "/tmp/opencode/desugar-phase5a/embedtest";
+}
+
+fn writeEmbedFile(name: String, bytes: Array<Int>): Void {
+    let base = embedDir();
+    fs.mkdirAll(base);
+    let r = fs.writeBytes(base + "/" + name, ByteBuffer.fromArray(bytes), .Overwrite);
+    assert(r.isOk(), "write embed file");
+}
+
+fn firstStmtExpr(b: Block): Spanned<Expr> {
+    let st0: Spanned<Stmt> = b.stmts[0];
+    return stmtExprInner(st0.node);
+}
+
+fn stmtExprInner(st: Stmt): Spanned<Expr> {
+    switch st {
+        case.Expr(e): return e;
+        default:
+        assert(false, "expr stmt shape");
+        return sp0Dummy();
+    }
+}
+
+fn sp0Dummy(): Spanned<Expr> {
+    return new Spanned<Expr>(Expr.Int(0), Span(0, 0));
+}
+
+fn callIdentName(e: Spanned<Expr>): String {
+    return callIdentInner(e.node);
+}
+
+fn callIdentInner(node: Expr): String {
+    switch node {
+        case.Call(callee, typeArgs, args, trailing):
+        let cal: Spanned<Expr> = callee;
+        return identInner(cal.node);
+        default: return "";
+    }
+}
+
+fn identInner(node: Expr): String {
+    switch node {
+        case.Ident(n): return n;
+        default: return "";
+    }
+}
+
+fn callArgsOf(e: Spanned<Expr>): Array<CallArg> {
+    return callArgsInner(e.node);
+}
+
+fn callArgsInner(node: Expr): Array<CallArg> {
+    switch node {
+        case.Call(callee, typeArgs, args, trailing): return args;
+        default: return[];
+    }
+}
+
+fn arrayElemCountOf(e: Spanned<Expr>): Int {
+    return arrayElemCountInner(e.node);
+}
+
+fn arrayElemCountInner(node: Expr): Int {
+    switch node {
+        case.Array(elems): return elems.length();
+        default: return -1;
+    }
+}
+
+test fn syntaxVecBracketExpands() {
+    let r = syntaxOf("fn Main(): Int \{ let v = vec![1, 2, 3]; return v[0]; }", embedDir());
+    assert(hardCount(r.diags) == 0, "vec bracket diags");
+    assert(!dumpHas(r.m, "Macro \{ name: \"vec\""), "vec bracket still macro");
+    assert(dumpHas(r.m, "Array"), "vec bracket array");
+}
+
+test fn syntaxVecParenExpands() {
+    let r = syntaxOf("fn Main(): Int \{ let v = vec!(1); return v[0]; }", embedDir());
+    assert(hardCount(r.diags) == 0, "vec paren diags");
+    assert(!dumpHas(r.m, "Macro \{ name: \"vec\""), "vec paren still macro");
+    assert(dumpHas(r.m, "Array"), "vec paren array");
+}
+
+test fn syntaxUnknownMacroUntouched() {
+    let r = syntaxOf("fn Main(): Int \{ return Foo!(1); }", embedDir());
+    assert(hardCount(r.diags) == 0, "unknown macro diags");
+    assert(dumpHas(r.m, "Macro \{ name: \"Foo\""), "unknown macro kept");
+}
+
+test fn syntaxEmbedBytesSplicesInts() {
+    writeEmbedFile("icon.bin", [7, 8, 9]);
+    let r = syntaxOf("fn Main(): Int \{ let b = EmbedBytes!(\"icon.bin\"); return b[1]; }", embedDir());
+    assert(hardCount(r.diags) == 0, "embed diags");
+    assert(dumpHas(r.m, "Bytes([7, 8, 9])"), "embed bytes node");
+}
+
+test fn syntaxEmbedRejectsMissingAbsoluteEscape() {
+    let missing = syntaxOf("fn Main(): Int \{ return EmbedBytes!(\"nope.bin\")[0]; }", embedDir());
+    assert(hasCodeMsg(missing.diags, Code.E122, "cannot read"), "embed missing E122");
+    let abs = syntaxOf("fn Main(): Int \{ return EmbedBytes!(\"/etc/hostname\")[0]; }", embedDir());
+    assert(hasCodeMsg(abs.diags, Code.E122, "rejects absolute"), "embed abs E122");
+    let esc = syntaxOf("fn Main(): Int \{ return EmbedBytes!(\"../outside.bin\")[0]; }", embedDir());
+    assert(hasCodeMsg(esc.diags, Code.E122, "parent escapes"), "embed escape E122");
+}
+
+test fn syntaxEmbedNonliteralRejected() {
+    let r = syntaxOf("fn Main(): Int \{ let p = \"a.bin\"; return EmbedBytes!(p)[0]; }", embedDir());
+    assert(hasCodeMsg(r.diags, Code.E122, "path must be a string literal"), "embed nonliteral E122");
+}
+
+test fn syntaxSpanAttributionIsUseSite() {
+    let src = "fn Main(): Int \{ return vec![5][0]; }";
+    let before = parseOk(src);
+    let useSpanStart = -1;
+    let b0 = fnBlock(before, "Main");
+    switch b0.stmts[0].node {
+        case.Return(v):
+        if v != null {
+            switch (v as Spanned<Expr>).node {
+                case.Index(base, index):
+                useSpanStart = base.span.start;
+                pass;
+                default: {}
+            }
+        }
+        pass;
+        default: {}
+    }
+    assert(useSpanStart >= 0, "found index base span");
+    let r = syntaxOf(src, embedDir());
+    assert(hardCount(r.diags) == 0, "span diags");
+    let b1 = fnBlock(r.m, "Main");
+    switch b1.stmts[0].node {
+        case.Return(v):
+        if v != null {
+            switch (v as Spanned<Expr>).node {
+                case.Index(base, index):
+                assert(base.span.start == useSpanStart, "vec expansion keeps use span");
+                pass;
+                default: {}
+            }
+        }
+        pass;
+        default: {}
+    }
+}
+
+test fn syntaxNestedMacrosConverge() {
+    let r = syntaxOf("fn Main(): Int \{ let v = vec![vec![1][0], vec![2][0]]; return v[0]; }", embedDir());
+    assert(hardCount(r.diags) == 0, "nested diags");
+    assert(!dumpHas(r.m, "Macro \{ name: \"vec\""), "nested vec gone");
+}
+
+test fn syntaxNodeCapTrips() {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 10001 {
+        parts.push("1");
+        i = i + 1;
+    }
+    let src = "fn Main(): Int \{ let v = vec![" + joinParts(parts) + "]; return v[0]; }";
+    let r = syntaxOf(src, embedDir());
+    assert(hasCodeMsg(r.diags, Code.E119, "exceeds 10000 nodes"), "node cap E119");
+}
+
+fn joinParts(parts: Array<String>): String {
+    return joinPartsSep(parts, ", ");
+}
+
+fn joinPartsSep(parts: Array<String>, sep: String): String {
+    let bytes: Array<Int> = [];
+    let sepBytes = ByteBuffer.fromString(sep).toArray();
+    let i = 0;
+    while i < parts.length() {
+        if i > 0 {
+            let si = 0;
+            while si < sepBytes.length() {
+                bytes.push(sepBytes[si]);
+                si = si + 1;
+            }
+        }
+        let pb = ByteBuffer.fromString(parts[i]).toArray();
+        let j = 0;
+        while j < pb.length() {
+            bytes.push(pb[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if bytes.length() == 0 {
+        return "";
+    }
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+test fn syntaxLargeSourceDoesNotTripCap() {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 10001 {
+        parts.push("    let a" + i.toString() + " = " + i.toString() + ";\n");
+        i = i + 1;
+    }
+    let body = joinPartsSep(parts, "");
+    let src = "fn Main(): Int \{\n" + body + "    let v = vec![1, 2];\n    return v[0];\n}";
+    let r = syntaxOf(src, embedDir());
+    assert(!hasCodeMsg(r.diags, Code.E119, "exceeds"), "large source under cap");
+}
+
+test fn staticAssertPassErasesToTrue() {
+    let r = comptimeOf("fn Main(): Int \{ StaticAssert!(1 + 1 == 2, \"math\"); return 1; }", embedDir());
+    assert(hardCount(r.diags) == 0, "static assert pass diags");
+    assert(!dumpHas(r.m, "Macro \{ name: \"StaticAssert\""), "static assert erased");
+}
+
+test fn staticAssertFailReportsE123() {
+    let r = comptimeOf("fn Main(): Int \{ StaticAssert!(1 == 2, \"boom\"); return 1; }", embedDir());
+    assert(hardCount(r.diags) == 1, "static assert fail count");
+    assert(hasCodeMsg(r.diags, Code.E123, "boom"), "static assert E123 boom");
+    assert(r.diags.length() > 0 && r.diags[0].span != null, "static assert span");
+}
+
+test fn staticAssertNonconstIsE123() {
+    let r = comptimeOf("fn Main(x: Int): Int \{ StaticAssert!(x, \"no\"); return 1; }", embedDir());
+    assert(hasCodeMsg(r.diags, Code.E123, "not constant"), "static assert nonconst E123");
+}
+
+test fn comptimeConstSpliceInStatic() {
+    let r = comptimeOf("const N: Int = CompTime!(6 * 7); fn Main(): Int \{ return N; }", embedDir());
+    assert(hardCount(r.diags) == 0, "comptime const diags");
+    switch r.m.decls[0].node {
+        case.Const(access, name, ty, value, docs):
+        switch value.node {
+            case.Int(v): assert(v == 42, "comptime const value 42");
+            pass;
+            default: assert(false, "comptime const int shape");
+            pass;
+        }
+        pass;
+        default: assert(false, "const decl shape");
+        pass;
+    }
+}
+
+test fn comptimeUnknownFnIsE122() {
+    let r = comptimeOf("const N: Int = CompTime!(Missing(1)); fn Main(): Int \{ return N; }", embedDir());
+    assert(hasCodeMsg(r.diags, Code.E122, "unknown comptime fn"), "comptime unknown E122");
+}
+
+test fn deriveCloneDebugStruct() {
+    let r = comptimeOf("#[Derive(Clone, Debug)] struct Pair \{ let a: Int; let b: Int } fn Main(): Int \{ return 0; }", embedDir());
+    assert(hardCount(r.diags) == 0, "derive diags");
+    switch r.m.decls[0].node {
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        assert(attrs.length() == 0, "derive attrs stripped");
+        let hasClone = false;
+        let hasDebug = false;
+        let i = 0;
+        while i < members.length() {
+            switch members[i].node {
+                case.Method(f):
+                if f.name == "clone" {
+                    hasClone = true;
+                }
+                if f.name == "debug" {
+                    hasDebug = true;
+                }
+                pass;
+                default: {}
+            }
+            i = i + 1;
+        }
+        assert(hasClone, "derive clone method");
+        assert(hasDebug, "derive debug method");
+        pass;
+        default: assert(false, "struct shape");
+        pass;
+    }
+}
+
+test fn deriveCollisionIsE121() {
+    let r = comptimeOf("#[Derive(Clone)] struct S \{ let a: Int fn clone(): S \{ return S(this.a); } } fn Main(): Int \{ return 0; }", embedDir());
+    assert(hasCodeMsg(r.diags, Code.E121, "derive at"), "derive collision E121");
+}
+
+test fn deriveUnknownNameFailsClosed() {
+    let r = comptimeOf("#[Derive(Foo)] struct S \{ let a: Int } fn Main(): Int \{ return 0; }", embedDir());
+    assert(hasCodeMsg(r.diags, Code.E108, "Foo"), "derive unknown E108");
+}
+
+test fn deriveSerdeIsOutOfScope() {
+    let r = comptimeOf("#[Derive(Serde)] struct S \{ let a: Int } fn Main(): Int \{ return 0; }", embedDir());
+    assert(hasCodeMsg(r.diags, Code.E108, "Serde"), "derive serde E108");
+}
+
+test fn closedNamespaceRejectsUnknownAttr() {
+    let r1 = comptimeOf("#[Bogus] struct S \{ let a: Int } fn Main(): Int \{ return 0; }", embedDir());
+    assert(hasCodeMsg(r1.diags, Code.E108, "Bogus"), "bogus attr struct");
+    let r2 = comptimeOf("#[Bogus] fn F(): Int \{ return 1; } fn Main(): Int \{ return F(); }", embedDir());
+    assert(hasCodeMsg(r2.diags, Code.E108, "Bogus"), "bogus attr fn");
+}
+
+test fn knownAttrsPassClosedCheck() {
+    let r = comptimeOf("#[Allow(CyclicReference)] struct S \{ let a: Int } #[Inline(Always)] fn F(): Int \{ return 1; } fn Main(): Int \{ return F(); }", embedDir());
+    assert(hardCount(r.diags) == 0, "known attrs pass");
+}
+
+test fn callMacroRewritesToOneArrayArgument() {
+    let r = syntaxOf("#[Macro]\nfn println(args: Array<Any>) \{}\nfn Main(): Int \{ println!(\"x = \{}\", 10); return 0; }", embedDir());
+    assert(hardCount(r.diags) == 0, "call macro diags");
+    let b = fnBlock(r.m, "Main");
+    let expr0 = firstStmtExpr(b);
+    assert(callIdentName(expr0) == "println", "call macro callee");
+    let cargs = callArgsOf(expr0);
+    assert(cargs.length() == 1, "call macro one arg");
+    let arg0Val: Spanned<Expr> = cargs[0].value;
+    assert(arrayElemCountOf(arg0Val) == 2, "call macro array items");
+}
+
+test fn callMacroWithoutBangIsE108() {
+    let r = syntaxOf("#[Macro]\nfn log(args: Array<Any>) \{}\nfn Main(): Int \{ log(\"x\"); return 0; }", embedDir());
+    assert(hardCount(r.diags) == 1, "call without bang count");
+    assert(hasCodeMsg(r.diags, Code.E108, "call macro"), "call without bang E108");
+    let hintOk = false;
+    let i = 0;
+    while i < r.diags.length() {
+        let h = r.diags[i].hint;
+        if h != null && (h as String).contains("log!(") {
+            hintOk = true;
+        }
+        i = i + 1;
+    }
+    assert(hintOk, "call without bang hint");
+}
+
+test fn bangOnPlainFunctionIsE108() {
+    let r = syntaxOf("fn helper(x: Int): Int \{ return x; }\nfn Main(): Int \{ return helper!(1); }", embedDir());
+    assert(hardCount(r.diags) == 1, "bang plain count");
+    assert(hasCodeMsg(r.diags, Code.E108, "remove `!`"), "bang plain E108");
+}
+
+test fn macroSignatureIsValidatedOnce() {
+    let r = syntaxOf("#[Macro]\nfn bad(a: Int): Int \{ return a; }\nfn Main(): Int \{ return 0; }", embedDir());
+    assert(hardCount(r.diags) == 2, "macro signature count");
+    assert(hasCodeMsg(r.diags, Code.E108, "Array<Any>"), "macro signature param");
+    assert(hasCodeMsg(r.diags, Code.E108, "Void"), "macro signature ret void");
+    assert(hasCodeMsg(r.diags, Code.E108, "Any"), "macro signature ret any");
+}
+
+test fn macroAttributeRejectedOutsideFn() {
+    let r = syntaxOf("#[Macro]\nclass Thing \{}\nfn Main(): Int \{ return 0; }", embedDir());
+    assert(hardCount(r.diags) == 1, "macro attr on class count");
+    assert(hasCodeMsg(r.diags, Code.E108, "#[Macro]"), "macro attr on class E108");
+}
+
+test fn macroAttributeArgumentsRejected() {
+    let r = syntaxOf("#[Macro(nope)]\nfn log(args: Array<Any>) \{}\nfn Main(): Int \{ return 0; }", embedDir());
+    assert(hardCount(r.diags) == 1, "macro attr args count");
+    assert(hasCodeMsg(r.diags, Code.E108, "takes no arguments"), "macro attr args E108");
+}
+
+test fn duplicateMacroAttributeRejected() {
+    let r = syntaxOf("#[Macro]\n#[Macro]\nfn log(args: Array<Any>) \{}\nfn Main(): Int \{ return 0; }", embedDir());
+    assert(hardCount(r.diags) == 1, "duplicate macro attr count");
+    assert(hasCodeMsg(r.diags, Code.E108, "duplicate"), "duplicate macro attr E108");
+}
+
+test fn expansionsAreDeterministic() {
+    writeEmbedFile("d.bin", [3, 1, 2]);
+    let src = "#[Derive(Clone, Debug)] struct S \{ let a: Int } fn Main(): Int \{ let b = EmbedBytes!(\"d.bin\"); let v = vec![1]; StaticAssert!(2 > 1, \"x\"); return b[0] + v[0]; }";
+    let r1 = syntaxOf(src, embedDir());
+    let m1 = parseOk(src);
+    let opts1 = new MacroOptions(embedDir());
+    let d1 = expandSyntax(m1, opts1);
+    let d2 = expandComptime(m1, opts1);
+    assert(hardCount(d1) == 0 && hardCount(d2) == 0, "determinism first diags");
+    let text1 = moduleDump(m1);
+    let m2 = parseOk(src);
+    let opts2 = new MacroOptions(embedDir());
+    let e1 = expandSyntax(m2, opts2);
+    let e2 = expandComptime(m2, opts2);
+    assert(hardCount(e1) == 0 && hardCount(e2) == 0, "determinism second diags");
+    assert(moduleDump(m2) == text1, "expansions deterministic");
+    assert(r1.diags.length() >= 0, "first syntax result present");
+}

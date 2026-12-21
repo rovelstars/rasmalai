@@ -1,0 +1,2369 @@
+//! Target stripping, ported from the `strip_target` section of
+//! `compiler/frontend/src/macros.rs`: `#[Target(...)]` predicates,
+//! `Target.*` literal folding, target switch folding, and
+//! `#[InferFrom(...)]` implicit-callee qualification.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    sp,
+    Module,
+    Attr,
+    Decl,
+    ClassMember,
+    FnDecl,
+    FnBody,
+    Block,
+    CatchClause,
+    Stmt,
+    IfCond,
+    Else,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    InterpPart,
+    RecordEntry,
+    MapEntry,
+    MarkupChild,
+    Expr,
+    BinOp,
+    UnOp,
+    Type
+} from "../lexer/lib";
+import {
+    asmCatalogs,
+    AsmCatalogInfo
+} from "./asmnames";
+import {
+    shortName,
+    joinStrings
+} from "./constructors";
+import {
+    stmtSpannedCopy,
+    declSpannedCopy,
+    exprCopy
+} from "./clone";
+
+export class TargetFacts {
+    let arch: String;
+    let os: String;
+    let pointerBits: Int;
+    let level: Int;
+    let hasThreads: Bool;
+    let isTest: Bool;
+
+    init(arch: String, os: String, pointerBits: Int, level: Int, hasThreads: Bool, isTest: Bool) {
+        this.arch = arch;
+        this.os = os;
+        this.pointerBits = pointerBits;
+        this.level = level;
+        this.hasThreads = hasThreads;
+        this.isTest = isTest;
+    }
+}
+
+fn currentTargetFacts(): TargetFacts {
+    return new TargetFacts("X86_64", "Linux", 64, 0, true, false);
+}
+
+fn targetFields(): Array<String> {
+    return["arch", "os", "pointerBits", "level", "hasThreads", "isTest", "isX86_64", "isAarch64", "isWasm32"];
+}
+
+fn isTargetField(name: String): Bool {
+    let fs = targetFields();
+    let i = 0;
+    while i < fs.length() {
+        if fs[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn archVariants(): Array<String> {
+    return["X86_64", "Aarch64", "Wasm32"];
+}
+
+fn osVariants(): Array<String> {
+    return["Linux", "Windows", "macOS", "UEFI", "WASI", "FreeBSD", "None"];
+}
+
+fn strIn(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn endsWithStr(s: String, suffix: String): Bool {
+    if s.length() < suffix.length() {
+        return false;
+    }
+    return s.slice(s.length() - suffix.length(), s.length()) == suffix;
+}
+
+fn isCatalogRoot(name: String, catalog: String): Bool {
+    return name == catalog || endsWithStr(name, "." + catalog);
+}
+
+class PredVal {
+    let kind: Int;
+    let b: Bool;
+    let i: Int;
+    let s: String;
+    let ty: String;
+
+    init(kind: Int, b: Bool, i: Int, s: String, ty: String) {
+        this.kind = kind;
+        this.b = b;
+        this.i = i;
+        this.s = s;
+        this.ty = ty;
+    }
+}
+
+fn predBool(b: Bool): PredVal {
+    return new PredVal(0, b, 0, "", "");
+}
+
+fn predInt(i: Int): PredVal {
+    return new PredVal(1, false, i, "", "");
+}
+
+fn predStr(s: String): PredVal {
+    return new PredVal(2, false, 0, s, "");
+}
+
+fn predEnum(ty: String, v: String): PredVal {
+    return new PredVal(3, false, 0, v, ty);
+}
+
+class PredResult {
+    let ok: Bool;
+    let val: PredVal;
+    let errKind: Int;
+    let errField: String;
+
+    init(ok: Bool, val: PredVal, errKind: Int, errField: String) {
+        this.ok = ok;
+        this.val = val;
+        this.errKind = errKind;
+        this.errField = errField;
+    }
+}
+
+fn predOk(v: PredVal): PredResult {
+    return new PredResult(true, v, 0, "");
+}
+
+fn predNotConst(): PredResult {
+    return new PredResult(false, predBool(false), 1, "");
+}
+
+fn predUnknown(field: String): PredResult {
+    return new PredResult(false, predBool(false), 2, field);
+}
+
+class BoolResult {
+    let ok: Bool;
+    let v: Bool;
+    let errKind: Int;
+    let errField: String;
+
+    init(ok: Bool, v: Bool, errKind: Int, errField: String) {
+        this.ok = ok;
+        this.v = v;
+        this.errKind = errKind;
+        this.errField = errField;
+    }
+}
+
+fn boolOk(v: Bool): BoolResult {
+    return new BoolResult(true, v, 0, "");
+}
+
+fn boolErr(kind: Int, field: String): BoolResult {
+    return new BoolResult(false, false, kind, field);
+}
+
+fn targetMember(field: String, facts: TargetFacts): PredResult {
+    if field == "arch" {
+        return predOk(predEnum("Arch", facts.arch));
+    }
+    if field == "os" {
+        return predOk(predEnum("OS", facts.os));
+    }
+    if field == "pointerBits" {
+        return predOk(predInt(facts.pointerBits));
+    }
+    if field == "level" {
+        return predOk(predInt(facts.level));
+    }
+    if field == "hasThreads" {
+        return predOk(predBool(facts.hasThreads));
+    }
+    if field == "isTest" {
+        return predOk(predBool(facts.isTest));
+    }
+    if field == "isX86_64" {
+        return predOk(predBool(facts.arch == "X86_64"));
+    }
+    if field == "isAarch64" {
+        return predOk(predBool(facts.arch == "Aarch64"));
+    }
+    if field == "isWasm32" {
+        return predOk(predBool(facts.arch == "Wasm32"));
+    }
+    return predUnknown(field);
+}
+
+fn implicitVariantName(e: Expr): String? {
+    switch e {
+        case.ImplicitMember(path):
+        if path.length() == 1 && !isTargetField(path[0]) {
+            if strIn(archVariants(), path[0]) || strIn(osVariants(), path[0]) {
+                return path[0];
+            }
+        }
+        return null;
+        default: return null;
+    }
+}
+
+fn variantTypedEqCode(other: PredVal, variant: String): Int {
+    if other.kind == 3 {
+        let known = false;
+        if other.ty == "Arch" {
+            known = strIn(archVariants(), variant);
+        } else if other.ty == "OS" {
+            known = strIn(osVariants(), variant);
+        }
+        if !known {
+            return -1;
+        }
+        if other.s == variant {
+            return 1;
+        }
+        return 0;
+    }
+    if other.kind == 2 {
+        if other.s == variant {
+            return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+fn predEqCode(l: PredVal, r: PredVal): Int {
+    if l.kind == 3 && r.kind == 3 {
+        if l.ty != r.ty {
+            return -1;
+        }
+        if l.s == r.s {
+            return 1;
+        }
+        return 0;
+    }
+    if l.kind == 3 && r.kind == 2 {
+        if l.s == r.s {
+            return 1;
+        }
+        return 0;
+    }
+    if l.kind == 2 && r.kind == 3 {
+        if l.s == r.s {
+            return 1;
+        }
+        return 0;
+    }
+    if l.kind == r.kind && l.b == r.b && l.i == r.i && l.s == r.s {
+        return 1;
+    }
+    return 0;
+}
+
+fn evalPredBoolInner(e: Expr, facts: TargetFacts, bare: Bool): BoolResult {
+    let r = evalPredInner(e, facts, bare);
+    if !r.ok {
+        return boolErr(r.errKind, r.errField);
+    }
+    if r.val.kind == 0 {
+        return boolOk(r.val.b);
+    }
+    if r.val.kind == 1 {
+        return boolOk(r.val.i != 0);
+    }
+    return boolErr(1, "");
+}
+
+fn evalPredBool(e: Expr, facts: TargetFacts): BoolResult {
+    return evalPredBoolInner(e, facts, false);
+}
+
+fn evalPredBoolBare(e: Expr, facts: TargetFacts): BoolResult {
+    return evalPredBoolInner(e, facts, true);
+}
+
+fn evalPred(e: Expr, facts: TargetFacts): PredResult {
+    return evalPredInner(e, facts, false);
+}
+
+fn interpPartPred(p: InterpPart): PredResult {
+    switch p {
+        case.Text(t): return predOk(predStr(t));
+        case.Expr(pe): return predNotConst();
+    }
+}
+
+fn markupChildMentions(c: MarkupChild): Bool {
+    switch c {
+        case.Text(t, spn): return false;
+        case.Expr(x): return exprMentionsTarget(x.node);
+        case.Element(x): return exprMentionsTarget(x.node);
+    }
+}
+
+fn interpPartMentions(p: InterpPart): Bool {
+    switch p {
+        case.Text(t): return false;
+        case.Expr(x): return exprMentionsTarget(x.node);
+    }
+}
+
+fn recordValueOf(e: RecordEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+fn mapValueOf(e: MapEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+fn stripInterpPart(p: InterpPart, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    switch p {
+        case.Text(t): return;
+        case.Expr(x): stripExpr(x, x.span, facts, diags, ctx);
+        return;
+    }
+}
+
+fn evalPredInner(e: Expr, facts: TargetFacts, bare: Bool): PredResult {
+    switch e {
+        case.Bool(b): return predOk(predBool(b));
+        case.Int(i): return predOk(predInt(i));
+        case.UInt(v):
+        let uv = unsignedOf(v);
+        if uv < 0 {
+            return predNotConst();
+        }
+        return predOk(predInt(uv));
+        case.Interp(parts):
+        if parts.length() == 1 {
+            return interpPartPred(parts[0]);
+        }
+        return predNotConst();
+        case.Ident(name):
+        if name == "true" {
+            return predOk(predBool(true));
+        }
+        if name == "false" {
+            return predOk(predBool(false));
+        }
+        if bare && isTargetField(name) {
+            return targetMember(name, facts);
+        }
+        return predNotConst();
+        case.Member(base, field):
+        switch base.node {
+            case.Ident(name):
+            if isCatalogRoot(name, "Target") {
+                return targetMember(field, facts);
+            }
+            if isCatalogRoot(name, "Arch") {
+                if strIn(archVariants(), field) {
+                    return predOk(predEnum("Arch", field));
+                }
+                return predUnknown(field);
+            }
+            if isCatalogRoot(name, "OS") {
+                if strIn(osVariants(), field) {
+                    return predOk(predEnum("OS", field));
+                }
+                return predUnknown(field);
+            }
+            return predNotConst();
+            default: return predNotConst();
+        }
+        return predNotConst();
+        case.ImplicitMember(path):
+        if path.length() == 1 {
+            return targetMember(path[0], facts);
+        }
+        return predNotConst();
+        case.Unary(op, rhs):
+        let v = evalPredInner(rhs.node, facts, bare);
+        if !v.ok {
+            return v;
+        }
+        switch op {
+            case.Not:
+            if v.val.kind == 0 {
+                return predOk(predBool(!v.val.b));
+            }
+            return predNotConst();
+            case.Neg:
+            if v.val.kind == 1 {
+                return predOk(predInt(negWrap(v.val.i)));
+            }
+            return predNotConst();
+            default: return predNotConst();
+        }
+        return predNotConst();
+        case.Binary(op, lhs, rhs):
+        return evalPredBinary(op, lhs, rhs, facts, bare);
+        case.Ternary(cond, thenE, otherwise):
+        let c = evalPredBoolInner(cond.node, facts, bare);
+        if !c.ok {
+            return predErrFromBool(c);
+        }
+        if c.v {
+            return evalPredInner(thenE.node, facts, bare);
+        }
+        return evalPredInner(otherwise.node, facts, bare);
+        case.Cast(ex, ty):
+        return evalPredInner(ex.node, facts, bare);
+        default:
+        return predNotConst();
+    }
+}
+
+fn predErrFromBool(c: BoolResult): PredResult {
+    if c.errKind == 2 {
+        return predUnknown(c.errField);
+    }
+    return predNotConst();
+}
+
+fn negWrap(v: Int): Int {
+    return 0 - v;
+}
+
+fn unsignedOf(v: Int): Int {
+    return v;
+}
+
+fn evalPredBinary(op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, facts: TargetFacts, bare: Bool): PredResult {
+    switch op {
+        case.And:
+        let l = evalPredBoolInner(lhs.node, facts, bare);
+        if !l.ok {
+            return predErrFromBool(l);
+        }
+        let r = evalPredBoolInner(rhs.node, facts, bare);
+        if !r.ok {
+            return predErrFromBool(r);
+        }
+        return predOk(predBool(l.v && r.v));
+        case.Or:
+        let l2 = evalPredBoolInner(lhs.node, facts, bare);
+        if !l2.ok {
+            return predErrFromBool(l2);
+        }
+        let r2 = evalPredBoolInner(rhs.node, facts, bare);
+        if !r2.ok {
+            return predErrFromBool(r2);
+        }
+        return predOk(predBool(l2.v || r2.v));
+        case.Eq:
+        return predEqOp(true, lhs, rhs, facts, bare);
+        case.NotEq:
+        return predEqOp(false, lhs, rhs, facts, bare);
+        case.Lt:
+        return predCmpOp(op, lhs, rhs, facts, bare);
+        case.LtEq:
+        return predCmpOp(op, lhs, rhs, facts, bare);
+        case.Gt:
+        return predCmpOp(op, lhs, rhs, facts, bare);
+        case.GtEq:
+        return predCmpOp(op, lhs, rhs, facts, bare);
+        case.Add:
+        return predArithOp(op, lhs, rhs, facts, bare);
+        case.Sub:
+        return predArithOp(op, lhs, rhs, facts, bare);
+        case.Mul:
+        return predArithOp(op, lhs, rhs, facts, bare);
+        case.Div:
+        return predArithOp(op, lhs, rhs, facts, bare);
+        case.Mod:
+        return predArithOp(op, lhs, rhs, facts, bare);
+        default:
+        return predNotConst();
+    }
+}
+
+fn predEqOp(isEq: Bool, lhs: Spanned<Expr>, rhs: Spanned<Expr>, facts: TargetFacts, bare: Bool): PredResult {
+    let variant = implicitVariantName(lhs.node);
+    let code = -2;
+    if variant != null {
+        let other = evalPredInner(rhs.node, facts, bare);
+        if !other.ok {
+            return other;
+        }
+        code = variantTypedEqCode(other.val, variant as String);
+        if code < 0 {
+            return predNotConst();
+        }
+    } else {
+        let variant2 = implicitVariantName(rhs.node);
+        if variant2 != null {
+            let other2 = evalPredInner(lhs.node, facts, bare);
+            if !other2.ok {
+                return other2;
+            }
+            code = variantTypedEqCode(other2.val, variant2 as String);
+            if code < 0 {
+                return predNotConst();
+            }
+        } else {
+            let l = evalPredInner(lhs.node, facts, bare);
+            if !l.ok {
+                return l;
+            }
+            let r = evalPredInner(rhs.node, facts, bare);
+            if !r.ok {
+                return r;
+            }
+            code = predEqCode(l.val, r.val);
+            if code < 0 {
+                return predNotConst();
+            }
+        }
+    }
+    let eq = code == 1;
+    if isEq {
+        return predOk(predBool(eq));
+    }
+    return predOk(predBool(!eq));
+}
+
+fn predCmpOp(op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, facts: TargetFacts, bare: Bool): PredResult {
+    let l = evalPredInner(lhs.node, facts, bare);
+    if !l.ok {
+        return l;
+    }
+    let r = evalPredInner(rhs.node, facts, bare);
+    if !r.ok {
+        return r;
+    }
+    let cmp = 0;
+    if l.val.kind == 1 && r.val.kind == 1 {
+        if l.val.i < r.val.i {
+            cmp = -1;
+        } else if l.val.i > r.val.i {
+            cmp = 1;
+        }
+    } else if l.val.kind == 2 && r.val.kind == 2 {
+        cmp = strCmp(l.val.s, r.val.s);
+    } else {
+        return predNotConst();
+    }
+    switch op {
+        case.Lt: return predOk(predBool(cmp < 0));
+        case.LtEq: return predOk(predBool(cmp <= 0));
+        case.Gt: return predOk(predBool(cmp > 0));
+        default: return predOk(predBool(cmp >= 0));
+    }
+}
+
+fn strCmp(a: String, b: String): Int {
+    let n = a.length();
+    if b.length() < n {
+        n = b.length();
+    }
+    let i = 0;
+    while i < n {
+        let ca = a.charCodeAt(i);
+        let cb = b.charCodeAt(i);
+        if ca < cb {
+            return -1;
+        }
+        if ca > cb {
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    if a.length() > b.length() {
+        return 1;
+    }
+    return 0;
+}
+
+fn predArithOp(op: BinOp, lhs: Spanned<Expr>, rhs: Spanned<Expr>, facts: TargetFacts, bare: Bool): PredResult {
+    let l = evalPredInner(lhs.node, facts, bare);
+    if !l.ok {
+        return l;
+    }
+    let r = evalPredInner(rhs.node, facts, bare);
+    if !r.ok {
+        return r;
+    }
+    switch op {
+        case.Add:
+        if l.val.kind == 2 && r.val.kind == 2 {
+            return predOk(predStr(l.val.s + r.val.s));
+        }
+        if l.val.kind == 1 && r.val.kind == 1 {
+            return predOk(predInt(l.val.i + r.val.i));
+        }
+        return predNotConst();
+        case.Sub:
+        if l.val.kind == 1 && r.val.kind == 1 {
+            return predOk(predInt(l.val.i - r.val.i));
+        }
+        return predNotConst();
+        case.Mul:
+        if l.val.kind == 1 && r.val.kind == 1 {
+            return predOk(predInt(l.val.i * r.val.i));
+        }
+        return predNotConst();
+        case.Div:
+        if l.val.kind == 1 && r.val.kind == 1 {
+            if r.val.i == 0 {
+                return predNotConst();
+            }
+            return predOk(predInt(divWrap(l.val.i, r.val.i)));
+        }
+        return predNotConst();
+        case.Mod:
+        if l.val.kind == 1 && r.val.kind == 1 {
+            if r.val.i == 0 {
+                return predNotConst();
+            }
+            return predOk(predInt(modWrap(l.val.i, r.val.i)));
+        }
+        return predNotConst();
+        default:
+        return predNotConst();
+    }
+}
+
+fn divWrap(a: Int, b: Int): Int {
+    if a == -9223372036854775807 - 1 && b == -1 {
+        return a;
+    }
+    return a / b;
+}
+
+fn modWrap(a: Int, b: Int): Int {
+    if b == -1 {
+        return 0;
+    }
+    return a % b;
+}
+
+fn evalErrDiag(errKind: Int, errField: String, span: Span, what: String): Diagnostic {
+    if errKind == 2 {
+        return new Diagnostic(Code.E123, "unknown `Target." + errField + "` in " + what).withSpan(span).withHint("use Target.arch, Target.os, Target.pointerBits, Target.level, Target.hasThreads, Target.isTest, Target.isX86_64, or Target.isAarch64");
+    }
+    return new Diagnostic(Code.E123, what + " is not a constant predicate").withSpan(span).withHint("use Target members, literals, comparisons, !, &&, and ||");
+}
+
+fn targetLiteralExpr(field: String, facts: TargetFacts, span: Span): Expr? {
+    if field == "pointerBits" {
+        return Expr.Int(facts.pointerBits);
+    }
+    if field == "level" {
+        return Expr.Int(facts.level);
+    }
+    if field == "hasThreads" {
+        return Expr.Bool(facts.hasThreads);
+    }
+    if field == "isTest" {
+        return Expr.Bool(facts.isTest);
+    }
+    if field == "isX86_64" {
+        return Expr.Bool(facts.arch == "X86_64");
+    }
+    if field == "isAarch64" {
+        return Expr.Bool(facts.arch == "Aarch64");
+    }
+    if field == "isWasm32" {
+        return Expr.Bool(facts.arch == "Wasm32");
+    }
+    if field == "arch" {
+        return Expr.Member(sp(Expr.Ident("Arch"), span), facts.arch);
+    }
+    if field == "os" {
+        return Expr.Member(sp(Expr.Ident("OS"), span), facts.os);
+    }
+    return null;
+}
+
+fn isTargetScrutinee(e: Expr): Bool {
+    switch e {
+        case.Member(base, field):
+        switch base.node {
+            case.Ident(n): return isCatalogRoot(n, "Target");
+            default: return false;
+        }
+        return false;
+        case.ImplicitMember(path):
+        return path.length() == 1 && isTargetField(path[0]);
+        default: return false;
+    }
+}
+
+fn patternMatches(p: Pattern, value: PredVal, facts: TargetFacts): Int {
+    switch p {
+        case.Wildcard: return 1;
+        case.Literal(le):
+        let r = evalPred(le.node, facts);
+        if !r.ok {
+            return -1;
+        }
+        return predEqCode(r.val, value);
+        case.Range(lo, hi, inclusive):
+        let lov = evalPred(lo.node, facts);
+        if !lov.ok {
+            return -1;
+        }
+        let hiv = evalPred(hi.node, facts);
+        if !hiv.ok {
+            return -1;
+        }
+        if value.kind == 1 && lov.val.kind == 1 && hiv.val.kind == 1 {
+            if inclusive {
+                if value.i >= lov.val.i && value.i <= hiv.val.i {
+                    return 1;
+                }
+                return 0;
+            }
+            if value.i >= lov.val.i && value.i < hiv.val.i {
+                return 1;
+            }
+            return 0;
+        }
+        return -1;
+        case.Enum(path, args):
+        if args.length > 0 || path.length == 0 {
+            return -1;
+        }
+        let variant = path[path.length() - 1];
+        if value.kind == 3 {
+            if path.length > 1 {
+                let tySeg = path[path.length() - 2];
+                if tySeg != value.ty && !endsWithStr(tySeg, "." + value.ty) {
+                    return 0;
+                }
+            }
+            if variant == value.s {
+                return 1;
+            }
+            return 0;
+        }
+        if value.kind == 2 {
+            if variant == value.s {
+                return 1;
+            }
+            return 0;
+        }
+        return 0;
+        case.Is(t): return -1;
+    }
+}
+
+class SwitchDecision {
+    let kind: Int;
+    let idx: Int;
+
+    init(kind: Int, idx: Int) {
+        this.kind = kind;
+        this.idx = idx;
+    }
+}
+
+fn decideSwitch(value: PredVal, patterns: Array<Pattern>, guards: Array<Spanned<Expr>? >, hasDefault: Bool, facts: TargetFacts): SwitchDecision {
+    let i = 0;
+    while i < patterns.length() {
+        let m = patternMatches(patterns[i], value, facts);
+        if m < 0 {
+            return new SwitchDecision(3, 0);
+        }
+        if m == 1 {
+            let g = guards[i];
+            if g == null {
+                return new SwitchDecision(0, i);
+            }
+            let gr = evalPredBool((g as Spanned<Expr>).node, facts);
+            if !gr.ok {
+                return new SwitchDecision(3, 0);
+            }
+            if gr.v {
+                return new SwitchDecision(0, i);
+            }
+        }
+        i = i + 1;
+    }
+    if hasDefault {
+        return new SwitchDecision(1, 0);
+    }
+    return new SwitchDecision(2, 0);
+}
+
+fn evalTargetAttr(args: Array<Spanned<Expr>>, span: Span, facts: TargetFacts, diags: Array<Diagnostic>): Bool {
+    if args.length() != 1 {
+        diags.push(new Diagnostic(Code.E123, "`#[Target(...)]` needs exactly one predicate").withSpan(span).withHint("write #[Target(Target.isX86_64)]"));
+        return true;
+    }
+    let r = evalPredBoolBare(args[0].node, facts);
+    if r.ok {
+        return r.v;
+    }
+    diags.push(evalErrDiag(r.errKind, r.errField, span, "`#[Target(...)]` predicate"));
+    return true;
+}
+
+class InferMethod {
+    let name: String;
+    let kinds: Array<String>;
+    let regEnum: String;
+    let hasReg: Bool;
+
+    init(name: String, kinds: Array<String>, regEnum: String, hasReg: Bool) {
+        this.name = name;
+        this.kinds = kinds;
+        this.regEnum = regEnum;
+        this.hasReg = hasReg;
+    }
+}
+
+class InferCtx {
+    let isCatalog: Bool;
+    let name: String;
+    let methods: Array<InferMethod>;
+
+    init(isCatalog: Bool, name: String, methods: Array<InferMethod>) {
+        this.isCatalog = isCatalog;
+        this.name = name;
+        this.methods = methods;
+    }
+}
+
+class InferMatch {
+    let isCatalog: Bool;
+    let name: String;
+    let method: InferMethod;
+
+    init(isCatalog: Bool, name: String, method: InferMethod) {
+        this.isCatalog = isCatalog;
+        this.name = name;
+        this.method = method;
+    }
+}
+
+fn dummyInferMethod(): InferMethod {
+    return new InferMethod("", [], "", false);
+}
+
+fn phase1Catalog(name: String): InferCtx? {
+    let names: Array<String> = [];
+    let methods: Array<Array<String>> = [];
+    if name == "Asm" {
+        names.push("Asm");
+        methods.push(["waitForInterrupt", "pause", "memoryBarrier", "rdtsc", "dsb", "dmb", "isb"]);
+    } else if name == "Ports" {
+        names.push("Ports");
+        methods.push(["in", "out"]);
+    } else if name == "SysRegs" {
+        names.push("SysRegs");
+        methods.push(["read", "write"]);
+    } else if name == "Msrs" {
+        names.push("Msrs");
+        methods.push(["read", "write"]);
+    } else if name == "Cpuid" {
+        names.push("Cpuid");
+        methods.push(["eax", "ebx", "ecx", "edx"]);
+    } else if name == "Paging" {
+        names.push("Paging");
+        methods.push(["cr3Read", "cr3Write", "invlpg"]);
+    } else if name == "Cache" {
+        names.push("Cache");
+        methods.push(["dcCvac", "icIvau"]);
+    } else if name == "Interrupts" {
+        names.push("Interrupts");
+        methods.push(["register", "enable", "disable", "enabled", "end"]);
+    } else {
+        return null;
+    }
+    let ms: Array<InferMethod> = [];
+    let i = 0;
+    while i < methods[0].length() {
+        ms.push(new InferMethod(methods[0][i], [], "", false));
+        i = i + 1;
+    }
+    return new InferCtx(true, names[0], ms);
+}
+
+fn strCopyOf(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn asmCatalogCtx(info: AsmCatalogInfo): InferCtx {
+    let methods: Array<InferMethod> = [];
+    let i = 0;
+    while i < info.methods.length() {
+        methods.push(new InferMethod(info.methods[i].name, strCopyOf(info.methods[i].kinds), info.regEnum, true));
+        i = i + 1;
+    }
+    if !inferMethodNamed(methods, "mem") {
+        methods.push(new InferMethod("mem", ["reg", "reg", "imm", "imm"], info.regEnum, true));
+    }
+    if !inferMethodNamed(methods, "read") {
+        methods.push(new InferMethod("read", ["reg"], info.regEnum, true));
+    }
+    if !inferMethodNamed(methods, "sym") {
+        methods.push(new InferMethod("sym", ["imm"], info.regEnum, true));
+    }
+    return new InferCtx(true, info.catalog, methods);
+}
+
+fn inferMethodNamed(methods: Array<InferMethod>, name: String): Bool {
+    let i = 0;
+    while i < methods.length() {
+        if methods[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn archInferCtxs(arch: String): Array<InferCtx> {
+    let out: Array<InferCtx> = [];
+    let asm = phase1Catalog("Asm");
+    if asm != null {
+        out.push(asm as InferCtx);
+    }
+    let cats = asmCatalogs();
+    let i = 0;
+    while i < cats.length() {
+        if cats[i].arch == arch {
+            out.push(asmCatalogCtx(cats[i]));
+            out.push(new InferCtx(false, cats[i].regEnum, []));
+            break;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dottedExprName(e: Expr): String? {
+    switch e {
+        case.Ident(n): return n;
+        case.Member(base, field):
+        let b = dottedExprName(base.node);
+        if b == null {
+            return null;
+        }
+        return (b as String) + "." + field;
+        default: return null;
+    }
+}
+
+fn inferArgName(e: Expr): String? {
+    switch e {
+        case.ImplicitMember(path):
+        if path.length() == 1 {
+            return path[0];
+        }
+        return null;
+        default:
+        let d = dottedExprName(e);
+        if d == null {
+            return null;
+        }
+        return shortName(d as String);
+    }
+}
+
+fn resolveInferArg(arg: Spanned<Expr>, diags: Array<Diagnostic>): Array<InferCtx> {
+    let nameMaybe = inferArgName(arg.node);
+    if nameMaybe == null {
+        diags.push(new Diagnostic(Code.E108, "`InferFrom` argument must name an arch, catalog, or enum").withSpan(arg.span).withHint("use an arch variant (`.X86_64`, `.Aarch64`, `.Wasm32`), a catalog name, or an enum name"));
+        return[];
+    }
+    let name = nameMaybe as String;
+    if name == "X86_64" {
+        return archInferCtxs("x86_64");
+    }
+    if name == "Aarch64" {
+        return archInferCtxs("aarch64");
+    }
+    if name == "Wasm32" {
+        return archInferCtxs("wasm32");
+    }
+    if name == "Reg" || name == "SysReg" || name == "Irq" {
+        let out: Array<InferCtx> = [];
+        out.push(new InferCtx(false, name, []));
+        return out;
+    }
+    let cats = asmCatalogs();
+    let i = 0;
+    while i < cats.length() {
+        if cats[i].catalog == name {
+            let out2: Array<InferCtx> = [];
+            out2.push(asmCatalogCtx(cats[i]));
+            return out2;
+        }
+        i = i + 1;
+    }
+    let cat = phase1Catalog(name);
+    if cat != null {
+        let out3: Array<InferCtx> = [];
+        out3.push(cat as InferCtx);
+        return out3;
+    }
+    diags.push(new Diagnostic(Code.E108, "`InferFrom` argument `" + name + "` does not name a known arch, catalog, or enum").withSpan(arg.span).withHint("use `.X86_64`, `.Aarch64`, a catalog such as `X86Asm` or `Ports`, or an enum such as `Reg`"));
+    return[];
+}
+
+fn inferLevel(attrs: Array<Attr>, diags: Array<Diagnostic>): Array<InferCtx> {
+    let out: Array<InferCtx> = [];
+    let i = 0;
+    while i < attrs.length() {
+        if attrs[i].name == "InferFrom" {
+            let j = 0;
+            while j < attrs[i].args.length() {
+                let extra = resolveInferArg(attrs[i].args[j], diags);
+                let k = 0;
+                while k < extra.length() {
+                    out.push(extra[k]);
+                    k = k + 1;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn inferMatchesAtLevel(level: Array<InferCtx>, name: String, callee: Bool): Array<InferMatch> {
+    let out: Array<InferMatch> = [];
+    let i = 0;
+    while i < level.length() {
+        let ctx = level[i];
+        if ctx.isCatalog {
+            let j = 0;
+            while j < ctx.methods.length() {
+                if ctx.methods[j].name == name {
+                    let dup = false;
+                    let k = 0;
+                    while k < out.length() {
+                        if out[k].name == ctx.name {
+                            dup = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !dup {
+                        out.push(new InferMatch(true, ctx.name, ctx.methods[j]));
+                    }
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if !callee && out.length() == 0 {
+        let i2 = 0;
+        while i2 < level.length() {
+            if !level[i2].isCatalog {
+                out.push(new InferMatch(false, level[i2].name, dummyInferMethod()));
+            }
+            i2 = i2 + 1;
+        }
+    }
+    return out;
+}
+
+fn inferSearch(stack: Array<Array<InferCtx>>, name: String, callee: Bool): Array<InferMatch>? {
+    let li = stack.length() - 1;
+    while li >= 0 {
+        let m = inferMatchesAtLevel(stack[li], name, callee);
+        if m.length() > 0 {
+            return m;
+        }
+        li = li - 1;
+    }
+    return null;
+}
+
+fn inferAmbiguousDiag(name: String, matches: Array<InferMatch>, span: Span, diags: Array<Diagnostic>): Void {
+    let cands: Array<String> = [];
+    let i = 0;
+    while i < matches.length() {
+        cands.push(matches[i].name);
+        i = i + 1;
+    }
+    diags.push(new Diagnostic(Code.E108, "`" + name + "` is ambiguous in this `InferFrom` context: it matches " + joinStrings(cands, ", ")).withSpan(span).withHint("qualify as `" + cands[0] + "." + name + "(...)`"));
+}
+
+fn qualifiedMember(span: Span, qualifier: String, field: String): Expr {
+    return Expr.Member(sp(Expr.Ident(qualifier), span), field);
+}
+
+fn pushInfer(ctx: Array<Array<InferCtx>>, level: Array<InferCtx>): Void {
+    ctx.push(level);
+}
+
+fn popInfer(ctx: Array<Array<InferCtx>>): Void {
+    let last = ctx[ctx.length() - 1];
+    ctx.pop();
+}
+
+class StmtListResult {
+    let stmts: Array<Spanned<Stmt>>;
+    let diverged: Bool;
+
+    init(stmts: Array<Spanned<Stmt>>, diverged: Bool) {
+        this.stmts = stmts;
+        this.diverged = diverged;
+    }
+}
+
+class AttrStripResult {
+    let keep: Bool;
+    let attrs: Array<Attr>;
+
+    init(keep: Bool, attrs: Array<Attr>) {
+        this.keep = keep;
+        this.attrs = attrs;
+    }
+}
+
+fn stripTargetAttrs(attrs: Array<Attr>, facts: TargetFacts, diags: Array<Diagnostic>): AttrStripResult {
+    let hasTarget = false;
+    let i = 0;
+    while i < attrs.length() {
+        if attrs[i].name == "Target" {
+            hasTarget = true;
+        }
+        i = i + 1;
+    }
+    if !hasTarget {
+        return new AttrStripResult(true, attrs);
+    }
+    let keep = true;
+    let j = 0;
+    while j < attrs.length() {
+        if attrs[j].name == "Target" {
+            if !evalTargetAttr(attrs[j].args, attrs[j].span, facts, diags) {
+                keep = false;
+            }
+        }
+        j = j + 1;
+    }
+    let kept: Array<Attr> = [];
+    let k = 0;
+    while k < attrs.length() {
+        if attrs[k].name != "Target" {
+            kept.push(attrs[k]);
+        }
+        k = k + 1;
+    }
+    return new AttrStripResult(keep, kept);
+}
+
+fn stripBlockStmts(block: Block, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    let i = 0;
+    while i < block.attrs.length() {
+        if block.attrs[i].name != "InferFrom" {
+            diags.push(new Diagnostic(Code.E108, "attribute `#[`" + block.attrs[i].name + "]` is not supported on a block").withSpan(block.attrs[i].span).withHint("use `#[InferFrom(...)]` before `unsafe`, `if`, `while`, or `for`"));
+        }
+        i = i + 1;
+    }
+    let level = inferLevel(block.attrs, diags);
+    let pushed = level.length() > 0;
+    if pushed {
+        pushInfer(ctx, level);
+    }
+    let r = stripStmts(block.stmts, facts, diags, ctx);
+    block.stmts = r.stmts;
+    if pushed {
+        popInfer(ctx);
+    }
+}
+
+fn stripTargetDoc(module: Module): Void {}
+
+fn stripTarget(module: Module, facts: TargetFacts): Array<Diagnostic> {
+    let diags: Array<Diagnostic> = [];
+    let ctx: Array<Array<InferCtx>> = [];
+    let oldDecls: Array<Spanned<Decl>> = [];
+    let oi = 0;
+    while oi < module.decls.length() {
+        oldDecls.push(module.decls[oi]);
+        oi = oi + 1;
+    }
+    let kept: Array<Spanned<Decl>> = [];
+    let di = 0;
+    while di < oldDecls.length() {
+        let decl = oldDecls[di];
+        let keepInfo = stripDeclTargetAttrs(decl, facts, diags);
+        if keepInfo.keep {
+            let node = decl.node;
+            let _sw1 = switch node {
+                case.Stmt(inner): {
+                    let r = stripStmt(inner, facts, diags, ctx);
+                    let si = 0;
+                    while si < r.stmts.length() {
+                        let s = r.stmts[si];
+                        kept.push(sp(Decl.Stmt(stmtSpannedCopy(s)), s.span));
+                        si = si + 1;
+                    }
+                    0
+                }
+                default: {
+                    stripDeclBody(decl.node, facts, diags, ctx, decl);
+                    kept.push(declSpannedCopy(decl));
+                    0
+                }
+            };
+        }
+        di = di + 1;
+    }
+    module.decls = kept;
+    return diags;
+}
+
+fn stripDeclTargetAttrs(decl: Spanned<Decl>, facts: TargetFacts, diags: Array<Diagnostic>): AttrStripResult {
+    return stripDeclTargetAttrsInner(decl, decl.node, facts, diags);
+}
+
+fn stripDeclTargetAttrsInner(decl: Spanned<Decl>, node: Decl, facts: TargetFacts, diags: Array<Diagnostic>): AttrStripResult {
+    switch node {
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        let r = stripTargetAttrs(attrs, facts, diags);
+        decl.node = Decl.Class(access, name, typeParams, extendsTy, withList, members, r.attrs, docs);
+        return r;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        let r2 = stripTargetAttrs(attrs, facts, diags);
+        decl.node = Decl.Struct(access, name, typeParams, members, r2.attrs, docs);
+        return r2;
+        case.Enum(access, name, typeParams, members, attrs, docs):
+        let r3 = stripTargetAttrs(attrs, facts, diags);
+        decl.node = Decl.Enum(access, name, typeParams, members, r3.attrs, docs);
+        return r3;
+        case.Record(access, name, typeParams, fields, attrs, docs):
+        let r4 = stripTargetAttrs(attrs, facts, diags);
+        decl.node = Decl.Record(access, name, typeParams, fields, r4.attrs, docs);
+        return r4;
+        case.Fn(f):
+        let r5 = stripTargetAttrs(f.attrs, facts, diags);
+        f.attrs = r5.attrs;
+        return r5;
+        default:
+        return new AttrStripResult(true, []);
+    }
+}
+
+fn stripDeclBody(node: Decl, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>, declSlot: Spanned<Decl>): Void {
+    switch node {
+        case.Fn(f):
+        stripFn(f, facts, diags, ctx);
+        return;
+        case.Const(access, name, ty, value, docs):
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+        let level = inferLevel(attrs, diags);
+        let pushed = level.length() > 0;
+        if pushed {
+            pushInfer(ctx, level);
+        }
+        stripMembers(members, facts, diags, ctx);
+        if pushed {
+            popInfer(ctx);
+        }
+        return;
+        case.Struct(access, name, typeParams, members, attrs, docs):
+        let level2 = inferLevel(attrs, diags);
+        let pushed2 = level2.length() > 0;
+        if pushed2 {
+            pushInfer(ctx, level2);
+        }
+        stripMembers(members, facts, diags, ctx);
+        if pushed2 {
+            popInfer(ctx);
+        }
+        return;
+        case.Trait(access, name, members, docs):
+        stripMembers(members, facts, diags, ctx);
+        return;
+        case.Interface(access, name, typeParams, members, docs):
+        stripMembers(members, facts, diags, ctx);
+        return;
+        case.Extension(access, target, members, docs):
+        stripMembers(members, facts, diags, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+fn stripMembers(members: Array<Spanned<ClassMember>>, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    let old: Array<Spanned<ClassMember>> = [];
+    let i = 0;
+    while i < members.length() {
+        old.push(members[i]);
+        i = i + 1;
+    }
+    let kept: Array<Spanned<ClassMember>> = [];
+    let mi = 0;
+    while mi < old.length() {
+        let m = old[mi];
+        let keep = stripMemberTargetAttrs(m, facts, diags);
+        if keep {
+            let _sw2 = switch m.node {
+                case.Field(f): {
+                    if f.value != null {
+                        let v = f.value as Spanned<Expr>;
+                        stripExpr(v, v.span, facts, diags, ctx);
+                    }
+                    0
+                }
+                case.Method(f): {
+                    stripFn(f, facts, diags, ctx);
+                    0
+                }
+                case.Init(params, body): {
+                    stripBlockStmts(body, facts, diags, ctx);
+                    0
+                }
+                case.Deinit(body): {
+                    stripBlockStmts(body, facts, diags, ctx);
+                    0
+                }
+                case.OnReload(params, body): {
+                    stripBlockStmts(body, facts, diags, ctx);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            kept.push(m);
+        }
+        mi = mi + 1;
+    }
+    let wipeTotal = members.length();
+    let wi = 0;
+    while wi < wipeTotal {
+        let lastRead = members[members.length() - 1];
+        members.pop();
+        wi = wi + 1;
+    }
+    let pi = 0;
+    while pi < kept.length() {
+        members.push(kept[pi]);
+        pi = pi + 1;
+    }
+}
+
+fn stripMemberTargetAttrs(m: Spanned<ClassMember>, facts: TargetFacts, diags: Array<Diagnostic>): Bool {
+    return stripMemberTargetAttrsInner(m, m.node, facts, diags);
+}
+
+fn stripMemberTargetAttrsInner(m: Spanned<ClassMember>, node: ClassMember, facts: TargetFacts, diags: Array<Diagnostic>): Bool {
+    switch node {
+        case.Field(f):
+        let r = stripTargetAttrs(f.attrs, facts, diags);
+        f.attrs = r.attrs;
+        return r.keep;
+        case.Method(f):
+        let r2 = stripTargetAttrs(f.attrs, facts, diags);
+        f.attrs = r2.attrs;
+        return r2.keep;
+        default:
+        return true;
+    }
+}
+
+fn stripFn(f: FnDecl, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    let level = inferLevel(f.attrs, diags);
+    let pushed = level.length() > 0;
+    if pushed {
+        pushInfer(ctx, level);
+    }
+    let pi = 0;
+    while pi < f.params.length() {
+        if f.params[pi].defaultValue != null {
+            let d = f.params[pi].defaultValue as Spanned<Expr>;
+            stripExpr(d, d.span, facts, diags, ctx);
+        }
+        pi = pi + 1;
+    }
+    let _sw3 = switch f.body {
+        case.Block(b): {
+            stripBlockStmts(b, facts, diags, ctx);
+            0
+        }
+        case.Expr(e): {
+            stripExpr(e, e.span, facts, diags, ctx);
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if pushed {
+        popInfer(ctx);
+    }
+}
+
+fn exprMentionsTarget(e: Expr): Bool {
+    switch e {
+        case.Member(base, field):
+        switch base.node {
+            case.Ident(n):
+            if isCatalogRoot(n, "Target") {
+                return true;
+            }
+            return exprMentionsTarget(base.node);
+            default:
+            return exprMentionsTarget(base.node);
+        }
+        return false;
+        case.ImplicitMember(path):
+        return path.length() == 1 && isTargetField(path[0]);
+        case.Binary(op, lhs, rhs):
+        return exprMentionsTarget(lhs.node) || exprMentionsTarget(rhs.node);
+        case.Coalesce(lhs, rhs):
+        return exprMentionsTarget(lhs.node) || exprMentionsTarget(rhs.node);
+        case.Unary(op, rhs):
+        return exprMentionsTarget(rhs.node);
+        case.Postfix(op, ex):
+        return exprMentionsTarget(ex.node);
+        case.Ternary(cond, thenE, otherwise):
+        return exprMentionsTarget(cond.node) || exprMentionsTarget(thenE.node) || exprMentionsTarget(otherwise.node);
+        case.OptChain(base, field):
+        return exprMentionsTarget(base.node);
+        case.OptCall(base, field, args):
+        if exprMentionsTarget(base.node) {
+            return true;
+        }
+        let i = 0;
+        while i < args.length() {
+            if exprMentionsTarget(args[i].value.node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.Range(lo, hi, inclusive):
+        return exprMentionsTarget(lo.node) || exprMentionsTarget(hi.node);
+        case.Call(callee, typeArgs, args, trailing):
+        if exprMentionsTarget(callee.node) {
+            return true;
+        }
+        let i2 = 0;
+        while i2 < args.length() {
+            if exprMentionsTarget(args[i2].value.node) {
+                return true;
+            }
+            i2 = i2 + 1;
+        }
+        return false;
+        case.New(target, typeArgs, args):
+        let i3 = 0;
+        while i3 < args.length() {
+            if exprMentionsTarget(args[i3].value.node) {
+                return true;
+            }
+            i3 = i3 + 1;
+        }
+        return false;
+        case.Index(base, index):
+        return exprMentionsTarget(base.node) || exprMentionsTarget(index.node);
+        case.Cast(ex, ty):
+        return exprMentionsTarget(ex.node);
+        case.Is(base, target):
+        return exprMentionsTarget(base.node);
+        case.Markup(mk):
+        let i4 = 0;
+        while i4 < mk.attrs.length() {
+            if mk.attrs[i4].value != null && exprMentionsTarget((mk.attrs[i4].value as Spanned<Expr>).node) {
+                return true;
+            }
+            i4 = i4 + 1;
+        }
+        let j = 0;
+        while j < mk.children.length() {
+            if markupChildMentions(mk.children[j]) {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+        case.Array(items):
+        let i5 = 0;
+        while i5 < items.length() {
+            if exprMentionsTarget(items[i5].expr.node) {
+                return true;
+            }
+            i5 = i5 + 1;
+        }
+        return false;
+        case.Macro(name, args, bracket):
+        let i6 = 0;
+        while i6 < args.length() {
+            if exprMentionsTarget(args[i6].node) {
+                return true;
+            }
+            i6 = i6 + 1;
+        }
+        return false;
+        case.Interp(parts):
+        let i7 = 0;
+        while i7 < parts.length() {
+            if interpPartMentions(parts[i7]) {
+                return true;
+            }
+            i7 = i7 + 1;
+        }
+        return false;
+        case.Switch(scrutinee, cases, defaultBody):
+        return exprMentionsTarget(scrutinee.node);
+        default:
+        return false;
+    }
+}
+
+fn branchDeclares(stmts: Array<Spanned<Stmt>>): Bool {
+    let i = 0;
+    while i < stmts.length() {
+        let snode = stmts[i].node;
+        i = i + 1;
+        switch snode {
+            case.Var(mutable, isStatic, name, ty, value): return true;
+            case.DestructureTuple(names, ty, value): return true;
+            case.DestructureRecord(fields, rest, value): return true;
+            case.DestructureArray(names, rest, value): return true;
+            default: continue;
+        }
+    }
+    return false;
+}
+
+fn stmtsDiverge(stmts: Array<Spanned<Stmt>>): Bool {
+    if stmts.length() == 0 {
+        return false;
+    }
+    switch stmts[stmts.length() - 1].node {
+        case.Return(v): return true;
+        case.Throw(v): return true;
+        default: return false;
+    }
+}
+
+fn elseBranchDeclares(otherwise: Else?): Bool {
+    let heldO: Else? = otherwise;
+    if heldO == null {
+        return false;
+    }
+    switch heldO as Else {
+        case.Block(b): return branchDeclares(b.stmts);
+        case.If(s): return true;
+    }
+}
+
+fn stripStmts(stmts: Array<Spanned<Stmt>>, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): StmtListResult {
+    let out: Array<Spanned<Stmt>> = [];
+    let i = 0;
+    while i < stmts.length() {
+        let r = stripStmt(stmts[i], facts, diags, ctx);
+        let j = 0;
+        while j < r.stmts.length() {
+            out.push(stmtSpannedCopy(r.stmts[j]));
+            j = j + 1;
+        }
+        if r.diverged {
+            return new StmtListResult(out, true);
+        }
+        i = i + 1;
+    }
+    return new StmtListResult(out, false);
+}
+
+fn rebuildElse(otherwise: Else?, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Else? {
+    let heldO: Else? = otherwise;
+    if heldO == null {
+        return null;
+    }
+    switch heldO as Else {
+        case.Block(b):
+        stripBlockStmts(b, facts, diags, ctx);
+        return Else.Block(b);
+        case.If(s):
+        let r = stripStmt(s, facts, diags, ctx);
+        if r.stmts.length() == 1 {
+            return Else.If(r.stmts[0]);
+        }
+        return Else.Block(new Block([], r.stmts));
+    }
+}
+
+fn elseStmts(otherwise: Else?, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Array<Spanned<Stmt>> {
+    let heldO: Else? = otherwise;
+    if heldO == null {
+        return[];
+    }
+    switch heldO as Else {
+        case.Block(b):
+        stripBlockStmts(b, facts, diags, ctx);
+        return b.stmts;
+        case.If(s):
+        let r = stripStmt(s, facts, diags, ctx);
+        return r.stmts;
+    }
+}
+
+class IfCondInfo {
+    let hasExpr: Bool;
+    let node: Expr;
+    let span: Span;
+
+    init(hasExpr: Bool, node: Expr, span: Span) {
+        this.hasExpr = hasExpr;
+        this.node = node;
+        this.span = span;
+    }
+}
+
+fn ifCondInfo(cond: IfCond): IfCondInfo {
+    switch cond {
+        case.Expr(e): return new IfCondInfo(true, e.node, e.span);
+        case.Let(name, value): return new IfCondInfo(false, Expr.Null, value.span);
+    }
+}
+
+fn stripStmt(s: Spanned<Stmt>, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): StmtListResult {
+    let span = s.span;
+    switch s.node {
+        case.If(cond, thenBlock, otherwise):
+        let info = ifCondInfo(cond);
+        if info.hasExpr && exprMentionsTarget(info.node) {
+            let pr = evalPredBool(info.node, facts);
+            if pr.ok {
+                if pr.v {
+                    let declares = branchDeclares(thenBlock.stmts);
+                    stripBlockStmts(thenBlock, facts, diags, ctx);
+                    let taken = thenBlock.stmts;
+                    let diverges = stmtsDiverge(taken);
+                    if declares {
+                        let lit = sp(Expr.Bool(true), info.span);
+                        let outT: Array<Spanned<Stmt>> = [];
+                        outT.push(sp(Stmt.If(IfCond.Expr(lit), new Block(thenBlock.attrs, taken), null), span));
+                        return new StmtListResult(outT, false);
+                    }
+                    return new StmtListResult(taken, diverges);
+                } else {
+                    let declaresF = elseBranchDeclares(otherwise);
+                    if declaresF {
+                        let rebuiltF = rebuildElse(otherwise, facts, diags, ctx);
+                        let litF = sp(Expr.Bool(false), info.span);
+                        let outF: Array<Spanned<Stmt>> = [];
+                        outF.push(sp(Stmt.If(IfCond.Expr(litF), new Block(thenBlock.attrs, []), rebuiltF), span));
+                        return new StmtListResult(outF, false);
+                    }
+                    let takenF = elseStmts(otherwise, facts, diags, ctx);
+                    let divF = stmtsDiverge(takenF);
+                    return new StmtListResult(takenF, divF);
+                }
+            } else if pr.errKind == 2 {
+                diags.push(evalErrDiag(pr.errKind, pr.errField, info.span, "`if` condition"));
+            }
+        }
+        ifCondStrip(cond, facts, diags, ctx);
+        stripBlockStmts(thenBlock, facts, diags, ctx);
+        let rebuilt2 = rebuildElse(otherwise, facts, diags, ctx);
+        let out3: Array<Spanned<Stmt>> = [];
+        out3.push(sp(Stmt.If(cond, thenBlock, rebuilt2), span));
+        return new StmtListResult(out3, false);
+        case.Switch(scrutinee, cases, defaultBody):
+        return stripStmtSwitch(scrutinee, cases, defaultBody, span, facts, diags, ctx);
+        default:
+        stripStmtInner(s, facts, diags, ctx);
+        let out4: Array<Spanned<Stmt>> = [];
+        out4.push(s);
+        return new StmtListResult(out4, false);
+    }
+}
+
+fn stripStmtSwitch(scrutinee: Spanned<Expr>, cases: Array<SwitchCase>, defaultBody: Array<Spanned<Stmt>>?, span: Span, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): StmtListResult {
+    let heldDefault: Array<Spanned<Stmt>>? = defaultBody;
+    let ci = 0;
+    while ci < cases.length() {
+        let r = stripStmts(cases[ci].body, facts, diags, ctx);
+        cases[ci].body = r.stmts;
+        ci = ci + 1;
+    }
+    let defIsSome = heldDefault != null;
+    if defIsSome {
+        let rd = stripStmts(heldDefault as Array<Spanned<Stmt>>, facts, diags, ctx);
+        heldDefault = rd.stmts;
+    }
+    let mutDecision = -1;
+    let mutIdx = 0;
+    if isTargetScrutinee(scrutinee.node) {
+        let vr = evalPred(scrutinee.node, facts);
+        if vr.ok {
+            let patterns: Array<Pattern> = [];
+            let guards: Array<Spanned<Expr>? > = [];
+            let pi = 0;
+            while pi < cases.length() {
+                patterns.push(cases[pi].pattern);
+                guards.push(cases[pi].guardExpr);
+                pi = pi + 1;
+            }
+            let dec = decideSwitch(vr.val, patterns, guards, defIsSome, facts);
+            mutDecision = dec.kind;
+            mutIdx = dec.idx;
+            if dec.kind == 0 {
+                if !branchDeclares(cases[dec.idx].body) {
+                    let body = cases[dec.idx].body;
+                    let diverges = stmtsDiverge(body);
+                    return new StmtListResult(body, diverges);
+                }
+                let ji = 0;
+                while ji < cases.length() {
+                    if ji != dec.idx {
+                        cases[ji].body = [];
+                    }
+                    ji = ji + 1;
+                }
+                defIsSome = true;
+                heldDefault = [];
+            } else if dec.kind == 1 {
+                let dflt: Array<Spanned<Stmt>> = [];
+                if heldDefault != null {
+                    dflt = heldDefault as Array<Spanned<Stmt>>;
+                }
+                if !branchDeclares(dflt) {
+                    let diverges2 = stmtsDiverge(dflt);
+                    return new StmtListResult(dflt, diverges2);
+                }
+                let ji2 = 0;
+                while ji2 < cases.length() {
+                    cases[ji2].body = [];
+                    ji2 = ji2 + 1;
+                }
+                defIsSome = true;
+                heldDefault = [];
+            } else if dec.kind == 2 {
+                return new StmtListResult([], false);
+            }
+        } else {
+            diags.push(evalErrDiag(vr.errKind, vr.errField, scrutinee.span, "switch scrutinee"));
+        }
+    }
+    stripExpr(scrutinee, scrutinee.span, facts, diags, ctx);
+    let gi = 0;
+    while gi < cases.length() {
+        if cases[gi].guardExpr != null {
+            let g = cases[gi].guardExpr as Spanned<Expr>;
+            stripExpr(g, g.span, facts, diags, ctx);
+        }
+        gi = gi + 1;
+    }
+    let out: Array<Spanned<Stmt>> = [];
+    out.push(sp(Stmt.Switch(scrutinee, cases, heldDefault), span));
+    return new StmtListResult(out, false);
+}
+
+fn stripStmtInner(s: Spanned<Stmt>, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    stripStmtInnerInner(s, s.node, facts, diags, ctx);
+}
+
+fn stripStmtInnerInner(s: Spanned<Stmt>, node: Stmt, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        case.DestructureTuple(names, ty, value):
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        case.DestructureRecord(fields, rest, value):
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        case.DestructureArray(names, rest, value):
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        case.Assign(target, op, value):
+        stripExpr(target, target.span, facts, diags, ctx);
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        case.Expr(e):
+        stripExpr(e, e.span, facts, diags, ctx);
+        return;
+        case.Assert(e):
+        stripExpr(e, e.span, facts, diags, ctx);
+        return;
+        case.If(cond, thenBlock, otherwise):
+        ifCondStrip(cond, facts, diags, ctx);
+        stripBlockStmts(thenBlock, facts, diags, ctx);
+        if otherwise != null {
+            let rebuilt = rebuildElse(otherwise, facts, diags, ctx);
+            s.node = Stmt.If(cond, thenBlock, rebuilt);
+        }
+        return;
+        case.For(binding, iter, body):
+        stripExpr(iter, iter.span, facts, diags, ctx);
+        stripBlockStmts(body, facts, diags, ctx);
+        return;
+        case.While(cond, body):
+        stripExpr(cond, cond.span, facts, diags, ctx);
+        stripBlockStmts(body, facts, diags, ctx);
+        return;
+        case.DoWhile(body, cond):
+        stripExpr(cond, cond.span, facts, diags, ctx);
+        stripBlockStmts(body, facts, diags, ctx);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        let ci = 0;
+        while ci < cases.length() {
+            if cases[ci].guardExpr != null {
+                let g = cases[ci].guardExpr as Spanned<Expr>;
+                stripExpr(g, g.span, facts, diags, ctx);
+            }
+            let r = stripStmts(cases[ci].body, facts, diags, ctx);
+            cases[ci].body = r.stmts;
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            let r2 = stripStmts(defaultBody as Array<Spanned<Stmt>>, facts, diags, ctx);
+            s.node = Stmt.Switch(scrutinee, cases, r2.stmts);
+        }
+        stripExpr(scrutinee, scrutinee.span, facts, diags, ctx);
+        return;
+        case.Return(v):
+        if v != null {
+            let e = v as Spanned<Expr>;
+            stripExpr(e, e.span, facts, diags, ctx);
+        }
+        return;
+        case.Throw(v):
+        if v != null {
+            let e2 = v as Spanned<Expr>;
+            stripExpr(e2, e2.span, facts, diags, ctx);
+        }
+        return;
+        case.Defer(b):
+        stripBlockStmts(b, facts, diags, ctx);
+        return;
+        case.UnsafeBlock(b):
+        stripBlockStmts(b, facts, diags, ctx);
+        return;
+        case.ArenaBlock(arena, body):
+        stripExpr(arena, arena.span, facts, diags, ctx);
+        stripBlockStmts(body, facts, diags, ctx);
+        return;
+        case.Guard(name, value, otherwise):
+        stripExpr(value, value.span, facts, diags, ctx);
+        stripBlockStmts(otherwise, facts, diags, ctx);
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        stripBlockStmts(body, facts, diags, ctx);
+        if catchClause != null {
+            stripBlockStmts((catchClause as CatchClause).body, facts, diags, ctx);
+        }
+        if finallyBlock != null {
+            stripBlockStmts(finallyBlock as Block, facts, diags, ctx);
+        }
+        return;
+        case.Slot(name, body):
+        stripBlockStmts(body, facts, diags, ctx);
+        return;
+        case.Spread(value):
+        stripExpr(value, value.span, facts, diags, ctx);
+        return;
+        default:
+        return;
+    }
+}
+
+fn stripSwitchExprBody(body: SwitchExprBody, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    switch body {
+        case.Expr(e):
+        stripExpr(e, e.span, facts, diags, ctx);
+        return;
+        case.Block(b):
+        stripBlockStmts(b, facts, diags, ctx);
+        return;
+    }
+}
+
+fn stripExprMain(node: Expr, span: Span, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    let _sw7 = switch node {
+        case.Array(items): {
+            let i = 0;
+            while i < items.length() {
+                stripExpr(items[i].expr, items[i].expr.span, facts, diags, ctx);
+                i = i + 1;
+            }
+            0
+        }
+        case.Record(entries): {
+            let i2 = 0;
+            while i2 < entries.length() {
+                let rv = recordValueOf(entries[i2]);
+                stripExpr(rv, rv.span, facts, diags, ctx);
+                i2 = i2 + 1;
+            }
+            0
+        }
+        case.MapLiteral(entries): {
+            let i3 = 0;
+            while i3 < entries.length() {
+                let mv = mapValueOf(entries[i3]);
+                stripExpr(mv, mv.span, facts, diags, ctx);
+                i3 = i3 + 1;
+            }
+            0
+        }
+        case.Binary(op, lhs, rhs): {
+            stripExpr(lhs, lhs.span, facts, diags, ctx);
+            stripExpr(rhs, rhs.span, facts, diags, ctx);
+            0
+        }
+        case.Unary(op, rhs): {
+            stripExpr(rhs, rhs.span, facts, diags, ctx);
+            0
+        }
+        case.Postfix(op, ex): {
+            stripExpr(ex, ex.span, facts, diags, ctx);
+            0
+        }
+        case.Ternary(cond, thenE, otherwise): {
+            stripExpr(cond, cond.span, facts, diags, ctx);
+            stripExpr(thenE, thenE.span, facts, diags, ctx);
+            stripExpr(otherwise, otherwise.span, facts, diags, ctx);
+            0
+        }
+        case.Coalesce(lhs, rhs): {
+            stripExpr(lhs, lhs.span, facts, diags, ctx);
+            stripExpr(rhs, rhs.span, facts, diags, ctx);
+            0
+        }
+        case.Range(lo, hi, inclusive): {
+            stripExpr(lo, lo.span, facts, diags, ctx);
+            stripExpr(hi, hi.span, facts, diags, ctx);
+            0
+        }
+        case.Call(callee, typeArgs, args, trailing): {
+            stripExpr(callee, callee.span, facts, diags, ctx);
+            let i4 = 0;
+            while i4 < args.length() {
+                stripExpr(args[i4].value, args[i4].value.span, facts, diags, ctx);
+                i4 = i4 + 1;
+            }
+            if trailing != null {
+                stripBlockStmts(trailing as Block, facts, diags, ctx);
+            }
+            0
+        }
+        case.New(target, typeArgs, args): {
+            let i5 = 0;
+            while i5 < args.length() {
+                stripExpr(args[i5].value, args[i5].value.span, facts, diags, ctx);
+                i5 = i5 + 1;
+            }
+            0
+        }
+        case.Index(base, index): {
+            stripExpr(base, base.span, facts, diags, ctx);
+            stripExpr(index, index.span, facts, diags, ctx);
+            0
+        }
+        case.Member(base, field): {
+            stripExpr(base, base.span, facts, diags, ctx);
+            0
+        }
+        case.Cast(ex, ty): {
+            stripExpr(ex, ex.span, facts, diags, ctx);
+            0
+        }
+        case.Is(base, target): {
+            stripExpr(base, base.span, facts, diags, ctx);
+            0
+        }
+        case.Macro(name, args, bracket): {
+            let i6 = 0;
+            while i6 < args.length() {
+                stripExpr(args[i6], args[i6].span, facts, diags, ctx);
+                i6 = i6 + 1;
+            }
+            0
+        }
+        case.Closure(decay, isAsync, params, ret, isThrows, body): {
+            let _swc = switch body {
+                case.Block(b): {
+                    stripBlockStmts(b, facts, diags, ctx);
+                    0
+                }
+                case.Expr(e2): {
+                    stripExpr(e2, e2.span, facts, diags, ctx);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            0
+        }
+        case.Interp(parts): {
+            let i7 = 0;
+            while i7 < parts.length() {
+                stripInterpPart(parts[i7], facts, diags, ctx);
+                i7 = i7 + 1;
+            }
+            0
+        }
+        case.Tuple(items): {
+            let i8 = 0;
+            while i8 < items.length() {
+                stripExpr(items[i8], items[i8].span, facts, diags, ctx);
+                i8 = i8 + 1;
+            }
+            0
+        }
+        case.TupleGet(base, idx): {
+            stripExpr(base, base.span, facts, diags, ctx);
+            0
+        }
+        case.Await(x): {
+            stripExpr(x, x.span, facts, diags, ctx);
+            0
+        }
+        case.Propagate(x): {
+            stripExpr(x, x.span, facts, diags, ctx);
+            0
+        }
+        case.UnsafeBlock(b): {
+            stripBlockStmts(b, facts, diags, ctx);
+            0
+        }
+        case.OptChain(base, field): {
+            stripExpr(base, base.span, facts, diags, ctx);
+            0
+        }
+        case.OptCall(base, field, args): {
+            stripExpr(base, base.span, facts, diags, ctx);
+            let i9 = 0;
+            while i9 < args.length() {
+                stripExpr(args[i9].value, args[i9].value.span, facts, diags, ctx);
+                i9 = i9 + 1;
+            }
+            0
+        }
+        default: {
+            0
+        }
+    };
+}
+
+fn stripExpr(s: Spanned<Expr>, span: Span, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    let isSwitchNode = false;
+    let _sw0 = switch s.node {
+        case.Switch(scrutinee0, cases0, default0): {
+            isSwitchNode = true;
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if isSwitchNode {
+        stripSwitchExpr(s, span, facts, diags, ctx);
+        return;
+    }
+    let implicitCalleeName: String? = null;
+    let implicitCalleeSpan = span;
+    let _sw5 = switch s.node {
+        case.Call(callee, typeArgs, args, trailing): {
+            let _sw5b = switch callee.node {
+                case.ImplicitMember(path): {
+                    if path.length() == 1 {
+                        implicitCalleeName = path[0];
+                        implicitCalleeSpan = callee.span;
+                    }
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if implicitCalleeName != null {
+        let name = implicitCalleeName as String;
+        let found = inferSearch(ctx, name, true);
+        let resolvedCat = "";
+        let resolvedMethod: InferMethod? = null;
+        if found != null {
+            let fm = found as Array<InferMatch>;
+            if fm.length == 1 && fm[0].isCatalog {
+                resolvedCat = fm[0].name;
+                resolvedMethod = fm[0].method;
+            }
+            if fm.length > 1 {
+                inferAmbiguousDiag(name, fm, implicitCalleeSpan, diags);
+            }
+        }
+        switch s.node {
+            case.Call(callee, typeArgs, args, trailing):
+            if resolvedMethod != null {
+                let method = resolvedMethod as InferMethod;
+                callee.node = qualifiedMember(implicitCalleeSpan, resolvedCat, name);
+                let ai = 0;
+                while ai < args.length() {
+                    let a = args[ai];
+                    let regEnum = "";
+                    let hasReg = false;
+                    if method.hasReg && ai < method.kinds.length() && (method.kinds[ai] == "reg" || method.kinds[ai] == "vreg") {
+                        regEnum = method.regEnum;
+                        hasReg = true;
+                    }
+                    let argImplicit: String? = null;
+                    if hasReg {
+                        let _swarg = switch a.value.node {
+                            case.ImplicitMember(p2): {
+                                if p2.length() == 1 {
+                                    argImplicit = p2[0];
+                                }
+                                0
+                            }
+                            default: {
+                                0
+                            }
+                        };
+                    }
+                    if hasReg && argImplicit != null {
+                        a.value.node = qualifiedMember(a.value.span, regEnum, argImplicit as String);
+                    } else {
+                        stripExpr(a.value, a.value.span, facts, diags, ctx);
+                    }
+                    ai = ai + 1;
+                }
+            } else {
+                let ai2 = 0;
+                while ai2 < args.length() {
+                    stripExpr(args[ai2].value, args[ai2].value.span, facts, diags, ctx);
+                    ai2 = ai2 + 1;
+                }
+            }
+            if trailing != null {
+                stripBlockStmts(trailing as Block, facts, diags, ctx);
+            }
+            return;
+            default:
+            return;
+        }
+    }
+    let implicitName: String? = null;
+    let _sw6 = switch s.node {
+        case.ImplicitMember(path): {
+            if path.length() == 1 {
+                implicitName = path[0];
+            }
+            0
+        }
+        default: {
+            0
+        }
+    };
+    if implicitName != null {
+        let name2 = implicitName as String;
+        if !isTargetField(name2) {
+            let matches = inferSearch(ctx, name2, false);
+            if matches != null {
+                let mm = matches as Array<InferMatch>;
+                if mm.length == 1 {
+                    s.node = qualifiedMember(span, mm[0].name, name2);
+                } else {
+                    inferAmbiguousDiag(name2, mm, span, diags);
+                }
+            }
+        }
+        return;
+    }
+    stripExprMain(s.node, span, facts, diags, ctx);
+    let _sw8 = switch s.node {
+        case.Member(base, field): {
+            let _sw8b = switch base.node {
+                case.Ident(n): {
+                    if isCatalogRoot(n, "Target") {
+                        let lit = targetLiteralExpr(field, facts, span);
+                        if lit != null {
+                            s.node = lit as Expr;
+                        } else {
+                            diags.push(new Diagnostic(Code.E123, "unknown `Target." + field + "`").withSpan(span).withHint("use Target.arch, Target.os, Target.pointerBits, Target.level, Target.hasThreads, Target.isTest, Target.isX86_64, or Target.isAarch64"));
+                        }
+                    }
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            0
+        }
+        default: {
+            0
+        }
+    };
+}
+
+class SwitchExprHolder {
+    let scrutinee: Spanned<Expr>;
+    let cases: Array<SwitchExprCase>;
+    let defaultBody: SwitchExprBody?;
+
+    init(scrutinee: Spanned<Expr>, cases: Array<SwitchExprCase>, defaultBody: SwitchExprBody?) {
+        this.scrutinee = scrutinee;
+        this.cases = cases;
+        this.defaultBody = defaultBody;
+    }
+}
+
+fn extractSwitchExpr(s: Spanned<Expr>, holder: Array<SwitchExprHolder>): Bool {
+    return extractSwitchExprInner(s, s.node, holder);
+}
+
+fn extractSwitchExprInner(s: Spanned<Expr>, node: Expr, holder: Array<SwitchExprHolder>): Bool {
+    switch node {
+        case.Switch(scx, csx, dbx):
+        holder.push(new SwitchExprHolder(scx, csx, dbx));
+        return true;
+        default:
+        return false;
+    }
+}
+
+fn switchExprBodyNode(b: SwitchExprBody): Array<Spanned<Expr>> {
+    switch b {
+        case.Expr(e): return[e];
+        case.Block(blk): return[];
+    }
+}
+
+fn stripSwitchExpr(s: Spanned<Expr>, span: Span, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    let holders: Array<SwitchExprHolder> = [];
+    let isSwitch = extractSwitchExpr(s, holders);
+    if !isSwitch {
+        return;
+    }
+    let swScrutinee: Spanned<Expr>? = holders[0].scrutinee;
+    let swCases: Array<SwitchExprCase> = holders[0].cases;
+    let swDefaultBody: SwitchExprBody? = holders[0].defaultBody;
+    let scrut = swScrutinee as Spanned<Expr>;
+    let ci = 0;
+    while ci < swCases.length() {
+        stripSwitchExprBody(swCases[ci].body, facts, diags, ctx);
+        ci = ci + 1;
+    }
+    if swDefaultBody != null {
+        stripSwitchExprBody(swDefaultBody as SwitchExprBody, facts, diags, ctx);
+    }
+    let replacement: Expr? = null;
+    let fallback = true;
+    if isTargetScrutinee(scrut.node) {
+        let vr = evalPred(scrut.node, facts);
+        if vr.ok {
+            let patterns: Array<Pattern> = [];
+            let guards: Array<Spanned<Expr>? > = [];
+            let pi = 0;
+            while pi < swCases.length() {
+                patterns.push(swCases[pi].pattern);
+                guards.push(swCases[pi].guardExpr);
+                pi = pi + 1;
+            }
+            let dec = decideSwitch(vr.val, patterns, guards, swDefaultBody != null, facts);
+            if dec.kind == 0 {
+                let bodyNodes = switchExprBodyNode(swCases[dec.idx].body);
+                if bodyNodes.length() > 0 {
+                    replacement = exprCopy(bodyNodes[0].node);
+                    fallback = false;
+                }
+            } else if dec.kind == 1 {
+                if swDefaultBody != null {
+                    let defNodes = switchExprBodyNode(swDefaultBody as SwitchExprBody);
+                    if defNodes.length() > 0 {
+                        replacement = exprCopy(defNodes[0].node);
+                        fallback = false;
+                    }
+                }
+            } else if dec.kind == 2 {
+                diags.push(new Diagnostic(Code.E108, "switch on a `Target` value has no matching case").withSpan(span).withHint("add a default case"));
+                fallback = false;
+            }
+        } else {
+            diags.push(evalErrDiag(vr.errKind, vr.errField, scrut.span, "switch scrutinee"));
+        }
+    }
+    if replacement != null {
+        s.node = replacement as Expr;
+        return;
+    }
+    if fallback {
+        stripExpr(scrut, scrut.span, facts, diags, ctx);
+        let gi = 0;
+        while gi < swCases.length() {
+            if swCases[gi].guardExpr != null {
+                let g = swCases[gi].guardExpr as Spanned<Expr>;
+                stripExpr(g, g.span, facts, diags, ctx);
+            }
+            gi = gi + 1;
+        }
+    }
+    s.node = Expr.Switch(scrut, swCases, swDefaultBody);
+}
+
+fn ifCondStrip(c: IfCond, facts: TargetFacts, diags: Array<Diagnostic>, ctx: Array<Array<InferCtx>>): Void {
+    switch c {
+        case.Expr(e): stripExpr(e, e.span, facts, diags, ctx);
+        return;
+        case.Let(name, value): stripExpr(value, value.span, facts, diags, ctx);
+        return;
+    }
+}

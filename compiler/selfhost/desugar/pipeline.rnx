@@ -1,0 +1,58 @@
+//! Full front-end pipeline order, mirroring
+//! `compiler/cli/src/comptime.rs` `expand_all` followed by
+//! `frontend::desugar::desugar`: syntax expansion, comptime
+//! expansion, target stripping (each stage stops on the first
+//! non-warning diagnostic), then desugar.
+import {
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Module
+} from "../lexer/lib";
+import {
+    MacroOptions,
+    expandSyntax,
+    expandComptime,
+    anyNonWarning
+} from "./macros";
+import {
+    stripTarget,
+    currentTargetFacts
+} from "./target";
+import {
+    desugarModule
+} from "./desugar";
+
+fn extendDiags(into: Array<Diagnostic>, src: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < src.length() {
+        into.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn expandAll(module: Module, baseDir: String): Array<Diagnostic> {
+    let opts = new MacroOptions(baseDir);
+    let diags = expandSyntax(module, opts);
+    if anyNonWarning(diags) {
+        return diags;
+    }
+    let d2 = expandComptime(module, opts);
+    extendDiags(diags, d2);
+    if anyNonWarning(diags) {
+        return diags;
+    }
+    let d3 = stripTarget(module, currentTargetFacts());
+    extendDiags(diags, d3);
+    return diags;
+}
+
+fn runPipeline(module: Module, baseDir: String): Array<Diagnostic> {
+    let diags = expandAll(module, baseDir);
+    if anyNonWarning(diags) {
+        return diags;
+    }
+    let d2 = desugarModule(module);
+    extendDiags(diags, d2);
+    return diags;
+}

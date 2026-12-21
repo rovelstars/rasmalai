@@ -1,0 +1,675 @@
+//! Deep copies of AST nodes. The Rust transforms clone subtrees before
+//! mutating the copy; rnx class references alias, so each ported clone
+//! site goes through these helpers.
+import {
+    Span
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    sp,
+    Module,
+    Attr,
+    Visibility,
+    Decl,
+    ImportSource,
+    NativeFnSig,
+    ImportSpecifier,
+    ImportClause,
+    ImportDecl,
+    ExportSpecifier,
+    ExportClause,
+    ExportFromDecl,
+    ExportDefaultDecl,
+    RecordField,
+    EnumMember,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    CatchClause,
+    Stmt,
+    DestructureField,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    AssignOp,
+    ArrayElem,
+    RecordEntry,
+    MapEntry,
+    Expr,
+    MarkupExpr,
+    MarkupAttr,
+    MarkupChild,
+    InterpPart,
+    CallArg,
+    Type,
+    FnType
+} from "../lexer/lib";
+
+fn spanCopy(s: Span): Span {
+    return Span(s.start, s.end);
+}
+
+fn optSpanCopy(s: Span?): Span? {
+    let held: Span? = s;
+    if held == null {
+        return null;
+    }
+    return spanCopy(held as Span);
+}
+
+fn strCopy(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn attrCopy(a: Attr): Attr {
+    let args: Array<Spanned<Expr>> = [];
+    let i = 0;
+    while i < a.args.length() {
+        args.push(exprSpannedCopy(a.args[i]));
+        i = i + 1;
+    }
+    return new Attr(a.inner, a.name, args, spanCopy(a.span));
+}
+
+fn attrListCopy(xs: Array<Attr>): Array<Attr> {
+    let out: Array<Attr> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(attrCopy(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn typeCopy(t: Type): Type {
+    return new Type(strCopy(t.path), typeListCopy(t.args), t.nullable, fnTypeCopyOrNull(t.fnSig), typeListCopy(t.tuple), typeListCopy(t.union));
+}
+
+fn fnTypeCopyOrNull(f: FnType?): FnType? {
+    let heldF: FnType? = f;
+    if heldF == null {
+        return null;
+    }
+    let fv = heldF as FnType;
+    return new FnType(typeListCopy(fv.params), optTypeCopy(fv.ret));
+}
+
+fn optTypeCopy(t: Type?): Type? {
+    let heldT: Type? = t;
+    if heldT == null {
+        return null;
+    }
+    return typeCopy(heldT as Type);
+}
+
+fn typeListCopy(xs: Array<Type>): Array<Type> {
+    let out: Array<Type> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(typeCopy(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn paramCopy(p: Param): Param {
+    return new Param(p.name, spanCopy(p.span), optTypeCopy(p.ty), optExprSpannedCopy(p.defaultValue), p.promote, p.byRef, p.byMut);
+}
+
+fn paramListCopy(xs: Array<Param>): Array<Param> {
+    let out: Array<Param> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(paramCopy(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn optExprSpannedCopy(s: Spanned<Expr>?): Spanned<Expr>? {
+    let heldS: Spanned<Expr>? = s;
+    if heldS == null {
+        return null;
+    }
+    return exprSpannedCopy(heldS as Spanned<Expr>);
+}
+
+fn exprSpannedCopy(s: Spanned<Expr>): Spanned<Expr> {
+    return sp(exprCopy(s.node), spanCopy(s.span));
+}
+
+fn stmtSpannedCopy(s: Spanned<Stmt>): Spanned<Stmt> {
+    return sp(stmtCopy(s.node), spanCopy(s.span));
+}
+
+fn declSpannedCopy(s: Spanned<Decl>): Spanned<Decl> {
+    return sp(declCopy(s.node), spanCopy(s.span));
+}
+
+fn classMemberSpannedCopy(s: Spanned<ClassMember>): Spanned<ClassMember> {
+    return sp(classMemberCopy(s.node), spanCopy(s.span));
+}
+
+fn blockCopy(b: Block): Block {
+    let stmts: Array<Spanned<Stmt>> = [];
+    let i = 0;
+    while i < b.stmts.length() {
+        stmts.push(stmtSpannedCopy(b.stmts[i]));
+        i = i + 1;
+    }
+    return new Block(attrListCopy(b.attrs), stmts);
+}
+
+fn optBlockCopy(b: Block?): Block? {
+    let heldB: Block? = b;
+    if heldB == null {
+        return null;
+    }
+    return blockCopy(heldB as Block);
+}
+
+fn fnBodyCopy(b: FnBody): FnBody {
+    switch b {
+        case.Block(blk): return FnBody.Block(blockCopy(blk));
+        case.Expr(e): return FnBody.Expr(exprSpannedCopy(e));
+    }
+}
+
+fn fnDeclCopy(f: FnDecl): FnDecl {
+    return new FnDecl(f.access, f.name, strCopy(f.typeParams), paramListCopy(f.params), optTypeCopy(f.ret), f.isThrows, f.isUnsafe, f.isAsync, f.isStatic, f.isTest, f.isBench, f.isMacro, fnBodyCopy(f.body), attrListCopy(f.attrs), f.docs);
+}
+
+fn fieldDeclCopy(f: FieldDecl): FieldDecl {
+    let v: Spanned<Expr>? = null;
+    if f.value != null {
+        v = exprSpannedCopy(f.value as Spanned<Expr>);
+    }
+    return new FieldDecl(f.access, f.mutable, f.name, optTypeCopy(f.ty), v, attrListCopy(f.attrs), f.docs);
+}
+
+fn catchCopy(c: CatchClause?): CatchClause? {
+    let heldC: CatchClause? = c;
+    if heldC == null {
+        return null;
+    }
+    let cv = heldC as CatchClause;
+    return new CatchClause(cv.name, blockCopy(cv.body));
+}
+
+fn ifCondCopy(c: IfCond): IfCond {
+    switch c {
+        case.Expr(e): return IfCond.Expr(exprSpannedCopy(e));
+        case.Let(name, value): return IfCond.Let(name, exprSpannedCopy(value));
+    }
+}
+
+fn elseCopy(e: Else?): Else? {
+    let heldE: Else? = e;
+    if heldE == null {
+        return null;
+    }
+    let ev = heldE as Else;
+    switch ev {
+        case.Block(b): return Else.Block(blockCopy(b));
+        case.If(s): return Else.If(stmtSpannedCopy(s));
+    }
+}
+
+fn forBindingCopy(b: ForBinding): ForBinding {
+    switch b {
+        case.One(n): return ForBinding.One(n);
+        case.Many(ns): return ForBinding.Many(strCopy(ns));
+    }
+}
+
+fn patternCopy(p: Pattern): Pattern {
+    switch p {
+        case.Literal(e): return Pattern.Literal(exprSpannedCopy(e));
+        case.Range(lo, hi, inclusive): return Pattern.Range(exprSpannedCopy(lo), exprSpannedCopy(hi), inclusive);
+        case.Is(t): return Pattern.Is(typeCopy(t));
+        case.Enum(path, args):
+        let copiedArgs: Array<Pattern> = [];
+        let ai = 0;
+        while ai < args.length() {
+            copiedArgs.push(patternCopy(args[ai]));
+            ai = ai + 1;
+        }
+        return Pattern.Enum(strCopy(path), copiedArgs);
+        case.Wildcard: return Pattern.Wildcard;
+    }
+}
+
+fn patternListCopy(xs: Array<Pattern>): Array<Pattern> {
+    let out: Array<Pattern> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(patternCopy(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn switchCaseCopy(c: SwitchCase): SwitchCase {
+    let body: Array<Spanned<Stmt>> = [];
+    let i = 0;
+    while i < c.body.length() {
+        body.push(stmtSpannedCopy(c.body[i]));
+        i = i + 1;
+    }
+    return new SwitchCase(patternCopy(c.pattern), optExprSpannedCopy(c.guardExpr), body);
+}
+
+fn switchExprBodyCopy(b: SwitchExprBody): SwitchExprBody {
+    switch b {
+        case.Expr(e): return SwitchExprBody.Expr(exprSpannedCopy(e));
+        case.Block(blk): return SwitchExprBody.Block(blockCopy(blk));
+    }
+}
+
+fn optSwitchExprBodyCopy(b: SwitchExprBody?): SwitchExprBody? {
+    let heldB: SwitchExprBody? = b;
+    if heldB == null {
+        return null;
+    }
+    return switchExprBodyCopy(heldB as SwitchExprBody);
+}
+
+fn switchExprCaseCopy(c: SwitchExprCase): SwitchExprCase {
+    return new SwitchExprCase(patternCopy(c.pattern), optExprSpannedCopy(c.guardExpr), switchExprBodyCopy(c.body));
+}
+
+fn destructureFieldCopy(d: DestructureField): DestructureField {
+    return new DestructureField(d.source, d.target);
+}
+
+fn stmtCopy(s: Stmt): Stmt {
+    switch s {
+        case.Var(mutable, isStatic, name, ty, value): return Stmt.Var(mutable, isStatic, name, optTypeCopy(ty), exprSpannedCopy(value));
+        case.DestructureTuple(names, ty, value): return Stmt.DestructureTuple(strCopy(names), optTypeCopy(ty), exprSpannedCopy(value));
+        case.DestructureRecord(fields, rest, value):
+        let fs: Array<DestructureField> = [];
+        let i = 0;
+        while i < fields.length() {
+            fs.push(destructureFieldCopy(fields[i]));
+            i = i + 1;
+        }
+        return Stmt.DestructureRecord(fs, rest, exprSpannedCopy(value));
+        case.DestructureArray(names, rest, value): return Stmt.DestructureArray(strCopy(names), rest, exprSpannedCopy(value));
+        case.Assign(target, op, value): return Stmt.Assign(exprSpannedCopy(target), op, exprSpannedCopy(value));
+        case.Expr(e): return Stmt.Expr(exprSpannedCopy(e));
+        case.If(cond, thenBlock, otherwise): return Stmt.If(ifCondCopy(cond), blockCopy(thenBlock), elseCopy(otherwise));
+        case.For(binding, iter, body): return Stmt.For(forBindingCopy(binding), exprSpannedCopy(iter), blockCopy(body));
+        case.While(cond, body): return Stmt.While(exprSpannedCopy(cond), blockCopy(body));
+        case.DoWhile(body, cond): return Stmt.DoWhile(blockCopy(body), exprSpannedCopy(cond));
+        case.Switch(scrutinee, cases, defaultBody):
+        let cs: Array<SwitchCase> = [];
+        let i2 = 0;
+        while i2 < cases.length() {
+            cs.push(switchCaseCopy(cases[i2]));
+            i2 = i2 + 1;
+        }
+        let defCopy: Array<Spanned<Stmt>>? = null;
+        if defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let dl: Array<Spanned<Stmt>> = [];
+            let j = 0;
+            while j < db.length() {
+                dl.push(stmtSpannedCopy(db[j]));
+                j = j + 1;
+            }
+            defCopy = dl;
+        }
+        return Stmt.Switch(exprSpannedCopy(scrutinee), cs, defCopy);
+        case.Return(v): return Stmt.Return(optExprSpannedCopy(v));
+        case.Break: return Stmt.Break;
+        case.Continue: return Stmt.Continue;
+        case.Fallthrough: return Stmt.Fallthrough;
+        case.Pass: return Stmt.Pass;
+        case.Empty: return Stmt.Empty;
+        case.Assert(e): return Stmt.Assert(exprSpannedCopy(e));
+        case.Defer(body): return Stmt.Defer(blockCopy(body));
+        case.Guard(name, value, otherwise): return Stmt.Guard(name, exprSpannedCopy(value), blockCopy(otherwise));
+        case.Try(body, catchClause, finallyBlock): return Stmt.Try(blockCopy(body), catchCopy(catchClause), optBlockCopy(finallyBlock));
+        case.Throw(v): return Stmt.Throw(optExprSpannedCopy(v));
+        case.UnsafeBlock(body): return Stmt.UnsafeBlock(blockCopy(body));
+        case.ArenaBlock(arena, body): return Stmt.ArenaBlock(exprSpannedCopy(arena), blockCopy(body));
+        case.Slot(name, body): return Stmt.Slot(name, blockCopy(body));
+        case.Spread(value): return Stmt.Spread(exprSpannedCopy(value));
+    }
+}
+
+fn bytesCopy(xs: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn callArgCopy(a: CallArg): CallArg {
+    return new CallArg(a.name, exprSpannedCopy(a.value));
+}
+
+fn callArgListCopy(xs: Array<CallArg>): Array<CallArg> {
+    let out: Array<CallArg> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(callArgCopy(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn optCallArgName(n: String?): String? {
+    return n;
+}
+
+fn markupAttrCopy(a: MarkupAttr): MarkupAttr {
+    return new MarkupAttr(a.name, spanCopy(a.nameSpan), optExprSpannedCopy(a.value), spanCopy(a.span));
+}
+
+fn markupChildCopy(c: MarkupChild): MarkupChild {
+    switch c {
+        case.Text(text, span): return MarkupChild.Text(text, spanCopy(span));
+        case.Expr(e): return MarkupChild.Expr(exprSpannedCopy(e));
+        case.Element(e): return MarkupChild.Element(exprSpannedCopy(e));
+    }
+}
+
+fn markupCopy(m: MarkupExpr): MarkupExpr {
+    let attrs: Array<MarkupAttr> = [];
+    let i = 0;
+    while i < m.attrs.length() {
+        attrs.push(markupAttrCopy(m.attrs[i]));
+        i = i + 1;
+    }
+    let children: Array<MarkupChild> = [];
+    let j = 0;
+    while j < m.children.length() {
+        children.push(markupChildCopy(m.children[j]));
+        j = j + 1;
+    }
+    return new MarkupExpr(optExprSpannedCopy(m.callee), typeListCopy(m.typeArgs), attrs, children, m.selfClosing, optSpanCopy(m.closeSpan));
+}
+
+fn interpPartCopyOne(p: InterpPart): InterpPart {
+    switch p {
+        case.Text(t): return InterpPart.Text(t);
+        case.Expr(pe): return InterpPart.Expr(exprSpannedCopy(pe));
+    }
+}
+
+fn recordEntryCopyOne(e: RecordEntry): RecordEntry {
+    switch e {
+        case.Field(n, v): return RecordEntry.Field(n, exprSpannedCopy(v));
+        case.Spread(v): return RecordEntry.Spread(exprSpannedCopy(v));
+    }
+}
+
+fn mapEntryCopyOne(e: MapEntry): MapEntry {
+    switch e {
+        case.Field(n, v): return MapEntry.Field(n, exprSpannedCopy(v));
+        case.Spread(v): return MapEntry.Spread(exprSpannedCopy(v));
+    }
+}
+
+fn exprCopy(e: Expr): Expr {
+    switch e {
+        case.Ident(name): return Expr.Ident(name);
+        case.This: return Expr.This;
+        case.Super: return Expr.Super;
+        case.Bool(v): return Expr.Bool(v);
+        case.Null: return Expr.Null;
+        case.Int(v): return Expr.Int(v);
+        case.UInt(v): return Expr.UInt(v);
+        case.Bytes(xs): return Expr.Bytes(bytesCopy(xs));
+        case.Float(v): return Expr.Float(v);
+        case.Interp(parts):
+        let ps: Array<InterpPart> = [];
+        let i = 0;
+        while i < parts.length() {
+            ps.push(interpPartCopyOne(parts[i]));
+            i = i + 1;
+        }
+        return Expr.Interp(ps);
+        case.Array(elems):
+        let es: Array<ArrayElem> = [];
+        let i2 = 0;
+        while i2 < elems.length() {
+            es.push(new ArrayElem(elems[i2].spread, exprSpannedCopy(elems[i2].expr)));
+            i2 = i2 + 1;
+        }
+        return Expr.Array(es);
+        case.Record(entries):
+        let rs: Array<RecordEntry> = [];
+        let i3 = 0;
+        while i3 < entries.length() {
+            rs.push(recordEntryCopyOne(entries[i3]));
+            i3 = i3 + 1;
+        }
+        return Expr.Record(rs);
+        case.MapLiteral(entries):
+        let ms: Array<MapEntry> = [];
+        let i4 = 0;
+        while i4 < entries.length() {
+            ms.push(mapEntryCopyOne(entries[i4]));
+            i4 = i4 + 1;
+        }
+        return Expr.MapLiteral(ms);
+        case.Binary(op, lhs, rhs): return Expr.Binary(op, exprSpannedCopy(lhs), exprSpannedCopy(rhs));
+        case.Unary(op, rhs): return Expr.Unary(op, exprSpannedCopy(rhs));
+        case.Postfix(op, ex): return Expr.Postfix(op, exprSpannedCopy(ex));
+        case.Ternary(cond, thenE, otherwise): return Expr.Ternary(exprSpannedCopy(cond), exprSpannedCopy(thenE), exprSpannedCopy(otherwise));
+        case.Coalesce(lhs, rhs): return Expr.Coalesce(exprSpannedCopy(lhs), exprSpannedCopy(rhs));
+        case.OptChain(base, field): return Expr.OptChain(exprSpannedCopy(base), field);
+        case.OptCall(base, field, args): return Expr.OptCall(exprSpannedCopy(base), field, callArgListCopy(args));
+        case.Range(lo, hi, inclusive): return Expr.Range(exprSpannedCopy(lo), exprSpannedCopy(hi), inclusive);
+        case.Call(callee, typeArgs, args, trailing): return Expr.Call(exprSpannedCopy(callee), typeListCopy(typeArgs), callArgListCopy(args), optBlockCopy(trailing));
+        case.New(target, typeArgs, args): return Expr.New(target, typeListCopy(typeArgs), callArgListCopy(args));
+        case.Index(base, index): return Expr.Index(exprSpannedCopy(base), exprSpannedCopy(index));
+        case.Member(base, field): return Expr.Member(exprSpannedCopy(base), field);
+        case.Cast(ex, ty): return Expr.Cast(exprSpannedCopy(ex), typeCopy(ty));
+        case.Is(base, target): return Expr.Is(exprSpannedCopy(base), typeCopy(target));
+        case.ImplicitMember(path): return Expr.ImplicitMember(strCopy(path));
+        case.Macro(name, macroArgs, bracket):
+        let as2: Array<Spanned<Expr>> = [];
+        let i5 = 0;
+        while i5 < macroArgs.length() {
+            as2.push(exprSpannedCopy(macroArgs[i5]));
+            i5 = i5 + 1;
+        }
+        return Expr.Macro(name, as2, bracket);
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return Expr.Closure(decay, isAsync, paramListCopy(params), optTypeCopy(ret), isThrows, fnBodyCopy(body));
+        case.UnsafeBlock(body): return Expr.UnsafeBlock(blockCopy(body));
+        case.Await(inner): return Expr.Await(exprSpannedCopy(inner));
+        case.Propagate(inner): return Expr.Propagate(exprSpannedCopy(inner));
+        case.Tuple(items):
+        let ts: Array<Spanned<Expr>> = [];
+        let i6 = 0;
+        while i6 < items.length() {
+            ts.push(exprSpannedCopy(items[i6]));
+            i6 = i6 + 1;
+        }
+        return Expr.Tuple(ts);
+        case.TupleGet(base, idx): return Expr.TupleGet(exprSpannedCopy(base), idx);
+        case.Switch(scrutinee, cases, defaultBody):
+        let scs: Array<SwitchExprCase> = [];
+        let i7 = 0;
+        while i7 < cases.length() {
+            scs.push(switchExprCaseCopy(cases[i7]));
+            i7 = i7 + 1;
+        }
+        return Expr.Switch(exprSpannedCopy(scrutinee), scs, optSwitchExprBodyCopy(defaultBody));
+        case.RegexLit(pattern, flags, span): return Expr.RegexLit(pattern, flags, spanCopy(span));
+        case.Markup(mk): return Expr.Markup(markupCopy(mk));
+    }
+}
+
+fn importSourceCopy(s: ImportSource): ImportSource {
+    switch s {
+        case.Module(p): return ImportSource.Module(p);
+        case.Native(p): return ImportSource.Native(p);
+        case.Runtime(p): return ImportSource.Runtime(p);
+        case.Json(p): return ImportSource.Json(p);
+        case.Toml(p): return ImportSource.Toml(p);
+        case.Rust(p): return ImportSource.Rust(p);
+    }
+}
+
+fn nativeFnSigCopy(s: NativeFnSig): NativeFnSig {
+    return new NativeFnSig(s.name, paramListCopy(s.params), optTypeCopy(s.ret), s.alias, s.receiver, s.template);
+}
+
+fn importSpecifierCopy(s: ImportSpecifier): ImportSpecifier {
+    let nf: NativeFnSig? = null;
+    if s.nativeFn != null {
+        nf = nativeFnSigCopy(s.nativeFn as NativeFnSig);
+    }
+    return new ImportSpecifier(s.name, s.alias, s.isExport, nf);
+}
+
+fn importClauseCopy(c: ImportClause): ImportClause {
+    switch c {
+        case.Named(specs):
+        let ss: Array<ImportSpecifier> = [];
+        let i = 0;
+        while i < specs.length() {
+            ss.push(importSpecifierCopy(specs[i]));
+            i = i + 1;
+        }
+        return ImportClause.Named(ss);
+        case.Default(n): return ImportClause.Default(n);
+        case.DefaultAndNamed(n, specs):
+        let ss2: Array<ImportSpecifier> = [];
+        let i2 = 0;
+        while i2 < specs.length() {
+            ss2.push(importSpecifierCopy(specs[i2]));
+            i2 = i2 + 1;
+        }
+        return ImportClause.DefaultAndNamed(n, ss2);
+        case.Namespace(n): return ImportClause.Namespace(n);
+        case.Star: return ImportClause.Star;
+        case.SideEffect: return ImportClause.SideEffect;
+    }
+}
+
+fn importDeclCopy(d: ImportDecl): ImportDecl {
+    return new ImportDecl(importClauseCopy(d.clause), importSourceCopy(d.source), spanCopy(d.sourceSpan));
+}
+
+fn exportSpecifierCopy(s: ExportSpecifier): ExportSpecifier {
+    return new ExportSpecifier(s.name, s.alias);
+}
+
+fn exportClauseCopy(c: ExportClause): ExportClause {
+    switch c {
+        case.Named(specs):
+        let ss: Array<ExportSpecifier> = [];
+        let i = 0;
+        while i < specs.length() {
+            ss.push(exportSpecifierCopy(specs[i]));
+            i = i + 1;
+        }
+        return ExportClause.Named(ss);
+        case.All(alias): return ExportClause.All(alias);
+        case.Native(sigs):
+        let ns: Array<NativeFnSig> = [];
+        let i2 = 0;
+        while i2 < sigs.length() {
+            ns.push(nativeFnSigCopy(sigs[i2]));
+            i2 = i2 + 1;
+        }
+        return ExportClause.Native(ns);
+    }
+}
+
+fn exportFromDeclCopy(d: ExportFromDecl): ExportFromDecl {
+    return new ExportFromDecl(exportClauseCopy(d.clause), importSourceCopy(d.source), spanCopy(d.sourceSpan));
+}
+
+fn exportDefaultDeclCopy(d: ExportDefaultDecl): ExportDefaultDecl {
+    return new ExportDefaultDecl(exprSpannedCopy(d.expr), spanCopy(d.span));
+}
+
+fn recordFieldCopy(f: RecordField): RecordField {
+    return new RecordField(f.name, typeCopy(f.ty));
+}
+
+fn enumMemberCopy(m: EnumMember): EnumMember {
+    return new EnumMember(m.name, typeListCopy(m.payload), m.docs);
+}
+
+fn classMemberListCopy(xs: Array<Spanned<ClassMember>>): Array<Spanned<ClassMember>> {
+    let out: Array<Spanned<ClassMember>> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(classMemberSpannedCopy(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn classMemberCopy(m: ClassMember): ClassMember {
+    switch m {
+        case.Field(f): return ClassMember.Field(fieldDeclCopy(f));
+        case.Method(f): return ClassMember.Method(fnDeclCopy(f));
+        case.Init(params, body): return ClassMember.Init(paramListCopy(params), blockCopy(body));
+        case.Deinit(body): return ClassMember.Deinit(blockCopy(body));
+        case.OnReload(params, body): return ClassMember.OnReload(paramListCopy(params), blockCopy(body));
+    }
+}
+
+fn declCopy(d: Decl): Decl {
+    switch d {
+        case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs): return Decl.Class(access, name, strCopy(typeParams), optTypeCopy(extendsTy), typeListCopy(withList), classMemberListCopy(members), attrListCopy(attrs), docs);
+        case.Struct(access, name, typeParams, members, attrs, docs): return Decl.Struct(access, name, strCopy(typeParams), classMemberListCopy(members), attrListCopy(attrs), docs);
+        case.Trait(access, name, members, docs): return Decl.Trait(access, name, classMemberListCopy(members), docs);
+        case.Interface(access, name, typeParams, members, docs): return Decl.Interface(access, name, strCopy(typeParams), classMemberListCopy(members), docs);
+        case.Extension(access, target, members, docs): return Decl.Extension(access, typeCopy(target), classMemberListCopy(members), docs);
+        case.Enum(access, name, typeParams, members, attrs, docs):
+        let ms: Array<EnumMember> = [];
+        let i = 0;
+        while i < members.length() {
+            ms.push(enumMemberCopy(members[i]));
+            i = i + 1;
+        }
+        return Decl.Enum(access, name, strCopy(typeParams), ms, attrListCopy(attrs), docs);
+        case.Record(access, name, typeParams, fields, attrs, docs):
+        let fs: Array<RecordField> = [];
+        let i2 = 0;
+        while i2 < fields.length() {
+            fs.push(recordFieldCopy(fields[i2]));
+            i2 = i2 + 1;
+        }
+        return Decl.Record(access, name, strCopy(typeParams), fs, attrListCopy(attrs), docs);
+        case.Fn(f): return Decl.Fn(fnDeclCopy(f));
+        case.Const(access, name, ty, value, docs): return Decl.Const(access, name, optTypeCopy(ty), exprSpannedCopy(value), docs);
+        case.Import(dd): return Decl.Import(importDeclCopy(dd));
+        case.ExportFrom(dd): return Decl.ExportFrom(exportFromDeclCopy(dd));
+        case.ExportList(specs):
+        let ss: Array<ExportSpecifier> = [];
+        let i3 = 0;
+        while i3 < specs.length() {
+            ss.push(exportSpecifierCopy(specs[i3]));
+            i3 = i3 + 1;
+        }
+        return Decl.ExportList(ss);
+        case.ExportDefault(dd): return Decl.ExportDefault(exportDefaultDeclCopy(dd));
+        case.Stmt(s): return Decl.Stmt(stmtSpannedCopy(s));
+    }
+}

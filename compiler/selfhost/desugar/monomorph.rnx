@@ -1,0 +1,176 @@
+//! Generic specialization pass, ported from
+//! `compiler/frontend/src/monomorph.rs`. Runs at the end of desugar.
+import {
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    sp,
+    Decl,
+    FnDecl,
+    Attr,
+    Type
+} from "../lexer/lib";
+import {
+    plainTy,
+    substTypeInto,
+    joinStrings
+} from "./constructors";
+import {
+    fnDeclCopy
+} from "./clone";
+
+fn monomorphTypeSuffix(name: String): String {
+    if name == "Int" {
+        return "I32";
+    }
+    if name == "UInt" {
+        return "U32";
+    }
+    if name == "Float" {
+        return "F64";
+    }
+    if name == "Bool" {
+        return "Bool";
+    }
+    if name == "String" {
+        return "String";
+    }
+    return name;
+}
+
+fn monomorphAttrTypes(attrs: Array<Attr>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < attrs.length() {
+        let attr = attrs[i];
+        if attr.name == "Monomorph" {
+            let j = 0;
+            while j < attr.args.length() {
+                let _sw1 = switch attr.args[j].node {
+                    case.Ident(n): {
+                        out.push(n);
+                        0
+                    }
+                    default: {
+                        0
+                    }
+                };
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn containsStr(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn monomorphOne(decl: Spanned<Decl>, diags: Array<Diagnostic>, additions: Array<Spanned<Decl>>): Void {
+    monomorphOneInner(decl, decl.node, diags, additions);
+}
+
+fn monomorphOneInner(decl: Spanned<Decl>, node: Decl, diags: Array<Diagnostic>, additions: Array<Spanned<Decl>>): Void {
+    switch node {
+        case.Fn(f):
+        if f.typeParams.length() == 0 {
+            return;
+        }
+        let concrete = monomorphAttrTypes(f.attrs);
+        if concrete.length == 0 {
+            return;
+        }
+        if concrete.length % f.typeParams.length != 0 {
+            diags.push(new Diagnostic(Code.E108, "`" + f.name + "` has " + f.typeParams.length().toString() + " type parameters but Monomorph lists " + concrete.length.toString() + " concrete types").withSpan(decl.span));
+            return;
+        }
+        let chunkStart = 0;
+        while chunkStart < concrete.length {
+            let names: Array<String> = [];
+            let reps: Array<Type> = [];
+            let suffixParts: Array<String> = [];
+            let k = 0;
+            while k < f.typeParams.length() {
+                let tyName = concrete[chunkStart + k];
+                names.push(f.typeParams[k]);
+                reps.push(plainTy(tyName));
+                suffixParts.push(monomorphTypeSuffix(tyName));
+                k = k + 1;
+            }
+            let specialized = fnDeclCopy(f);
+            specialized.name = f.name + joinStrings(suffixParts, "");
+            specialized.typeParams = [];
+            let keptAttrs: Array<Attr> = [];
+            let ai = 0;
+            while ai < specialized.attrs.length() {
+                if specialized.attrs[ai].name != "Monomorph" {
+                    keptAttrs.push(specialized.attrs[ai]);
+                }
+                ai = ai + 1;
+            }
+            specialized.attrs = keptAttrs;
+            let pi = 0;
+            while pi < specialized.params.length() {
+                if specialized.params[pi].ty != null {
+                    substTypeInto(specialized.params[pi].ty as Type, names, reps);
+                }
+                pi = pi + 1;
+            }
+            if specialized.ret != null {
+                substTypeInto(specialized.ret as Type, names, reps);
+            }
+            additions.push(sp(Decl.Fn(specialized), decl.span));
+            chunkStart = chunkStart + f.typeParams.length();
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn fnNameOf(d: Decl): String? {
+    switch d {
+        case.Fn(f): return f.name;
+        default: return null;
+    }
+}
+
+fn monomorphExpand(decls: Array<Spanned<Decl>>, diags: Array<Diagnostic>): Void {
+    let additions: Array<Spanned<Decl>> = [];
+    let count = decls.length();
+    let di = 0;
+    while di < count {
+        monomorphOne(decls[di], diags, additions);
+        di = di + 1;
+    }
+    let existing: Array<String> = [];
+    let ei = 0;
+    while ei < decls.length() {
+        let n = fnNameOf(decls[ei].node);
+        if n != null {
+            existing.push(n as String);
+        }
+        ei = ei + 1;
+    }
+    let ai2 = 0;
+    while ai2 < additions.length() {
+        let addition = additions[ai2];
+        let an = fnNameOf(addition.node);
+        if an != null && containsStr(existing, an as String) {
+            diags.push(new Diagnostic(Code.E108, "monomorphization would define duplicate function `" + (an as String) + "`").withSpan(addition.span));
+        } else {
+            decls.push(addition);
+        }
+        ai2 = ai2 + 1;
+    }
+}

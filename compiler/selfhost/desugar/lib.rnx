@@ -1,0 +1,53 @@
+//! Phase 5a selfhost package: macro expansion, desugar, async
+//! expansion, and monomorphization, ported from
+//! `compiler/frontend/src/macros.rs`, `desugar.rs`,
+//! `async_expand.rs`, and `monomorph.rs`. Consumes the sibling
+//! lexer (AST/token types), parser (`parseModule`), and
+//! diagnostics packages through relative imports.
+export {
+    MacroOptions,
+    expandSyntax,
+    expandComptime,
+    contentHash,
+    evalConst,
+    ConstVal,
+    isSyntaxMacro,
+    exprNodeCount
+} from "./macros";
+export {
+    stripTarget,
+    currentTargetFacts,
+    TargetFacts,
+    evalPredBool
+} from "./target";
+export {
+    desugarModule
+} from "./desugar";
+export {
+    checkAwaitOutsideAsync,
+    checkAsyncRetTypes,
+    checkNoPollDecls,
+    checkWaitInsideAsync,
+    expandAsync
+} from "./async_expand";
+export {
+    monomorphExpand,
+    monomorphTypeSuffix
+} from "./monomorph";
+export {
+    expandAll,
+    runPipeline
+} from "./pipeline";
+export {
+    parseModuleAll,
+    moduleDump
+} from "../parser/lib";
+export {
+    escapeTokenString,
+    Module
+} from "../lexer/lib";
+export {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";

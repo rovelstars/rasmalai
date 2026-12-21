@@ -1,0 +1,5039 @@
+//! Async lowering, ported from `compiler/frontend/src/async_expand.rs`:
+//! the await/wait checks, the v1 Promise transform (worker-thread
+//! spawn plus `wait()`/`unwrap()` await rewriting), the v2 frame
+//! state-machine transform, async-closure lifting, and the entry
+//! driver synthesis. Desugar calls the checks first, then
+//! `expandAsync`, matching the Rust order.
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    sp,
+    Module,
+    Attr,
+    Visibility,
+    Decl,
+    ImportSource,
+    ImportSpecifier,
+    ImportClause,
+    ImportDecl,
+    NativeFnSig,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    FnBody,
+    Param,
+    Block,
+    CatchClause,
+    Stmt,
+    IfCond,
+    Else,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    Pattern,
+    ArrayElem,
+    RecordEntry,
+    MapEntry,
+    Expr,
+    MarkupChild,
+    InterpPart,
+    CallArg,
+    BinOp,
+    binOpName,
+    unOpName,
+    UnOp,
+    AssignOp,
+    ForBinding,
+    Type,
+    emptyDocs
+} from "../lexer/lib";
+import {
+    shortName,
+    tyShort,
+    plainTy,
+    strLitExpr
+} from "./constructors";
+import {
+    exprCopy,
+    exprSpannedCopy,
+    stmtSpannedCopy,
+    declSpannedCopy,
+    typeCopy,
+    paramListCopy,
+    fnDeclCopy
+} from "./clone";
+
+fn zeroSpan(): Span {
+    return Span(0, 0);
+}
+
+fn tyIntPre(): Type {
+    return new Type(["std.prelude.Int"], [], false, null, [], []);
+}
+
+fn exExpr(e: Expr): Spanned<Expr> {
+    return sp(e, zeroSpan());
+}
+
+fn mkStmtZ(s: Stmt): Spanned<Stmt> {
+    return sp(s, zeroSpan());
+}
+
+fn identZ(name: String): Spanned<Expr> {
+    return exExpr(Expr.Ident(name));
+}
+
+fn identSpanZ(name: String, span: Span): Spanned<Expr> {
+    return sp(Expr.Ident(name), span);
+}
+
+fn intLitZ(v: Int): Spanned<Expr> {
+    return exExpr(Expr.Int(v));
+}
+
+fn callZ(callee: Spanned<Expr>, args: Array<Spanned<Expr>>): Spanned<Expr> {
+    let cargs: Array<CallArg> = [];
+    let i = 0;
+    while i < args.length() {
+        cargs.push(new CallArg(null, args[i]));
+        i = i + 1;
+    }
+    return exExpr(Expr.Call(callee, [], cargs, null));
+}
+
+fn memberZ(base: Spanned<Expr>, field: String): Spanned<Expr> {
+    return sp(Expr.Member(base, field), base.span);
+}
+
+fn promisePath(): String {
+    return "std.prelude.Promise";
+}
+
+fn tyPromise(inner: Type): Type {
+    return new Type([promisePath()], [inner], false, null, [], []);
+}
+
+fn tyArray(inner: Type): Type {
+    return new Type(["Array"], [inner], false, null, [], []);
+}
+
+fn resolvedAsyncRet(t: Type): Type {
+    let isPromise = t.fnSig == null && t.tuple.length == 0 && t.args.length == 1 && t.path.length > 0 && shortName(t.path[t.path.length - 1]) == "Promise";
+    if isPromise {
+        return typeCopy(t.args[0]);
+    }
+    return typeCopy(t);
+}
+
+fn isVoidRet(ret: Type?): Bool {
+    let held: Type? = ret;
+    if held == null {
+        return false;
+    }
+    let t = held as Type;
+    return t.fnSig == null && t.tuple.length == 0 && t.args.length == 0 && t.path.length > 0 && t.path[t.path.length - 1] == "Void";
+}
+
+class BoxTagResult {
+    let has: Bool;
+    let tag: Int;
+
+    init(has: Bool, tag: Int) {
+        this.has = has;
+        this.tag = tag;
+    }
+}
+
+fn boxTagFor(ret: Type): BoxTagResult {
+    if ret.args.length == 0 {
+        return new BoxTagResult(false, 0);
+    }
+    let inner = ret.args[0];
+    if inner.path.length == 0 {
+        return new BoxTagResult(false, 0);
+    }
+    let short = shortName(inner.path[inner.path.length - 1]);
+    if short == "Int" || short == "Int64" || short == "Int32" || short == "Int16" || short == "Int8" || short == "UInt" || short == "UInt64" || short == "UInt32" || short == "UInt16" || short == "UInt8" || short == "Byte" || short == "Short" {
+        return new BoxTagResult(true, 0);
+    }
+    if short == "Bool" {
+        return new BoxTagResult(true, 1);
+    }
+    if short == "Float" || short == "Float32" || short == "FastFloat" || short == "FastFloat32" {
+        return new BoxTagResult(true, 2);
+    }
+    if short == "String" || short == "Char" {
+        return new BoxTagResult(true, 3);
+    }
+    return new BoxTagResult(false, 0);
+}
+
+fn boxValue(tag: BoxTagResult, value: Spanned<Expr>): Spanned<Expr> {
+    if tag.has {
+        return callZ(identZ("__rnx_any_box"), [intLitZ(tag.tag), value]);
+    }
+    return value;
+}
+
+fn fulfillCall(wr: String, value: Spanned<Expr>, tag: BoxTagResult): Spanned<Stmt> {
+    let args: Array<Spanned<Expr>> = [];
+    args.push(boxValue(tag, value));
+    return mkStmtZ(Stmt.Expr(callZ(memberZ(identZ(wr), "resolve"), args)));
+}
+
+fn rejectCall(wr: String, reason: Spanned<Expr>): Spanned<Stmt> {
+    let args: Array<Spanned<Expr>> = [];
+    args.push(reason);
+    return mkStmtZ(Stmt.Expr(callZ(memberZ(identZ(wr), "reject"), args)));
+}
+
+fn waitCall(target: Spanned<Expr>): Spanned<Expr> {
+    let span = target.span;
+    let callee = sp(Expr.Member(target, "wait"), span);
+    return sp(Expr.Call(callee, [], [], null), span);
+}
+
+fn unwrapCall(target: Spanned<Expr>): Spanned<Expr> {
+    let span = target.span;
+    let callee = sp(Expr.Member(target, "unwrap"), span);
+    return sp(Expr.Call(callee, [], [], null), span);
+}
+
+fn exprHasAwait(e: Expr): Bool {
+    switch e {
+        case.Await(inner): return true;
+        case.Markup(mk):
+        let i = 0;
+        while i < mk.attrs.length() {
+            if mk.attrs[i].value != null && exprHasAwait((mk.attrs[i].value as Spanned<Expr>).node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < mk.children.length() {
+            if markupChildHasAwait(mk.children[j]) {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+        case.Binary(op, lhs, rhs): return exprHasAwait(lhs.node) || exprHasAwait(rhs.node);
+        case.Is(base, target): return exprHasAwait(base.node);
+        case.Unary(op, rhs): return exprHasAwait(rhs.node);
+        case.Postfix(op, ex): return exprHasAwait(ex.node);
+        case.Ternary(cond, thenE, otherwise): return exprHasAwait(cond.node) || exprHasAwait(thenE.node) || exprHasAwait(otherwise.node);
+        case.Coalesce(lhs, rhs): return exprHasAwait(lhs.node) || exprHasAwait(rhs.node);
+        case.OptChain(base, field): return exprHasAwait(base.node);
+        case.OptCall(base, field, args):
+        if exprHasAwait(base.node) {
+            return true;
+        }
+        let i2 = 0;
+        while i2 < args.length() {
+            if exprHasAwait(args[i2].value.node) {
+                return true;
+            }
+            i2 = i2 + 1;
+        }
+        return false;
+        case.Range(lo, hi, inclusive): return exprHasAwait(lo.node) || exprHasAwait(hi.node);
+        case.Call(callee, typeArgs, args, trailing):
+        if exprHasAwait(callee.node) {
+            return true;
+        }
+        let i3 = 0;
+        while i3 < args.length() {
+            if exprHasAwait(args[i3].value.node) {
+                return true;
+            }
+            i3 = i3 + 1;
+        }
+        if trailing != null && blockHasAwait(trailing as Block) {
+            return true;
+        }
+        return false;
+        case.Index(base, index): return exprHasAwait(base.node) || exprHasAwait(index.node);
+        case.Member(base, field): return exprHasAwait(base.node);
+        case.Interp(parts):
+        let i4 = 0;
+        while i4 < parts.length() {
+            if interpPartHasAwait(parts[i4]) {
+                return true;
+            }
+            i4 = i4 + 1;
+        }
+        return false;
+        case.Bytes(xs): return false;
+        case.Array(elems):
+        let i5 = 0;
+        while i5 < elems.length() {
+            if exprHasAwait(elems[i5].expr.node) {
+                return true;
+            }
+            i5 = i5 + 1;
+        }
+        return false;
+        case.Record(entries):
+        let i6 = 0;
+        while i6 < entries.length() {
+            if exprHasAwait(recordVal(entries[i6]).node) {
+                return true;
+            }
+            i6 = i6 + 1;
+        }
+        return false;
+        case.MapLiteral(entries):
+        let i7 = 0;
+        while i7 < entries.length() {
+            if exprHasAwait(mapVal(entries[i7]).node) {
+                return true;
+            }
+            i7 = i7 + 1;
+        }
+        return false;
+        case.Macro(name, args, bracket):
+        let i8 = 0;
+        while i8 < args.length() {
+            if exprHasAwait(args[i8].node) {
+                return true;
+            }
+            i8 = i8 + 1;
+        }
+        return false;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        if isAsync {
+            return false;
+        }
+        switch body {
+            case.Block(b): return blockHasAwait(b);
+            case.Expr(x): return exprHasAwait(x.node);
+        }
+        return false;
+        case.UnsafeBlock(b): return blockHasAwait(b);
+        default: return false;
+    }
+}
+
+fn recordVal(e: RecordEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+fn mapVal(e: MapEntry): Spanned<Expr> {
+    switch e {
+        case.Field(n, v): return v;
+        case.Spread(v): return v;
+    }
+}
+
+fn blockHasAwait(b: Block): Bool {
+    let i = 0;
+    while i < b.stmts.length() {
+        if stmtHasAwait(b.stmts[i].node) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn stmtHasAwait(s: Stmt): Bool {
+    switch s {
+        case.Var(mutable, isStatic, name, ty, value): return exprHasAwait(value.node);
+        case.Assign(target, op, value): return exprHasAwait(target.node) || exprHasAwait(value.node);
+        case.Expr(e): return exprHasAwait(e.node);
+        case.Assert(e): return exprHasAwait(e.node);
+        case.Return(v):
+        if v != null {
+            return exprHasAwait((v as Spanned<Expr>).node);
+        }
+        return false;
+        case.Throw(v):
+        if v != null {
+            return exprHasAwait((v as Spanned<Expr>).node);
+        }
+        return false;
+        case.If(cond, thenBlock, otherwise):
+        let c = false;
+        let c = ifCondHasAwait(cond);
+        if c || blockHasAwait(thenBlock) {
+            return true;
+        }
+        if otherwise != null {
+            switch otherwise as Else {
+                case.Block(b): return blockHasAwait(b);
+                case.If(st): return stmtHasAwait(st.node);
+            }
+        }
+        return false;
+        case.While(cond, body): return exprHasAwait(cond.node) || blockHasAwait(body);
+        case.DoWhile(body, cond): return exprHasAwait(cond.node) || blockHasAwait(body);
+        case.For(binding, iter, body): return exprHasAwait(iter.node) || blockHasAwait(body);
+        case.Switch(scrutinee, cases, defaultBody):
+        if exprHasAwait(scrutinee.node) {
+            return true;
+        }
+        let i = 0;
+        while i < cases.length() {
+            if cases[i].guardExpr != null && exprHasAwait((cases[i].guardExpr as Spanned<Expr>).node) {
+                return true;
+            }
+            let j = 0;
+            while j < cases[i].body.length() {
+                if stmtHasAwait(cases[i].body[j].node) {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let k = 0;
+            while k < db.length() {
+                if stmtHasAwait(db[k].node) {
+                    return true;
+                }
+                k = k + 1;
+            }
+        }
+        return false;
+        case.Defer(b): return blockHasAwait(b);
+        case.UnsafeBlock(b): return blockHasAwait(b);
+        case.ArenaBlock(arena, body): return blockHasAwait(body);
+        case.Guard(name, value, otherwise): return exprHasAwait(value.node) || blockHasAwait(otherwise);
+        case.Try(body, catchClause, finallyBlock):
+        if blockHasAwait(body) {
+            return true;
+        }
+        if catchClause != null && blockHasAwait((catchClause as CatchClause).body) {
+            return true;
+        }
+        if finallyBlock != null && blockHasAwait(finallyBlock as Block) {
+            return true;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn exprHasSyncWait(e: Expr): Bool {
+    switch e {
+        case.Markup(mk):
+        let i = 0;
+        while i < mk.attrs.length() {
+            if mk.attrs[i].value != null && exprHasSyncWait((mk.attrs[i].value as Spanned<Expr>).node) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < mk.children.length() {
+            if markupChildHasSyncWait(mk.children[j]) {
+                return true;
+            }
+            j = j + 1;
+        }
+        return false;
+        case.Call(callee, typeArgs, args, trailing):
+        if args.length() == 0 && trailing == null {
+            let _sww = switch callee.node {
+                case.Member(base, field): {
+                    if field == "wait" {
+                        return true;
+                    }
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        if exprHasSyncWait(callee.node) {
+            return true;
+        }
+        let i2 = 0;
+        while i2 < args.length() {
+            if exprHasSyncWait(args[i2].value.node) {
+                return true;
+            }
+            i2 = i2 + 1;
+        }
+        if trailing != null && blockHasSyncWait(trailing as Block) {
+            return true;
+        }
+        return false;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        if !isAsync {
+            return false;
+        }
+        switch body {
+            case.Block(b): return blockHasSyncWait(b);
+            case.Expr(x): return exprHasSyncWait(x.node);
+        }
+        return false;
+        case.Binary(op, lhs, rhs): return exprHasSyncWait(lhs.node) || exprHasSyncWait(rhs.node);
+        case.Is(base, target): return exprHasSyncWait(base.node);
+        case.Unary(op, rhs): return exprHasSyncWait(rhs.node);
+        case.Postfix(op, ex): return exprHasSyncWait(ex.node);
+        case.Ternary(cond, thenE, otherwise): return exprHasSyncWait(cond.node) || exprHasSyncWait(thenE.node) || exprHasSyncWait(otherwise.node);
+        case.Coalesce(lhs, rhs): return exprHasSyncWait(lhs.node) || exprHasSyncWait(rhs.node);
+        case.OptChain(base, field): return exprHasSyncWait(base.node);
+        case.OptCall(base, field, args):
+        if exprHasSyncWait(base.node) {
+            return true;
+        }
+        let i3 = 0;
+        while i3 < args.length() {
+            if exprHasSyncWait(args[i3].value.node) {
+                return true;
+            }
+            i3 = i3 + 1;
+        }
+        return false;
+        case.Range(lo, hi, inclusive): return exprHasSyncWait(lo.node) || exprHasSyncWait(hi.node);
+        case.Index(base, index): return exprHasSyncWait(base.node) || exprHasSyncWait(index.node);
+        case.Member(base, field): return exprHasSyncWait(base.node);
+        case.Interp(parts):
+        let i4 = 0;
+        while i4 < parts.length() {
+            if interpPartHasSyncWait(parts[i4]) {
+                return true;
+            }
+            i4 = i4 + 1;
+        }
+        return false;
+        case.Bytes(xs): return false;
+        case.Array(elems):
+        let i5 = 0;
+        while i5 < elems.length() {
+            if exprHasSyncWait(elems[i5].expr.node) {
+                return true;
+            }
+            i5 = i5 + 1;
+        }
+        return false;
+        case.Record(entries):
+        let i6 = 0;
+        while i6 < entries.length() {
+            if exprHasSyncWait(recordVal(entries[i6]).node) {
+                return true;
+            }
+            i6 = i6 + 1;
+        }
+        return false;
+        case.MapLiteral(entries):
+        let i7 = 0;
+        while i7 < entries.length() {
+            if exprHasSyncWait(mapVal(entries[i7]).node) {
+                return true;
+            }
+            i7 = i7 + 1;
+        }
+        return false;
+        case.Macro(name, macroArgs, bracket):
+        let i8 = 0;
+        while i8 < macroArgs.length() {
+            if exprHasSyncWait(macroArgs[i8].node) {
+                return true;
+            }
+            i8 = i8 + 1;
+        }
+        return false;
+        case.UnsafeBlock(b): return blockHasSyncWait(b);
+        case.Await(x): return exprHasSyncWait(x.node);
+        case.Propagate(x): return exprHasSyncWait(x.node);
+        case.Tuple(items):
+        let i9 = 0;
+        while i9 < items.length() {
+            if exprHasSyncWait(items[i9].node) {
+                return true;
+            }
+            i9 = i9 + 1;
+        }
+        return false;
+        case.TupleGet(base, idx): return exprHasSyncWait(base.node);
+        case.Switch(scrutinee, cases, defaultBody):
+        if exprHasSyncWait(scrutinee.node) {
+            return true;
+        }
+        let i10 = 0;
+        while i10 < cases.length() {
+            if cases[i10].guardExpr != null && exprHasSyncWait((cases[i10].guardExpr as Spanned<Expr>).node) {
+                return true;
+            }
+            if switchExprBodyHasSyncWait(cases[i10].body) {
+                return true;
+            }
+            i10 = i10 + 1;
+        }
+        if defaultBody != null {
+            switch defaultBody as SwitchExprBody {
+                case.Expr(x): return exprHasSyncWait(x.node);
+                case.Block(b): return blockHasSyncWait(b);
+            }
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn blockHasSyncWait(b: Block): Bool {
+    let i = 0;
+    while i < b.stmts.length() {
+        if stmtHasSyncWait(b.stmts[i].node) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn stmtHasSyncWait(s: Stmt): Bool {
+    switch s {
+        case.Var(mutable, isStatic, name, ty, value): return exprHasSyncWait(value.node);
+        case.Assign(target, op, value): return exprHasSyncWait(target.node) || exprHasSyncWait(value.node);
+        case.Expr(e): return exprHasSyncWait(e.node);
+        case.Assert(e): return exprHasSyncWait(e.node);
+        case.Return(v):
+        if v != null {
+            return exprHasSyncWait((v as Spanned<Expr>).node);
+        }
+        return false;
+        case.Throw(v):
+        if v != null {
+            return exprHasSyncWait((v as Spanned<Expr>).node);
+        }
+        return false;
+        case.If(cond, thenBlock, otherwise):
+        let c = false;
+        let c = ifCondHasSyncWait(cond);
+        if c || blockHasSyncWait(thenBlock) {
+            return true;
+        }
+        if otherwise != null {
+            switch otherwise as Else {
+                case.Block(b): return blockHasSyncWait(b);
+                case.If(st): return stmtHasSyncWait(st.node);
+            }
+        }
+        return false;
+        case.While(cond, body): return exprHasSyncWait(cond.node) || blockHasSyncWait(body);
+        case.DoWhile(body, cond): return exprHasSyncWait(cond.node) || blockHasSyncWait(body);
+        case.For(binding, iter, body): return exprHasSyncWait(iter.node) || blockHasSyncWait(body);
+        case.Switch(scrutinee, cases, defaultBody):
+        if exprHasSyncWait(scrutinee.node) {
+            return true;
+        }
+        let i = 0;
+        while i < cases.length() {
+            if cases[i].guardExpr != null && exprHasSyncWait((cases[i].guardExpr as Spanned<Expr>).node) {
+                return true;
+            }
+            let j = 0;
+            while j < cases[i].body.length() {
+                if stmtHasSyncWait(cases[i].body[j].node) {
+                    return true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let k = 0;
+            while k < db.length() {
+                if stmtHasSyncWait(db[k].node) {
+                    return true;
+                }
+                k = k + 1;
+            }
+        }
+        return false;
+        case.Defer(b): return blockHasSyncWait(b);
+        case.UnsafeBlock(b): return blockHasSyncWait(b);
+        case.ArenaBlock(arena, body): return blockHasSyncWait(body);
+        case.Slot(name, body): return blockHasSyncWait(body);
+        case.Spread(value): return exprHasSyncWait(value.node);
+        case.Guard(name, value, otherwise): return exprHasSyncWait(value.node) || blockHasSyncWait(otherwise);
+        case.Try(body, catchClause, finallyBlock):
+        if blockHasSyncWait(body) {
+            return true;
+        }
+        if catchClause != null && blockHasSyncWait((catchClause as CatchClause).body) {
+            return true;
+        }
+        if finallyBlock != null && blockHasSyncWait(finallyBlock as Block) {
+            return true;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn bodyHasSyncWait(body: FnBody): Bool {
+    switch body {
+        case.Block(b): return blockHasSyncWait(b);
+        case.Expr(e): return exprHasSyncWait(e.node);
+    }
+}
+
+fn checkAwaitOutsideAsync(module: Module): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        let _sw3 = switch decl.node {
+            case.Fn(f): {
+                if !f.isAsync {
+                    let _swf = switch f.body {
+                        case.Block(b): {
+                            if blockHasAwait(b) {
+                                out.push(new Diagnostic(Code.E109, "await is only valid inside async functions").withSpan(decl.span));
+                            }
+                            0
+                        }
+                        case.Expr(e): {
+                            if exprHasAwait(e.node) {
+                                out.push(new Diagnostic(Code.E109, "await is only valid inside async functions").withSpan(e.span));
+                            }
+                            0
+                        }
+                        default: {
+                            0
+                        }
+                    };
+                }
+                0
+            }
+            case.Class(a1, n1, t1, e1, w1, members, at1, d1): {
+                checkAwaitMembers(members, out);
+                0
+            }
+            case.Struct(a2, n2, t2, members, at2, d2): {
+                checkAwaitMembers(members, out);
+                0
+            }
+            case.Trait(a3, n3, members, d3): {
+                checkAwaitMembers(members, out);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        di = di + 1;
+    }
+    return out;
+}
+
+fn checkAwaitMembers(members: Array<Spanned<ClassMember>>, out: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < members.length() {
+        let m = members[i];
+        let _sw4 = switch m.node {
+            case.Method(f): {
+                if !f.isAsync {
+                    let hit = false;
+                    let _swh = switch f.body {
+                        case.Block(b): {
+                            hit = blockHasAwait(b);
+                            0
+                        }
+                        case.Expr(e): {
+                            hit = exprHasAwait(e.node);
+                            0
+                        }
+                        default: {
+                            0
+                        }
+                    };
+                    if hit {
+                        out.push(new Diagnostic(Code.E109, "await is only valid inside async functions").withSpan(m.span));
+                    }
+                }
+                0
+            }
+            case.Init(params, body): {
+                if blockHasAwait(body) {
+                    out.push(new Diagnostic(Code.E109, "await is only valid inside async functions").withSpan(m.span));
+                }
+                0
+            }
+            case.Deinit(body): {
+                if blockHasAwait(body) {
+                    out.push(new Diagnostic(Code.E109, "await is only valid inside async functions").withSpan(m.span));
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn checkAsyncRetTypes(module: Module): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let _swr2 = switch decl.node {
+            case.Fn(f): {
+                if f.isAsync && isVoidRet(f.ret) {
+                    out.push(new Diagnostic(Code.E108, "async fn `" + f.name + "` cannot return Void; declare a value type T (use Int for status codes)").withSpan(decl.span));
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn checkNoPollDecls(module: Module): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let name = "";
+        let hasName = false;
+        let _sw5 = switch decl.node {
+            case.Enum(a1, n1, t1, m1, at1, d1): {
+                name = n1;
+                hasName = true;
+                0
+            }
+            case.Class(a2, n2, t2, e2, w2, m2, at2, d2): {
+                name = n2;
+                hasName = true;
+                0
+            }
+            case.Struct(a3, n3, t3, m3, at3, d3): {
+                name = n3;
+                hasName = true;
+                0
+            }
+            case.Record(a4, n4, t4, f4, at4, d4): {
+                name = n4;
+                hasName = true;
+                0
+            }
+            case.Interface(a5, n5, t5, m5, d5): {
+                name = n5;
+                hasName = true;
+                0
+            }
+            case.Trait(a6, n6, m6, d6): {
+                name = n6;
+                hasName = true;
+                0
+            }
+            default: {
+                0
+            }
+        };
+        if hasName && name == "Poll" {
+            out.push(new Diagnostic(Code.E111, "`Poll` was retired with the polling model; use `Promise` with `await` or `.wait()` instead").withSpan(decl.span));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn checkWaitInsideAsync(module: Module): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let decl = module.decls[di];
+        let _sw6 = switch decl.node {
+            case.Fn(f): {
+                if f.isAsync && bodyHasSyncWait(f.body) {
+                    out.push(new Diagnostic(Code.E108, "Synchronous wait() cannot be invoked from an async function; use 'await' instead").withSpan(decl.span));
+                }
+                0
+            }
+            case.Class(a1, n1, t1, e1, w1, members, at1, d1): {
+                checkWaitMembers(members, out);
+                0
+            }
+            case.Struct(a2, n2, t2, members, at2, d2): {
+                checkWaitMembers(members, out);
+                0
+            }
+            case.Trait(a3, n3, members, d3): {
+                checkWaitMembers(members, out);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        di = di + 1;
+    }
+    return out;
+}
+
+fn checkWaitMembers(members: Array<Spanned<ClassMember>>, out: Array<Diagnostic>): Void {
+    let i = 0;
+    while i < members.length() {
+        let m = members[i];
+        let _sw7 = switch m.node {
+            case.Method(f): {
+                if f.isAsync && bodyHasSyncWait(f.body) {
+                    out.push(new Diagnostic(Code.E108, "Synchronous wait() cannot be invoked from an async function; use 'await' instead").withSpan(m.span));
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn awaitPositionError(span: Span): Diagnostic {
+    return new Diagnostic(Code.E108, "await is only supported in `let`, expression, `return`, or `throw` position; loop and branch bodies may suspend, but conditions, assignment targets, assertions, and destructuring cannot").withSpan(span);
+}
+
+fn checkAwaitPositionsBlock(body: Block, diags: Array<Diagnostic>): Bool {
+    return checkAwaitPositionsVec(body.stmts, diags);
+}
+
+fn checkAwaitPositionsVec(stmts: Array<Spanned<Stmt>>, diags: Array<Diagnostic>): Bool {
+    let i = 0;
+    while i < stmts.length() {
+        if !checkAwaitPositionsStmt(stmts[i], diags) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checkAwaitPositionsStmt(s: Spanned<Stmt>, diags: Array<Diagnostic>): Bool {
+    return checkAwaitPositionsStmtInner(s, s.node, diags);
+}
+
+fn checkAwaitPositionsStmtInner(s: Spanned<Stmt>, node: Stmt, diags: Array<Diagnostic>): Bool {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        return true;
+        case.Expr(e):
+        return true;
+        case.Return(v):
+        return true;
+        case.Throw(v):
+        return true;
+        case.Assign(target, op, value):
+        if exprHasAwait(target.node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        return true;
+        case.If(cond, thenBlock, otherwise):
+        let condOk = ifCondAwaitFree(cond);
+        if !condOk {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        if !checkAwaitPositionsBlock(thenBlock, diags) {
+            return false;
+        }
+        if otherwise != null {
+            switch otherwise as Else {
+                case.Block(b): return checkAwaitPositionsBlock(b, diags);
+                case.If(inner): return checkAwaitPositionsStmt(inner, diags);
+            }
+        }
+        return true;
+        case.While(condW, body):
+        if exprHasAwait(condW.node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        return checkAwaitPositionsBlock(body, diags);
+        case.DoWhile(body, condDW):
+        if exprHasAwait(condDW.node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        return checkAwaitPositionsBlock(body, diags);
+        case.For(binding, iter, body):
+        if exprHasAwait(iter.node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        return checkAwaitPositionsBlock(body, diags);
+        case.Switch(scrutinee, cases, defaultBody):
+        if exprHasAwait(scrutinee.node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        let ci = 0;
+        while ci < cases.length() {
+            if cases[ci].guardExpr != null {
+                let g = cases[ci].guardExpr as Spanned<Expr>;
+                if exprHasAwait(g.node) {
+                    diags.push(awaitPositionError(g.span));
+                    return false;
+                }
+            }
+            if !checkAwaitPositionsVec(cases[ci].body, diags) {
+                return false;
+            }
+            ci = ci + 1;
+        }
+        if defaultBody != null && !checkAwaitPositionsVec(defaultBody as Array<Spanned<Stmt>>, diags) {
+            return false;
+        }
+        return true;
+        case.Try(body, catchClause, finallyBlock):
+        if !checkAwaitPositionsBlock(body, diags) {
+            return false;
+        }
+        if catchClause != null && !checkAwaitPositionsBlock((catchClause as CatchClause).body, diags) {
+            return false;
+        }
+        if finallyBlock != null && !checkAwaitPositionsBlock(finallyBlock as Block, diags) {
+            return false;
+        }
+        return true;
+        case.Defer(b):
+        return checkAwaitPositionsBlock(b, diags);
+        case.UnsafeBlock(b):
+        return checkAwaitPositionsBlock(b, diags);
+        case.ArenaBlock(arena, body):
+        return checkAwaitPositionsBlock(body, diags);
+        case.Guard(name, value, otherwise):
+        if exprHasAwait(value.node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        return checkAwaitPositionsBlock(otherwise, diags);
+        default:
+        if stmtHasAwait(node) {
+            diags.push(awaitPositionError(s.span));
+            return false;
+        }
+        return true;
+    }
+}
+
+fn directAwaits(e: Expr, out: Array<Spanned<Expr>>): Void {
+    switch e {
+        case.Await(inner):
+        out.push(exprCopy(inner));
+        return;
+        case.Markup(mk):
+        let ai = 0;
+        while ai < mk.attrs.length() {
+            if mk.attrs[ai].value != null {
+                directAwaits((mk.attrs[ai].value as Spanned<Expr>).node, out);
+            }
+            ai = ai + 1;
+        }
+        let ci = 0;
+        while ci < mk.children.length() {
+            directMarkupChild(mk.children[ci], out);
+            ci = ci + 1;
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        directAwaits(lhs.node, out);
+        directAwaits(rhs.node, out);
+        return;
+        case.Is(base, target):
+        directAwaits(base.node, out);
+        return;
+        case.Unary(op, rhs):
+        directAwaits(rhs.node, out);
+        return;
+        case.Postfix(op, ex):
+        directAwaits(ex.node, out);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        directAwaits(cond.node, out);
+        directAwaits(thenE.node, out);
+        directAwaits(otherwise.node, out);
+        return;
+        case.Coalesce(lhs, rhs):
+        directAwaits(lhs.node, out);
+        directAwaits(rhs.node, out);
+        return;
+        case.OptChain(base, field):
+        directAwaits(base.node, out);
+        return;
+        case.OptCall(base, field, optArgs):
+        directAwaits(base.node, out);
+        let i = 0;
+        while i < optArgs.length() {
+            directAwaits(optArgs[i].value.node, out);
+            i = i + 1;
+        }
+        return;
+        case.Range(lo, hi, inclusive):
+        directAwaits(lo.node, out);
+        directAwaits(hi.node, out);
+        return;
+        case.Call(callee, typeArgs, callArgs, trailing):
+        directAwaits(callee.node, out);
+        let i2 = 0;
+        while i2 < callArgs.length() {
+            directAwaits(callArgs[i2].value.node, out);
+            i2 = i2 + 1;
+        }
+        return;
+        case.Index(base, index):
+        directAwaits(base.node, out);
+        directAwaits(index.node, out);
+        return;
+        case.Member(base, field):
+        directAwaits(base.node, out);
+        return;
+        case.Bytes(xs):
+        return;
+        case.Array(elems):
+        let i3 = 0;
+        while i3 < elems.length() {
+            directAwaits(elems[i3].expr.node, out);
+            i3 = i3 + 1;
+        }
+        return;
+        case.Record(entries):
+        directRecordEntries(entries, out);
+        return;
+        case.MapLiteral(mapEntries):
+        directMapEntries(mapEntries, out);
+        return;
+        case.Macro(name, macroArgs, bracket):
+        let i6 = 0;
+        while i6 < macroArgs.length() {
+            directAwaits(macroArgs[i6].node, out);
+            i6 = i6 + 1;
+        }
+        return;
+        case.Interp(parts):
+        let i7 = 0;
+        while i7 < parts.length() {
+            directInterpPart(parts[i7], out);
+            i7 = i7 + 1;
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn substDirectAwaits(s: Spanned<Expr>, tmps: Array<String>): Void {
+    substDirectAwaitsInner(s, s.node, tmps);
+}
+
+fn substDirectAwaitsInner(s: Spanned<Expr>, node: Expr, tmps: Array<String>): Void {
+    switch node {
+        case.Await(inner):
+        let tmp = "__aw" + tmps.length().toString();
+        tmps.push(tmp);
+        s.node = Expr.Ident(tmp);
+        return;
+        case.Markup(mk):
+        let ai = 0;
+        while ai < mk.attrs.length() {
+            if mk.attrs[ai].value != null {
+                substDirectAwaits(mk.attrs[ai].value as Spanned<Expr>, tmps);
+            }
+            ai = ai + 1;
+        }
+        let ci = 0;
+        while ci < mk.children.length() {
+            substMarkupChild(mk.children[ci], tmps);
+            ci = ci + 1;
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        substDirectAwaits(lhs, tmps);
+        substDirectAwaits(rhs, tmps);
+        return;
+        case.Is(base, target):
+        substDirectAwaits(base, tmps);
+        return;
+        case.Unary(op, rhs):
+        substDirectAwaits(rhs, tmps);
+        return;
+        case.Postfix(op, ex):
+        substDirectAwaits(ex, tmps);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        substDirectAwaits(cond, tmps);
+        substDirectAwaits(thenE, tmps);
+        substDirectAwaits(otherwise, tmps);
+        return;
+        case.Coalesce(lhs, rhs):
+        substDirectAwaits(lhs, tmps);
+        substDirectAwaits(rhs, tmps);
+        return;
+        case.OptChain(base, field):
+        substDirectAwaits(base, tmps);
+        return;
+        case.OptCall(base, field, optArgs):
+        substDirectAwaits(base, tmps);
+        let i = 0;
+        while i < optArgs.length() {
+            substDirectAwaits(optArgs[i].value, tmps);
+            i = i + 1;
+        }
+        return;
+        case.Range(lo, hi, inclusive):
+        substDirectAwaits(lo, tmps);
+        substDirectAwaits(hi, tmps);
+        return;
+        case.Call(callee, typeArgs, callArgs, trailing):
+        substDirectAwaits(callee, tmps);
+        let i2 = 0;
+        while i2 < callArgs.length() {
+            substDirectAwaits(callArgs[i2].value, tmps);
+            i2 = i2 + 1;
+        }
+        return;
+        case.Index(base, index):
+        substDirectAwaits(base, tmps);
+        substDirectAwaits(index, tmps);
+        return;
+        case.Member(base, field):
+        substDirectAwaits(base, tmps);
+        return;
+        case.Bytes(xs):
+        return;
+        case.Array(elems):
+        let i3 = 0;
+        while i3 < elems.length() {
+            substDirectAwaits(elems[i3].expr, tmps);
+            i3 = i3 + 1;
+        }
+        return;
+        case.Record(entries):
+        substRecordEntries(entries, tmps);
+        return;
+        case.MapLiteral(mapEntries):
+        substMapEntries(mapEntries, tmps);
+        return;
+        case.Macro(name, macroArgs, bracket):
+        let i6 = 0;
+        while i6 < macroArgs.length() {
+            substDirectAwaits(macroArgs[i6], tmps);
+            i6 = i6 + 1;
+        }
+        return;
+        case.Interp(parts):
+        let i7 = 0;
+        while i7 < parts.length() {
+            substInterpPart(parts[i7], tmps);
+            i7 = i7 + 1;
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn awaitTmpsToUnwrap(s: Spanned<Expr>, tmps: Array<String>): Void {
+    awaitTmpsToUnwrapInner(s, s.node, tmps);
+}
+
+fn awaitTmpsToUnwrapInner(s: Spanned<Expr>, node: Expr, tmps: Array<String>): Void {
+    switch node {
+        case.Ident(name):
+        let i = 0;
+        while i < tmps.length() {
+            if tmps[i] == name {
+                let spn = s.span;
+                s.node = Expr.Call(sp(Expr.Member(sp(Expr.Ident(name), zeroSpan()), "unwrap"), spn), [], [], null);
+                return;
+            }
+            i = i + 1;
+        }
+        return;
+        case.Markup(mk):
+        let ai = 0;
+        while ai < mk.attrs.length() {
+            if mk.attrs[ai].value != null {
+                awaitTmpsToUnwrap(mk.attrs[ai].value as Spanned<Expr>, tmps);
+            }
+            ai = ai + 1;
+        }
+        let ci = 0;
+        while ci < mk.children.length() {
+            unwrapMarkupChild(mk.children[ci], tmps);
+            ci = ci + 1;
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        awaitTmpsToUnwrap(lhs, tmps);
+        awaitTmpsToUnwrap(rhs, tmps);
+        return;
+        case.Is(base, target):
+        awaitTmpsToUnwrap(base, tmps);
+        return;
+        case.Unary(op, rhs):
+        awaitTmpsToUnwrap(rhs, tmps);
+        return;
+        case.Postfix(op, ex):
+        awaitTmpsToUnwrap(ex, tmps);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        awaitTmpsToUnwrap(cond, tmps);
+        awaitTmpsToUnwrap(thenE, tmps);
+        awaitTmpsToUnwrap(otherwise, tmps);
+        return;
+        case.Coalesce(lhs, rhs):
+        awaitTmpsToUnwrap(lhs, tmps);
+        awaitTmpsToUnwrap(rhs, tmps);
+        return;
+        case.OptChain(base, field):
+        awaitTmpsToUnwrap(base, tmps);
+        return;
+        case.OptCall(base, field, optArgs):
+        awaitTmpsToUnwrap(base, tmps);
+        let i = 0;
+        while i < optArgs.length() {
+            awaitTmpsToUnwrap(optArgs[i].value, tmps);
+            i = i + 1;
+        }
+        return;
+        case.Range(lo, hi, inclusive):
+        awaitTmpsToUnwrap(lo, tmps);
+        awaitTmpsToUnwrap(hi, tmps);
+        return;
+        case.Call(callee, typeArgs, callArgs, trailing):
+        awaitTmpsToUnwrap(callee, tmps);
+        let i2 = 0;
+        while i2 < callArgs.length() {
+            awaitTmpsToUnwrap(callArgs[i2].value, tmps);
+            i2 = i2 + 1;
+        }
+        return;
+        case.Index(base, index):
+        awaitTmpsToUnwrap(base, tmps);
+        awaitTmpsToUnwrap(index, tmps);
+        return;
+        case.Member(base, field):
+        awaitTmpsToUnwrap(base, tmps);
+        return;
+        case.Bytes(xs):
+        return;
+        case.Array(elems):
+        let i2b = 0;
+        while i2b < elems.length() {
+            awaitTmpsToUnwrap(elems[i2b].expr, tmps);
+            i2b = i2b + 1;
+        }
+        return;
+        case.Record(entries):
+        unwrapRecordEntries(entries, tmps);
+        return;
+        case.MapLiteral(mapEntries):
+        unwrapMapEntries(mapEntries, tmps);
+        return;
+        case.Macro(name, macroArgs, bracket):
+        let i5 = 0;
+        while i5 < macroArgs.length() {
+            awaitTmpsToUnwrap(macroArgs[i5], tmps);
+            i5 = i5 + 1;
+        }
+        return;
+        case.Interp(parts):
+        let i6 = 0;
+        while i6 < parts.length() {
+            unwrapInterpPart(parts[i6], tmps);
+            i6 = i6 + 1;
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn rewriteAwaitsInExpr(s: Spanned<Expr>, prefix: Array<Spanned<Stmt>>): Void {
+    let kids: Array<Spanned<Expr>> = [];
+    directAwaits(s.node, kids);
+    if kids.length == 0 {
+        return;
+    }
+    let tmps: Array<String> = [];
+    substDirectAwaits(s, tmps);
+    awaitTmpsToUnwrap(s, tmps);
+    let i = 0;
+    while i < tmps.length() {
+        let child = kids[i];
+        let span = child.span;
+        let varStmt = Stmt.Var(false, false, tmps[i], null, waitCall(exprSpannedCopy(child)));
+        prefix.push(sp(varStmt, span));
+        i = i + 1;
+    }
+}
+
+fn settleReturn(wr: String, inline: Bool): Spanned<Stmt> {
+    if inline {
+        return mkStmtZ(Stmt.Return(exExpr(Expr.Member(identZ(wr), "promise"))));
+    }
+    return mkStmtZ(Stmt.Return(null));
+}
+
+class StmtsResult {
+    let ok: Bool;
+    let stmts: Array<Spanned<Stmt>>;
+
+    init(ok: Bool, stmts: Array<Spanned<Stmt>>) {
+        this.ok = ok;
+        this.stmts = stmts;
+    }
+}
+
+fn convertReturnsVec(stmts: Array<Spanned<Stmt>>, wr: String, inline: Bool, tag: BoxTagResult, diags: Array<Diagnostic>): StmtsResult {
+    return convertReturnsVecIn(stmts, wr, inline, tag, false, diags);
+}
+
+fn convertOneStmt(s: Spanned<Stmt>, wr: String, inline: Bool, tag: BoxTagResult, inTry: Bool, diags: Array<Diagnostic>): StmtsResult {
+    return convertOneStmtInner(s, s.node, wr, inline, tag, inTry, diags);
+}
+
+fn convertOneStmtInner(sIn: Spanned<Stmt>, nodeIn: Stmt, wr: String, inline: Bool, tag: BoxTagResult, inTry: Bool, diags: Array<Diagnostic>): StmtsResult {
+    let s = stmtSpannedCopy(sIn);
+    let node = stmtNodeOfCopy(s);
+    let produced: Array<Spanned<Stmt>> = [];
+    let span = s.span;
+    switch node {
+        case.Return(v):
+        if v == null {
+            diags.push(new Diagnostic(Code.E108, "async fn must return a value; bare `return` cannot settle its Promise").withSpan(span));
+            return new StmtsResult(false, produced);
+        }
+        let e = v as Spanned<Expr>;
+        let prefix: Array<Spanned<Stmt>> = [];
+        rewriteAwaitsInExpr(e, prefix);
+        let pi = 0;
+        while pi < prefix.length() {
+            produced.push(stmtSpannedCopy(stmtSpannedCopy(prefix[pi])));
+            pi = pi + 1;
+        }
+        produced.push(stmtSpannedCopy(fulfillCall(wr, e, tag)));
+        produced.push(stmtSpannedCopy(settleReturn(wr, inline)));
+        return new StmtsResult(true, produced);
+        case.Throw(v):
+        if v == null {
+            produced.push(stmtSpannedCopy(sp(Stmt.Throw(null), span)));
+        } else {
+            let e2 = v as Spanned<Expr>;
+            let prefix2: Array<Spanned<Stmt>> = [];
+            rewriteAwaitsInExpr(e2, prefix2);
+            let pi2 = 0;
+            while pi2 < prefix2.length() {
+                produced.push(stmtSpannedCopy(stmtSpannedCopy(prefix2[pi2])));
+                pi2 = pi2 + 1;
+            }
+            if inTry {
+                produced.push(stmtSpannedCopy(sp(Stmt.Throw(e2), span)));
+            } else {
+                produced.push(stmtSpannedCopy(rejectCall(wr, e2)));
+                produced.push(stmtSpannedCopy(settleReturn(wr, inline)));
+            }
+        }
+        return new StmtsResult(true, produced);
+        case.Var(mutable, isStatic, name, ty, value):
+        let prefix3: Array<Spanned<Stmt>> = [];
+        rewriteAwaitsInExpr(value, prefix3);
+        let pi3 = 0;
+        while pi3 < prefix3.length() {
+            produced.push(stmtSpannedCopy(stmtSpannedCopy(prefix3[pi3])));
+            pi3 = pi3 + 1;
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Var(mutable, isStatic, name, ty, value), span)));
+        return new StmtsResult(true, produced);
+        case.Expr(e3):
+        let prefix4: Array<Spanned<Stmt>> = [];
+        rewriteAwaitsInExpr(e3, prefix4);
+        let pi4 = 0;
+        while pi4 < prefix4.length() {
+            produced.push(stmtSpannedCopy(stmtSpannedCopy(prefix4[pi4])));
+            pi4 = pi4 + 1;
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Expr(e3), span)));
+        return new StmtsResult(true, produced);
+        case.Assign(target, op, value):
+        let prefix5: Array<Spanned<Stmt>> = [];
+        rewriteAwaitsInExpr(value, prefix5);
+        let pi5 = 0;
+        while pi5 < prefix5.length() {
+            produced.push(stmtSpannedCopy(stmtSpannedCopy(prefix5[pi5])));
+            pi5 = pi5 + 1;
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Assign(target, op, value), span)));
+        return new StmtsResult(true, produced);
+        case.If(cond, thenBlock, otherwise):
+        let rt = convertReturnsBlockIn(thenBlock, wr, inline, tag, inTry, diags);
+        if !rt.ok {
+            return new StmtsResult(false, produced);
+        }
+        let elseResult = convertElseReturns(otherwise, wr, inline, tag, inTry, diags);
+        if !elseResult.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.If(cond, thenBlock, elseResult.otherwise), span)));
+        return new StmtsResult(true, produced);
+        case.While(cond, body):
+        let rw = convertReturnsBlockIn(body, wr, inline, tag, inTry, diags);
+        if !rw.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.While(cond, body), span)));
+        return new StmtsResult(true, produced);
+        case.DoWhile(body, cond):
+        let rd = convertReturnsBlockIn(body, wr, inline, tag, inTry, diags);
+        if !rd.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.DoWhile(body, cond), span)));
+        return new StmtsResult(true, produced);
+        case.For(binding, iter, body):
+        let rf = convertReturnsBlockIn(body, wr, inline, tag, inTry, diags);
+        if !rf.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.For(binding, iter, body), span)));
+        return new StmtsResult(true, produced);
+        case.Switch(scrutinee, cases, defaultBody):
+        let ci = 0;
+        let failed = false;
+        while ci < cases.length() {
+            let rc = convertReturnsVecIn(cases[ci].body, wr, inline, tag, inTry, diags);
+            if !rc.ok {
+                failed = true;
+            } else {
+                cases[ci].body = rc.stmts;
+            }
+            ci = ci + 1;
+        }
+        if failed {
+            return new StmtsResult(false, produced);
+        }
+        let newDefault: Array<Spanned<Stmt>>? = defaultBody;
+        if defaultBody != null {
+            let rdef = convertReturnsVecIn(defaultBody as Array<Spanned<Stmt>>, wr, inline, tag, inTry, diags);
+            if !rdef.ok {
+                return new StmtsResult(false, produced);
+            }
+            newDefault = rdef.stmts;
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Switch(scrutinee, cases, newDefault), span)));
+        return new StmtsResult(true, produced);
+        case.Try(body, catchClause, finallyBlock):
+        let rt2 = convertReturnsBlockIn(body, wr, inline, tag, true, diags);
+        if !rt2.ok {
+            return new StmtsResult(false, produced);
+        }
+        if catchClause != null {
+            let cc = catchClause as CatchClause;
+            let rc2 = convertReturnsBlockIn(cc.body, wr, inline, tag, true, diags);
+            if !rc2.ok {
+                return new StmtsResult(false, produced);
+            }
+        }
+        if finallyBlock != null {
+            let fb = finallyBlock as Block;
+            let rf2 = convertReturnsBlockIn(fb, wr, inline, tag, true, diags);
+            if !rf2.ok {
+                return new StmtsResult(false, produced);
+            }
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Try(body, catchClause, finallyBlock), span)));
+        return new StmtsResult(true, produced);
+        case.Defer(b):
+        let rdefer = convertReturnsBlockIn(b, wr, inline, tag, inTry, diags);
+        if !rdefer.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Defer(b), span)));
+        return new StmtsResult(true, produced);
+        case.UnsafeBlock(b):
+        let ru = convertReturnsBlockIn(b, wr, inline, tag, inTry, diags);
+        if !ru.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.UnsafeBlock(b), span)));
+        return new StmtsResult(true, produced);
+        case.ArenaBlock(arena, body):
+        let prefix6: Array<Spanned<Stmt>> = [];
+        rewriteAwaitsInExpr(arena, prefix6);
+        let pi6 = 0;
+        while pi6 < prefix6.length() {
+            produced.push(stmtSpannedCopy(stmtSpannedCopy(prefix6[pi6])));
+            pi6 = pi6 + 1;
+        }
+        let ra = convertReturnsBlockIn(body, wr, inline, tag, inTry, diags);
+        if !ra.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.ArenaBlock(arena, body), span)));
+        return new StmtsResult(true, produced);
+        case.Guard(name, value, otherwise):
+        let rg = convertReturnsBlockIn(otherwise, wr, inline, tag, inTry, diags);
+        if !rg.ok {
+            return new StmtsResult(false, produced);
+        }
+        produced.push(stmtSpannedCopy(sp(Stmt.Guard(name, value, otherwise), span)));
+        return new StmtsResult(true, produced);
+        default:
+        produced.push(stmtSpannedCopy(sp(node, span)));
+        return new StmtsResult(true, produced);
+    }
+    return new StmtsResult(true, produced);
+}
+
+fn convertReturnsVecIn(stmtsIn: Array<Spanned<Stmt>>, wr: String, inline: Bool, tag: BoxTagResult, inTry: Bool, diags: Array<Diagnostic>): StmtsResult {
+    let out: Array<Spanned<Stmt>> = [];
+    let i = 0;
+    while i < stmtsIn.length() {
+        let r = convertOneStmt(stmtsIn[i], wr, inline, tag, inTry, diags);
+        if !r.ok {
+            return new StmtsResult(false, out);
+        }
+        let j = 0;
+        while j < r.stmts.length() {
+            out.push(stmtSpannedCopy(r.stmts[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return new StmtsResult(true, out);
+}
+
+fn convertReturnsBlockIn(block: Block, wr: String, inline: Bool, tag: BoxTagResult, inTry: Bool, diags: Array<Diagnostic>): StmtsResult {
+    let r = convertReturnsVecIn(block.stmts, wr, inline, tag, inTry, diags);
+    if r.ok {
+        block.stmts = r.stmts;
+    }
+    return r;
+}
+
+fn blockDiverges(b: Block): Bool {
+    return stmtsDiverge(b.stmts);
+}
+
+fn stmtsDiverge(stmts: Array<Spanned<Stmt>>): Bool {
+    if stmts.length == 0 {
+        return false;
+    }
+    return stmtDiverges(stmts[stmts.length() - 1].node);
+}
+
+fn isTrueLit(e: Spanned<Expr>): Bool {
+    switch e.node {
+        case.Bool(v): return v;
+        default: return false;
+    }
+}
+
+fn stmtDiverges(s: Stmt): Bool {
+    switch s {
+        case.Return(v): return true;
+        case.Throw(v): return true;
+        case.If(cond, thenBlock, otherwise):
+        let t = blockDiverges(thenBlock);
+        let e = false;
+        if otherwise != null {
+            let _sw15 = switch otherwise as Else {
+                case.Block(b): {
+                    e = blockDiverges(b);
+                    0
+                }
+                case.If(x): {
+                    e = stmtDiverges(x.node);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return t && e;
+        case.Switch(scrutinee, cases, defaultBody):
+        if cases.length == 0 {
+            return false;
+        }
+        let ci = 0;
+        while ci < cases.length() {
+            if cases[ci].body.length == 0 || !stmtDiverges(cases[ci].body[cases[ci].body.length() - 1].node) {
+                return false;
+            }
+            ci = ci + 1;
+        }
+        if defaultBody == null {
+            return false;
+        }
+        let db = defaultBody as Array<Spanned<Stmt>>;
+        if db.length == 0 {
+            return false;
+        }
+        return stmtDiverges(db[db.length() - 1].node);
+        case.While(cond, body): return isTrueLit(cond) && blockDiverges(body);
+        case.DoWhile(body, cond): return blockDiverges(body);
+        case.Try(body, catchClause, finallyBlock):
+        if !blockDiverges(body) {
+            return false;
+        }
+        if catchClause == null {
+            return true;
+        }
+        return blockDiverges((catchClause as CatchClause).body);
+        case.UnsafeBlock(b): return blockDiverges(b);
+        case.ArenaBlock(arena, body): return blockDiverges(body);
+        default: return false;
+    }
+}
+
+fn hoistAwaitReturns(body: Block): Void {
+    let old = body.stmts;
+    let out: Array<Spanned<Stmt>> = [];
+    let n = 0;
+    let i = 0;
+    while i < old.length() {
+        let s = old[i];
+        let isAwaitReturn = false;
+        let retExpr: Spanned<Expr>? = null;
+        let _sw16 = switch s.node {
+            case.Return(v): {
+                if v != null && exprHasAwait((v as Spanned<Expr>).node) {
+                    isAwaitReturn = true;
+                    retExpr = v as Spanned<Expr>;
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        if isAwaitReturn {
+            let name = "__ret" + n.toString();
+            n = n + 1;
+            out.push(mkStmtZ(Stmt.Var(true, false, name, null, exprSpannedCopy(retExpr as Spanned<Expr>))));
+            out.push(mkStmtZ(Stmt.Return(identZ(name))));
+        } else {
+            out.push(stmtSpannedCopy(s));
+        }
+        i = i + 1;
+    }
+    body.stmts = out;
+}
+
+class NameAllocator {
+    let next: Int;
+
+    init() {
+        this.next = 0;
+    }
+
+    fn fresh(kind: String): String {
+        let name = "__rnx_async_" + kind + "_" + this.next.toString();
+        this.next = this.next + 1;
+        return name;
+    }
+}
+
+fn manifestTy(name: String): Type {
+    if endsWithStrLocal(name, ">") && startsWithStrLocal(name, "Array<") {
+        let inner = name.slice(6, name.length() - 1);
+        return new Type(["Array"], [manifestTy(inner)], false, null, [], []);
+    }
+    return plainTy(name);
+}
+
+fn endsWithStrLocal(s: String, suffix: String): Bool {
+    if s.length() < suffix.length() {
+        return false;
+    }
+    return s.slice(s.length() - suffix.length(), s.length()) == suffix;
+}
+
+fn startsWithStrLocal(s: String, prefix: String): Bool {
+    if s.length() < prefix.length() {
+        return false;
+    }
+    return s.slice(0, prefix.length()) == prefix;
+}
+
+fn importHasSymbol(module: Module, symbol: String): Bool {
+    let di = 0;
+    while di < module.decls.length() {
+        let found = false;
+        let _swi = switch module.decls[di].node {
+            case.Import(dd): {
+                let _sws = switch dd.source {
+                    case.Runtime(modName): {
+                        let _swc = switch dd.clause {
+                            case.Named(specs): {
+                                let si = 0;
+                                while si < specs.length() {
+                                    let sig = specs[si].nativeFn;
+                                    if sig != null {
+                                        let sigv = sig as NativeFnSig;
+                                        if sigv.name == symbol || sigv.alias != null && (sigv.alias as String) == symbol {
+                                            found = true;
+                                        }
+                                    }
+                                    si = si + 1;
+                                }
+                                0
+                            }
+                            default: {
+                                0
+                            }
+                        };
+                        0
+                    }
+                    default: {
+                        0
+                    }
+                };
+                0
+            }
+            default: {
+                0
+            }
+        };
+        if found {
+            return true;
+        }
+        di = di + 1;
+    }
+    return false;
+}
+
+fn ensureImport(module: Module, symbol: String, moduleName: String, paramTys: Array<String>, retTy: String): Void {
+    if importHasSymbol(module, symbol) {
+        return;
+    }
+    let params: Array<Param> = [];
+    let pi = 0;
+    while pi < paramTys.length() {
+        params.push(new Param("p" + pi.toString(), zeroSpan(), manifestTy(paramTys[pi]), null, false, false, false));
+        pi = pi + 1;
+    }
+    let sig2 = new NativeFnSig(symbol, params, manifestTy(retTy), null, null, null);
+    let spec = new ImportSpecifier(symbol, null, false, sig2);
+    let imp = new ImportDecl(ImportClause.Named([spec]), ImportSource.Runtime(moduleName), zeroSpan());
+    module.decls.push(sp(Decl.Import(imp), zeroSpan()));
+}
+
+fn moduleNamesOf(module: Module): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < module.decls.length() {
+        let declName = declTopName(module.decls[i].node);
+        if declName != null {
+            out.push(declName as String);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn declTopName(d: Decl): String? {
+    switch d {
+        case.Class(a1, n1, t1, e1, w1, m1, at1, d1): return n1;
+        case.Struct(a2, n2, t2, m2, at2, d2): return n2;
+        case.Trait(a3, n3, m3, d3): return n3;
+        case.Interface(a4, n4, t4, m4, d4): return n4;
+        case.Enum(a5, n5, t5, m5, at5, d5): return n5;
+        case.Record(a6, n6, t6, f6, at6, d6): return n6;
+        case.Fn(f): return f.name;
+        case.Const(a7, n7, t7, v7, d7): return n7;
+        case.Extension(a8, t8, m8, d8): return null;
+        default: return null;
+    }
+}
+
+class FnSig {
+    let name: String;
+    let ret: Type;
+    let isAsync: Bool;
+
+    init(name: String, ret: Type, isAsync: Bool) {
+        this.name = name;
+        this.ret = ret;
+        this.isAsync = isAsync;
+    }
+}
+
+fn fnSigInsert(sigs: Array<FnSig>, name: String, ret: Type, isAsync: Bool): Void {
+    let i = 0;
+    while i < sigs.length() {
+        if sigs[i].name == name {
+            sigs[i] = new FnSig(name, typeCopy(ret), isAsync);
+            return;
+        }
+        i = i + 1;
+    }
+    sigs.push(new FnSig(name, typeCopy(ret), isAsync));
+}
+
+fn fnSigInsertIfAbsent(sigs: Array<FnSig>, name: String, ret: Type, isAsync: Bool): Void {
+    if fnSigOf(sigs, name) == null {
+        sigs.push(new FnSig(name, typeCopy(ret), isAsync));
+    }
+}
+
+fn fnSigOf(sigs: Array<FnSig>, name: String): FnSig? {
+    let i = 0;
+    while i < sigs.length() {
+        if sigs[i].name == name {
+            return sigs[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn buildFnSigs(module: Module): Array<FnSig> {
+    let sigs: Array<FnSig> = [];
+    let di = 0;
+    while di < module.decls.length() {
+        let _sw1 = switch module.decls[di].node {
+            case.Fn(f): {
+                let rty = tyIntPre();
+                if f.ret != null {
+                    rty = typeCopy(f.ret as Type);
+                }
+                fnSigInsert(sigs, f.name, rty, f.isAsync);
+                0
+            }
+            default: {
+                0
+            }
+        };
+        di = di + 1;
+    }
+    let ci = 0;
+    while ci < module.decls.length() {
+        let _sw2 = switch module.decls[ci].node {
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs): {
+                let shortC = shortName(name);
+                let mi = 0;
+                while mi < members.length() {
+                    let _swm = switch members[mi].node {
+                        case.Method(f): {
+                            let qualified = shortC + "." + f.name;
+                            if fnSigOf(sigs, qualified) == null {
+                                let rty2 = tyIntPre();
+                                if f.ret != null {
+                                    rty2 = typeCopy(f.ret as Type);
+                                }
+                                sigs.push(new FnSig(qualified, rty2, f.isAsync));
+                            }
+                            0
+                        }
+                        default: {
+                            0
+                        }
+                    };
+                    mi = mi + 1;
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        ci = ci + 1;
+    }
+    return sigs;
+}
+
+fn expandAsync(module: Module, diags: Array<Diagnostic>): Void {
+    liftAsyncClosures(module);
+    let globals = moduleNamesOf(module);
+    let sigs = buildFnSigs(module);
+    let alloc = new NameAllocator();
+    let mutAnyAsync = false;
+    let iBox = [false];
+    let idx = 0;
+    while idx < module.decls.length() {
+        let fDecl = fnDeclAt(module.decls[idx]);
+        if fDecl == null {
+            idx = idx + 1;
+            continue;
+        }
+        let f = fDecl as FnDecl;
+        if !f.isAsync {
+            idx = idx + 1;
+            continue;
+        }
+        let isEntry = f.name == "Main" || f.name == "main";
+        let outName = "";
+        if isEntry {
+            outName = "__" + f.name + "_async";
+        }
+        mutAnyAsync = true;
+        let next = expandPromiseFn(module, idx, outName, !isEntry, diags, alloc, globals, sigs);
+        idx = next;
+    }
+    expandEntryDriver(module, "Main");
+    expandEntryDriver(module, "main");
+    if mutAnyAsync {
+        ensureImport(module, "__rnx_any_box", "core", ["Int", "Any"], "Any");
+        ensureImport(module, "__rnx_sched_drain", "sync", ["Int"], "Int");
+        ensureImport(module, "__rnx_sched_wait_activity", "sync", ["Int"], "Int");
+    }
+}
+
+fn fnDeclAt(d: Spanned<Decl>): FnDecl? {
+    switch d.node {
+        case.Fn(f): return f;
+        default: return null;
+    }
+}
+
+fn liftAsyncClosures(module: Module): Void {}
+
+fn expandPromiseFn(module: Module, pos: Int, outName: String, spawn: Bool, diags: Array<Diagnostic>, alloc: NameAllocator, globals: Array<String>, sigs: Array<FnSig>): Int {
+    let next = pos + 1;
+    let decl = module.decls[pos];
+    let span = decl.span;
+    let f0 = fnDeclAt(decl) as FnDecl;
+    let fname = f0.name;
+    let retOpt = f0.ret;
+    let body = takeFnBodyBlock(f0);
+    if isVoidRet(retOpt) {
+        diags.push(new Diagnostic(Code.E108, "async fn `" + fname + "` cannot return Void; declare a value type T (use Int for status codes)").withSpan(span));
+        restoreFnBody(f0, body);
+        return next;
+    }
+    let implicitInt = retOpt == null;
+    let declared = tyIntPre();
+    if retOpt != null {
+        declared = typeCopy(retOpt as Type);
+    }
+    let t = resolvedAsyncRet(declared);
+    hoistAwaitReturns(body);
+    if !checkAwaitPositionsBlock(body, diags) {
+        restoreFnBody(f0, body);
+        return next;
+    }
+    if !implicitInt && !blockDiverges(body) {
+        diags.push(new Diagnostic(Code.E108, "async fn `" + fname + "` may complete without returning a value, leaving its Promise unsettled; add a `return` on all paths").withSpan(span));
+        restoreFnBody(f0, body);
+        return next;
+    }
+    let wr = "__wr";
+    let tag = boxTagFor(declared);
+    if spawn {
+        let eligEnv = new V2Env();
+        let epi = 0;
+        while epi < f0.params.length() {
+            if f0.params[epi].ty != null {
+                envInsert(eligEnv, f0.params[epi].name, f0.params[epi].ty as Type, true);
+            } else {
+                envInsert(eligEnv, f0.params[epi].name, plainTy("Any"), false);
+            }
+            epi = epi + 1;
+        }
+        collectTypesBlock(eligEnv, sigs, body);
+        if v2Eligible(body, eligEnv, sigs) {
+            let header = fnDeclCopy(f0);
+            module.decls[pos].node = Decl.Fn(emptyFnDecl());
+            let v2res = expandV2(module, pos, header, t, tag, body, implicitInt, diags, alloc, sigs);
+            if v2res.ok {
+                return pos + v2res.count;
+            }
+            module.decls[pos].node = Decl.Fn(v2res.header);
+            return next;
+        }
+    }
+    let converted = convertReturnsVec(body.stmts, wr, !spawn, tag, diags);
+    if !converted.ok {
+        restoreFnBody(f0, body);
+        return next;
+    }
+    body.stmts = converted.stmts;
+    if implicitInt && !blockDiverges(body) {
+        body.stmts.push(fulfillCall(wr, intLitZ(0), new BoxTagResult(true, 0)));
+    }
+    let catchBlock = new Block([], [rejectCall(wr, identZ("__er"))]);
+    let catchClause = new CatchClause("__er", catchBlock);
+    let tryStmt = mkStmtZ(Stmt.Try(body, catchClause, null));
+    if !spawn {
+        inlineEntryBody(module, pos, fname, t, tryStmt, wr);
+        return next;
+    }
+    let workerParams: Array<Param> = [];
+    let voidTy = new Type(["std.prelude.Void"], [], false, null, [], []);
+    let workerBodyStmts: Array<Spanned<Stmt>> = [];
+    workerBodyStmts.push(tryStmt);
+    let worker = Expr.Closure(false, false, workerParams, voidTy, false, FnBody.Block(new Block([], workerBodyStmts)));
+    let tok = "__tok";
+    let spawnCall = callZ(memberZ(identZ("Thread"), "spawn"), [exExpr(worker)]);
+    let spawnStmt = mkStmtZ(Stmt.Var(false, false, tok, null, spawnCall));
+    let guardCond = exExpr(Expr.Binary(BinOp.Lt, identZ(tok), intLitZ(0)));
+    let guardThenStmts: Array<Spanned<Stmt>> = [];
+    guardThenStmts.push(rejectCall(wr, exExpr(strLitExpr("async worker thread failed to spawn"))));
+    let guardStmt = mkStmtZ(Stmt.If(IfCond.Expr(guardCond), new Block([], guardThenStmts), null));
+    let withResolvers = exExpr(Expr.Call(memberZ(identZ(promisePath()), "withResolvers"), [typeCopy(t)], [], null));
+    let outerBody: Array<Spanned<Stmt>> = [];
+    outerBody.push(mkStmtZ(Stmt.Var(false, false, wr, null, withResolvers)));
+    outerBody.push(spawnStmt);
+    outerBody.push(guardStmt);
+    outerBody.push(mkStmtZ(Stmt.Return(exExpr(Expr.Member(identZ(wr), "promise")))));
+    if outName != "" {
+        f0.name = outName;
+    } else {
+        f0.name = fname;
+    }
+    f0.isAsync = false;
+    setRetPromise(f0, t);
+    f0.body = FnBody.Block(new Block([], outerBody));
+    return next;
+}
+
+fn takeFnBodyBlock(f: FnDecl): Block {
+    let body = f.body;
+    switch body {
+        case.Block(b):
+        f.body = FnBody.Block(new Block([], []));
+        return b;
+        case.Expr(e):
+        f.body = FnBody.Block(new Block([], []));
+        let stmts: Array<Spanned<Stmt>> = [];
+        stmts.push(sp(Stmt.Return(e), zeroSpan()));
+        return new Block([], stmts);
+    }
+}
+
+fn restoreFnBody(f: FnDecl, body: Block): Void {
+    f.body = FnBody.Block(body);
+}
+
+fn inlineEntryBody(module: Module, pos: Int, fname: String, t: Type, tryStmt: Spanned<Stmt>, wr: String): Void {
+    let withResolvers = exExpr(Expr.Call(memberZ(identZ(promisePath()), "withResolvers"), [typeCopy(t)], [], null));
+    let outer: Array<Spanned<Stmt>> = [];
+    outer.push(mkStmtZ(Stmt.Var(false, false, wr, null, withResolvers)));
+    outer.push(tryStmt);
+    outer.push(mkStmtZ(Stmt.Return(exExpr(Expr.Member(identZ(wr), "promise")))));
+    let f = fnDeclAt(module.decls[pos]) as FnDecl;
+    f.name = "__" + fname + "_async";
+    f.isAsync = false;
+    setRetPromise(f, t);
+    f.body = FnBody.Block(new Block([], outer));
+}
+
+fn expandEntryDriver(module: Module, entry: String): Void {
+    let inner = "__" + entry + "_async";
+    let di = 0;
+    while di < module.decls.length() {
+        let f = fnDeclAt(module.decls[di]);
+        if f != null && (f as FnDecl).name == entry && !(f as FnDecl).isAsync {
+            return;
+        }
+        di = di + 1;
+    }
+    let pos = -1;
+    let di2 = 0;
+    while di2 < module.decls.length() {
+        let f2 = fnDeclAt(module.decls[di2]);
+        if f2 != null && (f2 as FnDecl).name == inner && !(f2 as FnDecl).isAsync {
+            pos = di2;
+        }
+        di2 = di2 + 1;
+    }
+    if pos < 0 {
+        return;
+    }
+    let span = module.decls[pos].span;
+    let pumpCond = exExpr(Expr.Unary(UnOp.Not, exExpr(Expr.Call(memberZ(identZ("__p"), "settled"), [], [], null))));
+    let pumpBody: Array<Spanned<Stmt>> = [];
+    pumpBody.push(mkStmtZ(Stmt.Expr(callZ(identZ("__rnx_sched_drain"), [intLitZ(64)]))));
+    pumpBody.push(mkStmtZ(Stmt.Expr(callZ(identZ("__rnx_sched_wait_activity"), [intLitZ(10)]))));
+    let pump = mkStmtZ(Stmt.While(pumpCond, new Block([], pumpBody)));
+    let waited = waitCall(identZ("__p"));
+    let driverStmts: Array<Spanned<Stmt>> = [];
+    driverStmts.push(mkStmtZ(Stmt.Var(false, false, "__p", null, callZ(identZ(inner), []))));
+    driverStmts.push(pump);
+    driverStmts.push(mkStmtZ(Stmt.Var(false, false, "__r", null, waited)));
+    let okCase = new SwitchCase(Pattern.Enum(["Ok"], [Pattern.Literal(identZ("__v"))]), null, [mkStmtZ(Stmt.Return(identZ("__v")))]);
+    let errArgs: Array<Spanned<Expr>> = [];
+    errArgs.push(identZ("__e"));
+    errArgs.push(callZ(memberZ(identZ("__p"), "foreignHandle"), []));
+    let errReturn = mkStmtZ(Stmt.Return(callZ(identZ("std.async.reportUnhandled"), errArgs)));
+    let errCase = new SwitchCase(Pattern.Enum(["Err"], [Pattern.Literal(identZ("__e"))]), null, [errReturn]);
+    let cases: Array<SwitchCase> = [];
+    cases.push(okCase);
+    cases.push(errCase);
+    driverStmts.push(mkStmtZ(Stmt.Switch(identZ("__r"), cases, null)));
+    let driverFn = new FnDecl(Visibility.Internal, entry, [], [], tyIntPre(), false, false, false, false, false, false, false, FnBody.Block(new Block([], driverStmts)), [], emptyDocs());
+    let driverDecl = sp(Decl.Fn(driverFn), span);
+    let newDecls: Array<Spanned<Decl>> = [];
+    let ni = 0;
+    while ni < module.decls.length() {
+        newDecls.push(declSpannedCopy(module.decls[ni]));
+        if ni == pos {
+            newDecls.push(driverDecl);
+        }
+        ni = ni + 1;
+    }
+    module.decls = newDecls;
+}
+
+class InferResult {
+    let has: Bool;
+    let ty: Type;
+
+    init(has: Bool, ty: Type) {
+        this.has = has;
+        this.ty = ty;
+    }
+}
+
+fn inferNone(): InferResult {
+    return new InferResult(false, plainTy("Any"));
+}
+
+fn inferSome(t: Type): InferResult {
+    return new InferResult(true, t);
+}
+
+class V2Env {
+    let names: Array<String>;
+    let tys: Array<Type>;
+    let hasTys: Array<Bool>;
+
+    init() {
+        this.names = [];
+        this.tys = [];
+        this.hasTys = [];
+    }
+}
+
+fn envInsert(env: V2Env, name: String, ty: Type, hasTy: Bool): Void {
+    let i = 0;
+    while i < env.names.length() {
+        if env.names[i] == name {
+            env.tys[i] = typeCopy(ty);
+            env.hasTys[i] = hasTy;
+            return;
+        }
+        i = i + 1;
+    }
+    env.names.push(name);
+    env.tys.push(typeCopy(ty));
+    env.hasTys.push(hasTy);
+}
+
+fn envInsertResult(env: V2Env, name: String, val: InferResult): Void {
+    if val.has {
+        envInsert(env, name, val.ty, true);
+    } else {
+        envInsert(env, name, plainTy("Any"), false);
+    }
+}
+
+fn envGet(env: V2Env, name: String): InferResult {
+    let i = 0;
+    while i < env.names.length() {
+        if env.names[i] == name {
+            if env.hasTys[i] {
+                return inferSome(typeCopy(env.tys[i]));
+            }
+            return inferNone();
+        }
+        i = i + 1;
+    }
+    return inferNone();
+}
+
+fn promiseInnerOf(t: Type): InferResult {
+    if t.fnSig == null && t.tuple.length == 0 && t.args.length == 1 && t.path.length > 0 && shortName(t.path[t.path.length - 1]) == "Promise" {
+        return inferSome(typeCopy(t.args[0]));
+    }
+    return inferNone();
+}
+
+fn inferExprType(e: Expr, env: V2Env, sigs: Array<FnSig>): InferResult {
+    switch e {
+        case.Int(v): return inferSome(plainTy("Int"));
+        case.UInt(v): return inferSome(plainTy("UInt"));
+        case.Float(v): return inferSome(plainTy("Float"));
+        case.Bool(b): return inferSome(plainTy("Bool"));
+        case.Interp(parts): return inferSome(plainTy("String"));
+        case.Null: return inferNone();
+        case.Ident(n): return envGet(env, n);
+        case.Cast(ex, ty): return inferSome(typeCopy(ty));
+        case.Await(inner):
+        let it = inferExprType(inner.node, env, sigs);
+        if it.has {
+            return promiseInnerOf(it.ty);
+        }
+        return inferNone();
+        case.Call(callee, typeArgs, args, trailing):
+        switch callee.node {
+            case.Ident(n):
+            let sig = fnSigOf(sigs, n);
+            if sig == null {
+                return inferNone();
+            }
+            let sv = sig as FnSig;
+            if sv.isAsync {
+                return inferSome(tyPromise(resolvedAsyncRet(sv.ret)));
+            }
+            return inferSome(typeCopy(sv.ret));
+            case.Member(base, field):
+            let _swi = switch base.node {
+                case.Ident(root): {
+                    if shortName(root) == "Promise" && (field == "resolve" || field == "reject") {
+                        if args.length() > 0 {
+                            let inner0 = inferExprType(args[0].value.node, env, sigs);
+                            if inner0.has {
+                                return inferSome(tyPromise(inner0.ty));
+                            }
+                        }
+                        return inferNone();
+                    }
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+            let owner = inferOwnerName(base.node, env, sigs);
+            if owner == null {
+                return inferNone();
+            }
+            let msig = fnSigOf(sigs, (owner as String) + "." + field);
+            if msig == null {
+                return inferNone();
+            }
+            let msv = msig as FnSig;
+            if msv.isAsync {
+                return inferSome(tyPromise(resolvedAsyncRet(msv.ret)));
+            }
+            return inferSome(typeCopy(msv.ret));
+            default: return inferNone();
+        }
+        return inferNone();
+        case.Markup(mk):
+        if mk.callee == null {
+            return inferNone();
+        }
+        let calleeS = mk.callee as Spanned<Expr>;
+        switch calleeS.node {
+            case.Ident(n):
+            let sig2 = fnSigOf(sigs, n);
+            if sig2 == null {
+                sig2 = fnSigOf(sigs, shortName(n));
+            }
+            if sig2 == null {
+                return inferNone();
+            }
+            let sv2 = sig2 as FnSig;
+            if sv2.isAsync {
+                return inferSome(tyPromise(resolvedAsyncRet(sv2.ret)));
+            }
+            return inferSome(typeCopy(sv2.ret));
+            case.Member(base, field):
+            switch base.node {
+                case.Ident(root):
+                let msig2 = fnSigOf(sigs, shortName(root) + "." + field);
+                if msig2 == null {
+                    return inferNone();
+                }
+                let msv2 = msig2 as FnSig;
+                if msv2.isAsync {
+                    return inferSome(tyPromise(resolvedAsyncRet(msv2.ret)));
+                }
+                return inferSome(typeCopy(msv2.ret));
+                default: return inferNone();
+            }
+            return inferNone();
+            default: return inferNone();
+        }
+        return inferNone();
+        case.Binary(op, lhs, rhs):
+        let opName = binOpName(op);
+        if opName == "Eq" || opName == "NotEq" || opName == "Lt" || opName == "LtEq" || opName == "Gt" || opName == "GtEq" || opName == "And" || opName == "Or" {
+            return inferSome(plainTy("Bool"));
+        }
+        return inferExprType(lhs.node, env, sigs);
+        case.Unary(op, rhs):
+        if unOpName(op) == "Not" {
+            return inferSome(plainTy("Bool"));
+        }
+        return inferExprType(rhs.node, env, sigs);
+        case.Postfix(op, ex): return inferExprType(ex.node, env, sigs);
+        case.Ternary(cond, thenE, otherwise): return inferExprType(thenE.node, env, sigs);
+        case.Coalesce(lhs, rhs):
+        let lr = inferExprType(lhs.node, env, sigs);
+        if lr.has {
+            return lr;
+        }
+        return inferExprType(rhs.node, env, sigs);
+        default: return inferNone();
+    }
+}
+
+fn inferOwnerName(baseNode: Expr, env: V2Env, sigs: Array<FnSig>): String? {
+    let bt = inferExprType(baseNode, env, sigs);
+    if bt.has {
+        let short6 = tyShort(bt.ty);
+        if short6 != null {
+            return short6;
+        }
+    }
+    switch baseNode {
+        case.Ident(n): return shortName(n);
+        default: return null;
+    }
+}
+
+class AwaitPlacement {
+    let unsupported: Bool;
+    let env: V2Env;
+    let sigs: Array<FnSig>;
+
+    init(env: V2Env, sigs: Array<FnSig>) {
+        this.unsupported = false;
+        this.env = env;
+        this.sigs = sigs;
+    }
+}
+
+fn placementBlock(p: AwaitPlacement, b: Block): Void {
+    placementStmts(p, b.stmts);
+}
+
+fn placementStmts(p: AwaitPlacement, stmts: Array<Spanned<Stmt>>): Void {
+    let i = 0;
+    while i < stmts.length() {
+        placementStmt(p, stmts[i].node);
+        i = i + 1;
+    }
+}
+
+fn placementStmt(p: AwaitPlacement, s: Stmt): Void {
+    switch s {
+        case.Var(mutable, isStatic, name, ty, value):
+        placementExpr(p, value.node);
+        return;
+        case.Assign(target, op, value):
+        placementExpr(p, value.node);
+        return;
+        case.Expr(e):
+        placementExpr(p, e.node);
+        return;
+        case.Assert(e):
+        placementExpr(p, e.node);
+        return;
+        case.Return(v):
+        if v != null {
+            placementExpr(p, (v as Spanned<Expr>).node);
+        }
+        return;
+        case.Throw(v):
+        if v != null {
+            placementExpr(p, (v as Spanned<Expr>).node);
+        }
+        return;
+        case.If(cond, thenBlock, otherwise):
+        placementIfCond(p, cond);
+        placementBlock(p, thenBlock);
+        if otherwise != null {
+            placementElse(p, otherwise as Else);
+        }
+        return;
+        case.While(cond, body):
+        placementExpr(p, cond.node);
+        placementBlock(p, body);
+        return;
+        case.DoWhile(body, cond):
+        placementExpr(p, cond.node);
+        placementBlock(p, body);
+        return;
+        case.For(binding, iter, body):
+        placementExpr(p, iter.node);
+        if blockHasAwait(body) && (!forIterSupported(iter.node, p.env, p.sigs) || isManyBinding(binding)) {
+            p.unsupported = true;
+        }
+        placementBlock(p, body);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        placementExpr(p, scrutinee.node);
+        let ci = 0;
+        while ci < cases.length() {
+            if cases[ci].guardExpr != null {
+                placementExpr(p, (cases[ci].guardExpr as Spanned<Expr>).node);
+            }
+            placementStmts(p, cases[ci].body);
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            placementStmts(p, defaultBody as Array<Spanned<Stmt>>);
+        }
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        placementBlock(p, body);
+        if catchClause != null {
+            placementBlock(p, (catchClause as CatchClause).body);
+        }
+        if finallyBlock != null {
+            placementBlock(p, finallyBlock as Block);
+        }
+        return;
+        case.Defer(b):
+        if blockHasAwait(b) {
+            p.unsupported = true;
+        }
+        placementBlock(p, b);
+        return;
+        case.UnsafeBlock(b):
+        if blockHasAwait(b) {
+            p.unsupported = true;
+        }
+        placementBlock(p, b);
+        return;
+        case.ArenaBlock(arena, body):
+        if blockHasAwait(body) {
+            p.unsupported = true;
+        }
+        placementBlock(p, body);
+        return;
+        case.Slot(name, body):
+        if blockHasAwait(body) {
+            p.unsupported = true;
+        }
+        placementBlock(p, body);
+        return;
+        case.Guard(name, value, otherwise):
+        placementExpr(p, value.node);
+        if blockHasAwait(otherwise) {
+            p.unsupported = true;
+        }
+        placementBlock(p, otherwise);
+        return;
+        default:
+        return;
+    }
+}
+
+fn isManyBinding(b: ForBinding): Bool {
+    switch b {
+        case.Many(ns): return true;
+        case.One(n): return false;
+    }
+}
+
+fn placementExpr(p: AwaitPlacement, e: Expr): Void {
+    switch e {
+        case.Await(inner):
+        placementExpr(p, inner.node);
+        return;
+        case.Markup(mk):
+        let ai = 0;
+        while ai < mk.attrs.length() {
+            if mk.attrs[ai].value != null {
+                placementExpr(p, (mk.attrs[ai].value as Spanned<Expr>).node);
+            }
+            ai = ai + 1;
+        }
+        let ci = 0;
+        while ci < mk.children.length() {
+            placementMarkupChild(p, mk.children[ci]);
+            ci = ci + 1;
+        }
+        return;
+        case.Binary(op, lhs, rhs):
+        let _sw5 = switch op {
+            case.And: {
+                if exprHasAwait(lhs.node) || exprHasAwait(rhs.node) {
+                    p.unsupported = true;
+                }
+                0
+            }
+            case.Or: {
+                if exprHasAwait(lhs.node) || exprHasAwait(rhs.node) {
+                    p.unsupported = true;
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        placementExpr(p, lhs.node);
+        placementExpr(p, rhs.node);
+        return;
+        case.Ternary(cond, thenE, otherwise):
+        if exprHasAwait(cond.node) || exprHasAwait(thenE.node) || exprHasAwait(otherwise.node) {
+            p.unsupported = true;
+        }
+        placementExpr(p, cond.node);
+        placementExpr(p, thenE.node);
+        placementExpr(p, otherwise.node);
+        return;
+        case.Coalesce(lhs, rhs):
+        if exprHasAwait(lhs.node) || exprHasAwait(rhs.node) {
+            p.unsupported = true;
+        }
+        placementExpr(p, lhs.node);
+        placementExpr(p, rhs.node);
+        return;
+        case.OptChain(base, field):
+        if exprHasAwait(base.node) {
+            p.unsupported = true;
+        }
+        placementExpr(p, base.node);
+        return;
+        case.OptCall(base, field, args):
+        if exprHasAwait(base.node) {
+            p.unsupported = true;
+        }
+        let ai2 = 0;
+        while ai2 < args.length() {
+            if exprHasAwait(args[ai2].value.node) {
+                p.unsupported = true;
+            }
+            ai2 = ai2 + 1;
+        }
+        placementExpr(p, base.node);
+        let ai3 = 0;
+        while ai3 < args.length() {
+            placementExpr(p, args[ai3].value.node);
+            ai3 = ai3 + 1;
+        }
+        return;
+        case.Closure(decay, isAsync, params, ret, isThrows, body):
+        if !isAsync {
+            let _sw6 = switch body {
+                case.Block(b): {
+                    if blockHasAwait(b) {
+                        p.unsupported = true;
+                    }
+                    0
+                }
+                case.Expr(x): {
+                    if exprHasAwait(x.node) {
+                        p.unsupported = true;
+                    }
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.Call(callee, typeArgs, args, trailing):
+        placementExpr(p, callee.node);
+        let ai4 = 0;
+        while ai4 < args.length() {
+            placementExpr(p, args[ai4].value.node);
+            ai4 = ai4 + 1;
+        }
+        if trailing != null {
+            placementBlock(p, trailing as Block);
+        }
+        return;
+        case.Unary(op, rhs):
+        placementExpr(p, rhs.node);
+        return;
+        case.Is(base, target):
+        placementExpr(p, base.node);
+        return;
+        case.Member(base, field):
+        placementExpr(p, base.node);
+        return;
+        case.Postfix(op, ex):
+        placementExpr(p, ex.node);
+        return;
+        case.Index(base, index):
+        placementExpr(p, base.node);
+        placementExpr(p, index.node);
+        return;
+        case.Range(lo, hi, inclusive):
+        placementExpr(p, lo.node);
+        placementExpr(p, hi.node);
+        return;
+        case.Interp(parts):
+        let pi = 0;
+        while pi < parts.length() {
+            placementInterpPart(p, parts[pi]);
+            pi = pi + 1;
+        }
+        return;
+        case.Bytes(xs):
+        return;
+        case.Array(elems):
+        let ai5 = 0;
+        while ai5 < elems.length() {
+            placementExpr(p, elems[ai5].expr.node);
+            ai5 = ai5 + 1;
+        }
+        return;
+        case.Tuple(items):
+        let ti = 0;
+        while ti < items.length() {
+            placementExpr(p, items[ti].node);
+            ti = ti + 1;
+        }
+        return;
+        case.TupleGet(base, idx):
+        placementExpr(p, base.node);
+        return;
+        case.Record(entries):
+        let ri = 0;
+        while ri < entries.length() {
+            placementExpr(p, recordVal(entries[ri]).node);
+            ri = ri + 1;
+        }
+        return;
+        case.MapLiteral(entries):
+        let mi = 0;
+        while mi < entries.length() {
+            placementExpr(p, mapVal(entries[mi]).node);
+            mi = mi + 1;
+        }
+        return;
+        case.Macro(name, args, bracket):
+        let mai = 0;
+        while mai < args.length() {
+            placementExpr(p, args[mai].node);
+            mai = mai + 1;
+        }
+        return;
+        case.UnsafeBlock(b):
+        placementBlock(p, b);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        placementExpr(p, scrutinee.node);
+        let sci = 0;
+        while sci < cases.length() {
+            if cases[sci].guardExpr != null {
+                placementExpr(p, (cases[sci].guardExpr as Spanned<Expr>).node);
+            }
+            placementSwitchBody(p, cases[sci].body);
+            sci = sci + 1;
+        }
+        if defaultBody != null {
+            placementSwitchBody(p, defaultBody as SwitchExprBody);
+        }
+        return;
+        default:
+        return;
+    }
+}
+
+fn placementMarkupChild(p: AwaitPlacement, c: MarkupChild): Void {
+    switch c {
+        case.Text(t, spn): return;
+        case.Expr(x): placementExpr(p, x.node);
+        return;
+        case.Element(x): placementExpr(p, x.node);
+        return;
+    }
+}
+
+fn placementInterpPart(p: AwaitPlacement, part: InterpPart): Void {
+    switch part {
+        case.Text(t): return;
+        case.Expr(x): placementExpr(p, x.node);
+        return;
+    }
+}
+
+fn placementSwitchBody(p: AwaitPlacement, b: SwitchExprBody): Void {
+    switch b {
+        case.Expr(x): placementExpr(p, x.node);
+        return;
+        case.Block(blk): placementBlock(p, blk);
+        return;
+    }
+}
+
+fn collectTypesBlock(env: V2Env, sigs: Array<FnSig>, b: Block): Void {
+    collectTypesStmts(env, sigs, b.stmts);
+}
+
+fn collectTypesStmts(env: V2Env, sigs: Array<FnSig>, stmts: Array<Spanned<Stmt>>): Void {
+    let i = 0;
+    while i < stmts.length() {
+        collectTypesStmt(env, sigs, stmts[i].node);
+        i = i + 1;
+    }
+}
+
+fn collectTypesStmt(env: V2Env, sigs: Array<FnSig>, s: Stmt): Void {
+    switch s {
+        case.Var(mutable, isStatic, name, ty, value):
+        let inferred = inferNone();
+        if ty != null {
+            inferred = inferSome(ty as Type);
+        } else {
+            inferred = inferExprType(value.node, env, sigs);
+        }
+        envInsertResult(env, name, inferred);
+        return;
+        case.If(cond, thenBlock, otherwise):
+        collectTypesBlock(env, sigs, thenBlock);
+        if otherwise != null {
+            let _sw7 = switch otherwise as Else {
+                case.Block(b): {
+                    collectTypesBlock(env, sigs, b);
+                    0
+                }
+                case.If(st): {
+                    collectTypesStmt(env, sigs, st.node);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.While(cond, body):
+        collectTypesBlock(env, sigs, body);
+        return;
+        case.DoWhile(body, cond):
+        collectTypesBlock(env, sigs, body);
+        return;
+        case.For(binding, iter, body):
+        collectTypesBlock(env, sigs, body);
+        return;
+        case.Defer(b):
+        collectTypesBlock(env, sigs, b);
+        return;
+        case.UnsafeBlock(b):
+        collectTypesBlock(env, sigs, b);
+        return;
+        case.ArenaBlock(arena, body):
+        collectTypesBlock(env, sigs, body);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        let ci = 0;
+        while ci < cases.length() {
+            collectTypesStmts(env, sigs, cases[ci].body);
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            collectTypesStmts(env, sigs, defaultBody as Array<Spanned<Stmt>>);
+        }
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        collectTypesBlock(env, sigs, body);
+        if catchClause != null {
+            collectTypesBlock(env, sigs, (catchClause as CatchClause).body);
+        }
+        if finallyBlock != null {
+            collectTypesBlock(env, sigs, finallyBlock as Block);
+        }
+        return;
+        case.Guard(name, value, otherwise):
+        envInsertResult(env, name, inferExprType(value.node, env, sigs));
+        collectTypesBlock(env, sigs, otherwise);
+        return;
+        default:
+        return;
+    }
+}
+
+fn isArrayTypeOf(t: Type): Bool {
+    return t.fnSig == null && t.tuple.length == 0 && t.path.length > 0 && shortName(t.path[t.path.length - 1]) == "Array";
+}
+
+fn forIterSupported(iter: Expr, env: V2Env, sigs: Array<FnSig>): Bool {
+    switch iter {
+        case.Array(elems): return true;
+        case.Bytes(xs): return true;
+        case.Ident(n):
+        let gt = envGet(env, n);
+        if gt.has {
+            return isArrayTypeOf(gt.ty);
+        }
+        return false;
+        default:
+        let it = inferExprType(iter, env, sigs);
+        if it.has {
+            return isArrayTypeOf(it.ty);
+        }
+        return false;
+    }
+}
+
+fn v2Eligible(body: Block, env: V2Env, sigs: Array<FnSig>): Bool {
+    if !blockHasAwait(body) {
+        return false;
+    }
+    let scan = new AwaitPlacement(env, sigs);
+    placementBlock(scan, body);
+    return !scan.unsupported;
+}
+
+fn patternNamesOf(p: Pattern, out: Array<String>): Void {
+    switch p {
+        case.Literal(e):
+        switch e.node {
+            case.Ident(n):
+            if n.length() > 0 && isLowercaseFirst(n) {
+                out.push(n);
+            }
+            return;
+            default: return;
+        }
+        return;
+        case.Enum(path, args):
+        let i = 0;
+        while i < args.length() {
+            patternNamesOf(args[i], out);
+            i = i + 1;
+        }
+        return;
+        default: return;
+    }
+}
+
+fn isLowercaseFirst(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let cp = s.charCodeAt(0);
+    return cp >= 97 && cp <= 122;
+}
+
+class TyHint {
+    let hasTy: Bool;
+    let ty: Type;
+
+    init(hasTy: Bool, ty: Type) {
+        this.hasTy = hasTy;
+        this.ty = ty;
+    }
+}
+
+fn tyHintNone(): TyHint {
+    return new TyHint(false, plainTy("Any"));
+}
+
+fn tyHintSome(t: Type): TyHint {
+    return new TyHint(true, typeCopy(t));
+}
+
+fn cloneTyHints(xs: Array<TyHint>): Array<TyHint> {
+    let out: Array<TyHint> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(new TyHint(xs[i].hasTy, typeCopy(xs[i].ty)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cloneStrListA(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+class Suspension {
+    let promise: Spanned<Expr>;
+    let held: String;
+    let params: Array<String>;
+    let next: Int;
+    let fastGated: Bool;
+
+    init(promise: Spanned<Expr>, held: String, params: Array<String>, next: Int, fastGated: Bool) {
+        this.promise = promise;
+        this.held = held;
+        this.params = params;
+        this.next = next;
+        this.fastGated = fastGated;
+    }
+}
+
+class ReturnVia {
+    let target: String;
+    let args: Array<String>;
+
+    init(target: String, args: Array<String>) {
+        this.target = target;
+        this.args = args;
+    }
+}
+
+fn returnViaClone(rv: ReturnVia): ReturnVia {
+    return new ReturnVia(rv.target, cloneStrListA(rv.args));
+}
+
+class Handler {
+    let catchIdx: Int;
+    let args: Array<String>;
+    let exName: String;
+
+    init(catchIdx: Int, args: Array<String>, exName: String) {
+        this.catchIdx = catchIdx;
+        this.args = args;
+        this.exName = exName;
+    }
+}
+
+fn handlerClone(h: Handler): Handler {
+    return new Handler(h.catchIdx, cloneStrListA(h.args), h.exName);
+}
+
+class LoopCtx {
+    let after: Int;
+    let cont: Int;
+    let args: Array<String>;
+
+    init(after: Int, cont: Int, args: Array<String>) {
+        this.after = after;
+        this.cont = cont;
+        this.args = args;
+    }
+}
+
+class LoopPlan {
+    let kind: Int;
+    let cond: Spanned<Expr>;
+    let binding: ForBinding;
+    let iter: Spanned<Expr>;
+
+    init(kind: Int, cond: Spanned<Expr>, binding: ForBinding, iter: Spanned<Expr>) {
+        this.kind = kind;
+        this.cond = cond;
+        this.binding = binding;
+        this.iter = iter;
+    }
+}
+
+fn loopPlanWhile(cond: Spanned<Expr>): LoopPlan {
+    return new LoopPlan(0, cond, ForBinding.One(""), identZ(""));
+}
+
+fn loopPlanDoWhile(cond: Spanned<Expr>): LoopPlan {
+    return new LoopPlan(1, cond, ForBinding.One(""), identZ(""));
+}
+
+fn loopPlanFor(binding: ForBinding, iter: Spanned<Expr>): LoopPlan {
+    return new LoopPlan(2, identZ(""), binding, iter);
+}
+
+class Segment {
+    let name: String;
+    let stmts: Array<Spanned<Stmt>>;
+    let suspension: Suspension;
+    let hasSuspension: Bool;
+    let held: String;
+    let hasHeld: Bool;
+    let heldTy: Type;
+    let hasHeldTy: Bool;
+    let result: String;
+    let hasResult: Bool;
+    let resultTy: Type;
+    let hasResultTy: Bool;
+    let params: Array<String>;
+    let paramTys: Array<TyHint>;
+    let forked: Bool;
+    let handler: Handler;
+    let hasHandler: Bool;
+    let returnVia: ReturnVia;
+    let hasReturnVia: Bool;
+
+    init(name: String, params: Array<String>, paramTys: Array<TyHint>, forked: Bool) {
+        this.name = name;
+        this.stmts = [];
+        this.suspension = new Suspension(identZ(""), "", [], 0, false);
+        this.hasSuspension = false;
+        this.held = "";
+        this.hasHeld = false;
+        this.heldTy = plainTy("Any");
+        this.hasHeldTy = false;
+        this.result = "";
+        this.hasResult = false;
+        this.resultTy = plainTy("Any");
+        this.hasResultTy = false;
+        this.params = params;
+        this.paramTys = paramTys;
+        this.forked = forked;
+        this.handler = new Handler(0, [], "");
+        this.hasHandler = false;
+        this.returnVia = new ReturnVia("", []);
+        this.hasReturnVia = false;
+    }
+}
+
+class FrameContext {
+    let alloc: NameAllocator;
+    let frame: String;
+    let boxTag: BoxTagResult;
+    let segments: Array<Segment>;
+    let current: Int;
+    let live: Array<String>;
+    let env: V2Env;
+    let sigs: Array<FnSig>;
+    let awaitSeq: Int;
+    let handlers: Array<Handler>;
+    let loops: Array<LoopCtx>;
+    let returnVia: ReturnVia;
+    let hasReturnVia: Bool;
+
+    init(alloc: NameAllocator, frame: String, boxTag: BoxTagResult, params: Array<Param>, env: V2Env, sigs: Array<FnSig>) {
+        this.alloc = alloc;
+        this.frame = frame;
+        this.boxTag = boxTag;
+        this.env = env;
+        this.sigs = sigs;
+        let segName = alloc.fresh("resume");
+        let names: Array<String> = [];
+        let paramTys: Array<TyHint> = [];
+        let pi = 0;
+        while pi < params.length() {
+            names.push(params[pi].name);
+            if params[pi].ty != null {
+                paramTys.push(tyHintSome(params[pi].ty as Type));
+                envInsert(env, params[pi].name, params[pi].ty as Type, true);
+            } else {
+                paramTys.push(tyHintNone());
+                envInsert(env, params[pi].name, plainTy("Any"), false);
+            }
+            pi = pi + 1;
+        }
+        let first = new Segment(segName, cloneStrListA(names), paramTys, false);
+        this.segments = [first];
+        this.current = 0;
+        this.live = names;
+        this.awaitSeq = 0;
+        this.handlers = [];
+        this.loops = [];
+        this.returnVia = new ReturnVia("", []);
+        this.hasReturnVia = false;
+    }
+
+    fn push(s: Spanned<Stmt>): Void {
+        this.segments[this.current].stmts.push(stmtSpannedCopy(s));
+    }
+
+    fn freshLocal(kind: String): String {
+        return this.alloc.fresh(kind);
+    }
+
+    fn callSegment(idx: Int, args: Array<String>): Spanned<Stmt> {
+        return this.callSegmentRefs(idx, args);
+    }
+
+    fn callSegmentRefs(idx: Int, args: Array<String>): Spanned<Stmt> {
+        let callArgs: Array<Spanned<Expr>> = [];
+        callArgs.push(identZ(this.frame));
+        let i = 0;
+        while i < args.length() {
+            callArgs.push(identZ(args[i]));
+            i = i + 1;
+        }
+        return mkStmtZ(Stmt.Expr(callZ(identZ(this.segments[idx].name), callArgs)));
+    }
+
+    fn emitInto(idx: Int, stmts: Array<Spanned<Stmt>>): Void {
+        let saved = this.current;
+        this.current = idx;
+        emitStatements(this, stmts);
+        this.current = saved;
+    }
+
+    fn paramTypes(): Array<TyHint> {
+        let out: Array<TyHint> = [];
+        let i = 0;
+        while i < this.live.length() {
+            let gt = envGet(this.env, this.live[i]);
+            if gt.has {
+                out.push(tyHintSome(gt.ty));
+            } else {
+                out.push(tyHintNone());
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn freshSegment(params: Array<String>, paramTys: Array<TyHint>, held: String, hasHeld: Bool, heldTy: InferResult, result: String, hasResult: Bool, resultTy: InferResult): Int {
+        let name = this.alloc.fresh("resume");
+        let seg = new Segment(name, params, paramTys, false);
+        seg.held = held;
+        seg.hasHeld = hasHeld;
+        if heldTy.has {
+            seg.heldTy = typeCopy(heldTy.ty);
+            seg.hasHeldTy = true;
+        }
+        seg.result = result;
+        seg.hasResult = hasResult;
+        if resultTy.has {
+            seg.resultTy = typeCopy(resultTy.ty);
+            seg.hasResultTy = true;
+        }
+        if this.handlers.length() > 0 {
+            seg.handler = handlerClone(this.handlers[this.handlers.length() - 1]);
+            seg.hasHandler = true;
+        }
+        if this.hasReturnVia {
+            seg.returnVia = returnViaClone(this.returnVia);
+            seg.hasReturnVia = true;
+        }
+        this.segments.push(seg);
+        return this.segments.length() - 1;
+    }
+
+    fn freshNamedSegment(kind: String, params: Array<String>, paramTys: Array<TyHint>): Int {
+        let name = this.alloc.fresh(kind);
+        let seg = new Segment(name, params, paramTys, true);
+        if this.handlers.length() > 0 {
+            seg.handler = handlerClone(this.handlers[this.handlers.length() - 1]);
+            seg.hasHandler = true;
+        }
+        this.segments.push(seg);
+        return this.segments.length() - 1;
+    }
+
+    fn suspend(held: String, result: String, promiseTy: InferResult): Int {
+        let params = cloneStrListA(this.live);
+        let paramTys = this.paramTypes();
+        let resultTy = inferNone();
+        if promiseTy.has {
+            resultTy = promiseInnerOf(promiseTy.ty);
+        }
+        let next = this.segments.length();
+        let idx = this.freshSegment(params, paramTys, held, true, promiseTy, result, true, resultTy);
+        let nextName = this.segments[idx].name;
+        let fast = resultTy.has;
+        if fast {
+            let state1 = exExpr(Expr.Binary(BinOp.Eq, memberZ(identZ(held), "_state"), intLitZ(1)));
+            let args: Array<Spanned<Expr>> = [];
+            args.push(identZ(this.frame));
+            args.push(identZ(held));
+            let pi2 = 0;
+            while pi2 < params.length() {
+                args.push(identZ(params[pi2]));
+                pi2 = pi2 + 1;
+            }
+            args.push(memberZ(identZ(held), "_value"));
+            let callNext = mkStmtZ(Stmt.Expr(callZ(identZ(nextName), args)));
+            let state2 = exExpr(Expr.Binary(BinOp.Eq, memberZ(identZ(held), "_state"), intLitZ(2)));
+            let rejectCall = callZ(memberZ(memberZ(identZ(this.frame), "wr"), "reject"), [memberZ(identZ(held), "_reason")]);
+            let suspendAssigns = new Block([], [assignStmtZ(memberZ(identZ(this.frame), "held"), identZ(held)), assignStmtZ(memberZ(identZ(this.frame), "pc"), intLitZ(next))]);
+            let inner = Stmt.If(IfCond.Expr(state2), new Block([], [mkStmtZ(Stmt.Expr(rejectCall))]), Else.Block(suspendAssigns));
+            let outer = Stmt.If(IfCond.Expr(state1), new Block([], [callNext]), Else.If(sp(inner, zeroSpan())));
+            this.push(mkStmtZ(outer));
+        } else {
+            this.push(assignStmtZ(memberZ(identZ(this.frame), "held"), identZ(held)));
+            this.push(assignStmtZ(memberZ(identZ(this.frame), "pc"), intLitZ(next)));
+        }
+        let curSeg = this.segments[this.current];
+        curSeg.suspension = new Suspension(identZ(held), held, cloneStrListA(params), next, fast);
+        curSeg.hasSuspension = true;
+        this.current = idx;
+        this.live.push(result);
+        envInsertResult(this.env, result, resultTy);
+        return idx;
+    }
+
+    fn callResumeWith(idx: Int, extra: Array<String>): Spanned<Stmt> {
+        let refs: Array<String> = [];
+        let i = 0;
+        while i < this.live.length() {
+            refs.push(this.live[i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < extra.length() {
+            refs.push(extra[j]);
+            j = j + 1;
+        }
+        return this.callSegmentRefs(idx, refs);
+    }
+
+    fn startBranch(stmts: Array<Spanned<Stmt>>, params: Array<String>, paramTys: Array<TyHint>): Int {
+        let saved = this.current;
+        let idx = this.freshSegment(params, paramTys, "", false, inferNone(), "", false, inferNone());
+        this.current = idx;
+        emitStatements(this, stmts);
+        this.current = saved;
+        return idx;
+    }
+
+    fn forkIf(cond: IfCond, thenBlock: Block, otherwise: Else?, hasOtherwise: Bool, tail: Array<Spanned<Stmt>>): Void {
+        let heldO: Else? = otherwise;
+        let base = this.live.length();
+        let thenParams = cloneStrListA(this.live);
+        let thenLocal = "";
+        let isLet = false;
+        let _sw8 = switch cond {
+            case.Let(n2, v2): {
+                thenLocal = n2;
+                isLet = true;
+                0
+            }
+            case.Expr(e2): {
+                0
+            }
+            default: {
+                0
+            }
+        };
+        if isLet {
+            thenParams.push(thenLocal);
+        }
+        let thenTys = this.paramTypes();
+        if isLet {
+            thenTys.push(tyHintNone());
+        }
+        let elseParams = cloneStrListA(this.live);
+        let elseTys = this.paramTypes();
+        let thenStmts: Array<Spanned<Stmt>> = [];
+        let tsi = 0;
+        while tsi < thenBlock.stmts.length() {
+            thenStmts.push(thenBlock.stmts[tsi]);
+            tsi = tsi + 1;
+        }
+        let tai = 0;
+        while tai < tail.length() {
+            thenStmts.push(stmtSpannedCopy(tail[tai]));
+            tai = tai + 1;
+        }
+        let elseStmts: Array<Spanned<Stmt>> = [];
+        let hasElseStmts = false;
+        if heldO != null {
+            let _sw9 = switch heldO as Else {
+                case.Block(b): {
+                    let bi = 0;
+                    while bi < b.stmts.length() {
+                        elseStmts.push(b.stmts[bi]);
+                        bi = bi + 1;
+                    }
+                    let tai2 = 0;
+                    while tai2 < tail.length() {
+                        elseStmts.push(tail[tai2]);
+                        tai2 = tai2 + 1;
+                    }
+                    hasElseStmts = true;
+                    0
+                }
+                case.If(s2): {
+                    elseStmts.push(s2);
+                    let tai3 = 0;
+                    while tai3 < tail.length() {
+                        elseStmts.push(tail[tai3]);
+                        tai3 = tai3 + 1;
+                    }
+                    hasElseStmts = true;
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        } else {
+            let tai4 = 0;
+            while tai4 < tail.length() {
+                elseStmts.push(tail[tai4]);
+                tai4 = tai4 + 1;
+            }
+            hasElseStmts = true;
+        }
+        let baseLive = cloneStrListA(this.live);
+        let thenIdx = this.startBranch(thenStmts, thenParams, thenTys);
+        this.live = cloneStrListA(baseLive);
+        let elseIdx = -1;
+        if hasElseStmts {
+            elseIdx = this.startBranch(elseStmts, elseParams, elseTys);
+        }
+        this.live = cloneStrListA(baseLive);
+        truncateStrList(this.live, base);
+        let thenExtra: Array<String> = [];
+        if isLet {
+            thenExtra.push(thenLocal);
+        }
+        let thenCallStmts: Array<Spanned<Stmt>> = [];
+        thenCallStmts.push(this.callResumeWith(thenIdx, thenExtra));
+        let thenCallBlock = new Block([], thenCallStmts);
+        let newOtherwise: Else? = null;
+        if elseIdx >= 0 {
+            let elseCallStmts: Array<Spanned<Stmt>> = [];
+            elseCallStmts.push(this.callResumeWith(elseIdx, []));
+            newOtherwise = Else.Block(new Block([], elseCallStmts));
+        }
+        this.push(sp(Stmt.If(cond, thenCallBlock, newOtherwise), zeroSpan()));
+        this.segments[this.current].forked = true;
+    }
+
+    fn forkSwitch(scrutinee: Spanned<Expr>, cases: Array<SwitchCase>, defaultBody: Array<Spanned<Stmt>>?, hasDefault: Bool, tail: Array<Spanned<Stmt>>): Void {
+        let heldDefault: Array<Spanned<Stmt>>? = defaultBody;
+        let base = this.live.length();
+        let params = cloneStrListA(this.live);
+        let paramTys = this.paramTypes();
+        let generated: Array<SwitchCase> = [];
+        let ci = 0;
+        while ci < cases.length() {
+            let extra: Array<String> = [];
+            patternNamesOf(cases[ci].pattern, extra);
+            let caseParams = cloneStrListA(params);
+            let ei = 0;
+            while ei < extra.length() {
+                caseParams.push(extra[ei]);
+                ei = ei + 1;
+            }
+            let caseTys = cloneTyHints(paramTys);
+            let ei2 = 0;
+            while ei2 < extra.length() {
+                caseTys.push(tyHintNone());
+                ei2 = ei2 + 1;
+            }
+            let bodyStmts: Array<Spanned<Stmt>> = [];
+            let bi = 0;
+            while bi < cases[ci].body.length() {
+                bodyStmts.push(cases[ci].body[bi]);
+                bi = bi + 1;
+            }
+            let tai = 0;
+            while tai < tail.length() {
+                bodyStmts.push(stmtSpannedCopy(tail[tai]));
+                tai = tai + 1;
+            }
+            let idx = this.startBranch(bodyStmts, caseParams, caseTys);
+            this.live = cloneStrListA(params);
+            let genBody: Array<Spanned<Stmt>> = [];
+            genBody.push(this.callResumeWith(idx, extra));
+            generated.push(new SwitchCase(cases[ci].pattern, cases[ci].guardExpr, genBody));
+            ci = ci + 1;
+        }
+        let defaultStmts: Array<Spanned<Stmt>> = [];
+        if heldDefault != null {
+            let hd = heldDefault as Array<Spanned<Stmt>>;
+            let di3 = 0;
+            while di3 < hd.length() {
+                defaultStmts.push(hd[di3]);
+                di3 = di3 + 1;
+            }
+        }
+        let tai2 = 0;
+        while tai2 < tail.length() {
+            defaultStmts.push(tail[tai2]);
+            tai2 = tai2 + 1;
+        }
+        let defaultIdx = this.startBranch(defaultStmts, params, paramTys);
+        this.live = cloneStrListA(params);
+        truncateStrList(this.live, base);
+        let defBody: Array<Spanned<Stmt>> = [];
+        defBody.push(this.callResumeWith(defaultIdx, []));
+        this.push(sp(Stmt.Switch(scrutinee, generated, defBody), zeroSpan()));
+        this.segments[this.current].forked = true;
+    }
+}
+
+fn truncateStrList(xs: Array<String>, len: Int): Void {
+    while xs.length() > len {
+        let lastRead = xs[xs.length() - 1];
+        xs.pop();
+    }
+}
+
+fn assignStmtZ(target: Spanned<Expr>, value: Spanned<Expr>): Spanned<Stmt> {
+    return mkStmtZ(Stmt.Assign(target, AssignOp.Eq, value));
+}
+
+fn elseHasAwait2(e: Else): Bool {
+    switch e {
+        case.Block(b): return blockHasAwait(b);
+        case.If(s): return stmtHasAwait(s.node);
+    }
+}
+
+fn markupChildHasAwait(c: MarkupChild): Bool {
+    switch c {
+        case.Text(t, spn): return false;
+        case.Expr(x): return exprHasAwait(x.node);
+        case.Element(x): return exprHasAwait(x.node);
+    }
+}
+
+fn interpPartHasAwait(p: InterpPart): Bool {
+    switch p {
+        case.Text(t): return false;
+        case.Expr(x): return exprHasAwait(x.node);
+    }
+}
+
+fn markupChildHasSyncWait(c: MarkupChild): Bool {
+    switch c {
+        case.Text(t, spn): return false;
+        case.Expr(x): return exprHasSyncWait(x.node);
+        case.Element(x): return exprHasSyncWait(x.node);
+    }
+}
+
+fn interpPartHasSyncWait(p: InterpPart): Bool {
+    switch p {
+        case.Text(t): return false;
+        case.Expr(x): return exprHasSyncWait(x.node);
+    }
+}
+
+fn switchExprBodyHasSyncWait(b: SwitchExprBody): Bool {
+    switch b {
+        case.Expr(x): return exprHasSyncWait(x.node);
+        case.Block(blk): return blockHasSyncWait(blk);
+    }
+}
+
+fn directMarkupChild(c: MarkupChild, out: Array<Spanned<Expr>>): Void {
+    switch c {
+        case.Text(t, spn): return;
+        case.Expr(x): directAwaits(x.node, out);
+        return;
+        case.Element(x): directAwaits(x.node, out);
+        return;
+    }
+}
+
+fn directInterpPart(p: InterpPart, out: Array<Spanned<Expr>>): Void {
+    switch p {
+        case.Text(t): return;
+        case.Expr(x): directAwaits(x.node, out);
+        return;
+    }
+}
+
+fn substMarkupChild(c: MarkupChild, tmps: Array<String>): Void {
+    switch c {
+        case.Text(t, spn): return;
+        case.Expr(x): substDirectAwaits(x, tmps);
+        return;
+        case.Element(x): substDirectAwaits(x, tmps);
+        return;
+    }
+}
+
+fn substInterpPart(p: InterpPart, tmps: Array<String>): Void {
+    switch p {
+        case.Text(t): return;
+        case.Expr(x): substDirectAwaits(x, tmps);
+        return;
+    }
+}
+
+fn unwrapMarkupChild(c: MarkupChild, tmps: Array<String>): Void {
+    switch c {
+        case.Text(t, spn): return;
+        case.Expr(x): awaitTmpsToUnwrap(x, tmps);
+        return;
+        case.Element(x): awaitTmpsToUnwrap(x, tmps);
+        return;
+    }
+}
+
+fn unwrapInterpPart(p: InterpPart, tmps: Array<String>): Void {
+    switch p {
+        case.Text(t): return;
+        case.Expr(x): awaitTmpsToUnwrap(x, tmps);
+        return;
+    }
+}
+
+fn substRecordEntries(entries: Array<RecordEntry>, tmps: Array<String>): Void {
+    let i = 0;
+    while i < entries.length() {
+        substDirectAwaits(recordVal(entries[i]), tmps);
+        i = i + 1;
+    }
+}
+
+fn substMapEntries(entries: Array<MapEntry>, tmps: Array<String>): Void {
+    let i = 0;
+    while i < entries.length() {
+        substDirectAwaits(mapVal(entries[i]), tmps);
+        i = i + 1;
+    }
+}
+
+fn unwrapRecordEntries(entries: Array<RecordEntry>, tmps: Array<String>): Void {
+    let i = 0;
+    while i < entries.length() {
+        awaitTmpsToUnwrap(recordVal(entries[i]), tmps);
+        i = i + 1;
+    }
+}
+
+fn unwrapMapEntries(entries: Array<MapEntry>, tmps: Array<String>): Void {
+    let i = 0;
+    while i < entries.length() {
+        awaitTmpsToUnwrap(mapVal(entries[i]), tmps);
+        i = i + 1;
+    }
+}
+
+fn directRecordEntries(entries: Array<RecordEntry>, out: Array<Spanned<Expr>>): Void {
+    let i = 0;
+    while i < entries.length() {
+        directAwaits(recordVal(entries[i]).node, out);
+        i = i + 1;
+    }
+}
+
+fn directMapEntries(entries: Array<MapEntry>, out: Array<Spanned<Expr>>): Void {
+    let i = 0;
+    while i < entries.length() {
+        directAwaits(mapVal(entries[i]), out);
+        i = i + 1;
+    }
+}
+
+class ElseConvertResult {
+    let ok: Bool;
+    let otherwise: Else?;
+
+    init(ok: Bool, otherwise: Else?) {
+        this.ok = ok;
+        this.otherwise = otherwise;
+    }
+}
+
+fn convertElseReturns(otherwise: Else?, wr: String, inline: Bool, tag: BoxTagResult, inTry: Bool, diags: Array<Diagnostic>): ElseConvertResult {
+    let heldO: Else? = otherwise;
+    if heldO == null {
+        return new ElseConvertResult(true, null);
+    }
+    switch heldO as Else {
+        case.Block(b):
+        let rb = convertReturnsBlockIn(b, wr, inline, tag, inTry, diags);
+        if !rb.ok {
+            return new ElseConvertResult(false, null);
+        }
+        return new ElseConvertResult(true, Else.Block(b));
+        case.If(inner):
+        let tmp: Array<Spanned<Stmt>> = [];
+        tmp.push(inner);
+        let ri = convertReturnsVecIn(tmp, wr, inline, tag, inTry, diags);
+        if !ri.ok {
+            return new ElseConvertResult(false, null);
+        }
+        return new ElseConvertResult(true, Else.Block(new Block([], ri.stmts)));
+    }
+}
+
+fn ifCondHasAwait(c: IfCond): Bool {
+    switch c {
+        case.Expr(e): return exprHasAwait(e.node);
+        case.Let(name, value): return exprHasAwait(value.node);
+    }
+}
+
+fn ifCondHasSyncWait(c: IfCond): Bool {
+    switch c {
+        case.Expr(e): return exprHasSyncWait(e.node);
+        case.Let(name, value): return exprHasSyncWait(value.node);
+    }
+}
+
+fn ifCondAwaitFree(c: IfCond): Bool {
+    switch c {
+        case.Expr(e): return !exprHasAwait(e.node);
+        case.Let(name, value): return !exprHasAwait(value.node);
+    }
+}
+
+fn setRetPromise(f: FnDecl, t: Type): Void {
+    let newRet = tyPromise(typeCopy(t));
+    if f.ret != null {
+        let r0 = f.ret as Type;
+        r0.path = newRet.path;
+        r0.args = newRet.args;
+        r0.nullable = newRet.nullable;
+        r0.fnSig = newRet.fnSig;
+        r0.tuple = newRet.tuple;
+        r0.union = newRet.union;
+    } else {
+        f.ret = newRet;
+    }
+}
+
+fn stmtNodeOfCopy(s: Spanned<Stmt>): Stmt {
+    return s.node;
+}
+
+fn forkLoop(ctx: FrameContext, plan: LoopPlan, body: Block, tail: Array<Spanned<Stmt>>): Void {
+    let saved = ctx.current;
+    let base = ctx.live.length;
+    let hasHeadCond = false;
+    let headCond = identZ("");
+    let hasTailCond = false;
+    let tailCond = identZ("");
+    let bindingNames: Array<String> = [];
+    let iterLocal = "";
+    let hasIter = false;
+    let indexLocal = "";
+    let hasIndex = false;
+    if plan.kind == 0 {
+        headCond = plan.cond;
+        hasHeadCond = true;
+    } else if plan.kind == 1 {
+        tailCond = plan.cond;
+        hasTailCond = true;
+    } else {
+        let value = lowerExprForFrame(plan.iter, ctx);
+        let it = ctx.freshLocal("it");
+        let ix = ctx.freshLocal("idx");
+        let itTy = inferExprType(value.node, ctx.env, ctx.sigs);
+        if !itTy.has {
+            let _sw12 = switch value.node {
+                case.Array(items): {
+                    let innerTy = tyAnyPre();
+                    if items.length() > 0 {
+                        let firstInf = inferExprType(items[0].expr.node, ctx.env, ctx.sigs);
+                        if firstInf.has {
+                            innerTy = firstInf.ty;
+                        }
+                    }
+                    itTy = inferSome(tyArray(innerTy));
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        let itTyParam: Type? = null;
+        if itTy.has {
+            itTyParam = typeCopy(itTy.ty);
+        }
+        ctx.push(mkStmtZ(Stmt.Var(false, false, it, itTyParam, value)));
+        ctx.push(mkStmtZ(Stmt.Var(true, false, ix, tyIntPre(), intLitZ(0))));
+        envInsertResult(ctx.env, it, itTy);
+        envInsert(ctx.env, ix, tyIntPre(), true);
+        ctx.live.push(it);
+        ctx.live.push(ix);
+        let _sw13 = switch plan.binding {
+            case.One(n): {
+                bindingNames.push(n);
+                0
+            }
+            case.Many(ns): {
+                let bi = 0;
+                while bi < ns.length() {
+                    bindingNames.push(ns[bi]);
+                    bi = bi + 1;
+                }
+                0
+            }
+            default: {
+                0
+            }
+        };
+        iterLocal = it;
+        hasIter = true;
+        indexLocal = ix;
+        hasIndex = true;
+        headCond = exExpr(Expr.Binary(BinOp.Lt, identZ(ix), callZ(memberZ(identZ(it), "length"), [])));
+        hasHeadCond = true;
+    }
+    let params = cloneStrListA(ctx.live);
+    let paramTys = ctx.paramTypes();
+    let head = ctx.freshNamedSegment("loop", cloneStrListA(params), cloneTyHints(paramTys));
+    let bodySeg = ctx.freshNamedSegment("body", cloneStrListA(params), cloneTyHints(paramTys));
+    let after = ctx.freshNamedSegment("after", cloneStrListA(params), cloneTyHints(paramTys));
+    let condSeg = -1;
+    if hasTailCond {
+        condSeg = ctx.freshNamedSegment("loop", cloneStrListA(params), cloneTyHints(paramTys));
+    }
+    let nextSeg = -1;
+    if hasIter {
+        nextSeg = ctx.freshNamedSegment("body", cloneStrListA(params), cloneTyHints(paramTys));
+    }
+    let headCall = ctx.callSegment(head, params);
+    let bodyCall = ctx.callSegment(bodySeg, params);
+    let afterCall = ctx.callSegment(after, params);
+    let contCall = stmtSpannedCopy(headCall);
+    let cont = head;
+    if condSeg >= 0 {
+        contCall = ctx.callSegment(condSeg, params);
+        cont = condSeg;
+    } else if nextSeg >= 0 {
+        contCall = ctx.callSegment(nextSeg, params);
+        cont = nextSeg;
+    }
+    ctx.loops.push(new LoopCtx(after, cont, cloneStrListA(params)));
+    ctx.current = head;
+    if hasHeadCond {
+        let thenStmts: Array<Spanned<Stmt>> = [];
+        thenStmts.push(stmtSpannedCopy(bodyCall));
+        let elseStmts: Array<Spanned<Stmt>> = [];
+        elseStmts.push(stmtSpannedCopy(afterCall));
+        ctx.push(sp(Stmt.If(IfCond.Expr(headCond), new Block([], thenStmts), Else.Block(new Block([], elseStmts))), zeroSpan()));
+    } else {
+        ctx.push(bodyCall);
+    }
+    let bodyStmts: Array<Spanned<Stmt>> = [];
+    if hasIter && hasIndex {
+        let bi2 = 0;
+        while bi2 < bindingNames.length() {
+            let idxExpr = exExpr(Expr.Index(identZ(iterLocal), identZ(indexLocal)));
+            bodyStmts.push(mkStmtZ(Stmt.Var(false, false, bindingNames[bi2], null, idxExpr)));
+            bi2 = bi2 + 1;
+        }
+    }
+    let bsi = 0;
+    while bsi < body.stmts.length() {
+        bodyStmts.push(body.stmts[bsi]);
+        bsi = bsi + 1;
+    }
+    let rli = 0;
+    while rli < bodyStmts.length() {
+        rewriteLoopControl(bodyStmts[rli], contCall, afterCall);
+        rli = rli + 1;
+    }
+    bodyStmts.push(stmtSpannedCopy(contCall));
+    ctx.current = bodySeg;
+    emitStatements(ctx, bodyStmts);
+    if condSeg >= 0 && hasTailCond {
+        ctx.current = condSeg;
+        let thenStmts2: Array<Spanned<Stmt>> = [];
+        thenStmts2.push(stmtSpannedCopy(headCall));
+        let elseStmts2: Array<Spanned<Stmt>> = [];
+        elseStmts2.push(stmtSpannedCopy(afterCall));
+        ctx.push(sp(Stmt.If(IfCond.Expr(tailCond), new Block([], thenStmts2), Else.Block(new Block([], elseStmts2))), zeroSpan()));
+    }
+    if nextSeg >= 0 && hasIndex {
+        ctx.current = nextSeg;
+        ctx.push(mkStmtZ(Stmt.Assign(identZ(indexLocal), AssignOp.PlusEq, intLitZ(1))));
+        ctx.push(stmtSpannedCopy(headCall));
+    }
+    truncateStrList(ctx.live, base);
+    let lastLoopRead = ctx.loops[ctx.loops.length() - 1];
+    ctx.loops.pop();
+    ctx.current = after;
+    emitStatements(ctx, tail);
+    ctx.current = saved;
+    ctx.push(headCall);
+    ctx.segments[saved].forked = true;
+}
+
+fn forkTry(ctx: FrameContext, body: Block, catchClause: CatchClause?, finallyBlock: Block?, tail: Array<Spanned<Stmt>>): Void {
+    let heldCatch: CatchClause? = catchClause;
+    let heldFinally: Block? = finallyBlock;
+    let hasCatch = heldCatch != null;
+    let hasFinally = heldFinally != null;
+    let params = cloneStrListA(ctx.live);
+    let paramTys = ctx.paramTypes();
+    let after = ctx.freshNamedSegment("after", cloneStrListA(params), cloneTyHints(paramTys));
+    let finalSeg = -1;
+    if hasFinally {
+        finalSeg = ctx.freshNamedSegment("finally", cloneStrListA(params), cloneTyHints(paramTys));
+    }
+    let finalReturn = -1;
+    let hasFinalReturn = false;
+    if hasFinally {
+        let fb = heldFinally as Block;
+        let retParams = cloneStrListA(params);
+        retParams.push("__rnx_ret");
+        let retTys = cloneTyHints(paramTys);
+        retTys.push(tyHintNone());
+        let idx = ctx.freshNamedSegment("final_return", retParams, retTys);
+        let retStmts: Array<Spanned<Stmt>> = [];
+        let fi = 0;
+        while fi < fb.stmts.length() {
+            retStmts.push(fb.stmts[fi]);
+            fi = fi + 1;
+        }
+        retStmts.push(mkStmtZ(Stmt.Expr(frameFulfill(ctx.frame, identZ("__rnx_ret"), ctx.boxTag))));
+        ctx.emitInto(idx, retStmts);
+        finalReturn = idx;
+        hasFinalReturn = true;
+    }
+    let rvTarget = "";
+    if hasFinalReturn {
+        rvTarget = ctx.segments[finalReturn].name;
+    }
+    let afterCall = ctx.callSegment(after, params);
+    let finalCall = afterCall;
+    if hasFinally {
+        finalCall = ctx.callSegment(finalSeg, params);
+    }
+    let handlerIdx = ctx.handlers.length();
+    let exName = "__rnx_catch_ex_" + handlerIdx.toString();
+    let catchParam = exName;
+    if heldCatch != null {
+        catchParam = (heldCatch as CatchClause).name;
+    }
+    let catchParams = cloneStrListA(params);
+    catchParams.push(catchParam);
+    let catchTys = cloneTyHints(paramTys);
+    catchTys.push(tyHintNone());
+    let catchSeg = ctx.freshNamedSegment("catch", catchParams, cloneTyHints(catchTys));
+    if hasFinalReturn {
+        let catchSegObj = ctx.segments[catchSeg];
+        catchSegObj.returnVia = new ReturnVia(rvTarget, cloneStrListA(catchParams));
+        catchSegObj.hasReturnVia = true;
+    }
+    let catchStmts: Array<Spanned<Stmt>> = [];
+    if heldCatch != null {
+        let ccBlock = (heldCatch as CatchClause).body;
+        let cci = 0;
+        while cci < ccBlock.stmts.length() {
+            catchStmts.push(ccBlock.stmts[cci]);
+            cci = cci + 1;
+        }
+    }
+    if hasFinally {
+        catchStmts.push(stmtSpannedCopy(finalCall));
+    } else {
+        catchStmts.push(stmtSpannedCopy(afterCall));
+    }
+    if !hasCatch {
+        catchStmts.push(sp(Stmt.Throw(identZ(exName)), zeroSpan()));
+    }
+    let savedRvHas = ctx.hasReturnVia;
+    let savedRv = returnViaClone(ctx.returnVia);
+    if ctx.segments[catchSeg].hasReturnVia {
+        ctx.returnVia = returnViaClone(ctx.segments[catchSeg].returnVia);
+        ctx.hasReturnVia = true;
+    } else {
+        ctx.hasReturnVia = false;
+    }
+    ctx.emitInto(catchSeg, catchStmts);
+    ctx.hasReturnVia = savedRvHas;
+    ctx.returnVia = savedRv;
+    if hasFinally && finalSeg >= 0 {
+        let fb2 = heldFinally as Block;
+        let finallyStmts: Array<Spanned<Stmt>> = [];
+        let ffi = 0;
+        while ffi < fb2.stmts.length() {
+            finallyStmts.push(fb2.stmts[ffi]);
+            ffi = ffi + 1;
+        }
+        finallyStmts.push(stmtSpannedCopy(afterCall));
+        ctx.emitInto(finalSeg, finallyStmts);
+    }
+    ctx.emitInto(after, tail);
+    let handler = new Handler(catchSeg, cloneStrListA(params), exName);
+    let tryBody = ctx.freshNamedSegment("resume", cloneStrListA(params), cloneTyHints(paramTys));
+    let trySeg = ctx.segments[tryBody];
+    trySeg.handler = handlerClone(handler);
+    trySeg.hasHandler = true;
+    if hasFinalReturn {
+        trySeg.returnVia = new ReturnVia(rvTarget, cloneStrListA(params));
+        trySeg.hasReturnVia = true;
+    }
+    ctx.handlers.push(handler);
+    let tryStmts: Array<Spanned<Stmt>> = [];
+    let tsi = 0;
+    while tsi < body.stmts.length() {
+        tryStmts.push(body.stmts[tsi]);
+        tsi = tsi + 1;
+    }
+    if !stmtsDiverge(tryStmts) {
+        if hasFinally {
+            tryStmts.push(stmtSpannedCopy(finalCall));
+        } else {
+            tryStmts.push(stmtSpannedCopy(afterCall));
+        }
+    }
+    if trySeg.hasReturnVia {
+        ctx.returnVia = returnViaClone(trySeg.returnVia);
+        ctx.hasReturnVia = true;
+    } else {
+        ctx.hasReturnVia = false;
+    }
+    ctx.emitInto(tryBody, tryStmts);
+    ctx.hasReturnVia = savedRvHas;
+    ctx.returnVia = returnViaClone(savedRv);
+    let lastHandlerRead = ctx.handlers[ctx.handlers.length() - 1];
+    ctx.handlers.pop();
+    let tryBodyCall = ctx.callSegment(tryBody, params);
+    let catchArgs = cloneStrListA(params);
+    catchArgs.push(exName);
+    let catchCall = ctx.callSegment(catchSeg, catchArgs);
+    let tryBodyBlock = new Block([], [tryBodyCall]);
+    let catchBlock = new Block([], [catchCall]);
+    ctx.push(sp(Stmt.Try(tryBodyBlock, new CatchClause(exName, catchBlock), null), zeroSpan()));
+    ctx.segments[ctx.current].forked = true;
+}
+
+fn emitStatements(ctx: FrameContext, stmtsIn: Array<Spanned<Stmt>>): Void {
+    let i = 0;
+    while i < stmtsIn.length() {
+        let varInfer = stmtVarInfer(stmtsIn[i].node, ctx.env, ctx.sigs);
+        let s = stmtsIn[i];
+        let tail: Array<Spanned<Stmt>> = [];
+        let ti = i + 1;
+        while ti < stmtsIn.length() {
+            tail.push(stmtsIn[ti]);
+            ti = ti + 1;
+        }
+        let handled = emitOneStmt(ctx, s, s.node, tail, varInfer);
+        if handled {
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn stmtVarInfer(node: Stmt, env: V2Env, sigs: Array<FnSig>): InferResult {
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        if ty != null {
+            return inferSome(ty as Type);
+        }
+        return inferExprType(value.node, env, sigs);
+        default: return inferNone();
+    }
+}
+
+fn emitOneStmt(ctx: FrameContext, s: Spanned<Stmt>, node: Stmt, tail: Array<Spanned<Stmt>>, varInfer: InferResult): Bool {
+    let span = s.span;
+    switch node {
+        case.Var(mutable, isStatic, name, ty, value):
+        let inferred = varInfer;
+        let value2 = lowerExprForFrame(value, ctx);
+        envInsertResult(ctx.env, name, inferred);
+        ctx.live.push(name);
+        ctx.push(sp(Stmt.Var(mutable, isStatic, name, ty, value2), span));
+        return false;
+        case.Assign(target, op, value):
+        let value3 = lowerExprForFrame(value, ctx);
+        ctx.push(sp(Stmt.Assign(target, op, value3), span));
+        return false;
+        case.Expr(e):
+        let e2 = lowerExprForFrame(e, ctx);
+        ctx.push(sp(Stmt.Expr(e2), span));
+        return false;
+        case.Assert(e):
+        let e3 = lowerExprForFrame(e, ctx);
+        ctx.push(sp(Stmt.Assert(e3), span));
+        return false;
+        case.Return(v):
+        if v != null {
+            let e4 = lowerExprForFrame(v as Spanned<Expr>, ctx);
+            ctx.push(sp(Stmt.Return(e4), span));
+        } else {
+            ctx.push(s);
+        }
+        return false;
+        case.Throw(v):
+        if v != null {
+            let e5 = lowerExprForFrame(v as Spanned<Expr>, ctx);
+            ctx.push(sp(Stmt.Throw(e5), span));
+        } else {
+            ctx.push(s);
+        }
+        return false;
+        case.If(cond, thenBlock, otherwise):
+        let hasAwaitBranch = blockHasAwait(thenBlock);
+        if !hasAwaitBranch && otherwise != null {
+            hasAwaitBranch = elseHasAwait2(otherwise as Else);
+        }
+        if hasAwaitBranch {
+            ctx.forkIf(cond, thenBlock, otherwise, otherwise != null, tail);
+            return true;
+        }
+        ctx.push(s);
+        return false;
+        case.Switch(scrutinee, cases, defaultBody):
+        let hasAwaitCase = false;
+        let sci = 0;
+        while sci < cases.length() {
+            let sbi = 0;
+            while sbi < cases[sci].body.length() {
+                if stmtHasAwait(cases[sci].body[sbi].node) {
+                    hasAwaitCase = true;
+                }
+                sbi = sbi + 1;
+            }
+            sci = sci + 1;
+        }
+        if !hasAwaitCase && defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let dbi = 0;
+            while dbi < db.length() {
+                if stmtHasAwait(db[dbi].node) {
+                    hasAwaitCase = true;
+                }
+                dbi = dbi + 1;
+            }
+        }
+        if hasAwaitCase {
+            ctx.forkSwitch(scrutinee, cases, defaultBody, defaultBody != null, tail);
+            return true;
+        }
+        ctx.push(s);
+        return false;
+        case.While(cond, body):
+        if blockHasAwait(body) {
+            forkLoop(ctx, loopPlanWhile(cond), body, tail);
+            return true;
+        }
+        ctx.push(s);
+        return false;
+        case.DoWhile(body, cond):
+        if blockHasAwait(body) {
+            forkLoop(ctx, loopPlanDoWhile(cond), body, tail);
+            return true;
+        }
+        ctx.push(s);
+        return false;
+        case.For(binding, iter, body):
+        if blockHasAwait(body) {
+            forkLoop(ctx, loopPlanFor(binding, iter), body, tail);
+            return true;
+        }
+        ctx.push(s);
+        return false;
+        case.Try(body, catchClause, finallyBlock):
+        let tryHasAwait = blockHasAwait(body);
+        if !tryHasAwait && catchClause != null {
+            tryHasAwait = blockHasAwait((catchClause as CatchClause).body);
+        }
+        if !tryHasAwait && finallyBlock != null {
+            tryHasAwait = blockHasAwait(finallyBlock as Block);
+        }
+        if tryHasAwait {
+            forkTry(ctx, body, catchClause, finallyBlock, tail);
+            return true;
+        }
+        ctx.push(s);
+        return false;
+        case.Break:
+        if ctx.loops.length() > 0 {
+            let lp = ctx.loops[ctx.loops.length() - 1];
+            let call = ctx.callSegment(lp.after, lp.args);
+            ctx.push(sp(Stmt.UnsafeBlock(new Block([], [call, retStmtZ()])), zeroSpan()));
+        } else {
+            ctx.push(s);
+        }
+        return false;
+        case.Continue:
+        if ctx.loops.length() > 0 {
+            let lp2 = ctx.loops[ctx.loops.length() - 1];
+            let call2 = ctx.callSegment(lp2.cont, lp2.args);
+            ctx.push(sp(Stmt.UnsafeBlock(new Block([], [call2, retStmtZ()])), zeroSpan()));
+        } else {
+            ctx.push(s);
+        }
+        return false;
+        default:
+        ctx.push(s);
+        return false;
+    }
+}
+
+fn retStmtZ(): Spanned<Stmt> {
+    return mkStmtZ(Stmt.Return(null));
+}
+
+fn lowerExprForFrame(s: Spanned<Expr>, ctx: FrameContext): Spanned<Expr> {
+    return lowerExprForFrameInner(s, s.node, ctx);
+}
+
+fn lowerExprForFrameInner(s: Spanned<Expr>, node: Expr, ctx: FrameContext): Spanned<Expr> {
+    let span = s.span;
+    switch node {
+        case.Await(inner):
+        let value = lowerExprForFrame(inner, ctx);
+        let promiseTy = inferExprType(value.node, ctx.env, ctx.sigs);
+        let held = "__p" + ctx.awaitSeq.toString();
+        let result = "__aw" + ctx.awaitSeq.toString();
+        ctx.awaitSeq = ctx.awaitSeq + 1;
+        let heldTyParam: Type? = null;
+        if promiseTy.has {
+            heldTyParam = typeCopy(promiseTy.ty);
+        }
+        ctx.push(mkStmtZ(Stmt.Var(false, false, held, heldTyParam, value)));
+        ctx.suspend(held, result, promiseTy);
+        return exExpr(Expr.Ident(result));
+        case.Binary(op, lhs, rhs):
+        let lhs2 = lowerExprForFrame(lhs, ctx);
+        let rhs2 = lowerExprForFrame(rhs, ctx);
+        return sp(Expr.Binary(op, lhs2, rhs2), span);
+        case.Is(base, target):
+        let base2 = lowerExprForFrame(base, ctx);
+        return sp(Expr.Is(base2, target), span);
+        case.Unary(op, rhs):
+        let rhs2 = lowerExprForFrame(rhs, ctx);
+        return sp(Expr.Unary(op, rhs2), span);
+        case.Postfix(op, ex):
+        let ex2 = lowerExprForFrame(ex, ctx);
+        return sp(Expr.Postfix(op, ex2), span);
+        case.Ternary(cond, thenE, otherwise):
+        let cond2 = lowerExprForFrame(cond, ctx);
+        let then2 = lowerExprForFrame(thenE, ctx);
+        let oth2 = lowerExprForFrame(otherwise, ctx);
+        return sp(Expr.Ternary(cond2, then2, oth2), span);
+        case.Coalesce(lhs, rhs):
+        let lhs3 = lowerExprForFrame(lhs, ctx);
+        let rhs3 = lowerExprForFrame(rhs, ctx);
+        return sp(Expr.Coalesce(lhs3, rhs3), span);
+        case.OptChain(base, field):
+        let base3 = lowerExprForFrame(base, ctx);
+        return sp(Expr.OptChain(base3, field), span);
+        case.OptCall(base, field, args):
+        let base4 = lowerExprForFrame(base, ctx);
+        let args2: Array<CallArg> = [];
+        let ai = 0;
+        while ai < args.length() {
+            args2.push(new CallArg(args[ai].name, lowerExprForFrame(args[ai].value, ctx)));
+            ai = ai + 1;
+        }
+        return sp(Expr.OptCall(base4, field, args2), span);
+        case.Range(lo, hi, inclusive):
+        let lo2 = lowerExprForFrame(lo, ctx);
+        let hi2 = lowerExprForFrame(hi, ctx);
+        return sp(Expr.Range(lo2, hi2, inclusive), span);
+        case.Call(callee, typeArgs, args, trailing):
+        let callee2 = lowerExprForFrame(callee, ctx);
+        let args3: Array<CallArg> = [];
+        let ai2 = 0;
+        while ai2 < args.length() {
+            args3.push(new CallArg(args[ai2].name, lowerExprForFrame(args[ai2].value, ctx)));
+            ai2 = ai2 + 1;
+        }
+        return sp(Expr.Call(callee2, typeArgs, args3, trailing), span);
+        case.Index(base, index):
+        let base5 = lowerExprForFrame(base, ctx);
+        let index2 = lowerExprForFrame(index, ctx);
+        return sp(Expr.Index(base5, index2), span);
+        case.Member(base, field):
+        let base6 = lowerExprForFrame(base, ctx);
+        return sp(Expr.Member(base6, field), span);
+        case.Bytes(xs):
+        let bs: Array<Int> = [];
+        let bi = 0;
+        while bi < xs.length() {
+            bs.push(xs[bi]);
+            bi = bi + 1;
+        }
+        return sp(Expr.Bytes(bs), span);
+        case.Array(elems):
+        let elems2: Array<ArrayElem> = [];
+        let ai3 = 0;
+        while ai3 < elems.length() {
+            elems2.push(new ArrayElem(elems[ai3].spread, lowerExprForFrame(elems[ai3].expr, ctx)));
+            ai3 = ai3 + 1;
+        }
+        return sp(Expr.Array(elems2), span);
+        case.Tuple(items):
+        let items2: Array<Spanned<Expr>> = [];
+        let ti = 0;
+        while ti < items.length() {
+            items2.push(lowerExprForFrame(items[ti], ctx));
+            ti = ti + 1;
+        }
+        return sp(Expr.Tuple(items2), span);
+        case.TupleGet(base, idx):
+        let base7 = lowerExprForFrame(base, ctx);
+        return sp(Expr.TupleGet(base7, idx), span);
+        case.Record(entries):
+        let entries2: Array<RecordEntry> = [];
+        let ri = 0;
+        while ri < entries.length() {
+            entries2.push(lowerRecordEntry(entries[ri], ctx));
+            ri = ri + 1;
+        }
+        return sp(Expr.Record(entries2), span);
+        case.MapLiteral(entries):
+        let entries3: Array<MapEntry> = [];
+        let mi = 0;
+        while mi < entries.length() {
+            entries3.push(lowerMapEntry(entries[mi], ctx));
+            mi = mi + 1;
+        }
+        return sp(Expr.MapLiteral(entries3), span);
+        case.Macro(name, args, bracket):
+        let args4: Array<Spanned<Expr>> = [];
+        let mai = 0;
+        while mai < args.length() {
+            args4.push(lowerExprForFrame(args[mai], ctx));
+            mai = mai + 1;
+        }
+        return sp(Expr.Macro(name, args4, bracket), span);
+        case.Interp(parts):
+        let parts2: Array<InterpPart> = [];
+        let pi = 0;
+        while pi < parts.length() {
+            parts2.push(lowerInterpPart(parts[pi], ctx));
+            pi = pi + 1;
+        }
+        return sp(Expr.Interp(parts2), span);
+        default:
+        return s;
+    }
+}
+
+fn lowerRecordEntry(e: RecordEntry, ctx: FrameContext): RecordEntry {
+    switch e {
+        case.Field(n, v): return RecordEntry.Field(n, lowerExprForFrame(v, ctx));
+        case.Spread(v): return RecordEntry.Spread(lowerExprForFrame(v, ctx));
+    }
+}
+
+fn lowerMapEntry(e: MapEntry, ctx: FrameContext): MapEntry {
+    switch e {
+        case.Field(n, v): return MapEntry.Field(n, lowerExprForFrame(v, ctx));
+        case.Spread(v): return MapEntry.Spread(lowerExprForFrame(v, ctx));
+    }
+}
+
+fn lowerInterpPart(p: InterpPart, ctx: FrameContext): InterpPart {
+    switch p {
+        case.Text(t): return InterpPart.Text(t);
+        case.Expr(x): return InterpPart.Expr(lowerExprForFrame(x, ctx));
+    }
+}
+
+class V2SettleResult {
+    let ok: Bool;
+    let stmts: Array<Spanned<Stmt>>;
+
+    init(ok: Bool, stmts: Array<Spanned<Stmt>>) {
+        this.ok = ok;
+        this.stmts = stmts;
+    }
+}
+
+fn pushCloneStmt(out: Array<Spanned<Stmt>>, s: Spanned<Stmt>): Void {
+    out.push(stmtSpannedCopy(s));
+}
+
+fn settleReturns(stmtsIn: Array<Spanned<Stmt>>, frame: String, tag: BoxTagResult, inTry: Bool, rv: ReturnVia, hasRv: Bool, diags: Array<Diagnostic>): V2SettleResult {
+    let out: Array<Spanned<Stmt>> = [];
+    let i = 0;
+    while i < stmtsIn.length() {
+        let s = stmtSpannedCopy(stmtsIn[i]);
+        let r = settleOneStmt(s, s.node, frame, tag, inTry, rv, hasRv, diags);
+        if !r.ok {
+            return new V2SettleResult(false, out);
+        }
+        let j = 0;
+        while j < r.stmts.length() {
+            out.push(r.stmts[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return new V2SettleResult(true, out);
+}
+
+fn settleOneStmt(s: Spanned<Stmt>, node: Stmt, frame: String, tag: BoxTagResult, inTry: Bool, rv: ReturnVia, hasRv: Bool, diags: Array<Diagnostic>): V2SettleResult {
+    let produced: Array<Spanned<Stmt>> = [];
+    let span = s.span;
+    switch node {
+        case.Return(v):
+        if v == null {
+            diags.push(new Diagnostic(Code.E108, "async fn must return a value; bare `return` cannot settle its Promise").withSpan(span));
+            return new V2SettleResult(false, produced);
+        }
+        let e = v as Spanned<Expr>;
+        if hasRv {
+            let args: Array<Spanned<Expr>> = [];
+            args.push(identZ(frame));
+            let rvi = 0;
+            while rvi < rv.args.length() {
+                args.push(identZ(rv.args[rvi]));
+                rvi = rvi + 1;
+            }
+            args.push(exprSpannedCopy(e));
+            pushCloneStmt(produced, mkStmtZ(Stmt.Expr(callZ(identZ(rv.target), args))));
+        } else {
+            pushCloneStmt(produced, mkStmtZ(Stmt.Expr(frameFulfill(frame, exprSpannedCopy(e), tag))));
+        }
+        pushCloneStmt(produced, retStmtZ());
+        return new V2SettleResult(true, produced);
+        case.Throw(v):
+        if v == null {
+            pushCloneStmt(produced, sp(Stmt.Throw(null), span));
+        } else if inTry {
+            pushCloneStmt(produced, sp(Stmt.Throw(v as Spanned<Expr>), span));
+        } else {
+            pushCloneStmt(produced, mkStmtZ(Stmt.Expr(frameReject(frame, exprSpannedCopy(v as Spanned<Expr>)))));
+            pushCloneStmt(produced, retStmtZ());
+        }
+        return new V2SettleResult(true, produced);
+        case.If(cond, thenBlock, otherwise):
+        let rt = settleReturns(thenBlock.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rt.ok {
+            return new V2SettleResult(false, produced);
+        }
+        thenBlock.stmts = rt.stmts;
+        let elseRes = settleElseReturns(otherwise, frame, tag, inTry, rv, hasRv, diags);
+        if !elseRes.ok {
+            return new V2SettleResult(false, produced);
+        }
+        let newOtherwise: Else? = elseRes.otherwise;
+        pushCloneStmt(produced, sp(Stmt.If(cond, thenBlock, newOtherwise), span));
+        return new V2SettleResult(true, produced);
+        case.While(cond, body):
+        let rw = settleReturns(body.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rw.ok {
+            return new V2SettleResult(false, produced);
+        }
+        body.stmts = rw.stmts;
+        pushCloneStmt(produced, sp(Stmt.While(cond, body), span));
+        return new V2SettleResult(true, produced);
+        case.DoWhile(body, cond):
+        let rd = settleReturns(body.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rd.ok {
+            return new V2SettleResult(false, produced);
+        }
+        body.stmts = rd.stmts;
+        pushCloneStmt(produced, sp(Stmt.DoWhile(body, cond), span));
+        return new V2SettleResult(true, produced);
+        case.For(binding, iter, body):
+        let rf = settleReturns(body.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rf.ok {
+            return new V2SettleResult(false, produced);
+        }
+        body.stmts = rf.stmts;
+        pushCloneStmt(produced, sp(Stmt.For(binding, iter, body), span));
+        return new V2SettleResult(true, produced);
+        case.Switch(scrutinee, cases, defaultBody):
+        let sci = 0;
+        while sci < cases.length() {
+            let rc = settleReturns(cases[sci].body, frame, tag, inTry, rv, hasRv, diags);
+            if !rc.ok {
+                return new V2SettleResult(false, produced);
+            }
+            cases[sci].body = rc.stmts;
+            sci = sci + 1;
+        }
+        let newDefault: Array<Spanned<Stmt>>? = defaultBody;
+        if defaultBody != null {
+            let rd2 = settleReturns(defaultBody as Array<Spanned<Stmt>>, frame, tag, inTry, rv, hasRv, diags);
+            if !rd2.ok {
+                return new V2SettleResult(false, produced);
+            }
+            newDefault = rd2.stmts;
+        }
+        pushCloneStmt(produced, sp(Stmt.Switch(scrutinee, cases, newDefault), span));
+        return new V2SettleResult(true, produced);
+        case.Try(body, catchClause, finallyBlock):
+        let rt2 = settleReturns(body.stmts, frame, tag, true, rv, hasRv, diags);
+        if !rt2.ok {
+            return new V2SettleResult(false, produced);
+        }
+        body.stmts = rt2.stmts;
+        let newCatch: CatchClause? = catchClause;
+        if catchClause != null {
+            let cc = catchClause as CatchClause;
+            let rc2 = settleReturns(cc.body.stmts, frame, tag, true, rv, hasRv, diags);
+            if !rc2.ok {
+                return new V2SettleResult(false, produced);
+            }
+            cc.body.stmts = rc2.stmts;
+            newCatch = cc;
+        }
+        let newFinally: Block? = finallyBlock;
+        if finallyBlock != null {
+            let fb = finallyBlock as Block;
+            let dummyRv = new ReturnVia("", []);
+            let rf2 = settleReturns(fb.stmts, frame, tag, true, dummyRv, false, diags);
+            if !rf2.ok {
+                return new V2SettleResult(false, produced);
+            }
+            fb.stmts = rf2.stmts;
+            newFinally = fb;
+        }
+        pushCloneStmt(produced, sp(Stmt.Try(body, newCatch, newFinally), span));
+        return new V2SettleResult(true, produced);
+        case.Defer(b):
+        let rdefer = settleReturns(b.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rdefer.ok {
+            return new V2SettleResult(false, produced);
+        }
+        b.stmts = rdefer.stmts;
+        pushCloneStmt(produced, sp(Stmt.Defer(b), span));
+        return new V2SettleResult(true, produced);
+        case.UnsafeBlock(b):
+        let lastIsBareReturn = false;
+        if b.stmts.length() > 0 && isBareReturnStmt(b.stmts[b.stmts.length() - 1]) {
+            lastIsBareReturn = true;
+        }
+        if lastIsBareReturn {
+            let lastStmt = b.stmts[b.stmts.length() - 1];
+            let lastRead = b.stmts[b.stmts.length() - 1];
+            b.stmts.pop();
+            let ru = settleReturns(b.stmts, frame, tag, inTry, rv, hasRv, diags);
+            if !ru.ok {
+                return new V2SettleResult(false, produced);
+            }
+            b.stmts = ru.stmts;
+            b.stmts.push(stmtSpannedCopy(lastStmt));
+        } else {
+            let ru2 = settleReturns(b.stmts, frame, tag, inTry, rv, hasRv, diags);
+            if !ru2.ok {
+                return new V2SettleResult(false, produced);
+            }
+            b.stmts = ru2.stmts;
+        }
+        pushCloneStmt(produced, sp(Stmt.UnsafeBlock(b), span));
+        return new V2SettleResult(true, produced);
+        case.ArenaBlock(arena, body):
+        let ra = settleReturns(body.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !ra.ok {
+            return new V2SettleResult(false, produced);
+        }
+        body.stmts = ra.stmts;
+        pushCloneStmt(produced, sp(Stmt.ArenaBlock(arena, body), span));
+        return new V2SettleResult(true, produced);
+        case.Guard(name, value, otherwise):
+        let rg = settleReturns(otherwise.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rg.ok {
+            return new V2SettleResult(false, produced);
+        }
+        otherwise.stmts = rg.stmts;
+        pushCloneStmt(produced, sp(Stmt.Guard(name, value, otherwise), span));
+        return new V2SettleResult(true, produced);
+        default:
+        pushCloneStmt(produced, sp(node, span));
+        return new V2SettleResult(true, produced);
+    }
+}
+
+fn frameFulfill(frame: String, value: Spanned<Expr>, tag: BoxTagResult): Spanned<Expr> {
+    let args: Array<Spanned<Expr>> = [];
+    args.push(boxValue(tag, value));
+    return callZ(memberZ(memberZ(identZ(frame), "wr"), "resolve"), args);
+}
+
+fn frameReject(frame: String, reason: Spanned<Expr>): Spanned<Expr> {
+    let args: Array<Spanned<Expr>> = [];
+    args.push(reason);
+    return callZ(memberZ(memberZ(identZ(frame), "wr"), "reject"), args);
+}
+
+fn trimAfterReturns(stmts: Array<Spanned<Stmt>>): Void {
+    let pos = -1;
+    let i = 0;
+    while i < stmts.length() {
+        let isTerm = false;
+        let _sw14 = switch stmts[i].node {
+            case.Return(v): {
+                isTerm = true;
+                0
+            }
+            case.Throw(v): {
+                isTerm = true;
+                0
+            }
+            default: {
+                0
+            }
+        };
+        if isTerm && pos < 0 {
+            pos = i;
+        }
+        i = i + 1;
+    }
+    if pos >= 0 {
+        while stmts.length() > pos + 1 {
+            let lastRead = stmts[stmts.length() - 1];
+            stmts.pop();
+        }
+        return;
+    }
+    let j = 0;
+    while j < stmts.length() {
+        trimStmtBlocks(stmts[j]);
+        j = j + 1;
+    }
+}
+
+fn trimStmtBlocks(s: Spanned<Stmt>): Void {
+    switch s.node {
+        case.If(cond, thenBlock, otherwise):
+        trimAfterReturns(thenBlock.stmts);
+        if otherwise != null {
+            let _sw15 = switch otherwise as Else {
+                case.Block(b): {
+                    trimAfterReturns(b.stmts);
+                    0
+                }
+                case.If(inner): {
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.While(cond, body):
+        trimAfterReturns(body.stmts);
+        return;
+        case.DoWhile(body, cond):
+        trimAfterReturns(body.stmts);
+        return;
+        case.For(binding, iter, body):
+        trimAfterReturns(body.stmts);
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        let ci = 0;
+        while ci < cases.length() {
+            trimAfterReturns(cases[ci].body);
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            trimAfterReturns(defaultBody as Array<Spanned<Stmt>>);
+        }
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        trimAfterReturns(body.stmts);
+        if catchClause != null {
+            trimAfterReturns((catchClause as CatchClause).body.stmts);
+        }
+        if finallyBlock != null {
+            trimAfterReturns((finallyBlock as Block).stmts);
+        }
+        return;
+        case.Defer(b):
+        trimAfterReturns(b.stmts);
+        return;
+        case.UnsafeBlock(b):
+        trimAfterReturns(b.stmts);
+        return;
+        case.ArenaBlock(arena, body):
+        trimAfterReturns(body.stmts);
+        return;
+        case.Slot(name, body):
+        trimAfterReturns(body.stmts);
+        return;
+        case.Guard(name, value, otherwise):
+        trimAfterReturns(otherwise.stmts);
+        return;
+        default:
+        return;
+    }
+}
+
+fn rewriteLoopControl(s: Spanned<Stmt>, cont: Spanned<Stmt>, after: Spanned<Stmt>): Void {
+    switch s.node {
+        case.Break:
+        s.node = Stmt.UnsafeBlock(new Block([], [stmtSpannedCopy(after), retStmtZ()]));
+        s.span = zeroSpan();
+        return;
+        case.Continue:
+        s.node = Stmt.UnsafeBlock(new Block([], [stmtSpannedCopy(cont), retStmtZ()]));
+        s.span = zeroSpan();
+        return;
+        case.If(cond, thenBlock, otherwise):
+        let ii = 0;
+        while ii < thenBlock.stmts.length() {
+            rewriteLoopControl(thenBlock.stmts[ii], cont, after);
+            ii = ii + 1;
+        }
+        if otherwise != null {
+            let _sw16 = switch otherwise as Else {
+                case.Block(b): {
+                    let bi = 0;
+                    while bi < b.stmts.length() {
+                        rewriteLoopControl(b.stmts[bi], cont, after);
+                        bi = bi + 1;
+                    }
+                    0
+                }
+                case.If(inner): {
+                    rewriteLoopControl(inner, cont, after);
+                    0
+                }
+                default: {
+                    0
+                }
+            };
+        }
+        return;
+        case.Switch(scrutinee, cases, defaultBody):
+        let ci = 0;
+        while ci < cases.length() {
+            let bi2 = 0;
+            while bi2 < cases[ci].body.length() {
+                rewriteLoopControl(cases[ci].body[bi2], cont, after);
+                bi2 = bi2 + 1;
+            }
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            let db = defaultBody as Array<Spanned<Stmt>>;
+            let di2 = 0;
+            while di2 < db.length() {
+                rewriteLoopControl(db[di2], cont, after);
+                di2 = di2 + 1;
+            }
+        }
+        return;
+        case.Try(body, catchClause, finallyBlock):
+        let ti = 0;
+        while ti < body.stmts.length() {
+            rewriteLoopControl(body.stmts[ti], cont, after);
+            ti = ti + 1;
+        }
+        if catchClause != null {
+            let cc = catchClause as CatchClause;
+            let ci2 = 0;
+            while ci2 < cc.body.stmts.length() {
+                rewriteLoopControl(cc.body.stmts[ci2], cont, after);
+                ci2 = ci2 + 1;
+            }
+        }
+        if finallyBlock != null {
+            let fb = finallyBlock as Block;
+            let fi = 0;
+            while fi < fb.stmts.length() {
+                rewriteLoopControl(fb.stmts[fi], cont, after);
+                fi = fi + 1;
+            }
+        }
+        return;
+        case.Defer(b):
+        rewriteLoopBlock(b, cont, after);
+        return;
+        case.UnsafeBlock(b):
+        rewriteLoopBlock(b, cont, after);
+        return;
+        case.ArenaBlock(arena, body):
+        rewriteLoopBlock(body, cont, after);
+        return;
+        case.Guard(name, value, otherwise):
+        rewriteLoopBlock(otherwise, cont, after);
+        return;
+        default:
+        return;
+    }
+}
+
+fn rewriteLoopBlock(b: Block, cont: Spanned<Stmt>, after: Spanned<Stmt>): Void {
+    let i = 0;
+    while i < b.stmts.length() {
+        rewriteLoopControl(b.stmts[i], cont, after);
+        i = i + 1;
+    }
+}
+
+fn tyVoidPre(): Type {
+    return plainTy("std.prelude.Void");
+}
+
+fn tyAnyPre(): Type {
+    return plainTy("std.prelude.Any");
+}
+
+fn resolversPath(): String {
+    let pp = promisePath();
+    let idx = lastDotIndex(pp);
+    if idx < 0 {
+        return "PromiseWithResolvers";
+    }
+    return pp.slice(0, idx) + ".PromiseWithResolvers";
+}
+
+fn tyResolvers(t: Type): Type {
+    return new Type([resolversPath()], [typeCopy(t)], false, null, [], []);
+}
+
+fn buildFrameClass(name: String, t: Type): Spanned<Decl> {
+    let wrTy = tyResolvers(t);
+    let members: Array<Spanned<ClassMember>> = [];
+    members.push(sp(ClassMember.Field(new FieldDecl(Visibility.Internal, true, "wr", typeCopy(wrTy), null, [], "")), zeroSpan()));
+    members.push(sp(ClassMember.Field(new FieldDecl(Visibility.Internal, true, "pc", tyIntPre(), null, [], "")), zeroSpan()));
+    members.push(sp(ClassMember.Field(new FieldDecl(Visibility.Internal, true, "held", tyAnyPre(), null, [], "")), zeroSpan()));
+    let initParams: Array<Param> = [];
+    initParams.push(new Param("wr", zeroSpan(), typeCopy(wrTy), null, false, false, false));
+    let initStmts: Array<Spanned<Stmt>> = [];
+    initStmts.push(assignStmtZ(memberZ(exExpr(Expr.This), "wr"), identZ("wr")));
+    initStmts.push(assignStmtZ(memberZ(exExpr(Expr.This), "pc"), intLitZ(0)));
+    initStmts.push(assignStmtZ(memberZ(exExpr(Expr.This), "held"), exExpr(Expr.Null)));
+    members.push(sp(ClassMember.Init(initParams, new Block([], initStmts)), zeroSpan()));
+    return sp(Decl.Class(Visibility.Internal, name, [], null, [], members, [], ""), zeroSpan());
+}
+
+fn buildStarter(f: FnDecl, frame: String, t: Type, first: Segment): Spanned<Decl> {
+    let withResolvers = exExpr(Expr.Call(memberZ(identZ(promisePath()), "withResolvers"), [typeCopy(t)], [], null));
+    let resumeArgs: Array<Spanned<Expr>> = [];
+    resumeArgs.push(identZ(frame));
+    let rpi = 0;
+    while rpi < first.params.length() {
+        resumeArgs.push(identZ(first.params[rpi]));
+        rpi = rpi + 1;
+    }
+    let bodyStmts: Array<Spanned<Stmt>> = [];
+    bodyStmts.push(mkStmtZ(Stmt.Var(false, false, frame, null, exExpr(Expr.New(frame, [], [new CallArg(null, withResolvers)])))));
+    bodyStmts.push(mkStmtZ(Stmt.Expr(callZ(identZ(first.name), resumeArgs))));
+    bodyStmts.push(mkStmtZ(Stmt.Return(memberZ(memberZ(identZ(frame), "wr"), "promise"))));
+    let starter = new FnDecl(f.access, f.name, f.typeParams, f.params, tyPromise(typeCopy(t)), f.isThrows, f.isUnsafe, false, f.isStatic, f.isTest, f.isBench, f.isMacro, FnBody.Block(new Block([], bodyStmts)), f.attrs, f.docs);
+    return sp(Decl.Fn(starter), zeroSpan());
+}
+
+fn buildAttach(frame: String, susp: Suspension, next: Segment): Array<Spanned<Stmt>> {
+    let args: Array<Spanned<Expr>> = [];
+    args.push(identZ(frame));
+    args.push(identZ(susp.held));
+    let api = 0;
+    while api < susp.params.length() {
+        args.push(identZ(susp.params[api]));
+        api = api + 1;
+    }
+    args.push(identZ("v"));
+    let okParams: Array<Param> = [];
+    okParams.push(new Param("v", zeroSpan(), null, false, false, false, false));
+    let okBody: Array<Spanned<Stmt>> = [];
+    okBody.push(mkStmtZ(Stmt.Expr(callZ(identZ(next.name), args))));
+    let okClosure = exExpr(Expr.Closure(false, false, okParams, tyVoidPre(), false, FnBody.Block(new Block([], okBody))));
+    let errParams: Array<Param> = [];
+    errParams.push(new Param("e", zeroSpan(), null, false, false, false, false));
+    let errBody: Array<Spanned<Stmt>> = [];
+    errBody.push(mkStmtZ(Stmt.Expr(frameReject(frame, identZ("e")))));
+    let errClosure = exExpr(Expr.Closure(false, false, errParams, tyVoidPre(), false, FnBody.Block(new Block([], errBody))));
+    let attachArgs: Array<Spanned<Expr>> = [];
+    attachArgs.push(okClosure);
+    attachArgs.push(errClosure);
+    let out: Array<Spanned<Stmt>> = [];
+    out.push(mkStmtZ(Stmt.Expr(callZ(memberZ(exprSpannedCopy(susp.promise), "attach"), attachArgs))));
+    return out;
+}
+
+fn buildResume(frame: String, seg: Segment): Spanned<Decl> {
+    let params: Array<Param> = [];
+    params.push(new Param(frame, zeroSpan(), plainTy(frame), null, false, false, false));
+    if seg.hasHeld {
+        let heldTyP: Type? = null;
+        if seg.hasHeldTy {
+            heldTyP = typeCopy(seg.heldTy);
+        }
+        params.push(new Param(seg.held, zeroSpan(), heldTyP, null, false, false, false));
+    }
+    let pi = 0;
+    while pi < seg.params.length() {
+        let pty: Type? = null;
+        if pi < seg.paramTys.length() && seg.paramTys[pi].hasTy {
+            pty = typeCopy(seg.paramTys[pi].ty);
+        }
+        params.push(new Param(seg.params[pi], zeroSpan(), pty, null, false, false, false));
+        pi = pi + 1;
+    }
+    if seg.hasResult {
+        let resTyP: Type? = null;
+        if seg.hasResultTy {
+            resTyP = typeCopy(seg.resultTy);
+        }
+        params.push(new Param(seg.result, zeroSpan(), resTyP, null, false, false, false));
+    }
+    let fnDecl = new FnDecl(Visibility.Internal, seg.name, [], params, tyVoidPre(), false, false, false, false, false, false, false, FnBody.Block(new Block([], seg.stmts)), [], "");
+    return sp(Decl.Fn(fnDecl), zeroSpan());
+}
+
+class V2Result {
+    let ok: Bool;
+    let count: Int;
+    let header: FnDecl;
+
+    init(ok: Bool, count: Int, header: FnDecl) {
+        this.ok = ok;
+        this.count = count;
+        this.header = header;
+    }
+}
+
+fn emptyFnDecl(): FnDecl {
+    return new FnDecl(Visibility.Internal, "", [], [], null, false, false, true, false, false, false, false, FnBody.Block(new Block([], [])), [], "");
+}
+
+fn expandV2(module: Module, pos: Int, header: FnDecl, t: Type, tag: BoxTagResult, body: Block, implicitInt: Bool, diags: Array<Diagnostic>, alloc: NameAllocator, sigs: Array<FnSig>): V2Result {
+    let origSpan = module.decls[pos].span;
+    let frame = alloc.fresh("Frame");
+    let env = new V2Env();
+    collectTypesBlock(env, sigs, body);
+    let ctx = new FrameContext(alloc, frame, tag, header.params, env, sigs);
+    emitStatements(ctx, body.stmts);
+    let segCount = ctx.segments.length();
+    let attaches: Array<Array<Spanned<Stmt>>> = [];
+    let ai = 0;
+    while ai < segCount {
+        let segAttaches: Array<Spanned<Stmt>> = [];
+        let seg = ctx.segments[ai];
+        if seg.hasSuspension {
+            let susp = seg.suspension;
+            let nextSeg = ctx.segments[susp.next];
+            let built = buildAttach(frame, susp, nextSeg);
+            if susp.fastGated {
+                let cond0 = exExpr(Expr.Binary(BinOp.Eq, memberZ(exprSpannedCopy(susp.promise), "_state"), intLitZ(0)));
+                segAttaches.push(mkStmtZ(Stmt.If(IfCond.Expr(cond0), new Block([], built), null)));
+            } else {
+                let bi2 = 0;
+                while bi2 < built.length() {
+                    segAttaches.push(built[bi2]);
+                    bi2 = bi2 + 1;
+                }
+            }
+        }
+        attaches.push(segAttaches);
+        ai = ai + 1;
+    }
+    let wrapHas: Array<Bool> = [];
+    let wrapExNames: Array<String> = [];
+    let wrapCalls: Array<Spanned<Stmt>> = [];
+    let wi = 0;
+    while wi < segCount {
+        let segW = ctx.segments[wi];
+        let whas = false;
+        let wex = "";
+        let wcall = retStmtZ();
+        if segW.hasHandler {
+            let h = segW.handler;
+            let callArgs: Array<String> = [];
+            let hai = 0;
+            while hai < h.args.length() {
+                callArgs.push(h.args[hai]);
+                hai = hai + 1;
+            }
+            callArgs.push(h.exName);
+            whas = true;
+            wex = h.exName;
+            wcall = ctx.callSegment(h.catchIdx, callArgs);
+        }
+        wrapHas.push(whas);
+        wrapExNames.push(wex);
+        wrapCalls.push(wcall);
+        wi = wi + 1;
+    }
+    let si = 0;
+    while si < segCount {
+        let seg = ctx.segments[si];
+        let inTry = seg.hasHandler;
+        let settled = settleReturns(seg.stmts, frame, tag, inTry, seg.returnVia, seg.hasReturnVia, diags);
+        if !settled.ok {
+            return new V2Result(false, 0, header);
+        }
+        seg.stmts = settled.stmts;
+        if !seg.hasSuspension && !seg.forked && implicitInt && !stmtsDiverge(seg.stmts) {
+            seg.stmts.push(mkStmtZ(Stmt.Expr(frameFulfill(frame, intLitZ(0), tag))));
+        }
+        let atti = 0;
+        while atti < attaches[si].length() {
+            seg.stmts.push(attaches[si][atti]);
+            atti = atti + 1;
+        }
+        if wrapHas[si] {
+            let catchBlockStmts: Array<Spanned<Stmt>> = [];
+            catchBlockStmts.push(wrapCalls[si]);
+            let tryBlock = new Block([], seg.stmts);
+            let tryStmt = mkStmtZ(Stmt.Try(tryBlock, new CatchClause(wrapExNames[si], new Block([], catchBlockStmts)), null));
+            seg.stmts = [tryStmt];
+        }
+        trimAfterReturns(seg.stmts);
+        si = si + 1;
+    }
+    let declsOut: Array<Spanned<Decl>> = [];
+    declsOut.push(buildFrameClass(frame, t));
+    let starterDecl = buildStarter(header, frame, t, ctx.segments[0]);
+    starterDecl.span = origSpan;
+    declsOut.push(starterDecl);
+    let rdi = 0;
+    while rdi < segCount {
+        declsOut.push(buildResume(frame, ctx.segments[rdi]));
+        rdi = rdi + 1;
+    }
+    let count = declsOut.length();
+    let newDecls: Array<Spanned<Decl>> = [];
+    let ni = 0;
+    while ni < module.decls.length() {
+        if ni == pos {
+            let doi = 0;
+            while doi < declsOut.length() {
+                newDecls.push(declsOut[doi]);
+                doi = doi + 1;
+            }
+        } else {
+            newDecls.push(declSpannedCopy(module.decls[ni]));
+        }
+        ni = ni + 1;
+    }
+    module.decls = newDecls;
+    return new V2Result(true, count, header);
+}
+
+fn settleElseReturns(otherwise: Else?, frame: String, tag: BoxTagResult, inTry: Bool, rv: ReturnVia, hasRv: Bool, diags: Array<Diagnostic>): ElseConvertResult {
+    let heldO: Else? = otherwise;
+    if heldO == null {
+        return new ElseConvertResult(true, null);
+    }
+    switch heldO as Else {
+        case.Block(b):
+        let rb = settleReturns(b.stmts, frame, tag, inTry, rv, hasRv, diags);
+        if !rb.ok {
+            return new ElseConvertResult(false, null);
+        }
+        b.stmts = rb.stmts;
+        return new ElseConvertResult(true, Else.Block(b));
+        case.If(inner):
+        let tmp: Array<Spanned<Stmt>> = [];
+        tmp.push(inner);
+        let ri = settleReturns(tmp, frame, tag, inTry, rv, hasRv, diags);
+        if !ri.ok {
+            return new ElseConvertResult(false, null);
+        }
+        return new ElseConvertResult(true, Else.Block(new Block([], ri.stmts)));
+    }
+}
+
+fn isBareReturnStmt(s: Spanned<Stmt>): Bool {
+    switch s.node {
+        case.Return(v):
+        if v == null {
+            return true;
+        }
+        return false;
+        default: return false;
+    }
+}
+
+fn lastDotIndex(s: String): Int {
+    let idx = -1;
+    let i = 0;
+    while i < s.length() {
+        if s.slice(i, i + 1) == "." {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn placementIfCond(p: AwaitPlacement, cond: IfCond): Void {
+    switch cond {
+        case.Expr(e): placementExpr(p, e.node);
+        return;
+        case.Let(name, value): placementExpr(p, value.node);
+        return;
+    }
+}
+
+fn placementElse(p: AwaitPlacement, e: Else): Void {
+    switch e {
+        case.Block(b): placementBlock(p, b);
+        return;
+        case.If(st): placementStmt(p, st.node);
+        return;
+    }
+}
