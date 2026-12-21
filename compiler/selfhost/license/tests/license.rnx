@@ -1,0 +1,88 @@
+import {
+    License,
+    LicenseEntry,
+    LinkPreference
+} from "../lib";
+
+const PARSE_ERR_GOLDEN: String = "invalid `link` value `shared` (expected `static`, `dynamic`, or `auto`)";
+
+const VALIDATE_ERR_GOLDEN: String = "unknown license `GPL-2.0` (expected one of 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause, CC0-1.0, GPL-2.0-only, GPL-2.0-or-later, GPL-3.0-only, GPL-3.0-or-later, AGPL-3.0-only, ISC, LGPL-2.1-only, LGPL-2.1-or-later, LGPL-3.0-only, LGPL-3.0-or-later, MIT, MPL-2.0, Unlicense)";
+
+const APACHE_GPL_CONFLICT: String = "Apache-2.0 is incompatible with GPL-2.0 in the same closure (choose GPL-3.0-or-later or remove one side)";
+
+const STATIC_COPILEFT_CONFLICT: String = "static linkage pulls whole-work copyleft into the binary: b@2.0.0 (GPL-2.0-only) (ship source or switch to dynamic where the license permits it)";
+
+const RELINK_CONFLICT: String = "static linkage carries a relink obligation: sqlite3@3.45.0 (LGPL-3.0-only, relink-corresponding-source) (ship relinkable objects or corresponding source, or refuse the bundle)";
+
+test fn linkValuesParseAndDefaultAuto() {
+    assert(License.parse("static").unwrap() == LinkPreference.Static, "static parses");
+    assert(License.parse("dynamic").unwrap() == LinkPreference.Dynamic, "dynamic parses");
+    assert(License.parse("auto").unwrap() == LinkPreference.Auto, "auto parses");
+    assert(License.parse("shared").isErr(), "shared rejected");
+    let parsed = License.parse("shared");
+    switch parsed {
+        case.Err(e): assert(e == PARSE_ERR_GOLDEN, "parse error golden");
+        pass;
+        default: assert(false, "parse error golden");
+        pass;
+    }
+}
+
+test fn autoResolvesBySharedObjectPresence() {
+    assert(LinkPreference.Auto.effective(true) == "dynamic", "auto with shared object");
+    assert(LinkPreference.Auto.effective(false) == "static", "auto without shared object");
+    assert(LinkPreference.Static.effective(true) == "static", "static stays static");
+    assert(LinkPreference.Dynamic.effective(false) == "dynamic", "dynamic stays dynamic");
+}
+
+test fn spdxValidationCoversKnownSet() {
+    for spdx in License.knownSpdx() {
+        License.validateSpdxField(spdx).unwrap();
+        assert(License.obligationFor(spdx) != "", "obligation non-empty");
+    }
+    assert(License.validateSpdxField("GPL-2.0").isErr(), "GPL-2.0 unknown");
+    assert(License.validateSpdxField("").isErr(), "empty unknown");
+    let bad = License.validateSpdxField("GPL-2.0");
+    switch bad {
+        case.Err(d): assert(d.message == VALIDATE_ERR_GOLDEN, "validate error golden");
+        pass;
+        default: assert(false, "validate error golden");
+        pass;
+    }
+}
+
+test fn obligationsFollowLicenseFamilies() {
+    assert(License.obligationFor("MIT") == "none", "MIT obligation");
+    assert(License.obligationFor("Apache-2.0") == "notice", "Apache obligation");
+    assert(License.obligationFor("MPL-2.0") == "file-copyleft", "MPL obligation");
+    assert(License.obligationFor("LGPL-2.1-only") == "relink-object-files", "LGPL 2.1 obligation");
+    assert(License.obligationFor("LGPL-3.0-only") == "relink-corresponding-source", "LGPL 3.0 obligation");
+    assert(License.obligationFor("GPL-3.0-only") == "whole-work-copyleft", "GPL 3.0 obligation");
+}
+
+test fn conflictsFlagApacheGpl2AndStaticCopyleft() {
+    let entries: Array<LicenseEntry> = [
+        new LicenseEntry("a", "1.0.0", "Apache-2.0", "static", License.obligationFor("Apache-2.0")),
+        new LicenseEntry("b", "2.0.0", "GPL-2.0-only", "static", License.obligationFor("GPL-2.0-only")),];
+        let conflicts = License.licenseConflicts(entries);
+        assert(conflicts.length() == 2, "two conflicts");
+        assert(conflicts[0] == APACHE_GPL_CONFLICT, "apache gpl2 golden");
+        assert(conflicts[1] == STATIC_COPILEFT_CONFLICT, "static copyleft golden");
+}
+
+test fn relinkObligationSurfacesForStaticLgpl() {
+    let entries: Array<LicenseEntry> = [
+        new LicenseEntry("sqlite3", "3.45.0", "LGPL-3.0-only", "static", License.obligationFor("LGPL-3.0-only")),];
+        let conflicts = License.licenseConflicts(entries);
+        assert(conflicts.length() == 1, "one conflict");
+        assert(conflicts[0] == RELINK_CONFLICT, "relink golden");
+        let dynamic: Array<LicenseEntry> = [
+            new LicenseEntry("sqlite3", "3.45.0", "LGPL-3.0-only", "dynamic", License.obligationFor("LGPL-3.0-only")),];
+            assert(License.licenseConflicts(dynamic).length() == 0, "dynamic has no conflicts");
+}
+
+test fn inferenceReadsCommonHeaders() {
+    assert((License.inferSpdxFromText("MIT License\n\nPermission is hereby granted") ?? "") == "MIT", "MIT inferred");
+    assert((License.inferSpdxFromText("Licensed under the Apache License, Version 2.0") ?? "") == "Apache-2.0", "Apache inferred");
+    assert(License.inferSpdxFromText("nothing recognizable") == null, "nothing inferred");
+}

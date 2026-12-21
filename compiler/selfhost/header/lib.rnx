@@ -1,0 +1,246 @@
+//! C header generation, ported from the Rust frontend `header` module.
+//!
+//! `CABI` maps frontend types to C types exactly as the Rust `CABI`
+//! enum does. The `Type`/`FnType` classes below stand in for the
+//! frontend `ast` types: they carry only the fields `header.rs` reads
+//! (`path`, `args`, `fn_sig`), since this package depends on nothing
+//! outside the language core. Free functions from the Rust module live
+//! as statics on `Header`, the same shape the checksum port used for
+//! the checksum module.
+export enum CABI {
+    Int,
+    Float,
+    Float32,
+    Bool,
+    Void,
+    Str,
+    PtrByte
+}
+
+export const RNX_ABI_VERSION: Int = 1;
+
+export class FnType {
+    let params: Array<Type>;
+    let ret: Type?;
+
+    init(params: Array<Type>, ret: Type?) {
+        this.params = params;
+        this.ret = ret;
+    }
+}
+
+export class Type {
+    let path: Array<String>;
+    let args: Array<Type>;
+    let fnSig: FnType?;
+
+    init(path: Array<String>, args: Array<Type>, fnSig: FnType?) {
+        this.path = path;
+        this.args = args;
+        this.fnSig = fnSig;
+    }
+}
+
+export record Param(name: String, cabi: CABI)
+
+export class ExportedFn {
+    let name: String;
+    let params: Array<Param>;
+    let ret: CABI;
+    let docs: String;
+
+    init(name: String, params: Array<Param>, ret: CABI, docs: String) {
+        this.name = name;
+        this.params = params;
+        this.ret = ret;
+        this.docs = docs;
+    }
+}
+
+extension CABI {
+    fn ctype(): String {
+        switch this {
+            case.Int: return "int64_t";
+            case.Float: return "double";
+            case.Float32: return "float";
+            case.Bool: return "bool";
+            case.Void: return "void";
+            case.Str: return "const char*";
+            case.PtrByte: return "const uint8_t*";
+        }
+    }
+}
+
+fn __is_ascii_alpha(c: Int): Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn __is_ascii_alnum(c: Int): Bool {
+    return __is_ascii_alpha(c) || (c >= 48 && c <= 57);
+}
+
+fn __last_segment(s: String): String {
+    let i = s.indexOf(".");
+    let last = -1;
+    while i >= 0 {
+        last = i;
+        i = s.indexOf(".", i + 1);
+    }
+    if last < 0 {
+        return s;
+    }
+    return s.slice(last + 1, s.length());
+}
+
+fn __is_byte_ty(ty: Type): Bool {
+    if ty.fnSig != null {
+        return false;
+    }
+    if ty.args.length() > 0 {
+        return false;
+    }
+    if ty.path.length() == 0 {
+        return false;
+    }
+    return __last_segment(ty.path[0]) == "Byte";
+}
+
+fn __doc_lines(text: String): Array<String> {
+    if text == "" {
+        return[];
+    }
+    let segs = text.split("\n");
+    let last = segs.length() - 1;
+    if segs[last] == "" && last > 0 {
+        segs.pop();
+    }
+    let out: Array<String> = [];
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if seg.endsWith("\u{d}") {
+            seg = seg.slice(0, seg.length() - 1);
+        }
+        out.push(seg);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __sanitized_doc_line(line: String): String {
+    return line.replaceAll("*/", "*_/");
+}
+
+export class Header {
+    static guardOf(packageName: String): String {
+        let parts: Array<String> = ["RNX_"];
+        for c in packageName.split("") {
+            if __is_ascii_alnum(c.charCodeAt(0)) {
+                parts.push(c.toUpperCase());
+            } else {
+                parts.push("_");
+            }
+        }
+        parts.push("_H");
+        return parts.join("");
+    }
+    static cSymbol(prefix: String, name: String): String {
+        if prefix == "" {
+            return name;
+        }
+        return prefix + "_" + name;
+    }
+
+    static isValidPrefix(prefix: String): Bool {
+        if prefix == "" {
+            return true;
+        }
+        let chars = prefix.split("");
+        let first = chars[0].charCodeAt(0);
+        if !__is_ascii_alpha(first) && first != 95 {
+            return false;
+        }
+        let i = 1;
+        while i < chars.length() {
+            let c = chars[i].charCodeAt(0);
+            if !__is_ascii_alnum(c) && c != 95 {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    static ofAst(ty: Type): CABI? {
+        if ty.fnSig != null {
+            return null;
+        }
+        if ty.path.length() == 0 {
+            return null;
+        }
+        let head = __last_segment(ty.path[0]);
+        if head == "Pointer" || head == "Address" {
+            if ty.args.length() > 0 && __is_byte_ty(ty.args[0]) {
+                return.PtrByte;
+            }
+            return null;
+        }
+        if head == "Int" || head == "Int64" || head == "Int32" || head == "Int16" || head == "Int8" || head == "UInt" || head == "UInt64" || head == "UInt32" || head == "UInt16" || head == "UInt8" || head == "Byte" || head == "Short" {
+            return.Int;
+        }
+        if head == "Float32" || head == "FastFloat32" {
+            return.Float32;
+        }
+        if head == "Float" || head == "Float64" || head == "FastFloat" || head == "FastFloat64" {
+            return.Float;
+        }
+        if head == "Bool" {
+            return.Bool;
+        }
+        if head == "String" || head == "Char" {
+            return.Str;
+        }
+        if head == "Void" {
+            return.Void;
+        }
+        return null;
+    }
+
+    static generateCHeader(packageName: String, exportedFns: Array<ExportedFn>): String {
+        return Header.generateCHeaderPrefixed(packageName, exportedFns, "");
+    }
+
+    static generateCHeaderPrefixed(packageName: String, exportedFns: Array<ExportedFn>, prefix: String): String {
+        let headerGuard = Header.guardOf(packageName);
+        let parts: Array<String> = [];
+        parts.push("#ifndef " + headerGuard + "\n#define " + headerGuard + "\n\n");
+        parts.push("#define RNX_ABI_VERSION " + RNX_ABI_VERSION.toString() + "\n\n");
+        parts.push("#include <stdint.h>\n#include <stdbool.h>\n\n");
+        parts.push("#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\n");
+        parts.push("void rnx_init(int argc, const char *argv[]);\n");
+        parts.push("const char *rnx_last_error(void);\n\n");
+        for f in exportedFns {
+            for line in __doc_lines(f.docs) {
+                let trimmed = line.trim();
+                if trimmed == "" {
+                    continue;
+                }
+                parts.push("// " + __sanitized_doc_line(trimmed) + "\n");
+            }
+            let params = "";
+            if f.params.length() == 0 {
+                params = "void";
+            } else {
+                let chunks: Array<String> = [];
+                for p in f.params {
+                    chunks.push(p.cabi.ctype() + " " + p.name);
+                }
+                params = chunks.join(", ");
+            }
+            parts.push(f.ret.ctype() + " " + Header.cSymbol(prefix, f.name) + "(" + params + ");\n");
+        }
+        parts.push("\n#ifdef __cplusplus\n}\n#endif\n\n");
+        parts.push("#endif\n");
+        return parts.join("");
+    }
+}

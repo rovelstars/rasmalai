@@ -1,0 +1,154 @@
+import {
+    CABI,
+    ExportedFn,
+    FnType,
+    Header,
+    Param,
+    RNX_ABI_VERSION,
+    Type
+} from "../lib";
+
+const DEMO_GOLDEN: String = "#ifndef RNX_DEMO_H\n#define RNX_DEMO_H\n\n#define RNX_ABI_VERSION 1\n\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\nvoid rnx_init(int argc, const char *argv[]);\nconst char *rnx_last_error(void);\n\nvoid rnx_demo_run(void);\n// Adds two ints.\n// More docs here*_/ and *_/again\nint64_t rnx_demo_add(int64_t a, int64_t b);\n// Returns the name.\nconst char* rnx_demo_name(const char* name);\n\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n";
+
+const PREFIXED_GOLDEN: String = "#ifndef RNX_DEMO_H\n#define RNX_DEMO_H\n\n#define RNX_ABI_VERSION 1\n\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\nvoid rnx_init(int argc, const char *argv[]);\nconst char *rnx_last_error(void);\n\nvoid demo_app_rnx_demo_run(void);\n// Adds two ints.\n// More docs here*_/ and *_/again\nint64_t demo_app_rnx_demo_add(int64_t a, int64_t b);\n// Returns the name.\nconst char* demo_app_rnx_demo_name(const char* name);\n\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n";
+
+const EMPTY_GOLDEN: String = "#ifndef RNX_MY_APP_H\n#define RNX_MY_APP_H\n\n#define RNX_ABI_VERSION 1\n\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\nvoid rnx_init(int argc, const char *argv[]);\nconst char *rnx_last_error(void);\n\n\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n";
+
+const CRLF_GOLDEN: String = "#ifndef RNX_CRLFPKG_H\n#define RNX_CRLFPKG_H\n\n#define RNX_ABI_VERSION 1\n\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\nvoid rnx_init(int argc, const char *argv[]);\nconst char *rnx_last_error(void);\n\n// First\n// Second\nvoid crlf_fn(void);\n\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n";
+
+const BLANK_GOLDEN: String = "#ifndef RNX_BLANKPKG_H\n#define RNX_BLANKPKG_H\n\n#define RNX_ABI_VERSION 1\n\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\nvoid rnx_init(int argc, const char *argv[]);\nconst char *rnx_last_error(void);\n\nvoid blank_fn(void);\n\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n";
+
+fn ef(name: String, params: Array<Param>, ret: CABI, docs: String): ExportedFn {
+    return new ExportedFn(name, params, ret, docs);
+}
+
+fn named(name: String): Type {
+    return new Type([name], [], null);
+}
+
+fn pathTy(path: Array<String>, args: Array<Type>): Type {
+    return new Type(path, args, null);
+}
+
+fn fnTy(): Type {
+    return new Type(["Int"], [], new FnType([named("a")], named("Void")));
+}
+
+fn expectNone(ty: Type, label: String) {
+    assert(Header.ofAst(ty) == null, label);
+}
+
+fn expectCabi(ty: Type, expected: CABI, label: String) {
+    let got = Header.ofAst(ty);
+    guard let g = got else {
+        assert(false, label);
+        return;
+    };
+    assert(g == expected, label);
+}
+
+fn demoFns(): Array<ExportedFn> {
+    return[
+        ef("rnx_demo_run", [], CABI.Void, ""),
+        ef("rnx_demo_add", [Param("a", CABI.Int), Param("b", CABI.Int)], CABI.Int, "  Adds two ints.\n\n  More docs here*/ and */again\n"),
+        ef("rnx_demo_name", [Param("name", CABI.Str)], CABI.Str, "Returns the name."),];
+}
+
+test fn abiVersionAndCtypes() {
+    assert(RNX_ABI_VERSION == 1, "abi version");
+    assert(CABI.Int.ctype() == "int64_t", "Int ctype");
+    assert(CABI.Float.ctype() == "double", "Float ctype");
+    assert(CABI.Float32.ctype() == "float", "Float32 ctype");
+    assert(CABI.Bool.ctype() == "bool", "Bool ctype");
+    assert(CABI.Void.ctype() == "void", "Void ctype");
+    assert(CABI.Str.ctype() == "const char*", "Str ctype");
+    assert(CABI.PtrByte.ctype() == "const uint8_t*", "PtrByte ctype");
+}
+
+test fn cSymbolJoinsPrefix() {
+    assert(Header.cSymbol("", "rnx_init") == "rnx_init", "empty prefix keeps name");
+    assert(Header.cSymbol("app", "rnx_init") == "app_rnx_init", "prefix joins with underscore");
+    assert(Header.cSymbol("app", "") == "app_", "empty name keeps prefix");
+    assert(Header.cSymbol("", "") == "", "both empty");
+    assert(Header.cSymbol("my_prefix", "with_underscore") == "my_prefix_with_underscore", "underscore prefix");
+}
+
+test fn isValidPrefixRules() {
+    assert(Header.isValidPrefix(""), "empty prefix valid");
+    assert(Header.isValidPrefix("_"), "underscore valid");
+    assert(Header.isValidPrefix("a"), "letter valid");
+    assert(Header.isValidPrefix("Z9"), "alnum valid");
+    assert(!Header.isValidPrefix("9a"), "digit start invalid");
+    assert(!Header.isValidPrefix("a-b"), "hyphen invalid");
+    assert(!Header.isValidPrefix("a b"), "space invalid");
+    assert(Header.isValidPrefix("_a9_"), "mixed underscores valid");
+    assert(Header.isValidPrefix("ABC"), "uppercase valid");
+    assert(!Header.isValidPrefix("\u{e9}"), "non-ascii invalid");
+    assert(Header.isValidPrefix("a1"), "digit after start valid");
+}
+
+test fn guardOfBuildsIncludeGuard() {
+    assert(Header.guardOf("my_app") == "RNX_MY_APP_H", "underscore kept");
+    assert(Header.guardOf("rasmalai") == "RNX_RASMALAI_H", "plain name uppercased");
+    assert(Header.guardOf("a-b.c") == "RNX_A_B_C_H", "non-alnum becomes underscore");
+    assert(Header.guardOf("") == "RNX__H", "empty name");
+    assert(Header.guardOf("x9y") == "RNX_X9Y_H", "digits kept");
+    assert(Header.guardOf("pkg@1") == "RNX_PKG_1_H", "at becomes underscore");
+    assert(Header.guardOf("A_b9") == "RNX_A_B9_H", "mixed case kept");
+}
+
+test fn ofAstMapsFrontendTypes() {
+    expectCabi(named("Int"), CABI.Int, "Int");
+    expectCabi(named("Int64"), CABI.Int, "Int64");
+    expectCabi(named("Int32"), CABI.Int, "Int32");
+    expectCabi(named("Int16"), CABI.Int, "Int16");
+    expectCabi(named("Int8"), CABI.Int, "Int8");
+    expectCabi(named("UInt"), CABI.Int, "UInt");
+    expectCabi(named("UInt64"), CABI.Int, "UInt64");
+    expectCabi(named("UInt32"), CABI.Int, "UInt32");
+    expectCabi(named("UInt16"), CABI.Int, "UInt16");
+    expectCabi(named("UInt8"), CABI.Int, "UInt8");
+    expectCabi(named("Byte"), CABI.Int, "Byte");
+    expectCabi(named("Short"), CABI.Int, "Short");
+    expectCabi(named("Float32"), CABI.Float32, "Float32");
+    expectCabi(named("FastFloat32"), CABI.Float32, "FastFloat32");
+    expectCabi(named("Float"), CABI.Float, "Float");
+    expectCabi(named("Float64"), CABI.Float, "Float64");
+    expectCabi(named("FastFloat"), CABI.Float, "FastFloat");
+    expectCabi(named("Bool"), CABI.Bool, "Bool");
+    expectCabi(named("String"), CABI.Str, "String");
+    expectCabi(named("Char"), CABI.Str, "Char");
+    expectCabi(named("Void"), CABI.Void, "Void");
+    expectCabi(pathTy(["Pointer"], [named("Byte")]), CABI.PtrByte, "Pointer of Byte");
+    expectNone(pathTy(["Pointer"], [named("Int")]), "Pointer of Int is None");
+    expectNone(pathTy(["Pointer"], []), "Pointer without args is None");
+    expectCabi(pathTy(["Address"], [named("Byte")]), CABI.PtrByte, "Address of Byte");
+    expectCabi(pathTy(["Address"], [pathTy(["std.Byte"], [])]), CABI.PtrByte, "qualified Byte arg");
+    expectNone(fnTy(), "fn type is None");
+    expectNone(pathTy([], []), "empty path is None");
+    expectNone(named("Unknown"), "unknown head is None");
+    expectCabi(pathTy(["std.string.Byte"], []), CABI.Int, "qualified Byte head");
+    expectCabi(pathTy(["std.Pointer"], [pathTy(["std.Byte"], [])]), CABI.PtrByte, "qualified Pointer and Byte");
+    expectNone(pathTy(["std:string:Byte"], []), "colons are not separators");
+    expectNone(pathTy(["Pointer"], [pathTy([], [])]), "Pointer of empty path");
+    expectCabi(pathTy(["Pointer"], [pathTy([".Byte"], [])]), CABI.PtrByte, "leading dot segment");
+}
+
+test fn generateCHeaderMatchesGolden() {
+    assert(Header.generateCHeader("demo", demoFns()) == DEMO_GOLDEN, "demo header golden");
+}
+
+test fn generateCHeaderPrefixedMatchesGolden() {
+    assert(Header.generateCHeaderPrefixed("demo", demoFns(), "demo_app") == PREFIXED_GOLDEN, "prefixed header golden");
+}
+
+test fn generateCHeaderWithoutFunctionsMatchesGolden() {
+    assert(Header.generateCHeader("my-app", []) == EMPTY_GOLDEN, "empty function list golden");
+}
+
+test fn docLinesStripCrAndSkipBlanks() {
+    let crlf: Array<ExportedFn> = [ef("crlf_fn", [], CABI.Void, "First\u{d}\nSecond\u{d}\n")];
+    assert(Header.generateCHeader("crlfpkg", crlf) == CRLF_GOLDEN, "crlf docs golden");
+    let blank: Array<ExportedFn> = [ef("blank_fn", [], CABI.Void, "   \n\n  ")];
+    assert(Header.generateCHeader("blankpkg", blank) == BLANK_GOLDEN, "blank docs golden");
+}

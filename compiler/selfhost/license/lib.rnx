@@ -1,0 +1,296 @@
+//! License resolution, ported from the Rust frontend `license` module.
+//!
+//! `LinkPreference`, the SPDX table, inference from license text, and
+//! the conflict scan reproduce the Rust behavior exactly, including the
+//! message strings and the sort-then-dedup order of `license_conflicts`.
+//! Free functions from the Rust module live as statics on `License`, the
+//! same shape the checksum port used for the checksum module.
+import {
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+import fs from "@std/fs";
+
+export enum LinkPreference {
+    Auto,
+    Static,
+    Dynamic
+}
+
+extension LinkPreference {
+    fn asStr(): String {
+        switch this {
+            case.Auto: return "auto";
+            case.Static: return "static";
+            case.Dynamic: return "dynamic";
+        }
+    }
+
+    fn effective(hasSharedObject: Bool): String {
+        switch this {
+            case.Static: return "static";
+            case.Dynamic: return "dynamic";
+            case.Auto: return hasSharedObject? "dynamic": "static";
+        }
+    }
+}
+
+export class LicenseEntry {
+    let name: String;
+    let version: String;
+    let license: String;
+    let link: String;
+    let obligation: String;
+
+    init(name: String, version: String, license: String, link: String, obligation: String) {
+        this.name = name;
+        this.version = version;
+        this.license = license;
+        this.link = link;
+        this.obligation = obligation;
+    }
+}
+
+fn __marker_for(spdx: String): String {
+    if spdx == "MIT" {
+        return "mit license";
+    }
+    if spdx == "Apache-2.0" {
+        return "apache license";
+    }
+    if spdx == "BSD-2-Clause" || spdx == "BSD-3-Clause" {
+        return "bsd";
+    }
+    if spdx == "ISC" {
+        return "isc license";
+    }
+    if spdx == "MPL-2.0" {
+        return "mozilla public";
+    }
+    if spdx == "LGPL-2.1-only" || spdx == "LGPL-2.1-or-later" {
+        return "lesser general public";
+    }
+    if spdx == "GPL-2.0-only" || spdx == "GPL-2.0-or-later" || spdx == "GPL-3.0-only" || spdx == "GPL-3.0-or-later" {
+        return "general public";
+    }
+    if spdx == "AGPL-3.0-only" {
+        return "affero";
+    }
+    if spdx == "Unlicense" {
+        return "unlicense";
+    }
+    if spdx == "CC0-1.0" {
+        return "cc0";
+    }
+    if spdx == "0BSD" {
+        return "0bsd";
+    }
+    return "";
+}
+
+fn __compare_strings(a: String, b: String): Int {
+    let i = 0;
+    while i < a.length() && i < b.length() {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn __dedup(sorted: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < sorted.length() {
+        if i == 0 || sorted[i] != sorted[i - 1] {
+            out.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn __join_path(dir: String, name: String): String {
+    if dir == "/" {
+        return "/" + name;
+    }
+    return dir + "/" + name;
+}
+
+export class License {
+    static parse(raw: String): Result<LinkPreference, String> {
+        if raw == "auto" {
+            return Result.Ok<LinkPreference, String>(.Auto);
+        }
+        if raw == "static" {
+            return Result.Ok<LinkPreference, String>(.Static);
+        }
+        if raw == "dynamic" {
+            return Result.Ok<LinkPreference, String>(.Dynamic);
+        }
+        return Result.Err<LinkPreference, String>("invalid `link` value `" + raw + "` (expected `static`, `dynamic`, or `auto`)");
+    }
+
+    static knownSpdx(): Array<String> {
+        return["0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "AGPL-3.0-only", "ISC", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "MIT", "MPL-2.0", "Unlicense"];
+    }
+
+    static isKnownSpdx(value: String): Bool {
+        for s in License.knownSpdx() {
+            if s == value {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static obligationFor(spdx: String): String {
+        if spdx == "Apache-2.0" {
+            return "notice";
+        }
+        if spdx == "MPL-2.0" {
+            return "file-copyleft";
+        }
+        if spdx == "LGPL-2.1-only" || spdx == "LGPL-2.1-or-later" {
+            return "relink-object-files";
+        }
+        if spdx == "LGPL-3.0-only" || spdx == "LGPL-3.0-or-later" {
+            return "relink-corresponding-source";
+        }
+        if spdx == "GPL-2.0-only" || spdx == "GPL-2.0-or-later" || spdx == "GPL-3.0-only" || spdx == "GPL-3.0-or-later" || spdx == "AGPL-3.0-only" {
+            return "whole-work-copyleft";
+        }
+        return "none";
+    }
+
+    static isWholeWorkCopyleft(spdx: String): Bool {
+        return License.obligationFor(spdx) == "whole-work-copyleft";
+    }
+
+    static inferSpdxFromText(text: String): String? {
+        let lower = text.toLowerCase();
+        if lower.contains("mit license") {
+            return "MIT";
+        }
+        if lower.contains("apache license") {
+            return "Apache-2.0";
+        }
+        if lower.contains("mozilla public license") {
+            return "MPL-2.0";
+        }
+        if lower.contains("lesser general public") {
+            if lower.contains("version 3") {
+                return "LGPL-3.0-only";
+            }
+            return "LGPL-2.1-only";
+        }
+        if lower.contains("affero general public") {
+            return "AGPL-3.0-only";
+        }
+        if lower.contains("general public license") {
+            if lower.contains("version 3") {
+                return "GPL-3.0-only";
+            }
+            return "GPL-2.0-only";
+        }
+        if lower.contains("isc license") {
+            return "ISC";
+        }
+        if lower.contains("unlicense") {
+            return "Unlicense";
+        }
+        if lower.contains("cc0") {
+            return "CC0-1.0";
+        }
+        return null;
+    }
+
+    static licenseTextMatches(text: String, spdx: String): Bool {
+        let marker = __marker_for(spdx);
+        if marker == "" {
+            return false;
+        }
+        return text.toLowerCase().contains(marker);
+    }
+
+    static packageLicenseText(dir: String): String? {
+        for name in["LICENSE", "LICENSE.txt"] {
+            let res = fs.readText(__join_path(dir, name));
+            if res.isOk() {
+                let text = res.unwrap();
+                if text.trim() != "" {
+                    return text;
+                }
+            }
+        }
+        return null;
+    }
+
+    static resolvePackageLicense(dir: String, declared: String?): String {
+        if declared != null {
+            return declared as String;
+        }
+        let text = License.packageLicenseText(dir);
+        if text != null {
+            let inferred = License.inferSpdxFromText(text as String);
+            if inferred != null {
+                return inferred as String;
+            }
+        }
+        return "unknown";
+    }
+
+    static licenseConflicts(entries: Array<LicenseEntry>): Array<String> {
+        let out: Array<String> = [];
+        let seen = new Set<String>();
+        for e in entries {
+            seen.add(e.license);
+        }
+        if seen.has("Apache-2.0") && (seen.has("GPL-2.0-only") || seen.has("GPL-2.0-or-later")) {
+            out.push("Apache-2.0 is incompatible with GPL-2.0 in the same closure (choose GPL-3.0-or-later or remove one side)");
+        }
+        let staticCopyleft: Array<String> = [];
+        for e in entries {
+            if e.obligation == "whole-work-copyleft" && e.link == "static" {
+                staticCopyleft.push(e.name + "@" + e.version + " (" + e.license + ")");
+            }
+        }
+        if staticCopyleft.length() > 0 {
+            out.push("static linkage pulls whole-work copyleft into the binary: " + staticCopyleft.join(", ") + " (ship source or switch to dynamic where the license permits it)");
+        }
+        let relink: Array<String> = [];
+        for e in entries {
+            if (e.obligation == "relink-object-files" || e.obligation == "relink-corresponding-source") && e.link == "static" {
+                relink.push(e.name + "@" + e.version + " (" + e.license + ", " + e.obligation + ")");
+            }
+        }
+        if relink.length() > 0 {
+            out.push("static linkage carries a relink obligation: " + relink.join(", ") + " (ship relinkable objects or corresponding source, or refuse the bundle)");
+        }
+        sortInPlaceBy(out, (a: String, b: String): Int => __compare_strings(a, b));
+        return __dedup(out);
+    }
+
+    static validateSpdxField(spdx: String): Result<Bool, Diagnostic> {
+        if License.isKnownSpdx(spdx) {
+            return Result.Ok<Bool, Diagnostic>(true);
+        }
+        return Result.Err<Bool, Diagnostic>(new Diagnostic(Code.E108, "unknown license `" + spdx + "` (expected one of " + License.knownSpdx().join(", ") + ")"));
+    }
+}
