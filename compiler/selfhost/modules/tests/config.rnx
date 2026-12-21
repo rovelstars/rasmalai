@@ -1,0 +1,63 @@
+import {
+    parseConfig,
+    parseConfigWith,
+    writeConfig,
+    CfgValue,
+    ConfigTarget,
+    cvGet,
+    numOf,
+    flagOf
+} from "../lib";
+
+fn linuxTarget(): ConfigTarget {
+    return new ConfigTarget("linux", "x86_64", "gnu");
+}
+
+fn strOf(v: CfgValue?): String {
+    if v == null {
+        return "<null>";
+    }
+    let vv = v as CfgValue;
+    switch vv {
+        case.Text(s): return s;
+        case.Num(ns): let n = numOf(ns);
+        return n.toString();
+        case.Flag(bs): let b = flagOf(bs);
+        if b {
+            return "true";
+        }
+        return "false";
+        case.Map(f): return "<object>";
+        case.Seq(it): return "<array>";
+    }
+}
+
+test fn basicManifestEvaluates() {
+    let r = parseConfig("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" }\n}\n");
+    assert(r.isOk(), "parse failed");
+    let root = r.unwrap();
+    let proj = cvGet(root, "project");
+    assert(strOf(cvGet(proj as CfgValue, "name")) == "demo", "name mismatch");
+}
+
+test fn targetSwitchSelectsPerOs() {
+    let src = "export default \{ dep: switch (target.os) \{ case \"linux\": \"lin.rnx\"; default: \"other.rnx\"; } }\n";
+    let r = parseConfigWith(src, linuxTarget());
+    assert(r.isOk(), "switch parse failed");
+    assert(strOf(cvGet(r.unwrap(), "dep")) == "lin.rnx", "linux branch expected");
+}
+
+test fn sandboxRejectsLoops() {
+    let r = parseConfig("while true \{ }\nexport default \{ project: \{ name: \"a\", version: \"0.1.0\" } }\n");
+    assert(r.isErr(), "loop should fail");
+}
+
+test fn writeRoundTrip() {
+    let r = parseConfig("export default \{ project: \{ name: \"demo\", version: \"0.1.0\" }, flags: [\"a\", \"b\"] }\n");
+    assert(r.isOk(), "parse for write failed");
+    let text = writeConfig(r.unwrap());
+    let r2 = parseConfig(text);
+    assert(r2.isOk(), "reparse of written config failed: " + text);
+    let root2 = r2.unwrap();
+    assert(strOf(cvGet(cvGet(root2, "project") as CfgValue, "version")) == "0.1.0", "round trip version");
+}

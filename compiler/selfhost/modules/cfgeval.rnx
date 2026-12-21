@@ -1,0 +1,1076 @@
+//! Configuration-file evaluation, ported from
+//! `compiler/frontend/src/config/eval.rs` and the writer in
+//! `compiler/frontend/src/config/mod.rs`. A config file is an rnx
+//! module whose top level may hold `const` declarations and one
+//! `export default` expression; the evaluator folds it to a plain
+//! value tree without importing, calling, or looping.
+import {
+    Decl,
+    ExportDefaultDecl,
+    Expr,
+    BinOp,
+    UnOp,
+    RecordEntry,
+    MapEntry,
+    InterpPart,
+    ArrayElem,
+    Pattern,
+    SwitchExprBody,
+    SwitchExprCase,
+    Spanned,
+    Stmt,
+    Module
+} from "../lexer/lib";
+import { parseModule } from "../parser/lib";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import { Env } from "@std/env";
+
+export enum CfgValue {
+    Text(String),
+    Num(Array<Int>),
+    Flag(Array<Int>),
+    Map(Array<ConfigField>),
+    Seq(Array<CfgValue>)
+}
+
+fn numOf(ns: Array<Int>): Int {
+    if ns.length() == 0 {
+        return 0;
+    }
+    return ns[0];
+}
+
+fn flagOf(ns: Array<Int>): Bool {
+    if ns.length() == 0 {
+        return false;
+    }
+    return ns[0] != 0;
+}
+
+export class ConfigField {
+    let key: String;
+    let value: CfgValue;
+
+    init(key: String, value: CfgValue) {
+        this.key = key;
+        this.value = value;
+    }
+}
+
+fn cvGet(v: CfgValue, key: String): CfgValue? {
+    switch v {
+        case.Map(fields):
+        let i = 0;
+        while i < fields.length() {
+            if fields[i].key == key {
+                return fields[i].value;
+            }
+            i = i + 1;
+        }
+        return null;
+        case.Text(s): return null;
+        case.Num(ns): let n = numOf(ns);
+        return null;
+        case.Flag(bs): let b = flagOf(bs);
+        return null;
+        case.Seq(items): return null;
+    }
+}
+
+fn cvIsObject(v: CfgValue): Bool {
+    switch v {
+        case.Map(fields): return true;
+        case.Text(s): return false;
+        case.Num(ns): let n = numOf(ns);
+        return false;
+        case.Flag(bs): let b = flagOf(bs);
+        return false;
+        case.Seq(items): return false;
+    }
+}
+
+fn cvObjectFields(v: CfgValue): Array<ConfigField> {
+    switch v {
+        case.Map(fields): return fields;
+        case.Text(s): return[];
+        case.Num(ns): let n = numOf(ns);
+        return[];
+        case.Flag(bs): let b = flagOf(bs);
+        return[];
+        case.Seq(items): return[];
+    }
+}
+
+fn cvTruth(v: CfgValue): Bool? {
+    switch v {
+        case.Flag(bs): let b = flagOf(bs);
+        return b;
+        case.Text(s): return null;
+        case.Num(ns): let n = numOf(ns);
+        return null;
+        case.Map(fields): return null;
+        case.Seq(items): return null;
+    }
+}
+
+fn cvStrDefault(v: CfgValue?): String {
+    if v == null {
+        return "";
+    }
+    let vv = v as CfgValue;
+    switch vv {
+        case.Text(s): return s;
+        case.Num(ns): let n = numOf(ns);
+        return "";
+        case.Flag(bs): let b = flagOf(bs);
+        return "";
+        case.Map(fields): return "";
+        case.Seq(items): return "";
+    }
+}
+
+fn cvEquals(a: CfgValue, b: CfgValue): Bool {
+    switch a {
+        case.Text(sa):
+        switch b {
+            case.Text(sb): return sa == sb;
+            case.Num(ns): let n = numOf(ns);
+            return false;
+            case.Flag(xs): let x = flagOf(xs);
+            return false;
+            case.Map(f): return false;
+            case.Seq(it): return false;
+        }
+        return false;
+        case.Num(nas): let na = numOf(nas);
+        switch b {
+            case.Text(sb): return false;
+            case.Num(nbs): let nb = numOf(nbs);
+            return na == nb;
+            case.Flag(xs): let x = flagOf(xs);
+            return false;
+            case.Map(f): return false;
+            case.Seq(it): return false;
+        }
+        return false;
+        case.Flag(bas): let ba = flagOf(bas);
+        switch b {
+            case.Text(sb): return false;
+            case.Num(ns): let n = numOf(ns);
+            return false;
+            case.Flag(bbs): let bb = flagOf(bbs);
+            return ba == bb;
+            case.Map(f): return false;
+            case.Seq(it): return false;
+        }
+        return false;
+        case.Map(fa):
+        switch b {
+            case.Text(sb): return false;
+            case.Num(ns): let n = numOf(ns);
+            return false;
+            case.Flag(xs): let x = flagOf(xs);
+            return false;
+            case.Map(fb):
+            if fa.length() != fb.length() {
+                return false;
+            }
+            let i = 0;
+            while i < fa.length() {
+                if fa[i].key != fb[i].key {
+                    return false;
+                }
+                if !cvEquals(fa[i].value, fb[i].value) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return true;
+            case.Seq(it): return false;
+        }
+        return false;
+        case.Seq(ia):
+        switch b {
+            case.Text(sb): return false;
+            case.Num(ns): let n = numOf(ns);
+            return false;
+            case.Flag(xs): let x = flagOf(xs);
+            return false;
+            case.Map(f): return false;
+            case.Seq(ib):
+            if ia.length() != ib.length() {
+                return false;
+            }
+            let i = 0;
+            while i < ia.length() {
+                if !cvEquals(ia[i], ib[i]) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return true;
+        }
+        return false;
+    }
+}
+
+export class ConfigTarget {
+    let os: String;
+    let arch: String;
+    let env: String;
+
+    init(os: String, arch: String, env: String) {
+        this.os = os;
+        this.arch = arch;
+        this.env = env;
+    }
+}
+
+fn configTargetFromTriple(triple: String): ConfigTarget? {
+    let parts = triple.split("-");
+    if parts.length() < 3 || parts.length() > 4 {
+        return null;
+    }
+    let i = 0;
+    while i < parts.length() {
+        if parts[i] == "" {
+            return null;
+        }
+        i = i + 1;
+    }
+    let envName = "";
+    if parts.length() == 4 {
+        envName = parts[3];
+    }
+    return new ConfigTarget(parts[2], parts[0], envName);
+}
+
+fn configTargetHost(): ConfigTarget {
+    let os = "linux";
+    let arch = "x86_64";
+    let envName = Env.get("RNX_TARGET_ENV");
+    if envName == "" {
+        if os == "windows" {
+            envName = "msvc";
+        } else if os == "linux" {
+            envName = "gnu";
+        } else {
+            envName = "";
+        }
+    }
+    return new ConfigTarget(os, arch, envName);
+}
+
+class ConfigCtx {
+    let target: ConfigTarget;
+    let names: Array<String>;
+    let values: Array<CfgValue>;
+
+    init(target: ConfigTarget) {
+        this.target = target;
+        this.names = [];
+        this.values = [];
+    }
+
+    fn lookup(name: String): CfgValue? {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return this.values[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn define(name: String, v: CfgValue): Void {
+        this.names.push(name);
+        this.values.push(v);
+    }
+}
+
+fn rErrOf(r: Result<CfgValue, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(d): return d;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn rErrStrOf(r: Result<CfgValue, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn cfgErr(span: Span, what: String): Diagnostic {
+    let d = new Diagnostic(Code.E108, what + " is not permitted in configuration files");
+    d.withSpan(span);
+    return d;
+}
+
+fn evalExpr(ctx: ConfigCtx, e: Spanned<Expr>): Result<CfgValue, Diagnostic> {
+    return evalExprNode(ctx, e.node, e.span);
+}
+
+fn interpTextOf(p: InterpPart): String? {
+    switch p {
+        case.Text(t): return t;
+        case.Expr(x): return null;
+    }
+}
+
+fn evalExprNode(ctx: ConfigCtx, node: Expr, span: Span): Result<CfgValue, Diagnostic> {
+    switch node {
+        case.Bool(b): return Result.Ok<CfgValue, Diagnostic>(CfgValue.Flag([b]));
+        case.Int(n): return Result.Ok<CfgValue, Diagnostic>(CfgValue.Num([n]));
+        case.UInt(n):
+        let d0 = new Diagnostic(Code.E306, "integer literal does not fit in a signed 64-bit config value");
+        d0.withSpan(span);
+        return Result.Err<CfgValue, Diagnostic>(d0);
+        case.Interp(parts):
+        if parts.length() == 0 {
+            return Result.Ok<CfgValue, Diagnostic>(CfgValue.Text(""));
+        }
+        if parts.length() == 1 {
+            let t = interpTextOf(parts[0]);
+            if t != null {
+                return Result.Ok<CfgValue, Diagnostic>(CfgValue.Text(t as String));
+            }
+        }
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "string interpolation"));
+        case.Ident(name):
+        let hit = ctx.lookup(name);
+        if hit == null {
+            let d1 = new Diagnostic(Code.E108, "unknown config name `" + name + "`");
+            d1.withSpan(span);
+            return Result.Err<CfgValue, Diagnostic>(d1);
+        }
+        return Result.Ok<CfgValue, Diagnostic>(hit as CfgValue);
+        case.Member(base, field): return evalMemberNode(ctx, base, field, span);
+        case.Bytes(bytes):
+        let bout: Array<CfgValue> = [];
+        let bi = 0;
+        while bi < bytes.length() {
+            bout.push(CfgValue.Num([bytes[bi]]));
+            bi = bi + 1;
+        }
+        return Result.Ok<CfgValue, Diagnostic>(CfgValue.Seq(bout));
+        case.Array(elems):
+        let aout: Array<CfgValue> = [];
+        let ai = 0;
+        while ai < elems.length() {
+            let el: ArrayElem = elems[ai];
+            let vr = evalExpr(ctx, el.expr);
+            if vr.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr));
+            }
+            let vv: CfgValue = vr.unwrap();
+            if el.spread {
+                switch vv {
+                    case.Seq(items):
+                    let k = 0;
+                    while k < items.length() {
+                        aout.push(items[k]);
+                        k = k + 1;
+                    }
+                    pass;
+                    case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(el.expr.span, "spreading non-arrays"));
+                    case.Num(ns): let n = numOf(ns);
+                    return Result.Err<CfgValue, Diagnostic>(cfgErr(el.expr.span, "spreading non-arrays"));
+                    case.Flag(bs): let b = flagOf(bs);
+                    return Result.Err<CfgValue, Diagnostic>(cfgErr(el.expr.span, "spreading non-arrays"));
+                    case.Map(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(el.expr.span, "spreading non-arrays"));
+                }
+            } else {
+                aout.push(vv);
+            }
+            ai = ai + 1;
+        }
+        return Result.Ok<CfgValue, Diagnostic>(CfgValue.Seq(aout));
+        case.Record(recFields):
+        let rout = evalRecordLike(ctx, recFields);
+        return rout;
+        case.MapLiteral(mapEntries):
+        let mout = evalMapLike(ctx, mapEntries);
+        return mout;
+        case.Binary(op, lhs, rhs):
+        let lr = evalExpr(ctx, lhs);
+        if lr.isErr() {
+            return Result.Err<CfgValue, Diagnostic>(rErrOf(lr));
+        }
+        let rr = evalExpr(ctx, rhs);
+        if rr.isErr() {
+            return Result.Err<CfgValue, Diagnostic>(rErrOf(rr));
+        }
+        return evalBinary(op, lr.unwrap(), rr.unwrap(), span);
+        case.Unary(op, rhs):
+        switch op {
+            case.Not:
+            let nr = evalExpr(ctx, rhs);
+            if nr.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(nr));
+            }
+            switch nr.unwrap() {
+                case.Flag(bs): let b = flagOf(bs);
+                return Result.Ok<CfgValue, Diagnostic>(CfgValue.Flag([!b]));
+                case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `!` operands"));
+                case.Num(ns): let n = numOf(ns);
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `!` operands"));
+                case.Map(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `!` operands"));
+                case.Seq(it): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `!` operands"));
+            }
+            return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `!` operands"));
+            case.Neg:
+            let ngr = evalExpr(ctx, rhs);
+            if ngr.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(ngr));
+            }
+            switch ngr.unwrap() {
+                case.Num(ns): let n = numOf(ns);
+                return Result.Ok<CfgValue, Diagnostic>(CfgValue.Num([-n]));
+                case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-integer negation"));
+                case.Flag(bs): let b = flagOf(bs);
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-integer negation"));
+                case.Map(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-integer negation"));
+                case.Seq(it): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-integer negation"));
+            }
+            return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-integer negation"));
+            case.BitNot: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "pointer operators"));
+            case.AddrOf: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "pointer operators"));
+            case.Deref: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "pointer operators"));
+            case.PreInc: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "pointer operators"));
+            case.PreDec: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "pointer operators"));
+        }
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Ternary(cond, thenE, otherE):
+        let cr = evalExpr(ctx, cond);
+        if cr.isErr() {
+            return Result.Err<CfgValue, Diagnostic>(rErrOf(cr));
+        }
+        switch cr.unwrap() {
+            case.Flag(bs): let b = flagOf(bs);
+            if b {
+                return evalExpr(ctx, thenE);
+            }
+            return evalExpr(ctx, otherE);
+            case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(cond.span, "non-boolean conditions"));
+            case.Num(ns): let n = numOf(ns);
+            return Result.Err<CfgValue, Diagnostic>(cfgErr(cond.span, "non-boolean conditions"));
+            case.Map(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(cond.span, "non-boolean conditions"));
+            case.Seq(it): return Result.Err<CfgValue, Diagnostic>(cfgErr(cond.span, "non-boolean conditions"));
+        }
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(cond.span, "non-boolean conditions"));
+        case.Switch(scrutinee, cases, defaultBody):
+        let sr = evalExpr(ctx, scrutinee);
+        if sr.isErr() {
+            return Result.Err<CfgValue, Diagnostic>(rErrOf(sr));
+        }
+        let sval: CfgValue = sr.unwrap();
+        let ci = 0;
+        while ci < cases.length() {
+            let scase: SwitchExprCase = cases[ci];
+            if scase.guardExpr != null {
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "match guards"));
+            }
+            let pat: Pattern = scase.pattern;
+            let hit = false;
+            switch pat {
+                case.Wildcard:
+                hit = true;
+                pass;
+                case.Literal(lit):
+                let pr = evalExpr(ctx, lit);
+                if pr.isErr() {
+                    return Result.Err<CfgValue, Diagnostic>(rErrOf(pr));
+                }
+                hit = cvEquals(pr.unwrap(), sval);
+                pass;
+                case.Range(lo, hi, incl): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-literal match patterns"));
+                case.Is(ty): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-literal match patterns"));
+                case.Enum(path, args): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-literal match patterns"));
+            }
+            if hit {
+                let body: SwitchExprBody = scase.body;
+                switch body {
+                    case.Expr(ex): return evalExpr(ctx, ex);
+                    case.Block(bl): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "match arm blocks"));
+                }
+            }
+            ci = ci + 1;
+        }
+        if defaultBody != null {
+            let db: SwitchExprBody = defaultBody as SwitchExprBody;
+            switch db {
+                case.Expr(ex): return evalExpr(ctx, ex);
+                case.Block(bl): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "match arm blocks"));
+            }
+        }
+        let d4 = new Diagnostic(Code.E108, "no match arm matched the target");
+        d4.withSpan(span);
+        return Result.Err<CfgValue, Diagnostic>(d4);
+        case.Call(cal, ta, args, tr): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "function calls"));
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "function definitions"));
+        case.Index(b2, ix): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "indexing"));
+        case.Cast(ex, ty): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "casts"));
+        case.Float(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "float literals"));
+        case.This: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Super: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Null: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Postfix(op, ex): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Coalesce(lhs, rhs): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.OptChain(b2, f2): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.OptCall(b2, f2, args): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Range(lo, hi, incl): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.New(tgt, ta, args): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Is(b2, ty): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.ImplicitMember(path): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Macro(nm, ma, br): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.UnsafeBlock(body): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Await(inner): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Propagate(inner): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Tuple(items): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.TupleGet(b2, ix): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.RegexLit(pat, flags, sp2): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Markup(mk): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+    }
+}
+
+fn evalMemberNode(ctx: ConfigCtx, base: Spanned<Expr>, field: String, span: Span): Result<CfgValue, Diagnostic> {
+    let baseNode: Expr = base.node;
+    switch baseNode {
+        case.Ident(root):
+        if root == "target" {
+            if field == "os" {
+                return Result.Ok<CfgValue, Diagnostic>(CfgValue.Text(ctx.target.os));
+            }
+            if field == "arch" {
+                return Result.Ok<CfgValue, Diagnostic>(CfgValue.Text(ctx.target.arch));
+            }
+            if field == "env" {
+                return Result.Ok<CfgValue, Diagnostic>(CfgValue.Text(ctx.target.env));
+            }
+            let d2 = new Diagnostic(Code.E108, "unknown `target` property `" + field + "` (expected `os`, `arch`, or `env`)");
+            d2.withSpan(span);
+            return Result.Err<CfgValue, Diagnostic>(d2);
+        }
+        return evalMemberField(ctx, base, field, span);
+        case.Member(innerBase, innerField):
+        let firstR = evalMemberField(ctx, innerBase, innerField, span);
+        if firstR.isErr() {
+            return Result.Err<CfgValue, Diagnostic>(rErrOf(firstR));
+        }
+        return lookupFieldOnValue(firstR.unwrap(), field, span);
+        case.This: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Super: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Bool(b): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Null: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Int(n): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.UInt(n): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Bytes(bs): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Float(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Interp(ps): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Array(elems): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Record(fs2): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.MapLiteral(es): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Binary(op, lhs, rhs): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Unary(op, rhs): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Postfix(op, ex): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Ternary(c, t, o): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Coalesce(lhs, rhs): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.OptChain(b2, f2): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.OptCall(b2, f2, args): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Range(lo, hi, incl): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Call(cal, ta, args, tr): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "function calls"));
+        case.New(tgt, ta, args): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Index(b2, ix): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "indexing"));
+        case.Cast(ex, ty): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "casts"));
+        case.Is(b2, ty): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.ImplicitMember(path): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Macro(nm, ma, br): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Closure(decay, isAsync, params, ret, isThrows, body): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "function definitions"));
+        case.UnsafeBlock(body): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Await(inner): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Propagate(inner): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Tuple(items): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.TupleGet(b2, ix): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Switch(scr, cases2, def2): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.RegexLit(pat, flags, sp2): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+        case.Markup(mk): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+    }
+    return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "this expression"));
+}
+
+fn lookupFieldOnValue(v: CfgValue, field: String, span: Span): Result<CfgValue, Diagnostic> {
+    switch v {
+        case.Map(fields):
+        let i = 0;
+        while i < fields.length() {
+            if fields[i].key == field {
+                return Result.Ok<CfgValue, Diagnostic>(fields[i].value);
+            }
+            i = i + 1;
+        }
+        let d3 = new Diagnostic(Code.E108, "unknown field `" + field + "`");
+        d3.withSpan(span);
+        return Result.Err<CfgValue, Diagnostic>(d3);
+        case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "member access on non-objects"));
+        case.Num(ns): let n = numOf(ns);
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "member access on non-objects"));
+        case.Flag(bs): let b = flagOf(bs);
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "member access on non-objects"));
+        case.Seq(items): return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "member access on non-objects"));
+    }
+}
+
+fn evalMemberField(ctx: ConfigCtx, e: Spanned<Expr>, field: String, span: Span): Result<CfgValue, Diagnostic> {
+    let bv = evalExpr(ctx, e);
+    if bv.isErr() {
+        return Result.Err<CfgValue, Diagnostic>(rErrOf(bv));
+    }
+    return lookupFieldOnValue(bv.unwrap(), field, span);
+}
+
+fn upsertField(fields: Array<ConfigField>, key: String, val: CfgValue): Void {
+    let i = 0;
+    while i < fields.length() {
+        if fields[i].key == key {
+            fields[i].value = val;
+            return;
+        }
+        i = i + 1;
+    }
+    fields.push(new ConfigField(key, val));
+}
+
+fn evalRecordLike(ctx: ConfigCtx, entries: Array<RecordEntry>): Result<CfgValue, Diagnostic> {
+    let out: Array<ConfigField> = [];
+    let i = 0;
+    while i < entries.length() {
+        let entry: RecordEntry = entries[i];
+        switch entry {
+            case.Field(k, v):
+            let vr = evalExpr(ctx, v);
+            if vr.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr));
+            }
+            upsertField(out, k, vr.unwrap());
+            pass;
+            case.Spread(v):
+            let vr2 = evalExpr(ctx, v);
+            if vr2.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr2));
+            }
+            switch vr2.unwrap() {
+                case.Map(items):
+                let j = 0;
+                while j < items.length() {
+                    upsertField(out, items[j].key, items[j].value);
+                    j = j + 1;
+                }
+                pass;
+                case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+                case.Num(ns): let n = numOf(ns);
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+                case.Flag(bs): let b = flagOf(bs);
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+                case.Seq(it): return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+            }
+            pass;
+        }
+        i = i + 1;
+    }
+    return Result.Ok<CfgValue, Diagnostic>(CfgValue.Map(out));
+}
+
+fn evalMapLike(ctx: ConfigCtx, entries: Array<MapEntry>): Result<CfgValue, Diagnostic> {
+    let out: Array<ConfigField> = [];
+    let i = 0;
+    while i < entries.length() {
+        let entry: MapEntry = entries[i];
+        switch entry {
+            case.Field(k, v):
+            let vr = evalExpr(ctx, v);
+            if vr.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr));
+            }
+            upsertField(out, k, vr.unwrap());
+            pass;
+            case.Spread(v):
+            let vr2 = evalExpr(ctx, v);
+            if vr2.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr2));
+            }
+            switch vr2.unwrap() {
+                case.Map(items):
+                let j = 0;
+                while j < items.length() {
+                    upsertField(out, items[j].key, items[j].value);
+                    j = j + 1;
+                }
+                pass;
+                case.Text(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+                case.Num(ns): let n = numOf(ns);
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+                case.Flag(bs): let b = flagOf(bs);
+                return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+                case.Seq(it): return Result.Err<CfgValue, Diagnostic>(cfgErr(v.span, "spreading non-objects"));
+            }
+            pass;
+        }
+        i = i + 1;
+    }
+    return Result.Ok<CfgValue, Diagnostic>(CfgValue.Map(out));
+}
+
+fn evalBinary(op: BinOp, l: CfgValue, r: CfgValue, span: Span): Result<CfgValue, Diagnostic> {
+    switch op {
+        case.Eq: return Result.Ok<CfgValue, Diagnostic>(CfgValue.Flag([cvEquals(l, r)]));
+        case.NotEq: return Result.Ok<CfgValue, Diagnostic>(CfgValue.Flag([!cvEquals(l, r)]));
+        case.And:
+        let lt = cvTruth(l);
+        let rt = cvTruth(r);
+        if lt != null && rt != null {
+            return Result.Ok<CfgValue, Diagnostic>(CfgValue.Flag([(lt as Bool) && (rt as Bool)]));
+        }
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `&&` operands"));
+        case.Or:
+        let lt2 = cvTruth(l);
+        let rt2 = cvTruth(r);
+        if lt2 != null && rt2 != null {
+            return Result.Ok<CfgValue, Diagnostic>(CfgValue.Flag([(lt2 as Bool) || (rt2 as Bool)]));
+        }
+        return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "non-boolean `||` operands"));
+        case.Add: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Sub: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Mul: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Div: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Mod: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.BitAnd: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.BitOr: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.BitXor: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Shl: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Shr: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Zshr: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Lt: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.Gt: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.LtEq: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+        case.GtEq: return Result.Err<CfgValue, Diagnostic>(cfgErr(span, "arithmetic"));
+    }
+}
+
+fn stmtWhatOf(s: Stmt): String {
+    switch s {
+        case.Var(mutable, isConst, name, ty, value):
+        if mutable {
+            return "`let` bindings";
+        }
+        return "variable declarations (use `const`)";
+        case.While(cond, body): return "loops";
+        case.DoWhile(body, cond): return "loops";
+        case.For(binding, iter, body): return "loops";
+        case.DestructureTuple(names, ty, value): return "statements";
+        case.DestructureRecord(fields, rest, value): return "statements";
+        case.DestructureArray(names, rest, value): return "statements";
+        case.Assign(target, op, value): return "statements";
+        case.Expr(e): return "statements";
+        case.If(cond, thenB, elseB): return "statements";
+        case.Switch(scr, cases, def): return "statements";
+        case.Return(e): return "statements";
+        case.Break: return "statements";
+        case.Continue: return "statements";
+        case.Fallthrough: return "statements";
+        case.Pass: return "statements";
+        case.Empty: return "statements";
+        case.Assert(e): return "statements";
+        case.Defer(b): return "statements";
+        case.Guard(name, value, otherwise): return "statements";
+        case.Try(body, catchC, finallyB): return "statements";
+        case.Throw(e): return "statements";
+        case.UnsafeBlock(b): return "statements";
+        case.ArenaBlock(arena, body): return "statements";
+        case.Slot(name, body): return "statements";
+        case.Spread(v): return "statements";
+    }
+    return "statements";
+}
+
+fn stmtErrWhat(decl: Decl): String {
+    switch decl {
+        case.Stmt(s): return stmtWhatOf(s.node);
+        case.Class(access, name, tp, ext, withL, members, attrs, docs): return "type definitions";
+        case.Struct(access, name, tp, members, attrs, docs): return "type definitions";
+        case.Trait(access, name, members, docs): return "type definitions";
+        case.Interface(access, name, tp, members, docs): return "type definitions";
+        case.Extension(access, target, members, docs): return "type definitions";
+        case.Enum(access, name, tp, members, attrs, docs): return "type definitions";
+        case.Record(access, name, tp, fields, attrs, docs): return "type definitions";
+        case.Fn(f): return "function definitions";
+        case.Const(access, name, ty, value, docs): return "statements";
+        case.Import(d): return "`import` statements";
+        case.ExportFrom(d): return "re-exports";
+        case.ExportList(specs): return "export lists";
+        case.ExportDefault(d): return "statements";
+    }
+}
+
+fn evalModule(module: Module, target: ConfigTarget): Result<CfgValue, Diagnostic> {
+    let ctx = new ConfigCtx(target);
+    let hasDefault = false;
+    let defaultValue: CfgValue = CfgValue.Text("");
+    let i = 0;
+    while i < module.decls.length() {
+        let decl = module.decls[i];
+        let node: Decl = decl.node;
+        switch node {
+            case.Const(access, name, ty, value, docs):
+            if ctx.lookup(name) != null {
+                let d = new Diagnostic(Code.E108, "duplicate config constant `" + name + "`");
+                d.withSpan(decl.span);
+                return Result.Err<CfgValue, Diagnostic>(d);
+            }
+            let vr = evalExpr(ctx, value);
+            if vr.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr));
+            }
+            ctx.define(name, vr.unwrap());
+            pass;
+            case.ExportDefault(dd):
+            if hasDefault {
+                let d = new Diagnostic(Code.E108, "duplicate `export default` in configuration file");
+                d.withSpan(decl.span);
+                return Result.Err<CfgValue, Diagnostic>(d);
+            }
+            let vr2 = evalExpr(ctx, dd.expr);
+            if vr2.isErr() {
+                return Result.Err<CfgValue, Diagnostic>(rErrOf(vr2));
+            }
+            defaultValue = vr2.unwrap();
+            hasDefault = true;
+            pass;
+            case.Fn(f): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "function definitions"));
+            case.Class(access, name, tp, ext, withL, members, attrs, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Struct(access, name, tp, members, attrs, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Trait(access, name, members, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Interface(access, name, tp, members, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Extension(access, target2, members, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Enum(access, name, tp, members, attrs, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Record(access, name, tp, fields, attrs, docs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "type definitions"));
+            case.Import(d): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "`import` statements"));
+            case.ExportFrom(d): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "re-exports"));
+            case.ExportList(specs): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, "export lists"));
+            case.Stmt(s): return Result.Err<CfgValue, Diagnostic>(cfgErr(decl.span, stmtErrWhat(node)));
+        }
+        i = i + 1;
+    }
+    if !hasDefault {
+        return Result.Err<CfgValue, Diagnostic>(
+            new Diagnostic(Code.E108, "configuration file needs `export default \{ ... }`"));
+    }
+    return Result.Ok<CfgValue, Diagnostic>(defaultValue);
+}
+
+fn parseConfigWith(text: String, target: ConfigTarget): Result<CfgValue, String> {
+    let pr = parseModule(text);
+    if pr.isErr() {
+        return Result.Err<CfgValue, String>(rErrOf(pr).message);
+    }
+    let er = evalModule(pr.unwrap(), target);
+    if er.isErr() {
+        return Result.Err<CfgValue, String>(rErrOf(er).message);
+    }
+    return Result.Ok<CfgValue, String>(er.unwrap());
+}
+
+fn parseConfig(text: String): Result<CfgValue, String> {
+    return parseConfigWith(text, configTargetHost());
+}
+
+fn isKeywordWord(word: String): Bool {
+    let words = [
+        "true", "false", "null", "this", "super", "class", "struct", "record",
+        "trait", "interface", "extension", "enum", "fn", "init", "new", "deinit",
+        "onReload", "extends", "with", "let", "const", "static", "if", "else",
+        "for", "while", "in", "return", "break", "continue", "try", "catch",
+        "finally", "throw", "throws", "defer", "guard", "switch", "case",
+        "default", "do", "fallthrough", "is", "import", "export", "from", "as",
+        "public", "pub", "private", "unsafe", "comptime", "native", "runtime",
+        "async", "await", "pass"];
+        let i = 0;
+        while i < words.length() {
+            if words[i] == word {
+                return true;
+            }
+            i = i + 1;
+        }
+    return false;
+}
+
+fn bareKey(key: String): Bool {
+    if key.length() == 0 {
+        return false;
+    }
+    let c0 = key.charCodeAt(0);
+    let firstOk = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+    if !firstOk {
+        return false;
+    }
+    let i = 1;
+    while i < key.length() {
+        let c = key.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return !isKeywordWord(key);
+}
+
+fn indentStr(n: Int): String {
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + " ";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn writeConfigString(value: String, out: Array<String>): Void {
+    out.push("\"");
+    let i = 0;
+    while i < value.length() {
+        let ch = value.slice(i, i + 1);
+        let c = value.charCodeAt(i);
+        if ch == "\"" {
+            out.push("\\\"");
+        } else if ch == "\\" {
+            out.push("\\\\");
+        } else if ch == "\n" {
+            out.push("\\n");
+        } else if ch == "\{" {
+            out.push("\\" + "\{");
+        } else if c < 32 || c == 127 {
+            out.push("\\u" + "\{" + hexLower(c) + "}");
+        } else {
+            out.push(ch);
+        }
+        i = i + 1;
+    }
+    out.push("\"");
+}
+
+fn hexLower(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    let out = "";
+    let x = v;
+    while x > 0 {
+        out = digits.slice(x & 15, (x & 15) + 1) + out;
+        x = x >> 4;
+    }
+    return out;
+}
+
+fn cvIsScalar(v: CfgValue): Bool {
+    switch v {
+        case.Text(s): return true;
+        case.Num(ns): let n = numOf(ns);
+        return true;
+        case.Flag(bs): let b = flagOf(bs);
+        return true;
+        case.Map(f): return false;
+        case.Seq(it): return false;
+    }
+}
+
+fn writeConfigValue(value: CfgValue, indent: Int, out: Array<String>): Void {
+    switch value {
+        case.Text(s):
+        writeConfigString(s, out);
+        pass;
+        case.Num(ns): let n = numOf(ns);
+        out.push(n.toString());
+        pass;
+        case.Flag(bs): let b = flagOf(bs);
+        if b {
+            out.push("true");
+        } else {
+            out.push("false");
+        }
+        pass;
+        case.Map(fields):
+        if fields.length() == 0 {
+            out.push("\{}");
+            return;
+        }
+        out.push("\{\n");
+        let i = 0;
+        while i < fields.length() {
+            out.push(indentStr(indent + 4));
+            if bareKey(fields[i].key) {
+                out.push(fields[i].key);
+            } else {
+                writeConfigString(fields[i].key, out);
+            }
+            out.push(": ");
+            writeConfigValue(fields[i].value, indent + 4, out);
+            out.push(",\n");
+            i = i + 1;
+        }
+        out.push(indentStr(indent));
+        out.push("}");
+        pass;
+        case.Seq(items):
+        if items.length() == 0 {
+            out.push("[]");
+            return;
+        }
+        let inline = true;
+        let i = 0;
+        while i < items.length() {
+            if !cvIsScalar(items[i]) {
+                inline = false;
+            }
+            i = i + 1;
+        }
+        if inline {
+            out.push("[");
+            let j = 0;
+            while j < items.length() {
+                if j > 0 {
+                    out.push(", ");
+                }
+                writeConfigValue(items[j], indent, out);
+                j = j + 1;
+            }
+            out.push("]");
+            return;
+        }
+        out.push("[\n");
+        let k = 0;
+        while k < items.length() {
+            out.push(indentStr(indent + 4));
+            writeConfigValue(items[k], indent + 4, out);
+            out.push(",\n");
+            k = k + 1;
+        }
+        out.push(indentStr(indent));
+        out.push("]");
+        pass;
+    }
+}
+
+fn writeConfig(value: CfgValue): String {
+    let parts: Array<String> = ["export default "];
+    writeConfigValue(value, 0, parts);
+    parts.push("\n");
+    return parts.join("");
+}

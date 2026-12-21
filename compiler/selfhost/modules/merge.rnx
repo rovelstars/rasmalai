@@ -1,0 +1,1539 @@
+//! Qualify-and-merge resolution, ported from
+//! `ModuleGraph::resolve_owned`, `export_tables`, and
+//! `file_scope` in `compiler/frontend/src/modules.rs`, plus the
+//! `merged_decl_files` and `fn_lines` helpers. The per-file
+//! rewrite itself lives in `walker.rnx` (mode 1).
+import {
+    Decl,
+    ImportClause,
+    ExportClause,
+    ImportSource,
+    ImportSpecifier,
+    NativeFnSig,
+    ExportDefaultDecl,
+    Module,
+    Spanned,
+    Visibility,
+    FnDecl,
+    ClassMember,
+    Attr,
+    ImportDecl
+} from "../lexer/lib";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import fs from "@std/fs";
+import {
+    ModuleGraph,
+    ModuleFile,
+    ResolvedTarget,
+    resolveImportTarget,
+    relativeCandidates,
+    isVirtualPath,
+    stdRest,
+    isStdSpec,
+    PRELUDE_SPEC
+} from "./graph";
+import {
+    Walker,
+    NameMap,
+    newRewriteWalker,
+    nsClassName
+} from "./walker";
+import { declSpannedCopy } from "../desugar/clone";
+import {
+    containsString,
+    parentPath,
+    joinPath,
+    canonicalOrSelf,
+    isFilePath
+} from "./util";
+import {
+    findProjectRoot,
+    loadProjectConfig,
+    ProjectConfig
+} from "./project";
+
+export class ExportEntry {
+    let mangled: String;
+    let privateFlag: Bool;
+    let isMacro: Bool;
+
+    init(mangled: String, privateFlag: Bool, isMacro: Bool) {
+        this.mangled = mangled;
+        this.privateFlag = privateFlag;
+        this.isMacro = isMacro;
+    }
+}
+
+export class ExportTable {
+    let names: Array<String>;
+    let vals: Array<ExportEntry>;
+
+    init() {
+        this.names = [];
+        this.vals = [];
+    }
+
+    fn has(key: String): Bool {
+        return containsString(this.names, key);
+    }
+
+    fn get(key: String): ExportEntry? {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == key {
+                return this.vals[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn set(key: String, entry: ExportEntry): Void {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == key {
+                this.vals[i] = entry;
+                return;
+            }
+            i = i + 1;
+        }
+        this.names.push(key);
+        this.vals.push(entry);
+    }
+}
+
+export class FileScope {
+    let own: NameMap;
+    let aliases: NameMap;
+    let namespaces: NameMap;
+    let macros: NameMap;
+    let data: NameMap;
+
+    init(own: NameMap, aliases: NameMap, namespaces: NameMap, macros: NameMap, data: NameMap) {
+        this.own = own;
+        this.aliases = aliases;
+        this.namespaces = namespaces;
+        this.macros = macros;
+        this.data = data;
+    }
+}
+
+export class DeclOrigin {
+    let start: Int;
+    let end: Int;
+    let path: String;
+
+    init(start: Int, end: Int, path: String) {
+        this.start = start;
+        this.end = end;
+        this.path = path;
+    }
+}
+
+export class FnLineInfo {
+    let name: String;
+    let line: Int;
+    let col: Int;
+
+    init(name: String, line: Int, col: Int) {
+        this.name = name;
+        this.line = line;
+        this.col = col;
+    }
+}
+
+fn mangle(key: String, name: String): String {
+    if key == "" {
+        return name;
+    }
+    return key + "." + name;
+}
+
+fn exportKeyOf(key: String): String {
+    if key == "std.foundation" {
+        return "std.prelude";
+    }
+    return key;
+}
+
+fn importLocalName(spec: ImportSpecifier): String {
+    if spec.nativeFn != null {
+        let sig = spec.nativeFn as NativeFnSig;
+        if sig.alias != null {
+            return sig.alias as String;
+        }
+        return sig.name;
+    }
+    if spec.alias != null {
+        return spec.alias as String;
+    }
+    return spec.name;
+}
+
+fn nativeImportLocals(clause: ImportClause): Array<String> {
+    let out: Array<String> = [];
+    switch clause {
+        case.Named(specs):
+        let i = 0;
+        while i < specs.length() {
+            out.push(importLocalName(specs[i]));
+            i = i + 1;
+        }
+        pass;
+        case.DefaultAndNamed(defName, specs2):
+        let j = 0;
+        while j < specs2.length() {
+            out.push(importLocalName(specs2[j]));
+            j = j + 1;
+        }
+        pass;
+        case.Default(name): pass;
+        case.Namespace(ns): pass;
+        case.Star: pass;
+        case.SideEffect: pass;
+    }
+    return out;
+}
+
+fn nativeLocalNames(sigs: Array<NativeFnSig>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < sigs.length() {
+        if sigs[i].alias != null {
+            out.push(sigs[i].alias as String);
+        } else {
+            out.push(sigs[i].name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn isErasableDecl(node: Decl): Bool {
+    switch node {
+        case.Import(d):
+        switch d.source {
+            case.Module(s): return true;
+            case.Native(s2): return false;
+            case.Runtime(s3): return false;
+            case.Json(s4): return false;
+            case.Toml(s5): return false;
+            case.Rust(s6): return false;
+        }
+        return false;
+        case.ExportFrom(d2):
+        switch d2.source {
+            case.Module(s): return true;
+            case.Native(s2): return false;
+            case.Runtime(s3): return false;
+            case.Json(s4): return false;
+            case.Toml(s5): return false;
+            case.Rust(s6): return false;
+        }
+        return false;
+        case.ExportList(specs): return true;
+        case.ExportDefault(dd): return true;
+        case.Class(a, n, tp, ex, wi, mem, at, doc): return false;
+        case.Struct(a2, n2, tp2, mem2, at2, doc2): return false;
+        case.Trait(a3, n3, mem3, doc3): return false;
+        case.Interface(a4, n4, tp4, mem4, doc4): return false;
+        case.Extension(a5, tg, mem5, doc5): return false;
+        case.Enum(a6, n6, tp6, mem6, at6, doc6): return false;
+        case.Record(a7, n7, tp7, f7, at7, doc7): return false;
+        case.Fn(f): return false;
+        case.Const(a8, n8, ty8, v8, doc8): return false;
+        case.Stmt(s2): return false;
+    }
+}
+
+fn visibilityIsPrivate(v: Visibility): Bool {
+    switch v {
+        case.Private: return true;
+        case.Export: return false;
+        case.Internal: return false;
+    }
+}
+
+fn graphIndexOf(graph: ModuleGraph, path: String): Int {
+    let i = 0;
+    while i < graph.files.length() {
+        if graph.files[i].path == path {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn resolveInGraph(graph: ModuleGraph, fromPath: String, source: String): Result<String, Diagnostic> {
+    if source.startsWith(".") {
+        let candidates = relativeCandidates(fromPath, source);
+        let i = 0;
+        while i < candidates.length() {
+            let idx = graphIndexOf(graph, candidates[i]);
+            if idx >= 0 {
+                return Result.Ok<String, Diagnostic>(graph.files[idx].path);
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < candidates.length() {
+            let k = 0;
+            while k < graph.files.length() {
+                if normalizeStr(graph.files[k].path) == candidates[j] {
+                    return Result.Ok<String, Diagnostic>(graph.files[k].path);
+                }
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+    }
+    let r = resolveImportTarget(fromPath, source);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(eDiagOf2<ResolvedTarget>(r));
+    }
+    return Result.Ok<String, Diagnostic>(r.unwrap().target);
+}
+
+fn normalizeStr(p: String): String {
+    let parts = p.split("/");
+    let out: Array<String> = [];
+    let abs = p.startsWith("/");
+    let i = 0;
+    while i < parts.length() {
+        let seg = parts[i];
+        if seg == "" || seg == "." {
+            pass;
+        } else if seg == ".." {
+            if out.length > 0 && out[out.length() - 1] != ".." {
+                let rebuilt: Array<String> = [];
+                let k = 0;
+                while k < out.length() - 1 {
+                    rebuilt.push(out[k]);
+                    k = k + 1;
+                }
+                out = rebuilt;
+            } else if !abs {
+                out.push("..");
+            }
+        } else {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = out.join("/");
+    if abs {
+        if joined == "" {
+            return "/";
+        }
+        return "/" + joined;
+    }
+    return joined;
+}
+
+fn eDiagOf2<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn withSpanFile(d: Diagnostic, span: Span, file: String): Diagnostic {
+    d.span = span;
+    if d.file == null {
+        d.file = file;
+    }
+    return d;
+}
+
+fn exportTables(graph: ModuleGraph): Result<Array<ExportTable>, Diagnostic> {
+    let exports: Array<ExportTable> = [];
+    let fi = 0;
+    while fi < graph.files.length() {
+        let f = graph.files[fi];
+        let table = new ExportTable();
+        let di = 0;
+        while di < f.module.decls.length() {
+            let node: Decl = f.module.decls[di].node;
+            switch node {
+                case.Fn(fd):
+                table.set(fd.name, new ExportEntry(mangle(exportKeyOf(f.key), fd.name), visibilityIsPrivate(fd.access), fd.isMacro));
+                pass;
+                case.Class(access, name, tp, ex, wi, mem, at, doc):
+                table.set(name, new ExportEntry(mangle(exportKeyOf(f.key), name), visibilityIsPrivate(access), false));
+                pass;
+                case.Struct(access2, name2, tp2, mem2, at2, doc2):
+                table.set(name2, new ExportEntry(mangle(exportKeyOf(f.key), name2), visibilityIsPrivate(access2), false));
+                pass;
+                case.Enum(access3, name3, tp3, mem3, at3, doc3):
+                table.set(name3, new ExportEntry(mangle(exportKeyOf(f.key), name3), visibilityIsPrivate(access3), false));
+                pass;
+                case.Interface(access4, name4, tp4, mem4, doc4):
+                table.set(name4, new ExportEntry(mangle(exportKeyOf(f.key), name4), visibilityIsPrivate(access4), false));
+                pass;
+                case.Record(access5, name5, tp5, fields5, at5, doc5):
+                table.set(name5, new ExportEntry(mangle(exportKeyOf(f.key), name5), visibilityIsPrivate(access5), false));
+                pass;
+                case.Const(access6, name6, ty6, v6, doc6):
+                table.set(name6, new ExportEntry(mangle(exportKeyOf(f.key), name6), visibilityIsPrivate(access6), false));
+                pass;
+                case.Import(d):
+                switch d.source {
+                    case.Native(lib):
+                    let locals = nativeImportLocals(d.clause);
+                    let li = 0;
+                    while li < locals.length() {
+                        table.set(locals[li], new ExportEntry(locals[li], false, false));
+                        li = li + 1;
+                    }
+                    pass;
+                    case.Module(s): pass;
+                    case.Runtime(s2): pass;
+                    case.Json(s3): pass;
+                    case.Toml(s4): pass;
+                    case.Rust(s5): pass;
+                }
+                pass;
+                case.ExportFrom(d2):
+                switch d2.source {
+                    case.Native(lib2):
+                    switch d2.clause {
+                        case.Native(sigs):
+                        let locals2 = nativeLocalNames(sigs);
+                        let li2 = 0;
+                        while li2 < locals2.length() {
+                            table.set(locals2[li2], new ExportEntry(locals2[li2], false, false));
+                            li2 = li2 + 1;
+                        }
+                        pass;
+                        case.Named(specs): pass;
+                        case.All(alias): pass;
+                    }
+                    pass;
+                    case.Module(s6): pass;
+                    case.Runtime(s7): pass;
+                    case.Json(s8): pass;
+                    case.Toml(s9): pass;
+                    case.Rust(s10): pass;
+                }
+                pass;
+                case.Trait(a7, n7, mem7, doc7): pass;
+                case.Extension(a8, tg8, mem8, doc8): pass;
+                case.ExportList(specs3): pass;
+                case.ExportDefault(dd): pass;
+                case.Stmt(s11): pass;
+            }
+            di = di + 1;
+        }
+        exports.push(table);
+        fi = fi + 1;
+    }
+    let i2 = 0;
+    while i2 < graph.files.length() {
+        let f2 = graph.files[i2];
+        let reexp = new ExportTable();
+        let di2 = 0;
+        while di2 < f2.module.decls.length() {
+            let decl = f2.module.decls[di2];
+            let node2: Decl = decl.node;
+            switch node2 {
+                case.ExportFrom(d3):
+                switch d3.source {
+                    case.Module(source):
+                    let resolved = resolveInGraph(graph, f2.path, source);
+                    if resolved.isErr() {
+                        return Result.Err<Array<ExportTable>, Diagnostic>(withSpanFile(eDiagOf2<String>(resolved), d3.sourceSpan, f2.path));
+                    }
+                    let target = resolved.unwrap();
+                    let ti = graphIndexOf(graph, target);
+                    if ti < 0 {
+                        let dd = new Diagnostic(Code.E108, "unknown module `" + source + "`");
+                        dd.span = d3.sourceSpan;
+                        dd.file = f2.path;
+                        return Result.Err<Array<ExportTable>, Diagnostic>(dd);
+                    }
+                    switch d3.clause {
+                        case.Named(specs):
+                        let si = 0;
+                        while si < specs.length() {
+                            let specName = specs[si].name;
+                            let entry = exports[ti].get(specName);
+                            if entry == null {
+                                let dd2 = new Diagnostic(Code.E108, "`" + specName + "` is not exported by `" + source + "`");
+                                dd2.span = d3.sourceSpan;
+                                dd2.file = f2.path;
+                                return Result.Err<Array<ExportTable>, Diagnostic>(dd2);
+                            }
+                            let en = entry as ExportEntry;
+                            if en.privateFlag {
+                                let dd3 = new Diagnostic(Code.E203, "`" + specName + "` is private in `" + source + "`");
+                                dd3.span = d3.sourceSpan;
+                                dd3.file = f2.path;
+                                return Result.Err<Array<ExportTable>, Diagnostic>(dd3);
+                            }
+                            let outName = specName;
+                            if specs[si].alias != null {
+                                outName = specs[si].alias as String;
+                            }
+                            reexp.set(outName, new ExportEntry(en.mangled, false, en.isMacro));
+                            si = si + 1;
+                        }
+                        pass;
+                        case.All(alias):
+                        if alias != null {
+                            reexp.set(alias as String, new ExportEntry(graph.files[ti].key, false, false));
+                        } else {
+                            let tj = 0;
+                            let ttable = exports[ti];
+                            while tj < ttable.names.length() {
+                                let en2 = ttable.vals[tj];
+                                if !en2.privateFlag {
+                                    reexp.set(ttable.names[tj], new ExportEntry(en2.mangled, false, en2.isMacro));
+                                }
+                                tj = tj + 1;
+                            }
+                        }
+                        pass;
+                        case.Native(sigs2): pass;
+                    }
+                    pass;
+                    case.Native(s12): pass;
+                    case.Runtime(s13): pass;
+                    case.Json(s14): pass;
+                    case.Toml(s15): pass;
+                    case.Rust(s16): pass;
+                }
+                pass;
+                case.ExportList(specs4):
+                let si2 = 0;
+                while si2 < specs4.length() {
+                    let specName2 = specs4[si2].name;
+                    let entry2 = exports[i2].get(specName2);
+                    if entry2 == null {
+                        entry2 = reexp.get(specName2);
+                    }
+                    if entry2 == null {
+                        let dd4 = new Diagnostic(Code.E108, "`" + specName2 + "` is not defined in this module");
+                        dd4.span = decl.span;
+                        dd4.file = f2.path;
+                        return Result.Err<Array<ExportTable>, Diagnostic>(dd4);
+                    }
+                    let en3 = entry2 as ExportEntry;
+                    let outName2 = specName2;
+                    if specs4[si2].alias != null {
+                        outName2 = specs4[si2].alias as String;
+                    }
+                    reexp.set(outName2, new ExportEntry(en3.mangled, false, en3.isMacro));
+                    si2 = si2 + 1;
+                }
+                pass;
+                case.ExportDefault(dd5):
+                reexp.set("default", new ExportEntry("__default_export", false, false));
+                pass;
+                case.Class(a9, n9, tp9, ex9, wi9, mem9, at9, doc9): pass;
+                case.Struct(a10, n10, tp10, mem10, at10, doc10): pass;
+                case.Trait(a11, n11, mem11, doc11): pass;
+                case.Interface(a12, n12, tp12, mem12, doc12): pass;
+                case.Extension(a13, tg13, mem13, doc13): pass;
+                case.Enum(a14, n14, tp14, mem14, at14, doc14): pass;
+                case.Record(a15, n15, tp15, f15, at15, doc15): pass;
+                case.Fn(f15): pass;
+                case.Const(a16, n16, ty16, v16, doc16): pass;
+                case.Import(d4): pass;
+                case.Stmt(s17): pass;
+            }
+            di2 = di2 + 1;
+        }
+        let ri = 0;
+        while ri < reexp.names.length() {
+            exports[i2].set(reexp.names[ri], reexp.vals[ri]);
+            ri = ri + 1;
+        }
+        i2 = i2 + 1;
+    }
+    return Result.Ok<Array<ExportTable>, Diagnostic>(exports);
+}
+
+fn preludeIndexOf(graph: ModuleGraph): Int {
+    let i = 0;
+    while i < graph.files.length() {
+        if graph.files[i].key == "std.prelude" && isVirtualPath(graph.files[i].path) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fileScope(graph: ModuleGraph, idx: Int, exports: Array<ExportTable>, preludeIdx: Int): Result<FileScope, Diagnostic> {
+    let f = graph.files[idx];
+    let own = new NameMap();
+    let aliases = new NameMap();
+    let namespaces = new NameMap();
+    let macros = new NameMap();
+    let data = new NameMap();
+    let oi = 0;
+    while oi < exports[idx].names.length() {
+        own.set(exports[idx].names[oi], exports[idx].vals[oi].mangled);
+        oi = oi + 1;
+    }
+    let mi = 0;
+    while mi < exports[idx].names.length() {
+        let en = exports[idx].vals[mi];
+        if en.isMacro {
+            macros.set(exports[idx].names[mi], en.mangled);
+        }
+        mi = mi + 1;
+    }
+    let ddi = 0;
+    while ddi < f.module.decls.length() {
+        let nodeD: Decl = f.module.decls[ddi].node;
+        switch nodeD {
+            case.Fn(fd):
+            if fd.name.startsWith("__rnx_data_") {
+                let binding = fd.name.slice(11, fd.name.length());
+                let entryD = exports[idx].get(fd.name);
+                if entryD != null {
+                    data.set(binding, (entryD as ExportEntry).mangled);
+                    own.orInsert(binding, (entryD as ExportEntry).mangled);
+                }
+            }
+            pass;
+            case.Class(a, n, tp, ex, wi, mem, at, doc): pass;
+            case.Struct(a2, n2, tp2, mem2, at2, doc2): pass;
+            case.Trait(a3, n3, mem3, doc3): pass;
+            case.Interface(a4, n4, tp4, mem4, doc4): pass;
+            case.Extension(a5, tg, mem5, doc5): pass;
+            case.Enum(a6, n6, tp6, mem6, at6, doc6): pass;
+            case.Record(a7, n7, tp7, ff7, at7, doc7): pass;
+            case.Const(a8, n8, ty8, v8, doc8): pass;
+            case.Import(d0): pass;
+            case.ExportFrom(d0b): pass;
+            case.ExportList(sp0): pass;
+            case.ExportDefault(dd0): pass;
+            case.Stmt(s0): pass;
+        }
+        ddi = ddi + 1;
+    }
+    let ii = 0;
+    while ii < f.module.decls.length() {
+        let nodeI: Decl = f.module.decls[ii].node;
+        switch nodeI {
+            case.Import(imp):
+            let r = handleImport(graph, f, imp, exports, idx, aliases, namespaces, macros, own);
+            if r != null {
+                return Result.Err<FileScope, Diagnostic>(r as Diagnostic);
+            }
+            pass;
+            case.Class(a1, n1, tp1, ex1, wi1, mem1, at1, doc1): pass;
+            case.Struct(a2b, n2b, tp2b, mem2b, at2b, doc2b): pass;
+            case.Trait(a3b, n3b, mem3b, doc3b): pass;
+            case.Interface(a4b, n4b, tp4b, mem4b, doc4b): pass;
+            case.Extension(a5b, tg5, mem5b, doc5b): pass;
+            case.Enum(a6b, n6b, tp6b, mem6b, at6b, doc6b): pass;
+            case.Record(a7b, n7b, tp7b, ff7b, at7b, doc7b): pass;
+            case.Fn(f7): pass;
+            case.Const(a8b, n8b, ty8b, v8b, doc8b): pass;
+            case.ExportFrom(d9): pass;
+            case.ExportList(sp9): pass;
+            case.ExportDefault(dd9): pass;
+            case.Stmt(s9): pass;
+        }
+        ii = ii + 1;
+    }
+    if f.key != "std.prelude" && preludeIdx >= 0 {
+        let pi = 0;
+        while pi < exports[preludeIdx].names.length() {
+            let pname = exports[preludeIdx].names[pi];
+            let pen = exports[preludeIdx].vals[pi];
+            if !pen.privateFlag && pname != "Thread" && pname != "ThreadPool" {
+                if pen.isMacro {
+                    macros.orInsert(pname, pen.mangled);
+                } else {
+                    aliases.orInsert(pname, pen.mangled);
+                }
+            }
+            pi = pi + 1;
+        }
+    }
+    return Result.Ok<FileScope, Diagnostic>(new FileScope(own, aliases, namespaces, macros, data));
+}
+
+fn handleImport(graph: ModuleGraph, f: ModuleFile, imp: ImportDecl, exports: Array<ExportTable>, idx: Int, aliases: NameMap, namespaces: NameMap, macros: NameMap, own: NameMap): Diagnostic? {
+    let namedSpecs: Array<ImportSpecifier> = [];
+    let hasNamed = false;
+    switch imp.clause {
+        case.Named(specs):
+        namedSpecs = specs;
+        hasNamed = true;
+        pass;
+        case.DefaultAndNamed(defName, specs2):
+        namedSpecs = specs2;
+        hasNamed = true;
+        pass;
+        case.Default(defName2):
+        let nskey = "";
+        switch imp.source {
+            case.Module(source):
+            let resolved = resolveInGraph(graph, f.path, source);
+            if resolved.isErr() {
+                return withSpanFile(eDiagOf2<String>(resolved), imp.sourceSpan, f.path);
+            }
+            let ti2 = graphIndexOf(graph, resolved.unwrap());
+            if ti2 >= 0 {
+                nskey = graph.files[ti2].key;
+            }
+            pass;
+            case.Native(s2): pass;
+            case.Runtime(s3): pass;
+            case.Json(s4): pass;
+            case.Toml(s5): pass;
+            case.Rust(s6): pass;
+        }
+        namespaces.orInsert(defName2, nskey);
+        return null;
+        case.Namespace(ns):
+        switch imp.source {
+            case.Module(source2):
+            let resolved2 = resolveInGraph(graph, f.path, source2);
+            if resolved2.isErr() {
+                return withSpanFile(eDiagOf2<String>(resolved2), imp.sourceSpan, f.path);
+            }
+            let ti3 = graphIndexOf(graph, resolved2.unwrap());
+            if ti3 < 0 {
+                let dd = new Diagnostic(Code.E108, "unknown module `" + source2 + "`");
+                dd.span = imp.sourceSpan;
+                dd.file = f.path;
+                return dd;
+            }
+            namespaces.orInsert(ns, graph.files[ti3].key);
+            pass;
+            case.Native(s7): pass;
+            case.Runtime(s8): pass;
+            case.Json(s9): pass;
+            case.Toml(s10): pass;
+            case.Rust(s11): pass;
+        }
+        return null;
+        case.Star:
+        switch imp.source {
+            case.Module(source3):
+            let resolved3 = resolveInGraph(graph, f.path, source3);
+            if resolved3.isErr() {
+                return withSpanFile(eDiagOf2<String>(resolved3), imp.sourceSpan, f.path);
+            }
+            let ti4 = graphIndexOf(graph, resolved3.unwrap());
+            if ti4 < 0 {
+                let dd2 = new Diagnostic(Code.E108, "unknown module `" + source3 + "`");
+                dd2.span = imp.sourceSpan;
+                dd2.file = f.path;
+                return dd2;
+            }
+            let tj2 = 0;
+            while tj2 < exports[ti4].names.length() {
+                let enS = exports[ti4].vals[tj2];
+                if !enS.privateFlag {
+                    if enS.isMacro {
+                        macros.orInsert(exports[ti4].names[tj2], enS.mangled);
+                    } else {
+                        aliases.orInsert(exports[ti4].names[tj2], enS.mangled);
+                    }
+                }
+                tj2 = tj2 + 1;
+            }
+            pass;
+            case.Native(s12): pass;
+            case.Runtime(s13): pass;
+            case.Json(s14): pass;
+            case.Toml(s15): pass;
+            case.Rust(s16): pass;
+        }
+        return null;
+        case.SideEffect:
+        return null;
+    }
+    if !hasNamed {
+        return null;
+    }
+    switch imp.source {
+        case.Native(lib):
+        letni(namedSpecs, aliases);
+        let ni = 0;
+        while ni < namedSpecs.length() {
+            let local = importLocalName(namedSpecs[ni]);
+            if namedSpecs[ni].isExport {
+                exports[idx].set(local, new ExportEntry(local, false, false));
+                own.set(local, local);
+            }
+            ni = ni + 1;
+        }
+        pass;
+        case.Runtime(lib2):
+        letni(namedSpecs, aliases);
+        pass;
+        case.Rust(lib3):
+        letni(namedSpecs, aliases);
+        let ri2 = 0;
+        while ri2 < namedSpecs.length() {
+            let local2 = importLocalName(namedSpecs[ri2]);
+            if namedSpecs[ri2].isExport {
+                exports[idx].set(local2, new ExportEntry(local2, false, false));
+                own.set(local2, local2);
+            }
+            ri2 = ri2 + 1;
+        }
+        pass;
+        case.Json(js):
+        let dd3 = new Diagnostic(Code.E108, "data imports bind exactly one default name");
+        dd3.span = imp.sourceSpan;
+        dd3.file = f.path;
+        dd3.withHint("use `import settings from json \"./settings.json\"`");
+        return dd3;
+        case.Toml(ts):
+        let dd4 = new Diagnostic(Code.E108, "data imports bind exactly one default name");
+        dd4.span = imp.sourceSpan;
+        dd4.file = f.path;
+        dd4.withHint("use `import settings from json \"./settings.json\"`");
+        return dd4;
+        case.Module(source4):
+        let resolved4 = resolveInGraph(graph, f.path, source4);
+        if resolved4.isErr() {
+            return withSpanFile(eDiagOf2<String>(resolved4), imp.sourceSpan, f.path);
+        }
+        let ti5 = graphIndexOf(graph, resolved4.unwrap());
+        if ti5 < 0 {
+            let dd5 = new Diagnostic(Code.E108, "unknown module `" + source4 + "`");
+            dd5.span = imp.sourceSpan;
+            dd5.file = f.path;
+            return dd5;
+        }
+        switch imp.clause {
+            case.DefaultAndNamed(defName3, specs9):
+            namespaces.orInsert(defName3, graph.files[ti5].key);
+            pass;
+            case.Named(specs10): pass;
+            case.Default(dn10): pass;
+            case.Namespace(ns10): pass;
+            case.Star: pass;
+            case.SideEffect: pass;
+        }
+        let si3 = 0;
+        while si3 < namedSpecs.length() {
+            let spec = namedSpecs[si3];
+            if spec.nativeFn != null {
+                let dd6 = new Diagnostic(Code.E108, "type annotations are forbidden on module imports; use `from native` for foreign C ABI or `from runtime` for runtime internals");
+                dd6.span = imp.sourceSpan;
+                dd6.file = f.path;
+                return dd6;
+            }
+            let entry = exports[ti5].get(spec.name);
+            if entry == null {
+                let dd7 = new Diagnostic(Code.E108, "`" + spec.name + "` is not exported by `" + source4 + "`");
+                dd7.span = imp.sourceSpan;
+                dd7.file = f.path;
+                return dd7;
+            }
+            let enM = entry as ExportEntry;
+            if enM.privateFlag {
+                let dd8 = new Diagnostic(Code.E203, "`" + spec.name + "` is private in `" + source4 + "`");
+                dd8.span = imp.sourceSpan;
+                dd8.file = f.path;
+                return dd8;
+            }
+            let local3 = importLocalName(spec);
+            if enM.isMacro {
+                macros.orInsert(local3, enM.mangled);
+            } else {
+                aliases.orInsert(local3, enM.mangled);
+            }
+            if spec.isExport {
+                exports[idx].set(local3, new ExportEntry(enM.mangled, false, enM.isMacro));
+                own.set(local3, enM.mangled);
+            }
+            si3 = si3 + 1;
+        }
+        pass;
+    }
+    return null;
+}
+
+fn letni(specs: Array<ImportSpecifier>, aliases: NameMap): Void {
+    let i = 0;
+    while i < specs.length() {
+        let local = importLocalName(specs[i]);
+        aliases.orInsert(local, local);
+        i = i + 1;
+    }
+}
+
+fn packageLabel(path: String): String {
+    if path.startsWith("@std/") {
+        let rest = path.slice(5, path.length());
+        let slash = rest.indexOf("/");
+        let top = rest;
+        if slash >= 0 {
+            top = rest.slice(0, slash);
+        }
+        return "@std/" + top;
+    }
+    let start = path;
+    if isFilePath(path) {
+        start = parentPath(path);
+    }
+    let rootOpt = findProjectRoot(start);
+    if rootOpt != null {
+        let cfgR = loadProjectConfig(rootOpt as String);
+        if cfgR.isOk() {
+            let cfg = cfgR.unwrap();
+            if cfg != null {
+                return (cfg as ProjectConfig).name;
+            }
+        }
+    }
+    let parts = start.split("/");
+    let last = parts[parts.length() - 1];
+    return last;
+}
+
+fn packageEdges(graph: ModuleGraph): Array<Array<String>> {
+    let froms: Array<String> = [];
+    let tos: Array<Array<String>> = [];
+    let fi = 0;
+    while fi < graph.files.length() {
+        let f = graph.files[fi];
+        let fromPkg = packageLabel(f.path);
+        let di = 0;
+        while di < f.module.decls.length() {
+            let node: Decl = f.module.decls[di].node;
+            let srcText: String? = null;
+            switch node {
+                case.Import(d):
+                switch d.source {
+                    case.Module(s): srcText = s;
+                    pass;
+                    case.Native(s2): pass;
+                    case.Runtime(s3): pass;
+                    case.Json(s4): pass;
+                    case.Toml(s5): pass;
+                    case.Rust(s6): pass;
+                }
+                pass;
+                case.ExportFrom(d2):
+                switch d2.source {
+                    case.Module(s): srcText = s;
+                    pass;
+                    case.Native(s2): pass;
+                    case.Runtime(s3): pass;
+                    case.Json(s4): pass;
+                    case.Toml(s5): pass;
+                    case.Rust(s6): pass;
+                }
+                pass;
+                case.Class(a, n, tp, ex, wi, mem, at, doc): pass;
+                case.Struct(a2, n2, tp2, mem2, at2, doc2): pass;
+                case.Trait(a3, n3, mem3, doc3): pass;
+                case.Interface(a4, n4, tp4, mem4, doc4): pass;
+                case.Extension(a5, tg, mem5, doc5): pass;
+                case.Enum(a6, n6, tp6, mem6, at6, doc6): pass;
+                case.Record(a7, n7, tp7, ff7, at7, doc7): pass;
+                case.Fn(f7): pass;
+                case.Const(a8, n8, ty8, v8, doc8): pass;
+                case.ExportList(sp): pass;
+                case.ExportDefault(dd): pass;
+                case.Stmt(s2): pass;
+            }
+            if srcText != null {
+                let source = srcText as String;
+                let toPkg = "";
+                if isStdSpec(source) {
+                    let rest = stdRest(source);
+                    let slash2 = rest.indexOf("/");
+                    let top2 = rest;
+                    if slash2 >= 0 {
+                        top2 = rest.slice(0, slash2);
+                    }
+                    if top2 != "" {
+                        toPkg = "@std/" + top2;
+                    }
+                } else if source.startsWith(".") {
+                    let rr = resolveInGraph(graph, f.path, source);
+                    if rr.isOk() {
+                        toPkg = packageLabel(rr.unwrap());
+                    }
+                } else {
+                    toPkg = source;
+                }
+                if toPkg != "" {
+                    let slot = indexOfStr(froms, fromPkg);
+                    if slot < 0 {
+                        froms.push(fromPkg);
+                        let row: Array<String> = [];
+                        tos.push(row);
+                        slot = froms.length() - 1;
+                    }
+                    if !containsString(tos[slot], toPkg) {
+                        tos[slot].push(toPkg);
+                    }
+                }
+            }
+            di = di + 1;
+        }
+        fi = fi + 1;
+    }
+    let out: Array<Array<String>> = [];
+    let oi = 0;
+    while oi < froms.length() {
+        out.push([froms[oi]]);
+        let row2 = tos[oi];
+        let oj = 0;
+        while oj < row2.length() {
+            out[oi].push(row2[oj]);
+            oj = oj + 1;
+        }
+        oi = oi + 1;
+    }
+    return out;
+}
+
+fn indexOfStr(xs: Array<String>, needle: String): Int {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn edgesFor(edges: Array<Array<String>>, pkg: String): Array<String> {
+    let row: Array<String> = [];
+    let i = 0;
+    while i < edges.length() {
+        if edges[i].length() > 0 && edges[i][0] == pkg {
+            let j = 1;
+            while j < edges[i].length() {
+                row.push(edges[i][j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return row;
+}
+
+fn reachablePackages(graph: ModuleGraph): Array<String> {
+    let edges = packageEdges(graph);
+    let seen: Array<String> = [];
+    let queue: Array<String> = [];
+    let rootPkg = packageLabel(graph.root);
+    seen.push(rootPkg);
+    queue.push(rootPkg);
+    let qhead = 0;
+    while qhead < queue.length() {
+        let pkg = queue[qhead];
+        qhead = qhead + 1;
+        if pkg == PRELUDE_SPEC {
+            continue;
+        }
+        let deps = edgesFor(edges, pkg);
+        let di = 0;
+        while di < deps.length() {
+            if !containsString(seen, deps[di]) {
+                seen.push(deps[di]);
+                queue.push(deps[di]);
+            }
+            di = di + 1;
+        }
+    }
+    return seen;
+}
+
+fn checkPreludeGraph(graph: ModuleGraph): Diagnostic? {
+    let preludeIdx = preludeIndexOf(graph);
+    if preludeIdx < 0 {
+        return null;
+    }
+    let rootPkg = packageLabel(graph.files[preludeIdx].path);
+    let edges = packageEdges(graph);
+    let seen: Array<String> = [rootPkg];
+    let parents: Array<String> = [];
+    let parentVals: Array<String> = [];
+    let queue: Array<String> = [rootPkg];
+    let qhead = 0;
+    while qhead < queue.length() {
+        let pkg = queue[qhead];
+        qhead = qhead + 1;
+        let deps = edgesFor(edges, pkg);
+        let di = 0;
+        while di < deps.length() {
+            let dep = deps[di];
+            if dep == PRELUDE_SPEC && pkg != rootPkg {
+                let chain: Array<String> = [pkg];
+                let cursor = pkg;
+                while true {
+                    let pi3 = indexOfStr(parents, cursor);
+                    if pi3 < 0 {
+                        break;
+                    }
+                    cursor = parentVals[pi3];
+                    chain.push(cursor);
+                }
+                reverseStrs(chain);
+                chain.push(PRELUDE_SPEC);
+                let text = chain.join(" -> ");
+                let d = new Diagnostic(Code.E108, "prelude graph cycle: " + text);
+                d.withHint("remove the explicit `@std/prelude` import from packages the prelude re-exports");
+                return d;
+            }
+            if !containsString(seen, dep) {
+                seen.push(dep);
+                parents.push(dep);
+                parentVals.push(pkg);
+                queue.push(dep);
+            }
+            di = di + 1;
+        }
+    }
+    return null;
+}
+
+fn reverseStrs(xs: Array<String>): Void {
+    let i = 0;
+    let j = xs.length() - 1;
+    while i < j {
+        let tmp = xs[i];
+        xs[i] = xs[j];
+        xs[j] = tmp;
+        i = i + 1;
+        j = j - 1;
+    }
+}
+
+fn renameDeclInPlace(sp: Spanned<Decl>, own: NameMap): Void {
+    let node: Decl = sp.node;
+    switch node {
+        case.Fn(fd):
+        if own.has(fd.name) {
+            fd.name = own.val(fd.name);
+        }
+        pass;
+        case.Class(access, name, tp, ex, wi, mem, at, doc):
+        if own.has(name) {
+            sp.node = Decl.Class(access, own.val(name), tp, ex, wi, mem, at, doc);
+        }
+        pass;
+        case.Struct(access2, name2, tp2, mem2, at2, doc2):
+        if own.has(name2) {
+            sp.node = Decl.Struct(access2, own.val(name2), tp2, mem2, at2, doc2);
+        }
+        pass;
+        case.Enum(access3, name3, tp3, mem3, at3, doc3):
+        if own.has(name3) {
+            sp.node = Decl.Enum(access3, own.val(name3), tp3, mem3, at3, doc3);
+        }
+        pass;
+        case.Interface(access4, name4, tp4, mem4, doc4):
+        if own.has(name4) {
+            sp.node = Decl.Interface(access4, own.val(name4), tp4, mem4, doc4);
+        }
+        pass;
+        case.Record(access5, name5, tp5, ff5, at5, doc5):
+        if own.has(name5) {
+            sp.node = Decl.Record(access5, own.val(name5), tp5, ff5, at5, doc5);
+        }
+        pass;
+        case.Const(access6, name6, ty6, v6, doc6):
+        if own.has(name6) {
+            sp.node = Decl.Const(access6, own.val(name6), ty6, v6, doc6);
+        }
+        pass;
+        case.Trait(a7, n7, mem7, doc7): pass;
+        case.Extension(a8, tg8, mem8, doc8): pass;
+        case.Import(d9): pass;
+        case.ExportFrom(d10): pass;
+        case.ExportList(sp11): pass;
+        case.ExportDefault(dd11): pass;
+        case.Stmt(s12): pass;
+    }
+}
+
+fn resolveGraph(graph: ModuleGraph): Result<Module, Diagnostic> {
+    let fi = 0;
+    while fi < graph.files.length() {
+        let f = graph.files[fi];
+        if f.kind == "imported" && !isVirtualPath(f.path) {
+            let di = 0;
+            while di < f.module.decls.length() {
+                let decl = f.module.decls[di];
+                let isStmt = false;
+                let nodeT: Decl = decl.node;
+                switch nodeT {
+                    case.Stmt(s0):
+                    isStmt = true;
+                    pass;
+                    case.Class(a0, n0, tp0, ex0, wi0, mem0, at0, doc0): pass;
+                    case.Struct(a1, n1, tp1, mem1, at1, doc1): pass;
+                    case.Trait(a2, n2, mem2, doc2): pass;
+                    case.Interface(a3, n3, tp3, mem3, doc3): pass;
+                    case.Extension(a4, tg4, mem4, doc4): pass;
+                    case.Enum(a5, n5, tp5, mem5, at5, doc5): pass;
+                    case.Record(a6, n6, tp6, ff6, at6, doc6): pass;
+                    case.Fn(f6): pass;
+                    case.Const(a7, n7, ty7, v7, doc7): pass;
+                    case.Import(d7): pass;
+                    case.ExportFrom(d8): pass;
+                    case.ExportList(sp8): pass;
+                    case.ExportDefault(dd8): pass;
+                }
+                if isStmt {
+                    let d = new Diagnostic(Code.E112, "top-level imperative statements and top-level 'await' are only permitted in the root entrypoint file");
+                    d.span = decl.span;
+                    d.file = f.path;
+                    d.withHint("move execution logic into a function or class method");
+                    return Result.Err<Module, Diagnostic>(d);
+                }
+                di = di + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    let explicitStdCollections = containsString(reachablePackages(graph), "@std/collections");
+    let preludeGraphErr = checkPreludeGraph(graph);
+    let expR = exportTables(graph);
+    if expR.isErr() {
+        return Result.Err<Module, Diagnostic>(eDiagOf2<Array<ExportTable>>(expR));
+    }
+    let exports = expR.unwrap();
+    let preludeIdx = preludeIndexOf(graph);
+    let merged: Array<Spanned<Decl>> = [];
+    let rootAttrs: Array<Attr> = [];
+    let allNsNames: Array<String> = [];
+    let allNsAliases: Array<String> = [];
+    let allNsKeys: Array<String> = [];
+    let seenKeys: Array<String> = [];
+    let idx2 = 0;
+    while idx2 < graph.files.length() {
+        let file = graph.files[idx2];
+        if file.path == graph.root {
+            rootAttrs = file.module.innerAttrs;
+        }
+        let duplicateFile = false;
+        if containsString(seenKeys, file.key) {
+            duplicateFile = true;
+        } else {
+            seenKeys.push(file.key);
+        }
+        let scopeR = fileScope(graph, idx2, exports, preludeIdx);
+        if scopeR.isErr() {
+            return Result.Err<Module, Diagnostic>(eDiagOf2<FileScope>(scopeR));
+        }
+        let scope = scopeR.unwrap();
+        let nsi = 0;
+        while nsi < scope.namespaces.names.length() {
+            let aliasN = scope.namespaces.names[nsi];
+            let keyN = scope.namespaces.vals[nsi];
+            if keyN != "" {
+                let synth = nsClassName(aliasN, keyN);
+                if !containsString(allNsNames, synth) {
+                    allNsNames.push(synth);
+                    allNsAliases.push(aliasN);
+                    allNsKeys.push(keyN);
+                }
+            }
+            nsi = nsi + 1;
+        }
+        if duplicateFile {
+            idx2 = idx2 + 1;
+            continue;
+        }
+        let walker = newRewriteWalker(scope.own, scope.aliases, scope.namespaces, scope.macros, scope.data);
+        let di2 = 0;
+        while di2 < file.module.decls.length() {
+            let cloned = declSpannedCopy(file.module.decls[di2]);
+            let nodeC: Decl = cloned.node;
+            if isErasableDecl(nodeC) {
+                let isDefault = false;
+                switch nodeC {
+                    case.ExportDefault(ddc):
+                    isDefault = true;
+                    let constDecl = Decl.Const(Visibility.Internal, "__default_export", null, ddc.expr, "");
+                    merged.push(new Spanned<Decl>(constDecl, cloned.span));
+                    pass;
+                    case.Import(d11): pass;
+                    case.ExportFrom(d12): pass;
+                    case.ExportList(sp12): pass;
+                    case.Class(a13, n13, tp13, ex13, wi13, mem13, at13, doc13): pass;
+                    case.Struct(a14, n14, tp14, mem14, at14, doc14): pass;
+                    case.Trait(a15, n15, mem15, doc15): pass;
+                    case.Interface(a16, n16, tp16, mem16, doc16): pass;
+                    case.Extension(a17, tg17, mem17, doc17): pass;
+                    case.Enum(a18, n18, tp18, mem18, at18, doc18): pass;
+                    case.Record(a19, n19, tp19, ff19, at19, doc19): pass;
+                    case.Fn(f19): pass;
+                    case.Const(a20, n20, ty20, v20, doc20): pass;
+                    case.Stmt(s20): pass;
+                }
+                let _sink = isDefault;
+                di2 = di2 + 1;
+                continue;
+            }
+            renameDeclInPlace(cloned, scope.own);
+            walker.declW(cloned);
+            merged.push(cloned);
+            di2 = di2 + 1;
+        }
+        idx2 = idx2 + 1;
+    }
+    if preludeGraphErr != null {
+        return Result.Err<Module, Diagnostic>(preludeGraphErr as Diagnostic);
+    }
+    sortStrs2(allNsNames);
+    let ni2 = 0;
+    while ni2 < allNsNames.length() {
+        let synthDecl = Decl.Class(Visibility.Internal, allNsNames[ni2], [], null, [], [], [], "");
+        merged.push(new Spanned<Decl>(synthDecl, Span(0, 0)));
+        ni2 = ni2 + 1;
+    }
+    let docsList: Array<String> = [];
+    let warningsOut: Array<Diagnostic> = [];
+    let wi2 = 0;
+    while wi2 < graph.files.length() {
+        let ff = graph.files[wi2];
+        if !isVirtualPath(ff.path) {
+            let fd = ff.module.docs;
+            if fd != "" && !containsString(docsList, fd) {
+                docsList.push(fd);
+            }
+            let wj = 0;
+            while wj < ff.module.warnings.length() {
+                let w = ff.module.warnings[wj];
+                if w.file == null {
+                    w.file = ff.path;
+                }
+                warningsOut.push(w);
+                wj = wj + 1;
+            }
+        }
+        wi2 = wi2 + 1;
+    }
+    sortStrs2(docsList);
+    let docsText = docsList.join("\n\n");
+    return Result.Ok<Module, Diagnostic>(new Module(rootAttrs, merged, docsText, warningsOut, explicitStdCollections));
+}
+
+fn sortStrs2(xs: Array<String>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStr2(xs[j - 1], v) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn cmpStr2(a: String, b: String): Int {
+    let i = 0;
+    let n = a.length();
+    if b.length() < n {
+        n = b.length();
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn mergedDeclOrigins(graph: ModuleGraph): Array<DeclOrigin> {
+    let out: Array<DeclOrigin> = [];
+    let fi = 0;
+    while fi < graph.files.length() {
+        let f = graph.files[fi];
+        let di = 0;
+        while di < f.module.decls.length() {
+            let decl = f.module.decls[di];
+            if !isErasableDecl(decl.node) {
+                let found = -1;
+                let oi = 0;
+                while oi < out.length() {
+                    if out[oi].start == decl.span.start && out[oi].end == decl.span.end {
+                        found = oi;
+                    }
+                    oi = oi + 1;
+                }
+                if found >= 0 {
+                    let rebuilt: Array<DeclOrigin> = [];
+                    let k = 0;
+                    while k < out.length() {
+                        if k != found {
+                            rebuilt.push(out[k]);
+                        }
+                        k = k + 1;
+                    }
+                    out = rebuilt;
+                } else {
+                    out.push(new DeclOrigin(decl.span.start, decl.span.end, f.path));
+                }
+            }
+            di = di + 1;
+        }
+        fi = fi + 1;
+    }
+    return out;
+}
+
+fn lineColAt(starts: Array<Int>, srcLen: Int, offset: Int): Array<Int> {
+    let off = offset;
+    if off > srcLen {
+        off = srcLen;
+    }
+    let idx = upperBoundInts(starts, off);
+    let line = idx;
+    if line < 1 {
+        line = 1;
+    }
+    let start = starts[line - 1];
+    return[line, off - start + 1];
+}
+
+fn upperBoundInts(xs: Array<Int>, v: Int): Int {
+    let lo = 0;
+    let hi = xs.length();
+    let mid = 0;
+    while lo < hi {
+        mid = (lo + hi) / 2;
+        if xs[mid] <= v {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn fnLinesOf(graph: ModuleGraph): Array<FnLineInfo> {
+    let out: Array<FnLineInfo> = [];
+    let fi = 0;
+    while fi < graph.files.length() {
+        let f = graph.files[fi];
+        let src = "";
+        let rr = fs.readText(f.path);
+        if rr.isOk() {
+            src = rr.unwrap();
+        }
+        let starts: Array<Int> = [0];
+        let bi = 0;
+        while bi < src.length() {
+            if src.charCodeAt(bi) == 10 {
+                starts.push(bi + 1);
+            }
+            bi = bi + 1;
+        }
+        let di = 0;
+        while di < f.module.decls.length() {
+            let decl = f.module.decls[di];
+            let node: Decl = decl.node;
+            switch node {
+                case.Fn(fd):
+                let lc = lineColAt(starts, src.length(), decl.span.start);
+                let mname = fd.name;
+                if f.key != "" {
+                    mname = f.key + "." + fd.name;
+                }
+                upsertFnLine(out, mname, lc[0], lc[1]);
+                pass;
+                case.Class(access, name, tp, ex, wi, mem, at, doc):
+                collectMemberLines(out, f.key, name, mem, starts, src.length());
+                pass;
+                case.Struct(access2, name2, tp2, mem2, at2, doc2):
+                collectMemberLines(out, f.key, name2, mem2, starts, src.length());
+                pass;
+                case.Trait(a3, n3, mem3, doc3): pass;
+                case.Interface(a4, n4, tp4, mem4, doc4): pass;
+                case.Extension(a5, tg5, mem5, doc5): pass;
+                case.Enum(a6, n6, tp6, mem6, at6, doc6): pass;
+                case.Record(a7, n7, tp7, ff7, at7, doc7): pass;
+                case.Const(a8, n8, ty8, v8, doc8): pass;
+                case.Import(d8): pass;
+                case.ExportFrom(d9): pass;
+                case.ExportList(sp9): pass;
+                case.ExportDefault(dd9): pass;
+                case.Stmt(s9): pass;
+            }
+            di = di + 1;
+        }
+        fi = fi + 1;
+    }
+    return out;
+}
+
+fn collectMemberLines(out: Array<FnLineInfo>, fileKey: String, className: String, members: Array<Spanned<ClassMember>>, starts: Array<Int>, srcLen: Int): Void {
+    let cname = className;
+    if fileKey != "" {
+        cname = fileKey + "." + className;
+    }
+    let mi = 0;
+    while mi < members.length() {
+        let mem = members[mi];
+        let node: ClassMember = mem.node;
+        let mkey = "";
+        let isFn = true;
+        switch node {
+            case.Method(fd):
+            mkey = cname + "." + fd.name;
+            pass;
+            case.Init(params, body):
+            mkey = cname + ".init";
+            pass;
+            case.Deinit(body2):
+            mkey = cname + ".deinit";
+            pass;
+            case.OnReload(params2, body3):
+            mkey = cname + ".onReload";
+            pass;
+            case.Field(fd2):
+            isFn = false;
+            pass;
+        }
+        if isFn && mkey != "" {
+            let lc = lineColAt(starts, srcLen, mem.span.start);
+            upsertFnLine(out, mkey, lc[0], lc[1]);
+        }
+        mi = mi + 1;
+    }
+}
+
+fn upsertFnLine(out: Array<FnLineInfo>, name: String, line: Int, col: Int): Void {
+    let i = 0;
+    while i < out.length() {
+        if out[i].name == name {
+            out[i].line = line;
+            out[i].col = col;
+            return;
+        }
+        i = i + 1;
+    }
+    out.push(new FnLineInfo(name, line, col));
+}

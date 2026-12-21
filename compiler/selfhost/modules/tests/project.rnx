@@ -1,0 +1,239 @@
+import {
+    parseProjectConfigText,
+    parseManifest,
+    loadManifest,
+    loadProjectConfig,
+    findProjectRoot,
+    findWorkspaceRoot,
+    findWorkspaceRootStrict,
+    resolveWorkspaceMembers,
+    ProjectConfig,
+    Manifest,
+    WorkspaceConfig,
+    DepSpec,
+    WorkspaceMember
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import {
+    Diagnostic,
+    Code
+} from "../../diagnostics/lib";
+
+fn errStrOf(r: Result<ProjectConfig, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errDiagOf(r: Result<Array<WorkspaceMember>, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "none");
+    }
+}
+
+fn parseOk(text: String): ProjectConfig {
+    let r = parseProjectConfigText(text);
+    if r.isErr() {
+        assert(false, "manifest parse failed: " + errStrOf(r));
+        return parseOk("export default \{ project: \{ name: \"x\", version: \"0\" } }\n");
+    }
+    return r.unwrap();
+}
+
+fn parseErr(text: String): String {
+    let r = parseProjectConfigText(text);
+    if r.isOk() {
+        assert(false, "manifest parse should have failed");
+        return "";
+    }
+    return errStrOf(r);
+}
+
+fn depKind(c: ProjectConfig, name: String): String {
+    let s = c.dependencyNamed(name);
+    if s == null {
+        return "<missing>";
+    }
+    let sp = s as DepSpec;
+    return sp.kind;
+}
+
+test fn parsesProjectWithCommentsAndInlineObjects() {
+    let c = parseOk("// sample manifest\nexport default \{\n    project: \{\n        name: \"demo\", // core fields\n        version: \"0.1.0\"\n    },\n    entries: \{\n        main: \"src/app.rnx\" // trailing comment\n    },\n    dependencies: \{\n        physics_2d: \{ path: \"../physics_2d\" },\n        helper: \"libs/helper\"\n    }\n}\n");
+    assert(c.name == "demo", "name");
+    assert(c.version == "0.1.0", "version");
+    assert(c.entries.main == "src/app.rnx", "entries.main");
+    assert(c.mainPath("/root") == "/root/src/app.rnx", "main_path");
+    assert(depKind(c, "physics_2d") == "path", "physics kind");
+    let phys = c.dependencyNamed("physics_2d");
+    assert(phys != null, "physics present");
+    assert(phys.path == "../physics_2d", "physics path: " + phys.path);
+    assert(depKind(c, "helper") == "path", "helper kind");
+}
+
+test fn entryDefaultsAndUnknownKeysAreIgnored() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    mystery: 42\n}\n");
+    assert(c.entries.main == "src/main.rnx", "default main");
+    assert(c.entries.lib == null, "default lib");
+    assert(c.entries.docs == null, "default docs");
+    assert(c.entries.binNames.length() == 0, "default bins");
+    assert(c.dependencies.length() == 0, "default deps");
+    assert(c.permissions == null, "default permissions");
+    assert(c.keywords.length() == 0, "default keywords");
+}
+
+test fn parsesEntriesLibDocsAndBins() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    entries: \{\n        main: \"src/main.rnx\",\n        lib: \"src/lib.rnx\",\n        docs: \"docs/\",\n        bins: \{ tool: \"src/bin/tool.rnx\" }\n    }\n}\n");
+    assert(c.entries.main == "src/main.rnx", "main");
+    assert(c.entries.lib == "src/lib.rnx", "lib");
+    assert(c.entries.docs == "docs/", "docs");
+    assert(c.entries.binPath("tool") == "src/bin/tool.rnx", "bin tool");
+    assert(c.mainPath("/root") == "/root/src/main.rnx", "main_path");
+    assert(c.libPath("/root") == "/root/src/lib.rnx", "lib_path");
+    assert(c.binPath("/root", "tool") == "/root/src/bin/tool.rnx", "bin_path");
+    assert(c.binPath("/root", "missing") == null, "missing bin");
+}
+
+test fn parsesGitSemverAndNativeDeps() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    dependencies: \{\n        algo: \{ git: \"https://github.com/example/algo\", branch: \"main\" },\n        json: \"^1.2.0\",\n        zlib: \{ native: \"z\", system: true },\n        vendored: \{ native: \"gui\", path: \"./native\" }\n    }\n}\n");
+    assert(depKind(c, "algo") == "git", "algo kind");
+    let algo = c.dependencyNamed("algo");
+    assert(algo.gitUrl == "https://github.com/example/algo", "algo git");
+    assert(algo.rev == "main", "algo rev");
+    assert(depKind(c, "json") == "semver", "json kind");
+    assert(c.dependencyNamed("json").version == "^1.2.0", "json version");
+    assert(depKind(c, "zlib") == "native", "zlib kind");
+    let zlib = c.dependencyNamed("zlib");
+    assert(zlib.lib == "z", "zlib lib");
+    assert(zlib.system, "zlib system");
+    assert(depKind(c, "vendored") == "native", "vendored kind");
+    assert(c.dependencyNamed("vendored").nativePath == "./native", "vendored path");
+}
+
+test fn rejectsNativeMixedWithOtherSources() {
+    let e = parseErr("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    dependencies: \{ zlib: \{ native: \"z\", git: \"https://example.com/z\" } }\n}\n");
+    assert(e.indexOf("must not mix") >= 0, "mixed error: " + e);
+}
+
+test fn entryAndEditionAreHardErrors() {
+    let e1 = parseErr("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\", entry: \"src/main.rnx\" }\n}\n");
+    assert(e1.indexOf("`entry` was removed") >= 0, "entry error: " + e1);
+    let e2 = parseErr("export default \{\n    entry: \"src/main.rnx\",\n    project: \{ name: \"demo\", version: \"0.1.0\" }\n}\n");
+    assert(e2.indexOf("`entry` was removed") >= 0, "top entry error: " + e2);
+    let e3 = parseErr("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\", edition: \"2024\" }\n}\n");
+    assert(e3.indexOf("`edition` was removed") >= 0, "edition error: " + e3);
+}
+
+test fn aliasParsesAndRejectsOtherKeys() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    dependencies: \{\n        ui: \{ alias: \"@std/ui\", version: \"^0.5.0\" }\n    }\n}\n");
+    let ui = c.dependencyNamed("ui");
+    assert(ui.kind == "alias", "alias kind");
+    assert(ui.aliasPackage == "@std/ui", "alias target");
+    assert(ui.aliasVersion == "^0.5.0", "alias version");
+    let e = parseErr("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    dependencies: \{ ui: \{ alias: \"ui\", path: \"./ui\" } }\n}\n");
+    assert(e.indexOf("cannot combine") >= 0, "alias combine error: " + e);
+    let e2 = parseErr("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    dependencies: \{ ui: \{ alias: \"Bad Name\" } }\n}\n");
+    assert(e2.indexOf("not a valid package name") >= 0, "alias name error: " + e2);
+}
+
+test fn permissionsParseStringsAndTables() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    permissions: [\n        \"fs:delegated\",\n        \{ perm: \"fs:read:*\", reason: \"reads inputs\" }\n    ]\n}\n");
+    let perms = c.permissions;
+    assert(perms != null, "permissions present");
+    assert(perms.length() == 2, "permission count");
+    assert(perms[0].perm == "fs:delegated", "perm 0");
+    assert(perms[1].perm == "fs:read:*", "perm 1");
+    assert(perms[1].reason == "reads inputs", "perm reason");
+}
+
+test fn rustDepsParse() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    dependencies: \{\n        serde: \{ rust: \"1.0\", features: [\"derive\"], default_features: false }\n    }\n}\n");
+    let serde = c.dependencyNamed("serde");
+    assert(serde.kind == "rust", "rust kind");
+    assert(serde.rustVersion == "1.0", "rust version");
+    assert(serde.features.length() == 1 && serde.features[0] == "derive", "rust features");
+    assert(!serde.defaultFeatures, "rust default_features");
+    assert(serde.describeRustSource() == "crates.io", "rust source describe");
+}
+
+test fn profilesParse() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    profiles: \{\n        default: \{ lto: \"fat\", jobs: 4 },\n        release: \{ opt_level: 0, diagnostics: \{ backtrace: \"full\", max_frames: 12 } }\n    }\n}\n");
+    assert(c.profiles.defaultSettings.lto == "fat", "default lto present");
+    assert(c.profiles.defaultSettings.jobs == 4, "default jobs");
+    let rel = c.profiles.modeNamed("release");
+    assert(rel != null, "release mode");
+    assert(rel.optLevel == 0, "release opt_level");
+    assert(rel.diagnostics != null, "release diagnostics");
+    assert(rel.diagnostics.maxFrames == 12, "release max_frames");
+}
+
+test fn tasksParse() {
+    let c = parseOk("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    tasks: \{\n        build: \{ file: \"tools/build.rnx\", description: \"build it\", export: true },\n        all: [\"build\"],\n        ci: \{ steps: [\{ shell: \"echo hi\" }, \{ task: \"build\" }] }\n    }\n}\n");
+    assert(c.tasks.length() == 3, "task count");
+    let e = parseErr("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    tasks: \{ build: \{ file: \"../escape.rnx\" } }\n}\n");
+    assert(e.indexOf("may not contain") >= 0, "task file escape: " + e);
+}
+
+fn scratchRoot(tag: String): String {
+    return Env.cwd() + "/tests/scratch-" + tag;
+}
+
+fn runSh(script: String): Void {
+    let r = Process.run("sh", ["-c", script]);
+    assert(r.exitCode == 0, "fixture script failed with code " + r.exitCode.toString() + ": " + r.stderrText());
+}
+
+fn writeFixtureProject(dir: String, name: String): Void {
+    runSh("mkdir -p '" + dir + "' && printf '%s' 'export default \{ project: \{ name: \"" + name + "\", version: \"0.1.0\" } }' > '" + dir + "/Project.config'");
+}
+
+test fn workspaceRootWinsForMembersButNotNestedProjects() {
+    let ws = scratchRoot("ws-scope");
+    runSh("rm -rf '" + ws + "' && mkdir -p '" + ws + "/alpha/src' '" + ws + "/alpha/examples/demo/src'");
+    runSh("printf '%s' 'export default \{ workspace: \{ members: [\"alpha\"] } }' > '" + ws + "/Project.config'");
+    writeFixtureProject(ws + "/alpha", "alpha");
+    writeFixtureProject(ws + "/alpha/examples/demo", "demo");
+    let canon = fs.canonicalize(ws).unwrap();
+    assert(findWorkspaceRoot(ws) == canon, "ws root at ws");
+    assert(findWorkspaceRoot(ws + "/alpha") == canon, "ws root at member");
+    assert(findWorkspaceRoot(ws + "/alpha/src") == canon, "ws root at member src");
+    let demoCanon = fs.canonicalize(ws + "/alpha/examples/demo").unwrap();
+    assert(findWorkspaceRoot(ws + "/alpha/examples/demo") == demoCanon, "ws root at nested demo");
+    assert(findWorkspaceRoot(ws + "/alpha/examples/demo/src") == demoCanon, "ws root at nested demo src");
+    assert(findWorkspaceRootStrict(ws + "/alpha/examples/demo") == canon, "strict ws root at nested demo");
+    assert(findProjectRoot(ws + "/alpha/src") == fs.canonicalize(ws + "/alpha").unwrap(), "project root at member src");
+    runSh("rm -rf '" + ws + "'");
+}
+
+test fn workspaceRootWinsForGlobMembersButNotNestedProjects() {
+    let ws = scratchRoot("ws-glob");
+    runSh("rm -rf '" + ws + "' && mkdir -p '" + ws + "/crates/one' '" + ws + "/crates/tool/src'");
+    runSh("printf '%s' 'export default \{ workspace: \{ members: [\"crates/*\"] } }' > '" + ws + "/Project.config'");
+    writeFixtureProject(ws + "/crates/one", "one");
+    writeFixtureProject(ws + "/crates/tool", "tool");
+    let canon = fs.canonicalize(ws).unwrap();
+    assert(findWorkspaceRoot(ws + "/crates/one") == canon, "glob member ws root");
+    let toolCanon = fs.canonicalize(ws + "/crates/tool").unwrap();
+    assert(findWorkspaceRoot(ws + "/crates/tool/src") == canon, "glob tool is a member");
+    runSh("rm -rf '" + ws + "'");
+}
+
+test fn duplicateWorkspaceMemberRejected() {
+    let ws = scratchRoot("ws-dup");
+    runSh("rm -rf '" + ws + "' && mkdir -p '" + ws + "/a' '" + ws + "/b'");
+    runSh("printf '%s' 'export default \{ workspace: \{ members: [\"a\", \"b\"] } }' > '" + ws + "/Project.config'");
+    writeFixtureProject(ws + "/a", "same");
+    writeFixtureProject(ws + "/b", "same");
+    let manR = loadManifest(ws);
+    assert(manR.isOk(), "load workspace manifest");
+    let man = manR.unwrap() as Manifest;
+    let wsCfg = man.workspace as WorkspaceConfig;
+    let mr = resolveWorkspaceMembers(ws, wsCfg);
+    assert(mr.isErr(), "duplicate member should fail");
+    assert(errDiagOf(mr).message.indexOf("duplicate workspace member `same`") >= 0, "dup message: " + errDiagOf(mr).message);
+    runSh("rm -rf '" + ws + "'");
+}

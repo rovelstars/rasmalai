@@ -1,0 +1,186 @@
+//! Corpus dump harness: builds the module graph for each entry
+//! argument, then resolves it (qualify-and-merge), and writes a
+//! canonical dump: graph files in visit order, then the merged
+//! declaration names with spans. Build errors dump every
+//! diagnostic the collecting build reports. Usage:
+//! dump --out <out-file> <entry>...
+import {
+    buildGraph,
+    resolveGraph,
+    GraphOutcome,
+    ModuleGraph
+} from "../lib";
+import {
+    Decl,
+    Module,
+    Spanned,
+    escapeTokenString
+} from "../../lexer/lib";
+import {
+    Diagnostic,
+    Span,
+    Code
+} from "../../diagnostics/lib";
+import { Env } from "@std/env";
+import fs from "@std/fs";
+import { ByteBuffer } from "@std/bytes";
+
+class DumpSink {
+    let outPath: String;
+    let parts: Array<String>;
+
+    init(outPath: String) {
+        this.outPath = outPath;
+        this.parts = [];
+    }
+
+    fn emit(text: String): Void {
+        this.parts.push(text);
+        if this.parts.length() >= 512 {
+            this.flush();
+        }
+    }
+
+    fn flush(): Void {
+        if this.parts.length() == 0 {
+            return;
+        }
+        let bytes: Array<Int> = [];
+        let i = 0;
+        while i < this.parts.length() {
+            let lb = ByteBuffer.fromString(this.parts[i]).toArray();
+            let k = 0;
+            while k < lb.length() {
+                bytes.push(lb[k]);
+                k = k + 1;
+            }
+            bytes.push(10);
+            i = i + 1;
+        }
+        let text = ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+        let r = fs.writeText(this.outPath, text, .Append);
+        if r.isErr() {
+            println!("dump write failed");
+        }
+        this.parts = [];
+    }
+}
+
+fn diagLine(d: Diagnostic): String {
+    let spanText = "-";
+    let spMaybe: Span? = d.span;
+    if spMaybe != null {
+        let spn = spMaybe as Span;
+        spanText = spn.start.toString() + ".." + spn.end.toString();
+    }
+    let fileText = "-";
+    if d.file != null {
+        fileText = d.file as String;
+    }
+    let hintText = "-";
+    if d.hint != null {
+        hintText = "\"" + escapeTokenString(d.hint as String) + "\"";
+    }
+    return "DIAG " + d.code.asStr() + " " + spanText + " file=" + fileText + " \"" + escapeTokenString(d.message) + "\" hint=" + hintText;
+}
+
+fn declKindName(sp: Spanned<Decl>): Array<String> {
+    let node: Decl = sp.node;
+    switch node {
+        case.Fn(f): return["Fn", f.name];
+        case.Class(access, name, tp, ex, wi, mem, at, doc): return["Class", name];
+        case.Struct(access2, name2, tp2, mem2, at2, doc2): return["Struct", name2];
+        case.Enum(access3, name3, tp3, mem3, at3, doc3): return["Enum", name3];
+        case.Interface(access4, name4, tp4, mem4, doc4): return["Interface", name4];
+        case.Record(access5, name5, tp5, ff5, at5, doc5): return["Record", name5];
+        case.Const(access6, name6, ty6, v6, doc6): return["Const", name6];
+        case.Trait(access7, name7, mem7, doc7): return["Trait", name7];
+        case.Extension(access8, target8, mem8, doc8): return["Extension", target8.path.join(".")];
+        case.Import(d): return["Import", "-"];
+        case.ExportFrom(d2): return["ExportFrom", "-"];
+        case.ExportList(specs): return["ExportList", "-"];
+        case.ExportDefault(dd): return["ExportDefault", "-"];
+        case.Stmt(s2): return["Stmt", "-"];
+    }
+}
+
+fn dumpEntry(sink: DumpSink, entry: String): Void {
+    sink.emit("===ENTRY " + entry);
+    let outcome = buildGraph(entry);
+    if outcome.errors.length > 0 {
+        sink.emit("ERRCOUNT " + outcome.errors.length().toString());
+        let i = 0;
+        while i < outcome.errors.length() {
+            sink.emit(diagLine(outcome.errors[i]));
+            i = i + 1;
+        }
+        sink.flush();
+        return;
+    }
+    let graph = outcome.graph as ModuleGraph;
+    sink.emit("OK");
+    sink.emit("ROOT " + graph.root);
+    let fi = 0;
+    while fi < graph.files.length() {
+        let f = graph.files[fi];
+        sink.emit("FILE " + fi.toString() + " " + f.kind + " " + f.key + " " + f.path);
+        fi = fi + 1;
+    }
+    let rr = resolveGraph(graph);
+    if rr.isErr() {
+        sink.emit("RESOLVE_ERR");
+        let d0: Diagnostic = errOf(rr);
+        sink.emit(diagLine(d0));
+        sink.flush();
+        return;
+    }
+    let merged = rr.unwrap();
+    sink.emit("DECLCOUNT " + merged.decls.length().toString());
+    let di = 0;
+    while di < merged.decls.length() {
+        let decl = merged.decls[di];
+        let kn = declKindName(decl);
+        sink.emit("DECL " + di.toString() + " " + decl.span.start.toString() + " " + decl.span.end.toString() + " " + kn[0] + " " + escapeTokenString(kn[1]));
+        di = di + 1;
+    }
+    sink.flush();
+}
+
+fn errOf(r: Result<Module, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(d): return d;
+        case.Ok(m): return new Diagnostic(Code.E108, "none");
+    }
+}
+
+fn Main(): Int {
+    let allArgs = Env.args();
+    let args: Array<String> = [];
+    let ai = 0;
+    let seenOut = false;
+    while ai < allArgs.length() {
+        if allArgs[ai] == "--out" {
+            seenOut = true;
+        } else if seenOut || args.length() > 0 {
+            args.push(allArgs[ai]);
+        }
+        ai = ai + 1;
+    }
+    if args.length() < 2 {
+        println!("usage: dump --out <out-file> <entry>...");
+        return 2;
+    }
+    if args[0].endsWith(".rnx") {
+        println!("refusing a .rnx output path");
+        return 3;
+    }
+    let sink = new DumpSink(args[0]);
+    fs.remove(args[0]);
+    let fi = 1;
+    while fi < args.length() {
+        dumpEntry(sink, args[fi]);
+        fi = fi + 1;
+    }
+    sink.flush();
+    return 0;
+}

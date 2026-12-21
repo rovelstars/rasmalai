@@ -1,0 +1,3711 @@
+//! Project manifest model and parsing, ported from
+//! `compiler/frontend/src/project/mod.rs`: the `Project.config`
+//! schema (project object, workspace object, entries, dependency
+//! spec kinds, permissions, keywords, registries, artifacts,
+//! native pins, patch, tasks, bindgen driver, profiles), plus
+//! manifest loading and project/workspace root discovery.
+//!
+//! Rust `BTreeMap` fields keep sorted order here: dependencies,
+//! registries, native pins, tasks, bins, and bindgen outputs are
+//! sorted by key when the manifest is parsed. Two Rust-side
+//! validations are intentionally lighter in this port and noted in
+//! the package README: target triple and capability name checks
+//! validate shape and known names only, and rust opaque
+//! constructor/method signature parsing is not reimplemented.
+import {
+    CfgValue,
+    ConfigField,
+    ConfigTarget,
+    parseConfigWith,
+    configTargetHost,
+    configTargetFromTriple,
+    cvGet,
+    cvIsObject,
+    cvObjectFields,
+    numOf,
+    flagOf
+} from "./cfgeval";
+import {
+    Diagnostic,
+    Code
+} from "../diagnostics/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import {
+    cmpStrings,
+    sortStrings,
+    containsString,
+    joinPath,
+    isAbsPath,
+    parentPath,
+    normalizeLexical,
+    startsWithPath,
+    canonicalOrSelf,
+    absolutize,
+    isFilePath,
+    isDirPath,
+    listDirSorted
+} from "./util";
+import {
+    capabilityFromStr,
+    Capability
+} from "../semantic/lib";
+
+export const MANIFEST_FILE: String = "Project.config";
+export const DEFAULT_ENTRY: String = "src/main.rnx";
+
+fn profileNames(): Array<String> {
+    return["default", "dev", "debug", "release", "bench", "test", "run", "check", "repl"];
+}
+fn profileKeys(): Array<String> {
+    return["lto", "opt_level", "debug", "jobs", "memory_cap", "native_prefer", "diagnostics"];
+}
+fn diagnosticsKeys(): Array<String> {
+    return["backtrace", "max_frames", "max_frames_full"];
+}
+const MAX_KEYWORDS: Int = 12;
+const MAX_KEYWORD_LEN: Int = 24;
+
+export enum LtoMode {
+    Off,
+    Thin,
+    Fat
+}
+
+export enum NativePrefer {
+    None,
+    System,
+    Bundled
+}
+
+export enum BacktraceMode {
+    Off,
+    Auto,
+    On,
+    Full
+}
+
+fn ltoModeName(m: LtoMode): String {
+    switch m {
+        case.Off: return "Off";
+        case.Thin: return "Thin";
+        case.Fat: return "Fat";
+    }
+}
+
+fn nativePreferName(m: NativePrefer): String {
+    switch m {
+        case.None: return "None";
+        case.System: return "System";
+        case.Bundled: return "Bundled";
+    }
+}
+
+fn backtraceAsStr(m: BacktraceMode): String {
+    switch m {
+        case.Off: return "off";
+        case.Auto: return "auto";
+        case.On: return "on";
+        case.Full: return "full";
+    }
+}
+
+fn backtraceFromStr(s: String): BacktraceMode? {
+    if s == "off" {
+        return BacktraceMode.Off;
+    }
+    if s == "auto" {
+        return BacktraceMode.Auto;
+    }
+    if s == "on" {
+        return BacktraceMode.On;
+    }
+    if s == "full" {
+        return BacktraceMode.Full;
+    }
+    return null;
+}
+
+fn parseLtoMode(value: String): LtoMode? {
+    if value == "off" {
+        return LtoMode.Off;
+    }
+    if value == "thin" {
+        return LtoMode.Thin;
+    }
+    if value == "fat" {
+        return LtoMode.Fat;
+    }
+    return null;
+}
+
+fn parsePrefer(value: String): NativePrefer? {
+    if value == "none" || value == "auto" {
+        return NativePrefer.None;
+    }
+    if value == "system" {
+        return NativePrefer.System;
+    }
+    if value == "bundled" {
+        return NativePrefer.Bundled;
+    }
+    return null;
+}
+
+export class DiagnosticsSettings {
+    let backtrace: String;
+    let maxFrames: Int;
+    let maxFramesFull: Int;
+
+    init(backtrace: String, maxFrames: Int, maxFramesFull: Int) {
+        this.backtrace = backtrace;
+        this.maxFrames = maxFrames;
+        this.maxFramesFull = maxFramesFull;
+    }
+}
+
+export class ProfileSettings {
+    let lto: String;
+    let optLevel: Int;
+    let debug: Int;
+    let jobs: Int;
+    let memoryCap: Int;
+    let nativePrefer: String;
+    let diagnostics: DiagnosticsSettings?;
+
+    init(lto: String, optLevel: Int, debug: Int, jobs: Int, memoryCap: Int, nativePrefer: String, diagnostics: DiagnosticsSettings?) {
+        this.lto = lto;
+        this.optLevel = optLevel;
+        this.debug = debug;
+        this.jobs = jobs;
+        this.memoryCap = memoryCap;
+        this.nativePrefer = nativePrefer;
+        this.diagnostics = diagnostics;
+    }
+}
+
+fn emptyProfileSettings(): ProfileSettings {
+    return new ProfileSettings("", -1, -1, -1, -1, "", null);
+}
+
+export class ProfileMode {
+    let name: String;
+    let settings: ProfileSettings;
+
+    init(name: String, settings: ProfileSettings) {
+        this.name = name;
+        this.settings = settings;
+    }
+}
+
+export class Profiles {
+    let defaultSettings: ProfileSettings;
+    let modes: Array<ProfileMode>;
+
+    init(defaultSettings: ProfileSettings, modes: Array<ProfileMode>) {
+        this.defaultSettings = defaultSettings;
+        this.modes = modes;
+    }
+
+    fn modeNamed(name: String): ProfileSettings? {
+        let i = 0;
+        while i < this.modes.length() {
+            if this.modes[i].name == name {
+                return this.modes[i].settings;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn defaultProfiles(): Profiles {
+    return new Profiles(emptyProfileSettings(), []);
+}
+
+export class Entries {
+    let main: String;
+    let lib: String?;
+    let cabi: String?;
+    let docs: String?;
+    let binNames: Array<String>;
+    let binPaths: Array<String>;
+
+    init(main: String, lib: String?, cabi: String?, docs: String?, binNames: Array<String>, binPaths: Array<String>) {
+        this.main = main;
+        this.lib = lib;
+        this.cabi = cabi;
+        this.docs = docs;
+        this.binNames = binNames;
+        this.binPaths = binPaths;
+    }
+
+    fn binPath(name: String): String? {
+        let i = 0;
+        while i < this.binNames.length() {
+            if this.binNames[i] == name {
+                return this.binPaths[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+fn defaultEntries(): Entries {
+    return new Entries(DEFAULT_ENTRY, null, null, null, [], []);
+}
+
+export class RegistryConfig {
+    let url: String;
+    let tokenEnv: String?;
+    let caCert: String?;
+
+    init(url: String, tokenEnv: String?, caCert: String?) {
+        this.url = url;
+        this.tokenEnv = tokenEnv;
+        this.caCert = caCert;
+    }
+}
+
+export class RegistryEntry {
+    let scope: String;
+    let config: RegistryConfig;
+
+    init(scope: String, config: RegistryConfig) {
+        this.scope = scope;
+        this.config = config;
+    }
+}
+
+export class PermissionDecl {
+    let perm: String;
+    let reason: String?;
+
+    init(perm: String, reason: String?) {
+        this.perm = perm;
+        this.reason = reason;
+    }
+}
+
+export class NativePin {
+    let system: Bool;
+    let version: String?;
+    let fromTitle: String?;
+
+    init(system: Bool, version: String?, fromTitle: String?) {
+        this.system = system;
+        this.version = version;
+        this.fromTitle = fromTitle;
+    }
+}
+
+export class NativePinEntry {
+    let name: String;
+    let pin: NativePin;
+
+    init(name: String, pin: NativePin) {
+        this.name = name;
+        this.pin = pin;
+    }
+}
+
+export class PatchSource {
+    let kind: String;
+    let path: String;
+    let git: String;
+    let rev: String;
+    let oci: String;
+    let subdir: String?;
+
+    init(kind: String, path: String, git: String, rev: String, oci: String, subdir: String?) {
+        this.kind = kind;
+        this.path = path;
+        this.git = git;
+        this.rev = rev;
+        this.oci = oci;
+        this.subdir = subdir;
+    }
+}
+
+export class PatchConfig {
+    let vendor: PatchSource?;
+    let wrappers: PatchSource?;
+
+    init(vendor: PatchSource?, wrappers: PatchSource?) {
+        this.vendor = vendor;
+        this.wrappers = wrappers;
+    }
+}
+
+export class TaskRef {
+    let packageName: String;
+    let task: String;
+    let imported: Bool;
+
+    init(packageName: String, task: String, imported: Bool) {
+        this.packageName = packageName;
+        this.task = task;
+        this.imported = imported;
+    }
+
+    fn display(): String {
+        if this.imported {
+            return this.packageName + "#" + this.task;
+        }
+        return this.task;
+    }
+}
+
+export class TaskStep {
+    let shell: String?;
+    let ref: TaskRef?;
+
+    init(shell: String?, ref: TaskRef?) {
+        this.shell = shell;
+        this.ref = ref;
+    }
+}
+
+export class TaskMeta {
+    let exportTask: Bool;
+    let runsIn: String;
+    let description: String?;
+    let inputs: Array<String>;
+    let outputs: Array<String>;
+
+    init(exportTask: Bool, runsIn: String, description: String?, inputs: Array<String>, outputs: Array<String>) {
+        this.exportTask = exportTask;
+        this.runsIn = runsIn;
+        this.description = description;
+        this.inputs = inputs;
+        this.outputs = outputs;
+    }
+}
+
+fn defaultTaskMeta(): TaskMeta {
+    return new TaskMeta(false, "package", null, [], []);
+}
+
+export class TaskDef {
+    let kind: String;
+    let meta: TaskMeta;
+    let path: String;
+    let steps: Array<TaskStep>;
+    let matrix: Array<String>;
+    let tasks: Array<TaskRef>;
+    let strategy: String;
+    let onFailure: String;
+
+    init(kind: String, meta: TaskMeta, path: String, steps: Array<TaskStep>, matrix: Array<String>, tasks: Array<TaskRef>, strategy: String, onFailure: String) {
+        this.kind = kind;
+        this.meta = meta;
+        this.path = path;
+        this.steps = steps;
+        this.matrix = matrix;
+        this.tasks = tasks;
+        this.strategy = strategy;
+        this.onFailure = onFailure;
+    }
+}
+
+export class TaskEntry {
+    let name: String;
+    let def: TaskDef;
+
+    init(name: String, def: TaskDef) {
+        this.name = name;
+        this.def = def;
+    }
+}
+
+export class BindgenOutput {
+    let dir: String;
+    let title: String;
+    let target: String?;
+
+    init(dir: String, title: String, target: String?) {
+        this.dir = dir;
+        this.title = title;
+        this.target = target;
+    }
+}
+
+export class BindgenDriver {
+    let headers: Array<String>;
+    let include: Array<String>;
+    let prefix: Array<String>;
+    let skip: Array<String>;
+    let caseMode: String?;
+    let rename: Array<String>;
+    let nativeLib: String?;
+    let upstream: String?;
+    let outputs: Array<BindgenOutput>;
+
+    init(headers: Array<String>, include: Array<String>, prefix: Array<String>, skip: Array<String>, caseMode: String?, rename: Array<String>, nativeLib: String?, upstream: String?, outputs: Array<BindgenOutput>) {
+        this.headers = headers;
+        this.include = include;
+        this.prefix = prefix;
+        this.skip = skip;
+        this.caseMode = caseMode;
+        this.rename = rename;
+        this.nativeLib = nativeLib;
+        this.upstream = upstream;
+        this.outputs = outputs;
+    }
+}
+
+export class DepSpec {
+    let kind: String;
+    let version: String;
+    let path: String;
+    let gitUrl: String;
+    let rev: String;
+    let url: String;
+    let checksum: String?;
+    let link: String;
+    let lib: String;
+    let system: Bool;
+    let nativePath: String?;
+    let versionReq: String?;
+    let fromTitle: String?;
+    let packageName: String?;
+    let aliasPackage: String;
+    let aliasVersion: String?;
+    let rustSourceKind: String;
+    let rustSourceValue: String;
+    let rustRev: String?;
+    let rustVersion: String?;
+    let features: Array<String>;
+    let defaultFeatures: Bool;
+    let asyncPromise: Bool;
+    let mainClass: String?;
+    let opaquePaths: Array<String>;
+    let opaquePathValues: Array<String>;
+
+    init(kind: String, version: String, path: String, gitUrl: String, rev: String, url: String, checksum: String?, link: String, lib: String, system: Bool, nativePath: String?, versionReq: String?, fromTitle: String?, packageName: String?, aliasPackage: String, aliasVersion: String?, rustSourceKind: String, rustSourceValue: String, rustRev: String?, rustVersion: String?, features: Array<String>, defaultFeatures: Bool, asyncPromise: Bool, mainClass: String?, opaquePaths: Array<String>, opaquePathValues: Array<String>) {
+        this.kind = kind;
+        this.version = version;
+        this.path = path;
+        this.gitUrl = gitUrl;
+        this.rev = rev;
+        this.url = url;
+        this.checksum = checksum;
+        this.link = link;
+        this.lib = lib;
+        this.system = system;
+        this.nativePath = nativePath;
+        this.versionReq = versionReq;
+        this.fromTitle = fromTitle;
+        this.packageName = packageName;
+        this.aliasPackage = aliasPackage;
+        this.aliasVersion = aliasVersion;
+        this.rustSourceKind = rustSourceKind;
+        this.rustSourceValue = rustSourceValue;
+        this.rustRev = rustRev;
+        this.rustVersion = rustVersion;
+        this.features = features;
+        this.defaultFeatures = defaultFeatures;
+        this.asyncPromise = asyncPromise;
+        this.mainClass = mainClass;
+        this.opaquePaths = opaquePaths;
+        this.opaquePathValues = opaquePathValues;
+    }
+
+    fn describeRustSource(): String {
+        if this.rustSourceKind == "cratesio" {
+            return "crates.io";
+        }
+        if this.rustSourceKind == "registry" {
+            return "registry:" + this.rustSourceValue;
+        }
+        if this.rustSourceKind == "git" {
+            if this.rustRev != null {
+                return "git:" + this.rustSourceValue + "#" + (this.rustRev as String);
+            }
+            return "git:" + this.rustSourceValue;
+        }
+        return "path:" + this.rustSourceValue;
+    }
+}
+
+fn depSpec(kind: String, version: String, path: String, gitUrl: String, rev: String, url: String, checksum: String?, link: String, lib: String, system: Bool, nativePath: String?, versionReq: String?, fromTitle: String?, packageName: String?, aliasPackage: String, aliasVersion: String?, rustSourceKind: String, rustSourceValue: String, rustRev: String?, rustVersion: String?, features: Array<String>, defaultFeatures: Bool, asyncPromise: Bool, mainClass: String?, opaquePaths: Array<String>, opaquePathValues: Array<String>): DepSpec {
+    return new DepSpec(kind, version, path, gitUrl, rev, url, checksum, link, lib, system, nativePath, versionReq, fromTitle, packageName, aliasPackage, aliasVersion, rustSourceKind, rustSourceValue, rustRev, rustVersion, features, defaultFeatures, asyncPromise, mainClass, opaquePaths, opaquePathValues);
+}
+
+fn blankDep(kind: String): DepSpec {
+    return new DepSpec(kind, "", "", "", "", "", null, "auto", "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []);
+}
+
+export class DepEntry {
+    let name: String;
+    let spec: DepSpec;
+
+    init(name: String, spec: DepSpec) {
+        this.name = name;
+        this.spec = spec;
+    }
+}
+
+export class ProjectConfig {
+    let name: String;
+    let version: String;
+    let description: String;
+    let engine: String;
+    let targets: Array<String>;
+    let capabilities: Array<String>;
+    let entries: Entries;
+    let registry: RegistryConfig?;
+    let registries: Array<RegistryEntry>;
+    let dependencies: Array<DepEntry>;
+    let permissions: Array<PermissionDecl>?;
+    let keywords: Array<String>;
+    let artifacts: String?;
+    let rustBridgeArtifacts: String?;
+    let shims: String?;
+    let license: String?;
+    let nativePins: Array<NativePinEntry>;
+    let patch: PatchConfig?;
+    let tasks: Array<TaskEntry>;
+    let bindgen: BindgenDriver?;
+    let profiles: Profiles;
+
+    init(name: String, version: String, description: String, engine: String, targets: Array<String>, capabilities: Array<String>, entries: Entries, registry: RegistryConfig?, registries: Array<RegistryEntry>, dependencies: Array<DepEntry>, permissions: Array<PermissionDecl>?, keywords: Array<String>, artifacts: String?, rustBridgeArtifacts: String?, shims: String?, license: String?, nativePins: Array<NativePinEntry>, patch: PatchConfig?, tasks: Array<TaskEntry>, bindgen: BindgenDriver?, profiles: Profiles) {
+        this.name = name;
+        this.version = version;
+        this.description = description;
+        this.engine = engine;
+        this.targets = targets;
+        this.capabilities = capabilities;
+        this.entries = entries;
+        this.registry = registry;
+        this.registries = registries;
+        this.dependencies = dependencies;
+        this.permissions = permissions;
+        this.keywords = keywords;
+        this.artifacts = artifacts;
+        this.rustBridgeArtifacts = rustBridgeArtifacts;
+        this.shims = shims;
+        this.license = license;
+        this.nativePins = nativePins;
+        this.patch = patch;
+        this.tasks = tasks;
+        this.bindgen = bindgen;
+        this.profiles = profiles;
+    }
+
+    fn mainPath(root: String): String {
+        return joinPath(root, this.entries.main);
+    }
+
+    fn libPath(root: String): String? {
+        if this.entries.lib == null {
+            return null;
+        }
+        return joinPath(root, this.entries.lib as String);
+    }
+
+    fn cabiPath(root: String): String? {
+        if this.entries.cabi == null {
+            return null;
+        }
+        return joinPath(root, this.entries.cabi as String);
+    }
+
+    fn shimsPath(root: String): String? {
+        if this.shims == null {
+            return null;
+        }
+        return joinPath(root, this.shims as String);
+    }
+
+    fn binPath(root: String, name: String): String? {
+        let rel = this.entries.binPath(name);
+        if rel == null {
+            return null;
+        }
+        return joinPath(root, rel as String);
+    }
+
+    fn dependencyNamed(name: String): DepSpec? {
+        let i = 0;
+        while i < this.dependencies.length() {
+            if this.dependencies[i].name == name {
+                return this.dependencies[i].spec;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn registryFor(scope: String): RegistryConfig? {
+        let i = 0;
+        while i < this.registries.length() {
+            if this.registries[i].scope == scope {
+                return this.registries[i].config;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+}
+
+export class WorkspaceConfig {
+    let members: Array<String>;
+
+    init(members: Array<String>) {
+        this.members = members;
+    }
+}
+
+export class Manifest {
+    let project: ProjectConfig?;
+    let workspace: WorkspaceConfig?;
+
+    init(project: ProjectConfig?, workspace: WorkspaceConfig?) {
+        this.project = project;
+        this.workspace = workspace;
+    }
+}
+
+export class WorkspaceMember {
+    let name: String;
+    let root: String;
+    let config: ProjectConfig;
+
+    init(name: String, root: String, config: ProjectConfig) {
+        this.name = name;
+        this.root = root;
+        this.config = config;
+    }
+}
+
+class FieldBag {
+    let fields: Array<ConfigField>;
+
+    init(fields: Array<ConfigField>) {
+        this.fields = fields;
+    }
+
+    fn has(key: String): Bool {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn peek(key: String): CfgValue? {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                return this.fields[i].value;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn take(key: String): CfgValue? {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                let v = this.fields[i].value;
+                let rebuilt: Array<ConfigField> = [];
+                let j = 0;
+                while j < this.fields.length() {
+                    if j != i {
+                        rebuilt.push(this.fields[j]);
+                    }
+                    j = j + 1;
+                }
+                this.fields = rebuilt;
+                return v;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn intCode(key: String): Int {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                return intCodeOf(this.fields[i].value);
+            }
+            i = i + 1;
+        }
+        return -999999999;
+    }
+
+    fn flagCode(key: String): Int {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                return flagCodeOf(this.fields[i].value);
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn textOf(key: String): String {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                return cfgTextOf(this.fields[i].value);
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    fn textKnown(key: String): Bool {
+        let i = 0;
+        while i < this.fields.length() {
+            if this.fields[i].key == key {
+                return cfgIsText(this.fields[i].value);
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn bagOf(v: CfgValue): FieldBag? {
+    switch v {
+        case.Map(fields): return new FieldBag(fields);
+        case.Text(s): return null;
+        case.Num(ns): let n = numOf(ns);
+        return null;
+        case.Flag(bs): let b = flagOf(bs);
+        return null;
+        case.Seq(items): return null;
+    }
+}
+
+fn eStr<T>(r: Result<T, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn eDiag<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn errStr(msg: String): Result<CfgValue, String> {
+    return Result.Err<CfgValue, String>(msg);
+}
+
+fn reqStr(bag: FieldBag, key: String): Result<String, String> {
+    let v = bag.take(key);
+    if v == null {
+        return Result.Err<String, String>("missing required field `" + key + "`");
+    }
+    let vv: CfgValue = v as CfgValue;
+    switch vv {
+        case.Text(s): return Result.Ok<String, String>(s);
+        case.Num(ns): let n = numOf(ns);
+        return Result.Err<String, String>("field `" + key + "` must be a string");
+        case.Flag(bs): let b = flagOf(bs);
+        return Result.Err<String, String>("field `" + key + "` must be a string");
+        case.Map(f): return Result.Err<String, String>("field `" + key + "` must be a string");
+        case.Seq(it): return Result.Err<String, String>("field `" + key + "` must be a string");
+    }
+}
+
+fn optStr(bag: FieldBag, key: String, dflt: String): Result<String, String> {
+    let v = bag.take(key);
+    if v == null {
+        return Result.Ok<String, String>(dflt);
+    }
+    let vv: CfgValue = v as CfgValue;
+    switch vv {
+        case.Text(s): return Result.Ok<String, String>(s);
+        case.Num(ns): let n = numOf(ns);
+        return Result.Err<String, String>("field `" + key + "` must be a string");
+        case.Flag(bs): let b = flagOf(bs);
+        return Result.Err<String, String>("field `" + key + "` must be a string");
+        case.Map(f): return Result.Err<String, String>("field `" + key + "` must be a string");
+        case.Seq(it): return Result.Err<String, String>("field `" + key + "` must be a string");
+    }
+}
+
+fn asStr(v: CfgValue?): String? {
+    if v == null {
+        return null;
+    }
+    let vv: CfgValue = v as CfgValue;
+    switch vv {
+        case.Text(s): return s;
+        case.Num(ns): let n = numOf(ns);
+        return null;
+        case.Flag(bs): let b = flagOf(bs);
+        return null;
+        case.Map(f): return null;
+        case.Seq(it): return null;
+    }
+}
+
+fn asBool(v: CfgValue?): Bool? {
+    if v == null {
+        return null;
+    }
+    let vv: CfgValue = v as CfgValue;
+    switch vv {
+        case.Flag(bs): let b = flagOf(bs);
+        return b;
+        case.Text(s): return null;
+        case.Num(ns): let n = numOf(ns);
+        return null;
+        case.Map(f): return null;
+        case.Seq(it): return null;
+    }
+}
+
+fn flagCodeOf(v: CfgValue): Int {
+    switch v {
+        case.Flag(bs): let b = flagOf(bs);
+        if b {
+            return 1;
+        }
+        return 0;
+        case.Text(s): return -1;
+        case.Num(ns): let n = numOf(ns);
+        return -1;
+        case.Map(f): return -1;
+        case.Seq(it): return -1;
+    }
+}
+
+fn boolCode(v: CfgValue?): Int {
+    if v == null {
+        return -1;
+    }
+    let vv: CfgValue = v as CfgValue;
+    return flagCodeOf(vv);
+}
+
+fn cfgTextOf(v: CfgValue): String {
+    switch v {
+        case.Text(s): return s;
+        case.Num(ns): return "";
+        case.Flag(bs): return "";
+        case.Map(f): return "";
+        case.Seq(it): return "";
+    }
+}
+
+fn cfgIsText(v: CfgValue): Bool {
+    switch v {
+        case.Text(s): return true;
+        case.Num(ns): return false;
+        case.Flag(bs): return false;
+        case.Map(f): return false;
+        case.Seq(it): return false;
+    }
+}
+
+fn intCodeOf(v: CfgValue): Int {
+    switch v {
+        case.Num(ns): let n = numOf(ns);
+        return n;
+        case.Text(s): return -999999999;
+        case.Flag(bs): let b = flagOf(bs);
+        return -999999999;
+        case.Map(f): return -999999999;
+        case.Seq(it): return -999999999;
+    }
+}
+
+fn intVal(v: CfgValue?): Int {
+    if v == null {
+        return -999999999;
+    }
+    let vv: CfgValue = v as CfgValue;
+    return intCodeOf(vv);
+}
+
+fn isIntVal(v: CfgValue?): Bool {
+    if v == null {
+        return false;
+    }
+    let vv: CfgValue = v as CfgValue;
+    switch vv {
+        case.Num(ns): let n = numOf(ns);
+        return true;
+        case.Text(s): return false;
+        case.Flag(bs): let b = flagOf(bs);
+        return false;
+        case.Map(f): return false;
+        case.Seq(it): return false;
+    }
+}
+
+fn asInt(v: CfgValue?): Int? {
+    if v == null {
+        return null;
+    }
+    let vv: CfgValue = v as CfgValue;
+    switch vv {
+        case.Num(ns): let n = numOf(ns);
+        return n;
+        case.Text(s): return null;
+        case.Flag(bs): let b = flagOf(bs);
+        return null;
+        case.Map(f): return null;
+        case.Seq(it): return null;
+    }
+}
+
+fn isPackageName(full: String): Bool {
+    if full == "" {
+        return false;
+    }
+    let s = full;
+    if s.startsWith("@") {
+        let slash = -1;
+        let i = 0;
+        while i < s.length() {
+            if s.charCodeAt(i) == 47 {
+                slash = i;
+            }
+            i = i + 1;
+        }
+        if slash <= 1 || slash == s.length() - 1 {
+            return false;
+        }
+        let scope = s.slice(1, slash);
+        let name = s.slice(slash + 1, s.length());
+        if name.indexOf("/") >= 0 {
+            return false;
+        }
+        return isScopeSegment(scope, 63) && isScopeSegment(name, 63);
+    }
+    if s.indexOf("/") >= 0 || s.indexOf("@") >= 0 {
+        return false;
+    }
+    return isScopeSegment(s, 63);
+}
+
+fn isScopeSegment(seg: String, maxLen: Int): Bool {
+    if seg.length() == 0 || seg.length() > maxLen {
+        return false;
+    }
+    let i = 0;
+    while i < seg.length() {
+        let c = seg.charCodeAt(i);
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    let f = seg.charCodeAt(0);
+    return !(f >= 48 && f <= 57);
+}
+
+fn validateTaskName(name: String): Result<String, String> {
+    let ok = name.length() > 0;
+    if ok {
+        let c0 = name.charCodeAt(0);
+        ok = (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57);
+    }
+    if ok {
+        let i = 0;
+        while i < name.length() {
+            let c = name.charCodeAt(i);
+            let good = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+            if !good {
+                ok = false;
+            }
+            i = i + 1;
+        }
+    }
+    if ok {
+        return Result.Ok<String, String>(name);
+    }
+    return Result.Err<String, String>("`" + name + "` is not a task name (use lowercase letters, digits, and hyphens)");
+}
+
+fn parseTaskRef(s: String): Result<TaskRef, String> {
+    let hash = s.indexOf("#");
+    if hash < 0 {
+        let v = validateTaskName(s);
+        if v.isErr() {
+            return Result.Err<TaskRef, String>(eStr<String>(v));
+        }
+        return Result.Ok<TaskRef, String>(new TaskRef("", s, false));
+    }
+    let pkg = s.slice(0, hash);
+    let task = s.slice(hash + 1, s.length());
+    if pkg == "" || task == "" || task.indexOf("#") >= 0 {
+        return Result.Err<TaskRef, String>("`" + s + "` is not a task reference (expected `<package>#<task>` or a local name)");
+    }
+    if pkg == "self" {
+        return Result.Err<TaskRef, String>("use the bare name for a local task; `self#` is not a package");
+    }
+    if !isPackageName(pkg) {
+        return Result.Err<TaskRef, String>("`" + pkg + "` is not a package name");
+    }
+    let v = validateTaskName(task);
+    if v.isErr() {
+        return Result.Err<TaskRef, String>(eStr<String>(v));
+    }
+    return Result.Ok<TaskRef, String>(new TaskRef(pkg, task, true));
+}
+
+fn trimmed(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end {
+        let c = s.charCodeAt(start);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    while end > start {
+        let c = s.charCodeAt(end - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(start, end);
+}
+
+fn parseSemverOk(v: String): Bool {
+    let dash = v.indexOf("-");
+    let core = v;
+    let pre = "";
+    if dash >= 0 {
+        core = v.slice(0, dash);
+        pre = v.slice(dash + 1, v.length());
+    }
+    let parts = core.split(".");
+    if parts.length != 3 {
+        return false;
+    }
+    let i = 0;
+    while i < 3 {
+        if parts[i] == "" {
+            return false;
+        }
+        let j = 0;
+        while j < parts[i].length() {
+            let c = parts[i].charCodeAt(j);
+            if c < 48 || c > 57 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if pre != "" {
+        let k = 0;
+        while k < pre.length() {
+            let c = pre.charCodeAt(k);
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46;
+            if !ok {
+                return false;
+            }
+            k = k + 1;
+        }
+    }
+    return true;
+}
+
+fn isValidRange(range: String): Bool {
+    let r = trimmed(range);
+    if r == "" || r == "*" || r == "latest" {
+        return true;
+    }
+    if r.startsWith("^") || r.startsWith("~") {
+        return parseSemverOk(trimmed(r.slice(1, r.length())));
+    }
+    if r.startsWith(">=") {
+        return parseSemverOk(trimmed(r.slice(2, r.length())));
+    }
+    return parseSemverOk(r);
+}
+
+fn exactVersion(range: String): String? {
+    let r = trimmed(range);
+    if r == "" || r == "*" || r == "latest" {
+        return null;
+    }
+    let c0 = r.charCodeAt(0);
+    if c0 == 94 || c0 == 126 || c0 == 62 || c0 == 60 || c0 == 61 {
+        return null;
+    }
+    if parseSemverOk(r) {
+        return r;
+    }
+    return null;
+}
+
+fn linkParse(name: String, bag: FieldBag): Result<String, String> {
+    let v = bag.peek("link");
+    if v == null {
+        return Result.Ok<String, String>("auto");
+    }
+    let s = asStr(v);
+    if s == null {
+        return Result.Err<String, String>("dependency `" + name + "`: `link` must be a string");
+    }
+    let sv = s as String;
+    if sv == "auto" || sv == "static" || sv == "dynamic" {
+        return Result.Ok<String, String>(sv);
+    }
+    return Result.Err<String, String>("dependency `" + name + "`: invalid `link` value `" + sv + "` (expected `static`, `dynamic`, or `auto`)");
+}
+
+fn isRustIdent(name: String): Bool {
+    if name.length() == 0 {
+        return false;
+    }
+    let c0 = name.charCodeAt(0);
+    let firstOk = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+    if !firstOk {
+        return false;
+    }
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checkArtifactRef(value: String): Result<String, String> {
+    let bad = "field `artifacts` must be a bare OCI repo ref string (e.g. `artifacts: \"ghcr.io/org/sqlite3\"`); digest-bearing or keyed `artifacts` tables are rejected";
+    if value == "" || value.indexOf("@") >= 0 || value.indexOf("sha256:") >= 0 {
+        return Result.Err<String, String>(bad);
+    }
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        if c == 32 || c == 9 || c == 10 || c == 13 || (c >= 65 && c <= 90) {
+            return Result.Err<String, String>(bad);
+        }
+        i = i + 1;
+    }
+    let parts = value.split("/");
+    if parts.length < 2 {
+        return Result.Err<String, String>(bad);
+    }
+    let host = parts[0];
+    if host.indexOf(".") < 0 {
+        return Result.Err<String, String>(bad);
+    }
+    let hostSegs = host.split(":");
+    if hostSegs.length > 2 {
+        return Result.Err<String, String>(bad);
+    }
+    let hi = 0;
+    while hi < hostSegs.length() {
+        let seg = hostSegs[hi];
+        if seg == "" {
+            return Result.Err<String, String>(bad);
+        }
+        let j = 0;
+        while j < seg.length() {
+            let c = seg.charCodeAt(j);
+            let ok = false;
+            if hi == 1 {
+                ok = c >= 48 && c <= 57;
+            } else {
+                ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45;
+            }
+            if !ok {
+                return Result.Err<String, String>(bad);
+            }
+            j = j + 1;
+        }
+        hi = hi + 1;
+    }
+    let pi = 1;
+    while pi < parts.length() {
+        let seg = parts[pi];
+        if seg == "" {
+            return Result.Err<String, String>(bad);
+        }
+        let isLast = pi == parts.length() - 1;
+        let j = 0;
+        while j < seg.length() {
+            let c = seg.charCodeAt(j);
+            let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45;
+            if isLast && c == 58 {
+                return Result.Err<String, String>(bad);
+            }
+            if !ok {
+                return Result.Err<String, String>(bad);
+            }
+            j = j + 1;
+        }
+        pi = pi + 1;
+    }
+    return Result.Ok<String, String>(value);
+}
+
+fn parseArtifactDecl(v: CfgValue): Result<String, String> {
+    let s = asStr(v);
+    if s == null {
+        return Result.Err<String, String>("field `artifacts` must be a bare OCI repo ref string (e.g. `artifacts: \"ghcr.io/org/sqlite3\"`); digest-bearing or keyed `artifacts` tables are rejected");
+    }
+    return checkArtifactRef(s as String);
+}
+
+fn checkOpaqueTable(name: String, bag: FieldBag, key: String, noun: String, fnNoun: String): Result<String, String> {
+    let v = bag.peek(key);
+    if v == null {
+        return Result.Ok<String, String>("");
+    }
+    let inner = bagOf(v as CfgValue);
+    if inner == null {
+        return Result.Err<String, String>("dependency `" + name + "`: rust `" + key + "` must be an object");
+    }
+    let ib = inner as FieldBag;
+    let i = 0;
+    while i < ib.fields.length() {
+        let typeName = ib.fields[i].key;
+        if !isRustIdent(typeName) {
+            return Result.Err<String, String>("dependency `" + name + "`: rust `" + key + "` key `" + typeName + "` is not a Rust type name");
+        }
+        let sub = bagOf(ib.fields[i].value);
+        if sub == null {
+            return Result.Err<String, String>("dependency `" + name + "`: rust `" + key + "." + typeName + "` must be an object");
+        }
+        let sb = sub as FieldBag;
+        if sb.fields.length() == 0 {
+            return Result.Err<String, String>("dependency `" + name + "`: rust `" + key + "." + typeName + "` needs at least one " + noun);
+        }
+        let j = 0;
+        while j < sb.fields.length() {
+            let ctorName = sb.fields[j].key;
+            if !isRustIdent(ctorName) {
+                return Result.Err<String, String>("dependency `" + name + "`: rust `" + key + "." + typeName + "` key `" + ctorName + "` is not a Rust " + fnNoun + " name");
+            }
+            if asStr(sb.fields[j].value) == null {
+                return Result.Err<String, String>("dependency `" + name + "`: rust `" + key + "." + typeName + "." + ctorName + "` must be a string");
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, String>("");
+}
+
+fn parseDependency(name: String, val: CfgValue): Result<DepSpec, String> {
+    let sv = asStr(val);
+    if sv != null {
+        let s = sv as String;
+        if s.startsWith(".") || s.indexOf("/") >= 0 {
+            return Result.Ok<DepSpec, String>(depSpec("path", "", s, "", "", "", null, "auto", "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+        }
+        if s == "" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: version must not be empty");
+        }
+        return Result.Ok<DepSpec, String>(depSpec("semver", s, "", "", "", "", null, "auto", "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<DepSpec, String>("dependency `" + name + "`: expected a version string, path string, or inline object");
+    }
+    let bag = bagOpt as FieldBag;
+    if bag.has("alias") {
+        let i = 0;
+        while i < bag.fields.length() {
+            let k = bag.fields[i].key;
+            if k != "alias" && k != "version" {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `alias` cannot combine with `" + k + "`");
+            }
+            i = i + 1;
+        }
+        let pkgV = bag.take("alias");
+        let pkg = asStr(pkgV);
+        if pkg == null {
+            if pkgV != null {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `alias` must be a string");
+            }
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: missing field `alias`");
+        }
+        let pkgS = pkg as String;
+        if pkgS == "" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `alias` must not be empty");
+        }
+        if !isPackageName(pkgS) {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `alias` `" + pkgS + "` is not a valid package name (expected `name` or `@scope/name`, lowercase letters, digits, hyphens)");
+        }
+        let verV = bag.take("version");
+        let ver = asStr(verV);
+        if verV != null && ver == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `version` must be a string");
+        }
+        if ver != null && !isValidRange(ver as String) {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `version` `" + (ver as String) + "` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)");
+        }
+        return Result.Ok<DepSpec, String>(depSpec("alias", "", "", "", "", "", null, "auto", "", false, null, null, null, null, pkgS, ver, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    let hasPath = bag.has("path");
+    let hasGit = bag.has("git");
+    let hasUrl = bag.has("url");
+    let hasVersion = bag.has("version");
+    let hasNative = bag.has("native");
+    let hasRust = bag.has("rust");
+    if bag.has("async") && !hasRust {
+        return Result.Err<DepSpec, String>("dependency `" + name + "`: `async` is only valid on a rust dependency");
+    }
+    if bag.has("opaquePaths") && !hasRust {
+        return Result.Err<DepSpec, String>("dependency `" + name + "`: `opaquePaths` is only valid on a rust dependency");
+    }
+    if bag.has("opaqueConstructors") && !hasRust {
+        return Result.Err<DepSpec, String>("dependency `" + name + "`: `opaqueConstructors` is only valid on a rust dependency");
+    }
+    if bag.has("opaqueMethods") && !hasRust {
+        return Result.Err<DepSpec, String>("dependency `" + name + "`: `opaqueMethods` is only valid on a rust dependency");
+    }
+    if hasRust {
+        if hasPath || hasUrl || hasVersion || hasNative {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `rust` cannot mix with `path`, `url`, `version`, or `native`");
+        }
+        let pkgV = bag.take("package");
+        let pkgName: String? = null;
+        if pkgV != null {
+            let ps = asStr(pkgV);
+            if ps == null || (ps as String) == "" {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `package` must be a non-empty crate name");
+            }
+            let ps2 = ps as String;
+            let j = 0;
+            let badChars = false;
+            while j < ps2.length() {
+                let c = ps2.charCodeAt(j);
+                let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+                if !ok {
+                    badChars = true;
+                }
+                j = j + 1;
+            }
+            if badChars {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `package` must be a non-empty crate name");
+            }
+            pkgName = ps2;
+        }
+        let rustV = bag.take("rust");
+        let rVersion: String? = null;
+        let rRegistry: String? = null;
+        let rGit: String? = null;
+        let rRev: String? = null;
+        let rPath: String? = null;
+        let isStrForm = false;
+        if rustV != null && asStr(rustV) != null {
+            isStrForm = true;
+            let rs = asStr(rustV) as String;
+            if rs == "" {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust version must not be empty");
+            }
+            rVersion = rs;
+            let e1 = readRustField(name, bag, "registry", "rust `registry` must be a non-empty string");
+            if e1.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e1));
+            }
+            if e1.unwrap() != "" {
+                rRegistry = e1.unwrap();
+            }
+            let e2 = readRustField(name, bag, "git", "rust `git` must be a non-empty URL");
+            if e2.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e2));
+            }
+            if e2.unwrap() != "" {
+                rGit = e2.unwrap();
+            }
+            let e3 = readRustField(name, bag, "rev", "rust `rev` must be a non-empty string");
+            if e3.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e3));
+            }
+            if e3.unwrap() != "" {
+                rRev = e3.unwrap();
+            }
+            let e4 = readRustPathField(name, bag);
+            if e4.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e4));
+            }
+            if e4.unwrap() != "" {
+                rPath = e4.unwrap();
+            }
+        } else if rustV != null {
+            let inner = bagOf(rustV as CfgValue);
+            if inner == null {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `rust` must be a version string or an inline table");
+            }
+            let ib = inner as FieldBag;
+            let i2 = 0;
+            while i2 < ib.fields.length() {
+                let k = ib.fields[i2].key;
+                if k != "version" && k != "registry" && k != "git" && k != "rev" && k != "path" {
+                    return Result.Err<DepSpec, String>("dependency `" + name + "`: unknown rust field `" + k + "` (expected `version`, `registry`, `git`, `rev`, or `path`)");
+                }
+                i2 = i2 + 1;
+            }
+            let sideKeys = ["registry", "git", "rev", "path"];
+            let si = 0;
+            while si < sideKeys.length() {
+                if bag.has(sideKeys[si]) {
+                    return Result.Err<DepSpec, String>("dependency `" + name + "`: declare rust `" + sideKeys[si] + "` inside the `rust` table, not next to it");
+                }
+                si = si + 1;
+            }
+            let e1 = readRustField(name, ib, "version", "rust `version` must be a non-empty string");
+            if e1.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e1));
+            }
+            if e1.unwrap() != "" {
+                rVersion = e1.unwrap();
+            }
+            let e2 = readRustField(name, ib, "registry", "rust `registry` must be a non-empty string");
+            if e2.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e2));
+            }
+            if e2.unwrap() != "" {
+                rRegistry = e2.unwrap();
+            }
+            let e3 = readRustField(name, ib, "git", "rust `git` must be a non-empty URL");
+            if e3.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e3));
+            }
+            if e3.unwrap() != "" {
+                rGit = e3.unwrap();
+            }
+            let e4 = readRustField(name, ib, "rev", "rust `rev` must be a non-empty string");
+            if e4.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e4));
+            }
+            if e4.unwrap() != "" {
+                rRev = e4.unwrap();
+            }
+            let e5 = readRustPathField(name, ib);
+            if e5.isErr() {
+                return Result.Err<DepSpec, String>(eStr<String>(e5));
+            }
+            if e5.unwrap() != "" {
+                rPath = e5.unwrap();
+            }
+        } else {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: missing `rust` field");
+        }
+        let _isStr = isStrForm;
+        if rGit != null && rRegistry != null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `git` and `registry` cannot combine");
+        }
+        if rPath != null && (rGit != null || rRegistry != null || rVersion != null) {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `path` cannot combine with `git`, `registry`, or `version`");
+        }
+        if rRev != null && rGit == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `rev` requires a `git` source");
+        }
+        if rVersion == null && rGit == null && rPath == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: rust dependency needs a version, a git source, or a path");
+        }
+        let features: Array<String> = [];
+        let featV = bag.take("features");
+        if featV != null {
+            let items = listItems(featV as CfgValue);
+            if items == null {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `features` must be an array");
+            }
+            let fi = 0;
+            while fi < (items as Array<CfgValue>).length() {
+                let fs2 = asStr((items as Array<CfgValue>)[fi]);
+                if fs2 == null || (fs2 as String) == "" {
+                    return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `features` must hold non-empty strings");
+                }
+                features.push(fs2 as String);
+                fi = fi + 1;
+            }
+        }
+        let hasDf = bag.has("default_features");
+        let hasDf2 = bag.has("default-features");
+        if hasDf && hasDf2 {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: use `default_features`, not both spellings");
+        }
+        let defaultFeatures = true;
+        if hasDf || hasDf2 {
+            let chosenCode = boolCode(bag.peek("default_features"));
+            if chosenCode < 0 {
+                chosenCode = boolCode(bag.peek("default-features"));
+            }
+            if chosenCode < 0 {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `default_features` must be a boolean");
+            }
+            defaultFeatures = chosenCode == 1;
+        }
+        let asyncPromise = true;
+        let asyncV = bag.peek("async");
+        if asyncV != null {
+            let av = asStr(asyncV);
+            if av == "promise" {
+                asyncPromise = true;
+            } else if av == "block" {
+                asyncPromise = false;
+            } else {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `async` must be \"promise\" or \"block\"");
+            }
+        }
+        if bag.has("monomorphs") {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `monomorphs` is no longer supported.\nRemove the `monomorphs` key from this dependency; Rust monomorphs are inferred from rustdoc JSON.");
+        }
+        let mcV = bag.take("main_class");
+        let mainClass: String? = null;
+        if mcV != null {
+            let mcs = asStr(mcV);
+            if mcs == null || (mcs as String) == "" {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `main_class` must be a non-empty string");
+            }
+            mainClass = mcs;
+        }
+        let opNames: Array<String> = [];
+        let opVals: Array<String> = [];
+        let opV = bag.take("opaquePaths");
+        if opV != null {
+            let ob = bagOf(opV as CfgValue);
+            if ob == null {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `opaquePaths` must be an object");
+            }
+            let obb = ob as FieldBag;
+            let oi = 0;
+            while oi < obb.fields.length() {
+                let ov = asStr(obb.fields[oi].value);
+                if ov == null {
+                    return Result.Err<DepSpec, String>("dependency `" + name + "`: rust `opaquePaths." + obb.fields[oi].key + "` must be a string");
+                }
+                opNames.push(obb.fields[oi].key);
+                opVals.push(ov as String);
+                oi = oi + 1;
+            }
+        }
+        let ocCheck = checkOpaqueTable(name, bag, "opaqueConstructors", "constructor", "function");
+        if ocCheck.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(ocCheck));
+        }
+        let omCheck = checkOpaqueTable(name, bag, "opaqueMethods", "method", "function");
+        if omCheck.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(omCheck));
+        }
+        let linkR = linkParse(name, bag);
+        if linkR.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(linkR));
+        }
+        if linkR.unwrap() == "dynamic" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `link: \"dynamic\"` needs a native dependency (rust dependencies link statically)");
+        }
+        let srcKind = "cratesio";
+        let srcValue = "";
+        let srcPath = "";
+        let srcGit = "";
+        if rPath != null {
+            srcKind = "path";
+            srcValue = rPath as String;
+            srcPath = rPath as String;
+        } else if rGit != null {
+            srcKind = "git";
+            srcValue = rGit as String;
+            srcGit = rGit as String;
+        } else if rRegistry != null {
+            srcKind = "registry";
+            srcValue = rRegistry as String;
+        }
+        return Result.Ok<DepSpec, String>(depSpec("rust", "", srcPath, srcGit, "", "", null, linkR.unwrap(), "", false, null, null, null, pkgName, "", null, srcKind, srcValue, rRev, rVersion, features, defaultFeatures, asyncPromise, mainClass, opNames, opVals));
+    }
+    if hasNative {
+        if hasGit || hasUrl {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `native` must not mix with `git` or `url`");
+        }
+        let libV = bag.take("native");
+        let libS = asStr(libV);
+        if libS == null || (libS as String) == "" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `native` must be a non-empty string");
+        }
+        let system = false;
+        let sysV = bag.take("system");
+        if sysV != null {
+            let sbCode = boolCode(sysV);
+            if sbCode < 0 {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `system` must be a boolean");
+            }
+            system = sbCode == 1;
+        }
+        let pathV = bag.take("path");
+        let pathS: String? = null;
+        if pathV != null {
+            let ps = asStr(pathV);
+            if ps == null {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `path` must be a string");
+            }
+            pathS = ps;
+        }
+        let verV = bag.take("version");
+        let verS: String? = null;
+        if verV != null {
+            let vs = asStr(verV);
+            if vs == null {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `version` must be a string");
+            }
+            if !isValidRange(vs as String) {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `version` `" + (vs as String) + "` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)");
+            }
+            verS = vs;
+        }
+        let fromV = bag.take("from");
+        let fromS: String? = null;
+        if fromV != null {
+            let fs3 = asStr(fromV);
+            if fs3 == null || (fs3 as String) == "" {
+                return Result.Err<DepSpec, String>("dependency `" + name + "`: `from` must be a non-empty string");
+            }
+            fromS = fs3;
+        }
+        if system && fromS != null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `system: true` and `from` cannot combine (host libraries have no image titles)");
+        }
+        if pathS != null && system {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: vendored `path` and `system: true` cannot combine (pick one source)");
+        }
+        if pathS != null && verS != null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: vendored `path` and `version` cannot combine (a local checkout carries no version to check)");
+        }
+        if pathS != null && fromS != null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: vendored `path` and `from` cannot combine (titles live in the declared `artifacts` image, not in a checkout)");
+        }
+        let linkR = linkParse(name, bag);
+        if linkR.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(linkR));
+        }
+        return Result.Ok<DepSpec, String>(depSpec("native", "", "", "", "", "", null, linkR.unwrap(), libS as String, system, pathS, verS, fromS, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    let kinds = 0;
+    if hasPath {
+        kinds = kinds + 1;
+    }
+    if hasGit {
+        kinds = kinds + 1;
+    }
+    if hasUrl || (hasVersion && !hasGit && !hasPath) {
+        kinds = kinds + 1;
+    }
+    if kinds > 1 {
+        return Result.Err<DepSpec, String>("dependency `" + name + "`: specify only one of `path`, `git`, `url`, or `version`");
+    }
+    if hasPath {
+        if hasGit || hasUrl || hasVersion {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: specify either `path`, `git`, or `version`/`url`, not a mix");
+        }
+        let linkR = linkParse(name, bag);
+        if linkR.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(linkR));
+        }
+        if linkR.unwrap() == "dynamic" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `link: \"dynamic\"` needs a native dependency (path dependencies link statically)");
+        }
+        let pv = bag.take("path");
+        let ps2 = asStr(pv);
+        if ps2 == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `path` must be a string");
+        }
+        return Result.Ok<DepSpec, String>(depSpec("path", "", ps2 as String, "", "", "", null, linkR.unwrap(), "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    if hasGit {
+        let gv = bag.take("git");
+        let gs = asStr(gv);
+        if gs == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `git` must be a string");
+        }
+        let hasRevField = bag.has("rev");
+        let revS: String? = asStr(bag.take("rev"));
+        if revS == null {
+            revS = asStr(bag.take("tag"));
+        }
+        if revS == null {
+            revS = asStr(bag.take("branch"));
+        }
+        if revS == null || (revS as String) == "" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: git dependencies require one of `rev`, `tag`, or `branch`");
+        }
+        let rev2 = revS as String;
+        if hasRevField && (rev2 == "main" || rev2 == "master" || rev2 == "HEAD") {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: pin a tag or commit in `rev`, not branch `" + rev2 + "` (use `branch = \"" + rev2 + "\"` for a moving target)");
+        }
+        let linkR = linkParse(name, bag);
+        if linkR.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(linkR));
+        }
+        if linkR.unwrap() == "dynamic" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `link: \"dynamic\"` needs a native dependency (git dependencies link statically)");
+        }
+        return Result.Ok<DepSpec, String>(depSpec("git", "", "", gs as String, rev2, "", null, linkR.unwrap(), "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    if hasUrl {
+        let uv = bag.take("url");
+        let us = asStr(uv);
+        if us == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `url` must be a string");
+        }
+        let verS = asStr(bag.take("version"));
+        let chkS = asStr(bag.take("checksum"));
+        let linkR = linkParse(name, bag);
+        if linkR.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(linkR));
+        }
+        if linkR.unwrap() == "dynamic" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `link: \"dynamic\"` needs a native dependency (tarball dependencies link statically)");
+        }
+        let urlVersion = "";
+        if verS != null {
+            urlVersion = verS as String;
+        }
+        return Result.Ok<DepSpec, String>(depSpec("url", urlVersion, "", "", "", us as String, chkS, linkR.unwrap(), "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    if hasVersion {
+        let vv = bag.take("version");
+        let vs = asStr(vv);
+        if vs == null {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `version` must be a string");
+        }
+        let linkR = linkParse(name, bag);
+        if linkR.isErr() {
+            return Result.Err<DepSpec, String>(eStr<String>(linkR));
+        }
+        if linkR.unwrap() == "dynamic" {
+            return Result.Err<DepSpec, String>("dependency `" + name + "`: `link: \"dynamic\"` needs a native dependency (registry sources link statically)");
+        }
+        return Result.Ok<DepSpec, String>(depSpec("semver", vs as String, "", "", "", "", null, linkR.unwrap(), "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []));
+    }
+    return Result.Err<DepSpec, String>("dependency `" + name + "`: expected a version string, `\{ path = ... }`, `\{ git = ..., rev/tag/branch = ... }`, `\{ version = ..., url = ... }`, `\{ native = ... }`, or `\{ alias = ... }`");
+}
+
+fn listItems(v: CfgValue): Array<CfgValue>? {
+    switch v {
+        case.Seq(items):
+        let copied: Array<CfgValue> = [];
+        let ci = 0;
+        while ci < items.length() {
+            copied.push(items[ci]);
+            ci = ci + 1;
+        }
+        return copied;
+        case.Text(s): return null;
+        case.Num(ns): let n = numOf(ns);
+        return null;
+        case.Flag(bs): let b = flagOf(bs);
+        return null;
+        case.Map(f): return null;
+    }
+}
+
+fn readRustField(depName: String, bag: FieldBag, key: String, noun: String): Result<String, String> {
+    let v = bag.take(key);
+    if v == null {
+        return Result.Ok<String, String>("");
+    }
+    let s = asStr(v);
+    if s == null || (s as String) == "" {
+        return Result.Err<String, String>("dependency `" + depName + "`: " + noun);
+    }
+    return Result.Ok<String, String>(s);
+}
+
+fn readRustPathField(depName: String, bag: FieldBag): Result<String, String> {
+    let v = bag.take("path");
+    if v == null {
+        return Result.Ok<String, String>("");
+    }
+    let s = asStr(v);
+    if s == null || (s as String) == "" {
+        return Result.Err<String, String>("dependency `" + depName + "`: rust `path` must be a non-empty relative string");
+    }
+    let sv = s as String;
+    if isAbsPath(sv) {
+        return Result.Err<String, String>("dependency `" + depName + "`: rust `path` must be relative to the package root");
+    }
+    let parts = sv.split("/");
+    let i = 0;
+    while i < parts.length() {
+        if parts[i] == ".." {
+            return Result.Err<String, String>("dependency `" + depName + "`: rust `path` must stay inside the package root");
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, String>(sv);
+}
+
+fn parseNativePin(name: String, val: CfgValue): Result<NativePin, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<NativePin, String>("field `native." + name + "` must be an object (`\{ system = ... }`)");
+    }
+    let bag = bagOpt as FieldBag;
+    let i = 0;
+    while i < bag.fields.length() {
+        let k = bag.fields[i].key;
+        if k != "system" && k != "version" && k != "from" {
+            return Result.Err<NativePin, String>("field `native." + name + "." + k + "` is not a pin field (expected `system`, `version`, or `from`)");
+        }
+        i = i + 1;
+    }
+    let sysV = bag.take("system");
+    if sysV == null {
+        return Result.Err<NativePin, String>("field `native." + name + "` is missing required field `system`");
+    }
+    let sysCode = boolCode(sysV);
+    if sysCode < 0 {
+        return Result.Err<NativePin, String>("field `native." + name + ".system` must be a boolean");
+    }
+    let sys = sysCode == 1;
+    let verV = bag.take("version");
+    let verS: String? = null;
+    if verV != null {
+        let vs = asStr(verV);
+        if vs == null {
+            return Result.Err<NativePin, String>("field `native." + name + ".version` must be a string");
+        }
+        if !isValidRange(vs as String) {
+            return Result.Err<NativePin, String>("field `native." + name + ".version` `" + (vs as String) + "` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)");
+        }
+        verS = vs;
+    }
+    let fromV = bag.take("from");
+    let fromS: String? = null;
+    if fromV != null {
+        let fsv = asStr(fromV);
+        if fsv == null || (fsv as String) == "" {
+            return Result.Err<NativePin, String>("field `native." + name + ".from` must be a non-empty string");
+        }
+        fromS = fsv;
+    }
+    if sys && fromS != null {
+        return Result.Err<NativePin, String>("field `native." + name + "`: `system: true` and `from` cannot combine (host libraries have no image titles)");
+    }
+    return Result.Ok<NativePin, String>(new NativePin(sys, verS, fromS));
+}
+
+fn parsePatchSource(name: String, val: CfgValue): Result<PatchSource, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<PatchSource, String>("field `patch." + name + "` must be an object");
+    }
+    let bag = bagOpt as FieldBag;
+    let i = 0;
+    while i < bag.fields.length() {
+        let k = bag.fields[i].key;
+        if k != "path" && k != "git" && k != "rev" && k != "tag" && k != "branch" && k != "oci" && k != "subdir" {
+            return Result.Err<PatchSource, String>("field `patch." + name + "." + k + "` is not a patch field (expected `path`, `git`, `rev`, `tag`, `branch`, `oci`, or `subdir`)");
+        }
+        i = i + 1;
+    }
+    let subV = bag.take("subdir");
+    let subdir: String? = null;
+    if subV != null {
+        let ss = asStr(subV);
+        if ss == null || trimmed(ss as String) == "" {
+            return Result.Err<PatchSource, String>("field `patch." + name + ".subdir` must be a non-empty string");
+        }
+        subdir = ss;
+    }
+    let hasPath = bag.has("path");
+    let hasGit = bag.has("git");
+    let hasOci = bag.has("oci");
+    let count = 0;
+    if hasPath {
+        count = count + 1;
+    }
+    if hasGit {
+        count = count + 1;
+    }
+    if hasOci {
+        count = count + 1;
+    }
+    if count != 1 {
+        return Result.Err<PatchSource, String>("field `patch." + name + "` needs exactly one of `path`, `git`, or `oci`");
+    }
+    if hasPath {
+        let pv = bag.take("path");
+        let ps = asStr(pv);
+        if ps == null || trimmed(ps as String) == "" {
+            return Result.Err<PatchSource, String>("field `patch." + name + ".path` must be a non-empty string");
+        }
+        return Result.Ok<PatchSource, String>(new PatchSource("path", ps as String, "", "", "", subdir));
+    }
+    if hasOci {
+        let ov = bag.take("oci");
+        let os2 = asStr(ov);
+        if os2 == null || trimmed(os2 as String) == "" || (os2 as String).indexOf(" ") >= 0 || (os2 as String).indexOf("\t") >= 0 {
+            return Result.Err<PatchSource, String>("field `patch." + name + ".oci` must be a non-empty OCI reference");
+        }
+        return Result.Ok<PatchSource, String>(new PatchSource("oci", "", "", "", os2 as String, subdir));
+    }
+    let gv = bag.take("git");
+    let gs = asStr(gv);
+    if gs == null || trimmed(gs as String) == "" {
+        return Result.Err<PatchSource, String>("field `patch." + name + ".git` must be a non-empty URL");
+    }
+    let revKeys = ["rev", "tag", "branch"];
+    let revS: String? = null;
+    let ri = 0;
+    while ri < revKeys.length() {
+        if bag.has(revKeys[ri]) {
+            if revS != null {
+                return Result.Err<PatchSource, String>("field `patch." + name + "` needs exactly one of `rev`, `tag`, or `branch`");
+            }
+            let rv = asStr(bag.take(revKeys[ri]));
+            if rv == null || trimmed(rv as String) == "" {
+                return Result.Err<PatchSource, String>("field `patch." + name + "." + revKeys[ri] + "` must be a non-empty string");
+            }
+            revS = rv;
+        }
+        ri = ri + 1;
+    }
+    if revS == null {
+        return Result.Err<PatchSource, String>("field `patch." + name + "` git source needs one of `rev`, `tag`, or `branch`");
+    }
+    return Result.Ok<PatchSource, String>(new PatchSource("git", "", gs as String, revS as String, "", subdir));
+}
+
+fn parsePatch(val: CfgValue): Result<PatchConfig, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<PatchConfig, String>("field `patch` must be an object");
+    }
+    let bag = bagOpt as FieldBag;
+    let vendor: PatchSource? = null;
+    let wrappers: PatchSource? = null;
+    let i = 0;
+    while i < bag.fields.length() {
+        let nm = bag.fields[i].key;
+        let srcV = bag.fields[i].value;
+        if nm != "vendor" && nm != "wrappers" {
+            return Result.Err<PatchConfig, String>("field `patch." + nm + "` is not a patch target (expected `vendor` or `wrappers`)");
+        }
+        let sr = parsePatchSource(nm, srcV);
+        if sr.isErr() {
+            return Result.Err<PatchConfig, String>(eStr<PatchSource>(sr));
+        }
+        if nm == "vendor" {
+            vendor = sr.unwrap();
+        } else {
+            wrappers = sr.unwrap();
+        }
+        i = i + 1;
+    }
+    return Result.Ok<PatchConfig, String>(new PatchConfig(vendor, wrappers));
+}
+
+fn parseGlobList(name: String, field: String, v: CfgValue?): Result<Array<String>, String> {
+    let out: Array<String> = [];
+    if v == null {
+        return Result.Ok<Array<String>, String>(out);
+    }
+    let items = listItems(v as CfgValue);
+    if items == null {
+        return Result.Err<Array<String>, String>("task `" + name + "`: `" + field + "` must be an array of relative globs");
+    }
+    let its = items as Array<CfgValue>;
+    let i = 0;
+    while i < its.length() {
+        let s = asStr(its[i]);
+        if s == null || (s as String) == "" {
+            return Result.Err<Array<String>, String>("task `" + name + "`: `" + field + "` entries must be non-empty strings");
+        }
+        let sv = s as String;
+        if sv.startsWith("/") || sv.indexOf("..") >= 0 || sv.indexOf("\\") >= 0 {
+            return Result.Err<Array<String>, String>("task `" + name + "`: `" + field + "` entry `" + sv + "` must be relative and may not contain `..`");
+        }
+        out.push(sv);
+        i = i + 1;
+    }
+    return Result.Ok<Array<String>, String>(out);
+}
+
+fn parseTaskMeta(name: String, bag: FieldBag): Result<TaskMeta, String> {
+    let exportTask = false;
+    let exV = bag.take("export");
+    if exV != null {
+        let ebCode = boolCode(exV);
+        if ebCode < 0 {
+            return Result.Err<TaskMeta, String>("task `" + name + "`: `export` must be a bool");
+        }
+        exportTask = ebCode == 1;
+    }
+    let descV = bag.take("description");
+    let desc: String? = null;
+    if descV != null {
+        let ds = asStr(descV);
+        if ds == null || (ds as String) == "" {
+            return Result.Err<TaskMeta, String>("task `" + name + "`: `description` must be a non-empty string");
+        }
+        desc = ds;
+    }
+    if exportTask && desc == null {
+        return Result.Err<TaskMeta, String>("task `" + name + "`: an exported task needs a `description`");
+    }
+    let runsIn = "package";
+    let riV = bag.take("runs_in");
+    if riV != null {
+        let rs = asStr(riV);
+        if rs == "package" {
+            runsIn = "package";
+        } else if rs == "project" {
+            runsIn = "project";
+        } else {
+            return Result.Err<TaskMeta, String>("task `" + name + "`: `runs_in` must be `package` or `project`");
+        }
+    }
+    let inputsR = parseGlobList(name, "inputs", bag.take("inputs"));
+    if inputsR.isErr() {
+        return Result.Err<TaskMeta, String>(eStr<Array<String>>(inputsR));
+    }
+    let outputsR = parseGlobList(name, "outputs", bag.take("outputs"));
+    if outputsR.isErr() {
+        return Result.Err<TaskMeta, String>(eStr<Array<String>>(outputsR));
+    }
+    return Result.Ok<TaskMeta, String>(new TaskMeta(exportTask, runsIn, desc, inputsR.unwrap(), outputsR.unwrap()));
+}
+
+fn parseTaskRefVal(name: String, v: CfgValue): Result<TaskRef, String> {
+    let s = asStr(v);
+    if s == null || (s as String) == "" {
+        return Result.Err<TaskRef, String>("task `" + name + "`: task references must be non-empty strings");
+    }
+    let sv = s as String;
+    if sv.indexOf("#") < 0 {
+        let chk = validateTaskName(sv);
+        if chk.isErr() {
+            return Result.Err<TaskRef, String>("task `" + name + "`: " + eStr<String>(chk));
+        }
+        return Result.Ok<TaskRef, String>(new TaskRef("", sv, false));
+    }
+    let pr = parseTaskRef(sv);
+    if pr.isErr() {
+        return Result.Err<TaskRef, String>("task `" + name + "`: " + eStr<TaskRef>(pr));
+    }
+    return pr;
+}
+
+fn parseTaskStep(name: String, index: Int, val: CfgValue): Result<TaskStep, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        if asStr(val) != null {
+            return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": a command must be `\{ shell: \"...\" }`; a bare string is a task reference only in a `tasks` list");
+        }
+        return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": expected `\{ shell: ... }` or `\{ task: ... }`");
+    }
+    let bag = bagOpt as FieldBag;
+    let i = 0;
+    while i < bag.fields.length() {
+        let k = bag.fields[i].key;
+        if k != "shell" && k != "task" {
+            return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": unknown field `" + k + "` (expected `shell` or `task`)");
+        }
+        i = i + 1;
+    }
+    let hasShell = bag.has("shell");
+    let hasTask = bag.has("task");
+    if hasShell && hasTask {
+        return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": specify only one of `shell` or `task`");
+    }
+    if hasShell {
+        let sv = asStr(bag.take("shell"));
+        if sv == null || (sv as String) == "" {
+            return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": `shell` must be a non-empty string");
+        }
+        return Result.Ok<TaskStep, String>(new TaskStep(sv, null));
+    }
+    if hasTask {
+        let tv = bag.take("task");
+        if tv == null {
+            return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": specify `shell` or `task`");
+        }
+        let rr = parseTaskRefVal(name, tv as CfgValue);
+        if rr.isErr() {
+            return Result.Err<TaskStep, String>(eStr<TaskRef>(rr));
+        }
+        return Result.Ok<TaskStep, String>(new TaskStep(null, rr.unwrap()));
+    }
+    return Result.Err<TaskStep, String>("task `" + name + "` step " + index.toString() + ": specify `shell` or `task`");
+}
+
+fn validTargetTriple(s: String): Bool {
+    if configTargetFromTriple(s) != null {
+        return true;
+    }
+    return false;
+}
+
+fn parseTaskDef(name: String, val: CfgValue): Result<TaskDef, String> {
+    let items0 = listItems(val);
+    if items0 != null {
+        let its = items0 as Array<CfgValue>;
+        if its.length() == 0 {
+            return Result.Err<TaskDef, String>("task `" + name + "`: a task list must not be empty");
+        }
+        let refs: Array<TaskRef> = [];
+        let i = 0;
+        while i < its.length() {
+            let rr = parseTaskRefVal(name, its[i]);
+            if rr.isErr() {
+                return Result.Err<TaskDef, String>(eStr<TaskRef>(rr));
+            }
+            refs.push(rr.unwrap());
+            i = i + 1;
+        }
+        return Result.Ok<TaskDef, String>(new TaskDef("group", defaultTaskMeta(), "", [], [], refs, "serial", "stop"));
+    }
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<TaskDef, String>("task `" + name + "`: expected a task list or a table with `file`, `steps`, or `tasks`");
+    }
+    let bag = bagOpt as FieldBag;
+    let keys = ["file", "steps", "tasks", "matrix", "export", "runs_in", "description", "inputs", "outputs", "strategy", "on_failure", "on-failure"];
+    let ki = 0;
+    while ki < bag.fields.length() {
+        if !containsString(keys, bag.fields[ki].key) {
+            return Result.Err<TaskDef, String>("task `" + name + "." + bag.fields[ki].key + "` is not a task field (expected file, steps, tasks, matrix, export, runs_in, description, inputs, outputs, strategy, or on_failure)");
+        }
+        ki = ki + 1;
+    }
+    let metaR = parseTaskMeta(name, bag);
+    if metaR.isErr() {
+        return Result.Err<TaskDef, String>(eStr<TaskMeta>(metaR));
+    }
+    let meta = metaR.unwrap();
+    let hasFile = bag.has("file");
+    let hasSteps = bag.has("steps");
+    let hasTasks = bag.has("tasks");
+    let bodies = 0;
+    if hasFile {
+        bodies = bodies + 1;
+    }
+    if hasSteps {
+        bodies = bodies + 1;
+    }
+    if hasTasks {
+        bodies = bodies + 1;
+    }
+    if bodies != 1 {
+        return Result.Err<TaskDef, String>("task `" + name + "`: specify exactly one of `file`, `steps`, or `tasks`");
+    }
+    if hasFile {
+        if bag.has("matrix") || bag.has("strategy") || bag.has("on_failure") || bag.has("on-failure") {
+            return Result.Err<TaskDef, String>("task `" + name + "`: a file task takes no `matrix` or group fields");
+        }
+        let pv = asStr(bag.take("file"));
+        if pv == null || (pv as String) == "" {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `file` must be a non-empty string");
+        }
+        let pathS = pv as String;
+        if pathS.startsWith("/") || pathS.indexOf("..") >= 0 || pathS.indexOf("\\") >= 0 {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `file` path `" + pathS + "` must be relative to the package and may not contain `..`");
+        }
+        return Result.Ok<TaskDef, String>(new TaskDef("file", meta, pathS, [], [], [], "serial", "stop"));
+    }
+    if hasSteps {
+        if bag.has("strategy") || bag.has("on_failure") || bag.has("on-failure") {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `steps` takes no `strategy` or `on_failure`");
+        }
+        let stepItems = listItems(bag.take("steps") as CfgValue);
+        if stepItems == null {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `steps` must be an array");
+        }
+        let sits = stepItems as Array<CfgValue>;
+        if sits.length() == 0 {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `steps` must not be empty");
+        }
+        let steps: Array<TaskStep> = [];
+        let si = 0;
+        while si < sits.length() {
+            let sr = parseTaskStep(name, si, sits[si]);
+            if sr.isErr() {
+                return Result.Err<TaskDef, String>(eStr<TaskStep>(sr));
+            }
+            steps.push(sr.unwrap());
+            si = si + 1;
+        }
+        let matrix: Array<String> = [];
+        let mxV = bag.take("matrix");
+        if mxV != null {
+            let mItems = listItems(mxV as CfgValue);
+            if mItems == null {
+                return Result.Err<TaskDef, String>("task `" + name + "`: `matrix` must be an array of target triples");
+            }
+            let mis = mItems as Array<CfgValue>;
+            let mi = 0;
+            while mi < mis.length() {
+                let ms = asStr(mis[mi]);
+                if ms == null || !validTargetTriple(ms as String) {
+                    return Result.Err<TaskDef, String>("task `" + name + "`: `matrix` entries must be arch-vendor-os-env triples");
+                }
+                matrix.push(ms as String);
+                mi = mi + 1;
+            }
+        }
+        return Result.Ok<TaskDef, String>(new TaskDef("steps", meta, "", steps, matrix, [], "serial", "stop"));
+    }
+    if bag.has("matrix") {
+        return Result.Err<TaskDef, String>("task `" + name + "`: `matrix` applies to a `steps` task only");
+    }
+    let taskItems = listItems(bag.take("tasks") as CfgValue);
+    if taskItems == null {
+        return Result.Err<TaskDef, String>("task `" + name + "`: `tasks` must be an array of task references");
+    }
+    let tis = taskItems as Array<CfgValue>;
+    if tis.length() == 0 {
+        return Result.Err<TaskDef, String>("task `" + name + "`: `tasks` must not be empty");
+    }
+    let refs2: Array<TaskRef> = [];
+    let ti = 0;
+    while ti < tis.length() {
+        let rr = parseTaskRefVal(name, tis[ti]);
+        if rr.isErr() {
+            return Result.Err<TaskDef, String>(eStr<TaskRef>(rr));
+        }
+        refs2.push(rr.unwrap());
+        ti = ti + 1;
+    }
+    let strategy = "serial";
+    let stV = bag.take("strategy");
+    if stV != null {
+        let ss = asStr(stV);
+        if ss == "serial" {
+            strategy = "serial";
+        } else if ss == "parallel" {
+            strategy = "parallel";
+        } else {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `strategy` must be `serial` or `parallel`");
+        }
+    }
+    let hasOf = bag.has("on_failure");
+    let hasOf2 = bag.has("on-failure");
+    if hasOf && hasOf2 {
+        return Result.Err<TaskDef, String>("task `" + name + "`: use `on_failure`, not both `on_failure` and `on-failure`");
+    }
+    let onFailure = "stop";
+    if hasOf {
+        let ov = bag.textOf("on_failure");
+        if ov == "stop" {
+            onFailure = "stop";
+        } else if ov == "continue" {
+            onFailure = "continue";
+        } else {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `on_failure` must be `stop` or `continue`");
+        }
+    } else if hasOf2 {
+        let ov = bag.textOf("on-failure");
+        if ov == "stop" {
+            onFailure = "stop";
+        } else if ov == "continue" {
+            onFailure = "continue";
+        } else {
+            return Result.Err<TaskDef, String>("task `" + name + "`: `on-failure` must be `stop` or `continue`");
+        }
+    }
+    return Result.Ok<TaskDef, String>(new TaskDef("group", meta, "", [], [], refs2, strategy, onFailure));
+}
+
+fn parseStringList(field: String, v: CfgValue): Result<Array<String>, String> {
+    let items = listItems(v);
+    if items == null {
+        return Result.Err<Array<String>, String>("field `" + field + "` must be an array of strings");
+    }
+    let its = items as Array<CfgValue>;
+    let out: Array<String> = [];
+    let i = 0;
+    while i < its.length() {
+        let s = asStr(its[i]);
+        if s == null || (s as String) == "" {
+            return Result.Err<Array<String>, String>("field `" + field + "` must hold non-empty strings");
+        }
+        out.push(s as String);
+        i = i + 1;
+    }
+    return Result.Ok<Array<String>, String>(out);
+}
+
+fn validBindgenName(s: String): Bool {
+    if s == "" {
+        return false;
+    }
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn validBindgenTitle(s: String): Bool {
+    if s == "" || s.indexOf("/") >= 0 || s.indexOf("\\") >= 0 {
+        return false;
+    }
+    if s == "." || s == ".." {
+        return false;
+    }
+    return true;
+}
+
+fn parseBindgenDriver(val: CfgValue): Result<BindgenDriver, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<BindgenDriver, String>("field `bindgen` must be an object");
+    }
+    let bag = bagOpt as FieldBag;
+    let allowed = ["headers", "include", "prefix", "skip", "case", "rename", "native_lib", "upstream", "outputs"];
+    let i = 0;
+    while i < bag.fields.length() {
+        if !containsString(allowed, bag.fields[i].key) {
+            return Result.Err<BindgenDriver, String>("field `bindgen." + bag.fields[i].key + "` is not a driver field (expected `headers`, `include`, `prefix`, `skip`, `case`, `rename`, `native_lib`, `upstream`, or `outputs`)");
+        }
+        i = i + 1;
+    }
+    let hdrV = bag.take("headers");
+    if hdrV == null {
+        return Result.Err<BindgenDriver, String>("field `bindgen` is missing required field `headers`");
+    }
+    let headersR = parseStringList("bindgen.headers", hdrV as CfgValue);
+    if headersR.isErr() {
+        return Result.Err<BindgenDriver, String>(eStr<Array<String>>(headersR));
+    }
+    let headers = headersR.unwrap();
+    if headers.length() == 0 {
+        return Result.Err<BindgenDriver, String>("field `bindgen.headers` must hold at least one header");
+    }
+    let include: Array<String> = [];
+    let incV = bag.take("include");
+    if incV != null {
+        let r = parseStringList("bindgen.include", incV as CfgValue);
+        if r.isErr() {
+            return Result.Err<BindgenDriver, String>(eStr<Array<String>>(r));
+        }
+        include = r.unwrap();
+    }
+    let prefix: Array<String> = [];
+    let preV = bag.take("prefix");
+    if preV != null {
+        let r = parseStringList("bindgen.prefix", preV as CfgValue);
+        if r.isErr() {
+            return Result.Err<BindgenDriver, String>(eStr<Array<String>>(r));
+        }
+        prefix = r.unwrap();
+    }
+    let skip: Array<String> = [];
+    let skV = bag.take("skip");
+    if skV != null {
+        let r = parseStringList("bindgen.skip", skV as CfgValue);
+        if r.isErr() {
+            return Result.Err<BindgenDriver, String>(eStr<Array<String>>(r));
+        }
+        skip = r.unwrap();
+    }
+    let caseMode: String? = null;
+    let caseV = bag.take("case");
+    if caseV != null {
+        let cs = asStr(caseV);
+        if cs == null {
+            return Result.Err<BindgenDriver, String>("field `bindgen.case` must be a string");
+        }
+        caseMode = cs;
+    }
+    let rename: Array<String> = [];
+    let renV = bag.take("rename");
+    if renV != null {
+        let r = parseStringList("bindgen.rename", renV as CfgValue);
+        if r.isErr() {
+            return Result.Err<BindgenDriver, String>(eStr<Array<String>>(r));
+        }
+        rename = r.unwrap();
+    }
+    let nativeLib: String? = null;
+    let nlV = bag.take("native_lib");
+    if nlV != null {
+        let ns = asStr(nlV);
+        if ns == null || (ns as String) == "" {
+            return Result.Err<BindgenDriver, String>("field `bindgen.native_lib` must be a non-empty string");
+        }
+        nativeLib = ns;
+    }
+    let upstream: String? = null;
+    let upV = bag.take("upstream");
+    if upV != null {
+        let us = asStr(upV);
+        if us == null {
+            return Result.Err<BindgenDriver, String>("field `bindgen.upstream` must be a string");
+        }
+        if !validBindgenName(us as String) {
+            return Result.Err<BindgenDriver, String>("field `bindgen.upstream` `" + (us as String) + "` must match `[A-Za-z0-9._-]+`");
+        }
+        upstream = us;
+    }
+    let outV = bag.take("outputs");
+    if outV == null {
+        return Result.Err<BindgenDriver, String>("field `bindgen` is missing required field `outputs`");
+    }
+    let outBag = bagOf(outV as CfgValue);
+    if outBag == null {
+        return Result.Err<BindgenDriver, String>("field `bindgen.outputs` must be an object");
+    }
+    let ob = outBag as FieldBag;
+    if ob.fields.length() == 0 {
+        return Result.Err<BindgenDriver, String>("field `bindgen.outputs` must hold at least one output");
+    }
+    let outputs: Array<BindgenOutput> = [];
+    let oi = 0;
+    while oi < ob.fields.length() {
+        let dir = ob.fields[oi].key;
+        if dir == "" {
+            return Result.Err<BindgenDriver, String>("field `bindgen.outputs` holds an empty output directory");
+        }
+        let tb = bagOf(ob.fields[oi].value);
+        if tb == null {
+            return Result.Err<BindgenDriver, String>("field `bindgen.outputs." + dir + "` must be an object (`\{ title = ... }`)");
+        }
+        let tbb = tb as FieldBag;
+        let tj = 0;
+        while tj < tbb.fields.length() {
+            let kk = tbb.fields[tj].key;
+            if kk != "title" && kk != "target" {
+                return Result.Err<BindgenDriver, String>("field `bindgen.outputs." + dir + "." + kk + "` is not an output field (expected `title` or `target`)");
+            }
+            tj = tj + 1;
+        }
+        let titleV = tbb.textOf("title");
+        if !tbb.textKnown("title") || !validBindgenTitle(titleV) {
+            return Result.Err<BindgenDriver, String>("field `bindgen.outputs." + dir + ".title` must be a plain filename");
+        }
+        let tgt: String? = null;
+        let tgtV = tbb.peek("target");
+        if tgtV != null {
+            let ts = asStr(tgtV);
+            if ts == null || !validTargetTriple(ts as String) {
+                return Result.Err<BindgenDriver, String>("field `bindgen.outputs." + dir + ".target` must be an arch-vendor-os-env triple");
+            }
+            tgt = ts;
+        }
+        outputs.push(new BindgenOutput(dir, titleV, tgt));
+        oi = oi + 1;
+    }
+    sortBindgenOutputs(outputs);
+    return Result.Ok<BindgenDriver, String>(new BindgenDriver(headers, include, prefix, skip, caseMode, rename, nativeLib, upstream, outputs));
+}
+
+fn sortBindgenOutputs(xs: Array<BindgenOutput>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].dir, v.dir) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn checkKeyword(word: String): Result<String, String> {
+    if word == "" {
+        return Result.Err<String, String>("keyword must not be empty");
+    }
+    if word.length() > MAX_KEYWORD_LEN {
+        return Result.Err<String, String>("keyword `" + word + "` exceeds " + MAX_KEYWORD_LEN.toString() + " characters");
+    }
+    let i = 0;
+    while i < word.length() {
+        let c = word.charCodeAt(i);
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if !ok {
+            return Result.Err<String, String>("keyword `" + word + "` must use lowercase letters, digits, and hyphens only");
+        }
+        i = i + 1;
+    }
+    return Result.Ok<String, String>(word);
+}
+
+fn knownSysrootCapability(s: String): Bool {
+    let names = ["alloc", "console", "clock", "fs", "log", "net", "process", "random", "threads", "firmware", "hardware"];
+    return containsString(names, s);
+}
+
+fn checkPermissionPerm(s: String): Result<String, String> {
+    let r = capabilityFromStr(s);
+    if r.isErr() {
+        return Result.Err<String, String>("invalid permission `" + s + "`: " + eStr<Capability>(r));
+    }
+    return Result.Ok<String, String>(s);
+}
+
+fn parsePermissionItem(item: CfgValue): Result<PermissionDecl, String> {
+    let s = asStr(item);
+    if s != null {
+        let chk = checkPermissionPerm(s as String);
+        if chk.isErr() {
+            return Result.Err<PermissionDecl, String>(eStr<String>(chk));
+        }
+        return Result.Ok<PermissionDecl, String>(new PermissionDecl(s as String, null));
+    }
+    let bagOpt = bagOf(item);
+    if bagOpt == null {
+        return Result.Err<PermissionDecl, String>("field `permissions` must be strings or `\{ perm, reason }` tables");
+    }
+    let bag = bagOpt as FieldBag;
+    let permV = bag.take("perm");
+    if permV == null {
+        return Result.Err<PermissionDecl, String>("permission entry is missing required field `perm`");
+    }
+    let permS = asStr(permV);
+    if permS == null {
+        return Result.Err<PermissionDecl, String>("field `permissions[].perm` must be a string");
+    }
+    let chk = checkPermissionPerm(permS as String);
+    if chk.isErr() {
+        return Result.Err<PermissionDecl, String>(eStr<String>(chk));
+    }
+    let reasonV = bag.take("reason");
+    let reason: String? = null;
+    if reasonV != null {
+        let rs = asStr(reasonV);
+        if rs == null {
+            return Result.Err<PermissionDecl, String>("field `permissions[].reason` must be a string");
+        }
+        reason = rs;
+    }
+    return Result.Ok<PermissionDecl, String>(new PermissionDecl(permS as String, reason));
+}
+
+fn parseAllowedItem(item: CfgValue): Result<PermissionDecl, String> {
+    let s = asStr(item);
+    if s == null {
+        return Result.Err<PermissionDecl, String>("field `permissions.allowed` must be strings");
+    }
+    let chk = checkPermissionPerm(s as String);
+    if chk.isErr() {
+        return Result.Err<PermissionDecl, String>(eStr<String>(chk));
+    }
+    return Result.Ok<PermissionDecl, String>(new PermissionDecl(s as String, null));
+}
+
+fn parseRegistryTable(val: CfgValue): Result<RegistryConfig, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<RegistryConfig, String>("registry must be an object");
+    }
+    let bag = bagOpt as FieldBag;
+    let urlV = bag.take("url");
+    if urlV == null {
+        return Result.Err<RegistryConfig, String>("registry is missing required field `url`");
+    }
+    let urlS = asStr(urlV);
+    if urlS == null {
+        return Result.Err<RegistryConfig, String>("registry field `url` must be a string");
+    }
+    let tokenEnv: String? = null;
+    let teV = bag.take("token_env");
+    if teV != null {
+        let ts = asStr(teV);
+        if ts == null {
+            return Result.Err<RegistryConfig, String>("registry field `token_env` must be a string");
+        }
+        tokenEnv = ts;
+    }
+    let caCert: String? = null;
+    let ccV = bag.take("ca_cert");
+    if ccV != null {
+        let cs = asStr(ccV);
+        if cs == null {
+            return Result.Err<RegistryConfig, String>("registry field `ca_cert` must be a string");
+        }
+        caCert = cs;
+    }
+    return Result.Ok<RegistryConfig, String>(new RegistryConfig(urlS as String, tokenEnv, caCert));
+}
+
+fn parseEntries(val: CfgValue): Result<Entries, String> {
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        return Result.Err<Entries, String>("field `entries` must be an object");
+    }
+    let bag = bagOpt as FieldBag;
+    let main = DEFAULT_ENTRY;
+    let mainV = bag.take("main");
+    if mainV != null {
+        let ms = asStr(mainV);
+        if ms == null {
+            return Result.Err<Entries, String>("field `entries.main` must be a string");
+        }
+        main = ms as String;
+    }
+    let lib: String? = null;
+    let libV = bag.take("lib");
+    if libV != null {
+        let ls = asStr(libV);
+        if ls == null {
+            return Result.Err<Entries, String>("field `entries.lib` must be a string");
+        }
+        lib = ls;
+    }
+    let cabi: String? = null;
+    let cabiV = bag.take("cabi");
+    if cabiV != null {
+        let cs = asStr(cabiV);
+        if cs == null {
+            return Result.Err<Entries, String>("field `entries.cabi` must be a string");
+        }
+        cabi = cs;
+    }
+    let docs: String? = null;
+    let docsV = bag.take("docs");
+    if docsV != null {
+        let ds = asStr(docsV);
+        if ds == null {
+            return Result.Err<Entries, String>("field `entries.docs` must be a string");
+        }
+        docs = ds;
+    }
+    let binNames: Array<String> = [];
+    let binPaths: Array<String> = [];
+    let binsV = bag.take("bins");
+    if binsV != null {
+        let bb = bagOf(binsV as CfgValue);
+        if bb == null {
+            return Result.Err<Entries, String>("field `entries.bins` must be an object");
+        }
+        let bbag = bb as FieldBag;
+        let bi = 0;
+        while bi < bbag.fields.length() {
+            let bv = asStr(bbag.fields[bi].value);
+            if bv == null {
+                return Result.Err<Entries, String>("field `entries.bins." + bbag.fields[bi].key + "` must be a string");
+            }
+            binNames.push(bbag.fields[bi].key);
+            binPaths.push(bv as String);
+            bi = bi + 1;
+        }
+        sortPairsByName(binNames, binPaths);
+    }
+    return Result.Ok<Entries, String>(new Entries(main, lib, cabi, docs, binNames, binPaths));
+}
+
+fn sortPairsByName(names: Array<String>, vals: Array<String>): Void {
+    let i = 1;
+    while i < names.length() {
+        let nv = names[i];
+        let vv = vals[i];
+        let j = i;
+        while j > 0 && cmpStrings(names[j - 1], nv) > 0 {
+            names[j] = names[j - 1];
+            vals[j] = vals[j - 1];
+            j = j - 1;
+        }
+        names[j] = nv;
+        vals[j] = vv;
+        i = i + 1;
+    }
+}
+
+fn positiveInt(v: CfgValue?): Int {
+    let n = intVal(v);
+    if n > 0 {
+        return n;
+    }
+    return -1;
+}
+
+fn nonnegativeInt(v: CfgValue?): Int {
+    let n = intVal(v);
+    if n >= 0 {
+        return n;
+    }
+    return -1;
+}
+
+fn diagnoseProfiles(val: CfgValue): Array<String> {
+    let out: Array<String> = [];
+    let bagOpt = bagOf(val);
+    if bagOpt == null {
+        out.push("field 'profiles' must be an object");
+        return out;
+    }
+    let bag = bagOpt as FieldBag;
+    let pi = 0;
+    while pi < bag.fields.length() {
+        let pname = bag.fields[pi].key;
+        let body = bag.fields[pi].value;
+        if !containsString(profileNames(), pname) {
+            out.push("unknown profile '" + pname + "' in 'profiles'; expected one of default, dev, debug, release, bench, test, run, check, repl");
+            pi = pi + 1;
+            continue;
+        }
+        let pb = bagOf(body);
+        if pb == null {
+            out.push("profiles." + pname + ": expected an object");
+            pi = pi + 1;
+            continue;
+        }
+        let pbb = pb as FieldBag;
+        let ki = 0;
+        while ki < pbb.fields.length() {
+            let key = pbb.fields[ki].key;
+            let kv = pbb.fields[ki].value;
+            if !containsString(profileKeys(), key) {
+                out.push("profiles." + pname + ": unknown key '" + key + "'; expected one of lto, opt_level, debug, jobs, memory_cap, native_prefer, diagnostics");
+                ki = ki + 1;
+                continue;
+            }
+            let path = "profiles." + pname + "." + key;
+            if key == "lto" {
+                let s = asStr(kv);
+                if s == null || !((s as String) == "off" || (s as String) == "thin" || (s as String) == "fat") {
+                    out.push(path + ": expected 'off', 'thin', or 'fat'");
+                }
+            } else if key == "opt_level" {
+                let n = pbb.intCode(key);
+                if n != 0 && n != 1 {
+                    out.push(path + ": expected 0 or 1");
+                }
+            } else if key == "debug" {
+                if boolCode(kv) < 0 {
+                    out.push(path + ": expected a boolean");
+                }
+            } else if key == "jobs" {
+                if pbb.intCode(key) <= 0 {
+                    out.push(path + ": expected a positive integer");
+                }
+            } else if key == "memory_cap" {
+                if pbb.intCode(key) < 0 {
+                    out.push(path + ": expected a non-negative integer");
+                }
+            } else if key == "native_prefer" {
+                let s = asStr(kv);
+                if s == null || parsePrefer(s as String) == null {
+                    out.push(path + ": expected 'none', 'system', or 'bundled'");
+                }
+            } else if key == "diagnostics" {
+                let db = bagOf(kv);
+                if db == null {
+                    out.push(path + ": expected an object");
+                } else {
+                    let dbb = db as FieldBag;
+                    let di = 0;
+                    while di < dbb.fields.length() {
+                        let dk = dbb.fields[di].key;
+                        let dv = dbb.fields[di].value;
+                        if !containsString(diagnosticsKeys(), dk) {
+                            out.push("profiles." + pname + ".diagnostics: unknown key '" + dk + "'; expected one of backtrace, max_frames, max_frames_full");
+                        } else if dk == "backtrace" {
+                            let s = asStr(dv);
+                            if s == null || !containsString(["off", "auto", "on", "full"], s as String) {
+                                out.push("profiles." + pname + ".diagnostics.backtrace: expected 'off', 'auto', 'on', or 'full'");
+                            }
+                        } else {
+                            if dbb.intCode(dk) <= 0 {
+                                out.push("profiles." + pname + ".diagnostics." + dk + ": expected a positive integer");
+                            }
+                        }
+                        di = di + 1;
+                    }
+                }
+            }
+            ki = ki + 1;
+        }
+        pi = pi + 1;
+    }
+    return out;
+}
+
+fn parseProfileSettings(value: CfgValue): ProfileSettings {
+    let bagOpt = bagOf(value);
+    if bagOpt == null {
+        return emptyProfileSettings();
+    }
+    let bag = bagOpt as FieldBag;
+    let lto = "";
+    let ltoS = bag.textOf("lto");
+    if bag.textKnown("lto") && (ltoS == "off" || ltoS == "thin" || ltoS == "fat") {
+        lto = ltoS;
+    }
+    let optLevel = -1;
+    let optN = bag.intCode("opt_level");
+    if optN >= 0 && optN <= 255 {
+        optLevel = optN;
+    }
+    let debugCode = bag.flagCode("debug");
+    let pref = "";
+    let prefS = bag.textOf("native_prefer");
+    if bag.textKnown("native_prefer") && (prefS == "none" || prefS == "auto" || prefS == "system" || prefS == "bundled") {
+        if prefS == "auto" {
+            pref = "none";
+        } else {
+            pref = prefS;
+        }
+    }
+    let diag: DiagnosticsSettings? = null;
+    let diagV = bag.peek("diagnostics");
+    if diagV != null {
+        let db = bagOf(diagV as CfgValue);
+        if db != null {
+            let dbb = db as FieldBag;
+            let bt = "";
+            let btS = dbb.textOf("backtrace");
+            if dbb.textKnown("backtrace") && (btS == "off" || btS == "auto" || btS == "on" || btS == "full") {
+                bt = btS;
+            }
+            let mf = dbb.intCode("max_frames");
+            if mf < 0 {
+                mf = -1;
+            }
+            let mfFull = dbb.intCode("max_frames_full");
+            if mfFull < 0 {
+                mfFull = -1;
+            }
+            diag = new DiagnosticsSettings(bt, mf, mfFull);
+        }
+    }
+    let jobsCode = bag.intCode("jobs");
+    if jobsCode < 0 {
+        jobsCode = -1;
+    }
+    let memCode = bag.intCode("memory_cap");
+    if memCode < 0 {
+        memCode = -1;
+    }
+    return new ProfileSettings(lto, optLevel, debugCode, jobsCode, memCode, pref, diag);
+}
+
+fn parseProfiles(value: CfgValue): Result<Profiles, String> {
+    let parsed = parseProfilesInner(value);
+    if parsed.isErr() {
+        return Result.Err<Profiles, String>(eStr<Profiles>(parsed));
+    }
+    let diags = diagnoseProfiles(value);
+    if diags.length() > 0 {
+        return Result.Err<Profiles, String>(diags[0]);
+    }
+    return Result.Ok<Profiles, String>(parsed.unwrap());
+}
+
+fn parseProfilesInner(value: CfgValue): Result<Profiles, String> {
+    let bagOpt = bagOf(value);
+    if bagOpt == null {
+        return Result.Err<Profiles, String>("field 'profiles' must be an object");
+    }
+    let bag = bagOpt as FieldBag;
+    let dflt = emptyProfileSettings();
+    let modes: Array<ProfileMode> = [];
+    let i = 0;
+    while i < bag.fields.length() {
+        let settings = parseProfileSettings(bag.fields[i].value);
+        if bag.fields[i].key == "default" {
+            dflt = settings;
+        } else {
+            modes.push(new ProfileMode(bag.fields[i].key, settings));
+        }
+        i = i + 1;
+    }
+    sortProfileModes(modes);
+    return Result.Ok<Profiles, String>(new Profiles(dflt, modes));
+}
+
+fn sortProfileModes(xs: Array<ProfileMode>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].name, v.name) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn parseMembers(val: CfgValue): Result<Array<String>, String> {
+    let items = listItems(val);
+    if items == null {
+        return Result.Err<Array<String>, String>("workspace field `members` must be an array");
+    }
+    let its = items as Array<CfgValue>;
+    let out: Array<String> = [];
+    let i = 0;
+    while i < its.length() {
+        let s = asStr(its[i]);
+        if s == null {
+            return Result.Err<Array<String>, String>("workspace `members` must be strings");
+        }
+        out.push(s as String);
+        i = i + 1;
+    }
+    return Result.Ok<Array<String>, String>(out);
+}
+
+fn sortDepEntries(xs: Array<DepEntry>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].name, v.name) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn sortTaskEntries(xs: Array<TaskEntry>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].name, v.name) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn sortRegistryEntries(xs: Array<RegistryEntry>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].scope, v.scope) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn sortPinEntries(xs: Array<NativePinEntry>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].name, v.name) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn parseManifestText(text: String, target: ConfigTarget): Result<Manifest, String> {
+    let rootR = parseConfigWith(text, target);
+    if rootR.isErr() {
+        return Result.Err<Manifest, String>(eStr<CfgValue>(rootR));
+    }
+    let root = rootR.unwrap();
+    let topOpt = bagOf(root);
+    if topOpt == null {
+        return Result.Err<Manifest, String>("configuration `export default` must be an object");
+    }
+    let top = topOpt as FieldBag;
+    let project: ProjectConfig? = null;
+    let projV = top.take("project");
+    if projV != null {
+        let projBagOpt = bagOf(projV as CfgValue);
+        if projBagOpt == null {
+            return Result.Err<Manifest, String>("field `project` must be an object");
+        }
+        let projBag = projBagOpt as FieldBag;
+        let nameR = reqStr(projBag, "name");
+        if nameR.isErr() {
+            return Result.Err<Manifest, String>(eStr<String>(nameR));
+        }
+        let versionR = reqStr(projBag, "version");
+        if versionR.isErr() {
+            return Result.Err<Manifest, String>(eStr<String>(versionR));
+        }
+        if projBag.has("entry") {
+            return Result.Err<Manifest, String>("`entry` was removed, use `entries.main`");
+        }
+        if projBag.has("edition") {
+            return Result.Err<Manifest, String>("`edition` was removed, engine range only");
+        }
+        let engineR = optStr(projBag, "engine", "");
+        if engineR.isErr() {
+            return Result.Err<Manifest, String>(eStr<String>(engineR));
+        }
+        let descR = optStr(projBag, "description", "");
+        if descR.isErr() {
+            return Result.Err<Manifest, String>(eStr<String>(descR));
+        }
+        let targets: Array<String> = [];
+        let targetsV = projBag.take("targets");
+        if targetsV != null {
+            let tItems = listItems(targetsV as CfgValue);
+            if tItems == null {
+                return Result.Err<Manifest, String>("field `project.targets` must be an array of strings");
+            }
+            let tis = tItems as Array<CfgValue>;
+            let ti = 0;
+            while ti < tis.length() {
+                let ts = asStr(tis[ti]);
+                if ts == null {
+                    return Result.Err<Manifest, String>("field `project.targets` must be an array of strings");
+                }
+                if !validTargetTriple(ts as String) {
+                    return Result.Err<Manifest, String>("field `project.targets`: invalid target triple `" + (ts as String) + "`");
+                }
+                targets.push(ts as String);
+                ti = ti + 1;
+            }
+        }
+        let capabilities: Array<String> = [];
+        let capsV = top.take("capabilities");
+        if capsV != null {
+            let cItems = listItems(capsV as CfgValue);
+            if cItems == null {
+                return Result.Err<Manifest, String>("field `capabilities` must be an array of strings");
+            }
+            let cis = cItems as Array<CfgValue>;
+            let ci = 0;
+            while ci < cis.length() {
+                let cs = asStr(cis[ci]);
+                if cs == null {
+                    return Result.Err<Manifest, String>("field `capabilities` must be an array of strings");
+                }
+                if !knownSysrootCapability(cs as String) {
+                    return Result.Err<Manifest, String>("field `capabilities`: unknown capability `" + (cs as String) + "`");
+                }
+                capabilities.push(cs as String);
+                ci = ci + 1;
+            }
+        }
+        if top.has("entry") {
+            return Result.Err<Manifest, String>("`entry` was removed, use `entries.main`");
+        }
+        if top.has("edition") {
+            return Result.Err<Manifest, String>("`edition` was removed, engine range only");
+        }
+        let entries = defaultEntries();
+        let entriesV = top.take("entries");
+        if entriesV != null {
+            let er = parseEntries(entriesV as CfgValue);
+            if er.isErr() {
+                return Result.Err<Manifest, String>(eStr<Entries>(er));
+            }
+            entries = er.unwrap();
+        }
+        let dependencies: Array<DepEntry> = [];
+        let depsV = top.take("dependencies");
+        if depsV != null {
+            let db = bagOf(depsV as CfgValue);
+            if db == null {
+                return Result.Err<Manifest, String>("field `dependencies` must be an object");
+            }
+            let dbb = db as FieldBag;
+            let di = 0;
+            while di < dbb.fields.length() {
+                let dr = parseDependency(dbb.fields[di].key, dbb.fields[di].value);
+                if dr.isErr() {
+                    return Result.Err<Manifest, String>(eStr<DepSpec>(dr));
+                }
+                dependencies.push(new DepEntry(dbb.fields[di].key, dr.unwrap()));
+                di = di + 1;
+            }
+            sortDepEntries(dependencies);
+        }
+        let permissions: Array<PermissionDecl>? = null;
+        let permsV = top.take("permissions");
+        if permsV != null {
+            let pItems = listItems(permsV as CfgValue);
+            if pItems != null {
+                let allowed: Array<PermissionDecl> = [];
+                let pis = pItems as Array<CfgValue>;
+                let pi2 = 0;
+                while pi2 < pis.length() {
+                    let pr = parsePermissionItem(pis[pi2]);
+                    if pr.isErr() {
+                        return Result.Err<Manifest, String>(eStr<PermissionDecl>(pr));
+                    }
+                    allowed.push(pr.unwrap());
+                    pi2 = pi2 + 1;
+                }
+                permissions = allowed;
+            } else {
+                let pb = bagOf(permsV as CfgValue);
+                let allowed2: Array<PermissionDecl> = [];
+                if pb != null {
+                    let allowV = (pb as FieldBag).take("allowed");
+                    if allowV != null {
+                        let aItems = listItems(allowV as CfgValue);
+                        if aItems == null {
+                            return Result.Err<Manifest, String>("field `permissions.allowed` must be an array");
+                        }
+                        let ais = aItems as Array<CfgValue>;
+                        let ai = 0;
+                        while ai < ais.length() {
+                            let pr = parseAllowedItem(ais[ai]);
+                            if pr.isErr() {
+                                return Result.Err<Manifest, String>(eStr<PermissionDecl>(pr));
+                            }
+                            allowed2.push(pr.unwrap());
+                            ai = ai + 1;
+                        }
+                    }
+                }
+                permissions = allowed2;
+            }
+        }
+        let keywords: Array<String> = [];
+        let kwV = top.take("keywords");
+        if kwV != null {
+            let kItems = listItems(kwV as CfgValue);
+            if kItems == null {
+                return Result.Err<Manifest, String>("field `keywords` must be an array");
+            }
+            let kis = kItems as Array<CfgValue>;
+            let ki2 = 0;
+            while ki2 < kis.length() {
+                let ks = asStr(kis[ki2]);
+                if ks == null {
+                    return Result.Err<Manifest, String>("field `keywords` must be strings");
+                }
+                let chk = checkKeyword(ks as String);
+                if chk.isErr() {
+                    return Result.Err<Manifest, String>("field `keywords`: " + eStr<String>(chk));
+                }
+                keywords.push(ks as String);
+                ki2 = ki2 + 1;
+            }
+            if keywords.length() > MAX_KEYWORDS {
+                return Result.Err<Manifest, String>("field `keywords` holds " + keywords.length().toString() + " entries, at most " + MAX_KEYWORDS.toString() + " allowed");
+            }
+        }
+        let registry: RegistryConfig? = null;
+        let regV = top.take("registry");
+        if regV != null {
+            let rr = parseRegistryTable(regV as CfgValue);
+            if rr.isErr() {
+                return Result.Err<Manifest, String>(eStr<RegistryConfig>(rr));
+            }
+            registry = rr.unwrap();
+        }
+        let registries: Array<RegistryEntry> = [];
+        let regsV = top.take("registries");
+        if regsV != null {
+            let rb = bagOf(regsV as CfgValue);
+            if rb == null {
+                return Result.Err<Manifest, String>("field `registries` must be an object");
+            }
+            let rbb = rb as FieldBag;
+            let ri2 = 0;
+            while ri2 < rbb.fields.length() {
+                let scope = rbb.fields[ri2].key;
+                if scope == "" {
+                    return Result.Err<Manifest, String>("empty scope in `registries`");
+                }
+                let dupFound = false;
+                let rj = 0;
+                while rj < registries.length() {
+                    if registries[rj].scope == scope {
+                        dupFound = true;
+                    }
+                    rj = rj + 1;
+                }
+                if dupFound {
+                    return Result.Err<Manifest, String>("duplicate registry scope `" + scope + "`");
+                }
+                let rr = parseRegistryTable(rbb.fields[ri2].value);
+                if rr.isErr() {
+                    return Result.Err<Manifest, String>(eStr<RegistryConfig>(rr));
+                }
+                registries.push(new RegistryEntry(scope, rr.unwrap()));
+                ri2 = ri2 + 1;
+            }
+            sortRegistryEntries(registries);
+        }
+        let artifacts: String? = null;
+        let artV = top.take("artifacts");
+        if artV != null {
+            let ar = parseArtifactDecl(artV as CfgValue);
+            if ar.isErr() {
+                return Result.Err<Manifest, String>(eStr<String>(ar));
+            }
+            artifacts = ar.unwrap();
+        }
+        let rustBridgeArtifacts: String? = null;
+        let rbaV = top.take("rustBridgeArtifacts");
+        if rbaV != null {
+            let ar = parseArtifactDecl(rbaV as CfgValue);
+            if ar.isErr() {
+                return Result.Err<Manifest, String>("field `rustBridgeArtifacts`: " + eStr<String>(ar));
+            }
+            rustBridgeArtifacts = ar.unwrap();
+        }
+        let shims: String? = null;
+        let shV = top.take("shims");
+        if shV != null {
+            let ss = asStr(shV);
+            if ss == null {
+                return Result.Err<Manifest, String>("field `shims` must be a string");
+            }
+            if (ss as String) == "" {
+                return Result.Err<Manifest, String>("field `shims` must not be empty");
+            }
+            shims = ss;
+        }
+        let nci = 0;
+        while nci < dependencies.length() {
+            let sp = dependencies[nci].spec;
+            if sp.kind == "native" && sp.fromTitle != null && artifacts == null {
+                return Result.Err<Manifest, String>("dependency `" + dependencies[nci].name + "`: `from: \"" + (sp.fromTitle as String) + "\"` names a title in the package's own `artifacts` image (declare `artifacts: \"host/org/repo\"` first)");
+            }
+            nci = nci + 1;
+        }
+        let nativePins: Array<NativePinEntry> = [];
+        let natV = top.take("native");
+        if natV != null {
+            let nb = bagOf(natV as CfgValue);
+            if nb == null {
+                return Result.Err<Manifest, String>("field `native` must be an object");
+            }
+            let nbb = nb as FieldBag;
+            let ni2 = 0;
+            while ni2 < nbb.fields.length() {
+                let pr = parseNativePin(nbb.fields[ni2].key, nbb.fields[ni2].value);
+                if pr.isErr() {
+                    return Result.Err<Manifest, String>(eStr<NativePin>(pr));
+                }
+                nativePins.push(new NativePinEntry(nbb.fields[ni2].key, pr.unwrap()));
+                ni2 = ni2 + 1;
+            }
+            sortPinEntries(nativePins);
+        }
+        let patch: PatchConfig? = null;
+        let patchV = top.take("patch");
+        if patchV != null {
+            let pr = parsePatch(patchV as CfgValue);
+            if pr.isErr() {
+                return Result.Err<Manifest, String>(eStr<PatchConfig>(pr));
+            }
+            patch = pr.unwrap();
+        }
+        let tasks: Array<TaskEntry> = [];
+        let tasksV = top.take("tasks");
+        if tasksV != null {
+            let tb = bagOf(tasksV as CfgValue);
+            if tb == null {
+                return Result.Err<Manifest, String>("field `tasks` must be an object");
+            }
+            let tbb = tb as FieldBag;
+            let ti3 = 0;
+            while ti3 < tbb.fields.length() {
+                let tn = tbb.fields[ti3].key;
+                if tn == "bindgen" {
+                    return Result.Err<Manifest, String>("task `bindgen` is reserved for the bindgen driver (declare `bindgen: \{ ... }` instead)");
+                }
+                let dr = parseTaskDef(tn, tbb.fields[ti3].value);
+                if dr.isErr() {
+                    return Result.Err<Manifest, String>(eStr<TaskDef>(dr));
+                }
+                tasks.push(new TaskEntry(tn, dr.unwrap()));
+                ti3 = ti3 + 1;
+            }
+            sortTaskEntries(tasks);
+        }
+        let bindgen: BindgenDriver? = null;
+        let bindV = top.take("bindgen");
+        if bindV != null {
+            let br = parseBindgenDriver(bindV as CfgValue);
+            if br.isErr() {
+                return Result.Err<Manifest, String>(eStr<BindgenDriver>(br));
+            }
+            bindgen = br.unwrap();
+        }
+        let license: String? = null;
+        let licV = top.take("license");
+        if licV != null {
+            let ls = asStr(licV);
+            if ls == null {
+                return Result.Err<Manifest, String>("field `license` must be a string");
+            }
+            if !isKnownSpdx(ls as String) {
+                return Result.Err<Manifest, String>("field `license` `" + (ls as String) + "` is not a known SPDX id (expected one of " + knownSpdxList() + ")");
+            }
+            license = ls;
+        }
+        let profiles = defaultProfiles();
+        let profV = top.take("profiles");
+        if profV != null {
+            let pr2 = parseProfiles(profV as CfgValue);
+            if pr2.isErr() {
+                return Result.Err<Manifest, String>(eStr<Profiles>(pr2));
+            }
+            profiles = pr2.unwrap();
+        }
+        project = new ProjectConfig(
+            nameR.unwrap(),
+            versionR.unwrap(),
+            descR.unwrap(),
+            engineR.unwrap(),
+            targets,
+            capabilities,
+            entries,
+            registry,
+            registries,
+            dependencies,
+            permissions,
+            keywords,
+            artifacts,
+            rustBridgeArtifacts,
+            shims,
+            license,
+            nativePins,
+            patch,
+            tasks,
+            bindgen,
+            profiles);
+    }
+    let workspace: WorkspaceConfig? = null;
+    let wsV = top.take("workspace");
+    if wsV != null {
+        let members: Array<String> = [];
+        let wb = bagOf(wsV as CfgValue);
+        if wb != null {
+            let membersV = (wb as FieldBag).take("members");
+            if membersV != null {
+                let mr = parseMembers(membersV as CfgValue);
+                if mr.isErr() {
+                    return Result.Err<Manifest, String>(eStr<Array<String>>(mr));
+                }
+                members = mr.unwrap();
+            }
+        }
+        workspace = new WorkspaceConfig(members);
+    }
+    return Result.Ok<Manifest, String>(new Manifest(project, workspace));
+}
+
+fn isKnownSpdx(s: String): Bool {
+    return containsString(knownSpdxList().split(", "), s);
+}
+
+fn knownSpdxList(): String {
+    return "0BSD, AAL, ABStyles, AFL-1.1, AFL-1.2, AFL-2.0, AFL-2.1, AFL-3.0, AMDPLPA, AML, AMPAS, ANTLR-PD, APAFML, APL-1.0, APSL-1.0, APSL-1.1, APSL-1.2, APSL-2.0, Apache-1.0, Apache-1.1, Apache-2.0, Artistic-1.0, Artistic-1.0-Perl, Artistic-2.0, BSD-1-Clause, BSD-2-Clause, BSD-2-Clause-Patent, BSD-3-Clause, BSD-3-Clause-Attribution, BSL-1.0, CC-BY-1.0, CC-BY-2.0, CC-BY-2.5, CC-BY-3.0, CC-BY-4.0, CC-BY-NC-4.0, CC-BY-NC-SA-4.0, CC-BY-SA-1.0, CC-BY-SA-2.0, CC-BY-SA-2.5, CC-BY-SA-3.0, CC-BY-SA-4.0, CC0-1.0, CDDL-1.0, CDDL-1.1, CECILL-2.1, CPAL-1.0, CPL-1.0, CUA-OPL-1.0, EPL-1.0, EPL-2.0, EUPL-1.1, EUPL-1.2, GFDL-1.1, GFDL-1.2, GFDL-1.3, GPL-1.0, GPL-2.0, GPL-3.0, LGPL-2.0, LGPL-2.1, LGPL-3.0, MIT, MIT-0, MPL-1.0, MPL-1.1, MPL-2.0, MS-PL, MS-RL, NCSA, OFL-1.0, OFL-1.1, PHP-3.0, PHP-3.01, PostgreSQL, Python-2.0, Unicode-DFS-2015, Unicode-DFS-2016, Unlicense, UPL-1.0, WTFPL, Zlib, ZPL-1.1, ZPL-2.0, ZPL-2.1";
+}
+
+fn parseManifest(text: String): Result<Manifest, String> {
+    return parseManifestText(text, configTargetHost());
+}
+
+fn parseManifestWithTarget(text: String, target: ConfigTarget): Result<Manifest, String> {
+    return parseManifestText(text, target);
+}
+
+fn parseProjectConfigText(text: String): Result<ProjectConfig, String> {
+    let r = parseManifest(text);
+    if r.isErr() {
+        return Result.Err<ProjectConfig, String>(eStr<Manifest>(r));
+    }
+    let m = r.unwrap();
+    if m.project == null {
+        return Result.Err<ProjectConfig, String>("missing `project` object");
+    }
+    return Result.Ok<ProjectConfig, String>(m.project as ProjectConfig);
+}
+
+fn diagForPath(path: String, msg: String): Diagnostic {
+    let d = new Diagnostic(Code.E108, path + ": " + msg);
+    if msg.indexOf("\n") < 0 {
+        d.withHint("Project.config is an `.rnx` module exporting a default object");
+    }
+    return d;
+}
+
+fn loadManifestIn(dir: String, target: ConfigTarget): Result<Manifest?, Diagnostic> {
+    let path = joinPath(dir, MANIFEST_FILE);
+    let textR = fs.readText(path);
+    if textR.isErr() {
+        if startsWithNotFound(eStr<String>(textR)) {
+            return Result.Ok<Manifest?, Diagnostic>(null);
+        }
+        return Result.Err<Manifest?, Diagnostic>(new Diagnostic(Code.E108, "cannot read " + path + ": " + eStr<String>(textR)));
+    }
+    let mr = parseManifestText(textR.unwrap(), target);
+    if mr.isErr() {
+        return Result.Err<Manifest?, Diagnostic>(diagForPath(path, eStr<Manifest>(mr)));
+    }
+    return Result.Ok<Manifest?, Diagnostic>(mr.unwrap());
+}
+
+fn startsWithNotFound(e: String): Bool {
+    return e.indexOf("No such file") >= 0 || e.indexOf("not found") >= 0 || e.indexOf("Os code 2") >= 0;
+}
+
+fn loadManifest(dir: String): Result<Manifest?, Diagnostic> {
+    return loadManifestIn(dir, configTargetHost());
+}
+
+fn loadProjectConfigIn(dir: String, target: ConfigTarget): Result<ProjectConfig?, Diagnostic> {
+    let path = joinPath(dir, MANIFEST_FILE);
+    if !fs.exists(path) {
+        return Result.Ok<ProjectConfig?, Diagnostic>(null);
+    }
+    let mr = loadManifestIn(dir, target);
+    if mr.isErr() {
+        return Result.Err<ProjectConfig?, Diagnostic>(eDiag<Manifest? >(mr));
+    }
+    let m = mr.unwrap();
+    if m == null {
+        return Result.Ok<ProjectConfig?, Diagnostic>(null);
+    }
+    let mm = m as Manifest;
+    if mm.project == null {
+        if mm.workspace != null {
+            return Result.Ok<ProjectConfig?, Diagnostic>(null);
+        }
+        let d = new Diagnostic(Code.E108, path + ": missing `project` object");
+        d.withHint("Project.config is an `.rnx` module exporting a default object");
+        return Result.Err<ProjectConfig?, Diagnostic>(d);
+    }
+    return Result.Ok<ProjectConfig?, Diagnostic>(mm.project);
+}
+
+fn loadProjectConfig(dir: String): Result<ProjectConfig?, Diagnostic> {
+    return loadProjectConfigIn(dir, configTargetHost());
+}
+
+fn manifestHasWorkspace(dir: String): Bool {
+    let r = loadManifest(dir);
+    if r.isErr() {
+        return false;
+    }
+    let m = r.unwrap();
+    if m == null {
+        return false;
+    }
+    return (m as Manifest).workspace != null;
+}
+
+fn dirOfStart(start: String): String {
+    let dir = start;
+    if isFilePath(start) {
+        dir = parentPath(start);
+    }
+    if !isAbsPath(dir) {
+        dir = joinPath(Env.cwd(), dir);
+    }
+    return normalizeLexical(dir);
+}
+
+fn findProjectRoot(start: String): String? {
+    let dir = dirOfStart(start);
+    while true {
+        if isFilePath(joinPath(dir, MANIFEST_FILE)) {
+            return canonicalOrSelf(dir);
+        }
+        let parent = parentPath(dir);
+        if parent == dir {
+            return null;
+        }
+        dir = parent;
+    }
+    return null;
+}
+
+fn findWorkspaceRootStrict(start: String): String? {
+    let dir = dirOfStart(start);
+    while true {
+        if isFilePath(joinPath(dir, MANIFEST_FILE)) && manifestHasWorkspace(dir) {
+            return canonicalOrSelf(dir);
+        }
+        let parent = parentPath(dir);
+        if parent == dir {
+            return null;
+        }
+        dir = parent;
+    }
+    return null;
+}
+
+fn workspaceMemberRoots(wsRoot: String, ws: WorkspaceConfig): Array<String> {
+    let roots: Array<String> = [];
+    let i = 0;
+    while i < ws.members.length() {
+        let pattern = ws.members[i];
+        if pattern.endsWith("/*") {
+            let prefix = pattern.slice(0, pattern.length() - 2);
+            let base = joinPath(wsRoot, prefix);
+            let names = listDirSorted(base);
+            let j = 0;
+            while j < names.length() {
+                let cand = joinPath(base, names[j]);
+                if isDirPath(cand) && isFilePath(joinPath(cand, MANIFEST_FILE)) {
+                    roots.push(cand);
+                }
+                j = j + 1;
+            }
+        } else {
+            roots.push(joinPath(wsRoot, pattern));
+        }
+        i = i + 1;
+    }
+    return roots;
+}
+
+fn findWorkspaceRoot(start: String): String? {
+    let projRoot = findProjectRoot(start);
+    if projRoot == null {
+        return null;
+    }
+    let pr = projRoot as String;
+    let wsRootOpt = findWorkspaceRootStrict(start);
+    if wsRootOpt == null {
+        return pr;
+    }
+    let wsRoot = wsRootOpt as String;
+    if pr == wsRoot || !startsWithPath(pr, wsRoot) {
+        return pr;
+    }
+    let mr = loadManifest(wsRoot);
+    if mr.isErr() {
+        return wsRoot;
+    }
+    let m = mr.unwrap();
+    if m == null {
+        return wsRoot;
+    }
+    let mm = m as Manifest;
+    if mm.workspace == null {
+        return wsRoot;
+    }
+    let roots = workspaceMemberRoots(wsRoot, mm.workspace as WorkspaceConfig);
+    let i = 0;
+    let isMember = false;
+    while i < roots.length() {
+        if roots[i] == pr || canonicalOrSelf(roots[i]) == pr {
+            isMember = true;
+        }
+        i = i + 1;
+    }
+    if isMember {
+        return wsRoot;
+    }
+    return pr;
+}
+
+fn resolveWorkspaceMembersIn(wsRoot: String, ws: WorkspaceConfig, target: ConfigTarget): Result<Array<WorkspaceMember>, Diagnostic> {
+    let members: Array<WorkspaceMember> = [];
+    let pi = 0;
+    while pi < ws.members.length() {
+        let pattern = ws.members[pi];
+        let roots: Array<String> = [];
+        if pattern.endsWith("/*") {
+            let prefix = pattern.slice(0, pattern.length() - 2);
+            let base = joinPath(wsRoot, prefix);
+            if !isDirPath(base) {
+                return Result.Err<Array<WorkspaceMember>, Diagnostic>(new Diagnostic(Code.E108, "workspace member `" + pattern + "` not found"));
+            }
+            let names = listDirSorted(base);
+            let j = 0;
+            while j < names.length() {
+                let cand = joinPath(base, names[j]);
+                if isDirPath(cand) && isFilePath(joinPath(cand, MANIFEST_FILE)) {
+                    roots.push(cand);
+                }
+                j = j + 1;
+            }
+        } else {
+            roots.push(joinPath(wsRoot, pattern));
+        }
+        let ri = 0;
+        while ri < roots.length() {
+            let root0 = roots[ri];
+            let cfgR = loadProjectConfigIn(root0, target);
+            if cfgR.isErr() {
+                return Result.Err<Array<WorkspaceMember>, Diagnostic>(eDiag<ProjectConfig? >(cfgR));
+            }
+            let cfg = cfgR.unwrap();
+            if cfg == null {
+                return Result.Err<Array<WorkspaceMember>, Diagnostic>(new Diagnostic(Code.E108, "workspace member `" + pattern + "` has no Project.config"));
+            }
+            let ccfg = cfg as ProjectConfig;
+            if ccfg.name == "" {
+                return Result.Err<Array<WorkspaceMember>, Diagnostic>(new Diagnostic(Code.E108, "workspace member `" + pattern + "` has an empty name"));
+            }
+            let root = canonicalOrSelf(root0);
+            let dup = containsMemberName(members, ccfg.name);
+            if dup {
+                return Result.Err<Array<WorkspaceMember>, Diagnostic>(new Diagnostic(Code.E108, "duplicate workspace member `" + ccfg.name + "`"));
+            }
+            members.push(new WorkspaceMember(ccfg.name, root, ccfg));
+            ri = ri + 1;
+        }
+        pi = pi + 1;
+    }
+    sortWorkspaceMembers(members);
+    return Result.Ok<Array<WorkspaceMember>, Diagnostic>(members);
+}
+
+fn containsMemberName(members: Array<WorkspaceMember>, name: String): Bool {
+    let i = 0;
+    while i < members.length() {
+        if members[i].name == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sortWorkspaceMembers(xs: Array<WorkspaceMember>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1].name, v.name) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn resolveWorkspaceMembers(wsRoot: String, ws: WorkspaceConfig): Result<Array<WorkspaceMember>, Diagnostic> {
+    return resolveWorkspaceMembersIn(wsRoot, ws, configTargetHost());
+}
+
+fn workspaceMemberNamed(members: Array<WorkspaceMember>, name: String): WorkspaceMember? {
+    let i = 0;
+    while i < members.length() {
+        if members[i].name == name {
+            return members[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}

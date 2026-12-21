@@ -1,0 +1,355 @@
+import {
+    buildGraph,
+    resolveGraph,
+    ModuleGraph
+} from "../lib";
+import {
+    Decl,
+    Module
+} from "../../lexer/lib";
+import {
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+
+fn parentOf(p: String): String {
+    let slash = -1;
+    let i = 0;
+    while i < p.length() {
+        if p.charCodeAt(i) == 47 {
+            slash = i;
+        }
+        i = i + 1;
+    }
+    if slash <= 0 {
+        return "/";
+    }
+    return p.slice(0, slash);
+}
+
+fn writeFile(path: String, content: String): Void {
+    let par = parentOf(path);
+    let mk = fs.mkdirAll(par);
+    assert(mk.isOk(), "mkdir " + par);
+    let r = fs.writeText(path, content, .Overwrite);
+    assert(r.isOk(), "write " + path);
+}
+
+fn shSingleQuoted(s: String): String {
+    let out = "'";
+    let i = 0;
+    while i < s.length() {
+        let ch = s.slice(i, i + 1);
+        if ch == "'" {
+            out = out + "'\\''";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out + "'";
+}
+
+fn writeManifest(dir: String, text: String): Void {
+    let mk = fs.mkdirAll(dir);
+    assert(mk.isOk(), "mkdir manifest " + dir);
+    let script = "printf '%s' " + shSingleQuoted(text) + " > " + shSingleQuoted(dir + "/Project.config");
+    let r = Process.run("sh", ["-c", script]);
+    assert(r.exitCode == 0, "manifest write failed: " + r.stderrText());
+}
+
+fn scratch(tag: String): String {
+    let dir = Env.cwd() + "/tests/scratch-" + tag;
+    let rm = Process.run("sh", ["-c", "rm -rf " + shSingleQuoted(dir)]);
+    assert(rm.exitCode == 0, "scratch clean");
+    return dir;
+}
+
+fn cleanup(dir: String): Void {
+    let rm = Process.run("sh", ["-c", "rm -rf " + shSingleQuoted(dir)]);
+    assert(rm.exitCode == 0, "scratch cleanup");
+}
+
+fn declNames(m: Module): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < m.decls.length() {
+        let node: Decl = m.decls[i].node;
+        switch node {
+            case.Fn(f):
+            out.push(f.name);
+            pass;
+            case.Class(a, n, tp, ex, wi, mem, at, doc):
+            out.push(n);
+            pass;
+            case.Struct(a2, n2, tp2, mem2, at2, doc2):
+            out.push(n2);
+            pass;
+            case.Enum(a3, n3, tp3, mem3, at3, doc3):
+            out.push(n3);
+            pass;
+            case.Interface(a4, n4, tp4, mem4, doc4):
+            out.push(n4);
+            pass;
+            case.Record(a5, n5, tp5, ff5, at5, doc5):
+            out.push(n5);
+            pass;
+            case.Const(a6, n6, ty6, v6, doc6):
+            out.push(n6);
+            pass;
+            case.Trait(a7, n7, mem7, doc7):
+            out.push(n7);
+            pass;
+            case.Extension(a8, tg8, mem8, doc8): pass;
+            case.Import(d): pass;
+            case.ExportFrom(d2): pass;
+            case.ExportList(sp): pass;
+            case.ExportDefault(dd): pass;
+            case.Stmt(s2): pass;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hasName(names: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasFileSuffix(graph: ModuleGraph, suffix: String): Bool {
+    let i = 0;
+    while i < graph.files.length() {
+        if graph.files[i].path.endsWith(suffix) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn hasKey(graph: ModuleGraph, key: String): Bool {
+    let i = 0;
+    while i < graph.files.length() {
+        if graph.files[i].key == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn buildOk(entry: String): ModuleGraph {
+    let outcome = buildGraph(entry);
+    if outcome.errors.length > 0 {
+        let d0 = outcome.errors[0];
+        assert(false, "graph build failed: " + d0.code.asStr() + " " + d0.message);
+        return outcome.graph as ModuleGraph;
+    }
+    return outcome.graph as ModuleGraph;
+}
+
+fn resolveOk(graph: ModuleGraph): Module {
+    let r = resolveGraph(graph);
+    if r.isErr() {
+        assert(false, "resolve failed");
+        return new Module([], [], "", [], false);
+    }
+    return r.unwrap();
+}
+
+fn firstErrorText(entry: String): String {
+    let outcome = buildGraph(entry);
+    if outcome.errors.length == 0 {
+        return "";
+    }
+    let d = outcome.errors[0];
+    return d.code.asStr() + " " + d.message;
+}
+
+test fn graphOrdersDepsFirst() {
+    let dir = scratch("order");
+    writeFile(dir + "/main.rnx", "import \{ add } from \"./math\";\nfn Main(): Int \{ return add(1, 2); }\n");
+    writeFile(dir + "/math.rnx", "public fn add(a: Int, b: Int): Int \{ return a + b; }\n");
+    let g = buildOk(dir + "/main.rnx");
+    assert(g.files.length >= 2, "graph files");
+    assert(g.files[0].path.endsWith("/math.rnx"), "deps first: " + g.files[0].path);
+    assert(g.files[1].path.endsWith("/main.rnx"), "entry second");
+    assert(g.files[1].kind == "entry", "entry kind");
+    assert(g.files[1].key == "", "entry key empty");
+    cleanup(dir);
+}
+
+test fn resolveManglesAndRewritesCalls() {
+    let dir = scratch("mangle");
+    writeFile(dir + "/main.rnx", "import \{ add } from \"./math\";\nfn Main(): Int \{ return add(1, 2); }\n");
+    writeFile(dir + "/math.rnx", "public fn add(a: Int, b: Int): Int \{ return a + b; }\nfn local(): Int \{ return add(0, 0); }\n");
+    let g = buildOk(dir + "/main.rnx");
+    let names = declNames(resolveOk(g));
+    assert(hasName(names, "math.add"), "mangled add");
+    assert(hasName(names, "math.local"), "mangled local");
+    assert(hasName(names, "Main"), "main name");
+    cleanup(dir);
+}
+
+test fn wildcardAndAliasImports() {
+    let dir = scratch("wildcard");
+    writeFile(dir + "/main.rnx", "import * from \"./lib\";\nimport \{ thing as other } from \"./lib\";\nfn Main(): Int \{ return thing() + other(); }\n");
+    writeFile(dir + "/lib.rnx", "public fn thing(): Int \{ return 21; }\n");
+    let g = buildOk(dir + "/main.rnx");
+    let names = declNames(resolveOk(g));
+    assert(hasName(names, "lib.thing"), "wildcard thing mangled");
+    cleanup(dir);
+}
+
+test fn nestedKeysUsePath() {
+    let dir = scratch("nested");
+    writeFile(dir + "/main.rnx", "import \{ v } from \"./util/vec\";\nfn Main(): Int \{ return v(); }\n");
+    writeFile(dir + "/util/vec.rnx", "public fn v(): Int \{ return 7; }\n");
+    let g = buildOk(dir + "/main.rnx");
+    assert(hasKey(g, "util.vec"), "nested key util.vec");
+    cleanup(dir);
+}
+
+test fn localVariableShadowsImport() {
+    let dir = scratch("shadow");
+    writeFile(dir + "/main.rnx", "import \{ add } from \"./math\";\nfn Main(): Int \{ let add = 40; return add + 2; }\n");
+    writeFile(dir + "/math.rnx", "public fn add(a: Int, b: Int): Int \{ return a + b; }\n");
+    let g = buildOk(dir + "/main.rnx");
+    let names = declNames(resolveOk(g));
+    assert(hasName(names, "math.add"), "shadow decl still mangled");
+    cleanup(dir);
+}
+
+test fn privateImportFailsE203() {
+    let dir = scratch("private");
+    writeFile(dir + "/main.rnx", "import \{ hidden } from \"./lib\";\nfn Main(): Int \{ return hidden(); }\n");
+    writeFile(dir + "/lib.rnx", "private fn hidden(): Int \{ return 1; }\n");
+    let g = buildOk(dir + "/main.rnx");
+    let r = resolveGraph(g);
+    assert(r.isErr(), "private import should fail resolve");
+    let d = errOfDiag(r);
+    assert(d.code.asStr() == "E203", "private code E203 got " + d.code.asStr());
+    assert(d.message.indexOf("is private in") >= 0, "private message: " + d.message);
+    cleanup(dir);
+}
+
+fn errOfDiag(r: Result<Module, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(d): return d;
+        case.Ok(m): return new Diagnostic(Code.E108, "none");
+    }
+}
+
+test fn relativeProbesModAndIndex() {
+    let dir = scratch("probes");
+    writeFile(dir + "/main.rnx", "import \{ a } from \"./dir_a\";\nimport \{ b } from \"./dir_b\";\nfn Main(): Int \{ return a() + b(); }\n");
+    writeFile(dir + "/dir_a/mod.rnx", "public fn a(): Int \{ return 20; }\n");
+    writeFile(dir + "/dir_b/index.rnx", "public fn b(): Int \{ return 22; }\n");
+    let g = buildOk(dir + "/main.rnx");
+    assert(hasFileSuffix(g, "/dir_a/mod.rnx"), "mod probe");
+    assert(hasFileSuffix(g, "/dir_b/index.rnx"), "index probe");
+    cleanup(dir);
+}
+
+test fn relativeMissingListsProbedPaths() {
+    let dir = scratch("missing");
+    writeFile(dir + "/main.rnx", "import \{ x } from \"./ghost\";\nfn Main(): Int \{ return 0; }\n");
+    let text = firstErrorText(dir + "/main.rnx");
+    assert(text.indexOf("cannot resolve module `./ghost`: tried") >= 0, "missing message: " + text);
+    assert(text.indexOf("ghost.rnx") >= 0, "missing lists rnx probe");
+    assert(text.indexOf("ghost/mod.rnx") >= 0, "missing lists mod probe");
+    assert(text.indexOf("ghost/index.rnx") >= 0, "missing lists index probe");
+    cleanup(dir);
+}
+
+test fn packagesResolveEntryAndSubmodule() {
+    let dir = scratch("pathdep");
+    writeManifest(dir + "/app", "export default \{ project: \{ name: \"app\", version: \"0.1.0\" }, entries: \{ main: \"src/main.rnx\" }, dependencies: \{ dep_math: \{ path: \"../dep\" } } }");
+    writeFile(dir + "/app/src/main.rnx", "import \{ add } from \"dep_math\";\nimport \{ double } from \"dep_math/util\";\nfn Main(): Int \{ return double(add(1, 2)); }\n");
+    writeManifest(dir + "/dep", "export default \{ project: \{ name: \"dep_math\", version: \"0.1.0\" }, entries: \{ main: \"src/lib.rnx\" } }");
+    writeFile(dir + "/dep/src/lib.rnx", "public fn add(a: Int, b: Int): Int \{ return a + b; }\n");
+    writeFile(dir + "/dep/src/util.rnx", "public fn double(x: Int): Int \{ return x * 2; }\n");
+    let g = buildOk(dir + "/app/src/main.rnx");
+    assert(hasKey(g, "dep_math.src.lib"), "dep lib key");
+    assert(hasKey(g, "dep_math.src.util"), "dep util key");
+    let names = declNames(resolveOk(g));
+    assert(hasName(names, "dep_math.src.lib.add"), "dep add mangled");
+    cleanup(dir);
+}
+
+test fn packagesCycleIsE107() {
+    let dir = scratch("cycle");
+    writeManifest(dir + "/a", "export default \{ project: \{ name: \"a\", version: \"0.1.0\" }, entries: \{ main: \"src/lib.rnx\" }, dependencies: \{ b: \{ path: \"../b\" } } }");
+    writeFile(dir + "/a/src/lib.rnx", "import \{ g } from \"b\";\npublic fn f(): Int \{ return g(); }\n");
+    writeManifest(dir + "/b", "export default \{ project: \{ name: \"b\", version: \"0.1.0\" }, entries: \{ main: \"src/lib.rnx\" }, dependencies: \{ a: \{ path: \"../a\" } } }");
+    writeFile(dir + "/b/src/lib.rnx", "import \{ f } from \"a\";\npublic fn g(): Int \{ return f(); }\n");
+    let text = firstErrorText(dir + "/a/src/lib.rnx");
+    assert(text.indexOf("E107") == 0, "cycle code E107: " + text);
+    assert(text.indexOf("circular package dependency") >= 0, "cycle message: " + text);
+    cleanup(dir);
+}
+
+test fn packagesUnknownIsE108() {
+    let dir = scratch("unknownpkg");
+    writeManifest(dir, "export default \{ project: \{ name: \"app\", version: \"0.1.0\" }, entries: \{ main: \"main.rnx\" } }");
+    writeFile(dir + "/main.rnx", "import \{ x } from \"ghost\";\nfn Main(): Int \{ return 0; }\n");
+    let text = firstErrorText(dir + "/main.rnx");
+    assert(text.indexOf("E108") == 0, "unknown code: " + text);
+    assert(text.indexOf("unknown package dependency `ghost`") >= 0, "unknown message: " + text);
+    cleanup(dir);
+}
+
+test fn schemePrefixIsE108WithScopedHint() {
+    let dir = scratch("scheme");
+    writeFile(dir + "/main.rnx", "import \{ X } from \"std:time\";\nfn Main(): Int \{ return 0; }\n");
+    let outcome = buildGraph(dir + "/main.rnx");
+    assert(outcome.errors.length > 0, "scheme should fail");
+    let d = outcome.errors[0];
+    assert(d.code.asStr() == "E108", "scheme code");
+    assert(d.hint != null, "scheme hint present");
+    assert((d.hint as String).indexOf("@std/time") >= 0, "scheme hint text: " + (d.hint as String));
+    cleanup(dir);
+}
+
+test fn workspaceSiblingNeedsNoExplicitPath() {
+    let dir = scratch("wssib");
+    writeManifest(dir, "export default \{ workspace: \{ members: [\"main_m\", \"calc\"] } }");
+    writeManifest(dir + "/main_m", "export default \{ project: \{ name: \"main_m\", version: \"0.1.0\" }, entries: \{ main: \"src/main.rnx\" } }");
+    writeFile(dir + "/main_m/src/main.rnx", "import \{ score } from \"calc\";\nfn Main(): Int \{ return score(); }\n");
+    writeManifest(dir + "/calc", "export default \{ project: \{ name: \"calc\", version: \"0.1.0\" }, entries: \{ main: \"src/lib.rnx\" } }");
+    writeFile(dir + "/calc/src/lib.rnx", "public fn score(): Int \{ return 42; }\n");
+    let g = buildOk(dir + "/main_m/src/main.rnx");
+    assert(hasKey(g, "calc.src.lib"), "sibling key");
+    let names = declNames(resolveOk(g));
+    assert(hasName(names, "calc.src.lib.score"), "sibling score mangled");
+    cleanup(dir);
+}
+
+test fn stdVirtualModuleResolves() {
+    if Env.get("RNX_VENDOR_DIR") != "" {
+        let dir = scratch("stdtime");
+        writeFile(dir + "/main.rnx", "import \{ Clock } from \"@std/time\";\nfn Main(): Int \{ return 0; }\n");
+        let g = buildOk(dir + "/main.rnx");
+        assert(hasFileSuffix(g, "@std/time"), "std time virtual file");
+        cleanup(dir);
+    }
+}
+
+test fn unknownStdModuleErrors() {
+    let dir = scratch("badstd");
+    writeFile(dir + "/main.rnx", "import \{ X } from \"@std/bogus\";\nfn Main(): Int \{ return 0; }\n");
+    let text = firstErrorText(dir + "/main.rnx");
+    assert(text.indexOf("E108") == 0, "bad std code: " + text);
+    assert(text.indexOf("unknown standard library module") >= 0, "bad std message: " + text);
+    cleanup(dir);
+}

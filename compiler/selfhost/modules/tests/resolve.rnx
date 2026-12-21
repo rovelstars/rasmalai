@@ -1,0 +1,124 @@
+import {
+    parseProjectConfigText,
+    resolveDefaults,
+    projectResolve,
+    emptyCliOverrides,
+    CliOverrides,
+    ProjectConfig
+} from "../lib";
+import { Env } from "@std/env";
+
+fn cfg(text: String): ProjectConfig {
+    let r = parseProjectConfigText(text);
+    if r.isErr() {
+        assert(false, "config parse failed");
+        return parseProjectConfigText("export default \{ project: \{ name: \"x\", version: \"0\" } }").unwrap();
+    }
+    return r.unwrap();
+}
+
+fn noOverrides(): CliOverrides {
+    return emptyCliOverrides();
+}
+
+test fn defaultsMatchCurrentBehavior() {
+    let c = resolveDefaults("release", noOverrides());
+    assert(c.profile == "release", "profile");
+    assert(c.lto == "Thin", "lto");
+    assert(c.optLevel == 1, "opt_level");
+    assert(!c.debug, "debug");
+    assert(c.jobs < 0, "jobs none");
+    assert(c.memoryCap < 0, "memory_cap none");
+    assert(c.nativePrefer == "None", "native_prefer");
+    assert(c.backtrace == "auto", "backtrace");
+    assert(c.maxFrames == 8, "max_frames");
+    assert(c.maxFramesFull == 64, "max_frames_full");
+    assert(c.sourceName("lto") == "BuiltIn", "lto source");
+}
+
+test fn mergesDefaultAndNamedProfiles() {
+    let p = cfg("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    profiles: \{\n        default: \{ lto: \"fat\", jobs: 4 },\n        release: \{ lto: \"thin\" },\n        dev: \{ lto: \"off\", debug: true },\n        bench: \{ opt_level: 0 }\n    }\n}\n");
+    let rel = projectResolve(p, "release", noOverrides());
+    assert(rel.isOk(), "release resolve");
+    let r = rel.unwrap();
+    assert(r.lto == "Thin", "release lto");
+    assert(r.jobs == 4, "release jobs");
+    assert(r.sourceName("lto") == "ModeProfile", "release lto source");
+    assert(r.sourceName("jobs") == "DefaultProfile", "release jobs source");
+    let dev = projectResolve(p, "dev", noOverrides()).unwrap();
+    assert(dev.lto == "Off", "dev lto");
+    assert(dev.debug, "dev debug");
+    let bench = projectResolve(p, "bench", noOverrides()).unwrap();
+    assert(bench.lto == "Fat", "bench lto");
+    assert(bench.optLevel == 0, "bench opt_level");
+    let check = projectResolve(p, "check", noOverrides()).unwrap();
+    assert(check.lto == "Fat", "check lto");
+}
+
+test fn overridesBeatProfiles() {
+    let p = cfg("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    profiles: \{\n        default: \{ lto: \"fat\", opt_level: 1 },\n        release: \{ lto: \"thin\" }\n    }\n}\n");
+    let ov = new CliOverrides(1, "Thin", 0, -1, -1, -1, "", "", 2, -1);
+    let r = projectResolve(p, "release", ov).unwrap();
+    assert(r.optLevel == 0, "override opt_level");
+    assert(r.lto == "Off", "override lto disable wins");
+    assert(r.maxFrames == 2, "override max_frames");
+    assert(r.sourceName("lto") == "Cli", "lto source cli");
+    assert(r.sourceName("opt_level") == "Cli", "opt source cli");
+}
+
+test fn diagnosticsResolveFromProfileLayers() {
+    let p = cfg("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    profiles: \{\n        default: \{ diagnostics: \{ backtrace: \"on\", max_frames: 12 } },\n        dev: \{ diagnostics: \{ backtrace: \"full\" } }\n    }\n}\n");
+    let dev = projectResolve(p, "dev", noOverrides()).unwrap();
+    assert(dev.backtrace == "full", "dev backtrace");
+    assert(dev.maxFrames == 12, "dev max_frames");
+    assert(dev.maxFramesFull == 64, "dev max_frames_full");
+    assert(dev.sourceName("backtrace") == "ModeProfile", "backtrace source");
+    assert(dev.sourceName("max_frames") == "DefaultProfile", "max_frames source");
+}
+
+test fn resolverIgnoresEnvironment() {
+    Env.set("RNX_RUST_LTO_MODE", "fat");
+    Env.set("RNX_BACKTRACE", "full");
+    let p = cfg("export default \{ project: \{ name: \"demo\", version: \"0.1.0\" } }");
+    let r = projectResolve(p, "release", noOverrides()).unwrap();
+    assert(r.lto == "Thin", "env lto ignored");
+    assert(r.backtrace == "auto", "env backtrace ignored");
+}
+
+test fn fingerprintIsStableAndOrdered() {
+    let p = cfg("export default \{\n    project: \{ name: \"demo\", version: \"0.1.0\" },\n    profiles: \{\n        default: \{ lto: \"fat\" },\n        release: \{ jobs: 3 }\n    }\n}\n");
+    let a = projectResolve(p, "release", noOverrides()).unwrap().fingerprint();
+    let b = projectResolve(p, "release", noOverrides()).unwrap().fingerprint();
+    assert(a == b, "fingerprint stable");
+    assert(a.indexOf("lto=Fat") >= 0, "fingerprint lto: " + a);
+    assert(a.indexOf("jobs=3") >= 0, "fingerprint jobs: " + a);
+    let lines = a.split("\n");
+    let keys: Array<String> = [];
+    let i = 0;
+    while i < lines.length() {
+        if lines[i] != "" {
+            let eq = lines[i].indexOf("=");
+            keys.push(lines[i].slice(0, eq));
+        }
+        i = i + 1;
+    }
+    assert(keys.length() == 10, "fingerprint key count");
+    assert(keys[0] == "backtrace" && keys[9] == "profile", "fingerprint order");
+}
+
+test fn unknownProfileIsRejected() {
+    let p = cfg("export default \{ project: \{ name: \"demo\", version: \"0.1.0\" } }");
+    let r = projectResolve(p, "prod", noOverrides());
+    assert(r.isErr(), "unknown profile should fail");
+    let e = "";
+    switch r {
+        case.Err(m):
+        e = m;
+        pass;
+        case.Ok(v):
+        e = "";
+        pass;
+    }
+    assert(e.indexOf("unknown profile 'prod'") >= 0, "unknown profile message: " + e);
+    assert(e.indexOf("default, dev, debug, release, bench, test, run, check, repl") >= 0, "unknown profile list: " + e);
+}

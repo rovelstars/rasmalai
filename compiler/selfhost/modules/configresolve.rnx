@@ -1,0 +1,335 @@
+//! Profile and override resolution, ported from
+//! `compiler/frontend/src/config/resolve.rs`: built-in defaults,
+//! default-profile and named-mode overlays, then CLI overrides,
+//! with per-setting source tracking and a stable fingerprint.
+//! The environment is deliberately not consulted, matching the
+//! Rust resolver (`resolver_ignores_environment`).
+import {
+    ProjectConfig,
+    ProfileSettings,
+    DiagnosticsSettings,
+    Profiles
+} from "./project";
+
+export enum SettingSource {
+    BuiltIn,
+    DefaultProfile,
+    ModeProfile,
+    Env,
+    Cli
+}
+
+fn settingSourceName(s: SettingSource): String {
+    switch s {
+        case.BuiltIn: return "BuiltIn";
+        case.DefaultProfile: return "DefaultProfile";
+        case.ModeProfile: return "ModeProfile";
+        case.Env: return "Env";
+        case.Cli: return "Cli";
+    }
+}
+
+export class CliOverrides {
+    let ltoDisable: Int;
+    let ltoMode: String;
+    let optLevel: Int;
+    let debug: Int;
+    let jobs: Int;
+    let memoryCap: Int;
+    let nativePrefer: String;
+    let backtrace: String;
+    let maxFrames: Int;
+    let maxFramesFull: Int;
+
+    init(ltoDisable: Int, ltoMode: String, optLevel: Int, debug: Int, jobs: Int, memoryCap: Int, nativePrefer: String, backtrace: String, maxFrames: Int, maxFramesFull: Int) {
+        this.ltoDisable = ltoDisable;
+        this.ltoMode = ltoMode;
+        this.optLevel = optLevel;
+        this.debug = debug;
+        this.jobs = jobs;
+        this.memoryCap = memoryCap;
+        this.nativePrefer = nativePrefer;
+        this.backtrace = backtrace;
+        this.maxFrames = maxFrames;
+        this.maxFramesFull = maxFramesFull;
+    }
+}
+
+fn emptyCliOverrides(): CliOverrides {
+    return new CliOverrides(-1, "", -1, -1, -1, -1, "", "", -1, -1);
+}
+
+export class ResolvedConfig {
+    let profile: String;
+    let lto: String;
+    let optLevel: Int;
+    let debug: Bool;
+    let jobs: Int;
+    let memoryCap: Int;
+    let nativePrefer: String;
+    let backtrace: String;
+    let maxFrames: Int;
+    let maxFramesFull: Int;
+    let sourceKeys: Array<String>;
+    let sourceValues: Array<SettingSource>;
+
+    init(profile: String, lto: String, optLevel: Int, debug: Bool, jobs: Int, memoryCap: Int, nativePrefer: String, backtrace: String, maxFrames: Int, maxFramesFull: Int, sourceKeys: Array<String>, sourceValues: Array<SettingSource>) {
+        this.profile = profile;
+        this.lto = lto;
+        this.optLevel = optLevel;
+        this.debug = debug;
+        this.jobs = jobs;
+        this.memoryCap = memoryCap;
+        this.nativePrefer = nativePrefer;
+        this.backtrace = backtrace;
+        this.maxFrames = maxFrames;
+        this.maxFramesFull = maxFramesFull;
+        this.sourceKeys = sourceKeys;
+        this.sourceValues = sourceValues;
+    }
+
+    fn setSource(key: String, value: SettingSource): Void {
+        let i = 0;
+        while i < this.sourceKeys.length() {
+            if this.sourceKeys[i] == key {
+                this.sourceValues[i] = value;
+                return;
+            }
+            i = i + 1;
+        }
+        this.sourceKeys.push(key);
+        this.sourceValues.push(value);
+    }
+
+    fn sourceOf(key: String): SettingSource {
+        let i = 0;
+        while i < this.sourceKeys.length() {
+            if this.sourceKeys[i] == key {
+                return this.sourceValues[i];
+            }
+            i = i + 1;
+        }
+        return SettingSource.BuiltIn;
+    }
+
+    fn sourceName(key: String): String {
+        return settingSourceName(this.sourceOf(key));
+    }
+
+    fn fingerprint(): String {
+        let keys = ["backtrace", "debug", "jobs", "lto", "max_frames", "max_frames_full", "memory_cap", "native_prefer", "opt_level", "profile"];
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < keys.length() {
+            let key = keys[i];
+            let value = "";
+            if key == "profile" {
+                value = this.profile;
+            } else if key == "lto" {
+                value = this.lto;
+            } else if key == "opt_level" {
+                value = this.optLevel.toString();
+            } else if key == "debug" {
+                if this.debug {
+                    value = "true";
+                } else {
+                    value = "false";
+                }
+            } else if key == "jobs" {
+                if this.jobs < 0 {
+                    value = "none";
+                } else {
+                    value = this.jobs.toString();
+                }
+            } else if key == "memory_cap" {
+                if this.memoryCap < 0 {
+                    value = "none";
+                } else {
+                    value = this.memoryCap.toString();
+                }
+            } else if key == "native_prefer" {
+                value = this.nativePrefer;
+            } else if key == "backtrace" {
+                value = this.backtrace;
+            } else if key == "max_frames" {
+                value = this.maxFrames.toString();
+            } else if key == "max_frames_full" {
+                value = this.maxFramesFull.toString();
+            }
+            parts.push(key + "=" + value + "\n");
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+}
+
+fn ltoDebugName(s: String): String {
+    if s == "off" {
+        return "Off";
+    }
+    if s == "fat" {
+        return "Fat";
+    }
+    return "Thin";
+}
+
+fn preferDebugName(s: String): String {
+    if s == "system" {
+        return "System";
+    }
+    if s == "bundled" {
+        return "Bundled";
+    }
+    return "None";
+}
+
+fn builtInSources(): Array<SettingSource> {
+    return[
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn,
+        SettingSource.BuiltIn];
+}
+
+fn sourceKeysList(): Array<String> {
+    return["backtrace", "debug", "jobs", "lto", "max_frames", "max_frames_full", "memory_cap", "native_prefer", "opt_level", "profile"];
+}
+
+fn applySettings(config: ResolvedConfig, settings: ProfileSettings, source: SettingSource): Void {
+    if settings.lto != "" {
+        config.lto = ltoDebugName(settings.lto);
+        config.setSource("lto", source);
+    }
+    if settings.optLevel >= 0 {
+        config.optLevel = settings.optLevel;
+        config.setSource("opt_level", source);
+    }
+    if settings.debug >= 0 {
+        config.debug = settings.debug == 1;
+        config.setSource("debug", source);
+    }
+    if settings.jobs >= 0 {
+        config.jobs = settings.jobs;
+        config.setSource("jobs", source);
+    }
+    if settings.memoryCap >= 0 {
+        config.memoryCap = settings.memoryCap;
+        config.setSource("memory_cap", source);
+    }
+    if settings.nativePrefer != "" {
+        config.nativePrefer = preferDebugName(settings.nativePrefer);
+        config.setSource("native_prefer", source);
+    }
+    let diag = settings.diagnostics;
+    if diag != null {
+        let dd = diag as DiagnosticsSettings;
+        if dd.backtrace != "" {
+            config.backtrace = dd.backtrace;
+            config.setSource("backtrace", source);
+        }
+        if dd.maxFrames >= 0 {
+            config.maxFrames = dd.maxFrames;
+            config.setSource("max_frames", source);
+        }
+        if dd.maxFramesFull >= 0 {
+            config.maxFramesFull = dd.maxFramesFull;
+            config.setSource("max_frames_full", source);
+        }
+    }
+}
+
+fn applyOverrides(config: ResolvedConfig, overrides: CliOverrides): Void {
+    if overrides.ltoMode != "" {
+        config.lto = overrides.ltoMode;
+        config.setSource("lto", SettingSource.Cli);
+    }
+    if overrides.ltoDisable == 1 {
+        config.lto = "Off";
+        config.setSource("lto", SettingSource.Cli);
+    }
+    if overrides.optLevel >= 0 {
+        config.optLevel = overrides.optLevel;
+        config.setSource("opt_level", SettingSource.Cli);
+    }
+    if overrides.debug >= 0 {
+        config.debug = overrides.debug == 1;
+        config.setSource("debug", SettingSource.Cli);
+    }
+    if overrides.jobs >= 0 {
+        config.jobs = overrides.jobs;
+        config.setSource("jobs", SettingSource.Cli);
+    }
+    if overrides.memoryCap >= 0 {
+        config.memoryCap = overrides.memoryCap;
+        config.setSource("memory_cap", SettingSource.Cli);
+    }
+    if overrides.nativePrefer != "" {
+        config.nativePrefer = overrides.nativePrefer;
+        config.setSource("native_prefer", SettingSource.Cli);
+    }
+    if overrides.backtrace != "" {
+        config.backtrace = overrides.backtrace;
+        config.setSource("backtrace", SettingSource.Cli);
+    }
+    if overrides.maxFrames >= 0 {
+        config.maxFrames = overrides.maxFrames;
+        config.setSource("max_frames", SettingSource.Cli);
+    }
+    if overrides.maxFramesFull >= 0 {
+        config.maxFramesFull = overrides.maxFramesFull;
+        config.setSource("max_frames_full", SettingSource.Cli);
+    }
+}
+
+fn resolveDefaults(profile: String, overrides: CliOverrides): ResolvedConfig {
+    let config = new ResolvedConfig(
+        profile,
+        "Thin",
+        1,
+        false,
+        -1,
+        -1,
+        "None",
+        "auto",
+        8,
+        64,
+        sourceKeysList(),
+        builtInSources());
+        applyOverrides(config, overrides);
+        return config;
+}
+
+fn profileNamesList(): Array<String> {
+    return["default", "dev", "debug", "release", "bench", "test", "run", "check", "repl"];
+}
+
+fn projectResolve(config: ProjectConfig, profile: String, overrides: CliOverrides): Result<ResolvedConfig, String> {
+    let names = profileNamesList();
+    let known = false;
+    let i = 0;
+    while i < names.length() {
+        if names[i] == profile {
+            known = true;
+        }
+        i = i + 1;
+    }
+    if !known {
+        return Result.Err<ResolvedConfig, String>("unknown profile '" + profile + "' in 'profiles'; expected one of default, dev, debug, release, bench, test, run, check, repl");
+    }
+    let resolved = resolveDefaults(profile, emptyCliOverrides());
+    applySettings(resolved, config.profiles.defaultSettings, SettingSource.DefaultProfile);
+    if profile != "default" {
+        let mode = config.profiles.modeNamed(profile);
+        if mode != null {
+            applySettings(resolved, mode as ProfileSettings, SettingSource.ModeProfile);
+        }
+    }
+    applyOverrides(resolved, overrides);
+    return Result.Ok<ResolvedConfig, String>(resolved);
+}

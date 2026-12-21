@@ -1,0 +1,296 @@
+//! Shared string and path helpers for the project/config/module-graph
+//! port. Paths are plain strings here; Rust `PathBuf` display uses `/`
+//! separators on this platform, which matches these helpers.
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn cmpStrings(a: String, b: String): Int {
+    let i = 0;
+    let al = a.length();
+    let bl = b.length();
+    let n = al;
+    if bl < n {
+        n = bl;
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if al == bl {
+        return 0;
+    }
+    if al < bl {
+        return -1;
+    }
+    return 1;
+}
+
+fn sortStrings(xs: Array<String>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStrings(xs[j - 1], v) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn dedupSortedStrings(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        if out.length() == 0 || out[out.length() - 1] != xs[i] {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn containsString(xs: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn splitPath(p: String): Array<String> {
+    return p.split("/");
+}
+
+fn joinPath(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if b == "" {
+        return a;
+    }
+    if b.charCodeAt(0) == 47 {
+        return b;
+    }
+    if a.endsWith("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn isAbsPath(p: String): Bool {
+    return p.length() > 0 && p.charCodeAt(0) == 47;
+}
+
+fn parentPath(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == -1 {
+        return ".";
+    }
+    if cut == 0 {
+        return "/";
+    }
+    return p.slice(0, cut);
+}
+
+fn baseName(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return "";
+    }
+    if end == 1 && p.charCodeAt(0) == 47 {
+        return "/";
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    return p.slice(cut + 1, end);
+}
+
+fn pathExt(p: String): String {
+    let b = baseName(p);
+    let dot = -1;
+    let i = 0;
+    while i < b.length() {
+        if b.charCodeAt(i) == 46 {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if dot <= 0 {
+        return "";
+    }
+    return b.slice(dot, b.length());
+}
+
+fn hasExt(p: String): Bool {
+    return pathExt(p) != "";
+}
+
+fn stripExt(p: String): String {
+    let e = pathExt(p);
+    if e == "" {
+        return p;
+    }
+    return p.slice(0, p.length() - e.length());
+}
+
+fn normalizeLexical(p: String): String {
+    let abs = isAbsPath(p);
+    let segs = p.split("/");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < segs.length() {
+        let seg = segs[i];
+        if seg == "" || seg == "." {
+            pass;
+        } else if seg == ".." {
+            if out.length() > 0 && out[out.length() - 1] != ".." {
+                let rebuilt: Array<String> = [];
+                let k = 0;
+                while k < out.length() - 1 {
+                    rebuilt.push(out[k]);
+                    k = k + 1;
+                }
+                out = rebuilt;
+            } else if !abs {
+                out.push("..");
+            }
+        } else {
+            out.push(seg);
+        }
+        i = i + 1;
+    }
+    let joined = out.join("/");
+    if abs {
+        if joined == "" {
+            return "/";
+        }
+        return "/" + joined;
+    }
+    return joined;
+}
+
+fn startsWithPath(p: String, prefix: String): Bool {
+    if prefix == "" {
+        return true;
+    }
+    if p == prefix {
+        return true;
+    }
+    let pre = prefix;
+    if !pre.endsWith("/") {
+        pre = pre + "/";
+    }
+    return p.startsWith(pre);
+}
+
+fn stripPrefixPath(p: String, prefix: String): String {
+    if p == prefix {
+        return "";
+    }
+    let pre = prefix;
+    if !pre.endsWith("/") {
+        pre = pre + "/";
+    }
+    if p.startsWith(pre) {
+        return p.slice(pre.length(), p.length());
+    }
+    return p;
+}
+
+fn canonicalOrSelf(p: String): String {
+    let r = fs.canonicalize(p);
+    if r.isOk() {
+        return r.unwrap();
+    }
+    return p;
+}
+
+fn absolutize(p: String): String {
+    if isAbsPath(p) {
+        return p;
+    }
+    return joinPath(Env.cwd(), p);
+}
+
+fn readTextOrErr(p: String): Result<String, String> {
+    return fs.readText(p);
+}
+
+fn isDirPath(p: String): Bool {
+    return fs.isDir(p);
+}
+
+fn isFilePath(p: String): Bool {
+    return fs.isFile(p);
+}
+
+fn existsPath(p: String): Bool {
+    return fs.exists(p);
+}
+
+fn listDirSorted(p: String): Array<String> {
+    let r = fs.readDir(p);
+    if r.isErr() {
+        return[];
+    }
+    let names = r.unwrap();
+    sortStrings(names);
+    return names;
+}
+
+fn lastSeg(parts: Array<String>): String {
+    if parts.length() == 0 {
+        return "";
+    }
+    return parts[parts.length() - 1];
+}
+
+fn removeAtStr(xs: Array<String>, idx: Int): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        if i != idx {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn setArrayStrLen(xs: Array<String>, n: Int): Void {
+    // No truncate primitive is used in this package; callers rebuild.
+    let _n = n;
+    let _x = xs.length();
+}

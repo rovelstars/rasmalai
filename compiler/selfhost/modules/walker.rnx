@@ -1,0 +1,1667 @@
+//! Unified AST walker for module resolution: the Rust
+//! `RefScan` (prelude-prune name collection in `modules.rs`) and
+//! the `Rewriter` (qualify-and-merge renaming) share one
+//! traversal. Mode 0 collects referenced names for pruning;
+//! mode 1 rewrites identifiers, types, macro calls, and
+//! namespace references in place on cloned decls. The traversal
+//! order and scoping follow the two Rust walkers case by case;
+//! the few places where they differ (attrs, type parameters,
+//! pattern binds, `if let` scoping) branch on the mode.
+import {
+    Decl,
+    ClassMember,
+    FnDecl,
+    Param,
+    Block,
+    Stmt,
+    Expr,
+    Type,
+    Pattern,
+    IfCond,
+    Else,
+    ForBinding,
+    SwitchExprBody,
+    InterpPart,
+    MarkupChild,
+    ImportClause,
+    ExportClause,
+    Spanned,
+    Module,
+    Attr,
+    recordEntryValue,
+    mapEntryValue,
+    FnType,
+    FnBody,
+    CatchClause,
+    NativeFnSig,
+    SwitchCase,
+    SwitchExprCase
+} from "../lexer/lib";
+import { Span } from "../diagnostics/lib";
+import { containsString } from "./util";
+
+export class NameMap {
+    let names: Array<String>;
+    let vals: Array<String>;
+
+    init() {
+        this.names = [];
+        this.vals = [];
+    }
+
+    fn has(key: String): Bool {
+        return containsString(this.names, key);
+    }
+
+    fn val(key: String): String {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == key {
+                return this.vals[i];
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    fn set(key: String, value: String): Void {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == key {
+                this.vals[i] = value;
+                return;
+            }
+            i = i + 1;
+        }
+        this.names.push(key);
+        this.vals.push(value);
+    }
+
+    fn orInsert(key: String, value: String): Void {
+        if !this.has(key) {
+            this.names.push(key);
+            this.vals.push(value);
+        }
+    }
+
+    fn keysSorted(): Array<String> {
+        let out: Array<String> = [];
+        let i = 0;
+        while i < this.names.length() {
+            out.push(this.names[i]);
+            i = i + 1;
+        }
+        sortStrs(out);
+        return out;
+    }
+}
+
+fn sortStrs(xs: Array<String>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpStr(xs[j - 1], v) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn cmpStr(a: String, b: String): Int {
+    let i = 0;
+    let n = a.length();
+    if b.length() < n {
+        n = b.length();
+    }
+    while i < n {
+        let ac = a.charCodeAt(i);
+        let bc = b.charCodeAt(i);
+        if ac != bc {
+            if ac < bc {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    if a.length() < b.length() {
+        return -1;
+    }
+    return 1;
+}
+
+fn isFoundationTypeName(name: String): Bool {
+    let names = [
+        "Int", "Int64", "Int32", "Int16", "Int8", "UInt", "UInt64", "UInt32",
+        "UInt16", "UInt8", "Short", "Byte", "Float", "Float64", "Float32",
+        "FastFloat", "FastFloat64", "FastFloat32", "Bool", "String", "Char",
+        "Array", "Any", "Void", "Null", "GenRef", "Pointer", "Address", "Range"];
+        return containsString(names, name);
+}
+
+fn scopeBuiltinName(name: String): Bool {
+    let names = ["assert", "typeOf", "Pointer", "Address", "CPU", "__testCheck", "IO", "Thread", "ThreadPool"];
+    return containsString(names, name);
+}
+
+fn nsClassName(alias: String, key: String): String {
+    return "__ns_" + key + "." + alias;
+}
+
+export class Walker {
+    let mode: Int;
+    let scanNames: Array<String>;
+    let hasAsync: Bool;
+    let localsStack: Array<Array<String>>;
+    let typeParamStack: Array<Array<String>>;
+    let own: NameMap;
+    let aliases: NameMap;
+    let namespaces: NameMap;
+    let macros: NameMap;
+    let data: NameMap;
+
+    init(mode: Int, own: NameMap, aliases: NameMap, namespaces: NameMap, macros: NameMap, data: NameMap) {
+        this.mode = mode;
+        this.scanNames = [];
+        this.hasAsync = false;
+        this.localsStack = [];
+        this.typeParamStack = [];
+        this.own = own;
+        this.aliases = aliases;
+        this.namespaces = namespaces;
+        this.macros = macros;
+        this.data = data;
+    }
+
+    fn isScan(): Bool {
+        return this.mode == 0;
+    }
+
+    fn addScan(name: String): Void {
+        if !containsString(this.scanNames, name) {
+            this.scanNames.push(name);
+        }
+        if name.indexOf(".") >= 0 {
+            let parts = name.split(".");
+            let i = 0;
+            while i < parts.length() {
+                if !containsString(this.scanNames, parts[i]) {
+                    this.scanNames.push(parts[i]);
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    fn pushScope(): Void {
+        let frame: Array<String> = [];
+        this.localsStack.push(frame);
+    }
+
+    fn popScope(): Void {
+        let rebuilt: Array<Array<String>> = [];
+        let i = 0;
+        while i < this.localsStack.length() - 1 {
+            rebuilt.push(this.localsStack[i]);
+            i = i + 1;
+        }
+        this.localsStack = rebuilt;
+    }
+
+    fn declare(name: String): Void {
+        if this.localsStack.length() == 0 {
+            return;
+        }
+        let top = this.localsStack[this.localsStack.length() - 1];
+        if !containsString(top, name) {
+            top.push(name);
+        }
+    }
+
+    fn inLocals(name: String): Bool {
+        let i = 0;
+        while i < this.localsStack.length() {
+            if containsString(this.localsStack[i], name) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn inTypeParams(name: String): Bool {
+        let i = 0;
+        while i < this.typeParamStack.length() {
+            if containsString(this.typeParamStack[i], name) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn pushTypeParams(params: Array<String>): Void {
+        let frame: Array<String> = [];
+        let i = 0;
+        while i < params.length() {
+            frame.push(params[i]);
+            i = i + 1;
+        }
+        this.typeParamStack.push(frame);
+    }
+
+    fn popTypeParams(): Void {
+        let rebuilt: Array<Array<String>> = [];
+        let i = 0;
+        while i < this.typeParamStack.length() - 1 {
+            rebuilt.push(this.typeParamStack[i]);
+            i = i + 1;
+        }
+        this.typeParamStack = rebuilt;
+    }
+
+    fn moduleWalk(m: Module): Void {
+        let i = 0;
+        while i < m.decls.length() {
+            this.declW(m.decls[i]);
+            i = i + 1;
+        }
+    }
+
+    fn attrsWalk(attrs: Array<Attr>): Void {
+        let i = 0;
+        while i < attrs.length() {
+            let j = 0;
+            while j < attrs[i].args.length() {
+                this.exprW(attrs[i].args[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn declW(sp: Spanned<Decl>): Void {
+        this.declNode(sp.node, sp);
+    }
+
+    fn declNode(node: Decl, sp: Spanned<Decl>): Void {
+        switch node {
+            case.Class(access, name, typeParams, extendsTy, withList, members, attrs, docs):
+            if this.isScan() {
+                this.attrsWalk(attrs);
+                this.pushTypeParams(typeParams);
+                if extendsTy != null {
+                    this.tyW(extendsTy as Type);
+                }
+                let wi = 0;
+                while wi < withList.length() {
+                    this.tyW(withList[wi]);
+                    wi = wi + 1;
+                }
+                let mi = 0;
+                while mi < members.length() {
+                    this.memberW(members[mi]);
+                    mi = mi + 1;
+                }
+                this.popTypeParams();
+                pass;
+            } else {
+                if extendsTy != null {
+                    this.tyW(extendsTy as Type);
+                }
+                let wi2 = 0;
+                while wi2 < withList.length() {
+                    this.tyW(withList[wi2]);
+                    wi2 = wi2 + 1;
+                }
+                let mi2 = 0;
+                while mi2 < members.length() {
+                    this.memberW(members[mi2]);
+                    mi2 = mi2 + 1;
+                }
+                pass;
+            }
+            pass;
+            case.Struct(access2, name2, typeParams2, members2, attrs2, docs2):
+            if this.isScan() {
+                this.attrsWalk(attrs2);
+                this.pushTypeParams(typeParams2);
+                let mi3 = 0;
+                while mi3 < members2.length() {
+                    this.memberW(members2[mi3]);
+                    mi3 = mi3 + 1;
+                }
+                this.popTypeParams();
+                pass;
+            } else {
+                let mi4 = 0;
+                while mi4 < members2.length() {
+                    this.memberW(members2[mi4]);
+                    mi4 = mi4 + 1;
+                }
+                pass;
+            }
+            pass;
+            case.Trait(access3, name3, members3, docs3):
+            let mi5 = 0;
+            while mi5 < members3.length() {
+                this.memberW(members3[mi5]);
+                mi5 = mi5 + 1;
+            }
+            pass;
+            case.Interface(access4, name4, typeParams4, members4, docs4):
+            if this.isScan() {
+                this.pushTypeParams(typeParams4);
+            }
+            let mi6 = 0;
+            while mi6 < members4.length() {
+                this.memberW(members4[mi6]);
+                mi6 = mi6 + 1;
+            }
+            if this.isScan() {
+                this.popTypeParams();
+            }
+            pass;
+            case.Extension(access5, target, members5, docs5):
+            this.tyW(target);
+            let mi7 = 0;
+            while mi7 < members5.length() {
+                this.memberW(members5[mi7]);
+                mi7 = mi7 + 1;
+            }
+            pass;
+            case.Enum(access6, name6, typeParams6, members6, attrs6, docs6):
+            if this.isScan() {
+                this.attrsWalk(attrs6);
+                this.pushTypeParams(typeParams6);
+                let mi8 = 0;
+                while mi8 < members6.length() {
+                    let pj = 0;
+                    while pj < members6[mi8].payload.length() {
+                        this.tyW(members6[mi8].payload[pj]);
+                        pj = pj + 1;
+                    }
+                    mi8 = mi8 + 1;
+                }
+                this.popTypeParams();
+                pass;
+            } else {
+                let mi9 = 0;
+                while mi9 < members6.length() {
+                    let pj2 = 0;
+                    while pj2 < members6[mi9].payload.length() {
+                        this.tyW(members6[mi9].payload[pj2]);
+                        pj2 = pj2 + 1;
+                    }
+                    mi9 = mi9 + 1;
+                }
+                pass;
+            }
+            pass;
+            case.Record(access7, name7, typeParams7, fields7, attrs7, docs7):
+            if this.isScan() {
+                this.pushTypeParams(typeParams7);
+            }
+            let fi = 0;
+            while fi < fields7.length() {
+                this.tyW(fields7[fi].ty);
+                fi = fi + 1;
+            }
+            if this.isScan() {
+                this.popTypeParams();
+            }
+            pass;
+            case.Fn(f):
+            this.funcW(f);
+            pass;
+            case.Const(access8, name8, ty8, value8, docs8):
+            if ty8 != null {
+                this.tyW(ty8 as Type);
+            }
+            this.exprW(value8);
+            pass;
+            case.Import(d):
+            if this.isScan() {
+                this.scanImportSpecs(d.clause);
+            }
+            pass;
+            case.ExportFrom(d2):
+            if this.isScan() {
+                this.scanExportSpecs(d2.clause);
+            }
+            pass;
+            case.ExportList(specs):
+            if this.isScan() {
+                let si = 0;
+                while si < specs.length() {
+                    this.addScan(specs[si].name);
+                    if specs[si].alias != null {
+                        this.addScan(specs[si].alias as String);
+                    }
+                    si = si + 1;
+                }
+            }
+            pass;
+            case.ExportDefault(dd):
+            if this.isScan() {
+                this.exprW(dd.expr);
+            }
+            pass;
+            case.Stmt(s):
+            if this.isScan() {
+                this.hasAsync = true;
+                this.stmtW(s);
+                pass;
+            } else {
+                this.pushScope();
+                this.stmtW(s);
+                this.popScope();
+                pass;
+            }
+            pass;
+        }
+    }
+
+    fn scanImportSpecs(clause: ImportClause): Void {
+        switch clause {
+            case.Named(specs):
+            let i = 0;
+            while i < specs.length() {
+                this.addScan(specs[i].name);
+                if specs[i].alias != null {
+                    this.addScan(specs[i].alias as String);
+                }
+                if specs[i].nativeFn != null {
+                    this.nativeSigWalk(specs[i].nativeFn as NativeFnSig);
+                }
+                i = i + 1;
+            }
+            pass;
+            case.Default(name):
+            this.addScan(name);
+            pass;
+            case.DefaultAndNamed(defName, specs2):
+            let j = 0;
+            while j < specs2.length() {
+                this.addScan(specs2[j].name);
+                if specs2[j].alias != null {
+                    this.addScan(specs2[j].alias as String);
+                }
+                if specs2[j].nativeFn != null {
+                    this.nativeSigWalk(specs2[j].nativeFn as NativeFnSig);
+                }
+                j = j + 1;
+            }
+            pass;
+            case.Namespace(ns):
+            this.addScan(ns);
+            pass;
+            case.Star: pass;
+            case.SideEffect: pass;
+        }
+    }
+
+    fn scanExportSpecs(clause: ExportClause): Void {
+        switch clause {
+            case.Named(specs):
+            let i = 0;
+            while i < specs.length() {
+                this.addScan(specs[i].name);
+                if specs[i].alias != null {
+                    this.addScan(specs[i].alias as String);
+                }
+                i = i + 1;
+            }
+            pass;
+            case.All(alias):
+            if alias != null {
+                this.addScan(alias as String);
+            }
+            pass;
+            case.Native(sigs):
+            let j = 0;
+            while j < sigs.length() {
+                this.nativeSigWalk(sigs[j]);
+                j = j + 1;
+            }
+            pass;
+        }
+    }
+
+    fn nativeSigWalk(sig: NativeFnSig): Void {
+        let i = 0;
+        while i < sig.params.length() {
+            if sig.params[i].ty != null {
+                this.tyW(sig.params[i].ty as Type);
+            }
+            if sig.params[i].defaultValue != null {
+                this.exprW(sig.params[i].defaultValue as Spanned<Expr>);
+            }
+            i = i + 1;
+        }
+        if sig.ret != null {
+            this.tyW(sig.ret as Type);
+        }
+    }
+
+    fn memberW(sp: Spanned<ClassMember>): Void {
+        this.memberNode(sp.node, sp);
+    }
+
+    fn memberNode(node: ClassMember, sp: Spanned<ClassMember>): Void {
+        switch node {
+            case.Field(f):
+            if this.isScan() {
+                this.attrsWalk(f.attrs);
+            }
+            if f.ty != null {
+                this.tyW(f.ty as Type);
+            }
+            if f.value != null {
+                this.exprW(f.value as Spanned<Expr>);
+            }
+            pass;
+            case.Method(f2):
+            this.funcW(f2);
+            pass;
+            case.Init(params, body):
+            this.pushScope();
+            let i = 0;
+            while i < params.length() {
+                this.paramW(params[i]);
+                i = i + 1;
+            }
+            this.blockW(body);
+            this.popScope();
+            pass;
+            case.Deinit(body2):
+            this.blockW(body2);
+            pass;
+            case.OnReload(params2, body3):
+            this.pushScope();
+            let j = 0;
+            while j < params2.length() {
+                this.paramW(params2[j]);
+                j = j + 1;
+            }
+            this.blockW(body3);
+            this.popScope();
+            pass;
+        }
+    }
+
+    fn paramW(p: Param): Void {
+        if p.ty != null {
+            this.tyW(p.ty as Type);
+        }
+        if p.defaultValue != null {
+            this.exprW(p.defaultValue as Spanned<Expr>);
+        }
+        this.declare(p.name);
+    }
+
+    fn funcW(f: FnDecl): Void {
+        if f.isAsync && this.isScan() {
+            this.hasAsync = true;
+        }
+        if this.isScan() {
+            this.attrsWalk(f.attrs);
+            this.pushTypeParams(f.typeParams);
+        }
+        let i = 0;
+        while i < f.params.length() {
+            if f.params[i].ty != null {
+                this.tyW(f.params[i].ty as Type);
+            }
+            i = i + 1;
+        }
+        if f.ret != null {
+            this.tyW(f.ret as Type);
+        }
+        this.pushScope();
+        let j = 0;
+        while j < f.params.length() {
+            this.declare(f.params[j].name);
+            j = j + 1;
+        }
+        let k = 0;
+        while k < f.params.length() {
+            if f.params[k].defaultValue != null {
+                this.exprW(f.params[k].defaultValue as Spanned<Expr>);
+            }
+            k = k + 1;
+        }
+        this.fnBodyW(f.body);
+        this.popScope();
+        if this.isScan() {
+            this.popTypeParams();
+        }
+    }
+
+    fn fnBodyW(body: FnBody): Void {
+        switch body {
+            case.Block(b):
+            this.blockW(b);
+            pass;
+            case.Expr(e):
+            this.exprW(e);
+            pass;
+        }
+    }
+
+    fn tyW(t: Type): Void {
+        if this.isScan() {
+            let i = 0;
+            while i < t.path.length() {
+                if !this.inTypeParams(t.path[i]) {
+                    this.addScan(t.path[i]);
+                }
+                i = i + 1;
+            }
+        } else {
+            this.rewriteTypePath(t);
+        }
+        let a = 0;
+        while a < t.args.length() {
+            this.tyW(t.args[a]);
+            a = a + 1;
+        }
+        let x = 0;
+        while x < t.tuple.length() {
+            this.tyW(t.tuple[x]);
+            x = x + 1;
+        }
+        let u = 0;
+        while u < t.union.length() {
+            this.tyW(t.union[u]);
+            u = u + 1;
+        }
+        if t.fnSig != null {
+            let sig = t.fnSig as FnType;
+            let p = 0;
+            while p < sig.params.length() {
+                this.tyW(sig.params[p]);
+                p = p + 1;
+            }
+            if sig.ret != null {
+                this.tyW(sig.ret as Type);
+            }
+        }
+    }
+
+    fn rewriteTypePath(t: Type): Void {
+        if t.path.length() == 0 {
+            return;
+        }
+        let first = t.path[0];
+        if isFoundationTypeName(first) {
+            return;
+        }
+        if this.inLocals(first) {
+            return;
+        }
+        if this.own.has(first) {
+            t.path[0] = this.own.val(first);
+            return;
+        }
+        if this.aliases.has(first) {
+            t.path[0] = this.aliases.val(first);
+            return;
+        }
+        if this.namespaces.has(first) {
+            let nskey = this.namespaces.val(first);
+            if t.path.length > 1 {
+                t.path[0] = nskey + "." + t.path[1];
+                let rebuilt: Array<String> = [t.path[0]];
+                let i = 2;
+                while i < t.path.length() {
+                    rebuilt.push(t.path[i]);
+                    i = i + 1;
+                }
+                t.path = rebuilt;
+            }
+        }
+    }
+
+    fn blockW(b: Block): Void {
+        this.pushScope();
+        let i = 0;
+        while i < b.stmts.length() {
+            this.stmtW(b.stmts[i]);
+            i = i + 1;
+        }
+        this.popScope();
+    }
+
+    fn stmtW(sp: Spanned<Stmt>): Void {
+        this.stmtNode(sp.node, sp);
+    }
+
+    fn stmtNode(node: Stmt, sp: Spanned<Stmt>): Void {
+        switch node {
+            case.Var(mutable, isConst2, name, ty, value):
+            if ty != null {
+                this.tyW(ty as Type);
+            }
+            this.exprW(value);
+            this.declare(name);
+            pass;
+            case.DestructureTuple(names, ty2, value2):
+            if ty2 != null {
+                this.tyW(ty2 as Type);
+            }
+            this.exprW(value2);
+            let ni = 0;
+            while ni < names.length() {
+                this.declare(names[ni]);
+                ni = ni + 1;
+            }
+            pass;
+            case.DestructureRecord(fields, rest, value3):
+            this.exprW(value3);
+            let fi2 = 0;
+            while fi2 < fields.length() {
+                this.declare(fields[fi2].target);
+                fi2 = fi2 + 1;
+            }
+            if rest != null {
+                this.declare(rest as String);
+            }
+            pass;
+            case.DestructureArray(names2, rest2, value4):
+            this.exprW(value4);
+            let ni2 = 0;
+            while ni2 < names2.length() {
+                this.declare(names2[ni2]);
+                ni2 = ni2 + 1;
+            }
+            if rest2 != null {
+                this.declare(rest2 as String);
+            }
+            pass;
+            case.Assign(target, op, value5):
+            this.exprW(target);
+            this.exprW(value5);
+            pass;
+            case.Expr(e):
+            this.exprW(e);
+            pass;
+            case.If(cond, thenB, elseB):
+            this.ifStmtW(cond, thenB, elseB);
+            pass;
+            case.For(binding, iter, body):
+            this.exprW(iter);
+            let names3 = forBindingNames(binding);
+            this.pushScope();
+            let ni3 = 0;
+            while ni3 < names3.length() {
+                this.declare(names3[ni3]);
+                ni3 = ni3 + 1;
+            }
+            this.blockW(body);
+            this.popScope();
+            pass;
+            case.While(cond2, body2):
+            this.exprW(cond2);
+            this.blockW(body2);
+            pass;
+            case.DoWhile(body3, cond3):
+            this.blockW(body3);
+            this.exprW(cond3);
+            pass;
+            case.Switch(scrutinee, cases, defaultStmts):
+            this.exprW(scrutinee);
+            this.stmtSwitchCasesW(scrutinee, cases);
+            if defaultStmts != null {
+                this.pushScope();
+                let di = 0;
+                while di < (defaultStmts as Array<Spanned<Stmt>>).length() {
+                    this.stmtW((defaultStmts as Array<Spanned<Stmt>>)[di]);
+                    di = di + 1;
+                }
+                this.popScope();
+            }
+            pass;
+            case.Return(e2):
+            if e2 != null {
+                this.exprW(e2 as Spanned<Expr>);
+            }
+            pass;
+            case.Break: pass;
+            case.Continue: pass;
+            case.Fallthrough: pass;
+            case.Pass: pass;
+            case.Empty: pass;
+            case.Assert(e3):
+            this.exprW(e3);
+            pass;
+            case.Defer(b):
+            this.blockW(b);
+            pass;
+            case.Guard(name2, value6, otherwise):
+            this.exprW(value6);
+            this.declare(name2);
+            this.blockW(otherwise);
+            pass;
+            case.Try(body4, catchC, finallyB):
+            this.blockW(body4);
+            if catchC != null {
+                let cc = catchC as CatchClause;
+                this.pushScope();
+                this.declare(cc.name);
+                this.blockW(cc.body);
+                this.popScope();
+            }
+            if finallyB != null {
+                this.blockW(finallyB as Block);
+            }
+            pass;
+            case.Throw(e4):
+            if e4 != null {
+                this.exprW(e4 as Spanned<Expr>);
+            }
+            pass;
+            case.UnsafeBlock(b2):
+            this.blockW(b2);
+            pass;
+            case.ArenaBlock(arena, body5):
+            this.exprW(arena);
+            this.blockW(body5);
+            pass;
+            case.Slot(name3, body6):
+            this.blockW(body6);
+            pass;
+            case.Spread(value7):
+            this.exprW(value7);
+            pass;
+        }
+    }
+
+    fn ifStmtW(cond: IfCond, thenB: Block, elseB: Else?): Void {
+        switch cond {
+            case.Expr(e):
+            this.exprW(e);
+            if this.isScan() {
+                let narrow = isNarrowName(e);
+                if narrow != "" {
+                    this.pushScope();
+                    this.declare(narrow);
+                    this.blockW(thenB);
+                    this.popScope();
+                    this.elseW(elseB);
+                    return;
+                }
+            }
+            this.blockW(thenB);
+            pass;
+            case.Let(name, value):
+            this.exprW(value);
+            if this.isScan() {
+                this.pushScope();
+                this.declare(name);
+                this.blockW(thenB);
+                this.popScope();
+                pass;
+            } else {
+                this.declare(name);
+                this.blockW(thenB);
+                pass;
+            }
+        }
+        this.elseW(elseB);
+    }
+
+    fn elseW(e: Else?): Void {
+        if e == null {
+            return;
+        }
+        let ee = e as Else;
+        switch ee {
+            case.Block(b):
+            this.blockW(b);
+            pass;
+            case.If(s):
+            this.stmtW(s);
+            pass;
+        }
+    }
+
+    fn stmtSwitchCasesW(scrutinee: Spanned<Expr>, cases: Array<SwitchCase>): Void {
+        let narrow = scrutineeIdentName(scrutinee);
+        let i = 0;
+        while i < cases.length() {
+            let scase = cases[i];
+            if this.isScan() {
+                let binds = patternBinds(scase.pattern);
+                let isPat = patternIsIs(scase.pattern);
+                if isPat {
+                    this.patternIsType(scase.pattern);
+                    if narrow != "" {
+                        binds.push(narrow);
+                    }
+                }
+                this.pushScope();
+                let bi = 0;
+                while bi < binds.length() {
+                    this.declare(binds[bi]);
+                    bi = bi + 1;
+                }
+                if !isPat {
+                    this.patternUsesW(scase.pattern, binds);
+                }
+                if scase.guardExpr != null {
+                    this.exprW(scase.guardExpr as Spanned<Expr>);
+                }
+                let si = 0;
+                while si < scase.body.length() {
+                    this.stmtW(scase.body[si]);
+                    si = si + 1;
+                }
+                this.popScope();
+                pass;
+            } else {
+                this.patternW(scase.pattern);
+                if scase.guardExpr != null {
+                    this.exprW(scase.guardExpr as Spanned<Expr>);
+                }
+                this.pushScope();
+                let si2 = 0;
+                while si2 < scase.body.length() {
+                    this.stmtW(scase.body[si2]);
+                    si2 = si2 + 1;
+                }
+                this.popScope();
+                pass;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn patternIsType(p: Pattern): Void {
+        switch p {
+            case.Is(t):
+            this.tyW(t);
+            pass;
+            case.Literal(e): pass;
+            case.Range(lo, hi, incl): pass;
+            case.Enum(path, args): pass;
+            case.Wildcard: pass;
+        }
+    }
+
+    fn patternUsesW(p: Pattern, bound: Array<String>): Void {
+        switch p {
+            case.Literal(e):
+            let idName = identNameOfExpr(e.node);
+            let skip = idName != "" && containsString(bound, idName);
+            if !skip {
+                this.exprW(e);
+            }
+            pass;
+            case.Range(lo2, hi2, incl2):
+            this.exprW(lo2);
+            this.exprW(hi2);
+            pass;
+            case.Is(t2):
+            this.tyW(t2);
+            pass;
+            case.Enum(path2, args2):
+            let pi = 0;
+            while pi < path2.length() {
+                this.addScan(path2[pi]);
+                pi = pi + 1;
+            }
+            let ai = 0;
+            while ai < args2.length() {
+                this.patternUsesW(args2[ai], bound);
+                ai = ai + 1;
+            }
+            pass;
+            case.Wildcard: pass;
+        }
+    }
+
+    fn patternW(p: Pattern): Void {
+        switch p {
+            case.Literal(e):
+            this.exprW(e);
+            pass;
+            case.Range(lo, hi, incl):
+            this.exprW(lo);
+            this.exprW(hi);
+            pass;
+            case.Is(t):
+            this.tyW(t);
+            pass;
+            case.Enum(path, args):
+            if this.isScan() {
+                let pi = 0;
+                while pi < path.length() {
+                    this.addScan(path[pi]);
+                    pi = pi + 1;
+                }
+            } else {
+                if path.length > 1 {
+                    let first = path[0];
+                    if this.own.has(first) {
+                        path[0] = this.own.val(first);
+                    } else if this.aliases.has(first) {
+                        path[0] = this.aliases.val(first);
+                    }
+                }
+            }
+            let ai = 0;
+            while ai < args.length() {
+                this.patternW(args[ai]);
+                ai = ai + 1;
+            }
+            pass;
+            case.Wildcard: pass;
+        }
+    }
+
+    fn markupChildW(child: MarkupChild): Void {
+        switch child {
+            case.Expr(x):
+            this.exprW(x);
+            pass;
+            case.Element(x2):
+            this.exprW(x2);
+            pass;
+            case.Text(txt, spn2): pass;
+        }
+    }
+
+    fn interpPartW(part: InterpPart): Void {
+        switch part {
+            case.Expr(x):
+            this.exprW(x);
+            pass;
+            case.Text(txt2): pass;
+        }
+    }
+
+    fn exprW(sp: Spanned<Expr>): Void {
+        this.exprNode(sp.node, sp);
+    }
+
+    fn exprNode(node: Expr, sp: Spanned<Expr>): Void {
+        switch node {
+            case.RegexLit(pat, flags, spn): pass;
+            case.Markup(m):
+            if m.callee != null {
+                this.exprW(m.callee as Spanned<Expr>);
+            }
+            let ti = 0;
+            while ti < m.typeArgs.length() {
+                this.tyW(m.typeArgs[ti]);
+                ti = ti + 1;
+            }
+            let ai = 0;
+            while ai < m.attrs.length() {
+                if m.attrs[ai].value != null {
+                    this.exprW(m.attrs[ai].value as Spanned<Expr>);
+                }
+                ai = ai + 1;
+            }
+            let ci = 0;
+            while ci < m.children.length() {
+                this.markupChildW(m.children[ci]);
+                ci = ci + 1;
+            }
+            pass;
+            case.Ident(name):
+            if this.isScan() {
+                if !this.inLocals(name) {
+                    this.addScan(name);
+                    if name == "rnx" {
+                        this.addScan("RnxHost");
+                    }
+                }
+                pass;
+            } else {
+                this.rewriteIdent(sp, name);
+                pass;
+            }
+            pass;
+            case.This: pass;
+            case.Super: pass;
+            case.Bool(b): pass;
+            case.Null: pass;
+            case.Int(n): pass;
+            case.UInt(n2): pass;
+            case.Float(f): pass;
+            case.Bytes(bs): pass;
+            case.Interp(parts):
+            let pi2 = 0;
+            while pi2 < parts.length() {
+                this.interpPartW(parts[pi2]);
+                pi2 = pi2 + 1;
+            }
+            pass;
+            case.Array(elems):
+            let ei = 0;
+            while ei < elems.length() {
+                this.exprW(elems[ei].expr);
+                ei = ei + 1;
+            }
+            pass;
+            case.Record(entries):
+            let ri = 0;
+            while ri < entries.length() {
+                this.exprW(recordEntryValue(entries[ri]));
+                ri = ri + 1;
+            }
+            pass;
+            case.MapLiteral(entries2):
+            let mi10 = 0;
+            while mi10 < entries2.length() {
+                this.exprW(mapEntryValue(entries2[mi10]));
+                mi10 = mi10 + 1;
+            }
+            pass;
+            case.Binary(op, lhs, rhs):
+            this.exprW(lhs);
+            this.exprW(rhs);
+            pass;
+            case.Unary(op2, rhs2):
+            this.exprW(rhs2);
+            pass;
+            case.Postfix(op3, ex):
+            this.exprW(ex);
+            pass;
+            case.Ternary(cond, thenE, otherE):
+            this.exprW(cond);
+            this.exprW(thenE);
+            this.exprW(otherE);
+            pass;
+            case.Coalesce(lhs2, rhs3):
+            this.exprW(lhs2);
+            this.exprW(rhs3);
+            pass;
+            case.OptChain(base, field):
+            this.exprW(base);
+            if this.isScan() {
+                this.addScan(field);
+            }
+            pass;
+            case.OptCall(base2, field2, args):
+            this.exprW(base2);
+            if this.isScan() {
+                this.addScan(field2);
+            }
+            let ai2 = 0;
+            while ai2 < args.length() {
+                this.exprW(args[ai2].value);
+                ai2 = ai2 + 1;
+            }
+            pass;
+            case.Range(lo, hi, incl):
+            this.exprW(lo);
+            this.exprW(hi);
+            pass;
+            case.Call(callee, typeArgs, args2, trailing):
+            if !this.isScan() {
+                this.macroCallName(callee);
+            }
+            this.exprW(callee);
+            let ti2 = 0;
+            while ti2 < typeArgs.length() {
+                this.tyW(typeArgs[ti2]);
+                ti2 = ti2 + 1;
+            }
+            let ai3 = 0;
+            while ai3 < args2.length() {
+                this.exprW(args2[ai3].value);
+                ai3 = ai3 + 1;
+            }
+            if trailing != null {
+                this.blockW(trailing as Block);
+            }
+            pass;
+            case.New(target, typeArgs2, args3):
+            if this.isScan() {
+                this.addScan(target);
+            } else {
+                let renamed = this.rewriteName(target);
+                let ti3 = 0;
+                while ti3 < typeArgs2.length() {
+                    this.tyW(typeArgs2[ti3]);
+                    ti3 = ti3 + 1;
+                }
+                let ai4 = 0;
+                while ai4 < args3.length() {
+                    this.exprW(args3[ai4].value);
+                    ai4 = ai4 + 1;
+                }
+                sp.node = Expr.New(renamed, typeArgs2, args3);
+                pass;
+            }
+            if this.isScan() {
+                let ti4 = 0;
+                while ti4 < typeArgs2.length() {
+                    this.tyW(typeArgs2[ti4]);
+                    ti4 = ti4 + 1;
+                }
+                let ai5 = 0;
+                while ai5 < args3.length() {
+                    this.exprW(args3[ai5].value);
+                    ai5 = ai5 + 1;
+                }
+                pass;
+            }
+            pass;
+            case.Index(base3, index):
+            this.exprW(base3);
+            this.exprW(index);
+            pass;
+            case.Member(base4, field3):
+            if this.isScan() {
+                this.exprW(base4);
+                this.addScan(field3);
+                pass;
+            } else {
+                let replaced = this.memberNsRewrite(sp, base4, field3);
+                if !replaced {
+                    this.exprW(base4);
+                }
+                pass;
+            }
+            pass;
+            case.Cast(ex, ty):
+            this.exprW(ex);
+            this.tyW(ty);
+            pass;
+            case.Is(base5, target):
+            this.exprW(base5);
+            this.tyW(target);
+            pass;
+            case.ImplicitMember(names4):
+            if this.isScan() {
+                let ni4 = 0;
+                while ni4 < names4.length() {
+                    this.addScan(names4[ni4]);
+                    ni4 = ni4 + 1;
+                }
+            }
+            pass;
+            case.Macro(mname, margs, bracket):
+            if this.isScan() {
+                let stripped = mname;
+                if stripped.endsWith("!") {
+                    stripped = stripped.slice(0, stripped.length() - 1);
+                }
+                this.addScan(stripped);
+            } else {
+                let renamed2 = "";
+                if this.macros.has(mname) {
+                    renamed2 = this.macros.val(mname);
+                } else {
+                    renamed2 = this.rewriteName(mname);
+                }
+                let ai6 = 0;
+                while ai6 < margs.length() {
+                    this.exprW(margs[ai6]);
+                    ai6 = ai6 + 1;
+                }
+                sp.node = Expr.Macro(renamed2, margs, bracket);
+                pass;
+            }
+            if this.isScan() {
+                let ai7 = 0;
+                while ai7 < margs.length() {
+                    this.exprW(margs[ai7]);
+                    ai7 = ai7 + 1;
+                }
+                pass;
+            }
+            pass;
+            case.Closure(decay, isAsync, params, ret, isThrows, body):
+            if isAsync && this.isScan() {
+                this.hasAsync = true;
+            }
+            let pi3 = 0;
+            while pi3 < params.length() {
+                if params[pi3].ty != null {
+                    this.tyW(params[pi3].ty as Type);
+                }
+                pi3 = pi3 + 1;
+            }
+            if ret != null {
+                this.tyW(ret as Type);
+            }
+            this.pushScope();
+            let pj3 = 0;
+            while pj3 < params.length() {
+                this.declare(params[pj3].name);
+                pj3 = pj3 + 1;
+            }
+            let pk3 = 0;
+            while pk3 < params.length() {
+                if params[pk3].defaultValue != null {
+                    this.exprW(params[pk3].defaultValue as Spanned<Expr>);
+                }
+                pk3 = pk3 + 1;
+            }
+            this.fnBodyW(body);
+            this.popScope();
+            pass;
+            case.UnsafeBlock(b3):
+            this.blockW(b3);
+            pass;
+            case.Await(inner):
+            if this.isScan() {
+                this.hasAsync = true;
+            }
+            this.exprW(inner);
+            pass;
+            case.Propagate(inner2):
+            this.exprW(inner2);
+            pass;
+            case.Tuple(items):
+            let ti5 = 0;
+            while ti5 < items.length() {
+                this.exprW(items[ti5]);
+                ti5 = ti5 + 1;
+            }
+            pass;
+            case.TupleGet(base6, ix):
+            this.exprW(base6);
+            pass;
+            case.Switch(scrutinee, cases2, defaultBody):
+            this.exprW(scrutinee);
+            this.exprSwitchCasesW(scrutinee, cases2);
+            if defaultBody != null {
+                let db: SwitchExprBody = defaultBody as SwitchExprBody;
+                this.pushScope();
+                this.switchExprBodyW(db);
+                this.popScope();
+            }
+            pass;
+        }
+    }
+
+    fn switchExprBodyW(body: SwitchExprBody): Void {
+        switch body {
+            case.Expr(x):
+            this.exprW(x);
+            pass;
+            case.Block(b):
+            this.blockW(b);
+            pass;
+        }
+    }
+
+    fn exprSwitchCasesW(scrutinee: Spanned<Expr>, cases: Array<SwitchExprCase>): Void {
+        let narrow = scrutineeIdentName(scrutinee);
+        let i = 0;
+        while i < cases.length() {
+            let scase = cases[i];
+            if this.isScan() {
+                let binds = patternBinds(scase.pattern);
+                let isPat = patternIsIs(scase.pattern);
+                if isPat {
+                    this.patternIsType(scase.pattern);
+                    if narrow != "" {
+                        binds.push(narrow);
+                    }
+                }
+                this.pushScope();
+                let bi = 0;
+                while bi < binds.length() {
+                    this.declare(binds[bi]);
+                    bi = bi + 1;
+                }
+                if !isPat {
+                    this.patternUsesW(scase.pattern, binds);
+                }
+                if scase.guardExpr != null {
+                    this.exprW(scase.guardExpr as Spanned<Expr>);
+                }
+                this.switchExprBodyW(scase.body);
+                this.popScope();
+                pass;
+            } else {
+                this.patternW(scase.pattern);
+                if scase.guardExpr != null {
+                    this.exprW(scase.guardExpr as Spanned<Expr>);
+                }
+                this.pushScope();
+                this.switchExprBodyW(scase.body);
+                this.popScope();
+                pass;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn rewriteName(name: String): String {
+        if this.inLocals(name) {
+            return name;
+        }
+        if this.own.has(name) {
+            return this.own.val(name);
+        }
+        if this.aliases.has(name) {
+            return this.aliases.val(name);
+        }
+        return name;
+    }
+
+    fn rewriteIdent(sp: Spanned<Expr>, name: String): Void {
+        if !this.inLocals(name) && this.data.has(name) {
+            let target = this.data.val(name);
+            sp.node = Expr.Call(new Spanned<Expr>(Expr.Ident(target), Span(0, 0)), [], [], null);
+            return;
+        }
+        if name == "rnx" && !this.inLocals(name) && !this.own.has(name) && !this.aliases.has(name) && !this.namespaces.has(name) {
+            sp.node = Expr.New("std.prelude.RnxHost", [], []);
+            return;
+        }
+        if !this.inLocals(name) && !this.own.has(name) && !this.aliases.has(name) && this.namespaces.has(name) {
+            let nskey = this.namespaces.val(name);
+            if nskey != "" {
+                sp.node = Expr.New(nsClassName(name, nskey), [], []);
+                return;
+            }
+        }
+        sp.node = Expr.Ident(this.rewriteName(name));
+    }
+
+    fn macroCallName(callee: Spanned<Expr>): Void {
+        let name = identNameOfExpr(callee.node);
+        if name == "" {
+            return;
+        }
+        if this.inLocals(name) || this.own.has(name) || this.aliases.has(name) || scopeBuiltinName(name) {
+            return;
+        }
+        if this.macros.has(name) {
+            callee.node = Expr.Ident(this.macros.val(name));
+        }
+    }
+
+    fn memberNsRewrite(sp: Spanned<Expr>, base: Spanned<Expr>, field: String): Bool {
+        let ns = identNameOfExpr(base.node);
+        if ns == "" {
+            return false;
+        }
+        if !this.inLocals(ns) && !this.own.has(ns) && !this.aliases.has(ns) && this.namespaces.has(ns) {
+            let nskey = this.namespaces.val(ns);
+            sp.node = Expr.Ident(nskey + "." + field);
+            return true;
+        }
+        return false;
+    }
+}
+
+fn newScanWalker(): Walker {
+    return new Walker(0, new NameMap(), new NameMap(), new NameMap(), new NameMap(), new NameMap());
+}
+
+fn newRewriteWalker(own: NameMap, aliases: NameMap, namespaces: NameMap, macros: NameMap, data: NameMap): Walker {
+    return new Walker(1, own, aliases, namespaces, macros, data);
+}
+
+fn forBindingNames(b: ForBinding): Array<String> {
+    switch b {
+        case.One(n): return[n];
+        case.Many(ns):
+        let out: Array<String> = [];
+        let i = 0;
+        while i < ns.length() {
+            out.push(ns[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+fn scrutineeIdentName(sp: Spanned<Expr>): String {
+    return identNameOfExpr(sp.node);
+}
+
+fn identNameOfExpr(node: Expr): String {
+    switch node {
+        case.Ident(n): return n;
+        case.This: return "";
+        case.Super: return "";
+        case.Bool(b): return "";
+        case.Null: return "";
+        case.Int(n2): return "";
+        case.UInt(n3): return "";
+        case.Bytes(bs): return "";
+        case.Float(f): return "";
+        case.Interp(parts): return "";
+        case.Array(elems): return "";
+        case.Record(entries): return "";
+        case.MapLiteral(entries2): return "";
+        case.Binary(op, lhs, rhs): return "";
+        case.Unary(op2, rhs2): return "";
+        case.Postfix(op3, ex): return "";
+        case.Ternary(c, t, o): return "";
+        case.Coalesce(lhs2, rhs3): return "";
+        case.OptChain(b2, f2): return "";
+        case.OptCall(b3, f3, args): return "";
+        case.Range(lo, hi, incl): return "";
+        case.Call(cal, ta, args2, tr): return "";
+        case.New(tgt, ta2, args3): return "";
+        case.Index(b4, ix): return "";
+        case.Member(b5, f4): return "";
+        case.Cast(ex, ty): return "";
+        case.Is(b6, ty2): return "";
+        case.ImplicitMember(path): return "";
+        case.Macro(nm, ma, br): return "";
+        case.Closure(dcy, isAsync, params, ret, isThrows, body): return "";
+        case.UnsafeBlock(bl): return "";
+        case.Await(inner): return "";
+        case.Propagate(inner2): return "";
+        case.Tuple(items): return "";
+        case.TupleGet(b7, ix2): return "";
+        case.Switch(scr, cases2, def2): return "";
+        case.RegexLit(pat, flags, spn): return "";
+        case.Markup(mk): return "";
+    }
+}
+
+fn isNarrowName(sp: Spanned<Expr>): String {
+    return narrowBaseOf(sp.node);
+}
+
+fn narrowBaseOf(node: Expr): String {
+    switch node {
+        case.Is(base, target): return identNameOfExpr(base.node);
+        case.Ident(n): return "";
+        case.This: return "";
+        case.Super: return "";
+        case.Bool(b): return "";
+        case.Null: return "";
+        case.Int(n2): return "";
+        case.UInt(n3): return "";
+        case.Bytes(bs): return "";
+        case.Float(f): return "";
+        case.Interp(parts): return "";
+        case.Array(elems): return "";
+        case.Record(entries): return "";
+        case.MapLiteral(entries2): return "";
+        case.Binary(op, lhs, rhs): return "";
+        case.Unary(op2, rhs2): return "";
+        case.Postfix(op3, ex): return "";
+        case.Ternary(c, t, o): return "";
+        case.Coalesce(lhs2, rhs3): return "";
+        case.OptChain(b2, f2): return "";
+        case.OptCall(b3, f3, args): return "";
+        case.Range(lo, hi, incl): return "";
+        case.Call(cal, ta, args2, tr): return "";
+        case.New(tgt, ta2, args3): return "";
+        case.Index(b4, ix): return "";
+        case.Member(b5, f4): return "";
+        case.Cast(ex, ty): return "";
+        case.ImplicitMember(path): return "";
+        case.Macro(nm, ma, br): return "";
+        case.Closure(dcy, isAsync, params, ret, isThrows, body): return "";
+        case.UnsafeBlock(bl): return "";
+        case.Await(inner): return "";
+        case.Propagate(inner2): return "";
+        case.Tuple(items): return "";
+        case.TupleGet(b7, ix2): return "";
+        case.Switch(scr, cases2, def2): return "";
+        case.RegexLit(pat, flags, spn): return "";
+        case.Markup(mk): return "";
+    }
+}
+
+fn patternBinds(p: Pattern): Array<String> {
+    switch p {
+        case.Enum(path, args):
+        let out: Array<String> = [];
+        let i = 0;
+        while i < args.length() {
+            patternBindsOne(args[i], out);
+            i = i + 1;
+        }
+        return out;
+        case.Literal(e): return[];
+        case.Range(lo, hi, incl): return[];
+        case.Is(t): return[];
+        case.Wildcard: return[];
+    }
+}
+
+fn patternBindsOne(arg: Pattern, out: Array<String>): Void {
+    switch arg {
+        case.Literal(e):
+        let idName2 = identNameOfExpr(e.node);
+        if idName2 != "" {
+            out.push(idName2);
+        }
+        pass;
+        case.Enum(path2, args2):
+        let sub = patternBinds(arg);
+        let j = 0;
+        while j < sub.length() {
+            out.push(sub[j]);
+            j = j + 1;
+        }
+        pass;
+        case.Range(lo2, hi2, incl2): pass;
+        case.Is(t2): pass;
+        case.Wildcard: pass;
+    }
+}
+
+fn patternIsIs(p: Pattern): Bool {
+    switch p {
+        case.Is(t): return true;
+        case.Literal(e): return false;
+        case.Range(lo, hi, incl): return false;
+        case.Enum(path, args): return false;
+        case.Wildcard: return false;
+    }
+}

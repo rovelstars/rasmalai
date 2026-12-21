@@ -1,0 +1,1888 @@
+//! Module graph construction, ported from
+//! `compiler/frontend/src/modules.rs`: live file walking from an
+//! entry module, import-specifier resolution (relative, package,
+//! workspace sibling, path dependency, and `@std/*` through the
+//! vendor tree), module keys, prelude pruning, and the logged
+//! edge list. Deferred to phase 6b and noted in the README:
+//! depcache replay, parallel discovery, patch application, git
+//! and registry fetching, data-import synthesis, project mounts
+//! (playground VFS), and target prelude overrides.
+import {
+    Decl,
+    ImportClause,
+    ExportClause,
+    ImportSource,
+    ImportDecl,
+    ExportFromDecl,
+    Module,
+    Spanned
+} from "../lexer/lib";
+import { parseModuleAll } from "../parser/lib";
+import {
+    Span,
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import {
+    ProjectConfig,
+    WorkspaceConfig,
+    Manifest,
+    WorkspaceMember,
+    DepSpec,
+    Entries,
+    loadManifest,
+    loadProjectConfig,
+    findProjectRoot,
+    findWorkspaceRoot,
+    resolveWorkspaceMembers,
+    workspaceMemberNamed,
+    MANIFEST_FILE
+} from "./project";
+import {
+    cmpStrings,
+    sortStrings,
+    containsString,
+    joinPath,
+    isAbsPath,
+    parentPath,
+    baseName,
+    normalizeLexical,
+    startsWithPath,
+    stripPrefixPath,
+    canonicalOrSelf,
+    absolutize,
+    isFilePath,
+    isDirPath,
+    existsPath
+} from "./util";
+import {
+    Walker,
+    newScanWalker,
+    NameMap
+} from "./walker";
+import { declSpannedCopy } from "../desugar/clone";
+
+export const STD_SCOPE: String = "@std/";
+export const STD_BARE: String = "std/";
+export const PRELUDE_SPEC: String = "@std/prelude";
+
+export class ModuleFile {
+    let path: String;
+    let key: String;
+    let kind: String;
+    let module: Module;
+
+    init(path: String, key: String, kind: String, module: Module) {
+        this.path = path;
+        this.key = key;
+        this.kind = kind;
+        this.module = module;
+    }
+}
+
+export class ModuleGraph {
+    let root: String;
+    let files: Array<ModuleFile>;
+
+    init(root: String, files: Array<ModuleFile>) {
+        this.root = root;
+        this.files = files;
+    }
+}
+
+export class ModuleSourceRef {
+    let source: String;
+    let span: Span;
+
+    init(source: String, span: Span) {
+        this.source = source;
+        this.span = span;
+    }
+}
+
+export class LoggedEdge {
+    let fromPath: String;
+    let source: String;
+    let target: String;
+    let depRoot: String;
+    let hasDepRoot: Bool;
+    let metaPkg: String;
+    let metaKind: String;
+
+    init(fromPath: String, source: String, target: String, depRoot: String, hasDepRoot: Bool, metaPkg: String, metaKind: String) {
+        this.fromPath = fromPath;
+        this.source = source;
+        this.target = target;
+        this.depRoot = depRoot;
+        this.hasDepRoot = hasDepRoot;
+        this.metaPkg = metaPkg;
+        this.metaKind = metaKind;
+    }
+}
+
+export class ResolvedTarget {
+    let target: String;
+    let depRoot: String;
+    let hasDepRoot: Bool;
+    let metaPkg: String;
+    let metaKind: String;
+    let realPath: String;
+
+    init(target: String, depRoot: String, hasDepRoot: Bool, metaPkg: String, metaKind: String, realPath: String) {
+        this.target = target;
+        this.depRoot = depRoot;
+        this.hasDepRoot = hasDepRoot;
+        this.metaPkg = metaPkg;
+        this.metaKind = metaKind;
+        this.realPath = realPath;
+    }
+}
+
+export class GraphOutcome {
+    let graph: ModuleGraph?;
+    let errors: Array<Diagnostic>;
+    let edges: Array<LoggedEdge>;
+
+    init(graph: ModuleGraph?, errors: Array<Diagnostic>, edges: Array<LoggedEdge>) {
+        this.graph = graph;
+        this.errors = errors;
+        this.edges = edges;
+    }
+}
+
+fn isStdSpec(source: String): Bool {
+    return source.startsWith(STD_SCOPE);
+}
+
+fn stdRest(source: String): String {
+    if source.startsWith(STD_SCOPE) {
+        return source.slice(STD_SCOPE.length(), source.length());
+    }
+    return source;
+}
+
+fn isVirtualPath(path: String): Bool {
+    return path.startsWith(STD_SCOPE);
+}
+
+fn stdSubmodule(path: String): String {
+    return stdRest(path);
+}
+
+fn stdKey(path: String): String {
+    let rest = stdRest(path);
+    let parts = rest.split("/");
+    let out = "std";
+    let i = 0;
+    while i < parts.length() {
+        out = out + "." + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn preludeSpecFor(cfg: ProjectConfig?): String {
+    return PRELUDE_SPEC;
+}
+
+fn schemeHint(source: String): String {
+    if source.startsWith("std:") {
+        let rest = source.slice(4, source.length());
+        return "scheme prefixes are removed; use `@std/" + rest + "` instead";
+    }
+    if source.startsWith("pkg:") {
+        let rest = source.slice(4, source.length());
+        if rest.indexOf(":") >= 0 {
+            return "scheme prefixes are removed; use `<pkg>` or `<pkg>/<sub>` instead";
+        }
+        let slash = rest.indexOf("/");
+        if slash >= 0 {
+            let pkg = rest.slice(0, slash);
+            let sub = rest.slice(slash + 1, rest.length());
+            return "scheme prefixes are removed; use `" + pkg + "/" + sub + "` instead";
+        }
+        return "scheme prefixes are removed; use `" + rest + "` instead";
+    }
+    return "scheme prefixes are removed; use `./path`, `@std/<mod>`, `@<scope>/<pkg>`, or `<pkg>` instead";
+}
+
+fn schemeError(source: String): Diagnostic {
+    let d = new Diagnostic(Code.E108, "cannot resolve module `" + source + "`");
+    d.withHint(schemeHint(source));
+    return d;
+}
+
+fn moduleSourcesOf(decls: Array<Spanned<Decl>>): Array<ModuleSourceRef> {
+    let out: Array<ModuleSourceRef> = [];
+    let i = 0;
+    while i < decls.length() {
+        let node: Decl = decls[i].node;
+        switch node {
+            case.Import(d):
+            switch d.source {
+                case.Module(s):
+                out.push(new ModuleSourceRef(s, d.sourceSpan));
+                pass;
+                case.Native(s2): pass;
+                case.Runtime(s3): pass;
+                case.Json(s4): pass;
+                case.Toml(s5): pass;
+                case.Rust(s6): pass;
+            }
+            pass;
+            case.ExportFrom(d2):
+            switch d2.source {
+                case.Module(s):
+                out.push(new ModuleSourceRef(s, d2.sourceSpan));
+                pass;
+                case.Native(s2): pass;
+                case.Runtime(s3): pass;
+                case.Json(s4): pass;
+                case.Toml(s5): pass;
+                case.Rust(s6): pass;
+            }
+            pass;
+            case.Class(a, n, tp, ex, wi, mem, at, doc): pass;
+            case.Struct(a2, n2, tp2, mem2, at2, doc2): pass;
+            case.Trait(a3, n3, mem3, doc3): pass;
+            case.Interface(a4, n4, tp4, mem4, doc4): pass;
+            case.Extension(a5, tg, mem5, doc5): pass;
+            case.Enum(a6, n6, tp6, mem6, at6, doc6): pass;
+            case.Record(a7, n7, tp7, f7, at7, doc7): pass;
+            case.Fn(f): pass;
+            case.Const(a8, n8, ty8, v8, doc8): pass;
+            case.ExportList(specs): pass;
+            case.ExportDefault(dd): pass;
+            case.Stmt(s2): pass;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn moduleSourcesList(m: Module): Array<ModuleSourceRef> {
+    return moduleSourcesOf(m.decls);
+}
+
+fn vendorDir(): String {
+    let v = Env.get("RNX_VENDOR_DIR");
+    return v;
+}
+
+class PkgCtx {
+    let root: String;
+    let config: ProjectConfig;
+
+    init(root: String, config: ProjectConfig) {
+        this.root = root;
+        this.config = config;
+    }
+}
+
+fn hasPrefix(s: String, prefix: String): Bool {
+    return s.startsWith(prefix);
+}
+
+fn validSubpath(s: String): Bool {
+    if s == "" {
+        return false;
+    }
+    let parts = s.split("/");
+    let i = 0;
+    while i < parts.length() {
+        if parts[i] == "" || parts[i] == "." || parts[i] == ".." {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn splitPackageSpec(source: String): Array<String> {
+    let parts = source.split("/");
+    if source.startsWith("@") {
+        if parts.length < 2 || parts[1] == "" {
+            return[source, ""];
+        }
+        let pkg = parts[0] + "/" + parts[1];
+        if parts.length == 2 {
+            return[pkg, ""];
+        }
+        let rest: Array<String> = [];
+        let i = 2;
+        while i < parts.length() {
+            rest.push(parts[i]);
+            i = i + 1;
+        }
+        return[pkg, rest.join("/")];
+    }
+    let name = parts[0];
+    if parts.length == 1 {
+        return[name, ""];
+    }
+    let rest2: Array<String> = [];
+    let j = 1;
+    while j < parts.length() {
+        rest2.push(parts[j]);
+        j = j + 1;
+    }
+    return[name, rest2.join("/")];
+}
+
+fn canonicalErr(path: String): Diagnostic {
+    return new Diagnostic(Code.E108, "cannot read `" + path + "`");
+}
+
+fn canonicalOrErr(path: String): Result<String, Diagnostic> {
+    let r = fs.canonicalize(path);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot read `" + path + "`: " + unwrapErr2Of(r)));
+    }
+    return Result.Ok<String, Diagnostic>(r.unwrap());
+}
+
+fn unwrapErr2Of(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn packageCtxOf(file: String): Result<PkgCtx?, Diagnostic> {
+    if isVirtualPath(file) {
+        return virtualPackageCtx(file);
+    }
+    let dir = parentPath(file);
+    let rootOpt = findProjectRoot(dir);
+    if rootOpt == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    let root = rootOpt as String;
+    let cfgR = loadProjectConfig(root);
+    if cfgR.isErr() {
+        return Result.Err<PkgCtx?, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+    }
+    let cfg = cfgR.unwrap();
+    if cfg == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    return Result.Ok<PkgCtx?, Diagnostic>(new PkgCtx(root, cfg as ProjectConfig));
+}
+
+fn eDiagOf<T>(r: Result<T, Diagnostic>): Diagnostic {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return new Diagnostic(Code.E108, "internal error");
+    }
+}
+
+fn virtualPackageCtx(file: String): Result<PkgCtx?, Diagnostic> {
+    let rest = stdRest(file);
+    let slash = rest.indexOf("/");
+    let top = rest;
+    if slash >= 0 {
+        top = rest.slice(0, slash);
+    }
+    if top == "" {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    let dirOpt = stdPackageDir("@" + "std/" + top);
+    if dirOpt == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    let dir = dirOpt as String;
+    let cfgR = loadProjectConfig(dir);
+    if cfgR.isErr() {
+        return Result.Err<PkgCtx?, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+    }
+    let cfg = cfgR.unwrap();
+    if cfg == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    return Result.Ok<PkgCtx?, Diagnostic>(new PkgCtx(dir, cfg as ProjectConfig));
+}
+
+fn stdPackageDir(pkg: String): String? {
+    let vd = vendorDir();
+    if vd != "" {
+        let top = pkg.slice(5, pkg.length());
+        let cand = joinPath(vd, top);
+        if isDirPath(cand) {
+            return cand;
+        }
+    }
+    return null;
+}
+
+fn resolveSubpathTarget(depRoot: String, sub: String, depCfg: ProjectConfig, pkg: String, source: String): Result<String, Diagnostic> {
+    if sub == "" {
+        let candidates: Array<String> = [];
+        candidates.push(depCfg.mainPath(depRoot));
+        candidates.push(joinPath(depRoot, depCfg.entries.main));
+        let lib1 = depCfg.libPath(depRoot);
+        if lib1 != null {
+            candidates.push(lib1 as String);
+        }
+        if depCfg.entries.lib != null {
+            candidates.push(joinPath(depRoot, depCfg.entries.lib as String));
+        }
+        let i = 0;
+        while i < candidates.length() {
+            if isFilePath(candidates[i]) {
+                let canon = canonicalOrSelf(candidates[i]);
+                if !startsWithPath(canon, depRoot) {
+                    return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve module `" + source + "`"));
+                }
+                return Result.Ok<String, Diagnostic>(canon);
+            }
+            i = i + 1;
+        }
+        let libName = "";
+        if depCfg.entries.lib != null {
+            libName = depCfg.entries.lib as String;
+        }
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "package `" + pkg + "` entries.main `" + depCfg.entries.main + "` not found and lib fallback `" + libName + "` not found"));
+    }
+    if !validSubpath(sub) {
+        return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve module `" + source + "`"));
+    }
+    let base = joinPath(depRoot, "src");
+    let scoped = joinPath(depRoot, pkg);
+    let probed: Array<String> = [];
+    if sub.endsWith(".rnx") {
+        probed.push(joinPath(base, sub));
+        probed.push(joinPath(scoped, sub));
+    } else {
+        probed.push(joinPath(base, sub + ".rnx"));
+        probed.push(joinPath(joinPath(base, sub), "mod.rnx"));
+        probed.push(joinPath(joinPath(base, sub), "index.rnx"));
+        probed.push(joinPath(scoped, sub + ".rnx"));
+        probed.push(joinPath(joinPath(scoped, sub), "mod.rnx"));
+        probed.push(joinPath(joinPath(scoped, sub), "index.rnx"));
+        probed.push(joinPath(depRoot, sub + ".rnx"));
+        probed.push(joinPath(joinPath(depRoot, sub), "lib.rnx"));
+        probed.push(joinPath(joinPath(depRoot, sub), "mod.rnx"));
+    }
+    let i2 = 0;
+    while i2 < probed.length() {
+        let candR = fs.canonicalize(probed[i2]);
+        if candR.isOk() {
+            let target = candR.unwrap();
+            if startsWithPath(target, depRoot) {
+                return Result.Ok<String, Diagnostic>(target);
+            }
+        }
+        i2 = i2 + 1;
+    }
+    return Result.Err<String, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve module `" + source + "`"));
+}
+
+fn virtualSourcePath(file: String): String? {
+    let text = file;
+    let rest = stdRest(text);
+    let slash = rest.indexOf("/");
+    let top = rest;
+    let sub = "";
+    if slash >= 0 {
+        top = rest.slice(0, slash);
+        sub = rest.slice(slash + 1, rest.length());
+    }
+    let pkg = "@std/" + top;
+    let ctxR = virtualPackageCtx(file);
+    if ctxR.isErr() {
+        return null;
+    }
+    let ctx = ctxR.unwrap();
+    if ctx == null {
+        return null;
+    }
+    let cc = ctx as PkgCtx;
+    let tr = resolveSubpathTarget(cc.root, sub, cc.config, pkg, text);
+    if tr.isErr() {
+        return null;
+    }
+    return tr.unwrap();
+}
+
+fn relativeCandidates(fromPath: String, source: String): Array<String> {
+    let origin = fromPath;
+    if isVirtualPath(fromPath) {
+        let vs = virtualSourcePath(fromPath);
+        if vs != null {
+            origin = vs as String;
+        }
+    }
+    let base = joinPath(parentPath(origin), source);
+    let probed: Array<String> = [];
+    let bn = baseName(base);
+    let hasExt = bn.indexOf(".") > 0;
+    if hasExt {
+        probed.push(base);
+    } else {
+        probed.push(base + ".rnx");
+        probed.push(joinPath(base, "mod.rnx"));
+        probed.push(joinPath(base, "index.rnx"));
+    }
+    let out: Array<String> = [];
+    let i = 0;
+    while i < probed.length() {
+        out.push(normalizeLexical(probed[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn resolveRelative(fromPath: String, source: String): Result<ResolvedTarget, Diagnostic> {
+    let origin = fromPath;
+    if isVirtualPath(fromPath) {
+        let vs = virtualSourcePath(fromPath);
+        if vs != null {
+            origin = vs as String;
+        }
+    }
+    let base = joinPath(parentPath(origin), source);
+    let probed: Array<String> = [];
+    let bn = baseName(base);
+    let hasExt = bn.indexOf(".") > 0;
+    if hasExt {
+        probed.push(base);
+    } else {
+        probed.push(base + ".rnx");
+        probed.push(joinPath(base, "mod.rnx"));
+        probed.push(joinPath(base, "index.rnx"));
+    }
+    let i = 0;
+    while i < probed.length() {
+        let candR = fs.canonicalize(probed[i]);
+        if candR.isOk() {
+            return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(candR.unwrap(), "", false, "", "", ""));
+        }
+        i = i + 1;
+    }
+    let listedParts: Array<String> = [];
+    let j = 0;
+    while j < probed.length() {
+        listedParts.push("`" + probed[j] + "`");
+        j = j + 1;
+    }
+    return Result.Err<ResolvedTarget, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve module `" + source + "`: tried " + listedParts.join(", ")));
+}
+
+fn resolveAliasSpec(scopeRoot: String, cfg: ProjectConfig, name: String, seen: Array<String>): Result<Array<String>, Diagnostic> {
+    let outcome = resolveAliasInner(scopeRoot, cfg, name, seen);
+    return outcome;
+}
+
+class AliasOutcome {
+    let realName: String;
+    let spec: DepSpec;
+    let error: Diagnostic?;
+
+    init(realName: String, spec: DepSpec, error: Diagnostic?) {
+        this.realName = realName;
+        this.spec = spec;
+        this.error = error;
+    }
+}
+
+fn aliasErr(msg: String, code: Code): AliasOutcome {
+    let blank = blankDepForAlias();
+    let s = blankDepAliasSpec();
+    return new AliasOutcome("", s, new Diagnostic(code, msg));
+}
+
+fn blankDepForAlias(): Int {
+    return 0;
+}
+
+fn blankDepAliasSpec(): DepSpec {
+    return new DepSpec("semver", "", "", "", "", "", null, "auto", "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []);
+}
+
+fn lastIndexOfStr(s: String, needle: String): Int {
+    let found = -1;
+    let i = 0;
+    while i + needle.length() <= s.length() {
+        if s.slice(i, i + needle.length()) == needle {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn lockedRegistryVersion(scopeRoot: String, pkg: String): String? {
+    let path = joinPath(scopeRoot, "Project.deplock");
+    let r = fs.readText(path);
+    if r.isErr() {
+        return null;
+    }
+    let text = r.unwrap();
+    let needle = "name = \"" + pkg + "\"";
+    let idx = text.indexOf(needle);
+    if idx < 0 {
+        return null;
+    }
+    let rest = text.slice(idx + needle.length(), text.length());
+    let sidx = rest.indexOf("source = \"registry:");
+    if sidx < 0 {
+        return null;
+    }
+    let after = rest.slice(sidx + 17, rest.length());
+    let at = lastIndexOfStr(after, "@");
+    if at < 0 {
+        return null;
+    }
+    let endq = after.indexOf("\"", at);
+    if endq < 0 {
+        return null;
+    }
+    let fullEnd = after.slice(0, at);
+    let version = after.slice(at + 1, endq);
+    let expectFull = pkg;
+    if fullEnd == expectFull && version != "" {
+        return version;
+    }
+    return null;
+}
+
+fn resolveAliasInner(scopeRoot: String, cfg: ProjectConfig, name: String, seen: Array<String>): Result<Array<String>, Diagnostic> {
+    if containsString(seen, name) {
+        let chain = seen.join(" -> ") + " -> " + name;
+        return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "dependency alias cycle: " + chain));
+    }
+    if seen.length >= 16 {
+        let chain2 = seen.join(" -> ") + " -> " + name;
+        return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "dependency alias chain exceeds 16 links: " + chain2));
+    }
+    let spec = cfg.dependencyNamed(name);
+    if spec == null {
+        return Result.Err<Array<String>, Diagnostic>(new Diagnostic(Code.E108, "unknown package dependency `" + name + "`"));
+    }
+    let sp = spec as DepSpec;
+    if sp.kind != "alias" {
+        return Result.Ok<Array<String>, Diagnostic>([name, sp.kind]);
+    }
+    seen.push(name);
+    if cfg.dependencyNamed(sp.aliasPackage) != null {
+        let sub = resolveAliasInner(scopeRoot, cfg, sp.aliasPackage, seen);
+        seen = popLastStr(seen);
+        return sub;
+    }
+    if sp.aliasVersion != null {
+        seen = popLastStr(seen);
+        return Result.Ok<Array<String>, Diagnostic>([sp.aliasPackage, "semver:" + (sp.aliasVersion as String)]);
+    }
+    let locked = lockedRegistryVersion(scopeRoot, sp.aliasPackage);
+    if locked != null {
+        seen = popLastStr(seen);
+        return Result.Ok<Array<String>, Diagnostic>([sp.aliasPackage, "semver:" + (locked as String)]);
+    }
+    seen = popLastStr(seen);
+    let d = new Diagnostic(Code.E115, "dependency alias `" + name + "` targets `" + sp.aliasPackage + "`, which is not declared in `dependencies` and has no locked version");
+    d.withHint("add `version` to the alias or run `rnx lock` to pin it");
+    return Result.Err<Array<String>, Diagnostic>(d);
+}
+
+fn popLastStr(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() - 1 {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn workspaceSibling(projRoot: String, pkg: String): Result<PkgCtx?, Diagnostic> {
+    let wsRootOpt = findWorkspaceRoot(projRoot);
+    if wsRootOpt == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    let wsRoot = wsRootOpt as String;
+    let mr = loadManifest(wsRoot);
+    if mr.isErr() {
+        return Result.Err<PkgCtx?, Diagnostic>(eDiagOf<Manifest? >(mr));
+    }
+    let m = mr.unwrap();
+    if m == null {
+        let d = new Diagnostic(Code.E108, "cannot read workspace `" + wsRoot + "`");
+        return Result.Err<PkgCtx?, Diagnostic>(d);
+    }
+    let mm = m as Manifest;
+    if mm.workspace == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    let membersR = resolveWorkspaceMembers(wsRoot, mm.workspace as WorkspaceConfig);
+    if membersR.isErr() {
+        return Result.Err<PkgCtx?, Diagnostic>(eDiagOf<Array<WorkspaceMember>>(membersR));
+    }
+    let member = workspaceMemberNamed(membersR.unwrap(), pkg);
+    if member == null {
+        return Result.Ok<PkgCtx?, Diagnostic>(null);
+    }
+    return Result.Ok<PkgCtx?, Diagnostic>(new PkgCtx(member.root, member.config));
+}
+
+fn exactVersionOf(range: String): String? {
+    let r = trimStr(range);
+    if r == "" || r == "*" || r == "latest" {
+        return null;
+    }
+    let c0 = r.charCodeAt(0);
+    if c0 == 94 || c0 == 126 || c0 == 62 || c0 == 60 || c0 == 61 {
+        return null;
+    }
+    if parseSemverShape(r) {
+        return r;
+    }
+    return null;
+}
+
+fn trimStr(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end && (s.charCodeAt(start) == 32 || s.charCodeAt(start) == 9) {
+        start = start + 1;
+    }
+    while end > start && (s.charCodeAt(end - 1) == 32 || s.charCodeAt(end - 1) == 9) {
+        end = end - 1;
+    }
+    return s.slice(start, end);
+}
+
+fn parseSemverShape(v: String): Bool {
+    let dash = v.indexOf("-");
+    let core = v;
+    if dash >= 0 {
+        core = v.slice(0, dash);
+    }
+    let parts = core.split(".");
+    if parts.length != 3 {
+        return false;
+    }
+    let i = 0;
+    while i < 3 {
+        if parts[i] == "" {
+            return false;
+        }
+        let j = 0;
+        while j < parts[i].length() {
+            let c = parts[i].charCodeAt(j);
+            if c < 48 || c > 57 {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+class DepSourceOutcome {
+    let root: String;
+    let config: ProjectConfig;
+    let kind: String;
+
+    init(root: String, config: ProjectConfig, kind: String) {
+        this.root = root;
+        this.config = config;
+        this.kind = kind;
+    }
+}
+
+fn cacheAnchor(entryRoot: String): String {
+    let rootOpt = findProjectRoot(entryRoot);
+    if rootOpt != null {
+        return rootOpt as String;
+    }
+    return entryRoot;
+}
+
+fn resolveDepSource(projRoot: String, cfg: ProjectConfig, requested: String, realPkg: String, spec: DepSpec): Result<DepSourceOutcome, Diagnostic> {
+    let scopeRoot = findWorkspaceRoot(projRoot) ?? projRoot;
+    if spec.kind == "path" {
+        let depRootR = fs.canonicalize(joinPath(projRoot, spec.path));
+        if depRootR.isErr() {
+            return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve package `" + requested + "`"));
+        }
+        let depRoot = depRootR.unwrap();
+        let cfgR = loadProjectConfig(depRoot);
+        if cfgR.isErr() {
+            return Result.Err<DepSourceOutcome, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+        }
+        let depCfg = cfgR.unwrap();
+        if depCfg == null {
+            return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "package `" + requested + "` has no Project.config"));
+        }
+        return Result.Ok<DepSourceOutcome, Diagnostic>(new DepSourceOutcome(depRoot, depCfg as ProjectConfig, "path"));
+    }
+    if spec.kind == "git" {
+        let anchor = cacheAnchor(projRoot);
+        let vendor = joinPath(joinPath(anchor, ".vendor"), realPkg);
+        let depRoot = "";
+        if isFilePath(joinPath(vendor, MANIFEST_FILE)) {
+            depRoot = canonicalOrSelf(vendor);
+        } else {
+            let short = spec.rev;
+            if short.length() > 12 {
+                short = short.slice(0, 12);
+            }
+            let cand = joinPath(joinPath(joinPath(joinPath(anchor, ".rnx-cache"), "cache"), "git"), realPkg + "-" + short);
+            if isDirPath(cand) {
+                depRoot = canonicalOrSelf(cand);
+            }
+        }
+        if depRoot == "" {
+            return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve package `" + requested + "`"));
+        }
+        let cfgR = loadProjectConfig(depRoot);
+        if cfgR.isErr() {
+            return Result.Err<DepSourceOutcome, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+        }
+        let depCfg = cfgR.unwrap();
+        if depCfg == null {
+            return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "package `" + requested + "` has no Project.config"));
+        }
+        return Result.Ok<DepSourceOutcome, Diagnostic>(new DepSourceOutcome(depRoot, depCfg as ProjectConfig, "git"));
+    }
+    if spec.kind == "semver" {
+        let locked = lockedRegistryVersion(scopeRoot, realPkg);
+        if locked == null && exactVersionOf(spec.version) == null {
+            let d = new Diagnostic(Code.E115, "package `" + requested + "` declares floating range `" + spec.version + "` with no locked version; run `rnx lock` to pin it");
+            d.withHint("run `rnx lock` to pin every registry dependency, then build again");
+            return Result.Err<DepSourceOutcome, Diagnostic>(d);
+        }
+        let anchor = cacheAnchor(projRoot);
+        let vendor = joinPath(joinPath(anchor, ".vendor"), realPkg);
+        if isFilePath(joinPath(vendor, MANIFEST_FILE)) {
+            let cfgR = loadProjectConfig(canonicalOrSelf(vendor));
+            if cfgR.isErr() {
+                return Result.Err<DepSourceOutcome, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+            }
+            let depCfg = cfgR.unwrap();
+            if depCfg != null {
+                return Result.Ok<DepSourceOutcome, Diagnostic>(new DepSourceOutcome(canonicalOrSelf(vendor), depCfg as ProjectConfig, "semver"));
+            }
+        }
+        let vd = vendorDir();
+        let vdPkg = joinPath(vd, realPkg);
+        if vd != "" && isFilePath(joinPath(vdPkg, MANIFEST_FILE)) {
+            let cfgR = loadProjectConfig(canonicalOrSelf(vdPkg));
+            if cfgR.isErr() {
+                return Result.Err<DepSourceOutcome, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+            }
+            let depCfg = cfgR.unwrap();
+            if depCfg != null {
+                return Result.Ok<DepSourceOutcome, Diagnostic>(new DepSourceOutcome(canonicalOrSelf(vdPkg), depCfg as ProjectConfig, "semver"));
+            }
+        }
+        return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve package `" + requested + "`: registry fetch is not available in the selfhost port (run `rnx fetch` with the Rust toolchain first)"));
+    }
+    if spec.kind == "url" {
+        return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve package `" + requested + "`: tarball `" + spec.url + "` fetch is not implemented yet"));
+    }
+    if spec.kind == "native" {
+        return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "cannot import native system dependency `" + requested + "` (`" + spec.lib + "`) as a module; call it with `fromPath native \"" + spec.lib + "\"`"));
+    }
+    if spec.kind == "rust" {
+        let d = new Diagnostic(Code.E108, "no generated wrapper for rust dependency `" + requested + "`");
+        d.withHint("run `rnx lock` or `rnx build` first to generate the Rust bridge wrappers");
+        return Result.Err<DepSourceOutcome, Diagnostic>(d);
+    }
+    return Result.Err<DepSourceOutcome, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve package `" + requested + "`: unresolved alias"));
+}
+
+fn effectiveDep(projRoot: String, cfg: ProjectConfig, pkg: String): Result<Array<String>, Diagnostic> {
+    let spec = cfg.dependencyNamed(pkg);
+    if spec == null {
+        return Result.Ok<Array<String>, Diagnostic>([]);
+    }
+    let sp = spec as DepSpec;
+    if sp.kind == "alias" {
+        let scopeRoot = findWorkspaceRoot(projRoot) ?? projRoot;
+        let r = resolveAliasInner(scopeRoot, cfg, pkg, []);
+        if r.isErr() {
+            return Result.Err<Array<String>, Diagnostic>(eDiagOf<Array<String>>(r));
+        }
+        let parts = r.unwrap();
+        let realName = parts[0];
+        if parts.length > 1 && parts[1].startsWith("semver:") {
+            return Result.Ok<Array<String>, Diagnostic>([realName, "semver:" + parts[1].slice(7, parts[1].length())]);
+        }
+        let realSpec = cfg.dependencyNamed(realName);
+        if realSpec == null {
+            return Result.Ok<Array<String>, Diagnostic>([]);
+        }
+        return Result.Ok<Array<String>, Diagnostic>([realName, (realSpec as DepSpec).kind]);
+    }
+    return Result.Ok<Array<String>, Diagnostic>([pkg, sp.kind]);
+}
+
+fn resolvePackage(fromPath: String, source: String): Result<ResolvedTarget, Diagnostic> {
+    let parts = splitPackageSpec(source);
+    let pkg = parts[0];
+    let sub = parts[1];
+    if pkg == "" || pkg == "@" {
+        return Result.Err<ResolvedTarget, Diagnostic>(new Diagnostic(Code.E108, "cannot resolve module `" + source + "`"));
+    }
+    let ctxR = packageCtxOf(fromPath);
+    if ctxR.isErr() {
+        return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<PkgCtx? >(ctxR));
+    }
+    let ctx = ctxR.unwrap();
+    if ctx == null {
+        return Result.Err<ResolvedTarget, Diagnostic>(new Diagnostic(Code.E108, "unknown package dependency `" + pkg + "`"));
+    }
+    let cc = ctx as PkgCtx;
+    let effR = effectiveDep(cc.root, cc.config, pkg);
+    if effR.isErr() {
+        return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<Array<String>>(effR));
+    }
+    let eff = effR.unwrap();
+    if eff.length == 0 {
+        let sibR = workspaceSibling(cc.root, pkg);
+        if sibR.isErr() {
+            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<PkgCtx? >(sibR));
+        }
+        let sib = sibR.unwrap();
+        if sib == null {
+            return Result.Err<ResolvedTarget, Diagnostic>(new Diagnostic(Code.E108, "unknown package dependency `" + pkg + "`"));
+        }
+        let sc = sib as PkgCtx;
+        let targetR = resolveSubpathTarget(sc.root, sub, sc.config, pkg, source);
+        if targetR.isErr() {
+            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<String>(targetR));
+        }
+        return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(targetR.unwrap(), sc.root, true, pkg, "workspace", ""));
+    }
+    let realPkg = eff[0];
+    let spec = cc.config.dependencyNamed(realPkg);
+    if spec == null && eff[1].startsWith("semver:") {
+        let synth = new DepSpec("semver", eff[1].slice(7, eff[1].length()), "", "", "", "", null, "auto", "", false, null, null, null, null, "", null, "cratesio", "", null, null, [], true, true, null, [], []);
+        let depR = resolveDepSource(cc.root, cc.config, pkg, realPkg, synth);
+        if depR.isErr() {
+            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<DepSourceOutcome>(depR));
+        }
+        let dep = depR.unwrap();
+        let targetR2 = resolveSubpathTarget(dep.root, sub, dep.config, pkg, source);
+        if targetR2.isErr() {
+            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<String>(targetR2));
+        }
+        return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(targetR2.unwrap(), dep.root, true, realPkg, dep.kind, ""));
+    }
+    if spec == null {
+        return Result.Err<ResolvedTarget, Diagnostic>(new Diagnostic(Code.E108, "unknown package dependency `" + pkg + "`"));
+    }
+    let depR2 = resolveDepSource(cc.root, cc.config, pkg, realPkg, spec as DepSpec);
+    if depR2.isErr() {
+        return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<DepSourceOutcome>(depR2));
+    }
+    let dep2 = depR2.unwrap();
+    let targetR3 = resolveSubpathTarget(dep2.root, sub, dep2.config, pkg, source);
+    if targetR3.isErr() {
+        return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<String>(targetR3));
+    }
+    return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(targetR3.unwrap(), dep2.root, true, realPkg, dep2.kind, ""));
+}
+
+fn resolveStd(fromPath: String, source: String): Result<ResolvedTarget, Diagnostic> {
+    let rest = stdRest(source);
+    if rest == "" {
+        let d = new Diagnostic(Code.E108, "cannot resolve module `" + source + "`");
+        d.withHint("use `@std/<module>`, e.g. `@std/time`");
+        return Result.Err<ResolvedTarget, Diagnostic>(d);
+    }
+    let virtualPath = STD_SCOPE + rest;
+    let slash = rest.indexOf("/");
+    let top = rest;
+    let sub = "";
+    if slash >= 0 {
+        top = rest.slice(0, slash);
+        sub = rest.slice(slash + 1, rest.length());
+    }
+    let pkg = "@std/" + top;
+    let ctxR = packageCtxOf(fromPath);
+    if ctxR.isOk() {
+        let ctx = ctxR.unwrap();
+        if ctx != null {
+            let cc = ctx as PkgCtx;
+            let depSpec = cc.config.dependencyNamed(pkg);
+            if depSpec != null && (depSpec as DepSpec).kind == "alias" {
+                let effR = effectiveDep(cc.root, cc.config, pkg);
+                if effR.isOk() {
+                    let eff = effR.unwrap();
+                    if eff.length > 0 {
+                        let realPkg = eff[0];
+                        let realSpec = cc.config.dependencyNamed(realPkg);
+                        if realSpec != null {
+                            let depR = resolveDepSource(cc.root, cc.config, pkg, realPkg, realSpec as DepSpec);
+                            if depR.isOk() {
+                                let dep = depR.unwrap();
+                                let targetR = resolveSubpathTarget(dep.root, sub, dep.config, pkg, source);
+                                if targetR.isOk() {
+                                    return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(virtualPath, "", false, pkg, "std", targetR.unwrap()));
+                                }
+                                return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<String>(targetR));
+                            }
+                            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<DepSourceOutcome>(depR));
+                        }
+                    }
+                }
+            }
+            if depSpec != null && (depSpec as DepSpec).kind == "path" {
+                let depR2 = resolveDepSource(cc.root, cc.config, pkg, pkg, depSpec as DepSpec);
+                if depR2.isOk() {
+                    let dep2 = depR2.unwrap();
+                    let targetR2 = resolveSubpathTarget(dep2.root, sub, dep2.config, pkg, source);
+                    if targetR2.isOk() {
+                        return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(virtualPath, "", false, pkg, "std", targetR2.unwrap()));
+                    }
+                    return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<String>(targetR2));
+                }
+                return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<DepSourceOutcome>(depR2));
+            }
+        }
+    }
+    let dirOpt = stdPackageDir(pkg);
+    if dirOpt != null {
+        let dir = dirOpt as String;
+        let cfgR = loadProjectConfig(dir);
+        if cfgR.isErr() {
+            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<ProjectConfig? >(cfgR));
+        }
+        let cfg = cfgR.unwrap();
+        if cfg != null {
+            let targetR = resolveSubpathTarget(dir, sub, cfg as ProjectConfig, pkg, source);
+            if targetR.isOk() {
+                return Result.Ok<ResolvedTarget, Diagnostic>(new ResolvedTarget(virtualPath, "", false, pkg, "std", targetR.unwrap()));
+            }
+            return Result.Err<ResolvedTarget, Diagnostic>(eDiagOf<String>(targetR));
+        }
+    }
+    return Result.Err<ResolvedTarget, Diagnostic>(new Diagnostic(Code.E108, "unknown standard library module `" + source + "`"));
+}
+
+fn resolveImportTarget(fromPath: String, source: String): Result<ResolvedTarget, Diagnostic> {
+    if source.indexOf(":") >= 0 {
+        return Result.Err<ResolvedTarget, Diagnostic>(schemeError(source));
+    }
+    if isStdSpec(source) {
+        return resolveStd(fromPath, source);
+    }
+    if source.startsWith(".") {
+        return resolveRelative(fromPath, source);
+    }
+    return resolvePackage(fromPath, source);
+}
+
+fn resolveImportTargetPath(fromPath: String, source: String): Result<String, Diagnostic> {
+    let r = resolveImportTarget(fromPath, source);
+    if r.isErr() {
+        return Result.Err<String, Diagnostic>(eDiagOf<ResolvedTarget>(r));
+    }
+    return Result.Ok<String, Diagnostic>(r.unwrap().target);
+}
+
+fn moduleKey(base: String, path: String): String {
+    let rel = stripPrefixPath(path, base);
+    let parts = rel.split("/");
+    if parts.length > 0 {
+        let last = parts[parts.length() - 1];
+        if last.endsWith(".rnx") {
+            parts[parts.length() - 1] = last.slice(0, last.length() - 4);
+        }
+    }
+    return parts.join(".");
+}
+
+fn packageKey(path: String, base: String, entryRoot: String, hasEntryRoot: Bool): Result<String, Diagnostic> {
+    let ctxR = packageCtxOf(path);
+    if ctxR.isErr() {
+        return Result.Err<String, Diagnostic>(eDiagOf<PkgCtx? >(ctxR));
+    }
+    let ctx = ctxR.unwrap();
+    if ctx != null {
+        let cc = ctx as PkgCtx;
+        if cc.config.name.startsWith("@std/") {
+            let short = cc.config.name.slice(5, cc.config.name.length());
+            let rel = stripPrefixPath(path, cc.root);
+            let parts = rel.split("/");
+            if parts.length > 0 && parts[0] == "src" {
+                let rebuilt: Array<String> = [];
+                let i = 1;
+                while i < parts.length() {
+                    rebuilt.push(parts[i]);
+                    i = i + 1;
+                }
+                parts = rebuilt;
+            }
+            if parts.length > 0 {
+                let last = parts[parts.length() - 1];
+                if last.endsWith(".rnx") {
+                    parts[parts.length() - 1] = last.slice(0, last.length() - 4);
+                }
+            }
+            if parts.length == 1 && parts[0] == "lib" {
+                return Result.Ok<String, Diagnostic>("std." + short);
+            }
+            return Result.Ok<String, Diagnostic>("std." + short + "." + parts.join("."));
+        }
+        if !hasEntryRoot || cc.root != entryRoot {
+            let rel2 = stripPrefixPath(path, cc.root);
+            let parts2 = rel2.split("/");
+            if parts2.length > 0 {
+                let last2 = parts2[parts2.length() - 1];
+                if last2.endsWith(".rnx") {
+                    parts2[parts2.length() - 1] = last2.slice(0, last2.length() - 4);
+                }
+            }
+            return Result.Ok<String, Diagnostic>(cc.config.name + "." + parts2.join("."));
+        }
+    }
+    if hasEntryRoot && !startsWithPath(path, base) {
+        let rel3 = stripPrefixPath(path, entryRoot);
+        if rel3 != path {
+            let parts3 = rel3.split("/");
+            if parts3.length > 0 {
+                let last3 = parts3[parts3.length() - 1];
+                if last3.endsWith(".rnx") {
+                    parts3[parts3.length() - 1] = last3.slice(0, last3.length() - 4);
+                }
+            }
+            return Result.Ok<String, Diagnostic>(parts3.join("."));
+        }
+    }
+    return Result.Ok<String, Diagnostic>(moduleKey(base, path));
+}
+
+class PreludeTarget {
+    let rest: String;
+    let names: Array<String>;
+    let keep: Bool;
+
+    init(rest: String, names: Array<String>, keep: Bool) {
+        this.rest = rest;
+        this.names = names;
+        this.keep = keep;
+    }
+}
+
+fn isCoreCatalogName(name: String): Bool {
+    let names = [
+        "Int", "Int64", "Int32", "Int16", "Int8", "UInt", "UInt64", "UInt32",
+        "UInt16", "UInt8", "Short", "Byte", "Float", "Float64", "Float32",
+        "FastFloat", "FastFloat64", "FastFloat32", "Bool", "String", "Char",
+        "Array", "Any", "Void", "Null", "GenRef", "Pointer", "Address", "Range",
+        "Map", "Set", "Error", "Result", "Iterator", "Iterable", "ArrayIter"];
+        return containsString(names, name);
+}
+
+fn isPreludeSeedPath(path: String): Bool {
+    if path.indexOf("/prelude/") >= 0 {
+        return true;
+    }
+    if path.endsWith("/prelude") {
+        return true;
+    }
+    if isVirtualPath(path) {
+        let rest = stdSubmodule(path);
+        if rest.startsWith("prelude") {
+            return true;
+        }
+    }
+    return false;
+}
+
+class GraphBuilder {
+    let root: String;
+    let base: String;
+    let entryRoot: String;
+    let hasEntryRoot: Bool;
+    let statePaths: Array<String>;
+    let stateVals: Array<Int>;
+    let order: Array<ModuleFile>;
+    let stack: Array<String>;
+    let parseErrors: Array<Diagnostic>;
+    let edges: Array<LoggedEdge>;
+    let overlayFrom: Array<String>;
+    let overlayTo: Array<String>;
+    let pruneRests: Array<String>;
+    let preludePath: String;
+    let modulesByPath: Array<String>;
+    let modulesCache: Array<Module>;
+
+    init(root: String, base: String, entryRoot: String, hasEntryRoot: Bool) {
+        this.root = root;
+        this.base = base;
+        this.entryRoot = entryRoot;
+        this.hasEntryRoot = hasEntryRoot;
+        this.statePaths = [];
+        this.stateVals = [];
+        this.order = [];
+        this.stack = [];
+        this.parseErrors = [];
+        this.edges = [];
+        this.overlayFrom = [];
+        this.overlayTo = [];
+        this.pruneRests = [];
+        this.preludePath = PRELUDE_SPEC;
+        this.modulesByPath = [];
+        this.modulesCache = [];
+    }
+
+    fn stateOf(path: String): Int {
+        let i = 0;
+        while i < this.statePaths.length() {
+            if this.statePaths[i] == path {
+                return this.stateVals[i];
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn setState(path: String, value: Int): Void {
+        let i = 0;
+        while i < this.statePaths.length() {
+            if this.statePaths[i] == path {
+                this.stateVals[i] = value;
+                return;
+            }
+            i = i + 1;
+        }
+        this.statePaths.push(path);
+        this.stateVals.push(value);
+    }
+
+    fn overlayFor(path: String): String? {
+        let i = 0;
+        while i < this.overlayFrom.length() {
+            if this.overlayFrom[i] == path {
+                return this.overlayTo[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn setOverlay(fromPath: String, to: String): Void {
+        let i = 0;
+        while i < this.overlayFrom.length() {
+            if this.overlayFrom[i] == fromPath {
+                this.overlayTo[i] = to;
+                return;
+            }
+            i = i + 1;
+        }
+        this.overlayFrom.push(fromPath);
+        this.overlayTo.push(to);
+    }
+
+    fn cachedModule(path: String): Module? {
+        let i = 0;
+        while i < this.modulesByPath.length() {
+            if this.modulesByPath[i] == path {
+                return this.modulesCache[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    fn cacheModule(path: String, m: Module): Void {
+        this.modulesByPath.push(path);
+        this.modulesCache.push(m);
+    }
+
+    fn loadModule(path: String): Result<Module, Array<Diagnostic>> {
+        let cached = this.cachedModule(path);
+        if cached != null {
+            return Result.Ok<Module, Array<Diagnostic>>(cached as Module);
+        }
+        let src = "";
+        if isVirtualPath(path) {
+            let real = this.overlayFor(path);
+            if real != null {
+                let rr = fs.readText(real as String);
+                if rr.isErr() {
+                    let d = new Diagnostic(Code.E108, "cannot read `" + (real as String) + "`: " + unwrapErr2Of(rr));
+                    return Result.Err<Module, Array<Diagnostic>>([d]);
+                }
+                src = rr.unwrap();
+            } else {
+                let vs = virtualSourcePath(path);
+                if vs == null {
+                    let d2 = new Diagnostic(Code.E108, "unknown standard library module `" + path + "`");
+                    return Result.Err<Module, Array<Diagnostic>>([d2]);
+                }
+                let rr2 = fs.readText(vs as String);
+                if rr2.isErr() {
+                    let d3 = new Diagnostic(Code.E108, "cannot read `" + (vs as String) + "`: " + unwrapErr2Of(rr2));
+                    return Result.Err<Module, Array<Diagnostic>>([d3]);
+                }
+                src = rr2.unwrap();
+            }
+        } else {
+            let rr3 = fs.readText(path);
+            if rr3.isErr() {
+                let d4 = new Diagnostic(Code.E108, "cannot read `" + path + "`: " + unwrapErr2Of(rr3));
+                return Result.Err<Module, Array<Diagnostic>>([d4]);
+            }
+            src = rr3.unwrap();
+        }
+        let pr = parseModuleAll(src);
+        switch pr {
+            case.Ok(m):
+            this.cacheModule(path, m);
+            return Result.Ok<Module, Array<Diagnostic>>(m);
+            case.Err(ds):
+            let tagged: Array<Diagnostic> = [];
+            let i = 0;
+            while i < ds.length() {
+                let d = ds[i];
+                if d.file == null {
+                    d.withFile(path);
+                }
+                tagged.push(d);
+                i = i + 1;
+            }
+            return Result.Err<Module, Array<Diagnostic>>(tagged);
+        }
+    }
+
+    fn loadStdRest(rest: String): Module? {
+        let path = STD_SCOPE + rest;
+        let cached = this.cachedModule(path);
+        if cached != null {
+            return cached;
+        }
+        let r = resolveStd(this.root, STD_SCOPE + rest);
+        if r.isErr() {
+            return null;
+        }
+        let rt = r.unwrap();
+        if rt.realPath != "" {
+            this.setOverlay(rt.target, rt.realPath);
+        }
+        let lm = this.loadModule(rt.target);
+        if lm.isErr() {
+            return null;
+        }
+        return lm.unwrap();
+    }
+
+    fn stripPruned(m: Module): Void {
+        if this.pruneRests.length == 0 {
+            return;
+        }
+        let kept: Array<Spanned<Decl>> = [];
+        let i = 0;
+        while i < m.decls.length() {
+            let decl = m.decls[i];
+            let drop = this.shouldDropPruned(decl);
+            if !drop {
+                kept.push(decl);
+            }
+            i = i + 1;
+        }
+        m.decls = kept;
+    }
+
+    fn shouldDropPruned(decl: Spanned<Decl>): Bool {
+        let node: Decl = decl.node;
+        switch node {
+            case.ExportFrom(d):
+            switch d.source {
+                case.Module(s):
+                if isStdSpec(s) && containsString(this.pruneRests, stdRest(s)) {
+                    return true;
+                }
+                pass;
+                case.Native(s2): pass;
+                case.Runtime(s3): pass;
+                case.Json(s4): pass;
+                case.Toml(s5): pass;
+                case.Rust(s6): pass;
+            }
+            pass;
+            case.Import(d2):
+            switch d2.source {
+                case.Module(s):
+                if isStdSpec(s) && containsString(this.pruneRests, stdRest(s)) {
+                    return true;
+                }
+                pass;
+                case.Native(s2): pass;
+                case.Runtime(s3): pass;
+                case.Json(s4): pass;
+                case.Toml(s5): pass;
+                case.Rust(s6): pass;
+            }
+            pass;
+            case.Class(access, name, tp, ex, wi, mem, at, doc):
+            let parts = name.split(".");
+            let lastSeg = parts[parts.length() - 1];
+            if lastSeg == "IO" && containsString(this.pruneRests, "io") {
+                return true;
+            }
+            pass;
+            case.Struct(a2, n2, tp2, mem2, at2, doc2): pass;
+            case.Trait(a3, n3, mem3, doc3): pass;
+            case.Interface(a4, n4, tp4, mem4, doc4): pass;
+            case.Extension(a5, tg, mem5, doc5): pass;
+            case.Enum(a6, n6, tp6, mem6, at6, doc6): pass;
+            case.Record(a7, n7, tp7, f7, at7, doc7): pass;
+            case.Fn(f): pass;
+            case.Const(a8, n8, ty8, v8, doc8): pass;
+            case.ExportList(specs): pass;
+            case.ExportDefault(dd): pass;
+            case.Stmt(s2): pass;
+        }
+        return false;
+    }
+
+    fn visit(path: String, isPrelude: Bool): Diagnostic? {
+        if this.stateOf(path) != 0 {
+            return null;
+        }
+        this.setState(path, 1);
+        let lm = this.loadModule(path);
+        switch lm {
+            case.Err(ds):
+            let i0 = 0;
+            while i0 < ds.length() {
+                this.parseErrors.push(ds[i0]);
+                i0 = i0 + 1;
+            }
+            return null;
+            case.Ok(m):
+            pass;
+        }
+        let module = lm.unwrap();
+        if isPrelude && path == this.preludePath {
+            this.stripPruned(module);
+        }
+        let deps: Array<ResolvedTarget> = [];
+        let sources = moduleSourcesList(module);
+        let si = 0;
+        while si < sources.length() {
+            let sref = sources[si];
+            let rr = resolveImportTarget(path, sref.source);
+            if rr.isErr() {
+                let e = eDiagOf<ResolvedTarget>(rr);
+                e.span = sref.span;
+                if e.file == null {
+                    e.file = path;
+                }
+                return e;
+            }
+            let rt = rr.unwrap();
+            if rt.realPath != "" && isVirtualPath(rt.target) {
+                this.setOverlay(rt.target, rt.realPath);
+            }
+            this.edges.push(new LoggedEdge(path, sref.source, rt.target, rt.depRoot, rt.hasDepRoot, rt.metaPkg, rt.metaKind));
+            if rt.hasDepRoot && containsString(this.stack, rt.depRoot) {
+                let ce = new Diagnostic(Code.E107, "circular package dependency on `" + sref.source + "`");
+                ce.span = sref.span;
+                ce.file = path;
+                return ce;
+            }
+            deps.push(rt);
+            si = si + 1;
+        }
+        sortResolvedTargets(deps);
+        let deduped = dedupResolvedTargets(deps);
+        let di = 0;
+        while di < deduped.length() {
+            let dep = deduped[di];
+            if dep.hasDepRoot {
+                this.stack.push(dep.depRoot);
+                let err = this.visit(dep.target, isPrelude);
+                this.stack = popLastStr(this.stack);
+                if err != null {
+                    return err;
+                }
+            } else {
+                let err2 = this.visit(dep.target, isPrelude);
+                if err2 != null {
+                    return err2;
+                }
+            }
+            di = di + 1;
+        }
+        this.setState(path, 2);
+        let key = "";
+        if path == this.root {
+            key = "";
+        } else if isVirtualPath(path) {
+            key = stdKey(path);
+        } else {
+            let kr = packageKey(path, this.base, this.entryRoot, this.hasEntryRoot);
+            if kr.isErr() {
+                return eDiagOf<String>(kr);
+            }
+            key = kr.unwrap();
+        }
+        let kind = "imported";
+        if path == this.root {
+            kind = "entry";
+        }
+        this.order.push(new ModuleFile(path, key, kind, module));
+        return null;
+    }
+
+    fn preludeTargets(m: Module): Array<PreludeTarget> {
+        let out: Array<PreludeTarget> = [];
+        let i = 0;
+        while i < m.decls.length() {
+            let node: Decl = m.decls[i].node;
+            switch node {
+                case.ExportFrom(d):
+                switch d.source {
+                    case.Module(s):
+                    if isStdSpec(s) {
+                        let rest = stdRest(s);
+                        if rest != "" {
+                            let names: Array<String> = [];
+                            let keep = false;
+                            switch d.clause {
+                                case.Named(specs):
+                                let sj = 0;
+                                while sj < specs.length() {
+                                    names.push(specs[sj].name);
+                                    if specs[sj].alias != null {
+                                        names.push(specs[sj].alias as String);
+                                    }
+                                    sj = sj + 1;
+                                }
+                                pass;
+                                case.All(alias):
+                                if alias != null {
+                                    names.push(alias as String);
+                                } else {
+                                    keep = true;
+                                }
+                                pass;
+                                case.Native(sigs):
+                                keep = true;
+                                pass;
+                            }
+                            let found = -1;
+                            let oj = 0;
+                            while oj < out.length() {
+                                if out[oj].rest == rest {
+                                    found = oj;
+                                }
+                                oj = oj + 1;
+                            }
+                            if found >= 0 {
+                                let nj = 0;
+                                while nj < names.length() {
+                                    if !containsString(out[found].names, names[nj]) {
+                                        out[found].names.push(names[nj]);
+                                    }
+                                    nj = nj + 1;
+                                }
+                                if keep {
+                                    out[found].keep = true;
+                                }
+                            } else {
+                                out.push(new PreludeTarget(rest, names, keep));
+                            }
+                        }
+                    }
+                    pass;
+                    case.Native(s2): pass;
+                    case.Runtime(s3): pass;
+                    case.Json(s4): pass;
+                    case.Toml(s5): pass;
+                    case.Rust(s6): pass;
+                }
+                pass;
+                case.Class(a, n, tp, ex, wi, mem, at, doc): pass;
+                case.Struct(a2, n2, tp2, mem2, at2, doc2): pass;
+                case.Trait(a3, n3, mem3, doc3): pass;
+                case.Interface(a4, n4, tp4, mem4, doc4): pass;
+                case.Extension(a5, tg, mem5, doc5): pass;
+                case.Enum(a6, n6, tp6, mem6, at6, doc6): pass;
+                case.Record(a7, n7, tp7, f7, at7, doc7): pass;
+                case.Fn(f): pass;
+                case.Const(a8, n8, ty8, v8, doc8): pass;
+                case.Import(d2): pass;
+                case.ExportList(specs2): pass;
+                case.ExportDefault(dd): pass;
+                case.Stmt(s2): pass;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn computePreludePrune(prelude: Module, seedFiles: Array<ModuleFile>): Array<String> {
+        let targets = this.preludeTargets(prelude);
+        if targets.length == 0 {
+            return[];
+        }
+        let scan = newScanWalker();
+        let required: Array<String> = [];
+        let sdi = 0;
+        while sdi < seedFiles.length() {
+            let f = seedFiles[sdi];
+            scan.moduleWalk(f.module);
+            if isVirtualPath(f.path) {
+                let rest = stdSubmodule(f.path);
+                if rest != "" && !containsString(required, rest) {
+                    required.push(rest);
+                }
+            }
+            if !isPreludeSeedPath(f.path) {
+                let srcs = moduleSourcesList(f.module);
+                let sj = 0;
+                while sj < srcs.length() {
+                    if isStdSpec(srcs[sj].source) {
+                        let r = stdRest(srcs[sj].source);
+                        if r != "" && !containsString(required, r) {
+                            required.push(r);
+                        }
+                    }
+                    sj = sj + 1;
+                }
+            }
+            sdi = sdi + 1;
+        }
+        let userIo = false;
+        let ui = 0;
+        while ui < seedFiles.length() {
+            let f2 = seedFiles[ui];
+            if !isPreludeSeedPath(f2.path) {
+                let own = newScanWalker();
+                own.moduleWalk(f2.module);
+                if containsString(own.scanNames, "IO") {
+                    userIo = true;
+                }
+            }
+            ui = ui + 1;
+        }
+        let scanned: Array<String> = [];
+        while true {
+            let changed = false;
+            let ti = 0;
+            while ti < targets.length() {
+                let tg = targets[ti];
+                if !containsString(required, tg.rest) && this.targetAlwaysKept(tg, scan, userIo) {
+                    required.push(tg.rest);
+                    changed = true;
+                }
+                ti = ti + 1;
+            }
+            let pending: Array<String> = [];
+            let ri = 0;
+            while ri < required.length() {
+                if !containsString(scanned, required[ri]) {
+                    pending.push(required[ri]);
+                }
+                ri = ri + 1;
+            }
+            if pending.length == 0 && !changed {
+                break;
+            }
+            let pi2 = 0;
+            while pi2 < pending.length() {
+                let rest = pending[pi2];
+                scanned.push(rest);
+                if rest != "prelude" {
+                    let loaded = this.loadStdRest(rest);
+                    if loaded != null {
+                        scan.moduleWalk(loaded as Module);
+                        let srcs2 = moduleSourcesList(loaded as Module);
+                        let sj2 = 0;
+                        while sj2 < srcs2.length() {
+                            if isStdSpec(srcs2[sj2].source) {
+                                let r2 = stdRest(srcs2[sj2].source);
+                                if r2 != "" && !containsString(required, r2) {
+                                    required.push(r2);
+                                    changed = true;
+                                }
+                            }
+                            sj2 = sj2 + 1;
+                        }
+                    }
+                }
+                pi2 = pi2 + 1;
+            }
+        }
+        let pruned: Array<String> = [];
+        let ti2 = 0;
+        while ti2 < targets.length() {
+            if !targets[ti2].keep && !containsString(required, targets[ti2].rest) {
+                pruned.push(targets[ti2].rest);
+            }
+            ti2 = ti2 + 1;
+        }
+        return pruned;
+    }
+
+    fn targetAlwaysKept(tg: PreludeTarget, scan: Walker, userIo: Bool): Bool {
+        if tg.keep || tg.rest == "prelude" {
+            return true;
+        }
+        let i = 0;
+        while i < tg.names.length() {
+            if isCoreCatalogName(tg.names[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < tg.names.length() {
+            if containsString(scan.scanNames, tg.names[j]) {
+                return true;
+            }
+            j = j + 1;
+        }
+        if scan.hasAsync {
+            let k = 0;
+            while k < tg.names.length() {
+                if tg.names[k] == "Promise" || tg.names[k] == "PromiseWithResolvers" || tg.names[k] == "PromiseResult" {
+                    return true;
+                }
+                k = k + 1;
+            }
+        }
+        if tg.rest == "async" && userIo {
+            return true;
+        }
+        return false;
+    }
+}
+
+fn sortResolvedTargets(xs: Array<ResolvedTarget>): Void {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i;
+        while j > 0 && cmpResolved(xs[j - 1], v) > 0 {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = v;
+        i = i + 1;
+    }
+}
+
+fn cmpResolved(a: ResolvedTarget, b: ResolvedTarget): Int {
+    let c = cmpStrings(a.target, b.target);
+    if c != 0 {
+        return c;
+    }
+    return cmpStrings(a.depRoot, b.depRoot);
+}
+
+fn dedupResolvedTargets(xs: Array<ResolvedTarget>): Array<ResolvedTarget> {
+    let out: Array<ResolvedTarget> = [];
+    let i = 0;
+    while i < xs.length() {
+        let dup = false;
+        let j = 0;
+        while j < out.length() {
+            if out[j].target == xs[i].target && out[j].depRoot == xs[i].depRoot {
+                dup = true;
+            }
+            j = j + 1;
+        }
+        if !dup {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn buildGraphInner(rootInput: String, extras: Array<String>): GraphOutcome {
+    let canonR = fs.canonicalize(rootInput);
+    if canonR.isErr() {
+        return new GraphOutcome(null, [new Diagnostic(Code.E108, "cannot read `" + rootInput + "`: " + unwrapErr2Of(canonR))], []);
+    }
+    let root = canonR.unwrap();
+    let base = parentPath(root);
+    let ctxR = packageCtxOf(root);
+    if ctxR.isErr() {
+        return new GraphOutcome(null, [eDiagOf<PkgCtx? >(ctxR)], []);
+    }
+    let ctx = ctxR.unwrap();
+    let entryRoot = "";
+    let hasEntryRoot = false;
+    if ctx != null {
+        entryRoot = (ctx as PkgCtx).root;
+        hasEntryRoot = true;
+    }
+    let builder = new GraphBuilder(root, base, entryRoot, hasEntryRoot);
+    if hasEntryRoot {
+        builder.stack.push(entryRoot);
+    }
+    let fatal = builder.visit(root, false);
+    if fatal != null {
+        return new GraphOutcome(null, [fatal as Diagnostic], builder.edges);
+    }
+    let canonExtras: Array<String> = [];
+    let ei = 0;
+    while ei < extras.length() {
+        let ce = fs.canonicalize(extras[ei]);
+        if ce.isErr() {
+            builder.parseErrors.push(new Diagnostic(Code.E108, "cannot read `" + extras[ei] + "`"));
+        } else {
+            canonExtras.push(ce.unwrap());
+        }
+        ei = ei + 1;
+    }
+    sortStrings(canonExtras);
+    let dedupExtras: Array<String> = [];
+    let di = 0;
+    while di < canonExtras.length() {
+        if dedupExtras.length == 0 || dedupExtras[dedupExtras.length() - 1] != canonExtras[di] {
+            dedupExtras.push(canonExtras[di]);
+        }
+        di = di + 1;
+    }
+    let xi = 0;
+    while xi < dedupExtras.length() {
+        let ferr = builder.visit(dedupExtras[xi], false);
+        if ferr != null {
+            return new GraphOutcome(null, [ferr as Diagnostic], builder.edges);
+        }
+        xi = xi + 1;
+    }
+    let prelude = builder.loadStdRest("prelude");
+    let pruned: Array<String> = [];
+    if builder.parseErrors.length == 0 && prelude != null {
+        pruned = builder.computePreludePrune(prelude as Module, builder.order);
+    }
+    builder.pruneRests = pruned;
+    builder.preludePath = PRELUDE_SPEC;
+    let perr = builder.visit(PRELUDE_SPEC, true);
+    if perr != null {
+        return new GraphOutcome(null, [perr as Diagnostic], builder.edges);
+    }
+    if builder.parseErrors.length == 0 {
+        return new GraphOutcome(new ModuleGraph(root, builder.order), [], builder.edges);
+    }
+    return new GraphOutcome(null, builder.parseErrors, builder.edges);
+}
+
+fn buildGraph(root: String): GraphOutcome {
+    return buildGraphInner(root, []);
+}
+
+fn buildGraphExtra(root: String, extras: Array<String>): GraphOutcome {
+    return buildGraphInner(root, extras);
+}
+
+fn graphFirstError(outcome: GraphOutcome): Diagnostic? {
+    if outcome.errors.length == 0 {
+        return null;
+    }
+    return outcome.errors[0];
+}
