@@ -1,0 +1,452 @@
+//! Equivalence transcript harness for the data-import port. Reads the case
+//! tree written by the Rust oracle (`<case-root>/tags.txt`, one tag per
+//! line, plus `<case-root>/<tag>/main.rnx` and the data files), runs the
+//! port over each case, and prints the same transcript shape the oracle
+//! prints: `CASE`/`OK`/`RESOLVED`/`DECLS`/rendered declarations for success,
+//! `CASE`/`ERR`/`DIAG`/`MSG` for E108 failures, `PARSEFAIL` when the module
+//! source itself does not parse. Usage: `dump <case-root>`.
+import { parseModule } from "../../parser/lib";
+import { synthesizeDataImports } from "../lib";
+import {
+    Diagnostic,
+    Span
+} from "../../diagnostics/lib";
+import {
+    Module,
+    Decl,
+    Stmt,
+    Expr,
+    Type,
+    Spanned,
+    FnBody
+} from "../../lexer/lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class Buf {
+    let parts: Array<String>;
+
+    init() {
+        this.parts = [];
+    }
+
+    fn add(s: String): Void {
+        this.parts.push(s);
+    }
+
+    fn text(): String {
+        return this.parts.join("");
+    }
+}
+
+fn emit(s: String): Void {
+    println!("{}", s);
+}
+
+fn hexLower(cp: Int): String {
+    if cp == 0 {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    let out: Array<String> = [];
+    let x = cp;
+    while x > 0 {
+        let d = x & 0xF;
+        out.push(digits.slice(d, d + 1));
+        x = x >>> 4;
+    }
+    let reversed: Array<String> = [];
+    let i = out.length() - 1;
+    while i >= 0 {
+        reversed.push(out[i]);
+        i = i - 1;
+    }
+    return reversed.join("");
+}
+
+fn renderString(s: String): String {
+    let b = new Buf();
+    b.add("\"");
+    let i = 0;
+    while i < s.length() {
+        let cp = s.charCodeAt(i);
+        if cp == 34 {
+            b.add("\\\"");
+        } else if cp == 92 {
+            b.add("\\\\");
+        } else if cp == 10 {
+            b.add("\\n");
+        } else if cp == 9 {
+            b.add("\\t");
+        } else if cp == 13 {
+            b.add("\\u\{d}");
+        } else if cp < 32 || cp == 127 {
+            b.add("\\u\{");
+            b.add(hexLower(cp));
+            b.add("}");
+        } else {
+            b.add(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    b.add("\"");
+    return b.text();
+}
+
+fn renderType(t: Type): String {
+    let b = new Buf();
+    let i = 0;
+    while i < t.path.length() {
+        if i > 0 {
+            b.add(".");
+        }
+        b.add(t.path[i]);
+        i = i + 1;
+    }
+    if t.args.length() > 0 {
+        b.add("<");
+        let j = 0;
+        while j < t.args.length() {
+            if j > 0 {
+                b.add(", ");
+            }
+            b.add(renderType(t.args[j]));
+            j = j + 1;
+        }
+        b.add(">");
+    }
+    if t.nullable {
+        b.add("?");
+    }
+    return b.text();
+}
+
+fn renderExpr(e: Expr): String {
+    switch e {
+        case.Null: return "null";
+        case.Bool(b):
+        if b {
+            return "true";
+        }
+        return "false";
+        case.Int(i): return i.toString();
+        case.UInt(u): return u.toString();
+        case.Float(f): return "Float(" + f.toBits().toString() + ")";
+        case.Interp(parts):
+        if parts.length() == 1 {
+            switch parts[0] {
+                case.Text(s): return renderString(s);
+                default: return "Interp";
+            }
+        }
+        return "Interp";
+        case.Array(items):
+        let b = new Buf();
+        b.add("[");
+        let i = 0;
+        while i < items.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            if items[i].spread {
+                b.add("... ");
+            }
+            b.add(renderExpr(items[i].expr.node));
+            i = i + 1;
+        }
+        b.add("]");
+        return b.text();
+        case.MapLiteral(entries):
+        let b = new Buf();
+        b.add("\{");
+        let i = 0;
+        while i < entries.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            switch entries[i] {
+                case.Field(k, v):
+                b.add(renderString(k));
+                b.add(": ");
+                b.add(renderExpr(v.node));
+                pass;
+                case.Spread(v):
+                b.add("... ");
+                b.add(renderExpr(v.node));
+                pass;
+            }
+            i = i + 1;
+        }
+        b.add("}");
+        return b.text();
+        case.Ident(name): return name;
+        default: return "Expr";
+    }
+}
+
+fn renderStmt(s: Stmt): String {
+    switch s {
+        case.Var(mutable, isStatic, name, ty, value):
+        let b = new Buf();
+        if isStatic {
+            b.add("static ");
+        }
+        if mutable {
+            b.add("let ");
+        } else {
+            b.add("const ");
+        }
+        b.add(name);
+        if ty != null {
+            b.add(": ");
+            b.add(renderType(ty as Type));
+        }
+        b.add(" = ");
+        b.add(renderExpr(value.node));
+        b.add(";");
+        return b.text();
+        case.Return(v):
+        if v != null {
+            let ev = v as Spanned<Expr>;
+            return "return " + renderExpr(ev.node) + ";";
+        }
+        return "return;";
+        default: return "pass;";
+    }
+}
+
+fn renderDecl(d: Decl): String {
+    switch d {
+        case.Import(im):
+        let b = new Buf();
+        let clause = "";
+        switch im.clause {
+            case.Named(specs):
+            let cb = new Buf();
+            cb.add("\{ ");
+            let i = 0;
+            while i < specs.length() {
+                if i > 0 {
+                    cb.add(", ");
+                }
+                cb.add(specs[i].name);
+                if specs[i].alias != null {
+                    cb.add(" as ");
+                    cb.add(specs[i].alias as String);
+                }
+                i = i + 1;
+            }
+            cb.add(" }");
+            clause = cb.text();
+            pass;
+            case.Default(n):
+            clause = n;
+            pass;
+            case.Star:
+            clause = "*";
+            pass;
+            case.Namespace(n):
+            clause = "* as " + n;
+            pass;
+            case.DefaultAndNamed(n, specs):
+            let cb = new Buf();
+            cb.add(n);
+            cb.add(", \{ ");
+            let i = 0;
+            while i < specs.length() {
+                if i > 0 {
+                    cb.add(", ");
+                }
+                cb.add(specs[i].name);
+                i = i + 1;
+            }
+            cb.add(" }");
+            clause = cb.text();
+            pass;
+            default:
+            clause = "";
+            pass;
+        }
+        let src = "";
+        switch im.source {
+            case.Module(s):
+            src = "\"" + s + "\"";
+            pass;
+            case.Native(s):
+            src = "native \"" + s + "\"";
+            pass;
+            case.Runtime(s):
+            src = "runtime \"" + s + "\"";
+            pass;
+            case.Json(s):
+            src = "json \"" + s + "\"";
+            pass;
+            case.Toml(s):
+            src = "toml \"" + s + "\"";
+            pass;
+            case.Rust(s):
+            src = "rust \"" + s + "\"";
+            pass;
+        }
+        b.add("import ");
+        if clause.length() == 0 {
+            b.add(src);
+        } else {
+            b.add(clause);
+            b.add(" from ");
+            b.add(src);
+        }
+        b.add(";");
+        return b.text();
+        case.Fn(f):
+        let b = new Buf();
+        b.add("fn ");
+        b.add(f.name);
+        b.add("(");
+        let i = 0;
+        while i < f.params.length() {
+            if i > 0 {
+                b.add(", ");
+            }
+            if f.params[i].ty != null {
+                b.add(renderType(f.params[i].ty as Type));
+                b.add(" ");
+            }
+            b.add(f.params[i].name);
+            i = i + 1;
+        }
+        b.add(")");
+        if f.ret != null {
+            b.add(": ");
+            b.add(renderType(f.ret as Type));
+        }
+        b.add(" \{\n");
+        switch f.body {
+            case.Block(block):
+            let j = 0;
+            while j < block.stmts.length() {
+                b.add("    ");
+                b.add(renderStmt(block.stmts[j].node));
+                b.add("\n");
+                j = j + 1;
+            }
+            pass;
+            default: pass;
+        }
+        b.add("}");
+        return b.text();
+        default: return "Decl";
+    }
+}
+
+fn normalizeMessage(msg: String): String {
+    let kinds = ["json", "toml"];
+    let k = 0;
+    while k < kinds.length() {
+        let prefix = "`" + kinds[k] + "` import `";
+        if msg.startsWith(prefix) {
+            let rest = msg.slice(prefix.length(), msg.length());
+            let close = rest.indexOf("`");
+            if close >= 0 {
+                let after = rest.slice(close + 1, rest.length());
+                if after.startsWith(": ") {
+                    let tail = after.slice(2, after.length());
+                    if tail.startsWith("invalid TOML: ") {
+                        return prefix + rest.slice(0, close + 1) + ": invalid TOML: <parser-error>";
+                    }
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return msg;
+}
+
+fn Main(): Int {
+    let allArgs = Env.args();
+    let start = 0;
+    if allArgs.length() > 0 && allArgs[0].endsWith(".rnx") {
+        start = 1;
+    }
+    if allArgs.length() <= start {
+        println!("usage: dump <case-root>");
+        return 2;
+    }
+    let caseRoot = allArgs[start];
+    let tagsR = fs.readText(caseRoot + "/tags.txt");
+    if tagsR.isErr() {
+        emit("cannot read tags: " + caseRoot + "/tags.txt");
+        return 3;
+    }
+    let tags = tagsR.unwrap().split("\n");
+    let t = 0;
+    while t < tags.length() {
+        let tag = tags[t];
+        if tag.length() > 0 {
+            emit("CASE " + tag);
+            let srcR = fs.readText(caseRoot + "/" + tag + "/main.rnx");
+            if srcR.isErr() {
+                emit("PARSEFAIL missing main.rnx");
+                emit("ENDCASE");
+            } else {
+                let src = srcR.unwrap();
+                let module: Result<Module, Diagnostic> = parseModule(src);
+                switch module {
+                    case.Err(e):
+                    emit("PARSEFAIL " + e.message);
+                    emit("ENDCASE");
+                    pass;
+                    case.Ok(m):
+                    let importer = caseRoot + "/" + tag + "/main.rnx";
+                    let conf = caseRoot + "/" + tag;
+                    let synth = synthesizeDataImports(m, importer, conf);
+                    switch synth {
+                        case.Ok(resolved):
+                        emit("OK");
+                        emit("RESOLVED " + resolved.length());
+                        let i = 0;
+                        while i < resolved.length() {
+                            let rf = resolved[i];
+                            emit(rf.canon + " " + rf.pathText);
+                            i = i + 1;
+                        }
+                        emit("DECLS " + m.decls.length());
+                        let j = 0;
+                        while j < m.decls.length() {
+                            emit(renderDecl(m.decls[j].node));
+                            j = j + 1;
+                        }
+                        pass;
+                        case.Err(errs):
+                        emit("ERR " + errs.length());
+                        let i = 0;
+                        while i < errs.length() {
+                            let e = errs[i];
+                            let spanText = "none";
+                            if e.span != null {
+                                let s = e.span as Span;
+                                spanText = s.start.toString() + ".." + s.end.toString();
+                            }
+                            let fileText = "none";
+                            if e.file != null {
+                                fileText = e.file as String;
+                            }
+                            let hintText = "";
+                            if e.hint != null {
+                                hintText = e.hint as String;
+                            }
+                            emit("DIAG " + e.code.asStr() + " " + spanText + " " + fileText + " " + hintText);
+                            emit("MSG " + normalizeMessage(e.message));
+                            i = i + 1;
+                        }
+                        pass;
+                    }
+                    emit("ENDCASE");
+                    pass;
+                }
+            }
+        }
+        t = t + 1;
+    }
+    return 0;
+}

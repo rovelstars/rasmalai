@@ -1,0 +1,495 @@
+//! Ported data-import behavior tests. `compiler/frontend/src/data_import.rs`
+//! carries no `#[cfg(test)]` block; these cases come from
+//! `compiler/frontend/tests/suites/data_imports.rs`. Two Rust tests cannot
+//! run against this port: `json_import_reports_parse_position` and the JSON
+//! variant of `json_import_rejects_deep_nesting`, because `@std/json` aborts
+//! (uncatchable) on malformed documents and past 64 levels instead of
+//! returning errors, so the depth case is ported with a TOML document (the
+//! depth check is format-agnostic in the port) and `data_import_stays_forbidden_in_project_config`
+//! belongs to the config evaluator, not this package.
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { parseModule } from "../../parser/lib";
+import {
+    synthesizeDataImports,
+    ResolvedDataFile
+} from "../lib";
+import {
+    Module,
+    Decl,
+    Stmt,
+    Expr
+} from "../../lexer/lib";
+import {
+    Diagnostic
+} from "../../diagnostics/lib";
+
+class SynthRun {
+    let module: Module?;
+    let resolved: Array<ResolvedDataFile>?;
+    let errors: Array<Diagnostic>?;
+
+    init(module: Module?, resolved: Array<ResolvedDataFile>?, errors: Array<Diagnostic>?) {
+        this.module = module;
+        this.resolved = resolved;
+        this.errors = errors;
+    }
+}
+
+fn parentOf(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == -1 {
+        return "/";
+    }
+    if cut == 0 {
+        return "/";
+    }
+    return p.slice(0, cut);
+}
+
+fn writeFile(path: String, content: String): Void {
+    let par = parentOf(path);
+    let mk = fs.mkdirAll(par);
+    assert(mk.isOk(), "mkdir " + par);
+    let r = fs.writeText(path, content, .Overwrite);
+    assert(r.isOk(), "write " + path);
+}
+
+fn shSingleQuoted(s: String): String {
+    let out = "'";
+    let i = 0;
+    while i < s.length() {
+        let ch = s.slice(i, i + 1);
+        if ch == "'" {
+            out = out + "'\\''";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out + "'";
+}
+
+fn scratch(tag: String): String {
+    let dir = Env.cwd() + "/tests/scratch-" + tag;
+    let rm = Process.run("sh", ["-c", "rm -rf " + shSingleQuoted(dir)]);
+    assert(rm.exitCode == 0, "scratch clean");
+    return dir;
+}
+
+fn cleanup(dir: String): Void {
+    let rm = Process.run("sh", ["-c", "rm -rf " + shSingleQuoted(dir)]);
+    assert(rm.exitCode == 0, "scratch cleanup");
+}
+
+fn parseEntry(dir: String): Result<Module, Diagnostic> {
+    let srcR = fs.readText(dir + "/main.rnx");
+    if srcR.isErr() {
+        return Result.Err<Module, Diagnostic>("read main.rnx failed");
+    }
+    return parseModule(srcR.unwrap());
+}
+
+fn runSynth(dir: String): SynthRun {
+    let parsed = parseEntry(dir);
+    switch parsed {
+        case.Err(e):
+        assert(false, "module parse failed: " + e.message);
+        pass;
+        case.Ok(m):
+        let synth = synthesizeDataImports(m, dir + "/main.rnx", dir);
+        switch synth {
+            case.Ok(resolved):
+            return new SynthRun(m, resolved, null);
+            case.Err(errs):
+            return new SynthRun(m, null, errs);
+        }
+        pass;
+    }
+    return new SynthRun(null, null, null);
+}
+
+fn errText(run: SynthRun): String {
+    let errs = run.errors;
+    if errs == null {
+        return "";
+    }
+    let list = errs as Array<Diagnostic>;
+    if list.length() == 0 {
+        return "";
+    }
+    return list[0].code.asStr() + ": " + list[0].message;
+}
+
+fn requireModule(run: SynthRun): Module {
+    let m = run.module;
+    assert(m != null, "module missing");
+    return m as Module;
+}
+
+fn requireResolved(run: SynthRun): Array<ResolvedDataFile> {
+    assert(run.errors == null, "unexpected failure: " + errText(run));
+    let r = run.resolved;
+    assert(r != null, "resolved missing");
+    return r as Array<ResolvedDataFile>;
+}
+
+fn holderValue(m: Module, name: String): Expr {
+    let holder = "__rnx_data_" + name;
+    let i = 0;
+    while i < m.decls.length() {
+        let node: Decl = m.decls[i].node;
+        switch node {
+            case.Fn(f):
+            if f.name == holder {
+                switch f.body {
+                    case.Block(b):
+                    assert(b.stmts.length() > 0, "holder body empty");
+                    let st: Stmt = b.stmts[0].node;
+                    switch st {
+                        case.Var(_, _, _, _, value):
+                        return value.node;
+                        default:
+                        assert(false, "holder first statement is not a var");
+                    }
+                    pass;
+                    default:
+                    assert(false, "holder body is not a block");
+                }
+            }
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    assert(false, "data holder for `" + name + "` not found");
+    return Expr.Null;
+}
+
+fn mapKeys(expr: Expr): Array<String> {
+    let out: Array<String> = [];
+    switch expr {
+        case.MapLiteral(entries):
+        let i = 0;
+        while i < entries.length() {
+            switch entries[i] {
+                case.Field(k, _):
+                out.push(k);
+                pass;
+                default: pass;
+            }
+            i = i + 1;
+        }
+        pass;
+        default:
+        assert(false, "expected map literal");
+    }
+    return out;
+}
+
+fn entryValue(expr: Expr, key: String): Expr {
+    switch expr {
+        case.MapLiteral(entries):
+        let i = 0;
+        while i < entries.length() {
+            switch entries[i] {
+                case.Field(k, v):
+                if k == key {
+                    return v.node;
+                }
+                pass;
+                default: pass;
+            }
+            i = i + 1;
+        }
+        assert(false, "key `" + key + "` not in map");
+        pass;
+        default:
+        assert(false, "expected map literal");
+    }
+    return Expr.Null;
+}
+
+fn hasCollectionsMapImport(m: Module): Bool {
+    let i = 0;
+    while i < m.decls.length() {
+        let node: Decl = m.decls[i].node;
+        switch node {
+            case.Import(im):
+            let src = im.source;
+            switch src {
+                case.Module(s):
+                if s == "@std/collections" {
+                    return true;
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn interpText(expr: Expr): String {
+    switch expr {
+        case.Interp(parts):
+        if parts.length() == 1 {
+            switch parts[0] {
+                case.Text(s): return s;
+                default: return "";
+            }
+        }
+        return "";
+        default: return "";
+    }
+}
+
+fn expectInt(expr: Expr, want: Int): Void {
+    switch expr {
+        case.Int(i):
+        assert(i == want, "expected Int " + want.toString() + ", got " + i.toString());
+        pass;
+        default:
+        assert(false, "expected Int");
+    }
+}
+
+fn expectFloatBits(expr: Expr, wantBits: Int): Void {
+    switch expr {
+        case.Float(f):
+        assert(f.toBits() == wantBits, "expected Float bits " + wantBits.toString());
+        pass;
+        default:
+        assert(false, "expected Float");
+    }
+}
+
+fn expectBool(expr: Expr, want: Bool): Void {
+    switch expr {
+        case.Bool(b):
+        assert(b == want, "expected Bool");
+        pass;
+        default:
+        assert(false, "expected Bool");
+    }
+}
+
+fn expectNull(expr: Expr): Void {
+    switch expr {
+        case.Null: pass;
+        default: assert(false, "expected null");
+    }
+}
+
+fn expectInterp(expr: Expr): Void {
+    switch expr {
+        case.Interp(_): pass;
+        default: assert(false, "expected string literal");
+    }
+}
+
+fn expectArrayLen(expr: Expr, want: Int): Void {
+    switch expr {
+        case.Array(items):
+        assert(items.length() == want, "expected array length " + want.toString());
+        pass;
+        default:
+        assert(false, "expected array");
+    }
+}
+
+fn expectKeys(expr: Expr, want: Array<String>): Void {
+    let got = mapKeys(expr);
+    assert(got.length() == want.length(), "key count " + got.length().toString());
+    let i = 0;
+    while i < got.length() {
+        assert(got[i] == want[i], "key " + got[i] + " != " + want[i]);
+        i = i + 1;
+    }
+}
+
+test fn jsonImportBindsValueWithStdJsonRules() {
+    let dir = scratch("json-rules");
+    writeFile(dir + "/main.rnx", "import settings from json \"./settings.json\"\nfn Main(): Int \{ return 0; }\n");
+    writeFile(
+        dir + "/settings.json",
+        "\{\"name\": \"rasmalai\", \"port\": 8080, \"ratio\": 1.5, \"exp\": 1e2, \"big\": 9223372036854775807, \"too_big\": 9223372036854775808, \"dup\": 1, \"dup\": 2, \"flag\": true, \"nil\": null, \"tags\": [\"a\", \"b\"], \"nested\": \{\"x\": 1}}");
+        let run = runSynth(dir);
+        let m = requireModule(run);
+        let resolved = requireResolved(run);
+        assert(resolved.length() == 1, "resolved count");
+        let settings = holderValue(m, "settings");
+        expectKeys(settings, ["big", "dup", "exp", "flag", "name", "nested", "nil", "port", "ratio", "tags", "too_big"]);
+        expectInt(entryValue(settings, "big"), 9223372036854775807);
+        expectFloatBits(entryValue(settings, "too_big"), 4890909195324358656);
+        expectInt(entryValue(settings, "dup"), 2);
+        expectFloatBits(entryValue(settings, "exp"), 4636737291354636288);
+        expectFloatBits(entryValue(settings, "ratio"), 4609434218613702656);
+        expectInt(entryValue(settings, "port"), 8080);
+        expectBool(entryValue(settings, "flag"), true);
+        expectNull(entryValue(settings, "nil"));
+        expectInterp(entryValue(settings, "name"));
+        expectArrayLen(entryValue(settings, "tags"), 2);
+        expectInt(entryValue(entryValue(settings, "nested"), "x"), 1);
+        assert(hasCollectionsMapImport(m), "object data needs the Map class");
+        cleanup(dir);
+}
+
+test fn tomlImportBindsTablesAndDatetimesAsStrings() {
+    let dir = scratch("toml-rules");
+    writeFile(dir + "/main.rnx", "import cfg from toml \"./cfg.toml\"\nfn Main(): Int \{ return 0; }\n");
+    writeFile(
+        dir + "/cfg.toml",
+        "title = \"demo\"\ncount = 3\npi = 3.5\nflag = true\nwhen = 1979-05-27T07:32:00Z\ndays = [\"mon\", \"tue\"]\n[owner]\nname = \"toml\"\n");
+        let run = runSynth(dir);
+        let m = requireModule(run);
+        let resolved = requireResolved(run);
+        assert(resolved.length() == 1, "resolved count");
+        let cfg = holderValue(m, "cfg");
+        expectInt(entryValue(cfg, "count"), 3);
+        expectFloatBits(entryValue(cfg, "pi"), 4615063718147915776);
+        expectBool(entryValue(cfg, "flag"), true);
+        let when = interpText(entryValue(cfg, "when"));
+        assert(when.indexOf("1979-05-27T07:32:00Z") >= 0, "datetime text: " + when);
+        expectInterp(entryValue(entryValue(cfg, "owner"), "name"));
+        expectArrayLen(entryValue(cfg, "days"), 2);
+        cleanup(dir);
+}
+
+fn deepToml(): String {
+    let parts: Array<String> = [];
+    let path = "a";
+    let i = 1;
+    while i <= 65 {
+        parts.push("[" + path + "]\n");
+        path = path + ".a";
+        i = i + 1;
+    }
+    parts.push("leaf = 1\n");
+    return parts.join("");
+}
+
+test fn tomlImportRejectsDeepNesting() {
+    let dir = scratch("json-depth");
+    writeFile(dir + "/main.rnx", "import data from toml \"./data.toml\"\nfn Main(): Int \{ return 0; }\n");
+    writeFile(dir + "/data.toml", deepToml());
+    let run = runSynth(dir);
+    let errs = run.errors;
+    assert(errs != null, "depth 65 must fail");
+    let list = errs as Array<Diagnostic>;
+    assert(list.length() == 1, "one error");
+    let e = list[0];
+    assert(e.code.asStr() == "E108", "code E108");
+    assert(e.message.indexOf("64") >= 0, "message mentions 64: " + e.message);
+    assert(e.span != null, "span present");
+    cleanup(dir);
+}
+
+test fn tomlImportReportsParseError() {
+    let dir = scratch("toml-bad");
+    writeFile(dir + "/main.rnx", "import cfg from toml \"./cfg.toml\"\nfn Main(): Int \{ return 0; }\n");
+    writeFile(dir + "/cfg.toml", "key = \n");
+    let run = runSynth(dir);
+    let errs = run.errors;
+    assert(errs != null, "bad toml must fail");
+    let list = errs as Array<Diagnostic>;
+    assert(list.length() == 1, "one error");
+    let e = list[0];
+    assert(e.code.asStr() == "E108", "code E108");
+    assert(e.message.indexOf("invalid TOML") >= 0, "message: " + e.message);
+    cleanup(dir);
+}
+
+test fn dataImportMissingAbsoluteAndEscapePathsRejected() {
+    let missing = scratch("data-missing");
+    writeFile(missing + "/main.rnx", "import data from json \"./nope.json\"\nfn Main(): Int \{ return 0; }\n");
+    let run = runSynth(missing);
+    let errs = run.errors;
+    assert(errs != null, "missing must fail");
+    let list = errs as Array<Diagnostic>;
+    assert(list[0].code.asStr() == "E108", "code E108");
+    assert(list[0].message.indexOf("cannot read") >= 0, "message: " + list[0].message);
+    cleanup(missing);
+
+    let absolute = scratch("data-absolute");
+    writeFile(absolute + "/main.rnx", "import data from json \"/etc/hostname\"\nfn Main(): Int \{ return 0; }\n");
+    let run2 = runSynth(absolute);
+    let errs2 = run2.errors;
+    assert(errs2 != null, "absolute must fail");
+    let list2 = errs2 as Array<Diagnostic>;
+    assert(list2[0].code.asStr() == "E108", "code E108");
+    assert(list2[0].message.indexOf("must be relative") >= 0, "message: " + list2[0].message);
+    cleanup(absolute);
+
+    let esc = scratch("data-escape");
+    let outside = Env.cwd() + "/tests/outside.json";
+    writeFile(outside, "\{\"x\": 1}\n");
+    writeFile(esc + "/main.rnx", "import data from json \"../outside.json\"\nfn Main(): Int \{ return 0; }\n");
+    let run3 = runSynth(esc);
+    let errs3 = run3.errors;
+    assert(errs3 != null, "escape must fail");
+    let list3 = errs3 as Array<Diagnostic>;
+    assert(list3[0].code.asStr() == "E108", "code E108");
+    assert(list3[0].message.indexOf("escapes") >= 0, "message: " + list3[0].message);
+    cleanup(esc);
+    fs.remove(outside);
+}
+
+fn bigContent(): String {
+    let ones: Array<String> = [];
+    let i = 0;
+    while i < 1024 {
+        ones.push("a");
+        i = i + 1;
+    }
+    let chunk = ones.join("");
+    let many: Array<String> = [];
+    let j = 0;
+    while j < 1024 {
+        many.push(chunk);
+        j = j + 1;
+    }
+    return "\"" + many.join("") + "\"\n";
+}
+
+test fn dataImportRejectsOversizeFile() {
+    let dir = scratch("data-oversize");
+    writeFile(dir + "/main.rnx", "import data from json \"./data.json\"\nfn Main(): Int \{ return 0; }\n");
+    writeFile(dir + "/data.json", bigContent());
+    let run = runSynth(dir);
+    let errs = run.errors;
+    assert(errs != null, "oversize must fail");
+    let list = errs as Array<Diagnostic>;
+    assert(list[0].code.asStr() == "E108", "code E108");
+    assert(list[0].message.indexOf("byte limit") >= 0, "message: " + list[0].message);
+    cleanup(dir);
+}
+
+test fn dataImportEditIsSeenOnRebuildWithoutRnxChange() {
+    let dir = scratch("data-edit");
+    writeFile(dir + "/main.rnx", "import settings from json \"./settings.json\"\nfn Main(): Int \{ return 0; }\n");
+    writeFile(dir + "/settings.json", "\{\"port\": 1}\n");
+    let run = runSynth(dir);
+    let m = requireModule(run);
+    expectInt(entryValue(holderValue(m, "settings"), "port"), 1);
+    writeFile(dir + "/settings.json", "\{\"port\": 2}\n");
+    let run2 = runSynth(dir);
+    let m2 = requireModule(run2);
+    expectInt(entryValue(holderValue(m2, "settings"), "port"), 2);
+    cleanup(dir);
+}

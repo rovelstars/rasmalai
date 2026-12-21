@@ -1,0 +1,18 @@
+//! Data-import synthesis, ported from `compiler/frontend/src/data_import.rs`.
+//!
+//! `import name from json "./x.json"` / `import name from toml "./x.toml"`
+//! bind one name to the parsed document; the pass replaces each such import
+//! declaration with an internal `__rnx_data_<name>` holder function. TOML
+//! reading reuses `@std/config`, JSON reading reuses `@std/json`; file
+//! access goes through `@std/fs`. The synthesis lives in `core.rnx`.
+//! This tree is compiler-internal code.
+export {
+    MAX_DATA_FILE_BYTES,
+    MAX_DATA_DEPTH,
+    HOLDER_PREFIX,
+    ResolvedDataFile,
+    hasDataImports,
+    parseJsonText,
+    parseTomlText,
+    synthesizeDataImports
+} from "./core";
