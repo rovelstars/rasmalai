@@ -1,0 +1,230 @@
+//! `ensure_layout` and its variants from `build_layout.rs`,
+//! ported over the Phase 7f narrowed workspace lowering in
+//! `rustdoc.rnx` and the Rust-Debug fingerprint in
+//! `fingerprint.rnx`. The warm path (wrapper index hit) is the
+//! Rust original. The cold path generates wrappers through the
+//! narrowed lowering, so it inherits that gate: modules with
+//! lowered type declarations, cross-module types, config opaque
+//! tables, media modules, or a main class throw the lowering
+//! unsupported error instead of emitting an approximate layout.
+//! Two deliberate deviations from the Rust original: the
+//! call-site-hints component of the fingerprint is the empty map
+//! (the 7c abi port has no hint global), and GC lease writes are
+//! skipped, as in the 7e artifact port. The Rust
+//! `ensure_layout_with_lowering_fn` closure form is not ported:
+//! rnx callers pass the already-computed lowering to
+//! `ensureLayoutWithLoweringFn`, so a warm hit still pays for a
+//! lowering the Rust closure would skip.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import fs from "@std/fs";
+import {
+    BridgeInputs,
+    bridgeDir
+} from "./bridge";
+import {
+    RustItem,
+    TraitDef,
+    DroppedItem
+} from "./types";
+import {
+    BridgeLowering,
+    declaredMediaModules,
+    generateWrappersWithLowering,
+    lowerBridgeWorkspace,
+    stableWrappersDir,
+    wrappersRoot
+} from "./rustdoc";
+import {
+    buildDigest,
+    buildsRoot,
+    generateBuildLayout,
+    layoutUsedPaths,
+    linkWrappersInto,
+    readWrapperIndex,
+    writeBuildGenerationStamp,
+    writeWrapperIndex
+} from "./build_layout";
+import {
+    wrapperFingerprint
+} from "./fingerprint";
+
+fn joinTwoLocal(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if a.charCodeAt(a.length() - 1) == 47 {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn parentPathLocal(path: String): String {
+    let mutIdx = path.length() - 1;
+    while mutIdx >= 0 {
+        if path.charCodeAt(mutIdx) == 47 {
+            if mutIdx == 0 {
+                return "/";
+            }
+            return path.slice(0, mutIdx);
+        }
+        mutIdx = mutIdx - 1;
+    }
+    return "";
+}
+
+fn requestNames(inputs: BridgeInputs): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < inputs.requests.length() {
+        out.push(inputs.requests[i].name);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn moduleCratesOf(inputs: BridgeInputs): Map<String, String> {
+    let out = new Map<String, String>();
+    let i = 0;
+    while i < inputs.requests.length() {
+        let request = inputs.requests[i];
+        out.set(request.name, request.cargoName.replaceAll("-", "_"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn errOfArrayResult(r: Result<Array<String>, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn errOfStringResult(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn ensureLayoutInner(root: String, key: String, surfaceDigests: Map<String, String>, monomorphs: Map<String, Array<Array<String>>>, inputs: BridgeInputs, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, droppedByModule: Map<String, Array<DroppedItem>>, filterSalt: String, lowering: BridgeLowering): Result<Array<String>, String> {
+    let externals = inputs.opaquePathsByModule();
+    let constructors = inputs.opaqueConstructorsByModule();
+    let methods = inputs.opaqueMethodsByModule();
+    let moduleCrates = moduleCratesOf(inputs);
+    let mediaModules = declaredMediaModules(inputs.requests);
+    let hints = new Map<String, Array<String>>();
+    let fingerprint = wrapperFingerprint(surfaceDigests, filterSalt, monomorphs, inputs, items, traits, externals, constructors, methods, mediaModules, moduleCrates, hints);
+    let used = layoutUsedPaths(root, items.sortedKeys(), requestNames(inputs));
+    let idx = readWrapperIndex(fingerprint);
+    if idx != null {
+        let cachedDigest = idx.digest;
+        let manifestPath = joinTwoLocal(joinTwoLocal(wrappersRoot(), cachedDigest), "_manifest.tsv");
+        if fs.isFile(manifestPath) {
+            let digest = buildDigest(cachedDigest, surfaceDigests, monomorphs, used, idx.preserved, inputs);
+            let digestDir = joinTwoLocal(buildsRoot(), digest);
+            if fs.isDir(digestDir) {
+                writeBuildGenerationStamp(digestDir);
+                let global = joinTwoLocal(wrappersRoot(), cachedDigest);
+                let localDir = joinTwoLocal(bridgeDir(root, key), "wrappers");
+                linkWrappersInto([localDir, stableWrappersDir(root)], global);
+                let marker = joinTwoLocal(bridgeDir(root, key), "wrapper-layout");
+                let parent = parentPathLocal(marker);
+                if parent.length() != 0 {
+                    let made = fs.mkdirAll(parent);
+                    if made.isErr() {
+                        return Result.Err<Array<String>, String>("cannot create bridge cache directory");
+                    }
+                }
+                let written = fs.writeText(marker, digest, .Overwrite);
+                if written.isErr() {
+                    return Result.Err<Array<String>, String>("cannot write wrapper layout marker");
+                }
+                return Result.Ok<Array<String>, String>([digest, cachedDigest]);
+            }
+        }
+    }
+    let genDigest = "";
+    let preserved: Array<String> = lowering.preserved;
+    try {
+        let generated = generateWrappersWithLowering(root, key, lowering, inputs.nativeTraceEnabled());
+        genDigest = generated.digest;
+        preserved = generated.preserved;
+    } catch (err) {
+        let msg = err as String;
+        return Result.Err<Array<String>, String>(msg);
+    }
+    if droppedByModule.keys().length() != 0 {
+        let wrappersDir = joinTwoLocal(wrappersRoot(), genDigest);
+        let modules = droppedByModule.sortedKeys();
+        let mi = 0;
+        while mi < modules.length() {
+            let module = modules[mi];
+            mi = mi + 1;
+            let dropped = droppedByModule.get(module) as Array<DroppedItem>;
+            if dropped.length() == 0 {
+                continue;
+            }
+            let path = joinTwoLocal(wrappersDir, module + ".unsupported.md");
+            let parts: Array<String> = ["Exported Rust items that rnx cannot wrap yet:\n\n"];
+            let existingRes = fs.readText(path);
+            if existingRes.isOk() {
+                parts.push(existingRes.unwrap());
+            }
+            let di = 0;
+            while di < dropped.length() {
+                let droppedRec = dropped[di];
+                di = di + 1;
+                parts.push("- " + module + "::" + droppedRec.name + ": " + droppedRec.reason + "\n");
+            }
+            fs.writeText(path, parts.join(""), .Overwrite);
+        }
+    }
+    let digest2 = buildDigest(genDigest, surfaceDigests, monomorphs, used, preserved, inputs);
+    let layoutRes = generateBuildLayout(joinTwoLocal(wrappersRoot(), genDigest), digest2, used, true, preserved);
+    if layoutRes.isErr() {
+        return Result.Err<Array<String>, String>(errOfStringResult(layoutRes));
+    }
+    let marker2 = joinTwoLocal(bridgeDir(root, key), "wrapper-layout");
+    let written2 = fs.writeText(marker2, digest2, .Overwrite);
+    if written2.isErr() {
+        return Result.Err<Array<String>, String>("cannot write wrapper layout marker");
+    }
+    writeWrapperIndex(fingerprint, genDigest, preserved);
+    return Result.Ok<Array<String>, String>([digest2, genDigest]);
+}
+
+fn ensureLayout(root: String, key: String, surfaceDigests: Map<String, String>, monomorphs: Map<String, Array<Array<String>>>, inputs: BridgeInputs, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, droppedByModule: Map<String, Array<DroppedItem>>): Result<String, String> {
+    let loweringHolder: Array<BridgeLowering> = [];
+    try {
+        loweringHolder.push(lowerBridgeWorkspace(items, traits, monomorphs, inputs.asyncPromise(), inputs.nativeTraceEnabled(), inputs.mainClass(), inputs.opaquePathsByModule(), inputs.opaqueConstructorsByModule(), inputs.opaqueMethodsByModule(), declaredMediaModules(inputs.requests), moduleCratesOf(inputs), inputs.effectiveJobs()));
+    } catch (err) {
+        let msg = err as String;
+        return Result.Err<String, String>(msg);
+    }
+    let lowering = loweringHolder[0];
+    let full = ensureLayoutInner(root, key, surfaceDigests, monomorphs, inputs, items, traits, droppedByModule, "full", lowering);
+    if full.isErr() {
+        return Result.Err<String, String>(errOfArrayResult(full));
+    }
+    return Result.Ok<String, String>((full.unwrap())[0]);
+}
+
+fn ensureLayoutWithLowering(root: String, key: String, surfaceDigests: Map<String, String>, monomorphs: Map<String, Array<Array<String>>>, inputs: BridgeInputs, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, droppedByModule: Map<String, Array<DroppedItem>>, lowering: BridgeLowering): Result<String, String> {
+    let full = ensureLayoutInner(root, key, surfaceDigests, monomorphs, inputs, items, traits, droppedByModule, "full", lowering);
+    if full.isErr() {
+        return Result.Err<String, String>(errOfArrayResult(full));
+    }
+    return Result.Ok<String, String>((full.unwrap())[0]);
+}
+
+fn ensureLayoutWithLoweringFull(root: String, key: String, surfaceDigests: Map<String, String>, monomorphs: Map<String, Array<Array<String>>>, inputs: BridgeInputs, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, droppedByModule: Map<String, Array<DroppedItem>>, filterSalt: String, lowering: BridgeLowering): Result<Array<String>, String> {
+    return ensureLayoutInner(root, key, surfaceDigests, monomorphs, inputs, items, traits, droppedByModule, filterSalt, lowering);
+}
+
+fn ensureLayoutWithLoweringFn(root: String, key: String, surfaceDigests: Map<String, String>, monomorphs: Map<String, Array<Array<String>>>, inputs: BridgeInputs, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, droppedByModule: Map<String, Array<DroppedItem>>, filterSalt: String, lowering: BridgeLowering): Result<Array<String>, String> {
+    return ensureLayoutInner(root, key, surfaceDigests, monomorphs, inputs, items, traits, droppedByModule, filterSalt, lowering);
+}

@@ -12,11 +12,9 @@
 //! results collect in input order either way, so outputs match.
 //! Timing points are dropped, as in the 7d infer port.
 //!
-//! Deferred, with entry points in `rustdoc.rnx` failing loud:
-//! `ensureLayout` and its variants plus `wrapperFingerprint`.
-//! Those need the `rustdoc.rs` workspace lowering (Phase 7f)
-//! and hash Rust `Debug` renderings of items, which have no
-//! rnx counterpart. `restoreWrapperLinks` and the wrapper
+//! `ensureLayout` and its variants plus `wrapperFingerprint`
+//! live in `ensure_layout.rnx` and `fingerprint.rnx` (Phase 7f).
+//! `restoreWrapperLinks` and the wrapper
 //! index read/write are included. `stagingPath` uses an
 //! `AtomicInt` counter slot (726000001) for the Rust process
 //! atomic. `publishDir` error bodies name the rnx fs error

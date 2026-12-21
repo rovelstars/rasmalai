@@ -1,0 +1,648 @@
+//! Ported tests for the Phase 7f narrowed rustdoc lowering core
+//! (`rustdoc.rs`): dedupe, wrapper blob/digest, wrapper path,
+//! reconcile, prune, lowering + exports, wrapper generation,
+//! fingerprint debug text, and ensureLayout. Deviations from the
+//! Rust originals are noted per test: used-symbols mode replaces
+//! the full-surface `None` case in `cExportsFromLowering`, and
+//! prune timestamps are set with `touch -d` (seconds) as in the
+//! 7b/7e tests.
+import {
+    BridgeInputs,
+    BridgeProfile,
+    CExportsResult,
+    GeneratedFile,
+    LtoMode,
+    LoweredModuleCore,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    FnSig,
+    TraitDef,
+    DroppedItem,
+    TypeShape,
+    AbiUnsupportedItem,
+    BridgeFn,
+    BridgeLowering,
+    OpaqueInfo,
+    WrapperPrunePolicy,
+    autoPruneWrappersCacheAt,
+    bridgeLoweringRejectedAsync,
+    cExportsFromLowering,
+    cachedWrapperDigests,
+    dedupeTopLevelDefs,
+    ensureLayout,
+    ensureLayoutWithLowering,
+    ensureWrapperBlob,
+    filterLoweringExports,
+    generateWrappers,
+    linkBlobOrWrite,
+    lowerBridgeWorkspace,
+    pruneWrappersAtPolicy,
+    reconcileModuleItems,
+    rustItemDebugText,
+    validBuildDigest,
+    wrapperFingerprint,
+    wrapperPathIn,
+    wrappersDigest,
+    writeBuildGenerationStamp
+} from "../lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+import {
+    CachePolicy,
+    resolveCachePolicy
+} from "../../cache/cache";
+import {
+    leaseDir,
+    unixNowSecs,
+    writeLeaseFile
+} from "../../cache/lease";
+import {
+    LockGuard,
+    tryLockFile
+} from "../../cache/atomic";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-rustdep7f-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeFixture(path: String, text: String): Void {
+    let parent = parentOf(path);
+    if parent.length() != 0 {
+        fs.mkdirAll(parent);
+    }
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "fixture write " + path);
+}
+
+fn parentOf(path: String): String {
+    let i = path.length() - 1;
+    while i >= 0 {
+        if path.charCodeAt(i) == 47 {
+            if i == 0 {
+                return "/";
+            }
+            return path.slice(0, i);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn countText(text: String, needle: String): Int {
+    let mutCount = 0;
+    let mutIdx = 0;
+    while mutIdx + needle.length() <= text.length() {
+        let at = text.slice(mutIdx, text.length()).indexOf(needle);
+        if at < 0 {
+            break;
+        }
+        mutCount = mutCount + 1;
+        mutIdx = mutIdx + at + needle.length();
+    }
+    return mutCount;
+}
+
+fn timedFile(path: String, data: String, secs: Int): Void {
+    writeFixture(path, data);
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed");
+}
+
+fn filledText(ch: String, count: Int): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < count {
+        parts.push(ch);
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn simpleFn(name: String): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    item.typedSignature = new FnSig([], RnxTy.I64);
+    return item;
+}
+
+fn typedFn(name: String, paramTy: RnxTy, result: RnxTy?, isAsync: Bool): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    item.isAsync = isAsync;
+    item.typedSignature = new FnSig([new NamedTy("value", paramTy)], result);
+    return item;
+}
+
+fn emptyMono(): Map<String, Array<Array<String>>> {
+    return new Map<String, Array<Array<String>>>();
+}
+
+fn emptyExt(): Map<String, Map<String, String>> {
+    return new Map<String, Map<String, String>>();
+}
+
+fn emptyNested(): Map<String, Map<String, Map<String, String>>> {
+    return new Map<String, Map<String, Map<String, String>>>();
+}
+
+fn emptyTraits(): Map<String, Array<TraitDef>> {
+    return new Map<String, Array<TraitDef>>();
+}
+
+fn lowerForTest(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, asyncPromise: Bool): BridgeLowering {
+    let holder: Array<BridgeLowering> = [];
+    try {
+        holder.push(lowerBridgeWorkspace(items, traits, monomorphs, asyncPromise, false, null, emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), 1));
+    } catch (err) {
+        assert(false, "lowering threw: " + (err as String));
+    }
+    return holder[0];
+}
+
+fn cExportsForTest(lowering: BridgeLowering, used: Array<String>): CExportsResult {
+    let holder: Array<CExportsResult> = [];
+    try {
+        holder.push(cExportsFromLowering(lowering, used));
+    } catch (err) {
+        assert(false, "cExports threw: " + (err as String));
+    }
+    return holder[0];
+}
+
+fn generateForTest(root: String, key: String, items: Map<String, Array<RustItem>>): Map<String, String> {
+    let holder: Array<Map<String, String>> = [];
+    try {
+        holder.push(generateWrappers(root, key, items, emptyTraits(), emptyMono()));
+    } catch (err) {
+        assert(false, "generateWrappers threw: " + (err as String));
+    }
+    return holder[0];
+}
+
+test fn dedupeTopLevelDefsKeepsFirstDefinitionOnly() {
+    let source = "// Generated C ABI exports for rnx wrappers.\n#[repr(C)]\npub struct RnxFooImplVtable \{\n    pub x: i64,\n}\n\n// Generated C ABI exports for rnx wrappers.\n#[repr(C)]\npub struct RnxFooImplVtable \{\n    pub x: i64,\n}\n\npub struct RnxBar \{\n    pub y: i64,\n}\n\nimpl RnxFooImplVtable \{\n    pub fn get(&self) -> i64 \{ self.x }\n}\n\nstatic RNX_FOO: i64 = 1;\n\nstatic RNX_FOO: i64 = 1;\n";
+    let out = dedupeTopLevelDefs(source);
+    assert(countText(out, "pub struct RnxFooImplVtable") == 1, "first struct kept: " + out);
+    assert(countText(out, "pub struct RnxBar") == 1, "bar kept: " + out);
+    assert(countText(out, "static RNX_FOO") == 1, "static deduped: " + out);
+    assert(out.contains("impl RnxFooImplVtable"), "inherent impl kept: " + out);
+}
+
+test fn dedupeTopLevelDefsDropsDuplicateTraitImplsOnly() {
+    let source = "impl std::marker::Send for RnxHandleImpl \{}\n\nimpl std::marker::Send for RnxHandleImpl \{}\n\nimpl RnxHandleImpl \{\n    pub fn get(&self) -> i64 \{ 1 }\n}\n\nimpl RnxHandleImpl \{\n    pub fn set(&self) \{}\n}\n";
+    let out = dedupeTopLevelDefs(source);
+    assert(countText(out, "impl std::marker::Send for RnxHandleImpl") == 1, "trait impl deduped: " + out);
+    assert(countText(out, "impl RnxHandleImpl") == 2, "inherent impls kept: " + out);
+}
+
+test fn wrapperBlobDedupesByContent() {
+    let store = scratchDir("wrapper-blob");
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < 20 {
+        parts.push("export fn probe(): Int \{ return 1 }\n");
+        i = i + 1;
+    }
+    let source = parts.join("");
+    let first = ensureWrapperBlob(store, source);
+    let second = ensureWrapperBlob(store, source);
+    assert(first != null && second != null && first == second, "same blob path");
+    let target = store + "/linked.rnx";
+    assert(linkBlobOrWrite(first, target, source), "link or write succeeds");
+    let readBack = fs.readText(target);
+    assert(readBack.isOk() && readBack.unwrap() == source, "linked content matches");
+}
+
+test fn wrappersDigestDependsOnContentAndIsStable() {
+    let first = [new GeneratedFile("_manifest.tsv", "export fn f(): Int \{ return 1 }")];
+    let again = [new GeneratedFile("_manifest.tsv", "export fn f(): Int \{ return 1 }")];
+    let changed = [new GeneratedFile("_manifest.tsv", "export fn f(): Int \{ return 2 }")];
+    assert(wrappersDigest(first) == wrappersDigest(again), "digest stable");
+    assert(wrappersDigest(first) != wrappersDigest(changed), "digest depends on content");
+}
+
+test fn validBuildDigestRejectsPathsOutsideTheStore() {
+    assert(validBuildDigest("0123456789abcdef"), "hex accepted");
+    let bad = ["", ".", "..", "../other", "/etc/passwd", "a/b", "a\\b", "C:\\tmp"];
+    let i = 0;
+    while i < bad.length() {
+        assert(!validBuildDigest(bad[i]), "rejected: " + bad[i]);
+        i = i + 1;
+    }
+}
+
+fn writeShim(builds: String, digest: String): String {
+    let shim = builds + "/" + digest + "/probe.rnx";
+    writeFixture(shim, "export \{ AProbe as probe } from \"./bridge.rnx\"\n");
+    let stamp = writeBuildGenerationStamp(builds + "/" + digest);
+    assert(stamp.isOk(), "generation stamp written");
+    return shim;
+}
+
+test fn wrapperPathUsesTheMergedShimNotARawFragment() {
+    let root = scratchDir("wrapper-path-shim");
+    let builds = scratchDir("wrapper-path-builds");
+    let key = root + "/.rnx-cache/rust-bridge/bridge-key";
+    writeFixture(key + "/wrapper-layout", "digestA\n");
+    let shim = writeShim(builds, "digestA");
+    writeFixture(key + "/wrappers/probe.rnx", "missingSibling.wrap(0)\n");
+    let resolved = wrapperPathIn(root, builds, "probe");
+    assert(resolved != null && (resolved as String) == shim, "merged shim resolved");
+}
+
+test fn wrapperPathSkipsAStaleLayoutWithoutTheShim() {
+    let root = scratchDir("wrapper-path-stale");
+    let builds = scratchDir("wrapper-path-stale-builds");
+    let key = root + "/.rnx-cache/rust-bridge/bridge-key";
+    writeFixture(key + "/wrapper-layout", "digestGone\n");
+    let resolved = wrapperPathIn(root, builds, "probe");
+    assert(resolved == null, "missing shim yields no path");
+}
+
+test fn wrapperPathIndexKeepsOrderAndRefreshesOnMarkerRewrite() {
+    let root = scratchDir("wrapper-path-index-order");
+    let builds = scratchDir("wrapper-path-index-builds");
+    let dir = root + "/.rnx-cache/rust-bridge";
+    writeFixture(dir + "/a-old/wrapper-layout", "digestOld\n");
+    timedFile(dir + "/a-old/wrapper-layout", "digestOld\n", 1000);
+    writeFixture(dir + "/z-new/wrapper-layout", "digestNew\n");
+    timedFile(dir + "/z-new/wrapper-layout", "digestNew\n", 2000);
+    let oldShim = writeShim(builds, "digestOld");
+    let newShim = writeShim(builds, "digestNew");
+    assert(oldShim != newShim, "distinct shims");
+    let first = wrapperPathIn(root, builds, "probe");
+    assert(first != null && (first as String) == newShim, "newest marker first");
+    let rewrittenShim = writeShim(builds, "digestNewerLonger");
+    writeFixture(dir + "/z-new/wrapper-layout", "digestNewerLonger\n");
+    timedFile(dir + "/z-new/wrapper-layout", "digestNewerLonger\n", 3000);
+    let second = wrapperPathIn(root, builds, "probe");
+    assert(second != null && (second as String) == rewrittenShim, "marker rewrite refreshes");
+    let digests = cachedWrapperDigests(root, builds);
+    assert(digests.length() == 2 && digests[0] == "digestNewerLonger", "digest order newest first");
+}
+
+test fn wrapperPathRejectsStaleGenerationBridge() {
+    let root = scratchDir("wrapper-path-stale-gen");
+    let builds = scratchDir("wrapper-path-stale-gen-builds");
+    let key = root + "/.rnx-cache/rust-bridge/bridge-key";
+    writeFixture(key + "/wrapper-layout", "digestStale\n");
+    let shim = builds + "/digestStale/probe.rnx";
+    writeFixture(builds + "/digestStale/_layout-gen", "gen:1\nabi:9\nlayout:8\n");
+    writeFixture(shim, "export \{ AProbe as probe } from \"./bridge.rnx\"\n");
+    assert(wrapperPathIn(root, builds, "probe") == null, "stale generation rejected");
+    fs.remove(builds + "/digestStale/_layout-gen");
+    assert(wrapperPathIn(root, builds, "probe") == null, "missing stamp rejected");
+    let stamp = writeBuildGenerationStamp(builds + "/digestStale");
+    assert(stamp.isOk(), "stamp rewritten");
+    let resolved = wrapperPathIn(root, builds, "probe");
+    assert(resolved != null && (resolved as String) == shim, "current generation resolves");
+}
+
+test fn wrapperPathRejectsUnsafeLayoutDigests() {
+    let root = scratchDir("wrapper-path-unsafe-digest");
+    let builds = scratchDir("wrapper-path-unsafe-builds");
+    let key = root + "/.rnx-cache/rust-bridge/bridge-key";
+    writeFixture(key + "/wrapper-layout", "digest/../escape\n");
+    writeFixture(builds + "/escape/probe.rnx", "export \{ AProbe as probe } from \"./bridge.rnx\"\n");
+    assert(wrapperPathIn(root, builds, "probe") == null, "unsafe digest rejected");
+}
+
+test fn reconcileReportsReachableItemsWithoutAGeneratedFn() {
+    let vanished = new RustItem();
+    vanished.name = "vanished_fn";
+    vanished.kind = RustItemKind.Function;
+    vanished.reachable = true;
+    let lowered = new RustItem();
+    lowered.name = "present_fn";
+    lowered.kind = RustItemKind.Method;
+    lowered.reachable = true;
+    let unreachable = new RustItem();
+    unreachable.name = "hidden_fn";
+    unreachable.kind = RustItemKind.Function;
+    unreachable.reachable = false;
+    let items = [vanished, lowered, unreachable];
+    let fnNames = ["presentFn"];
+    let unsupported: Array<AbiUnsupportedItem> = [];
+    reconcileModuleItems("probe", items, fnNames, unsupported, []);
+    assert(unsupported.length() == 1, "one reconciled item");
+    assert(unsupported[0].name == "vanished_fn", "vanished reported");
+    assert(unsupported[0].reason.contains("produced no generated fn"), "reason text");
+}
+
+fn newPolicy(keepBytes: Int, nowSecs: Int): WrapperPrunePolicy {
+    return new WrapperPrunePolicy(keepBytes, 3600, 32, 268435456, nowSecs, []);
+}
+
+test fn wrapperPruneCountsYoungDirsButNeverRemovesThem() {
+    let dir = scratchDir("wrapper-prune-young");
+    let now = unixNowSecs();
+    let oldDir = dir + "/old";
+    let youngDir = dir + "/young";
+    timedFile(oldDir + "/probe.rnx", filledText("o", 100), now - 172800);
+    timedFile(youngDir + "/probe.rnx", filledText("y", 100), now);
+    let policy = newPolicy(150, now);
+    let outcome = pruneWrappersAtPolicy(dir, policy);
+    assert(outcome.scannedBytes == 200, "scanned both");
+    assert(outcome.freedBytes == 100, "freed old only");
+    assert(outcome.totalBytes == 100, "young remains counted");
+    assert(!fs.exists(oldDir), "old removed");
+    assert(fs.exists(youngDir), "young kept");
+    let skipped = pruneWrappersAtPolicy(dir, policy);
+    assert(skipped.skippedFreshState, "fresh state skips");
+    assert(skipped.freedBytes == 0, "nothing freed on fresh state");
+    assert(fs.exists(youngDir), "young still kept");
+    let later = newPolicy(150, now + 3601);
+    let rescanned = pruneWrappersAtPolicy(dir, later);
+    assert(!rescanned.skippedFreshState, "expired state rescans");
+    assert(rescanned.scannedBytes == 100, "rescan counts young");
+    assert(rescanned.freedBytes == 0, "young never removed");
+    assert(fs.exists(youngDir), "young survives rescan");
+}
+
+test fn wrapperPruneIsBoundedSkipsReservedAndUsesTrash() {
+    let dir = scratchDir("wrapper-prune-bounded");
+    let now = unixNowSecs();
+    timedFile(dir + "/a-old/probe.rnx", filledText("x", 100), now - 259200);
+    timedFile(dir + "/b-old/probe.rnx", filledText("x", 100), now - 172800);
+    timedFile(dir + "/c-old/probe.rnx", filledText("x", 100), now - 86400);
+    timedFile(dir + "/_rustdoc/cached.json", filledText("r", 100), now - 259200);
+    timedFile(dir + "/blobs/blob", filledText("b", 100), now - 259200);
+    timedFile(dir + "/.stage-temp/probe.rnx", filledText("s", 100), now - 259200);
+    let policy = newPolicy(1, now);
+    policy.maxDirs = 1;
+    let outcome = pruneWrappersAtPolicy(dir, policy);
+    assert(outcome.removedDirs == 1, "bounded to one dir");
+    assert(outcome.freedBytes == 100, "one dir freed");
+    assert(outcome.scannedBytes == 300, "reserved entries unscanned");
+    assert(!fs.exists(dir + "/a-old"), "oldest removed first");
+    assert(fs.exists(dir + "/b-old"), "second kept by bound");
+    assert(fs.exists(dir + "/c-old"), "third kept by bound");
+    assert(fs.isFile(dir + "/_rustdoc/cached.json"), "rustdoc store kept");
+    assert(fs.isFile(dir + "/blobs/blob"), "blobs kept");
+    assert(fs.isFile(dir + "/.stage-temp/probe.rnx"), "dot entry kept");
+    assert(fs.isDir(dir + "/.trash"), "trash dir created");
+    let stateText = fs.readText(dir + "/.prune-state");
+    assert(stateText.isOk() && stateText.unwrap().startsWith("v1\t"), "prune state written");
+}
+
+test fn wrapperPruneYoungOnlyOverCapScansAndFreesZero() {
+    let dir = scratchDir("wrapper-prune-young-only");
+    let now = unixNowSecs();
+    let youngDir = dir + "/young";
+    timedFile(youngDir + "/probe.rnx", filledText("y", 100), now);
+    let policy = newPolicy(1, now);
+    let outcome = pruneWrappersAtPolicy(dir, policy);
+    assert(outcome.scannedBytes == 100, "young scanned");
+    assert(outcome.totalBytes == 100, "young total");
+    assert(outcome.freedBytes == 0, "nothing freed");
+    assert(outcome.removedDirs == 0, "no dirs removed");
+    assert(fs.exists(youngDir), "young kept");
+}
+
+fn smallCachePolicy(): CachePolicy {
+    return resolveCachePolicy(10485760, 1048576, 1048576, -1, -1, -1);
+}
+
+test fn wrapperAutoPruneAtRespectsLiveLeaseAndIsIdempotent() {
+    let global = scratchDir("wrapper-auto-lease-global");
+    let now = unixNowSecs();
+    let policy = smallCachePolicy();
+    let keep = policy.poolTarget("bridge-wrappers");
+    assert(keep >= 1000, "pool target large enough");
+    let protectedDir = global + "/bridge-wrappers/protected-old";
+    let unprotectedDir = global + "/bridge-wrappers/unprotected-old";
+    timedFile(protectedDir + "/probe.rnx", filledText("p", keep / 4 + 100), now - 259200);
+    timedFile(unprotectedDir + "/probe.rnx", filledText("u", keep + 100), now - 172800);
+    assert(writeLeaseFile(leaseDir(global), "bridge-lease", ["protected-old"], now + 3600), "lease written");
+    let outcome = autoPruneWrappersCacheAt(global, policy, now);
+    assert(outcome.freedBytes == keep + 100, "unprotected freed only");
+    assert(outcome.removedDirs == 1, "one dir removed");
+    assert(fs.exists(protectedDir), "protected kept");
+    assert(!fs.exists(unprotectedDir), "unprotected removed");
+    let second = autoPruneWrappersCacheAt(global, policy, unixNowSecs());
+    assert(second.freedBytes == 0, "second run frees nothing");
+    assert(second.removedDirs == 0, "second run removes nothing");
+    assert(fs.exists(protectedDir), "protected still kept");
+}
+
+test fn wrapperAutoPruneAtOptOutLeavesOldDirs() {
+    let global = scratchDir("wrapper-auto-optout-global");
+    let now = unixNowSecs();
+    let policy = smallCachePolicy();
+    let keep = policy.poolTarget("bridge-wrappers");
+    assert(keep >= 1000, "pool target large enough");
+    let oldDir = global + "/bridge-wrappers/old";
+    timedFile(oldDir + "/probe.rnx", filledText("o", keep + 1000), now - 172800);
+    policy.autoGcEnabled = false;
+    let outcome = autoPruneWrappersCacheAt(global, policy, now);
+    assert(outcome.skippedDisabled, "opt-out reported");
+    assert(outcome.freedBytes == 0, "nothing freed");
+    assert(fs.exists(oldDir), "old dir kept");
+}
+
+test fn wrapperAutoPruneAtSuppressesNonTempGlobalUnderTest() {
+    let policy = smallCachePolicy();
+    Env.set("NEXTEST", "1");
+    let outcome = autoPruneWrappersCacheAt("/nonexistent-rnx-wrapper-test-global", policy, unixNowSecs());
+    Env.set("NEXTEST", "");
+    assert(outcome.skippedTestGlobal, "suppressed for non-temp global");
+    assert(outcome.freedBytes == 0, "nothing freed");
+    assert(!fs.exists("/nonexistent-rnx-wrapper-test-global"), "fake global untouched");
+}
+
+test fn wrapperAutoPruneAtSkipsWhenLockContended() {
+    let global = scratchDir("wrapper-auto-lock-global");
+    let now = unixNowSecs();
+    let policy = smallCachePolicy();
+    let keep = policy.poolTarget("bridge-wrappers");
+    assert(keep >= 1000, "pool target large enough");
+    let oldDir = global + "/bridge-wrappers/old";
+    timedFile(oldDir + "/probe.rnx", filledText("o", keep + 1000), now - 172800);
+    let lockPath = global + "/index/auto-gc.lock";
+    let held = tryLockFile(lockPath);
+    assert(held != null, "lock acquired by test");
+    let outcome = autoPruneWrappersCacheAt(global, policy, now);
+    assert(outcome.skippedContended, "contended reported");
+    assert(fs.exists(oldDir), "old dir kept while locked");
+    (held as LockGuard).release();
+    let after = autoPruneWrappersCacheAt(global, policy, now);
+    assert(after.freedBytes == keep + 1000, "freed after release");
+    assert(!fs.exists(oldDir), "old dir removed after release");
+}
+
+test fn cExportsFromLoweringEmitsOnlyUsedSymbols() {
+    let function = typedFn("double", RnxTy.I64, RnxTy.I64, false);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [function]);
+    let lowering = lowerForTest(items, emptyTraits(), emptyMono(), false);
+    let core = lowering.modules.get("probe") as LoweredModuleCore;
+    assert(core.fns.length() == 1 && core.fns[0].symbol == "rnx_probe_double", "lowered symbol");
+    let all: CExportsResult = cExportsForTest(lowering, ["rnx_probe_double"]);
+    assert(all.text.contains("rnx_probe_double"), "used symbol emitted: " + all.text);
+    let none: CExportsResult = cExportsForTest(lowering, []);
+    assert(!none.text.contains("rnx_probe_double"), "unused symbol withheld");
+}
+
+test fn filterLoweringExportsKeepsOpaqueDestroyForEmittedClasses() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("tiny", [typedFn("good_fn", RnxTy.I64, RnxTy.I64, false), typedFn("bad_fn", RnxTy.I64, RnxTy.I64, false)]);
+    let lowering = lowerForTest(items, emptyTraits(), emptyMono(), false);
+    let core = lowering.modules.get("tiny") as LoweredModuleCore;
+    core.opaques.set("Token", new OpaqueInfo("Token", "crate::tiny::Token", ["tiny"], "rnx_tiny_token_destroy", "rustTokenDestroy", "", false, "Token", null, 0, [], [], false));
+    core.fns.push(new BridgeFn("rnx_tiny_token_destroy", "destroy", ["tiny"], null, "", "#[no_mangle]\npub unsafe extern \"C\" fn rnx_tiny_token_destroy(handle: i64) \{}\n\n", "    fn rnx_tiny_token_destroy(handle: Int): Void as rustTokenDestroy", "", [], [], false, false, false, [], new Map<String, Int>(), -1, false, "Void", "rustTokenDestroy", [], [], null, false));
+    filterLoweringExports(lowering, ["rnx_tiny_good_fn"]);
+    let symbols: Array<String> = [];
+    let i = 0;
+    while i < core.fns.length() {
+        symbols.push(core.fns[i].symbol);
+        i = i + 1;
+    }
+    assert(symbols.length() == 2, "two fns survive");
+    assert(symbols[0] == "rnx_tiny_good_fn" || symbols[1] == "rnx_tiny_good_fn", "good fn kept");
+    assert(symbols[0] == "rnx_tiny_token_destroy" || symbols[1] == "rnx_tiny_token_destroy", "destroy kept");
+}
+
+test fn generatedWrappersContainOnlyTheirOwnModuleFunctions() {
+    let root = scratchDir("wrapper-per-module");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [simpleFn("alpha_only")]);
+    items.set("beta", [simpleFn("beta_only")]);
+    let paths = generateForTest(root, "per-module", items);
+    let alphaPath = paths.get("alpha") as String;
+    let betaPath = paths.get("beta") as String;
+    let alphaRes = fs.readText(alphaPath);
+    let betaRes = fs.readText(betaPath);
+    assert(alphaRes.isOk() && betaRes.isOk(), "wrapper files written");
+    let alpha = alphaRes.unwrap();
+    let beta = betaRes.unwrap();
+    assert(alpha.contains("alpha_only"), "alpha has own fn: " + alpha);
+    assert(!alpha.contains("beta_only"), "alpha lacks beta fn");
+    assert(beta.contains("beta_only"), "beta has own fn: " + beta);
+    assert(!beta.contains("alpha_only"), "beta lacks alpha fn");
+}
+
+test fn everyWrapperDeclaresCrateTypes() {
+    let root = scratchDir("wrapper-types-once");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    let nested = simpleFn("nested_fn");
+    nested.path = ["probe", "window", "Widget"];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [nested, simpleFn("root_fn")]);
+    let paths = generateForTest(root, "types-once", items);
+    let rootPath = paths.get("probe") as String;
+    let rootRes = fs.readText(rootPath);
+    assert(rootRes.isOk(), "root wrapper written");
+    let rootSource = rootRes.unwrap();
+    assert(countText(rootSource, "export enum Option") == 1, "root declares Option once: " + rootSource);
+    let nestedPath = parentOf(rootPath) + "/probe/window.rnx";
+    let nestedRes = fs.readText(nestedPath);
+    assert(nestedRes.isOk(), "nested wrapper written at " + nestedPath);
+    let nestedSource = nestedRes.unwrap();
+    assert(nestedSource.contains("export enum Option"), "nested declares Option: " + nestedSource);
+    assert(nestedSource.contains("nestedFn"), "nested has nestedFn: " + nestedSource);
+}
+
+test fn rustItemDebugTextMatchesRustDeriveShape() {
+    let item = simpleFn("double");
+    item.signature = "fn double(value: i64) -> i64";
+    let text = rustItemDebugText(item);
+    assert(text.startsWith("RustItem \{ name: \"double\""), "debug prefix: " + text);
+    assert(text.contains("typed_signature: Some(FnSig \{ params: [], result: Some(I64) })"), "sig rendered: " + text);
+    assert(text.contains("kind: Function"), "kind rendered");
+    assert(text.contains("reachable: true"), "reachable rendered");
+    let shaped = new RustItem();
+    shaped.name = "Point";
+    shaped.kind = RustItemKind.Struct;
+    shaped.shape = TypeShape.Struct(["T"], [new NamedTy("x", RnxTy.I32)], true);
+    let shapedText = rustItemDebugText(shaped);
+    assert(shapedText.contains("shape: Some(Struct \{ type_params: [\"T\"], fields: [(\"x\", I32)], all_public: true })"), "shape rendered: " + shapedText);
+}
+
+test fn wrapperFingerprintTracksItemsAndInputs() {
+    let inputs = new BridgeInputs([], "rustc-test", "llvm-test", "x86_64-unknown-linux-gnu", BridgeProfile.Dev, LtoMode.Off, [], false, 1);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [simpleFn("probe_fn")]);
+    let surfaces = new Map<String, String>();
+    let first = wrapperFingerprint(surfaces, "full", emptyMono(), inputs, items, emptyTraits(), emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), new Map<String, Array<String>>());
+    let second = wrapperFingerprint(surfaces, "full", emptyMono(), inputs, items, emptyTraits(), emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), new Map<String, Array<String>>());
+    assert(first == second, "fingerprint stable");
+    assert(first.length() == 64, "fingerprint is a sha256 hex digest");
+    let changed = new Map<String, Array<RustItem>>();
+    let changedFn = simpleFn("probe_fn");
+    changedFn.doc = "different docs";
+    changed.set("probe", [changedFn]);
+    let third = wrapperFingerprint(surfaces, "full", emptyMono(), inputs, changed, emptyTraits(), emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), new Map<String, Array<String>>());
+    assert(first != third, "item change tracked");
+}
+
+fn withoutVendorDir(): String {
+    let saved = Env.get("RNX_VENDOR_DIR");
+    Env.set("RNX_VENDOR_DIR", "");
+    return saved;
+}
+
+fn restoreVendorDir(saved: String): Void {
+    Env.set("RNX_VENDOR_DIR", saved);
+}
+
+test fn ensureLayoutColdThenWarmHit() {
+    let savedVendor = withoutVendorDir();
+    let root = scratchDir("ensure-layout");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    writeFixture(root + "/main.rnx", "export fn main(): Int \{ return 0 }\n");
+    let inputs = new BridgeInputs([], "rustc-test", "llvm-test", "x86_64-unknown-linux-gnu", BridgeProfile.Dev, LtoMode.Off, [], false, 1);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [simpleFn("probe_fn")]);
+    let surfaces = new Map<String, String>();
+    let first = ensureLayout(root, "ensure-key", surfaces, emptyMono(), inputs, items, emptyTraits(), new Map<String, Array<DroppedItem>>());
+    assert(first.isOk(), "cold ensureLayout succeeds: " + first.isErr());
+    let digest = first.unwrap();
+    assert(digest.length() == 64, "layout digest is sha256 hex");
+    let markerRes = fs.readText(root + "/.rnx-cache/rust-bridge/ensure-key/wrapper-layout");
+    assert(markerRes.isOk() && markerRes.unwrap() == digest, "marker holds digest");
+    let second = ensureLayout(root, "ensure-key", surfaces, emptyMono(), inputs, items, emptyTraits(), new Map<String, Array<DroppedItem>>());
+    assert(second.isOk() && second.unwrap() == digest, "warm ensureLayout reuses digest");
+    let lowering = lowerForTest(items, emptyTraits(), emptyMono(), false);
+    let third = ensureLayoutWithLowering(root, "ensure-key", surfaces, emptyMono(), inputs, items, emptyTraits(), new Map<String, Array<DroppedItem>>(), lowering);
+    assert(third.isOk() && third.unwrap() == digest, "with-lowering matches");
+    restoreVendorDir(savedVendor);
+}
+
+test fn rejectedAsyncFromLowerBridgeUsesLoweringSelection() {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [typedFn("fetch_data", RnxTy.I32, RnxTy.I32, true), typedFn("sync_add", RnxTy.I32, RnxTy.I32, false)]);
+    let lowering = lowerForTest(items, emptyTraits(), emptyMono(), false);
+    let all = bridgeLoweringRejectedAsync(lowering, items, null, false);
+    assert(all.length() == 1, "one async diagnostic without a used set");
+    assert(all[0].message.contains("`probe::fetch_data`"), "diagnostic names the item: " + all[0].message);
+    let filtered = bridgeLoweringRejectedAsync(lowering, items, ["rnx_probe_sync_add"], false);
+    assert(filtered.length() == 0, "unused async item not reported");
+    let promised = bridgeLoweringRejectedAsync(lowering, items, null, true);
+    assert(promised.length() == 0, "promise mode accepts async");
+}

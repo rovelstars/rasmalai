@@ -148,12 +148,34 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   grace and protected sets, dead-package scan, and the dry-run
   cargo GC plan. Spawn paths stay in Rust (see Deviations).
 - `rustdoc.rnx` - the plain rustdoc cache identity subset of
-  `rustdoc.rs`: cache dir layout, lock-package parsing and
+  `rustdoc.rs` (Phase 7e), plus the Phase 7f narrowed workspace
+  lowering core: cache dir layout, lock-package parsing and
   cacheability, cache material and fingerprints (including
   the hidden-items variant), plain/gzip/blob store and load,
-  cache-hit installation, wrapper store roots, and the media
-  rustdoc target table. Deferred entry points throw
-  unsupported errors (see Deviations).
+  cache-hit installation, wrapper store roots, the media
+  rustdoc target table, `lowerBridgeWorkspace` over the 7c abi
+  profile (identity-prepare gate, see Deviations),
+  `cExportsFromLowering` / `filterLoweringExports` in
+  used-symbols mode, `generateWrappers` emission for modules
+  with empty lowered type maps, `dedupeTopLevelDefs`, the
+  wrapper blob store and digest, the wrapper cache pruning
+  family, `wrapperPath`, and the rustdoc planning helpers.
+  Deferred entry points throw unsupported errors (see
+  Deviations).
+- `fingerprint.rnx` - the Rust `Debug` renderings and
+  `wrapperFingerprint` from `build_layout.rs`: byte-exact
+  `Debug` text for items, traits, and every nested type, with
+  the tuple-keyed maps split back into Rust tuple form.
+- `ensure_layout.rnx` - `ensureLayout` and its variants over
+  the Phase 7f lowering: warm index hits, cold wrapper
+  generation, dropped-item appends, build layout generation,
+  marker and index writes. Lives outside `build_layout.rnx`
+  to avoid an import cycle with `rustdoc.rnx`.
+- `tests/lowering.rnx` - the ported Phase 7f test suite.
+- `tests/lowering_dump_evidence.rnx` - gated 7f equivalence
+  harness. With `RNX_7F_DUMP_DIR` set it writes the per-mode
+  dumps the Rust oracle produces for comparison; without the
+  variable the tests are no-ops.
 - `tests/build_layout.rnx`, `tests/artifact.rnx`,
   `tests/rustdoc.rnx` - the ported test suites for the three
   modules above.
@@ -255,6 +277,38 @@ including the prune-state file), and the dry-run GC plan. The
 rustdoc cache dump is identical except the gzip lines below
 and the scratch-root path prefixes; the media dump is identical
 modulo the same prefixes.
+
+Phase 7f equivalence uses a temporary Rust binary in
+`/tmp/opencode/rustdep7f-oracle/` with a path dependency on
+`compiler/frontend`. Public oracle entry points run directly
+(`lower_bridge_workspace`, `c_exports_from_lowering` in
+used-symbols mode, `filter_lowering_exports`,
+`generate_wrappers_with_digest_promise_methods`,
+`prune_wrappers_at_policy`, `wrapper_path`, and
+`ensure_layout_with_lowering`). The private cores are extracted
+by line slice into the oracle (`dedupe_top_level_defs` and
+helpers, the wrapper blob/digest functions, the wrapper-path
+layout cache, and `wrapper_fingerprint` with a serial
+subhash map and an empty hints map; `parallel_map_weighted`
+keeps index order on both sides so the hashes match). The rnx
+side is the gated `loweringDumpEvidence` harness over the
+same fixtures. Evidence lives in
+`/tmp/opencode/rustdep7f-evidence-rnx/` (rnx) and
+`/tmp/opencode/rustdep7f-oracle-out/` (Rust). Compared
+byte-for-byte, identical: dedupe output, wrapper blob name and
+content hash, wrappers digest, prune outcome and state file,
+wrapper-path digests and resolution, generated wrapper files
+for the per-module and nested fixtures (the full tree,
+including `_manifest.tsv`), item and trait `Debug` dumps over
+the itoa and ryu rustdoc documents (33,774 bytes, sha256s
+match), and the wrapper fingerprint over the same documents.
+The lowering dump is identical except one line per mode: the
+async unsupported entry this port adds where the Rust abi
+profile emits a block-on fn (see Deviations). The ensure
+dump is identical except the Rust GC lease file under the
+global cache, which this port does not write (the 7e
+precedent; the file name carries a pid and expiry, so it is
+not byte-stable across runs either).
 
 Phase 7c equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7c-oracle/` with a path dependency on
@@ -366,13 +420,27 @@ string emission from items. The layout gap is larger than the
 several passes (chunk probes, ctor-call arity scans, renames)
 where the Rust code leans on indexed tries and slice scans.
 
+Phase 7f lowering over 2000 synthetic scalar functions
+(in-process time, both sides; the Rust side times
+`lower_bridge_workspace` alone, the rnx side the same call
+under `rnx test`):
+
+- Rust oracle (release build): 30-36 ms
+- rnx JIT (`lowerBridgeWorkspace`): 596-615 ms
+
+That is roughly nineteen times slower, consistent with the
+7c lowering gap. Adding export collection over the same
+functions: Rust (full-surface mode) 54-60 ms total; rnx
+(used-symbols mode) 733-757 ms total, with identical symbol
+lists (4000) on both sides.
+
 ## Deviations and deferred work
 
 Deferred to later Phase 7 slices, with their tests:
 
-- The rustdoc orchestration in `rustdoc.rs` (including
-  `lower_bridge_workspace`, which the Rust
-  `rejected_raw_name_sets_...` test compares against).
+- The rustdoc orchestration in `rustdoc.rs` beyond the
+  Phase 7f narrowed core below (the cargo rustdoc pipeline,
+  `rustdoc_request_result` merging, and `pub_use_routes`).
 - `abi.rs` beyond the narrowed profile below. In profile:
   scalar, string, and numeric slice/vector parameters; structs
   with all-public fields of scalar, string, borrowed-string,
@@ -411,27 +479,45 @@ Deferred to later Phase 7 slices, with their tests:
   deferred; `probeCargoMetadata` in `bridge.rnx` covers the probe
   slice.
 - `oci_bridge.rs` (stays Rust per the spike).
-- The `rustdoc.rs` pipeline beyond the plain cache identity
-  subset in `rustdoc.rnx`. Deferred to Phase 7f, each entry
-  point throwing an unsupported error rather than emitting:
-  `generateRustdocJson` and `generateHiddenRustdoc` (the cargo
-  rustdoc spawns and their cache orchestration),
-  `lowerBridgeWorkspace` and `generateWrappers` (wrapper
-  generation from the lowering), `cExportsFromLowering` and
-  `filterLoweringExports`, `dedupeTopLevelDefs` (generated C
-  bridge source), `ensureWrapperBlob` and `linkBlobOrWrite`
-  (the wrapper blob store), and the wrapper cache pruning
-  family (`pruneWrappersCache`, `autoPruneWrappersCache` and
-  relatives). HTML rendering does not exist in `rustdoc.rs`;
+- The `rustdoc.rs` pipeline beyond the Phase 7f narrowed
+  core. Ported: `lowerBridgeWorkspace` under an
+  identity-prepare gate (single-owner types, no external
+  items, no config opaque tables, no media modules, no main
+  class, no native trace, no cross-module type references,
+  no `parley`, no `Range` references; each condition throws
+  an unsupported error naming it, because the workspace
+  registry canonicalization that handles those cases is not
+  ported), `generateWrappers` only for modules whose lowered
+  type maps are empty (non-empty maps throw; the Rust
+  `type_declarations` / `class_declarations` emission is not
+  ported), `cExportsFromLowering` /
+  `cExportSymbolsFromLowering` only in used-symbols mode
+  (the `usedSymbols = null` full-surface validator is not
+  ported and throws), `dedupeTopLevelDefs`, the wrapper blob
+  store and digest, `stageGenerated`, the wrapper cache
+  pruning family, `wrapperPath`, and the rustdoc planning
+  helpers (`rustdocBatchPackages`,
+  `rustdocFingerprintForPackage`, `canonicalLockPackageName`,
+  and the path-manifest digest inside the fingerprint helper).
+  Still deferred, each throwing an unsupported error:
+  `generateRustdocJson` and `generateHiddenRustdoc` (the
+  cargo rustdoc spawns stay host-side; only their planning
+  helpers are ported), `rustdoc_request_result` and the
+  external-document merge, and the full-surface validator
+  family in `rustdoc.rs` (the `FullSurfaceRules` checker and
+  `apply_full_surface_filter`, roughly 5,000 lines with their
+  tests). HTML rendering does not exist in `rustdoc.rs`;
   nothing in this tree renders docs. Plain rustdoc JSON
   consumption stays with the 7a conversion (`docs.rnx`).
-- `ensureLayout`, `ensureLayoutWithLowering`,
-  `ensureLayoutWithLoweringFull`, `ensureLayoutWithLoweringFn`,
-  and `wrapperFingerprint` from `build_layout.rs`. These need
-  the deferred rustdoc lowering, and the fingerprint hashes
-  Rust `Debug` renderings of items and traits, which have no
-  rnx counterpart. They are not exported; there is no silent
-  substitute.
+- `ensureLayout` and variants plus `wrapperFingerprint` from
+  `build_layout.rs` are ported in `ensure_layout.rnx` and
+  `fingerprint.rnx` over the narrowed lowering, so the cold
+  path inherits the lowering and emission gates above. The
+  fingerprint hints component is the empty map (the 7c abi
+  port has no call-site-hint global), GC lease writes are
+  skipped as in 7e, and `ensureLayoutWithLoweringFn` takes an
+  eager lowering instead of the Rust closure, so a warm hit
+  still pays for a lowering the Rust closure would skip.
 - `pub_use_routes` and the resolved-routes family, and
   `referenced_external_values` (bridge inputs), including their
   tests.
@@ -568,12 +654,70 @@ Phase 7e deviations, in addition to the deferred list above:
   way. `stagingPath` uses an `AtomicInt` counter slot
   (726000001) for the Rust process atomic.
 
-Test count: 243 listed (162 from phases 7a-7d, 53 ported
-`build_layout.rs` tests including the `usage.rs` scans, 15
-`artifact.rs` tests, 10 scoped `rustdoc.rs` cache/media tests,
-and 3 gated harness tests), run with a hard timeout on every
-invocation. One full-suite run passed 240/240 under the dot
-reporter; later full invocations exceeded the 30 s cap under
-heavy machine load (parallel compile contention across test
-workers), while per-file runs of every suite passed. The
-gated harness tests are no-ops without `RNX_LAYOUT_DUMP_DIR`.
+Phase 7f deviations, in addition to the deferred list above:
+
+- `lowerBridgeWorkspace` runs an identity prepare: modules
+  lower through the 7c `lowerItems` plus the legacy untyped
+  exports and the reconcile pass, with no workspace registry
+  substitutions. The gate that keeps this byte-identical
+  throws an unsupported error for external items, duplicate
+  or cross-module type names, config opaque tables, media
+  modules, a main class, native trace, `parley`, `Range`
+  references, and async-promise mode with async items.
+  Within the gate the module order is the sorted map order,
+  which is what the Rust registry order reduces to when no
+  cross-module edges exist.
+- Async items still take the 7c unsupported path: the port
+  reports them unsupported where the Rust abi lowering emits
+  a block-on fn, and `cExportsFromLowering` text therefore
+  lacks the emitted async fn (the `RnxWaker` shim header is
+  still emitted when a module holds a simple-signature async
+  item, matching the Rust filtered cases). Generic async
+  items keep the 7d fallback behavior in `infer.rnx`.
+- `bridgeLoweringRejectedAsync` in `rustdoc.rnx` now answers
+  the async-rejection question from the real narrowed
+  lowering; the `BridgeLoweringModel` stand-in in `infer.rnx`
+  stays for its existing callers and tests.
+- Wrapper generation is gated to modules with empty lowered
+  type maps. `generateWrappersWithLowering` throws for any
+  module with structs, enums, or opaques, and for routed
+  items, instead of emitting an approximate declaration
+  block; the empty-map emission (imports, Option enum,
+  tuple-result and missing-handle declarations, wrapper
+  bodies, manifest, unsupported report) is byte-identical.
+- `cachedWrapperDigests` recomputes on every call instead of
+  using the Rust process cache; outputs are the same, only
+  the re-reads differ. `linkBlobOrWrite` links by symlink
+  only (no hardlink in `@std/fs`) with a byte-copy fallback,
+  as in 7e. `stageGenerated` and `ensureLayout` skip GC
+  lease writes, as the 7e artifact port does.
+- Prune timestamps use modified time (the stat surface
+  exposes no access time), as in 7e. The test-global
+  suppression checks the `NEXTEST` environment variable,
+  which is the detectable half of the Rust `cfg!(test)`
+  condition in this runner.
+- `generateRustdocJson` and `generateHiddenRustdoc` keep
+  their throwing stubs (the cargo spawns stay host-side);
+  only their planning halves are ported, as named helpers.
+  The `pathManifestDigest` helper is module-private in
+  `rustdoc.rnx` and reaches the fingerprint helper; it has
+  no direct test, matching its internal Rust role.
+- The ensureLayout tests clear `RNX_VENDOR_DIR` while
+  `layoutUsedPaths` runs, as the 7e layout test does: with
+  the vendor tree set, the usage scan walks the whole
+  stdlib tree and takes minutes under the JIT.
+
+Test count: 273 listed (243 from phases 7a-7e including the
+3 gated 7e harness tests, 26 ported `rustdoc.rs`/`build_layout.rs`
+tests in `tests/lowering.rnx`, and 4 gated 7f harness tests),
+run with a hard timeout on every invocation. The gated harness
+tests are no-ops without their dump-dir variables. Ported
+surface fraction: of the roughly 10,400 production lines in
+`rustdoc.rs` before its test module, the 7e cache subset plus
+this slice land the cache identity, pruning, blob store, path
+resolution, dedupe, narrowed lowering/exports/emission, and
+planning helpers (about 2,700 rnx lines in `rustdoc.rnx` and
+`fingerprint.rnx` against about 3,900 Rust lines for those
+entry points); the cargo spawns, the request-result merge,
+`pub_use_routes`, and the full-surface validator remain
+host-side or deferred as listed above.

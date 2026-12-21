@@ -1,0 +1,601 @@
+//! Rust `Debug` renderings for the wrapper fingerprint, ported from
+//! the `format!("{:?}", ...)` calls in `wrapper_fingerprint`
+//! (`build_layout.rs`). The rnx item model reaches this code with
+//! tuple-keyed maps encoded as `\u{1f}`-joined strings (see
+//! `types.rnx`); the renderers split those keys back into the Rust
+//! tuple form. Map and set iteration snapshots sorted keys once, so
+//! the order matches the Rust `BTreeMap`/`BTreeSet` order.
+import {
+    Map,
+    Set
+} from "@std/collections";
+import {
+    ByteBuffer
+} from "@std/bytes";
+import {
+    Sha256
+} from "../checksum/lib";
+import {
+    BRIDGE_ABI_VERSION,
+    GENERATION_SEQUENCE
+} from "./graph";
+import {
+    BridgeInputs
+} from "./bridge";
+import {
+    CallbackKind,
+    EnumVariant,
+    FnSig,
+    ImplBound,
+    KEY_SEP,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitBound,
+    TraitDef,
+    TraitMethodDef,
+    TraitSetKind,
+    TypeShape,
+    rustItemKindName
+} from "./types";
+
+export const WRAPPER_INDEX_VERSION: Int = 36;
+const RNX_PACKAGE_VERSION: String = "0.5.1";
+
+fn hexLower(code: Int): String {
+    let digits = "0123456789abcdef";
+    if code == 0 {
+        return "0";
+    }
+    let out = "";
+    let v = code;
+    while v > 0 {
+        out = digits.slice(v - v / 16 * 16, v - v / 16 * 16 + 1) + out;
+        v = v / 16;
+    }
+    return out;
+}
+
+fn rustDebugString(s: String): String {
+    let parts: Array<String> = ["\""];
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c == 34 {
+            parts.push("\\\"");
+        } else if c == 92 {
+            parts.push("\\\\");
+        } else if c == 10 {
+            parts.push("\\n");
+        } else if c == 13 {
+            parts.push("\\r");
+        } else if c == 9 {
+            parts.push("\\t");
+        } else if c < 32 || c == 127 {
+            parts.push("\\u{" + hexLower(c) + "}");
+        } else {
+            parts.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    parts.push("\"");
+    return parts.join("");
+}
+
+fn debugBool(v: Bool): String {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+fn debugStrList(values: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        parts.push(rustDebugString(values[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn debugOptString(v: String?): String {
+    if v == null {
+        return "None";
+    }
+    return "Some(" + rustDebugString(v as String) + ")";
+}
+
+fn callbackKindDebugText(kind: CallbackKind): String {
+    let k: CallbackKind = kind;
+    switch k {
+        case.Fn: return "Fn";
+        case.FnMut: return "FnMut";
+        case.FnOnce: return "FnOnce";
+        case.ExternC: return "ExternC";
+        default: return "Fn";
+    }
+}
+
+fn traitSetKindDebugText(kind: TraitSetKind): String {
+    let k: TraitSetKind = kind;
+    switch k {
+        case.Impl: return "Impl";
+        case.Dyn: return "Dyn";
+        default: return "Impl";
+    }
+}
+
+fn traitBoundDebugText(bound: TraitBound): String {
+    let args: Array<String> = [];
+    let i = 0;
+    while i < bound.args.length() {
+        args.push(rnxTyDebugText(bound.args[i]));
+        i = i + 1;
+    }
+    return "TraitBound \{ path: " + debugStrList(bound.path) + ", args: [" + args.join(", ") + "] }";
+}
+
+fn rnxTyDebugText(tyIn: RnxTy): String {
+    let ty: RnxTy = tyIn;
+    switch ty {
+        case.I8: return "I8";
+        case.I16: return "I16";
+        case.I32: return "I32";
+        case.I64: return "I64";
+        case.Isize: return "Isize";
+        case.U8: return "U8";
+        case.U16: return "U16";
+        case.U32: return "U32";
+        case.U64: return "U64";
+        case.Usize: return "Usize";
+        case.Bool: return "Bool";
+        case.F32: return "F32";
+        case.F64: return "F64";
+        case.Char: return "Char";
+        case.Str: return "Str";
+        case.Unit: return "Unit";
+        case.Never: return "Never";
+        case.Slice(inner): return "Slice(" + rnxTyDebugText(inner) + ")";
+        case.Array(inner, n): return "Array(" + rnxTyDebugText(inner) + ", " + n.toString() + ")";
+        case.Vec(inner): return "Vec(" + rnxTyDebugText(inner) + ")";
+        case.Option(inner): return "Option(" + rnxTyDebugText(inner) + ")";
+        case.Result(ok, err): return "Result(" + rnxTyDebugText(ok) + ", " + rnxTyDebugText(err) + ")";
+        case.Tuple(items):
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < items.length() {
+            parts.push(rnxTyDebugText(items[i]));
+            i = i + 1;
+        }
+        return "Tuple([" + parts.join(", ") + "])";
+        case.Ref(mutableFlag, inner): return "Ref \{ mutable: " + debugBool(mutableFlag) + ", inner: " + rnxTyDebugText(inner) + " }";
+        case.Ptr(mutableFlag, inner): return "Ptr \{ mutable: " + debugBool(mutableFlag) + ", inner: " + rnxTyDebugText(inner) + " }";
+        case.Future(inner): return "Future(" + rnxTyDebugText(inner) + ")";
+        case.Iterator(inner): return "Iterator(" + rnxTyDebugText(inner) + ")";
+        case.Callback(kind, inputs, output):
+        let cparts: Array<String> = [];
+        let ci = 0;
+        while ci < inputs.length() {
+            cparts.push(rnxTyDebugText(inputs[ci]));
+            ci = ci + 1;
+        }
+        let outText = "None";
+        if output != null {
+            outText = "Some(" + rnxTyDebugText(output as RnxTy) + ")";
+        }
+        return "Callback \{ kind: " + callbackKindDebugText(kind) + ", inputs: [" + cparts.join(", ") + "], output: " + outText + " }";
+        case.Named(path, args):
+        let nparts: Array<String> = [];
+        let ni = 0;
+        while ni < args.length() {
+            nparts.push(rnxTyDebugText(args[ni]));
+            ni = ni + 1;
+        }
+        return "Named \{ path: " + debugStrList(path) + ", args: [" + nparts.join(", ") + "] }";
+        case.Assoc(selfTy, traitPath, traitArgs, name, args):
+        let tparts: Array<String> = [];
+        let ti = 0;
+        while ti < traitArgs.length() {
+            tparts.push(rnxTyDebugText(traitArgs[ti]));
+            ti = ti + 1;
+        }
+        let aparts: Array<String> = [];
+        let ai = 0;
+        while ai < args.length() {
+            aparts.push(rnxTyDebugText(args[ai]));
+            ai = ai + 1;
+        }
+        return "Assoc \{ self_ty: " + rnxTyDebugText(selfTy) + ", trait_path: " + debugStrList(traitPath) + ", trait_args: [" + tparts.join(", ") + "], name: " + rustDebugString(name) + ", args: [" + aparts.join(", ") + "] }";
+        case.ImplTrait(kind2, traitName, traits, autoTraits, lifetime, target):
+        let bparts: Array<String> = [];
+        let bi = 0;
+        while bi < traits.length() {
+            bparts.push(traitBoundDebugText(traits[bi]));
+            bi = bi + 1;
+        }
+        return "ImplTrait \{ kind: " + traitSetKindDebugText(kind2) + ", trait_name: " + rustDebugString(traitName) + ", traits: [" + bparts.join(", ") + "], auto_traits: " + debugStrList(autoTraits) + ", lifetime: " + debugOptString(lifetime) + ", target: " + rnxTyDebugText(target) + " }";
+        case.Unsupported(text): return "Unsupported(" + rustDebugString(text) + ")";
+        default: return "Unsupported(\"\")";
+    }
+}
+
+fn fnSigDebugText(sig: FnSig): String {
+    let params: Array<String> = [];
+    let i = 0;
+    while i < sig.params.length() {
+        let p: NamedTy = sig.params[i];
+        params.push("(" + rustDebugString(p.name) + ", " + rnxTyDebugText(p.ty) + ")");
+        i = i + 1;
+    }
+    let result = "None";
+    if sig.result != null {
+        result = "Some(" + rnxTyDebugText(sig.result as RnxTy) + ")";
+    }
+    return "FnSig \{ params: [" + params.join(", ") + "], result: " + result + " }";
+}
+
+fn debugNamedTyList(values: Array<NamedTy>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        let v: NamedTy = values[i];
+        parts.push("(" + rustDebugString(v.name) + ", " + rnxTyDebugText(v.ty) + ")");
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn typeShapeDebugText(shapeIn: TypeShape): String {
+    let shape: TypeShape = shapeIn;
+    switch shape {
+        case.Struct(typeParams, fields, allPublic):
+        return "Struct \{ type_params: " + debugStrList(typeParams) + ", fields: " + debugNamedTyList(fields) + ", all_public: " + debugBool(allPublic) + " }";
+        case.BitFlags(typeParams, bits, flags):
+        return "BitFlags \{ type_params: " + debugStrList(typeParams) + ", bits: " + rnxTyDebugText(bits) + ", flags: " + debugStrList(flags) + " }";
+        case.Enum(typeParams, variants, fieldNames):
+        let vparts: Array<String> = [];
+        let vi = 0;
+        while vi < variants.length() {
+            let variant: EnumVariant = variants[vi];
+            let fparts: Array<String> = [];
+            let fi = 0;
+            while fi < variant.fields.length() {
+                fparts.push(rnxTyDebugText(variant.fields[fi]));
+                fi = fi + 1;
+            }
+            vparts.push("(" + rustDebugString(variant.name) + ", [" + fparts.join(", ") + "])");
+            vi = vi + 1;
+        }
+        let fnames = debugStringListMap(fieldNames);
+        return "Enum \{ type_params: " + debugStrList(typeParams) + ", variants: [" + vparts.join(", ") + "], field_names: " + fnames + " }";
+        default: return "Struct \{ type_params: [], fields: [], all_public: false }";
+    }
+}
+
+fn debugStringListMap(map: Map<String, Array<String>>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        parts.push(rustDebugString(keys[i]) + ": " + debugStrList(map.get(keys[i]) as Array<String>));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugStringSet(set: Set<String>): String {
+    let values = set.sortedValues();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        parts.push(rustDebugString(values[i]));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugTyMap(map: Map<String, RnxTy>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        parts.push(rustDebugString(keys[i]) + ": " + rnxTyDebugText(map.get(keys[i]) as RnxTy));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn splitTupleKey(key: String): Array<String> {
+    return key.split(KEY_SEP);
+}
+
+fn debugTuple2Key(key: String): String {
+    let parts = splitTupleKey(key);
+    if parts.length() == 2 {
+        return "(" + rustDebugString(parts[0]) + ", " + rustDebugString(parts[1]) + ")";
+    }
+    return rustDebugString(key);
+}
+
+fn debugTuple3Key(key: String): String {
+    let parts = splitTupleKey(key);
+    if parts.length() == 3 {
+        return "(" + rustDebugString(parts[0]) + ", " + rustDebugString(parts[1]) + ", " + rustDebugString(parts[2]) + ")";
+    }
+    return rustDebugString(key);
+}
+
+fn debugTuple2Set(set: Set<String>): String {
+    let values = set.sortedValues();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        parts.push(debugTuple2Key(values[i]));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugKey2TyListMap(map: Map<String, Array<RnxTy>>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        let tys = map.get(keys[i]) as Array<RnxTy>;
+        let tparts: Array<String> = [];
+        let ti = 0;
+        while ti < tys.length() {
+            tparts.push(rnxTyDebugText(tys[ti]));
+            ti = ti + 1;
+        }
+        parts.push(debugTuple2Key(keys[i]) + ": [" + tparts.join(", ") + "]");
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugKey3TyMap(map: Map<String, RnxTy>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        parts.push(debugTuple3Key(keys[i]) + ": " + rnxTyDebugText(map.get(keys[i]) as RnxTy));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugKey3StringMap(map: Map<String, String>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        parts.push(debugTuple3Key(keys[i]) + ": " + rustDebugString(map.get(keys[i]) as String));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn rustItemDebugText(item: RustItem): String {
+    let typed = "None";
+    if item.typedSignature != null {
+        typed = "Some(" + fnSigDebugText(item.typedSignature as FnSig) + ")";
+    }
+    let shape = "None";
+    if item.shape != null {
+        shape = "Some(" + typeShapeDebugText(item.shape as TypeShape) + ")";
+    }
+    let implParts: Array<String> = [];
+    let bi = 0;
+    while bi < item.implBounds.length() {
+        let bound: ImplBound = item.implBounds[bi];
+        implParts.push("(" + rustDebugString(bound.name) + ", " + debugStrList(bound.traits) + ")");
+        bi = bi + 1;
+    }
+    let fields: Array<String> = [];
+    fields.push("name: " + rustDebugString(item.name));
+    fields.push("typed_signature: " + typed);
+    fields.push("shape: " + shape);
+    fields.push("path: " + debugStrList(item.path));
+    fields.push("owner: " + debugOptString(item.owner));
+    fields.push("impl_trait: " + debugOptString(item.implTrait));
+    fields.push("kind: " + rustItemKindName(item.kind));
+    fields.push("doc: " + rustDebugString(item.doc));
+    fields.push("signature: " + debugOptString(item.signature));
+    fields.push("is_generic: " + debugBool(item.isGeneric));
+    fields.push("is_async: " + debugBool(item.isAsync));
+    fields.push("type_params: " + debugStrList(item.typeParams));
+    fields.push("fn_type_params: " + debugStrList(item.fnTypeParams));
+    fields.push("generic_lifetimes: " + item.genericLifetimes.toString());
+    fields.push("impl_bounds: [" + implParts.join(", ") + "]");
+    fields.push("callback_params: " + debugTyMap(item.callbackParams));
+    fields.push("boxed_callback_params: " + debugStringSet(item.boxedCallbackParams));
+    fields.push("persistent_callback_params: " + debugStringSet(item.persistentCallbackParams));
+    fields.push("trait_bounds: " + debugStringListMap(item.traitBounds));
+    fields.push("trait_bound_args: " + debugKey2TyListMap(item.traitBoundArgs));
+    fields.push("assoc_bindings: " + debugKey3TyMap(item.assocBindings));
+    fields.push("trait_impls: " + debugTuple2Set(item.traitImpls));
+    fields.push("default_impl_paths: " + debugStringSet(item.defaultImplPaths));
+    fields.push("trait_assoc_impls: " + debugKey3StringMap(item.traitAssocImpls));
+    fields.push("deref_targets: " + debugStringSet(item.derefTargets));
+    fields.push("forwarded_owner: " + debugOptString(item.forwardedOwner));
+    fields.push("alias_target: " + debugOptString(item.aliasTarget));
+    fields.push("owner_args: " + debugStrList(item.ownerArgs));
+    fields.push("rust_def_path: " + debugStrList(item.rustDefPath));
+    fields.push("routed_path: " + debugStrList(item.routedPath));
+    fields.push("item_id: " + rustDebugString(item.itemId));
+    fields.push("owner_id: " + debugOptString(item.ownerId));
+    fields.push("reachable: " + debugBool(item.reachable));
+    return "RustItem \{ " + fields.join(", ") + " }";
+}
+
+fn traitDefDebugText(def: TraitDef): String {
+    let methodParts: Array<String> = [];
+    let mi = 0;
+    while mi < def.methods.length() {
+        let method: TraitMethodDef = def.methods[mi];
+        methodParts.push("TraitMethodDef \{ name: " + rustDebugString(method.name) + ", sig: " + fnSigDebugText(method.sig) + ", doc: " + rustDebugString(method.doc) + ", callback_params: " + debugTyMap(method.callbackParams) + ", has_body: " + debugBool(method.hasBody) + " }");
+        mi = mi + 1;
+    }
+    let defaultParts: Array<String> = [];
+    let di = 0;
+    while di < def.typeParamDefaults.length() {
+        let entry: RnxTy? = def.typeParamDefaults[di];
+        if entry == null {
+            defaultParts.push("None");
+        } else {
+            defaultParts.push("Some(" + rnxTyDebugText(entry as RnxTy) + ")");
+        }
+        di = di + 1;
+    }
+    let boundParts: Array<String> = [];
+    let bi = 0;
+    while bi < def.supertraits.length() {
+        boundParts.push(traitBoundDebugText(def.supertraits[bi]));
+        bi = bi + 1;
+    }
+    let fields: Array<String> = [];
+    fields.push("crate_name: " + debugOptString(def.crateName));
+    fields.push("name: " + rustDebugString(def.name));
+    fields.push("path: " + debugStrList(def.path));
+    fields.push("rust_path: " + rustDebugString(def.rustPath));
+    fields.push("type_params: " + debugStrList(def.typeParams));
+    fields.push("type_param_defaults: [" + defaultParts.join(", ") + "]");
+    fields.push("lifetimes: " + def.lifetimes.toString());
+    fields.push("methods: [" + methodParts.join(", ") + "]");
+    fields.push("assoc_types: " + debugStrList(def.assocTypes));
+    fields.push("supertraits: [" + boundParts.join(", ") + "]");
+    fields.push("doc: " + rustDebugString(def.doc));
+    return "TraitDef \{ " + fields.join(", ") + " }";
+}
+
+fn debugStringMap(map: Map<String, String>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        parts.push(rustDebugString(keys[i]) + ": " + rustDebugString(map.get(keys[i]) as String));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugStringListOfListsMap(map: Map<String, Array<Array<String>>>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        let lists = map.get(keys[i]) as Array<Array<String>>;
+        let lparts: Array<String> = [];
+        let li = 0;
+        while li < lists.length() {
+            lparts.push(debugStrList(lists[li]));
+            li = li + 1;
+        }
+        parts.push(rustDebugString(keys[i]) + ": [" + lparts.join(", ") + "]");
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugNestedStringMap(map: Map<String, Map<String, String>>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        parts.push(rustDebugString(keys[i]) + ": " + debugStringMap(map.get(keys[i]) as Map<String, String>));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn debugNestedListMap(map: Map<String, Map<String, Map<String, String>>>): String {
+    let keys = map.sortedKeys();
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < keys.length() {
+        let inner = map.get(keys[i]) as Map<String, Map<String, String>>;
+        let ikeys = inner.sortedKeys();
+        let iparts: Array<String> = [];
+        let ii = 0;
+        while ii < ikeys.length() {
+            iparts.push(rustDebugString(ikeys[ii]) + ": " + debugStringMap(inner.get(ikeys[ii]) as Map<String, String>));
+            ii = ii + 1;
+        }
+        parts.push(rustDebugString(keys[i]) + ": \{" + iparts.join(", ") + "}");
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn bytesOf(s: String): Array<Int> {
+    return ByteBuffer.fromString(s).toArray();
+}
+
+fn wrapperFingerprint(surfaceDigests: Map<String, String>, filterSalt: String, monomorphs: Map<String, Array<Array<String>>>, inputs: BridgeInputs, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, externals: Map<String, Map<String, String>>, constructors: Map<String, Map<String, Map<String, String>>>, methods: Map<String, Map<String, Map<String, String>>>, mediaModules: Array<String>, moduleCrates: Map<String, String>, hints: Map<String, Array<String>>): String {
+    let header = new Sha256();
+    let mainText = "None";
+    let mainClass = inputs.mainClass();
+    if mainClass != null {
+        mainText = "Some(" + rustDebugString(mainClass as String) + ")";
+    }
+    let head = "widx:" + WRAPPER_INDEX_VERSION.toString() + "\nfilter:" + filterSalt + "\nabi:" + BRIDGE_ABI_VERSION.toString() + "\ngen:" + GENERATION_SEQUENCE.toString() + "\nrnx:" + RNX_PACKAGE_VERSION + "\nrustc:" + inputs.rustcVersion + "\nllvm:" + inputs.llvmVersion + "\nhost:" + inputs.host + "\nasync:" + debugBool(inputs.asyncPromise()) + "\nnative:" + debugBool(inputs.nativeTraceEnabled()) + "\nmain:" + mainText + "\n";
+    header.update(bytesOf(head));
+    header.update(bytesOf("surfaces:" + debugStringMap(surfaceDigests) + "\n"));
+    header.update(bytesOf("monomorphs:" + debugStringListOfListsMap(monomorphs) + "\n"));
+    header.update(bytesOf("externals:" + debugNestedStringMap(externals) + "\n"));
+    header.update(bytesOf("constructors:" + debugNestedListMap(constructors) + "\n"));
+    header.update(bytesOf("methods:" + debugNestedListMap(methods) + "\n"));
+    let mediaParts: Array<String> = [];
+    let sortedMedia = copySortedStrings(mediaModules);
+    let mpi = 0;
+    while mpi < sortedMedia.length() {
+        mediaParts.push(rustDebugString(sortedMedia[mpi]));
+        mpi = mpi + 1;
+    }
+    header.update(bytesOf("media:\{" + mediaParts.join(", ") + "}\n"));
+    header.update(bytesOf("module_crates:" + debugStringMap(moduleCrates) + "\n"));
+    header.update(bytesOf("hints:" + debugStringListMap(hints) + "\n"));
+    let modules = items.sortedKeys();
+    let mi2 = 0;
+    while mi2 < modules.length() {
+        let module = modules[mi2];
+        mi2 = mi2 + 1;
+        let sub = new Sha256();
+        sub.update(bytesOf(module));
+        sub.update(bytesOf("\n"));
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            sub.update(bytesOf(rustItemDebugText(moduleItems[ii]) + "\n"));
+            ii = ii + 1;
+        }
+        let moduleTraits: Array<TraitDef>? = null;
+        let got = traits.get(module);
+        if got != null {
+            moduleTraits = got as Array<TraitDef>;
+        }
+        if moduleTraits != null {
+            let defs = moduleTraits as Array<TraitDef>;
+            let ti = 0;
+            while ti < defs.length() {
+                sub.update(bytesOf("trait:" + traitDefDebugText(defs[ti]) + "\n"));
+                ti = ti + 1;
+            }
+        }
+        header.update(sub.finish());
+    }
+    return Sha256.hexOf(header.finish());
+}
+
+fn copySortedStrings(values: Array<String>): Array<String> {
+    let out = new Set<String>();
+    let i = 0;
+    while i < values.length() {
+        out.add(values[i]);
+        i = i + 1;
+    }
+    return out.sortedValues();
+}

@@ -21,22 +21,29 @@
 //! surface, so a pre-existing blob is linked by symlink only;
 //! the fallback writes the compressed bytes.
 //!
-//! Deferred to Phase 7f, each entry point throwing an
-//! unsupported error instead of emitting anything: the cargo
-//! rustdoc pipeline (`generateRustdocJson`,
-//! `generateHiddenRustdoc`), the workspace lowering and
-//! wrapper generation (`lowerBridgeWorkspace`,
-//! `generateWrappers`, `cExportsFromLowering`,
-//! `filterLoweringExports`), `dedupeTopLevelDefs` for the
-//! generated C bridge source, the wrapper blob store
-//! (`ensureWrapperBlob`, `linkBlobOrWrite`), and the wrapper
-//! cache pruning family. HTML rendering was never in
-//! `rustdoc.rs`; nothing here renders docs.
+//! Phase 7f adds the narrowed workspace lowering core over the
+//! 7c abi profile: `lowerBridgeWorkspace` (identity-prepare gate,
+//! see `fingerprint.rnx` and the README for the exact gate),
+//! `cExportsFromLowering` / `filterLoweringExports` in
+//! used-symbols mode, `generateWrappers` emission for modules
+//! whose lowered type maps are empty, `dedupeTopLevelDefs`, the
+//! wrapper blob store and digest (`ensureWrapperBlob`,
+//! `linkBlobOrWrite`, `wrappersDigest`, `stageGenerated`), the
+//! wrapper cache pruning family, `wrapperPath`, and the pure
+//! planning helpers of the cargo rustdoc pipeline. The cargo
+//! spawns themselves, the full-surface validator (used when no
+//! used-symbol set is given), `emit_one_module` for modules with
+//! lowered structs/enums/opaques, and cross-module registry
+//! routing stay deferred and throw unsupported errors. HTML
+//! rendering was never in `rustdoc.rs`; nothing here renders docs.
 import {
     Map,
     Set
 } from "@std/collections";
 import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { AtomicInt } from "@std/sync";
 import fs from "@std/fs";
 import {
     Sha256
@@ -45,20 +52,89 @@ import {
     globalCacheDir
 } from "../cache/cache";
 import {
+    CachePolicy,
+    cachePolicyFromEnvForDir
+} from "../cache/cache";
+import {
+    collectLeaseKeys,
+    leaseDir,
+    unixNowSecs
+} from "../cache/lease";
+import {
+    sweepTrash,
+    GC_TRASH_DIR
+} from "../cache/cache_gc";
+import {
+    LockGuard,
+    tryLockFile,
+    writeTextAtomic
+} from "../cache/atomic";
+import {
     compressGzip,
     decompressGzip
 } from "../gzip/lib";
 import {
+    Code,
+    Diagnostic
+} from "../diagnostics/lib";
+import {
     BRIDGE_ABI_VERSION,
+    GENERATION_SEQUENCE,
     RustGraphRequest,
+    RustSource,
     canonicalLockDigest,
     rustSourceDescribe
 } from "./graph";
 import {
+    BridgeFiles,
     BridgeInputs,
+    CACHE_ROOT,
     bridgeDir
 } from "./bridge";
 import {
+    ToolchainInfo
+} from "./toolchain";
+import {
+    FnSig,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitDef,
+    TypeShape,
+    compareStrings,
+    itemExternalCrate,
+    rnxFunctionName,
+    rnxTypeName
+} from "./types";
+import {
+    AbiUnsupportedItem,
+    BitFlagsInfo,
+    BridgeFn,
+    EnumInfo,
+    OpaqueInfo,
+    StructInfo,
+    TupleResultInfo,
+    collectEnums,
+    collectOpaques,
+    collectStructs,
+    lowerItems
+} from "./abi";
+import {
+    CExport,
+    UnsupportedItemW,
+    bridgeCExports,
+    bufferTypesOf,
+    exportsFromItemsWithPromise,
+    nativeImportLine,
+    wrapperFnSource
+} from "./wrapper";
+import {
+    buildsRoot,
+    buildGenerationCurrent,
+    declaredTypeNames,
+    publishDir,
+    replaceCallAliases,
     stagingPath
 } from "./build_layout";
 
@@ -671,46 +747,2690 @@ fn installRustdocCacheHit(cacheDir: String, fingerprint: String, docDir: String,
     return installed;
 }
 
-fn generateRustdocJson(): String throws {
-    throw "unsupported: generateRustdocJson (cargo rustdoc pipeline) is deferred to Phase 7f";
+fn parentPathOf(path: String): String {
+    let slash = lastSlashOf(path);
+    if slash < 0 {
+        return "";
+    }
+    if slash == 0 {
+        return "/";
+    }
+    return path.slice(0, slash);
 }
 
-fn generateHiddenRustdoc(): String throws {
-    throw "unsupported: generateHiddenRustdoc (cargo rustdoc pipeline) is deferred to Phase 7f";
+fn baseNameOf(path: String): String {
+    let slash = lastSlashOf(path);
+    if slash < 0 {
+        return path;
+    }
+    return path.slice(slash + 1, path.length());
 }
 
-fn lowerBridgeWorkspace(): String throws {
-    throw "unsupported: lowerBridgeWorkspace is deferred to Phase 7f";
+fn readDirSortedNamesLocal(dir: String): Array<String> {
+    let r = fs.readDir(dir);
+    if r.isErr() {
+        return[];
+    }
+    let names = r.unwrap();
+    let sorted = sortedDedupStrings(names);
+    return sorted;
 }
 
-fn generateWrappers(): String throws {
-    throw "unsupported: generateWrappers is deferred to Phase 7f";
+fn parseIntOr(text: String, fallback: Int): Int {
+    if text.length() == 0 {
+        return fallback;
+    }
+    let out = 0;
+    let neg = false;
+    let start = 0;
+    if text.charCodeAt(0) == 45 {
+        neg = true;
+        start = 1;
+    }
+    if start >= text.length() {
+        return fallback;
+    }
+    let i = start;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return fallback;
+        }
+        out = out * 10 + (c - 48);
+        i = i + 1;
+    }
+    if neg {
+        return -out;
+    }
+    return out;
 }
 
-fn cExportsFromLowering(): String throws {
-    throw "unsupported: cExportsFromLowering is deferred to Phase 7f";
+export const WRAPPER_PRUNE_GRACE_SECS: Int = 3600;
+export const WRAPPER_PRUNE_MAX_DIRS: Int = 32;
+export const WRAPPER_PRUNE_MAX_FREED_BYTES: Int = 268435456;
+export const WRAPPER_PRUNE_STATE_TTL_SECS: Int = 3600;
+
+export class WrapperPrunePolicy {
+    let keepBytes: Int;
+    let graceSecs: Int;
+    let maxDirs: Int;
+    let maxFreedBytes: Int;
+    let nowSecs: Int;
+    let protectedNames: Array<String>;
+
+    init(keepBytes: Int, graceSecs: Int, maxDirs: Int, maxFreedBytes: Int, nowSecs: Int, protectedNames: Array<String>) {
+        this.keepBytes = keepBytes;
+        this.graceSecs = graceSecs;
+        this.maxDirs = maxDirs;
+        this.maxFreedBytes = maxFreedBytes;
+        this.nowSecs = nowSecs;
+        this.protectedNames = protectedNames;
+    }
+
+    fn lowWatermark(): Int {
+        let cut = this.keepBytes / 4;
+        let v = this.keepBytes - cut;
+        if v < 0 {
+            return 0;
+        }
+        return v;
+    }
 }
 
-fn filterLoweringExports(): String throws {
-    throw "unsupported: filterLoweringExports is deferred to Phase 7f";
+fn newWrapperPrunePolicy(keepBytes: Int, nowSecs: Int): WrapperPrunePolicy {
+    return new WrapperPrunePolicy(keepBytes, WRAPPER_PRUNE_GRACE_SECS, WRAPPER_PRUNE_MAX_DIRS, WRAPPER_PRUNE_MAX_FREED_BYTES, nowSecs, []);
 }
 
-fn dedupeTopLevelDefs(): String throws {
-    throw "unsupported: dedupeTopLevelDefs (generated C bridge source) is deferred to Phase 7f";
+export class WrapperPruneOutcome {
+    let scannedBytes: Int;
+    let totalBytes: Int;
+    let freedBytes: Int;
+    let removedDirs: Int;
+    let skippedFreshState: Bool;
+    let skippedDisabled: Bool;
+    let skippedContended: Bool;
+    let skippedTestGlobal: Bool;
+
+    init() {
+        this.scannedBytes = 0;
+        this.totalBytes = 0;
+        this.freedBytes = 0;
+        this.removedDirs = 0;
+        this.skippedFreshState = false;
+        this.skippedDisabled = false;
+        this.skippedContended = false;
+        this.skippedTestGlobal = false;
+    }
 }
 
-fn ensureWrapperBlob(): String throws {
-    throw "unsupported: ensureWrapperBlob (wrapper blob store) is deferred to Phase 7f";
+fn wrapperFamilyNames(): Array<String> {
+    return["bridge-wrappers", "bridge-surfaces", "bridge-builds"];
 }
 
-fn linkBlobOrWrite(): Bool throws {
-    throw "unsupported: linkBlobOrWrite (wrapper blob store) is deferred to Phase 7f";
+fn wrapperFamilyRootsAt(global: String): Array<String> {
+    let names = wrapperFamilyNames();
+    let out: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        out.push(joinTwo(global, names[i]));
+        i = i + 1;
+    }
+    return out;
 }
 
-fn pruneWrappersCache(): Int throws {
-    throw "unsupported: pruneWrappersCache is deferred to Phase 7f";
+fn wrapperPruneSuppressedForTestGlobal(global: String): Bool {
+    if Env.get("NEXTEST").length == 0 {
+        return false;
+    }
+    let parts = global.split("/");
+    let i = 0;
+    let scratch = false;
+    while i < parts.length() {
+        if parts[i].startsWith("rnx-test-") {
+            scratch = true;
+        }
+        i = i + 1;
+    }
+    if scratch {
+        return false;
+    }
+    let tempRoot = Env.get("TMPDIR");
+    if tempRoot.length == 0 {
+        tempRoot = "/tmp";
+    }
+    if global == tempRoot || global.startsWith(tempRoot + "/") {
+        return false;
+    }
+    return true;
 }
 
-fn autoPruneWrappersCache(): String throws {
-    throw "unsupported: autoPruneWrappersCache is deferred to Phase 7f";
+fn leasedWrapperNames(global: String, nowSecs: Int): Array<String> {
+    return sortedDedupStrings(collectLeaseKeys(leaseDir(global), nowSecs));
+}
+
+fn pruneWrappersAt(root: String, keepBytes: Int, nowSecs: Int): Int {
+    let policy = newWrapperPrunePolicy(keepBytes, nowSecs);
+    return pruneWrappersAtPolicy(root, policy).freedBytes;
+}
+
+fn pruneWrappersCache(keepBytes: Int): Int {
+    let global = globalCacheDir();
+    let nowSecs = unixNowSecs();
+    let protectedNames = leasedWrapperNames(global, nowSecs);
+    let mutFreed = 0;
+    let roots = wrapperFamilyRootsAt(global);
+    let i = 0;
+    while i < roots.length() {
+        let policy = newWrapperPrunePolicy(keepBytes, nowSecs);
+        policy.protectedNames = protectedNames;
+        let part = pruneWrappersAtPolicy(roots[i], policy);
+        mutFreed = mutFreed + part.freedBytes;
+        i = i + 1;
+    }
+    return mutFreed;
+}
+
+fn autoPruneWrappersCacheAt(global: String, envPolicy: CachePolicy, nowSecs: Int): WrapperPruneOutcome {
+    let outcome = new WrapperPruneOutcome();
+    if !envPolicy.autoGcEnabled {
+        outcome.skippedDisabled = true;
+        return outcome;
+    }
+    if wrapperPruneSuppressedForTestGlobal(global) {
+        outcome.skippedTestGlobal = true;
+        return outcome;
+    }
+    let lockPath = joinTwo(joinTwo(global, "index"), "auto-gc.lock");
+    let lockHandle = tryLockFile(lockPath);
+    if lockHandle == null {
+        outcome.skippedContended = true;
+        return outcome;
+    }
+    let lock = lockHandle as LockGuard;
+    let protectedNames = leasedWrapperNames(global, nowSecs);
+    let mutAllSkipped = true;
+    let names = wrapperFamilyNames();
+    let roots = wrapperFamilyRootsAt(global);
+    let i = 0;
+    while i < roots.length() {
+        let policy = newWrapperPrunePolicy(envPolicy.poolTarget(names[i]), nowSecs);
+        policy.protectedNames = protectedNames;
+        let part = pruneWrappersAtPolicy(roots[i], policy);
+        if !part.skippedFreshState {
+            mutAllSkipped = false;
+        }
+        outcome.scannedBytes = outcome.scannedBytes + part.scannedBytes;
+        outcome.totalBytes = outcome.totalBytes + part.totalBytes;
+        outcome.freedBytes = outcome.freedBytes + part.freedBytes;
+        outcome.removedDirs = outcome.removedDirs + part.removedDirs;
+        i = i + 1;
+    }
+    outcome.skippedFreshState = mutAllSkipped;
+    return outcome;
+}
+
+fn autoPruneWrappersCache(): WrapperPruneOutcome {
+    let global = globalCacheDir();
+    let envPolicy = cachePolicyFromEnvForDir(global);
+    return autoPruneWrappersCacheAt(global, envPolicy, unixNowSecs());
+}
+
+fn wrapperPruneStatePath(root: String): String {
+    return joinTwo(root, ".prune-state");
+}
+
+fn wrapperPruneStateFresh(root: String, policy: WrapperPrunePolicy): Bool {
+    let r = fs.readText(wrapperPruneStatePath(root));
+    if r.isErr() {
+        return false;
+    }
+    let parts = trimText(r.unwrap()).split("\t");
+    if parts.length < 3 || parts[0] != "v1" {
+        return false;
+    }
+    let checked = parseIntOr(parts[1], -1);
+    let total = parseIntOr(parts[2], -1);
+    let keep = -1;
+    if parts.length >= 4 {
+        keep = parseIntOr(parts[3], -1);
+    }
+    if checked < 0 || total < 0 || keep < 0 {
+        return false;
+    }
+    let age = policy.nowSecs - checked;
+    if age < 0 {
+        age = 0;
+    }
+    return keep == policy.keepBytes && total <= policy.keepBytes && age <= WRAPPER_PRUNE_STATE_TTL_SECS;
+}
+
+fn writeWrapperPruneState(root: String, policy: WrapperPrunePolicy, totalBytes: Int): Void {
+    let text = "v1\t" + policy.nowSecs.toString() + "\t" + totalBytes.toString() + "\t" + policy.keepBytes.toString() + "\n";
+    writeTextAtomic(wrapperPruneStatePath(root), text);
+}
+
+class DirStats {
+    let bytes: Int;
+    let newest: Int;
+
+    init(bytes: Int, newest: Int) {
+        this.bytes = bytes;
+        this.newest = newest;
+    }
+}
+
+fn dirStatsSinglePass(path: String): DirStats {
+    let mutTotal = 0;
+    let mutNewest = 0;
+    let stack: Array<String> = [path];
+    let mutHead = 0;
+    while mutHead < stack.length() {
+        let cur = stack[mutHead];
+        mutHead = mutHead + 1;
+        let stRes = fs.stat(cur);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink {
+            continue;
+        }
+        if st.isFile {
+            mutTotal = mutTotal + st.size;
+            if st.modified > mutNewest {
+                mutNewest = st.modified;
+            }
+        } else if st.isDir {
+            let names = readDirSortedNamesLocal(cur);
+            let i = 0;
+            while i < names.length() {
+                stack.push(joinTwo(cur, names[i]));
+                i = i + 1;
+            }
+        }
+    }
+    return new DirStats(mutTotal, mutNewest);
+}
+
+fn removeDirViaTrash(path: String, root: String): Bool {
+    let slot = AtomicInt.byId(726000777);
+    let seq = slot.get();
+    slot.set(seq + 1);
+    let trash = joinTwo(root, GC_TRASH_DIR);
+    let made = fs.mkdirAll(trash);
+    if made.isErr() {
+        return false;
+    }
+    let name = baseNameOf(path);
+    if name.length() == 0 {
+        name = "entry";
+    }
+    let tag = seq.toString() + "-" + Process.pid().toString() + "-" + name;
+    let staged = joinTwo(trash, tag);
+    if fs.exists(staged) {
+        return false;
+    }
+    let moved = fs.rename(path, staged);
+    if moved.isErr() {
+        return false;
+    }
+    return fs.removeAll(staged).isOk();
+}
+
+fn isReservedStoreEntry(name: String): Bool {
+    return name.startsWith(".") || name.startsWith("_") || name == "blobs";
+}
+
+class PruneGroup {
+    let path: String;
+    let bytes: Int;
+    let newest: Int;
+
+    init(path: String, bytes: Int, newest: Int) {
+        this.path = path;
+        this.bytes = bytes;
+        this.newest = newest;
+    }
+}
+
+fn pruneWrappersAtPolicy(root: String, policy: WrapperPrunePolicy): WrapperPruneOutcome {
+    let outcome = new WrapperPruneOutcome();
+    if wrapperPruneStateFresh(root, policy) {
+        outcome.skippedFreshState = true;
+        return outcome;
+    }
+    let namesRes = fs.readDir(root);
+    if namesRes.isErr() {
+        return outcome;
+    }
+    let swept = sweepTrash(root);
+    outcome.freedBytes = swept.freedBytes;
+    outcome.removedDirs = swept.removedCount;
+    let names = sortedDedupStrings(namesRes.unwrap());
+    let groups: Array<PruneGroup> = [];
+    let mutTotal = 0;
+    let ni = 0;
+    while ni < names.length() {
+        let name = names[ni];
+        ni = ni + 1;
+        if isReservedStoreEntry(name) {
+            continue;
+        }
+        let path = joinTwo(root, name);
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        if st.isLink || !st.isDir {
+            continue;
+        }
+        let stats = dirStatsSinglePass(path);
+        mutTotal = mutTotal + stats.bytes;
+        groups.push(new PruneGroup(path, stats.bytes, stats.newest));
+    }
+    outcome.scannedBytes = mutTotal;
+    outcome.totalBytes = mutTotal;
+    if mutTotal <= policy.keepBytes {
+        writeWrapperPruneState(root, policy, mutTotal);
+        return outcome;
+    }
+    sortPruneGroups(groups);
+    let target = policy.lowWatermark();
+    let mutScanFreed = 0;
+    let mutRemoved = 0;
+    let protectedSet = new Set<String>();
+    let pi = 0;
+    while pi < policy.protectedNames.length() {
+        protectedSet.add(policy.protectedNames[pi]);
+        pi = pi + 1;
+    }
+    let gi = 0;
+    let stop = false;
+    while gi < groups.length() && !stop {
+        let group = groups[gi];
+        gi = gi + 1;
+        let remaining = mutTotal - mutScanFreed;
+        if remaining < 0 {
+            remaining = 0;
+        }
+        if remaining <= target {
+            stop = true;
+            break;
+        }
+        if mutRemoved >= policy.maxDirs {
+            stop = true;
+            break;
+        }
+        if mutRemoved > 0 && mutScanFreed >= policy.maxFreedBytes {
+            stop = true;
+            break;
+        }
+        if protectedSet.has(baseNameOf(group.path)) {
+            continue;
+        }
+        let age = policy.nowSecs - group.newest;
+        if age < 0 {
+            age = 0;
+        }
+        if age <= policy.graceSecs {
+            stop = true;
+            break;
+        }
+        if removeDirViaTrash(group.path, root) {
+            mutScanFreed = mutScanFreed + group.bytes;
+            mutRemoved = mutRemoved + 1;
+        }
+    }
+    outcome.freedBytes = outcome.freedBytes + mutScanFreed;
+    outcome.removedDirs = outcome.removedDirs + mutRemoved;
+    let newTotal = mutTotal - mutScanFreed;
+    if newTotal < 0 {
+        outcome.totalBytes = 0;
+    } else {
+        outcome.totalBytes = newTotal;
+    }
+    writeWrapperPruneState(root, policy, outcome.totalBytes);
+    return outcome;
+}
+
+fn sortPruneGroups(groups: Array<PruneGroup>): Void {
+    let a = 1;
+    while a < groups.length() {
+        let value = groups[a];
+        let j = a;
+        let mutJJ = a;
+        while mutJJ > 0 {
+            let prev = groups[mutJJ - 1];
+            let less = prev.newest < value.newest || (prev.newest == value.newest && cmpStr(prev.path, value.path) < 0);
+            if less {
+                break;
+            }
+            groups[mutJJ] = prev;
+            mutJJ = mutJJ - 1;
+        }
+        groups[mutJJ] = value;
+        a = a + 1;
+    }
+}
+
+fn wrapperBlobPath(store: String, hash: String): String {
+    let shard = hash.length() >= 2? hash.slice(0, 2): "00";
+    return joinTwo(joinTwo(joinTwo(store, "blobs"), shard), hash);
+}
+
+fn ensureWrapperBlob(store: String, source: String): String? {
+    let hash = Sha256.hexdigest(bytesOfText(source));
+    let blob = wrapperBlobPath(store, hash);
+    if fs.isFile(blob) {
+        let readRes = fs.readBytes(blob);
+        let valid = false;
+        if readRes.isOk() {
+            let bytes = readRes.unwrap().toArray();
+            if bytes.length() == bytesOfText(source).length() && Sha256.hexdigest(bytes) == hash {
+                valid = true;
+            }
+        }
+        if valid {
+            return blob;
+        }
+        fs.remove(blob);
+    }
+    let parent = parentPathOf(blob);
+    if parent.length == 0 {
+        return null;
+    }
+    let made = fs.mkdirAll(parent);
+    if made.isErr() {
+        return null;
+    }
+    let staged = stagingPath(parent, hash);
+    let written = fs.writeText(staged, source, .Overwrite);
+    if written.isErr() {
+        fs.remove(staged);
+        return null;
+    }
+    let moved = fs.rename(staged, blob);
+    if moved.isErr() {
+        fs.remove(staged);
+        if fs.isFile(blob) {
+            return blob;
+        }
+        return null;
+    }
+    return blob;
+}
+
+fn linkBlobOrWrite(blob: String?, target: String, source: String): Bool {
+    fs.remove(target);
+    if blob != null {
+        let linked = fs.symlink(blob as String, target);
+        if linked.isOk() {
+            return true;
+        }
+    }
+    return fs.writeText(target, source, .Overwrite).isOk();
+}
+
+export class GeneratedFile {
+    let path: String;
+    let source: String;
+
+    init(path: String, source: String) {
+        this.path = path;
+        this.source = source;
+    }
+}
+
+fn wrappersDigest(generated: Array<GeneratedFile>): String {
+    let parts: Array<String> = ["abi:" + BRIDGE_ABI_VERSION.toString() + "|gen:" + GENERATION_SEQUENCE.toString() + "\n"];
+    let i = 0;
+    while i < generated.length() {
+        let entry = generated[i];
+        i = i + 1;
+        parts.push("path:" + entry.path + "\nbytes:" + bytesOfText(entry.source).length().toString() + "\n" + entry.source + "\n");
+    }
+    return Sha256.hexdigest(bytesOfText(parts.join("")));
+}
+
+fn stageGenerated(generated: Array<GeneratedFile>, digest: String, roots: Array<String>): Bool {
+    let store = wrappersRoot();
+    let global = joinTwo(store, digest);
+    if !fs.isDir(global) {
+        let staged = stagingPath(store, "." + digest);
+        let made = fs.mkdirAll(staged);
+        if made.isErr() {
+            return false;
+        }
+        let i = 0;
+        while i < generated.length() {
+            let entry = generated[i];
+            i = i + 1;
+            let target = joinTwo(staged, entry.path);
+            let parent = parentPathOf(target);
+            if parent.length != 0 {
+                let pm = fs.mkdirAll(parent);
+                if pm.isErr() {
+                    return false;
+                }
+            }
+            let blob = ensureWrapperBlob(store, entry.source);
+            if !linkBlobOrWrite(blob, target, entry.source) {
+                return false;
+            }
+        }
+        let published = publishDir(staged, global);
+        if published.isErr() {
+            return false;
+        }
+    }
+    let ri = 0;
+    while ri < roots.length() {
+        let rootDir = roots[ri];
+        ri = ri + 1;
+        let i2 = 0;
+        while i2 < generated.length() {
+            let entry2 = generated[i2];
+            i2 = i2 + 1;
+            let target2 = joinTwo(rootDir, entry2.path);
+            fs.remove(target2);
+            let parent2 = parentPathOf(target2);
+            if parent2.length != 0 {
+                let pm2 = fs.mkdirAll(parent2);
+                if pm2.isErr() {
+                    return false;
+                }
+            }
+            let linked = fs.symlink(joinTwo(global, entry2.path), target2);
+            if linked.isErr() {
+                if fs.writeText(target2, entry2.source, .Overwrite).isErr() {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+class ScanResult {
+    let has: Bool;
+    let name: String;
+    let start: Int;
+    let end: Int;
+
+    init(has: Bool, name: String, start: Int, end: Int) {
+        this.has = has;
+        this.name = name;
+        this.start = start;
+        this.end = end;
+    }
+}
+
+fn isAsciiWs(c: Int): Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn skipRustString(text: String, start: Int): Int {
+    let mutIdx = start + 1;
+    while mutIdx < text.length() {
+        let c = text.charCodeAt(mutIdx);
+        if c == 92 {
+            mutIdx = mutIdx + 2;
+        } else if c == 34 {
+            return mutIdx + 1;
+        } else {
+            mutIdx = mutIdx + 1;
+        }
+    }
+    return mutIdx;
+}
+
+fn isHexCode(c: Int): Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+fn skipRustCharOrLifetime(text: String, start: Int): Int {
+    if start + 1 < text.length() && text.charCodeAt(start + 1) == 92 {
+        let mutIdx = start + 3;
+        if mutIdx - 1 < text.length() && text.charCodeAt(mutIdx - 1) == 120 {
+            mutIdx = start + 2;
+            while mutIdx < text.length() && isHexCode(text.charCodeAt(mutIdx)) {
+                mutIdx = mutIdx + 1;
+            }
+        } else if mutIdx - 1 < text.length() && text.charCodeAt(mutIdx - 1) == 117 {
+            if start + 3 < text.length() && text.charCodeAt(start + 3) == 123 {
+                mutIdx = start + 4;
+                while mutIdx < text.length() && text.charCodeAt(mutIdx) != 125 {
+                    mutIdx = mutIdx + 1;
+                }
+                mutIdx = mutIdx + 1;
+            }
+        }
+        if mutIdx < text.length() && text.charCodeAt(mutIdx) == 39 {
+            return mutIdx + 1;
+        }
+        return start + 1;
+    }
+    if start + 2 < text.length() && text.charCodeAt(start + 2) == 39 {
+        return start + 3;
+    }
+    return start + 1;
+}
+
+fn splitWhitespaceWords(text: String): Array<String> {
+    let out: Array<String> = [];
+    let n = text.length();
+    let mutIdx = 0;
+    while mutIdx < n {
+        while mutIdx < n && isWsCode(text.charCodeAt(mutIdx)) {
+            mutIdx = mutIdx + 1;
+        }
+        if mutIdx >= n {
+            break;
+        }
+        let start = mutIdx;
+        while mutIdx < n && !isWsCode(text.charCodeAt(mutIdx)) {
+            mutIdx = mutIdx + 1;
+        }
+        out.push(text.slice(start, mutIdx));
+    }
+    return out;
+}
+
+fn traitImplKey(cleaned: String): String {
+    let mutRest = trimStartTextClean(cleaned);
+    let strippedAttr = true;
+    while strippedAttr {
+        if mutRest.startsWith("#[") {
+            let end = mutRest.indexOf("]");
+            if end < 0 {
+                return "";
+            }
+            mutRest = trimStartTextClean(mutRest.slice(end + 1, mutRest.length()));
+        } else {
+            strippedAttr = false;
+        }
+    }
+    if mutRest.startsWith("pub ") {
+        mutRest = mutRest.slice(4, mutRest.length());
+    }
+    if mutRest.startsWith("unsafe ") {
+        mutRest = mutRest.slice(7, mutRest.length());
+    }
+    if !mutRest.startsWith("impl") {
+        return "";
+    }
+    let afterImpl = mutRest.slice(4, mutRest.length());
+    if afterImpl.length == 0 {
+        return "";
+    }
+    let first = afterImpl.charCodeAt(0);
+    if !(isWsCode(first) || first == 60) {
+        return "";
+    }
+    let brace = mutRest.indexOf("\{");
+    let headerEnd = brace < 0? mutRest.length(): brace;
+    let header = mutRest.slice(0, headerEnd);
+    let words = splitWhitespaceWords(header);
+    let hasFor = false;
+    let wi = 0;
+    while wi < words.length() {
+        if words[wi] == "for" {
+            hasFor = true;
+        }
+        wi = wi + 1;
+    }
+    if !hasFor {
+        return "";
+    }
+    return "impl:" + words.join(" ");
+}
+
+fn trimStartTextClean(s: String): String {
+    let a = 0;
+    while a < s.length() && isWsCode(s.charCodeAt(a)) {
+        a = a + 1;
+    }
+    return s.slice(a, s.length());
+}
+
+fn trimTokenEdges(word: String): String {
+    let a = 0;
+    let b = word.length();
+    while a < b {
+        let c = word.charCodeAt(a);
+        if c == 35 || c == 91 || c == 93 || c == 40 || c == 41 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    while b > a {
+        let c = word.charCodeAt(b - 1);
+        if c == 35 || c == 91 || c == 93 || c == 40 || c == 41 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return word.slice(a, b);
+}
+
+fn stripLeadingHashes(word: String): String {
+    let a = 0;
+    while a < word.length() && word.charCodeAt(a) == 35 {
+        a = a + 1;
+    }
+    return word.slice(a, word.length());
+}
+
+fn topLevelDefName(header: String): String {
+    let cleanedParts: Array<String> = [];
+    let mutRest = header;
+    while mutRest.length != 0 {
+        if mutRest.startsWith("//") {
+            let end = mutRest.indexOf("\n");
+            if end < 0 {
+                break;
+            }
+            cleanedParts.push("\n");
+            mutRest = mutRest.slice(end + 1, mutRest.length());
+        } else if mutRest.startsWith("/*") {
+            let end = mutRest.indexOf("*/");
+            if end < 0 {
+                break;
+            }
+            cleanedParts.push(" ");
+            mutRest = mutRest.slice(end + 2, mutRest.length());
+        } else {
+            cleanedParts.push(mutRest.slice(0, 1));
+            mutRest = mutRest.slice(1, mutRest.length());
+        }
+    }
+    let cleaned = cleanedParts.join("");
+    let implKey = traitImplKey(cleaned);
+    if implKey.length != 0 {
+        return implKey;
+    }
+    let words = splitWhitespaceWords(cleaned);
+    let mutIdx = 0;
+    while mutIdx < words.length() {
+        let peeked = stripLeadingHashes(words[mutIdx]);
+        if peeked.startsWith("[") {
+            mutIdx = mutIdx + 1;
+        } else {
+            break;
+        }
+    }
+    let tokens: Array<String> = [];
+    while mutIdx < words.length() && tokens.length() < 8 {
+        let token = trimTokenEdges(words[mutIdx]);
+        mutIdx = mutIdx + 1;
+        if token.length != 0 {
+            tokens.push(token);
+        }
+    }
+    let ti = 0;
+    while ti < tokens.length() {
+        let word = tokens[ti];
+        ti = ti + 1;
+        if word == "pub" || word == "unsafe" || word == "async" || word == "extern" || word == "\"C\"" {
+            continue;
+        }
+        if word == "struct" || word == "enum" || word == "static" || word == "const" || word == "fn" {
+            if ti >= tokens.length() {
+                return "";
+            }
+            let mutName = tokens[ti];
+            let end = mutName.length();
+            let trimEnd = end;
+            while trimEnd > 0 {
+                let c = mutName.charCodeAt(trimEnd - 1);
+                if c == 60 || c == 123 || c == 59 || c == 58 {
+                    mutName = mutName.slice(0, trimEnd - 1);
+                    trimEnd = trimEnd - 1;
+                } else {
+                    break;
+                }
+            }
+            if mutName.length == 0 {
+                return "";
+            }
+            let fc = mutName.charCodeAt(0);
+            let alpha = (fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122) || fc == 95;
+            if !alpha {
+                return "";
+            }
+            return mutName;
+        }
+        return "";
+    }
+    return "";
+}
+
+fn scanTopLevelItem(text: String, start: Int): ScanResult {
+    let mutIdx = start;
+    while mutIdx < text.length() && isAsciiWs(text.charCodeAt(mutIdx)) {
+        mutIdx = mutIdx + 1;
+    }
+    if mutIdx >= text.length() {
+        return new ScanResult(false, "", -1, -1);
+    }
+    let itemStart = mutIdx;
+    let mutDepth = 0;
+    let mutSawBrace = false;
+    while mutIdx < text.length() {
+        let c = text.charCodeAt(mutIdx);
+        if c == 47 && mutIdx + 1 < text.length() && text.charCodeAt(mutIdx + 1) == 47 {
+            while mutIdx < text.length() && text.charCodeAt(mutIdx) != 10 {
+                mutIdx = mutIdx + 1;
+            }
+        } else if c == 47 && mutIdx + 1 < text.length() && text.charCodeAt(mutIdx + 1) == 42 {
+            mutIdx = mutIdx + 2;
+            let mutBlock = 1;
+            while mutIdx < text.length() && mutBlock > 0 {
+                if text.charCodeAt(mutIdx) == 47 && mutIdx + 1 < text.length() && text.charCodeAt(mutIdx + 1) == 42 {
+                    mutBlock = mutBlock + 1;
+                    mutIdx = mutIdx + 2;
+                } else if text.charCodeAt(mutIdx) == 42 && mutIdx + 1 < text.length() && text.charCodeAt(mutIdx + 1) == 47 {
+                    mutBlock = mutBlock - 1;
+                    mutIdx = mutIdx + 2;
+                } else {
+                    mutIdx = mutIdx + 1;
+                }
+            }
+        } else if c == 34 {
+            mutIdx = skipRustString(text, mutIdx);
+        } else if c == 39 {
+            mutIdx = skipRustCharOrLifetime(text, mutIdx);
+        } else if c == 123 {
+            mutDepth = mutDepth + 1;
+            mutSawBrace = true;
+            mutIdx = mutIdx + 1;
+        } else if c == 125 {
+            mutDepth = mutDepth - 1;
+            mutIdx = mutIdx + 1;
+            if mutSawBrace && mutDepth == 0 {
+                if mutIdx < text.length() && text.charCodeAt(mutIdx) == 59 {
+                    mutIdx = mutIdx + 1;
+                }
+                return new ScanResult(true, topLevelDefName(text.slice(itemStart, mutIdx)), itemStart, mutIdx);
+            }
+        } else if c == 59 && mutDepth == 0 && !mutSawBrace {
+            mutIdx = mutIdx + 1;
+            return new ScanResult(true, topLevelDefName(text.slice(itemStart, mutIdx)), itemStart, mutIdx);
+        } else {
+            mutIdx = mutIdx + 1;
+        }
+    }
+    return new ScanResult(false, "", -1, -1);
+}
+
+fn dedupeTopLevelDefs(source: String): String {
+    let seen = new Set<String>();
+    let parts: Array<String> = [];
+    let mutPos = 0;
+    let mutCopied = 0;
+    while mutPos < source.length() {
+        let scanned = scanTopLevelItem(source, mutPos);
+        if !scanned.has {
+            break;
+        }
+        if scanned.name.length != 0 {
+            if seen.has(scanned.name) {
+                parts.push(source.slice(mutCopied, scanned.start));
+                mutCopied = scanned.end;
+            } else {
+                seen.add(scanned.name);
+            }
+        }
+        mutPos = scanned.end;
+    }
+    parts.push(source.slice(mutCopied, source.length()));
+    return parts.join("");
+}
+
+fn isPathSource(srcIn: RustSource): Bool {
+    let src: RustSource = srcIn;
+    switch src {
+        case.Path(_p): return true;
+        default: return false;
+    }
+}
+
+fn pathSourceText(srcIn: RustSource): String {
+    let src: RustSource = srcIn;
+    switch src {
+        case.Path(p): return p;
+        default: return "";
+    }
+}
+
+fn pathManifestDigest(inputs: BridgeInputs, packages: Array<RustdocLockPackage>, bridgeName: String): String? {
+    let directNames = new Set<String>();
+    let i = 0;
+    while i < inputs.requests.length() {
+        let request = inputs.requests[i];
+        i = i + 1;
+        if isPathSource(request.source) {
+            directNames.add(normalizedCrateName(request.cargoName));
+        }
+    }
+    let mutHasTransitive = false;
+    let pi = 0;
+    while pi < packages.length() {
+        let pkg = packages[pi];
+        pi = pi + 1;
+        if pkg.source == null && pkg.checksum == null && normalizedCrateName(pkg.name) != bridgeName && !directNames.has(normalizedCrateName(pkg.name)) {
+            mutHasTransitive = true;
+        }
+    }
+    if mutHasTransitive {
+        return null;
+    }
+    let pathRequests: Array<RustGraphRequest> = [];
+    let ri = 0;
+    while ri < inputs.requests.length() {
+        let request2 = inputs.requests[ri];
+        ri = ri + 1;
+        if isPathSource(request2.source) {
+            pathRequests.push(request2);
+        }
+    }
+    sortRequestsByCargoName(pathRequests);
+    let materialParts: Array<String> = [];
+    let mutReadable = true;
+    let qi = 0;
+    while qi < pathRequests.length() && mutReadable {
+        let request3 = pathRequests[qi];
+        qi = qi + 1;
+        let pathText = pathSourceText(request3.source);
+        let manifestPath = joinTwo(joinTwo(request3.root, pathText), "Cargo.toml");
+        let readRes = fs.readBytes(manifestPath);
+        if readRes.isErr() {
+            mutReadable = false;
+            break;
+        }
+        let bytes = readRes.unwrap().toArray();
+        materialParts.push(pathText + ":" + bytes.length().toString() + ":" + Sha256.hexdigest(bytes) + "\n");
+    }
+    if !mutReadable {
+        return null;
+    }
+    return Sha256.hexdigest(bytesOfText(materialParts.join("")));
+}
+
+fn sortRequestsByCargoName(requests: Array<RustGraphRequest>): Void {
+    let a = 1;
+    while a < requests.length() {
+        let value = requests[a];
+        let mutJ = a;
+        while mutJ > 0 && cmpStr(requests[mutJ - 1].cargoName, value.cargoName) > 0 {
+            requests[mutJ] = requests[mutJ - 1];
+            mutJ = mutJ - 1;
+        }
+        requests[mutJ] = value;
+        a = a + 1;
+    }
+}
+
+fn rustdocFingerprintForPackage(material: String, rustcVersion: String, host: String, package: String, lockText: String, hasLock: Bool, packages: Array<RustdocLockPackage>, pathDigest: String?): String? {
+    if !hasLock {
+        return null;
+    }
+    if pathDigest == null {
+        return null;
+    }
+    if !rustdocCacheable(packages, package) {
+        return null;
+    }
+    return rustdocCacheFingerprint(material, rustcVersion, host, package, lockText, pathDigest as String);
+}
+
+fn canonicalLockPackageName(packages: Array<RustdocLockPackage>, package: String): String {
+    let wanted = normalizedCrateName(package);
+    let i = 0;
+    while i < packages.length() {
+        if normalizedCrateName(packages[i].name) == wanted {
+            return packages[i].name;
+        }
+        i = i + 1;
+    }
+    return package;
+}
+
+fn rustdocBatchPackages(inputs: BridgeInputs): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < inputs.requests.length() {
+        out.push(inputs.requests[i].cargoName);
+        i = i + 1;
+    }
+    let targets = declaredMediaRustdocTargets(inputs.requests);
+    let ti = 0;
+    while ti < targets.length() {
+        let pkg = targets[ti].cargoName;
+        ti = ti + 1;
+        let present = false;
+        let j = 0;
+        while j < out.length() {
+            if out[j] == pkg {
+                present = true;
+            }
+            j = j + 1;
+        }
+        if !present {
+            out.push(pkg);
+        }
+    }
+    return out;
+}
+
+fn generateRustdocJson(root: String, key: String, inputs: BridgeInputs, files: BridgeFiles, toolchain: ToolchainInfo): String throws {
+    throw "unsupported: generateRustdocJson cargo rustdoc spawn is deferred (host-side); rustdoc planning helpers (rustdocBatchPackages, pathManifestDigest via rustdocFingerprintForPackage, canonicalLockPackageName) are ported";
+}
+
+fn generateHiddenRustdoc(cargo: String, manifest: String, hiddenTargetDir: String, host: String, crateName: String, jobs: Int): String throws {
+    throw "unsupported: generateHiddenRustdoc cargo rustdoc spawn is deferred (host-side)";
+}
+
+class LayoutFingerprint {
+    let dir: String;
+    let dirModified: Int;
+    let markerModified: Int;
+    let markerLen: Int;
+
+    init(dir: String, dirModified: Int, markerModified: Int, markerLen: Int) {
+        this.dir = dir;
+        this.dirModified = dirModified;
+        this.markerModified = markerModified;
+        this.markerLen = markerLen;
+    }
+}
+
+fn layoutFingerprintOf(dir: String): LayoutFingerprint {
+    let marker = joinTwo(dir, "wrapper-layout");
+    let dirMod = -1;
+    let dirRes = fs.stat(dir);
+    if dirRes.isOk() {
+        dirMod = dirRes.unwrap().modified;
+    }
+    let markerMod = -1;
+    let markerLen = -1;
+    let markerRes = fs.stat(marker);
+    if markerRes.isOk() {
+        let mst = markerRes.unwrap();
+        markerMod = mst.modified;
+        markerLen = mst.size;
+    }
+    return new LayoutFingerprint(dir, dirMod, markerMod, markerLen);
+}
+
+fn cachedWrapperDigests(root: String, builds: String): Array<String> {
+    let base = joinTwo(root, CACHE_ROOT);
+    let names = readDirSortedNamesLocal(base);
+    let layouts: Array<LayoutFingerprint> = [];
+    let layoutsPaths: Array<String> = [];
+    let i = 0;
+    while i < names.length() {
+        let path = joinTwo(base, names[i]);
+        i = i + 1;
+        if fs.isFile(joinTwo(path, "wrapper-layout")) {
+            let fp = layoutFingerprintOf(path);
+            layouts.push(fp);
+            layoutsPaths.push(path);
+        }
+    }
+    sortLayoutsByMarkerDesc(layouts);
+    let out: Array<String> = [];
+    let li = 0;
+    while li < layouts.length() {
+        li = li + 1;
+        let layoutPath = joinTwo(layouts[li - 1].dir, "wrapper-layout");
+        let readRes = fs.readText(layoutPath);
+        if readRes.isErr() {
+            continue;
+        }
+        let digest = trimText(readRes.unwrap());
+        if validBuildDigest(digest) {
+            out.push(digest);
+        }
+    }
+    return out;
+}
+
+fn sortLayoutsByMarkerDesc(layouts: Array<LayoutFingerprint>): Void {
+    let a = 1;
+    while a < layouts.length() {
+        let value = layouts[a];
+        let mutJ = a;
+        while mutJ > 0 {
+            let prev = layouts[mutJ - 1];
+            let prevFirst = prev.markerModified > value.markerModified || (prev.markerModified == value.markerModified && cmpStr(prev.dir, value.dir) > 0);
+            if prevFirst {
+                break;
+            }
+            layouts[mutJ] = prev;
+            mutJ = mutJ - 1;
+        }
+        layouts[mutJ] = value;
+        a = a + 1;
+    }
+}
+
+fn wrapperPath(root: String, module: String): String? {
+    return wrapperPathIn(root, buildsRoot(), module);
+}
+
+fn wrapperPathIn(root: String, builds: String, module: String): String? {
+    let file = module + ".rnx";
+    let digests = cachedWrapperDigests(root, builds);
+    let i = 0;
+    while i < digests.length() {
+        let digest = digests[i];
+        i = i + 1;
+        let shim = joinTwo(joinTwo(builds, digest), file);
+        if fs.isFile(shim) && buildGenerationCurrent(joinTwo(builds, digest)) {
+            return shim;
+        }
+    }
+    return null;
+}
+
+export class LoweredModuleCore {
+    let fns: Array<BridgeFn>;
+    let legacy: Array<CExport>;
+    let legacyMissing: Array<UnsupportedItemW>;
+    let unsupported: Array<AbiUnsupportedItem>;
+    let asyncShim: Bool;
+    let structs: Map<String, StructInfo>;
+    let enums: Map<String, EnumInfo>;
+    let opaques: Map<String, OpaqueInfo>;
+
+    init(fns: Array<BridgeFn>, legacy: Array<CExport>, legacyMissing: Array<UnsupportedItemW>, unsupported: Array<AbiUnsupportedItem>, asyncShim: Bool, structs: Map<String, StructInfo>, enums: Map<String, EnumInfo>, opaques: Map<String, OpaqueInfo>) {
+        this.fns = fns;
+        this.legacy = legacy;
+        this.legacyMissing = legacyMissing;
+        this.unsupported = unsupported;
+        this.asyncShim = asyncShim;
+        this.structs = structs;
+        this.enums = enums;
+        this.opaques = opaques;
+    }
+}
+
+export class BridgeLowering {
+    let moduleOrder: Array<String>;
+    let modules: Map<String, LoweredModuleCore>;
+    let preserved: Array<String>;
+
+    init(moduleOrder: Array<String>, modules: Map<String, LoweredModuleCore>, preserved: Array<String>) {
+        this.moduleOrder = moduleOrder;
+        this.modules = modules;
+        this.preserved = preserved;
+    }
+}
+
+fn strListContains(values: Array<String>, needle: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        if values[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn namedLeafOf(tyIn: RnxTy, out: Set<String>): Void {
+    let ty: RnxTy = tyIn;
+    switch ty {
+        case.Named(path, args):
+        if path.length() != 0 {
+            out.add(path[path.length() - 1]);
+        }
+        let ai = 0;
+        while ai < args.length() {
+            namedLeafOf(args[ai], out);
+            ai = ai + 1;
+        }
+        return;
+        case.Slice(inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Array(inner, _n):
+        namedLeafOf(inner, out);
+        return;
+        case.Vec(inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Option(inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Result(ok2, err2):
+        namedLeafOf(ok2, out);
+        namedLeafOf(err2, out);
+        return;
+        case.Tuple(items):
+        let ti = 0;
+        while ti < items.length() {
+            namedLeafOf(items[ti], out);
+            ti = ti + 1;
+        }
+        return;
+        case.Ref(_m, inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Ptr(_m, inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Future(inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Iterator(inner):
+        namedLeafOf(inner, out);
+        return;
+        case.Callback(_k, inputs, output):
+        let ci = 0;
+        while ci < inputs.length() {
+            namedLeafOf(inputs[ci], out);
+            ci = ci + 1;
+        }
+        if output != null {
+            namedLeafOf(output as RnxTy, out);
+        }
+        return;
+        case.Assoc(selfTy, _tp, traitArgs, _nm, args):
+        namedLeafOf(selfTy, out);
+        let tai = 0;
+        while tai < traitArgs.length() {
+            namedLeafOf(traitArgs[tai], out);
+            tai = tai + 1;
+        }
+        let aai = 0;
+        while aai < args.length() {
+            namedLeafOf(args[aai], out);
+            aai = aai + 1;
+        }
+        return;
+        case.ImplTrait(_k2, _tn, traits, _at, _lt, target):
+        let bi = 0;
+        while bi < traits.length() {
+            let bai = 0;
+            while bai < traits[bi].args.length() {
+                namedLeafOf(traits[bi].args[bai], out);
+                bai = bai + 1;
+            }
+            bi = bi + 1;
+        }
+        namedLeafOf(target, out);
+        return;
+        default: return;
+    }
+}
+
+fn shapeNamedLeaves(shapeIn: TypeShape, out: Set<String>): Void {
+    let shape: TypeShape = shapeIn;
+    switch shape {
+        case.Struct(_tp, fields, _ap):
+        let fi = 0;
+        while fi < fields.length() {
+            namedLeafOf(fields[fi].ty, out);
+            fi = fi + 1;
+        }
+        return;
+        case.BitFlags(_tp, bits, _flags):
+        namedLeafOf(bits, out);
+        return;
+        case.Enum(_tp, variants, _fnames):
+        let vi = 0;
+        while vi < variants.length() {
+            let vfi = 0;
+            while vfi < variants[vi].fields.length() {
+                namedLeafOf(variants[vi].fields[vfi], out);
+                vfi = vfi + 1;
+            }
+            vi = vi + 1;
+        }
+        return;
+        default: return;
+    }
+}
+
+fn mapNonEmptyStringGroups(map: Map<String, Map<String, String>>): Bool {
+    let keys = map.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let inner = map.get(keys[i]) as Map<String, String>;
+        if inner.keys().length() != 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mapNonEmptyNested(map: Map<String, Map<String, Map<String, String>>>): Bool {
+    let keys = map.sortedKeys();
+    let i = 0;
+    while i < keys.length() {
+        let inner = map.get(keys[i]) as Map<String, Map<String, String>>;
+        if inner.keys().length() != 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn simpleLowerableTyLocal(ty: RnxTy): Bool {
+    let t: RnxTy = ty;
+    switch t {
+        case.I8: return true;
+        case.I16: return true;
+        case.I32: return true;
+        case.I64: return true;
+        case.Isize: return true;
+        case.U8: return true;
+        case.U16: return true;
+        case.U32: return true;
+        case.U64: return true;
+        case.Usize: return true;
+        case.Bool: return true;
+        case.F32: return true;
+        case.F64: return true;
+        case.Char: return true;
+        case.Str: return true;
+        case.Named(path, targs):
+        return path.length() == 1 && path[0] == "String" && targs.length() == 0;
+        default: return false;
+    }
+}
+
+fn moduleAsyncShim(moduleItems: Array<RustItem>): Bool {
+    let i = 0;
+    while i < moduleItems.length() {
+        let item = moduleItems[i];
+        i = i + 1;
+        if !item.isAsync || item.typedSignature == null {
+            continue;
+        }
+        let sig = item.typedSignature as FnSig;
+        let ok = true;
+        let pi = 0;
+        while pi < sig.params.length() {
+            if !simpleLowerableTyLocal(sig.params[pi].ty) {
+                ok = false;
+            }
+            pi = pi + 1;
+        }
+        if sig.result != null && !simpleLowerableTyLocal(sig.result as RnxTy) {
+            ok = false;
+        }
+        if ok {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn reconcileModuleItems(module: String, items: Array<RustItem>, fnNames: Array<String>, unsupported: Array<AbiUnsupportedItem>, legacyMissing: Array<UnsupportedItemW>): Void {
+    let i = 0;
+    while i < items.length() {
+        let item = items[i];
+        i = i + 1;
+        if !item.reachable {
+            continue;
+        }
+        if item.kind != RustItemKind.Function && item.kind != RustItemKind.Method {
+            continue;
+        }
+        let already = false;
+        let ui = 0;
+        while ui < unsupported.length() {
+            if unsupported[ui].name == item.name {
+                already = true;
+            }
+            ui = ui + 1;
+        }
+        let li = 0;
+        while li < legacyMissing.length() {
+            if legacyMissing[li].name == item.name {
+                already = true;
+            }
+            li = li + 1;
+        }
+        if already {
+            continue;
+        }
+        let expected = rnxFunctionName(item.name);
+        let found = false;
+        let fi = 0;
+        while fi < fnNames.length() {
+            let name = fnNames[fi];
+            fi = fi + 1;
+            if name == expected || name.startsWith(expected) || (item.name == "new" && name == "create") {
+                found = true;
+            }
+        }
+        if found {
+            continue;
+        }
+        let modulePath: Array<String> = [module];
+        let pi = 0;
+        while pi < item.path.length() {
+            modulePath.push(item.path[pi]);
+            pi = pi + 1;
+        }
+        unsupported.push(new AbiUnsupportedItem(modulePath, item.name, "reachable item produced no generated fn (owner class missing, no monomorph binding, or signature does not lower)"));
+    }
+}
+
+fn lowerBridgeWorkspace(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, asyncPromise: Bool, nativeTrace: Bool, mainClass: String?, externals: Map<String, Map<String, String>>, constructors: Map<String, Map<String, Map<String, String>>>, methods: Map<String, Map<String, Map<String, String>>>, mediaModules: Array<String>, moduleCrates: Map<String, String>, jobs: Int): BridgeLowering throws {
+    if mediaModules.length() != 0 {
+        throw "unsupported: lowerBridgeWorkspace media modules are deferred (media abi profile not ported)";
+    }
+    if mapNonEmptyStringGroups(externals) {
+        throw "unsupported: lowerBridgeWorkspace external (opaque path) tables are deferred (workspace registry not ported)";
+    }
+    if mapNonEmptyNested(constructors) {
+        throw "unsupported: lowerBridgeWorkspace opaque constructor tables are deferred (workspace registry not ported)";
+    }
+    if mapNonEmptyNested(methods) {
+        throw "unsupported: lowerBridgeWorkspace opaque method tables are deferred (workspace registry not ported)";
+    }
+    if nativeTrace {
+        throw "unsupported: lowerBridgeWorkspace nativeTrace=true is deferred (7c narrowed abi has no traced emission)";
+    }
+    if mainClass != null {
+        throw "unsupported: lowerBridgeWorkspace mainClass is deferred (facade main-class synthesis not in the 7c narrowed profile)";
+    }
+    let moduleOrder = items.sortedKeys();
+    let definedIn = new Map<String, String>();
+    let di = 0;
+    while di < moduleOrder.length() {
+        let module = moduleOrder[di];
+        di = di + 1;
+        if module == "parley" {
+            throw "unsupported: lowerBridgeWorkspace module parley is deferred (synthetic style/grapheme value items not ported)";
+        }
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            if itemExternalCrate(item) != null {
+                throw "unsupported: lowerBridgeWorkspace external items are deferred (cross-crate routing not ported): " + item.name;
+            }
+            if item.shape != null && item.owner == null && item.name.length() != 0 {
+                let existing = definedIn.get(item.name);
+                if existing != null && (existing as String) != module {
+                    throw "unsupported: lowerBridgeWorkspace duplicate type " + item.name + " across modules is deferred (workspace registry canonicalization not ported)";
+                }
+                definedIn.set(item.name, module);
+            }
+            if asyncPromise && item.isAsync {
+                throw "unsupported: lowerBridgeWorkspace asyncPromise mode for async item " + item.name + " is deferred (7c narrowed abi emits no promise fns)";
+            }
+        }
+    }
+    let ci = 0;
+    while ci < moduleOrder.length() {
+        let module2 = moduleOrder[ci];
+        ci = ci + 1;
+        let items2 = items.get(module2) as Array<RustItem>;
+        let refs = new Set<String>();
+        let ii2 = 0;
+        while ii2 < items2.length() {
+            let item2 = items2[ii2];
+            ii2 = ii2 + 1;
+            if item2.typedSignature != null {
+                let sig = item2.typedSignature as FnSig;
+                let pi = 0;
+                while pi < sig.params.length() {
+                    namedLeafOf(sig.params[pi].ty, refs);
+                    pi = pi + 1;
+                }
+                if sig.result != null {
+                    namedLeafOf(sig.result as RnxTy, refs);
+                }
+            }
+            if item2.shape != null {
+                shapeNamedLeaves(item2.shape as TypeShape, refs);
+            }
+        }
+        let refNames = refs.sortedValues();
+        let ri = 0;
+        while ri < refNames.length() {
+            let refName = refNames[ri];
+            ri = ri + 1;
+            let ownerModule = definedIn.get(refName);
+            if ownerModule != null && (ownerModule as String) != module2 {
+                throw "unsupported: lowerBridgeWorkspace cross-module type " + refName + " from " + (ownerModule as String) + " is deferred (workspace registry borrowing not ported)";
+            }
+            if refName == "Range" && ownerModule == null {
+                throw "unsupported: lowerBridgeWorkspace Range references are deferred (synthetic range value item not ported)";
+            }
+        }
+    }
+    let loweredModules = new Map<String, LoweredModuleCore>();
+    let mi = 0;
+    while mi < moduleOrder.length() {
+        let module3 = moduleOrder[mi];
+        mi = mi + 1;
+        let moduleItems3 = items.get(module3) as Array<RustItem>;
+        let moduleMonos: Array<Array<String>> = [];
+        let gotMono: Array<Array<String>>? = monomorphs.get(module3);
+        if gotMono != null {
+            moduleMonos = gotMono as Array<Array<String>>;
+        }
+        let enums3 = collectEnums(module3, moduleItems3);
+        let structsPair = collectStructs(module3, moduleItems3, moduleMonos, enums3);
+        let opaques3 = collectOpaques(module3, moduleItems3, structsPair.structs, enums3);
+        let lowered3 = lowerItems(module3, moduleItems3, moduleMonos);
+        let untyped: Array<RustItem> = [];
+        let ui = 0;
+        while ui < moduleItems3.length() {
+            if moduleItems3[ui].typedSignature == null {
+                untyped.push(moduleItems3[ui]);
+            }
+            ui = ui + 1;
+        }
+        let legacyPair = exportsFromItemsWithPromise(module3, untyped, moduleMonos, asyncPromise);
+        let unsupported3: Array<AbiUnsupportedItem> = [];
+        let uni = 0;
+        while uni < lowered3.unsupported.length() {
+            unsupported3.push(lowered3.unsupported[uni]);
+            uni = uni + 1;
+        }
+        let fnNames: Array<String> = [];
+        let fi = 0;
+        while fi < lowered3.fns.length() {
+            fnNames.push(lowered3.fns[fi].rnxName);
+            fi = fi + 1;
+        }
+        let exi = 0;
+        while exi < legacyPair.exports.length() {
+            fnNames.push(legacyPair.exports[exi].rnxName);
+            exi = exi + 1;
+        }
+        reconcileModuleItems(module3, moduleItems3, fnNames, unsupported3, legacyPair.unsupported);
+        loweredModules.set(module3, new LoweredModuleCore(lowered3.fns, legacyPair.exports, legacyPair.unsupported, unsupported3, moduleAsyncShim(moduleItems3), structsPair.structs, enums3, opaques3));
+    }
+    return new BridgeLowering(moduleOrder, loweredModules, []);
+}
+
+fn importAliasOf(line: String): String {
+    let at = lastIndexOfText(line, " as ");
+    if at < 0 {
+        return "";
+    }
+    return trimText(line.slice(at + 4, line.length()));
+}
+
+fn lastIndexOfText(s: String, needle: String): Int {
+    let idx = -1;
+    let fromIdx = 0;
+    while fromIdx <= s.length() - needle.length() {
+        let at = s.slice(fromIdx, s.length()).indexOf(needle);
+        if at < 0 {
+            fromIdx = s.length() + 1;
+        } else {
+            idx = fromIdx + at;
+            fromIdx = idx + 1;
+        }
+    }
+    return idx;
+}
+
+fn symbolMatchesModule(symbol: String, module: String): Bool {
+    let mutRest = symbol;
+    if mutRest.startsWith("rnx_") {
+        mutRest = mutRest.slice(4, mutRest.length());
+    }
+    if mutRest.startsWith("future_") {
+        mutRest = mutRest.slice(7, mutRest.length());
+    }
+    return mutRest.length() > module.length() && mutRest.startsWith(module) && mutRest.slice(module.length(), module.length() + 1) == "_";
+}
+
+export class CExportsResult {
+    let text: String;
+    let symbols: Array<String>;
+    let unsupported: Array<AbiUnsupportedItem>;
+
+    init(text: String, symbols: Array<String>, unsupported: Array<AbiUnsupportedItem>) {
+        this.text = text;
+        this.symbols = symbols;
+        this.unsupported = unsupported;
+    }
+}
+
+const ASYNC_SHIM_TEXT: String = "struct RnxWaker;\n\nimpl std::task::Wake for RnxWaker \{\n    fn wake(self: std::sync::Arc<Self>) \{}\n}\n\nfn rnx_block_on<F: core::future::Future>(future: F) -> F::Output \{\n    let waker = core::task::Waker::from(std::sync::Arc::new(RnxWaker));\n    let mut context = core::task::Context::from_waker(&waker);\n    let mut future = core::pin::pin!(future);\n    loop \{\n        match future.as_mut().poll(&mut context) \{\n            core::task::Poll::Ready(value) => return value,\n            core::task::Poll::Pending => core::hint::spin_loop(),\n        }\n    }\n}\n\n";
+
+fn cExportsInner(lowering: BridgeLowering, usedSymbols: Array<String>, collectText: Bool): CExportsResult {
+    let usedSet = new Set<String>();
+    let ui = 0;
+    while ui < usedSymbols.length() {
+        usedSet.add(usedSymbols[ui]);
+        ui = ui + 1;
+    }
+    let outParts: Array<String> = [];
+    let symbols: Array<String> = [];
+    let emitted = new Set<String>();
+    let unsupported: Array<AbiUnsupportedItem> = [];
+    let mutAsyncShim = false;
+    let passIdx = 0;
+    while passIdx < 2 {
+        let mi = 0;
+        while mi < lowering.moduleOrder.length() {
+            let module = lowering.moduleOrder[mi];
+            mi = mi + 1;
+            let core = lowering.modules.get(module) as LoweredModuleCore;
+            if core.asyncShim {
+                mutAsyncShim = true;
+            }
+            let fi = 0;
+            while fi < core.fns.length() {
+                let item = core.fns[fi];
+                fi = fi + 1;
+                let matches = symbolMatchesModule(item.symbol, module);
+                if (passIdx == 0) != matches {
+                    continue;
+                }
+                if !usedSet.has(item.symbol) || emitted.has(item.symbol) {
+                    continue;
+                }
+                emitted.add(item.symbol);
+                if collectText {
+                    outParts.push("// Generated C ABI exports for rnx wrappers.\n");
+                    outParts.push(item.bridgeCode);
+                }
+                symbols.push(item.symbol);
+                let ki = 0;
+                while ki < item.keepSymbols.length() {
+                    let keep = item.keepSymbols[ki];
+                    ki = ki + 1;
+                    if !emitted.has(keep) {
+                        emitted.add(keep);
+                        symbols.push(keep);
+                    }
+                }
+            }
+            if passIdx == 1 {
+                let uni = 0;
+                while uni < core.unsupported.length() {
+                    unsupported.push(core.unsupported[uni]);
+                    uni = uni + 1;
+                }
+                let keptOwned: Array<CExport> = [];
+                let li = 0;
+                while li < core.legacy.length() {
+                    let exp = core.legacy[li];
+                    li = li + 1;
+                    if usedSet.has(exp.symbol) {
+                        keptOwned.push(exp);
+                    }
+                }
+                if collectText {
+                    outParts.push(bridgeCExports(keptOwned));
+                }
+                let ei = 0;
+                while ei < keptOwned.length() {
+                    let exp2 = keptOwned[ei];
+                    ei = ei + 1;
+                    symbols.push(exp2.symbol);
+                    let leaf = "";
+                    let colonAt = lastIndexOfText(exp2.rustCall, "::");
+                    if colonAt >= 0 {
+                        leaf = exp2.rustCall.slice(colonAt + 2, exp2.rustCall.length());
+                    } else {
+                        leaf = exp2.rustCall;
+                    }
+                    symbols.push(leaf);
+                }
+                let lmi = 0;
+                while lmi < core.legacyMissing.length() {
+                    let missing = core.legacyMissing[lmi];
+                    lmi = lmi + 1;
+                    unsupported.push(new AbiUnsupportedItem(missing.modulePath, missing.name, missing.reason));
+                }
+            }
+        }
+        passIdx = passIdx + 1;
+    }
+    if !collectText {
+        return new CExportsResult("", symbols, unsupported);
+    }
+    let outText = outParts.join("");
+    if mutAsyncShim {
+        outText = ASYNC_SHIM_TEXT + outText;
+    }
+    return new CExportsResult(dedupeTopLevelDefs(outText), symbols, unsupported);
+}
+
+fn cExportsFromLowering(lowering: BridgeLowering, usedSymbols: Array<String>?): CExportsResult throws {
+    if usedSymbols == null {
+        throw "unsupported: cExportsFromLowering full-surface mode (usedSymbols=null) is deferred (full_surface validator not ported)";
+    }
+    return cExportsInner(lowering, usedSymbols as Array<String>, true);
+}
+
+fn cExportSymbolsFromLowering(lowering: BridgeLowering, usedSymbols: Array<String>?): CExportsResult throws {
+    if usedSymbols == null {
+        throw "unsupported: cExportSymbolsFromLowering full-surface mode (usedSymbols=null) is deferred (full_surface validator not ported)";
+    }
+    return cExportsInner(lowering, usedSymbols as Array<String>, false);
+}
+
+fn defaultCtorAlias(modulePath: Array<String>, rnxName: String): String {
+    let i = 0;
+    while i < modulePath.length() {
+        let part = modulePath[i];
+        if part.length() != 0 {
+            return "rust" + rnxTypeName(part) + rnxName + "Default";
+        }
+        i = i + 1;
+    }
+    return "rust" + rnxName + "Default";
+}
+
+fn filterLoweringExports(lowering: BridgeLowering, symbols: Array<String>): Void {
+    let symbolSet = new Set<String>();
+    let si = 0;
+    while si < symbols.length() {
+        symbolSet.add(symbols[si]);
+        si = si + 1;
+    }
+    let modKeys = lowering.modules.sortedKeys();
+    let mi = 0;
+    while mi < modKeys.length() {
+        let core = lowering.modules.get(modKeys[mi]) as LoweredModuleCore;
+        mi = mi + 1;
+        let destroySymbols = new Set<String>();
+        let opaqueKeys = core.opaques.sortedKeys();
+        let oi = 0;
+        while oi < opaqueKeys.length() {
+            let info = core.opaques.get(opaqueKeys[oi]) as OpaqueInfo;
+            oi = oi + 1;
+            if info.destroySymbol.length() != 0 {
+                destroySymbols.add(info.destroySymbol);
+            }
+        }
+        let keptFns: Array<BridgeFn> = [];
+        let fi = 0;
+        while fi < core.fns.length() {
+            let f = core.fns[fi];
+            fi = fi + 1;
+            if symbolSet.has(f.symbol) || destroySymbols.has(f.symbol) {
+                keptFns.push(f);
+            }
+        }
+        core.fns = keptFns;
+        let keptLegacy: Array<CExport> = [];
+        let li = 0;
+        while li < core.legacy.length() {
+            let exp = core.legacy[li];
+            li = li + 1;
+            if symbolSet.has(exp.symbol) {
+                keptLegacy.push(exp);
+            }
+        }
+        core.legacy = keptLegacy;
+        let keepAliases = new Set<String>();
+        let kfi = 0;
+        while kfi < core.fns.length() {
+            let alias = importAliasOf(core.fns[kfi].importLine);
+            if alias.length() != 0 {
+                keepAliases.add(alias);
+            }
+            kfi = kfi + 1;
+        }
+        let kei = 0;
+        while kei < core.legacy.length() {
+            keepAliases.add(core.legacy[kei].alias);
+            kei = kei + 1;
+        }
+        let structKeys = core.structs.sortedKeys();
+        let sti = 0;
+        while sti < structKeys.length() {
+            let info2 = core.structs.get(structKeys[sti]) as StructInfo;
+            sti = sti + 1;
+            if info2.hasDefaultCtor && !keepAliases.has(defaultCtorAlias(info2.modulePath, info2.rnxName)) {
+                info2.hasDefaultCtor = false;
+            }
+            if info2.bitflags != null {
+                let keptAccessors: Array<String> = [];
+                let accs = (info2.bitflags as BitFlagsInfo).accessors;
+                let ai = 0;
+                while ai < accs.length() {
+                    if keepAliases.has(accs[ai]) {
+                        keptAccessors.push(accs[ai]);
+                    }
+                    ai = ai + 1;
+                }
+                (info2.bitflags as BitFlagsInfo).accessors = keptAccessors;
+            }
+        }
+    }
+}
+
+fn capitalizeWordLocal(word: String): String {
+    if word.length() == 0 {
+        return "";
+    }
+    let first = word.charCodeAt(0);
+    let head = word.slice(0, 1);
+    if first >= 97 && first <= 122 {
+        let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        head = up.slice(first - 97, first - 96);
+    }
+    return head + word.slice(1, word.length());
+}
+
+fn moduleTagWord(module: String): String {
+    let parts = module.split("_");
+    let out = "";
+    let i = 0;
+    while i < parts.length() {
+        out = out + capitalizeWordLocal(parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tokensOfSource(source: String): Set<String> {
+    let out = new Set<String>();
+    let n = source.length();
+    let mutIdx = 0;
+    while mutIdx < n {
+        let c = source.charCodeAt(mutIdx);
+        let isTok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if isTok {
+            let start = mutIdx;
+            while mutIdx < n {
+                let c2 = source.charCodeAt(mutIdx);
+                let ok = (c2 >= 48 && c2 <= 57) || (c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122) || c2 == 95;
+                if !ok {
+                    break;
+                }
+                mutIdx = mutIdx + 1;
+            }
+            out.add(source.slice(start, mutIdx));
+        } else {
+            mutIdx = mutIdx + 1;
+        }
+    }
+    return out;
+}
+
+fn viewTypesInText(source: String): Array<String> {
+    let views = ["ByteBuffer", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
+    let tokens = tokensOfSource(source);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < views.length() {
+        if tokens.has(views[i]) {
+            out.push(views[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn exportedFnNamesOf(body: String): Array<String> {
+    let out: Array<String> = [];
+    let lines = body.split("\n");
+    let i = 0;
+    while i < lines.length() {
+        let trimmed = trimStartTextClean(lines[i]);
+        if trimmed.startsWith("export fn ") {
+            let rest = trimmed.slice(10, trimmed.length());
+            let paren = rest.indexOf("(");
+            let nameEnd = paren < 0? rest.length(): paren;
+            let name = trimText(rest.slice(0, nameEnd));
+            if name.length() != 0 {
+                out.push(name);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copyBridgeFn(f: BridgeFn): BridgeFn {
+    return new BridgeFn(f.symbol, f.rnxName, f.modulePath, f.owner, f.doc, f.bridgeCode, f.importLine, f.wrapperBody, f.keepSymbols, f.bufferTypes, f.needsPlainFn, f.needsAsyncShim, f.isStatic, f.facadeParams, f.facadeTypeParams, f.facadeResultTypeParam, f.hasFacadeResultTypeParam, f.facadeResultType, f.nativeAlias, f.nativeArgs, f.preludeLines, f.tupleResult, f.isAsyncPromise);
+}
+
+fn legacyToBridgeFn(exp: CExport): BridgeFn {
+    let keepLeaf = "";
+    let colonAt = lastIndexOfText(exp.rustCall, "::");
+    if colonAt >= 0 {
+        keepLeaf = exp.rustCall.slice(colonAt + 2, exp.rustCall.length());
+    } else {
+        keepLeaf = exp.rustCall;
+    }
+    let bufferNames = bufferTypesOf(exp);
+    return new BridgeFn(exp.symbol, exp.rnxName, exp.modulePath, null, exp.doc, bridgeCExports([exp]), nativeImportLine(exp), wrapperFnSource(exp), [keepLeaf], bufferNames, false, false, false, [], new Map<String, Int>(), -1, false, "Void", exp.alias, [], [], null, false);
+}
+
+fn tupleResultDeclarationsOf(fns: Array<BridgeFn>): String {
+    let named = new Map<String, BridgeFn>();
+    let i = 0;
+    while i < fns.length() {
+        let f = fns[i];
+        i = i + 1;
+        if f.tupleResult != null {
+            let info = f.tupleResult as TupleResultInfo;
+            if !named.has(info.name) {
+                named.set(info.name, f);
+            }
+        }
+    }
+    let parts: Array<String> = [];
+    let keys = named.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let f2 = named.get(keys[ki]) as BridgeFn;
+        let info2 = f2.tupleResult as TupleResultInfo;
+        parts.push("export struct " + info2.name + " \{\n");
+        let fi = 0;
+        while fi < info2.fields.length() {
+            parts.push("    let " + info2.fields[fi].name + ": " + tyTextOf(info2.fields[fi].ty) + "\n");
+            fi = fi + 1;
+        }
+        parts.push("}\n\n");
+        ki = ki + 1;
+    }
+    return parts.join("");
+}
+
+fn tyTextOf(ty: RnxTy): String {
+    let leaf = "";
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, _args):
+        if path.length() != 0 {
+            leaf = path[path.length() - 1];
+        }
+        return leaf;
+        case.I8: return "Int8";
+        case.I16: return "Int16";
+        case.I32: return "Int32";
+        case.I64: return "Int";
+        case.Isize: return "Int";
+        case.U8: return "UInt8";
+        case.U16: return "UInt16";
+        case.U32: return "UInt32";
+        case.U64: return "UInt64";
+        case.Usize: return "UInt";
+        case.Bool: return "Bool";
+        case.F32: return "Float32";
+        case.F64: return "Float";
+        case.Char: return "Char";
+        case.Str: return "String";
+        case.Unit: return "Void";
+        default: return "Int";
+    }
+}
+
+fn missingHandleDeclarationsOf(declaredFns: Array<BridgeFn>): String {
+    let known = new Set<String>();
+    let builtins = ["Int", "Float", "Bool", "String", "Char", "Void", "Null", "Any", "Array", "Map", "Set", "Result", "Option", "ByteBuffer", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
+    let bi = 0;
+    while bi < builtins.length() {
+        known.add(builtins[bi]);
+        bi = bi + 1;
+    }
+    let referenced = new Set<String>();
+    let fi = 0;
+    while fi < declaredFns.length() {
+        let f = declaredFns[fi];
+        fi = fi + 1;
+        let pi = 0;
+        while pi < f.facadeParams.length() {
+            collectUpperTokens(f.facadeParams[pi].rnxType, referenced);
+            pi = pi + 1;
+        }
+        collectUpperTokens(f.facadeResultType, referenced);
+    }
+    let parts: Array<String> = [];
+    let names = referenced.sortedValues();
+    let ni = 0;
+    while ni < names.length() {
+        let name = names[ni];
+        ni = ni + 1;
+        if known.has(name) || name.startsWith("Tuple_") {
+            continue;
+        }
+        parts.push("export class " + name + " \{\n    let handle: Int;\n    init(handle: Int) \{ this.handle = handle }\n    static fn wrap(handle: Int): " + name + " \{ return new " + name + "(handle) }\n}\n\n");
+    }
+    return parts.join("");
+}
+
+fn collectUpperTokens(text: String, out: Set<String>): Void {
+    let tokens = tokensOfSource(text);
+    let values = tokens.sortedValues();
+    let i = 0;
+    while i < values.length() {
+        let token = values[i];
+        if token.length() != 0 {
+            let fc = token.charCodeAt(0);
+            if fc >= 65 && fc <= 90 {
+                out.add(token);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+export class GenerateWrappersResult {
+    let paths: Map<String, String>;
+    let digest: String;
+    let preserved: Array<String>;
+
+    init(paths: Map<String, String>, digest: String, preserved: Array<String>) {
+        this.paths = paths;
+        this.digest = digest;
+        this.preserved = preserved;
+    }
+}
+
+class EmitModuleResult {
+    let generated: Array<GeneratedFile>;
+    let paths: Map<String, String>;
+    let manifestKeys: Array<String>;
+    let manifestOwners: Array<String>;
+    let manifestTypesList: Array<Array<String>>;
+
+    init(generated: Array<GeneratedFile>, paths: Map<String, String>, manifestKeys: Array<String>, manifestOwners: Array<String>, manifestTypesList: Array<Array<String>>) {
+        this.generated = generated;
+        this.paths = paths;
+        this.manifestKeys = manifestKeys;
+        this.manifestOwners = manifestOwners;
+        this.manifestTypesList = manifestTypesList;
+    }
+}
+
+fn groupKeyOf(path: Array<String>): String {
+    return path.join(KEY_SEP_LOCAL);
+}
+
+const KEY_SEP_LOCAL: String = "\u{1f}";
+
+fn emitOneModuleNarrowed(dir: String, aliasModules: Map<String, Array<String>>, reexports: Map<String, Map<String, Array<String>>>, module: String, core: LoweredModuleCore, allFnsOriginal: Array<BridgeFn>): EmitModuleResult throws {
+    let allFns: Array<BridgeFn> = [];
+    let afi = 0;
+    while afi < allFnsOriginal.length() {
+        allFns.push(copyBridgeFn(allFnsOriginal[afi]));
+        afi = afi + 1;
+    }
+    let tag = moduleTagWord(module);
+    let renamedAliases = new Map<String, String>();
+    let rfi = 0;
+    while rfi < allFns.length() {
+        let function = allFns[rfi];
+        rfi = rfi + 1;
+        let alias = importAliasOf(function.importLine);
+        if alias.length == 0 {
+            continue;
+        }
+        let owners: Array<String>? = aliasModules.get(alias);
+        if owners != null && (owners as Array<String>).length() > 1 {
+            let renamed = alias + tag;
+            renamedAliases.set(alias, renamed);
+            function.importLine = function.importLine.replaceAll("as " + alias, "as " + renamed);
+            function.wrapperBody = function.wrapperBody.replaceAll(alias + "(", renamed + "(");
+            if function.nativeAlias == alias {
+                function.nativeAlias = renamed;
+            }
+        }
+    }
+    let unsupported: Array<AbiUnsupportedItem> = [];
+    let uni = 0;
+    while uni < core.unsupported.length() {
+        unsupported.push(core.unsupported[uni]);
+        uni = uni + 1;
+    }
+    let groups = new Map<String, Array<BridgeFn>>();
+    let groupPaths = new Map<String, Array<String>>();
+    let gfi = 0;
+    while gfi < allFns.length() {
+        let item = allFns[gfi];
+        gfi = gfi + 1;
+        let key = groupKeyOf(item.modulePath);
+        let existing: Array<BridgeFn>? = groups.get(key);
+        if existing == null {
+            groups.set(key, [item]);
+            groupPaths.set(key, item.modulePath);
+        } else {
+            (existing as Array<BridgeFn>).push(item);
+        }
+    }
+    let rootKey = groupKeyOf([module]);
+    if !groups.has(rootKey) {
+        groups.set(rootKey, []);
+        groupPaths.set(rootKey, [module]);
+    }
+    let declarationsBase = "export enum Option<T> \{\n    None,\n    Some(T),\n}\n\n";
+    let destroyImports = new Map<String, String>();
+    let loweredAliasesAll = new Map<String, String>();
+    let dfi = 0;
+    while dfi < allFns.length() {
+        let function2 = allFns[dfi];
+        dfi = dfi + 1;
+        if function2.symbol.endsWith("_destroy") {
+            destroyImports.set(function2.symbol, function2.importLine);
+            let alias2 = importAliasOf(function2.importLine);
+            if alias2.length != 0 {
+                loweredAliasesAll.set(function2.rnxName, alias2);
+            }
+        }
+    }
+    let generated: Array<GeneratedFile> = [];
+    let pathsLocal = new Map<String, String>();
+    let manifestKeysOut: Array<String> = [];
+    let manifestOwnersOut: Array<String> = [];
+    let manifestTypesListOut: Array<Array<String>> = [];
+    let sortedKeys = groups.sortedKeys();
+    let sortedGroups: Array<Array<String>> = [];
+    let sgi = 0;
+    while sgi < sortedKeys.length() {
+        sortedGroups.push(groupPaths.get(sortedKeys[sgi]) as Array<String>);
+        sgi = sgi + 1;
+    }
+    sortStringLists(sortedGroups);
+    let gi = 0;
+    while gi < sortedGroups.length() {
+        let group = sortedGroups[gi];
+        gi = gi + 1;
+        let groupFns: Array<BridgeFn> = [];
+        let gotGroup: Array<BridgeFn>? = groups.get(groupKeyOf(group));
+        if gotGroup != null {
+            groupFns = gotGroup as Array<BridgeFn>;
+        }
+        let declaredFns: Array<BridgeFn> = allFns;
+        if group.length() != 1 {
+            declaredFns = groupFns;
+        }
+        let imports = new Map<String, String>();
+        let impI = 0;
+        while impI < declaredFns.length() {
+            imports.set(declaredFns[impI].symbol, declaredFns[impI].importLine);
+            impI = impI + 1;
+        }
+        let destroyKeys = destroyImports.sortedKeys();
+        let dki = 0;
+        while dki < destroyKeys.length() {
+            imports.set(destroyKeys[dki], destroyImports.get(destroyKeys[dki]) as String);
+            dki = dki + 1;
+        }
+        let rootGroup = group.length() == 1 && group[0] == module;
+        let relative: Array<String> = [];
+        if !rootGroup {
+            let rri = 0;
+            while rri < group.length() {
+                relative.push(group[rri]);
+                rri = rri + 1;
+            }
+        }
+        let fileName = module + ".rnx";
+        if relative.length() != 0 {
+            fileName = relative[relative.length() - 1] + ".rnx";
+        }
+        let sourceParts: Array<String> = ["// Generated by rnx from rustdoc JSON. Do not edit.\n"];
+        let bufferSet = new Set<String>();
+        let bfi = 0;
+        while bfi < declaredFns.length() {
+            let bti = 0;
+            while bti < declaredFns[bfi].bufferTypes.length() {
+                bufferSet.add(declaredFns[bfi].bufferTypes[bti]);
+                bti = bti + 1;
+            }
+            bfi = bfi + 1;
+        }
+        let bufferNames = bufferSet.sortedValues();
+        if bufferNames.length() != 0 {
+            sourceParts.push("import \{ " + bufferNames.join(", ") + " } from \"@std/bytes\";\n\n");
+        }
+        let anyAsyncPromise = false;
+        let api = 0;
+        while api < declaredFns.length() {
+            if declaredFns[api].isAsyncPromise {
+                anyAsyncPromise = true;
+            }
+            api = api + 1;
+        }
+        if anyAsyncPromise {
+            sourceParts.push("import \{ Promise } from \"@std/async\";\n\n");
+        }
+        if imports.keys().length() != 0 {
+            sourceParts.push("import \{\n");
+            let importKeys = imports.sortedKeys();
+            let iki = 0;
+            while iki < importKeys.length() {
+                let line = imports.get(importKeys[iki]) as String;
+                sourceParts.push(line);
+                if iki + 1 < importKeys.length() {
+                    sourceParts.push(",");
+                }
+                sourceParts.push("\n");
+                iki = iki + 1;
+            }
+            sourceParts.push("} from native \"rnx_rust_bridge\"\n\n");
+        }
+        sourceParts.push(declarationsBase);
+        sourceParts.push(tupleResultDeclarationsOf(declaredFns));
+        sourceParts.push(missingHandleDeclarationsOf(declaredFns));
+        let wfi = 0;
+        while wfi < groupFns.length() {
+            let wf = groupFns[wfi];
+            wfi = wfi + 1;
+            if wf.owner == null && wf.wrapperBody.length() != 0 {
+                sourceParts.push(wf.wrapperBody);
+                sourceParts.push("\n");
+            }
+        }
+        let plainNames: Array<String> = [];
+        let pfi = 0;
+        while pfi < groupFns.length() {
+            let pf = groupFns[pfi];
+            pfi = pfi + 1;
+            if pf.owner == null && pf.needsPlainFn {
+                plainNames.push(pf.rnxName);
+            }
+        }
+        if plainNames.length() != 0 {
+            sourceParts.push("export \{ " + plainNames.join(", ") + " }\n\n");
+        }
+        let moduleReexports: Map<String, Array<String>>? = reexports.get(module);
+        if moduleReexports != null {
+            let reNames: Array<String>? = (moduleReexports as Map<String, Array<String>>).get(groupKeyOf(group));
+            if reNames != null {
+                sourceParts.push("export \{ " + (reNames as Array<String>).join(", ") + " }\n\n");
+            }
+        }
+        let parent = dir;
+        let pri = 0;
+        while pri + 1 < relative.length() {
+            parent = joinTwo(parent, relative[pri]);
+            pri = pri + 1;
+        }
+        let path = joinTwo(parent, fileName);
+        let moduleKey = module;
+        if relative.length() != 0 {
+            moduleKey = relative.join("/");
+        }
+        let sourceText = sourceParts.join("");
+        let typeSet = new Set<String>();
+        let declaredNames = declaredTypeNames(sourceText);
+        let dni = 0;
+        while dni < declaredNames.length() {
+            typeSet.add(declaredNames[dni]);
+            dni = dni + 1;
+        }
+        manifestKeysOut.push(moduleKey);
+        manifestOwnersOut.push(module);
+        manifestTypesListOut.push(typeSet.sortedValues());
+        let combinedAliases = new Map<String, String>();
+        let lak = loweredAliasesAll.sortedKeys();
+        let lai = 0;
+        while lai < lak.length() {
+            combinedAliases.set(lak[lai], loweredAliasesAll.get(lak[lai]) as String);
+            lai = lai + 1;
+        }
+        let rak = renamedAliases.sortedKeys();
+        let rai = 0;
+        while rai < rak.length() {
+            combinedAliases.set(rak[rai], renamedAliases.get(rak[rai]) as String);
+            rai = rai + 1;
+        }
+        let finalSource = replaceCallAliases(sourceText, combinedAliases);
+        let relativePath = fileName;
+        if relative.length() != 0 {
+            relativePath = relative.join("/") + ".rnx";
+            let lastSeg = relative[relative.length() - 1];
+            let prefixParts: Array<String> = [];
+            let ppi = 0;
+            while ppi + 1 < relative.length() {
+                prefixParts.push(relative[ppi]);
+                ppi = ppi + 1;
+            }
+            if prefixParts.length() != 0 {
+                relativePath = prefixParts.join("/") + "/" + lastSeg + ".rnx";
+            } else {
+                relativePath = lastSeg + ".rnx";
+            }
+        }
+        generated.push(new GeneratedFile(relativePath, finalSource));
+        if group.length() == 1 {
+            pathsLocal.set(module, path);
+        }
+    }
+    let ufi = 0;
+    while ufi < allFns.length() {
+        let function3 = allFns[ufi];
+        ufi = ufi + 1;
+        if function3.owner == null {
+            continue;
+        }
+        let ownerName = function3.owner as String;
+        let alreadyReported = false;
+        let uri = 0;
+        while uri < unsupported.length() {
+            if unsupported[uri].name == function3.rnxName {
+                alreadyReported = true;
+            }
+            uri = uri + 1;
+        }
+        if alreadyReported {
+            continue;
+        }
+        unsupported.push(new AbiUnsupportedItem([module], function3.rnxName, "owner class `" + ownerName + "` was not emitted for method `" + function3.rnxName + "`"));
+    }
+    if unsupported.length() != 0 || core.legacyMissing.length() != 0 {
+        let textParts: Array<String> = ["Exported Rust items that rnx cannot wrap yet:\n\n"];
+        let ui2 = 0;
+        while ui2 < unsupported.length() {
+            let entry = unsupported[ui2];
+            ui2 = ui2 + 1;
+            textParts.push("- " + entry.modulePath.join("::") + "::" + entry.name + ": " + entry.reason + "\n");
+        }
+        let li2 = 0;
+        while li2 < core.legacyMissing.length() {
+            let entry2 = core.legacyMissing[li2];
+            li2 = li2 + 1;
+            textParts.push("- " + entry2.modulePath.join("::") + "::" + entry2.name + ": " + entry2.reason + "\n");
+        }
+        generated.push(new GeneratedFile(module + ".unsupported.md", textParts.join("")));
+    }
+    return new EmitModuleResult(generated, pathsLocal, manifestKeysOut, manifestOwnersOut, manifestTypesListOut);
+}
+
+fn sortStringLists(lists: Array<Array<String>>): Void {
+    let compareCount = lists.length();
+    let a = 1;
+    while a < compareCount {
+        let value = lists[a];
+        let mutJ = a;
+        while mutJ > 0 && compareStrListsLocal(lists[mutJ - 1], value) > 0 {
+            lists[mutJ] = lists[mutJ - 1];
+            mutJ = mutJ - 1;
+        }
+        lists[mutJ] = value;
+        a = a + 1;
+    }
+}
+
+fn compareStrListsLocal(a: Array<String>, b: Array<String>): Int {
+    let n = a.length() < b.length()? a.length(): b.length();
+    let i = 0;
+    while i < n {
+        let c = compareStrings(a[i], b[i]);
+        if c != 0 {
+            return c;
+        }
+        i = i + 1;
+    }
+    if a.length() == b.length() {
+        return 0;
+    }
+    return a.length() < b.length()? -1: 1;
+}
+
+fn generateWrappersWithLowering(root: String, key: String, lowering: BridgeLowering, nativeTrace: Bool): GenerateWrappersResult throws {
+    if nativeTrace {
+        throw "unsupported: generateWrappersWithLowering nativeTrace=true is deferred (7c narrowed abi has no traced emission)";
+    }
+    let dir = joinTwo(bridgeDir(root, key), "wrappers");
+    let stableDir = stableWrappersDir(root);
+    let madeDir = fs.mkdirAll(dir);
+    if madeDir.isErr() {
+        throw "cannot create " + dir;
+    }
+    let madeStable = fs.mkdirAll(stableDir);
+    if madeStable.isErr() {
+        throw "cannot create " + stableDir;
+    }
+    let allFnsByModule = new Map<String, Array<BridgeFn>>();
+    let mi = 0;
+    while mi < lowering.moduleOrder.length() {
+        let module = lowering.moduleOrder[mi];
+        mi = mi + 1;
+        let core = lowering.modules.get(module) as LoweredModuleCore;
+        if core.structs.keys().length() != 0 || core.enums.keys().length() != 0 || core.opaques.keys().length() != 0 {
+            throw "unsupported: generateWrappersWithLowering module " + module + " has lowered type declarations (structs/enums/opaques) which are deferred (abi type_declarations/class_declarations not ported)";
+        }
+        let combined: Array<BridgeFn> = [];
+        let fi = 0;
+        while fi < core.fns.length() {
+            combined.push(copyBridgeFn(core.fns[fi]));
+            fi = fi + 1;
+        }
+        let li = 0;
+        while li < core.legacy.length() {
+            combined.push(legacyToBridgeFn(core.legacy[li]));
+            li = li + 1;
+        }
+        allFnsByModule.set(module, combined);
+    }
+    let aliasModules = new Map<String, Array<String>>();
+    let ami = 0;
+    while ami < lowering.moduleOrder.length() {
+        let module2 = lowering.moduleOrder[ami];
+        ami = ami + 1;
+        let fns2 = allFnsByModule.get(module2) as Array<BridgeFn>;
+        let fi2 = 0;
+        while fi2 < fns2.length() {
+            let alias = importAliasOf(fns2[fi2].importLine);
+            fi2 = fi2 + 1;
+            if alias.length == 0 {
+                continue;
+            }
+            let existing: Array<String>? = aliasModules.get(alias);
+            if existing == null {
+                aliasModules.set(alias, [module2]);
+            } else if !strListContains(existing as Array<String>, module2) {
+                (existing as Array<String>).push(module2);
+            }
+        }
+    }
+    let exportedCache = new Map<String, Array<Array<String>>>();
+    let exportOwners = new Map<String, Array<String>>();
+    let emi = 0;
+    while emi < lowering.moduleOrder.length() {
+        let module3 = lowering.moduleOrder[emi];
+        emi = emi + 1;
+        let fns3 = allFnsByModule.get(module3) as Array<BridgeFn>;
+        let perFn: Array<Array<String>> = [];
+        let fi3 = 0;
+        while fi3 < fns3.length() {
+            let names = exportedFnNamesOf(fns3[fi3].wrapperBody);
+            perFn.push(names);
+            fi3 = fi3 + 1;
+        }
+        exportedCache.set(module3, perFn);
+        let ni = 0;
+        while ni < perFn.length() {
+            let names2 = perFn[ni];
+            ni = ni + 1;
+            let nni = 0;
+            while nni < names2.length() {
+                let ownerName = names2[nni];
+                nni = nni + 1;
+                let existing2: Array<String>? = exportOwners.get(ownerName);
+                if existing2 == null {
+                    exportOwners.set(ownerName, [module3]);
+                } else if !strListContains(existing2 as Array<String>, module3) {
+                    (existing2 as Array<String>).push(module3);
+                }
+            }
+        }
+    }
+    let reexports = new Map<String, Map<String, Array<String>>>();
+    let rmi = 0;
+    while rmi < lowering.moduleOrder.length() {
+        let module4 = lowering.moduleOrder[rmi];
+        rmi = rmi + 1;
+        let tag4 = moduleTagWord(module4);
+        let fns4 = allFnsByModule.get(module4) as Array<BridgeFn>;
+        let cachedNames = exportedCache.get(module4) as Array<Array<String>>;
+        let fi4 = 0;
+        while fi4 < fns4.length() {
+            let function4 = fns4[fi4];
+            let names4: Array<String> = [];
+            if fi4 < cachedNames.length() {
+                names4 = cachedNames[fi4];
+            }
+            fi4 = fi4 + 1;
+            let ni4 = 0;
+            while ni4 < names4.length() {
+                let name4 = names4[ni4];
+                ni4 = ni4 + 1;
+                let owners4: Array<String>? = exportOwners.get(name4);
+                if owners4 == null || (owners4 as Array<String>).length() <= 1 {
+                    continue;
+                }
+                let renamed4 = name4 + tag4;
+                function4.wrapperBody = function4.wrapperBody.replaceAll("export fn " + name4 + "(", "export fn " + renamed4 + "(");
+                let perModule: Map<String, Array<String>>? = reexports.get(module4);
+                if perModule == null {
+                    let created = new Map<String, Array<String>>();
+                    created.set(groupKeyOf(function4.modulePath), [renamed4 + " as " + name4]);
+                    reexports.set(module4, created);
+                } else {
+                    let gk = groupKeyOf(function4.modulePath);
+                    let existingNames: Array<String>? = (perModule as Map<String, Array<String>>).get(gk);
+                    if existingNames == null {
+                        (perModule as Map<String, Array<String>>).set(gk, [renamed4 + " as " + name4]);
+                    } else {
+                        (existingNames as Array<String>).push(renamed4 + " as " + name4);
+                    }
+                }
+            }
+        }
+    }
+    let generatedAll: Array<GeneratedFile> = [];
+    let paths = new Map<String, String>();
+    let manifest = new Map<String, Array<String>>();
+    let manifestOwners = new Map<String, String>();
+    let emi2 = 0;
+    while emi2 < lowering.moduleOrder.length() {
+        let module5 = lowering.moduleOrder[emi2];
+        emi2 = emi2 + 1;
+        let core5 = lowering.modules.get(module5) as LoweredModuleCore;
+        let fns5 = allFnsByModule.get(module5) as Array<BridgeFn>;
+        let emitted = emitOneModuleNarrowed(dir, aliasModules, reexports, module5, core5, fns5);
+        let gi2 = 0;
+        while gi2 < emitted.generated.length() {
+            generatedAll.push(emitted.generated[gi2]);
+            gi2 = gi2 + 1;
+        }
+        let pathKeys = emitted.paths.sortedKeys();
+        let pki = 0;
+        while pki < pathKeys.length() {
+            paths.set(pathKeys[pki], emitted.paths.get(pathKeys[pki]) as String);
+            pki = pki + 1;
+        }
+        let mfi = 0;
+        while mfi < emitted.manifestKeys.length() {
+            manifest.set(emitted.manifestKeys[mfi], emitted.manifestTypesList[mfi]);
+            manifestOwners.set(emitted.manifestKeys[mfi], emitted.manifestOwners[mfi]);
+            mfi = mfi + 1;
+        }
+    }
+    let manifestParts: Array<String> = [];
+    let manifestKeys = manifest.sortedKeys();
+    let mki = 0;
+    while mki < manifestKeys.length() {
+        let mk = manifestKeys[mki];
+        mki = mki + 1;
+        manifestParts.push(mk + "\t" + (manifestOwners.get(mk) as String) + "\t" + (manifest.get(mk) as Array<String>).join(",") + "\n");
+    }
+    generatedAll.push(new GeneratedFile("_manifest.tsv", manifestParts.join("")));
+    let digest = wrappersDigest(generatedAll);
+    if !stageGenerated(generatedAll, digest, [dir, stableDir]) {
+        throw "cannot stage generated wrappers for digest " + digest;
+    }
+    return new GenerateWrappersResult(paths, digest, lowering.preserved);
+}
+
+fn generateWrappersWithDigest(root: String, key: String, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, asyncPromise: Bool, nativeTrace: Bool, mainClass: String?, externals: Map<String, Map<String, String>>, constructors: Map<String, Map<String, Map<String, String>>>, methods: Map<String, Map<String, Map<String, String>>>, mediaModules: Array<String>, moduleCrates: Map<String, String>, jobs: Int): GenerateWrappersResult throws {
+    let lowering = lowerBridgeWorkspace(items, traits, monomorphs, asyncPromise, nativeTrace, mainClass, externals, constructors, methods, mediaModules, moduleCrates, jobs);
+    return generateWrappersWithLowering(root, key, lowering, nativeTrace);
+}
+
+fn generateWrappers(root: String, key: String, items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>): Map < String, String > throws {
+    let result = generateWrappersWithDigest(root, key, items, traits, monomorphs, false, false, null, new Map<String, Map<String, String>>(), new Map<String, Map<String, Map<String, String>>>(), new Map<String, Map<String, Map<String, String>>>(), [], new Map<String, String>(), 1);
+    return result.paths;
+}
+
+fn bridgeLoweringRejectedAsync(lowering: BridgeLowering, items: Map<String, Array<RustItem>>, used: Array<String>?, asyncPromise: Bool): Array<Diagnostic> {
+    let usedNamesAll = new Set<String>();
+    if used != null {
+        let usedSet = new Set<String>();
+        let usedList = used as Array<String>;
+        let ui = 0;
+        while ui < usedList.length() {
+            usedSet.add(usedList[ui]);
+            ui = ui + 1;
+        }
+        let modKeys = lowering.modules.sortedKeys();
+        let mi = 0;
+        while mi < modKeys.length() {
+            let core = lowering.modules.get(modKeys[mi]) as LoweredModuleCore;
+            mi = mi + 1;
+            let fi = 0;
+            while fi < core.fns.length() {
+                if usedSet.has(core.fns[fi].symbol) {
+                    usedNamesAll.add(core.fns[fi].rnxName);
+                }
+                fi = fi + 1;
+            }
+            let li = 0;
+            while li < core.legacy.length() {
+                if usedSet.has(core.legacy[li].symbol) {
+                    usedNamesAll.add(core.legacy[li].rnxName);
+                }
+                li = li + 1;
+            }
+        }
+    }
+    let out: Array<Diagnostic> = [];
+    let modules = items.sortedKeys();
+    let mi2 = 0;
+    while mi2 < modules.length() {
+        let module = modules[mi2];
+        mi2 = mi2 + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            let rnxName = rnxFunctionName(item.name);
+            if used != null && !usedNamesAll.has(rnxName) {
+                let hasSuffix = false;
+                let vals = usedNamesAll.sortedValues();
+                let vi = 0;
+                while vi < vals.length() {
+                    let candidate = vals[vi];
+                    vi = vi + 1;
+                    if candidate.startsWith(rnxName) && candidate.length() > rnxName.length() {
+                        let c = candidate.charCodeAt(rnxName.length());
+                        if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+                            hasSuffix = true;
+                        }
+                    }
+                }
+                if !hasSuffix {
+                    continue;
+                }
+            }
+            if item.isAsync && !asyncPromise {
+                let qualified = module.length() == 0? item.name: module + "::" + item.name;
+                out.push(new Diagnostic(Code.E108, "Rust async fn `" + qualified + "` cannot be wrapped in rnx; provide a synchronous or blocking Rust wrapper instead").withHint("block on the future inside Rust and expose a plain fn for rnx to call"));
+            }
+        }
+    }
+    return out;
 }

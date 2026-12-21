@@ -1,0 +1,554 @@
+//! Gated Phase 7f equivalence harness. With `RNX_7F_DUMP_DIR`
+//! set, writes the per-mode dumps the Rust oracle in
+//! `/tmp/opencode/rustdep7f-oracle` produces for byte comparison;
+//! without the variable both tests are no-ops.
+import {
+    BridgeInputs,
+    BridgeLowering,
+    BridgeProfile,
+    CExportsResult,
+    DroppedItem,
+    FnSig,
+    GeneratedFile,
+    LtoMode,
+    LoweredModuleCore,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitDef,
+    AbiUnsupportedItem,
+    bridgeLoweringRejectedAsync,
+    cExportsFromLowering,
+    dedupeTopLevelDefs,
+    ensureLayoutWithLowering,
+    ensureWrapperBlob,
+    filterLoweringExports,
+    generateWrappersWithLowering,
+    linkBlobOrWrite,
+    lowerBridgeWorkspace,
+    parseRustdocJsonWithDropped,
+    parseTraitDefs,
+    pruneWrappersAtPolicy,
+    rustDebugString,
+    rustItemDebugText,
+    traitDefDebugText,
+    wrapperFingerprint,
+    wrappersDigest,
+    WrapperPrunePolicy,
+    cachedWrapperDigests,
+    wrapperPathIn,
+    writeBuildGenerationStamp
+} from "../lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { ByteBuffer } from "@std/bytes";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+import {
+    Sha256
+} from "../../checksum/lib";
+
+fn dumpDir(): String {
+    return Env.get("RNX_7F_DUMP_DIR");
+}
+
+fn writeDump(name: String, text: String): Void {
+    let dir = dumpDir();
+    fs.mkdirAll(dir);
+    let r = fs.writeText(dir + "/" + name, text, .Overwrite);
+    assert(r.isOk(), "dump write " + name);
+}
+
+fn parentOf(path: String): String {
+    let i = path.length() - 1;
+    while i >= 0 {
+        if path.charCodeAt(i) == 47 {
+            if i == 0 {
+                return "/";
+            }
+            return path.slice(0, i);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn writeFixture(path: String, text: String): Void {
+    let parent = parentOf(path);
+    if parent.length() != 0 {
+        fs.mkdirAll(parent);
+    }
+    let r = fs.writeText(path, text, .Overwrite);
+    assert(r.isOk(), "fixture write " + path);
+}
+
+fn scratchDir(tag: String): String {
+    let dir = dumpDir() + "/scratch-" + tag;
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn boolText(v: Bool): String {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+fn filledText(ch: String, count: Int): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < count {
+        parts.push(ch);
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn timedFile(path: String, data: String, secs: Int): Void {
+    writeFixture(path, data);
+    let run = Process.run("touch", ["-d", "@" + secs.toString(), path]);
+    assert(run.exitCode == 0, "touch failed");
+}
+
+fn simpleFn(name: String): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    item.typedSignature = new FnSig([], RnxTy.I64);
+    return item;
+}
+
+fn typedFn(name: String, paramTy: RnxTy, result: RnxTy?, isAsync: Bool): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    item.isAsync = isAsync;
+    item.typedSignature = new FnSig([new NamedTy("value", paramTy)], result);
+    return item;
+}
+
+fn legacyFn(name: String, signature: String): RustItem {
+    let item = new RustItem();
+    item.name = name;
+    item.kind = RustItemKind.Function;
+    item.reachable = true;
+    item.signature = signature;
+    return item;
+}
+
+fn fixtures(): Map<String, Array<RustItem>> {
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [typedFn("double", RnxTy.I64, RnxTy.I64, false), typedFn("fetch_data", RnxTy.I32, RnxTy.I32, true), typedFn("sync_add", RnxTy.I32, RnxTy.I32, false), legacyFn("add_numbers", "fn add_numbers(a: i32, b: i32) -> i32"), simpleFn("vanished_fn")]);
+    items.set("alpha", [simpleFn("alpha_only")]);
+    items.set("beta", [simpleFn("beta_only")]);
+    return items;
+}
+
+fn emptyTraits(): Map<String, Array<TraitDef>> {
+    return new Map<String, Array<TraitDef>>();
+}
+
+fn emptyMono(): Map<String, Array<Array<String>>> {
+    return new Map<String, Array<Array<String>>>();
+}
+
+fn emptyExt(): Map<String, Map<String, String>> {
+    return new Map<String, Map<String, String>>();
+}
+
+fn emptyNested(): Map<String, Map<String, Map<String, String>>> {
+    return new Map<String, Map<String, Map<String, String>>>();
+}
+
+fn lowerForDump(items: Map<String, Array<RustItem>>): BridgeLowering {
+    let holder: Array<BridgeLowering> = [];
+    try {
+        holder.push(lowerBridgeWorkspace(items, emptyTraits(), emptyMono(), false, false, null, emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), 1));
+    } catch (err) {
+        assert(false, "lowering threw: " + (err as String));
+    }
+    return holder[0];
+}
+
+fn cExportsForDump(lowering: BridgeLowering, used: Array<String>, items: Map<String, Array<RustItem>>): CExportsResult {
+    let holder: Array<CExportsResult> = [];
+    try {
+        holder.push(cExportsFromLowering(lowering, used));
+    } catch (err) {
+        assert(false, "cExports threw: " + (err as String));
+    }
+    return holder[0];
+}
+
+fn debugStrList(values: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        parts.push(rustDebugString(values[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn walkTree(base: String, cur: String, parts: Array<String>): Void {
+    let readRes = fs.readDir(cur);
+    if readRes.isErr() {
+        return;
+    }
+    let names = readRes.unwrap();
+    let sorted: Array<String> = [];
+    let ni = 0;
+    while ni < names.length() {
+        sorted.push(names[ni]);
+        ni = ni + 1;
+    }
+    sortStringsLocal(sorted);
+    let i = 0;
+    while i < sorted.length() {
+        let name = sorted[i];
+        i = i + 1;
+        let path = cur + "/" + name;
+        let stRes = fs.stat(path);
+        if stRes.isErr() {
+            continue;
+        }
+        let st = stRes.unwrap();
+        let isDirPath = st.isDir;
+        if st.isLink {
+            let canonRes = fs.canonicalize(path);
+            if canonRes.isOk() {
+                isDirPath = fs.isDir(canonRes.unwrap());
+            }
+        }
+        if isDirPath {
+            walkTree(base, path, parts);
+        } else if st.isFile || st.isLink {
+            let rel = path;
+            if path.startsWith(base + "/") {
+                rel = path.slice(base.length() + 1, path.length());
+            }
+            let contentRes = fs.readText(path);
+            let content = "";
+            if contentRes.isOk() {
+                content = contentRes.unwrap();
+            }
+            parts.push("FILE " + rel + "\n" + content + "\nEND " + rel + "\n");
+        }
+    }
+}
+
+fn sortStringsLocal(values: Array<String>): Void {
+    let a = 1;
+    while a < values.length() {
+        let value = values[a];
+        let mutJ = a;
+        while mutJ > 0 && values[mutJ - 1] > value {
+            values[mutJ] = values[mutJ - 1];
+            mutJ = mutJ - 1;
+        }
+        values[mutJ] = value;
+        a = a + 1;
+    }
+}
+
+fn debugStrSetLocal(values: Array<String>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < values.length() {
+        parts.push(rustDebugString(values[i]));
+        i = i + 1;
+    }
+    return "\{" + parts.join(", ") + "}";
+}
+
+fn dumpTreeText(base: String): String {
+    let parts: Array<String> = [];
+    walkTree(base, base, parts);
+    return parts.join("");
+}
+
+test fn loweringDumpEvidence() {
+    if dumpDir().length() == 0 {
+        return;
+    }
+    let src1 = "// Generated C ABI exports for rnx wrappers.\n#[repr(C)]\npub struct RnxFooImplVtable \{\n    pub x: i64,\n}\n\n// Generated C ABI exports for rnx wrappers.\n#[repr(C)]\npub struct RnxFooImplVtable \{\n    pub x: i64,\n}\n\npub struct RnxBar \{\n    pub y: i64,\n}\n\nimpl RnxFooImplVtable \{\n    pub fn get(&self) -> i64 \{ self.x }\n}\n\nstatic RNX_FOO: i64 = 1;\n\nstatic RNX_FOO: i64 = 1;\n";
+    let src2 = "impl std::marker::Send for RnxHandleImpl \{}\n\nimpl std::marker::Send for RnxHandleImpl \{}\n\nimpl RnxHandleImpl \{\n    pub fn get(&self) -> i64 \{ 1 }\n}\n\nimpl RnxHandleImpl \{\n    pub fn set(&self) \{}\n}\n";
+    writeDump("dedupe.txt", dedupeTopLevelDefs(src1) + "====\n" + dedupeTopLevelDefs(src2));
+    let store = scratchDir("blob-store");
+    let blobParts: Array<String> = [];
+    let bi = 0;
+    while bi < 20 {
+        blobParts.push("export fn probe(): Int \{ return 1 }\n");
+        bi = bi + 1;
+    }
+    let blobSource = blobParts.join("");
+    let blobPath = ensureWrapperBlob(store, blobSource);
+    assert(blobPath != null, "blob ensured");
+    let blobText = blobPath as String;
+    let blobName = blobText.slice(blobText.length() - 64, blobText.length());
+    let target = store + "/linked.rnx";
+    assert(linkBlobOrWrite(blobPath, target, blobSource), "blob linked");
+    let targetBytes = fs.readBytes(target);
+    assert(targetBytes.isOk(), "target readable");
+    writeDump("blob.txt", "blob=" + blobName + "\nsha=" + Sha256.hexdigest(targetBytes.unwrap().toArray()) + "\n");
+    let digestDir = scratchDir("digest-fixture");
+    writeFixture(digestDir + "/alpha.rnx", "export fn alpha(): Int \{ return 1 }\n");
+    writeFixture(digestDir + "/sub/beta.rnx", "export fn beta(): Int \{ return 2 }\n");
+    writeDump("digest.txt", wrappersDigest([new GeneratedFile("alpha.rnx", "export fn alpha(): Int \{ return 1 }\n"), new GeneratedFile("sub/beta.rnx", "export fn beta(): Int \{ return 2 }\n")]) + "\n");
+    let pruneRoot = scratchDir("prune");
+    let now = 2000000000;
+    timedFile(pruneRoot + "/old/probe.rnx", filledText("o", 100), now - 172800);
+    timedFile(pruneRoot + "/young/probe.rnx", filledText("y", 100), now);
+    let policy = new WrapperPrunePolicy(150, 3600, 32, 268435456, now, []);
+    let outcome = pruneWrappersAtPolicy(pruneRoot, policy);
+    let outcome2 = pruneWrappersAtPolicy(pruneRoot, policy);
+    let pruneText = "scanned=" + outcome.scannedBytes.toString() + " total=" + outcome.totalBytes.toString() + " freed=" + outcome.freedBytes.toString() + " removed=" + outcome.removedDirs.toString() + " fresh=" + boolText(outcome.skippedFreshState) + " disabled=" + boolText(outcome.skippedDisabled) + " contended=" + boolText(outcome.skippedContended) + " testglobal=" + boolText(outcome.skippedTestGlobal) + "\n";
+    let pruneText2 = pruneText + "second scanned=" + outcome2.scannedBytes.toString() + " total=" + outcome2.totalBytes.toString() + " freed=" + outcome2.freedBytes.toString() + " removed=" + outcome2.removedDirs.toString() + " fresh=" + boolText(outcome2.skippedFreshState) + "\n";
+    writeDump("prune.txt", pruneText2);
+    let wpRoot = scratchDir("wrapperpath-root");
+    let wpBuilds = scratchDir("wrapperpath-builds");
+    writeFixture(wpRoot + "/.rnx-cache/rust-bridge/a-old/wrapper-layout", "digestOld\n");
+    timedFile(wpRoot + "/.rnx-cache/rust-bridge/a-old/wrapper-layout", "digestOld\n", 1000);
+    writeFixture(wpRoot + "/.rnx-cache/rust-bridge/z-new/wrapper-layout", "digestNew\n");
+    timedFile(wpRoot + "/.rnx-cache/rust-bridge/z-new/wrapper-layout", "digestNew\n", 2000);
+    let shimOld = wpBuilds + "/digestOld/probe.rnx";
+    writeFixture(shimOld, "export \{ AProbe as probe } from \"./bridge.rnx\"\n");
+    let stampOld = writeBuildGenerationStamp(wpBuilds + "/digestOld");
+    assert(stampOld.isOk(), "stamp old");
+    let shimNew = wpBuilds + "/digestNew/probe.rnx";
+    writeFixture(shimNew, "export \{ AProbe as probe } from \"./bridge.rnx\"\n");
+    let stampNew = writeBuildGenerationStamp(wpBuilds + "/digestNew");
+    assert(stampNew.isOk(), "stamp new");
+    let digests = cachedWrapperDigests(wpRoot, wpBuilds);
+    let resolved = wrapperPathIn(wpRoot, wpBuilds, "probe");
+    let resolvedText = "NONE";
+    if resolved != null {
+        let rp = resolved as String;
+        if rp.startsWith(wpBuilds + "/") {
+            resolvedText = rp.slice(wpBuilds.length() + 1, rp.length());
+        } else {
+            resolvedText = rp;
+        }
+    }
+    writeDump("wrapperpath.txt", "digests=" + debugStrList(digests) + "\npath=" + resolvedText + "\n");
+    let items = fixtures();
+    let lowering = lowerForDump(items);
+    let allSymbols = ["rnx_probe_double", "rnx_probe_sync_add", "rnx_probe_add_numbers", "rnx_alpha_alpha_only", "rnx_beta_beta_only"];
+    let outParts: Array<String> = [];
+    let allCase = cExportsForDump(lowering, allSymbols, items);
+    outParts.push("CASE all\nSYMBOLS " + debugStrList(allCase.symbols) + "\nTEXT-BEGIN\n" + allCase.text + "TEXT-END\n");
+    let ui = 0;
+    while ui < allCase.unsupported.length() {
+        let entry = allCase.unsupported[ui];
+        ui = ui + 1;
+        outParts.push("UNSUPPORTED " + entry.modulePath.join("::") + "::" + entry.name + ": " + entry.reason + "\n");
+    }
+    let emptyCase = cExportsForDump(lowering, [], items);
+    outParts.push("CASE empty\nSYMBOLS " + debugStrList(emptyCase.symbols) + "\nTEXT-BEGIN\n" + emptyCase.text + "TEXT-END\n");
+    let ui2 = 0;
+    while ui2 < emptyCase.unsupported.length() {
+        let entry2 = emptyCase.unsupported[ui2];
+        ui2 = ui2 + 1;
+        outParts.push("UNSUPPORTED " + entry2.modulePath.join("::") + "::" + entry2.name + ": " + entry2.reason + "\n");
+    }
+    let diagNone = bridgeLoweringRejectedAsync(lowering, items, null, false);
+    if diagNone.length() == 0 {
+        outParts.push("DIAG async-none NONE\n");
+    }
+    let dii = 0;
+    while dii < diagNone.length() {
+        outParts.push("DIAG async-none " + diagNone[dii].message + "\n");
+        dii = dii + 1;
+    }
+    let diagSync = bridgeLoweringRejectedAsync(lowering, items, ["rnx_probe_sync_add"], false);
+    if diagSync.length() == 0 {
+        outParts.push("DIAG async-sync NONE\n");
+    }
+    let dii2 = 0;
+    while dii2 < diagSync.length() {
+        outParts.push("DIAG async-sync " + diagSync[dii2].message + "\n");
+        dii2 = dii2 + 1;
+    }
+    let diagPromise = bridgeLoweringRejectedAsync(lowering, items, null, true);
+    if diagPromise.length() == 0 {
+        outParts.push("DIAG async-promise NONE\n");
+    }
+    let lowering2 = lowerForDump(items);
+    filterLoweringExports(lowering2, ["rnx_probe_double"]);
+    let filtered = cExportsForDump(lowering2, allSymbols, items);
+    outParts.push("FILTERED SYMBOLS " + debugStrList(filtered.symbols) + "\nTEXT-BEGIN\n" + filtered.text + "TEXT-END\n");
+    writeDump("lowering.txt", outParts.join(""));
+}
+
+test fn loweringGenerateDumpEvidence() {
+    if dumpDir().length() == 0 {
+        return;
+    }
+    let root = scratchDir("gen-root");
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("alpha", [simpleFn("alpha_only")]);
+    items.set("beta", [simpleFn("beta_only")]);
+    let lowering = lowerForDump(items);
+    let holder: Array<String> = [];
+    try {
+        let result = generateWrappersWithLowering(root, "per-module", lowering, false);
+        let pathKeys = result.paths.sortedKeys();
+        let pathParts: Array<String> = [];
+        let pi = 0;
+        while pi < pathKeys.length() {
+            let k = pathKeys[pi];
+            pi = pi + 1;
+            pathParts.push(rustDebugString(k) + ": " + rustDebugString(result.paths.get(k) as String));
+        }
+        holder.push("paths=\{" + pathParts.join(", ") + "}\n");
+        holder.push("digest=" + result.digest + "\n");
+        holder.push("preserved=" + debugStrSetLocal(result.preserved) + "\n");
+    } catch (err) {
+        holder.push("error=" + (err as String) + "\n");
+    }
+    holder.push(dumpTreeText(root + "/.rnx-cache/rust-bridge/per-module/wrappers"));
+    writeDump("generate.txt", holder.join(""));
+    let root2 = scratchDir("gen-nested-root");
+    Env.set("RNX_CACHE_HOME", root2 + "/global-cache");
+    let nested = simpleFn("nested_fn");
+    nested.path = ["probe", "window", "Widget"];
+    let items2 = new Map<String, Array<RustItem>>();
+    items2.set("probe", [nested, simpleFn("root_fn")]);
+    let lowering2 = lowerForDump(items2);
+    let holder2: Array<String> = [];
+    try {
+        let result2 = generateWrappersWithLowering(root2, "types-once", lowering2, false);
+        let pathKeys2 = result2.paths.sortedKeys();
+        let pathParts2: Array<String> = [];
+        let pi2 = 0;
+        while pi2 < pathKeys2.length() {
+            let k2 = pathKeys2[pi2];
+            pi2 = pi2 + 1;
+            pathParts2.push(rustDebugString(k2) + ": " + rustDebugString(result2.paths.get(k2) as String));
+        }
+        holder2.push("paths=\{" + pathParts2.join(", ") + "}\n");
+        holder2.push("digest=" + result2.digest + "\n");
+        holder2.push("preserved=" + debugStrSetLocal(result2.preserved) + "\n");
+    } catch (err2) {
+        holder2.push("error=" + (err2 as String) + "\n");
+    }
+    holder2.push(dumpTreeText(root2 + "/.rnx-cache/rust-bridge/types-once/wrappers"));
+    writeDump("generate-nested.txt", holder2.join(""));
+}
+
+test fn loweringItemDebugDumpEvidence() {
+    if dumpDir().length() == 0 {
+        return;
+    }
+    let fixtureDir = Env.get("RNX_7F_FIXTURE_DIR");
+    if fixtureDir.length() == 0 {
+        return;
+    }
+    let readRes = fs.readDir(fixtureDir);
+    assert(readRes.isOk(), "fixture dir readable");
+    let names = readRes.unwrap();
+    let jsonNames: Array<String> = [];
+    let ni = 0;
+    while ni < names.length() {
+        if names[ni].endsWith(".json") {
+            jsonNames.push(names[ni]);
+        }
+        ni = ni + 1;
+    }
+    sortStringsLocal(jsonNames);
+    let allItems: Array<RustItem> = [];
+    let itemParts: Array<String> = [];
+    let traitParts: Array<String> = [];
+    let fi = 0;
+    while fi < jsonNames.length() {
+        let textRes = fs.readText(fixtureDir + "/" + jsonNames[fi]);
+        assert(textRes.isOk(), "fixture readable");
+        let text = textRes.unwrap();
+        let parsed = parseRustdocJsonWithDropped(text);
+        assert(parsed.isOk(), "fixture parses");
+        let items = parsed.unwrap().items;
+        let ii = 0;
+        while ii < items.length() {
+            let rendered = rustItemDebugText(items[ii]) + "\n";
+            itemParts.push(rendered);
+            allItems.push(items[ii]);
+            ii = ii + 1;
+        }
+        let traitsRes = parseTraitDefs(text);
+        if traitsRes.isOk() {
+            let defs = traitsRes.unwrap();
+            let ti = 0;
+            while ti < defs.length() {
+                traitParts.push(traitDefDebugText(defs[ti]) + "\n");
+                ti = ti + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    let itemText = itemParts.join("");
+    let traitText = traitParts.join("");
+    writeDump("itemdebug.txt", "items_sha=" + Sha256.hexdigest(ByteBuffer.fromString(itemText).toArray()) + "\ntraits_sha=" + Sha256.hexdigest(ByteBuffer.fromString(traitText).toArray()) + "\n" + itemText + traitText);
+    let inputs = new BridgeInputs([], "rustc-test", "llvm-test", "x86_64-unknown-linux-gnu", BridgeProfile.Dev, LtoMode.Off, [], false, 1);
+    let itemsMap = new Map<String, Array<RustItem>>();
+    itemsMap.set("probe", allItems);
+    let fp = wrapperFingerprint(new Map<String, String>(), "full", emptyMono(), inputs, itemsMap, emptyTraits(), emptyExt(), emptyNested(), emptyNested(), [], new Map<String, String>(), new Map<String, Array<String>>());
+    writeDump("fingerprint.txt", fp + "\n");
+}
+
+fn errOfEnsureResult(r: Result<String, String>): String {
+    switch r {
+        case.Err(e): return e;
+        case.Ok(v): return "";
+    }
+}
+
+fn withoutVendorDir(): String {
+    let saved = Env.get("RNX_VENDOR_DIR");
+    Env.set("RNX_VENDOR_DIR", "");
+    return saved;
+}
+
+fn restoreVendorDir(saved: String): Void {
+    Env.set("RNX_VENDOR_DIR", saved);
+}
+
+test fn loweringEnsureDumpEvidence() {
+    if dumpDir().length() == 0 {
+        return;
+    }
+    let savedVendor = withoutVendorDir();
+    let root = dumpDir() + "/ensure-root";
+    fs.removeAll(root);
+    fs.mkdirAll(root);
+    Env.set("RNX_CACHE_HOME", root + "/global-cache");
+    writeFixture(root + "/main.rnx", "export fn main(): Int \{ return 0 }\n");
+    let inputs = new BridgeInputs([], "rustc-test", "llvm-test", "x86_64-unknown-linux-gnu", BridgeProfile.Dev, LtoMode.Off, [], false, 1);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [simpleFn("probe_fn")]);
+    let lowering = lowerForDump(items);
+    let result = ensureLayoutWithLowering(root, "ensure-key", new Map<String, String>(), emptyMono(), inputs, items, emptyTraits(), new Map<String, Array<DroppedItem>>(), lowering);
+    let parts: Array<String> = [];
+    if result.isOk() {
+        parts.push("digest=" + result.unwrap() + "\n");
+    } else {
+        parts.push("error=" + errOfEnsureResult(result) + "\n");
+    }
+    let markerRes = fs.readText(root + "/.rnx-cache/rust-bridge/ensure-key/wrapper-layout");
+    let marker = "";
+    if markerRes.isOk() {
+        marker = markerRes.unwrap();
+    }
+    parts.push("marker=" + marker + "\n");
+    parts.push(dumpTreeText(root));
+    restoreVendorDir(savedVendor);
+    writeDump("ensure.txt", parts.join(""));
+}
