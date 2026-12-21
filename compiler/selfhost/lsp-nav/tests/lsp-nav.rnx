@@ -1,0 +1,83 @@
+//! Ported navigation tests. `compiler/frontend/src/lsp_nav.rs` carries
+//! five `#[cfg(test)]` cases, all ported here. The Rust assertions run
+//! against `NavIndex::find_symbol_at` with offsets derived by `rfind`
+//! plus a prefix length; this port derives the same byte offsets with a
+//! forward last-occurrence scan (the case sources are ASCII, so codepoint
+//! and byte indexes coincide) and asserts the same facts: the winning
+//! signature, member uniqueness inside and outside a class, `this`
+//! member resolution within the own class, type-name resolution through
+//! the bare-word fallback, and recursive-call resolution.
+import { parseModule } from "../../parser/lib";
+import {
+    NavIndex,
+    SymbolTarget
+} from "../lib";
+import { Module } from "../../lexer/lib";
+import { Diagnostic } from "../../diagnostics/lib";
+
+fn targetAtOffset(src: String, offset: Int): SymbolTarget? {
+    let r: Result<Module, Diagnostic> = parseModule(src);
+    switch r {
+        case.Ok(m):
+        let index = NavIndex.create(m, src);
+        return index.findSymbolAt(offset);
+        case.Err(e):
+        return null;
+    }
+}
+
+fn findLast(hay: String, needle: String): Int {
+    let at = -1;
+    let i = 0;
+    let nl = needle.length();
+    while i <= hay.length() - nl {
+        if hay.slice(i, i + nl) == needle {
+            at = i;
+        }
+        i = i + 1;
+    }
+    return at;
+}
+
+test fn laterDefInSameScopeWinsForUse() {
+    let src = "fn demo(): String \{\n    let x: Int = 1;\n    let x: String = \"a\";\n    return x;\n}\n";
+    let off = findLast(src, "return x") + 7;
+    let hit = targetAtOffset(src, off);
+    assert(hit != null, "use resolves");
+    assert((hit as SymbolTarget).signature == "let x: String", "later def wins");
+}
+
+test fn memberUseResolvesOnlyWhenUniqueOutsideClass() {
+    let unique = "class Only \{\n    let v: Int;\n}\nfn demo(o: Only): Int \{ return o.v; }\n";
+    let off = findLast(unique, "o.v") + 2;
+    let hit = targetAtOffset(unique, off);
+    assert(hit != null, "unique member resolves");
+    assert((hit as SymbolTarget).signature == "let v: Int", "member signature");
+    let ambiguous = "class A \{\n    let v: Int;\n}\nclass B \{\n    let v: String;\n}\nfn demo(a: A): Int \{ return a.v; }\n";
+    let off2 = findLast(ambiguous, "a.v") + 2;
+    assert(targetAtOffset(ambiguous, off2) == null, "ambiguous member does not resolve");
+}
+
+test fn thisMemberResolvesWithinOwnClass() {
+    let src = "class A \{\n    let v: Int;\n    fn get(): Int \{ return this.v; }\n}\nclass B \{\n    let v: String;\n}\n";
+    let off = findLast(src, "this.v") + 5;
+    let hit = targetAtOffset(src, off);
+    assert(hit != null, "this member resolves");
+    assert((hit as SymbolTarget).signature == "let v: Int", "this member signature");
+}
+
+test fn paramNameAnnotationResolvesViaWord() {
+    let src = "class Widget \{\n    let size: Int;\n}\nfn demo(w: Widget): Int \{ return w.size; }\n";
+    let off = findLast(src, "Widget");
+    let hit = targetAtOffset(src, off);
+    assert(hit != null, "type name resolves");
+    assert((hit as SymbolTarget).signature == "class Widget", "type signature");
+}
+
+test fn fnNameUseInsideBodyStillResolves() {
+    let src = "fn fact(n: Int): Int \{ return fact(n); }\n";
+    let hit = targetAtOffset(src, findLast(src, "fact(n)"));
+    assert(hit != null, "recursive call resolves");
+    let sig = (hit as SymbolTarget).signature;
+    assert(sig.slice(0, 8) == "fn fact(", "signature starts with fn fact(");
+}
