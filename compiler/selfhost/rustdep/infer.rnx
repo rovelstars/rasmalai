@@ -1,0 +1,2868 @@
+//! Monomorph inference from rnx call sites, ported from
+//! `compiler/frontend/src/rustdep/infer.rs`.
+//!
+//! `inferMonomorphs` derives monomorph tuples from rustdoc type
+//! parameter defaults and named trait implementors. The call-site
+//! passes (`inferFromRnxSources*` and `checkCallSiteBindings*`)
+//! parse user `.rnx` sources with the selfhost parser, index the
+//! Rust items by call key (the function name with underscores
+//! removed, lowercased), and walk the parsed modules collecting
+//! observed type arguments from explicit type arguments, literal
+//! arguments, receiver annotations, and local bindings. File
+//! parsing is serial here; the Rust rayon pools only change wall
+//! time, and results merge in file order either way.
+//!
+//! Rust tuple-keyed maps and sets travel as `String` keys joined
+//! with the `\u{1f}` separator (`tupleKey2` / `tupleKey3` from
+//! `types.rnx`), and monomorph tuples travel as separator-joined
+//! strings inside sets. Sorted iteration always snapshots a map's
+//! sorted keys once and walks the snapshot.
+//!
+//! Two seams differ from the Rust originals. The call-site hints
+//! the Rust pass publishes into an `abi.rs` global are returned
+//! through `inferFromRnxSourcesWithHints` instead, because the 7c
+//! abi port has no globals; and `rejectedAsyncFromLowering` takes
+//! the small `BridgeLoweringModel` below, since the `rustdoc.rs`
+//! workspace lowering it reads in Rust is a later slice.
+import {
+    Map,
+    Set,
+    sortBy
+} from "@std/collections";
+import {
+    Env
+} from "@std/env";
+import fs from "@std/fs";
+import {
+    Code,
+    Diagnostic,
+    Span,
+    spanNew
+} from "../diagnostics/lib";
+import {
+    Spanned,
+    Module,
+    Decl,
+    ImportSource,
+    ImportClause,
+    ImportDecl,
+    ClassMember,
+    FieldDecl,
+    FnDecl,
+    FnBody,
+    Block,
+    Stmt,
+    IfCond,
+    Else,
+    CatchClause,
+    SwitchCase,
+    SwitchExprCase,
+    SwitchExprBody,
+    ArrayElem,
+    RecordEntry,
+    recordEntryValue,
+    MapEntry,
+    mapEntryValue,
+    Expr,
+    InterpPart,
+    CallArg,
+    Type,
+    Param
+} from "../lexer/lib";
+import {
+    parseModuleAll
+} from "../parser/lib";
+import {
+    globalCacheDir
+} from "../cache/cache";
+import {
+    FnSig,
+    ImplBound,
+    KEY_SEP,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitDef,
+    TypeShape,
+    compareStrLists,
+    compareStrings,
+    rnxFunctionName,
+    rnxTypeName,
+    tupleKey2,
+    tupleKey3
+} from "./types";
+import {
+    AbiLowerPair,
+    BridgeFn,
+    lowerItems,
+    tySuffix
+} from "./abi";
+import {
+    CExport,
+    exportsFromItemsWithPromise
+} from "./wrapper";
+
+fn trimWs(s: String): String {
+    let a = 0;
+    while a < s.length() {
+        let c = s.charCodeAt(a);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            a = a + 1;
+        } else {
+            break;
+        }
+    }
+    let b = s.length();
+    while b > a {
+        let c = s.charCodeAt(b - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            b = b - 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(a, b);
+}
+
+fn joinPathLocal(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if b == "" {
+        return a;
+    }
+    if b.charCodeAt(0) == 47 {
+        return b;
+    }
+    if a.endsWith("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn baseNameLocal(p: String): String {
+    let end = p.length();
+    while end > 1 && p.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return "";
+    }
+    if end == 1 && p.charCodeAt(0) == 47 {
+        return "/";
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if p.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == -1 {
+        return p.slice(0, end);
+    }
+    return p.slice(cut + 1, end);
+}
+
+fn pathExtLocal(p: String): String {
+    let b = baseNameLocal(p);
+    let dot = -1;
+    let i = 0;
+    while i < b.length() {
+        if b.charCodeAt(i) == 46 {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if dot <= 0 {
+        return "";
+    }
+    return b.slice(dot, b.length());
+}
+
+fn startsWithPathLocal(p: String, prefix: String): Bool {
+    if prefix == "" {
+        return true;
+    }
+    if p == prefix {
+        return true;
+    }
+    let pre = prefix;
+    if !pre.endsWith("/") {
+        pre = pre + "/";
+    }
+    return p.startsWith(pre);
+}
+
+fn parseIndexStr(s: String): Int {
+    if s.length() == 0 {
+        return 0;
+    }
+    let out = 0;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        out = out * 10 + (c - 48);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn strInList(xs: Array<String>, s: String): Bool {
+    let i = 0;
+    while i < xs.length() {
+        if xs[i] == s {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn copyStrList(xs: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tupleEnc(t: Array<String>): String {
+    return t.join(KEY_SEP);
+}
+
+fn tupleDec(s: String): Array<String> {
+    if s == "" {
+        return[];
+    }
+    return s.split(KEY_SEP);
+}
+
+fn sortedTuplesOf(set: Set<String>): Array<Array<String>> {
+    let encs = set.sortedValues();
+    let out: Array<Array<String>> = [];
+    let i = 0;
+    while i < encs.length() {
+        out.push(tupleDec(encs[i]));
+        i = i + 1;
+    }
+    return sortBy<Array<String>>(out, (a: Array<String>, b: Array<String>): Int => compareStrLists(a, b));
+}
+
+fn strListEqualsLocal(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn callKey(name: String): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < name.length() {
+        let c = name.charCodeAt(i);
+        if c != 95 {
+            if c >= 65 && c <= 90 {
+                parts.push(name.slice(i, i + 1).toLowerCase());
+            } else {
+                parts.push(name.slice(i, i + 1));
+            }
+        }
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn declaredTypeParams(item: RustItem): Array<String> {
+    let sh: TypeShape? = item.shape;
+    if sh != null {
+        let s: TypeShape = sh as TypeShape;
+        switch s {
+            case.Struct(tp, flds, allPub):
+            if tp.length() != 0 {
+                return tp;
+            }
+            pass;
+            case.Enum(tp2, vars, aux):
+            if tp2.length() != 0 {
+                return tp2;
+            }
+            pass;
+            default: pass;
+        }
+    }
+    return item.typeParams;
+}
+
+fn allTypeParams(item: RustItem): Array<String> {
+    let out = copyStrList(declaredTypeParams(item));
+    let i = 0;
+    while i < item.fnTypeParams.length() {
+        out.push(item.fnTypeParams[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bindingParams(item: RustItem): Array<String> {
+    if item.owner != null && item.fnTypeParams.length() != 0 {
+        return item.fnTypeParams;
+    }
+    return declaredTypeParams(item);
+}
+
+fn isGenericSource(item: RustItem): Bool {
+    return declaredTypeParams(item).length() != 0 || item.isGeneric || item.fnTypeParams.length() != 0;
+}
+
+fn isConcreteRustType(name: String): Bool {
+    if name.length() == 1 {
+        let c = name.charCodeAt(0);
+        return (c >= 97 && c <= 122) || name == "_";
+    }
+    if name == "T" || name == "U" || name == "P" || name == "S" || name == "F" || name == "G" || name == "R" || name == "K" || name == "V" || name == "E" {
+        return false;
+    }
+    return true;
+}
+
+fn isNameableDefault(name: String): Bool {
+    if !isConcreteRustType(name) {
+        return false;
+    }
+    if !name.contains("::") {
+        return true;
+    }
+    return name.startsWith("std::") || name.startsWith("core::") || name.startsWith("alloc::");
+}
+
+fn suffixList(): Array<String> {
+    return["I32", "I64", "U32", "U64", "F64", "F32", "String", "Bool"];
+}
+
+fn suffixTyList(): Array<String> {
+    return["i32", "i64", "u32", "u64", "f64", "f32", "String", "bool"];
+}
+
+fn suffixType(name: String): String? {
+    let suffixes = suffixList();
+    let tys = suffixTyList();
+    let i = 0;
+    while i < suffixes.length() {
+        if name.endsWith(suffixes[i]) {
+            return tys[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn unsuffixedName(name: String): String {
+    let suffixes = suffixList();
+    let i = 0;
+    while i < suffixes.length() {
+        if name.length() > suffixes[i].length() && name.endsWith(suffixes[i]) {
+            return name.slice(0, name.length() - suffixes[i].length());
+        }
+        i = i + 1;
+    }
+    return name;
+}
+
+fn scalarNameList(): Array<String> {
+    return["i32", "i64", "u32", "u64", "f32", "f64", "bool", "String"];
+}
+
+fn inferMonomorphs(defaults: Map<String, Map<String, Array<String>>>, items: Map<String, Array<RustItem>>): Map<String, Array<Array<String>>> {
+    let out = new Map<String, Array<Array<String>>>();
+    let modulesSet = new Set<String>();
+    let dk = defaults.sortedKeys();
+    let di = 0;
+    while di < dk.length() {
+        modulesSet.add(dk[di]);
+        di = di + 1;
+    }
+    let ik = items.sortedKeys();
+    let ii = 0;
+    while ii < ik.length() {
+        modulesSet.add(ik[ii]);
+        ii = ii + 1;
+    }
+    let modules = modulesSet.sortedValues();
+    let mi = 0;
+    while mi < modules.length() {
+        let module = modules[mi];
+        mi = mi + 1;
+        let tuples = new Set<String>();
+        let entry: Map<String, Array<String>>? = defaults.get(module);
+        if entry != null {
+            let em = entry as Map<String, Array<String>>;
+            let names = em.sortedKeys();
+            let ni = 0;
+            while ni < names.length() {
+                let tuple = em.get(names[ni]) as Array<String>;
+                ni = ni + 1;
+                let allNameable = true;
+                let ti = 0;
+                while ti < tuple.length() {
+                    if !isNameableDefault(tuple[ti]) {
+                        allNameable = false;
+                    }
+                    ti = ti + 1;
+                }
+                if allNameable {
+                    tuples.add(tupleEnc(tuple));
+                }
+            }
+        }
+        let moduleItems: Array<RustItem> = [];
+        let got: Array<RustItem>? = items.get(module);
+        if got != null {
+            moduleItems = got as Array<RustItem>;
+        }
+        if tuples.len() != 0 {
+            out.set(module, sortedTuplesOf(tuples));
+            continue;
+        }
+        let publicTypes = new Set<String>();
+        let pi = 0;
+        while pi < moduleItems.length() {
+            let item = moduleItems[pi];
+            pi = pi + 1;
+            if item.owner == null && item.reachable && (item.kind == RustItemKind.Struct || item.kind == RustItemKind.Enum) {
+                publicTypes.add(item.name);
+            }
+        }
+        let implsByTrait = new Map<String, Set<String>>();
+        let impls = new Set<String>();
+        let qi = 0;
+        while qi < moduleItems.length() {
+            let item2 = moduleItems[qi];
+            qi = qi + 1;
+            let pairs = item2.traitImpls.sortedValues();
+            let xi = 0;
+            while xi < pairs.length() {
+                let pair = pairs[xi];
+                xi = xi + 1;
+                impls.add(pair);
+                let sep = pair.indexOf(KEY_SEP);
+                let traitName = sep >= 0? pair.slice(0, sep): pair;
+                let tyName = sep >= 0? pair.slice(sep + 1, pair.length()): "";
+                let existing: Set<String>? = implsByTrait.get(traitName);
+                let set2: Set<String>;
+                if existing == null {
+                    set2 = new Set<String>();
+                } else {
+                    set2 = existing as Set<String>;
+                }
+                set2.add(tyName);
+                implsByTrait.set(traitName, set2);
+            }
+        }
+        let boundSets = new Set<String>();
+        let bi = 0;
+        while bi < moduleItems.length() {
+            let item3 = moduleItems[bi];
+            bi = bi + 1;
+            let bounds = item3.implBounds;
+            let bj = 0;
+            while bj < bounds.length() {
+                let traits = bounds[bj].traits;
+                bj = bj + 1;
+                let filtered: Array<String> = [];
+                let fi = 0;
+                while fi < traits.length() {
+                    if traits[fi] != "Send" && traits[fi] != "Sync" {
+                        filtered.push(traits[fi]);
+                    }
+                    fi = fi + 1;
+                }
+                if filtered.length() != 0 {
+                    boundSets.add(tupleEnc(filtered));
+                }
+            }
+        }
+        let boundVals = boundSets.sortedValues();
+        let si = 0;
+        while si < boundVals.length() {
+            let traits2 = tupleDec(boundVals[si]);
+            si = si + 1;
+            let candidates = new Set<String>();
+            let ci = 0;
+            while ci < traits2.length() {
+                let typesAt: Set<String>? = implsByTrait.get(traits2[ci]);
+                ci = ci + 1;
+                if typesAt != null {
+                    let tys = (typesAt as Set<String>).sortedValues();
+                    let tj = 0;
+                    while tj < tys.length() {
+                        candidates.add(tys[tj]);
+                        tj = tj + 1;
+                    }
+                }
+            }
+            let candVals = candidates.sortedValues();
+            let kept: Array<String> = [];
+            let ki = 0;
+            while ki < candVals.length() {
+                let ty = candVals[ki];
+                ki = ki + 1;
+                if ty == "*" || !publicTypes.has(ty) || strInList(scalarNameList(), ty) {
+                    continue;
+                }
+                let allImpls = true;
+                let ai = 0;
+                while ai < traits2.length() {
+                    if !impls.has(tupleKey2(traits2[ai], ty)) {
+                        allImpls = false;
+                    }
+                    ai = ai + 1;
+                }
+                if allImpls {
+                    kept.push(ty);
+                }
+            }
+            if kept.length() == 1 {
+                tuples.add(tupleEnc([kept[0]]));
+            }
+        }
+        out.set(module, sortedTuplesOf(tuples));
+    }
+    return out;
+}
+
+export class CallIndexEntry {
+    let module: String;
+    let index: Int;
+
+    init(module: String, index: Int) {
+        this.module = module;
+        this.index = index;
+    }
+}
+
+class CallIndexBundle {
+    let moduleName: Map<String, String>;
+    let moduleNameOwner: Map<String, String>;
+    let globalName: Map<String, CallIndexEntry>;
+    let globalNameOwner: Map<String, CallIndexEntry>;
+
+    init(moduleName: Map<String, String>, moduleNameOwner: Map<String, String>, globalName: Map<String, CallIndexEntry>, globalNameOwner: Map<String, CallIndexEntry>) {
+        this.moduleName = moduleName;
+        this.moduleNameOwner = moduleNameOwner;
+        this.globalName = globalName;
+        this.globalNameOwner = globalNameOwner;
+    }
+}
+
+class CallSiteContext {
+    let named: Set<String>;
+    let opaquePaths: Map<String, String>;
+    let ownerPaths: Map<String, String>;
+    let ownerPathByName: Map<String, String>;
+    let imports: Map<String, String>;
+    let items: Map<String, Array<RustItem>>;
+    let moduleName: Map<String, String>;
+    let moduleNameOwner: Map<String, String>;
+    let globalName: Map<String, CallIndexEntry>;
+    let globalNameOwner: Map<String, CallIndexEntry>;
+
+    init(named: Set<String>, opaquePaths: Map<String, String>, ownerPaths: Map<String, String>, ownerPathByName: Map<String, String>, imports: Map<String, String>, items: Map<String, Array<RustItem>>, moduleName: Map<String, String>, moduleNameOwner: Map<String, String>, globalName: Map<String, CallIndexEntry>, globalNameOwner: Map<String, CallIndexEntry>) {
+        this.named = named;
+        this.opaquePaths = opaquePaths;
+        this.ownerPaths = ownerPaths;
+        this.ownerPathByName = ownerPathByName;
+        this.imports = imports;
+        this.items = items;
+        this.moduleName = moduleName;
+        this.moduleNameOwner = moduleNameOwner;
+        this.globalName = globalName;
+        this.globalNameOwner = globalNameOwner;
+    }
+}
+
+fn buildCallIndex(items: Map<String, Array<RustItem>>): CallIndexBundle {
+    let moduleName = new Map<String, String>();
+    let moduleNameOwner = new Map<String, String>();
+    let globalName = new Map<String, CallIndexEntry>();
+    let globalNameOwner = new Map<String, CallIndexEntry>();
+    let modules = items.sortedKeys();
+    let mi = 0;
+    while mi < modules.length() {
+        let module = modules[mi];
+        mi = mi + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let idx = 0;
+        while idx < moduleItems.length() {
+            let item = moduleItems[idx];
+            let key = callKey(rnxFunctionName(item.name));
+            let mkey = tupleKey2(module, key);
+            if !moduleName.has(mkey) {
+                moduleName.set(mkey, idx.toString());
+            }
+            if !globalName.has(key) {
+                globalName.set(key, new CallIndexEntry(module, idx));
+            }
+            let own: String? = item.owner;
+            if own != null {
+                let ownerKey = callKey(own as String);
+                let mokey = tupleKey3(module, key, ownerKey);
+                if !moduleNameOwner.has(mokey) {
+                    moduleNameOwner.set(mokey, idx.toString());
+                }
+                let gokey = tupleKey2(key, ownerKey);
+                if !globalNameOwner.has(gokey) {
+                    globalNameOwner.set(gokey, new CallIndexEntry(module, idx));
+                }
+            }
+            idx = idx + 1;
+        }
+    }
+    return new CallIndexBundle(moduleName, moduleNameOwner, globalName, globalNameOwner);
+}
+
+fn ownerPathOf(ctx: CallSiteContext, module: String, name: String): String? {
+    let v: String? = ctx.ownerPaths.get(tupleKey2(module, name));
+    return v;
+}
+
+fn anyOwnerPath(ctx: CallSiteContext, name: String): String? {
+    let v: String? = ctx.ownerPathByName.get(name);
+    return v;
+}
+
+fn rnxTypeArg(ty: Type, ctx: CallSiteContext): String? {
+    if ty.path.length() == 0 {
+        return null;
+    }
+    let other = ty.path[ty.path.length() - 1];
+    if other == "Int" || other == "Int32" {
+        return "i32";
+    }
+    if other == "Int8" {
+        return "i8";
+    }
+    if other == "Int16" {
+        return "i16";
+    }
+    if other == "Int64" {
+        return "i64";
+    }
+    if other == "UInt8" || other == "Byte" {
+        return "u8";
+    }
+    if other == "UInt16" {
+        return "u16";
+    }
+    if other == "UInt" || other == "UInt32" {
+        return "u32";
+    }
+    if other == "UInt64" {
+        return "u64";
+    }
+    if other == "Float" || other == "Float64" {
+        return "f64";
+    }
+    if other == "Float32" {
+        return "f32";
+    }
+    if other == "String" {
+        return "String";
+    }
+    if other == "Bool" {
+        return "bool";
+    }
+    if other == "Char" {
+        return "char";
+    }
+    let opq: String? = ctx.opaquePaths.get(other);
+    if opq != null {
+        return opq;
+    }
+    if ctx.named.has(other) {
+        return other;
+    }
+    return null;
+}
+
+fn rnxTypeToRust(ty: Type, ctx: CallSiteContext): String? {
+    if ty.path.length() == 0 {
+        return null;
+    }
+    let name = ty.path[ty.path.length() - 1];
+    let base: String? = ctx.opaquePaths.get(name);
+    if base == null {
+        base = anyOwnerPath(ctx, name);
+    }
+    if base == null {
+        return null;
+    }
+    let baseStr = base as String;
+    if ty.args.length() == 0 {
+        return baseStr;
+    }
+    let args: Array<String> = [];
+    let allOk = true;
+    let i = 0;
+    while i < ty.args.length() {
+        let a: String? = rnxTypeArg(ty.args[i], ctx);
+        i = i + 1;
+        if a == null {
+            allOk = false;
+        } else {
+            args.push(a as String);
+        }
+    }
+    if !allOk || args.length() != ty.args.length() {
+        return null;
+    }
+    return baseStr + "<" + args.join(", ") + ">";
+}
+
+fn literalType(expr: Expr): String? {
+    let e: Expr = expr;
+    switch e {
+        case.Int(n): return "i32";
+        case.Float(x): return "f64";
+        case.Bool(b): return "bool";
+        case.Interp(parts): return "String";
+        default: return null;
+    }
+}
+
+fn callArgTypes(typeArgs: Array<Type>, args: Array<CallArg>, ctx: CallSiteContext, bindings: Map<String, String>): Array<String> {
+    let types: Array<String> = [];
+    let i = 0;
+    while i < typeArgs.length() {
+        let t: String? = rnxTypeArg(typeArgs[i], ctx);
+        i = i + 1;
+        if t != null {
+            types.push(t as String);
+        }
+    }
+    let j = types.length();
+    while j < args.length() {
+        let arg = args[j];
+        j = j + 1;
+        let vnode: Expr = arg.value.node;
+        let ty: String? = null;
+        let ve: Expr = vnode;
+        switch ve {
+            case.Ident(nm):
+            let bv: String? = bindings.get(nm);
+            if bv != null {
+                ty = bv;
+            }
+            pass;
+            default:
+            ty = literalType(vnode);
+            pass;
+        }
+        if ty != null {
+            types.push(ty as String);
+        }
+    }
+    return types;
+}
+
+class FoundItem {
+    let module: String;
+    let item: RustItem;
+
+    init(module: String, item: RustItem) {
+        this.module = module;
+        this.item = item;
+    }
+}
+
+fn lookupFound(ctx: CallSiteContext, module: String, index: Int): FoundItem? {
+    let list: Array<RustItem>? = ctx.items.get(module);
+    if list == null {
+        return null;
+    }
+    let items2 = list as Array<RustItem>;
+    if index < 0 || index >= items2.length() {
+        return null;
+    }
+    return new FoundItem(module, items2[index]);
+}
+
+class TargetRef {
+    let target: String;
+    let receiver: String;
+    let hasTarget: Bool;
+    let hasReceiver: Bool;
+
+    init(target: String, receiver: String, hasTarget: Bool, hasReceiver: Bool) {
+        this.target = target;
+        this.receiver = receiver;
+        this.hasTarget = hasTarget;
+        this.hasReceiver = hasReceiver;
+    }
+}
+
+fn identNameOf(e: Expr): String? {
+    let c: Expr = e;
+    switch c {
+        case.Ident(nm): return nm;
+        default: return null;
+    }
+}
+
+fn calleeTarget(callee: Expr): TargetRef {
+    let c: Expr = callee;
+    switch c {
+        case.Ident(nm): return new TargetRef(nm, "", true, false);
+        case.Member(base, field):
+        let bn: String? = identNameOf(base.node);
+        if bn != null {
+            return new TargetRef(field, bn as String, true, true);
+        }
+        return new TargetRef(field, "", true, false);
+        default: return new TargetRef("", "", false, false);
+    }
+}
+
+fn callResultType(expr: Expr, ctx: CallSiteContext, bindings: Map<String, String>): String? {
+    let e: Expr = expr;
+    switch e {
+        case.New(target, typeArgs, args):
+        let base: String? = ctx.opaquePaths.get(target);
+        if base == null {
+            base = anyOwnerPath(ctx, target);
+        }
+        if base == null {
+            return null;
+        }
+        let baseStr = base as String;
+        let types = callArgTypes(typeArgs, args, ctx, bindings);
+        if types.length() == 0 {
+            return baseStr;
+        }
+        return baseStr + "<" + types.join(", ") + ">";
+
+        case.Call(callee, typeArgs2, args2, trailing):
+        let cnode: Expr = callee.node;
+        let cc: Expr = cnode;
+        switch cc {
+            case.Member(baseSp, field):
+            if field == "unwrap" || field == "expect" {
+                return callResultType(baseSp.node, ctx, bindings);
+            }
+            pass;
+            default: pass;
+        }
+        let tref = calleeTarget(callee.node);
+        if !tref.hasTarget {
+            return null;
+        }
+        let target = tref.target;
+        if tref.hasReceiver {
+            let op: String? = ctx.opaquePaths.get(tref.receiver);
+            if op != null {
+                return op;
+            }
+        }
+        let key = callKey(target);
+        let prefMod: String? = null;
+        if tref.hasReceiver {
+            let im: String? = ctx.imports.get(tref.receiver);
+            if im != null {
+                prefMod = im;
+            }
+        }
+        if prefMod == null {
+            let im2: String? = ctx.imports.get(target);
+            if im2 != null {
+                prefMod = im2;
+            }
+        }
+        let found: FoundItem? = null;
+        if prefMod != null {
+            let mod2 = prefMod as String;
+            let idxStr: String? = null;
+            if tref.hasReceiver {
+                idxStr = ctx.moduleNameOwner.get(tupleKey3(mod2, key, callKey(tref.receiver)));
+            } else {
+                idxStr = ctx.moduleName.get(tupleKey2(mod2, key));
+            }
+            if idxStr != null {
+                found = lookupFound(ctx, mod2, parseIndexStr(idxStr as String));
+            }
+        }
+        if found == null && tref.hasReceiver {
+            let ent: CallIndexEntry? = ctx.globalNameOwner.get(tupleKey2(key, callKey(tref.receiver)));
+            if ent != null {
+                let en = ent as CallIndexEntry;
+                found = lookupFound(ctx, en.module, en.index);
+            }
+        }
+        if found == null {
+            let ent2: CallIndexEntry? = ctx.globalName.get(key);
+            if ent2 != null {
+                let en2 = ent2 as CallIndexEntry;
+                found = lookupFound(ctx, en2.module, en2.index);
+            }
+        }
+        if found == null {
+            return null;
+        }
+        let fnd = found as FoundItem;
+        let base2: String? = null;
+        let fown: String? = fnd.item.owner;
+        if fown != null {
+            base2 = ownerPathOf(ctx, fnd.module, fown as String);
+        }
+        if base2 == null {
+            base2 = ownerPathOf(ctx, fnd.module, target);
+        }
+        if base2 == null {
+            return null;
+        }
+        let baseStr2 = base2 as String;
+        let types2 = callArgTypes(typeArgs2, args2, ctx, bindings);
+        if types2.length() == 0 {
+            let sig: FnSig? = fnd.item.typedSignature;
+            if sig != null {
+                if (sig as FnSig).result != null {
+                    let r: RnxTy = (sig as FnSig).result as RnxTy;
+                    switch r {
+                        case.Named(path, rargs):
+                        if rargs.length() == 0 && path.length() != 0 {
+                            let nm2 = path[path.length() - 1];
+                            if nm2 != "Self" {
+                                let p1: String? = ownerPathOf(ctx, fnd.module, nm2);
+                                if p1 != null {
+                                    return p1;
+                                }
+                                let p2: String? = ctx.opaquePaths.get(nm2);
+                                if p2 != null {
+                                    return p2;
+                                }
+                            }
+                        }
+                        pass;
+                        default: pass;
+                    }
+                }
+            }
+            return baseStr2;
+        }
+        return baseStr2 + "<" + types2.join(", ") + ">";
+
+        default: return null;
+    }
+}
+
+fn observedAdd(out: Map<String, Set<String>>, key: String, tuple: Array<String>) {
+    let existing: Set<String>? = out.get(key);
+    let set2: Set<String>;
+    if existing == null {
+        set2 = new Set<String>();
+    } else {
+        set2 = existing as Set<String>;
+    }
+    set2.add(tupleEnc(tuple));
+    out.set(key, set2);
+}
+
+fn collectExpr(expr: Expr, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let e: Expr = expr;
+    switch e {
+        case.New(target, typeArgs, args):
+        let types = callArgTypes(typeArgs, args, ctx, bindings);
+        let sfx: String? = suffixType(target);
+        if sfx != null {
+            let sty = sfx as String;
+            types.push(sty);
+            observedAdd(out, unsuffixedName(target), [sty]);
+        }
+        if types.length() != 0 {
+            observedAdd(out, target, types);
+        }
+        let ai = 0;
+        while ai < args.length() {
+            collectExpr(args[ai].value.node, ctx, annotations, bindings, out);
+            ai = ai + 1;
+        }
+        pass;
+        case.Call(callee, typeArgs2, args2, trailing):
+        let tref = calleeTarget(callee.node);
+        if tref.hasTarget {
+            let sfx2: String? = suffixType(tref.target);
+            if sfx2 != null {
+                observedAdd(out, unsuffixedName(tref.target), [sfx2 as String]);
+            }
+            let types2 = callArgTypes(typeArgs2, args2, ctx, bindings);
+            if types2.length() != 0 {
+                let combined: Array<String>? = null;
+                if tref.hasReceiver {
+                    let ann: Array<String>? = annotations.get(tref.receiver);
+                    if ann != null {
+                        combined = copyStrList(ann as Array<String>);
+                    }
+                }
+                if combined != null {
+                    let cmb = combined as Array<String>;
+                    let ci = 0;
+                    while ci < types2.length() {
+                        cmb.push(types2[ci]);
+                        ci = ci + 1;
+                    }
+                    observedAdd(out, tref.target, cmb);
+                } else {
+                    observedAdd(out, tref.target, types2);
+                }
+            }
+        }
+        collectExpr(callee.node, ctx, annotations, bindings, out);
+        let ai2 = 0;
+        while ai2 < args2.length() {
+            collectExpr(args2[ai2].value.node, ctx, annotations, bindings, out);
+            ai2 = ai2 + 1;
+        }
+        pass;
+        case.Cast(inner, tyOf):
+        collectExpr(inner.node, ctx, annotations, bindings, out);
+        pass;
+        case.Binary(op, lhs, rhs):
+        collectExpr(lhs.node, ctx, annotations, bindings, out);
+        collectExpr(rhs.node, ctx, annotations, bindings, out);
+        pass;
+        case.Unary(op2, rhs2):
+        collectExpr(rhs2.node, ctx, annotations, bindings, out);
+        pass;
+        case.Postfix(op3, inner3):
+        collectExpr(inner3.node, ctx, annotations, bindings, out);
+        pass;
+        case.Ternary(cond, thenE, elseE):
+        collectExpr(cond.node, ctx, annotations, bindings, out);
+        collectExpr(thenE.node, ctx, annotations, bindings, out);
+        collectExpr(elseE.node, ctx, annotations, bindings, out);
+        pass;
+        case.Coalesce(lhs2, rhs3):
+        collectExpr(lhs2.node, ctx, annotations, bindings, out);
+        collectExpr(rhs3.node, ctx, annotations, bindings, out);
+        pass;
+        case.Array(items):
+        let ii = 0;
+        while ii < items.length() {
+            collectExpr(items[ii].expr.node, ctx, annotations, bindings, out);
+            ii = ii + 1;
+        }
+        pass;
+        case.Record(items2):
+        let ii2 = 0;
+        while ii2 < items2.length() {
+            collectExpr(recordEntryValue(items2[ii2]).node, ctx, annotations, bindings, out);
+            ii2 = ii2 + 1;
+        }
+        pass;
+        case.MapLiteral(items3):
+        let ii3 = 0;
+        while ii3 < items3.length() {
+            collectExpr(mapEntryValue(items3[ii3]).node, ctx, annotations, bindings, out);
+            ii3 = ii3 + 1;
+        }
+        pass;
+        case.Index(baseE, idxE):
+        collectExpr(baseE.node, ctx, annotations, bindings, out);
+        collectExpr(idxE.node, ctx, annotations, bindings, out);
+        pass;
+        case.Member(baseE2, field2):
+        collectExpr(baseE2.node, ctx, annotations, bindings, out);
+        pass;
+        case.OptChain(baseE3, field3):
+        collectExpr(baseE3.node, ctx, annotations, bindings, out);
+        pass;
+        case.OptCall(baseE4, field4, args4):
+        collectExpr(baseE4.node, ctx, annotations, bindings, out);
+        let ai4 = 0;
+        while ai4 < args4.length() {
+            collectExpr(args4[ai4].value.node, ctx, annotations, bindings, out);
+            ai4 = ai4 + 1;
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn collectStmts(stmts: Array<Spanned<Stmt>>, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let i = 0;
+    while i < stmts.length() {
+        collectStmt(stmts[i].node, ctx, annotations, bindings, out);
+        i = i + 1;
+    }
+}
+
+fn collectStmt(stmt: Stmt, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let s: Stmt = stmt;
+    switch s {
+        case.Expr(e):
+        collectExpr(e.node, ctx, annotations, bindings, out);
+        pass;
+        case.Var(mut1, inf1, name, ty, value):
+        let tyOpt: Type? = ty;
+        if tyOpt != null {
+            let tval = tyOpt as Type;
+            let args: Array<String> = [];
+            let ti = 0;
+            while ti < tval.args.length() {
+                let a: String? = rnxTypeArg(tval.args[ti], ctx);
+                ti = ti + 1;
+                if a != null {
+                    args.push(a as String);
+                }
+            }
+            if args.length() != 0 {
+                annotations.set(name, args);
+            }
+            let rustTy: String? = rnxTypeToRust(tval, ctx);
+            if rustTy != null {
+                bindings.set(name, rustTy as String);
+            }
+        }
+        let resTy: String? = callResultType(value.node, ctx, bindings);
+        if resTy != null {
+            bindings.set(name, resTy as String);
+        }
+        collectExpr(value.node, ctx, annotations, bindings, out);
+        pass;
+        case.Assign(target, op, value2):
+        collectExpr(target.node, ctx, annotations, bindings, out);
+        collectExpr(value2.node, ctx, annotations, bindings, out);
+        pass;
+        case.If(cond, thenB, otherwise):
+        collectIfCond(cond, ctx, annotations, bindings, out);
+        collectStmts(thenB.stmts, ctx, annotations, bindings, out);
+        if otherwise != null {
+            collectElse(otherwise as Else, ctx, annotations, bindings, out);
+        }
+        pass;
+        case.While(cond2, body):
+        collectExpr(cond2.node, ctx, annotations, bindings, out);
+        collectStmts(body.stmts, ctx, annotations, bindings, out);
+        pass;
+        case.DoWhile(body2, cond3):
+        collectExpr(cond3.node, ctx, annotations, bindings, out);
+        collectStmts(body2.stmts, ctx, annotations, bindings, out);
+        pass;
+        case.For(bind, iter, body3):
+        collectExpr(iter.node, ctx, annotations, bindings, out);
+        collectStmts(body3.stmts, ctx, annotations, bindings, out);
+        pass;
+        case.Return(val):
+        let vOpt: Spanned<Expr>? = val;
+        if vOpt != null {
+            collectExpr((vOpt as Spanned<Expr>).node, ctx, annotations, bindings, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn collectIfCond(cond: IfCond, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let c: IfCond = cond;
+    switch c {
+        case.Expr(ce):
+        collectExpr(ce.node, ctx, annotations, bindings, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn collectElse(ow: Else, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let o: Else = ow;
+    switch o {
+        case.Block(bb):
+        collectStmts(bb.stmts, ctx, annotations, bindings, out);
+        pass;
+        case.If(si):
+        collectStmt(si.node, ctx, annotations, bindings, out);
+        pass;
+    }
+}
+
+fn collectFnBody(body: FnBody, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let b: FnBody = body;
+    switch b {
+        case.Block(blk):
+        collectStmts(blk.stmts, ctx, annotations, bindings, out);
+        pass;
+        case.Expr(ex):
+        collectExpr(ex.node, ctx, annotations, bindings, out);
+        pass;
+    }
+}
+
+fn collectModule(module: Module, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let di = 0;
+    while di < module.decls.length() {
+        let d: Decl = module.decls[di].node;
+        di = di + 1;
+        switch d {
+            case.Fn(f):
+            collectFnBody(f.body, ctx, annotations, bindings, out);
+            pass;
+            case.Class(vis, nm, tp, sup, ifaces, members, attrs, docs):
+            collectMembers(members, ctx, annotations, bindings, out);
+            pass;
+            case.Struct(vis2, nm2, tp2, members2, attrs2, docs2):
+            collectMembers(members2, ctx, annotations, bindings, out);
+            pass;
+            case.Trait(vis3, nm3, members3, docs3):
+            collectMembers(members3, ctx, annotations, bindings, out);
+            pass;
+            case.Const(vis4, nm4, ty4, value4, docs4):
+            collectExpr(value4.node, ctx, annotations, bindings, out);
+            pass;
+            case.Stmt(stmtSp):
+            collectStmt(stmtSp.node, ctx, annotations, bindings, out);
+            pass;
+            default: pass;
+        }
+    }
+}
+
+fn collectMembers(members: Array<Spanned<ClassMember>>, ctx: CallSiteContext, annotations: Map<String, Array<String>>, bindings: Map<String, String>, out: Map<String, Set<String>>) {
+    let i = 0;
+    while i < members.length() {
+        let m: ClassMember = members[i].node;
+        i = i + 1;
+        switch m {
+            case.Method(f):
+            collectFnBody(f.body, ctx, annotations, bindings, out);
+            pass;
+            case.Init(params, body):
+            collectStmts(body.stmts, ctx, annotations, bindings, out);
+            pass;
+            case.OnReload(params2, body2):
+            collectStmts(body2.stmts, ctx, annotations, bindings, out);
+            pass;
+            default: pass;
+        }
+    }
+}
+
+export class RnxSourceTree {
+    let files: Array<String>;
+    let modules: Array<Module>;
+    let present: Array<Bool>;
+    let visited: Set<String>;
+
+    init(files: Array<String>, modules: Array<Module>, present: Array<Bool>, visited: Set<String>) {
+        this.files = files;
+        this.modules = modules;
+        this.present = present;
+        this.visited = visited;
+    }
+}
+
+fn dummyModule(): Module {
+    return new Module([], [], "", [], false);
+}
+
+fn rnxFiles(root: String, out: Array<String>, visited: Set<String>) {
+    let canonRes = fs.canonicalize(root);
+    if canonRes.isErr() {
+        return;
+    }
+    let canon = canonRes.unwrap();
+    if visited.has(canon) {
+        return;
+    }
+    visited.add(canon);
+    let cacheInside = "";
+    let cacheCanonRes = fs.canonicalize(globalCacheDir());
+    if cacheCanonRes.isOk() {
+        let cacheCanon = cacheCanonRes.unwrap();
+        if startsWithPathLocal(cacheCanon, canon) {
+            cacheInside = cacheCanon;
+        }
+    }
+    let readRes = fs.readDir(root);
+    if readRes.isErr() {
+        return;
+    }
+    let names = sortBy<String>(readRes.unwrap(), (a: String, b: String): Int => compareStrings(a, b));
+    let i = 0;
+    while i < names.length() {
+        let name = names[i];
+        i = i + 1;
+        if name == ".rnx-cache" || name == "target" || name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let path = joinPathLocal(root, name);
+        let statRes = fs.stat(path);
+        if statRes.isErr() {
+            continue;
+        }
+        let st = statRes.unwrap();
+        let isDir = false;
+        if st.isLink {
+            let targetRes = fs.canonicalize(path);
+            if targetRes.isOk() {
+                let tstRes = fs.stat(targetRes.unwrap());
+                if tstRes.isOk() {
+                    isDir = tstRes.unwrap().isDir;
+                }
+            }
+        } else {
+            isDir = st.isDir;
+        }
+        if isDir {
+            if cacheInside.length() != 0 {
+                let dirCanonRes = fs.canonicalize(path);
+                if dirCanonRes.isOk() && startsWithPathLocal(dirCanonRes.unwrap(), cacheInside) {
+                    continue;
+                }
+            }
+            rnxFiles(path, out, visited);
+        } else if pathExtLocal(path) == ".rnx" {
+            out.push(path);
+        }
+    }
+}
+
+fn parseOneFile(file: String, modules: Array<Module>, present: Array<Bool>) {
+    let readRes = fs.readText(file);
+    if readRes.isErr() {
+        modules.push(dummyModule());
+        present.push(false);
+        return;
+    }
+    let src = readRes.unwrap();
+    let r = parseModuleAll(src);
+    if r.isOk() {
+        modules.push(r.unwrap());
+        present.push(true);
+    } else {
+        modules.push(dummyModule());
+        present.push(false);
+    }
+}
+
+fn parseRnxFilesInto(files: Array<String>, modules: Array<Module>, present: Array<Bool>) {
+    let i = 0;
+    while i < files.length() {
+        parseOneFile(files[i], modules, present);
+        i = i + 1;
+    }
+    pass;
+}
+
+fn parseRnxSourceTree(root: String): RnxSourceTree {
+    let files: Array<String> = [];
+    let visited = new Set<String>();
+    rnxFiles(root, files, visited);
+    let modules: Array<Module> = [];
+    let present: Array<Bool> = [];
+    parseRnxFilesInto(files, modules, present);
+    return new RnxSourceTree(files, modules, present, visited);
+}
+
+export class GenericBounds {
+    let params: Array<String>;
+    let bounds: Array<ImplBound>;
+
+    init(params: Array<String>, bounds: Array<ImplBound>) {
+        this.params = params;
+        this.bounds = bounds;
+    }
+}
+
+fn checkBindingArgs(target: String, typeArgs: Array<Type>, span: Span, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, isNew: Bool, file: String, out: Array<Diagnostic>) {
+    if isNew && !bridgeNew.has(callKey(target)) {
+        return;
+    }
+    let gb: GenericBounds? = generics.get(callKey(target));
+    if gb == null {
+        return;
+    }
+    let g = gb as GenericBounds;
+    let slot = 0;
+    while slot < typeArgs.length() {
+        let ty = typeArgs[slot];
+        let cur = slot;
+        slot = slot + 1;
+        if ty.path.length() == 0 {
+            continue;
+        }
+        let arg = ty.path[ty.path.length() - 1];
+        let isScalar = arg == "Int" || arg == "Int32" || arg == "Int64" || arg == "UInt" || arg == "UInt32" || arg == "UInt64" || arg == "Float" || arg == "Float32" || arg == "Float64" || arg == "String" || arg == "Bool" || arg == "Void";
+        if isScalar || named.has(arg) {
+            continue;
+        }
+        let param = cur < g.params.length()? g.params[cur]: "T" + cur.toString();
+        let bound = "a lowerable rnx type";
+        let bi = 0;
+        while bi < g.bounds.length() {
+            if g.bounds[bi].name == param {
+                bound = g.bounds[bi].traits.join(" + ");
+                bi = g.bounds.length();
+            } else {
+                bi = bi + 1;
+            }
+        }
+        let diag = new Diagnostic(Code.E108, "cannot bind type parameter `" + param + "` to `" + arg + "` at this call; bound is `" + bound + "`").withFile(file);
+        let sp2: Span? = spanNew(span.start, span.end);
+        if sp2 != null {
+            diag.withSpan(sp2 as Span);
+        }
+        out.push(diag);
+    }
+}
+
+fn checkBindingExpr(expr: Spanned<Expr>, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let e: Expr = expr.node;
+    switch e {
+        case.New(target, typeArgs, args):
+        checkBindingArgs(target, typeArgs, expr.span, generics, named, bridgeNew, true, file, out);
+        let ai = 0;
+        while ai < args.length() {
+            checkBindingExpr(args[ai].value, generics, named, bridgeNew, file, out);
+            ai = ai + 1;
+        }
+        pass;
+        case.Call(callee, typeArgs2, args2, trailing):
+        let tref = calleeTarget(callee.node);
+        if tref.hasTarget {
+            checkBindingArgs(tref.target, typeArgs2, expr.span, generics, named, bridgeNew, false, file, out);
+        }
+        checkBindingExpr(callee, generics, named, bridgeNew, file, out);
+        let ai2 = 0;
+        while ai2 < args2.length() {
+            checkBindingExpr(args2[ai2].value, generics, named, bridgeNew, file, out);
+            ai2 = ai2 + 1;
+        }
+        let tr: Block? = trailing;
+        if tr != null {
+            checkBindingStmts((tr as Block).stmts, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        case.Cast(inner, tyOf):
+        checkBindingExpr(inner, generics, named, bridgeNew, file, out);
+        pass;
+        case.Unary(op, rhs):
+        checkBindingExpr(rhs, generics, named, bridgeNew, file, out);
+        pass;
+        case.Postfix(op2, inner2):
+        checkBindingExpr(inner2, generics, named, bridgeNew, file, out);
+        pass;
+        case.Member(baseE, field):
+        checkBindingExpr(baseE, generics, named, bridgeNew, file, out);
+        pass;
+        case.OptChain(baseE2, field2):
+        checkBindingExpr(baseE2, generics, named, bridgeNew, file, out);
+        pass;
+        case.TupleGet(baseE3, idx):
+        checkBindingExpr(baseE3, generics, named, bridgeNew, file, out);
+        pass;
+        case.Is(baseE4, ty4):
+        checkBindingExpr(baseE4, generics, named, bridgeNew, file, out);
+        pass;
+        case.Await(inner3):
+        checkBindingExpr(inner3, generics, named, bridgeNew, file, out);
+        pass;
+        case.Propagate(inner4):
+        checkBindingExpr(inner4, generics, named, bridgeNew, file, out);
+        pass;
+        case.Binary(op3, lhs, rhs2):
+        checkBindingExpr(lhs, generics, named, bridgeNew, file, out);
+        checkBindingExpr(rhs2, generics, named, bridgeNew, file, out);
+        pass;
+        case.Coalesce(lhs2, rhs3):
+        checkBindingExpr(lhs2, generics, named, bridgeNew, file, out);
+        checkBindingExpr(rhs3, generics, named, bridgeNew, file, out);
+        pass;
+        case.Ternary(cond, thenE, elseE):
+        checkBindingExpr(cond, generics, named, bridgeNew, file, out);
+        checkBindingExpr(thenE, generics, named, bridgeNew, file, out);
+        checkBindingExpr(elseE, generics, named, bridgeNew, file, out);
+        pass;
+        case.Range(lo, hi, incl):
+        checkBindingExpr(lo, generics, named, bridgeNew, file, out);
+        checkBindingExpr(hi, generics, named, bridgeNew, file, out);
+        pass;
+        case.Index(baseE5, idxE):
+        checkBindingExpr(baseE5, generics, named, bridgeNew, file, out);
+        checkBindingExpr(idxE, generics, named, bridgeNew, file, out);
+        pass;
+        case.Array(items):
+        let ii = 0;
+        while ii < items.length() {
+            checkBindingExpr(items[ii].expr, generics, named, bridgeNew, file, out);
+            ii = ii + 1;
+        }
+        pass;
+        case.Tuple(items2):
+        let ii2 = 0;
+        while ii2 < items2.length() {
+            checkBindingExpr(items2[ii2], generics, named, bridgeNew, file, out);
+            ii2 = ii2 + 1;
+        }
+        pass;
+        case.Record(items3):
+        let ii3 = 0;
+        while ii3 < items3.length() {
+            checkBindingExpr(recordEntryValue(items3[ii3]), generics, named, bridgeNew, file, out);
+            ii3 = ii3 + 1;
+        }
+        pass;
+        case.MapLiteral(items4):
+        let ii4 = 0;
+        while ii4 < items4.length() {
+            checkBindingExpr(mapEntryValue(items4[ii4]), generics, named, bridgeNew, file, out);
+            ii4 = ii4 + 1;
+        }
+        pass;
+        case.OptCall(baseE6, field3, args3):
+        checkBindingExpr(baseE6, generics, named, bridgeNew, file, out);
+        let ai3 = 0;
+        while ai3 < args3.length() {
+            checkBindingExpr(args3[ai3].value, generics, named, bridgeNew, file, out);
+            ai3 = ai3 + 1;
+        }
+        pass;
+        case.Interp(parts):
+        let pi = 0;
+        while pi < parts.length() {
+            checkBindingInterpPart(parts[pi], generics, named, bridgeNew, file, out);
+            pi = pi + 1;
+        }
+        pass;
+        case.Macro(mname, margs, mflag):
+        let mi2 = 0;
+        while mi2 < margs.length() {
+            checkBindingExpr(margs[mi2], generics, named, bridgeNew, file, out);
+            mi2 = mi2 + 1;
+        }
+        pass;
+        case.Closure(isAsync, isGen, params, retTy, isStatic, body):
+        let qi = 0;
+        while qi < params.length() {
+            let dv: Spanned<Expr>? = params[qi].defaultValue;
+            qi = qi + 1;
+            if dv != null {
+                checkBindingExpr(dv as Spanned<Expr>, generics, named, bridgeNew, file, out);
+            }
+        }
+        checkBindingBody(body, generics, named, bridgeNew, file, out);
+        pass;
+        case.UnsafeBlock(blk):
+        checkBindingStmts(blk.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.Switch(scrut, cases, defBody):
+        checkBindingExpr(scrut, generics, named, bridgeNew, file, out);
+        let ci = 0;
+        while ci < cases.length() {
+            let cse = cases[ci];
+            ci = ci + 1;
+            let gd: Spanned<Expr>? = cse.guardExpr;
+            if gd != null {
+                checkBindingExpr(gd as Spanned<Expr>, generics, named, bridgeNew, file, out);
+            }
+            checkBindingSwitchBody(cse.body, generics, named, bridgeNew, file, out);
+        }
+        if defBody != null {
+            checkBindingSwitchBody(defBody as SwitchExprBody, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn checkBindingIfCond(cond: IfCond, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let c: IfCond = cond;
+    switch c {
+        case.Expr(ce):
+        checkBindingExpr(ce, generics, named, bridgeNew, file, out);
+        pass;
+        case.Let(lname, lval):
+        checkBindingExpr(lval, generics, named, bridgeNew, file, out);
+        pass;
+    }
+}
+
+fn checkBindingInterpPart(part: InterpPart, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let p: InterpPart = part;
+    switch p {
+        case.Expr(inner5):
+        checkBindingExpr(inner5, generics, named, bridgeNew, file, out);
+        pass;
+        default: pass;
+    }
+}
+
+fn checkBindingElse(ow: Else, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let o: Else = ow;
+    switch o {
+        case.Block(bb):
+        checkBindingStmts(bb.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.If(si):
+        checkBindingStmt(si, generics, named, bridgeNew, file, out);
+        pass;
+    }
+}
+
+fn checkBindingSwitchBody(body: SwitchExprBody, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let b: SwitchExprBody = body;
+    switch b {
+        case.Expr(ex):
+        checkBindingExpr(ex, generics, named, bridgeNew, file, out);
+        pass;
+        case.Block(blk):
+        checkBindingStmts(blk.stmts, generics, named, bridgeNew, file, out);
+        pass;
+    }
+}
+
+fn checkBindingBody(body: FnBody, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let b: FnBody = body;
+    switch b {
+        case.Block(blk):
+        checkBindingStmts(blk.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.Expr(ex):
+        checkBindingExpr(ex, generics, named, bridgeNew, file, out);
+        pass;
+    }
+}
+
+fn checkBindingStmts(stmts: Array<Spanned<Stmt>>, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let i = 0;
+    while i < stmts.length() {
+        checkBindingStmt(stmts[i], generics, named, bridgeNew, file, out);
+        i = i + 1;
+    }
+}
+
+fn checkBindingStmt(stmt: Spanned<Stmt>, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let s: Stmt = stmt.node;
+    switch s {
+        case.Expr(ex):
+        checkBindingExpr(ex, generics, named, bridgeNew, file, out);
+        pass;
+        case.Assert(ex2):
+        checkBindingExpr(ex2, generics, named, bridgeNew, file, out);
+        pass;
+        case.Throw(val):
+        let vOpt: Spanned<Expr>? = val;
+        if vOpt != null {
+            checkBindingExpr(vOpt as Spanned<Expr>, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        case.Spread(val2):
+        checkBindingExpr(val2, generics, named, bridgeNew, file, out);
+        pass;
+        case.Var(mut1, inf1, name, ty, value):
+        checkBindingExpr(value, generics, named, bridgeNew, file, out);
+        pass;
+        case.DestructureTuple(names2, ty2, value2):
+        checkBindingExpr(value2, generics, named, bridgeNew, file, out);
+        pass;
+        case.DestructureRecord(fields, patName, value3):
+        checkBindingExpr(value3, generics, named, bridgeNew, file, out);
+        pass;
+        case.DestructureArray(names3, patName2, value4):
+        checkBindingExpr(value4, generics, named, bridgeNew, file, out);
+        pass;
+        case.Assign(target, op, value5):
+        checkBindingExpr(target, generics, named, bridgeNew, file, out);
+        checkBindingExpr(value5, generics, named, bridgeNew, file, out);
+        pass;
+        case.If(cond, thenB, otherwise):
+        checkBindingIfCond(cond, generics, named, bridgeNew, file, out);
+        checkBindingStmts(thenB.stmts, generics, named, bridgeNew, file, out);
+        if otherwise != null {
+            checkBindingElse(otherwise as Else, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        case.For(bind, iter, body):
+        checkBindingExpr(iter, generics, named, bridgeNew, file, out);
+        checkBindingStmts(body.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.While(cond2, body2):
+        checkBindingExpr(cond2, generics, named, bridgeNew, file, out);
+        checkBindingStmts(body2.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.DoWhile(body3, cond3):
+        checkBindingStmts(body3.stmts, generics, named, bridgeNew, file, out);
+        checkBindingExpr(cond3, generics, named, bridgeNew, file, out);
+        pass;
+        case.Switch(scrut, cases, defStmts):
+        checkBindingExpr(scrut, generics, named, bridgeNew, file, out);
+        let ci = 0;
+        while ci < cases.length() {
+            let cse = cases[ci];
+            ci = ci + 1;
+            let gd: Spanned<Expr>? = cse.guardExpr;
+            if gd != null {
+                checkBindingExpr(gd as Spanned<Expr>, generics, named, bridgeNew, file, out);
+            }
+            checkBindingStmts(cse.body, generics, named, bridgeNew, file, out);
+        }
+        let ds: Array<Spanned<Stmt>>? = defStmts;
+        if ds != null {
+            checkBindingStmts(ds as Array<Spanned<Stmt>>, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        case.Return(val3):
+        let vOpt2: Spanned<Expr>? = val3;
+        if vOpt2 != null {
+            checkBindingExpr(vOpt2 as Spanned<Expr>, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        case.Defer(blk2):
+        checkBindingStmts(blk2.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.UnsafeBlock(blk3):
+        checkBindingStmts(blk3.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.ArenaBlock(aval, blk4):
+        checkBindingStmts(blk4.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.Slot(slotName, blk5):
+        checkBindingStmts(blk5.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.Guard(gname, gval, gother):
+        checkBindingExpr(gval, generics, named, bridgeNew, file, out);
+        checkBindingStmts(gother.stmts, generics, named, bridgeNew, file, out);
+        pass;
+        case.Try(body4, catchC, finallyB):
+        checkBindingStmts(body4.stmts, generics, named, bridgeNew, file, out);
+        let cc: CatchClause? = catchC;
+        if cc != null {
+            checkBindingStmts((cc as CatchClause).body.stmts, generics, named, bridgeNew, file, out);
+        }
+        let fb: Block? = finallyB;
+        if fb != null {
+            checkBindingStmts((fb as Block).stmts, generics, named, bridgeNew, file, out);
+        }
+        pass;
+        default: pass;
+    }
+}
+
+fn bridgeNewFromImports(module: Module): Set<String> {
+    let out = new Set<String>();
+    let di = 0;
+    while di < module.decls.length() {
+        let d: Decl = module.decls[di].node;
+        di = di + 1;
+        switch d {
+            case.Import(imp):
+            let impDecl: ImportDecl = imp;
+            let src: ImportSource = impDecl.source;
+            switch src {
+                case.Module(srcText):
+                if srcText.startsWith("@") || srcText.startsWith(".") {
+                    pass;
+                } else {
+                    let cl: ImportClause = impDecl.clause;
+                    switch cl {
+                        case.Named(specs):
+                        let si = 0;
+                        while si < specs.length() {
+                            let spec = specs[si];
+                            si = si + 1;
+                            let aliasOpt: String? = spec.alias;
+                            let nm = aliasOpt != null? (aliasOpt as String): spec.name;
+                            out.add(callKey(nm));
+                        }
+                        pass;
+                        case.Default(dname):
+                        out.add(callKey(dname));
+                        pass;
+                        case.DefaultAndNamed(dname2, specs2):
+                        out.add(callKey(dname2));
+                        pass;
+                        default: pass;
+                    }
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+    }
+    return out;
+}
+
+fn checkBindingMembers(members: Array<Spanned<ClassMember>>, generics: Map<String, GenericBounds>, named: Set<String>, bridgeNew: Set<String>, file: String, out: Array<Diagnostic>) {
+    let i = 0;
+    while i < members.length() {
+        let m: ClassMember = members[i].node;
+        i = i + 1;
+        switch m {
+            case.Method(f):
+            checkBindingBody(f.body, generics, named, bridgeNew, file, out);
+            pass;
+            case.Field(field):
+            let fv: Spanned<Expr>? = field.value;
+            if fv != null {
+                checkBindingExpr(fv as Spanned<Expr>, generics, named, bridgeNew, file, out);
+            }
+            pass;
+            case.Init(params, body):
+            checkBindingStmts(body.stmts, generics, named, bridgeNew, file, out);
+            pass;
+            case.OnReload(params2, body2):
+            checkBindingStmts(body2.stmts, generics, named, bridgeNew, file, out);
+            pass;
+            case.Deinit(body3):
+            checkBindingStmts(body3.stmts, generics, named, bridgeNew, file, out);
+            pass;
+        }
+    }
+}
+
+fn checkBindingModule(module: Module, generics: Map<String, GenericBounds>, named: Set<String>, file: String, out: Array<Diagnostic>) {
+    let bridgeNew = bridgeNewFromImports(module);
+    let di = 0;
+    while di < module.decls.length() {
+        let d: Decl = module.decls[di].node;
+        di = di + 1;
+        switch d {
+            case.Fn(f):
+            checkBindingBody(f.body, generics, named, bridgeNew, file, out);
+            pass;
+            case.Class(vis, nm, tp, sup, ifaces, members, attrs, docs):
+            checkBindingMembers(members, generics, named, bridgeNew, file, out);
+            pass;
+            case.Struct(vis2, nm2, tp2, members2, attrs2, docs2):
+            checkBindingMembers(members2, generics, named, bridgeNew, file, out);
+            pass;
+            case.Trait(vis3, nm3, members3, docs3):
+            checkBindingMembers(members3, generics, named, bridgeNew, file, out);
+            pass;
+            case.Interface(vis4, nm4, ges, members4, docs4):
+            checkBindingMembers(members4, generics, named, bridgeNew, file, out);
+            pass;
+            case.Extension(vis5, extTy, members5, docs5):
+            checkBindingMembers(members5, generics, named, bridgeNew, file, out);
+            pass;
+            case.Const(vis6, nm6, ty6, value6, docs6):
+            checkBindingExpr(value6, generics, named, bridgeNew, file, out);
+            pass;
+            case.ExportDefault(expDef):
+            checkBindingExpr(expDef.expr, generics, named, bridgeNew, file, out);
+            pass;
+            case.Stmt(stmtSp):
+            checkBindingStmt(stmtSp, generics, named, bridgeNew, file, out);
+            pass;
+            default: pass;
+        }
+    }
+}
+
+fn checkCallSiteBindingsWithOpqTree(tree: RnxSourceTree, items: Map<String, Array<RustItem>>, opaquePaths: Map<String, String>): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let generics = new Map<String, GenericBounds>();
+    let named = new Set<String>();
+    let ok = opaquePaths.sortedKeys();
+    let oi = 0;
+    while oi < ok.length() {
+        named.add(ok[oi]);
+        oi = oi + 1;
+    }
+    let modules = items.sortedKeys();
+    let mi = 0;
+    while mi < modules.length() {
+        let moduleItems = items.get(modules[mi]) as Array<RustItem>;
+        mi = mi + 1;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            named.add(item.name);
+            let params = bindingParams(item);
+            if params.length() != 0 {
+                generics.set(callKey(rnxFunctionName(item.name)), new GenericBounds(copyStrList(params), item.implBounds));
+            }
+        }
+    }
+    let fi = 0;
+    while fi < tree.files.length() {
+        if tree.present[fi] {
+            checkBindingModule(tree.modules[fi], generics, named, tree.files[fi], out);
+        }
+        fi = fi + 1;
+    }
+    return out;
+}
+
+fn checkCallSiteBindingsWithOpq(root: String, items: Map<String, Array<RustItem>>, opaquePaths: Map<String, String>): Array<Diagnostic> {
+    let tree = parseRnxSourceTree(root);
+    return checkCallSiteBindingsWithOpqTree(tree, items, opaquePaths);
+}
+
+fn checkCallSiteBindings(root: String, items: Map<String, Array<RustItem>>): Array<Diagnostic> {
+    return checkCallSiteBindingsWithOpq(root, items, new Map<String, String>());
+}
+
+fn observedForItem(item: RustItem, observed: Map<String, Set<String>>): Set<String> {
+    let key = callKey(rnxFunctionName(item.name));
+    let out = new Set<String>();
+    let direct: Set<String>? = observed.get(key);
+    if direct != null {
+        let vals = (direct as Set<String>).sortedValues();
+        let i = 0;
+        while i < vals.length() {
+            out.add(vals[i]);
+            i = i + 1;
+        }
+    }
+    let rawKey = callKey(item.name);
+    if rawKey != key {
+        let extra: Set<String>? = observed.get(rawKey);
+        if extra != null {
+            let vals2 = (extra as Set<String>).sortedValues();
+            let j = 0;
+            while j < vals2.length() {
+                out.add(vals2[j]);
+                j = j + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn tyMentionsParam(ty: RnxTy, param: String): Bool {
+    let t: RnxTy = ty;
+    switch t {
+        case.Slice(inner):
+        return simpleLowerableTy(inner);
+        case.Vec(inner2):
+        return simpleLowerableTy(inner2);
+        case.Option(inner3):
+        return simpleLowerableTy(inner3);
+        case.Ref(mut1, inner4):
+        return simpleLowerableTy(inner4);
+        case.Result(okT, errT):
+        return simpleLowerableTy(okT) && simpleLowerableTy(errT);
+        case.Tuple(items):
+        let ti = 0;
+        while ti < items.length() {
+            if !simpleLowerableTy(items[ti]) {
+                return false;
+            }
+            ti = ti + 1;
+        }
+        return true;
+        case.Named(path, targs):
+        return path.length() == 1 && path[0] == param;
+        case.Slice(inner):
+        return tyMentionsParam(inner, param);
+        case.Vec(inner2):
+        return tyMentionsParam(inner2, param);
+        case.Option(inner3):
+        return tyMentionsParam(inner3, param);
+        case.Future(inner4):
+        return tyMentionsParam(inner4, param);
+        case.Iterator(inner5):
+        return tyMentionsParam(inner5, param);
+        case.Array(inner6, n):
+        return tyMentionsParam(inner6, param);
+        case.Ref(mut1, inner7):
+        return tyMentionsParam(inner7, param);
+        case.Ptr(mut2, inner8):
+        return tyMentionsParam(inner8, param);
+        case.Result(okT, errT):
+        return tyMentionsParam(okT, param) || tyMentionsParam(errT, param);
+        case.Tuple(items):
+        let i = 0;
+        while i < items.length() {
+            if tyMentionsParam(items[i], param) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+        case.Assoc(selfTy, traitPath, traitArgs, aname, aargs):
+        if tyMentionsParam(selfTy, param) {
+            return true;
+        }
+        let j = 0;
+        while j < traitArgs.length() {
+            if tyMentionsParam(traitArgs[j], param) {
+                return true;
+            }
+            j = j + 1;
+        }
+        let k = 0;
+        while k < aargs.length() {
+            if tyMentionsParam(aargs[k], param) {
+                return true;
+            }
+            k = k + 1;
+        }
+        return false;
+        case.ImplTrait(tkind, tname, traits, autos, life, target):
+        let m = 0;
+        while m < traits.length() {
+            let targs2 = traits[m].args;
+            let n = 0;
+            while n < targs2.length() {
+                if tyMentionsParam(targs2[n], param) {
+                    return true;
+                }
+                n = n + 1;
+            }
+            m = m + 1;
+        }
+        return tyMentionsParam(target, param);
+        default: return false;
+    }
+}
+
+fn symbolicBoundIndex(item: RustItem, ty: RnxTy): Int {
+    let t: RnxTy = ty;
+    switch t {
+        case.Named(path, targs):
+        if path.length() != 1 || targs.length() != 0 {
+            return -1;
+        }
+        let params = allTypeParams(item);
+        let i = 0;
+        while i < params.length() {
+            if params[i] == path[0] {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+        default: return -1;
+    }
+}
+
+fn traitKeyedCallSiteTuples(items: Map<String, Array<RustItem>>, observed: Map<String, Set<String>>): Map<String, Array<Array<String>>> {
+    let byTrait = new Map<String, Set<String>>();
+    let modules = items.sortedKeys();
+    let mi = 0;
+    while mi < modules.length() {
+        let moduleItems = items.get(modules[mi]) as Array<RustItem>;
+        mi = mi + 1;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            if item.traitBounds.len() == 0 {
+                continue;
+            }
+            let params = allTypeParams(item);
+            let candidates = observedForItem(item, observed);
+            let candVals = candidates.sortedValues();
+            let paramKeys = item.traitBounds.sortedKeys();
+            let pi = 0;
+            while pi < paramKeys.length() {
+                let param = paramKeys[pi];
+                pi = pi + 1;
+                let traitNames = item.traitBounds.get(param) as Array<String>;
+                let ti = 0;
+                while ti < traitNames.length() {
+                    let traitName = traitNames[ti];
+                    ti = ti + 1;
+                    let argsOpt: Array<RnxTy>? = item.traitBoundArgs.get(tupleKey2(param, traitName));
+                    if argsOpt == null {
+                        continue;
+                    }
+                    let boundArgs = argsOpt as Array<RnxTy>;
+                    let ai = 0;
+                    while ai < boundArgs.length() {
+                        let bArg = boundArgs[ai];
+                        ai = ai + 1;
+                        let idx = symbolicBoundIndex(item, bArg);
+                        if idx < 0 {
+                            continue;
+                        }
+                        let ci = 0;
+                        while ci < candVals.length() {
+                            let tuple = tupleDec(candVals[ci]);
+                            ci = ci + 1;
+                            if tuple.length() != params.length() || idx >= tuple.length() {
+                                continue;
+                            }
+                            let value = tuple[idx];
+                            if isConcreteRustType(value) && !strInList(params, value) {
+                                let existing: Set<String>? = byTrait.get(traitName);
+                                let set2: Set<String>;
+                                if existing == null {
+                                    set2 = new Set<String>();
+                                } else {
+                                    set2 = existing as Set<String>;
+                                }
+                                set2.add(tupleEnc(tuple));
+                                byTrait.set(traitName, set2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = new Map<String, Array<Array<String>>>();
+    let keys = byTrait.sortedKeys();
+    let ki = 0;
+    while ki < keys.length() {
+        let k = keys[ki];
+        ki = ki + 1;
+        out.set(k, sortedTuplesOf(byTrait.get(k) as Set<String>));
+    }
+    return out;
+}
+
+fn scanImportsInto(module: Module, imports: Map<String, String>) {
+    let di = 0;
+    while di < module.decls.length() {
+        let d: Decl = module.decls[di].node;
+        di = di + 1;
+        switch d {
+            case.Import(imp):
+            let impDecl: ImportDecl = imp;
+            let src: ImportSource = impDecl.source;
+            switch src {
+                case.Module(srcText):
+                let cl: ImportClause = impDecl.clause;
+                switch cl {
+                    case.Named(specs):
+                    let si = 0;
+                    while si < specs.length() {
+                        let spec = specs[si];
+                        si = si + 1;
+                        let aliasOpt: String? = spec.alias;
+                        let nm = aliasOpt != null? (aliasOpt as String): spec.name;
+                        imports.set(nm, srcText);
+                    }
+                    pass;
+                    case.DefaultAndNamed(dname, specs2):
+                    let si2 = 0;
+                    while si2 < specs2.length() {
+                        let spec2 = specs2[si2];
+                        si2 = si2 + 1;
+                        let aliasOpt2: String? = spec2.alias;
+                        let nm2 = aliasOpt2 != null? (aliasOpt2 as String): spec2.name;
+                        imports.set(nm2, srcText);
+                    }
+                    pass;
+                    case.Default(dname2):
+                    imports.set(dname2, srcText);
+                    pass;
+                    default: pass;
+                }
+                pass;
+                default: pass;
+            }
+            pass;
+            default: pass;
+        }
+    }
+}
+
+fn localOverrideDir(source: String, anchor: String): String {
+    let envDir = Env.get("RNX_VENDOR_DIR");
+    let hasEnv = trimWs(envDir) != "";
+    if hasEnv {
+        let cand = joinPathLocal(envDir, source);
+        if fs.isFile(joinPathLocal(cand, "Project.config")) {
+            return cand;
+        }
+    }
+    let vendorCand = joinPathLocal(joinPathLocal(anchor, ".vendor"), source);
+    if fs.isFile(joinPathLocal(vendorCand, "Project.config")) {
+        return vendorCand;
+    }
+    if hasEnv && source.startsWith("@std/") {
+        let flat = joinPathLocal(envDir, source.slice(5, source.length()));
+        if fs.isFile(joinPathLocal(flat, "Project.config")) {
+            return flat;
+        }
+    }
+    return "";
+}
+
+fn plausibleTuple(tuple: Array<String>, moduleTypeNames: Set<String>): Bool {
+    let scalars = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool", "char", "String", "Unit", "()"];
+    let i = 0;
+    while i < tuple.length() {
+        let elem = tuple[i];
+        i = i + 1;
+        let lt = elem.indexOf("<");
+        let base = lt >= 0? elem.slice(0, lt): elem;
+        let cc = -1;
+        let j = 0;
+        while j < base.length() {
+            if base.slice(j, j + 2) == "::" {
+                cc = j;
+            }
+            j = j + 1;
+        }
+        let last = cc >= 0? base.slice(cc + 2, base.length()): base;
+        if moduleTypeNames.has(last) || elem.startsWith("std::") || elem.startsWith("core::") || elem.startsWith("alloc::") || strInList(scalars, elem) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn ownerMatchesItem(item: RustItem, tuple: Array<String>, initialTuples: Array<Array<String>>, observed: Map<String, Set<String>>): Bool {
+    let own: String? = item.owner;
+    if own == null {
+        return true;
+    }
+    if item.typeParams.length() == 0 {
+        return true;
+    }
+    let seeded: Array<Array<String>> = [];
+    let si = 0;
+    while si < initialTuples.length() {
+        if initialTuples[si].length() == item.typeParams.length() {
+            seeded.push(initialTuples[si]);
+        }
+        si = si + 1;
+    }
+    if seeded.length() == 0 {
+        return true;
+    }
+    let ownerKey = callKey(rnxTypeName(own as String));
+    let allSeeds = copyStrListsOf(seeded);
+    let foundSet: Set<String>? = observed.get(ownerKey);
+    if foundSet != null {
+        let vals = (foundSet as Set<String>).sortedValues();
+        let vi = 0;
+        while vi < vals.length() {
+            let tup = tupleDec(vals[vi]);
+            vi = vi + 1;
+            if tup.length() == item.typeParams.length() {
+                allSeeds.push(tup);
+            }
+        }
+    }
+    if allSeeds.length() == 0 {
+        return true;
+    }
+    let ai = 0;
+    while ai < allSeeds.length() {
+        let seed = allSeeds[ai];
+        ai = ai + 1;
+        let eq = tuple.length() >= item.typeParams.length();
+        let ei = 0;
+        while eq && ei < item.typeParams.length() {
+            if tuple[ei] != seed[ei] {
+                eq = false;
+            }
+            ei = ei + 1;
+        }
+        if eq {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn copyStrListsOf(xs: Array<Array<String>>): Array<Array<String>> {
+    let out: Array<Array<String>> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn computeModuleTuples(moduleItems: Array<RustItem>, initialTuples: Array<Array<String>>, observed: Map<String, Set<String>>, traitCallSites: Map<String, Array<Array<String>>>): Array<Array<String>> {
+    let tuples = new Set<String>();
+    let ti = 0;
+    while ti < initialTuples.length() {
+        tuples.add(tupleEnc(initialTuples[ti]));
+        ti = ti + 1;
+    }
+    let hadDefaults = tuples.len() != 0;
+    let moduleTypeNames = new Set<String>();
+    let ni = 0;
+    while ni < moduleItems.length() {
+        let it = moduleItems[ni];
+        ni = ni + 1;
+        moduleTypeNames.add(it.name);
+        let own: String? = it.owner;
+        if own != null {
+            moduleTypeNames.add(own as String);
+        }
+    }
+    let ii = 0;
+    while ii < moduleItems.length() {
+        let item = moduleItems[ii];
+        ii = ii + 1;
+        if !isGenericSource(item) {
+            continue;
+        }
+        let params = allTypeParams(item);
+        let arity = params.length();
+        let traitBindingNeeded = false;
+        let tbKeys = item.traitBounds.sortedKeys();
+        let bi = 0;
+        while bi < tbKeys.length() && !traitBindingNeeded {
+            let traits3 = item.traitBounds.get(tbKeys[bi]) as Array<String>;
+            bi = bi + 1;
+            let tj = 0;
+            while tj < traits3.length() && !traitBindingNeeded {
+                let found3: Array<Array<String>>? = traitCallSites.get(traits3[tj]);
+                tj = tj + 1;
+                if found3 != null {
+                    let f3 = found3 as Array<Array<String>>;
+                    let fk = 0;
+                    while fk < f3.length() {
+                        if f3[fk].length() == arity {
+                            traitBindingNeeded = true;
+                        }
+                        fk = fk + 1;
+                    }
+                }
+            }
+        }
+        if arity == 0 {
+            continue;
+        }
+        if hadDefaults && !traitBindingNeeded {
+            let cur = tuples.sortedValues();
+            let hasArity = false;
+            let hi = 0;
+            while hi < cur.length() {
+                if tupleDec(cur[hi]).length() == arity {
+                    hasArity = true;
+                }
+                hi = hi + 1;
+            }
+            if hasArity {
+                continue;
+            }
+        }
+        let candidates = observedForItem(item, observed);
+        let candVals = candidates.sortedValues();
+        let ownerTuples = new Set<String>();
+        let oi = 0;
+        while oi < initialTuples.length() {
+            if initialTuples[oi].length() == item.typeParams.length() {
+                ownerTuples.add(tupleEnc(initialTuples[oi]));
+            }
+            oi = oi + 1;
+        }
+        let own2: String? = item.owner;
+        if own2 != null && item.typeParams.length() == 0 {
+            ownerTuples.add("");
+        }
+        if own2 != null {
+            let ownerKey = callKey(rnxTypeName(own2 as String));
+            let foundSet: Set<String>? = observed.get(ownerKey);
+            if foundSet != null {
+                let vals = (foundSet as Set<String>).sortedValues();
+                let vi = 0;
+                while vi < vals.length() {
+                    let tup = tupleDec(vals[vi]);
+                    vi = vi + 1;
+                    if tup.length() == item.typeParams.length() {
+                        ownerTuples.add(tupleEnc(tup));
+                    }
+                }
+            }
+        }
+        let ownerVals = ownerTuples.sortedValues();
+        let ci = 0;
+        while ci < candVals.length() {
+            let tuple = tupleDec(candVals[ci]);
+            ci = ci + 1;
+            if tuple.length() == arity {
+                let ownerBoundByArgs = false;
+                let sig: FnSig? = item.typedSignature;
+                if sig != null {
+                    let sigParams = (sig as FnSig).params;
+                    let pi2 = 0;
+                    while pi2 < sigParams.length() && !ownerBoundByArgs {
+                        let pty = sigParams[pi2].ty;
+                        pi2 = pi2 + 1;
+                        let qi = 0;
+                        while qi < item.typeParams.length() && !ownerBoundByArgs {
+                            if tyMentionsParam(pty, item.typeParams[qi]) {
+                                ownerBoundByArgs = true;
+                            }
+                            qi = qi + 1;
+                        }
+                    }
+                }
+                let condOk = item.owner == null || item.fnTypeParams.length() != 0 || item.typedSignature == null || ownerBoundByArgs;
+                if condOk && plausibleTuple(tuple, moduleTypeNames) && ownerMatchesItem(item, tuple, initialTuples, observed) {
+                    tuples.add(tupleEnc(tuple));
+                }
+            } else if item.fnTypeParams.length() != 0 && tuple.length() == item.fnTypeParams.length() {
+                let oi2 = 0;
+                while oi2 < ownerVals.length() {
+                    let ownerTuple = tupleDec(ownerVals[oi2]);
+                    oi2 = oi2 + 1;
+                    let combined = copyStrList(ownerTuple);
+                    let ei = 0;
+                    while ei < tuple.length() {
+                        combined.push(tuple[ei]);
+                        ei = ei + 1;
+                    }
+                    if combined.length() == arity && plausibleTuple(combined, moduleTypeNames) {
+                        tuples.add(tupleEnc(combined));
+                    }
+                }
+            }
+        }
+    }
+    let all = tuples.sortedValues();
+    let filtered: Array<Array<String>> = [];
+    let fi = 0;
+    while fi < all.length() {
+        let tup = tupleDec(all[fi]);
+        fi = fi + 1;
+        let allConcrete = true;
+        let ci2 = 0;
+        while ci2 < tup.length() {
+            if !isConcreteRustType(tup[ci2]) {
+                allConcrete = false;
+            }
+            ci2 = ci2 + 1;
+        }
+        if allConcrete {
+            filtered.push(tup);
+        }
+    }
+    return sortBy<Array<String>>(filtered, (a: Array<String>, b: Array<String>): Int => compareStrLists(a, b));
+}
+
+fn inferCore(root: String, tree: RnxSourceTree, items: Map<String, Array<RustItem>>, result: Map<String, Array<Array<String>>>, opaquePaths: Map<String, String>, hintsOut: Map<String, Set<String>>): Map<String, Array<Array<String>>> {
+    let named = new Set<String>();
+    let modules0 = items.sortedKeys();
+    let mi0 = 0;
+    while mi0 < modules0.length() {
+        let mItems = items.get(modules0[mi0]) as Array<RustItem>;
+        mi0 = mi0 + 1;
+        let ii0 = 0;
+        while ii0 < mItems.length() {
+            named.add(mItems[ii0].name);
+            ii0 = ii0 + 1;
+        }
+    }
+    let ok = opaquePaths.sortedKeys();
+    let oi0 = 0;
+    while oi0 < ok.length() {
+        named.add(ok[oi0]);
+        oi0 = oi0 + 1;
+    }
+    let ownerPaths = new Map<String, String>();
+    let modules1 = items.sortedKeys();
+    let mi1 = 0;
+    while mi1 < modules1.length() {
+        let module = modules1[mi1];
+        mi1 = mi1 + 1;
+        let mItems2 = items.get(module) as Array<RustItem>;
+        let ii1 = 0;
+        while ii1 < mItems2.length() {
+            let item = mItems2[ii1];
+            ii1 = ii1 + 1;
+            if item.kind != RustItemKind.Struct && item.kind != RustItemKind.Enum {
+                continue;
+            }
+            let pathList = item.path.length() != 0? item.path: item.rustDefPath;
+            if pathList.length() != 0 {
+                let key3 = tupleKey2(module, item.name);
+                if !ownerPaths.has(key3) {
+                    ownerPaths.set(key3, pathList.join("::"));
+                }
+            }
+        }
+    }
+    let imports = new Map<String, String>();
+    let fi = 0;
+    while fi < tree.files.length() {
+        if tree.present[fi] {
+            scanImportsInto(tree.modules[fi], imports);
+        }
+        fi = fi + 1;
+    }
+    let depSourcesSet = new Set<String>();
+    let impVals = imports.values();
+    let ivi = 0;
+    while ivi < impVals.length() {
+        depSourcesSet.add(impVals[ivi]);
+        ivi = ivi + 1;
+    }
+    let depSources = depSourcesSet.sortedValues();
+    let di = 0;
+    while di < depSources.length() {
+        let source = depSources[di];
+        di = di + 1;
+        let dir = localOverrideDir(source, root);
+        if dir.length() != 0 {
+            let depFiles: Array<String> = [];
+            rnxFiles(dir, depFiles, tree.visited);
+            let start = tree.files.length();
+            let dfi = 0;
+            while dfi < depFiles.length() {
+                tree.files.push(depFiles[dfi]);
+                parseOneFile(depFiles[dfi], tree.modules, tree.present);
+                dfi = dfi + 1;
+            }
+            let nfi = start;
+            while nfi < tree.files.length() {
+                if tree.present[nfi] {
+                    scanImportsInto(tree.modules[nfi], imports);
+                }
+                nfi = nfi + 1;
+            }
+        }
+    }
+    let ownerPathByName = new Map<String, String>();
+    let opKeys = ownerPaths.sortedKeys();
+    let poi = 0;
+    while poi < opKeys.length() {
+        let key4 = opKeys[poi];
+        poi = poi + 1;
+        let sep = key4.indexOf(KEY_SEP);
+        let itemName = sep >= 0? key4.slice(sep + 1, key4.length()): key4;
+        if !ownerPathByName.has(itemName) {
+            ownerPathByName.set(itemName, ownerPaths.get(key4) as String);
+        }
+    }
+    let bundle = buildCallIndex(items);
+    let ctx = new CallSiteContext(named, opaquePaths, ownerPaths, ownerPathByName, imports, items, bundle.moduleName, bundle.moduleNameOwner, bundle.globalName, bundle.globalNameOwner);
+    let rawObserved = new Map<String, Set<String>>();
+    let annotations = new Map<String, Array<String>>();
+    let bindings = new Map<String, String>();
+    let ci = 0;
+    while ci < tree.files.length() {
+        if tree.present[ci] {
+            collectModule(tree.modules[ci], ctx, annotations, bindings, rawObserved);
+        }
+        ci = ci + 1;
+    }
+    let observed = new Map<String, Set<String>>();
+    let rawKeys = rawObserved.sortedKeys();
+    let ri = 0;
+    while ri < rawKeys.length() {
+        let rname = rawKeys[ri];
+        ri = ri + 1;
+        observed.set(callKey(rname), rawObserved.get(rname) as Set<String>);
+    }
+    let obsKeys = observed.sortedKeys();
+    let hoi = 0;
+    while hoi < obsKeys.length() {
+        let hname = obsKeys[hoi];
+        hoi = hoi + 1;
+        if hname.length() != 0 {
+            hintsOut.set(hname, observed.get(hname) as Set<String>);
+        }
+    }
+    let traitCallSites = traitKeyedCallSiteTuples(items, observed);
+    let moduleEntries = items.sortedKeys();
+    let mei = 0;
+    while mei < moduleEntries.length() {
+        let module = moduleEntries[mei];
+        mei = mei + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let initialRaw: Array<Array<String>> = [];
+        let gotList: Array<Array<String>>? = result.get(module);
+        if gotList != null {
+            initialRaw = gotList as Array<Array<String>>;
+        }
+        let initSet = new Set<String>();
+        let iti = 0;
+        while iti < initialRaw.length() {
+            initSet.add(tupleEnc(initialRaw[iti]));
+            iti = iti + 1;
+        }
+        let initialTuples = sortedTuplesOf(initSet);
+        let computed = computeModuleTuples(moduleItems, initialTuples, observed, traitCallSites);
+        result.set(module, computed);
+    }
+    return result;
+}
+
+fn inferFromRnxSourcesWithOpqTree(root: String, tree: RnxSourceTree, items: Map<String, Array<RustItem>>, result: Map<String, Array<Array<String>>>, opaquePaths: Map<String, String>): Map<String, Array<Array<String>>> {
+    let hints = new Map<String, Set<String>>();
+    return inferCore(root, tree, items, result, opaquePaths, hints);
+}
+
+fn inferFromRnxSourcesWithOpq(root: String, items: Map<String, Array<RustItem>>, result: Map<String, Array<Array<String>>>, opaquePaths: Map<String, String>): Map<String, Array<Array<String>>> {
+    let tree = parseRnxSourceTree(root);
+    return inferFromRnxSourcesWithOpqTree(root, tree, items, result, opaquePaths);
+}
+
+fn inferFromRnxSources(root: String, items: Map<String, Array<RustItem>>, result: Map<String, Array<Array<String>>>): Map<String, Array<Array<String>>> {
+    return inferFromRnxSourcesWithOpq(root, items, result, new Map<String, String>());
+}
+
+fn inferFromRnxSourcesWithHints(root: String, items: Map<String, Array<RustItem>>, result: Map<String, Array<Array<String>>>, opaquePaths: Map<String, String>, hintsOut: Map<String, Set<String>>): Map<String, Array<Array<String>>> {
+    let tree = parseRnxSourceTree(root);
+    return inferCore(root, tree, items, result, opaquePaths, hintsOut);
+}
+
+export class LoweredFnRef {
+    let symbol: String;
+    let rnxName: String;
+
+    init(symbol: String, rnxName: String) {
+        this.symbol = symbol;
+        this.rnxName = rnxName;
+    }
+}
+
+export class ModuleLoweringRef {
+    let fns: Array<LoweredFnRef>;
+    let legacy: Array<LoweredFnRef>;
+
+    init(fns: Array<LoweredFnRef>, legacy: Array<LoweredFnRef>) {
+        this.fns = fns;
+        this.legacy = legacy;
+    }
+}
+
+export class BridgeLoweringModel {
+    let modules: Map<String, ModuleLoweringRef>;
+
+    init(modules: Map<String, ModuleLoweringRef>) {
+        this.modules = modules;
+    }
+}
+
+fn simpleLowerableTy(ty: RnxTy): Bool {
+    let t: RnxTy = ty;
+    switch t {
+        case.I8: return true;
+        case.I16: return true;
+        case.I32: return true;
+        case.I64: return true;
+        case.Isize: return true;
+        case.U8: return true;
+        case.U16: return true;
+        case.U32: return true;
+        case.U64: return true;
+        case.Usize: return true;
+        case.Bool: return true;
+        case.F32: return true;
+        case.F64: return true;
+        case.Char: return true;
+        case.Str: return true;
+        case.Named(path, targs):
+        return path.length() == 1 && path[0] == "String" && targs.length() == 0;
+        default: return false;
+    }
+}
+fn asyncFallbackUsed(module: String, item: RustItem, result: Map<String, String>) {
+    if !item.isAsync || item.isGeneric || item.typedSignature == null {
+        return;
+    }
+    let sig = item.typedSignature as FnSig;
+    let i = 0;
+    while i < sig.params.length() {
+        if !simpleLowerableTy(sig.params[i].ty) {
+            return;
+        }
+        i = i + 1;
+    }
+    if sig.result != null && !simpleLowerableTy(sig.result as RnxTy) {
+        return;
+    }
+    let segments: Array<String> = [module];
+    let itemPath = copyStrList(item.path);
+    let ownOpt: String? = item.owner;
+    if ownOpt == null && itemPath.length() != 0 {
+        let trimmed: Array<String> = [];
+        let ti = 0;
+        while ti < itemPath.length() - 1 {
+            trimmed.push(itemPath[ti]);
+            ti = ti + 1;
+        }
+        itemPath = trimmed;
+    }
+    let pi = 0;
+    while pi < itemPath.length() {
+        let part = itemPath[pi];
+        pi = pi + 1;
+        if segments.length() == 0 || segments[segments.length() - 1] != part {
+            segments.push(part);
+        }
+    }
+    if item.kind == RustItemKind.Method && ownOpt != null {
+        segments.push(ownOpt as String);
+    }
+    result.set("rnx_" + segments.join("_") + "_" + item.name, rnxFunctionName(item.name));
+}
+
+fn l1UsedNames(module: String, moduleItems: Array<RustItem>, tuples: Array<Array<String>>, asyncPromise: Bool, used: Set<String>?): Set<String> {
+    let out = new Set<String>();
+    let usedSet: Set<String>? = used;
+    let lowered: AbiLowerPair = lowerItems(module, moduleItems, tuples);
+    let fi = 0;
+    while fi < lowered.fns.length() {
+        let f: BridgeFn = lowered.fns[fi];
+        fi = fi + 1;
+        if usedSet == null || (usedSet as Set<String>).has(f.symbol) {
+            out.add(f.rnxName);
+        }
+    }
+    let untyped: Array<RustItem> = [];
+    let ui = 0;
+    while ui < moduleItems.length() {
+        if moduleItems[ui].typedSignature == null {
+            untyped.push(moduleItems[ui]);
+        }
+        ui = ui + 1;
+    }
+    let legacyPair = exportsFromItemsWithPromise(module, untyped, tuples, asyncPromise);
+    let ei = 0;
+    while ei < legacyPair.exports.length() {
+        let ex: CExport = legacyPair.exports[ei];
+        ei = ei + 1;
+        if usedSet == null || (usedSet as Set<String>).has(ex.symbol) {
+            out.add(ex.rnxName);
+        }
+    }
+    let symbols = new Map<String, String>();
+    let ai = 0;
+    while ai < moduleItems.length() {
+        asyncFallbackUsed(module, moduleItems[ai], symbols);
+        ai = ai + 1;
+    }
+    let symVals = symbols.sortedKeys();
+    let si2 = 0;
+    while si2 < symVals.length() {
+        let sym = symVals[si2];
+        si2 = si2 + 1;
+        if usedSet == null || (usedSet as Set<String>).has(sym) {
+            out.add(symbols.get(sym) as String);
+        }
+    }
+    return out;
+}
+
+fn usedHasUpperSuffix(usedItems: Set<String>, rnxName: String): Bool {
+    let vals = usedItems.sortedValues();
+    let i = 0;
+    while i < vals.length() {
+        let name = vals[i];
+        i = i + 1;
+        if name.startsWith(rnxName) && name.length() > rnxName.length() {
+            let c = name.charCodeAt(rnxName.length());
+            if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn rejectedAsyncDiag(module: String, item: RustItem): Diagnostic {
+    let qualified = module.length() == 0? item.name: module + "::" + item.name;
+    return new Diagnostic(Code.E108, "Rust async fn `" + qualified + "` cannot be wrapped in rnx; provide a synchronous or blocking Rust wrapper instead").withHint("block on the future inside Rust and expose a plain fn for rnx to call");
+}
+
+fn rejectedRustItemsWithPromise(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, used: Set<String>?, asyncPromise: Bool): Array<Diagnostic> {
+    let out: Array<Diagnostic> = [];
+    let modules = items.sortedKeys();
+    let mi = 0;
+    while mi < modules.length() {
+        let module = modules[mi];
+        mi = mi + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let tuples: Array<Array<String>> = [];
+        let gotT: Array<Array<String>>? = monomorphs.get(module);
+        if gotT != null {
+            tuples = gotT as Array<Array<String>>;
+        }
+        let usedItems = new Set<String>();
+        if used != null {
+            let computed = l1UsedNames(module, moduleItems, tuples, asyncPromise, used);
+            let cvals = computed.sortedValues();
+            let ci = 0;
+            while ci < cvals.length() {
+                usedItems.add(cvals[ci]);
+                ci = ci + 1;
+            }
+        }
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            let rnxName = rnxFunctionName(item.name);
+            if used != null && !usedItems.has(rnxName) && !usedHasUpperSuffix(usedItems, rnxName) {
+                continue;
+            }
+            if item.isAsync && !asyncPromise {
+                out.push(rejectedAsyncDiag(module, item));
+            }
+        }
+    }
+    return out;
+}
+
+fn rejectedRustItems(items: Map<String, Array<RustItem>>, traits: Map<String, Array<TraitDef>>, monomorphs: Map<String, Array<Array<String>>>, used: Set<String>?): Array<Diagnostic> {
+    return rejectedRustItemsWithPromise(items, traits, monomorphs, used, false);
+}
+
+fn rejectedAsyncFromLowering(lowering: BridgeLoweringModel, items: Map<String, Array<RustItem>>, used: Set<String>?, asyncPromise: Bool): Array<Diagnostic> {
+    let usedNames = new Set<String>();
+    if used != null {
+        let usedSet = used as Set<String>;
+        let modKeys = lowering.modules.sortedKeys();
+        let mi = 0;
+        while mi < modKeys.length() {
+            let core = lowering.modules.get(modKeys[mi]) as ModuleLoweringRef;
+            mi = mi + 1;
+            let fi = 0;
+            while fi < core.fns.length() {
+                if usedSet.has(core.fns[fi].symbol) {
+                    usedNames.add(core.fns[fi].rnxName);
+                }
+                fi = fi + 1;
+            }
+            let li = 0;
+            while li < core.legacy.length() {
+                if usedSet.has(core.legacy[li].symbol) {
+                    usedNames.add(core.legacy[li].rnxName);
+                }
+                li = li + 1;
+            }
+        }
+    }
+    let out: Array<Diagnostic> = [];
+    let modules = items.sortedKeys();
+    let mi2 = 0;
+    while mi2 < modules.length() {
+        let module = modules[mi2];
+        mi2 = mi2 + 1;
+        let moduleItems = items.get(module) as Array<RustItem>;
+        let ii = 0;
+        while ii < moduleItems.length() {
+            let item = moduleItems[ii];
+            ii = ii + 1;
+            let rnxName = rnxFunctionName(item.name);
+            if used != null && !usedNames.has(rnxName) && !usedHasUpperSuffix(usedNames, rnxName) {
+                continue;
+            }
+            if item.isAsync && !asyncPromise {
+                out.push(rejectedAsyncDiag(module, item));
+            }
+        }
+    }
+    return out;
+}

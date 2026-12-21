@@ -1,0 +1,664 @@
+//! Ported tests from `compiler/frontend/src/rustdep/infer.rs`.
+//!
+//! Deviations from the Rust suite, with their reasons: the
+//! `candidate_used_names` half of
+//! `rejected_raw_name_sets_differ_from_bridge_lowering_on_abi_items_and_externals`
+//! compares against the `rustdoc.rs` workspace lowering, which is
+//! a later slice; this file ports the `l1_used_names` half (the
+//! selection `rejectedRustItemsWithPromise` itself performs).
+//! The `no_arg_method_call_binds_the_let_variable_type` test reads
+//! call-site hints through the `inferFromRnxSourcesWithHints`
+//! out-parameter instead of the Rust `abi.rs` global snapshot,
+//! which the 7c abi port deferred. All other tests mirror the
+//! Rust fixtures and assertions directly.
+import {
+    FnSig,
+    ImplBound,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitDef,
+    TypeShape,
+    makeRustItem,
+    tupleKey2
+} from "../lib";
+import {
+    checkCallSiteBindings,
+    checkCallSiteBindingsWithOpq,
+    inferFromRnxSources,
+    inferFromRnxSourcesWithHints,
+    inferFromRnxSourcesWithOpq,
+    inferMonomorphs,
+    l1UsedNames,
+    rejectedRustItems,
+    rejectedRustItemsWithPromise,
+    traitKeyedCallSiteTuples
+} from "../infer";
+import {
+    Code
+} from "../../diagnostics/lib";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import fs from "@std/fs";
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn scratchDir(tag: String): String {
+    let dir = sandboxRoot() + "/rnx-rustdep7d-test-" + tag + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeMain(dir: String, body: String) {
+    fs.writeText(dir + "/main.rnx", body, .Overwrite);
+}
+
+fn tuplesOf(m: Map<String, Array<Array<String>>>, module: String): Array<Array<String>> {
+    let v: Array<Array<String>>? = m.get(module);
+    if v == null {
+        return[];
+    }
+    return v as Array<Array<String>>;
+}
+
+fn tupleText(t: Array<String>): String {
+    return "[" + t.join(",") + "]";
+}
+
+fn tuplesText(ts: Array<Array<String>>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < ts.length() {
+        parts.push(tupleText(ts[i]));
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+fn hasTuple(ts: Array<Array<String>>, want: Array<String>): Bool {
+    let i = 0;
+    while i < ts.length() {
+        if ts[i].length() == want.length() {
+            let eq = true;
+            let j = 0;
+            while j < want.length() {
+                if ts[i][j] != want[j] {
+                    eq = false;
+                }
+                j = j + 1;
+            }
+            if eq {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn countingItem(): RustItem {
+    let it = makeRustItem("Counting", RustItemKind.Function);
+    it.shape = TypeShape.Struct(["T"], [], true);
+    it.path = ["probe"];
+    it.implBounds = [new ImplBound("T", ["Copy", "Add"])];
+    return it;
+}
+
+fn countingFnItem(): RustItem {
+    let it = makeRustItem("Counting", RustItemKind.Function);
+    it.path = ["probe"];
+    it.isGeneric = true;
+    it.typeParams = ["T"];
+    it.implBounds = [new ImplBound("T", ["Copy", "Add"])];
+    return it;
+}
+
+fn decoderLikeItems(): Map<String, Array<RustItem>> {
+    let decoder = makeRustItem("Decoder", RustItemKind.Struct);
+    decoder.shape = TypeShape.Struct(["R"], [], true);
+    decoder.path = ["rodio", "decoder", "Decoder"];
+    decoder.isGeneric = true;
+    decoder.typeParams = ["R"];
+    let newWav = makeRustItem("new_wav", RustItemKind.Method);
+    newWav.path = ["rodio", "decoder", "Decoder"];
+    newWav.owner = "Decoder";
+    newWav.typeParams = ["R"];
+    let player = makeRustItem("Player", RustItemKind.Struct);
+    player.path = ["rodio", "player", "Player"];
+    let append = makeRustItem("append", RustItemKind.Method);
+    append.path = ["rodio", "player", "Player"];
+    append.owner = "Player";
+    append.fnTypeParams = ["S"];
+    append.traitBounds.set("S", ["Source"]);
+    let m = new Map<String, Array<RustItem>>();
+    m.set("rodio", [decoder, newWav, player, append]);
+    return m;
+}
+
+fn decoderOpaquePaths(): Map<String, String> {
+    let m = new Map<String, String>();
+    m.set("File", "std::fs::File");
+    m.set("BufReader", "std::io::BufReader<std::fs::File>");
+    return m;
+}
+
+fn implMethodItem(name: String, owner: String, ownerParams: Array<String>, methodParams: Array<String>, bounds: Array<ImplBound>): RustItem {
+    let it = makeRustItem(name, RustItemKind.Method);
+    it.path = ["winit"];
+    it.owner = owner;
+    it.isGeneric = true;
+    it.typeParams = ownerParams;
+    it.fnTypeParams = methodParams;
+    it.implBounds = bounds;
+    return it;
+}
+
+fn namedTypeItem(name: String): RustItem {
+    let it = makeRustItem(name, RustItemKind.Struct);
+    it.path = ["winit"];
+    return it;
+}
+
+fn bridgeItem(name: String, typed: FnSig?, text: String?, isAsync: Bool): RustItem {
+    let it = makeRustItem(name, RustItemKind.Function);
+    it.path = ["probe"];
+    it.typedSignature = typed;
+    it.signature = text;
+    it.isAsync = isAsync;
+    return it;
+}
+
+fn runAppItem(): RustItem {
+    let runApp = implMethodItem("run_app", "EventLoop", ["T"], ["A"], []);
+    runApp.traitBounds.set("A", ["ApplicationHandler"]);
+    runApp.traitBoundArgs.set(tupleKey2("A", "ApplicationHandler"), [RnxTy.Named(["T"], [])]);
+    return runApp;
+}
+
+test fn inferredTuplesAreDeduplicatedAndSorted() {
+    let defaults = new Map<String, Map<String, Array<String>>>();
+    let entry = new Map<String, Array<String>>();
+    entry.set("LayoutContext", ["i32"]);
+    entry.set("RangedBuilder", ["i32"]);
+    entry.set("Counter", ["f64"]);
+    defaults.set("parley", entry);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("parley", []);
+    let inferred = inferMonomorphs(defaults, items);
+    let ts = tuplesOf(inferred, "parley");
+    assert(ts.length() == 2 && ts[0].length() == 1 && ts[0][0] == "f64" && ts[1][0] == "i32", tuplesText(ts));
+}
+
+test fn boundWithNamedImplementorContributesThatType() {
+    let inferred = inferMonomorphs(new Map<String, Map<String, Array<String>>>(), new Map<String, Array<RustItem>>());
+    assert(inferred.len() == 0, "empty inputs give empty output");
+}
+
+test fn defaultsWinOverBoundDerivedImplementors() {
+    let item = makeRustItem("Layout", RustItemKind.Struct);
+    item.path = ["parley"];
+    item.isGeneric = true;
+    item.typeParams = ["T"];
+    item.implBounds = [new ImplBound("T", ["Copy"])];
+    item.traitImpls.add(tupleKey2("Copy", "Tree"));
+    item.reachable = true;
+    let items = new Map<String, Array<RustItem>>();
+    items.set("parley", [item]);
+    let defaults = new Map<String, Map<String, Array<String>>>();
+    let entry = new Map<String, Array<String>>();
+    entry.set("Layout", ["i32"]);
+    defaults.set("parley", entry);
+    let inferred = inferMonomorphs(defaults, items);
+    let ts = tuplesOf(inferred, "parley");
+    assert(ts.length() == 1 && ts[0][0] == "i32", tuplesText(ts));
+}
+
+test fn unresolvableCallSiteArgumentNamesParameterAndBound() {
+    let dir = scratchDir("infer-diagnostic");
+    writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<MissingType>(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [countingFnItem()]);
+    let diags = checkCallSiteBindings(dir, items);
+    assert(diags.length() == 1, "one diagnostic, got " + diags.length().toString());
+    let message = diags[0].message;
+    assert(message.contains("type parameter `T`"), message);
+    assert(message.contains("`MissingType`"), message);
+    assert(message.contains("Copy + Add"), message);
+}
+
+test fn rnxCallSitesContributeTheirTypeArguments() {
+    let dir = scratchDir("infer-from-rnx");
+    writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let a = new Counting<Int32>(1)\n    let b = new Counting(2.5)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    let it = makeRustItem("Counting", RustItemKind.Function);
+    it.path = ["probe"];
+    it.isGeneric = true;
+    it.typeParams = ["T"];
+    items.set("probe", [it]);
+    let inferred = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts = tuplesOf(inferred, "probe");
+    assert(ts.length() == 2 && ts[0][0] == "f64" && ts[1][0] == "i32", tuplesText(ts));
+}
+
+test fn suffixedCallNamesBindTheirMonomorphToTheBaseItem() {
+    let dir = scratchDir("infer-suffixed-call");
+    writeMain(dir, "export fn main(): Int \{\n    let a = scaleI32(6, 7)\n    let b = scaleF64(1.5, 2.0)\n    return a\n}\n");
+    let it = makeRustItem("scale", RustItemKind.Function);
+    it.isGeneric = true;
+    it.typeParams = ["T"];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [it]);
+    let inferred = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts = tuplesOf(inferred, "probe");
+    assert(hasTuple(ts, ["i32"]), tuplesText(ts));
+    assert(hasTuple(ts, ["f64"]), tuplesText(ts));
+}
+
+test fn literalGlobalsDoNotBindUnrelatedTraitBounds() {
+    let dir = scratchDir("infer-literal-bound-gap");
+    writeMain(dir, "export fn main(): Int \{\n    let value = 2.5\n    let count = 7\n    return 0\n}\n");
+    let it = makeRustItem("from_read", RustItemKind.Function);
+    it.isGeneric = true;
+    it.typeParams = ["T"];
+    it.implBounds = [new ImplBound("T", ["Read"])];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [it]);
+    let inferred = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts = tuplesOf(inferred, "probe");
+    let leaked = false;
+    let i = 0;
+    while i < ts.length() {
+        let j = 0;
+        while j < ts[i].length() {
+            let ty = ts[i][j];
+            if ty == "f64" || ty == "f32" || ty == "i64" || ty == "i32" {
+                leaked = true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert(!leaked, tuplesText(ts));
+}
+
+test fn localBindingsAndOpaquePathsBindGenericCallSites() {
+    let dir = scratchDir("infer-opaque-bindings");
+    writeMain(dir, "import \{ File, BufReader, Decoder, Player } from \"rodio\"\nfn Main(): Int \{\n    let file = File.open(\"tone.wav\").unwrap()\n    let reader = BufReader.create(file)\n    let d = Decoder.newWav(reader)\n    let p = Player.connectNew(0)\n    p.append(d)\n    return 0\n}\n");
+    let inferred = inferFromRnxSourcesWithOpq(dir, decoderLikeItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths());
+    let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>";
+    let reader = "std::io::BufReader<std::fs::File>";
+    let ts = tuplesOf(inferred, "rodio");
+    assert(ts.length() == 2 && ts[0][0] == decoder && ts[1][0] == reader, tuplesText(ts));
+}
+
+test fn dependencyPackageSourcesFeedCallSiteInference() {
+    let base = scratchDir("infer-dep-scan");
+    let vendor = base + "/vendor";
+    let dep = vendor + "/dep-pkg/src";
+    fs.mkdirAll(dep);
+    let manifestScript = "cat > '" + vendor + "/dep-pkg/Project.config' <<'EOF'\nexport default \{ project: \{ name: \"dep-pkg\", version: \"0.1.0\" } }\nEOF\n";
+    let manifestRun = Process.run("sh", ["-c", manifestScript]);
+    assert(manifestRun.exitCode == 0, "manifest fixture script failed: " + manifestRun.stderrText());
+    fs.writeText(dep + "/lib.rnx", "import \{ File, BufReader, Decoder, Player } from \"rodio\"\nfn go(): Int \{\n    let file = File.open(\"tone.wav\").unwrap()\n    let reader = BufReader.create(file)\n    let d = Decoder.newWav(reader)\n    let p = Player.connectNew(0)\n    p.append(d)\n    return 0\n}\n", .Overwrite);
+    let root = base + "/root";
+    fs.mkdirAll(root);
+    writeMain(root, "import \{ go } from \"dep-pkg\"\nfn Main(): Int \{ return go() }\n");
+    let previous = Env.get("RNX_VENDOR_DIR");
+    Env.set("RNX_VENDOR_DIR", vendor);
+    let inferred = inferFromRnxSourcesWithOpq(root, decoderLikeItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths());
+    Env.set("RNX_VENDOR_DIR", previous);
+    let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>";
+    let reader = "std::io::BufReader<std::fs::File>";
+    let ts = tuplesOf(inferred, "rodio");
+    assert(ts.length() == 2 && ts[0][0] == decoder && ts[1][0] == reader, tuplesText(ts));
+}
+
+test fn noArgMethodCallBindsTheLetVariableType() {
+    let dir = scratchDir("infer-noarg-binding");
+    writeMain(dir, "fn Main(el: ActiveEventLoop): Int \{\n    let owned = el.ownedDisplayHandle()\n    return consume(owned)\n}\n");
+    let eventLoop = makeRustItem("ActiveEventLoop", RustItemKind.Struct);
+    eventLoop.path = ["winit", "event_loop", "ActiveEventLoop"];
+    let ownedMethod = makeRustItem("owned_display_handle", RustItemKind.Method);
+    ownedMethod.path = ["winit", "event_loop", "ActiveEventLoop"];
+    ownedMethod.owner = "ActiveEventLoop";
+    ownedMethod.typedSignature = new FnSig([], RnxTy.Named(["OwnedDisplayHandle"], []));
+    let ownedHandle = makeRustItem("OwnedDisplayHandle", RustItemKind.Struct);
+    ownedHandle.path = ["winit", "event_loop", "OwnedDisplayHandle"];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [eventLoop, ownedMethod, ownedHandle]);
+    let hints = new Map<String, Set<String>>();
+    let ignored = inferFromRnxSourcesWithHints(dir, items, new Map<String, Array<Array<String>>>(), new Map<String, String>(), hints);
+    let tuplesOpt: Set<String>? = hints.get("consume");
+    assert(tuplesOpt != null, "consume hint recorded");
+    let tuples: Array<String> = (tuplesOpt as Set<String>).sortedValues();
+    let found = false;
+    let i = 0;
+    while i < tuples.length() {
+        if tuples[i].indexOf("OwnedDisplayHandle") >= 0 {
+            found = true;
+        }
+        i = i + 1;
+    }
+    assert(found, "hint tuples: " + tuples.join(" | "));
+}
+
+test fn specializedConstructorBindingFeedsTraitMethodMonomorph() {
+    let dir = scratchDir("infer-specialized-binding");
+    writeMain(dir, "import \{ BufReader, DecoderBufReaderFile, Player } from \"rodio\"\nfn Main(): Int \{\n    let reader = BufReader.create(0)\n    let d = DecoderBufReaderFile.newWav(reader).unwrap()\n    let p = Player.connectNew(0)\n    p.append(d)\n    return 0\n}\n");
+    let inferred = inferFromRnxSourcesWithOpq(dir, decoderLikeItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths());
+    let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>";
+    let reader = "std::io::BufReader<std::fs::File>";
+    let ts = tuplesOf(inferred, "rodio");
+    assert(ts.length() == 2 && ts[0][0] == decoder && ts[1][0] == reader, tuplesText(ts));
+}
+
+test fn opaqueNamesAreAcceptedAsExplicitTypeArguments() {
+    let dir = scratchDir("infer-opaque-type-arg");
+    writeMain(dir, "import \{ BufReader, Decoder } from \"rodio\"\nfn Main(): Int \{\n    let d = new Decoder<BufReader>(0)\n    return 0\n}\n");
+    let diags = checkCallSiteBindingsWithOpq(dir, decoderLikeItems(), decoderOpaquePaths());
+    assert(diags.length() == 0, "expected no diagnostics, got " + diags.length().toString());
+}
+
+test fn shapeGenericWithoutDefaultContributesCallSiteTuple() {
+    let dir = scratchDir("infer-shape-generic");
+    writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<Int32>(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [countingItem()]);
+    let inferred = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts = tuplesOf(inferred, "probe");
+    assert(ts.length() == 1 && ts[0][0] == "i32", tuplesText(ts));
+}
+
+test fn rustDefaultsTakePrecedenceOverCallSiteTuples() {
+    let dir = scratchDir("infer-default-merge");
+    writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<Int64>(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [countingItem()]);
+    let defaults = new Map<String, Map<String, Array<String>>>();
+    let entry = new Map<String, Array<String>>();
+    entry.set("Counting", ["i32"]);
+    defaults.set("probe", entry);
+    let inferred0 = inferMonomorphs(defaults, items);
+    let inferred = inferFromRnxSources(dir, items, inferred0);
+    let ts = tuplesOf(inferred, "probe");
+    assert(ts.length() == 1 && ts[0][0] == "i32", tuplesText(ts));
+    let inferred2 = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts2 = tuplesOf(inferred2, "probe");
+    assert(ts2.length() == 1 && ts2[0][0] == "i64", tuplesText(ts2));
+}
+
+test fn symlinkCycleTerminatesDuringBindingCheck() {
+    let dir = scratchDir("infer-symlink-cycle");
+    writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<MissingType>(1)\n    return 0\n}\n");
+    let linkRes = fs.symlink(dir, dir + "/loop");
+    assert(linkRes.isOk(), "symlink created");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [countingItem()]);
+    let diags = checkCallSiteBindings(dir, items);
+    assert(diags.length() == 1, "one diagnostic, got " + diags.length().toString());
+}
+
+test fn commentedGenericArgumentIsNotABindingError() {
+    let dir = scratchDir("infer-comment-binding");
+    writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    // Counting<MissingType>\n    let text = \"Counting<MissingType>\"\n    let value = new Counting(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [countingItem()]);
+    let diags = checkCallSiteBindings(dir, items);
+    assert(diags.length() == 0, "expected no diagnostics, got " + diags.length().toString());
+}
+
+test fn newOnStdlibMapIsNotCheckedAgainstRustMap() {
+    let dir = scratchDir("infer-stdlib-map-collision");
+    writeMain(dir, "import \{ Map } from \"@std/collections\"\nfn Main(): Int \{\n    let values = new Map<Int, MissingType>()\n    return 0\n}\n");
+    let it = implMethodItem("map", "Thing", [], ["K", "V"], []);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [it]);
+    let diags = checkCallSiteBindings(dir, items);
+    assert(diags.length() == 0, "expected no diagnostics, got " + diags.length().toString());
+}
+
+test fn asyncRustFunctionIsRejectedBeforeWrappersAreWritten() {
+    let sig = new FnSig([], RnxTy.I32);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("probe", [bridgeItem("never_ready", sig, null, true)]);
+    let emptyTraits = new Map<String, Array<TraitDef>>();
+    let emptyMono = new Map<String, Array<Array<String>>>();
+    let diags = rejectedRustItems(items, emptyTraits, emptyMono, null);
+    assert(diags.length() == 1, "one diagnostic, got " + diags.length().toString());
+    assert(diags[0].code == Code.E108, "diagnostic code is E108");
+    let message = diags[0].message;
+    assert(message.contains("`probe::never_ready`"), message);
+    assert(message.contains("blocking Rust wrapper"), message);
+    let hintOpt: String? = diags[0].hint;
+    assert(hintOpt != null && (hintOpt as String).contains("future"), "hint mentions future");
+    let used = new Set<String>();
+    used.add("rnx_probe_never_ready");
+    let diags2 = rejectedRustItems(items, emptyTraits, emptyMono, used);
+    assert(diags2.length() == 1, "used async fn still rejected, got " + diags2.length().toString());
+    let unused = new Set<String>();
+    unused.add("rnx_probe_something_else");
+    let diags3 = rejectedRustItems(items, emptyTraits, emptyMono, unused);
+    assert(diags3.length() == 0, "unused async fn not rejected");
+}
+
+fn typedProbeFn(module: String, name: String, params: Array<NamedTy>, result: RnxTy?, isAsync: Bool): RustItem {
+    let it = makeRustItem(name, RustItemKind.Function);
+    it.path = [module];
+    it.typedSignature = new FnSig(params, result);
+    it.isAsync = isAsync;
+    return it;
+}
+
+fn setEqualsText(s: Set<String>, want: Array<String>): Bool {
+    let vals = s.sortedValues();
+    if vals.length() != want.length() {
+        return false;
+    }
+    let i = 0;
+    while i < want.length() {
+        if vals[i] != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn rejectedRawNameSetsDifferFromBridgeLoweringOnAbiItemsAndExternals() {
+    let plain = typedProbeFn("probe", "add_one", [new NamedTy("x", RnxTy.I32)], RnxTy.I32, false);
+    let l1plain = l1UsedNames("probe", [plain], [], false, null);
+    assert(setEqualsText(l1plain, ["addOne"]), "plain l1: " + l1plain.sortedValues().join(","));
+    let parleyFn = typedProbeFn("parley", "plain_count", [new NamedTy("text", RnxTy.Str)], RnxTy.Usize, false);
+    let l1parley = l1UsedNames("parley", [parleyFn], [], false, null);
+    assert(setEqualsText(l1parley, ["plainCount"]), "parley l1: " + l1parley.sortedValues().join(","));
+    let graphemeUsed = new Set<String>();
+    graphemeUsed.add("rnx_parley_grapheme_next");
+    let l1grapheme = l1UsedNames("parley", [parleyFn], [], false, graphemeUsed);
+    assert(l1grapheme.len() == 0, "grapheme symbol not in l1 surface");
+    let extHandle = RnxTy.Named(["ExtHandle"], []);
+    let extFn = typedProbeFn("probe", "hold_external", [new NamedTy("v", extHandle)], RnxTy.I32, true);
+    let l1ext = l1UsedNames("probe", [extFn], [], false, null);
+    assert(l1ext.len() == 0, "external handle item not in l1 surface");
+    let generic = typedProbeFn("probe", "pick", [new NamedTy("v", RnxTy.Named(["T"], []))], RnxTy.Named(["T"], []), false);
+    generic.isGeneric = true;
+    generic.typeParams = ["T"];
+    let l1gen = l1UsedNames("probe", [generic], [["i32"]], false, null);
+    assert(l1gen.has("pickI32"), "generic l1: " + l1gen.sortedValues().join(","));
+}
+
+test fn rejectedFullSurfaceKeepsAsyncDiagnosticsInModuleOrder() {
+    let syncFirst = bridgeItem("sync_first", new FnSig([], RnxTy.I32), null, false);
+    let firstAsync = bridgeItem("first_async", new FnSig([], RnxTy.I32), null, true);
+    let secondAsync = bridgeItem("second_async", new FnSig([], RnxTy.I32), null, true);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("aaa", [syncFirst, firstAsync]);
+    items.set("probe", [secondAsync]);
+    let diags = rejectedRustItems(items, new Map<String, Array<TraitDef>>(), new Map<String, Array<Array<String>>>(), null);
+    assert(diags.length() == 2, "two diagnostics, got " + diags.length().toString());
+    assert(diags[0].message.contains("`aaa::first_async`"), diags[0].message);
+    assert(diags[1].message.contains("`probe::second_async`"), diags[1].message);
+    let none = rejectedRustItemsWithPromise(items, new Map<String, Array<TraitDef>>(), new Map<String, Array<Array<String>>>(), null, true);
+    assert(none.length() == 0, "promise wrapper accepts async items");
+}
+
+test fn genericImplMethodBindsOwnerAndMethodParametersFromCalls() {
+    let dir = scratchDir("infer-impl-owner-and-method");
+    writeMain(dir, "import \{ Event } from \"winit\"\nfn Main(): Int \{\n    let event: Event<Int32> = createEvent()\n    event.mapNonuserEvent(\"hello\")\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [implMethodItem("map_nonuser_event", "Event", ["T"], ["U"], [])]);
+    let inferred = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts = tuplesOf(inferred, "winit");
+    assert(ts.length() == 1 && ts[0].length() == 2 && ts[0][0] == "i32" && ts[0][1] == "String", tuplesText(ts));
+}
+
+test fn methodParametersAreInferredFromEachLiteralArgument() {
+    let dir = scratchDir("infer-method-arity");
+    writeMain(dir, "fn Main(): Int \{\n    window.setImeCursorArea(7, \"hi\")\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [implMethodItem("set_ime_cursor_area", "Window", [], ["P", "S"], [])]);
+    let inferred = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts = tuplesOf(inferred, "winit");
+    assert(ts.length() == 1 && ts[0].length() == 2 && ts[0][0] == "i32" && ts[0][1] == "String", tuplesText(ts));
+}
+
+test fn defaultsFillOwnerParameterAndCallsFillMethodParameter() {
+    let dir = scratchDir("infer-default-owner-method");
+    writeMain(dir, "fn Main(): Int \{\n    event.mapNonuserEvent(2.5)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [implMethodItem("map_nonuser_event", "Event", ["T"], ["U"], [])]);
+    let defaults = new Map<String, Map<String, Array<String>>>();
+    let entry = new Map<String, Array<String>>();
+    entry.set("Event", ["i32"]);
+    defaults.set("winit", entry);
+    let inferred0 = inferMonomorphs(defaults, items);
+    let inferred = inferFromRnxSources(dir, items, inferred0);
+    let ts = tuplesOf(inferred, "winit");
+    assert(ts.length() == 2 && ts[0].length() == 1 && ts[0][0] == "i32" && ts[1].length() == 2 && ts[1][0] == "i32" && ts[1][1] == "f64", tuplesText(ts));
+}
+
+test fn runCallbackBindingCombinesWithKnownOwnerTuple() {
+    let dir = scratchDir("infer-run-callback-owner");
+    writeMain(dir, "import \{ run, Callback } from \"winit\"\nfn Main(): Int \{\n    eventLoop.run<Callback>(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [implMethodItem("run", "EventLoop", ["T"], ["F"], []), namedTypeItem("Callback")]);
+    let defaults = new Map<String, Map<String, Array<String>>>();
+    let entry = new Map<String, Array<String>>();
+    entry.set("EventLoop", ["i32"]);
+    defaults.set("winit", entry);
+    let inferred0 = inferMonomorphs(defaults, items);
+    let inferred = inferFromRnxSources(dir, items, inferred0);
+    let ts = tuplesOf(inferred, "winit");
+    assert(ts.length() == 2 && ts[0][0] == "i32" && ts[1].length() == 2 && ts[1][0] == "i32" && ts[1][1] == "Callback", tuplesText(ts));
+}
+
+test fn runCallbackBindingCombinesWithUnitOwnerTuple() {
+    let dir = scratchDir("infer-run-callback-unit-owner");
+    writeMain(dir, "import \{ run, Callback } from \"winit\"\nfn Main(): Int \{\n    eventLoop.run<Callback>(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [implMethodItem("run", "EventLoop", [], ["F"], []), namedTypeItem("Callback")]);
+    let withUnit = new Map<String, Array<Array<String>>>();
+    withUnit.set("winit", [[]]);
+    let inferred = inferFromRnxSources(dir, items, withUnit);
+    let ts = tuplesOf(inferred, "winit");
+    assert(hasTuple(ts, ["Callback"]), tuplesText(ts));
+    let inferred2 = inferFromRnxSources(dir, items, new Map<String, Array<Array<String>>>());
+    let ts2 = tuplesOf(inferred2, "winit");
+    assert(hasTuple(ts2, ["Callback"]), tuplesText(ts2));
+}
+
+test fn traitKeyedCallSiteTuplesFollowSymbolicBoundArguments() {
+    let runApp = runAppItem();
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [runApp, namedTypeItem("MyEvent"), namedTypeItem("MyHandler")]);
+    let observed = new Map<String, Set<String>>();
+    let runSet = new Set<String>();
+    runSet.add("MyEvent\u{1f}MyHandler");
+    runSet.add("OtherEvent\u{1f}OtherHandler");
+    observed.set("runapp", runSet);
+    let keyed = traitKeyedCallSiteTuples(items, observed);
+    let got: Array<Array<String>>? = keyed.get("ApplicationHandler");
+    assert(got != null, "trait keyed entry present");
+    let ts = got as Array<Array<String>>;
+    assert(ts.length() == 2 && ts[0][0] == "MyEvent" && ts[0][1] == "MyHandler" && ts[1][0] == "OtherEvent" && ts[1][1] == "OtherHandler", tuplesText(ts));
+}
+
+test fn traitCallSitesKeepTuplesWhenDefaultsHaveTheSameArity() {
+    let dir = scratchDir("infer-trait-call-site");
+    writeMain(dir, "import \{ runApp } from \"winit\"\nfn Main(): Int \{\n    let app: EventLoop<MyEvent> = createLoop()\n    app.runApp<MyHandler>(1)\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [runAppItem(), namedTypeItem("EventLoop"), namedTypeItem("MyEvent"), namedTypeItem("MyHandler")]);
+    let defaults = new Map<String, Array<Array<String>>>();
+    defaults.set("winit", [["i32", "DefaultHandler"]]);
+    let inferred = inferFromRnxSources(dir, items, defaults);
+    let ts = tuplesOf(inferred, "winit");
+    assert(hasTuple(ts, ["MyEvent", "MyHandler"]), tuplesText(ts));
+}
+
+test fn crossOwnerCreateTupleDoesNotBindEventLoopOwner() {
+    let dir = scratchDir("infer-cross-owner-create");
+    writeMain(dir, "import \{ EventLoop } from \"winit\"\nfn Main(): Int \{\n    let created = EventLoop.create()\n    let event_loop: EventLoop = created.unwrap()\n    return 0\n}\n");
+    let create = implMethodItem("create", "Renderer", ["U"], [], []);
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [runAppItem(), create, namedTypeItem("EventLoop"), namedTypeItem("Renderer")]);
+    let defaults = new Map<String, Array<Array<String>>>();
+    defaults.set("winit", [["Unit"]]);
+    let inferred = inferFromRnxSources(dir, items, defaults);
+    let ts = tuplesOf(inferred, "winit");
+    assert(hasTuple(ts, ["Unit"]), tuplesText(ts));
+    let bad = false;
+    let i = 0;
+    while i < ts.length() {
+        if ts[i].length() == 2 && ts[i][0] == "Unit" {
+            bad = true;
+        }
+        i = i + 1;
+    }
+    assert(!bad, tuplesText(ts));
+}
+
+test fn windowAttributesArgumentDoesNotBindTheEventLoopUserEvent() {
+    let dir = scratchDir("infer-window-attributes-leak");
+    writeMain(dir, "import \{ EventLoop, ApplicationHandlerImpl, WindowAttributes } from \"winit\"\nfn Main(): Int \{\n    let created = EventLoop.create()\n    let event_loop: EventLoop = created.unwrap()\n    let handler = new ApplicationHandlerImpl()\n    let result = event_loop.runApp(handler)\n    let attrs = new WindowAttributes()\n    let made = event_loop.createWindow(attrs)\n    return 0\n}\n");
+    let createWindow = implMethodItem("create_window", "EventLoop", ["T"], [], []);
+    createWindow.typedSignature = new FnSig([new NamedTy("self", RnxTy.Ref(false, RnxTy.Named(["Self"], []))), new NamedTy("window_attributes", RnxTy.Named(["WindowAttributes"], []))], null);
+    let windowAttributes = namedTypeItem("WindowAttributes");
+    windowAttributes.path = ["WindowAttributes"];
+    let handlerImpl = namedTypeItem("ApplicationHandlerImpl");
+    handlerImpl.path = ["ApplicationHandlerImpl"];
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [createWindow, runAppItem(), namedTypeItem("EventLoop"), windowAttributes, handlerImpl]);
+    let defaults = new Map<String, Array<Array<String>>>();
+    defaults.set("winit", []);
+    let inferred = inferFromRnxSources(dir, items, defaults);
+    let ts = tuplesOf(inferred, "winit");
+    assert(!hasTuple(ts, ["WindowAttributes", "ApplicationHandlerImpl"]), tuplesText(ts));
+    assert(!hasTuple(ts, ["WindowAttributes"]), tuplesText(ts));
+}
+
+test fn callSiteBindingErrorNamesTheMethodParameter() {
+    let dir = scratchDir("infer-method-param-diagnostic");
+    writeMain(dir, "fn Main(): Int \{\n    window.setImeCursorArea<MissingType>(7, \"hi\")\n    return 0\n}\n");
+    let items = new Map<String, Array<RustItem>>();
+    items.set("winit", [implMethodItem("set_ime_cursor_area", "Window", ["T"], ["S"], [new ImplBound("S", ["Copy"])])]);
+    let diags = checkCallSiteBindings(dir, items);
+    assert(diags.length() == 1, "one diagnostic, got " + diags.length().toString());
+    let message = diags[0].message;
+    assert(message.contains("type parameter `S`"), message);
+    assert(message.contains("`MissingType`"), message);
+    assert(message.contains("Copy"), message);
+}

@@ -1,0 +1,473 @@
+//! Equivalence dump harness for the infer port: builds the same
+//! synthetic items and `.rnx` call-site fixtures as the Rust
+//! oracle in `/tmp/opencode/rustdep7d-oracle`, runs the ported
+//! inference entry points, and writes one canonical line per
+//! result (`MONO <module> <tuple>`, tuple elements joined with
+//! `|`) so output can be compared byte-for-byte.
+//! Usage: infer-dump --out <file> [case...]  (no cases = all but perf)
+import {
+    Code,
+    Diagnostic
+} from "../../diagnostics/lib";
+import {
+    FnSig,
+    ImplBound,
+    NamedTy,
+    RustItem,
+    RustItemKind,
+    RnxTy,
+    TraitDef,
+    TypeShape,
+    makeRustItem,
+    tupleKey2,
+    tupleKey3
+} from "../lib";
+import {
+    checkCallSiteBindings,
+    checkCallSiteBindingsWithOpq,
+    inferFromRnxSources,
+    inferFromRnxSourcesWithHints,
+    inferFromRnxSourcesWithOpq,
+    inferMonomorphs,
+    rejectedRustItems,
+    rejectedRustItemsWithPromise
+} from "../infer";
+import {
+    Map,
+    Set
+} from "@std/collections";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { Clock } from "@std/time";
+import fs from "@std/fs";
+
+fn countingFnItem(): RustItem {
+    let it = makeRustItem("Counting", RustItemKind.Function);
+    it.path = ["probe"];
+    it.isGeneric = true;
+    it.typeParams = ["T"];
+    it.implBounds = [new ImplBound("T", ["Copy", "Add"])];
+    return it;
+}
+
+fn countingItem(): RustItem {
+    let it = makeRustItem("Counting", RustItemKind.Function);
+    it.shape = TypeShape.Struct(["T"], [], true);
+    it.path = ["probe"];
+    it.implBounds = [new ImplBound("T", ["Copy", "Add"])];
+    return it;
+}
+
+fn decoderLikeItems(): Map<String, Array<RustItem>> {
+    let decoder = makeRustItem("Decoder", RustItemKind.Struct);
+    decoder.shape = TypeShape.Struct(["R"], [], true);
+    decoder.path = ["rodio", "decoder", "Decoder"];
+    decoder.isGeneric = true;
+    decoder.typeParams = ["R"];
+    let newWav = makeRustItem("new_wav", RustItemKind.Method);
+    newWav.path = ["rodio", "decoder", "Decoder"];
+    newWav.owner = "Decoder";
+    newWav.typeParams = ["R"];
+    let player = makeRustItem("Player", RustItemKind.Struct);
+    player.path = ["rodio", "player", "Player"];
+    let append = makeRustItem("append", RustItemKind.Method);
+    append.path = ["rodio", "player", "Player"];
+    append.owner = "Player";
+    append.fnTypeParams = ["S"];
+    append.traitBounds.set("S", ["Source"]);
+    let m = new Map<String, Array<RustItem>>();
+    m.set("rodio", [decoder, newWav, player, append]);
+    return m;
+}
+
+fn decoderOpaquePaths(): Map<String, String> {
+    let m = new Map<String, String>();
+    m.set("File", "std::fs::File");
+    m.set("BufReader", "std::io::BufReader<std::fs::File>");
+    return m;
+}
+
+fn implMethodItem(name: String, owner: String, ownerParams: Array<String>, methodParams: Array<String>, bounds: Array<ImplBound>): RustItem {
+    let it = makeRustItem(name, RustItemKind.Method);
+    it.path = ["winit"];
+    it.owner = owner;
+    it.isGeneric = true;
+    it.typeParams = ownerParams;
+    it.fnTypeParams = methodParams;
+    it.implBounds = bounds;
+    return it;
+}
+
+fn namedTypeItem(name: String): RustItem {
+    let it = makeRustItem(name, RustItemKind.Struct);
+    it.path = ["winit"];
+    return it;
+}
+
+fn runAppItem(): RustItem {
+    let runApp = implMethodItem("run_app", "EventLoop", ["T"], ["A"], []);
+    runApp.traitBounds.set("A", ["ApplicationHandler"]);
+    runApp.traitBoundArgs.set(tupleKey2("A", "ApplicationHandler"), [RnxTy.Named(["T"], [])]);
+    return runApp;
+}
+
+fn bridgeItem(name: String, typed: FnSig?, isAsync: Bool): RustItem {
+    let it = makeRustItem(name, RustItemKind.Function);
+    it.path = ["probe"];
+    it.typedSignature = typed;
+    it.isAsync = isAsync;
+    return it;
+}
+
+fn caseDir(name: String): String {
+    let dir = "/tmp/opencode/rustdep7d-rnx-" + name + "-" + Process.pid().toString();
+    fs.removeAll(dir);
+    fs.mkdirAll(dir);
+    return dir;
+}
+
+fn writeMain(dir: String, body: String) {
+    fs.writeText(dir + "/main.rnx", body, .Overwrite);
+}
+
+fn dumpMono(lines: Array<String>, m: Map<String, Array<Array<String>>>) {
+    let modules = m.sortedKeys();
+    let i = 0;
+    while i < modules.length() {
+        let module = modules[i];
+        i = i + 1;
+        let tuples = m.get(module) as Array<Array<String>>;
+        if tuples.length() == 0 {
+            lines.push("MONOEMPTY " + module);
+        }
+        let j = 0;
+        while j < tuples.length() {
+            lines.push("MONO " + module + " " + tuples[j].join("|"));
+            j = j + 1;
+        }
+    }
+}
+
+fn dumpDiags(lines: Array<String>, diags: Array<Diagnostic>) {
+    let i = 0;
+    while i < diags.length() {
+        let d = diags[i];
+        i = i + 1;
+        let hintOpt: String? = d.hint;
+        let hint = hintOpt != null? (hintOpt as String): "-";
+        lines.push("DIAG " + d.code.asStr() + " " + d.message + " | HINT " + hint);
+    }
+}
+
+fn itemsMap(module: String, items: Array<RustItem>): Map<String, Array<RustItem>> {
+    let m = new Map<String, Array<RustItem>>();
+    m.set(module, items);
+    return m;
+}
+
+fn perfItems(): Map<String, Array<RustItem>> {
+    let m = new Map<String, Array<RustItem>>();
+    let scale = makeRustItem("scale", RustItemKind.Function);
+    scale.isGeneric = true;
+    scale.typeParams = ["T"];
+    m.set("probe", [countingItem(), scale]);
+    let decoderItems = decoderLikeItems().get("rodio") as Array<RustItem>;
+    m.set("rodio", decoderItems);
+    m.set("winit", [
+        implMethodItem("map_nonuser_event", "Event", ["T"], ["U"], []),
+        implMethodItem("set_ime_cursor_area", "Window", [], ["P", "S"], []),
+        runAppItem(),
+        namedTypeItem("EventLoop"),
+        namedTypeItem("MyEvent"),
+        namedTypeItem("MyHandler"),
+        namedTypeItem("Callback")]);
+        return m;
+}
+
+fn perfSource(idx: Int): String {
+    let s = "import \{ Counting, File, BufReader, Decoder, Player } from \"probe\"\nfn Main(): Int \{\n"
+    + "    let a" + idx.toString() + " = new Counting<Int32>(1)\n"
+    + "    let b" + idx.toString() + " = new Counting(2." + (idx % 10).toString() + ")\n"
+    + "    let c" + idx.toString() + " = scaleI32(6, 7)\n    let d" + idx.toString() + " = scaleF64(1.5, 2.0)\n"
+    + "    let file = File.open(\"tone.wav\").unwrap()\n"
+    + "    let reader = BufReader.create(file)\n"
+    + "    let d = Decoder.newWav(reader)\n"
+    + "    let p = Player.connectNew(0)\n"
+    + "    p.append(d)\n"
+    + "    let event: Event<Int32> = createEvent()\n"
+    + "    event.mapNonuserEvent(\"hello\")\n"
+    + "    window.setImeCursorArea(7, \"hi\")\n"
+    + "    eventLoop.run<Callback>(1)\n"
+    + "    return 0\n}\n";
+    return s;
+}
+
+fn runCase(name: String, lines: Array<String>) {
+    lines.push("CASE " + name);
+    if name == "counting" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let a = new Counting<Int32>(1)\n    let b = new Counting(2.5)\n    return 0\n}\n");
+        let it = makeRustItem("Counting", RustItemKind.Function);
+        it.path = ["probe"];
+        it.isGeneric = true;
+        it.typeParams = ["T"];
+        dumpMono(lines, inferFromRnxSources(dir, itemsMap("probe", [it]), new Map<String, Array<Array<String>>>()));
+    } else if name == "shape-generic" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<Int32>(1)\n    return 0\n}\n");
+        dumpMono(lines, inferFromRnxSources(dir, itemsMap("probe", [countingItem()]), new Map<String, Array<Array<String>>>()));
+    } else if name == "suffixed" {
+        let dir = caseDir(name);
+        writeMain(dir, "export fn main(): Int \{\n    let a = scaleI32(6, 7)\n    let b = scaleF64(1.5, 2.0)\n    return a\n}\n");
+        let it = makeRustItem("scale", RustItemKind.Function);
+        it.isGeneric = true;
+        it.typeParams = ["T"];
+        dumpMono(lines, inferFromRnxSources(dir, itemsMap("probe", [it]), new Map<String, Array<Array<String>>>()));
+    } else if name == "decoder-opaque" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ File, BufReader, Decoder, Player } from \"rodio\"\nfn Main(): Int \{\n    let file = File.open(\"tone.wav\").unwrap()\n    let reader = BufReader.create(file)\n    let d = Decoder.newWav(reader)\n    let p = Player.connectNew(0)\n    p.append(d)\n    return 0\n}\n");
+        dumpMono(lines, inferFromRnxSourcesWithOpq(dir, decoderLikeItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths()));
+    } else if name == "decoder-specialized" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ BufReader, DecoderBufReaderFile, Player } from \"rodio\"\nfn Main(): Int \{\n    let reader = BufReader.create(0)\n    let d = DecoderBufReaderFile.newWav(reader).unwrap()\n    let p = Player.connectNew(0)\n    p.append(d)\n    return 0\n}\n");
+        dumpMono(lines, inferFromRnxSourcesWithOpq(dir, decoderLikeItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths()));
+    } else if name == "impl-owner-method" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Event } from \"winit\"\nfn Main(): Int \{\n    let event: Event<Int32> = createEvent()\n    event.mapNonuserEvent(\"hello\")\n    return 0\n}\n");
+        dumpMono(lines, inferFromRnxSources(dir, itemsMap("winit", [implMethodItem("map_nonuser_event", "Event", ["T"], ["U"], [])]), new Map<String, Array<Array<String>>>()));
+    } else if name == "method-arity" {
+        let dir = caseDir(name);
+        writeMain(dir, "fn Main(): Int \{\n    window.setImeCursorArea(7, \"hi\")\n    return 0\n}\n");
+        dumpMono(lines, inferFromRnxSources(dir, itemsMap("winit", [implMethodItem("set_ime_cursor_area", "Window", [], ["P", "S"], [])]), new Map<String, Array<Array<String>>>()));
+    } else if name == "defaults-owner-method" {
+        let dir = caseDir(name);
+        writeMain(dir, "fn Main(): Int \{\n    event.mapNonuserEvent(2.5)\n    return 0\n}\n");
+        let items = itemsMap("winit", [implMethodItem("map_nonuser_event", "Event", ["T"], ["U"], [])]);
+        let defaults = new Map<String, Map<String, Array<String>>>();
+        let entry = new Map<String, Array<String>>();
+        entry.set("Event", ["i32"]);
+        defaults.set("winit", entry);
+        let inferred = inferMonomorphs(defaults, items);
+        dumpMono(lines, inferred);
+        dumpMono(lines, inferFromRnxSources(dir, items, inferred));
+    } else if name == "run-callback-owner" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ run, Callback } from \"winit\"\nfn Main(): Int \{\n    eventLoop.run<Callback>(1)\n    return 0\n}\n");
+        let items = itemsMap("winit", [implMethodItem("run", "EventLoop", ["T"], ["F"], []), namedTypeItem("Callback")]);
+        let defaults = new Map<String, Map<String, Array<String>>>();
+        let entry = new Map<String, Array<String>>();
+        entry.set("EventLoop", ["i32"]);
+        defaults.set("winit", entry);
+        let inferred = inferMonomorphs(defaults, items);
+        dumpMono(lines, inferFromRnxSources(dir, items, inferred));
+    } else if name == "run-callback-unit" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ run, Callback } from \"winit\"\nfn Main(): Int \{\n    eventLoop.run<Callback>(1)\n    return 0\n}\n");
+        let items = itemsMap("winit", [implMethodItem("run", "EventLoop", [], ["F"], []), namedTypeItem("Callback")]);
+        let withUnit = new Map<String, Array<Array<String>>>();
+        withUnit.set("winit", [[]]);
+        dumpMono(lines, inferFromRnxSources(dir, items, withUnit));
+    } else if name == "trait-call-site" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ runApp } from \"winit\"\nfn Main(): Int \{\n    let app: EventLoop<MyEvent> = createLoop()\n    app.runApp<MyHandler>(1)\n    return 0\n}\n");
+        let items = itemsMap("winit", [runAppItem(), namedTypeItem("EventLoop"), namedTypeItem("MyEvent"), namedTypeItem("MyHandler")]);
+        let defaults = new Map<String, Array<Array<String>>>();
+        defaults.set("winit", [["i32", "DefaultHandler"]]);
+        dumpMono(lines, inferFromRnxSources(dir, items, defaults));
+    } else if name == "cross-owner" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ EventLoop } from \"winit\"\nfn Main(): Int \{\n    let created = EventLoop.create()\n    let event_loop: EventLoop = created.unwrap()\n    return 0\n}\n");
+        let items = itemsMap("winit", [runAppItem(), implMethodItem("create", "Renderer", ["U"], [], []), namedTypeItem("EventLoop"), namedTypeItem("Renderer")]);
+        let defaults = new Map<String, Array<Array<String>>>();
+        defaults.set("winit", [["Unit"]]);
+        dumpMono(lines, inferFromRnxSources(dir, items, defaults));
+    } else if name == "window-attrs" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ EventLoop, ApplicationHandlerImpl, WindowAttributes } from \"winit\"\nfn Main(): Int \{\n    let created = EventLoop.create()\n    let event_loop: EventLoop = created.unwrap()\n    let handler = new ApplicationHandlerImpl()\n    let result = event_loop.runApp(handler)\n    let attrs = new WindowAttributes()\n    let made = event_loop.createWindow(attrs)\n    return 0\n}\n");
+        let createWindow = implMethodItem("create_window", "EventLoop", ["T"], [], []);
+        createWindow.typedSignature = new FnSig([new NamedTy("self", RnxTy.Ref(false, RnxTy.Named(["Self"], []))), new NamedTy("window_attributes", RnxTy.Named(["WindowAttributes"], []))], null);
+        let windowAttributes = namedTypeItem("WindowAttributes");
+        windowAttributes.path = ["WindowAttributes"];
+        let handlerImpl = namedTypeItem("ApplicationHandlerImpl");
+        handlerImpl.path = ["ApplicationHandlerImpl"];
+        let items = itemsMap("winit", [createWindow, runAppItem(), namedTypeItem("EventLoop"), windowAttributes, handlerImpl]);
+        let defaults = new Map<String, Array<Array<String>>>();
+        defaults.set("winit", []);
+        dumpMono(lines, inferFromRnxSources(dir, items, defaults));
+    } else if name == "mono-dedup" {
+        let defaults = new Map<String, Map<String, Array<String>>>();
+        let entry = new Map<String, Array<String>>();
+        entry.set("LayoutContext", ["i32"]);
+        entry.set("RangedBuilder", ["i32"]);
+        entry.set("Counter", ["f64"]);
+        defaults.set("parley", entry);
+        dumpMono(lines, inferMonomorphs(defaults, itemsMap("parley", [])));
+    } else if name == "mono-bound" {
+        let layout = makeRustItem("Layout", RustItemKind.Struct);
+        layout.path = ["parley"];
+        layout.isGeneric = true;
+        layout.typeParams = ["T"];
+        layout.implBounds = [new ImplBound("T", ["Copy"])];
+        layout.traitImpls.add(tupleKey2("Copy", "Tree"));
+        let treeType = makeRustItem("Tree", RustItemKind.Struct);
+        treeType.path = ["parley"];
+        let items = itemsMap("parley", [layout, treeType]);
+        dumpMono(lines, inferMonomorphs(new Map<String, Map<String, Array<String>>>(), items));
+        let defaults = new Map<String, Map<String, Array<String>>>();
+        let entry = new Map<String, Array<String>>();
+        entry.set("Layout", ["i32"]);
+        defaults.set("parley", entry);
+        dumpMono(lines, inferMonomorphs(defaults, items));
+    } else if name == "diag-counting-missing" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<MissingType>(1)\n    return 0\n}\n");
+        dumpDiags(lines, checkCallSiteBindings(dir, itemsMap("probe", [countingFnItem()])));
+    } else if name == "diag-method-param" {
+        let dir = caseDir(name);
+        writeMain(dir, "fn Main(): Int \{\n    window.setImeCursorArea<MissingType>(7, \"hi\")\n    return 0\n}\n");
+        dumpDiags(lines, checkCallSiteBindings(dir, itemsMap("winit", [implMethodItem("set_ime_cursor_area", "Window", ["T"], ["S"], [new ImplBound("S", ["Copy"])])])));
+    } else if name == "diag-stdlib-map" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Map } from \"@std/collections\"\nfn Main(): Int \{\n    let values = new Map<Int, MissingType>()\n    return 0\n}\n");
+        dumpDiags(lines, checkCallSiteBindings(dir, itemsMap("probe", [implMethodItem("map", "Thing", [], ["K", "V"], [])])));
+    } else if name == "diag-opaque-typearg" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ BufReader, Decoder } from \"rodio\"\nfn Main(): Int \{\n    let d = new Decoder<BufReader>(0)\n    return 0\n}\n");
+        dumpDiags(lines, checkCallSiteBindingsWithOpq(dir, decoderLikeItems(), decoderOpaquePaths()));
+    } else if name == "diag-commented" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    // Counting<MissingType>\n    let text = \"Counting<MissingType>\"\n    let value = new Counting(1)\n    return 0\n}\n");
+        dumpDiags(lines, checkCallSiteBindings(dir, itemsMap("probe", [countingItem()])));
+    } else if name == "diag-symlink" {
+        let dir = caseDir(name);
+        writeMain(dir, "import \{ Counting } from \"probe\"\nfn Main(): Int \{\n    let value = new Counting<MissingType>(1)\n    return 0\n}\n");
+        let linkRes = fs.symlink(dir, dir + "/loop");
+        assert(linkRes.isOk(), "symlink created");
+        dumpDiags(lines, checkCallSiteBindings(dir, itemsMap("probe", [countingItem()])));
+    } else if name == "rejected-async" {
+        let items = itemsMap("probe", [bridgeItem("never_ready", new FnSig([], RnxTy.I32), true)]);
+        let emptyTraits = new Map<String, Array<TraitDef>>();
+        let emptyMono = new Map<String, Array<Array<String>>>();
+        dumpDiags(lines, rejectedRustItems(items, emptyTraits, emptyMono, null));
+        let used = new Set<String>();
+        used.add("rnx_probe_never_ready");
+        dumpDiags(lines, rejectedRustItems(items, emptyTraits, emptyMono, used));
+        let unused = new Set<String>();
+        unused.add("rnx_probe_something_else");
+        dumpDiags(lines, rejectedRustItems(items, emptyTraits, emptyMono, unused));
+        dumpDiags(lines, rejectedRustItemsWithPromise(items, emptyTraits, emptyMono, null, true));
+    } else if name == "rejected-order" {
+        let items = new Map<String, Array<RustItem>>();
+        items.set("aaa", [bridgeItem("sync_first", new FnSig([], RnxTy.I32), false), bridgeItem("first_async", new FnSig([], RnxTy.I32), true)]);
+        items.set("probe", [bridgeItem("second_async", new FnSig([], RnxTy.I32), true)]);
+        dumpDiags(lines, rejectedRustItems(items, new Map<String, Array<TraitDef>>(), new Map<String, Array<Array<String>>>(), null));
+    } else if name == "noarg-hints" {
+        let dir = caseDir(name);
+        writeMain(dir, "fn Main(el: ActiveEventLoop): Int \{\n    let owned = el.ownedDisplayHandle()\n    return consume(owned)\n}\n");
+        let eventLoop = makeRustItem("ActiveEventLoop", RustItemKind.Struct);
+        eventLoop.path = ["winit", "event_loop", "ActiveEventLoop"];
+        let ownedMethod = makeRustItem("owned_display_handle", RustItemKind.Method);
+        ownedMethod.path = ["winit", "event_loop", "ActiveEventLoop"];
+        ownedMethod.owner = "ActiveEventLoop";
+        ownedMethod.typedSignature = new FnSig([], RnxTy.Named(["OwnedDisplayHandle"], []));
+        let ownedHandle = makeRustItem("OwnedDisplayHandle", RustItemKind.Struct);
+        ownedHandle.path = ["winit", "event_loop", "OwnedDisplayHandle"];
+        let hints = new Map<String, Set<String>>();
+        let ignored = inferFromRnxSourcesWithHints(dir, itemsMap("winit", [eventLoop, ownedMethod, ownedHandle]), new Map<String, Array<Array<String>>>(), new Map<String, String>(), hints);
+        let keys = hints.sortedKeys();
+        let ki = 0;
+        while ki < keys.length() {
+            let key = keys[ki];
+            ki = ki + 1;
+            let tuples: Array<String> = (hints.get(key) as Set<String>).sortedValues();
+            let ti = 0;
+            while ti < tuples.length() {
+                lines.push("HINT " + key + " " + tuples[ti].split("\u{1f}").join("|"));
+                ti = ti + 1;
+            }
+        }
+    } else if name == "dep-scan" {
+        let base = caseDir(name);
+        let vendor = base + "/vendor";
+        let dep = vendor + "/dep-pkg/src";
+        fs.mkdirAll(dep);
+        let manifestScript = "cat > '" + vendor + "/dep-pkg/Project.config' <<'EOF'\nexport default \{ project: \{ name: \"dep-pkg\", version: \"0.1.0\" } }\nEOF\n";
+        let manifestRun = Process.run("sh", ["-c", manifestScript]);
+        assert(manifestRun.exitCode == 0, "manifest fixture script failed: " + manifestRun.stderrText());
+        fs.writeText(dep + "/lib.rnx", "import \{ File, BufReader, Decoder, Player } from \"rodio\"\nfn go(): Int \{\n    let file = File.open(\"tone.wav\").unwrap()\n    let reader = BufReader.create(file)\n    let d = Decoder.newWav(reader)\n    let p = Player.connectNew(0)\n    p.append(d)\n    return 0\n}\n", .Overwrite);
+        let rootDir = base + "/root";
+        fs.mkdirAll(rootDir);
+        writeMain(rootDir, "import \{ go } from \"dep-pkg\"\nfn Main(): Int \{ return go() }\n");
+        let previous = Env.get("RNX_VENDOR_DIR");
+        Env.set("RNX_VENDOR_DIR", vendor);
+        let inferred = inferFromRnxSourcesWithOpq(rootDir, decoderLikeItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths());
+        Env.set("RNX_VENDOR_DIR", previous);
+        dumpMono(lines, inferred);
+    } else if name == "real-tree" {
+        let previous = Env.get("RNX_VENDOR_DIR");
+        Env.set("RNX_VENDOR_DIR", "");
+        let t0r = Clock.mono().nanos;
+        let inferredR = inferFromRnxSourcesWithOpq("/home/ren/coding/Rasmalai/rasmalai_github/compiler/selfhost", perfItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths());
+        let msr = (Clock.mono().nanos - t0r) / 1000000;
+        println!("PERF infer_ms={}", msr);
+        Env.set("RNX_VENDOR_DIR", previous);
+        dumpMono(lines, inferredR);
+    } else if name == "perf" {
+        let dir = caseDir(name);
+        let fi = 0;
+        while fi < 240 {
+            let fname = "file-" + (fi < 10? "00" + fi.toString(): fi < 100? "0" + fi.toString(): fi.toString()) + ".rnx";
+            fs.writeText(dir + "/" + fname, perfSource(fi), .Overwrite);
+            fi = fi + 1;
+        }
+        let t0 = Clock.mono().nanos;
+        let inferred = inferFromRnxSourcesWithOpq(dir, perfItems(), new Map<String, Array<Array<String>>>(), decoderOpaquePaths());
+        let ms = (Clock.mono().nanos - t0) / 1000000;
+        println!("PERF infer_ms={}", ms);
+        dumpMono(lines, inferred);
+    }
+    lines.push("END " + name);
+}
+
+fn allCaseNames(): Array<String> {
+    return["counting", "shape-generic", "suffixed", "decoder-opaque", "decoder-specialized", "impl-owner-method", "method-arity", "defaults-owner-method", "run-callback-owner", "run-callback-unit", "trait-call-site", "cross-owner", "window-attrs", "mono-dedup", "mono-bound", "diag-counting-missing", "diag-method-param", "diag-stdlib-map", "diag-opaque-typearg", "diag-commented", "diag-symlink", "rejected-async", "rejected-order", "noarg-hints", "dep-scan"];
+}
+
+fn Main(): Int {
+    let args = Env.args();
+    let outPathHolder: Array<String> = [];
+    let cases: Array<String> = [];
+    let i = 1;
+    while i < args.length() {
+        let arg = args[i];
+        i = i + 1;
+        if arg == "--out" && i < args.length() {
+            outPathHolder.push(args[i]);
+            i = i + 1;
+        } else {
+            cases.push(arg);
+        }
+    }
+    let selected = cases.length() == 0? allCaseNames(): cases;
+    let lines: Array<String> = [];
+    let ci = 0;
+    while ci < selected.length() {
+        runCase(selected[ci], lines);
+        ci = ci + 1;
+    }
+    let text = lines.join("\n") + "\n";
+    if outPathHolder.length() != 0 {
+        let w = fs.writeText(outPathHolder[0], text, .Overwrite);
+        if w.isErr() {
+            println!("write failed");
+            return 1;
+        }
+    } else {
+        let li = 0;
+        while li < lines.length() {
+            println!("{}", lines[li]);
+            li = li + 1;
+        }
+    }
+    return 0;
+}

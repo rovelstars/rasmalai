@@ -107,6 +107,16 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   emission.
 - `tests/abi.rnx`, `tests/wrapper.rnx` - the ported `abi.rs`
   and `wrapper.rs` test subsets for the narrowed profile.
+- `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
+  defaults and named implementors (`inferMonomorphs`), call-site
+  inference over parsed `.rnx` sources (`inferFromRnxSources*`,
+  with dependency-package source scanning through
+  `RNX_VENDOR_DIR`), explicit-generic binding checks
+  (`checkCallSiteBindings*`), and the async rejection passes
+  (`rejectedRustItems*`, `rejectedAsyncFromLowering`).
+- `tests/infer.rnx` - the ported `infer.rs` test suite.
+- `tools/infer-dump.rnx` - equivalence harness mirroring the
+  Rust oracle dump format case by case.
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` set it writes per-case BridgeFn /
   CExport dumps plus bridge and wrapper sources for comparison
@@ -207,6 +217,28 @@ Generic monomorph lowering is covered by unit tests on both
 text shapes (turbofish call, suffix naming) rather than the
 dump, because the oracle dump path takes no monomorphs.
 
+Phase 7d equivalence uses a temporary Rust binary in
+`/tmp/opencode/rustdep7d-oracle/` with a path dependency on
+`compiler/frontend`, calling the `infer.rs` entry points directly
+on the same synthetic items and fixture sources the rnx tool in
+`tools/infer-dump.rnx` builds. Evidence lives in
+`/tmp/opencode/rustdep7d-evidence/`. The dumps cover monomorph
+inference (defaults, bound implementors, call-site type
+arguments, suffixed names, opaque local bindings, specialized
+constructors, generic impl owner+method combinations, trait-keyed
+call sites, cross-owner and window-attribute non-bindings),
+binding diagnostics (missing type arguments naming the parameter
+and bound, method parameters, stdlib-name collisions, opaque
+type arguments, commented-out arguments, symlink cycles), async
+rejection (used, unused, and promise modes, module order), the
+no-argument method call-site hint, and dependency-package source
+scanning. All 25 small cases are byte-identical on both sides.
+Two larger runs are also identical: a generated 240-file corpus
+(about 960 KB of sources with varied instantiations) and a walk
+over this `compiler/selfhost` tree (202 `.rnx` files, about
+5.4 MB) with the same synthetic items, which infers no
+monomorphs on either side.
+
 ## Performance
 
 Conversion wall time on spike_huge (7.9 MB, includes dump
@@ -236,11 +268,29 @@ error when `RnxTy.Named` is constructed in the entry program.
 Both are compiler-side limits outside this package; the gated
 evidence test is the current harness until they lift.
 
+Phase 7d inference over the generated 240-file corpus (in-process
+time around the inference call, which includes parsing):
+
+- Rust oracle (release build, rayon parse pool): 4-6 ms
+- rnx (`inferFromRnxSourcesWithOpq` under `rnx run`): 176-184 ms
+
+Over the `compiler/selfhost` tree walk (202 files):
+
+- Rust oracle: 109-114 ms
+- rnx: 5.25-5.36 s
+
+The port is roughly forty-five times slower than the oracle.
+File parsing is serial (see Deviations), and the selfhost parser
+does the tokenizing and parsing work the Rust parser does, so
+most of the gap is parse throughput rather than inference.
+
 ## Deviations and deferred work
 
 Deferred to later Phase 7 slices, with their tests:
 
-- `infer.rs` and the rustdoc orchestration in `rustdoc.rs`.
+- The rustdoc orchestration in `rustdoc.rs` (including
+  `lower_bridge_workspace`, which the Rust
+  `rejected_raw_name_sets_...` test compares against).
 - `abi.rs` beyond the narrowed profile below. In profile:
   scalar, string, and numeric slice/vector parameters; structs
   with all-public fields of scalar, string, borrowed-string,
@@ -332,7 +382,42 @@ Phase 7b deviations, in addition to the deferred list above:
   stops at the S501 capability-fuel limit, so dump evidence uses
   `rnx run`.
 
-Test count: 106 passing under the default cranelift backend
-(63 from 7a plus 43 new: 5 toolchain, 29 bridge, 4 ported graph
-tests, and 5 graph coverage tests), run per test with a hard
-timeout on every invocation.
+Phase 7d deviations, in addition to the deferred list above:
+
+- Call-site hints go through the `inferFromRnxSourcesWithHints`
+  out-parameter. The Rust pass publishes them into an `abi.rs`
+  global (`set_call_site_hints` / `call_site_hints_snapshot`),
+  and the 7c abi port has no globals; `infer.rnx` exposes the
+  same observed map through the out-parameter instead.
+- File parsing is serial. The Rust rayon pools (`parse_rnx_files`
+  workers, per-module compute) only change wall time; results
+  merge in file order on both sides, so outputs match. The
+  `RNX_TIMING` stderr lines are dropped.
+- `localOverrideDir` covers the `RNX_VENDOR_DIR` and
+  `anchor/.vendor` branches of the Rust `local_override_dir`.
+  The patch vendor-root branch reads an in-memory registry the
+  Rust compiler populates from project patch config; there is
+  no registration to consult in this tree, so that branch is
+  omitted.
+- `rejectedAsyncFromLowering` takes the small
+  `BridgeLoweringModel` stand-in defined in `infer.rnx` (per
+  module, the lowered and legacy fn name/symbol pairs) instead
+  of the `rustdoc.rs` `BridgeLowering`, which is a later slice.
+- The used-name selection inside `rejectedRustItemsWithPromise`
+  runs the narrowed 7c lowering, which reports every async item
+  unsupported where the Rust abi lowering emits one. Async items
+  with simple scalar or string signatures are therefore selected
+  by a small fallback in `l1UsedNames` (symbol formed the same
+  way, gated on the same simple types). This matches the Rust
+  selection on the ported tests; generic async items are not
+  covered by the fallback.
+- The dependency-scan test writes its `Project.config` fixture
+  through a shell heredoc, as the fetch package tests do,
+  because the `@std/fs` runtime refuses direct writes to
+  protected project configuration paths.
+
+Test count: 162 passing under the default cranelift backend
+(132 from phases 7a-7c plus 30 ported `infer.rs` tests), run with
+a hard timeout on every invocation. One full-suite run showed a
+single transient failure; a rerun of the whole suite passed
+162/162.

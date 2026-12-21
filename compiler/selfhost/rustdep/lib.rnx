@@ -3,8 +3,10 @@
 //! `media_state.rs`, plus the Phase 7b toolchain, bridge, and
 //! graph modules from `toolchain.rs`, `bridge.rs`, and
 //! `graph.rs` (see `toolchain.rnx`, `bridge.rnx`, and
-//! `graph.rnx`). The pipeline is `parseRustdocJson` (and
-//! `parseRustdocJsonWithDropped`): one convert-once pass over the
+//! `graph.rnx`), plus the Phase 7d monomorph inference module
+//! from `infer.rs` (see `infer.rnx`). The pipeline is
+//! `parseRustdocJson` (and `parseRustdocJsonWithDropped`): one
+//! convert-once pass over the
 //! document into `RustItem` values, with the path collection, impl
 //! scans, type conversion, bitflags index, and alias handling
 //! folded into it. `parseTraitDefs` and the referenced-external
@@ -251,3 +253,25 @@ export {
     collectOpaques,
     lowerItems
 } from "./abi";
+export {
+    RnxSourceTree,
+    GenericBounds,
+    LoweredFnRef,
+    ModuleLoweringRef,
+    BridgeLoweringModel,
+    inferMonomorphs,
+    inferFromRnxSources,
+    inferFromRnxSourcesWithOpq,
+    inferFromRnxSourcesWithOpqTree,
+    inferFromRnxSourcesWithHints,
+    checkCallSiteBindings,
+    checkCallSiteBindingsWithOpq,
+    checkCallSiteBindingsWithOpqTree,
+    rejectedRustItems,
+    rejectedRustItemsWithPromise,
+    rejectedAsyncFromLowering,
+    parseRnxSourceTree,
+    l1UsedNames,
+    traitKeyedCallSiteTuples,
+    callKey
+} from "./infer";
