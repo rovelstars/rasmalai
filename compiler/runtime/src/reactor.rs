@@ -2765,7 +2765,15 @@ pub unsafe extern "C" fn __rnx_dns_entry_start() -> i64 {
 }
 
 pub(crate) fn dns_entry_complete(slot_id: i64, ip: Option<String>, err: Option<String>) -> i64 {
-    let r = reactor_for_ref(slot_id);
+    dns_entry_complete_on(reactor_for_ref(slot_id), slot_id, ip, err)
+}
+
+pub(crate) fn dns_entry_complete_on(
+    r: &'static Reactor,
+    slot_id: i64,
+    ip: Option<String>,
+    err: Option<String>,
+) -> i64 {
     let mut conn = lock_conn_forced(&r.inner);
     let Some(entry) = conn.dns.get_mut(&slot_id) else {
         return -1;
@@ -2815,7 +2823,10 @@ pub unsafe extern "C" fn __rnx_reactor_pending_start() -> i64 {
 }
 
 pub(crate) fn pending_fail(handle: i64, msg: String) -> i64 {
-    let r = reactor_for_ref(handle);
+    pending_fail_on(reactor_for_ref(handle), handle, msg)
+}
+
+pub(crate) fn pending_fail_on(r: &'static Reactor, handle: i64, msg: String) -> i64 {
     let wrote = {
         let mut conn = lock_conn_forced(&r.inner);
         match conn.pending_dns.get_mut(&handle) {
@@ -2842,9 +2853,8 @@ pub unsafe extern "C" fn __rnx_reactor_pending_fail(handle: i64, msg: *const u8)
 }
 
 #[cfg(unix)]
-fn pending_succeed_unix(handle: i64, fd: i64) -> i64 {
+fn pending_succeed_unix(r: &'static Reactor, handle: i64, fd: i64) -> i64 {
     use std::os::unix::io::FromRawFd;
-    let r = reactor_for_ref(handle);
     {
         let conn = lock_conn_forced(&r.inner);
         if !matches!(conn.pending_dns.get(&handle), Some(None))
@@ -2910,15 +2920,19 @@ fn pending_succeed_unix(handle: i64, fd: i64) -> i64 {
 }
 
 pub(crate) fn pending_succeed(handle: i64, fd: i64) -> i64 {
+    pending_succeed_on(reactor_for_ref(handle), handle, fd)
+}
+
+pub(crate) fn pending_succeed_on(r: &'static Reactor, handle: i64, fd: i64) -> i64 {
     #[cfg(unix)]
     {
-        pending_succeed_unix(handle, fd)
+        pending_succeed_unix(r, handle, fd)
     }
     #[cfg(not(unix))]
     {
         let _ = (handle, fd);
         set_last_error_forced(
-            &current_reactor().inner,
+            &r.inner,
             "reactor adopt failed: unsupported on this target".to_string(),
         );
         -1
@@ -2942,10 +2956,11 @@ pub(crate) fn dns_submit_entry(slot_id: i64, host: String) -> i64 {
     let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         match resolve_host(&owned) {
             Ok(ip) => {
-                dns_entry_complete(slot_id, Some(ip.to_string()), None);
+                dns_entry_complete_on(r, slot_id, Some(ip.to_string()), None);
             }
             Err(reason) => {
-                dns_entry_complete(
+                dns_entry_complete_on(
+                    r,
                     slot_id,
                     None,
                     Some(format!("DNS resolution failed for host `{owned}`: {reason}")),
@@ -2956,11 +2971,81 @@ pub(crate) fn dns_submit_entry(slot_id: i64, host: String) -> i64 {
     match dns_submit(job) {
         Ok(()) => 0,
         Err(e) => {
-            dns_entry_complete(
+            dns_entry_complete_on(
+                r,
                 slot_id,
                 None,
                 Some(format!("DNS worker spawn failed: {e}")),
             );
+            -1
+        }
+    }
+}
+
+pub(crate) fn perform_pending_connect(handle: i64, host: String, port: i64) -> i64 {
+    let r = reactor_for_ref(handle);
+    {
+        let conn = lock_conn_forced(&r.inner);
+        if !matches!(conn.pending_dns.get(&handle), Some(None)) {
+            return -1;
+        }
+    }
+    let owned = host;
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let ip = match resolve_host(&owned) {
+            Ok(ip) => ip,
+            Err(msg) => {
+                pending_fail_on(r, handle, msg);
+                return;
+            }
+        };
+        let addr = match port_u16(port) {
+            Ok(p) => std::net::SocketAddr::new(ip, p),
+            Err(msg) => {
+                pending_fail_on(r, handle, msg);
+                return;
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::IntoRawFd;
+            let stream = match mio::net::TcpStream::connect(addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    pending_fail_on(r, handle, format!("connect `{addr}` failed: {e}"));
+                    return;
+                }
+            };
+            let fd = stream.into_raw_fd() as i64;
+            if pending_succeed_on(r, handle, fd) == 0 {
+                return;
+            }
+            unsafe { libc::close(fd as libc::c_int) };
+            let still_pending =
+                matches!(lock_conn_forced(&r.inner).pending_dns.get(&handle), Some(None));
+            if still_pending {
+                let msg = r.inner.take_last_error();
+                let msg = if msg.is_empty() {
+                    "reactor adopt failed: fd already adopted".to_string()
+                } else {
+                    msg
+                };
+                pending_fail_on(r, handle, msg);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            pending_fail_on(
+                r,
+                handle,
+                "reactor adopt failed: unsupported on this target".to_string(),
+            );
+        }
+    });
+    match dns_submit(job) {
+        Ok(()) => 0,
+        Err(e) => {
+            pending_fail_on(r, handle, format!("DNS worker spawn failed: {e}"));
             -1
         }
     }
@@ -2972,6 +3057,18 @@ pub unsafe extern "C" fn __rnx_dns_submit(slot: i64, host: *const u8) -> i64 {
         return -1;
     }
     dns_submit_entry(slot, native_str(host))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_perform_pending_connect(
+    handle: i64,
+    host: *const u8,
+    port: i64,
+) -> i64 {
+    if host.is_null() {
+        return -1;
+    }
+    perform_pending_connect(handle, native_str(host), port)
 }
 
 pub(crate) fn parked_wait(r: &'static Reactor, slot_id: i64, op: Op) -> i64 {
@@ -4291,5 +4388,240 @@ mod tests {
         let slot2 = unsafe { __rnx_dns_entry_start() };
         assert_eq!(dns_lookup_get(slot2), "");
         assert_eq!(unsafe { __rnx_dns_submit(slot2, alloc_str("127.0.0.1")) }, -1);
+    }
+
+    fn reactor_count() -> usize {
+        REACTORS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[cfg(unix)]
+    fn fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count())
+    }
+
+    fn pending_row(r: &Reactor, handle: i64) -> Option<Option<String>> {
+        let conn = r.inner.conn.lock().unwrap();
+        conn.pending_dns.get(&handle).cloned()
+    }
+
+    fn wait_pending_settled(r: &Reactor, handle: i64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !matches!(pending_row(r, handle), Some(Some(_))) {
+            assert!(
+                Instant::now() < deadline,
+                "perform job never settled pending row"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn submit_dns_blocker() -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = rx.recv();
+        });
+        dns_submit(job).unwrap();
+        tx
+    }
+
+    #[test]
+    fn dns_submit_creates_no_extra_reactor_on_worker() {
+        let _guard = serial();
+        let r = current_reactor();
+        let reactors_before = reactor_count();
+        #[cfg(unix)]
+        let fds_before = fd_count();
+        let slot = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(unsafe { __rnx_dns_submit(slot, alloc_str("127.0.0.1")) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dns_entry_done(r, slot) {
+            assert!(Instant::now() < deadline, "dns_submit job never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(dns_lookup_wait(slot), 0);
+        assert_eq!(dns_lookup_get(slot), "127.0.0.1");
+        let slot2 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(
+            unsafe { __rnx_dns_submit(slot2, alloc_str("nonexistent.invalid")) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dns_entry_done(r, slot2) {
+            assert!(Instant::now() < deadline, "dns_submit fail job never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(dns_lookup_wait(slot2), -1);
+        assert_eq!(reactor_count(), reactors_before);
+        #[cfg(unix)]
+        assert_eq!(fd_count(), fds_before);
+    }
+
+    #[test]
+    fn perform_pending_connect_resolve_fail_transient_then_text() {
+        let _guard = serial();
+        let r = current_reactor();
+        let release = submit_dns_blocker();
+        let handle = unsafe { __rnx_reactor_pending_start() };
+        assert!(handle > 0);
+        assert_eq!(
+            unsafe {
+                __rnx_reactor_perform_pending_connect(
+                    handle,
+                    alloc_str("nonexistent.invalid"),
+                    80,
+                )
+            },
+            0
+        );
+        assert!(matches!(pending_row(r, handle), Some(None)));
+        assert_eq!(net_take_error(handle), -1);
+        assert_eq!(net_error_text(handle), "");
+        assert!(matches!(pending_row(r, handle), Some(None)));
+        let _ = release.send(());
+        wait_pending_settled(r, handle);
+        let text = net_error_text(handle);
+        assert!(
+            text.starts_with("cannot resolve `nonexistent.invalid`"),
+            "text={text:?}"
+        );
+        assert_eq!(net_error_text(handle), "");
+        assert_eq!(net_take_error(handle), -1);
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, alloc_str("127.0.0.1"), 80) },
+            -1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_pending_connect_succeeds_after_transient() {
+        let _guard = serial();
+        let r = current_reactor();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as i64;
+        let release = submit_dns_blocker();
+        let handle = unsafe { __rnx_reactor_pending_start() };
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, alloc_str("localhost"), port) },
+            0
+        );
+        assert!(matches!(pending_row(r, handle), Some(None)));
+        assert_eq!(net_take_error(handle), -1);
+        assert_eq!(net_error_text(handle), "");
+        assert!(matches!(pending_row(r, handle), Some(None)));
+        let _ = release.send(());
+        assert_eq!(bounded_connect_wait(handle), 0);
+        assert_eq!(net_take_error(handle), 0);
+        assert!(!pending_row(r, handle).is_some());
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(net_send_or_wait(handle, 65), 1);
+        let mut one = [0u8; 1];
+        server.read_exact(&mut one).unwrap();
+        assert_eq!(one, [65]);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn perform_pending_connect_refused_settles_111() {
+        let _guard = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as i64;
+        drop(listener);
+        let handle = unsafe { __rnx_reactor_pending_start() };
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, alloc_str("localhost"), port) },
+            0
+        );
+        assert_eq!(bounded_connect_wait(handle), 111);
+        assert_eq!(
+            net_error_text(handle),
+            "connect failed: Connection refused (os error 111)"
+        );
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn perform_pending_connect_bad_port_and_invalid_inputs() {
+        let _guard = serial();
+        let r = current_reactor();
+        let handle = unsafe { __rnx_reactor_pending_start() };
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, std::ptr::null(), 80) },
+            -1
+        );
+        assert!(matches!(pending_row(r, handle), Some(None)));
+        let bogus = pack_ref(r.id, 999_999);
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(bogus, alloc_str("127.0.0.1"), 80) },
+            -1
+        );
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, alloc_str("localhost"), -1) },
+            0
+        );
+        wait_pending_settled(r, handle);
+        assert_eq!(net_error_text(handle), "invalid port `-1`");
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, alloc_str("127.0.0.1"), 80) },
+            -1
+        );
+        let handle2 = unsafe { __rnx_reactor_pending_start() };
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle2, alloc_str("localhost"), 70_000) },
+            0
+        );
+        wait_pending_settled(r, handle2);
+        assert_eq!(net_error_text(handle2), "invalid port `70000`");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_pending_connect_cancel_before_job_settles_minus4() {
+        let _guard = serial();
+        let r = current_reactor();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as i64;
+        let handle = unsafe { __rnx_reactor_pending_start() };
+        assert_eq!(unsafe { __rnx_reactor_bind_connect(handle, 977_601) }, 0);
+        let queued_slot = {
+            let queue = r.inner.queue.lock().unwrap();
+            queue
+                .by_handle
+                .get(&handle)
+                .and_then(|q| q.front())
+                .map(|req| req.slot.clone())
+                .expect("connect request was not queued")
+        };
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_601) }, 0);
+        assert_eq!(queued_slot.result_peek(), -4);
+        assert!(matches!(pending_row(r, handle), Some(None)));
+        assert_eq!(
+            unsafe { __rnx_reactor_perform_pending_connect(handle, alloc_str("localhost"), port) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let landed = {
+                let conn = r.inner.conn.lock().unwrap();
+                conn.table.contains_key(&handle)
+            };
+            if landed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "perform job never landed its socket after cancel"
+            );
+            poll_inline(Some(Duration::ZERO));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(queued_slot.result_peek(), -4);
+        assert_eq!(bounded_connect_wait(handle), 0);
+        assert_eq!(net_take_error(handle), 0);
+        let (_server, _) = listener.accept().unwrap();
+        assert_eq!(net_close(handle), 0);
     }
 }

@@ -53,6 +53,7 @@ __rnx_reactor_note_error
 __rnx_reactor_pending_fail
 __rnx_reactor_pending_start
 __rnx_reactor_pending_succeed
+__rnx_reactor_perform_pending_connect
 __rnx_sched_after
 __rnx_sched_cancel
 __rnx_sched_drain
