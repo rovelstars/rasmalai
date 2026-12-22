@@ -41,6 +41,7 @@ __rnx_reactor_adopt_fd
 __rnx_reactor_bind_accept
 __rnx_reactor_bind_connect
 __rnx_reactor_bind_dns
+__rnx_reactor_bind_existing
 __rnx_reactor_bind_handshake
 __rnx_reactor_bind_recv
 __rnx_reactor_bind_recv_buf
@@ -49,11 +50,14 @@ __rnx_reactor_bind_send_buf
 __rnx_reactor_bind_tls_recv
 __rnx_reactor_bind_tls_send
 __rnx_reactor_cancel_task
+__rnx_reactor_direct_send_buf
+__rnx_reactor_enqueue_bound
 __rnx_reactor_note_error
 __rnx_reactor_pending_fail
 __rnx_reactor_pending_start
 __rnx_reactor_pending_succeed
 __rnx_reactor_perform_pending_connect
+__rnx_reactor_submit_park
 __rnx_sched_after
 __rnx_sched_cancel
 __rnx_sched_drain

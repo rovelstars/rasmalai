@@ -410,6 +410,26 @@ pub unsafe extern "C" fn __rnx_reactor_bind_dns(_slot: i64, _task: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_enqueue_bound(_op: i64, _handle: i64, _max: i64, _payload: *const u8, _payload_len: i64, _recv_buf: i64, _buf_off: i64, _buf_len: i64, _timeout_ms: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_submit_park(_op: i64, _handle: i64, _max: i64, _payload: *const u8, _payload_len: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_direct_send_buf(_handle: i64, _buf: i64, _off: i64, _len: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_existing(_kind: i64, _id: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_adopt_fd(_fd: i64, _kind: i64) -> i64 {
     -1
 }

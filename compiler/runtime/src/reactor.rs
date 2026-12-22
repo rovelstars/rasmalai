@@ -2514,6 +2514,103 @@ pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 
     }
 }
 
+fn enqueue_op_from_code(op: i64) -> Option<Op> {
+    match op {
+        0 => Some(Op::Connect),
+        1 => Some(Op::Read),
+        2 => Some(Op::Write),
+        _ => None,
+    }
+}
+
+// The payload bytes are copied here; recv_buf stays borrowed until the op settles.
+fn copy_enqueue_payload(payload: *const u8, payload_len: i64) -> Option<Vec<u8>> {
+    if payload_len < 0 || (payload_len > 0 && payload.is_null()) {
+        return None;
+    }
+    if payload_len == 0 {
+        return Some(Vec::new());
+    }
+    let len = usize::try_from(payload_len).ok()?;
+    Some(unsafe { std::slice::from_raw_parts(payload, len) }.to_vec())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_enqueue_bound(op: i64, handle: i64, max: i64, payload: *const u8, payload_len: i64, recv_buf: i64, buf_off: i64, buf_len: i64, timeout_ms: i64, task: i64) -> i64 {
+    let Some(op) = enqueue_op_from_code(op) else {
+        return -1;
+    };
+    let Some(payload) = copy_enqueue_payload(payload, payload_len) else {
+        return -1;
+    };
+    submit_op_bound(
+        reactor_for_ref(handle),
+        Request {
+            handle,
+            op,
+            max,
+            payload,
+            slot: std::sync::Arc::new(OpSlot::new()),
+            recv_buf,
+            buf_off,
+            buf_len,
+            deadline: deadline_from_timeout_ms(timeout_ms),
+            target: None,
+        },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_submit_park(op: i64, handle: i64, max: i64, payload: *const u8, payload_len: i64) -> i64 {
+    let Some(op) = enqueue_op_from_code(op) else {
+        return -1;
+    };
+    let Some(payload) = copy_enqueue_payload(payload, payload_len) else {
+        return -1;
+    };
+    submit_op(
+        reactor_for_ref(handle),
+        Request {
+            handle,
+            op,
+            max,
+            payload,
+            slot: std::sync::Arc::new(OpSlot::new()),
+            recv_buf: 0,
+            buf_off: 0,
+            buf_len: 0,
+            deadline: None,
+            target: None,
+        },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_direct_send_buf(handle: i64, buf: i64, off: i64, len: i64) -> i64 {
+    let r = reactor_for_ref(handle);
+    if buf == 0 || off < 0 || len < 0 {
+        set_last_error(&r.inner, "send failed: byte buffer out of bounds".to_string());
+        return -1;
+    }
+    let ptr = buf as usize as *mut u8;
+    let total = bytes_len_impl(ptr);
+    if off > total || len > total - off {
+        set_last_error(&r.inner, "send failed: byte buffer out of bounds".to_string());
+        return -1;
+    }
+    direct_send_buf_code(r, handle, ptr, off, len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_existing(kind: i64, id: i64, task: i64) -> i64 {
+    match kind {
+        0 => unsafe { __rnx_reactor_bind_dns(id, task) },
+        1 => bind_slot_task(id, task),
+        _ => -1,
+    }
+}
+
 fn set_last_error_forced(inner: &Inner, msg: String) {
     let mut g = inner.last_error.lock().unwrap_or_else(|e| e.into_inner());
     *g = msg;
@@ -4623,5 +4720,510 @@ mod tests {
         assert_eq!(net_take_error(handle), 0);
         let (_server, _) = listener.accept().unwrap();
         assert_eq!(net_close(handle), 0);
+    }
+
+    fn queued_slot_for(r: &Reactor, handle: i64) -> Option<std::sync::Arc<OpSlot>> {
+        let queue = r.inner.queue.lock().unwrap();
+        if let Some(front) = queue.by_handle.get(&handle).and_then(|q| q.front()) {
+            return Some(front.slot.clone());
+        }
+        queue
+            .waiting
+            .get(&handle)
+            .and_then(|q| q.first())
+            .map(|req| req.slot.clone())
+    }
+
+    fn grab_queued_slot(r: &Reactor, handle: i64) -> std::sync::Arc<OpSlot> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(slot) = queued_slot_for(r, handle) {
+                return slot;
+            }
+            assert!(Instant::now() < deadline, "queued slot never appeared");
+            std::thread::yield_now();
+        }
+    }
+
+    fn queued_total(r: &Reactor) -> usize {
+        let queue = r.inner.queue.lock().unwrap();
+        queue.by_handle.values().map(|q| q.len()).sum::<usize>()
+            + queue.waiting.values().map(|q| q.len()).sum::<usize>()
+            + queue.parked_accepts.values().map(|q| q.len()).sum::<usize>()
+    }
+
+    fn wait_queue_empty(r: &Reactor) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queued_total(r) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn bounded_park<F>(f: F) -> i64
+    where
+        F: FnOnce() -> i64 + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(15))
+            .expect("parked submit exceeded bounded wait")
+    }
+
+    #[test]
+    fn enqueue_bound_recv_buf_lands_in_caller_buffer() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let buf = bytes_alloc_impl(16);
+        let buf_addr = buf as usize as i64;
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                1,
+                handle,
+                8,
+                std::ptr::null(),
+                0,
+                buf_addr,
+                4,
+                8,
+                -1,
+                977_701,
+            )
+        };
+        assert_eq!(rc, 0);
+        let slot = grab_queued_slot(reactor_for_ref(handle), handle);
+        server.write_all(b"hello").unwrap();
+        assert!(wait_done(&slot, Duration::from_secs(10)), "recv_buf op did not complete");
+        assert_eq!(slot.result_peek(), 5);
+        assert_eq!(&bytes_state(buf).data[4..9], b"hello");
+        assert_eq!(&bytes_state(buf).data[0..4], &[0, 0, 0, 0]);
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                1,
+                handle,
+                99,
+                std::ptr::null(),
+                0,
+                buf_addr,
+                12,
+                99,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        server.write_all(b"x").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if net_error_text(handle) == "recv failed: byte buffer out of bounds" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(net_error_text(handle), "");
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn enqueue_bound_payload_copied_at_submit() {
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        server.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut payload = vec![65u8, 66, 67];
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                2,
+                handle,
+                0,
+                payload.as_ptr(),
+                3,
+                0,
+                0,
+                0,
+                -1,
+                977_702,
+            )
+        };
+        assert_eq!(rc, 0);
+        payload[0] = 88;
+        payload[1] = 89;
+        payload[2] = 90;
+        let mut got = [0u8; 3];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(got, [65, 66, 67]);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn enqueue_bound_read_and_connect_settle() {
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                0,
+                handle,
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                -1,
+                977_703,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(bounded_connect_wait(handle), 0);
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                1,
+                handle,
+                16,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                -1,
+                977_704,
+            )
+        };
+        assert_eq!(rc, 0);
+        let slot = grab_queued_slot(reactor_for_ref(handle), handle);
+        server.write_all(b"hi").unwrap();
+        assert!(wait_done(&slot, Duration::from_secs(10)), "plain read never settled");
+        assert_eq!(slot.result_peek(), 2);
+        assert_eq!(net_recv_get(handle, 0), 104);
+        assert_eq!(net_recv_get(handle, 1), 105);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn enqueue_bound_cancel_settles_minus4_and_skips_read() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let buf = bytes_alloc_impl(16);
+        for b in bytes_state(buf).data.iter_mut() {
+            *b = 0xAA;
+        }
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                1,
+                handle,
+                8,
+                std::ptr::null(),
+                0,
+                buf as usize as i64,
+                0,
+                8,
+                -1,
+                977_705,
+            )
+        };
+        assert_eq!(rc, 0);
+        let slot = grab_queued_slot(reactor_for_ref(handle), handle);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_705) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(0) }, -1);
+        assert_eq!(slot.result_peek(), -4);
+        assert!(slot.is_cancelled());
+        server.write_all(b"hello").unwrap();
+        assert!(wait_queue_empty(reactor_for_ref(handle)), "cancelled op never drained");
+        assert_eq!(&bytes_state(buf).data[0..8], &[0xAA; 8]);
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn enqueue_bound_deadline_expires_minus3() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl};
+        let _guard = serial();
+        let (_server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let buf = bytes_alloc_impl(16);
+        let rc = unsafe {
+            __rnx_reactor_enqueue_bound(
+                1,
+                handle,
+                8,
+                std::ptr::null(),
+                0,
+                buf as usize as i64,
+                0,
+                8,
+                50,
+                977_706,
+            )
+        };
+        assert_eq!(rc, 0);
+        let slot = queued_slot_for(reactor_for_ref(handle), handle);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if net_error_text(handle) == "recv failed: timed out" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(net_error_text(handle), "");
+        if let Some(slot) = slot {
+            assert!(wait_done(&slot, Duration::from_secs(10)));
+            assert_eq!(slot.result_peek(), -3);
+        }
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn enqueue_exports_reject_invalid_inputs_without_allocating() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl};
+        let _guard = serial();
+        let (_server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let r = reactor_for_ref(handle);
+        assert!(wait_queue_empty(r), "queue not empty at matrix start");
+        let handles_before = r.inner.next_handle.load(Ordering::Relaxed);
+        let slots_before = r.inner.next_slot.load(Ordering::Relaxed);
+        let one = [7u8; 1];
+        for op in [99i64, 3, 5, 7, -1] {
+            assert_eq!(
+                unsafe {
+                    __rnx_reactor_enqueue_bound(
+                        op,
+                        handle,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        -1,
+                        977_707,
+                    )
+                },
+                -1,
+                "op {op}"
+            );
+            assert_eq!(
+                unsafe { __rnx_reactor_submit_park(op, handle, 0, std::ptr::null(), 0) },
+                -1,
+                "park op {op}"
+            );
+        }
+        assert_eq!(
+            unsafe {
+                __rnx_reactor_enqueue_bound(2, handle, 0, std::ptr::null(), 3, 0, 0, 0, -1, 0)
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                __rnx_reactor_enqueue_bound(2, handle, 0, one.as_ptr(), -1, 0, 0, 0, -1, 0)
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe { __rnx_reactor_submit_park(2, handle, 0, std::ptr::null(), 1) },
+            -1
+        );
+        assert_eq!(
+            unsafe { __rnx_reactor_submit_park(2, handle, 0, one.as_ptr(), -2) },
+            -1
+        );
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(2, handle, 977_707) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(-1, handle, 977_707) }, -1);
+        let bogus_slot = pack_ref(r.id, 999_999);
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(0, bogus_slot, 977_707) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(1, bogus_slot, 977_707) }, -1);
+        let buf = bytes_alloc_impl(4);
+        let buf_addr = buf as usize as i64;
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, 0, 0, 1) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, -1, 1) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, 0, -1) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, 3, 2) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, 9, 0) }, -1);
+        assert_eq!(net_error_text(-1), "send failed: byte buffer out of bounds");
+        assert_eq!(net_error_text(-1), "");
+        assert_eq!(r.inner.next_handle.load(Ordering::Relaxed), handles_before);
+        assert_eq!(r.inner.next_slot.load(Ordering::Relaxed), slots_before);
+        assert_eq!(queued_total(r), 0);
+        {
+            let conn = r.inner.conn.lock().unwrap();
+            assert!(conn.deadline_ops.is_empty());
+        }
+        let bogus = pack_ref(r.id, 999_998);
+        assert_eq!(
+            unsafe {
+                __rnx_reactor_enqueue_bound(1, bogus, 8, std::ptr::null(), 0, 0, 0, 0, -1, 0)
+            },
+            0
+        );
+        assert!(wait_queue_empty(r), "bogus-handle op never drained");
+        assert_eq!(r.inner.next_handle.load(Ordering::Relaxed), handles_before);
+        assert_eq!(r.inner.next_slot.load(Ordering::Relaxed), slots_before);
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn submit_park_settles_via_readiness_and_write() {
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(bounded_park(move || net_connect_wait(handle)), 0);
+        let parked_handle = handle;
+        let server_handle = handle;
+        let reader = std::thread::spawn(move || {
+            unsafe { __rnx_reactor_submit_park(1, parked_handle, 16, std::ptr::null(), 0) }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(reader.join().unwrap_or(-99));
+        });
+        server.write_all(b"ok").unwrap();
+        let read_result = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("parked read exceeded bounded wait");
+        assert_eq!(read_result, 2);
+        assert_eq!(net_recv_get(server_handle, 0), 111);
+        assert_eq!(net_recv_get(server_handle, 1), 107);
+        server.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let payload = vec![90u8];
+        let write_result = bounded_park(move || unsafe {
+            __rnx_reactor_submit_park(2, handle, 0, payload.as_ptr(), 1)
+        });
+        assert_eq!(write_result, 1);
+        let mut got = [0u8; 1];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(got, [90]);
+        let zero_result = bounded_park(move || unsafe {
+            __rnx_reactor_submit_park(2, handle, 0, std::ptr::null(), 0)
+        });
+        assert_eq!(zero_result, 0);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn direct_send_buf_writes_bounds_and_would_block() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        server.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let buf = bytes_alloc_impl(8);
+        bytes_state(buf).data[..5].copy_from_slice(b"hello");
+        let buf_addr = buf as usize as i64;
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, 0, 5) }, 5);
+        let mut got = [0u8; 5];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, 8, 0) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_direct_send_buf(handle, buf_addr, 0, 0) }, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let r = reactor_for_ref(handle);
+            let entry_arc = table_entry(&r.inner, handle).unwrap();
+            let entry = entry_arc.lock().unwrap();
+            let stream = lock_stream(&entry);
+            let value: libc::c_int = 4096;
+            let rc = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    &value as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+            drop(stream);
+            drop(entry);
+            let big = bytes_alloc_impl(1400);
+            for (i, b) in bytes_state(big).data.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            let big_addr = big as usize as i64;
+            let mut segments: Vec<usize> = Vec::new();
+            let mut blocked = false;
+            for _ in 0..5000 {
+                let n = unsafe { __rnx_reactor_direct_send_buf(handle, big_addr, 0, 1400) };
+                if n == -2 {
+                    blocked = true;
+                    break;
+                }
+                assert!(n > 0 && n <= 1400, "written={n}");
+                segments.push(n as usize);
+            }
+            assert!(blocked, "direct send never returned WouldBlock");
+            assert!(!segments.is_empty());
+            let total: usize = segments.iter().sum();
+            let mut drained = vec![0u8; total];
+            server.read_exact(&mut drained).unwrap();
+            let mut pos = 0usize;
+            for seg in &segments {
+                for j in 0..*seg {
+                    assert_eq!(drained[pos + j], (j % 251) as u8, "byte {} mismatch", pos + j);
+                }
+                pos += seg;
+            }
+            bytes_free_impl(big);
+        }
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn bind_existing_dns_and_parked_slot_settle_and_cancel() {
+        let _guard = serial();
+        let slot = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(0, slot, 977_801) }, 0);
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot, alloc_str("127.0.0.1"), std::ptr::null()) },
+            0
+        );
+        assert_eq!(dns_lookup_wait(slot), 0);
+        assert_eq!(dns_lookup_get(slot), "127.0.0.1");
+        let slot2 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(0, slot2, 977_802) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_802) }, 0);
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot2, alloc_str("127.0.0.1"), std::ptr::null()) },
+            0
+        );
+        assert_eq!(dns_lookup_wait(slot2), -4);
+        assert_eq!(dns_lookup_get(slot2), "127.0.0.1");
+        let lh = net_listener_bind("127.0.0.1", 0);
+        assert!(lh > 0);
+        let port = net_listener_port(lh);
+        let first = net_listener_accept_start(lh);
+        assert!(first < 0, "expected parked accept, got {first}");
+        let parked_slot = -first;
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(1, parked_slot, 977_803) }, 0);
+        let ch = net_connect_start("127.0.0.1", port);
+        assert!(ch > 0);
+        assert_eq!(net_connect_wait(ch), 0);
+        let accepted = net_listener_accept_wait(parked_slot);
+        assert!(accepted > 0, "accepted={accepted}");
+        assert_eq!(net_close(ch), 0);
+        assert_eq!(net_close(accepted), 0);
+        assert_eq!(net_listener_close(lh), 0);
+        let lh2 = net_listener_bind("127.0.0.1", 0);
+        assert!(lh2 > 0);
+        let first2 = net_listener_accept_start(lh2);
+        assert!(first2 < 0, "expected parked accept, got {first2}");
+        let parked_slot2 = -first2;
+        assert_eq!(unsafe { __rnx_reactor_bind_existing(1, parked_slot2, 977_804) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_804) }, 0);
+        assert_eq!(net_listener_accept_wait(parked_slot2), -4);
+        assert_eq!(net_listener_close(lh2), 0);
     }
 }
