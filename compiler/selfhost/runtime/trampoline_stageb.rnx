@@ -23,11 +23,10 @@
 //! exactly as the Rust LIVE_MMAPS guard does.
 //!
 //! Fidelity limits, each also recorded in the README 10ar
-//! section: the protected-write trap (S301) for mode != 0
-//! is not reproduced here, because normalized_abs and the
-//! manifest walk live in the Rust substrate; allocation
-//! failure of a handle cell reports through the map-error
-//! text instead of a distinct out-of-memory path.
+//! section: allocation failure of a handle cell reports
+//! through the map-error text instead of a distinct
+//! out-of-memory path. The protected-write trap (S301)
+//! was the other 10ar limit; Phase 10au lifts it (below).
 //!
 //! Phase 10as: the _err builders assemble their text in a
 //! plain calloc scratch buffer (bytes still written at the
@@ -40,10 +39,27 @@
 //! as alloc_str results do. Freeing every _err result
 //! through rnx_str_free or rnx_release is therefore safe;
 //! the scratch buffer itself is freed with libc free before
-//! the substrate string is returned. The S301 trap stays
-//! the remaining blocker for the cli COVERED path (no
-//! C-ABI substrate symbol exists for the protected-path
-//! check; see the README 10as section).
+//! the substrate string is returned.
+//!
+//! Phase 10au: when mode != 0, stagebMmapCore asks the
+//! substrate __rnx_is_protected_path verdict for the
+//! untouched path pointer before any stat or open,
+//! exactly as fs_mmap_impl runs check_protected_write
+//! first (fs.rs:742). On a protected hit it pops one
+//! export boundary and then calls __rnx_check_protected_
+//! write: the pop removes this export fn's own generated
+//! boundary (compiler invariant, verified in the built
+//! object: rnx_fs_mmap and rnx_fs_mmap_err each push
+//! exactly one), so the check sees the caller's depth
+//! exactly as the Rust entry does. At depth 0 it prints
+//! the S301 text to stderr and exits 1; under a caller
+//! export boundary it pops that boundary, stashes the
+//! text for rnx_last_error, and longjmps. Either way it
+//! never returns on a protected path, so the popped
+//! boundary is never needed again; an unprotected path
+//! pops nothing. The check is never reached for mode 0,
+//! and the err=1 branch in the modeled RtStagebMmap
+//! decisions (lib.rnx) stays a decision record only.
 import {
     fn mmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, off: Int): Int,
     fn munmap(addr: Int, len: Int): Int,
@@ -57,6 +73,9 @@ import {
     fn memset(p: Int, v: Int, n: Int): Int,
     fn strerror(num: Int): Int,
     fn rnx_string_from_utf8(ptr: Int, len: Int): Int,
+    fn __rnx_check_protected_write(path: Int): Void,
+    fn __rnx_is_protected_path(path: Int): Bool,
+    fn rnx_export_pop(): Void,
     fn __errno_location(): Int
 } from native "c";
 
@@ -470,6 +489,19 @@ fn stagebMakeCell(addr: Int, length: Int, kind: Int): Int {
 fn stagebMmapCore(path: Int, mode: Int): Int {
     let table = stagebTable();
     table.lastErr = 0;
+    if mode != 0 {
+        let protectedHit: Bool = unsafe {
+            __rnx_is_protected_path(path)
+        };
+        if protectedHit {
+            unsafe {
+                rnx_export_pop();
+            }
+            unsafe {
+                __rnx_check_protected_write(path);
+            }
+        }
+    }
     let cpath: Int = stagebCopyPath(path);
     if cpath == 0 {
         table.lastErr = stagebEmptyString();

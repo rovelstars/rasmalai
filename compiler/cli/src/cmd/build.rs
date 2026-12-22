@@ -76,6 +76,12 @@ fn build_key(
                 .as_bytes()
                 .to_vec(),
         );
+        owned.push(
+            cli::host_exec::embedded_source(super::trampoline::STAGEB_SOURCE_REL)
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+        );
     }
     if let Some(cfg) = &manifest {
         for (name, target) in &cfg.entries.bins {
@@ -2037,7 +2043,10 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 .collect();
             let trampoline_inputs: Vec<linker::LinkInput> = if trampoline_archive {
                 match super::trampoline::build_object(&root, release, opt_level, compile_target, &cfg) {
-                    Ok(object) => vec![linker::LinkInput::ObjectBytes(object)],
+                    Ok(objects) => objects
+                        .into_iter()
+                        .map(linker::LinkInput::ObjectBytes)
+                        .collect(),
                     Err(e) => {
                         eprintln!("{e}");
                         std::process::exit(1);

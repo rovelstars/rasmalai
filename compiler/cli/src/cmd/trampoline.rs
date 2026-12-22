@@ -6,7 +6,19 @@ pub(super) const COVERED: &[&str] = &[
     "rnx_net_listener_bind_reuseport",
 ];
 
+pub(super) const STAGEB_COVERED: &[&str] = &[
+    "rnx_fs_mmap",
+    "rnx_fs_mmap_err",
+    "rnx_fs_mmap_anon",
+    "rnx_fs_mmap_anon_err",
+    "rnx_fs_mmap_addr",
+    "rnx_fs_mmap_len",
+    "rnx_fs_mmap_flush",
+    "rnx_fs_mmap_close",
+];
+
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
+pub(super) const STAGEB_SOURCE_REL: &str = "runtime/trampoline_stageb.rnx";
 
 fn import_local_name(line: &str) -> Option<String> {
     let body = line.trim().trim_end_matches(',').trim();
@@ -25,6 +37,14 @@ fn export_name(header: &str) -> Option<String> {
 }
 
 pub(super) fn filter_source(source: &str) -> Result<String, diagnostics::Diagnostic> {
+    filter_source_with(source, COVERED)
+}
+
+pub(super) fn filter_stageb_source(source: &str) -> Result<String, diagnostics::Diagnostic> {
+    filter_source_with(source, STAGEB_COVERED)
+}
+
+fn filter_source_with(source: &str, covered: &[&str]) -> Result<String, diagnostics::Diagnostic> {
     let err = |message: String| diagnostics::Diagnostic::new(diagnostics::Code::E108, message);
     let lines: Vec<&str> = source.lines().collect();
     let import_start = lines
@@ -65,7 +85,7 @@ pub(super) fn filter_source(source: &str) -> Result<String, diagnostics::Diagnos
     for item in &items {
         let header = item.lines().next().unwrap_or_default();
         if let Some(name) = export_name(header) {
-            if COVERED.contains(&name.as_str()) {
+            if covered.contains(&name.as_str()) {
                 found.push(name);
                 kept.push(item.clone());
             }
@@ -73,7 +93,7 @@ pub(super) fn filter_source(source: &str) -> Result<String, diagnostics::Diagnos
             kept.push(item.clone());
         }
     }
-    for name in COVERED {
+    for name in covered {
         if !found.iter().any(|f| f == name) {
             return Err(err(format!(
                 "trampoline source is missing covered export `{name}`"
@@ -214,7 +234,10 @@ pub(super) fn weaken_runtime_archive(bytes: &[u8]) -> Result<Vec<u8>, diagnostic
         if member_start < data_end && out[member_start..].starts_with(b"\x7fELF") {
             let spots: Vec<usize> = elf_defined_symbols(&out[member_start..data_end])
                 .iter()
-                .filter(|(_, name, info)| COVERED.contains(&name.as_str()) && (*info >> 4) == 1)
+                .filter(|(_, name, info)| {
+                    (COVERED.contains(&name.as_str()) || STAGEB_COVERED.contains(&name.as_str()))
+                        && (*info >> 4) == 1
+                })
                 .map(|(at, _, _)| member_start + *at)
                 .collect();
             for at in spots {
@@ -239,11 +262,44 @@ pub(super) fn build_object(
     opt_level: u8,
     compile_target: Option<&str>,
     cfg: &cli::CompileConfig,
+) -> Result<Vec<Vec<u8>>, diagnostics::Diagnostic> {
+    let direct = build_one(
+        root,
+        release,
+        opt_level,
+        compile_target,
+        cfg,
+        SOURCE_REL,
+        "trampoline_direct.rnx",
+        filter_source,
+    )?;
+    let stageb = build_one(
+        root,
+        release,
+        opt_level,
+        compile_target,
+        cfg,
+        STAGEB_SOURCE_REL,
+        "trampoline_stageb.rnx",
+        filter_stageb_source,
+    )?;
+    Ok(vec![direct, stageb])
+}
+
+fn build_one(
+    root: &std::path::Path,
+    release: bool,
+    opt_level: u8,
+    compile_target: Option<&str>,
+    cfg: &cli::CompileConfig,
+    source_rel: &str,
+    out_name: &str,
+    filter: fn(&str) -> Result<String, diagnostics::Diagnostic>,
 ) -> Result<Vec<u8>, diagnostics::Diagnostic> {
     let err = |message: String| diagnostics::Diagnostic::new(diagnostics::Code::E108, message);
-    let source = cli::host_exec::embedded_source(SOURCE_REL)
-        .ok_or_else(|| err(format!("embedded `{SOURCE_REL}` is missing")))?;
-    let filtered = filter_source(source)?;
+    let source = cli::host_exec::embedded_source(source_rel)
+        .ok_or_else(|| err(format!("embedded `{source_rel}` is missing")))?;
+    let filtered = filter(source)?;
     let dir = frontend::cache::project_cache_dir(root).join("trampoline");
     std::fs::create_dir_all(&dir).map_err(|e| {
         err(format!(
@@ -251,7 +307,7 @@ pub(super) fn build_object(
             dir.display()
         ))
     })?;
-    let path = dir.join("trampoline_direct.rnx");
+    let path = dir.join(out_name);
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     if existing != filtered {
         std::fs::write(&path, &filtered)
@@ -333,7 +389,7 @@ mod tests {
             let data_end = data_start + size;
             if patched[data_start..].starts_with(b"\x7fELF") {
                 for (_, name, info) in elf_defined_symbols(&patched[data_start..data_end]) {
-                    if COVERED.contains(&name.as_str()) {
+                    if COVERED.contains(&name.as_str()) || STAGEB_COVERED.contains(&name.as_str()) {
                         assert_eq!(info >> 4, 2, "{name} stays weak");
                         if !seen.contains(&name) {
                             seen.push(name);
@@ -344,6 +400,9 @@ mod tests {
             off = data_end + (size % 2);
         }
         for name in COVERED {
+            assert!(seen.contains(&name.to_string()), "{name} weakened");
+        }
+        for name in STAGEB_COVERED {
             assert!(seen.contains(&name.to_string()), "{name} weakened");
         }
     }
@@ -371,5 +430,42 @@ mod tests {
         }
         assert!(!out.contains("cKill"));
         assert!(!out.contains("cLongjmp"));
+    }
+
+    #[test]
+    fn embedded_stageb_filters_to_covered_set() {
+        let source =
+            cli::host_exec::embedded_source(STAGEB_SOURCE_REL).expect("embedded stageb source");
+        let out = filter_stageb_source(source).expect("filter embedded stageb");
+        for name in STAGEB_COVERED {
+            assert!(
+                out.contains(&format!("export fn {name}(")),
+                "{name} missing"
+            );
+        }
+        for name in [
+            "__rnx_check_protected_write",
+            "__rnx_is_protected_path",
+            "rnx_export_pop",
+            "rnx_string_from_utf8",
+        ] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
+        assert!(out.contains("export class StagebLiveTable"));
+        assert!(!out.contains("export fn rnx_io_is_tty("));
+    }
+
+    #[test]
+    fn filter_stageb_rejects_missing_covered_export() {
+        let source =
+            cli::host_exec::embedded_source(STAGEB_SOURCE_REL).expect("embedded stageb source");
+        let broken = source.replace(
+            "export fn rnx_fs_mmap_flush",
+            "export fn rnx_fs_mmap_flush_x",
+        );
+        assert!(filter_stageb_source(&broken).is_err());
     }
 }

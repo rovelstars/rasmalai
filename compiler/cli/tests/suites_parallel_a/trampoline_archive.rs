@@ -121,3 +121,63 @@ fn stock_build_without_trampoline_still_runs() {
     assert_eq!(run.status.code().unwrap(), 42);
     assert_eq!(String::from_utf8(run.stdout).unwrap(), "stock hello\n");
 }
+
+#[test]
+fn trampoline_archive_mmap_read_runs_and_protected_write_traps() {
+    let dir = crate::scratch::dir("trampoline-mmap");
+    let normal = dir.path().join("normal.bin");
+    std::fs::write(&normal, b"hello-stageb-mmap").unwrap();
+    let protected_dir = dir.path().join("proj").join(".git");
+    std::fs::create_dir_all(&protected_dir).unwrap();
+    let protected = protected_dir.join("config");
+    std::fs::write(&protected, b"hello-stageb-mmap").unwrap();
+    let normal_text = normal.to_string_lossy().replace('\\', "/");
+    let protected_text = protected.to_string_lossy().replace('\\', "/");
+
+    let source = format!(
+        "import fs from \"@std/fs\";\n\nfn Main(): Int {{\n    let m = unsafe {{ fs.mmap(\"{normal_text}\", .Read) }}.unwrap();\n    let first: Int = unsafe {{\n        let p = Pointer.fromAddress<Byte>(m.address());\n        p.read() + 0\n    }};\n    let ok = m.len() == 17 && first == 104;\n    m.close();\n    if ok {{\n        println!(\"trampoline mmap ok\");\n        return 42;\n    }}\n    return 1;\n}}\n"
+    );
+    let (bin, _dir) = build_with_trampoline("mmap", &source, true);
+    let run = std::process::Command::new(&bin).output().unwrap();
+    assert_eq!(
+        run.status.code().unwrap(),
+        42,
+        "run failed: {} {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), "trampoline mmap ok\n");
+
+    let nm = nm_defined(&bin);
+    for symbol in [
+        "rnx_fs_mmap",
+        "rnx_fs_mmap_err",
+        "rnx_fs_mmap_anon",
+        "rnx_fs_mmap_anon_err",
+        "rnx_fs_mmap_addr",
+        "rnx_fs_mmap_len",
+        "rnx_fs_mmap_flush",
+        "rnx_fs_mmap_close",
+    ] {
+        assert_eq!(defined_once(&nm, symbol), 1, "{symbol} defined once");
+    }
+
+    let trap_source = format!(
+        "import fs from \"@std/fs\";\n\nfn Main(): Int {{\n    let m = unsafe {{ fs.mmap(\"{protected_text}\", .ReadWrite) }}.unwrap();\n    m.close();\n    println!(\"must not reach\");\n    return 42;\n}}\n"
+    );
+    let (trap_bin, _dir) = build_with_trampoline("mmap-trap", &trap_source, true);
+    let trapped = std::process::Command::new(&trap_bin).output().unwrap();
+    assert_eq!(
+        trapped.status.code().unwrap(),
+        1,
+        "trap run: stdout `{}` stderr `{}`",
+        String::from_utf8_lossy(&trapped.stdout),
+        String::from_utf8_lossy(&trapped.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&trapped.stderr),
+        format!(
+            "panic [S301]: Protected Path Violation\n  Attempted modifying access to protected file or directory: '{protected_text}'\n  Protected project configurations and VCS metadata cannot be modified at runtime.\n"
+        )
+    );
+}

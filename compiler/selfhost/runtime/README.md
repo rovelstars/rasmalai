@@ -11580,3 +11580,122 @@ protected path in both export and plain modes. With
 that landed, the cli slice extends `filter_source` to
 the stageb source and weakens the eight mmap
 definitions; the `_err` strings need no further work.
+
+## Slice 10au: S301 trap lifted into the stageb mmap wrappers; cli COVERED extended (landed)
+
+10at landed the substrate surface: `__rnx_is_protected_path`
+and `__rnx_check_protected_write` (`*const u8` in/out,
+`host_exports.txt`, `nm` T confirmed on the runtime archive
+at HEAD 738dedd4). Surveys in this slice: the archive
+defines all eight `rnx_fs_mmap*` symbols as `T` (nm on
+`libruntime_native.a`), plus `__rnx_check_protected_write`,
+`__rnx_is_protected_path`, `rnx_export_push`, and
+`rnx_last_error`; the export-depth push is `rnx_export_push`
+(`native/export.rs:23`, a `*mut u8` jmp_buf pointer on a
+thread-local stack, popped by `export_trap`).
+
+One finding shaped the lift: a plain call to the check
+from inside the wrappers does not preserve the depth-0
+arm. The generated export wrapper around `rnx_fs_mmap`
+and `rnx_fs_mmap_err` itself pushes one export boundary
+(`_setjmp` + `rnx_export_push`, verified in the built
+`user.o` disassembly: exactly one push per wrapper), so a
+trap raised in the core is caught by the wrapper and
+returns null instead of exiting 1. The wrapper therefore
+asks the verdict first: on a protected hit (mode != 0
+only, before any stat or open, untouched substrate path
+pointer, zero conversion) it pops that one boundary with
+`rnx_export_pop` and then calls `__rnx_check_protected_
+write`. The check then sees the caller's depth exactly
+as `fs_mmap_impl` does: depth 0 prints the S301 text and
+exits 1; under a caller boundary it pops that boundary,
+stashes the text for `rnx_last_error`, and longjmps. On
+either arm the check never returns, so the popped
+boundary is never needed again; an unprotected path pops
+nothing. The pop rests on the one-push compiler
+invariant above and says so in the source. This is also
+why `__rnx_is_protected_path` is imported here: the
+runtime decision needs the verdict to pop conditionally.
+
+Landed, in order:
+
+1. `trampoline_stageb.rnx`: imports
+   `__rnx_check_protected_write`, `__rnx_is_protected_path`,
+   and `rnx_export_pop`; `stagebMmapCore` runs the
+   verdict/pop/check sequence first when mode != 0; the
+   10ar/10as fidelity-limit notes this supersedes are
+   removed. The modeled `RtStagebMmap` decisions in
+   `lib.rnx` are untouched and stay decision records
+   (err=1 remains a plan code, 96 corpus lines): the
+   modeled corpus is unchanged, and runtime behavior now
+   traps for real, matching Rust. `__rnx_is_protected_path`
+   would otherwise have stayed unimported.
+2. Cli COVERED extended (`compiler/cli/src/cmd/
+   trampoline.rs`): `STAGEB_COVERED` names the eight mmap
+   exports; `filter_source` is generalized over a covered
+   set (`filter_stageb_source` for
+   `runtime/trampoline_stageb.rnx`, embedded the same way
+   as the direct source); `build_object` now builds both
+   filtered sources and returns both objects, linked ahead
+   of the runtime archive; `weaken_runtime_archive`
+   weakens all thirteen covered definitions (same
+   same-length patch). The build call site in
+   `cmd/build.rs` maps the two objects to link inputs and
+   hashes the stageb source in the cache key, which is
+   the only build.rs change. Flag help in `args.rs` lists
+   the mmap eight and states that a writable protected
+   map still traps with S301. Gating is unchanged: ELF
+   Linux glibc only. The `st_size` offset-48 read stays
+   as the documented accepted limit.
+3. Tests: unit tests pin the stageb filter (all eight
+   exports kept; `__rnx_check_protected_write`,
+   `__rnx_is_protected_path`, `rnx_export_pop`, and
+   `rnx_string_from_utf8` imports survive filtering by
+   the name-appears-in-kept-text rule, verified not
+   assumed; missing export rejected) and the weakening
+   of all thirteen definitions. The integration test
+   builds a program using `fs.mmap` with
+   `--trampoline-archive`: a read-only map of a normal
+   file runs and reads its bytes back, `nm` shows each
+   mmap symbol defined once, and a writable map of a
+   scratch `.git/config` path exits 1 with the byte-exact
+   S301 stderr.
+
+Probe evidence (`target/10au-out/stageb/`, hand-linked
+from the `--lib` archive's `user.o` ahead of the runtime
+archive, bounded 4 GiB, subprocess per arm): plain
+writable map of the protected file exits 1 with
+byte-exact S301 stderr; writable map of a protected
+nonexistent path also exits 1 with the trap text, not an
+open error (check before stat, Rust order); export mode
+(setjmp plus `rnx_export_push`) lands the longjmp and
+`rnx_last_error()` equals the S301 text byte for byte;
+mode 0 on the protected path succeeds (len 17, bytes
+read back); spot success and `_err` reruns pass (read
+bytes, writable flush visibility, anonymous roundtrip,
+missing-file and non-positive-length error texts, empty
+success string, null handles). `nm` on `user.o`: exactly
+the eight `T` exports, no strays; `__rnx_check_protected_
+write`, `__rnx_is_protected_path`, and `rnx_export_pop`
+appear as `U` imports.
+
+Equivalence: the bounded runtime suite on the stable
+binary copy passes 678 tests (count as run in this
+slice), and the gated 10ar/10as corpora are unchanged
+because the modeled decisions were not touched.
+`rnx fmt --check` is clean on the touched `.rnx` file.
+Stock builds without the flag are unchanged (existing
+cli tests).
+
+Deferred, named: the `st_size` glibc offset (accepted
+limit, unchanged); the three net stageb-libc records;
+the stageb-handle class beyond the mmap cluster; the
+lowering class (46 records); the stdlib flush doc
+correction noted in 10ar. The one-push pop invariant is
+the fragile point to recheck if export wrapper codegen
+changes: the probe arms above fail loudly if it does.
+
+Recommended next slice: the net trio's thin edge, or
+the stageb-handle class for the next record family
+whose Rust side is a plain libc forward. The mmap
+cluster no longer blocks either.
