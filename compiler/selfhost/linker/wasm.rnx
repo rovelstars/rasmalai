@@ -1,0 +1,2413 @@
+//! WebAssembly writer ported from `compiler/linker/src/wasm.rs`.
+//!
+//! The pipeline parses relocatable wasm objects (type/import/function/table/
+//! memory/global/element/code/data sections plus the `linking` custom section
+//! and `reloc.CODE`/`reloc.DATA` custom sections), pulls archive members on
+//! demand, collects definitions with weak-strong replacement, dedupes types,
+//! assigns import slots, synthetic globals, function indices, table slots,
+//! and the linear-memory data layout, applies wasm relocations into padded
+//! LEB sites, and emits one command module with the `memory`/`_start` exports.
+//! Path-based inputs (`ObjectPath`, `ArchivePath`, the mmap reader) and the
+//! file write are deferred: the entry takes in-memory bytes and returns the
+//! image, the same shape as the ELF, Mach-O, and PE facades. Errors are plain
+//! `String` payloads matching the Rust message text.
+import { ByteBuffer } from "@std/bytes";
+import {
+    Map,
+    Set,
+    sortInPlaceBy
+} from "@std/collections";
+import {
+    Bytes,
+    alignUpU64,
+    bytesFromBuffer,
+    cmpString,
+    copyBytesInto,
+    decString,
+    hexByte,
+    padU64,
+    pairKey,
+    putU32LE
+} from "./bytesx";
+
+export const DATA_BASE: Int = 1024;
+export const STACK_SIZE: Int = 1048576;
+export const PAGE_SIZE: Int = 65536;
+export const TABLE_SLOT_BASE: Int = 1;
+
+export const SEC_TYPE: Int = 1;
+export const SEC_IMPORT: Int = 2;
+export const SEC_FUNCTION: Int = 3;
+export const SEC_TABLE: Int = 4;
+export const SEC_MEMORY: Int = 5;
+export const SEC_GLOBAL: Int = 6;
+export const SEC_EXPORT: Int = 7;
+export const SEC_ELEMENT: Int = 9;
+export const SEC_CODE: Int = 10;
+export const SEC_DATA: Int = 11;
+export const SEC_DATACOUNT: Int = 12;
+
+export const SYM_UNDEFINED: Int = 0x10;
+export const SYM_EXPLICIT_NAME: Int = 0x40;
+export const SYM_BINDING_WEAK: Int = 0x1;
+
+export const SYM_KIND_FUNCTION: Int = 0;
+export const SYM_KIND_DATA: Int = 1;
+export const SYM_KIND_GLOBAL: Int = 2;
+export const SYM_KIND_SECTION: Int = 3;
+export const SYM_KIND_TABLE: Int = 5;
+
+export const R_FUNCTION_INDEX_LEB: Int = 0;
+export const R_TABLE_INDEX_SLEB: Int = 1;
+export const R_TABLE_INDEX_I32: Int = 2;
+export const R_MEMORY_ADDR_LEB: Int = 3;
+export const R_MEMORY_ADDR_SLEB: Int = 4;
+export const R_MEMORY_ADDR_I32: Int = 5;
+export const R_TYPE_INDEX_LEB: Int = 6;
+export const R_GLOBAL_INDEX_LEB: Int = 7;
+export const R_FUNCTION_OFFSET_I32: Int = 8;
+export const R_SECTION_OFFSET_I32: Int = 9;
+export const R_MEMORY_ADDR_REL_SLEB: Int = 11;
+export const R_TABLE_INDEX_REL_SLEB: Int = 12;
+export const R_GLOBAL_INDEX_I32: Int = 13;
+export const R_TABLE_NUMBER_LEB: Int = 20;
+export const R_FUNCTION_INDEX_I32: Int = 26;
+
+const HEXDIGITS: String = "0123456789abcdef";
+
+const TARGET_FUNC: Int = 0;
+const TARGET_GLOBAL: Int = 1;
+const TARGET_TABLE: Int = 2;
+const TARGET_ADDRESS: Int = 3;
+const TARGET_CODE_OFFSET: Int = 4;
+const TARGET_DATA_OFFSET: Int = 5;
+
+export class WasmReloc {
+    let ty: Int;
+    let offset: Int;
+    let sym: Int;
+    let addend: Int;
+
+    init(ty: Int, offset: Int, sym: Int, addend: Int) {
+        this.ty = ty;
+        this.offset = offset;
+        this.sym = sym;
+        this.addend = addend;
+    }
+}
+
+export class WasmReader {
+    let data: ByteBuffer;
+    let pos: Int;
+    let what: String;
+
+    init(data: ByteBuffer, what: String) {
+        this.data = data;
+        this.pos = 0;
+        this.what = what;
+    }
+
+    fn fail(message: String): String {
+        return "wasm " + this.what + ": " + message;
+    }
+
+    fn done(): Bool {
+        return this.pos >= this.data.length();
+    }
+
+    fn u8(): Int throws {
+        if this.pos >= this.data.length() {
+            throw this.fail("truncated section");
+        }
+        let value = this.data.readUInt8(this.pos);
+        this.pos = this.pos + 1;
+        return value;
+    }
+
+    fn take(count: Int): ByteBuffer throws {
+        let end = this.pos + count;
+        if end > this.data.length() {
+            throw this.fail("truncated section");
+        }
+        let slice = this.data.slice(this.pos, end);
+        this.pos = end;
+        return slice;
+    }
+
+    fn uleb(): Int throws {
+        let result = 0;
+        let shift = 0;
+        let done = false;
+        while !done {
+            let byte = this.u8();
+            let part = byte & 127;
+            if shift >= 32 || (shift == 28 && part > 15) {
+                throw this.fail("LEB128 value out of range");
+            }
+            result = (result | (part << shift)) & 4294967295;
+            if (byte & 128) == 0 {
+                done = true;
+            } else {
+                shift = shift + 7;
+            }
+        }
+        return result;
+    }
+
+    fn sleb(): Int throws {
+        let result = 0;
+        let shift = 0;
+        let done = false;
+        while !done {
+            let byte = this.u8();
+            result = result | ((byte & 127) << shift);
+            shift = shift + 7;
+            if (byte & 128) == 0 {
+                if shift < 64 && (byte & 64) != 0 {
+                    result = result | (-1 << shift);
+                }
+                done = true;
+            } else if shift >= 64 {
+                throw this.fail("LEB128 value out of range");
+            }
+        }
+        return result;
+    }
+
+    fn name(): String throws {
+        let len = this.uleb();
+        let bytes = this.take(len);
+        return bytes.readString(0, bytes.length());
+    }
+}
+
+class WasmFuncType {
+    let params: Bytes;
+    let rets: Bytes;
+
+    init(params: Bytes, rets: Bytes) {
+        this.params = params;
+        this.rets = rets;
+    }
+}
+
+class WasmImport {
+    let module: String;
+    let name: String;
+    let kind: Int;
+    let ty: Int;
+    let min: Int;
+    let mutable: Bool;
+
+    init(module: String, name: String, kind: Int, ty: Int, min: Int, mutable: Bool) {
+        this.module = module;
+        this.name = name;
+        this.kind = kind;
+        this.ty = ty;
+        this.min = min;
+        this.mutable = mutable;
+    }
+}
+
+class WasmGlobalDef {
+    let ty: Int;
+    let mutable: Bool;
+    let initExpr: Bytes;
+
+    init(ty: Int, mutable: Bool, initExpr: Bytes) {
+        this.ty = ty;
+        this.mutable = mutable;
+        this.initExpr = initExpr;
+    }
+}
+
+class WasmDataSeg {
+    let offset: Int;
+    let bytes: Bytes;
+    let payloadOffset: Int;
+    let assigned: Int;
+
+    init(offset: Int, bytes: Bytes, payloadOffset: Int, assigned: Int) {
+        this.offset = offset;
+        this.bytes = bytes;
+        this.payloadOffset = payloadOffset;
+        this.assigned = assigned;
+    }
+}
+
+class WasmSym {
+    let kind: Int;
+    let flags: Int;
+    let index: Int;
+    let name: String;
+    let module: String;
+    let dataOffset: Int;
+
+    init(kind: Int, flags: Int, index: Int, name: String, module: String, dataOffset: Int) {
+        this.kind = kind;
+        this.flags = flags;
+        this.index = index;
+        this.name = name;
+        this.module = module;
+        this.dataOffset = dataOffset;
+    }
+
+    fn isUndefined(): Bool {
+        return (this.flags & SYM_UNDEFINED) != 0;
+    }
+
+    fn isWeak(): Bool {
+        return (this.flags & SYM_BINDING_WEAK) != 0;
+    }
+
+    fn isExternalModule(): Bool {
+        return this.module.length() > 0 && this.module != "env";
+    }
+}
+
+class WasmObj {
+    let types: Array<WasmFuncType>;
+    let imports: Array<WasmImport>;
+    let funcTypes: Array<Int>;
+    let globals: Array<WasmGlobalDef>;
+    let elems: Array<Array<Int>>;
+    let code: Array<Bytes>;
+    let data: Array<WasmDataSeg>;
+    let symbols: Array<WasmSym>;
+    let relocCode: Array<WasmReloc>;
+    let relocData: Array<WasmReloc>;
+    let importedFuncs: Int;
+    let importedGlobals: Int;
+    let tableMin: Int;
+    let dataAddr: Int;
+    let codeSectionOrdinal: Int;
+    let dataSectionOrdinal: Int;
+    let memoryBase: Int;
+    let tableBase: Int;
+    let bodyOffsets: Array<Int>;
+    let outBodyOffsets: Array<Int>;
+
+    init() {
+        this.types = [];
+        this.imports = [];
+        this.funcTypes = [];
+        this.globals = [];
+        this.elems = [];
+        this.code = [];
+        this.data = [];
+        this.symbols = [];
+        this.relocCode = [];
+        this.relocData = [];
+        this.importedFuncs = 0;
+        this.importedGlobals = 0;
+        this.tableMin = 0;
+        this.dataAddr = 0;
+        this.codeSectionOrdinal = -1;
+        this.dataSectionOrdinal = -1;
+        this.memoryBase = -1;
+        this.tableBase = -1;
+        this.bodyOffsets = [];
+        this.outBodyOffsets = [];
+    }
+}
+
+class WasmTarget {
+    let kind: Int;
+    let value: Int;
+
+    init(kind: Int, value: Int) {
+        this.kind = kind;
+        this.value = value;
+    }
+}
+
+class WasmConstOpt {
+    let present: Bool;
+    let value: Int;
+
+    init(present: Bool, value: Int) {
+        this.present = present;
+        this.value = value;
+    }
+}
+
+fn wasmMagic(): Array<Int> {
+    return[0, 0x61, 0x73, 0x6d];
+}
+
+fn hexPad4(v: Int): String {
+    let hi = (v >>> 4) & 15;
+    let lo = v & 15;
+    return "0x" + HEXDIGITS.slice(hi, hi + 1) + HEXDIGITS.slice(lo, lo + 1);
+}
+
+fn addUleb(out: Bytes, value: Int) {
+    let v = value;
+    let more = true;
+    while more {
+        let byte = v & 127;
+        v = v >> 7;
+        if v != 0 {
+            byte = byte | 128;
+        }
+        out.push(byte);
+        if v == 0 {
+            more = false;
+        }
+    }
+}
+
+fn addSleb(out: Bytes, value: Int) {
+    let v = value;
+    let more = true;
+    while more {
+        let byte = v & 127;
+        v = v >> 7;
+        let done = (v == 0 && (byte & 64) == 0) || (v == -1 && (byte & 64) != 0);
+        if done {
+            out.push(byte);
+            more = false;
+        } else {
+            out.push(byte | 128);
+        }
+    }
+}
+
+fn addName(out: Bytes, name: String) {
+    addUleb(out, name.length());
+    let i = 0;
+    while i < name.length() {
+        out.push(name.charCodeAt(i));
+        i = i + 1;
+    }
+}
+
+fn addSection(out: Bytes, id: Int, payload: Bytes) {
+    out.push(id);
+    addUleb(out, payload.len());
+    out.extend(payload);
+}
+
+fn ulebLen(value: Int): Int {
+    let v = value;
+    let n = 1;
+    while true {
+        v = v >> 7;
+        if v == 0 {
+            break;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn relocHasAddend(ty: Int): Bool {
+    return ty == 3 || ty == 4 || ty == 5 || ty == 8 || ty == 9 || ty == 11
+    || ty == 14 || ty == 15 || ty == 16 || ty == 17 || ty == 21 || ty == 22 || ty == 23 || ty == 27;
+}
+
+fn readLebWidth(data: Bytes, offset: Int): Int throws {
+    let pos = offset;
+    let shift = 0;
+    let width = -1;
+    while width < 0 {
+        if pos >= data.len() {
+            throw "wasm relocation site: truncated section";
+        }
+        let byte = data.get(pos);
+        pos = pos + 1;
+        let part = byte & 127;
+        if shift >= 32 || (shift == 28 && part > 15) {
+            throw "wasm relocation site: LEB128 value out of range";
+        }
+        if (byte & 128) == 0 {
+            width = pos - offset;
+        } else {
+            shift = shift + 7;
+        }
+    }
+    return width;
+}
+
+fn writeUlebWidth(out: Bytes, at: Int, width: Int, value: Int) throws {
+    if width == 0 || width > 5 || (width < 5 && value >= (1 << (7 * width))) {
+        throw "wasm relocation value " + decString(value) + " does not fit its " + decString(width) + "-byte LEB site";
+    }
+    let rest = value;
+    let index = 0;
+    while index < width {
+        let byte = rest & 127;
+        rest = rest >> 7;
+        if index + 1 < width {
+            byte = byte | 128;
+        }
+        out.set(at + index, byte);
+        index = index + 1;
+    }
+}
+
+fn writeSlebWidth(out: Bytes, at: Int, width: Int, value: Int) throws {
+    if width == 0 || width > 10 {
+        throw "wasm sleb relocation has an empty or oversized site";
+    }
+    let rest = value;
+    let index = 0;
+    while index < width {
+        let byte = rest & 127;
+        rest = rest >> 7;
+        if index + 1 < width {
+            out.set(at + index, byte | 128);
+        } else {
+            let signOk = (rest == 0 && (byte & 64) == 0) || (rest == -1 && (byte & 64) != 0);
+            if !signOk {
+                throw "wasm relocation value " + decString(value) + " does not fit its " + decString(width) + "-byte SLEB site";
+            }
+            out.set(at + index, byte);
+        }
+        index = index + 1;
+    }
+}
+
+fn writeU32Le(data: Bytes, at: Int, value: Int) throws {
+    if at + 4 > data.len() {
+        throw "wasm 32-bit relocation site out of range";
+    }
+    putU32LE(data, at, value & 4294967295);
+}
+
+fn isSynthetic(name: String): Bool {
+    return name == "__stack_pointer" || name == "__heap_base" || name == "__data_end"
+    || name == "__memory_base" || name == "__table_base";
+}
+
+fn undefinedSymbol(object: WasmObj, kind: Int, index: Int): WasmSym? {
+    let i = 0;
+    while i < object.symbols.length() {
+        let symbol = object.symbols[i];
+        if symbol.isUndefined() && symbol.kind == kind && symbol.index == index {
+            return symbol;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn readValtypes(reader: WasmReader): Bytes throws {
+    let count = reader.uleb();
+    let out = new Bytes(0);
+    let i = 0;
+    while i < count {
+        out.push(reader.u8());
+        i = i + 1;
+    }
+    return out;
+}
+
+fn readConstExpr(reader: WasmReader): Bytes throws {
+    let start = reader.pos;
+    let opcode = reader.u8();
+    if opcode == 0x41 || opcode == 0x42 {
+        reader.sleb();
+    } else if opcode == 0x43 {
+        reader.take(4);
+    } else if opcode == 0x44 {
+        reader.take(8);
+    } else if opcode == 0x23 {
+        reader.uleb();
+    } else if opcode == 0xd0 {
+        reader.u8();
+    } else if opcode == 0xd2 {
+        reader.uleb();
+    } else {
+        throw reader.fail("unsupported constant expression opcode " + hexPad4(opcode));
+    }
+    if reader.u8() != 0x0b {
+        throw reader.fail("constant expression is not terminated");
+    }
+    return bytesFromBuffer(reader.data.slice(start, reader.pos));
+}
+
+fn constValue(expr: Bytes): WasmConstOpt {
+    if expr.len() < 1 {
+        return new WasmConstOpt(false, 0);
+    }
+    let opcode = expr.get(0);
+    if opcode != 0x41 && opcode != 0x42 {
+        return new WasmConstOpt(false, 0);
+    }
+    let pos = 1;
+    let result = 0;
+    let shift = 0;
+    let ok = true;
+    while true {
+        if pos >= expr.len() {
+            ok = false;
+            break;
+        }
+        let byte = expr.get(pos);
+        pos = pos + 1;
+        result = result | ((byte & 127) << shift);
+        shift = shift + 7;
+        if (byte & 128) == 0 {
+            if shift < 64 && (byte & 64) != 0 {
+                result = result | (-1 << shift);
+            }
+            break;
+        }
+        if shift >= 64 {
+            ok = false;
+            break;
+        }
+    }
+    if !ok {
+        return new WasmConstOpt(false, 0);
+    }
+    if pos >= expr.len() || expr.get(pos) != 0x0b {
+        return new WasmConstOpt(false, 0);
+    }
+    return new WasmConstOpt(true, result);
+}
+
+fn importFor(obj: WasmObj, kind: Int, index: Int): Array < String > throws {
+    let cursor = 0;
+    let i = 0;
+    while i < obj.imports.length() {
+        let imp = obj.imports[i];
+        let matches = (kind == SYM_KIND_FUNCTION && imp.kind == 0)
+        || (kind == SYM_KIND_GLOBAL && imp.kind == 3)
+        || (kind == SYM_KIND_TABLE && imp.kind == 1);
+        if !matches {
+            i = i + 1;
+            continue;
+        }
+        if cursor == index {
+            return[imp.module, imp.name];
+        }
+        cursor = cursor + 1;
+        i = i + 1;
+    }
+    throw "wasm object: symbol references import index " + decString(index) + " outside the import list";
+}
+
+fn parseRelocs(body: ByteBuffer): Array < WasmReloc > throws {
+    let reader = new WasmReader(body, "relocation section");
+    reader.uleb();
+    let count = reader.uleb();
+    let out: Array<WasmReloc> = [];
+    let i = 0;
+    while i < count {
+        let ty = reader.u8();
+        let offset = reader.uleb();
+        let sym = reader.uleb();
+        let addend = 0;
+        if relocHasAddend(ty) {
+            addend = reader.sleb();
+        }
+        out.push(new WasmReloc(ty, offset, sym, addend));
+        i = i + 1;
+    }
+    if !reader.done() {
+        throw "wasm object: trailing bytes in a relocation section";
+    }
+    return out;
+}
+
+fn parseSymbols(obj: WasmObj, body: ByteBuffer) throws {
+    let reader = new WasmReader(body, "symbol table");
+    let count = reader.uleb();
+    let i = 0;
+    while i < count {
+        let kind = reader.u8();
+        let flags = reader.uleb();
+        if kind == SYM_KIND_FUNCTION || kind == SYM_KIND_GLOBAL || kind == SYM_KIND_TABLE {
+            let index = reader.uleb();
+            let explicit = (flags & SYM_UNDEFINED) == 0 || (flags & SYM_EXPLICIT_NAME) != 0;
+            let name = "";
+            if explicit {
+                name = reader.name();
+            }
+            let module = "";
+            if (flags & SYM_UNDEFINED) != 0 {
+                let pair = importFor(obj, kind, index);
+                module = pair[0];
+                name = pair[1];
+            }
+            obj.symbols.push(new WasmSym(kind, flags, index, name, module, 0));
+        } else if kind == SYM_KIND_DATA {
+            let name = reader.name();
+            if (flags & SYM_UNDEFINED) != 0 {
+                obj.symbols.push(new WasmSym(kind, flags, 0, name, "", 0));
+            } else {
+                let segment = reader.uleb();
+                let offset = reader.uleb();
+                reader.uleb();
+                obj.symbols.push(new WasmSym(kind, flags, segment, name, "", offset));
+            }
+        } else if kind == SYM_KIND_SECTION {
+            let section = reader.uleb();
+            obj.symbols.push(new WasmSym(kind, flags, section, "", "", 0));
+        } else {
+            throw "wasm object: unsupported symbol kind " + decString(kind);
+        }
+        i = i + 1;
+    }
+}
+
+fn parseLinking(obj: WasmObj, body: ByteBuffer, start: Int) throws {
+    let reader = new WasmReader(body, "linking section");
+    reader.pos = start;
+    let version = reader.uleb();
+    if version != 2 {
+        throw "wasm object: unsupported linking metadata version " + decString(version);
+    }
+    while !reader.done() {
+        let id = reader.u8();
+        let size = reader.uleb();
+        let sub = reader.take(size);
+        if id == 8 {
+            parseSymbols(obj, sub);
+        }
+    }
+}
+
+fn parseObject(bytes: ByteBuffer): WasmObj throws {
+    if bytes.length() < 8 {
+        throw "wasm input is not a WebAssembly object";
+    }
+    let magic = wasmMagic();
+    let mi = 0;
+    while mi < 4 {
+        if bytes.readUInt8(mi) != magic[mi] {
+            throw "wasm input is not a WebAssembly object";
+        }
+        mi = mi + 1;
+    }
+    if bytes.readUInt8(4) != 1 || bytes.readUInt8(5) != 0 || bytes.readUInt8(6) != 0 || bytes.readUInt8(7) != 0 {
+        throw "wasm input has an unsupported binary version";
+    }
+    let obj = new WasmObj();
+    let sectionOrdinal = 0;
+    let pos = 8;
+    while pos < bytes.length() {
+        let id = bytes.readUInt8(pos);
+        pos = pos + 1;
+        let header = new WasmReader(bytes.slice(pos, bytes.length()), "section header");
+        let size = header.uleb();
+        pos = pos + header.pos;
+        let end = pos + size;
+        if end > bytes.length() {
+            throw "wasm object: truncated section";
+        }
+        let body = bytes.slice(pos, end);
+        if id == SEC_TYPE {
+            let reader = new WasmReader(body, "type section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let form = reader.u8();
+                if form != 0x60 {
+                    throw reader.fail("unsupported function form " + hexPad4(form));
+                }
+                let params = readValtypes(reader);
+                let rets = readValtypes(reader);
+                obj.types.push(new WasmFuncType(params, rets));
+                ci = ci + 1;
+            }
+        } else if id == SEC_IMPORT {
+            let reader = new WasmReader(body, "import section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let module = reader.name();
+                let name = reader.name();
+                let kind = reader.u8();
+                if kind == 0 {
+                    let ty = reader.uleb();
+                    obj.importedFuncs = obj.importedFuncs + 1;
+                    obj.imports.push(new WasmImport(module, name, 0, ty, 0, false));
+                } else if kind == 1 {
+                    reader.u8();
+                    let flags = reader.uleb();
+                    let min = reader.uleb();
+                    if (flags & 1) != 0 {
+                        reader.uleb();
+                    }
+                    if min > obj.tableMin {
+                        obj.tableMin = min;
+                    }
+                    obj.imports.push(new WasmImport(module, name, 1, 0, min, false));
+                } else if kind == 2 {
+                    let flags = reader.uleb();
+                    let min = reader.uleb();
+                    if (flags & 1) != 0 {
+                        reader.uleb();
+                    }
+                    if min > 65536 {
+                        throw reader.fail("imported memory is too large");
+                    }
+                    obj.imports.push(new WasmImport(module, name, 2, 0, min, false));
+                } else if kind == 3 {
+                    let ty = reader.u8();
+                    let flags = reader.uleb();
+                    obj.importedGlobals = obj.importedGlobals + 1;
+                    obj.imports.push(new WasmImport(module, name, 3, ty, 0, (flags & 1) != 0));
+                } else {
+                    throw reader.fail("unsupported import kind " + decString(kind));
+                }
+                ci = ci + 1;
+            }
+        } else if id == SEC_FUNCTION {
+            let reader = new WasmReader(body, "function section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                obj.funcTypes.push(reader.uleb());
+                ci = ci + 1;
+            }
+        } else if id == SEC_TABLE {
+            let reader = new WasmReader(body, "table section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let elem = reader.u8();
+                if elem != 0x70 {
+                    throw reader.fail("only funcref tables are supported");
+                }
+                let flags = reader.uleb();
+                let min = reader.uleb();
+                if (flags & 1) != 0 {
+                    reader.uleb();
+                }
+                if min > obj.tableMin {
+                    obj.tableMin = min;
+                }
+                ci = ci + 1;
+            }
+        } else if id == SEC_MEMORY {
+            let reader = new WasmReader(body, "memory section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let flags = reader.uleb();
+                reader.uleb();
+                if (flags & 1) != 0 {
+                    reader.uleb();
+                }
+                ci = ci + 1;
+            }
+        } else if id == SEC_GLOBAL {
+            let reader = new WasmReader(body, "global section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let ty = reader.u8();
+                let flags = reader.u8();
+                let initExpr = readConstExpr(reader);
+                obj.globals.push(new WasmGlobalDef(ty, (flags & 1) != 0, initExpr));
+                ci = ci + 1;
+            }
+        } else if id == SEC_ELEMENT {
+            let reader = new WasmReader(body, "element section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let flags = reader.uleb();
+                if flags == 0 || flags == 2 {
+                    if flags == 2 {
+                        reader.uleb();
+                        readConstExpr(reader);
+                        if reader.u8() != 0x00 {
+                            throw reader.fail("only funcref element segments are supported");
+                        }
+                    } else {
+                        readConstExpr(reader);
+                    }
+                    let len = reader.uleb();
+                    let funcs: Array<Int> = [];
+                    let fi = 0;
+                    while fi < len {
+                        funcs.push(reader.uleb());
+                        fi = fi + 1;
+                    }
+                    obj.elems.push(funcs);
+                } else {
+                    throw reader.fail("unsupported element segment flags " + decString(flags));
+                }
+                ci = ci + 1;
+            }
+        } else if id == SEC_CODE {
+            obj.codeSectionOrdinal = sectionOrdinal;
+            let reader = new WasmReader(body, "code section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let len = reader.uleb();
+                obj.code.push(bytesFromBuffer(reader.take(len)));
+                ci = ci + 1;
+            }
+        } else if id == SEC_DATA {
+            obj.dataSectionOrdinal = sectionOrdinal;
+            let reader = new WasmReader(body, "data section");
+            let count = reader.uleb();
+            let ci = 0;
+            while ci < count {
+                let flags = reader.uleb();
+                let offset = 0;
+                if flags == 0 {
+                    let cv = constValue(readConstExpr(reader));
+                    if !cv.present {
+                        throw reader.fail("data offset is not an i32 constant");
+                    }
+                    offset = cv.value;
+                } else if flags == 2 {
+                    reader.uleb();
+                    let cv = constValue(readConstExpr(reader));
+                    if !cv.present {
+                        throw reader.fail("data offset is not an i32 constant");
+                    }
+                    offset = cv.value;
+                } else {
+                    throw reader.fail("unsupported data segment flags " + decString(flags));
+                }
+                let len = reader.uleb();
+                let payloadOffset = reader.pos;
+                let payload = bytesFromBuffer(reader.take(len));
+                obj.data.push(new WasmDataSeg(offset, payload, payloadOffset, 0));
+                ci = ci + 1;
+            }
+        } else if id == SEC_DATACOUNT {
+            let reader = new WasmReader(body, "data count section");
+            reader.uleb();
+        } else if id == 8 {
+            throw "wasm object: a relocatable object cannot carry a start section";
+        } else if id == 0 {
+            let reader = new WasmReader(body, "custom section");
+            let name = reader.name();
+            if name == "linking" {
+                parseLinking(obj, body, reader.pos);
+            } else if name == "reloc.CODE" {
+                obj.relocCode = parseRelocs(body.slice(reader.pos, body.length()));
+            } else if name == "reloc.DATA" {
+                obj.relocData = parseRelocs(body.slice(reader.pos, body.length()));
+            }
+        }
+        pos = end;
+        sectionOrdinal = sectionOrdinal + 1;
+    }
+    return obj;
+}
+
+fn startsWithMagic(member: ByteBuffer): Bool {
+    if member.length() < 4 {
+        return false;
+    }
+    let magic = wasmMagic();
+    return member.readUInt8(0) == magic[0] && member.readUInt8(1) == magic[1]
+    && member.readUInt8(2) == magic[2] && member.readUInt8(3) == magic[3];
+}
+
+fn parseUsizeDec(text: String): Int {
+    let maxU: UInt = (0 - 1) as UInt;
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        let c = text.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        let d = UInt(c - 48);
+        if u > (maxU - d) / 10 {
+            return -1;
+        }
+        u = u * 10 + d;
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn parseMemberSize(text: String): Int throws {
+    if text.length() == 0 {
+        throw "archive member size is not a number";
+    }
+    let parsed = parseUsizeDec(text);
+    if parsed < 0 {
+        throw "archive member size is not a number";
+    }
+    return parsed;
+}
+
+fn archiveMemberRanges(data: ByteBuffer): Array < ByteBuffer > throws {
+    if data.length() < 8 {
+        throw "archive input is not an `ar` archive";
+    }
+    let magic: Array<Int> = [0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a];
+    let mi = 0;
+    while mi < 8 {
+        if data.readUInt8(mi) != magic[mi] {
+            throw "archive input is not an `ar` archive";
+        }
+        mi = mi + 1;
+    }
+    let out: Array<ByteBuffer> = [];
+    let pos = 8;
+    let longNames = new Bytes(0);
+    while pos + 60 <= data.length() {
+        let rawName = trimArchiveName(data.slice(pos, pos + 16));
+        let sizeText = trimArchiveName(data.slice(pos + 48, pos + 58));
+        let size = parseMemberSize(sizeText);
+        let start = pos + 60;
+        let end = start + size;
+        if end > data.length() {
+            throw "archive member is truncated";
+        }
+        let member = data.slice(start, end);
+        if rawName == "//" {
+            longNames = bytesFromBuffer(member);
+        } else if rawName == "/" || rawName == "/SYM64/" {} else if rawName.startsWith("/") {
+            let off = parseUsizeDec(rawName.slice(1, rawName.length()));
+            if off >= 0 {
+                if off <= longNames.len() {
+                    let n = longNames.len();
+                    let stop = -1;
+                    let li = off;
+                    while li + 1 < n {
+                        if longNames.get(li) == 47 && longNames.get(li + 1) == 10 {
+                            stop = li;
+                            break;
+                        }
+                        li = li + 1;
+                    }
+                    if stop >= 0 && startsWithMagic(member) {
+                        out.push(member);
+                    }
+                }
+            }
+        } else if startsWithMagic(member) {
+            out.push(member);
+        }
+        pos = end;
+        if (size & 1) == 1 {
+            pos = pos + 1;
+        }
+    }
+    return out;
+}
+
+fn trimArchiveName(field: ByteBuffer): String {
+    let text = field.readString(0, field.length());
+    let lo = 0;
+    let hi = text.length();
+    while lo < hi {
+        let c = text.charCodeAt(lo);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break;
+        }
+        lo = lo + 1;
+    }
+    while hi > lo {
+        let c = text.charCodeAt(hi - 1);
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break;
+        }
+        hi = hi - 1;
+    }
+    return text.slice(lo, hi);
+}
+
+fn trailingNonzero(bytes: Bytes): Int {
+    let i = bytes.len() - 1;
+    while i >= 0 {
+        if bytes.get(i) != 0 {
+            return i + 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn decFromPadded(text: String): Int {
+    let u: UInt = 0;
+    let i = 0;
+    while i < text.length() {
+        u = u * 10 + UInt(text.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn decPairKey(key: String): Array<Int> {
+    let cut = key.indexOf(":");
+    let first = key.slice(0, cut);
+    let rest = key.slice(cut + 1, key.length());
+    return[decFromPadded(first), decFromPadded(rest)];
+}
+
+fn typeKey(params: Bytes, rets: Bytes): String {
+    let out = padU64(params.len());
+    let i = 0;
+    while i < params.len() {
+        out = out + hexByte(params.get(i));
+        i = i + 1;
+    }
+    out = out + "\u{1}" + padU64(rets.len());
+    let j = 0;
+    while j < rets.len() {
+        out = out + hexByte(rets.get(j));
+        j = j + 1;
+    }
+    return out;
+}
+
+class WasmLinker {
+    let objectBytes: Array<ByteBuffer>;
+    let archiveBytes: Array<ByteBuffer>;
+    let objects: Array<WasmObj>;
+    let labels: Array<String>;
+    let archives: Array<Array<ByteBuffer>>;
+    let archiveIndex: Map<String, String>;
+    let pulled: Set<String>;
+    let defs: Map<String, String>;
+    let imports: Array<WasmImport>;
+    let importFuncSlots: Map<String, String>;
+    let importGlobalSlots: Map<String, String>;
+    let funcBases: Array<Int>;
+    let globalBases: Array<Int>;
+    let importedFuncMap: Array<Map<String, String>>;
+    let importedGlobalMap: Array<Map<String, String>>;
+    let typeMap: Array<Array<Int>>;
+    let types: Array<WasmFuncType>;
+    let tableSlots: Map<String, Int>;
+    let tableFuncs: Array<Int>;
+    let tableSize: Int;
+    let dataImage: Bytes;
+    let dataEnd: Int;
+    let stackTop: Int;
+    let heapBase: Int;
+    let stackPointer: Int;
+    let syntheticGlobals: Int;
+    let startFunction: Int;
+    let funcTypeOfOutput: Array<Int>;
+
+    init(objectBytes: Array<ByteBuffer>, archiveBytes: Array<ByteBuffer>) {
+        this.objectBytes = objectBytes;
+        this.archiveBytes = archiveBytes;
+        this.objects = [];
+        this.labels = [];
+        this.archives = [];
+        this.archiveIndex = new Map<String, String>();
+        this.pulled = new Set<String>();
+        this.defs = new Map<String, String>();
+        this.imports = [];
+        this.importFuncSlots = new Map<String, String>();
+        this.importGlobalSlots = new Map<String, String>();
+        this.funcBases = [];
+        this.globalBases = [];
+        this.importedFuncMap = [];
+        this.importedGlobalMap = [];
+        this.typeMap = [];
+        this.types = [];
+        this.tableSlots = new Map<String, Int>();
+        this.tableFuncs = [];
+        this.tableSize = 0;
+        this.dataImage = new Bytes(0);
+        this.dataEnd = DATA_BASE;
+        this.stackTop = DATA_BASE;
+        this.heapBase = DATA_BASE;
+        this.stackPointer = 0;
+        this.syntheticGlobals = 0;
+        this.startFunction = 0;
+        this.funcTypeOfOutput = [];
+    }
+
+    fn run(): Bytes throws {
+        this.parseInputs();
+        this.buildArchiveIndex();
+        this.pullArchives();
+        this.buildPlan();
+        this.relocCode();
+        this.relocData();
+        return this.encode();
+    }
+
+    fn parseInputs() throws {
+        let i = 0;
+        while i < this.objectBytes.length() {
+            this.objects.push(parseObject(this.objectBytes[i]));
+            this.labels.push("object" + decString(i));
+            i = i + 1;
+        }
+        let a = 0;
+        while a < this.archiveBytes.length() {
+            this.archives.push(archiveMemberRanges(this.archiveBytes[a]));
+            a = a + 1;
+        }
+        if this.objects.length() == 0 {
+            throw "wasm link: no object inputs";
+        }
+    }
+
+    fn buildArchiveIndex() throws {
+        let a = 0;
+        while a < this.archives.length() {
+            let members = this.archives[a];
+            let m = 0;
+            while m < members.length() {
+                let object = parseObject(members[m]);
+                let s = 0;
+                while s < object.symbols.length() {
+                    let symbol = object.symbols[s];
+                    if !symbol.isUndefined() && symbol.name.length() > 0 {
+                        if !this.archiveIndex.has(symbol.name) {
+                            this.archiveIndex.set(symbol.name, pairKey(a, m));
+                        }
+                    }
+                    s = s + 1;
+                }
+                m = m + 1;
+            }
+            a = a + 1;
+        }
+    }
+
+    fn pullArchives() throws {
+        this.addDefinitions(0, this.objects.length());
+        let required: Array<String> = ["_start"];
+        while true {
+            let names = this.undefinedNames();
+            let ni = 0;
+            while ni < names.length() {
+                required.push(names[ni]);
+                ni = ni + 1;
+            }
+            sortInPlaceBy(required, (a: String, b: String) => cmpString(a, b));
+            let deduped: Array<String> = [];
+            let ri = 0;
+            while ri < required.length() {
+                if deduped.length() == 0 || deduped[deduped.length() - 1] != required[ri] {
+                    deduped.push(required[ri]);
+                }
+                ri = ri + 1;
+            }
+            required = deduped;
+            let batch = required;
+            required = [];
+            let progress = false;
+            let bi = 0;
+            while bi < batch.length() {
+                let name = batch[bi];
+                if this.defs.has(name) {
+                    bi = bi + 1;
+                    continue;
+                }
+                let exBox = this.archiveIndex.get(name);
+                if exBox == null {
+                    bi = bi + 1;
+                    continue;
+                }
+                let ex = decPairKey(exBox as String);
+                let archive = ex[0];
+                let member = ex[1];
+                let pk = pairKey(archive, member);
+                if this.pulled.has(pk) {
+                    bi = bi + 1;
+                    continue;
+                }
+                this.pulled.add(pk);
+                let object = parseObject(this.archives[archive][member]);
+                this.objects.push(object);
+                let index = this.objects.length() - 1;
+                this.labels.push("archive" + decString(archive) + ":" + decString(member));
+                this.addDefinitions(index, 1);
+                progress = true;
+                bi = bi + 1;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn addDefinitions(base: Int, count: Int) throws {
+        let offset = 0;
+        while offset < count {
+            let object = this.objects[base + offset];
+            let si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if !symbol.isUndefined() && symbol.name.length() > 0 {
+                    let exBox = this.defs.get(symbol.name);
+                    if exBox == null {
+                        this.defs.set(symbol.name, pairKey(base + offset, si));
+                    } else {
+                        let ex = decPairKey(exBox as String);
+                        let previousObject = ex[0];
+                        let previousSymbol = ex[1];
+                        let previous = false;
+                        let rel = previousObject - base;
+                        if rel >= 0 && rel < count {
+                            previous = this.objects[base + rel].symbols[previousSymbol].isWeak();
+                        }
+                        if previous && !symbol.isWeak() {
+                            this.defs.set(symbol.name, pairKey(base + offset, si));
+                        } else if !previous && !symbol.isWeak() {
+                            throw "wasm link: duplicate definition of `" + symbol.name + "`";
+                        }
+                    }
+                }
+                si = si + 1;
+            }
+            offset = offset + 1;
+        }
+    }
+
+    fn undefinedNames(): Array<String> {
+        let out: Array<String> = [];
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if symbol.isUndefined() && !symbol.isExternalModule() && symbol.name.length() > 0 {
+                    out.push(symbol.name);
+                }
+                si = si + 1;
+            }
+            oi = oi + 1;
+        }
+        return out;
+    }
+
+    fn buildPlan() throws {
+        if this.objects.length() != this.labels.length() {
+            throw "wasm link: internal label mismatch";
+        }
+        let typeKeys = new Map<String, String>();
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let map: Array<Int> = [];
+            let ti = 0;
+            while ti < object.types.length() {
+                let value = object.types[ti];
+                let key = typeKey(value.params, value.rets);
+                let existing = typeKeys.get(key);
+                if existing != null {
+                    map.push(decFromPadded(existing as String));
+                } else {
+                    let index = this.types.length();
+                    typeKeys.set(key, decString(index));
+                    this.types.push(value);
+                    map.push(index);
+                }
+                ti = ti + 1;
+            }
+            this.typeMap.push(map);
+            oi = oi + 1;
+        }
+
+        this.buildImportFuncs();
+        let importedFuncs = this.importFuncSlots.len();
+        this.buildImportGlobals();
+        let importedGlobals = this.importGlobalSlots.len();
+
+        this.stackPointer = importedGlobals;
+        let synthetic = 1;
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let usesMemoryBase = false;
+            let si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if symbol.isUndefined() && symbol.name == "__memory_base" {
+                    usesMemoryBase = true;
+                    break;
+                }
+                si = si + 1;
+            }
+            if usesMemoryBase {
+                object.memoryBase = importedGlobals + synthetic;
+                synthetic = synthetic + 1;
+            }
+            let usesTableBase = false;
+            si = 0;
+            while si < object.symbols.length() {
+                let symbol = object.symbols[si];
+                if symbol.isUndefined() && symbol.name == "__table_base" {
+                    usesTableBase = true;
+                    break;
+                }
+                si = si + 1;
+            }
+            if usesTableBase {
+                object.tableBase = importedGlobals + synthetic;
+                synthetic = synthetic + 1;
+            }
+            oi = oi + 1;
+        }
+        this.syntheticGlobals = synthetic;
+
+        let funcBase = importedFuncs;
+        oi = 0;
+        while oi < this.objects.length() {
+            this.funcBases.push(funcBase);
+            funcBase = funcBase + this.objects[oi].code.length();
+            oi = oi + 1;
+        }
+        let totalFuncs = funcBase;
+
+        let startBox = this.defs.get("_start");
+        if startBox == null {
+            throw "wasm link: no `_start` entry; the WASI runtime archive must define it";
+        }
+        let start = decPairKey(startBox as String);
+        let startObject = this.objects[start[0]];
+        if startObject.symbols[start[1]].kind != SYM_KIND_FUNCTION {
+            throw "wasm link: `_start` is not a function";
+        }
+        let startSymbol = startObject.symbols[start[1]];
+        if startSymbol.index < startObject.importedFuncs {
+            let slotBox = this.importedFuncMap[start[0]].get(decString(startSymbol.index));
+            if slotBox == null {
+                throw "wasm link: `_start` resolves to an import without a slot";
+            }
+            this.startFunction = decFromPadded(slotBox as String);
+        } else {
+            this.startFunction = this.funcBases[start[0]] + (startSymbol.index - startObject.importedFuncs);
+        }
+
+        let codeSize = ulebLen(this.totalCodeCount());
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            object.bodyOffsets = [];
+            object.outBodyOffsets = [];
+            let sourceSize = ulebLen(object.code.length());
+            let bi = 0;
+            while bi < object.code.length() {
+                let body = object.code[bi];
+                object.bodyOffsets.push(sourceSize + ulebLen(body.len()));
+                object.outBodyOffsets.push(codeSize + ulebLen(body.len()));
+                sourceSize = sourceSize + ulebLen(body.len()) + body.len();
+                codeSize = codeSize + ulebLen(body.len()) + body.len();
+                bi = bi + 1;
+            }
+            oi = oi + 1;
+        }
+
+        let funcTypeOfOutput: Array<Int> = [];
+        let fi = 0;
+        while fi < totalFuncs {
+            funcTypeOfOutput.push(0);
+            fi = fi + 1;
+        }
+        let slotKeys = this.importFuncSlots.sortedKeys();
+        let sv = 0;
+        while sv < slotKeys.length() {
+            let slot = decFromPadded(this.importFuncSlots.get(slotKeys[sv]) as String);
+            if slot < this.imports.length() {
+                let imp = this.imports[slot];
+                if imp.kind == 0 {
+                    funcTypeOfOutput[slot] = imp.ty;
+                }
+            }
+            sv = sv + 1;
+        }
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let li = 0;
+            while li < object.funcTypes.length() {
+                let index = this.funcBases[oi] + li;
+                let tm = this.typeMap[oi];
+                let mapped = 0;
+                if object.funcTypes[li] < tm.length() {
+                    mapped = tm[object.funcTypes[li]];
+                }
+                if index < funcTypeOfOutput.length() {
+                    funcTypeOfOutput[index] = mapped;
+                }
+                li = li + 1;
+            }
+            oi = oi + 1;
+        }
+        this.funcTypeOfOutput = funcTypeOfOutput;
+
+        let globalBase = importedGlobals + this.syntheticGlobals;
+        oi = 0;
+        while oi < this.objects.length() {
+            this.globalBases.push(globalBase);
+            globalBase = globalBase + this.objects[oi].globals.length();
+            oi = oi + 1;
+        }
+
+        let slot = TABLE_SLOT_BASE;
+        let tableMin = 0;
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            if object.tableMin > tableMin {
+                tableMin = object.tableMin;
+            }
+            let ei = 0;
+            while ei < object.elems.length() {
+                let segment = object.elems[ei];
+                let fi = 0;
+                while fi < segment.length() {
+                    let func = segment[fi];
+                    let key = pairKey(oi, func);
+                    if !this.tableSlots.has(key) {
+                        let index = this.slotOfFunc(oi, func);
+                        this.tableSlots.set(key, slot);
+                        this.tableFuncs.push(index);
+                        slot = slot + 1;
+                    }
+                    fi = fi + 1;
+                }
+                ei = ei + 1;
+            }
+            oi = oi + 1;
+        }
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let relocs: Array<WasmReloc> = [];
+            let ri = 0;
+            while ri < object.relocCode.length() {
+                relocs.push(object.relocCode[ri]);
+                ri = ri + 1;
+            }
+            ri = 0;
+            while ri < object.relocData.length() {
+                relocs.push(object.relocData[ri]);
+                ri = ri + 1;
+            }
+            ri = 0;
+            while ri < relocs.length() {
+                let reloc = relocs[ri];
+                if reloc.ty != R_TABLE_INDEX_SLEB && reloc.ty != R_TABLE_INDEX_I32 && reloc.ty != R_TABLE_INDEX_REL_SLEB {
+                    ri = ri + 1;
+                    continue;
+                }
+                let symbol = object.symbols[reloc.sym];
+                if symbol.kind != SYM_KIND_FUNCTION {
+                    ri = ri + 1;
+                    continue;
+                }
+                let owner = oi;
+                let local = symbol.index;
+                if symbol.isUndefined() {
+                    let exBox = this.defs.get(symbol.name);
+                    if exBox == null {
+                        ri = ri + 1;
+                        continue;
+                    }
+                    let ex = decPairKey(exBox as String);
+                    owner = ex[0];
+                    local = this.objects[ex[0]].symbols[ex[1]].index;
+                }
+                let key = pairKey(owner, local);
+                if !this.tableSlots.has(key) {
+                    let index = this.slotOfFunc(owner, local);
+                    this.tableSlots.set(key, slot);
+                    this.tableFuncs.push(index);
+                    slot = slot + 1;
+                }
+                ri = ri + 1;
+            }
+            oi = oi + 1;
+        }
+        if slot == TABLE_SLOT_BASE {
+            this.tableSize = tableMin;
+        } else {
+            this.tableSize = slot > tableMin? slot: tableMin;
+        }
+
+        let cursor = DATA_BASE;
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            object.dataAddr = alignUpU64(cursor, 16);
+            let imageSize = 0;
+            let di = 0;
+            while di < object.data.length() {
+                let segment = object.data[di];
+                let offset = segment.offset;
+                if offset < 0 {
+                    offset = 0;
+                }
+                offset = offset & 4294967295;
+                segment.assigned = object.dataAddr + offset;
+                let span = offset + segment.bytes.len();
+                if span > imageSize {
+                    imageSize = span;
+                }
+                di = di + 1;
+            }
+            cursor = object.dataAddr + imageSize;
+            oi = oi + 1;
+        }
+        this.dataEnd = alignUpU64(cursor, 16);
+        this.stackTop = this.dataEnd + STACK_SIZE;
+        this.heapBase = alignUpU64(this.stackTop, 16);
+
+        let imageLen = this.dataEnd - DATA_BASE;
+        this.dataImage = new Bytes(imageLen);
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let di = 0;
+            while di < object.data.length() {
+                let segment = object.data[di];
+                let at = segment.assigned - DATA_BASE;
+                if at + segment.bytes.len() <= this.dataImage.len() {
+                    copyBytesInto(this.dataImage, at, segment.bytes);
+                }
+                di = di + 1;
+            }
+            oi = oi + 1;
+        }
+    }
+
+    fn totalCodeCount(): Int {
+        let total = 0;
+        let oi = 0;
+        while oi < this.objects.length() {
+            total = total + this.objects[oi].code.length();
+            oi = oi + 1;
+        }
+        return total;
+    }
+
+    fn buildImportFuncs() throws {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let funcMap = new Map<String, String>();
+            let cursor = 0;
+            let ii = 0;
+            while ii < object.imports.length() {
+                let imp = object.imports[ii];
+                if imp.kind != 0 {
+                    ii = ii + 1;
+                    continue;
+                }
+                let symbol = undefinedSymbol(object, SYM_KIND_FUNCTION, cursor);
+                let keep = false;
+                if symbol != null {
+                    let sym = symbol as WasmSym;
+                    if sym.isExternalModule() {
+                        keep = true;
+                    } else if !this.defs.has(sym.name) && !isSynthetic(sym.name) {
+                        throw "wasm link: undefined symbol `" + sym.name + "` needed by object" + decString(oi);
+                    }
+                }
+                cursor = cursor + 1;
+                if !keep {
+                    ii = ii + 1;
+                    continue;
+                }
+                let key = imp.module + "\u{1}" + imp.name;
+                let slotBox = this.importFuncSlots.get(key);
+                let slot = 0;
+                if slotBox != null {
+                    slot = decFromPadded(slotBox as String);
+                } else {
+                    slot = this.importFuncSlots.len();
+                    let tm = this.typeMap[oi];
+                    if imp.ty >= tm.length() {
+                        throw "wasm link: import type outside the object's type section";
+                    }
+                    this.imports.push(new WasmImport(imp.module, imp.name, 0, tm[imp.ty], 0, false));
+                    this.importFuncSlots.set(key, decString(slot));
+                }
+                funcMap.set(decString(cursor - 1), decString(slot));
+                ii = ii + 1;
+            }
+            this.importedFuncMap.push(funcMap);
+            oi = oi + 1;
+        }
+    }
+
+    fn buildImportGlobals() throws {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let globalMap = new Map<String, String>();
+            let cursor = 0;
+            let ii = 0;
+            while ii < object.imports.length() {
+                let imp = object.imports[ii];
+                if imp.kind != 3 {
+                    ii = ii + 1;
+                    continue;
+                }
+                let symbol = undefinedSymbol(object, SYM_KIND_GLOBAL, cursor);
+                let keep = false;
+                if symbol != null {
+                    let sym = symbol as WasmSym;
+                    if sym.isExternalModule() {
+                        keep = true;
+                    } else if !isSynthetic(sym.name) && !this.defs.has(sym.name) {
+                        throw "wasm link: undefined global `" + sym.name + "`";
+                    }
+                }
+                cursor = cursor + 1;
+                if !keep {
+                    ii = ii + 1;
+                    continue;
+                }
+                let key = imp.module + "\u{1}" + imp.name;
+                let slotBox = this.importGlobalSlots.get(key);
+                let slot = 0;
+                if slotBox != null {
+                    slot = decFromPadded(slotBox as String);
+                } else {
+                    slot = this.importGlobalSlots.len();
+                    this.imports.push(new WasmImport(imp.module, imp.name, 3, imp.ty, 0, imp.mutable));
+                    this.importGlobalSlots.set(key, decString(slot));
+                }
+                globalMap.set(decString(cursor - 1), decString(slot));
+                ii = ii + 1;
+            }
+            this.importedGlobalMap.push(globalMap);
+            oi = oi + 1;
+        }
+    }
+
+    fn slotOfFunc(objectIndex: Int, func: Int): Int throws {
+        let object = this.objects[objectIndex];
+        if func >= object.importedFuncs {
+            return this.funcBases[objectIndex] + (func - object.importedFuncs);
+        }
+        let symbol = undefinedSymbol(object, SYM_KIND_FUNCTION, func);
+        if symbol == null {
+            throw "wasm link: table entry names a function import without a symbol";
+        }
+        let sym = symbol as WasmSym;
+        if sym.isExternalModule() {
+            let slotBox = this.importedFuncMap[objectIndex].get(decString(func));
+            if slotBox == null {
+                throw "wasm link: table entry names a missing import";
+            }
+            return decFromPadded(slotBox as String);
+        }
+        let exBox = this.defs.get(sym.name);
+        if exBox == null {
+            throw "wasm link: table entry names the undefined function `" + sym.name + "`";
+        }
+        let ex = decPairKey(exBox as String);
+        let defined = this.objects[ex[0]].symbols[ex[1]];
+        return this.funcBases[ex[0]] + (defined.index - this.objects[ex[0]].importedFuncs);
+    }
+
+    fn resolve(objectIndex: Int, sym: Int): WasmTarget throws {
+        let object = this.objects[objectIndex];
+        let symbol = object.symbols[sym];
+        if symbol.isUndefined() {
+            return this.resolveUndefined(objectIndex, symbol);
+        }
+        if symbol.kind == SYM_KIND_FUNCTION {
+            let index = symbol.index;
+            if index < object.importedFuncs {
+                let slotBox = this.importedFuncMap[objectIndex].get(decString(index));
+                if slotBox == null {
+                    throw "wasm link: function import without an output slot";
+                }
+                return new WasmTarget(TARGET_FUNC, decFromPadded(slotBox as String));
+            }
+            return new WasmTarget(TARGET_FUNC, this.funcBases[objectIndex] + (index - object.importedFuncs));
+        }
+        if symbol.kind == SYM_KIND_GLOBAL {
+            let index = symbol.index;
+            if index < object.importedGlobals {
+                let slotBox = this.importedGlobalMap[objectIndex].get(decString(index));
+                if slotBox == null {
+                    throw "wasm link: global import without an output slot";
+                }
+                return new WasmTarget(TARGET_GLOBAL, decFromPadded(slotBox as String));
+            }
+            return new WasmTarget(TARGET_GLOBAL, this.globalBases[objectIndex] + (index - object.importedGlobals));
+        }
+        if symbol.kind == SYM_KIND_DATA {
+            if symbol.index >= object.data.length() {
+                throw "wasm link: data symbol references a missing segment";
+            }
+            let segment = object.data[symbol.index];
+            return new WasmTarget(TARGET_ADDRESS, segment.assigned + symbol.dataOffset);
+        }
+        if symbol.kind == SYM_KIND_TABLE {
+            return new WasmTarget(TARGET_TABLE, 0);
+        }
+        if symbol.kind == SYM_KIND_SECTION {
+            if symbol.index == object.codeSectionOrdinal {
+                return new WasmTarget(TARGET_CODE_OFFSET, 0);
+            }
+            if symbol.index == object.dataSectionOrdinal {
+                return new WasmTarget(TARGET_DATA_OFFSET, 0);
+            }
+            throw "wasm link: section symbol outside the code or data section";
+        }
+        throw "wasm link: unsupported symbol kind " + decString(symbol.kind);
+    }
+
+    fn resolveUndefined(objectIndex: Int, symbol: WasmSym): WasmTarget throws {
+        if symbol.isExternalModule() {
+            return this.externalSlot(objectIndex, symbol);
+        }
+        if symbol.name == "__stack_pointer" {
+            return new WasmTarget(TARGET_GLOBAL, this.stackPointer);
+        }
+        if symbol.name == "__heap_base" {
+            return new WasmTarget(TARGET_ADDRESS, this.heapBase);
+        }
+        if symbol.name == "__data_end" {
+            return new WasmTarget(TARGET_ADDRESS, this.dataEnd);
+        }
+        if symbol.name == "__memory_base" {
+            if this.objects[objectIndex].memoryBase < 0 {
+                throw "wasm link: `__memory_base` used without a synthesized global";
+            }
+            return new WasmTarget(TARGET_GLOBAL, this.objects[objectIndex].memoryBase);
+        }
+        if symbol.name == "__table_base" {
+            if this.objects[objectIndex].tableBase < 0 {
+                throw "wasm link: `__table_base` used without a synthesized global";
+            }
+            return new WasmTarget(TARGET_GLOBAL, this.objects[objectIndex].tableBase);
+        }
+        if symbol.kind == SYM_KIND_TABLE {
+            return new WasmTarget(TARGET_TABLE, 0);
+        }
+        let exBox = this.defs.get(symbol.name);
+        if exBox == null {
+            throw "wasm link: undefined symbol `" + symbol.name + "` needed by `" + this.labels[objectIndex] + "`";
+        }
+        let ex = decPairKey(exBox as String);
+        return this.resolve(ex[0], ex[1]);
+    }
+
+    fn externalSlot(objectIndex: Int, symbol: WasmSym): WasmTarget throws {
+        if symbol.kind == SYM_KIND_FUNCTION {
+            let key = symbol.module + "\u{1}" + symbol.name;
+            let slotBox = this.importFuncSlots.get(key);
+            if slotBox == null {
+                throw "wasm link: import `" + symbol.module + "." + symbol.name + "` from `" + this.labels[objectIndex] + "` has no slot";
+            }
+            return new WasmTarget(TARGET_FUNC, decFromPadded(slotBox as String));
+        }
+        if symbol.kind == SYM_KIND_GLOBAL {
+            let key = symbol.module + "\u{1}" + symbol.name;
+            let slotBox = this.importGlobalSlots.get(key);
+            if slotBox == null {
+                throw "wasm link: import `" + symbol.module + "." + symbol.name + "` from `" + this.labels[objectIndex] + "` has no slot";
+            }
+            return new WasmTarget(TARGET_GLOBAL, decFromPadded(slotBox as String));
+        }
+        if symbol.kind == SYM_KIND_TABLE {
+            return new WasmTarget(TARGET_TABLE, 0);
+        }
+        throw "wasm link: external data imports are unsupported";
+    }
+
+    fn patchLeb(bytes: Bytes, offset: Int, value: Int, signed: Bool) throws {
+        let width = readLebWidth(bytes, offset);
+        let end = offset + width;
+        if end > bytes.len() {
+            throw "wasm link: relocation site past the end of a section";
+        }
+        if signed {
+            try {
+                writeSlebWidth(bytes, offset, width, value);
+            } catch (err) {
+                let message = err as String;
+                throw message + " (offset " + decString(offset) + ", width " + decString(width) + ")";
+            }
+        } else {
+            if value < 0 || value > 4294967295 {
+                throw "wasm link: relocation value " + decString(value) + " is out of range";
+            }
+            writeUlebWidth(bytes, offset, width, value);
+        }
+    }
+
+    fn applyReloc(objectIndex: Int, reloc: WasmReloc, section: Bytes, site: Int, memoryRelative: Bool) throws {
+        let target = this.resolve(objectIndex, reloc.sym);
+        let ty = reloc.ty;
+        if ty == R_FUNCTION_INDEX_LEB || ty == R_FUNCTION_INDEX_I32 {
+            if target.kind != TARGET_FUNC {
+                throw "wasm link: function index relocation against a non-function";
+            }
+            let value = target.value + reloc.addend;
+            if ty == R_FUNCTION_INDEX_I32 {
+                writeU32Le(section, site, value);
+            } else {
+                this.patchLeb(section, site, value, false);
+            }
+        } else if ty == R_TYPE_INDEX_LEB {
+            // LLVM stores the object-local type index in the relocation's
+            // index field for this type instead of a symbol-table index;
+            // verified against every call_indirect site in the runtime archive.
+            let tm = this.typeMap[objectIndex];
+            if reloc.sym >= tm.length() {
+                throw "wasm link: type index outside the object's type section";
+            }
+            this.patchLeb(section, site, tm[reloc.sym] + reloc.addend, false);
+        } else if ty == R_TABLE_INDEX_SLEB || ty == R_TABLE_INDEX_I32 || ty == R_TABLE_INDEX_REL_SLEB {
+            let index = 0;
+            if target.kind == TARGET_FUNC {
+                index = this.tableSlotForSymbol(objectIndex, reloc.sym);
+            } else if target.kind == TARGET_TABLE {
+                index = 0;
+            } else {
+                throw "wasm link: table index relocation against a non-function";
+            }
+            let value = index + reloc.addend;
+            if ty == R_TABLE_INDEX_I32 {
+                writeU32Le(section, site, value);
+            } else {
+                this.patchLeb(section, site, value, true);
+            }
+        } else if ty == R_TABLE_NUMBER_LEB {
+            this.patchLeb(section, site, 0, false);
+        } else if ty == R_MEMORY_ADDR_LEB || ty == R_MEMORY_ADDR_SLEB || ty == R_MEMORY_ADDR_I32 || ty == R_MEMORY_ADDR_REL_SLEB {
+            if target.kind != TARGET_ADDRESS {
+                throw "wasm link: memory relocation against a non-data symbol";
+            }
+            let value = target.value + reloc.addend;
+            if ty == R_MEMORY_ADDR_REL_SLEB {
+                value = value - this.objects[objectIndex].dataAddr;
+            }
+            if ty == R_MEMORY_ADDR_I32 {
+                writeU32Le(section, site, value);
+            } else {
+                this.patchLeb(section, site, value, true);
+            }
+        } else if ty == R_GLOBAL_INDEX_LEB || ty == R_GLOBAL_INDEX_I32 {
+            if target.kind != TARGET_GLOBAL {
+                throw "wasm link: global index relocation against a non-global";
+            }
+            let value = target.value + reloc.addend;
+            if ty == R_GLOBAL_INDEX_I32 {
+                writeU32Le(section, site, value);
+            } else {
+                this.patchLeb(section, site, value, false);
+            }
+        } else if ty == R_FUNCTION_OFFSET_I32 {
+            if target.kind != TARGET_FUNC {
+                throw "wasm link: function offset relocation against a non-function";
+            }
+            let offset = this.functionOffset(objectIndex, target.value);
+            writeU32Le(section, site, offset + reloc.addend);
+        } else if ty == R_SECTION_OFFSET_I32 {
+            let base = 0;
+            if target.kind == TARGET_CODE_OFFSET || target.kind == TARGET_DATA_OFFSET {
+                base = target.value;
+            } else if target.kind == TARGET_ADDRESS && memoryRelative {
+                base = target.value;
+            } else {
+                throw "wasm link: section offset relocation against a symbol";
+            }
+            writeU32Le(section, site, base + reloc.addend);
+        } else {
+            throw "wasm link: unsupported relocation type " + decString(ty) + " in `" + this.labels[objectIndex] + "`";
+        }
+    }
+
+    fn tableSlotForSymbol(objectIndex: Int, sym: Int): Int throws {
+        let symbol = this.objects[objectIndex].symbols[sym];
+        if symbol.isUndefined() {
+            let exBox = this.defs.get(symbol.name);
+            if exBox != null {
+                let ex = decPairKey(exBox as String);
+                let defined = this.objects[ex[0]].symbols[ex[1]];
+                return this.slotOf(ex[0], defined.index);
+            }
+            throw "wasm link: table index relocation against the unresolved symbol `" + symbol.name + "`";
+        }
+        return this.slotOf(objectIndex, symbol.index);
+    }
+
+    fn slotOf(objectIndex: Int, func: Int): Int throws {
+        let slotBox = this.tableSlots.get(pairKey(objectIndex, func));
+        if slotBox != null {
+            return slotBox as Int;
+        }
+        let symbols = this.objects[objectIndex].symbols;
+        let name = "index " + decString(func);
+        let si = 0;
+        while si < symbols.length() {
+            let symbol = symbols[si];
+            if !symbol.isUndefined() && symbol.index == func {
+                name = symbol.name;
+                break;
+            }
+            si = si + 1;
+        }
+        throw "wasm link: a function in `" + this.labels[objectIndex] + "` has no table slot: `" + name + "`";
+    }
+
+    fn functionOffset(objectIndex: Int, index: Int): Int throws {
+        let base = this.funcBases[objectIndex];
+        if index < base {
+            throw "wasm link: function offset relocation against an imported function";
+        }
+        let local = index - base;
+        let offsets = this.objects[objectIndex].outBodyOffsets;
+        if local >= offsets.length() {
+            throw "wasm link: function offset outside the object";
+        }
+        return offsets[local];
+    }
+
+    fn relocCode() throws {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let offsets = object.bodyOffsets;
+            let bodies = object.code;
+            let relocs = object.relocCode;
+            let ri = 0;
+            while ri < relocs.length() {
+                let reloc = relocs[ri];
+                let bodyIndex = -1;
+                let start = 0;
+                let bi = offsets.length() - 1;
+                while bi >= 0 {
+                    if offsets[bi] <= reloc.offset {
+                        bodyIndex = bi;
+                        start = offsets[bi];
+                        break;
+                    }
+                    bi = bi - 1;
+                }
+                if bodyIndex < 0 {
+                    throw "wasm link: relocation offset " + decString(reloc.offset) + " is outside the code section";
+                }
+                if bodyIndex >= bodies.length() {
+                    throw "wasm link: missing code body";
+                }
+                let inner = reloc.offset - start;
+                let body = bodies[bodyIndex];
+                if inner >= body.len() {
+                    throw "wasm link: relocation offset is past its function body";
+                }
+                try {
+                    this.applyReloc(oi, reloc, body, inner, false);
+                } catch (err) {
+                    let message = err as String;
+                    throw message + " [code reloc type " + decString(reloc.ty) + " offset " + decString(reloc.offset) + " in `" + this.labels[oi] + "`";
+                }
+                ri = ri + 1;
+            }
+            oi = oi + 1;
+        }
+    }
+
+    fn relocData() throws {
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let segments: Array<Array<Int>> = [];
+            let di = 0;
+            while di < object.data.length() {
+                let segment = object.data[di];
+                segments.push([segment.payloadOffset, segment.assigned - DATA_BASE, segment.bytes.len()]);
+                di = di + 1;
+            }
+            let relocs = object.relocData;
+            let ri = 0;
+            while ri < relocs.length() {
+                let reloc = relocs[ri];
+                let payloadOffset = -1;
+                let base = 0;
+                let si = 0;
+                while si < segments.length() {
+                    let seg = segments[si];
+                    if reloc.offset >= seg[0] && reloc.offset < seg[0] + seg[2] {
+                        payloadOffset = seg[0];
+                        base = seg[1];
+                        break;
+                    }
+                    si = si + 1;
+                }
+                if payloadOffset < 0 {
+                    throw "wasm link: data relocation offset " + decString(reloc.offset) + " is outside every segment";
+                }
+                let site = base + (reloc.offset - payloadOffset);
+                try {
+                    this.applyReloc(oi, reloc, this.dataImage, site, true);
+                } catch (err) {
+                    let message = err as String;
+                    throw message + " [data reloc type " + decString(reloc.ty) + " offset " + decString(reloc.offset) + " in `" + this.labels[oi] + "`";
+                }
+                ri = ri + 1;
+            }
+            oi = oi + 1;
+        }
+    }
+
+    fn translateInit(objectIndex: Int, expr: Bytes): Bytes? {
+        if expr.len() < 1 {
+            return null;
+        }
+        let opcode = expr.get(0);
+        let out = new Bytes(0);
+        if opcode == 0x41 || opcode == 0x42 {
+            let pos = 1;
+            let value = 0;
+            let shift = 0;
+            let ok = true;
+            while true {
+                if pos >= expr.len() {
+                    ok = false;
+                    break;
+                }
+                let byte = expr.get(pos);
+                pos = pos + 1;
+                value = value | ((byte & 127) << shift);
+                shift = shift + 7;
+                if (byte & 128) == 0 {
+                    if shift < 64 && (byte & 64) != 0 {
+                        value = value | (-1 << shift);
+                    }
+                    break;
+                }
+                if shift >= 64 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                return null;
+            }
+            out.push(opcode);
+            addSleb(out, value);
+        } else if opcode == 0x43 {
+            if expr.len() < 5 {
+                return null;
+            }
+            out.push(opcode);
+            let i = 1;
+            while i < 5 {
+                out.push(expr.get(i));
+                i = i + 1;
+            }
+        } else if opcode == 0x44 {
+            if expr.len() < 9 {
+                return null;
+            }
+            out.push(opcode);
+            let i = 1;
+            while i < 9 {
+                out.push(expr.get(i));
+                i = i + 1;
+            }
+        } else if opcode == 0x23 {
+            let pos = 1;
+            let index = 0;
+            let shift = 0;
+            let ok = true;
+            while true {
+                if pos >= expr.len() {
+                    ok = false;
+                    break;
+                }
+                let byte = expr.get(pos);
+                let part = byte & 127;
+                if shift >= 32 || (shift == 28 && part > 15) {
+                    ok = false;
+                    break;
+                }
+                index = (index | (part << shift)) & 4294967295;
+                if (byte & 128) == 0 {
+                    break;
+                }
+                shift = shift + 7;
+            }
+            if !ok {
+                return null;
+            }
+            let sym = this.symbolIndex(objectIndex, index);
+            if sym < 0 {
+                return null;
+            }
+            let targetKind = -1;
+            let targetValue = 0;
+            try {
+                let target = this.resolve(objectIndex, sym);
+                targetKind = target.kind;
+                targetValue = target.value;
+            } catch (err) {
+                return null;
+            }
+            if targetKind != TARGET_GLOBAL {
+                return null;
+            }
+            out.push(0x23);
+            addUleb(out, targetValue);
+        } else {
+            return null;
+        }
+        out.push(0x0b);
+        return out;
+    }
+
+    fn symbolIndex(objectIndex: Int, globalIndex: Int): Int {
+        let symbols = this.objects[objectIndex].symbols;
+        let i = 0;
+        while i < symbols.length() {
+            let symbol = symbols[i];
+            if symbol.kind == SYM_KIND_GLOBAL && !symbol.isUndefined() && symbol.index == globalIndex {
+                return i;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < symbols.length() {
+            let symbol = symbols[j];
+            if symbol.kind == SYM_KIND_GLOBAL && symbol.index == globalIndex {
+                return j;
+            }
+            j = j + 1;
+        }
+        return -1;
+    }
+
+    fn totalGlobals(): Int {
+        let total = 0;
+        let oi = 0;
+        while oi < this.objects.length() {
+            total = total + this.objects[oi].globals.length();
+            oi = oi + 1;
+        }
+        return total;
+    }
+
+    fn encode(): Bytes throws {
+        let out = new Bytes(0);
+        let magic = wasmMagic();
+        let mi = 0;
+        while mi < 4 {
+            out.push(magic[mi]);
+            mi = mi + 1;
+        }
+        out.push(1);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+
+        let typesPayload = new Bytes(0);
+        addUleb(typesPayload, this.types.length());
+        let ti = 0;
+        while ti < this.types.length() {
+            let value = this.types[ti];
+            typesPayload.push(0x60);
+            addUleb(typesPayload, value.params.len());
+            typesPayload.extend(value.params);
+            addUleb(typesPayload, value.rets.len());
+            typesPayload.extend(value.rets);
+            ti = ti + 1;
+        }
+        if this.types.length() > 0 {
+            addSection(out, SEC_TYPE, typesPayload);
+        }
+
+        if this.imports.length() > 0 {
+            let importsPayload = new Bytes(0);
+            addUleb(importsPayload, this.imports.length());
+            let ii = 0;
+            while ii < this.imports.length() {
+                let imp = this.imports[ii];
+                addName(importsPayload, imp.module);
+                addName(importsPayload, imp.name);
+                if imp.kind == 0 {
+                    importsPayload.push(0);
+                    addUleb(importsPayload, imp.ty);
+                } else if imp.kind == 3 {
+                    importsPayload.push(3);
+                    importsPayload.push(imp.ty);
+                    if imp.mutable {
+                        importsPayload.push(1);
+                    } else {
+                        importsPayload.push(0);
+                    }
+                } else if imp.kind == 1 {
+                    importsPayload.push(1);
+                    importsPayload.push(0x70);
+                    addUleb(importsPayload, 0);
+                    addUleb(importsPayload, imp.min);
+                } else {
+                    importsPayload.push(2);
+                    addUleb(importsPayload, 0);
+                    addUleb(importsPayload, imp.min);
+                }
+                ii = ii + 1;
+            }
+            addSection(out, SEC_IMPORT, importsPayload);
+        }
+
+        let total = this.totalCodeCount();
+        let functionsPayload = new Bytes(0);
+        addUleb(functionsPayload, total);
+        let oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let li = 0;
+            while li < object.funcTypes.length() {
+                let tm = this.typeMap[oi];
+                let mapped = 0;
+                if object.funcTypes[li] < tm.length() {
+                    mapped = tm[object.funcTypes[li]];
+                }
+                addUleb(functionsPayload, mapped);
+                li = li + 1;
+            }
+            oi = oi + 1;
+        }
+        if total > 0 {
+            addSection(out, SEC_FUNCTION, functionsPayload);
+        }
+
+        if this.tableSize > 0 {
+            let tablePayload = new Bytes(0);
+            addUleb(tablePayload, 1);
+            tablePayload.push(0x70);
+            addUleb(tablePayload, 0);
+            addUleb(tablePayload, this.tableSize);
+            addSection(out, SEC_TABLE, tablePayload);
+        }
+
+        let pages = alignUpU64(this.heapBase + PAGE_SIZE, PAGE_SIZE) / PAGE_SIZE;
+        if pages < 2 {
+            pages = 2;
+        }
+        let memoryPayload = new Bytes(0);
+        addUleb(memoryPayload, 1);
+        addUleb(memoryPayload, 0);
+        addUleb(memoryPayload, pages);
+        addSection(out, SEC_MEMORY, memoryPayload);
+
+        let globalsPayload = new Bytes(0);
+        addUleb(globalsPayload, this.syntheticGlobals + this.totalGlobals());
+        globalsPayload.push(0x7f);
+        globalsPayload.push(1);
+        globalsPayload.push(0x41);
+        addSleb(globalsPayload, this.stackTop);
+        globalsPayload.push(0x0b);
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            if object.memoryBase >= 0 {
+                globalsPayload.push(0x7f);
+                globalsPayload.push(0);
+                globalsPayload.push(0x41);
+                addSleb(globalsPayload, object.dataAddr);
+                globalsPayload.push(0x0b);
+            }
+            if object.tableBase >= 0 {
+                globalsPayload.push(0x7f);
+                globalsPayload.push(0);
+                globalsPayload.push(0x41);
+                globalsPayload.push(0x00);
+                globalsPayload.push(0x0b);
+            }
+            oi = oi + 1;
+        }
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let gi = 0;
+            while gi < object.globals.length() {
+                let global = object.globals[gi];
+                globalsPayload.push(global.ty);
+                if global.mutable {
+                    globalsPayload.push(1);
+                } else {
+                    globalsPayload.push(0);
+                }
+                let initBytes = this.translateInit(oi, global.initExpr);
+                if initBytes == null {
+                    throw "wasm link: global initializer uses a construct the linker cannot translate";
+                }
+                globalsPayload.extend(initBytes);
+                gi = gi + 1;
+            }
+            oi = oi + 1;
+        }
+        addSection(out, SEC_GLOBAL, globalsPayload);
+
+        let exportsPayload = new Bytes(0);
+        addUleb(exportsPayload, 2);
+        addName(exportsPayload, "memory");
+        exportsPayload.push(2);
+        addUleb(exportsPayload, 0);
+        addName(exportsPayload, "_start");
+        exportsPayload.push(0);
+        addUleb(exportsPayload, this.startFunction);
+        addSection(out, SEC_EXPORT, exportsPayload);
+
+        if this.tableFuncs.length() > 0 {
+            let elementPayload = new Bytes(0);
+            addUleb(elementPayload, 1);
+            addUleb(elementPayload, 0);
+            elementPayload.push(0x41);
+            addUleb(elementPayload, TABLE_SLOT_BASE);
+            elementPayload.push(0x0b);
+            addUleb(elementPayload, this.tableFuncs.length());
+            let fi = 0;
+            while fi < this.tableFuncs.length() {
+                addUleb(elementPayload, this.tableFuncs[fi]);
+                fi = fi + 1;
+            }
+            addSection(out, SEC_ELEMENT, elementPayload);
+        }
+
+        let dataEnd = trailingNonzero(this.dataImage);
+        if dataEnd > 0 {
+            let datacountPayload = new Bytes(0);
+            addUleb(datacountPayload, 1);
+            addSection(out, SEC_DATACOUNT, datacountPayload);
+        }
+
+        let codePayload = new Bytes(0);
+        addUleb(codePayload, total);
+        oi = 0;
+        while oi < this.objects.length() {
+            let object = this.objects[oi];
+            let bi = 0;
+            while bi < object.code.length() {
+                let body = object.code[bi];
+                addUleb(codePayload, body.len());
+                codePayload.extend(body);
+                bi = bi + 1;
+            }
+            oi = oi + 1;
+        }
+        addSection(out, SEC_CODE, codePayload);
+
+        if dataEnd > 0 {
+            let dataPayload = new Bytes(0);
+            addUleb(dataPayload, 1);
+            addUleb(dataPayload, 0);
+            dataPayload.push(0x41);
+            addSleb(dataPayload, DATA_BASE);
+            dataPayload.push(0x0b);
+            addUleb(dataPayload, dataEnd);
+            let di = 0;
+            while di < dataEnd {
+                dataPayload.push(this.dataImage.get(di));
+                di = di + 1;
+            }
+            addSection(out, SEC_DATA, dataPayload);
+        }
+
+        return out;
+    }
+}
+
+fn linkWasmBytes(objectBytes: Array<ByteBuffer>, archiveBytes: Array<ByteBuffer>): Bytes throws {
+    let linker = new WasmLinker(objectBytes, archiveBytes);
+    return linker.run();
+}

@@ -1,0 +1,1214 @@
+//! Byte-equivalence tests for the ported WebAssembly writer.
+//!
+//! The fixtures come from the ported `Builder` from the `#[cfg(test)]`
+//! module of `compiler/linker/src/wasm.rs`: it emits wasm object bytes with
+//! a `linking` custom section, symbol table, and `reloc.CODE`/`reloc.DATA`
+//! custom sections, so both sides link identical inputs. The eight unit
+//! tests are 1:1 ports of the Rust `#[cfg(test)]` cases. The pipeline tests
+//! write the same fixture bytes to disk, link them through `linkWasmBytes`,
+//! and compare the image byte-for-byte against the Rust oracle replaying
+//! `wasm::link_bytes`. The oracle project lives in `target/wasm-out`
+//! (gitignored, on disk): build it once with `cargo build` inside that
+//! directory, then run the suite. Point `WASM_ORACLE` elsewhere to override
+//! the path. llvm-mc cannot assemble wasm32 objects cleanly on the LLVM 23
+//! available here (`drop` type mismatches, sizeless-function crashes), so
+//! the Builder is the fixture surface.
+import {
+    linkWasmBytes,
+    WasmReloc,
+    WasmReader,
+    addUleb,
+    addSleb,
+    addName,
+    addSection,
+    archiveMemberRanges,
+    relocHasAddend,
+    wasmMagic,
+    Bytes,
+    DATA_BASE,
+    TABLE_SLOT_BASE,
+    SEC_TYPE,
+    SEC_IMPORT,
+    SEC_FUNCTION,
+    SEC_TABLE,
+    SEC_MEMORY,
+    SEC_GLOBAL,
+    SEC_EXPORT,
+    SEC_ELEMENT,
+    SEC_CODE,
+    SEC_DATA,
+    SYM_UNDEFINED,
+    SYM_EXPLICIT_NAME,
+    SYM_KIND_FUNCTION,
+    SYM_KIND_DATA,
+    SYM_KIND_GLOBAL,
+    R_FUNCTION_INDEX_LEB,
+    R_TABLE_INDEX_SLEB,
+    R_MEMORY_ADDR_SLEB,
+    R_GLOBAL_INDEX_LEB
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { ByteBuffer } from "@std/bytes";
+
+fn decOf(v: Int): String {
+    if v == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    let out = "";
+    while v > 0 {
+        let d = v % 10;
+        out = digits.slice(d, d + 1) + out;
+        v = v / 10;
+    }
+    return out;
+}
+
+fn bytesOf(a: Array<Int>): Bytes {
+    let b = new Bytes(a.length());
+    let i = 0;
+    while i < a.length() {
+        b.set(i, a[i]);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn bytesOfString(s: String): Bytes {
+    let out = new Bytes(0);
+    let i = 0;
+    while i < s.length() {
+        out.push(s.charCodeAt(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bytesOfBuffer(bb: ByteBuffer): Bytes {
+    let n = bb.length();
+    let b = new Bytes(n);
+    let i = 0;
+    while i < n {
+        b.set(i, bb.readUInt8(i));
+        i = i + 1;
+    }
+    return b;
+}
+
+fn sameBytes(a: Bytes, b: Bytes): Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let i = 0;
+    while i < a.len() {
+        if a.get(i) != b.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn containsBytes(data: ByteBuffer, needle: Bytes): Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if data.length() < needle.len() {
+        return false;
+    }
+    let i = 0;
+    while i + needle.len() <= data.length() {
+        let j = 0;
+        let ok = true;
+        while j < needle.len() {
+            if data.readUInt8(i + j) != needle.get(j) {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ulebOf(value: Int): Bytes {
+    let out = new Bytes(0);
+    addUleb(out, value);
+    return out;
+}
+
+fn slebOf(value: Int): Bytes {
+    let out = new Bytes(0);
+    addSleb(out, value);
+    return out;
+}
+
+class WasmBuilderImport {
+    let module: String;
+    let name: String;
+    let kind: Int;
+    let ty: Int;
+    let flags: Int;
+
+    init(module: String, name: String, kind: Int, ty: Int, flags: Int) {
+        this.module = module;
+        this.name = name;
+        this.kind = kind;
+        this.ty = ty;
+        this.flags = flags;
+    }
+}
+
+class WasmBuilderGlobal {
+    let ty: Int;
+    let mutable: Bool;
+    let initVal: Int;
+
+    init(ty: Int, mutable: Bool, initVal: Int) {
+        this.ty = ty;
+        this.mutable = mutable;
+        this.initVal = initVal;
+    }
+}
+
+class WasmTestSym {
+    let kind: Int;
+    let flags: Int;
+    let index: Int;
+    let name: String;
+    let module: String;
+    let segment: Int;
+    let offset: Int;
+    let size: Int;
+
+    init(kind: Int, flags: Int, index: Int, name: String, module: String, segment: Int, offset: Int, size: Int) {
+        this.kind = kind;
+        this.flags = flags;
+        this.index = index;
+        this.name = name;
+        this.module = module;
+        this.segment = segment;
+        this.offset = offset;
+        this.size = size;
+    }
+}
+
+fn testSymFunction(name: String, index: Int): WasmTestSym {
+    return new WasmTestSym(SYM_KIND_FUNCTION, 0, index, name, "", 0, 0, 0);
+}
+
+fn testSymUndefinedFunction(name: String, index: Int): WasmTestSym {
+    return new WasmTestSym(SYM_KIND_FUNCTION, SYM_UNDEFINED | SYM_EXPLICIT_NAME, index, name, "", 0, 0, 0);
+}
+
+fn testSymData(name: String, segment: Int, size: Int): WasmTestSym {
+    return new WasmTestSym(SYM_KIND_DATA, 0, segment, name, "", segment, 0, size);
+}
+
+fn testSymUndefinedData(name: String): WasmTestSym {
+    return new WasmTestSym(SYM_KIND_DATA, SYM_UNDEFINED, 0, name, "", 0, 0, 0);
+}
+
+fn padded(value: Int): Bytes {
+    let out = new Bytes(0);
+    addSleb(out, value);
+    while out.len() < 5 {
+        let last = out.len() - 1;
+        out.set(last, out.get(last) | 128);
+        out.push(0);
+    }
+    return out;
+}
+
+class WasmBuilder {
+    let typeParams: Array<Bytes>;
+    let typeRets: Array<Bytes>;
+    let imports: Array<WasmBuilderImport>;
+    let funcs: Array<Int>;
+    let tableMin: Int;
+    let memory: Bool;
+    let globals: Array<WasmBuilderGlobal>;
+    let elems: Array<Array<Int>>;
+    let code: Array<Bytes>;
+    let data: Array<Bytes>;
+    let symbols: Array<WasmTestSym>;
+    let relocCode: Array<WasmReloc>;
+    let relocData: Array<WasmReloc>;
+
+    init() {
+        this.typeParams = [];
+        this.typeRets = [];
+        this.imports = [];
+        this.funcs = [];
+        this.tableMin = 0;
+        this.memory = false;
+        this.globals = [];
+        this.elems = [];
+        this.code = [];
+        this.data = [];
+        this.symbols = [];
+        this.relocCode = [];
+        this.relocData = [];
+    }
+
+    fn addType(params: Array<Int>, rets: Array<Int>): Int {
+        this.typeParams.push(bytesOf(params));
+        this.typeRets.push(bytesOf(rets));
+        return this.typeParams.length() - 1;
+    }
+
+    fn addImport(module: String, name: String, ty: Int): Int {
+        this.imports.push(new WasmBuilderImport(module, name, 0, ty, 0));
+        return this.imports.length() - 1;
+    }
+
+    fn addImportGlobal(module: String, name: String) {
+        this.imports.push(new WasmBuilderImport(module, name, 3, 0x7f, 1));
+    }
+
+    fn addFunction(ty: Int, body: Bytes): Int {
+        let imported = 0;
+        let i = 0;
+        while i < this.imports.length() {
+            if this.imports[i].kind == 0 {
+                imported = imported + 1;
+            }
+            i = i + 1;
+        }
+        this.funcs.push(ty);
+        this.code.push(body);
+        return imported + this.funcs.length() - 1;
+    }
+
+    fn build(): Bytes {
+        let out = new Bytes(0);
+        let magic = wasmMagic();
+        let mi = 0;
+        while mi < 4 {
+            out.push(magic[mi]);
+            mi = mi + 1;
+        }
+        out.push(1);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        if this.typeParams.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.typeParams.length());
+            let ti = 0;
+            while ti < this.typeParams.length() {
+                section.push(0x60);
+                let params = this.typeParams[ti];
+                addUleb(section, params.len());
+                section.extend(params);
+                let rets = this.typeRets[ti];
+                addUleb(section, rets.len());
+                section.extend(rets);
+                ti = ti + 1;
+            }
+            addSection(out, SEC_TYPE, section);
+        }
+        if this.imports.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.imports.length());
+            let ii = 0;
+            while ii < this.imports.length() {
+                let imp = this.imports[ii];
+                addName(section, imp.module);
+                addName(section, imp.name);
+                section.push(imp.kind);
+                if imp.kind == 3 {
+                    section.push(imp.ty);
+                    section.push(imp.flags);
+                } else {
+                    addUleb(section, imp.ty);
+                }
+                ii = ii + 1;
+            }
+            addSection(out, SEC_IMPORT, section);
+        }
+        if this.funcs.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.funcs.length());
+            let fi = 0;
+            while fi < this.funcs.length() {
+                addUleb(section, this.funcs[fi]);
+                fi = fi + 1;
+            }
+            addSection(out, SEC_FUNCTION, section);
+        }
+        if this.tableMin > 0 {
+            let section = new Bytes(0);
+            addUleb(section, 1);
+            section.push(0x70);
+            addUleb(section, 0);
+            addUleb(section, this.tableMin);
+            addSection(out, SEC_TABLE, section);
+        }
+        if this.memory {
+            let section = new Bytes(0);
+            addUleb(section, 1);
+            addUleb(section, 0);
+            addUleb(section, 1);
+            addSection(out, SEC_MEMORY, section);
+        }
+        if this.globals.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.globals.length());
+            let gi = 0;
+            while gi < this.globals.length() {
+                let g = this.globals[gi];
+                section.push(g.ty);
+                if g.mutable {
+                    section.push(1);
+                } else {
+                    section.push(0);
+                }
+                section.push(0x41);
+                addSleb(section, g.initVal);
+                section.push(0x0b);
+                gi = gi + 1;
+            }
+            addSection(out, SEC_GLOBAL, section);
+        }
+        if this.elems.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.elems.length());
+            let ei = 0;
+            while ei < this.elems.length() {
+                let funcs = this.elems[ei];
+                addUleb(section, 0);
+                section.push(0x41);
+                addSleb(section, 0);
+                section.push(0x0b);
+                addUleb(section, funcs.length());
+                let fi = 0;
+                while fi < funcs.length() {
+                    addUleb(section, funcs[fi]);
+                    fi = fi + 1;
+                }
+                ei = ei + 1;
+            }
+            addSection(out, SEC_ELEMENT, section);
+        }
+        if this.code.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.code.length());
+            let ci = 0;
+            while ci < this.code.length() {
+                let body = this.code[ci];
+                addUleb(section, body.len());
+                section.extend(body);
+                ci = ci + 1;
+            }
+            addSection(out, SEC_CODE, section);
+        }
+        if this.data.length() > 0 {
+            let section = new Bytes(0);
+            addUleb(section, this.data.length());
+            let di = 0;
+            while di < this.data.length() {
+                let segment = this.data[di];
+                addUleb(section, 0);
+                section.push(0x41);
+                addSleb(section, 0);
+                section.push(0x0b);
+                addUleb(section, segment.len());
+                section.extend(segment);
+                di = di + 1;
+            }
+            addSection(out, SEC_DATA, section);
+        }
+        let linking = new Bytes(0);
+        addUleb(linking, 2);
+        let symbols = new Bytes(0);
+        addUleb(symbols, this.symbols.length());
+        let si = 0;
+        while si < this.symbols.length() {
+            let symbol = this.symbols[si];
+            symbols.push(symbol.kind);
+            addUleb(symbols, symbol.flags);
+            if symbol.kind == SYM_KIND_DATA {
+                addName(symbols, symbol.name);
+                if (symbol.flags & SYM_UNDEFINED) == 0 {
+                    addUleb(symbols, symbol.segment);
+                    addUleb(symbols, symbol.offset);
+                    addUleb(symbols, symbol.size);
+                }
+            } else {
+                addUleb(symbols, symbol.index);
+                if (symbol.flags & SYM_UNDEFINED) == 0 || (symbol.flags & SYM_EXPLICIT_NAME) != 0 {
+                    addName(symbols, symbol.name);
+                }
+            }
+            si = si + 1;
+        }
+        linking.push(8);
+        addUleb(linking, symbols.len());
+        linking.extend(symbols);
+        let custom = new Bytes(0);
+        addName(custom, "linking");
+        custom.extend(linking);
+        addSection(out, 0, custom);
+        let relocNames: Array<String> = ["reloc.CODE", "reloc.DATA"];
+        let rn = 0;
+        while rn < relocNames.length() {
+            let relocs = rn == 0? this.relocCode: this.relocData;
+            if relocs.length() > 0 {
+                let body = new Bytes(0);
+                addUleb(body, 0);
+                addUleb(body, relocs.length());
+                let ri = 0;
+                while ri < relocs.length() {
+                    let reloc = relocs[ri];
+                    body.push(reloc.ty);
+                    addUleb(body, reloc.offset);
+                    addUleb(body, reloc.sym);
+                    if relocHasAddend(reloc.ty) {
+                        addSleb(body, reloc.addend);
+                    }
+                    ri = ri + 1;
+                }
+                let custom2 = new Bytes(0);
+                addName(custom2, relocNames[rn]);
+                custom2.extend(body);
+                addSection(out, 0, custom2);
+            }
+            rn = rn + 1;
+        }
+        return out;
+    }
+}
+
+fn archiveOf(members: Array<Bytes>): Bytes {
+    let out = new Bytes(0);
+    let magic: Array<Int> = [0x21, 0x3c, 0x61, 0x72, 0x63, 0x68, 0x3e, 0x0a];
+    let mi = 0;
+    while mi < 8 {
+        out.push(magic[mi]);
+        mi = mi + 1;
+    }
+    let idx = 0;
+    while idx < members.length() {
+        let member = members[idx];
+        let name = "member" + decOf(idx) + ".o";
+        let header = new Bytes(0);
+        let hi = 0;
+        while hi < 60 {
+            header.push(32);
+            hi = hi + 1;
+        }
+        let ni = 0;
+        while ni < name.length() {
+            header.set(ni, name.charCodeAt(ni));
+            ni = ni + 1;
+        }
+        header.set(16, 48);
+        let sizeText = decOf(member.len());
+        while sizeText.length() < 10 {
+            sizeText = sizeText + " ";
+        }
+        let si = 0;
+        while si < 10 {
+            header.set(48 + si, sizeText.charCodeAt(si));
+            si = si + 1;
+        }
+        header.set(58, 96);
+        header.set(59, 10);
+        out.extend(header);
+        out.extend(member);
+        if (member.len() & 1) == 1 {
+            out.push(10);
+        }
+        idx = idx + 1;
+    }
+    return out;
+}
+
+class WasmSecPair {
+    let id: Int;
+    let body: ByteBuffer;
+
+    init(id: Int, body: ByteBuffer) {
+        this.id = id;
+        this.body = body;
+    }
+}
+
+fn sectionsOf(bytes: Bytes): Array < WasmSecPair > throws {
+    let bb = bytes.buffer();
+    let out: Array<WasmSecPair> = [];
+    let pos = 8;
+    while pos < bytes.len() {
+        let id = bb.readUInt8(pos);
+        pos = pos + 1;
+        let header = new WasmReader(bb.slice(pos, bytes.len()), "section header");
+        let size = header.uleb();
+        pos = pos + header.pos;
+        out.push(new WasmSecPair(id, bb.slice(pos, pos + size)));
+        pos = pos + size;
+    }
+    return out;
+}
+
+fn sectionOf(bytes: Bytes, id: Int): ByteBuffer throws {
+    let pairs = sectionsOf(bytes);
+    let i = 0;
+    while i < pairs.length() {
+        if pairs[i].id == id {
+            return pairs[i].body;
+        }
+        i = i + 1;
+    }
+    throw "section " + decOf(id) + " missing";
+}
+
+fn countOf(body: ByteBuffer): Int throws {
+    let reader = new WasmReader(body, "count");
+    return reader.uleb();
+}
+
+fn firstBody(body: ByteBuffer): Bytes throws {
+    let reader = new WasmReader(body, "code");
+    reader.uleb();
+    let len = reader.uleb();
+    return bytesOfBuffer(reader.take(len));
+}
+
+fn nthBody(code: ByteBuffer, want: Int): Bytes throws {
+    let reader = new WasmReader(code, "code");
+    let count = reader.uleb();
+    let index = 0;
+    while index < count {
+        let len = reader.uleb();
+        let body = reader.take(len);
+        if index == want {
+            return bytesOfBuffer(body);
+        }
+        index = index + 1;
+    }
+    throw "no body " + decOf(want);
+}
+
+fn firstConst(body: Bytes): Int throws {
+    let reader = new WasmReader(body.buffer(), "body");
+    let groups = reader.uleb();
+    let gi = 0;
+    while gi < groups {
+        reader.uleb();
+        reader.u8();
+        gi = gi + 1;
+    }
+    let op = reader.u8();
+    if op != 0x41 {
+        throw "expected i32.const";
+    }
+    return reader.sleb();
+}
+
+fn simpleStart(): Bytes {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let index = object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    object.symbols.push(testSymFunction("_start", index));
+    return object.build();
+}
+
+fn fixtureTwoObjects(): Array<Bytes> {
+    let caller = new WasmBuilder();
+    let calleeTy = caller.addType([], [0x7e]);
+    let imp = caller.addImport("env", "helper", calleeTy);
+    caller.symbols.push(testSymUndefinedFunction("helper", imp));
+    let ty = caller.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x10);
+    addUleb(body, 0);
+    body.push(0x0b);
+    let index = caller.addFunction(ty, body);
+    caller.symbols.push(testSymFunction("_start", index));
+    caller.relocCode.push(new WasmReloc(R_FUNCTION_INDEX_LEB, 4, 0, 0));
+
+    let callee = new WasmBuilder();
+    let calleeTy2 = callee.addType([], [0x7e]);
+    let calleeIndex = callee.addFunction(calleeTy2, bytesOf([0x00, 0x42, 0x07, 0x0b]));
+    callee.symbols.push(testSymFunction("helper", calleeIndex));
+
+    return[caller.build(), callee.build()];
+}
+
+fn fixtureExternalImport(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let imp = object.addImport("wasi_snapshot_preview1", "proc_exit", ty);
+    object.symbols.push(testSymUndefinedFunction("proc_exit", imp));
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x10);
+    addUleb(body, 0);
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.relocCode.push(new WasmReloc(R_FUNCTION_INDEX_LEB, 4, 0, 0));
+    return[object.build()];
+}
+
+fn fixtureMemoryData(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.data.push(bytesOfString("hello"));
+    object.symbols.push(testSymData("text", 0, 5));
+    object.relocCode.push(new WasmReloc(R_MEMORY_ADDR_SLEB, 4, 1, 0));
+    return[object.build()];
+}
+
+fn fixtureAddendData(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.data.push(bytesOfString("hello"));
+    object.symbols.push(testSymData("text", 0, 5));
+    object.relocCode.push(new WasmReloc(R_MEMORY_ADDR_SLEB, 4, 1, -65));
+    return[object.build()];
+}
+
+fn fixtureTableSlots(): Array<Bytes> {
+    let object = new WasmBuilder();
+    object.tableMin = 3;
+    let ty = object.addType([], [0x7e]);
+    let target = object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let start = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("target", target));
+    object.symbols.push(testSymFunction("_start", start));
+    object.elems.push([target]);
+    object.relocCode.push(new WasmReloc(R_TABLE_INDEX_SLEB, 9, 0, 0));
+    return[object.build()];
+}
+
+fn fixtureHeapStack(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x23);
+    body.extend(padded(0));
+    body.push(0x1a);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.addImportGlobal("env", "__stack_pointer");
+    object.symbols.push(new WasmTestSym(SYM_KIND_GLOBAL, SYM_UNDEFINED, 0, "env.__stack_pointer", "env", 0, 0, 0));
+    object.symbols.push(testSymUndefinedData("__heap_base"));
+    object.relocCode.push(new WasmReloc(R_GLOBAL_INDEX_LEB, 4, 1, 0));
+    object.relocCode.push(new WasmReloc(R_MEMORY_ADDR_SLEB, 11, 2, 0));
+    return[object.build()];
+}
+
+fn fixtureArchivePull(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let helperTy = object.addType([], [0x7e]);
+    let imp = object.addImport("env", "needed", helperTy);
+    object.symbols.push(testSymUndefinedFunction("needed", imp));
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x10);
+    addUleb(body, 0);
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.relocCode.push(new WasmReloc(R_FUNCTION_INDEX_LEB, 4, 0, 0));
+
+    let needed = new WasmBuilder();
+    let neededTy = needed.addType([], [0x7e]);
+    let neededIndex = needed.addFunction(neededTy, bytesOf([0x00, 0x42, 0x01, 0x0b]));
+    needed.symbols.push(testSymFunction("needed", neededIndex));
+
+    let unused = new WasmBuilder();
+    let unusedTy = unused.addType([], [0x7e]);
+    let unusedIndex = unused.addFunction(unusedTy, bytesOf([0x00, 0x42, 0x02, 0x0b]));
+    unused.symbols.push(testSymFunction("unused", unusedIndex));
+
+    return[object.build(), archiveOf([needed.build(), unused.build()])];
+}
+
+fn fixtureUnknownReloc(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let index = object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    object.symbols.push(testSymFunction("_start", index));
+    object.relocCode.push(new WasmReloc(200, 3, 0, 0));
+    return[object.build()];
+}
+
+fn fixtureMissingStart(): Array<Bytes> {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    return[object.build()];
+}
+
+fn sandboxRoot(): String {
+    let root = Env.get("RNX_TEST_SANDBOX");
+    if root == "" {
+        root = Env.get("TMPDIR");
+    }
+    if root == "" {
+        root = "/tmp";
+    }
+    return root;
+}
+
+fn prepareWork(dir: String) throws {
+    let root = sandboxRoot();
+    let work = root + "/" + dir;
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+}
+
+fn wasmOraclePath(): String {
+    let p = Env.get("WASM_ORACLE");
+    if p == "" {
+        p = Env.cwd() + "/../../../target/wasm-out/target/debug/wasmlink";
+    }
+    return p;
+}
+
+fn writeObj(work: String, name: String, bytes: Bytes) throws {
+    let w = fs.writeBytes(work + "/" + name, bytes.buffer(), .Overwrite);
+    assert(w.isOk(), "write " + name);
+}
+
+fn runOracle(work: String, inputNames: Array<String>): ByteBuffer throws {
+    let oracle = wasmOraclePath();
+    assert(fs.isFile(oracle), "wasm oracle binary missing: cargo build in target/wasm-out, or set WASM_ORACLE");
+    let goldenPath = work + "/golden.bin";
+    let args: Array<String> = [goldenPath];
+    let i = 0;
+    while i < inputNames.length() {
+        args.push(work + "/" + inputNames[i]);
+        i = i + 1;
+    }
+    let run = Process.run(oracle, args);
+    assert(run.exitCode == 0, "oracle run: " + run.stderrText());
+    let golden = fs.readBytes(goldenPath);
+    assert(golden.isOk(), "read golden");
+    return golden.unwrap();
+}
+
+fn firstDiff(a: ByteBuffer, b: Bytes): Int {
+    if a.length() != b.len() {
+        return -1;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a.readUInt8(i) != b.get(i) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn checkAgainstGolden(res: Bytes, golden: ByteBuffer) throws {
+    assert(res.len() == golden.length(), "output length " + decOf(res.len()) + " vs " + decOf(golden.length()));
+    let d = firstDiff(golden, res);
+    assert(d < 0, "byte mismatch at " + decOf(d));
+}
+
+test fn linksTwoObjectsAndExportsStart() throws {
+    let caller = new WasmBuilder();
+    let calleeTy = caller.addType([], [0x7e]);
+    let imp = caller.addImport("env", "helper", calleeTy);
+    caller.symbols.push(testSymUndefinedFunction("helper", imp));
+    let ty = caller.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x10);
+    addUleb(body, 0);
+    body.push(0x0b);
+    let index = caller.addFunction(ty, body);
+    caller.symbols.push(testSymFunction("_start", index));
+    caller.relocCode.push(new WasmReloc(R_FUNCTION_INDEX_LEB, 4, 0, 0));
+
+    let callee = new WasmBuilder();
+    let calleeTy2 = callee.addType([], [0x7e]);
+    let calleeIndex = callee.addFunction(calleeTy2, bytesOf([0x00, 0x42, 0x07, 0x0b]));
+    callee.symbols.push(testSymFunction("helper", calleeIndex));
+
+    let bytes = linkWasmBytes([caller.build().buffer(), callee.build().buffer()], []);
+    let functions = sectionOf(bytes, SEC_FUNCTION);
+    assert(countOf(functions) == 2, "function section holds both functions");
+    let code = sectionOf(bytes, SEC_CODE);
+    let reader = new WasmReader(code, "code");
+    assert(reader.uleb() == 2, "code count");
+    let len = reader.uleb();
+    let first = reader.take(len);
+    assert(first.length() >= 4, "first body length");
+    assert(first.readUInt8(1) == 0x10, "call opcode");
+    assert(first.readUInt8(2) == 0x01, "call target is the callee function");
+    assert(first.readUInt8(3) == 0x0b, "end opcode");
+    let exports = sectionOf(bytes, SEC_EXPORT);
+    let text = exports.readString(0, exports.length());
+    assert(text.contains("_start"), text);
+    assert(text.contains("memory"), text);
+}
+
+test fn patchesMemoryAddressesAndIsDeterministic() throws {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.data.push(bytesOfString("hello"));
+    object.symbols.push(testSymData("text", 0, 5));
+    object.relocCode.push(new WasmReloc(R_MEMORY_ADDR_SLEB, 4, 1, 0));
+    let first = linkWasmBytes([object.build().buffer()], []);
+    let again = linkWasmBytes([object.build().buffer()], []);
+    assert(sameBytes(first, again), "output must be byte-identical");
+    let code = sectionOf(first, SEC_CODE);
+    let codeBody = firstBody(code);
+    let address = firstConst(codeBody);
+    assert(address == DATA_BASE, "data address is DATA_BASE");
+    let data = sectionOf(first, SEC_DATA);
+    assert(containsBytes(data, bytesOfString("hello")), "data section holds the payload");
+}
+
+test fn assignsTableSlotsThroughElementSegments() throws {
+    let object = new WasmBuilder();
+    object.tableMin = 3;
+    let ty = object.addType([], [0x7e]);
+    let target = object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let start = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("target", target));
+    object.symbols.push(testSymFunction("_start", start));
+    object.elems.push([target]);
+    object.relocCode.push(new WasmReloc(R_TABLE_INDEX_SLEB, 9, 0, 0));
+    let bytes = linkWasmBytes([object.build().buffer()], []);
+    let code = sectionOf(bytes, SEC_CODE);
+    let codeBody = nthBody(code, 1);
+    assert(firstConst(codeBody) == TABLE_SLOT_BASE, "table index site holds the slot");
+    let element = sectionOf(bytes, SEC_ELEMENT);
+    let reader = new WasmReader(element, "element");
+    assert(reader.uleb() == 1, "one element segment");
+    assert(reader.uleb() == 0, "passive-less segment");
+    assert(reader.u8() == 0x41, "i32.const offset");
+    assert(reader.sleb() == TABLE_SLOT_BASE, "segment offset starts at slot 1");
+    assert(reader.u8() == 0x0b, "end opcode");
+    assert(reader.uleb() == 1, "one entry");
+    assert(reader.uleb() == 0, "target is the only defined function");
+}
+
+test fn pullsArchiveMembersOnDemand() throws {
+    let object = new WasmBuilder();
+    let helperTy = object.addType([], [0x7e]);
+    let imp = object.addImport("env", "needed", helperTy);
+    object.symbols.push(testSymUndefinedFunction("needed", imp));
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x10);
+    addUleb(body, 0);
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.relocCode.push(new WasmReloc(R_FUNCTION_INDEX_LEB, 4, 1, 0));
+
+    let needed = new WasmBuilder();
+    let neededTy = needed.addType([], [0x7e]);
+    let neededIndex = needed.addFunction(neededTy, bytesOf([0x00, 0x42, 0x01, 0x0b]));
+    needed.symbols.push(testSymFunction("needed", neededIndex));
+
+    let unused = new WasmBuilder();
+    let unusedTy = unused.addType([], [0x7e]);
+    let unusedIndex = unused.addFunction(unusedTy, bytesOf([0x00, 0x42, 0x02, 0x0b]));
+    unused.symbols.push(testSymFunction("unused", unusedIndex));
+
+    let bytes = linkWasmBytes([object.build().buffer()], [archiveOf([needed.build(), unused.build()]).buffer()]);
+    let functions = sectionOf(bytes, SEC_FUNCTION);
+    assert(countOf(functions) == 2, "only the needed member is pulled");
+}
+
+test fn rejectsUnknownRelocationsAndDuplicateSymbols() throws {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let index = object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    object.symbols.push(testSymFunction("_start", index));
+    object.relocCode.push(new WasmReloc(200, 3, 0, 0));
+    let threw = false;
+    let msg = "";
+    try {
+        linkWasmBytes([object.build().buffer()], []);
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "unknown relocation type must fail");
+    assert(msg.contains("unsupported relocation type 200"), msg);
+
+    let first = new WasmBuilder();
+    let firstTy = first.addType([], [0x7e]);
+    let firstIndex = first.addFunction(firstTy, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    first.symbols.push(testSymFunction("_start", firstIndex));
+    first.symbols.push(testSymFunction("twice", 0));
+    let second = new WasmBuilder();
+    let secondTy = second.addType([], [0x7e]);
+    let secondIndex = second.addFunction(secondTy, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    second.symbols.push(testSymFunction("twice", secondIndex));
+    let threw2 = false;
+    let msg2 = "";
+    try {
+        linkWasmBytes([first.build().buffer(), second.build().buffer()], []);
+    } catch (err) {
+        threw2 = true;
+        msg2 = err as String;
+    }
+    assert(threw2, "duplicate definitions must fail");
+    assert(msg2.contains("duplicate definition"), msg2);
+}
+
+test fn resolvesHeapBaseAndStackPointer() throws {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    let body = new Bytes(0);
+    body.push(0x00);
+    body.push(0x23);
+    body.extend(padded(0));
+    body.push(0x1a);
+    body.push(0x41);
+    body.extend(padded(0));
+    body.push(0x0b);
+    let index = object.addFunction(ty, body);
+    object.symbols.push(testSymFunction("_start", index));
+    object.addImportGlobal("env", "__stack_pointer");
+    object.symbols.push(new WasmTestSym(SYM_KIND_GLOBAL, SYM_UNDEFINED, 0, "env.__stack_pointer", "env", 0, 0, 0));
+    object.symbols.push(testSymUndefinedData("__heap_base"));
+    object.relocCode.push(new WasmReloc(R_GLOBAL_INDEX_LEB, 4, 1, 0));
+    object.relocCode.push(new WasmReloc(R_MEMORY_ADDR_SLEB, 11, 2, 0));
+    let bytes = linkWasmBytes([object.build().buffer()], []);
+    let globals = sectionOf(bytes, SEC_GLOBAL);
+    let reader = new WasmReader(globals, "globals");
+    assert(reader.uleb() == 1, "one synthetic global");
+    assert(reader.u8() == 0x7f, "i32 global");
+    assert(reader.u8() == 1, "mutable");
+    assert(reader.u8() == 0x41, "i32.const");
+    let stack = reader.sleb();
+    assert(stack > DATA_BASE, "stack top is above DATA_BASE");
+    let code = sectionOf(bytes, SEC_CODE);
+    let codeBody = firstBody(code);
+    assert(codeBody.get(1) == 0x23, "global.get");
+    let global = new WasmReader(codeBody.buffer().slice(2, codeBody.len()), "global").uleb();
+    assert(global == 0, "stack global keeps index 0");
+    assert(codeBody.get(7) == 0x1a, "drop");
+    assert(codeBody.get(8) == 0x41, "i32.const");
+    let heap = new WasmReader(codeBody.buffer().slice(9, codeBody.len()), "heap").sleb();
+    assert(heap == stack, "heap base equals stack top");
+    let memory = sectionOf(bytes, SEC_MEMORY);
+    let mreader = new WasmReader(memory, "memory");
+    assert(mreader.uleb() == 1, "one memory");
+    assert(mreader.uleb() == 0, "no max");
+    assert(mreader.uleb() >= 2, "at least two pages");
+    assert(linkWasmBytes([simpleStart().buffer()], []).len() > 0, "simple start links");
+}
+
+test fn missingStartIsReported() throws {
+    let object = new WasmBuilder();
+    let ty = object.addType([], [0x7e]);
+    object.addFunction(ty, bytesOf([0x00, 0x42, 0x00, 0x0b]));
+    let threw = false;
+    let msg = "";
+    try {
+        linkWasmBytes([object.build().buffer()], []);
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "missing _start must fail");
+    assert(msg.contains("_start"), msg);
+}
+
+test fn readsShortArchiveNames() throws {
+    let members = archiveOf([simpleStart()]);
+    assert(archiveMemberRanges(members.buffer()).length() == 1, "one member");
+}
+
+test fn lebCanonicalFormsMatchRust() throws {
+    assert(sameBytes(ulebOf(0), bytesOf([0x00])), "uleb 0");
+    assert(sameBytes(ulebOf(1), bytesOf([0x01])), "uleb 1");
+    assert(sameBytes(ulebOf(127), bytesOf([0x7f])), "uleb 127");
+    assert(sameBytes(ulebOf(128), bytesOf([0x80, 0x01])), "uleb 128");
+    assert(sameBytes(ulebOf(16383), bytesOf([0xff, 0x7f])), "uleb 16383");
+    assert(sameBytes(ulebOf(4294967295), bytesOf([0xff, 0xff, 0xff, 0xff, 0x0f])), "uleb u32 max");
+    assert(sameBytes(slebOf(0), bytesOf([0x00])), "sleb 0");
+    assert(sameBytes(slebOf(63), bytesOf([0x3f])), "sleb 63");
+    assert(sameBytes(slebOf(64), bytesOf([0xc0, 0x00])), "sleb 64");
+    assert(sameBytes(slebOf(127), bytesOf([0xff, 0x00])), "sleb 127");
+    assert(sameBytes(slebOf(128), bytesOf([0x80, 0x01])), "sleb 128");
+    assert(sameBytes(slebOf(-1), bytesOf([0x7f])), "sleb -1");
+    assert(sameBytes(slebOf(-64), bytesOf([0x40])), "sleb -64");
+    assert(sameBytes(slebOf(-65), bytesOf([0xbf, 0x7f])), "sleb -65");
+    assert(sameBytes(slebOf(-128), bytesOf([0x80, 0x7f])), "sleb -128");
+}
+
+test fn wasmSimpleStartMatchesOracle() throws {
+    prepareWork("linker-wasm-simple");
+    let work = sandboxRoot() + "/linker-wasm-simple";
+    let objs = [simpleStart()];
+    writeObj(work, "obj0.o", objs[0]);
+    let res = linkWasmBytes([objs[0].buffer()], []);
+    let golden = runOracle(work, ["obj0.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmTwoObjectsMatchesOracle() throws {
+    prepareWork("linker-wasm-two");
+    let work = sandboxRoot() + "/linker-wasm-two";
+    let objs = fixtureTwoObjects();
+    writeObj(work, "obj0.o", objs[0]);
+    writeObj(work, "obj1.o", objs[1]);
+    let res = linkWasmBytes([objs[0].buffer(), objs[1].buffer()], []);
+    let golden = runOracle(work, ["obj0.o", "obj1.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmExternalImportMatchesOracle() throws {
+    prepareWork("linker-wasm-extimport");
+    let work = sandboxRoot() + "/linker-wasm-extimport";
+    let objs = fixtureExternalImport();
+    writeObj(work, "obj0.o", objs[0]);
+    let res = linkWasmBytes([objs[0].buffer()], []);
+    let golden = runOracle(work, ["obj0.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmMemoryDataMatchesOracle() throws {
+    prepareWork("linker-wasm-memdata");
+    let work = sandboxRoot() + "/linker-wasm-memdata";
+    let objs = fixtureMemoryData();
+    writeObj(work, "obj0.o", objs[0]);
+    let res = linkWasmBytes([objs[0].buffer()], []);
+    let golden = runOracle(work, ["obj0.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmAddendDataMatchesOracle() throws {
+    prepareWork("linker-wasm-addend");
+    let work = sandboxRoot() + "/linker-wasm-addend";
+    let objs = fixtureAddendData();
+    writeObj(work, "obj0.o", objs[0]);
+    let res = linkWasmBytes([objs[0].buffer()], []);
+    let golden = runOracle(work, ["obj0.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmTableSlotsMatchesOracle() throws {
+    prepareWork("linker-wasm-table");
+    let work = sandboxRoot() + "/linker-wasm-table";
+    let objs = fixtureTableSlots();
+    writeObj(work, "obj0.o", objs[0]);
+    let res = linkWasmBytes([objs[0].buffer()], []);
+    let golden = runOracle(work, ["obj0.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmHeapStackMatchesOracle() throws {
+    prepareWork("linker-wasm-heapstack");
+    let work = sandboxRoot() + "/linker-wasm-heapstack";
+    let objs = fixtureHeapStack();
+    writeObj(work, "obj0.o", objs[0]);
+    let res = linkWasmBytes([objs[0].buffer()], []);
+    let golden = runOracle(work, ["obj0.o"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmArchivePullMatchesOracle() throws {
+    prepareWork("linker-wasm-arch");
+    let work = sandboxRoot() + "/linker-wasm-arch";
+    let objs = fixtureArchivePull();
+    writeObj(work, "obj0.o", objs[0]);
+    writeObj(work, "arc0.a", objs[1]);
+    let res = linkWasmBytes([objs[0].buffer()], [objs[1].buffer()]);
+    let golden = runOracle(work, ["obj0.o", "arc0.a"]);
+    checkAgainstGolden(res, golden);
+}
+
+test fn wasmUnknownRelocRejectedLikeOracle() throws {
+    prepareWork("linker-wasm-unknownreloc");
+    let work = sandboxRoot() + "/linker-wasm-unknownreloc";
+    let objs = fixtureUnknownReloc();
+    writeObj(work, "obj0.o", objs[0]);
+    let want = "unsupported relocation type 200";
+    let threw = false;
+    let msg = "";
+    try {
+        linkWasmBytes([objs[0].buffer()], []);
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "unknown relocation must fail like the Rust linker");
+    assert(msg.contains(want), "error text mismatch: " + msg);
+    let oracle = wasmOraclePath();
+    assert(fs.isFile(oracle), "wasm oracle binary missing: cargo build in target/wasm-out, or set WASM_ORACLE");
+    let run = Process.run(oracle, [work + "/never.bin", work + "/obj0.o"]);
+    assert(run.exitCode != 0, "oracle must fail too");
+    assert(run.stderrText().contains(want), "oracle error text: " + run.stderrText());
+}
+
+test fn wasmMissingStartRejectedLikeOracle() throws {
+    prepareWork("linker-wasm-missingstart");
+    let work = sandboxRoot() + "/linker-wasm-missingstart";
+    let objs = fixtureMissingStart();
+    writeObj(work, "obj0.o", objs[0]);
+    let want = "_start";
+    let threw = false;
+    let msg = "";
+    try {
+        linkWasmBytes([objs[0].buffer()], []);
+    } catch (err) {
+        threw = true;
+        msg = err as String;
+    }
+    assert(threw, "missing _start must fail like the Rust linker");
+    assert(msg.contains(want), "error text mismatch: " + msg);
+    let oracle = wasmOraclePath();
+    assert(fs.isFile(oracle), "wasm oracle binary missing: cargo build in target/wasm-out, or set WASM_ORACLE");
+    let run = Process.run(oracle, [work + "/never.bin", work + "/obj0.o"]);
+    assert(run.exitCode != 0, "oracle must fail too");
+    assert(run.stderrText().contains(want), "oracle error text: " + run.stderrText());
+}

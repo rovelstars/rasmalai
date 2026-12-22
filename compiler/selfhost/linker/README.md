@@ -2,8 +2,7 @@
 
 A port of the Rust linker's object-format writers (`compiler/linker/src`) to rnx.
 The native ELF path is complete and verified byte-for-byte against the Rust code
-on fixture inputs. The Mach-O and PE writers are ported the same way. The wasm
-writer is deferred; reasons below.
+on fixture inputs. The Mach-O, PE, and wasm writers are ported the same way.
 
 ## Modules
 
@@ -21,6 +20,7 @@ writer is deferred; reasons below.
 | `native.rnx` | byte-level core of `native.rs` plus archive bundling from `lib.rs` |
 | `macho.rnx` | `macho.rs` |
 | `pe.rnx` | `pe.rs` |
+| `wasm.rnx` | `wasm.rs` |
 | `lib.rnx` | package facade |
 
 The ELF entry point is `linkStaticBytes`:
@@ -79,6 +79,29 @@ relocation blocks, and emits the PE32+ image with the DOS stub. Path-based
 inputs (`ObjectPath`, `LibraryPath`, the mmap reader) and the file write are
 deferred; the entry takes in-memory bytes and returns the image, the same shape
 as the ELF and Mach-O facades.
+
+The wasm entry point is `linkWasmBytes`:
+
+```
+linkWasmBytes(objectBytes: Array<ByteBuffer>, archiveBytes: Array<ByteBuffer>): Bytes throws
+```
+
+The pipeline parses relocatable wasm objects (type/import/function/table/memory/
+global/element/code/data sections, the `linking` custom section with the symbol
+table, and the `reloc.CODE`/`reloc.DATA` custom sections), indexes archive
+members by their defined symbol names, pulls members on demand until no new
+undefined name resolves, collects definitions with weak-strong replacement,
+dedupes function types across objects, assigns import slots (external modules
+keep imports; `env`-module imports resolve against definitions or the synthetic
+names), synthesizes the stack-pointer global plus `__memory_base`/`__table_base`
+globals, lays out function indices, table slots (slot 0 stays empty, element
+segments and table-index relocations feed it), and the linear-memory data image
+(`DATA_BASE`-relative, 16-aligned), applies the wasm relocations into the padded
+LEB sites, and emits one command module with the `memory`/`_start` exports, the
+data-count section when data is non-empty, and the data segment. Path-based
+inputs (`ObjectPath`, `ArchivePath`, the mmap reader) and the file write are
+deferred; the entry takes in-memory bytes and returns the image, the same shape
+as the ELF, Mach-O, and PE facades.
 
 ## Equivalence
 
@@ -269,6 +292,90 @@ on `.comm`, so the common-symbol fixture uses the gnu triple. Import-library
 members are synthesized with the same byte layout as the `pe.rs` test helpers
 and bundled with `llvm-ar`.
 
+The wasm oracle lives in `target/wasm-out` (inside the repo, gitignored, on
+disk because `/tmp` quota is tight): a Cargo workspace that path-depends on
+`compiler/linker` and calls `wasm::link_bytes` from its public primitives on
+in-memory object bytes and `ar` archives. The project is kept at
+`target/wasm-out` in this working copy; if it is missing, recreate
+`target/wasm-out/Cargo.toml` with:
+
+```toml
+[package]
+name = "wasmlink"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+linker = { path = "<repo-root>/compiler/linker" }
+
+[workspace]
+```
+
+and `target/wasm-out/src/main.rs` with:
+
+```rust
+use std::path::Path;
+use linker::wasm::{link_bytes, WasmInput};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let out = Path::new(&args[1]);
+    let mut inputs: Vec<WasmInput> = Vec::new();
+    for path in &args[2..] {
+        let bytes = std::fs::read(path).expect("read input");
+        if path.ends_with(".a") {
+            inputs.push(WasmInput::Archive(bytes));
+        } else {
+            inputs.push(WasmInput::Object(bytes));
+        }
+    }
+    let bytes = link_bytes(&inputs).expect("link");
+    std::fs::write(out, &bytes).expect("write output");
+    println!("{}", bytes.len());
+}
+```
+
+Build it once:
+
+```sh
+cd target/wasm-out && cargo build
+```
+
+Usage: `wasmlink <out.bin> <input...>`; `.a` inputs are archives, everything
+else is an object. The tests look for `target/wasm-out/target/debug/wasmlink`
+relative to the package directory; set `WASM_ORACLE` to point elsewhere.
+
+The wasm fixtures come from the ported `Builder` from the `#[cfg(test)]`
+module of `wasm.rs` (shipped as test-support code in `tests/wasm.rnx`): it
+emits wasm object bytes with the `linking` custom section, symbol table, and
+`reloc.CODE`/`reloc.DATA` custom sections, so both sides link identical
+inputs. llvm-mc cannot assemble wasm32 objects cleanly on the LLVM 23 here
+(`drop` type mismatches, sizeless-function crashes), so the Builder is the
+fixture surface. Nineteen wasm tests pass:
+
+- `linksTwoObjectsAndExportsStart`, `patchesMemoryAddressesAndIsDeterministic`,
+  `assignsTableSlotsThroughElementSegments`, `pullsArchiveMembersOnDemand`,
+  `rejectsUnknownRelocationsAndDuplicateSymbols`,
+  `resolvesHeapBaseAndStackPointer`, `missingStartIsReported`,
+  `readsShortArchiveNames`: 1:1 ports of the eight `#[cfg(test)]` cases in
+  `wasm.rs`.
+- `lebCanonicalFormsMatchRust`: hand-computed canonical ULEB/SLEB edge values
+  (0, 127, 128, u32 max, -1, -64, -65, -128) pin the LEB choices the byte
+  parity depends on.
+- `wasmSimpleStartMatchesOracle`, `wasmTwoObjectsMatchesOracle`,
+  `wasmExternalImportMatchesOracle`, `wasmMemoryDataMatchesOracle`,
+  `wasmAddendDataMatchesOracle`, `wasmTableSlotsMatchesOracle`,
+  `wasmHeapStackMatchesOracle`, `wasmArchivePullMatchesOracle`: the same
+  fixture bytes written to disk, linked through the port and the oracle,
+  byte-compared. They cover a static function, a cross-object call through a
+  dropped `env` import, a kept `wasi_snapshot_preview1` import (import section
+  plus call-to-slot), memory data with a padded-SLEB address site, a negative
+  relocation addend, table slots plus the element section, `__stack_pointer`/
+  `__heap_base` resolution with global-get initializer translation, and
+  on-demand archive member pull.
+- `wasmUnknownRelocRejectedLikeOracle`, `wasmMissingStartRejectedLikeOracle`:
+  structural checks that the port and the oracle fail with the same error text.
+
 Run from `compiler/selfhost`:
 
 ```sh
@@ -346,6 +453,41 @@ These are deliberate, and none changes output on the tested inputs:
 - PE COMDAT dedupe and `.pdata` sorting rely on Rust's stable sorts; the port
   makes the order explicit with composite keys (selection signature, pdata
   first-word + construction index), same pattern as the Mach-O locals.
+- wasm `WasmInput` becomes two byte arrays (objects, archives). Rust labels
+  in-memory objects `object{index}` by their position in the interleaved input
+  list; the port labels by position in the object list, which agrees whenever
+  objects precede archives. Labels appear only in error text.
+- The wasm test `Builder` keeps its shape but renames the methods that collide
+  with rnx reserved words: `ty`/`import`/`import_global`/`function` become
+  `addType`/`addImport`/`addImportGlobal`/`addFunction`, `TestSymbol` becomes
+  `WasmTestSym`, and the builder global `init` field becomes `initVal`. The
+  Rust `start_body` helper is unused by its tests and was not ported.
+- wasm relocation sites keep Rust's padded-LEB widths: `write_uleb_width`/
+  `write_sleb_width` write into the exact site width scanned from the reloc
+  offset, so patching never changes a body length. u32 conversions mask
+  explicitly; `align_up`/saturating-add values stay far below the `Int` range,
+  so plain arithmetic wraps identically on every reachable input. The
+  `checked_add` on a data symbol address is unreachable for u32-derived
+  offsets; the `checked_sub` guard in `functionOffset` is kept as an explicit
+  `index < base` error path.
+- wasm `const_value` and `translate_init` swallow parse errors via manual LEB
+  scans that mirror Rust's `.ok()?` control flow exactly. rnx `Int` wraps where
+  a debug-build Rust would panic on a malformed 64-bit-shift LEB; well-formed
+  objects never reach it.
+- wasm maps whose values are legitimately zero (`import_func_slots`,
+  `import_global_slots`, `imported_func_map`, `imported_global_map`,
+  `type_keys`) store their `Int` values as decimal strings, same as the PE
+  `importSymbols`/`absolute` note; `table_slots` holds provably nonzero slot
+  numbers and stays `Map<String, Int>`.
+- wasm `while true` loops that exit only by returning are rewritten as
+  done-flag loops so the checker sees a provable exit; the control flow is
+  unchanged. `STACK_SIZE` is spelled `1048576` because const values must be
+  literals.
+- wasm section and symbol names accept whatever `ByteBuffer.readString`
+  decodes; Rust uses `from_utf8`/`from_utf8_lossy`. Fixture names are ASCII,
+  so the two agree on every exercised path. `add_name` sizes names with
+  `String.length()` (character count) where Rust uses byte length, same as the
+  archive-name note above.
 
 ## Deferred
 
@@ -366,19 +508,18 @@ Deferred with reasons, no silent stubs:
   mmap reader) and the output file write: same deferral as Mach-O. The
   byte-level pipeline, including COFF import-library member parsing, is
   complete.
-- `wasm.rs` (2767 lines): not ported. It needs its own relocation engine (wasm
-  reloc sections) and record writers, plus a new oracle pipeline and fixture
-  toolchain wiring; the ELF, Mach-O, and PE ports surfaced repeated
-  JIT-subset workarounds (closure captures, throw payloads, enum dispatch,
-  return-type inference) that each additional writer would have to rediscover
-  against its own code shape. `wasm.rs` additionally carries a `#[cfg(test)]`
-  Builder that emits wasm object bytes in Rust, which would need porting before
-  any wasm test could compare output.
+- `wasm.rs` path inputs (`ObjectPath`, `ArchivePath`, the `with_mapped_file`
+  mmap reader, the archive mmap reader) and the output file write: same
+  deferral as Mach-O and PE. The byte-level pipeline, including `ar` archive
+  member parsing, the `linking` symbol table, and the `reloc.CODE`/`reloc.DATA`
+  custom sections, is complete.
 
 ## Tests
 
-27 tests in `tests/elf.rnx`, `tests/macho.rnx`, and `tests/pe.rnx`, all passing.
-Byte-comparison against the Rust oracles on x86_64 and aarch64 fixture objects,
-the four `pe.rs` unit-test ports, the two `macho.rs` unit-test ports, and four
-structural checks (strip, common-reference rejection, ADDR32 rejection,
-duplicate-symbol rejection).
+46 tests in `tests/elf.rnx`, `tests/macho.rnx`, `tests/pe.rnx`, and
+`tests/wasm.rnx`, all passing. Byte-comparison against the Rust oracles on
+x86_64, aarch64, and wasm fixture objects, the eight `wasm.rs` unit-test ports,
+the four `pe.rs` unit-test ports, the two `macho.rs` unit-test ports, the LEB
+canonical-form pin, and four structural checks (strip, common-reference
+rejection, ADDR32 rejection, duplicate-symbol rejection) plus the two wasm
+rejection checks.
