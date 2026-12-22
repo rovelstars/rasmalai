@@ -9,6 +9,13 @@ pub fn embedded_source_count() -> usize {
     embedded_sources::SELFHOST_SOURCES.len()
 }
 
+pub fn embedded_source(rel: &str) -> Option<&'static str> {
+    embedded_sources::SELFHOST_SOURCES
+        .iter()
+        .find(|(name, _)| *name == rel)
+        .map(|(_, contents)| *contents)
+}
+
 pub fn ensure_vendor_pinned(facts: &DriverFacts) {
     let existing = std::env::var(frontend::fetch::LOCAL_VENDOR_ENV).ok();
     let facts_path = Path::new(&facts.stdlib_path);
@@ -272,6 +279,12 @@ mod tests {
                 .iter()
                 .any(|(rel, _)| *rel == "cli/tools/hostentry.rnx")
         );
+    }
+
+    #[test]
+    fn embedded_source_lookup() {
+        assert!(embedded_source("runtime/trampoline_direct.rnx").is_some());
+        assert!(embedded_source("runtime/no_such_file.rnx").is_none());
     }
 
     #[test]

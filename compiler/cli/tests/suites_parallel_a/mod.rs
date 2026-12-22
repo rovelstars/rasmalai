@@ -70,4 +70,5 @@ mod mesh_coord;
 mod mesh_node;
 mod target_cfg_e2e;
 mod target_feature_e2e;
+mod trampoline_archive;
 mod rootasm_e2e;

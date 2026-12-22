@@ -617,6 +617,7 @@ mod target;
 mod task;
 mod test;
 mod timings;
+mod trampoline;
 mod unpack;
 mod watch;
 #[cfg(feature = "publish")]
@@ -749,6 +750,7 @@ pub(super) fn dispatch(
                 lib,
                 lib_prefix,
                 emit_obj,
+                trampoline_archive,
                 target: target_triple,
                 locked,
                 opt_level,
@@ -774,7 +776,7 @@ pub(super) fn dispatch(
                     eprintln!("error: `--debug` and `--release` select opposite builds; `--release` is the default, so drop it");
                     std::process::exit(2);
                 }
-                run_build(path, entry, !debug, lib, lib_prefix, emit_obj, target_triple, locked, opt_level, time_passes, trace, debug, jobs, memory_cap, package, context, deny_perf_lints, show_perf_notes, fix, fix_force, fix_keep_backup, expand_macros, bench_harness, verbose, quiet, prefer, cpu_versions, mesh, mesh_peers);
+                run_build(path, entry, !debug, lib, lib_prefix, emit_obj, target_triple, locked, opt_level, time_passes, trace, debug, jobs, memory_cap, package, context, deny_perf_lints, show_perf_notes, fix, fix_force, fix_keep_backup, expand_macros, bench_harness, verbose, quiet, prefer, cpu_versions, mesh, mesh_peers, trampoline_archive);
             }
             cli::args::Command::Init { name } => {
                 run_init(name);

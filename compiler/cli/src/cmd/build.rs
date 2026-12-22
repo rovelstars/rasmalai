@@ -1,6 +1,26 @@
 use super::*;
 use sysroot::target::{Arch as TargetArch, Libc as TargetLibc, Os as TargetOs};
 
+fn runtime_archive_input(
+    resolved: &ResolvedRuntime,
+    trampoline_runtime: &Option<Vec<u8>>,
+) -> linker::LinkInput {
+    match trampoline_runtime {
+        Some(bytes) => linker::LinkInput::ArchiveBytes(bytes.clone()),
+        None => resolved.archive_input(),
+    }
+}
+
+fn runtime_external_input(
+    resolved: &ResolvedRuntime,
+    trampoline_runtime: &Option<Vec<u8>>,
+) -> linker::LinkInput {
+    match trampoline_runtime {
+        Some(bytes) => linker::LinkInput::ArchiveBytes(bytes.clone()),
+        None => resolved.external_input(),
+    }
+}
+
 fn profile_name(release: bool) -> &'static str {
     if release { "release" } else { "debug" }
 }
@@ -28,6 +48,7 @@ fn build_key(
     runtime_abi: u32,
     bench_harness: Option<&str>,
     cpu_versions: &str,
+    trampoline_archive: bool,
 ) -> String {
     // Path-dep manifests and path-dep src trees (src/**/*.rnx, skipping
     // target/, .git/, .rnx-cache/) feed the fingerprint. Files outside a
@@ -47,6 +68,15 @@ fn build_key(
     }
     owned.push(b"cpu-versions".to_vec());
     owned.push(cpu_versions.as_bytes().to_vec());
+    if trampoline_archive {
+        owned.push(b"trampoline-archive".to_vec());
+        owned.push(
+            cli::host_exec::embedded_source(super::trampoline::SOURCE_REL)
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+        );
+    }
     if let Some(cfg) = &manifest {
         for (name, target) in &cfg.entries.bins {
             owned.push(name.as_bytes().to_vec());
@@ -867,6 +897,7 @@ fn early_fresh_path(
     prefer: frontend::native::NativePrefer,
     bench_harness: Option<&str>,
     cpu_versions: &str,
+    trampoline_archive: bool,
 ) -> Option<std::path::PathBuf> {
     let loaded = match target_triple {
         Some(triple) => frontend::project::load_manifest_for_triple(root, Some(triple))
@@ -951,6 +982,7 @@ fn early_fresh_path(
         runtime_abi,
         bench_harness,
         cpu_versions,
+        trampoline_archive,
     );
     if key != recorded_key {
         return None;
@@ -1056,7 +1088,7 @@ fn env_flag_enabled(name: &str) -> bool {
     }
 }
 
-pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer, cpu_versions: Option<cli::args::CpuVersionsArg>, mesh: bool, mesh_peers: Vec<String>) {
+pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer, cpu_versions: Option<cli::args::CpuVersionsArg>, mesh: bool, mesh_peers: Vec<String>, trampoline_archive: bool) {
             let resolved = frontend::config::resolve::current();
             let jobs = resolved.jobs().or(jobs);
             let memory_cap = resolved.memory_cap().or(memory_cap);
@@ -1087,6 +1119,10 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             }
             if fix && (lib || emit_obj) {
                 eprintln!("error: --fix is only supported for executable builds");
+                std::process::exit(2);
+            }
+            if trampoline_archive && (lib || emit_obj) {
+                eprintln!("error: --trampoline-archive is only supported for executable builds");
                 std::process::exit(2);
             }
             if fix && deny.denies("P201") {
@@ -1126,6 +1162,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let seal_gate = seal_mode_now != SealMode::Off
                 && !lib
                 && !emit_obj
+                && !trampoline_archive
                 && !fix
                 && deny.is_empty()
                 && !show_notes
@@ -1255,6 +1292,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     prefer,
                     bench_harness.as_deref(),
                     cli::args::resolve_cpu_versions(cpu_versions).as_str(),
+                    trampoline_archive,
                 )
             {
                 if locked {
@@ -1420,6 +1458,24 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         .map(|toolchain| llvm_compatible(&toolchain.llvm, llvm::LLVM_VERSION_TRIPLET))
                         .unwrap_or(false)
             };
+            if trampoline_archive
+                && !(selected_target.os == TargetOs::Linux
+                    && selected_target.libc == TargetLibc::Glibc
+                    && matches!(selected_target.arch, TargetArch::X86_64 | TargetArch::Aarch64)
+                    && !object_coff
+                    && !object_macho
+                    && !object_wasm
+                    && !freestanding_none)
+            {
+                eprintln!(
+                    "{}",
+                    diagnostics::Diagnostic::new(
+                        diagnostics::Code::E108,
+                        "`--trampoline-archive` needs an ELF Linux glibc target (x86_64 or aarch64)",
+                    )
+                );
+                std::process::exit(1);
+            }
             if lib && object_wasm {
                 eprintln!(
                     "{}",
@@ -1807,7 +1863,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             std::process::exit(1);
                         }
                     }
-                    let key = build_key(&input, &root, &entry, release, opt_level, compile_target, debug, cfg.jobs, cfg.memory_cap, prefer, &bundled_paths, resolved_pack.as_ref().and_then(|pack| pack.digest.as_deref()), &resolved_runtime.sha256, runtime_abi, cfg.bench_harness.as_deref(), cfg.cpu_versions.as_str());
+                    let key = build_key(&input, &root, &entry, release, opt_level, compile_target, debug, cfg.jobs, cfg.memory_cap, prefer, &bundled_paths, resolved_pack.as_ref().and_then(|pack| pack.digest.as_deref()), &resolved_runtime.sha256, runtime_abi, cfg.bench_harness.as_deref(), cfg.cpu_versions.as_str(), trampoline_archive);
                     let stamp = match path.file_name().map(|s| s.to_string_lossy().into_owned()) {
                         Some(stem) => path.with_file_name(format!("{stem}.fingerprint")),
                         None => path.with_file_name(".fingerprint"),
@@ -1979,6 +2035,28 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 .into_iter()
                 .map(linker::LinkInput::ObjectBytes)
                 .collect();
+            let trampoline_inputs: Vec<linker::LinkInput> = if trampoline_archive {
+                match super::trampoline::build_object(&root, release, opt_level, compile_target, &cfg) {
+                    Ok(object) => vec![linker::LinkInput::ObjectBytes(object)],
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let trampoline_runtime: Option<Vec<u8>> = if trampoline_archive {
+                match super::trampoline::weaken_runtime_archive(resolved_runtime.bytes()) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
             let native_requested = match std::env::var_os("RNX_NATIVE_LINK") {
                 Some(v) if v == "0" => Some(false),
                 Some(v) if v == "1" => Some(true),
@@ -2014,7 +2092,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     .join("link")
                     .join(profile_name(release)),
                 toolchain: format!(
-                    "rnx={} llvm={} rt={} release={} opt={} target={} debug={} sysroot={} pack={} abi={} lto={:?} bridge={}",
+                    "rnx={} llvm={} rt={} release={} opt={} target={} debug={} sysroot={} pack={} abi={} lto={:?} bridge={} trampoline={}",
                     env!("CARGO_PKG_VERSION"),
                     llvm::LLVM_VERSION,
                     cli::runtime_archive_hash(),
@@ -2030,6 +2108,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     resolved_runtime.abi,
                     resolved.lto(),
                     rust_bridge.as_ref().map(|artifact| artifact.key.as_str()).unwrap_or("none"),
+                    trampoline_archive,
                 ),
                 allow_write: std::path::Path::new(&out_path).is_file(),
             };
@@ -2100,7 +2179,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 .map(|_| ())
             } else if freestanding_none {
                 let mut inputs = user_objects;
-                inputs.push(resolved_runtime.archive_input());
+                inputs.extend(trampoline_inputs.iter().cloned());
+                inputs.push(runtime_archive_input(&resolved_runtime, &trampoline_runtime));
                 inputs.extend(foreign_libs);
                 linker::native::native_link_fully_static_in(
                     &inputs,
@@ -2118,7 +2198,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 .map(|_| ())
             } else if musl {
                 let mut inputs = user_objects;
-                inputs.push(resolved_runtime.archive_input());
+                inputs.extend(trampoline_inputs.iter().cloned());
+                inputs.push(runtime_archive_input(&resolved_runtime, &trampoline_runtime));
                 inputs.extend(foreign_libs);
                 linker::native::native_link_fully_static_in(
                     &inputs,
@@ -2137,7 +2218,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             } else if native {
                 if release && lto_enabled {
                     let mut inputs = user_objects;
-                    inputs.push(resolved_runtime.archive_input());
+                    inputs.extend(trampoline_inputs.iter().cloned());
+                    inputs.push(runtime_archive_input(&resolved_runtime, &trampoline_runtime));
                     inputs.extend(rust_bridge.as_ref().map(|artifact| {
                         linker::LinkInput::ArchivePath(artifact.static_path.clone())
                     }));
@@ -2148,7 +2230,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     linker::lto::link_lto(&inputs, std::path::Path::new(&out_path), &target, &extra_lib_dirs)
                 } else if release {
                     let mut inputs = user_objects;
-                    inputs.push(resolved_runtime.archive_input());
+                    inputs.extend(trampoline_inputs.iter().cloned());
+                    inputs.push(runtime_archive_input(&resolved_runtime, &trampoline_runtime));
                     inputs.extend(foreign_libs);
                     inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
                     let mut lib_dirs = system_lib_dirs.clone();
@@ -2181,6 +2264,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             let mut runpath = vec![lib_dir.display().to_string()];
                             runpath.extend(system_lib_dirs.iter().map(|d| d.display().to_string()));
                             let mut dyn_objects = user_objects;
+                            dyn_objects.extend(trampoline_inputs.iter().cloned());
                             dyn_objects.extend(bundled_archives);
                             linker::native::native_link_dynamic_in(
                                 &dyn_objects,
@@ -2200,7 +2284,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         }
                         None => {
                             let mut inputs = user_objects;
-                            inputs.push(resolved_runtime.archive_input());
+                            inputs.extend(trampoline_inputs.iter().cloned());
+                            inputs.push(runtime_archive_input(&resolved_runtime, &trampoline_runtime));
                             inputs.extend(foreign_libs);
                             inputs.extend(declared_system_libs.iter().filter(|lib| !system_lib_names.contains(lib)).map(|lib| linker::LinkInput::Lib(lib.clone())));
                             inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
@@ -2238,7 +2323,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 }
             } else if release {
                 let mut inputs = user_objects;
-                inputs.push(resolved_runtime.external_input());
+                inputs.extend(trampoline_inputs.iter().cloned());
+                inputs.push(runtime_external_input(&resolved_runtime, &trampoline_runtime));
                 inputs.extend(foreign_libs);
                 let mut lib_dirs = system_lib_dirs.clone();
                 lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
@@ -2258,6 +2344,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         let mut dyn_lib_dirs = system_lib_dirs.clone();
                         dyn_lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
                         let mut dyn_objects = user_objects;
+                        dyn_objects.extend(trampoline_inputs.iter().cloned());
                         dyn_objects.extend(bundled_archives);
                         linker::link_executable_dynamic(
                             &dyn_objects,
@@ -2272,7 +2359,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     }
                     None => {
                         let mut inputs = user_objects;
-                        inputs.push(resolved_runtime.external_input());
+                        inputs.extend(trampoline_inputs.iter().cloned());
+                        inputs.push(runtime_external_input(&resolved_runtime, &trampoline_runtime));
                         inputs.extend(foreign_libs);
                         inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
                         let mut lib_dirs = system_lib_dirs.clone();
@@ -2490,10 +2578,10 @@ mod tests {
         let dep_src = dep.join("src").join("lib.rnx");
         std::fs::write(&dep_src, "pub fn helper(): Int {\n    return 1;\n}\n").unwrap();
         let input = main.to_string_lossy().into_owned();
-        let key_before = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat");
-        assert_eq!(key_before, build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat"));
+        let key_before = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat", false);
+        assert_eq!(key_before, build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat", false));
         std::fs::write(&dep_src, "pub fn helper(): Int {\n    return 2;\n}\n").unwrap();
-        let key_after = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat");
+        let key_after = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None, "fat", false);
         assert_ne!(key_before, key_after);
     }
 

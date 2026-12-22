@@ -204,6 +204,9 @@ pub enum Command {
         /// Emit an unlinked object file and skip linking
         #[arg(long)]
         emit_obj: bool,
+        /// Link the Stage B direct trampoline wrappers (rnx_io_is_tty, rnx_io_winsize, rnx_io_read_line, rnx_io_set_raw, rnx_net_listener_bind_reuseport) ahead of the runtime archive. Opt-in: all but rnx_io_is_tty return raw C buffers or a raw fd instead of the Rust array, string, error-string, or reactor-handle conventions. kill, longjmp, _longjmp, and rnx_process_kill stay excluded. ELF Linux targets only (or RNX_TRAMPOLINE_ARCHIVE=1)
+        #[arg(long = "trampoline-archive", env = "RNX_TRAMPOLINE_ARCHIVE")]
+        trampoline_archive: bool,
         /// Target triple override (e.g. x86_64-unknown-linux-gnu)
         #[arg(long)]
         target: Option<String>,
