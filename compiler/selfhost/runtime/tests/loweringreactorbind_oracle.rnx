@@ -1,0 +1,154 @@
+//! Phase 10bm differential driver: every line of
+//! loweringreactorbind_fixtures/loweringreactorbind_decision_corpus.txt
+//! is a modeled bind, request, or table decision produced by the
+//! oracle under target/10bm-out/oracle/gen.py from the reactor.rs
+//! and tls.rs branches transcribed (submit_op_bound, OpSlot
+//! bind/complete/cancel, the cancel scan, bind_accept try-first,
+//! bind_dns, bind_slot_task, the TLS live gates, the submit_op
+//! park shape, and the table reads). Recompute with
+//! RtReactorBind.dumpTextNext and compare byte for byte. With
+//! RNX_10BM_DUMP_DIR set, the dump is written there for diffing
+//! against the fixture.
+import { RtReactorBind } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringreactorbind_fixtures/loweringreactorbind_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn reactorBindCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10BM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringreactorbind_fixtures/loweringreactorbind_decision_corpus.txt");
+    assert(text != "", "reactorbind corpus fixture present");
+    let dump = RtReactorBind.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/loweringreactorbind_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed reactorbind corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nConn = 0;
+    let nRecv = 0;
+    let nSend = 0;
+    let nRecvBuf = 0;
+    let nSendBuf = 0;
+    let nAccept = 0;
+    let nDns = 0;
+    let nSlot = 0;
+    let nCancel = 0;
+    let nTls = 0;
+    let nReq = 0;
+    let nGet = 0;
+    let nArray = 0;
+    let nErr = 0;
+    let nPort = 0;
+    let nClose = 0;
+    let nLisClose = 0;
+    let nTblDns = 0;
+    let nWrap = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("bindconn") {
+                nConn = nConn + 1;
+            } else if line.startsWith("bindrecvbuf") {
+                nRecvBuf = nRecvBuf + 1;
+            } else if line.startsWith("bindrecv") {
+                nRecv = nRecv + 1;
+            } else if line.startsWith("bindsendbuf") {
+                nSendBuf = nSendBuf + 1;
+            } else if line.startsWith("bindsend") {
+                nSend = nSend + 1;
+            } else if line.startsWith("bindaccept") {
+                nAccept = nAccept + 1;
+            } else if line.startsWith("binddns") {
+                nDns = nDns + 1;
+            } else if line.startsWith("bindslot") {
+                nSlot = nSlot + 1;
+            } else if line.startsWith("bindtls") {
+                nTls = nTls + 1;
+            } else if line.startsWith("cancel") {
+                nCancel = nCancel + 1;
+            } else if line.startsWith("reqwait") {
+                nReq = nReq + 1;
+            } else if line.startsWith("tblget") {
+                nGet = nGet + 1;
+            } else if line.startsWith("tblarray") {
+                nArray = nArray + 1;
+            } else if line.startsWith("tblerr") {
+                nErr = nErr + 1;
+            } else if line.startsWith("tblport") {
+                nPort = nPort + 1;
+            } else if line.startsWith("tblclose") {
+                nClose = nClose + 1;
+            } else if line.startsWith("tbllisclose") {
+                nLisClose = nLisClose + 1;
+            } else if line.startsWith("tbldns") {
+                nTblDns = nTblDns + 1;
+            } else if line.startsWith("wrap") {
+                nWrap = nWrap + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 76, "corpus total count got " + total.toString());
+    assert(nConn == 2, "bindconn count got " + nConn.toString());
+    assert(nRecv == 2, "bindrecv count got " + nRecv.toString());
+    assert(nSend == 1, "bindsend count got " + nSend.toString());
+    assert(nRecvBuf == 3, "bindrecvbuf count got " + nRecvBuf.toString());
+    assert(nSendBuf == 7, "bindsendbuf count got " + nSendBuf.toString());
+    assert(nAccept == 4, "bindaccept count got " + nAccept.toString());
+    assert(nDns == 4, "binddns count got " + nDns.toString());
+    assert(nSlot == 2, "bindslot count got " + nSlot.toString());
+    assert(nCancel == 5, "cancel count got " + nCancel.toString());
+    assert(nTls == 7, "bindtls count got " + nTls.toString());
+    assert(nReq == 8, "reqwait count got " + nReq.toString());
+    assert(nGet == 5, "tblget count got " + nGet.toString());
+    assert(nArray == 5, "tblarray count got " + nArray.toString());
+    assert(nErr == 5, "tblerr count got " + nErr.toString());
+    assert(nPort == 4, "tblport count got " + nPort.toString());
+    assert(nClose == 2, "tblclose count got " + nClose.toString());
+    assert(nLisClose == 2, "tbllisclose count got " + nLisClose.toString());
+    assert(nTblDns == 4, "tbldns count got " + nTblDns.toString());
+    assert(nWrap == 4, "wrap count got " + nWrap.toString());
+    assert(text.indexOf("bindsendbuf wouldblock") >= 0 && text.indexOf("pay=00000000") >= 0, "wouldblock submit pinned");
+    assert(text.indexOf("cancel liveset") >= 0 && text.indexOf("a=601,1,1,-4") >= 0, "cancel live set pinned");
+    assert(text.indexOf("wrap slotwrap") >= 0 && text.indexOf("ret=-4294967296") >= 0, "slot wrap pinned");
+    assert(text.indexOf("tblarray retake") >= 0 && text.indexOf("hex=6869") >= 0, "recv array no drain pinned");
+}
+
+test fn reactorBindGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10BM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

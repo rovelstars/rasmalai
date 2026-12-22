@@ -13950,3 +13950,320 @@ request-table bookkeeping behind parked waits),
 which is the next consumer of the same pending and
 slot machinery this slice proved out, with the
 pending-row cancel window as its regression gate.
+
+## Slice 10bm: reactor bind decision pocket; wrappers deferred on the missing enqueue substrate
+
+Survey of `compiler/runtime/src/reactor.rs` (bind entries,
+`submit_op_bound`, `cancel_task_on`, the `OpSlot` impl, the
+wait entries, and the table readers), `tls.rs` (the three
+TLS binds and `try_tls`), the constructor shapes in
+`compiler/stdlib/src/net/lib.rnx`, the JIT symbol
+registration in `compiler/cranelift/src/jit/compile.rs`,
+and the 10v `RtReactorSim` surface, at HEAD 08e64815.
+
+### State ownership and every reader
+
+All bind state lives in the Rust reactor `Inner`: the
+connection state (socket table, token map, listeners,
+parked slots and the parked-by-handle index, deadline ops
+and heap, tombstoned tasks, DNS entries, pending DNS
+rows), the request queue (`by_handle` rows plus parked
+accepts), the last-error slot, and the atomics
+(`reactor_idle`, `tombstoned_any`). Each queued request
+owns an `OpSlot` (`state` mutex, `task` atomic, done and
+cancelled flags, condvar waiters). Handles and slots pack
+`(id << 32) | (local & 0xFFFFFFFF)`; reactor ids start at
+1, handles at local 1, slots at local 2, and the local
+counter wraps through the mask with no exhaustion arm, in
+both Rust and the sim.
+
+Readers of that state, each reached by tracing the text:
+
+- `poll_step` is the only mio readiness reader. It maps
+  each event token through the token map to a handle and
+  calls `retry_handle`, which runs `process_pending` over
+  the queued requests, then expires due deadlines.
+  `try_request` snapshots the slot first: a done slot
+  returns its result, a cancelled slot removes its
+  tombstone, and a live task found in the tombstone set
+  cancels the slot and returns -4 without executing.
+- `cancel_task_on` is the only tombstone writer. It sets
+  the any-flag, inserts the task, scans parked slots,
+  DNS entries, and deadline ops (pruning done deadline
+  entries in the same pass), cancels every match, then
+  scans the queued rows, cancels those matches, and
+  wakes the reactor unconditionally. `OpSlot.cancel`
+  settles a live slot to -4 with no signal, and
+  `OpSlot.complete` on a cancelled slot also settles to
+  -4 with no signal, so a cancelled task is never
+  signaled from either arm. `bind_task` late-signals
+  only when the previous task was non-positive, the slot
+  is done, and it was not cancelled; rebinding over a
+  live task id never signals.
+- `submit_op_bound` registers the deadline first (the
+  deadline row survives an enqueue failure), binds the
+  task, then enqueues. An enqueue lock failure returns
+  -1 with the slot bound and unqueued. The wake rule is
+  deadline-before-poll-at or not-direct-tried or reactor
+  thread present, then idle-only. Direct-tried is the
+  Rust match: Read only with a recv buffer, Write,
+  Accept, and Connect always.
+- The close paths complete queued (and, for listeners,
+  parked) slots at -1 after flushing and deregistering,
+  then clear the token. TLS sessions sit in the same
+  tables by handle, and `insert_tls_session` rewrites a
+  handle's tokens, so any wrapper-owned handle would be
+  invisible to TLS keying as well as to the poll loop.
+- The compiler reaches the bind entries three ways, and
+  only one is linkable: linked products take the archive
+  symbol by name, the Cranelift JIT registers the Rust
+  function pointers directly (`compile.rs` symbol table),
+  and the interpreter dispatch in `machine/builtin.rs`
+  calls the Rust impls. A trampoline wrapper would serve
+  linked products only. That limit is the same named one
+  from 10bb and 10be, and it is not the blocker here; the
+  blocker is below.
+
+### Per-symbol verdicts
+
+Decision column: landed means `RtReactorBind` transcribes
+the branches over the sim (scripted substrate outcomes in
+the 10v shape). Wrapper column: every execution wrapper
+is deferred for the one structural reason at the end of
+this subsection, plus the per-symbol execution coupling
+named in its row.
+
+| Symbol | Rust body | State touched | Decision | Wrapper |
+| --- | --- | --- | --- | --- |
+| `__rnx_reactor_bind_connect` | `submit_op_bound`, Connect, no deadline | slot task, queue row, wake flag | landed | deferred: body is the substrate enqueue itself |
+| `__rnx_reactor_bind_recv` | `submit_op_bound`, Read, `max`, no recv buffer | slot task, queue row, wake (not direct-tried) | landed | deferred: same |
+| `__rnx_reactor_bind_send` | `submit_op_bound`, Write, one byte `as u8` | slot task, queue row, payload truncation | landed | deferred: same |
+| `__rnx_reactor_bind_recv_buf` | `submit_op_bound`, Read with recv buffer, off, len, timeout deadline | deadline row, slot task, queue row | landed | deferred: same; multi-line signature at reactor.rs:2308 pinned in the 10ao record |
+| `__rnx_reactor_bind_send_buf` | bounds check over substrate byte-buffer state, then `direct_send_buf_code`, then `submit_op_bound` on WouldBlock | last error, entry error, direct stream write, slot task, queue row | landed | deferred: the direct arm writes the stream inline before any submit; needs a direct substrate entry |
+| `__rnx_reactor_bind_accept` | listener check, fresh slot bound, `try_accept` inline, else enqueue Accept | listener row, new stream handle and token in the target reactor, slot settle or queue row | landed | deferred: `try_accept` executes accept plus register inline; a wrapper adds nothing until the listener row moves (10bh precedent) |
+| `__rnx_reactor_bind_dns` | DNS entry slot lookup, `bind_task` | DNS row slot task, late signal on done slot | landed | deferred: closest to pure bookkeeping, but the DNS table and its slot fetch have no export |
+| `__rnx_reactor_bind_handshake` | `tls_live` gate, fresh slot bound, `try_tls` inline, else enqueue | TLS session, slot settle or queue row | landed (decision arms) | deferred permanently: `try_tls` is rustls execution |
+| `__rnx_reactor_bind_tls_recv` | `tls_live` gate, then `submit_op_bound` TlsRead | TLS session gate, slot task, queue row | landed (decision arms) | deferred permanently: session execution is rustls; the gate and submit shape are the only portable part |
+| `__rnx_reactor_bind_tls_send` | `tls_live` gate, then `submit_op_bound` TlsWrite, one byte | same | landed (decision arms) | deferred permanently: same |
+| `__rnx_reactor_cancel_task` | `task <= 0` rejected; per-reactor `cancel_task_on` scan; returns 0 | tombstone set and any-flag, parked, DNS, deadline, and queued slot cancels, wake | landed | stays substrate: the scan is the atomic unit, like `poll_step`; no decomposition proposed |
+| `bind_slot_task` (internal, no C export) | parked slot lookup by `abs(slot_id)`, `bind_task` | parked slot task, late signal | landed | no symbol to cover; decision only |
+
+Reactor-request records (`rnx_net_connect_wait`,
+`rnx_net_recv_or_wait`, `rnx_net_send_or_wait`,
+`rnx_net_send_buf`, `rnx_net_listener_accept_wait`,
+`rnx_dns_lookup_wait`): all six are the `submit_op` park
+shape (ensure reactor thread, optional deadline, enqueue,
+wake, then park on the slot condvar) or a parked/DNS wait
+over an existing slot. Decisions landed: enqueue and wake
+effects, the modeled park instant returning the current
+slot result, scripted settles through the sim drain and
+retry paths, and the enqueue-failure -1 that leaves the
+slot unqueued. Wrappers deferred: a wrapper-owned slot
+has no Rust condvar to park on and no poll path to settle
+it, so the park itself needs a substrate entry. Note the
+accept wait takes the positive parked slot id (the
+stdlib caller negates the parked encoding before calling;
+`parked_wait` rejects ids at or below 1), and the facade
+mirrors that.
+
+Reactor-table records (`rnx_net_recv_get`,
+`rnx_net_recv_array`, `rnx_net_close`,
+`rnx_net_error_text`, `rnx_net_take_error`,
+`rnx_net_listener_port`, `rnx_net_listener_close`,
+`rnx_dns_lookup_get`, `rnx_dns_lookup_error`): decisions
+landed over the sim rows, including the two arms a
+wrapper slice must not fumble: `net_recv_take` copies the
+read-buffer prefix without draining it, and the DNS get
+and error reads remove the row (a missing row reads empty
+for get and `DNS resolution failed` for error).
+`listener_port` has no sim row field, so its
+`local_addr` outcome is a scripted parameter. Wrappers
+deferred: each body is a direct read or removal on the
+Rust tables (the `take_error` stream call, `local_addr`,
+token clearing and slot completes on close), so a wrapper
+today would only rename the Rust body behind per-symbol
+accessor exports. `rnx_net_error_text` is already
+consumed as substrate by the landed net wrappers and is
+unchanged.
+
+The structural blocker for every execution wrapper above
+is one missing substrate surface, and it is not a
+small-pattern (10at, 10az, 10bg) addition: the bind
+entries are themselves the substrate, so a wrapper named
+`__rnx_reactor_bind_*` over a weakened archive would call
+itself. The wrapper-doable decomposition (10bg shape)
+needs the queue, slot, deadline, and direct-write
+primitives exposed first, with the payload copy and the
+deadline `Instant` built substrate-side. Proposed
+surface, named for a parent-decided runtime slice, each
+with a freestanding twin and a `host_exports.txt` entry:
+
+- `__rnx_reactor_enqueue_bound(op: i64, handle: i64,
+  max: i64, payload: *const u8, payload_len: i64,
+  recv_buf: i64, buf_off: i64, buf_len: i64,
+  timeout_ms: i64, task: i64) -> i64`: builds the fresh
+  slot and the timeout deadline substrate-side, copies
+  the payload, and runs `submit_op_bound` verbatim
+  (op codes are the Rust `Op` declaration order). Covers
+  connect, recv, send, recv_buf, tls_recv, tls_send.
+- `__rnx_reactor_submit_park(op: i64, handle: i64,
+  max: i64, payload: *const u8, payload_len: i64) -> i64`:
+  runs `submit_op` verbatim and returns the park result.
+  Covers connect_wait, recv_or_wait, send_or_wait,
+  send_buf (all four have no deadline and no recv buffer
+  in the Rust bodies).
+- `__rnx_reactor_direct_send_buf(handle: i64, buf: i64,
+  off: i64, len: i64) -> i64`: runs
+  `direct_send_buf_code` verbatim, including the entry
+  error write on failure. The bounds check stays
+  wrapper-side over the substrate byte-buffer accessors
+  (`rnx_bytes_len` and friends are already exported).
+- `__rnx_reactor_bind_existing(kind: i64, id: i64,
+  task: i64) -> i64`: kind 0 binds the DNS entry slot,
+  kind 1 binds the parked slot by absolute id. Covers
+  bind_dns and the internal `bind_slot_task` shape.
+
+Accept and handshake stay deferred even with that
+surface: both execute their first attempt inline
+(`try_accept`, `try_tls`) against table rows a wrapper
+cannot construct, so their wrappers add nothing until
+the listener row and the TLS session move, and the TLS
+binds stay substrate permanently under the 10ao
+boundary, confirmed here.
+
+### Landed pocket
+
+`RtReactorBind` appended to `lib.rnx` (+497 lines) over
+an `RtReactorSim`: `submitBound` and `submitPark` are the
+two Rust entry shapes with the enqueue outcome scripted;
+the ten bind methods construct requests exactly as the
+Rust bodies do (byte truncation on send payloads, the
+send_buf bounds check before the direct arm, the
+direct-signal arm returning 0 with the count signaled,
+the task-zero arm returning the direct code, accept
+binding before `try_accept` and returning -1 on enqueue
+failure with no wake, DNS and parked-slot binds through
+the sim lookups, the TLS live gate before any slot
+allocates); `cancelTask` delegates to the sim scan;
+the six request methods use the park shape; the nine
+table methods delegate to the sim rows. The 10v sim is
+extended by composition only; no sim method semantics
+changed.
+
+### Equivalence evidence
+
+- The oracle (`target/10bm-out/oracle/gen.py`, kept out
+  of git) transcribes the same branches over a mini
+  model and generated
+  `tests/loweringreactorbind_fixtures/loweringreactorbind_decision_corpus.txt`
+  (76 lines: bindconn 2, bindrecv 2, bindsend 1,
+  bindrecvbuf 3, bindsendbuf 7, bindaccept 4, binddns 4,
+  bindslot 2, cancel 5, bindtls 7, reqwait 8, tblget 5,
+  tblarray 5, tblerr 5, tblport 4, tblclose 2,
+  tbllisclose 2, tbldns 4, wrap 4) twice byte-identical
+  (md5 `0c6939bb225531064074e1f4ec84d731` both runs).
+  The rnx recomputation matches the fixture byte for
+  byte, counts are asserted in-test per prefix, and the
+  gated dump (`RNX_10BM_DUMP_DIR`) diffed identical
+  against the fixture. The gated 10bf dump is unchanged
+  (md5 `a704d4de1913284b1ecc2c338af6658a`, identical to
+  the committed fixture), so the pocket append changed
+  no prior corpus.
+- Directed tests (`tests/reactor_bind_decisions.rnx`, 10
+  tests): connect/recv/send settle through a modeled
+  drain (byte truncation, enqueue-fail slot left bound),
+  send_buf arms (bounds text, task-zero direct, direct
+  signal, missing-handle signal, WouldBlock submit then
+  settle), recv_buf deadline registration surviving an
+  enqueue failure and expiring to -3, accept
+  bind-then-retry settle with the stream handle signal,
+  DNS and parked-slot binds inside the cancel live set
+  (cancelled DNS settles -4 with the ip landing, parked
+  wait settles -4), the cancel window (survivor settles
+  and signals, cancelled task never signals, late bind
+  signals a done slot, rebind over a live task does not),
+  TLS gate arms (dead allocates no slot), park shape
+  (reactor-thread flag, modeled pending instant, accept
+  wait round trip), table records (recv-array no drain,
+  take-once error texts, close completing queued slots,
+  DNS row removal), and the handle and slot wrap edges
+  (`ret=-4294967296` after the local max, the counter
+  itself never wrapping).
+- Targeted subsets on the stable binary copy (rebuilt
+  cli copied to `target/10bm-out/rnx-stable` before any
+  probe, per the 10bj embedding lesson): `reactorBind`
+  filter 18 passed (10 directed, 2 corpus, 6 pre-existing
+  foreign-declaration), `loweringNet` 10 passed,
+  `loweringDns` 2 passed. `rnx fmt --check` clean on
+  every touched `.rnx` file. No full suite run, per the
+  targeted verification policy for this slice.
+- Substrate-side evidence for the deferral gate: the
+  four named Rust reactor tests that drive the real bind
+  entries through poll and cancel pass
+  (`recv_buf_lands_in_caller_buffer`,
+  `cancelled_op_does_not_execute_or_signal`,
+  `pending_cancel_during_window_settles_minus4_and_late_fail_lands`,
+  `dns_submit_cancel_before_submit_settles_minus4_and_late_row_is_rejected`).
+  `nm` on the built `libruntime_native.a` shows all ten
+  `__rnx_reactor_bind_*` symbols plus
+  `__rnx_reactor_cancel_task` as T (substrate), and
+  `trampoline_lowering.rnx` is untouched with its 60
+  export functions, so the wrapper object T set is the
+  prior 60 with substrate-only undefined references.
+  No mixed-link probe was run because no wrapper landed;
+  that gate (bind to drive to settle byte-identical,
+  cancel windows, slot reuse after settle, fd counts
+  equal) belongs to the slice that lands the enqueue
+  surface above, with the named Rust tests here as its
+  substrate baseline.
+
+Accepted limits, named: enqueue lock failure, `tls_live`,
+the `try_tls` outcome, the `try_accept` row fields, and
+the listener `local_addr` outcome are scripted
+parameters (the 10v shape); the five-second park timeout
+is modeled as the slot state at the decision instant,
+never as elapsed time; an unknown send_buf buffer id
+reads as the bounds text in the model, where the Rust
+body dereferences the caller's pointer (a bogus non-null
+pointer is caller-side UB the wrapper slice must define);
+the TLS decision arms model the live gate and the
+try-first submit shape only, never session execution;
+the JIT and interpreter reach the Rust bind impls
+directly, so a future wrapper serves linked products
+only.
+
+Deferred, named: execution wrappers for all ten binds,
+the cancel scan, the six request records, and the nine
+table records, blocked on the proposed enqueue surface
+(`enqueue_bound`, `submit_park`, `direct_send_buf`,
+`bind_existing`, each with freestanding twin and host
+export); the accept wrapper (no value until the listener
+row is wrapper-owned); the TLS binds (permanent
+substrate, rustls). Cli verdict: no symbol joins
+`LOWERING_COVERED` this slice (the set stays at 60, and
+`compiler/cli/src/cmd/trampoline.rs` is untouched), and
+no new trampoline source joins the embedding, so no
+cache key changes.
+
+Stage B remaining after 10bm: the `reactor-bind` 10,
+`reactor-request` 6, and `reactor-table` 9 records in
+`RtTrampolineMap` stay uncovered as classes, behind the
+proposed enqueue surface and the still-Rust poll driver
+(`poll_step`, `process_pending`, `try_request`) that
+settles every queued slot. The TLS-affine binds
+(handshake, tls_recv, tls_send) are permanently
+substrate and leave the remaining set once that boundary
+is accepted in the map. Everything else classified
+before this slice keeps its verdict.
+
+Recommended next slice: the enqueue substrate family in
+`compiler/runtime` in the 10bg shape (`enqueue_bound`,
+`submit_park`, `direct_send_buf`, `bind_existing`, with
+freestanding twins and host-export entries), then
+connect, recv, send, and recv_buf wrappers over it
+behind the mixed-link probe (wrapper-bound task driven
+to completion through the Rust poll path, settle codes
+and texts byte-identical, cancel windows, slot reuse,
+fd counts equal), then the send_buf direct arm and the
+park-shape request wrappers. Accept and TLS stay
+deferred as named above.

@@ -1,0 +1,266 @@
+//! Phase 10bm directed tests: RtReactorBind decisions over
+//! RtReactorSim, driving the modeled settle paths (drain,
+//! retry, expiry) after the bind, park, and table decisions
+//! transcribed from reactor.rs and tls.rs.
+import {
+    RtReactorBind,
+    RtReactorSim
+} from "../lib";
+
+fn feedBytes(sim: RtReactorSim, handle: Int, bytes: Array<Int>): Void {
+    let at = sim.socketIndex(handle);
+    assert(at >= 0, "socket present");
+    let i = 0;
+    while i < bytes.length() {
+        sim.sockets[at].readAvail.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+test fn reactorBindConnectRecvSendSettle(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    let sat = sim.socketIndex(7);
+    sim.sockets[sat].connKind = 1;
+    assert(bind.bindConnect(7, 501, true) == 0, "bind connect submits");
+    let connSlot: Int = sim.slots.length() - 1;
+    sim.drainQueue();
+    assert(sim.slotDone(connSlot) && sim.slotResult(connSlot) == 0, "connect settles 0 on drain");
+    assert(sim.eventDump().indexOf("sig:501:0") >= 0, "connect signals task");
+    feedBytes(sim, 7, [104, 105]);
+    assert(bind.bindRecv(7, 16, 502, true) == 0, "bind recv submits");
+    let recvSlot: Int = sim.slots.length() - 1;
+    sim.drainQueue();
+    assert(sim.slotResult(recvSlot) == 2, "recv settles byte count");
+    assert(bind.tblRecvGet(7, 0) == 104 && bind.tblRecvGet(7, 1) == 105, "recv bytes land in read buf");
+    assert(bind.bindSend(7, 321, 503, true) == 0, "bind send submits truncated byte");
+    let sendSlot: Int = sim.slots.length() - 1;
+    assert(bind.lastPayloadHex(7) == "41", "send payload truncated to one byte");
+    sim.drainQueue();
+    assert(sim.slotDone(sendSlot), "send settles on drain");
+    assert(bind.bindConnect(7, 504, false) == 0 - 1, "enqueue fail returns -1");
+    let failSlot: Int = sim.slots.length() - 1;
+    assert(sim.slots[failSlot].task == 504 && !sim.slotDone(failSlot), "enqueue fail leaves slot bound unqueued");
+}
+
+test fn reactorBindSendBufArmsDrive(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    sim.bufferNew(5550001, 16);
+    assert(bind.bindSendBuf(7, 0, 0, 4, 601, 0 - 1, 1000, true) == 0 - 1, "null buffer rejected");
+    assert(sim.lastErr == "send failed: byte buffer out of bounds", "null buffer text");
+    assert(bind.bindSendBuf(7, 5550001, 15, 2, 601, 0 - 1, 1000, true) == 0 - 1, "oob rejected before direct");
+    assert(bind.bindSendBuf(7, 5550001, 0, 0, 0, 0 - 1, 1000, true) == 0, "len zero task zero direct 0");
+    assert(bind.bindSendBuf(7, 5550001, 0, 4, 0, 0 - 1, 1000, true) == 4, "task zero returns direct count");
+    assert(bind.bindSendBuf(7, 5550001, 0, 4, 602, 0 - 1, 1000, true) == 0, "direct arm returns 0 with task");
+    assert(sim.eventDump().indexOf("sig:602:4") >= 0, "direct arm signals count");
+    assert(bind.bindSendBuf(424242, 5550001, 0, 4, 603, 0 - 1, 1000, true) == 0, "missing handle direct arm returns 0");
+    assert(sim.eventDump().indexOf("sig:603:-1") >= 0, "missing handle signals -1");
+    let sat = sim.socketIndex(7);
+    sim.sockets[sat].writeBudget = 0;
+    assert(bind.bindSendBuf(7, 5550001, 0, 4, 604, 0 - 1, 1000, true) == 0, "wouldblock submits bound");
+    let slot: Int = sim.slots.length() - 1;
+    assert(!sim.slotDone(slot), "wouldblock slot pending");
+    sim.sockets[sat].writeBudget = 0 - 1;
+    sim.drainQueue();
+    assert(sim.slotDone(slot) && sim.slotResult(slot) == 4, "wouldblock settles after drain");
+}
+
+test fn reactorBindRecvBufDeadlineAndEnqueueFail(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    sim.bufferNew(5550001, 16);
+    assert(bind.bindRecvBuf(7, 5550001, 0, 8, 701, 500, 1000, true) == 0, "deadline recv submits");
+    let slot: Int = sim.slots.length() - 1;
+    assert(sim.dlOps.length() == 1, "deadline op registered before bind");
+    let qBefore: Int = bind.queueTotal();
+    assert(bind.bindRecvBuf(7, 5550001, 0, 8, 702, 700, 1000, false) == 0 - 1, "enqueue fail -1");
+    assert(sim.dlOps.length() == 2 && bind.queueTotal() == qBefore, "enqueue fail keeps deadline op queues nothing");
+    sim.expireDue(2000);
+    assert(sim.slotDone(slot) && sim.slotResult(slot) == 0 - 3, "deadline expiry settles -3");
+}
+
+test fn reactorBindAcceptDrive(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerListener(9, 77);
+    assert(bind.bindAccept(424242, 801, true) == 0 - 1 && sim.slots.length() == 0, "missing listener allocates no slot");
+    assert(bind.bindAccept(9, 802, true) == 0, "accept binds queued");
+    let slot: Int = sim.slots.length() - 1;
+    assert(!sim.slotDone(slot), "accept slot pending");
+    let lat = sim.listenerIndex(9);
+    sim.listeners[lat].pend = 1;
+    sim.retryHandle(9);
+    assert(sim.slotDone(slot) && sim.slotResult(slot) > 0, "retry completes accept with stream handle");
+    assert(sim.eventDump().indexOf("sig:802:" + sim.slotResult(slot).toString()) >= 0, "accept signals stream handle");
+    assert(bind.bindAccept(9, 803, false) == 0 - 1, "enqueue fail accept -1");
+    let failSlot: Int = sim.slots.length() - 1;
+    assert(sim.slots[failSlot].task == 803 && !sim.slotDone(failSlot), "enqueue fail accept slot bound orphan");
+}
+
+test fn reactorBindDnsSlotAndCancelLiveSet(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    sim.registerListener(9, 77);
+    let dnsId: Int = sim.dnsLookupStart("example.test", false, "");
+    assert(bind.bindDns(dnsId, 901) == 0, "bind dns ok");
+    assert(bind.cancelTask(901) == 0, "cancel dns task");
+    sim.dnsComplete(dnsId, true, "93.184.216.34", "");
+    let dnsAt: Int = sim.dnsIndexOf(dnsId);
+    assert(sim.slotResult(sim.dnsRecs[dnsAt].slotIdx) == 0 - 4, "cancelled dns settles -4 ip still lands");
+    assert(bind.tblDnsGet(dnsId) == "93.184.216.34", "cancelled dns ip readable");
+    assert(bind.bindDns(987654321, 902) == 0 - 1, "bind dns missing -1");
+    let parked: Int = sim.listenerAcceptStart(9);
+    assert(parked < 0, "accept parks negative slot id");
+    assert(bind.bindSlotTask(parked, 903) == 0, "bind parked slot via negative id");
+    assert(bind.cancelTask(903) == 0, "cancel parked task");
+    assert(bind.reqAcceptWait(0 - parked) == 0 - 4, "parked wait settles -4 after cancel");
+    assert(bind.bindSlotTask(98765, 904) == 0 - 1, "bind slot missing -1");
+    assert(bind.cancelTask(0) == 0 - 1 && bind.cancelTask(0 - 5) == 0 - 1, "cancel nonpositive rejected");
+}
+
+test fn reactorBindCancelWindowSettle(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    assert(bind.bindRecv(7, 8, 601, true) == 0, "first recv binds");
+    let slotA: Int = sim.slots.length() - 1;
+    assert(bind.bindRecv(7, 8, 602, true) == 0, "second recv binds");
+    let slotB: Int = sim.slots.length() - 1;
+    assert(bind.cancelTask(601) == 0, "cancel first task");
+    assert(sim.slotResult(slotA) == 0 - 4 && !sim.slotDone(slotB), "live set: A cancelled B live");
+    feedBytes(sim, 7, [65, 66]);
+    sim.drainQueue();
+    assert(sim.slotResult(slotB) == 2, "survivor settles bytes");
+    let ev: String = sim.eventDump();
+    assert(ev.indexOf("sig:601") < 0, "cancelled task never signaled");
+    assert(ev.indexOf("sig:602:2") >= 0, "survivor signaled");
+    let late: Int = sim.dnsLookupStart("late.test", false, "");
+    sim.dnsComplete(late, true, "192.0.2.5", "");
+    assert(bind.bindDns(late, 603) == 0, "late bind ok");
+    let lateAt: Int = sim.dnsIndexOf(late);
+    assert(firstSigAfter(sim, 603), "late bind signals done slot");
+    assert(dnsSlotResult(sim, lateAt) == 0, "late bind result preserved");
+    assert(bind.bindDns(late, 604) == 0, "rebind ok");
+    assert(sim.eventDump().indexOf("sig:604") < 0, "rebind over live task does not signal");
+}
+
+fn firstSigAfter(sim: RtReactorSim, task: Int): Bool {
+    return sim.eventDump().indexOf("sig:" + task.toString() + ":0") >= 0;
+}
+
+fn dnsSlotResult(sim: RtReactorSim, at: Int): Int {
+    return sim.slotResult(sim.dnsRecs[at].slotIdx);
+}
+
+test fn reactorBindTlsGateArms(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    let before: Int = sim.slots.length();
+    assert(bind.bindHandshake(7, 701, false, true, 0, true) == 0 - 1, "dead handshake rejected");
+    assert(bind.bindTlsRecv(7, 16, 702, false, true) == 0 - 1, "dead tls recv rejected");
+    assert(bind.bindTlsSend(7, 65, 703, false, true) == 0 - 1, "dead tls send rejected");
+    assert(sim.slots.length() == before, "dead gates allocate no slot");
+    assert(bind.bindHandshake(7, 704, true, false, 0, true) == 0, "live handshake submits");
+    let hsSlot: Int = sim.slots.length() - 1;
+    assert(!sim.slotDone(hsSlot), "handshake pending");
+    assert(bind.bindHandshake(7, 705, true, true, 0, true) == 0, "live handshake immediate");
+    assert(sim.eventDump().indexOf("sig:705:0") >= 0, "handshake immediate signals");
+    assert(bind.bindHandshake(7, 706, true, false, 0, false) == 0 - 1, "handshake enqueue fail -1");
+    assert(bind.bindTlsRecv(7, 16, 707, true, true) == 0, "live tls recv submits");
+    assert(bind.bindTlsSend(7, 511, 708, true, true) == 0, "live tls send submits");
+    assert(bind.lastPayloadHex(7) == "ff", "tls send payload truncated");
+}
+
+test fn reactorBindReqWaitParkShape(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    let sat = sim.socketIndex(7);
+    sim.sockets[sat].connKind = 1;
+    assert(bind.reqConnectWait(7, true) == 0 - 1, "connect wait modeled pending instant");
+    let slot: Int = sim.slots.length() - 1;
+    assert(sim.reactorThread, "park shape ensures reactor thread flag");
+    sim.drainQueue();
+    assert(sim.slotParkResult(slot) == 0, "connect wait settles 0 after drain");
+    assert(bind.reqSendBuf(7, [65, 300, 66], true) == 0 - 1, "send buf modeled pending instant");
+    assert(bind.lastPayloadHex(7) == "412c42", "send buf payload truncated per byte");
+    assert(bind.reqRecvOrWait(7, 16, false) == 0 - 1, "recv wait enqueue fail -1");
+    let dnsId: Int = sim.dnsLookupStart("wait.test", false, "");
+    assert(bind.reqDnsWait(dnsId) == 0 - 1, "dns wait pending modeled");
+    sim.dnsComplete(dnsId, true, "192.0.2.9", "");
+    assert(bind.reqDnsWait(dnsId) == 0, "dns wait settles after complete");
+    let sim2 = new RtReactorSim(1);
+    let bind2 = new RtReactorBind(sim2);
+    sim2.registerListener(9, 77);
+    let parked: Int = sim2.listenerAcceptStart(9);
+    assert(parked < 0, "accept parked");
+    let lat2 = sim2.listenerIndex(9);
+    sim2.listeners[lat2].pend = 1;
+    sim2.retryHandle(9);
+    assert(bind2.reqAcceptWait(0 - parked) > 0, "accept wait returns stream handle");
+}
+
+test fn reactorBindTableRecordsDrive(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerSocket(7, 3);
+    let sat = sim.socketIndex(7);
+    sim.sockets[sat].readBuf = [104, 105, 106];
+    assert(bind.tblRecvGet(7, 0) == 104 && bind.tblRecvGet(7, 2) == 106, "recv get hits");
+    assert(bind.tblRecvGet(7, 3) == 0 - 1 && bind.tblRecvGet(7, 0 - 1) == 0 - 1, "recv get misses -1");
+    assert(bind.tblRecvArray(7, 2) == "6869", "recv array prefix");
+    assert(bind.tblRecvArray(7, 2) == "6869", "recv array does not drain");
+    assert(bind.tblRecvArray(7, 0) == "" && bind.tblRecvArray(7, 0 - 3) == "", "recv array empty arms");
+    sim.sockets[sat].connKind = 2;
+    sim.sockets[sat].connCode = 111;
+    sim.sockets[sat].connErr = "Connection refused (os error 111)";
+    assert(bind.tblTakeError(7) == 111, "take error code");
+    assert(bind.tblErrorText(7) == "connect failed: Connection refused (os error 111)", "error text taken");
+    assert(bind.tblErrorText(7) == "", "error text once only");
+    sim.lastErr = "bind failed: x";
+    assert(bind.tblErrorText(0 - 1) == "bind failed: x", "negative handle takes last error");
+    assert(bind.tblErrorText(0 - 1) == "", "last error once only");
+    assert(bind.bindRecv(7, 8, 801, true) == 0, "queued recv before close");
+    let slot: Int = sim.slots.length() - 1;
+    assert(bind.tblClose(7) == 0, "close ok");
+    assert(sim.slotResult(slot) == 0 - 1, "close completes queued -1");
+    assert(bind.tblClose(7) == 0 - 1, "second close -1");
+    assert(bind.tblRecvGet(7, 0) == 0 - 1, "recv after close -1");
+    sim.registerListener(9, 77);
+    assert(bind.tblListenerPort(9, true, 8080) == 8080, "listener port");
+    assert(bind.tblListenerPort(9, false, 8080) == 0 - 1, "listener port unavailable -1");
+    assert(bind.tblListenerClose(9) == 0, "listener close ok");
+    assert(bind.tblListenerPort(9, true, 8080) == 0 - 1, "port after close -1");
+    assert(bind.tblListenerClose(9) == 0 - 1, "second listener close -1");
+    let dnsId: Int = sim.dnsLookupStart("127.0.0.1", true, "127.0.0.1");
+    assert(bind.tblDnsGet(dnsId) == "127.0.0.1", "dns get ip");
+    assert(bind.tblDnsGet(dnsId) == "", "dns get removes row");
+    assert(bind.tblDnsError(dnsId) == "DNS resolution failed", "dns error missing default");
+}
+
+test fn reactorBindWrapEdges(): Void {
+    let sim = new RtReactorSim(1);
+    let bind = new RtReactorBind(sim);
+    sim.registerListener(9, 77);
+    sim.nextSlot = 4294967295;
+    let p1: Int = sim.listenerAcceptStart(9);
+    assert(p1 == 0 - 8589934591, "parked slot at local max");
+    assert(bind.bindSlotTask(p1, 901) == 0, "bind max slot");
+    let p2: Int = sim.listenerAcceptStart(9);
+    assert(p2 == 0 - 4294967296, "parked slot wraps local to zero");
+    assert(bind.bindSlotTask(p2, 902) == 0, "bind wrapped slot");
+    sim.nextHandle = 4294967295;
+    let lat = sim.listenerIndex(9);
+    sim.listeners[lat].pend = 1;
+    assert(sim.listenerAcceptStart(9) == 8589934591, "stream handle at local max");
+    sim.listeners[lat].pend = 1;
+    assert(sim.listenerAcceptStart(9) == 4294967296, "stream handle local wraps");
+    assert(sim.packRef(1, 4294967297) == 4294967297, "pack masks local");
+    assert(sim.packRef(2, 0 - 1) == 12884901887, "pack negative local masks to max");
+}

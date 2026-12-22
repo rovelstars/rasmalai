@@ -30746,3 +30746,500 @@ export class RtLoweringDns {
         return 5000;
     }
 }
+
+// Phase 10bm: the reactor bind class decisions over
+// RtReactorSim, transcribed branch for branch from
+// reactor.rs and tls.rs: submit_op_bound (deadline register,
+// bind_task, enqueue-or--1, wake rule), the ten
+// __rnx_reactor_bind_* entry shapes (direct-send arms for
+// send_buf, try-first arms for accept and handshake, the
+// live gate for the TLS binds), cancel_task over parked,
+// dns, deadline, and queued scans, the submit_op park
+// shape behind the reactor-request wait records, and the
+// reactor-table read records. Substrate outcomes Rust gets
+// synchronously (try_accept, try_tls, enqueue lock failure,
+// tls_live, listener local_addr) arrive as scripted
+// parameters, the 10v and 10bf shape. Execution wrappers
+// are NOT landed: the bind entries are themselves the
+// substrate over queue and slot state no export exposes,
+// so a wrapper definition would need the proposed
+// enqueue substrate named in the README 10bm section.
+export class RtReactorBind {
+    let sim: RtReactorSim;
+
+    init(simIn: RtReactorSim) {
+        this.sim = simIn;
+    }
+
+    fn slotState(idx: Int): String {
+        if !this.sim.slotValid(idx) {
+            return "absent";
+        }
+        let slot = this.sim.slots[idx];
+        return slot.task.toString() + "," + rtReactorBit(slot.done).toString() + "," + rtReactorBit(slot.cancelled).toString() + "," + slot.result.toString();
+    }
+
+    fn queueTotal(): Int {
+        let n: Int = 0;
+        let i: Int = 0;
+        while i < this.sim.qQueues.length() {
+            n = n + this.sim.qQueues[i].length();
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn lastPayloadHex(handle: Int): String {
+        let at: Int = this.sim.queueIndexOf(this.sim.qHandles, handle);
+        if at < 0 {
+            return "~";
+        }
+        let row = this.sim.qQueues[at];
+        if row.length() == 0 {
+            return "~";
+        }
+        return rtReactorHex(row[row.length() - 1].payload);
+    }
+
+    fn submitBound(req: RtReactorReqRec, task: Int, enqueueOk: Bool): Int {
+        let needWake: Bool = false;
+        if req.dlHas {
+            needWake = this.sim.registerDeadline(req.deadline, req.handle, req.op, req.slotIdx);
+        }
+        this.sim.slotBindTask(req.slotIdx, task);
+        if !enqueueOk {
+            return 0 - 1;
+        }
+        this.sim.queuePush(req);
+        if needWake || !this.sim.directTried(req) || this.sim.reactorThread {
+            this.sim.wakeIfIdle();
+        }
+        return 0;
+    }
+
+    fn submitPark(req: RtReactorReqRec, enqueueOk: Bool): Int {
+        this.sim.reactorThread = true;
+        if req.dlHas {
+            this.sim.registerDeadline(req.deadline, req.handle, req.op, req.slotIdx);
+        }
+        if !enqueueOk {
+            return 0 - 1;
+        }
+        this.sim.queuePush(req);
+        this.sim.wakeIfIdle();
+        return this.sim.slotParkResult(req.slotIdx);
+    }
+
+    fn bindConnect(handle: Int, task: Int, enqueueOk: Bool): Int {
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_CONNECT, 0, [], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn bindRecv(handle: Int, max: Int, task: Int, enqueueOk: Bool): Int {
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_READ, max, [], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn bindSend(handle: Int, byte: Int, task: Int, enqueueOk: Bool): Int {
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_WRITE, 0, [byte & 255], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn bindRecvBuf(handle: Int, buf: Int, off: Int, len: Int, task: Int, timeoutMs: Int, now: Int, enqueueOk: Bool): Int {
+        let dl = this.sim.deadlineFromTimeoutMs(timeoutMs, now);
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_READ, len, [], slotIdx, buf, off, len, dl.has, dl.result, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn bindSendBuf(handle: Int, bufId: Int, off: Int, len: Int, task: Int, timeoutMs: Int, now: Int, enqueueOk: Bool): Int {
+        if bufId == 0 {
+            this.sim.lastErr = "send failed: byte buffer out of bounds";
+            return 0 - 1;
+        }
+        let bat: Int = this.sim.bufferIndexOf(bufId);
+        if bat < 0 {
+            this.sim.lastErr = "send failed: byte buffer out of bounds";
+            return 0 - 1;
+        }
+        let total: Int = this.sim.buffers[bat].data.length();
+        if off < 0 || len < 0 || off > total || len > total - off {
+            this.sim.lastErr = "send failed: byte buffer out of bounds";
+            return 0 - 1;
+        }
+        let direct: Int = this.sim.directSendBufCode(handle, bufId, off, len);
+        if task == 0 {
+            return direct;
+        }
+        if direct != 0 - 2 {
+            this.sim.signalTask(task, direct);
+            return 0;
+        }
+        let payload: Array<Int> = [];
+        let i: Int = 0;
+        while i < len {
+            payload.push(this.sim.buffers[bat].data[off + i]);
+            i = i + 1;
+        }
+        let dl = this.sim.deadlineFromTimeoutMs(timeoutMs, now);
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_WRITE, 0, payload, slotIdx, 0, 0, 0, dl.has, dl.result, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn bindAccept(handle: Int, task: Int, enqueueOk: Bool): Int {
+        let lat: Int = this.sim.listenerIndex(handle);
+        if lat < 0 {
+            return 0 - 1;
+        }
+        if this.sim.listeners[lat].closed {
+            return 0 - 1;
+        }
+        let slotIdx: Int = this.sim.newSlot();
+        this.sim.slotBindTask(slotIdx, task);
+        let res = this.sim.tryAccept(handle, this.sim.currentReactorId);
+        if res.has {
+            this.sim.slotComplete(slotIdx, res.result);
+        } else {
+            if !enqueueOk {
+                return 0 - 1;
+            }
+            let req = new RtReactorReqRec(handle, RT_REACTOR_OP_ACCEPT, 0, [], slotIdx, 0, 0, 0, false, 0, this.sim.currentReactorId);
+            this.sim.queuePush(req);
+        }
+        this.sim.wakeIfIdle();
+        return 0;
+    }
+
+    fn bindDns(slotId: Int, task: Int): Int {
+        return this.sim.bindDns(slotId, task);
+    }
+
+    fn bindSlotTask(slotId: Int, task: Int): Int {
+        return this.sim.bindSlotTask(slotId, task);
+    }
+
+    fn cancelTask(task: Int): Int {
+        return this.sim.cancelTask(task);
+    }
+
+    fn bindHandshake(handle: Int, task: Int, tlsLive: Bool, tryHas: Bool, tryResult: Int, enqueueOk: Bool): Int {
+        if !tlsLive {
+            return 0 - 1;
+        }
+        let slotIdx: Int = this.sim.newSlot();
+        this.sim.slotBindTask(slotIdx, task);
+        if tryHas {
+            this.sim.slotComplete(slotIdx, tryResult);
+        } else {
+            if !enqueueOk {
+                return 0 - 1;
+            }
+            let req = new RtReactorReqRec(handle, RT_REACTOR_OP_TLS_HANDSHAKE, 0, [], slotIdx, 0, 0, 0, false, 0, 0);
+            this.sim.queuePush(req);
+        }
+        this.sim.wakeIfIdle();
+        return 0;
+    }
+
+    fn bindTlsRecv(handle: Int, max: Int, task: Int, tlsLive: Bool, enqueueOk: Bool): Int {
+        if !tlsLive {
+            return 0 - 1;
+        }
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_TLS_READ, max, [], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn bindTlsSend(handle: Int, byte: Int, task: Int, tlsLive: Bool, enqueueOk: Bool): Int {
+        if !tlsLive {
+            return 0 - 1;
+        }
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_TLS_WRITE, 0, [byte & 255], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitBound(req, task, enqueueOk);
+    }
+
+    fn reqConnectWait(handle: Int, enqueueOk: Bool): Int {
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_CONNECT, 0, [], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitPark(req, enqueueOk);
+    }
+
+    fn reqRecvOrWait(handle: Int, max: Int, enqueueOk: Bool): Int {
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_READ, max, [], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitPark(req, enqueueOk);
+    }
+
+    fn reqSendOrWait(handle: Int, byte: Int, enqueueOk: Bool): Int {
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_WRITE, 0, [byte & 255], slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitPark(req, enqueueOk);
+    }
+
+    fn reqSendBuf(handle: Int, payloadIn: Array<Int>, enqueueOk: Bool): Int {
+        let payload: Array<Int> = [];
+        let i: Int = 0;
+        while i < payloadIn.length() {
+            payload.push(payloadIn[i] & 255);
+            i = i + 1;
+        }
+        let slotIdx: Int = this.sim.newSlot();
+        let req = new RtReactorReqRec(handle, RT_REACTOR_OP_WRITE, 0, payload, slotIdx, 0, 0, 0, false, 0, 0);
+        return this.submitPark(req, enqueueOk);
+    }
+
+    fn reqAcceptWait(slotId: Int): Int {
+        return this.sim.parkedWait(slotId);
+    }
+
+    fn reqDnsWait(slotId: Int): Int {
+        return this.sim.dnsWait(slotId);
+    }
+
+    fn tblRecvGet(handle: Int, idx: Int): Int {
+        return this.sim.netRecvGet(handle, idx);
+    }
+
+    fn tblRecvArray(handle: Int, n: Int): String {
+        return this.sim.netRecvTakeHex(handle, n);
+    }
+
+    fn tblClose(handle: Int): Int {
+        return this.sim.netClose(handle);
+    }
+
+    fn tblListenerClose(handle: Int): Int {
+        return this.sim.netListenerClose(handle);
+    }
+
+    fn tblErrorText(handle: Int): String {
+        return this.sim.netErrorText(handle);
+    }
+
+    fn tblTakeError(handle: Int): Int {
+        return this.sim.netTakeError(handle);
+    }
+
+    fn tblListenerPort(handle: Int, portHas: Bool, port: Int): Int {
+        let lat: Int = this.sim.listenerIndex(handle);
+        if lat < 0 {
+            return 0 - 1;
+        }
+        if this.sim.listeners[lat].closed {
+            return 0 - 1;
+        }
+        if !portHas {
+            return 0 - 1;
+        }
+        return port;
+    }
+
+    fn tblDnsGet(slotId: Int): String {
+        return this.sim.dnsGet(slotId);
+    }
+
+    fn tblDnsError(slotId: Int): String {
+        return this.sim.dnsError(slotId);
+    }
+
+    fn line(prefix: String, ret: Int, extra: String): String {
+        return prefix + " ret=" + ret.toString() + " nh=" + this.sim.nextHandle.toString() + " ns=" + this.sim.nextSlot.toString() + " q=" + this.queueTotal().toString() + " dl=" + this.sim.dlOps.length().toString() + " last=" + this.sim.lastErr + " extra=" + extra + " ev=" + this.sim.eventDump();
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let sim = new RtReactorSim(1);
+        let bind = new RtReactorBind(sim);
+        sim.registerSocket(7, 3);
+        let sat0: Int = sim.socketIndex(7);
+        sim.sockets[sat0].readBuf = [104, 105, 106];
+        sim.bufferNew(5550001, 16);
+        sim.registerListener(9, 77);
+        let r0: Int = bind.bindConnect(7, 501, true);
+        parts.push(bind.line("bindconn ok", r0, "slot=" + bind.slotState(0)));
+        let r1: Int = bind.bindConnect(7, 502, false);
+        parts.push(bind.line("bindconn enqfail", r1, "slot=" + bind.slotState(1)));
+        let r2: Int = bind.bindRecv(7, 16, 503, true);
+        parts.push(bind.line("bindrecv plain", r2, "slot=" + bind.slotState(2)));
+        sim.idle = true;
+        let r3: Int = bind.bindRecv(7, 16, 504, true);
+        parts.push(bind.line("bindrecv idle", r3, "slot=" + bind.slotState(3)));
+        sim.idle = false;
+        let r4: Int = bind.bindSend(7, 321, 505, true);
+        parts.push(bind.line("bindsend trunc", r4, "slot=" + bind.slotState(4) + " pay=" + bind.lastPayloadHex(7)));
+        let r5: Int = bind.bindRecvBuf(7, 5550001, 0, 8, 506, 0 - 1, 1000, true);
+        parts.push(bind.line("bindrecvbuf nodeadline", r5, "slot=" + bind.slotState(5)));
+        sim.idle = true;
+        let r6: Int = bind.bindRecvBuf(7, 5550001, 0, 8, 507, 500, 1000, true);
+        parts.push(bind.line("bindrecvbuf deadline", r6, "slot=" + bind.slotState(6)));
+        let r7: Int = bind.bindRecvBuf(7, 5550001, 0, 8, 508, 700, 1000, false);
+        parts.push(bind.line("bindrecvbuf enqfail", r7, "slot=" + bind.slotState(7)));
+        sim.idle = false;
+        let r8: Int = bind.bindSendBuf(7, 0, 0, 4, 508, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf bufzero", r8, "slots=" + sim.slots.length().toString()));
+        let r9: Int = bind.bindSendBuf(7, 5550001, 15, 2, 508, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf oob", r9, "slots=" + sim.slots.length().toString()));
+        let r10: Int = bind.bindSendBuf(7, 5550001, 0, 0, 0, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf len0task0", r10, "slots=" + sim.slots.length().toString()));
+        let r11: Int = bind.bindSendBuf(7, 5550001, 0, 4, 0, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf directtask0", r11, "slots=" + sim.slots.length().toString()));
+        let r12: Int = bind.bindSendBuf(7, 5550001, 0, 4, 509, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf directsignal", r12, "slots=" + sim.slots.length().toString()));
+        let sat: Int = sim.socketIndex(7);
+        sim.sockets[sat].writeBudget = 0;
+        let r13: Int = bind.bindSendBuf(7, 5550001, 0, 4, 510, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf wouldblock", r13, "slot=" + bind.slotState(8) + " pay=" + bind.lastPayloadHex(7)));
+        sim.sockets[sat].writeBudget = 0 - 1;
+        let r14: Int = bind.bindSendBuf(424242, 5550001, 0, 4, 511, 0 - 1, 1000, true);
+        parts.push(bind.line("bindsendbuf missinghandle", r14, "slots=" + sim.slots.length().toString()));
+        let r15: Int = bind.bindAccept(424242, 512, true);
+        parts.push(bind.line("bindaccept missing", r15, "slots=" + sim.slots.length().toString()));
+        let r16: Int = bind.bindAccept(9, 513, true);
+        parts.push(bind.line("bindaccept parked", r16, "slot=" + bind.slotState(9)));
+        let lat1: Int = sim.listenerIndex(9);
+        sim.listeners[lat1].pend = 1;
+        let r17: Int = bind.bindAccept(9, 514, true);
+        parts.push(bind.line("bindaccept immediate", r17, "slot=" + bind.slotState(10)));
+        let r18: Int = bind.bindAccept(9, 515, false);
+        parts.push(bind.line("bindaccept enqfail", r18, "slot=" + bind.slotState(11)));
+        let s1: Int = sim.dnsLookupStart("example.test", false, "");
+        let r19: Int = bind.bindDns(s1, 516);
+        let s1at: Int = sim.dnsIndexOf(s1);
+        parts.push(bind.line("binddns ok", r19, "slot=" + bind.slotState(sim.dnsRecs[s1at].slotIdx)));
+        let r20: Int = bind.bindDns(987654321, 517);
+        parts.push(bind.line("binddns missing", r20, "-"));
+        sim.dnsComplete(s1, true, "93.184.216.34", "");
+        let r21: Int = bind.bindDns(s1, 518);
+        parts.push(bind.line("binddns rebindnosig", r21, "slot=" + bind.slotState(sim.dnsRecs[s1at].slotIdx)));
+        let s2: Int = sim.dnsLookupStart("late.test", false, "");
+        sim.dnsComplete(s2, true, "192.0.2.5", "");
+        let r22: Int = bind.bindDns(s2, 519);
+        let s2at: Int = sim.dnsIndexOf(s2);
+        parts.push(bind.line("binddns latebind", r22, "slot=" + bind.slotState(sim.dnsRecs[s2at].slotIdx)));
+        let pr: Int = sim.listenerAcceptStart(9);
+        let r23: Int = bind.bindSlotTask(pr, 520);
+        parts.push(bind.line("bindslot parkedbind", r23, "slotid=" + pr.toString()));
+        let r24: Int = bind.bindSlotTask(98765, 521);
+        parts.push(bind.line("bindslot missing", r24, "-"));
+        let r25: Int = bind.bindRecv(7, 8, 601, true);
+        let ia: Int = sim.slots.length() - 1;
+        let r26: Int = bind.bindRecv(7, 8, 602, true);
+        let ib: Int = sim.slots.length() - 1;
+        let rc0: Int = bind.cancelTask(601);
+        parts.push(bind.line("cancel liveset", rc0, "a=" + bind.slotState(ia) + " b=" + bind.slotState(ib)));
+        let rc1: Int = bind.cancelTask(0);
+        parts.push(bind.line("cancel zero", rc1, "-"));
+        let rc2: Int = bind.cancelTask(999);
+        parts.push(bind.line("cancel missingtomb", rc2, "tomb=" + rtReactorBit(sim.tombContains(999)).toString()));
+        sim.slotComplete(ia, 5);
+        parts.push(bind.line("cancel settlecancelled", sim.slotResult(ia), "a=" + bind.slotState(ia)));
+        let r27: Int = bind.bindRecvBuf(7, 5550001, 0, 8, 603, 900, 1000, true);
+        let ic: Int = sim.slots.length() - 1;
+        sim.slotComplete(ic, 0);
+        let rc3: Int = bind.cancelTask(603);
+        parts.push(bind.line("cancel deadlineprune", rc3, "c=" + bind.slotState(ic)));
+        let r28: Int = bind.bindHandshake(7, 701, false, false, 0, true);
+        parts.push(bind.line("bindtls hsdead", r28, "slots=" + sim.slots.length().toString()));
+        let r29: Int = bind.bindHandshake(7, 702, true, false, 0, true);
+        let ih1: Int = sim.slots.length() - 1;
+        parts.push(bind.line("bindtls hssubmit", r29, "slot=" + bind.slotState(ih1)));
+        let r30: Int = bind.bindHandshake(7, 703, true, true, 0, true);
+        let ih2: Int = sim.slots.length() - 1;
+        parts.push(bind.line("bindtls hsimm", r30, "slot=" + bind.slotState(ih2)));
+        let r31: Int = bind.bindHandshake(7, 704, true, false, 0, false);
+        let ih3: Int = sim.slots.length() - 1;
+        parts.push(bind.line("bindtls hsenqfail", r31, "slot=" + bind.slotState(ih3)));
+        let r32: Int = bind.bindTlsRecv(7, 16, 705, false, true);
+        parts.push(bind.line("bindtls recvdead", r32, "slots=" + sim.slots.length().toString()));
+        let r33: Int = bind.bindTlsRecv(7, 16, 706, true, true);
+        let it1: Int = sim.slots.length() - 1;
+        parts.push(bind.line("bindtls recvlive", r33, "slot=" + bind.slotState(it1)));
+        let r34: Int = bind.bindTlsSend(7, 511, 707, true, true);
+        let it2: Int = sim.slots.length() - 1;
+        parts.push(bind.line("bindtls sendlive", r34, "slot=" + bind.slotState(it2) + " pay=" + bind.lastPayloadHex(7)));
+        let r35: Int = bind.reqConnectWait(7, true);
+        let iw: Int = sim.slots.length() - 1;
+        parts.push(bind.line("reqwait connect", r35, "slot=" + bind.slotState(iw)));
+        sim.slotComplete(iw, 0);
+        parts.push(bind.line("reqwait connectsettle", sim.slotParkResult(iw), "slot=" + bind.slotState(iw)));
+        let r36: Int = bind.reqRecvOrWait(7, 16, false);
+        let ir: Int = sim.slots.length() - 1;
+        parts.push(bind.line("reqwait recvenqfail", r36, "slot=" + bind.slotState(ir)));
+        let r37: Int = bind.reqSendOrWait(7, 66, true);
+        let isend: Int = sim.slots.length() - 1;
+        parts.push(bind.line("reqwait send", r37, "slot=" + bind.slotState(isend) + " pay=" + bind.lastPayloadHex(7)));
+        let r38: Int = bind.reqSendBuf(7, [65, 300, 66], true);
+        let isb: Int = sim.slots.length() - 1;
+        parts.push(bind.line("reqwait sendbuf", r38, "slot=" + bind.slotState(isb) + " pay=" + bind.lastPayloadHex(7)));
+        let r39: Int = bind.reqAcceptWait(0 - pr);
+        parts.push(bind.line("reqwait acceptpark", r39, "slotid=" + pr.toString()));
+        let s3: Int = sim.dnsLookupStart("wait.test", false, "");
+        let r40: Int = bind.reqDnsWait(s3);
+        let s3at: Int = sim.dnsIndexOf(s3);
+        parts.push(bind.line("reqwait dnspend", r40, "slot=" + bind.slotState(sim.dnsRecs[s3at].slotIdx)));
+        sim.dnsComplete(s3, true, "192.0.2.9", "");
+        let r41: Int = bind.reqDnsWait(s3);
+        parts.push(bind.line("reqwait dnssettle", r41, "slot=" + bind.slotState(sim.dnsRecs[s3at].slotIdx)));
+        parts.push(bind.line("tblget idx0", bind.tblRecvGet(7, 0), "-"));
+        parts.push(bind.line("tblget idxlast", bind.tblRecvGet(7, 2), "-"));
+        parts.push(bind.line("tblget idxoob", bind.tblRecvGet(7, 3), "-"));
+        parts.push(bind.line("tblget idxneg", bind.tblRecvGet(7, 0 - 1), "-"));
+        parts.push(bind.line("tblget missing", bind.tblRecvGet(424242, 0), "-"));
+        parts.push(bind.line("tblarray take", 0, "hex=" + bind.tblRecvArray(7, 2)));
+        parts.push(bind.line("tblarray retake", 0, "hex=" + bind.tblRecvArray(7, 2)));
+        parts.push(bind.line("tblarray zero", 0, "hex=" + bind.tblRecvArray(7, 0)));
+        parts.push(bind.line("tblarray neg", 0, "hex=" + bind.tblRecvArray(7, 0 - 3)));
+        parts.push(bind.line("tblarray missing", 0, "hex=" + bind.tblRecvArray(424242, 2)));
+        let sat2: Int = sim.socketIndex(7);
+        sim.sockets[sat2].connKind = 2;
+        sim.sockets[sat2].connCode = 111;
+        sim.sockets[sat2].connErr = "Connection refused (os error 111)";
+        parts.push(bind.line("tblerr take111", bind.tblTakeError(7), "-"));
+        parts.push(bind.line("tblerr errtext", 0, "text=" + bind.tblErrorText(7)));
+        parts.push(bind.line("tblerr errtextagain", 0, "text=" + bind.tblErrorText(7)));
+        sim.lastErr = "bind failed: x";
+        parts.push(bind.line("tblerr lasterr", 0, "text=" + bind.tblErrorText(0 - 1)));
+        parts.push(bind.line("tblerr lasterragain", 0, "text=" + bind.tblErrorText(0 - 1)));
+        parts.push(bind.line("tblport ok", bind.tblListenerPort(9, true, 8080), "-"));
+        parts.push(bind.line("tblport nolocal", bind.tblListenerPort(9, false, 8080), "-"));
+        parts.push(bind.line("tblport missing", bind.tblListenerPort(424242, true, 8080), "-"));
+        let r42: Int = bind.bindRecv(7, 8, 801, true);
+        let icl: Int = sim.slots.length() - 1;
+        parts.push(bind.line("tblclose close", bind.tblClose(7), "slot=" + bind.slotState(icl)));
+        parts.push(bind.line("tblclose closeagain", bind.tblClose(7), "-"));
+        parts.push(bind.line("tbllisclose close", bind.tblListenerClose(9), "slot=" + bind.slotState(9)));
+        parts.push(bind.line("tbllisclose closeagain", bind.tblListenerClose(9), "-"));
+        parts.push(bind.line("tblport closed", bind.tblListenerPort(9, true, 8080), "-"));
+        let s4: Int = sim.dnsLookupStart("127.0.0.1", true, "127.0.0.1");
+        parts.push(bind.line("tbldns get", 0, "text=" + bind.tblDnsGet(s4)));
+        parts.push(bind.line("tbldns getagain", 0, "text=" + bind.tblDnsGet(s4)));
+        parts.push(bind.line("tbldns errmissing", 0, "text=" + bind.tblDnsError(s4)));
+        let s5: Int = sim.dnsLookupStart("nope.test", false, "");
+        sim.dnsComplete(s5, false, "", "cannot resolve `nope.test`: Name or service not known");
+        parts.push(bind.line("tbldns errtake", 0, "text=" + bind.tblDnsError(s5)));
+        let simB = new RtReactorSim(1);
+        let bindB = new RtReactorBind(simB);
+        simB.registerListener(9, 77);
+        simB.nextSlot = 4294967295;
+        let prb: Int = simB.listenerAcceptStart(9);
+        let rb: Int = bindB.bindSlotTask(prb, 901);
+        let prbat: Int = rtSyncFindInt(simB.parkedIds, 0 - prb);
+        parts.push(bindB.line("wrap slotmax", prb, "bind=" + rb.toString() + " slot=" + bindB.slotState(simB.parkedSlots[prbat])));
+        let prb2: Int = simB.listenerAcceptStart(9);
+        parts.push(bindB.line("wrap slotwrap", prb2, "slotid=" + (0 - prb2).toString()));
+        simB.nextHandle = 4294967295;
+        let latB: Int = simB.listenerIndex(9);
+        simB.listeners[latB].pend = 1;
+        let hb1: Int = simB.listenerAcceptStart(9);
+        parts.push(bindB.line("wrap handlemax", hb1, "-"));
+        simB.listeners[latB].pend = 1;
+        let hb2: Int = simB.listenerAcceptStart(9);
+        parts.push(bindB.line("wrap handlewrap", hb2, "-"));
+        return parts.join("\n") + "\n";
+    }
+}
