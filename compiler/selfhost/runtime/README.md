@@ -293,9 +293,10 @@ tests.
    logic, `stdlib_cache` key/path logic, `lir_pipeline` constants,
    protected-path checks inside `native/io`. Each is one slice with
    its own fixture corpus.
-3. P1 layout intrinsics (`sizeof`/`alignof`/`offsetof`). Smallest
-   prerequisite, no IR or backend change. Unblocks stating header
-   sizes in rnx (`STR_HEADER`, `Value` size assert, byte-buffer state).
+3. (done, 10c) P1 layout intrinsics (`sizeof`/`alignof`/`offsetof`).
+   Smallest prerequisite, no IR or backend change. Unblocks stating
+   header sizes in rnx (`STR_HEADER`, `Value` size assert,
+   byte-buffer state).
 4. P2 TLS statics, substrate-backed first (slot table in the Rust
    runtime), native TLS as a follow-up. Unblocks `native/sync`,
    `native/error`, `native/common` per-thread caches, `guard.rs`
@@ -366,6 +367,59 @@ padding; e2e on both backends (cranelift JIT and LLVM) printing
 `sizeof`/`alignof`/`offsetof` for a struct with mixed field sizes.
 Size: roughly 200-350 lines plus tests. Risk: low. This is why it goes
 first.
+
+Status: landed in 10c, with two recorded deviations from the sketch
+above. First, both spellings are accepted: the type-argument form
+(`sizeof<Point>()`, `offsetof<Point>("x")`) and the README's original
+value form (`sizeof(Point)`, `offsetof(Point, "x")`). The design text
+called these type-argument builtins while the example wrote the value
+form, so accepting both removes the ambiguity instead of picking one
+silently. Second, class layout is slot based, not packed: the survey
+found `HEADER_SIZE` 16 and `SLOT_SIZE` 8 in `compiler/lir/src/instr.rs`,
+with every field at `16 + 8 * index` regardless of its declared type.
+There is no C-style alignment padding between fields to fold; a
+`Byte` field and an `Int` field occupy the same slot. The intrinsic
+folds through `instance_size`, `field_offset`, `enum_instance_size`,
+and `elem_size` rather than re-deriving arithmetic, so it cannot
+drift from the layout the backends emit.
+
+Semantics as implemented (all three return `Int`, folded to
+`Instr::Const` at lowering in `lower_layout_intrinsic`, intercepted in
+`lower_call_ident` after the local-lookup check and before function
+and class resolution; a local named `sizeof` still shadows, a
+top-level function with these names does not):
+
+| Type | `sizeof` | `alignof` |
+| --- | ---: | ---: |
+| `Int`, `UInt`, `Float`, `FastFloat`, `Bool`, `Byte`, `String`, `Char`, `Any` | 8 | 8 |
+| `Float32`, `FastFloat32` | 4 | 4 |
+| `Pointer<T>`, `Address`, `GenRef<T>`, function types | 8 | 8 |
+| `Array<T>` | 8 (the reference, not the buffer) | 8 |
+| `Range` | 32 (four slots) | 8 |
+| Class/record/struct, `n` fields including inherited | `16 + 8*n` (header included) | 8 |
+| Enum | `16 + 8*(1 + widest payload)` | 8 |
+
+`offsetof` accepts only class/record/struct types and returns
+`16 + 8*index` for the named field; inherited fields keep their
+parent slots first. E108 with a span covers: unknown type, variable
+or value argument, wrong argument or type-argument count, generic
+type parameter, interface (no concrete layout), tuple/vector/`Void`
+types, `offsetof` on a non-class type, and unknown field names.
+Frontend support is the scope-builtin registration plus an `Int`
+inference rule, matching `typeOf`; no parser change was needed.
+
+Tests: LIR lowering tests in `compiler/lir/tests/lower.rs`
+(fold values for primitives, mixed-field struct, nested struct,
+record, inherited class, enum; nine E108 cases), a frontend
+scope-check test in `compiler/frontend/tests/suites/prelude.rs`, and
+one JIT execution test per backend (`compiler/cranelift/tests/jit.rs`,
+`compiler/llvm/tests/jit.rs`) asserting the same folded checksum
+(188) plus a manual `rnx run` (Cranelift JIT) and release `rnx build`
+(LLVM) program printing identical layout values. One survey limit:
+a tuple type argument (`sizeof<(Int, Int)>()`) does not parse in
+type-argument position today, so the tuple rejection is reachable
+only through the value form's type resolution; the parser diagnostic
+is E108 either way.
 
 ### P2. Thread-local statics
 
@@ -675,9 +729,10 @@ later needs the throughput back, the levers are the same as in 10a
 
 ## Recommended 10c slice
 
-P1 layout intrinsics (`sizeof`/`alignof`/`offsetof`), then the
-`value.rs` representation port: `json_tape` core is no longer the
-blocker for `machine/builtin_json.rs`, `Value` size/alignment is.
+P1 layout intrinsics (`sizeof`/`alignof`/`offsetof`, landed in 10c;
+see the P1 status note above), then the `value.rs` representation
+port: `json_tape` core is no longer the blocker for
+`machine/builtin_json.rs`, `Value` size/alignment is.
 With `Value` stated in rnx, 10c can port `value.rs` heap tables and
 the `builtin_json` conversion (`json_from_tape` over the tape
 accessors here, plus the `json_refs` discipline counterpart to the

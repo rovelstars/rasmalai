@@ -24,12 +24,15 @@ The local `struct Map` replaces the prelude `Map` for the declaring scope. Shado
 
 ## Root intrinsics
 
-Two functions are compiler builtins, available without declaration or import:
+A small set of functions are compiler builtins, available without declaration or import. `assert` and `typeOf` take values. The layout intrinsics (`sizeof`, `alignof`, `offsetof`) take a type and fold to a constant at compile time; see [Layout intrinsics](#layout-intrinsics) below.
 
 | Intrinsic | Signature | Effect |
 |---|---|---|
 | `assert` | `assert(condition: Bool, message: String)` | Aborts with file and line diagnostics when `condition` is `false`. |
 | `typeOf` | `typeOf(value)` | Returns the runtime type tag, or the class identifier for objects. |
+| `sizeof` | `sizeof<T>()` or `sizeof(T)` | Size in bytes of type `T`, folded at compile time. |
+| `alignof` | `alignof<T>()` or `alignof(T)` | Alignment in bytes of type `T`, folded at compile time. |
+| `offsetof` | `offsetof<T>("field")` or `offsetof(T, "field")` | Byte offset of a field in a class, record, or struct, folded at compile time. |
 
 The print surface is the four `@std/io` macros re-exported by the prelude. `print!` writes its formatted arguments with no newline, and `println!` appends one. There is no ordinary `print` function.
 
@@ -192,7 +195,39 @@ assert(bad.unwrapOr(-1) == -1, "unwrapOr err");
 |---|---|---|
 | `assert(cond, msg)` | `assert(Bool, String)` | aborts with file and line when `cond` is `false` |
 | `typeOf(value)` | any value | never fails; returns the runtime type tag or class identifier |
+| `sizeof<T>()` | type argument | `E108` for an unknown type, a generic type parameter, an interface, or a type with no defined layout |
+| `alignof<T>()` | type argument | same as `sizeof` |
+| `offsetof<T>("f")` | type argument and field name | `E108` when `T` is not a class, record, or struct, or has no field `f` |
 | `PanicIf!(cond, msg)` | `PanicIf!(Bool, String)` | aborts when `cond` is `true` |
+
+## Layout intrinsics
+
+`sizeof`, `alignof`, and `offsetof` return `Int` constants. The compiler works them out while lowering and emits the number directly, so they cost nothing at run time and both backends see the same value. The type-argument form is the canonical spelling. The value form, with the type written where a value would go (`sizeof(Point)`, `offsetof(Point, "x")`), is accepted as well.
+
+```rnx
+struct Point {
+    let x: Int;
+    let y: Float32;
+}
+
+println!(sizeof<Point>(), alignof<Point>(), offsetof<Point>("y"));
+```
+
+The numbers follow the compiler's own object layout, which is slot based rather than packed. Every heap object carries a 16-byte header (reference count and class identifier). Each field then occupies one 8-byte slot, whatever its declared type, so a `Byte` or `Float32` field takes the same room as an `Int` field and the first field sits at offset 16, not 0. Sizes are:
+
+| Type | `sizeof` | `alignof` |
+|---|---|---|
+| `Int`, `UInt`, `Float`, `FastFloat`, `Bool`, `Byte`, `String`, `Char`, `Any` | 8 | 8 |
+| `Float32`, `FastFloat32` | 4 | 4 |
+| `Pointer<T>`, `Address`, `GenRef<T>`, function types | 8 | 8 |
+| `Array<T>` | 8 (the reference) | 8 |
+| `Range` | 32 | 8 |
+| Class, record, or struct with `n` fields (inherited fields included) | `16 + 8 * n` | 8 |
+| Enum | `16 + 8 * (1 + widest variant payload)` | 8 |
+
+`offsetof(T, "field")` is `16 + 8 * index`, where `index` is the field's position in declaration order with inherited fields first. `sizeof(Array<T>)` is the size of the array reference, not of its elements, so it does not tell you the stride between elements.
+
+A few shapes have no defined layout and fail with `E108`: interfaces (a concrete class decides the layout), generic type parameters (there is no concrete type to measure), tuple and vector types, and `Void`. A local variable named `sizeof` still shadows the intrinsic in its own scope; a top-level function with one of these names does not, because the intrinsic is matched first.
 
 ```rnx
 println!("one", 2, false);
@@ -228,7 +263,7 @@ assert("HeLLo".toLowerCase() == "hello", "toLowerCase");
 ## Summary
 
 - Resolution order: local scopes, then globals and builtins, then `@std/prelude`; explicit declarations shadow prelude names.
-- Root intrinsics: `assert` and `typeOf`, plus the `PanicIf!` macro form. The print family comes from `@std/io` through the prelude. No bare `panic()` exists.
+- Root intrinsics: `assert`, `typeOf`, and the layout intrinsics `sizeof`/`alignof`/`offsetof`, plus the `PanicIf!` macro form. The print family comes from `@std/io` through the prelude. No bare `panic()` exists.
 - Foundation types, `null`/`T?` and `Result`, and iteration traits resolve everywhere.
 - The stock prelude re-exports `@std/time`, `@std/async`, and `@std/env`; `IO`, `Thread`, and `ThreadPool` exist only when the selected prelude declares them, and the `IO` methods delegate to `@std/io`.
 - Array and String extensions (`find`, `reduce`, `contains`, `split`, and siblings) require no import.

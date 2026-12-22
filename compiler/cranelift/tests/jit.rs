@@ -512,3 +512,14 @@ fn jit_local_arc_ops_execute_plain_retain_release() {
     let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 3);
 }
+
+#[test]
+fn jit_layout_intrinsics_fold() {
+    let lir = jit_of(
+        "struct Mixed { let b: Byte; let i: Int; let f: Float32; let s: String; } \
+         record PairRec(x: Int, y: Float32) \
+         fn Main(): Int { return sizeof<Mixed>() + offsetof<Mixed>(\"i\") + offsetof<Mixed>(\"f\") + alignof<Float32>() + sizeof<Int>() + sizeof<Array<Float32>>() + sizeof<PairRec>() + offsetof<PairRec>(\"y\") + sizeof<Pointer<Float32>>() }",
+    );
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 188);
+}

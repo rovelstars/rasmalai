@@ -1936,3 +1936,142 @@ fn Main(): Int {
     assert!(dtor_invalidates(&m, "Widget"), "erased GenRef field taints all");
     assert!(dtor_invalidates(&m, "Point"), "erased GenRef field taints all");
 }
+
+fn layout_consts(m: &lir::instr::Module, function: &str) -> Vec<i64> {
+    m.functions
+        .iter()
+        .find(|f| &*f.name == function)
+        .unwrap_or_else(|| panic!("{function} missing"))
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter_map(|instr| match instr {
+            lir::instr::Instr::Const {
+                lit: lir::instr::Lit::Int(n),
+                ..
+            } => Some(*n),
+            _ => None,
+        })
+        .collect()
+}
+
+fn layout_fold(src: &str) -> Vec<i64> {
+    let m = compile(src);
+    layout_consts(&m, "Main")
+}
+
+#[test]
+fn layout_intrinsics_fold_primitives() {
+    assert_eq!(
+        layout_fold("fn Main(): Int { return sizeof<Int>() }"),
+        [8]
+    );
+    assert_eq!(
+        layout_fold("fn Main(): Int { return sizeof(Int) }"),
+        [8],
+        "value form folds the same type"
+    );
+    assert_eq!(
+        layout_fold("fn Main(): Int { return alignof<Int>() }"),
+        [8]
+    );
+    assert_eq!(
+        layout_fold("fn Main(): Int { return sizeof<Float32>() + alignof<Float32>() }"),
+        [4, 4]
+    );
+    assert_eq!(
+        layout_fold("fn Main(): Int { return sizeof<Bool>() + sizeof<Byte>() + sizeof<Float>() + sizeof<String>() }"),
+        [8, 8, 8, 8]
+    );
+    assert_eq!(
+        layout_fold("fn Main(): Int { return sizeof<Array<Float32>>() + sizeof<Pointer<Int>>() }"),
+        [8, 8],
+        "array and pointer values fold to the reference size"
+    );
+}
+
+#[test]
+fn layout_intrinsics_fold_classes_records_and_enums() {
+    let mixed = r#"struct Mixed {
+  let b: Byte
+  let i: Int
+  let f: Float32
+  let s: String
+}
+fn Main(): Int {
+  return sizeof<Mixed>() + offsetof<Mixed>("b") + offsetof<Mixed>("i")
+    + offsetof<Mixed>("f") + offsetof<Mixed>("s") + alignof<Mixed>()
+}"#;
+    assert_eq!(
+        layout_fold(mixed),
+        [48, 16, 24, 32, 40, 8],
+        "header 16 plus one 8-byte slot per field, in source order"
+    );
+    let nested = r#"struct Inner { let v: Int }
+struct Outer { let inner: Inner let n: Int }
+fn Main(): Int { return sizeof<Outer>() + offsetof<Outer>("inner") + offsetof<Outer>("n") }"#;
+    assert_eq!(layout_fold(nested), [32, 16, 24]);
+    assert_eq!(
+        layout_fold("record PairRec(x: Int, y: Int)\nfn Main(): Int { return sizeof<PairRec>() + offsetof<PairRec>(\"y\") }"),
+        [32, 24]
+    );
+    let inherited = r#"class Base {
+  let a: Int
+  let c: Float32
+  init(a: Int, c: Float32) { this.a = a this.c = c }
+}
+class Child extends Base {
+  let d: Bool
+  init(a: Int, c: Float32, d: Bool) { super(a, c) this.d = d }
+}
+fn Main(): Int { return sizeof<Child>() + offsetof<Child>("d") + offsetof<Child>("a") }"#;
+    assert_eq!(layout_fold(inherited), [40, 32, 16]);
+    assert_eq!(
+        layout_fold("enum Color { Red, Green(Int) }\nfn Main(): Int { return sizeof<Color>() + alignof<Color>() }"),
+        [32, 8]
+    );
+}
+
+#[test]
+fn layout_intrinsics_reject_invalid_uses() {
+    let cases: &[(&str, &str)] = &[
+        ("fn Main(): Int { return sizeof<Nope>() }", "unknown type `Nope`"),
+        ("fn Main(): Int { return sizeof(42) }", "needs a type argument"),
+        (
+            "fn Main(): Int { let v = 3 return sizeof(v) }",
+            "not the variable `v`",
+        ),
+        (
+            "struct P { let x: Int }\nfn Main(): Int { return offsetof<P>(\"z\") }",
+            "has no field `z`",
+        ),
+        (
+            "fn Main(): Int { return offsetof<Int>(\"x\") }",
+            "needs a class or record type",
+        ),
+        (
+            "fn Main(): Int { return sizeof<Int, Float>() }",
+            "exactly 1 type argument",
+        ),
+        (
+            "fn F<T>(x: T): Int { return sizeof<T>() }\nfn Main(): Int { return F(1) }",
+            "type parameter `T`",
+        ),
+        (
+            "fn Main(): Int { return sizeof<Int>(1) }",
+            "takes 0 argument",
+        ),
+    ];
+    for (src, needle) in cases {
+        let m = support::resolve_for_lowering(src);
+        let diag = lower::lower(&m).expect_err(src);
+        assert_eq!(diag.code.as_str(), "E108", "{src}: {diag:?}");
+        if !needle.is_empty() {
+            assert!(
+                diag.message.contains(needle),
+                "{src}: message `{}` lacks `{needle}`",
+                diag.message
+            );
+        }
+    }
+}

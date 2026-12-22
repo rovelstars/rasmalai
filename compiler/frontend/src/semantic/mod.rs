@@ -109,6 +109,9 @@ fn check_with_files_surface_misuse_inner(
 pub(crate) const SCOPE_BUILTINS: &[&str] = &[
     "assert",
     "typeOf",
+    "sizeof",
+    "alignof",
+    "offsetof",
     "Pointer",
     "Address",
     "CPU",

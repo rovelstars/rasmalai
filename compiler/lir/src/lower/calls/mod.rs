@@ -501,6 +501,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 let dst = self.emit_value_call(l, argv, span);
                 return Ok((dst, Simple::Other));
             }
+            if matches!(n, "sizeof" | "alignof" | "offsetof") {
+                return self.lower_layout_intrinsic(n, targs, args, span);
+            }
             if let Some(kind) = vec_name(n) {
                 if self.module.class_index.contains_key(n) {
                     return self.lower_vec_new(kind, args, span);

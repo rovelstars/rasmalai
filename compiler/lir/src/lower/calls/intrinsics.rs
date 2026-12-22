@@ -192,6 +192,277 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         Ok(resolve_ty(self.module, t))
     }
+    fn layout_class_of(
+        &mut self,
+        name: &str,
+        intrin: &str,
+        span: Span,
+    ) -> Result<usize, Diagnostic> {
+        if let Some(ci) = self.module.class_index.get(name) {
+            return Ok(*ci);
+        }
+        let short = name.rsplit('.').next().unwrap_or(name);
+        let mut hit: Option<usize> = None;
+        for (k, id) in self.module.class_index.iter() {
+            if k.rsplit('.').next().unwrap_or(k) == short {
+                if hit.is_some() {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("ambiguous type `{name}` in `{intrin}`"),
+                        span,
+                    ));
+                }
+                hit = Some(*id);
+            }
+        }
+        match hit {
+            Some(ci) => Ok(ci),
+            None => self.fail(self.err(
+                Code::E108,
+                format!("unknown type `{name}` in `{intrin}`"),
+                span,
+            )),
+        }
+    }
+
+    fn layout_size_align(
+        &mut self,
+        ty: &LirType,
+        intrin: &str,
+        span: Span,
+    ) -> Result<(i64, i64), Diagnostic> {
+        match ty {
+            LirType::Obj(name) => {
+                if self.module.interface_index.contains_key(&**name) {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!(
+                            "`{intrin}` needs a concrete layout; interface `{}` has none",
+                            short_name(name)
+                        ),
+                        span,
+                    ));
+                }
+                let ci = self.layout_class_of(name, intrin, span)?;
+                Ok((
+                    instance_size(self.module.classes[ci].fields.len()) as i64,
+                    SLOT_SIZE as i64,
+                ))
+            }
+            LirType::Enum(id) => {
+                let desc = self.module.enums.get(*id).ok_or_else(|| {
+                    self.err(Code::E108, format!("unknown enum in `{intrin}`"), span)
+                })?;
+                Ok((enum_instance_size(desc) as i64, SLOT_SIZE as i64))
+            }
+            LirType::Array(_) => Ok((SLOT_SIZE as i64, SLOT_SIZE as i64)),
+            LirType::Range => Ok((flat_sig(ty).len() as i64 * SLOT_SIZE as i64, SLOT_SIZE as i64)),
+            LirType::Tuple(_) => self.fail(self.err(
+                Code::E108,
+                format!("`{intrin}` has no layout for tuple types"),
+                span,
+            )),
+            LirType::Vec4f | LirType::Vec4i => self.fail(self.err(
+                Code::E108,
+                format!("`{intrin}` has no layout for vector types"),
+                span,
+            )),
+            LirType::Void | LirType::Null | LirType::Pool | LirType::Error => self.fail(
+                self.err(
+                    Code::E108,
+                    format!("`{intrin}` has no layout for this type"),
+                    span,
+                ),
+            ),
+            other => {
+                let size = elem_size(other) as i64;
+                Ok((size, size))
+            }
+        }
+    }
+
+    fn layout_type_arg(
+        &mut self,
+        view: ArgView<'ast>,
+        intrin: &str,
+        span: Span,
+    ) -> Result<LirType, Diagnostic> {
+        let arg_span = view.span();
+        let mut segments: Vec<Arc<str>> = Vec::new();
+        let mut cur = view.node();
+        loop {
+            match cur {
+                Some(A::Expr::Ident(n)) => {
+                    segments.push(n.clone());
+                    break;
+                }
+                Some(A::Expr::Member { base, field }) => {
+                    segments.push(field.clone());
+                    cur = Some(&base.node);
+                }
+                _ => {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{intrin}` needs a type argument"),
+                        arg_span,
+                    ).with_hint(format!("write `{intrin}<Point>` or `{intrin}(Point)`")));
+                }
+            }
+        }
+        segments.reverse();
+        if segments.len() == 1 && self.lookup(&segments[0]).is_some() {
+            return self.fail(self.err(
+                Code::E108,
+                format!("`{intrin}` needs a type argument, not the variable `{}`", segments[0]),
+                arg_span,
+            ).with_hint(format!("write `{intrin}<Point>` for the layout of a type")));
+        }
+        if segments.len() == 1 && self.fn_tparams.iter().any(|p| **p == *segments[0]) {
+            return self.fail(self.err(
+                Code::E108,
+                format!("`{intrin}` cannot fold type parameter `{}`; it has no concrete layout", segments[0]),
+                arg_span,
+            ));
+        }
+        let synth = A::Type {
+            path: segments,
+            args: Vec::new(),
+            nullable: false,
+            fn_sig: None,
+            tuple: Vec::new(),
+            union: Vec::new(),
+        };
+        let ty = resolve_ty(self.module, &synth);
+        if let LirType::Obj(name) = &ty {
+            if self.fn_tparams.iter().any(|p| **p == **name) {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{intrin}` cannot fold type parameter `{name}`; it has no concrete layout"),
+                    arg_span,
+                ));
+            }
+            let _ = self.layout_class_of(name, intrin, arg_span)?;
+        }
+        let _ = span;
+        Ok(ty)
+    }
+
+    pub(super) fn lower_layout_intrinsic(
+        &mut self,
+        name: &str,
+        targs: &'ast [A::Type],
+        args: &impl ArgList<'ast>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let is_offset = name == "offsetof";
+        if targs.len() > 1 {
+            return self.fail(self.err(
+                Code::E108,
+                format!("`{name}` takes exactly 1 type argument but {} were given", targs.len()),
+                span,
+            ));
+        }
+        let (ty, field_view) = if !targs.is_empty() {
+            let want_args = if is_offset { 1 } else { 0 };
+            if args.len() != want_args {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{name}<T>` takes {want_args} argument(s) but {} were given", args.len()),
+                    span,
+                ));
+            }
+            if targs[0].path.len() == 1
+                && targs[0].args.is_empty()
+                && targs[0].tuple.is_empty()
+                && targs[0].fn_sig.is_none()
+                && self.fn_tparams.iter().any(|p| **p == *targs[0].path[0])
+            {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{name}` cannot fold type parameter `{}`; it has no concrete layout", targs[0].path[0]),
+                    span,
+                ));
+            }
+            let ty = self.resolve_explicit(&targs[0], span)?;
+            let fv = if is_offset { Some(args.view(0)) } else { None };
+            (ty, fv)
+        } else {
+            let want_args = if is_offset { 2 } else { 1 };
+            if args.len() != want_args {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{name}` takes {} argument(s) but {} were given", if is_offset { 2 } else { 1 }, args.len()),
+                    span,
+                ).with_hint(format!("write `{name}<Point>`")));
+            }
+            if args.any_named() {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{name}` takes positional arguments only"),
+                    span,
+                ));
+            }
+            let ty = self.layout_type_arg(args.view(0), name, span)?;
+            let fv = if is_offset { Some(args.view(1)) } else { None };
+            (ty, fv)
+        };
+        let value = if is_offset {
+            let fv = field_view.expect("offsetof field view");
+            let fspan = fv.span();
+            let field = match fv.node() {
+                Some(A::Expr::Ident(n)) => n.to_string(),
+                Some(node) => match frontend::macros::as_str_lit(node) {
+                    Some(s) => s,
+                    None => {
+                        return self.fail(self.err(
+                            Code::E108,
+                            "`offsetof` field must be a string literal or field name",
+                            fspan,
+                        ));
+                    }
+                },
+                None => {
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`offsetof` field must be a string literal or field name",
+                        fspan,
+                    ));
+                }
+            };
+            let LirType::Obj(cname) = &ty else {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`offsetof` needs a class or record type, not `{}`", type_key(&ty)),
+                    span,
+                ));
+            };
+            if self.module.interface_index.contains_key(&**cname) {
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`offsetof` needs a concrete layout; interface `{}` has none", short_name(cname)),
+                    span,
+                ));
+            }
+            let ci = self.layout_class_of(cname, name, span)?;
+            let class = &self.module.classes[ci];
+            match class.field_index.get(&*field) {
+                Some(idx) => field_offset(*idx) as i64,
+                None => {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{}` has no field `{field}`", short_name(&class.name)),
+                        fspan,
+                    ));
+                }
+            }
+        } else {
+            let (size, align) = self.layout_size_align(&ty, name, span)?;
+            if name == "sizeof" { size } else { align }
+        };
+        let dst = self.const_int(value, span);
+        Ok((dst, Simple::Int))
+    }
+
     pub(super) fn call_fn(
         &mut self,
         id: usize,

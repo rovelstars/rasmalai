@@ -1445,6 +1445,9 @@ impl<'a> ScopeCheck<'a> {
                         if &**n == "typeOf" {
                             return Some(Cow::Borrowed("String"));
                         }
+                        if matches!(&**n, "sizeof" | "alignof" | "offsetof") {
+                            return Some(Cow::Borrowed("Int"));
+                        }
                         // A local/parameter callee shadows any top-level fn of the same
                         // name: fn_rets describes the top-level fn, so consulting it here
                         // attributes its return type to the local (e.g. invokeAny's `f`

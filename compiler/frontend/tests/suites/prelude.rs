@@ -317,3 +317,22 @@ fn moved_declarations_have_one_home() {
         1
     );
 }
+
+#[test]
+fn layout_intrinsics_pass_scope_check() {
+    for src in [
+        "fn Main(): Int { return sizeof<Int>() }",
+        "fn Main(): Int { return sizeof(Int) }",
+        "fn Main(): Int { return alignof<Float32>() }",
+        "struct P { let x: Int }\nfn Main(): Int { return offsetof<P>(\"x\") }",
+        "struct P { let x: Int }\nfn Main(): Int { return offsetof(P, \"x\") }",
+    ] {
+        let errs = errors(src);
+        assert!(errs.is_empty(), "{src}: {errs:?}");
+    }
+    let errs = errors("fn Main(): Int { return frobnicate<Int>() }");
+    assert!(
+        errs.iter().any(|d| d.code.as_str() == "E303"),
+        "unknown calls still fail the scope check: {errs:?}"
+    );
+}

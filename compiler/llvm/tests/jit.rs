@@ -548,3 +548,15 @@ fn llvm_int_div_mod_match_interpreter() {
     assert_eq!(jit.call("MinNeg1Div", &[]).unwrap(), i64::MIN);
     assert_eq!(jit.call("MinNeg1Mod", &[]).unwrap(), 0);
 }
+
+#[test]
+fn llvm_layout_intrinsics_fold() {
+    let context = Context::create();
+    let lir = lir_of(
+        "struct Mixed { let b: Byte; let i: Int; let f: Float32; let s: String; } \
+         record PairRec(x: Int, y: Float32) \
+         fn Main(): Int { return sizeof<Mixed>() + offsetof<Mixed>(\"i\") + offsetof<Mixed>(\"f\") + alignof<Float32>() + sizeof<Int>() + sizeof<Array<Float32>>() + sizeof<PairRec>() + offsetof<PairRec>(\"y\") + sizeof<Pointer<Float32>>() }",
+    );
+    let jit = Jit::compile(&context, &lir, "layout").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 188);
+}
