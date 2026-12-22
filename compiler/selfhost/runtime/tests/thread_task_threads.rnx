@@ -1,0 +1,43 @@
+//! Phase 10t real-thread counterparts: the deterministic Rust
+//! scenarios spawn_join_roundtrip and the nested spawn/join leg
+//! of shared_pool_worker_nested_spawn_join_completes, run against
+//! the real @std/sync substrate. Slot identity is probed through
+//! handle ids (distinct, positive), never spawn counts. No sleeps.
+import { Thread } from "@std/sync";
+
+fn answerWorker(): Int {
+    return 42;
+}
+
+fn nestedWorker(): Int {
+    let inner = Thread.spawn(answerWorker);
+    if inner.id <= 0 {
+        return 0;
+    }
+    let v: Int = inner.join().unwrap();
+    if v == 42 {
+        return 7;
+    }
+    return 0;
+}
+
+test fn spawnJoinRoundtripReal() {
+    let w1 = Thread.spawn(answerWorker);
+    let w2 = Thread.spawn(answerWorker);
+    let w3 = Thread.spawn(answerWorker);
+    let w4 = Thread.spawn(answerWorker);
+    assert(w1.id > 0 && w2.id > 0 && w3.id > 0 && w4.id > 0, "slot ids positive");
+    assert(w1.id != w2.id && w1.id != w3.id && w1.id != w4.id, "slot ids distinct");
+    assert(w2.id != w3.id && w2.id != w4.id && w3.id != w4.id, "slot ids distinct pairs");
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 == 42 && r2 == 42 && r3 == 42 && r4 == 42, "join returns worker values");
+}
+
+test fn nestedSpawnJoinFromWorkerReal() {
+    let outer = Thread.spawn(nestedWorker);
+    let code: Int = outer.join().unwrap();
+    assert(code == 7, "nested spawn join inside worker completes");
+}

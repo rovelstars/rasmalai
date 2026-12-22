@@ -1,0 +1,345 @@
+//! Phase 10t directed tests for the thread-slot/join/live-task
+//! pocket and the heap-root snapshot port. Ported 1:1 from the
+//! Rust suites in compiler/runtime/src/native/sync.rs
+//! (spawn_join_roundtrip, the pocket parts of
+//! sharded_registries_parallel_balance,
+//! root_words_snapshot_sync_registries) over the modeled
+//! single-threaded RtThreadSim; modeled-versus-proven boundaries
+//! are stated per test. No sleeps.
+import {
+    RtSyncSim,
+    RtThreadSim,
+    RtPoolTaskSim,
+    RtHeapRoots,
+    RtNativeJsonContext,
+    TapeHandleTable
+} from "../lib";
+
+fn containsWord(words: Array<Int>, word: Int): Bool {
+    let i = 0;
+    while i < words.length() {
+        if words[i] == word {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn wordsEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn spawnJoinRoundtripModeled() {
+    let sim = new RtThreadSim();
+    let h = sim.threadAlloc();
+    assert(h > 0, "spawn handle positive");
+    assert(sim.threadComplete(h, 42, false, "") == "ok", "complete ok");
+    assert(sim.threadJoinVal(h) == 42, "join returns worker value");
+    assert(sim.threadJoinErr(h) == "", "no error recorded");
+    assert(sim.threadJoin(-1) == 0, "join of -1 is zero");
+    assert(sim.threadJoinVal(-1) == 0, "join_val of -1 is zero");
+    let err = sim.threadJoinErr(-1);
+    assert(err == "Thread failed to spawn (threading is unsupported on this platform or resource limit reached)", "spawn failure text");
+    assert(sim.threadJoinErr(-1) == "", "outcome row consumed once");
+}
+
+test fn liveTaskInsertContainsRemoveModeled() {
+    let sim = new RtThreadSim();
+    let addr = 7600000000016;
+    sim.liveInsert(addr);
+    assert(sim.liveContains(addr), "inserted addr present");
+    assert(sim.liveRemove(addr), "first remove true");
+    assert(!sim.liveContains(addr), "removed addr absent");
+    assert(!sim.liveRemove(addr), "second remove false");
+}
+
+test fn threadAllocTakeIdentityModeled() {
+    let sim = new RtThreadSim();
+    let id = sim.threadAlloc();
+    let taken = sim.threadTake(id);
+    assert(taken.has && !taken.fromCache, "take returns the registry slot");
+    assert(!sim.threadTake(id).has, "second take misses");
+    assert(!sim.threadTake(id).fromCache, "second take is not a cache hit");
+}
+
+test fn poolCheckModeled() {
+    let sim = new RtThreadSim();
+    let poolId = -900000001;
+    assert(sim.poolCheck(poolId) == "missing:thread pool -900000001 missing", "missing pool text");
+    assert(sim.poolInit(poolId, 1) == "new", "init creates");
+    assert(sim.poolCheck(poolId) == "ok", "pool present after init");
+    assert(sim.poolShutdown(poolId) == "stopped", "shutdown stops");
+    assert(sim.poolCheck(poolId) == "missing:thread pool -900000001 missing", "pool gone after shutdown");
+    assert(sim.poolShutdown(poolId) == "panic", "second shutdown panics");
+    assert(sim.panicMsg == "thread pool -900000001 missing", "panic text recorded");
+}
+
+test fn firstCompleteWinsStateCacheOverwritesModeled() {
+    let sim = new RtThreadSim();
+    let id = sim.threadAlloc();
+    sim.threadComplete(id, 111, true, "errA");
+    sim.threadComplete(id, 222, true, "errB");
+    let dump = sim.dumpText();
+    assert(dump.indexOf("1:111:errA") >= 0, "slot state keeps first completion");
+    // Slot state keeps the first completion; the value cache (the
+    // take path after registry removal) holds the second.
+    assert(sim.threadJoinVal(id) == 222, "cache overwrite wins the join");
+    assert(sim.threadJoinErr(id) == "errB", "cache error wins the outcome");
+}
+
+test fn incompleteJoinIsModeledTimeout() {
+    let sim = new RtThreadSim();
+    let id = sim.threadAlloc();
+    // Modeled boundary: thread_await would block up to 30s in Rust;
+    // the model reports the timeout outcome deterministically.
+    assert(sim.threadJoinVal(id) == 0, "incomplete join returns zero");
+    assert(sim.threadJoinErr(id) == "thread 1 join timed out after 30s", "timeout outcome text");
+    assert(sim.threadJoinErr(id) == "", "timeout outcome consumed");
+}
+
+test fn cacheCapEvictsSmallestInShardModeled() {
+    let sim = new RtThreadSim();
+    sim.valueCap = 2;
+    let ids: Array<Int> = [];
+    let wanted = RtSyncSim.syncShard(1);
+    let steps = 0;
+    while ids.length() < 4 && steps < 100000 {
+        steps = steps + 1;
+        let id = sim.threadAlloc();
+        sim.threadComplete(id, 5000 + id, false, "");
+        if RtSyncSim.syncShard(id) == wanted {
+            ids.push(id);
+        }
+    }
+    assert(ids.length() == 4, "four same-shard completions");
+    assert(!sim.threadTake(ids[0]).has, "smallest evicted from cache");
+    assert(!sim.threadTake(ids[1]).has, "second evicted from cache");
+    assert(sim.threadTake(ids[2]).fromCache, "third survives as cache hit");
+    assert(sim.threadTake(ids[3]).fromCache, "newest survives as cache hit");
+}
+
+test fn taskStallThenCompleteModeled() {
+    let sim = new RtThreadSim();
+    let boxId = sim.taskBoxNew(7);
+    let handle = sim.taskBoxHandle(boxId);
+    assert(handle == 7600000000016, "synthetic handle address");
+    assert(sim.taskTag(handle) == 7, "stored tag before completion");
+    assert(sim.taskAwaitVal(handle, "5s") == 0, "stall returns zero");
+    let dump = sim.dumpText();
+    assert(dump.indexOf("saw no completion within 5s") >= 0, "stall message stored");
+    assert(sim.taskComplete(boxId, 9, 4242, false, "") == "ok", "complete ok");
+    assert(sim.taskTag(handle) == 9, "complete overwrites tag");
+    assert(sim.taskAwaitVal(handle, "5s") == 4242, "await returns payload");
+    assert(sim.taskAwaitErr(handle) == "", "no error after completion");
+    assert(sim.taskTag(handle) == 6, "dead tag after reclaim");
+    assert(sim.taskAwaitErr(handle) == "dead task", "second await_err is dead task");
+    assert(sim.taskAwaitVal(handle, "5s") == 0, "dead await_val is zero");
+}
+
+test fn poolInitKeepResetAndChunksModeled() {
+    let sim = new RtThreadSim();
+    assert(sim.poolInit(41, 2) == "new", "first init new");
+    assert(sim.poolInit(41, 2) == "keep", "same size keeps pool");
+    assert(sim.poolInit(41, 3) == "reset", "different size resets");
+    assert(sim.poolInit(41, 0) == "reset", "zero workers clamps to one and resets");
+    let spans = sim.parallelChunks(0, 10, 3);
+    assert(wordsEq(spans, [0, 3, 3, 6, 6, 9, 9, 10]), "chunk spans");
+    assert(sim.parallelChunks(5, 5, 1).length() == 0, "empty range no chunks");
+    assert(sim.parallelChunks(0, 5, 0).length() == 0, "zero chunk no chunks");
+    let result = sim.poolParallelFor(41, 777, 0, 5, 2);
+    assert(result == "blocked", "parallel for queues work");
+    assert(sim.poolQueueLen(41) == 3, "three range tasks queued");
+    assert(sim.poolRunOne(41, 0, false, "", false) == "ran", "range task runs");
+    assert(sim.poolRunOne(41, 0, false, "", false) == "ran", "range task runs");
+    assert(sim.poolRunOne(41, 0, false, "", false) == "ran", "range task runs");
+    assert(sim.poolWaitIdle(41) == "idle", "idle after drain");
+    let newId = sim.poolNew(2);
+    assert(newId == 1000000, "first pool id draw");
+    assert(sim.poolNew(1) == 1000001, "second pool id draw");
+}
+
+test fn poolRunPanicCompletesWithErrorModeled() {
+    let sim = new RtThreadSim();
+    sim.poolInit(42, 1);
+    let boxId = sim.taskBoxNew(2);
+    let task = new RtPoolTaskSim();
+    task.targetKind = 0;
+    task.entry = 555;
+    task.resultBox = boxId;
+    task.retTag = 2;
+    assert(sim.poolPush(42, task) == "ok", "push ok");
+    assert(sim.poolWaitIdle(42) == "blocked", "active while queued");
+    assert(sim.poolRunOne(42, 999, false, "", true) == "ran", "panicking task runs");
+    assert(sim.liveContains(sim.taskBoxHandle(boxId)), "box live after handle");
+    // taskBoxHandle above assigned the handle; await_err reads the
+    // panic completion recorded by the run.
+    assert(sim.taskAwaitErr(7600000000016) == "pool task panicked", "panic completion error");
+    assert(sim.poolWaitIdle(42) == "idle", "idle after panic completion");
+}
+
+test fn sharedPoolDemandModeled() {
+    let sim = new RtThreadSim();
+    sim.sharedSize = 2;
+    assert(sim.sharedWorkerCount() == 0, "no workers before first job");
+    assert(sim.submitSharedJob(true) == "err", "failed spawn with no workers returns job");
+    assert(sim.sharedWorkerCount() == 0, "still no workers after failed spawn");
+    assert(sim.submitSharedJob(false) == "ok", "first job spawns one worker");
+    assert(sim.sharedWorkerCount() == 1, "one worker after first job");
+    assert(sim.submitSharedJob(false) == "ok", "second job spawns second worker");
+    assert(sim.sharedWorkerCount() == 2, "two workers at demand cap");
+    assert(sim.sharedPoolHelpOnce(false, 0, false, "", false) == "false", "non-worker cannot help");
+    assert(sim.sharedPoolHelpOnce(true, 0, false, "", false) == "true", "worker helps one job");
+    assert(sim.sharedPoolHelpOnce(true, 0, false, "", false) == "true", "worker helps second job");
+    assert(sim.sharedPoolHelpOnce(true, 0, false, "", false) == "false", "empty queue helps nothing");
+}
+
+test fn rootWordsSnapshotSyncRegistriesModeled() {
+    let sim = new RtSyncSim();
+    let threadSim = new RtThreadSim();
+    sim.chanSendRaw(9400, 777);
+    let roots = threadSim.heapRootWordsSync(sim);
+    assert(containsWord(roots, 777), "raw channel word is a root");
+    assert(sim.chanTryRecv(9400) == "777", "received channel word");
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(!containsWord(roots, 777), "received word no longer a root");
+    assert(threadSim.threadJoinVal(-940000) == 0, "negative join value zero");
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(!containsWord(roots, -940000), "thread outcome handle is not a root");
+    assert(threadSim.threadJoinErr(-940000).length() > 0, "spawn failure outcome readable");
+    let id = threadSim.threadAlloc();
+    threadSim.threadComplete(id, 1250000001, false, "");
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(containsWord(roots, 1250000001), "thread value is a root");
+    assert(threadSim.threadTake(id).has, "take of completed slot");
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(!containsWord(roots, 1250000001), "taken thread value no longer a root");
+    let poolId = -940000001;
+    threadSim.poolInit(poolId, 1);
+    let tb = threadSim.taskBoxNew(2);
+    threadSim.taskComplete(tb, 2, 1260000002, false, "");
+    let task = new RtPoolTaskSim();
+    task.targetKind = 2;
+    task.bbox = 1230000003;
+    task.hasArg = true;
+    task.arg = 1240000004;
+    task.resultBox = tb;
+    task.retTag = 2;
+    threadSim.poolPush(poolId, task);
+    let range = new RtPoolTaskSim();
+    range.targetKind = 0;
+    range.entry = 1270000006;
+    range.isRange = true;
+    range.rangeStart = 1270000005;
+    range.rangeEnd = 1270000007;
+    threadSim.poolPush(poolId, range);
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(containsWord(roots, 1230000003), "pool bbox is a root");
+    assert(containsWord(roots, 1240000004), "pool arg is a root");
+    assert(containsWord(roots, 1260000002), "pool taskbox payload is a root");
+    assert(!containsWord(roots, 1270000005), "range start is not a root");
+    assert(!containsWord(roots, 1270000006), "native entry is not a root");
+    assert(!containsWord(roots, 1270000007), "range end is not a root");
+    assert(threadSim.poolRunOne(poolId, 1260000002, false, "", false) == "ran", "closure task runs");
+    assert(threadSim.poolRunOne(poolId, 0, false, "", false) == "ran", "range task runs");
+    threadSim.poolShutdown(poolId);
+    threadSim.taskBoxDrop(tb);
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(!containsWord(roots, 1230000003), "popped bbox no longer a root");
+    assert(!containsWord(roots, 1240000004), "popped arg no longer a root");
+    assert(!containsWord(roots, 1260000002), "dropped payload no longer a root");
+    let tb2 = threadSim.taskBoxNew(3);
+    let handle = threadSim.taskBoxHandle(tb2);
+    threadSim.taskComplete(tb2, 3, 1260000010, false, "");
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(containsWord(roots, 1260000010), "live task payload is a root");
+    assert(!containsWord(roots, handle), "live task address itself is not a root");
+    assert(threadSim.liveRemove(handle), "live remove true");
+    threadSim.taskBoxDrop(tb2);
+    roots = threadSim.heapRootWordsSync(sim);
+    assert(!containsWord(roots, 1260000010), "removed live payload no longer a root");
+}
+
+test fn heapRootSameFileAndAllModeled() {
+    let ctx = new RtNativeJsonContext(new TapeHandleTable());
+    let map = ctx.newGmapAddr();
+    ctx.jsonMapAdd(map);
+    let at = ctx.mapIndexOf(map);
+    ctx.mapKeys[at].push(4230000001);
+    ctx.mapVals[at].push(4240000001);
+    ctx.mapActive[at].push(true);
+    ctx.mapKeys[at].push(0);
+    ctx.mapVals[at].push(4240000002);
+    ctx.mapActive[at].push(true);
+    ctx.mapKeys[at].push(4230000003);
+    ctx.mapVals[at].push(4240000003);
+    ctx.mapActive[at].push(false);
+    let inlineWord = ctx.anyBox(0, 5);
+    ctx.mapKeys[at].push(inlineWord);
+    ctx.mapVals[at].push(4240000004);
+    ctx.mapActive[at].push(true);
+    let same = RtHeapRoots.heapRootWordsSameFile(ctx, 0);
+    assert(wordsEq(same, [4230000001, 4240000001, 4240000002, 4240000004]), "same-file roots skip zero inline inactive");
+    let withPending = RtHeapRoots.heapRootWordsSameFile(ctx, 4230000098);
+    assert(containsWord(withPending, 4230000098), "pending word is a root");
+    let objectPending = RtHeapRoots.heapRootWordsSameFile(ctx, 4230000101);
+    assert(containsWord(objectPending, 4230000100), "object pending word loses low bit");
+    assert(!containsWord(objectPending, 4230000101), "encoded pending word not kept");
+    // The pending word passes through the object-bit strip before
+    // the inline check: an inline-int pending word (low bit set)
+    // contributes its stripped word, an inline-bool one (low bit
+    // clear) is skipped as inline. Both match the Rust order.
+    let strippedPending = RtHeapRoots.heapRootWordsSameFile(ctx, inlineWord);
+    assert(containsWord(strippedPending, inlineWord ^ 1), "stripped inline pending word kept");
+    assert(!containsWord(strippedPending, inlineWord), "encoded inline pending word not kept");
+    let boolPending = RtHeapRoots.heapRootWordsSameFile(ctx, ctx.anyBox(1, 1));
+    assert(wordsEq(boolPending, same), "inline bool pending word skipped");
+    let all = RtHeapRoots.heapRootWordsAll(same, [4240000001, 999], [555, 999]);
+    assert(wordsEq(all, [555, 999, 4230000001, 4240000001, 4240000002, 4240000004]), "all union sorted deduped");
+    assert(RtHeapRoots.futuresWords().length() == 0, "futures source empty");
+    assert(RtHeapRoots.errorWords().length() == 0, "error source empty");
+}
+
+test fn cycleSuspectsWalkModeled() {
+    let ctx = new RtNativeJsonContext(new TapeHandleTable());
+    let a = ctx.reserveHeapAddr();
+    let b = ctx.reserveHeapAddr();
+    let imm = ctx.reserveHeapAddr();
+    ctx.registerArrayAddr(a, [b, imm], 0);
+    ctx.registerArrayAddr(b, [a], 0);
+    ctx.registerArrayAddr(imm, [a], 0);
+    ctx.heapCounts[ctx.heapIndexOf(imm)] = 4294967295;
+    let suspects = RtHeapRoots.heapCycleSuspects(ctx, []);
+    assert(wordsEq(suspects, [a, b]), "unrooted cycle suspects");
+    let rooted = RtHeapRoots.heapCycleSuspects(ctx, [a]);
+    assert(rooted.length() == 0, "rooted cycle has no suspects");
+    let boxed = ctx.boxCreate(3, b);
+    let f = ctx.reserveHeapAddr();
+    ctx.registerArrayAddr(f, [boxed], 0);
+    let viaBox = RtHeapRoots.heapCycleSuspects(ctx, [f]);
+    assert(viaBox.length() == 0, "box payload edge reaches the cycle");
+    let shared = ctx.reserveHeapAddr();
+    ctx.registerArrayAddr(shared, [a, a], 0);
+    ctx.heapCounts[ctx.heapIndexOf(a)] = 3;
+    let sharedSuspects = RtHeapRoots.heapCycleSuspects(ctx, [shared]);
+    assert(sharedSuspects.length() == 0, "shared rooted node live through both edges");
+}
+
+test fn spawnFailedAllocConsumesIdModeled() {
+    let sim = new RtThreadSim();
+    assert(sim.threadSpawnFailed() == -1, "first spawn failure handle");
+    assert(sim.threadAlloc() == 2, "failed alloc consumed id one");
+    assert(sim.threadComplete(1, 5, false, "") == "missing", "dropped slot cannot complete");
+    let taken = sim.threadTake(1);
+    assert(!taken.has, "dropped slot cannot be taken");
+}

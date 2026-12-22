@@ -3980,3 +3980,296 @@ or the heap root snapshot over those registries. The
 `TapeHandleTable.shared()` story is closed; the remaining
 large native modules are `native/io` file/process substrate
 and the collections representation layers already deferred.
+
+## Slice 10t boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/native/sync.rs` lines 772-2080 at
+HEAD 294dc3ee, plus the heap-root snapshot chain it feeds
+(`heap_root_words_sync` at sync.rs:1853, `heap_root_words_same_file`
+and `heap_root_words_all` at collections.rs:4007/4046,
+`heap_root_words_scheduler` at scheduler.rs:469,
+`heap_root_words_futures` at futures.rs:81,
+`heap_root_words_error` at error.rs:171, and the trial-marking
+consumer `heap_cycle_suspects_dry_run_with_roots` at
+collections.rs:3869). The pocket map:
+
+- Thread slots (sync.rs:1517-1649): `THREAD_NEXT_ID` starts at 1
+  and only grows (`thread_alloc` fetch-adds, inserts into the
+  sharded `THREAD_SLOTS` BTreeMap keyed by id; ids are never
+  reused). `thread_drop` removes the registry row only.
+  `thread_complete` sets the slot state only when still `None`
+  (first completion wins), then unconditionally inserts
+  `(value, err)` into the sharded `THREAD_VALUES` cache, evicting
+  the smallest key in the shard while the shard holds more than
+  512 entries, and removes the slot from `THREAD_SLOTS`.
+  `thread_take` removes the registry slot when present; on a
+  cache hit it removes the cache entry and synthesizes a fresh
+  completed slot. `thread_await` blocks on the slot condvar for
+  up to 30s, helping the shared pool once per loop while in a
+  pool worker, and returns `None` on timeout.
+- Join surface (sync.rs:1449-1515, 1662-1774): spawn failures
+  return `-id` after `thread_drop` (closure spawn with a null
+  box returns -1 before any allocation). `rnx_thread_join`
+  returns 0 for missing handles and on timeout, the value
+  otherwise, and records no outcome. `rnx_thread_join_val`
+  records into `THREAD_OUTCOMES` keyed by the handle as usize:
+  `Some(spawn_failed_msg())` for negative handles, the slot
+  error (possibly `None`) on completion, or
+  `thread <handle> join timed out after 30s` on timeout; a
+  missing handle records nothing. `rnx_thread_join_err` removes
+  the outcome row and returns its message or an empty string.
+- Live tasks and TaskBox (sync.rs:1776-1843, 1940-2025;
+  collections.rs:2906-2927): `LIVE_TASKS` is 16 sharded
+  `BTreeSet<usize>` of TaskBox pointers. `task_box_handle`
+  clones the Arc into raw, inserts the pointer, and hands it
+  out. `task_complete` overwrites tag, payload and error and
+  sets done (the stored tag is replaced, not kept).
+  `rnx_task_await_val` on a non-live handle returns 0; on a
+  done box it retains the payload (boxing first when it is not
+  already a heap box); on a stall timeout (5s default,
+  `RNX_TASK_STALL_MS` in tests) it stores the stall message
+  into the slot error and returns 0 with done still false.
+  `rnx_task_await_err` reads `(err, payload)`, or
+  `("dead task", 0)` when not live, then when the live row
+  removes it drops the handle Arc and releases the payload.
+  `rnx_task_tag` returns the stored tag, or `TAG_NULL` (6) when
+  not live. `rnx_pool_new` draws ids from `NEXT_POOL_ID`
+  starting at 1,000,000.
+- Pool registry and queues (sync.rs:943-1445):
+  `SYNC_THREAD_POOLS` is 16 BTreeMap shards keyed by pool id.
+  `rnx_thread_pool_init` is idempotent for a live pool at the
+  same size and resets (stopping the old pool outside the lock)
+  at a different size or after shutdown. `pool_push_task`
+  increments `active` before enqueueing and notifies one
+  worker; `pool_run_task` clears the defer stack, completes the
+  result box on success or with `pool task panicked` on
+  unwind, then decrements `active`, notifying all when it
+  reaches zero. Range calls never complete a result box;
+  closure range calls release the box and return before any
+  completion. The shared pool is lazy: workers spawn on demand
+  up to `want = min(active + 1, size)` (size is
+  `clamp(available_parallelism * 2, 8, 64)`), capped spawns
+  still complete through `shared_pool_help_once`.
+- Heap-root snapshot (sync.rs:1845-1938): `heap_root_words_sync`
+  collects, in order, SYNC_CHANNELS item words (Raw values and
+  Heap addrs, FIFO per channel), done THREAD_SLOTS outcome
+  values, THREAD_VALUES cache values, then per pool (registry
+  shards in order, shared pool last) queued closure bboxes,
+  Once has-arg args, and result TaskBox payloads, then
+  LIVE_TASKS TaskBox payloads. The result is sorted and deduped
+  with no zero or inline filtering. `heap_root_words_same_file`
+  collects the PENDING_ERROR word (`^1` when `error_is_object`,
+  i.e. low bit set) plus active JSON_MAPS entry key/value words,
+  skipping zeros and inline-tagged words; it sorts but does not
+  dedup. `heap_root_words_all` unions the five sources (the
+  futures and error sources are always empty), sorts, and
+  dedups. The trial consumer marks nodes reachable from roots
+  through `trial_edge_target` (zero and inline words are not
+  edges; a direct tracked hit wins; a GenRef borrow yields no
+  edge; an any-box word edges to its payload when tracked) and
+  reports nodes whose trial refcount hit zero, whose real count
+  is positive and not IMMORTAL, and which are not live-marked.
+
+Port shape, top-down: (1) `RtThreadSim` as an explicit-state
+model: thread slot allocation/drop/complete/take with the
+512-per-shard value cache transcribed (the cap value is a
+sim-settable field defaulting to 512 so the eviction rule is
+directed-testable without 8k completions), the join-val/join
+forms and outcome rows, and `RtTaskBoxSim` entries behind
+synthetic sequential handles with the LIVE_TASKS set, complete,
+await-val (stall duration text scripted, the modeled clock),
+await-err (live removal plus payload release event), and tag.
+(2) The pool registry pocket over modeled queues: init/keep/
+reset, push, run-one with scripted payload/panic outcomes,
+wait-idle as an `active == 0` decision, shutdown, parallel
+chunk splitting, the lazy shared pool demand rule, and
+`rnx_pool_new` id draws. OS thread creation and task execution
+stay Rust substrate (OUT per brief); pool worker identity is
+proven only through the real `@std/sync` thread tests, never
+through spawn counts. (3) `heapRootWordsSync(sim)` over the
+10s channel registries plus the pocket registries,
+`heapRootWordsSameFile(ctx, pending)` over the landed
+`RtNativeJsonContext`, `heapRootWordsAll` as the sorted deduped
+union (scheduler words are a caller-supplied list; the futures
+and error sources contribute empty lists as in Rust), and the
+trial-marking walk over the context heap arrays with
+`trialEdgeTarget` transcribed (the GenRef borrow arm is modeled
+as empty; HEAP_BOX capture walks stay with the deferred
+HEAP_TRACK substrate). Modeled versus proven: `thread_await`
+and pool execution are decision-level only (a join of an
+incomplete slot is the modeled 30s timeout; the corpus completes
+slots before joining), wake order is FIFO where Rust condvars
+are unspecified, and the snapshot is sequential per source, not
+an atomic cross-registry view, exactly as in Rust.
+
+## Slice 10t: thread-slot/join/live-task pocket and heap-root snapshot (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtThreadSim` in `lib.rnx` (+1,390 lines with item 2):
+   thread slot allocation (ids from 1, never reused), drop,
+   complete (slot state first-wins, value cache overwrites,
+   shard eviction smallest-first over the transcribed 512 cap,
+   registry removal), and take (registry slot, then cache
+   synthesis). Join forms transcribe
+   `rnx_thread_join`/`rnx_thread_join_val`/`rnx_thread_join_err`
+   including the negative-handle spawn-failure outcome, the
+   missing-handle no-outcome case, and the 30s timeout outcome
+   text. `RtTaskBoxSim` entries sit behind synthetic sequential
+   handles (base 7600000000000, step 16) with the LIVE_TASKS
+   set: complete overwrites tag/payload/error, await-val
+   retains or boxes per the modeled box rule and records the
+   stall message on timeout (duration text scripted), await-err
+   reclaims the live row and releases the payload, tag falls
+   back to 6 (`TAG_NULL`) when dead.
+2. Heap-root snapshot. `heapRootWordsSync(sim)` enumerates the
+   10s channel items, done registry slot values, value-cache
+   values, queued pool closure bboxes and Once has-arg args,
+   result-box payloads, shared-pool queue words, and live-task
+   payloads, then sorts unsigned and dedups, with no zero or
+   inline filtering, matching `heap_root_words_sync`.
+   `RtHeapRoots.heapRootWordsSameFile(ctx, pending)` transcribes
+   the pending-word object-bit strip and the registered-map
+   entry scan (sorted unsigned, no dedup, as in Rust).
+   `heapRootWordsAll(sameFile, schedulerWords, syncWords)`
+   unions the five sources (futures and error contribute the
+   empty lists Rust returns) sorted unsigned and deduped;
+   scheduler words are a caller-supplied list because the
+   scheduler proper is out of scope.
+   `trialEdgeTarget` and `heapCycleSuspects` transcribe the
+   dry-run marking over the `RtNativeJsonContext` heap arrays:
+   direct tracked hits, box payload edges, saturating trial
+   decrements per edge occurrence, IMMORTAL exclusion, and
+   stack marking from roots. Object, enum, and closure-box
+   edge sources and the GenRef borrow arm stay deferred with
+   the HEAP_TRACK substrate.
+3. Pool pocket. The sharded pool registry decisions are
+   modeled over explicit queues: init keep/new/reset with the
+   old pool stopped outside the lock, push incrementing
+   `active`, run-one with scripted payload/error/panic
+   outcomes (range calls never complete a box; closure range
+   releases the box; a panic completes with
+   `pool task panicked`), wait-idle as the `active == 0`
+   decision, shutdown as registry removal, parallel chunk
+   splitting, `rnx_pool_new` id draws from 1000000, and the
+   lazy shared pool demand rule (`want = min(active + 1,
+   size)`, spawn failure scripted). OS thread creation and
+   task execution stay Rust substrate.
+
+Modeled versus proven, explicitly: `thread_await` is
+decision-level (an incomplete join reports the modeled 30s
+timeout outcome; pool-worker helping is exercised only through
+the scripted run-one outcomes), pool execution payloads are
+scripted inputs, pool stop drops queued tasks in the model
+where Rust workers drain them before joining, the shared-pool
+worker count is a modeled counter (identity is proven only by
+the real-thread tests through handle ids), and the task stall
+duration is a scripted text parameter. Wake order is FIFO
+where Rust condvars are unspecified. The snapshot is
+sequential per source, not an atomic cross-registry view, as
+in Rust.
+
+Equivalence evidence:
+
+- The oracle (`target/10t-out/`, sources kept, binary removed)
+  extracts verbatim from sync.rs at 294dc3ee: the channel
+  registry and queue types, `PoolTarget`/`PoolCall`/`PoolTask`
+  (minus the residency field, T4), `ThreadPoolEntry`, the pool
+  registry and `pool_push_task`/`pool_check`, the thread slot
+  and value registries with `thread_alloc`/`thread_drop`/
+  `thread_complete`/`thread_take`, the outcome registry and
+  the join-val/join-err bodies, TaskBox/liveness,
+  `heap_root_words_sync`, the task await trio, and
+  `NEXT_POOL_ID`/`rnx_pool_new`; from collections.rs:
+  `task_live`/`task_box_of`/`task_complete`, `any_inline_tag`,
+  `error_is_object`, `heap_root_words_same_file`, and
+  `heap_root_words_all`. Transforms: modeled non-blocking
+  `thread_await` (T2), Any-box substrate stubs with an event
+  log (T3), residency field dropped and pool execution
+  modeled by the driver over the real queue and active
+  counters (T4), `extern "C"` to `extern "Rust"` (T5),
+  same-file gmap/json-map registries stubbed in their real
+  shape (T6), and driver-supplied scheduler words (T7).
+  Generation ran twice byte-identical (the second run after
+  the live-address dump mapping preferring live arcs, since a
+  freed TaskBox address can be reused by a later box).
+- Corpus: `tests/threadtask_fixtures/` (12 cases, seeds
+  `91000 + i * 104729`, 120 seeded ops each over 25 kinds:
+  task new/handle/complete/await/tag, live insert/remove/
+  contains, thread alloc/complete/take/join forms/drop, pool
+  init/push/run/wait/shutdown/new, shared submit, task drop,
+  and channel send/recv). Every op line pins the result, the
+  event stream, the full pocket dump, and the sync,
+  same-file, and all root lists. Across the corpus: 148 panic
+  results (missing pools), 55 dead-task reads, 25 spawn-failure
+  joins, 17 timeout joins, 25 pool stops, 11 shared-job
+  errors, and 3 stalls. The same-file preload (one registered
+  map with active, zero, inactive, and inline entries, one
+  unregistered map) and the per-case pending word (zero, plain,
+  object-encoded, inline) are part of every dump.
+  `tests/threadtask_oracle.rnx` recomputes all 12 cases; the
+  gated direction (`RNX_10T_SIM_DUMP_DIR`) diffed identical
+  against the fixtures and against a fresh oracle generation.
+- Ported Rust tests 1:1 in `tests/thread_task.rnx` (15 tests):
+  `spawn_join_roundtrip`, the pocket sequences of
+  `sharded_registries_parallel_balance` (live-task
+  insert/contains/remove, alloc/take identity, negative
+  join-val/err, pool check lifecycle), and
+  `root_words_snapshot_sync_registries` (channel word, thread
+  value, outcome not a root, pool bbox/arg/payload roots with
+  range and native entries excluded, live payload root with
+  the task address itself excluded). Directed additions pin
+  first-complete-wins state versus cache overwrite, the
+  modeled timeout outcome, the per-shard cache cap eviction
+  (sim-settable cap), stall-then-complete, pool init
+  keep/reset and chunk spans, panic completion, shared-pool
+  demand, the same-file and all-union root orders, and the
+  cycle-suspect walk over shared and cyclic arrays with a
+  box-payload edge and an IMMORTAL node. Real-thread
+  counterparts in `tests/thread_task_threads.rnx` (2 tests)
+  run the deterministic Rust scenarios against `@std/sync`:
+  four spawned workers joining to 42 with distinct positive
+  slot ids, and nested spawn/join inside a worker. No sleeps.
+- Two oracle-side findings worth keeping: inserting address
+  0 into LIVE_TASKS and then awaiting it makes the real
+  `rnx_task_await_err` drop `Arc::from_raw(null)` (UB), so the
+  corpus never inserts 0; and a dropped TaskBox address is
+  legitimately reused by the allocator for a later box, which
+  the dump mapping must prefer live arcs for.
+
+Perf: same op pattern on both sides with equal checksums
+(20 rounds x 1,000 iterations of thread alloc/complete/take
+and task new/handle/complete/awaitErr; checksum
+`-2952096237413523776` both sides). Rust oracle bench mode:
+17 ms. rnx bench (`tests/bench_thread_task.rnx`, JIT):
+about 951 ms harness time, roughly 56x the oracle. The gap
+is the model's linear slot, cache, and task scans (the
+1000-entry lists per round) against in-place Rust BTreeMap
+and shard operations; the 10s sim decisions measured about
+2x because their registries stay small.
+
+Files: `lib.rnx` (+1,390 lines pocket, snapshot, and walk),
+`tests/thread_task.rnx` (345), `tests/threadtask_oracle.rnx`
+(649), `tests/thread_task_threads.rnx` (43),
+`tests/bench_thread_task.rnx` (32),
+`tests/threadtask_fixtures/` (12 files), this README section
+(boundary plus landed). Suite: bounded `rnx test --project
+runtime` passes 267 tests (248 prior + 19 new),
+`rnx fmt --check` clean on touched files. No Rust sources
+were touched.
+
+Deferred, named: real thread creation and the pool worker
+substrate (OS threads stay Rust), scheduler proper (its root
+words enter the union as a caller-supplied list), reactor and
+async, stack-check machinery, the asm/HW floor, machine and
+exec glue, HEAP_TRACK object/enum/box edge walks and the
+GenRef borrow arm of `trial_edge_target`, and pool-stop
+draining by execution.
+
+Recommended 10u: the scheduler root-word pocket over the
+modeled queues (tasks/ready/timers enumeration behind
+`heapRootWordsAll`), or the heap-cycle marking completion
+over the HEAP_TRACK edge sources once that substrate lands.
+The shared pool's modeled worker counter wants the @std/sync
+mutex substrate for per-pool queue locks before any
+concurrent caller leans on `RtThreadSim` directly.

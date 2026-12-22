@@ -13294,3 +13294,1393 @@ export class RtSyncSim {
         return s;
     }
 }
+
+const RT_THREAD_SPAWN_FAILED: String = "Thread failed to spawn (threading is unsupported on this platform or resource limit reached)";
+const RT_THREAD_TASK_ADDR_BASE: Int = 7600000000000;
+const RT_THREAD_POOL_NEXT_START: Int = 1000000;
+const RT_THREAD_SHARED_POOL_ID: Int = 0;
+const RT_TASK_TAG_NULL: Int = 6;
+const RT_HEAP_IMMORTAL: Int = 4294967295;
+
+fn rtThreadHex(n: Int): String {
+    if n <= 0 {
+        return "0x0";
+    }
+    let digits = "0123456789abcdef";
+    let rev: Array<Int> = [];
+    let v = n;
+    while v > 0 {
+        rev.push(v & 15);
+        v = v >> 4;
+    }
+    let s = "0x";
+    let i = rev.length() - 1;
+    while i >= 0 {
+        s = s + digits.slice(rev[i], rev[i] + 1);
+        i = i - 1;
+    }
+    return s;
+}
+
+fn rtThreadSortedUnsigned(items: Array<Int>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < items.length() {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    let a = 0;
+    while a < out.length() {
+        let b = a + 1;
+        while b < out.length() {
+            let swap = false;
+            if out[a] >= 0 && out[b] < 0 {
+                swap = false;
+            } else if out[a] < 0 && out[b] >= 0 {
+                swap = true;
+            } else if out[b] < out[a] {
+                swap = true;
+            }
+            if swap {
+                let tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn rtThreadDedupSorted(items: Array<Int>): Array<Int> {
+    let sorted = rtThreadSortedUnsigned(items);
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < sorted.length() {
+        if out.length() == 0 {
+            out.push(sorted[i]);
+        } else if out[out.length() - 1] != sorted[i] {
+            out.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtThreadErrText(has: Bool, err: String): String {
+    if has {
+        return err;
+    }
+    return "-";
+}
+
+export class RtThreadSlotSim {
+    let id: Int;
+    let done: Bool;
+    let val: Int;
+    let errHas: Bool;
+    let err: String;
+    let alive: Bool;
+
+    init(id: Int) {
+        this.id = id;
+        this.done = false;
+        this.val = 0;
+        this.errHas = false;
+        this.err = "";
+        this.alive = true;
+    }
+}
+
+export class RtThreadTakeResult {
+    let has: Bool;
+    let fromCache: Bool;
+    let done: Bool;
+    let val: Int;
+    let errHas: Bool;
+    let err: String;
+
+    init() {
+        this.has = false;
+        this.fromCache = false;
+        this.done = false;
+        this.val = 0;
+        this.errHas = false;
+        this.err = "";
+    }
+}
+
+export class RtTaskBoxSim {
+    let boxId: Int;
+    let handle: Int;
+    let tag: Int;
+    let payload: Int;
+    let errHas: Bool;
+    let err: String;
+    let done: Bool;
+    let reclaimed: Bool;
+    let gone: Bool;
+
+    init(boxId: Int, tag: Int) {
+        this.boxId = boxId;
+        this.handle = 0;
+        this.tag = tag;
+        this.payload = 0;
+        this.errHas = false;
+        this.err = "";
+        this.done = false;
+        this.reclaimed = false;
+        this.gone = false;
+    }
+}
+
+export class RtPoolTaskSim {
+    let targetKind: Int;
+    let bbox: Int;
+    let entry: Int;
+    let hasArg: Bool;
+    let arg: Int;
+    let isRange: Bool;
+    let rangeStart: Int;
+    let rangeEnd: Int;
+    let resultBox: Int;
+    let retTag: Int;
+
+    init() {
+        this.targetKind = 0;
+        this.bbox = 0;
+        this.entry = 0;
+        this.hasArg = false;
+        this.arg = 0;
+        this.isRange = false;
+        this.rangeStart = 0;
+        this.rangeEnd = 0;
+        this.resultBox = -1;
+        this.retTag = 0;
+    }
+}
+
+export class RtThreadPoolSim {
+    let id: Int;
+    let size: Int;
+    let shutdown: Bool;
+    let active: Int;
+    let live: Int;
+    let queue: Array<RtPoolTaskSim>;
+
+    init(id: Int, size: Int, liveWorkers: Int) {
+        this.id = id;
+        this.size = size;
+        this.shutdown = false;
+        this.active = 0;
+        this.live = liveWorkers;
+        this.queue = [];
+    }
+}
+
+export class RtThreadSim {
+    let nextThreadId: Int;
+    let slots: Array<RtThreadSlotSim>;
+    let slotLive: Array<Int>;
+    let cacheIds: Array<Int>;
+    let cacheVals: Array<Int>;
+    let cacheErrHas: Array<Bool>;
+    let cacheErrs: Array<String>;
+    let outcomeHandles: Array<Int>;
+    let outcomeErrHas: Array<Bool>;
+    let outcomeErrs: Array<String>;
+    let valueCap: Int;
+    let tasks: Array<RtTaskBoxSim>;
+    let nextBoxId: Int;
+    let liveTasks: Array<Int>;
+    let pools: Array<RtThreadPoolSim>;
+    let nextPoolId: Int;
+    let sharedPools: Array<RtThreadPoolSim>;
+    let sharedSize: Int;
+    let panicMsg: String;
+    let events: Array<String>;
+
+    init() {
+        this.nextThreadId = 1;
+        this.slots = [];
+        this.slotLive = [];
+        this.cacheIds = [];
+        this.cacheVals = [];
+        this.cacheErrHas = [];
+        this.cacheErrs = [];
+        this.outcomeHandles = [];
+        this.outcomeErrHas = [];
+        this.outcomeErrs = [];
+        this.valueCap = 512;
+        this.tasks = [];
+        this.nextBoxId = 1;
+        this.liveTasks = [];
+        this.pools = [];
+        this.nextPoolId = RT_THREAD_POOL_NEXT_START;
+        this.sharedPools = [];
+        this.sharedSize = 8;
+        this.panicMsg = "";
+        this.events = [];
+    }
+
+    fn recordPanic(msg: String): Void {
+        if this.panicMsg == "" {
+            this.panicMsg = msg;
+        }
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn slotIndexOf(id: Int): Int {
+        let i = 0;
+        while i < this.slots.length() {
+            if this.slots[i].id == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn slotInRegistry(id: Int): Bool {
+        return rtSyncFindInt(this.slotLive, id) >= 0;
+    }
+
+    fn removeSlotLive(id: Int): Void {
+        let at = rtSyncFindInt(this.slotLive, id);
+        if at >= 0 {
+            this.slotLive = rtSyncRemoveIntAt(this.slotLive, at);
+        }
+    }
+
+    fn threadAlloc(): Int {
+        let id = this.nextThreadId;
+        this.nextThreadId = this.nextThreadId + 1;
+        this.slots.push(new RtThreadSlotSim(id));
+        this.slotLive.push(id);
+        this.events.push("alloc:" + id.toString());
+        return id;
+    }
+
+    fn threadDrop(id: Int): Bool {
+        let at = this.slotIndexOf(id);
+        if at >= 0 {
+            this.slots[at].alive = false;
+        }
+        let had = this.slotInRegistry(id);
+        this.removeSlotLive(id);
+        this.events.push("drop:" + id.toString());
+        return had;
+    }
+
+    fn cacheInsert(id: Int, val: Int, errHas: Bool, err: String): Void {
+        let at = rtSyncFindInt(this.cacheIds, id);
+        if at >= 0 {
+            this.cacheVals[at] = val;
+            this.cacheErrHas[at] = errHas;
+            this.cacheErrs[at] = err;
+        } else {
+            this.cacheIds.push(id);
+            this.cacheVals.push(val);
+            this.cacheErrHas.push(errHas);
+            this.cacheErrs.push(err);
+        }
+        let shardNo = RtSyncSim.syncShard(id);
+        let guardCount = 0;
+        while guardCount < 1000000 {
+            guardCount = guardCount + 1;
+            let shardCount = 0;
+            let smallest = -1;
+            let ci = 0;
+            while ci < this.cacheIds.length() {
+                if RtSyncSim.syncShard(this.cacheIds[ci]) == shardNo {
+                    shardCount = shardCount + 1;
+                    if smallest < 0 {
+                        smallest = this.cacheIds[ci];
+                    } else if this.cacheIds[ci] < smallest {
+                        smallest = this.cacheIds[ci];
+                    }
+                }
+                ci = ci + 1;
+            }
+            if shardCount <= this.valueCap {
+                break;
+            }
+            let remAt = rtSyncFindInt(this.cacheIds, smallest);
+            this.cacheIds = rtSyncRemoveIntAt(this.cacheIds, remAt);
+            this.cacheVals = rtSyncRemoveIntAt(this.cacheVals, remAt);
+            let errHasOut: Array<Bool> = [];
+            let bi = 0;
+            while bi < this.cacheErrHas.length() {
+                if bi != remAt {
+                    errHasOut.push(this.cacheErrHas[bi]);
+                }
+                bi = bi + 1;
+            }
+            this.cacheErrHas = errHasOut;
+            let errsOut: Array<String> = [];
+            let si = 0;
+            while si < this.cacheErrs.length() {
+                if si != remAt {
+                    errsOut.push(this.cacheErrs[si]);
+                }
+                si = si + 1;
+            }
+            this.cacheErrs = errsOut;
+            this.events.push("cacheEvict:" + smallest.toString());
+        }
+    }
+
+    fn threadComplete(id: Int, val: Int, errHas: Bool, err: String): String {
+        let at = this.slotIndexOf(id);
+        if at < 0 {
+            return "missing";
+        }
+        if !this.slots[at].alive {
+            return "missing";
+        }
+        if !this.slots[at].done {
+            this.slots[at].done = true;
+            this.slots[at].val = val;
+            this.slots[at].errHas = errHas;
+            this.slots[at].err = err;
+        }
+        this.events.push("complete:" + id.toString() + ":" + val.toString());
+        this.cacheInsert(id, val, errHas, err);
+        this.removeSlotLive(id);
+        return "ok";
+    }
+
+    fn threadTake(id: Int): RtThreadTakeResult {
+        let out = new RtThreadTakeResult();
+        let at = this.slotIndexOf(id);
+        if at >= 0 {
+            if this.slotInRegistry(id) {
+                this.removeSlotLive(id);
+                out.has = true;
+                out.fromCache = false;
+                out.done = this.slots[at].done;
+                out.val = this.slots[at].val;
+                out.errHas = this.slots[at].errHas;
+                out.err = this.slots[at].err;
+                this.events.push("take:" + id.toString() + ":slot:" + out.val.toString());
+                return out;
+            }
+        }
+        let cat = rtSyncFindInt(this.cacheIds, id);
+        if cat >= 0 {
+            out.has = true;
+            out.fromCache = true;
+            out.done = true;
+            out.val = this.cacheVals[cat];
+            out.errHas = this.cacheErrHas[cat];
+            out.err = this.cacheErrs[cat];
+            this.cacheIds = rtSyncRemoveIntAt(this.cacheIds, cat);
+            this.cacheVals = rtSyncRemoveIntAt(this.cacheVals, cat);
+            let errHasOut: Array<Bool> = [];
+            let bi = 0;
+            while bi < this.cacheErrHas.length() {
+                if bi != cat {
+                    errHasOut.push(this.cacheErrHas[bi]);
+                }
+                bi = bi + 1;
+            }
+            this.cacheErrHas = errHasOut;
+            let errsOut: Array<String> = [];
+            let si = 0;
+            while si < this.cacheErrs.length() {
+                if si != cat {
+                    errsOut.push(this.cacheErrs[si]);
+                }
+                si = si + 1;
+            }
+            this.cacheErrs = errsOut;
+            this.events.push("take:" + id.toString() + ":cache:" + out.val.toString());
+            return out;
+        }
+        this.events.push("take:" + id.toString() + ":none");
+        return out;
+    }
+
+    fn outcomeInsert(handle: Int, errHas: Bool, err: String): Void {
+        let at = rtSyncFindInt(this.outcomeHandles, handle);
+        if at >= 0 {
+            this.outcomeErrHas[at] = errHas;
+            this.outcomeErrs[at] = err;
+            return;
+        }
+        this.outcomeHandles.push(handle);
+        this.outcomeErrHas.push(errHas);
+        this.outcomeErrs.push(err);
+    }
+
+    fn threadJoin(handle: Int): Int {
+        let taken = this.threadTake(handle);
+        if !taken.has {
+            return 0;
+        }
+        if taken.done {
+            this.events.push("join:" + handle.toString() + ":" + taken.val.toString());
+            return taken.val;
+        }
+        this.events.push("join:" + handle.toString() + ":timeout");
+        return 0;
+    }
+
+    fn threadJoinVal(handle: Int): Int {
+        if handle < 0 {
+            this.outcomeInsert(handle, true, RT_THREAD_SPAWN_FAILED);
+            this.events.push("joinVal:" + handle.toString() + ":0:spawnfail");
+            return 0;
+        }
+        let taken = this.threadTake(handle);
+        if !taken.has {
+            this.events.push("joinVal:" + handle.toString() + ":0:missing");
+            return 0;
+        }
+        if taken.done {
+            this.outcomeInsert(handle, taken.errHas, taken.err);
+            this.events.push("joinVal:" + handle.toString() + ":" + taken.val.toString() + ":done");
+            return taken.val;
+        }
+        this.outcomeInsert(handle, true, "thread " + handle.toString() + " join timed out after 30s");
+        this.events.push("joinVal:" + handle.toString() + ":0:timeout");
+        return 0;
+    }
+
+    fn threadJoinErr(handle: Int): String {
+        let at = rtSyncFindInt(this.outcomeHandles, handle);
+        if at < 0 {
+            return "";
+        }
+        let errHas = this.outcomeErrHas[at];
+        let err = this.outcomeErrs[at];
+        this.outcomeHandles = rtSyncRemoveIntAt(this.outcomeHandles, at);
+        let errHasOut: Array<Bool> = [];
+        let bi = 0;
+        while bi < this.outcomeErrHas.length() {
+            if bi != at {
+                errHasOut.push(this.outcomeErrHas[bi]);
+            }
+            bi = bi + 1;
+        }
+        this.outcomeErrHas = errHasOut;
+        let errsOut: Array<String> = [];
+        let i = 0;
+        while i < this.outcomeErrs.length() {
+            if i != at {
+                errsOut.push(this.outcomeErrs[i]);
+            }
+            i = i + 1;
+        }
+        this.outcomeErrs = errsOut;
+        if errHas {
+            return err;
+        }
+        return "";
+    }
+
+    fn threadSpawnFailed(): Int {
+        let id = this.threadAlloc();
+        this.threadDrop(id);
+        return 0 - id;
+    }
+
+    fn taskBoxNew(tag: Int): Int {
+        let boxId = this.nextBoxId;
+        this.nextBoxId = this.nextBoxId + 1;
+        this.tasks.push(new RtTaskBoxSim(boxId, tag));
+        this.events.push("taskNew:" + boxId.toString() + ":" + tag.toString());
+        return boxId;
+    }
+
+    fn taskBoxIndexOf(boxId: Int): Int {
+        let i = 0;
+        while i < this.tasks.length() {
+            if this.tasks[i].boxId == boxId {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn taskBoxIndexOfHandle(handle: Int): Int {
+        let i = 0;
+        while i < this.tasks.length() {
+            if this.tasks[i].handle == handle {
+                if handle != 0 {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn liveInsert(addr: Int): Void {
+        if rtSyncFindInt(this.liveTasks, addr) < 0 {
+            this.liveTasks.push(addr);
+        }
+    }
+
+    fn liveContains(addr: Int): Bool {
+        return rtSyncFindInt(this.liveTasks, addr) >= 0;
+    }
+
+    fn liveRemove(addr: Int): Bool {
+        let at = rtSyncFindInt(this.liveTasks, addr);
+        if at < 0 {
+            return false;
+        }
+        this.liveTasks = rtSyncRemoveIntAt(this.liveTasks, at);
+        return true;
+    }
+
+    fn taskBoxHandle(boxId: Int): Int {
+        let at = this.taskBoxIndexOf(boxId);
+        if at < 0 {
+            return 0;
+        }
+        let addr = RT_THREAD_TASK_ADDR_BASE + boxId * 16;
+        this.tasks[at].handle = addr;
+        this.liveInsert(addr);
+        this.events.push("taskHandle:" + boxId.toString() + ":" + addr.toString());
+        return addr;
+    }
+
+    fn taskBoxDrop(boxId: Int): Bool {
+        let at = this.taskBoxIndexOf(boxId);
+        if at < 0 {
+            return false;
+        }
+        this.tasks[at].gone = true;
+        if this.tasks[at].handle != 0 {
+            this.liveRemove(this.tasks[at].handle);
+        }
+        this.events.push("taskDrop:" + boxId.toString());
+        return true;
+    }
+
+    fn taskComplete(boxId: Int, tag: Int, payload: Int, errHas: Bool, err: String): String {
+        let at = this.taskBoxIndexOf(boxId);
+        if at < 0 {
+            return "missing";
+        }
+        if this.tasks[at].gone {
+            return "missing";
+        }
+        this.tasks[at].tag = tag;
+        this.tasks[at].payload = payload;
+        this.tasks[at].errHas = errHas;
+        this.tasks[at].err = err;
+        this.tasks[at].done = true;
+        this.events.push("taskComplete:" + boxId.toString() + ":" + payload.toString());
+        return "ok";
+    }
+
+    fn taskLiveBox(handle: Int): Int {
+        if handle == 0 {
+            return -1;
+        }
+        if !this.liveContains(handle) {
+            return -1;
+        }
+        return this.taskBoxIndexOfHandle(handle);
+    }
+
+    fn taskTag(handle: Int): Int {
+        let at = this.taskLiveBox(handle);
+        if at < 0 {
+            return RT_TASK_TAG_NULL;
+        }
+        return this.tasks[at].tag;
+    }
+
+    fn taskAwaitVal(handle: Int, stallText: String): Int {
+        let at = this.taskLiveBox(handle);
+        if at < 0 {
+            this.events.push("awaitDead:" + handle.toString());
+            return 0;
+        }
+        if this.tasks[at].done {
+            let payload = this.tasks[at].payload;
+            if payload >= 4096 && (payload & 7) != 0 {
+                this.events.push("awaitRetain:" + payload.toString());
+            } else {
+                this.events.push("awaitBoxRetain:" + this.tasks[at].tag.toString() + ":" + payload.toString());
+            }
+            return payload;
+        }
+        let msg = "rnx task await stall: task " + rtThreadHex(handle) + " (tag " + this.tasks[at].tag.toString() + ") saw no completion within " + stallText + " (deadlocked or orphaned worker)";
+        this.tasks[at].errHas = true;
+        this.tasks[at].err = msg;
+        this.events.push("awaitStall:" + handle.toString());
+        return 0;
+    }
+
+    fn taskAwaitErr(handle: Int): String {
+        let msg = "dead task";
+        let payload = 0;
+        let at = this.taskLiveBox(handle);
+        if at >= 0 {
+            if this.tasks[at].errHas {
+                msg = this.tasks[at].err;
+            } else {
+                msg = "";
+            }
+            payload = this.tasks[at].payload;
+        }
+        if this.liveRemove(handle) {
+            let bat = this.taskBoxIndexOfHandle(handle);
+            if bat >= 0 {
+                this.tasks[bat].reclaimed = true;
+            }
+            this.events.push("taskReclaim:" + handle.toString() + ":" + payload.toString());
+            this.events.push("releaseAny:" + payload.toString());
+        }
+        return msg;
+    }
+
+    fn poolIndexOf(id: Int): Int {
+        let i = 0;
+        while i < this.pools.length() {
+            if this.pools[i].id == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn poolInit(id: Int, numWorkers: Int): String {
+        let workers = numWorkers;
+        if workers < 1 {
+            workers = 1;
+        }
+        let at = this.poolIndexOf(id);
+        if at >= 0 {
+            if this.pools[at].size == workers && !this.pools[at].shutdown {
+                this.events.push("poolInit:" + id.toString() + ":keep");
+                return "keep";
+            }
+            let old = this.pools[at];
+            this.events.push("poolStop:" + id.toString() + ":" + old.queue.length().toString());
+            let rest: Array<RtThreadPoolSim> = [];
+            let i = 0;
+            while i < this.pools.length() {
+                if i != at {
+                    rest.push(this.pools[i]);
+                }
+                i = i + 1;
+            }
+            this.pools = rest;
+            this.pools.push(new RtThreadPoolSim(id, workers, workers));
+            this.events.push("poolInit:" + id.toString() + ":reset");
+            return "reset";
+        }
+        this.pools.push(new RtThreadPoolSim(id, workers, workers));
+        this.events.push("poolInit:" + id.toString() + ":new");
+        return "new";
+    }
+
+    fn poolCheck(id: Int): String {
+        if this.poolIndexOf(id) >= 0 {
+            return "ok";
+        }
+        return "missing:thread pool " + id.toString() + " missing";
+    }
+
+    fn poolNew(numWorkers: Int): Int {
+        let id = this.nextPoolId;
+        this.nextPoolId = this.nextPoolId + 1;
+        this.poolInit(id, numWorkers);
+        return id;
+    }
+
+    fn poolPushTask(pool: RtThreadPoolSim, task: RtPoolTaskSim): Void {
+        pool.active = pool.active + 1;
+        pool.queue.push(task);
+        this.events.push("poolPush:" + pool.id.toString() + ":" + pool.active.toString());
+    }
+
+    fn poolPush(id: Int, task: RtPoolTaskSim): String {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            this.recordPanic("thread pool " + id.toString() + " missing");
+            return "panic";
+        }
+        this.poolPushTask(this.pools[at], task);
+        return "ok";
+    }
+
+    fn poolRunOneFrom(pool: RtThreadPoolSim, payload: Int, errHas: Bool, err: String, panicked: Bool): String {
+        if pool.queue.length() == 0 {
+            return "empty";
+        }
+        let task = pool.queue[0];
+        let rest: Array<RtPoolTaskSim> = [];
+        let i = 1;
+        while i < pool.queue.length() {
+            rest.push(pool.queue[i]);
+            i = i + 1;
+        }
+        pool.queue = rest;
+        if task.targetKind == 4 {
+            this.events.push("jobRun:" + pool.id.toString());
+        } else if task.isRange {
+            if task.targetKind == 2 || task.targetKind == 3 {
+                this.events.push("closureRelease:" + task.bbox.toString());
+            } else {
+                this.events.push("rangeRun:" + task.rangeStart.toString() + ":" + task.rangeEnd.toString());
+            }
+        } else {
+            if panicked {
+                if task.resultBox >= 0 {
+                    this.taskComplete(task.resultBox, task.retTag, 0, true, "pool task panicked");
+                }
+            } else if task.resultBox >= 0 {
+                this.taskComplete(task.resultBox, task.retTag, payload, errHas, err);
+            }
+            if task.targetKind == 2 || task.targetKind == 3 {
+                this.events.push("closureRelease:" + task.bbox.toString());
+            }
+        }
+        pool.active = pool.active - 1;
+        this.events.push("poolRun:" + pool.id.toString() + ":" + pool.active.toString());
+        return "ran";
+    }
+
+    fn poolRunOne(id: Int, payload: Int, errHas: Bool, err: String, panicked: Bool): String {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            this.recordPanic("thread pool " + id.toString() + " missing");
+            return "panic";
+        }
+        return this.poolRunOneFrom(this.pools[at], payload, errHas, err, panicked);
+    }
+
+    fn poolWaitIdle(id: Int): String {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            this.recordPanic("thread pool " + id.toString() + " missing");
+            return "panic";
+        }
+        if this.pools[at].active == 0 {
+            return "idle";
+        }
+        return "blocked";
+    }
+
+    fn poolShutdown(id: Int): String {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            this.recordPanic("thread pool " + id.toString() + " missing");
+            return "panic";
+        }
+        let old = this.pools[at];
+        this.events.push("poolStop:" + id.toString() + ":" + old.queue.length().toString());
+        let rest: Array<RtThreadPoolSim> = [];
+        let i = 0;
+        while i < this.pools.length() {
+            if i != at {
+                rest.push(this.pools[i]);
+            }
+            i = i + 1;
+        }
+        this.pools = rest;
+        return "stopped";
+    }
+
+    fn poolActive(id: Int): Int {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            return -1;
+        }
+        return this.pools[at].active;
+    }
+
+    fn poolQueueLen(id: Int): Int {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            return -1;
+        }
+        return this.pools[at].queue.length();
+    }
+
+    fn parallelChunks(start: Int, end: Int, chunk: Int): Array<Int> {
+        let out: Array<Int> = [];
+        if end > start && chunk > 0 {
+            let s = start;
+            let steps = 0;
+            while s < end && steps < 1000000 {
+                steps = steps + 1;
+                let hi = s + chunk;
+                if hi > end {
+                    hi = end;
+                }
+                out.push(s);
+                out.push(hi);
+                s = hi;
+            }
+        }
+        return out;
+    }
+
+    fn poolParallelFor(id: Int, entry: Int, start: Int, end: Int, chunk: Int): String {
+        let at = this.poolIndexOf(id);
+        if at < 0 {
+            this.recordPanic("thread pool " + id.toString() + " missing");
+            return "panic";
+        }
+        let pool = this.pools[at];
+        let spans = this.parallelChunks(start, end, chunk);
+        let i = 0;
+        while i < spans.length() {
+            let task = new RtPoolTaskSim();
+            task.targetKind = 0;
+            task.entry = entry;
+            task.isRange = true;
+            task.rangeStart = spans[i];
+            task.rangeEnd = spans[i + 1];
+            this.poolPushTask(pool, task);
+            i = i + 2;
+        }
+        if pool.active == 0 {
+            return "idle";
+        }
+        return "blocked";
+    }
+
+    fn sharedEntry(): RtThreadPoolSim {
+        if this.sharedPools.length() == 0 {
+            this.sharedPools.push(new RtThreadPoolSim(RT_THREAD_SHARED_POOL_ID, this.sharedSize, 0));
+        }
+        return this.sharedPools[0];
+    }
+
+    fn sharedHasEntry(): Bool {
+        return this.sharedPools.length() > 0;
+    }
+
+    fn sharedPoolSize(): Int {
+        if this.sharedPools.length() == 0 {
+            return this.sharedSize;
+        }
+        return this.sharedPools[0].size;
+    }
+
+    fn sharedWorkerCount(): Int {
+        if this.sharedPools.length() == 0 {
+            return 0;
+        }
+        return this.sharedPools[0].live;
+    }
+
+    fn sharedEnsure(spawnFail: Bool): Bool {
+        let pool = this.sharedEntry();
+        let want = pool.active + 1;
+        if want > pool.size {
+            want = pool.size;
+        }
+        if want < 1 {
+            want = 1;
+        }
+        let steps = 0;
+        while pool.live < want && steps < 1000000 {
+            steps = steps + 1;
+            if spawnFail {
+                this.events.push("sharedSpawnFail:" + pool.live.toString());
+                return pool.live > 0;
+            }
+            pool.live = pool.live + 1;
+            this.events.push("sharedSpawn:" + pool.live.toString());
+        }
+        return true;
+    }
+
+    fn submitSharedJob(spawnFail: Bool): String {
+        let pool = this.sharedEntry();
+        if pool.shutdown {
+            this.events.push("sharedJob:err");
+            return "err";
+        }
+        if !this.sharedEnsure(spawnFail) {
+            this.events.push("sharedJob:err");
+            return "err";
+        }
+        let task = new RtPoolTaskSim();
+        task.targetKind = 4;
+        this.poolPushTask(pool, task);
+        this.events.push("sharedJob:ok");
+        return "ok";
+    }
+
+    fn sharedPoolHelpOnce(inWorker: Bool, payload: Int, errHas: Bool, err: String, panicked: Bool): String {
+        if !inWorker {
+            return "false";
+        }
+        if this.sharedPools.length() == 0 {
+            return "false";
+        }
+        let result = this.poolRunOneFrom(this.sharedPools[0], payload, errHas, err, panicked);
+        if result == "ran" {
+            return "true";
+        }
+        return "false";
+    }
+
+    fn scanPoolRoots(pool: RtThreadPoolSim, out: Array<Int>, boxes: Array<Int>): Void {
+        let i = 0;
+        while i < pool.queue.length() {
+            let task = pool.queue[i];
+            if task.targetKind == 2 || task.targetKind == 3 {
+                out.push(task.bbox);
+            }
+            if !task.isRange && task.hasArg {
+                out.push(task.arg);
+            }
+            if task.resultBox >= 0 {
+                boxes.push(task.resultBox);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn heapRootWordsSync(sim: RtSyncSim): Array<Int> {
+        let out: Array<Int> = [];
+        let chanIds: Array<Int> = [];
+        let ci = 0;
+        while ci < sim.channels.length() {
+            chanIds.push(sim.channels[ci].id);
+            ci = ci + 1;
+        }
+        let sortedChan = rtSyncSortedInts(chanIds);
+        let cIdx = 0;
+        while cIdx < sortedChan.length() {
+            let entry = sim.channelById(sortedChan[cIdx]);
+            let ii = 0;
+            while ii < entry.items.length() {
+                let item = entry.items[ii];
+                if item.kind == 0 {
+                    out.push(item.val);
+                } else {
+                    out.push(item.addr);
+                }
+                ii = ii + 1;
+            }
+            cIdx = cIdx + 1;
+        }
+        let si = 0;
+        while si < this.slots.length() {
+            let slot = this.slots[si];
+            if this.slotInRegistry(slot.id) && slot.done {
+                out.push(slot.val);
+            }
+            si = si + 1;
+        }
+        let vi = 0;
+        while vi < this.cacheVals.length() {
+            out.push(this.cacheVals[vi]);
+            vi = vi + 1;
+        }
+        let boxes: Array<Int> = [];
+        let pi = 0;
+        while pi < this.pools.length() {
+            this.scanPoolRoots(this.pools[pi], out, boxes);
+            pi = pi + 1;
+        }
+        if this.sharedPools.length() > 0 {
+            this.scanPoolRoots(this.sharedPools[0], out, boxes);
+        }
+        let bi = 0;
+        while bi < boxes.length() {
+            let bat = this.taskBoxIndexOf(boxes[bi]);
+            if bat >= 0 && !this.tasks[bat].gone {
+                out.push(this.tasks[bat].payload);
+            }
+            bi = bi + 1;
+        }
+        let sortedLive = rtSyncSortedInts(this.liveTasks);
+        let li = 0;
+        while li < sortedLive.length() {
+            let bat = this.taskBoxIndexOfHandle(sortedLive[li]);
+            if bat >= 0 && !this.tasks[bat].gone {
+                out.push(this.tasks[bat].payload);
+            }
+            li = li + 1;
+        }
+        return rtThreadDedupSorted(out);
+    }
+
+    fn sortedOutcomeOrder(): Array<Int> {
+        let order: Array<Int> = [];
+        let i = 0;
+        while i < this.outcomeHandles.length() {
+            order.push(i);
+            i = i + 1;
+        }
+        let a = 0;
+        while a < order.length() {
+            let b = a + 1;
+            while b < order.length() {
+                let ha = this.outcomeHandles[order[a]];
+                let hb = this.outcomeHandles[order[b]];
+                let swap = false;
+                if ha >= 0 && hb < 0 {
+                    swap = false;
+                } else if ha < 0 && hb >= 0 {
+                    swap = true;
+                } else if hb < ha {
+                    swap = true;
+                }
+                if swap {
+                    let tmp = order[a];
+                    order[a] = order[b];
+                    order[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        return order;
+    }
+
+    fn poolDump(pool: RtThreadPoolSim): String {
+        let s = pool.id.toString() + ":" + pool.size.toString() + ":";
+        if pool.shutdown {
+            s = s + "1";
+        } else {
+            s = s + "0";
+        }
+        s = s + ":" + pool.active.toString() + ":" + pool.live.toString() + ":";
+        let i = 0;
+        while i < pool.queue.length() {
+            if i > 0 {
+                s = s + ",";
+            }
+            let task = pool.queue[i];
+            s = s + "k" + task.targetKind.toString() + "b" + task.bbox.toString() + "e" + task.entry.toString();
+            if task.isRange {
+                s = s + "R" + task.rangeStart.toString() + "-" + task.rangeEnd.toString();
+            } else if task.hasArg {
+                s = s + "a" + task.arg.toString();
+            } else {
+                s = s + "a-";
+            }
+            s = s + ":box" + task.resultBox.toString() + ":tag" + task.retTag.toString();
+            i = i + 1;
+        }
+        return s;
+    }
+
+    fn dumpText(): String {
+        let s = "TT[nid=" + this.nextThreadId.toString() + "|S[";
+        let i = 0;
+        while i < this.slots.length() {
+            if i > 0 {
+                s = s + ",";
+            }
+            let slot = this.slots[i];
+            s = s + slot.id.toString() + ":";
+            if slot.done {
+                s = s + "1:" + slot.val.toString();
+            } else {
+                s = s + "0:-";
+            }
+            s = s + ":" + rtThreadErrText(slot.errHas, slot.err) + ":";
+            if slot.alive {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            s = s + ":";
+            if this.slotInRegistry(slot.id) {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            i = i + 1;
+        }
+        s = s + "]|C[";
+        let sortedCache = rtSyncSortedInts(this.cacheIds);
+        let ci = 0;
+        while ci < sortedCache.length() {
+            if ci > 0 {
+                s = s + ",";
+            }
+            let cat = rtSyncFindInt(this.cacheIds, sortedCache[ci]);
+            s = s + sortedCache[ci].toString() + ":" + this.cacheVals[cat].toString() + ":" + rtThreadErrText(this.cacheErrHas[cat], this.cacheErrs[cat]);
+            ci = ci + 1;
+        }
+        s = s + "]|O[";
+        let order = this.sortedOutcomeOrder();
+        let oi = 0;
+        while oi < order.length() {
+            if oi > 0 {
+                s = s + ",";
+            }
+            let at = order[oi];
+            s = s + this.outcomeHandles[at].toString() + ":" + rtThreadErrText(this.outcomeErrHas[at], this.outcomeErrs[at]);
+            oi = oi + 1;
+        }
+        s = s + "]|L[" + rtSyncJoinInts(rtSyncSortedInts(this.liveTasks)) + "]|T[";
+        let ti = 0;
+        while ti < this.tasks.length() {
+            if ti > 0 {
+                s = s + ",";
+            }
+            let task = this.tasks[ti];
+            s = s + task.boxId.toString() + ":" + task.handle.toString() + ":" + task.tag.toString() + ":" + task.payload.toString() + ":";
+            if task.done {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            s = s + ":" + rtThreadErrText(task.errHas, task.err) + ":";
+            if task.reclaimed {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            s = s + ":";
+            if task.gone {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            ti = ti + 1;
+        }
+        s = s + "]|P[";
+        let poolIds: Array<Int> = [];
+        let pi = 0;
+        while pi < this.pools.length() {
+            poolIds.push(this.pools[pi].id);
+            pi = pi + 1;
+        }
+        let sortedPools = rtSyncSortedInts(poolIds);
+        let qi = 0;
+        while qi < sortedPools.length() {
+            if qi > 0 {
+                s = s + ",";
+            }
+            s = s + this.poolDump(this.pools[this.poolIndexOf(sortedPools[qi])]);
+            qi = qi + 1;
+        }
+        s = s + "]|SH[";
+        if this.sharedPools.length() > 0 {
+            s = s + this.poolDump(this.sharedPools[0]);
+        } else {
+            s = s + "-";
+        }
+        s = s + "]|np=" + this.nextPoolId.toString() + "|cap=" + this.valueCap.toString() + "]";
+        return s;
+    }
+}
+
+export class RtHeapRoots {
+    static fn futuresWords(): Array<Int> {
+        return[];
+    }
+
+    static fn errorWords(): Array<Int> {
+        return[];
+    }
+
+    static fn heapRootWordsSameFile(ctx: RtNativeJsonContext, pending: Int): Array<Int> {
+        let out: Array<Int> = [];
+        if pending != 0 {
+            let word = pending;
+            if (word & 1) == 1 {
+                word = word ^ 1;
+            }
+            if rtJsonInlineTag(word) < 0 {
+                out.push(word);
+            }
+        }
+        let mi = 0;
+        while mi < ctx.jsonMaps.addrs.length() {
+            let addr = ctx.jsonMaps.addrs[mi];
+            let at = ctx.mapIndexOf(addr);
+            if at >= 0 {
+                let ki = 0;
+                while ki < ctx.mapKeys[at].length() {
+                    if ctx.mapActive[at][ki] {
+                        let kWord = ctx.mapKeys[at][ki];
+                        let vWord = ctx.mapVals[at][ki];
+                        if kWord != 0 && rtJsonInlineTag(kWord) < 0 {
+                            out.push(kWord);
+                        }
+                        if vWord != 0 && rtJsonInlineTag(vWord) < 0 {
+                            out.push(vWord);
+                        }
+                    }
+                    ki = ki + 1;
+                }
+            }
+            mi = mi + 1;
+        }
+        return rtThreadSortedUnsigned(out);
+    }
+
+    static fn heapRootWordsAll(sameFile: Array<Int>, schedulerWords: Array<Int>, syncWords: Array<Int>): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < sameFile.length() {
+            out.push(sameFile[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < schedulerWords.length() {
+            out.push(schedulerWords[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while i < syncWords.length() {
+            out.push(syncWords[i]);
+            i = i + 1;
+        }
+        return rtThreadDedupSorted(out);
+    }
+
+    static fn trialEdgeTarget(ctx: RtNativeJsonContext, word: Int): Int {
+        if word == 0 {
+            return -1;
+        }
+        if rtJsonInlineTag(word) >= 0 {
+            return -1;
+        }
+        if ctx.heapIndexOf(word) >= 0 {
+            return word;
+        }
+        if ctx.boxAddrOf(word) < 0 {
+            return -1;
+        }
+        let payload = ctx.boxPayloadOf(word);
+        if ctx.heapIndexOf(payload) >= 0 {
+            return payload;
+        }
+        return -1;
+    }
+
+    static fn heapCycleSuspects(ctx: RtNativeJsonContext, roots: Array<Int>): Array<Int> {
+        let nodeAddr: Array<Int> = [];
+        let nodeKind: Array<Int> = [];
+        let nodeReal: Array<Int> = [];
+        let nodeElemAt: Array<Int> = [];
+        let i = 0;
+        while i < ctx.heapAddrs.length() {
+            let addr = ctx.heapAddrs[i];
+            if addr >= RTJSON_MIN_HEAP && ctx.heapCounts[i] != RT_HEAP_IMMORTAL {
+                nodeAddr.push(addr);
+                nodeKind.push(ctx.heapKinds[i]);
+                nodeReal.push(ctx.heapCounts[i]);
+                nodeElemAt.push(i);
+            }
+            i = i + 1;
+        }
+        let a = 0;
+        while a < nodeAddr.length() {
+            let b = a + 1;
+            while b < nodeAddr.length() {
+                if nodeAddr[b] < nodeAddr[a] {
+                    let tmpAddr = nodeAddr[a];
+                    nodeAddr[a] = nodeAddr[b];
+                    nodeAddr[b] = tmpAddr;
+                    let tmpKind = nodeKind[a];
+                    nodeKind[a] = nodeKind[b];
+                    nodeKind[b] = tmpKind;
+                    let tmpReal = nodeReal[a];
+                    nodeReal[a] = nodeReal[b];
+                    nodeReal[b] = tmpReal;
+                    let tmpAt = nodeElemAt[a];
+                    nodeElemAt[a] = nodeElemAt[b];
+                    nodeElemAt[b] = tmpAt;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let n = nodeAddr.length();
+        let trial: Array<Int> = [];
+        let edges: Array<Array<Int>> = [];
+        let t = 0;
+        while t < n {
+            trial.push(nodeReal[t]);
+            edges.push([]);
+            t = t + 1;
+        }
+        let src = 0;
+        while src < n {
+            if nodeKind[src] == 1 {
+                let arr = ctx.heapElems[nodeElemAt[src]];
+                let ei = 0;
+                while ei < arr.lenVal {
+                    let word = arr.getUnchecked(ei, 8);
+                    let target = RtHeapRoots.trialEdgeTarget(ctx, word);
+                    if target >= 0 {
+                        let tia = rtSyncFindInt(nodeAddr, target);
+                        if tia >= 0 {
+                            if trial[tia] > 0 {
+                                trial[tia] = trial[tia] - 1;
+                            }
+                            edges[src].push(tia);
+                        }
+                    }
+                    ei = ei + 1;
+                }
+            }
+            src = src + 1;
+        }
+        let live: Array<Bool> = [];
+        let stack: Array<Int> = [];
+        t = 0;
+        while t < n {
+            live.push(false);
+            t = t + 1;
+        }
+        let ri = 0;
+        while ri < roots.length() {
+            let rTarget = RtHeapRoots.trialEdgeTarget(ctx, roots[ri]);
+            if rTarget >= 0 {
+                let tia2 = rtSyncFindInt(nodeAddr, rTarget);
+                if tia2 >= 0 {
+                    stack.push(tia2);
+                }
+            }
+            ri = ri + 1;
+        }
+        while stack.length() > 0 {
+            let top = stack.length() - 1;
+            let cur = stack[top];
+            stack = rtSyncRemoveIntAt(stack, top);
+            if !live[cur] {
+                live[cur] = true;
+                let ei2 = 0;
+                while ei2 < edges[cur].length() {
+                    stack.push(edges[cur][ei2]);
+                    ei2 = ei2 + 1;
+                }
+            }
+        }
+        let out: Array<Int> = [];
+        let oi = 0;
+        while oi < n {
+            if trial[oi] == 0 && nodeReal[oi] > 0 && !live[oi] {
+                out.push(nodeAddr[oi]);
+            }
+            oi = oi + 1;
+        }
+        return out;
+    }
+}

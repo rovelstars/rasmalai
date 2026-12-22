@@ -1,0 +1,32 @@
+//! Phase 10t perf smoke: pocket op throughput (thread
+//! alloc/complete/take + task box new/handle/complete/awaitErr)
+//! against the Rust oracle bench mode under target/10t-out/.
+//! 20 rounds x 1,000 iterations on a fresh sim per round.
+import { RtThreadSim } from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchThreadTaskPocket(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sim = new RtThreadSim();
+        let i = 0;
+        while i < 1000 {
+            let id = sim.threadAlloc();
+            sim.threadComplete(id, i, false, "");
+            let taken = sim.threadTake(id);
+            checksum = checksum * 31 + taken.val + 1;
+            checksum = checksum * 31 + i + 7;
+            let boxId = sim.taskBoxNew(2);
+            let h = sim.taskBoxHandle(boxId);
+            sim.taskComplete(boxId, 2, i, false, "");
+            sim.taskAwaitErr(h);
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_thread_task ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == -2952096237413523776, "bench checksum stable");
+}

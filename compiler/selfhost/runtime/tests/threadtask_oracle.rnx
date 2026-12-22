@@ -1,0 +1,649 @@
+//! Phase 10t differential driver: seeded op sequences over
+//! RtThreadSim + RtSyncSim channels + heap-root snapshot,
+//! compared byte for byte against the Rust oracle fixtures in
+//! threadtask_fixtures/ (12 cases, 120 ops each). Draw order and
+//! op mapping mirror the oracle driver under target/10t-out/
+//! exactly. With RNX_10T_SIM_DUMP_DIR set it writes dumps there.
+import {
+    RtSyncSim,
+    RtThreadSim,
+    RtPoolTaskSim,
+    RtHeapRoots,
+    RtNativeJsonContext,
+    TapeHandleTable
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn joinWords(words: Array<Int>): String {
+    let s = "";
+    let i = 0;
+    while i < words.length() {
+        if i > 0 {
+            s = s + ",";
+        }
+        s = s + words[i].toString();
+        i = i + 1;
+    }
+    return s;
+}
+
+class RtThreadGen {
+    let seed: Int;
+    let sim: RtThreadSim;
+    let syncs: RtSyncSim;
+    let ctx: RtNativeJsonContext;
+    let pending: Int;
+    let sched: Array<Int>;
+    let threadIds: Array<Int>;
+    let threadAlive: Array<Bool>;
+    let boxHandles: Array<Int>;
+    let boxGone: Array<Bool>;
+    let queuedPoolIds: Array<Int>;
+    let queuedPoolBoxes: Array<Array<Int>>;
+
+    init(seed: Int, caseIdx: Int) {
+        this.seed = seed;
+        this.sim = new RtThreadSim();
+        this.syncs = new RtSyncSim();
+        this.ctx = new RtNativeJsonContext(new TapeHandleTable());
+        let pendPool: Array<Int> = [0, 4230000099, 4230000101, this.ctx.anyBox(0, 5)];
+        this.pending = pendPool[caseIdx % 4];
+        if caseIdx % 3 == 0 {
+            this.sched = [];
+        } else if caseIdx % 3 == 1 {
+            this.sched = [999];
+        } else {
+            this.sched = [4240000001, 555];
+        }
+        this.threadIds = [];
+        this.threadAlive = [];
+        this.boxHandles = [];
+        this.boxGone = [];
+        this.queuedPoolIds = [];
+        this.queuedPoolBoxes = [];
+        let mapA = this.ctx.newGmapAddr();
+        this.ctx.jsonMapAdd(mapA);
+        let atA = this.ctx.mapIndexOf(mapA);
+        this.ctx.mapKeys[atA].push(4230000001);
+        this.ctx.mapVals[atA].push(4240000001);
+        this.ctx.mapActive[atA].push(true);
+        this.ctx.mapKeys[atA].push(0);
+        this.ctx.mapVals[atA].push(4240000002);
+        this.ctx.mapActive[atA].push(true);
+        this.ctx.mapKeys[atA].push(4230000003);
+        this.ctx.mapVals[atA].push(4240000003);
+        this.ctx.mapActive[atA].push(false);
+        this.ctx.mapKeys[atA].push(pendPool[3]);
+        this.ctx.mapVals[atA].push(4240000004);
+        this.ctx.mapActive[atA].push(true);
+        let mapB = this.ctx.newGmapAddr();
+        let atB = this.ctx.mapIndexOf(mapB);
+        this.ctx.mapKeys[atB].push(4230000009);
+        this.ctx.mapVals[atB].push(4240000009);
+        this.ctx.mapActive[atB].push(true);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn valPool(): Int {
+        let pick = this.draw() % 7;
+        if pick == 0 {
+            return 0;
+        }
+        if pick == 1 {
+            return 1;
+        }
+        if pick == 2 {
+            return 42;
+        }
+        if pick == 3 {
+            return 777;
+        }
+        if pick == 4 {
+            return 1230000003;
+        }
+        if pick == 5 {
+            return 1240000004;
+        }
+        return 1260000002;
+    }
+
+    fn errPick(): Int {
+        return this.draw() % 3;
+    }
+
+    fn errText(pick: Int): String {
+        if pick == 1 {
+            return "errA";
+        }
+        if pick == 2 {
+            return "errB";
+        }
+        return "";
+    }
+
+    fn pickThread(): Int {
+        let n = this.threadIds.length();
+        let pick = this.draw() % (n + 3);
+        if pick < n {
+            return this.threadIds[pick];
+        }
+        if pick == n {
+            return -777;
+        }
+        if pick == n + 1 {
+            return 888888;
+        }
+        return -1;
+    }
+
+    fn handleList(): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.boxHandles.length() {
+            if this.boxHandles[i] != 0 {
+                out.push(this.boxHandles[i]);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn pickHandle(): Int {
+        let hs = this.handleList();
+        let pick = this.draw() % (hs.length() + 2);
+        if pick < hs.length() {
+            return hs[pick];
+        }
+        if pick == hs.length() {
+            return 0;
+        }
+        return 999999999;
+    }
+
+    fn liveBoxCandidates(): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.boxGone.length() {
+            if !this.boxGone[i] {
+                out.push(i + 1);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn pickBox(): Int {
+        let cand = this.liveBoxCandidates();
+        if cand.length() == 0 {
+            return -1;
+        }
+        return cand[this.draw() % cand.length()];
+    }
+
+    fn joinMode(h: Int): Array<Int> {
+        let mode = 3;
+        let val = 0;
+        if h < 0 {
+            mode = 0;
+        } else if this.sim.slotInRegistry(h) {
+            let at = this.sim.slotIndexOf(h);
+            if at >= 0 {
+                if this.sim.slots[at].done {
+                    mode = 1;
+                    val = this.sim.slots[at].val;
+                } else {
+                    mode = 2;
+                }
+            } else {
+                mode = 2;
+            }
+        } else {
+            let ci = 0;
+            while ci < this.sim.cacheIds.length() {
+                if this.sim.cacheIds[ci] == h {
+                    mode = 1;
+                    val = this.sim.cacheVals[ci];
+                }
+                ci = ci + 1;
+            }
+            if mode == 3 {
+                mode = 4;
+            }
+        }
+        let out: Array<Int> = [mode, val];
+        return out;
+    }
+
+    fn modeName(mode: Int): String {
+        if mode == 0 {
+            return "spawnfail";
+        }
+        if mode == 1 {
+            return "done";
+        }
+        if mode == 2 {
+            return "timeout";
+        }
+        return "missing";
+    }
+
+    fn logTake(h: Int, mode: Int, val: Int): Void {
+        if h < 0 {
+            return;
+        }
+        if mode == 4 {
+            this.sim.events.push("take:" + h.toString() + ":none");
+        } else if this.sim.slotInRegistry(h) {
+            this.sim.events.push("take:" + h.toString() + ":slot:" + val.toString());
+        } else {
+            this.sim.events.push("take:" + h.toString() + ":cache:" + val.toString());
+        }
+    }
+
+    fn queuedSetHas(boxId: Int): Bool {
+        let pi = 0;
+        while pi < this.queuedPoolBoxes.length() {
+            let bi = 0;
+            while bi < this.queuedPoolBoxes[pi].length() {
+                if this.queuedPoolBoxes[pi][bi] == boxId {
+                    return true;
+                }
+                bi = bi + 1;
+            }
+            pi = pi + 1;
+        }
+        return false;
+    }
+
+    fn queuedAdd(poolId: Int, boxId: Int): Void {
+        let pi = 0;
+        while pi < this.queuedPoolIds.length() {
+            if this.queuedPoolIds[pi] == poolId {
+                this.queuedPoolBoxes[pi].push(boxId);
+                return;
+            }
+            pi = pi + 1;
+        }
+        this.queuedPoolIds.push(poolId);
+        this.queuedPoolBoxes.push([boxId]);
+    }
+
+    fn queuedRemovePool(poolId: Int): Void {
+        let idsOut: Array<Int> = [];
+        let boxesOut: Array<Array<Int>> = [];
+        let pi = 0;
+        while pi < this.queuedPoolIds.length() {
+            if this.queuedPoolIds[pi] != poolId {
+                idsOut.push(this.queuedPoolIds[pi]);
+                boxesOut.push(this.queuedPoolBoxes[pi]);
+            }
+            pi = pi + 1;
+        }
+        this.queuedPoolIds = idsOut;
+        this.queuedPoolBoxes = boxesOut;
+    }
+
+    fn queuedRemoveBox(poolId: Int, boxId: Int): Void {
+        let pi = 0;
+        while pi < this.queuedPoolIds.length() {
+            if this.queuedPoolIds[pi] == poolId {
+                let out: Array<Int> = [];
+                let bi = 0;
+                while bi < this.queuedPoolBoxes[pi].length() {
+                    if this.queuedPoolBoxes[pi][bi] != boxId {
+                        out.push(this.queuedPoolBoxes[pi][bi]);
+                    }
+                    bi = bi + 1;
+                }
+                this.queuedPoolBoxes[pi] = out;
+            }
+            pi = pi + 1;
+        }
+    }
+
+    fn poolPick(): Int {
+        let pick = this.draw() % 3;
+        if pick == 0 {
+            return -555001;
+        }
+        if pick == 1 {
+            return -555002;
+        }
+        return 41;
+    }
+
+    fn step(k: Int): String {
+        this.sim.clearEvents();
+        this.syncs.clearEvents();
+        let kind = this.draw() % 25;
+        let result = "";
+        if kind == 0 {
+            let tag = this.draw() % 5;
+            let boxId = this.sim.taskBoxNew(tag);
+            this.boxHandles.push(0);
+            this.boxGone.push(false);
+            result = "nb" + boxId.toString() + ":" + tag.toString();
+        } else if kind == 1 {
+            let boxId = this.pickBox();
+            if boxId < 0 {
+                result = "nohandle";
+            } else {
+                let addr = this.sim.taskBoxHandle(boxId);
+                this.boxHandles[boxId - 1] = addr;
+                result = addr.toString();
+            }
+        } else if kind == 2 {
+            let val = this.valPool();
+            let ep = this.errPick();
+            let tag = this.draw() % 5;
+            let boxId = this.pickBox();
+            if boxId < 0 {
+                result = "missing";
+            } else {
+                result = this.sim.taskComplete(boxId, tag, val, ep != 0, this.errText(ep));
+            }
+        } else if kind == 3 {
+            let h = this.pickHandle();
+            result = this.sim.taskAwaitVal(h, "0ns").toString();
+        } else if kind == 4 {
+            let h = this.pickHandle();
+            result = this.sim.taskAwaitErr(h);
+        } else if kind == 5 {
+            let h = this.pickHandle();
+            result = this.sim.taskTag(h).toString();
+        } else if kind == 6 {
+            let hs: Array<Int> = [];
+            let hi = 0;
+            while hi < this.boxHandles.length() {
+                if this.boxHandles[hi] != 0 && !this.boxGone[hi] {
+                    hs.push(this.boxHandles[hi]);
+                }
+                hi = hi + 1;
+            }
+            if hs.length() > 0 {
+                let addr = hs[this.draw() % hs.length()];
+                this.sim.liveInsert(addr);
+            }
+            result = "ok";
+        } else if kind == 7 {
+            let h = this.pickHandle();
+            if this.sim.liveRemove(h) {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        } else if kind == 8 {
+            let h = this.pickHandle();
+            if this.sim.liveContains(h) {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        } else if kind == 9 {
+            let id = this.sim.threadAlloc();
+            this.threadIds.push(id);
+            this.threadAlive.push(true);
+            result = id.toString();
+        } else if kind == 10 {
+            let val = this.valPool();
+            let ep = this.errPick();
+            if this.threadIds.length() == 0 {
+                result = "missing";
+            } else {
+                let ix = this.draw() % this.threadIds.length();
+                result = this.sim.threadComplete(this.threadIds[ix], val, ep != 0, this.errText(ep));
+            }
+        } else if kind == 11 {
+            let h = this.pickThread();
+            let taken = this.sim.threadTake(h);
+            if taken.has {
+                let errOut = "-";
+                if taken.errHas {
+                    errOut = taken.err;
+                }
+                let fcOut = "0";
+                if taken.fromCache {
+                    fcOut = "1";
+                }
+                let doneOut = "0";
+                if taken.done {
+                    doneOut = "1";
+                }
+                result = "1:" + fcOut + ":" + doneOut + ":" + taken.val.toString() + ":" + errOut;
+            } else {
+                result = "0:0:0:0:-";
+            }
+        } else if kind == 12 {
+            let h = this.pickThread();
+            let v = this.sim.threadJoinVal(h);
+            result = v.toString();
+        } else if kind == 13 {
+            let h = this.pickThread();
+            result = this.sim.threadJoinErr(h);
+        } else if kind == 14 {
+            let h = this.pickThread();
+            result = this.sim.threadJoin(h).toString();
+        } else if kind == 15 {
+            let h = this.pickThread();
+            if this.sim.threadDrop(h) {
+                result = "true";
+            } else {
+                result = "false";
+            }
+            let ti = 0;
+            while ti < this.threadIds.length() {
+                if this.threadIds[ti] == h {
+                    this.threadAlive[ti] = false;
+                }
+                ti = ti + 1;
+            }
+        } else if kind == 16 {
+            let pid = this.poolPick();
+            let w = this.draw() % 4;
+            result = this.sim.poolInit(pid, w);
+            if result != "keep" {
+                if result == "reset" {
+                    this.queuedRemovePool(pid);
+                }
+            }
+        } else if kind == 17 {
+            let pid = this.poolPick();
+            let tmpl = this.draw() % 6;
+            let hasArgDraw = this.draw() % 2;
+            let useResultDraw = this.draw() % 2;
+            let entryDraw = this.draw() % 2;
+            let bboxDraw = this.draw() % 2;
+            let arg = this.valPool();
+            let rsOff = this.draw() % 3;
+            let reOff = this.draw() % 3;
+            let retTag = this.draw() % 5;
+            let task = new RtPoolTaskSim();
+            if tmpl == 0 {
+                task.targetKind = 0;
+                task.entry = 555001 + entryDraw;
+                task.hasArg = hasArgDraw == 1;
+                task.arg = arg;
+            } else if tmpl == 1 {
+                task.targetKind = 0;
+                task.entry = 555001 + entryDraw;
+                task.isRange = true;
+                task.rangeStart = 1270000005 + rsOff;
+                task.rangeEnd = task.rangeStart + 7 + reOff;
+            } else if tmpl == 2 {
+                task.targetKind = 2;
+                task.bbox = 1230000003 + bboxDraw * 8;
+                task.hasArg = hasArgDraw == 1;
+                task.arg = arg;
+            } else if tmpl == 3 {
+                task.targetKind = 2;
+                task.bbox = 1230000003 + bboxDraw * 8;
+                task.isRange = true;
+                task.rangeStart = 1270000005 + rsOff;
+                task.rangeEnd = task.rangeStart + 7 + reOff;
+            } else if tmpl == 4 {
+                task.targetKind = 3;
+                task.bbox = 1230000003 + bboxDraw * 8;
+                task.hasArg = hasArgDraw == 1;
+                task.arg = arg;
+            } else {
+                task.targetKind = 4;
+            }
+            task.retTag = retTag;
+            if useResultDraw == 1 && tmpl != 5 && this.sim.poolIndexOf(pid) >= 0 {
+                let boxId = this.sim.taskBoxNew(retTag);
+                this.boxHandles.push(0);
+                this.boxGone.push(false);
+                let addr = this.sim.taskBoxHandle(boxId);
+                this.boxHandles[boxId - 1] = addr;
+                task.resultBox = boxId;
+            }
+            result = this.sim.poolPush(pid, task);
+            if result == "ok" && task.resultBox >= 0 {
+                this.queuedAdd(pid, task.resultBox);
+            }
+        } else if kind == 18 {
+            let pid = this.poolPick();
+            let payload = this.valPool();
+            let ep = this.errPick();
+            let panicked = this.draw() % 4 == 0;
+            let at = this.sim.poolIndexOf(pid);
+            if at < 0 {
+                result = this.sim.poolRunOne(pid, payload, ep != 0, this.errText(ep), panicked);
+            } else {
+                let frontBox = -1;
+                if this.sim.pools[at].queue.length() > 0 {
+                    frontBox = this.sim.pools[at].queue[0].resultBox;
+                }
+                result = this.sim.poolRunOne(pid, payload, ep != 0, this.errText(ep), panicked);
+                if result == "ran" && frontBox >= 0 {
+                    this.queuedRemoveBox(pid, frontBox);
+                }
+            }
+        } else if kind == 19 {
+            let pid = this.poolPick();
+            result = this.sim.poolWaitIdle(pid);
+        } else if kind == 20 {
+            let pid = this.poolPick();
+            result = this.sim.poolShutdown(pid);
+            if result == "stopped" {
+                this.queuedRemovePool(pid);
+            }
+        } else if kind == 21 {
+            let w = this.draw() % 4;
+            result = this.sim.poolNew(w).toString();
+        } else if kind == 22 {
+            let spawnFail = this.draw() % 2 == 0;
+            result = this.sim.submitSharedJob(spawnFail);
+        } else if kind == 23 {
+            let cand: Array<Int> = [];
+            let bi = 0;
+            while bi < this.boxGone.length() {
+                if !this.boxGone[bi] && !this.queuedSetHas(bi + 1) {
+                    cand.push(bi + 1);
+                }
+                bi = bi + 1;
+            }
+            if cand.length() == 0 {
+                result = "none";
+            } else {
+                let boxId = cand[this.draw() % cand.length()];
+                this.sim.taskBoxDrop(boxId);
+                this.boxGone[boxId - 1] = true;
+                result = "dropped" + boxId.toString();
+            }
+        } else {
+            let cid = 9400 + this.draw() % 2;
+            let sub = this.draw() % 3;
+            let val = 700000 + this.draw() % 5000;
+            if sub == 0 {
+                result = this.syncs.chanSendRaw(cid, val);
+            } else if sub == 1 {
+                result = this.syncs.chanSendHeap(cid, 1, val, 0, 0, 0, 0);
+            } else {
+                result = this.syncs.chanTryRecv(cid);
+            }
+        }
+        let roots = this.sim.heapRootWordsSync(this.syncs);
+        let sameFile = RtHeapRoots.heapRootWordsSameFile(this.ctx, this.pending);
+        let all = RtHeapRoots.heapRootWordsAll(sameFile, this.sched, roots);
+        let ev = this.sim.eventDump();
+        if this.syncs.events.length() > 0 {
+            if ev == "-" {
+                ev = this.syncs.eventDump();
+            } else {
+                ev = ev + "," + this.syncs.eventDump();
+            }
+        }
+        let line = k.toString() + " r=" + result + " e=" + ev + " " + this.sim.dumpText() + " R=[" + joinWords(roots) + "] SF=[" + joinWords(sameFile) + "] ALL=[" + joinWords(all) + "]\n";
+        return line;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "threadtask_fixtures/tt000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let gen = new RtThreadGen(seed, caseIdx);
+    let out = "seed " + seed.toString() + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+test fn threadTaskOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10T_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 12 {
+        let seed = 91000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "threadtask_fixtures/tt" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "threadtask corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/tt" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}
