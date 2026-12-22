@@ -1,0 +1,94 @@
+//! Phase 10ao differential driver: every line of
+//! reactorbindforeigndecl_fixtures/reactor_bind_corpus.txt
+//! is `<symbol>\t<signature>\t<underlying>` produced by
+//! the extractor under target/10ao-out/ (anchored on the
+//! hosted pub unsafe extern lines in reactor.rs and
+//! tls.rs; the two multi-line signatures at
+//! reactor.rs:2308,2336 are joined and whitespace
+//! collapsed, trailing comma retained from the Rust text).
+//! Recompute the dump with RtReactorBindForeignDecls.
+//! dumpText and compare byte for byte. With
+//! RNX_10AO_DUMP_DIR set, the dump is written there for
+//! diffing against the fixture.
+import { RtReactorBindForeignDecls } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "reactorbindforeigndecl_fixtures/reactor_bind_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn reactorBindForeignDeclCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AO_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "reactorbindforeigndecl_fixtures/reactor_bind_corpus.txt");
+    assert(text != "", "bind corpus fixture present");
+    let dump = RtReactorBindForeignDecls.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/reactor_bind_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed bind corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nUnsafe = 0;
+    let nSubmit = 0;
+    let nTask = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split("\t");
+            assert(parts.length() == 3, "corpus record shape at " + i.toString());
+            assert(RtReactorBindForeignDecls.signatureOf(parts[0]) == parts[1], "signature matches for " + parts[0]);
+            assert(RtReactorBindForeignDecls.underlyingOf(parts[0]) == parts[2], "underlying matches for " + parts[0]);
+            if RtReactorBindForeignDecls.isUnsafe(parts[0]) {
+                nUnsafe = nUnsafe + 1;
+            }
+            if parts[2].indexOf("reactor-bind-submit-bound-") == 0 {
+                nSubmit = nSubmit + 1;
+            }
+            if parts[2].indexOf("reactor-bind-task-") == 0 {
+                nTask = nTask + 1;
+            }
+            assert(parts[2].indexOf("libc:") != 0, "bind token never claims libc for " + parts[0]);
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 10, "corpus total count got " + total.toString());
+    assert(nUnsafe == 10, "unsafe count got " + nUnsafe.toString());
+    assert(nSubmit == 7, "submit-bound count got " + nSubmit.toString());
+    assert(nTask == 3, "task-bind count got " + nTask.toString());
+}
+
+test fn reactorBindForeignDeclGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AO_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

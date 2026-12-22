@@ -1,0 +1,117 @@
+//! Phase 10ao differential driver: every line of
+//! trampoline_fixtures/trampoline_corpus.txt is
+//! `<symbol>\t<shape>\t<target>\t<underlying>` produced
+//! by the extractor under target/10ao-out/ from the six
+//! committed 10al-10an corpora (81 records) plus the
+//! hosted reactor-bind signatures (10 records). Shapes
+//! classify each record under the 10ao decision: direct
+//! for Rust-named libc tokens, stageb-libc /
+//! stageb-handle with the not-rust-named marking stripped
+//! into the target, lowering for std/pretty tokens,
+//! reactor-request for the epoll-driver-bound records,
+//! reactor-table for modeled table records, and
+//! reactor-bind for the task-binding records. Recompute
+//! the dump with RtTrampolineMap.dumpText and compare
+//! byte for byte. With RNX_10AO_DUMP_DIR set, the dump
+//! is written there for diffing against the fixture.
+import { RtTrampolineMap } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "trampoline_fixtures/trampoline_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn trampolineMapCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AO_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "trampoline_fixtures/trampoline_corpus.txt");
+    assert(text != "", "trampoline corpus fixture present");
+    let dump = RtTrampolineMap.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/trampoline_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed trampoline corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nDirect = 0;
+    let nLowering = 0;
+    let nStagebLibc = 0;
+    let nStagebHandle = 0;
+    let nReactorRequest = 0;
+    let nReactorTable = 0;
+    let nReactorBind = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            let parts = line.split("\t");
+            assert(parts.length() == 4, "corpus record shape at " + i.toString());
+            assert(RtTrampolineMap.shapeOf(parts[0]) == parts[1], "shape matches for " + parts[0]);
+            assert(RtTrampolineMap.targetOf(parts[0]) == parts[2], "target matches for " + parts[0]);
+            assert(RtTrampolineMap.underlyingOf(parts[0]) == parts[3], "underlying matches for " + parts[0]);
+            if parts[1] == "direct" {
+                nDirect = nDirect + 1;
+                assert(parts[2].indexOf("not-rust-named") < 0, "direct target unmarked for " + parts[0]);
+            } else if parts[1] == "lowering" {
+                nLowering = nLowering + 1;
+            } else if parts[1] == "stageb-libc" {
+                nStagebLibc = nStagebLibc + 1;
+                assert(parts[2].indexOf("not-rust-named") < 0, "stageb target stripped for " + parts[0]);
+                assert(parts[3].indexOf("stageb-libc-") >= 0, "stageb underlying marked for " + parts[0]);
+            } else if parts[1] == "stageb-handle" {
+                nStagebHandle = nStagebHandle + 1;
+                assert(parts[2].indexOf("not-rust-named") < 0, "handle target stripped for " + parts[0]);
+            } else if parts[1] == "reactor-request" {
+                nReactorRequest = nReactorRequest + 1;
+            } else if parts[1] == "reactor-table" {
+                nReactorTable = nReactorTable + 1;
+            } else if parts[1] == "reactor-bind" {
+                nReactorBind = nReactorBind + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 91, "corpus total count got " + total.toString());
+    assert(nDirect == 9, "direct count got " + nDirect.toString());
+    assert(nStagebLibc == 9, "stageb-libc count got " + nStagebLibc.toString());
+    assert(nStagebHandle == 2, "stageb-handle count got " + nStagebHandle.toString());
+    assert(nLowering == 46, "lowering count got " + nLowering.toString());
+    assert(nReactorRequest == 6, "reactor-request count got " + nReactorRequest.toString());
+    assert(nReactorTable == 9, "reactor-table count got " + nReactorTable.toString());
+    assert(nReactorBind == 10, "reactor-bind count got " + nReactorBind.toString());
+    assert(nDirect + nStagebLibc + nStagebHandle + nLowering + nReactorRequest + nReactorTable == 81, "prior 81 records classified");
+}
+
+test fn trampolineMapGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AO_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

@@ -1,0 +1,60 @@
+//! Phase 10ao directed tests: RtReactorBindForeignDecls
+//! declaration data for the __rnx_reactor_bind_* pocket.
+//! Signatures are pinned by the differential oracle in
+//! reactorbindforeigndecl_oracle.rnx; these tests pin the
+//! lookup surface, the unsafe split, and the honesty rule:
+//! every underlying token names task/OpSlot binding over
+//! the reactor request queue, never a libc call.
+import { RtReactorBindForeignDecls } from "../lib";
+
+test fn reactorBindForeignDeclCountAndOrder(): Void {
+    assert(RtReactorBindForeignDecls.count() == 10, "cluster holds 10 declarations");
+    assert(RtReactorBindForeignDecls.indexOfSymbol("__rnx_reactor_bind_accept") == 0, "accept first");
+    assert(RtReactorBindForeignDecls.indexOfSymbol("__rnx_reactor_bind_connect") == 1, "connect index");
+    assert(RtReactorBindForeignDecls.indexOfSymbol("__rnx_reactor_bind_recv_buf") == 5, "recv_buf index");
+    assert(RtReactorBindForeignDecls.indexOfSymbol("__rnx_reactor_bind_send_buf") == 7, "send_buf index");
+    assert(RtReactorBindForeignDecls.indexOfSymbol("__rnx_reactor_bind_tls_send") == 9, "tls_send last");
+    assert(RtReactorBindForeignDecls.indexOfSymbol("__rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn reactorBindForeignDeclSignaturesVerbatim(): Void {
+    assert(RtReactorBindForeignDecls.signatureOf("__rnx_reactor_bind_connect") == "pub unsafe extern \"C\" fn __rnx_reactor_bind_connect(handle: i64, task: i64) -> i64", "connect signature verbatim");
+    assert(RtReactorBindForeignDecls.signatureOf("__rnx_reactor_bind_dns") == "pub unsafe extern \"C\" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64", "dns signature verbatim");
+    assert(RtReactorBindForeignDecls.signatureOf("__rnx_reactor_bind_recv_buf") == "pub unsafe extern \"C\" fn __rnx_reactor_bind_recv_buf(handle: i64, buf: i64, off: i64, len: i64, task: i64, timeout_ms: i64,) -> i64", "recv_buf multi-line signature collapsed");
+    assert(RtReactorBindForeignDecls.signatureOf("__rnx_reactor_bind_send_buf") == "pub unsafe extern \"C\" fn __rnx_reactor_bind_send_buf(handle: i64, buf: i64, off: i64, len: i64, task: i64, timeout_ms: i64,) -> i64", "send_buf multi-line signature collapsed");
+    assert(RtReactorBindForeignDecls.signatureOf("__rnx_not_a_symbol") == "", "missing signature empty");
+}
+
+test fn reactorBindForeignDeclUnsafePins(): Void {
+    let decls = RtReactorBindForeignDecls.all();
+    let i = 0;
+    while i < decls.length() {
+        assert(RtReactorBindForeignDecls.isUnsafe(decls[i].symbol), "all bind records pub unsafe: " + decls[i].symbol);
+        i = i + 1;
+    }
+    assert(!RtReactorBindForeignDecls.isUnsafe("__rnx_not_a_symbol"), "missing symbol not unsafe");
+}
+
+test fn reactorBindForeignDeclUnderlyingAndDump(): Void {
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_reactor_bind_connect") == "reactor-bind-submit-bound-connect", "connect submit-bound token");
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_reactor_bind_recv_buf") == "reactor-bind-submit-bound-recv-buf", "recv_buf submit-bound token");
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_reactor_bind_send_buf") == "reactor-bind-submit-bound-send-buf", "send_buf submit-bound token");
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_reactor_bind_accept") == "reactor-bind-task-accept", "accept task-bind token");
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_reactor_bind_dns") == "reactor-bind-task-dns", "dns task-bind token");
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_reactor_bind_handshake") == "reactor-bind-task-tls-handshake", "handshake task-bind token");
+    assert(RtReactorBindForeignDecls.underlyingOf("__rnx_not_a_symbol") == "", "missing underlying empty");
+    let decls2 = RtReactorBindForeignDecls.all();
+    let j = 0;
+    while j < decls2.length() {
+        assert(decls2[j].underlying.indexOf("libc:") != 0, "bind token never claims libc: " + decls2[j].symbol);
+        assert(decls2[j].underlying.indexOf("stageb-libc") != 0, "bind token never claims stageb libc: " + decls2[j].symbol);
+        j = j + 1;
+    }
+    let dump = RtReactorBindForeignDecls.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 11, "10 records plus trailing empty segment");
+    assert(lines[0].indexOf("__rnx_reactor_bind_accept\t") == 0, "first record symbol");
+    assert(lines[9].indexOf("__rnx_reactor_bind_tls_send\t") == 0, "last record symbol");
+}

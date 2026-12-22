@@ -1,0 +1,84 @@
+//! Phase 10ao directed tests: RtTrampolineMap, the
+//! decision data pinning every 10al-10an declaration
+//! record (81) plus the reactor-bind pocket (10) to the
+//! trampoline shape chosen in the 10ao README section:
+//! direct libc wrappers for Rust-named tokens, stageb-libc
+//! targets stripped of their not-rust-named marking,
+//! std lowerings still owed, and reactor driver/table/bind
+//! records that are not thin wrappers at all.
+import { RtTrampolineMap } from "../lib";
+
+test fn trampolineMapCountAndOrder(): Void {
+    assert(RtTrampolineMap.count() == 91, "map holds 81 prior plus 10 bind records");
+    assert(RtTrampolineMap.indexOfSymbol("__rnx_reactor_bind_accept") == 0, "bind accept first");
+    assert(RtTrampolineMap.indexOfSymbol("kill") == 11, "kill index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_fs_mmap") == 34, "mmap index");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_sleep_nanos") == 90, "sleep last");
+    assert(RtTrampolineMap.indexOfSymbol("rnx_not_a_symbol") == -1, "missing symbol index");
+}
+
+test fn trampolineMapShapePins(): Void {
+    assert(RtTrampolineMap.shapeOf("rnx_io_is_tty") == "direct", "is_tty direct shape");
+    assert(RtTrampolineMap.targetOf("rnx_io_is_tty") == "isatty", "is_tty target");
+    assert(RtTrampolineMap.shapeOf("rnx_io_set_raw") == "direct", "set_raw direct shape");
+    assert(RtTrampolineMap.targetOf("rnx_io_set_raw") == "isatty,tcgetattr,tcsetattr,atexit", "set_raw target list");
+    assert(RtTrampolineMap.shapeOf("kill") == "direct", "kill direct shape");
+    assert(RtTrampolineMap.targetOf("longjmp") == "longjmp", "longjmp target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap") == "stageb-libc", "mmap stageb shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap") == "mmap", "mmap target stripped");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_anon_err") == "stageb-libc", "mmap_anon_err stageb shape");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_flush") == "stageb-libc", "mmap_flush stageb shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_flush") == "msync", "mmap_flush target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_close") == "stageb-libc", "mmap_close stageb shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_close") == "munmap", "mmap_close target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_addr") == "stageb-handle", "mmap_addr handle shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_addr") == "handle-addr", "mmap_addr target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_len") == "stageb-handle", "mmap_len handle shape");
+    assert(RtTrampolineMap.targetOf("rnx_net_connect_start") == "socket,connect", "connect_start target list");
+    assert(RtTrampolineMap.shapeOf("rnx_net_listener_bind") == "stageb-libc", "listener_bind stageb shape");
+    assert(RtTrampolineMap.targetOf("rnx_net_listener_bind") == "socket,bind,listen", "listener_bind target list");
+    assert(RtTrampolineMap.shapeOf("rnx_net_listener_accept_start") == "stageb-libc", "accept_start stageb shape");
+    assert(RtTrampolineMap.targetOf("rnx_net_listener_accept_start") == "accept", "accept_start target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_read_text_err") == "lowering", "read_text_err lowering shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_read_text_err") == "std-fs-read-to-string", "lowering target names Rust impl");
+    assert(RtTrampolineMap.shapeOf("rnx_print_val") == "lowering", "print_val lowering shape");
+    assert(RtTrampolineMap.shapeOf("rnx_net_connect_wait") == "reactor-request", "connect_wait request shape");
+    assert(RtTrampolineMap.targetOf("rnx_net_connect_wait") == "epoll_create1,epoll_ctl,epoll_wait", "request target is epoll driver family");
+    assert(RtTrampolineMap.shapeOf("rnx_net_close") == "reactor-table", "net_close table shape");
+    assert(RtTrampolineMap.targetOf("rnx_net_close") == "reactor-table-close", "net_close target");
+    assert(RtTrampolineMap.shapeOf("__rnx_reactor_bind_recv_buf") == "reactor-bind", "recv_buf bind shape");
+    assert(RtTrampolineMap.targetOf("__rnx_reactor_bind_recv_buf") == "reactor-bind-submit-bound-recv-buf", "recv_buf bind target");
+    assert(RtTrampolineMap.shapeOf("__rnx_reactor_bind_handshake") == "reactor-bind", "handshake bind shape");
+}
+
+test fn trampolineMapMissingArms(): Void {
+    assert(RtTrampolineMap.shapeOf("rnx_not_a_symbol") == "", "missing shape empty");
+    assert(RtTrampolineMap.targetOf("rnx_not_a_symbol") == "", "missing target empty");
+    assert(RtTrampolineMap.underlyingOf("rnx_not_a_symbol") == "", "missing underlying empty");
+}
+
+test fn trampolineMapUnderlyingEcho(): Void {
+    assert(RtTrampolineMap.underlyingOf("rnx_fs_mmap") == "stageb-libc-mmap-not-rust-named", "mmap underlying retained verbatim");
+    assert(RtTrampolineMap.underlyingOf("rnx_io_is_tty") == "libc:isatty", "is_tty underlying retained");
+    assert(RtTrampolineMap.underlyingOf("rnx_process_kill") == "libc:kill,std-child-kill", "process_kill underlying retained");
+    assert(RtTrampolineMap.underlyingOf("__rnx_reactor_bind_dns") == "reactor-bind-task-dns", "dns underlying retained");
+}
+
+test fn trampolineMapDumpShape(): Void {
+    let dump = RtTrampolineMap.dumpText();
+    assert(dump.length() > 0, "dump non-empty");
+    assert(dump.charCodeAt(dump.length() - 1) == 10, "dump ends with newline");
+    let lines = dump.split("\n");
+    assert(lines.length() == 92, "91 records plus trailing empty segment");
+    assert(lines[0].indexOf("__rnx_reactor_bind_accept\t") == 0, "first record symbol");
+    assert(lines[90].indexOf("rnx_sleep_nanos\t") == 0, "last record symbol");
+    let i = 0;
+    while i < 91 {
+        let parts = lines[i].split("\t");
+        assert(parts.length() == 4, "record has 4 fields at " + i.toString());
+        assert(parts[1].length() > 0, "shape non-empty at " + i.toString());
+        assert(parts[2].length() > 0, "target non-empty at " + i.toString());
+        assert(parts[3].length() > 0, "underlying non-empty at " + i.toString());
+        i = i + 1;
+    }
+}

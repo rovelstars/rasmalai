@@ -27802,3 +27802,241 @@ export class RtSocketForeignDecls {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtReactorBindForeignDecls {
+    static fn all(): Array<RtForeignDecl> {
+        let out: Array<RtForeignDecl> = [];
+        out.push(new RtForeignDecl("__rnx_reactor_bind_accept", "pub unsafe extern \"C\" fn __rnx_reactor_bind_accept(handle: i64, task: i64) -> i64", "reactor-bind-task-accept"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_connect", "pub unsafe extern \"C\" fn __rnx_reactor_bind_connect(handle: i64, task: i64) -> i64", "reactor-bind-submit-bound-connect"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_dns", "pub unsafe extern \"C\" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64", "reactor-bind-task-dns"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_handshake", "pub unsafe extern \"C\" fn __rnx_reactor_bind_handshake(handle: i64, task: i64) -> i64", "reactor-bind-task-tls-handshake"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_recv", "pub unsafe extern \"C\" fn __rnx_reactor_bind_recv(handle: i64, max: i64, task: i64) -> i64", "reactor-bind-submit-bound-recv"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_recv_buf", "pub unsafe extern \"C\" fn __rnx_reactor_bind_recv_buf(handle: i64, buf: i64, off: i64, len: i64, task: i64, timeout_ms: i64,) -> i64", "reactor-bind-submit-bound-recv-buf"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_send", "pub unsafe extern \"C\" fn __rnx_reactor_bind_send(handle: i64, byte: i64, task: i64) -> i64", "reactor-bind-submit-bound-send"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_send_buf", "pub unsafe extern \"C\" fn __rnx_reactor_bind_send_buf(handle: i64, buf: i64, off: i64, len: i64, task: i64, timeout_ms: i64,) -> i64", "reactor-bind-submit-bound-send-buf"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_tls_recv", "pub unsafe extern \"C\" fn __rnx_reactor_bind_tls_recv(handle: i64, max: i64, task: i64) -> i64", "reactor-bind-submit-bound-tls-recv"));
+        out.push(new RtForeignDecl("__rnx_reactor_bind_tls_send", "pub unsafe extern \"C\" fn __rnx_reactor_bind_tls_send(handle: i64, byte: i64, task: i64) -> i64", "reactor-bind-submit-bound-tls-send"));
+        return out;
+    }
+
+    static fn count(): Int {
+        return RtReactorBindForeignDecls.all().length();
+    }
+
+    static fn indexOfSymbol(symbol: String): Int {
+        let decls = RtReactorBindForeignDecls.all();
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol == symbol {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn signatureOf(symbol: String): String {
+        let idx = RtReactorBindForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtReactorBindForeignDecls.all()[idx].signature;
+    }
+
+    static fn underlyingOf(symbol: String): String {
+        let idx = RtReactorBindForeignDecls.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtReactorBindForeignDecls.all()[idx].underlying;
+    }
+
+    static fn isUnsafe(symbol: String): Bool {
+        let sig = RtReactorBindForeignDecls.signatureOf(symbol);
+        return sig.indexOf("pub unsafe extern") == 0;
+    }
+
+    static fn dumpText(): String {
+        let decls = RtReactorBindForeignDecls.all();
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < decls.length() {
+            parts.push(decls[i].text());
+            i = i + 1;
+        }
+        if parts.length() == 0 {
+            return "";
+        }
+        return parts.join("\n") + "\n";
+    }
+}
+
+export class RtTrampolineDecl {
+    let symbol: String;
+    let shape: String;
+    let target: String;
+    let underlying: String;
+
+    init(symbolIn: String, shapeIn: String, targetIn: String, underlyingIn: String) {
+        this.symbol = symbolIn;
+        this.shape = shapeIn;
+        this.target = targetIn;
+        this.underlying = underlyingIn;
+    }
+
+    fn text(): String {
+        return this.symbol + "\t" + this.shape + "\t" + this.target + "\t" + this.underlying;
+    }
+}
+
+export class RtTrampolineMap {
+    static fn all(): Array<RtTrampolineDecl> {
+        let out: Array<RtTrampolineDecl> = [];
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_accept", "reactor-bind", "reactor-bind-task-accept", "reactor-bind-task-accept"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_connect", "reactor-bind", "reactor-bind-submit-bound-connect", "reactor-bind-submit-bound-connect"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_dns", "reactor-bind", "reactor-bind-task-dns", "reactor-bind-task-dns"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_handshake", "reactor-bind", "reactor-bind-task-tls-handshake", "reactor-bind-task-tls-handshake"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_recv", "reactor-bind", "reactor-bind-submit-bound-recv", "reactor-bind-submit-bound-recv"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_recv_buf", "reactor-bind", "reactor-bind-submit-bound-recv-buf", "reactor-bind-submit-bound-recv-buf"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_send", "reactor-bind", "reactor-bind-submit-bound-send", "reactor-bind-submit-bound-send"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_send_buf", "reactor-bind", "reactor-bind-submit-bound-send-buf", "reactor-bind-submit-bound-send-buf"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_tls_recv", "reactor-bind", "reactor-bind-submit-bound-tls-recv", "reactor-bind-submit-bound-tls-recv"));
+        out.push(new RtTrampolineDecl("__rnx_reactor_bind_tls_send", "reactor-bind", "reactor-bind-submit-bound-tls-send", "reactor-bind-submit-bound-tls-send"));
+        out.push(new RtTrampolineDecl("_longjmp", "direct", "_longjmp", "libc:_longjmp"));
+        out.push(new RtTrampolineDecl("kill", "direct", "kill", "libc:kill"));
+        out.push(new RtTrampolineDecl("longjmp", "direct", "longjmp", "libc:longjmp"));
+        out.push(new RtTrampolineDecl("rnx_clock_monotonic_nanos", "lowering", "std-time-instant", "std-time-instant"));
+        out.push(new RtTrampolineDecl("rnx_clock_wall_ms", "lowering", "std-time-systemtime", "std-time-systemtime"));
+        out.push(new RtTrampolineDecl("rnx_dns_lookup_error", "reactor-table", "reactor-table-dns-slot", "reactor-table-dns-slot"));
+        out.push(new RtTrampolineDecl("rnx_dns_lookup_get", "reactor-table", "reactor-table-dns-slot", "reactor-table-dns-slot"));
+        out.push(new RtTrampolineDecl("rnx_dns_lookup_start", "lowering", "std-net-to-socket-addrs", "std-net-to-socket-addrs"));
+        out.push(new RtTrampolineDecl("rnx_dns_lookup_wait", "reactor-request", "epoll_create1,epoll_ctl,epoll_wait", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_env_get", "lowering", "std-env-var", "std-env-var"));
+        out.push(new RtTrampolineDecl("rnx_env_has", "lowering", "std-env-var-os", "std-env-var-os"));
+        out.push(new RtTrampolineDecl("rnx_file_close", "lowering", "std-fs-file-drop", "std-fs-file-drop"));
+        out.push(new RtTrampolineDecl("rnx_file_open", "lowering", "std-fs-openoptions", "std-fs-openoptions"));
+        out.push(new RtTrampolineDecl("rnx_fs_canonicalize", "lowering", "std-fs-canonicalize", "std-fs-canonicalize"));
+        out.push(new RtTrampolineDecl("rnx_fs_canonicalize_err", "lowering", "std-fs-canonicalize", "std-fs-canonicalize"));
+        out.push(new RtTrampolineDecl("rnx_fs_chmod_err", "lowering", "std-fs-set-permissions", "std-fs-set-permissions"));
+        out.push(new RtTrampolineDecl("rnx_fs_copy_err", "lowering", "std-fs-copy", "std-fs-copy"));
+        out.push(new RtTrampolineDecl("rnx_fs_exists", "lowering", "std-path-exists", "std-path-exists"));
+        out.push(new RtTrampolineDecl("rnx_fs_fsync_err", "lowering", "std-fs-openoptions-sync-all", "std-fs-openoptions-sync-all"));
+        out.push(new RtTrampolineDecl("rnx_fs_glob", "lowering", "std-fs-glob-walk", "std-fs-glob-walk"));
+        out.push(new RtTrampolineDecl("rnx_fs_glob_err", "lowering", "std-fs-glob-walk", "std-fs-glob-walk"));
+        out.push(new RtTrampolineDecl("rnx_fs_is_dir", "lowering", "std-path-is-dir", "std-path-is-dir"));
+        out.push(new RtTrampolineDecl("rnx_fs_is_file", "lowering", "std-path-is-file", "std-path-is-file"));
+        out.push(new RtTrampolineDecl("rnx_fs_mkdir_err", "lowering", "std-fs-create-dir", "std-fs-create-dir"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap", "stageb-libc", "mmap", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_addr", "stageb-handle", "handle-addr", "stageb-handle-addr-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_anon", "stageb-libc", "mmap", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_anon_err", "stageb-libc", "mmap", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_close", "stageb-libc", "munmap", "stageb-libc-munmap-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_err", "stageb-libc", "mmap", "stageb-libc-mmap-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_flush", "stageb-libc", "msync", "stageb-libc-msync-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_mmap_len", "stageb-handle", "handle-len", "stageb-handle-len-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_fs_move_err", "lowering", "std-fs-rename-copy-remove", "std-fs-rename-copy-remove"));
+        out.push(new RtTrampolineDecl("rnx_fs_pool_depth", "lowering", "std-thread-local-cell", "std-thread-local-cell"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_bytes", "lowering", "std-fs-read", "std-fs-read"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_bytes_err", "lowering", "std-fs-read", "std-fs-read"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_dir", "lowering", "std-fs-read-dir", "std-fs-read-dir"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_dir_err", "lowering", "std-fs-read-dir", "std-fs-read-dir"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_link", "lowering", "std-fs-read-link", "std-fs-read-link"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_link_err", "lowering", "std-fs-read-link", "std-fs-read-link"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_text", "lowering", "std-fs-read-to-string", "std-fs-read-to-string"));
+        out.push(new RtTrampolineDecl("rnx_fs_read_text_err", "lowering", "std-fs-read-to-string", "std-fs-read-to-string"));
+        out.push(new RtTrampolineDecl("rnx_fs_remove", "lowering", "std-fs-remove-file-dir", "std-fs-remove-file-dir"));
+        out.push(new RtTrampolineDecl("rnx_fs_remove_all", "lowering", "std-fs-remove-file-dir-all", "std-fs-remove-file-dir-all"));
+        out.push(new RtTrampolineDecl("rnx_fs_remove_all_err", "lowering", "std-fs-remove-file-dir-all", "std-fs-remove-file-dir-all"));
+        out.push(new RtTrampolineDecl("rnx_fs_remove_err", "lowering", "std-fs-remove-file-dir", "std-fs-remove-file-dir"));
+        out.push(new RtTrampolineDecl("rnx_fs_rename_err", "lowering", "std-fs-rename", "std-fs-rename"));
+        out.push(new RtTrampolineDecl("rnx_fs_stat", "lowering", "std-fs-symlink-metadata", "std-fs-symlink-metadata"));
+        out.push(new RtTrampolineDecl("rnx_fs_stat_err", "lowering", "std-fs-symlink-metadata", "std-fs-symlink-metadata"));
+        out.push(new RtTrampolineDecl("rnx_fs_symlink_err", "lowering", "std-os-unix-fs-symlink", "std-os-unix-fs-symlink"));
+        out.push(new RtTrampolineDecl("rnx_fs_truncate_err", "lowering", "std-fs-openoptions-set-len", "std-fs-openoptions-set-len"));
+        out.push(new RtTrampolineDecl("rnx_fs_write_bytes", "lowering", "std-fs-openoptions-write-all", "std-fs-openoptions-write-all"));
+        out.push(new RtTrampolineDecl("rnx_fs_write_bytes_err", "lowering", "std-fs-openoptions-write-all", "std-fs-openoptions-write-all"));
+        out.push(new RtTrampolineDecl("rnx_fs_write_text", "lowering", "std-fs-openoptions-write-all", "std-fs-openoptions-write-all"));
+        out.push(new RtTrampolineDecl("rnx_fs_write_text_err", "lowering", "std-fs-openoptions-write-all", "std-fs-openoptions-write-all"));
+        out.push(new RtTrampolineDecl("rnx_io_is_tty", "direct", "isatty", "libc:isatty"));
+        out.push(new RtTrampolineDecl("rnx_io_pretty", "lowering", "pretty-profile-isatty-env", "pretty-profile-isatty-env"));
+        out.push(new RtTrampolineDecl("rnx_io_read_line", "direct", "read", "libc:read"));
+        out.push(new RtTrampolineDecl("rnx_io_set_raw", "direct", "isatty,tcgetattr,tcsetattr,atexit", "libc:isatty,tcgetattr,tcsetattr,atexit"));
+        out.push(new RtTrampolineDecl("rnx_io_winsize", "direct", "ioctl", "libc:ioctl"));
+        out.push(new RtTrampolineDecl("rnx_net_close", "reactor-table", "reactor-table-close", "reactor-table-close"));
+        out.push(new RtTrampolineDecl("rnx_net_connect_start", "stageb-libc", "socket,connect", "stageb-libc-socket-not-rust-named,stageb-libc-connect-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_connect_wait", "reactor-request", "epoll_create1,epoll_ctl,epoll_wait", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_error_text", "reactor-table", "reactor-table-error-text", "reactor-table-error-text"));
+        out.push(new RtTrampolineDecl("rnx_net_listener_accept_start", "stageb-libc", "accept", "stageb-libc-accept-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_listener_accept_wait", "reactor-request", "epoll_create1,epoll_ctl,epoll_wait", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_listener_bind", "stageb-libc", "socket,bind,listen", "stageb-libc-socket-not-rust-named,stageb-libc-bind-not-rust-named,stageb-libc-listen-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_listener_bind_reuseport", "direct", "socket,setsockopt,bind,listen,fcntl", "libc:socket,setsockopt,bind,listen,fcntl"));
+        out.push(new RtTrampolineDecl("rnx_net_listener_close", "reactor-table", "reactor-table-listener-close", "reactor-table-listener-close"));
+        out.push(new RtTrampolineDecl("rnx_net_listener_port", "reactor-table", "reactor-table-listener-port", "reactor-table-listener-port"));
+        out.push(new RtTrampolineDecl("rnx_net_recv_array", "reactor-table", "reactor-table-recv-buffer", "reactor-table-recv-buffer"));
+        out.push(new RtTrampolineDecl("rnx_net_recv_get", "reactor-table", "reactor-table-recv-buffer", "reactor-table-recv-buffer"));
+        out.push(new RtTrampolineDecl("rnx_net_recv_or_wait", "reactor-request", "epoll_create1,epoll_ctl,epoll_wait", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_send_buf", "reactor-request", "epoll_create1,epoll_ctl,epoll_wait", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_send_or_wait", "reactor-request", "epoll_create1,epoll_ctl,epoll_wait", "stageb-reactor-request-not-rust-named"));
+        out.push(new RtTrampolineDecl("rnx_net_take_error", "reactor-table", "reactor-table-take-error", "reactor-table-take-error"));
+        out.push(new RtTrampolineDecl("rnx_print_i64", "lowering", "std-io-stdout", "std-io-stdout"));
+        out.push(new RtTrampolineDecl("rnx_print_str", "lowering", "std-io-stdout", "std-io-stdout"));
+        out.push(new RtTrampolineDecl("rnx_print_val", "lowering", "std-io-stdout", "std-io-stdout"));
+        out.push(new RtTrampolineDecl("rnx_process_kill", "direct", "kill,std-child-kill", "libc:kill,std-child-kill"));
+        out.push(new RtTrampolineDecl("rnx_sleep_nanos", "lowering", "std-thread-sleep", "std-thread-sleep"));
+        return out;
+    }
+
+    static fn count(): Int {
+        return RtTrampolineMap.all().length();
+    }
+
+    static fn indexOfSymbol(symbol: String): Int {
+        let decls = RtTrampolineMap.all();
+        let i = 0;
+        while i < decls.length() {
+            if decls[i].symbol == symbol {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn shapeOf(symbol: String): String {
+        let idx = RtTrampolineMap.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtTrampolineMap.all()[idx].shape;
+    }
+
+    static fn targetOf(symbol: String): String {
+        let idx = RtTrampolineMap.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtTrampolineMap.all()[idx].target;
+    }
+
+    static fn underlyingOf(symbol: String): String {
+        let idx = RtTrampolineMap.indexOfSymbol(symbol);
+        if idx < 0 {
+            return "";
+        }
+        return RtTrampolineMap.all()[idx].underlying;
+    }
+
+    static fn dumpText(): String {
+        let decls = RtTrampolineMap.all();
+        let parts: Array<String> = [];
+        let i = 0;
+        while i < decls.length() {
+            parts.push(decls[i].text());
+            i = i + 1;
+        }
+        if parts.length() == 0 {
+            return "";
+        }
+        return parts.join("\n") + "\n";
+    }
+}

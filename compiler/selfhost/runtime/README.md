@@ -10308,3 +10308,451 @@ the trampoline-shape decision (execution wiring for the
 2 + signal 2 + socket 20 = 81 records), or the
 `__rnx_reactor_bind_*` honesty call if a consumer needs
 those signatures as data.
+
+## Slice 10ao boundary: trampoline survey and shape decision (recorded before coding)
+
+Survey at HEAD 622154d0 over the Rust runtime, the LLVM and
+Cranelift backends, the linker entry paths in `cli`, the
+frontend native-import machinery, and this package's pockets.
+Three trampoline shapes already exist in the tree, and the
+decision below reuses all three rather than inventing a
+fourth.
+
+### (a) Rust-side trampolines and entry today
+
+- Product entry: the LLVM backend synthesizes the entry glue
+  (`synthesize_glue`, `compiler/llvm/src/codegen/mod.rs:2908`):
+  `rnx_entry_main` wraps the user entry, the compiler-emitted
+  `main(argc, argv)` calls `rnx_init` (declared there, defined
+  in `native/io.rs:289`), the closure-init registration, and
+  the `rnx_set_allocator` / `rnx_set_panic_handler` setters
+  when those attributes are present. Cranelift renames a
+  `main` entry to `__rnx_user_main`
+  (`compiler/cranelift/src/jit/compile.rs:684`). The linker
+  entry symbol is `_start` (`compiler/cli/src/cmd/build.rs:2109`
+  and twins). None of this is rnx code today, and none of it
+  changes in this slice: it is the permanent entry trampoline
+  the 10a README already reserves in Rust.
+- Archive embedding: `compiler/runtime/build.rs` builds
+  `libruntime_native.a` (merging mio/rustls/regex and friends,
+  `MERGE_DEPS` at build.rs:9), `compiler/runtime/src/lib.rs:14`
+  embeds the bytes, and `cli` pushes the single archive input
+  into every link (`compiler/cli/src/cmd/build.rs:2103`).
+  `__rnx_*` and `rnx_*` symbols reach products as
+  `#[unsafe(no_mangle)] pub unsafe extern "C" fn` bodies in
+  that archive; compiled products carry them as plain
+  undefined imports resolved at link time (observed in this
+  slice: a probe object's `nm` shows `U rnx_alloc` etc. and
+  `T rnx_probe_triple` for an rnx `export fn`). The Rust
+  bodies then call `libc::` / `std::` directly.
+- Thread entry: `rnx_thread_spawn`
+  (`compiler/runtime/src/native/sync.rs:1449`) packs the raw
+  entry pointer and submits a Rust closure that runs
+  `guard_thread_init`, then `thread_main` (sync.rs:34,
+  transmutes the packed pointer back to an
+  `unsafe extern "C" fn() -> usize`) under `catch_unwind`;
+  `rnx_thread_spawn_closure` (sync.rs:1662) is the same shape
+  over closure boxes via `closure_thread_main` (sync.rs:1651).
+  So the codebase's thread trampoline is a Rust closure over
+  a C function pointer, never linker magic.
+
+### (b) rnx foreign-function declarations in the landed compiler
+
+The mechanism exists and is in daily use; there is no
+`@std/ffi` package (the stdlib tree has no ffi directory) and
+none is needed:
+
+- Syntax: `import { fn name(params): Ret } from native "lib"`
+  (`compiler/frontend/src/parser.rs:774` rejects the removed
+  bare `native "lib" { ... }` block form and names this
+  spelling). Signatures are retained as `NativeFnSig`
+  (`compiler/frontend/src/ast.rs:136`) through module merge
+  so later passes see the foreign signatures
+  (`compiler/frontend/src/modules.rs:184` area). The manual
+  states the contract (`website/src/content/manual/13-hardware-and-ffi.md:29`):
+  plain C-ABI types only (`Int`, `Float`, `Byte`, `Bool`,
+  `Pointer<T>`), the linker appends `-l<lib>` at build time
+  (`"c"` is already in the default set), and the JIT resolves
+  symbols from the host loader at run time.
+- This package already uses it: `lib.rnx:24-28` declares
+  `malloc`/`free` from native `"c"` and calls them inside
+  `unsafe {}`. Stdlib uses the sibling runtime-import form
+  (`from runtime "process"`, `compiler/stdlib/src/process/lib.rnx:47`)
+  for `__rnx_*` substrate, which is a different surface from
+  Stage B libc declarations and stays as is for Stage A.
+- C-ABI export side: a free `export fn` is a C export
+  (semantic checks at `compiler/frontend/src/semantic/mod.rs:1240`
+  onward). Two constraints matter for trampoline signatures
+  and both have an established workaround, verified by probe
+  in this slice (objects under `target/10ao-out/probe*`):
+  a `Pointer<Byte>` parameter requires a synthetic
+  `<name>_len: Int` sibling (semantic/mod.rs:1335) and a
+  `Pointer<Byte>` return is rejected outright
+  (semantic/mod.rs:1362). Pointer-typed record parameters
+  and returns therefore cross the trampoline boundary as
+  `Int` addresses, exactly the `rtSysAlloc` precedent
+  (`fn rtSysAlloc(size: Int, align: Int): Int`, lib.rnx:7306).
+  32-bit parameters (`rnx_print_val` tag `u32`; `kill` and
+  `longjmp` `i32` parameters) are accepted as `UInt32`/`Int32`
+  but lowered in 64-bit registers (probe disassembly reads
+  the full `%rsi`), so trampoline wrappers mask to the
+  declared width on entry. The probe also confirmed the
+  load-bearing fact: `export fn rnx_probe_triple` emits the
+  exact symbol `T rnx_probe_triple` in an object, and
+  `rnx build --lib` emits a static archive of the export set,
+  so an rnx trampoline archive can carry the `rnx_*` names
+  verbatim.
+- Limits that do not bind the 81 records: managed types
+  (`String`, `Array`, objects, closures) are rejected on the
+  foreign and C-export surfaces, and callbacks and variadics
+  are outside the bindgen-emitted shape. Every one of the
+  81 recorded signatures uses only `i64`/`u64`/`usize`/`u32`/
+  `i32`/`bool`/`*const u8`/`*mut u8`/void, so each is
+  expressible under the Int-address convention plus entry
+  masking. No record signature needs a function pointer, a
+  by-value struct, or a variadic.
+
+### (c) How landed pockets script substrate calls today
+
+The seam pattern a trampoline replaces is already uniform:
+pockets in `lib.rnx` call substrate through module-private
+seam functions, never through invented globals. `rtSysAlloc`/
+`rtSysFree` (lib.rnx:7306,7328) wrap the native `malloc`/`free`
+declarations; the sync pocket scripts its lock substrate
+through `substrateLock`/`substrateUnlock` (lib.rnx:9063);
+the alloc/free header logic, stdio cache, and reactor sim
+all take their substrate inputs through explicit seam
+methods whose returns the tests script. The installed-path
+precedent is `installed_allocator_check.rnx` (10h): rnx code
+behind the identical names, installed through the landed
+`#[GlobalAllocator]` registration, with the compiler glue
+calling `rnx_set_allocator` (codegen above). Stage B wiring
+is that pattern at archive scope instead of attribute scope.
+
+### Decision
+
+**Chosen shape: rnx-language trampoline wrappers over
+`from native "c"` declarations, with the 10al-10an
+declaration records (`RtForeignDecls` and siblings in
+`lib.rnx`) remaining the source of truth.** Concretely, a
+future execution-wiring slice adds, per record cluster, an
+rnx module in this package holding (i) `import { fn ... }
+from native "c"` declarations for the target libc calls and
+(ii) one `export fn <record-symbol>` wrapper per record
+whose body is `unsafe {}` foreign calls plus the modeled
+logic the pocket already owns. Pointer parameters and
+returns cross as `Int`; 32-bit parameters are masked on
+entry; `bool` returns stay `Bool`. The entry trampoline
+(product `main`/`_start` glue, lib.rs archive embedding,
+`rnx_init` path) stays Rust exactly as (a) records, and the
+linker stays a linker: it keeps appending `-lc` and pulling
+archive members by symbol.
+
+Where each token family lands under this shape:
+
+- `libc:` tokens (Rust-named verbatim): the wrapper calls
+  the named libc function(s) directly. Thin wrappers; no
+  mapping owed beyond the call.
+- `stageb-libc-*-not-rust-named` tokens (`mmap`, `munmap`,
+  `msync`, `socket`, `connect`, `bind`, `listen`, `accept`,
+  and the epoll family named in 10an): the token already
+  names the Stage B libc target header-verified in 10am/10an,
+  so the wrapper declares that exact name from native `"c"`.
+  What the trampoline still owes per cluster is the
+  semantics the Rust crate chose internally: memmap2's
+  protection/flags per mode (fs.rs:753,762,797) and mio's
+  nonblocking registration model for the socket records.
+  Those are Rust-behavior decisions to pin against the
+  modeled `RtReactorSim` pockets before wiring, not
+  compiler features.
+- `std-*` / `pretty-*` tokens: no libc name is Rust-named,
+  so the wrapper must lower the Rust `std` operation to
+  direct libc calls (`open`/`read`/`write`, `clock_gettime`,
+  `getenv`, and kin) as new per-record logic. The token
+  stays honest until that lowering is written and tested;
+  this slice records the obligation, not the lowering.
+- `stageb-reactor-request-not-rust-named` and the new
+  `reactor-bind-*` records: these are not thin wrappers at
+  any declaration shape. Their operation is task/slot
+  binding over the reactor request queue
+  (`submit_op_bound` reactor.rs:1600, `OpSlot::bind_task`
+  reactor.rs:46), executed by the mio poll driver. Under
+  the chosen shape they wire only after an rnx epoll driver
+  (`epoll_create1`/`epoll_ctl`/`epoll_wait`, header-verified
+  in 10an) replaces the mio driver behind the same queue
+  semantics; the modeled `RtReactorSim` decisions are the
+  specification for that driver.
+- `reactor-table-*` tokens: the trampoline is the modeled
+  table logic itself (already pocketed as `RtReactorSim`
+  decisions), needing real table storage at wiring time,
+  not a foreign declaration.
+
+Alternatives considered and rejected:
+
+- Generated Rust shim layer (hand- or machine-written
+  `#[no_mangle]` wrappers in `compiler/runtime` calling
+  `libc::` directly, generated from the records). Rejected:
+  it freezes a second implementation language at exactly
+  the boundary Stage B exists to shrink, duplicates what
+  `from native "c"` already expresses, and makes every
+  future cluster a Rust edit in a tree this slice must not
+  touch. Dissent noted: it is the lowest-risk shape for
+  signatures needing exact 32-bit widths, because Rust
+  states `i32`/`u32` directly; the probe evidence above
+  (mask-on-entry) prices that risk as conventions, not
+  blockers, so the dissent does not carry.
+- Linker aliasing (link-time symbol alias from each record
+  name to its libc target, no wrapper bodies). Rejected:
+  aliasing only works when name, arity, and return match,
+  which holds for almost none of the 81 (for example
+  `rnx_fs_read_text(*const u8) -> *mut u8` is not
+  `open`/`read` under any alias, and `rnx_net_*` records
+  carry reactor-table semantics no libc name has). It also
+  has no supporting machinery in the landed linker paths
+  surveyed in (a).
+- RootASM `_start` in rnx now (Stage C pulled forward).
+  Rejected: Stage C is the freestanding skeleton's shape
+  (10al boundary), it solves process entry rather than the
+  per-symbol substrate, and host entry glue already works
+  in the backends. It remains the optional end state only
+  if a freestanding target ever needs it.
+
+Compiler-feature prerequisites, named precisely:
+
+- None for the declaration mechanism or the export
+  mechanism: `from native "c"` (parser.rs:774) and
+  `export fn` C exports (semantic/mod.rs:1240) are landed,
+  and the probe in this slice emitted exact record-shaped
+  symbols from both.
+- Two conventions, not features: `Int` for pointer
+  parameters/returns (semantic/mod.rs:1335,1362) and
+  mask-on-entry for 32-bit parameters (probe disassembly).
+  An exact-width C-ABI parameter type and a pointer-return
+  C export allowance are optional hardening a later slice
+  may request; neither blocks the first wiring cluster.
+- The one non-language prerequisite execution wiring owes
+  is archive integration: `cli` today pushes the single
+  Rust runtime archive (`build.rs:2103`); placing an rnx
+  trampoline archive ahead of it in the link inputs (the
+  `--lib` export archive shape probed here) is `cli/`/
+  linker work for the wiring slice, outside this slice's
+  write scope. The `longjmp`/`_longjmp` records additionally
+  owe a `setjmp`-side substrate decision (their Rust
+  counterpart is `export_trap`, export.rs:107-128), and
+  their foreign declarations spell the noreturn target as
+  a `Void` call that never returns.
+
+Landing shape for this slice (data only, per precedent): a
+`reactor-bind` honesty pocket for the 10 deferred
+`__rnx_reactor_bind_*` records (underlying = task/OpSlot
+binding over `submit_op_bound`/`bind_task`, never a libc
+token; the two multi-line signatures at reactor.rs:2308 and
+2336 collapsed to single-space form by the extractor,
+documented as the one normalization), plus a
+trampoline-mapping table pinning all 91 records (81 prior +
+10 bind) to their shape class and target token under the
+decision above, with oracle and directed tests. No
+execution wiring, no Rust edits.
+
+Out: trampoline bodies, `from native` declarations in
+`lib.rnx` beyond the existing malloc/free pair, archive or
+linker integration, the memmap2 flags/protections pin, the
+epoll driver, and the `std-*` libc lowerings. Perf is n/a
+for decision data; one smoke bench per precedent.
+
+## Slice 10ao: trampoline decision, reactor-bind pocket, mapping table (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtReactorBindForeignDecls` in `lib.rnx`: declaration
+   records for all 10 hosted `__rnx_reactor_bind_*` symbols
+   in alphabetical order, each with the verbatim hosted
+   signature (trailing body brace dropped) and an honesty
+   token naming the Rust impl: 7 `reactor-bind-submit-bound-*`
+   (`submit_op_bound` at reactor.rs:1600, which itself calls
+   `slot.bind_task` and enqueues) and 3
+   `reactor-bind-task-*` (`bind_task` plus direct mechanisms:
+   accept via try_accept/enqueue, dns via the existing dns
+   slot, handshake via try_tls/enqueue). No token claims a
+   libc name; the oracle test asserts none starts with
+   `libc:` or `stageb-libc`. All 10 records are
+   `pub unsafe extern` (10 unsafe, 0 safe). Same lookup
+   surface as the socket registry.
+2. `RtTrampolineDecl` and `RtTrampolineMap`: the decision
+   as data. All 91 records (81 prior + 10 bind) in
+   alphabetical order, each `(symbol, shape, target,
+   underlying)` where underlying is the committed token
+   verbatim and shape/target follow the boundary rules:
+   `direct` 9 (Rust-named libc, target is the libc list),
+   `stageb-libc` 9 (target strips the `-not-rust-named`
+   marking: mmap 4, msync 1, munmap 1, socket+connect 1,
+   socket+bind+listen 1, accept 1), `stageb-handle` 2
+   (target `handle-addr`/`handle-len`), `lowering` 46
+   (target is the std/pretty token, naming the Rust impl
+   still to be lowered), `reactor-request` 6 (target is
+   the owed epoll driver family), `reactor-table` 9
+   (target is the table token), `reactor-bind` 10 (target
+   is the bind token). Lookup surface: `count`,
+   `indexOfSymbol`, `shapeOf`, `targetOf`, `underlyingOf`,
+   `dumpText` (parts-buffer join, trailing newline).
+3. No Rust source was touched and no minimal hook was
+   needed. Probe objects under `target/10ao-out/` (removed
+   after the run) verified the two load-bearing compiler
+   facts: an rnx `export fn` emits its exact C symbol
+   (`T rnx_probe_triple`), `rnx build --lib` archives the
+   export set, and a `UInt32` export parameter is read in
+   the full 64-bit register (`lea (%rdi,%rsi,1),%rax`).
+   The parallel `rustdep/` work and the four unstaged
+   `benches/*.rnx` tweaks in the tree are untouched.
+
+Equivalence evidence:
+
+- The oracle (`target/10ao-out/extract.py`, kept out of
+  git; probe objects and gated dump scratch removed after
+  the run) anchors on the hosted
+  `pub unsafe extern "C" fn __rnx_reactor_bind_*` lines in
+  `reactor.rs` (accept/connect/dns/recv/recv_buf/send/
+  send_buf) and `tls.rs` (handshake/tls_recv/tls_send),
+  asserts all 10 names present verbatim in
+  `host_exports.txt` (lines 27-36), asserts the 81 prior
+  corpus symbols present verbatim there too except the
+  three foreign imports (`kill`, `longjmp`, `_longjmp`,
+  asserted absent), and classifies every record by the
+  boundary rules. It generated
+  `tests/reactorbindforeigndecl_fixtures/reactor_bind_corpus.txt`
+  (10 lines) and `tests/trampoline_fixtures/trampoline_corpus.txt`
+  (91 lines); generation ran twice byte-identical (md5
+  `0ea0f72b5e2cc925d419c91ed106b9ed`,
+  `f0758af5a825c920fb4c4c7b7c469f69`).
+  `tests/reactorbindforeigndecl_oracle.rnx` and
+  `tests/trampoline_oracle.rnx` recompute both dumps byte
+  for byte and assert coverage classified from the corpora
+  themselves: bind 10 total, 10 unsafe, 7 submit-bound +
+  3 task-bind, no libc-headed token; map 91 total with
+  shapes direct 9, stageb-libc 9, stageb-handle 2,
+  lowering 46, reactor-request 6, reactor-table 9,
+  reactor-bind 10, and the prior-81 split asserted as a
+  sum over the corpus. Gated dumps (`RNX_10AO_DUMP_DIR`)
+  diffed identical against both fixtures, and the gated
+  10al/10am/10an corpora (io, fs, mmap, control, signal,
+  socket) diffed identical in gated reruns.
+- Directed tests: `tests/reactor_bind_foreign_decls.rnx`
+  (4: count/order/block indices, verbatim signatures
+  including both collapsed multi-line forms, unsafe pins,
+  underlying mapping with the never-libc assertions and
+  dump shape) and `tests/trampoline_map.rnx` (5: count
+  and indices, shape/target pins for every class including
+  the stripped stageb targets, missing-symbol arms,
+  underlying echo, dump shape with 4 fields per record).
+- Regression: bounded `ForeignDecl` subset passes 32 tests
+  (26 prior 10am/10an + 6 new bind: 4 directed, 2 oracle);
+  bounded `trampolineMap` subset passes 7 (5 directed,
+  2 oracle); bounded `foreignDecl` subset passes 7 (the
+  10al io set, gated io dump identical); bounded
+  `benchTrampolineDecls` passes 1 (256 ms single-test time
+  under load, 5,000 rounds over both new registries). The
+  full bounded `rnx test --project runtime` from
+  `compiler/selfhost` produced no summary inside its 120 s
+  bound on two attempts under load averaging 41-48 (both
+  tails held only the usual vendor warnings, no failures
+  recorded). The expected count is 666 (652 prior + 4 bind
+  directed + 2 bind oracle + 5 map directed + 2 map oracle
+  + 1 bench); that count is not claimed as observed. Rerun
+  the full suite when the machine is quiet before relying
+  on it.
+
+Perf: n/a for decision data; no hot path was touched and
+no pocket was rewired. `tests/bench_trampoline_decls.rnx`
+smokes both new registries (5,000 rounds over
+`all()`/`dumpText()`, 256 ms single-test time under load)
+only to catch accidental quadratic blowups in the
+registries themselves.
+
+Deviations and findings:
+
+- The two multi-line signatures (reactor.rs:2308-2315,
+  2336-2343) have no single-line verbatim form. The
+  extractor joins the wrapped lines, collapses whitespace
+  runs to single spaces, removes the spaces the break
+  introduces just inside the parentheses, and drops the
+  trailing body brace. The Rust trailing comma after
+  `timeout_ms: i64,` survives the collapse, so the record
+  reads `timeout_ms: i64,)`. Every other byte is the Rust
+  text. This is the one normalization in the pocket and
+  the oracle pins it.
+- `send_buf`'s bind record has a direct-send fast path
+  (`direct_send_buf_code`, reactor.rs:2382) before the
+  submit-bound enqueue and a `task == 0` shortcut; the
+  token names only the submit-bound binding, which is the
+  operation the signature exists for. The fast path is
+  reactor-internal behavior for the future epoll driver
+  slice, not a foreign declaration.
+- The probe found the export-fn surface narrower than the
+  foreign-import surface: `Pointer<Byte>` returns are
+  rejected and `Pointer<Byte>` parameters demand a
+  synthetic `_len` sibling (semantic/mod.rs:1335,1362).
+  The decision's Int-address convention (the `rtSysAlloc`
+  precedent) routes around both without a compiler change,
+  and the second probe confirmed `UInt32` parameters are
+  accepted but read as full 64-bit registers, hence the
+  mask-on-entry convention for the five 32-bit-width
+  records (`rnx_print_val` tag, `kill` pid/sig,
+  `longjmp`/`_longjmp` val). Neither constraint is claimed
+  as a missing compiler feature; both are named
+  conventions of the chosen shape, with exact-width C-ABI
+  exports recorded as optional hardening.
+- Test-subset filters are case-sensitive on test-function
+  names (the 10an finding repeats): `ForeignDecl` selects
+  the capital-F sets and misses the 10al lowercase
+  `foreignDecl*` tests; both subsets were run to cover the
+  gated corpora.
+
+Files: `lib.rnx` (+238 lines: `RtReactorBindForeignDecls`,
+`RtTrampolineDecl`, `RtTrampolineMap`),
+`tests/reactor_bind_foreign_decls.rnx` (60),
+`tests/reactorbindforeigndecl_oracle.rnx` (94),
+`tests/trampoline_map.rnx` (84),
+`tests/trampoline_oracle.rnx` (117),
+`tests/bench_trampoline_decls.rnx` (32),
+`tests/reactorbindforeigndecl_fixtures/reactor_bind_corpus.txt`
+(10 lines), `tests/trampoline_fixtures/trampoline_corpus.txt`
+(91 lines), this README section (boundary plus landed).
+Verification: bounded ForeignDecl subset 32 passed,
+trampolineMap subset 7 passed, foreignDecl subset 7
+passed, benchTrampolineDecls 1 passed, all eight gated
+corpora (io/fs/mmap/control/signal/socket/bind/map)
+identical, oracle generation twice byte-identical, all 88
+host-export symbols verbatim in `host_exports.txt` (the 3
+foreign imports asserted absent), `rnx fmt --check` clean
+on touched rnx files. Full suite: two 120 s attempts
+produced no summary under load (see above); no Rust tiers
+were needed (no Rust touched).
+
+Deferred, named: execution wiring under the chosen shape
+(rnx `export fn` wrappers over `from native "c"`, starting
+with the 9 `direct` records), the archive-integration
+prerequisite in `cli/` (placing an rnx trampoline archive
+ahead of the single Rust runtime archive input), the
+memmap2 flags/protections pin for the `stageb-libc` mmap
+records, the `std-*` libc lowerings for the 46 `lowering`
+records, the rnx epoll driver behind the 6
+`reactor-request` and 10 `reactor-bind` records, the
+`setjmp`-side substrate decision for `longjmp`/`_longjmp`,
+`rnx_tls_*` declaration data (blocker: rustls substrate,
+unchanged), the guard signal tokens (blocker: no verbatim
+extern anchor, unchanged), the type-name registry
+decisions (ranked item 6, still no consumer),
+box-identity unification (ranked item 7), and the
+substrate/decision items (ii)/(iii) in the 10ai boundary.
+
+Recommended 10ap: rerun the full bounded runtime suite to
+close the 666 count once the parallel load clears, then
+the first execution-wiring slice under the chosen shape:
+rnx trampoline wrappers for the 9 `direct` records
+(`rnx_io_is_tty`, `rnx_io_winsize`, `rnx_io_read_line`,
+`rnx_io_set_raw`, `kill`, `longjmp`, `_longjmp`,
+`rnx_process_kill`, `rnx_net_listener_bind_reuseport`)
+as `export fn` wrappers over existing `from native "c"`
+declarations in a scratch-verified pocket, with the
+archive-integration question in `cli/` surveyed before
+any of it links.

@@ -1,0 +1,10 @@
+__rnx_reactor_bind_accept	pub unsafe extern "C" fn __rnx_reactor_bind_accept(handle: i64, task: i64) -> i64	reactor-bind-task-accept
+__rnx_reactor_bind_connect	pub unsafe extern "C" fn __rnx_reactor_bind_connect(handle: i64, task: i64) -> i64	reactor-bind-submit-bound-connect
+__rnx_reactor_bind_dns	pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64	reactor-bind-task-dns
+__rnx_reactor_bind_handshake	pub unsafe extern "C" fn __rnx_reactor_bind_handshake(handle: i64, task: i64) -> i64	reactor-bind-task-tls-handshake
+__rnx_reactor_bind_recv	pub unsafe extern "C" fn __rnx_reactor_bind_recv(handle: i64, max: i64, task: i64) -> i64	reactor-bind-submit-bound-recv
+__rnx_reactor_bind_recv_buf	pub unsafe extern "C" fn __rnx_reactor_bind_recv_buf(handle: i64, buf: i64, off: i64, len: i64, task: i64, timeout_ms: i64,) -> i64	reactor-bind-submit-bound-recv-buf
+__rnx_reactor_bind_send	pub unsafe extern "C" fn __rnx_reactor_bind_send(handle: i64, byte: i64, task: i64) -> i64	reactor-bind-submit-bound-send
+__rnx_reactor_bind_send_buf	pub unsafe extern "C" fn __rnx_reactor_bind_send_buf(handle: i64, buf: i64, off: i64, len: i64, task: i64, timeout_ms: i64,) -> i64	reactor-bind-submit-bound-send-buf
+__rnx_reactor_bind_tls_recv	pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(handle: i64, max: i64, task: i64) -> i64	reactor-bind-submit-bound-tls-recv
+__rnx_reactor_bind_tls_send	pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(handle: i64, byte: i64, task: i64) -> i64	reactor-bind-submit-bound-tls-send
