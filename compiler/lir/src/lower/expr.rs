@@ -2,6 +2,23 @@ use super::*;
 use diagnostics::{Code, Diagnostic, Span};
 use frontend::ast as A;
 use std::collections::{BTreeMap, BTreeSet};
+
+fn merge_array_elem_ty(cur: LirType, next: LirType) -> LirType {
+    if cur == LirType::Any {
+        return next;
+    }
+    if next == LirType::Any {
+        return cur;
+    }
+    if let (LirType::Array(a), LirType::Array(b)) = (&cur, &next) {
+        let merged = merge_array_elem_ty((**a).clone(), (**b).clone());
+        if merged != **a {
+            return LirType::Array(std::sync::Arc::new(merged));
+        }
+    }
+    cur
+}
+
 impl<'a, 'ast> Builder<'a, 'ast> {
     pub(super) fn narrow_for_is(
         &mut self,
@@ -623,8 +640,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     .unwrap_or(LirType::Any)
                 {
                     LirType::Array(inner) => {
-                        if forced.is_none() && elem_ty == LirType::Any && *inner != LirType::Any {
-                            elem_ty = (*inner).clone();
+                        if forced.is_none() {
+                            elem_ty = merge_array_elem_ty(elem_ty, (*inner).clone());
                         }
                         lowered.push((None, v, e.span));
                     }
@@ -638,8 +655,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 }
             } else {
                 let vt = self.func.locals[v as usize].clone();
-                if forced.is_none() && elem_ty == LirType::Any && vt != LirType::Any {
-                    elem_ty = vt;
+                if forced.is_none() {
+                    elem_ty = merge_array_elem_ty(elem_ty, vt);
                 }
                 lowered.push((Some(v), v, e.span));
             }

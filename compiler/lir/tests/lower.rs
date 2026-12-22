@@ -539,6 +539,33 @@ fn array_literal_typed() {
 }
 
 #[test]
+fn nested_literal_leading_empty_keeps_concrete_elem_ty() {
+    use lir::instr::LirType;
+    let m = compile(
+        "fn F(): Int { let t: Array<Array<String>> = [[], [\"gammaField\"]]; return t[1][0].length(); }",
+    );
+    let want = LirType::Array(std::sync::Arc::new(LirType::Array(std::sync::Arc::new(
+        LirType::Str,
+    ))));
+    assert!(
+        m.functions[0].locals.contains(&want),
+        "leading empty inner literal must not pin the outer element type to Array<Any>: {:?}",
+        m.functions[0].locals
+    );
+    let m3 = compile(
+        "fn F(): Int { let t: Array<Array<Array<String>>> = [[[]], [[\"deepField\"]]]; return t[0][0].length(); }",
+    );
+    let want3 = LirType::Array(std::sync::Arc::new(LirType::Array(std::sync::Arc::new(
+        LirType::Array(std::sync::Arc::new(LirType::Str)),
+    ))));
+    assert!(
+        m3.functions[0].locals.contains(&want3),
+        "three-level leading empty must merge recursively: {:?}",
+        m3.functions[0].locals
+    );
+}
+
+#[test]
 fn array_annotation_parameterized() {
     use lir::instr::LirType;
     let m = compile("fn F(a: Array<Int>): Int { return 0; }");

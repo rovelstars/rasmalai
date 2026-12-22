@@ -1,0 +1,263 @@
+//! Phase 10ad directed tests: closure capture descriptors over
+//! RtClosureDescs (hosted inline descriptors and the freestanding
+//! (box_id, idx) registry), the release_capture cascade, and the
+//! destructor walk. Rust tests ported 1:1:
+//! closure_capture_releases_a_captured_closure,
+//! closure_genref_capture_is_not_released, and
+//! closure_descs_parallel_churn_unique_ids reduced to sequential
+//! id uniqueness (the modeled counter needs no threads).
+import {
+    RtClosureDescs,
+    RtHeapModel
+} from "../lib";
+
+fn freshHosted(): RtClosureDescs {
+    return new RtClosureDescs(new RtHeapModel(false, true), false);
+}
+
+fn freshFs(): RtClosureDescs {
+    return new RtClosureDescs(new RtHeapModel(false, true), true);
+}
+
+fn eventsText(f: RtClosureDescs): String {
+    let s = "";
+    let i = 0;
+    while i < f.events.length() {
+        if i > 0 {
+            s = s + ";";
+        }
+        s = s + f.events[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn hasEvent(f: RtClosureDescs, needle: String): Bool {
+    let i = 0;
+    while i < f.events.length() {
+        if f.events[i].indexOf(needle) >= 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn captureReleasesCapturedClosure(): Void {
+    let f = freshHosted();
+    let inner = f.newBox(9, 0);
+    f.model.retainAddr(inner);
+    assert(f.model.countOf(inner) == 2, "inner retained to two");
+    let outer = f.newBox(10, 1);
+    f.closureSet(outer, 0, 5, inner, 0, 0, 0, 0);
+    f.closureRelease(outer);
+    assert(f.model.countOf(inner) == 1, "outer release drops inner to one");
+    f.closureRelease(inner);
+    assert(f.model.countOf(inner) == 0, "inner freed at zero");
+}
+
+test fn genrefCaptureIsNotReleased(): Void {
+    let f = freshHosted();
+    let p = f.model.allocObj(1, 0);
+    f.model.genrefBorrowedAdd(424242);
+    let b = f.newBox(7, 1);
+    f.closureSet(b, 0, 9, 424242, 0, 0, 0, 0);
+    f.closureRelease(b);
+    assert(f.model.countOf(p) == 1, "genref target untouched");
+    assert(f.model.genrefIsBorrowed(424242), "genref still borrowed");
+    f.model.anyReleaseWord(p);
+    assert(f.model.countOf(p) == 0, "target releases after invalidate");
+    f.model.anyReleaseWord(p);
+    assert(f.model.countOf(p) == 0, "second release is a no-op");
+}
+
+test fn churnIdsUniqueSequential(): Void {
+    let f = freshHosted();
+    let seen: Array<Int> = [];
+    let i = 0;
+    while i < 200 {
+        let b = f.newBox(7, 2);
+        let id = f.boxIdOf(b);
+        assert(id != 0, "box id nonzero");
+        let j = 0;
+        while j < seen.length() {
+            assert(seen[j] != id, "box id unique");
+            j = j + 1;
+        }
+        seen.push(id);
+        let sp = f.model.allocStr();
+        f.closureSet(b, 0, 3, sp, 0, 0, 0, 0);
+        let obj = f.model.allocObj(1, 0);
+        f.closureSet(b, 1, 7, obj, 24, 0, 0, 0);
+        f.closureRelease(b);
+        assert(f.model.countOf(sp) == 0, "str capture released in churn");
+        assert(f.model.countOf(obj) == 0, "obj capture released in churn");
+        i = i + 1;
+    }
+    assert(seen.length() == 200, "churn count");
+}
+
+test fn boxSizesPerTree(): Void {
+    let h = freshHosted();
+    assert(h.boxSizeOf(0) == 32, "hosted size zero captures");
+    assert(h.boxSizeOf(1) == 80, "hosted size one capture");
+    assert(h.boxSizeOf(3) == 176, "hosted size three captures");
+    let s = freshFs();
+    assert(s.boxSizeOf(0) == 32, "freestanding size zero captures");
+    assert(s.boxSizeOf(1) == 48, "freestanding size one capture");
+    assert(s.boxSizeOf(3) == 80, "freestanding size three captures");
+}
+
+test fn descWrittenOnlyForObjAndArray(): Void {
+    let h = freshHosted();
+    let b = h.newBox(1, 3);
+    h.closureSet(b, 0, 0, 42, 24, 777, 8, 555);
+    let d0 = h.descOf(b, 0);
+    assert(d0.has && d0.size == 0 && d0.dtor == 0 && d0.elemSize == 0 && d0.elemDtor == 0, "hosted int capture keeps zero inline desc");
+    let obj = h.model.allocObj(1, 0);
+    h.closureSet(b, 1, 7, obj, 32, 777, 0, 0);
+    let d1 = h.descOf(b, 1);
+    assert(d1.has && d1.size == 32 && d1.dtor == 777, "hosted obj desc written");
+    let s = freshFs();
+    let sb = s.newBox(1, 2);
+    s.closureSet(sb, 0, 0, 42, 24, 777, 8, 555);
+    assert(!s.descOf(sb, 0).has, "freestanding int capture has no registry entry");
+    let sobj = s.model.allocObj(1, 0);
+    s.closureSet(sb, 1, 7, sobj, 32, 777, 0, 0);
+    let sd = s.descOf(sb, 1);
+    assert(sd.has && sd.size == 32 && sd.dtor == 777, "freestanding obj desc registered");
+    assert(s.model.countOf(sobj) == 1, "freestanding obj alive before release");
+    s.closureRelease(sb);
+    assert(!s.descOf(sb, 1).has, "freestanding entry removed in destructor");
+    assert(s.model.countOf(sobj) == 0, "freestanding obj released by destructor walk");
+}
+
+test fn overwriteObjReleasesThroughOldDescInOrder(): Void {
+    let f = freshHosted();
+    let obj = f.model.allocObj(1, 0);
+    let b = f.newBox(2, 1);
+    f.closureSet(b, 0, 7, obj, 24, 777, 0, 0);
+    f.clearEvents();
+    f.closureSet(b, 0, 0, 5, 0, 0, 0, 0);
+    let ev = eventsText(f);
+    let relAt = ev.indexOf("relCapObj:");
+    let dtorAt = ev.indexOf("dtor:777:");
+    let setAt = ev.indexOf("set:");
+    assert(relAt >= 0, "overwrite releases old obj capture");
+    assert(dtorAt > relAt, "old desc dtor runs after release step");
+    assert(setAt > dtorAt, "new capture written after old release");
+    assert(f.model.countOf(obj) == 0, "old obj freed");
+}
+
+test fn overwriteArrayFiresElemDtorPerElement(): Void {
+    let f = freshHosted();
+    let e1 = f.model.allocStr();
+    let e2 = f.model.allocStr();
+    let elems: Array<Int> = [];
+    elems.push(e1);
+    elems.push(e2);
+    let arr = f.model.allocArray(8, 0, elems);
+    let b = f.newBox(3, 1);
+    f.closureSet(b, 0, 8, arr, 0, 0, 8, 555);
+    f.clearEvents();
+    f.closureSet(b, 0, 0, 5, 0, 0, 0, 0);
+    assert(hasEvent(f, "relCapArr:"), "overwrite releases old array capture");
+    assert(hasEvent(f, "elemDtor:555:" + e1.toString()), "elem dtor first element");
+    assert(hasEvent(f, "elemDtor:555:" + e2.toString()), "elem dtor second element");
+    assert(f.model.countOf(arr) == 0, "old array freed");
+    assert(f.model.countOf(e1) == 1, "elem dtor is a marker here, elements stay");
+}
+
+test fn retainedObjOverwriteDoesNotRunDtor(): Void {
+    let f = freshHosted();
+    let obj = f.model.allocObj(1, 0);
+    f.model.retainAddr(obj);
+    let b = f.newBox(4, 1);
+    f.closureSet(b, 0, 7, obj, 24, 777, 0, 0);
+    f.clearEvents();
+    f.closureSet(b, 0, 0, 5, 0, 0, 0, 0);
+    assert(hasEvent(f, "relCapObj:"), "release step still recorded");
+    assert(!hasEvent(f, "dtor:777:"), "dtor skipped while retained");
+    assert(f.model.countOf(obj) == 1, "obj survives at one");
+}
+
+test fn overwriteClosureReleasesInnerFirst(): Void {
+    let f = freshHosted();
+    let inner = f.newBox(9, 0);
+    f.model.retainAddr(inner);
+    let outer = f.newBox(10, 1);
+    f.closureSet(outer, 0, 5, inner, 0, 0, 0, 0);
+    f.clearEvents();
+    f.closureSet(outer, 0, 0, 5, 0, 0, 0, 0);
+    assert(hasEvent(f, "relBox:" + inner.toString()), "inner released on overwrite");
+    assert(f.model.countOf(inner) == 1, "inner back to one");
+    let ev = eventsText(f);
+    assert(ev.indexOf("relBox:" + inner.toString()) < ev.indexOf("set:"), "inner release precedes write");
+}
+
+test fn nullObjCaptureOverwriteIsSilent(): Void {
+    let f = freshHosted();
+    let b = f.newBox(5, 1);
+    f.closureSet(b, 0, 7, 0, 24, 777, 0, 0);
+    f.clearEvents();
+    f.closureSet(b, 0, 0, 5, 0, 0, 0, 0);
+    assert(!hasEvent(f, "relCapObj:"), "null capture releases nothing");
+    assert(!hasEvent(f, "dtor:777:"), "null capture runs no dtor");
+}
+
+test fn destructorWalksCapturesInIndexOrder(): Void {
+    let f = freshHosted();
+    let s = f.model.allocStr();
+    let inner = f.newBox(9, 0);
+    let obj = f.model.allocObj(1, 0);
+    let arr = f.model.allocArray(8, 0, []);
+    let b = f.newBox(6, 4);
+    f.closureSet(b, 0, 7, obj, 24, 0, 0, 0);
+    f.closureSet(b, 1, 3, s, 0, 0, 0, 0);
+    f.closureSet(b, 2, 5, inner, 0, 0, 0, 0);
+    f.closureSet(b, 3, 8, arr, 0, 0, 8, 0);
+    f.clearEvents();
+    f.closureRelease(b);
+    let ev = eventsText(f);
+    let p0 = ev.indexOf("capAny:0:");
+    let p1 = ev.indexOf("capStr:1:");
+    let p2 = ev.indexOf("capClosure:2:");
+    let p3 = ev.indexOf("capAny:3:");
+    assert(p0 >= 0 && p1 > p0 && p2 > p1 && p3 > p2, "destructor capture order is index order");
+    assert(f.model.countOf(s) == 0, "str capture released");
+    assert(f.model.countOf(obj) == 0, "obj capture released via any release");
+    assert(f.model.countOf(arr) == 0, "array capture released via any release");
+    assert(f.model.countOf(inner) == 0, "closure capture released recursively");
+}
+
+test fn doubleReleaseOfBoxIsNoop(): Void {
+    let f = freshHosted();
+    let obj = f.model.allocObj(1, 0);
+    f.model.retainAddr(obj);
+    let b = f.newBox(8, 1);
+    f.closureSet(b, 0, 7, obj, 24, 0, 0, 0);
+    f.closureRelease(b);
+    assert(f.model.countOf(obj) == 1, "obj survives first release through any path");
+    f.clearEvents();
+    f.closureRelease(b);
+    assert(f.model.countOf(obj) == 1, "second box release touches nothing");
+    assert(!hasEvent(f, "capAny:"), "no capture walk on second release");
+}
+
+test fn nullBoxSetAndReleaseAreNoops(): Void {
+    let f = freshHosted();
+    f.closureSet(0, 0, 7, 123, 24, 777, 8, 555);
+    f.closureRelease(0);
+    assert(f.events.length() == 0, "null box operations are silent");
+    assert(f.boxIdOf(0) == 0, "null box id reads zero");
+    assert(!f.descOf(0, 0).has, "null box desc reads absent on hosted lookup guard");
+}
+
+test fn unknownBoxDescIsAbsent(): Void {
+    let f = freshFs();
+    let absent = f.descOf(1099511627776 + 4096 * 500, 0);
+    assert(!absent.has, "unknown box reads absent in freestanding mode");
+    let b = f.newBox(11, 1);
+    assert(!f.descOf(b, 7).has, "out of range index reads absent");
+    assert(f.boxIdOf(b) == 1, "first box id is one");
+}

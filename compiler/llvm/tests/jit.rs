@@ -41,6 +41,16 @@ fn llvm_fib_executes() {
 }
 
 #[test]
+fn llvm_nested_literal_leading_empty() {
+    let context = Context::create();
+    let lir = lir_of(
+        "fn Main(): Int { let t: Array<Array<Int>> = [[], [7]]; let u: Array<Array<String>> = [[], [\"gammaField\"]]; if t[1][0] != 7 { return 1; } if t[0].length() != 0 { return 2; } if u[1][0].length() != 10 { return 3; } return 0; }",
+    );
+    let jit = Jit::compile(&context, &lir, "nested-empty").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
+#[test]
 fn llvm_calls_and_branches() {
     let context = Context::create();
     let lir = lir_of(

@@ -6929,3 +6929,312 @@ surface), now that both pretty readers that consult capture
 shapes only to print `<fn>` are landed; or the `pretty.rs`
 color profile substrate if a consumer needs `rnx_io_pretty`
 parity first.
+
+## Slice 10ad boundary (recorded before coding)
+
+Survey of the closure capture descriptor pocket in
+`compiler/runtime/src/native/collections.rs` at HEAD 38a5c3d2,
+plus the nested-array-literal corruption from 10ac. The two
+Rust trees store descriptors differently, and the port keeps
+both shapes observable:
+
+- Box layout (common.rs comment, both trees): `[count u32]
+  [pad][fid][ncaps][tag,val] * ncaps [box_id]`. Box ids come
+  from `NEXT_CLOSURE_ID` (hosted `AtomicU64` from 1, fetching
+  0 skips one) or `next_closure_id` (freestanding spinlock
+  counter from 1, 0 skipped on wrap). Ids are never reused.
+  Tags: int/bool/float/str scalars, closure 5, null 6, obj 7,
+  array 8, genref 9.
+- Hosted (`host_items`): descriptors are inline in the box,
+  after the captures: 32 bytes per capture
+  `[size][dtor][elem_size][elem_dtor]`, box size
+  `32 + 48 * ncaps`, id trailer at `24 + 48 * ncaps`.
+  `rnx_closure_set` reads the old inline descriptor when the
+  old tag is obj/array and releases through it, then writes
+  tag/val, then writes the new inline descriptor only for
+  obj/array tags. The destructor does not read descriptors:
+  str releases the string, closure releases recursively,
+  obj/array go through `rnx_any_release`, in capture index
+  order.
+- Freestanding: box size `32 + 16 * ncaps`, id trailer at
+  `24 + 16 * ncaps`, and `CLOSURE_DESCS_FS` is a
+  `BTreeMap<(box_id, idx), CaptureDesc>` behind a spin mutex.
+  `rnx_closure_set` removes the old entry on obj/array
+  overwrite (releasing only when an entry existed), inserts
+  only for obj/array tags, and the destructor removes each
+  obj/array entry just before its `rnx_any_release`.
+- `release_capture(tag, val, desc)` (both trees, transcribed
+  once): null val returns; obj calls
+  `rnx_release(val, size, dtor_fn)`; array calls
+  `rnx_release_array(val, elem_size, elem_dtor_fn)`; closure
+  calls `rnx_closure_release(val)` (desc ignored). The
+  overwrite path in `rnx_closure_set` releases an old closure
+  capture before the obj/array arm, in that order.
+- Consultation points outside `rnx_closure_set` and the
+  destructor: none read descriptors. `heap_destroy` on a
+  `HEAP_BOX` runs the destructor then frees with the tree's
+  box size. The cycle-suspect walk reads tags/vals only
+  (skips genref, edges for obj/array/closure/str/ptr). Both
+  pretty walkers print `<fn>` without reading captures
+  (10ac). `closure_decay_dead` reads only the last capture's
+  genref word. Callers of `rnx_closure_set` outside the
+  backend lowering (scheduler test helper with a real obj
+  descriptor, `threads::closure_box_of` with zero
+  descriptors for scalar/str/closure captures) pass zeros
+  for non-obj/array tags, matching the write gate.
+- Rust tests for this surface (hosted, lines 2046-2112):
+  `closure_capture_releases_a_captured_closure`,
+  `closure_genref_capture_is_not_released`,
+  `closure_descs_parallel_churn_unique_ids` (id uniqueness
+  under churn; the modeled counter pins uniqueness without
+  threads).
+
+Nested-array-literal investigation (bounded repros under
+`target/10ad-out/repro/`, all bounded runs): plain nested
+literals (`[["a","b"],["c"]]` as a local, as a function
+argument, as a constructor argument, returned, reassigned,
+looped 200x, 5x5 tables) pass on Cranelift, LLVM, and the
+interpreter at HEAD. The corrupting shape is a leading empty
+inner literal: `Array<Array<String>> = [[], ["gammaField"]]`
+aborts with `rnx panic: rnx_free size mismatch` (exit 134)
+on Cranelift and LLVM, and the `Array<Array<Int>>` twin
+`[[], [7]]` reads garbage for `t[1][0]`; the interpreter
+prints correctly. Trailing-empty and all-empty shapes pass.
+Root cause in LIR lowering (`lower_array_elems`,
+`compiler/lir/src/lower/expr.rs`): the first element pins
+the outer element type. An empty inner literal lowers as
+`Array<Any>`, so the outer literal's `elem_ty` becomes
+`Array<Any>` and later concrete inner arrays (`Array<String>`)
+are pushed through the Any-boxing coercion; the declared-type
+copy then erases/unboxes along the wrong shape and frees
+with a mismatched size. The fix merges element types
+instead of first-wins: `Any` yields to the concrete type and
+`Array<Any>` yields recursively to `Array<concrete>`, first
+concrete type still wins over later differing types. That
+keeps bare `[]` as `Array<Any>` (the 10x-era dynamic test)
+and fixes the leading-empty shape at the owning layer.
+
+Port shape, top-down:
+
+1. `RtClosureDescs` in `lib.rnx` over `RtHeapModel` by
+   composition (the `RtAnyDecode` precedent, so the 10aa/10ab
+   fixtures stay byte-identical): modeled box ids from a
+   counter starting at 1 with the hosted skip-0 rule, box
+   records keyed by modeled address holding fid, ncaps,
+   per-capture tag/val, and per-capture descriptors. Hosted
+   mode stores descriptors inline per box (zero slots read
+   on obj/array overwrite); freestanding mode stores them in
+   a `(id, idx)` registry removed on overwrite and in the
+   destructor, with the freestanding box size. `closureSet`
+   transcribes the Rust order literally (old closure release,
+   old obj/array descriptor release, write tag/val, write or
+   insert descriptor for obj/array only). `closureRelease`
+   transcribes the destructor walk (index order; str, closure,
+   obj/array via the modeled any-release; freestanding
+   registry removal before each obj/array release) gated by
+   the modeled refcount step, recursing into nested closure
+   captures. Release events go to the facade's own list and
+   count steps/dtor firings go through `RtHeapModel` cells,
+   so cascade order is observable byte for byte.
+2. Cascade integration is limited to where Rust consults
+   descriptors: the `closureSet` overwrite release and the
+   destructor walk above. The 10x drain cascade and the 10p
+   upgraded registry consult closure boxes by address only
+   in Rust (`rnx_closure_release` calls); their modeled
+   event streams already record those calls, and this slice
+   does not perturb them (gated 10t/10u/10x/10aa fixtures
+   must stay identical). The descriptor-driven release order
+   is exercised against the modeled heap cells the drain
+   records stand in for.
+3. The nested-array fix lands in `compiler/lir` with a
+   lowering regression test and bounded before/after repro
+   evidence per backend. No `compiler/runtime` edit is
+   expected; if the repro survives the LIR fix, item 3
+   defers with the repro documented instead.
+
+Out: pretty color paths, machine/exec closure invocation,
+the GenRef slot table proper, real closure boxes (Rust
+substrate; modeled ids only), and any Rust edit beyond the
+item-3 fix if it proved necessary.
+
+Equivalence: a Rust oracle under `target/10ad-out/` includes
+the verbatim hosted and freestanding `rnx_closure_set` /
+destructor / `release_capture` decision text over modeled
+cells, seeded corpora (closure creation with varied capture
+shapes, descriptor lookups, overwrite and release cascades)
+with coverage counts asserted in-test, the three Rust tests
+above ported 1:1 where deterministic (the parallel churn
+test ports as sequential id uniqueness), and a descriptor-op
+throughput bench on both sides with equal checksums.
+
+## Slice 10ad: closure capture descriptors and the nested-array fix (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtClosureDescs` in `lib.rnx` (+373 lines with the dump fix)
+   wraps `RtHeapModel` by composition and transcribes both
+   Rust trees: `newBox` mints ids from 1 with the hosted
+   skip-0 rule and the tree's box size; `closureSet` runs the
+   Rust order literally (old closure release, old obj/array
+   descriptor release through `releaseCapture`, tag/val write,
+   descriptor write or registry insert for obj/array only);
+   `closureRelease` runs the destructor walk in capture index
+   order (str via modeled string release, closure recursive,
+   obj/array via `anyReleaseWord`, freestanding registry
+   removal before each obj/array release) gated by the modeled
+   refcount step. Hosted descriptors are inline slots (zero
+   unless written); freestanding descriptors live in the
+   `(box_id, idx)` registry the dump prints in id order.
+   `descOf` mirrors the two lookup shapes (hosted always
+   answers with the slot, freestanding answers absent outside
+   the registry). One Rust dead arm is transcribed but
+   unreachable: `release_capture`'s closure branch, since its
+   only caller passes the old obj/array tag. Named here so a
+   future reader does not chase it.
+2. Cascade integration stays at the two Rust consultation
+   points: the `closureSet` overwrite release and the
+   destructor walk. The 10x drain cascade and the 10p upgraded
+   registry call `rnx_closure_release` by address in Rust and
+   already record those calls in their modeled event streams;
+   nothing in their paths was changed, and the gated
+   regression below proves their fixtures byte-identical.
+3. The nested-array corruption is fixed in
+   `compiler/lir/src/lower/expr.rs` (+25 lines): array literal
+   element types merge (`Any` yields, `Array<Any>` yields
+   recursively to `Array<concrete>`, first concrete type wins)
+   instead of first-element-wins pinning, in both the plain
+   and spread element paths. Evidence, all bounded runs
+   (`ulimit -v 4194304`, timeout): before the fix,
+   `Array<Array<String>> = [[], ["gammaField"]]` aborted with
+   `rnx_free size mismatch` (exit 134) on Cranelift and LLVM
+   and `[[], [7]]` read garbage for `t[1][0]`, interpreter
+   correct; after the fix both print correctly on all three
+   backends (exit 0), as do the plain nested shapes (locals,
+   arguments, constructor arguments, returns, loops, 5x5
+   tables) that already passed. Repros live under
+   `target/10ad-out/repro/` (`ei1.rnx` String twin, `ei4.rnx`
+   Int twin). Regression tests: `nested_literal_leading_empty_keeps_concrete_elem_ty`
+   in `compiler/lir/tests/lower.rs` (2 and 3 levels) and
+   `jit_nested_literal_leading_empty` /
+   `llvm_nested_literal_leading_empty` execution tests in
+   both JIT suites. No `compiler/runtime` edit was needed.
+   Note on process: one intermediate verification run against
+   a just-relinked `target/ci-test/rnx` still showed the old
+   failure while a parallel agent's build was relinking the
+   same binary; hashing the binary and rerunning after the
+   relink settled showed the fix in effect. The parallel
+   build race is a property of the shared target directory,
+   not of the fix.
+
+Equivalence evidence:
+
+- The oracle (`target/10ad-out/oracle.rs`, sources kept,
+  binary and generated dumps removed) transcribes both Rust
+  trees over modeled cells mirroring the `RtHeapModel` dump,
+  and generates `tests/closuredesc_fixtures/` (12 cases,
+  seeds `113000 + i * 104729`, 140 seeded ops each over 12
+  kinds: box creation, obj/array/str allocation, closureSet
+  with varied capture shapes, release, descriptor lookup,
+  id/size query, retain, genref-borrowed mark, any-release,
+  and an overwrite sweep that forces descriptor releases).
+  Cases 0-5 are hosted, 6-11 freestanding. Coverage counted
+  from the fixtures and asserted in-test: every kind fires
+  121-175 times; 123 box creations, 312 descriptor writes,
+  118 obj capture releases, 179 array capture releases,
+  105 element-dtor firings, 38 obj dtor firings (code 777),
+  54 box frees, 167 registry removals, 20 descriptor hits,
+  108 descriptor misses, 2 nested-closure destructor
+  captures. `tests/closuredesc_oracle.rnx` recomputes all 12
+  cases byte for byte; the gated direction
+  (`RNX_10AD_SIM_DUMP_DIR`) diffed identical against the
+  fixtures and a fresh oracle generation.
+- Directed tests in `tests/closure_desc.rnx` (14 tests): the
+  three Rust tests (churn reduced to 200 sequential unique
+  nonzero ids with capture release checks), box sizes per
+  tree (32/80/176 hosted, 32/48/80 freestanding at 0/1/3
+  captures), descriptor written only for obj/array in both
+  modes, overwrite release ordering (release step, dtor,
+  then write) for obj and array (element dtor per element),
+  retained captures skipping the dtor, closure overwrite
+  releasing the inner box first, null captures silent,
+  destructor index order across str/closure/obj/array,
+  double release a no-op, null box no-ops, unknown-box
+  descriptor misses.
+- Regression: bounded `rnx test` in the package passes 510
+  tests (493 prior + 14 directed + oracle corpus and gated +
+  bench), and `--project runtime` from `compiler/selfhost`
+  passes the corpus test. Gated 10t (`threadtask_fixtures`),
+  10u (`schedsim_fixtures`), 10x (`drainsim_fixtures`) and
+  10aa (`heaptrack_fixtures`) dumps regenerated and diffed
+  identical. Rust tiers for the LIR fix: `package(lir) and
+  kind(lib)` (155), `package(lir) and binary(lower)` (123,
+  including the new test), both JIT binaries (115, including
+  both new execution tests) all pass.
+
+Perf: same op sequence on both sides (2,000 rounds: alloc
+obj/array/str, box with obj/array/str captures and
+descriptors, descriptor lookup, release cascade). Rust
+oracle bench mode: 34-35 ms, checksum `25604000`. rnx bench
+(`tests/bench_closure_desc.rnx`, JIT): about 3.0-3.7 s
+single-test time, roughly 90x the oracle; the checksum is
+the same fold over the same op sequence (the corpus above
+byte-verifies the identical operations). The gap is the
+modeled linear scans (box/cell lookup and per-release cell
+rebuilds) against in-place Rust tables. An earlier
+20,000-round version took 180 s in rnx and was scaled down
+to match the oracle at 2,000 rounds, the 10ac precedent.
+
+Deviations and findings:
+
+- The `release_capture` closure arm is dead in Rust (its
+  only caller passes obj/array tags). Transcribed, named,
+  not exercised by the corpus.
+- Hosted overwrite of an obj/array capture whose descriptor
+  was never written reads the zero inline slot and still
+  releases with size 0; freestanding releases only when a
+  registry entry existed. The state is unreachable through
+  `closureSet` (setting obj/array always writes the
+  descriptor), so the corpus cannot separate the trees
+  there; both shapes are transcribed anyway.
+- `closureRelease` on an already-freed modeled box records
+  the release step and touches nothing (the Rust double
+  release is UB on a dangling pointer). Named boundary.
+- The nested-array fix changes literal typing only where an
+  `Any`-shaped element type preceded a concrete one; bare
+  `[]` stays `Array<Any>` (`untyped_empty_array_element_call_stays_dynamic`
+  passes unchanged), and the full runtime suite plus both
+  JIT binaries pass with it.
+- No `compiler/runtime`, `rustdep/`, `linker/` or `cli/`
+  sources were touched by this slice (the `rustdep/` changes
+  in the working tree belong to the parallel Cat3 agent).
+
+Files: `lib.rnx` (+373 lines: `RtClosureDescs`, `RtClosureDesc`,
+native tag constants), `tests/closure_desc.rnx` (263),
+`tests/closuredesc_oracle.rnx` (361),
+`tests/bench_closure_desc.rnx` (37),
+`tests/closuredesc_fixtures/` (12 files),
+`compiler/lir/src/lower/expr.rs` (+25: `merge_array_elem_ty`
+and its two call sites), regression tests in
+`compiler/lir/tests/lower.rs` (+27),
+`compiler/cranelift/tests/jit.rs` (+9) and
+`compiler/llvm/tests/jit.rs` (+10), this README section
+(boundary plus landed).
+Verification: bounded `rnx test` (510 passed),
+`rnx fmt --check` clean on touched rnx files, gated
+10t/10u/10x/10aa/10ad dumps identical, Rust tiers above.
+The canonical full gate is the parent's pre-push job.
+
+Deferred, named: pretty color paths (`pretty_any_colored`,
+`rnx_io_pretty`), machine/exec closure invocation (the
+descriptor cascade here is modeled; wiring `closureSet`/
+`closureRelease` into the drain paths that call
+`rnx_closure_release` by address is exec work), the GenRef
+slot table proper, real closure boxes (Rust substrate),
+and `closure_decay_dead` (reads the last capture only; its
+genref-borrowed decision already exists in `RtHeapModel`).
+
+Recommended 10ae: machine/exec closure invocation wiring
+over `RtClosureDescs` (the scheduler drain and thread-task
+paths that release boxes by address), or the pretty color
+profile substrate if a consumer needs `rnx_io_pretty`
+parity first.

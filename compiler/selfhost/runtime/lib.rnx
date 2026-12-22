@@ -24918,3 +24918,376 @@ export class RtValuePretty {
         this.prettyObj(k.a, k.b, depth, parts);
     }
 }
+
+const RT_NTAG_INT: Int = 0;
+const RT_NTAG_BOOL: Int = 1;
+const RT_NTAG_FLOAT: Int = 2;
+const RT_NTAG_STR: Int = 3;
+const RT_NTAG_PTR: Int = 4;
+const RT_NTAG_CLOSURE: Int = 5;
+const RT_NTAG_NULL: Int = 6;
+const RT_NTAG_OBJ: Int = 7;
+const RT_NTAG_ARRAY: Int = 8;
+const RT_NTAG_GENREF: Int = 9;
+const RT_NTAG_UINT: Int = 10;
+
+export class RtClosureDesc {
+    let has: Bool;
+    let size: Int;
+    let dtor: Int;
+    let elemSize: Int;
+    let elemDtor: Int;
+
+    init(has: Bool, size: Int, dtor: Int, elemSize: Int, elemDtor: Int) {
+        this.has = has;
+        this.size = size;
+        this.dtor = dtor;
+        this.elemSize = elemSize;
+        this.elemDtor = elemDtor;
+    }
+}
+
+export class RtClosureDescs {
+    let model: RtHeapModel;
+    let freestanding: Bool;
+    let nextId: Int;
+    let boxAddr: Array<Int>;
+    let boxId: Array<Int>;
+    let boxFid: Array<Int>;
+    let boxNcps: Array<Int>;
+    let boxGone: Array<Bool>;
+    let capTag: Array<Array<Int>>;
+    let capVal: Array<Array<Int>>;
+    let descSize: Array<Array<Int>>;
+    let descDtor: Array<Array<Int>>;
+    let descElemSize: Array<Array<Int>>;
+    let descElemDtor: Array<Array<Int>>;
+    let descHas: Array<Array<Bool>>;
+    let events: Array<String>;
+
+    init(model: RtHeapModel, freestanding: Bool) {
+        this.model = model;
+        this.freestanding = freestanding;
+        this.nextId = 1;
+        this.boxAddr = [];
+        this.boxId = [];
+        this.boxFid = [];
+        this.boxNcps = [];
+        this.boxGone = [];
+        this.capTag = [];
+        this.capVal = [];
+        this.descSize = [];
+        this.descDtor = [];
+        this.descElemSize = [];
+        this.descElemDtor = [];
+        this.descHas = [];
+        this.events = [];
+    }
+
+    static fn emptyRow(n: Int): Array<Int> {
+        let row: Array<Int> = [];
+        let i = 0;
+        while i < n {
+            row.push(0);
+            i = i + 1;
+        }
+        return row;
+    }
+
+    static fn emptyBoolRow(n: Int): Array<Bool> {
+        let row: Array<Bool> = [];
+        let i = 0;
+        while i < n {
+            row.push(false);
+            i = i + 1;
+        }
+        return row;
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+        this.model.clearEvents();
+    }
+
+    fn boxIndexOf(addr: Int): Int {
+        let i = 0;
+        while i < this.boxAddr.length() {
+            if this.boxAddr[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn mintId(): Int {
+        let id = this.nextId;
+        this.nextId = this.nextId + 1;
+        if id == 0 {
+            id = this.nextId;
+            this.nextId = this.nextId + 1;
+        }
+        return id;
+    }
+
+    fn boxSizeOf(ncps: Int): Int {
+        if this.freestanding {
+            return 32 + ncps * 16;
+        }
+        return 32 + ncps * 48;
+    }
+
+    fn newBox(fid: Int, ncps: Int): Int {
+        let addr = this.model.reserveAddr();
+        let id = this.mintId();
+        let size = this.boxSizeOf(ncps);
+        this.model.track.ensureHeader(addr, size, 3);
+        let pairs: Array<Int> = [];
+        let i = 0;
+        while i < ncps {
+            pairs.push(0);
+            pairs.push(0);
+            i = i + 1;
+        }
+        this.model.appendCell(addr, pairs, ncps);
+        this.model.track.track(addr, RT_HEAP_BOX, 0, 0);
+        this.boxAddr.push(addr);
+        this.boxId.push(id);
+        this.boxFid.push(fid);
+        this.boxNcps.push(ncps);
+        this.boxGone.push(false);
+        this.capTag.push(RtClosureDescs.emptyRow(ncps));
+        this.capVal.push(RtClosureDescs.emptyRow(ncps));
+        this.descSize.push(RtClosureDescs.emptyRow(ncps));
+        this.descDtor.push(RtClosureDescs.emptyRow(ncps));
+        this.descElemSize.push(RtClosureDescs.emptyRow(ncps));
+        this.descElemDtor.push(RtClosureDescs.emptyRow(ncps));
+        this.descHas.push(RtClosureDescs.emptyBoolRow(ncps));
+        this.events.push("boxNew:" + addr.toString() + ":id=" + id.toString() + ":fid=" + fid.toString() + ":nc=" + ncps.toString() + ":size=" + size.toString());
+        return addr;
+    }
+
+    fn boxIdOf(addr: Int): Int {
+        let at = this.boxIndexOf(addr);
+        if at >= 0 {
+            return this.boxId[at];
+        }
+        return 0;
+    }
+
+    fn descOf(addr: Int, idx: Int): RtClosureDesc {
+        let at = this.boxIndexOf(addr);
+        if at < 0 || idx < 0 || idx >= this.boxNcps[at] {
+            return new RtClosureDesc(false, 0, 0, 0, 0);
+        }
+        if this.freestanding {
+            if !this.descHas[at][idx] {
+                return new RtClosureDesc(false, 0, 0, 0, 0);
+            }
+            return new RtClosureDesc(true, this.descSize[at][idx], this.descDtor[at][idx], this.descElemSize[at][idx], this.descElemDtor[at][idx]);
+        }
+        return new RtClosureDesc(true, this.descSize[at][idx], this.descDtor[at][idx], this.descElemSize[at][idx], this.descElemDtor[at][idx]);
+    }
+
+    fn removeDescAt(at: Int, idx: Int): RtClosureDesc {
+        let d = this.descOf(this.boxAddr[at], idx);
+        this.events.push("regRm:" + this.boxId[at].toString() + ":" + idx.toString());
+        this.descHas[at][idx] = false;
+        this.descSize[at][idx] = 0;
+        this.descDtor[at][idx] = 0;
+        this.descElemSize[at][idx] = 0;
+        this.descElemDtor[at][idx] = 0;
+        return d;
+    }
+
+    fn releaseCapture(tag: Int, val: Int, d: RtClosureDesc): Void {
+        if val == 0 {
+            return;
+        }
+        if tag == RT_NTAG_OBJ {
+            this.events.push("relCapObj:" + val.toString() + ":size=" + d.size.toString() + ":dtor=" + d.dtor.toString());
+            let last = this.model.releaseCountStep(val);
+            if last {
+                if d.dtor != 0 {
+                    this.events.push("dtor:" + d.dtor.toString() + ":" + val.toString());
+                }
+                this.model.track.untrack(val);
+                this.model.removeCell(val);
+            }
+        } else if tag == RT_NTAG_ARRAY {
+            this.events.push("relCapArr:" + val.toString() + ":elem=" + d.elemSize.toString() + ":dtor=" + d.elemDtor.toString());
+            let at = this.model.cellIndexOf(val);
+            let words: Array<Int> = [];
+            if at >= 0 {
+                let kept: Array<Int> = [];
+                let wi = 0;
+                while wi < this.model.cellWords[at].length() {
+                    kept.push(this.model.cellWords[at][wi]);
+                    wi = wi + 1;
+                }
+                words = kept;
+            }
+            let lastArr = this.model.releaseCountStep(val);
+            if lastArr {
+                if d.elemDtor != 0 {
+                    let ei = 0;
+                    while ei < words.length() {
+                        this.events.push("elemDtor:" + d.elemDtor.toString() + ":" + words[ei].toString());
+                        ei = ei + 1;
+                    }
+                }
+                this.model.track.untrack(val);
+                this.model.removeCell(val);
+            }
+        } else if tag == RT_NTAG_CLOSURE {
+            this.events.push("relCapClosure:" + val.toString());
+            this.closureRelease(val);
+        }
+    }
+
+    fn closureSet(addr: Int, idx: Int, tag: Int, val: Int, size: Int, dtor: Int, elemSize: Int, elemDtor: Int): Void {
+        if addr == 0 {
+            return;
+        }
+        let at = this.boxIndexOf(addr);
+        if at < 0 || idx < 0 || idx >= this.boxNcps[at] {
+            return;
+        }
+        let oldTag = this.capTag[at][idx];
+        let oldVal = this.capVal[at][idx];
+        if oldTag == RT_NTAG_CLOSURE {
+            this.closureRelease(oldVal);
+        }
+        if oldTag == RT_NTAG_OBJ || oldTag == RT_NTAG_ARRAY {
+            if this.freestanding {
+                let old = this.removeDescAt(at, idx);
+                if old.has {
+                    this.releaseCapture(oldTag, oldVal, old);
+                }
+            } else {
+                let oldHosted = new RtClosureDesc(true, this.descSize[at][idx], this.descDtor[at][idx], this.descElemSize[at][idx], this.descElemDtor[at][idx]);
+                this.releaseCapture(oldTag, oldVal, oldHosted);
+            }
+        }
+        this.capTag[at][idx] = tag;
+        this.capVal[at][idx] = val;
+        this.events.push("set:" + addr.toString() + ":" + idx.toString() + ":t" + tag.toString() + ":v" + val.toString());
+        if tag == RT_NTAG_OBJ || tag == RT_NTAG_ARRAY {
+            this.descSize[at][idx] = size;
+            this.descDtor[at][idx] = dtor;
+            this.descElemSize[at][idx] = elemSize;
+            this.descElemDtor[at][idx] = elemDtor;
+            this.descHas[at][idx] = true;
+            this.events.push("desc:" + this.boxId[at].toString() + ":" + idx.toString() + ":s" + size.toString() + ",d" + dtor.toString() + ",e" + elemSize.toString() + ",ed" + elemDtor.toString());
+        }
+    }
+
+    fn closureRelease(addr: Int): Void {
+        this.closureReleaseDepth(addr, 0);
+    }
+
+    fn closureReleaseDepth(addr: Int, depth: Int): Void {
+        if addr == 0 {
+            return;
+        }
+        let at = this.boxIndexOf(addr);
+        if at < 0 {
+            return;
+        }
+        this.events.push("relBox:" + addr.toString() + ":id=" + this.boxId[at].toString());
+        let last = this.model.releaseCountStep(addr);
+        if !last {
+            return;
+        }
+        if depth > 64 {
+            this.events.push("relBoxDeep:" + addr.toString());
+            return;
+        }
+        let i = 0;
+        while i < this.boxNcps[at] {
+            let tag = this.capTag[at][i];
+            let val = this.capVal[at][i];
+            if tag == RT_NTAG_STR {
+                this.events.push("capStr:" + i.toString() + ":" + val.toString());
+                this.model.anyReleaseWord(val);
+            } else if tag == RT_NTAG_CLOSURE {
+                this.events.push("capClosure:" + i.toString() + ":" + val.toString());
+                this.closureReleaseDepth(val, depth + 1);
+            } else if tag == RT_NTAG_OBJ || tag == RT_NTAG_ARRAY {
+                if this.freestanding {
+                    this.removeDescAt(at, i);
+                }
+                this.events.push("capAny:" + i.toString() + ":" + val.toString());
+                this.model.anyReleaseWord(val);
+            }
+            i = i + 1;
+        }
+        this.events.push("boxFree:" + addr.toString() + ":size=" + this.boxSizeOf(this.boxNcps[at]).toString());
+        this.boxGone[at] = true;
+        this.model.track.untrack(addr);
+        this.model.removeCell(addr);
+    }
+
+    fn descText(at: Int, idx: Int): String {
+        if this.freestanding && !this.descHas[at][idx] {
+            return "-";
+        }
+        return this.descSize[at][idx].toString() + "," + this.descDtor[at][idx].toString() + "," + this.descElemSize[at][idx].toString() + "," + this.descElemDtor[at][idx].toString();
+    }
+
+    fn dumpText(): String {
+        let s = "BOXES[";
+        let i = 0;
+        while i < this.boxAddr.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            let gone = 0;
+            if this.boxGone[i] {
+                gone = 1;
+            }
+            s = s + this.boxAddr[i].toString() + ":id=" + this.boxId[i].toString() + ",fid=" + this.boxFid[i].toString() + ",nc=" + this.boxNcps[i].toString() + ",gone=" + gone.toString() + ",caps=";
+            if this.boxGone[i] {
+                s = s + "gone";
+            } else {
+                let j = 0;
+                while j < this.boxNcps[i] {
+                    if j > 0 {
+                        s = s + ";";
+                    }
+                    s = s + this.capTag[i][j].toString() + ":" + this.capVal[i][j].toString() + ":d" + this.descText(i, j);
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        s = s + "]\nREG[";
+        let first = true;
+        let bi = 0;
+        while bi < this.boxAddr.length() {
+            let ri = 0;
+            while ri < this.boxNcps[bi] && this.freestanding && !this.boxGone[bi] {
+                if this.descHas[bi][ri] {
+                    if !first {
+                        s = s + ";";
+                    }
+                    first = false;
+                    s = s + this.boxId[bi].toString() + ":" + ri.toString() + "=" + this.descSize[bi][ri].toString() + "," + this.descDtor[bi][ri].toString() + "," + this.descElemSize[bi][ri].toString() + "," + this.descElemDtor[bi][ri].toString();
+                }
+                ri = ri + 1;
+            }
+            bi = bi + 1;
+        }
+        s = s + "]\nEV[";
+        let e = 0;
+        while e < this.events.length() {
+            if e > 0 {
+                s = s + ";";
+            }
+            s = s + this.events[e];
+            e = e + 1;
+        }
+        s = s + "]\n";
+        return s + this.model.dumpText();
+    }
+}

@@ -1,0 +1,37 @@
+//! Phase 10ad perf smoke: descriptor op throughput over
+//! RtClosureDescs against the Rust oracle bench mode under
+//! target/10ad-out/ (same op sequence, equal checksum). Skips
+//! nothing; bounded by the suite timeout.
+import {
+    RtClosureDescs,
+    RtHeapModel
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchClosureDescOps(): Void {
+    let f = new RtClosureDescs(new RtHeapModel(false, true), false);
+    let check: Int = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 2000 {
+        let obj = f.model.allocObj(2, 777);
+        let elems: Array<Int> = [];
+        elems.push(obj);
+        elems.push(42);
+        let arr = f.model.allocArray(8, 555, elems);
+        let s = f.model.allocStr();
+        let b = f.newBox(7, 3);
+        f.closureSet(b, 0, 7, obj, 24, 777, 0, 0);
+        f.closureSet(b, 1, 8, arr, 0, 0, 8, 555);
+        f.closureSet(b, 2, 3, s, 0, 0, 0, 0);
+        let d = f.descOf(b, 0);
+        check = check + f.boxIdOf(b);
+        check = check + d.size + d.dtor + d.elemSize + d.elemDtor;
+        check = check + f.events.length();
+        f.closureRelease(b);
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("closure-desc bench rounds=2000 checksum=" + check.toString() + " ms=" + elapsed.toString());
+    assert(check != 0, "bench checksum nonzero");
+}

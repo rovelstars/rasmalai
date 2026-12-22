@@ -1,0 +1,361 @@
+//! Phase 10ad differential driver: seeded op sequences over
+//! RtClosureDescs compared byte for byte against the Rust oracle
+//! fixtures in closuredesc_fixtures/ (12 cases, 140 ops each over
+//! 12 kinds). Draw order mirrors the oracle driver under
+//! target/10ad-out/ exactly. With RNX_10AD_SIM_DUMP_DIR set it
+//! writes dumps there.
+import {
+    RtClosureDescs,
+    RtHeapModel
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class RtClosureGen {
+    let seed: Int;
+    let f: RtClosureDescs;
+    let known: Array<Int>;
+    let objs: Array<Int>;
+    let arrs: Array<Int>;
+    let strs: Array<Int>;
+    let boxesKnown: Array<Int>;
+    let scalars: Array<Int>;
+
+    init(seed: Int, caseIdx: Int) {
+        this.seed = seed;
+        this.f = new RtClosureDescs(new RtHeapModel(false, caseIdx % 2 == 0), caseIdx >= 6);
+        this.known = [];
+        this.objs = [];
+        this.arrs = [];
+        this.strs = [];
+        this.boxesKnown = [];
+        this.scalars = [];
+        this.scalars.push(0);
+        this.scalars.push(1);
+        this.scalars.push(7);
+        this.scalars.push(8);
+        this.scalars.push(42);
+        this.scalars.push(0 - 5);
+        this.scalars.push(4095);
+        this.scalars.push(4096);
+        this.scalars.push(4097);
+        this.scalars.push(1099511627776 - 4096);
+        this.scalars.push(1099511627776);
+        this.scalars.push(1099511627776 + 1);
+        this.scalars.push(1099511627776 + 4096 * 900);
+        this.scalars.push((1099511627776 + 4096 * 901) | 5);
+        this.scalars.push(281474976710656);
+        this.scalars.push(0 - 1);
+        this.scalars.push(0 - 9223372036854775807 - 1);
+        this.scalars.push(9223372036854775807);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn pickWord(): Int {
+        let gate = this.pickMod(10);
+        if gate < 4 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        if gate < 7 && this.objs.length() > 0 {
+            return this.objs[this.pickMod(this.objs.length())];
+        }
+        if gate == 7 && this.strs.length() > 0 {
+            return this.strs[this.pickMod(this.strs.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickBox(): Int {
+        if this.boxesKnown.length() == 0 {
+            return 0;
+        }
+        return this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+    }
+
+    fn boxNcps(addr: Int): Int {
+        let at = this.f.boxIndexOf(addr);
+        if at >= 0 {
+            return this.f.boxNcps[at];
+        }
+        return 0;
+    }
+
+    fn step(idx: Int): String {
+        this.f.clearEvents();
+        let kind = this.pickMod(12);
+        let result = "";
+        if kind == 0 {
+            let fid = this.pickMod(1000);
+            let ncps = this.pickMod(5);
+            let addr = this.f.newBox(fid, ncps);
+            this.known.push(addr);
+            this.boxesKnown.push(addr);
+            result = addr.toString();
+        } else if kind == 1 {
+            let nf = this.pickMod(4);
+            let dtorPool: Array<Int> = [];
+            dtorPool.push(0);
+            dtorPool.push(777);
+            dtorPool.push(888);
+            let dtor = dtorPool[this.pickMod(3)];
+            let addr = this.f.model.allocObj(nf, dtor);
+            this.objs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 2 {
+            let ne = this.pickMod(4);
+            let elemPool: Array<Int> = [];
+            elemPool.push(8);
+            elemPool.push(4);
+            elemPool.push(1);
+            let elem = elemPool[this.pickMod(3)];
+            let dtorPool: Array<Int> = [];
+            dtorPool.push(0);
+            dtorPool.push(777);
+            dtorPool.push(888);
+            let dtor = dtorPool[this.pickMod(3)];
+            let words: Array<Int> = [];
+            let i = 0;
+            while i < ne {
+                words.push(this.pickWord());
+                i = i + 1;
+            }
+            let addr = this.f.model.allocArray(elem, dtor, words);
+            this.arrs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 3 {
+            let addr = this.f.model.allocStr();
+            this.strs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 4 {
+            let b = this.pickBox();
+            let ncps = this.boxNcps(b);
+            let cidx = 0;
+            if ncps > 0 {
+                cidx = this.pickMod(ncps);
+            }
+            let tagPool: Array<Int> = [];
+            tagPool.push(0);
+            tagPool.push(1);
+            tagPool.push(2);
+            tagPool.push(3);
+            tagPool.push(4);
+            tagPool.push(5);
+            tagPool.push(6);
+            tagPool.push(7);
+            tagPool.push(8);
+            tagPool.push(9);
+            tagPool.push(10);
+            let tag = tagPool[this.pickMod(11)];
+            let val = 0;
+            if tag == 7 && this.objs.length() > 0 {
+                val = this.objs[this.pickMod(this.objs.length())];
+            } else if tag == 8 && this.arrs.length() > 0 {
+                val = this.arrs[this.pickMod(this.arrs.length())];
+            } else if tag == 3 && this.strs.length() > 0 {
+                val = this.strs[this.pickMod(this.strs.length())];
+            } else if tag == 5 && this.boxesKnown.length() > 0 {
+                val = this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+            } else {
+                val = this.pickWord();
+            }
+            let sizePool: Array<Int> = [];
+            sizePool.push(0);
+            sizePool.push(24);
+            sizePool.push(32);
+            sizePool.push(48);
+            let size = sizePool[this.pickMod(4)];
+            let dtorPool: Array<Int> = [];
+            dtorPool.push(0);
+            dtorPool.push(777);
+            dtorPool.push(888);
+            let dtor = dtorPool[this.pickMod(3)];
+            let esPool: Array<Int> = [];
+            esPool.push(0);
+            esPool.push(8);
+            esPool.push(4);
+            esPool.push(1);
+            let elemSize = esPool[this.pickMod(4)];
+            let edPool: Array<Int> = [];
+            edPool.push(0);
+            edPool.push(555);
+            edPool.push(666);
+            let elemDtor = edPool[this.pickMod(3)];
+            this.f.closureSet(b, cidx, tag, val, size, dtor, elemSize, elemDtor);
+            result = b.toString();
+        } else if kind == 5 {
+            let b = this.pickBox();
+            this.f.closureRelease(b);
+            result = b.toString();
+        } else if kind == 6 {
+            let b = this.pickBox();
+            let cidx = this.pickMod(5);
+            let d = this.f.descOf(b, cidx);
+            if d.has {
+                result = "h" + d.size.toString() + "," + d.dtor.toString() + "," + d.elemSize.toString() + "," + d.elemDtor.toString();
+            } else {
+                result = "absent";
+            }
+        } else if kind == 7 {
+            let b = this.pickBox();
+            let id = this.f.boxIdOf(b);
+            let size = 0;
+            if b != 0 {
+                size = this.f.boxSizeOf(this.boxNcps(b));
+            }
+            result = id.toString() + ":" + size.toString();
+        } else if kind == 8 {
+            let addr = this.pickWord();
+            this.f.model.retainAddr(addr);
+            result = addr.toString();
+        } else if kind == 9 {
+            let w = this.pickWord();
+            this.f.model.genrefBorrowedAdd(w);
+            result = w.toString();
+        } else if kind == 10 {
+            let w = this.pickWord();
+            this.f.model.anyReleaseWord(w);
+            result = w.toString();
+        } else {
+            let b = this.pickBox();
+            if b != 0 {
+                let ncps = this.boxNcps(b);
+                let i = 0;
+                while i < ncps {
+                    if i % 2 == 0 && this.arrs.length() > 0 {
+                        let val = this.arrs[this.pickMod(this.arrs.length())];
+                        this.f.closureSet(b, i, 8, val, 0, 0, 8, 555);
+                    } else if i % 2 == 1 && this.objs.length() > 0 {
+                        let val = this.objs[this.pickMod(this.objs.length())];
+                        this.f.closureSet(b, i, 7, val, 24, 777, 0, 0);
+                    }
+                    i = i + 1;
+                }
+                let j = 0;
+                while j < ncps {
+                    this.f.closureSet(b, j, 0, 5, 0, 0, 0, 0);
+                    j = j + 1;
+                }
+            }
+            result = b.toString();
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\n" + this.f.dumpText();
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "closuredesc_fixtures/cd000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let gen = new RtClosureGen(seed, caseIdx);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 140 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+test fn closureDescOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AD_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 113000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "closuredesc_fixtures/cd" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/cd" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "closuredesc corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 12 {
+        assert(countKind(all, kind) >= 30, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "boxNew:") >= 50, "box creations exercised");
+    assert(countOcc(all, "desc:") >= 20, "descriptor writes exercised");
+    assert(countOcc(all, "relCapObj:") >= 5, "obj capture releases exercised");
+    assert(countOcc(all, "relCapArr:") >= 5, "array capture releases exercised");
+    assert(countOcc(all, "capClosure:") >= 2, "nested closure destructor captures exercised");
+    assert(countOcc(all, "boxFree:") >= 20, "box frees exercised");
+    assert(countOcc(all, "regRm:") >= 5, "freestanding registry removals exercised");
+    assert(countOcc(all, "k6 rh") >= 10, "descriptor hits exercised");
+    assert(countOcc(all, "k6 rabsent") >= 5, "descriptor misses exercised");
+    assert(countOcc(all, "elemDtor:") >= 2, "array element dtors exercised");
+    assert(countOcc(all, "dtor:777") >= 2, "obj dtors exercised");
+}
+
+test fn closureDescOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AD_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

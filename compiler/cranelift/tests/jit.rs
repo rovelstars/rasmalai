@@ -73,6 +73,15 @@ fn jit_array_len_call_form() {
 }
 
 #[test]
+fn jit_nested_literal_leading_empty() {
+    let lir = jit_of(
+        "fn Main(): Int { let t: Array<Array<Int>> = [[], [7]]; let u: Array<Array<String>> = [[], [\"gammaField\"]]; if t[1][0] != 7 { return 1; } if t[0].length() != 0 { return 2; } if u[1][0].length() != 10 { return 3; } return 0; }",
+    );
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
+#[test]
 fn jit_print_i64_via_runtime_symbol() {
     let lir = jit_of("fn Main(): Int { println!(42) return 7 }");
     let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
