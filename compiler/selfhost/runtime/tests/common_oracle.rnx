@@ -1,0 +1,358 @@
+//! Differential dump driver for the native/common.rs arena/freelist
+//! core port (10h). Recomputes the normalized dumps the Rust oracle
+//! produced from the real native/common.rs logic (extracted verbatim
+//! under target/10h-out/) and compares them against the committed
+//! fixtures in tests/common_fixtures/. With RNX_10H_DUMP_DIR set it
+//! also writes the dumps there for a byte diff against a fresh oracle
+//! run. Address normalization: arena addresses print as chunk index
+//! plus offset; freelist addresses print as first-seen ids, so both
+//! drivers emit identical text when reuse order matches.
+import {
+    RtAllocLogic,
+    RtBumpArena,
+    RtFreelist
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "common_fixtures/pure.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn boolBit(v: Bool): Int {
+    if v {
+        return 1;
+    }
+    return 0;
+}
+
+fn drivePure(): String {
+    let out = "";
+    let aligns: Array<Int> = [0, 1, 2, 3, 4, 5, 8, 16, 32, 64];
+    let sizes: Array<Int> = [0, 1, 2, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 1024, 4095, 4096, 4097, 8192, 16383, 16384, 16385, 100000];
+    let ai = 0;
+    while ai < aligns.length() {
+        let si = 0;
+        while si < sizes.length() {
+            out = out + "cls " + sizes[si].toString() + " " + aligns[ai].toString() + " " + RtAllocLogic.freelistClass(sizes[si], aligns[ai]).toString() + "\n";
+            si = si + 1;
+        }
+        ai = ai + 1;
+    }
+    let at = 0;
+    while at < 10 {
+        let span = RtAllocLogic.freelistSpan(at);
+        out = out + "span " + at.toString() + " " + span.toString() + " " + RtAllocLogic.freelistHighWater(at).toString() + " " + RtAllocLogic.freelistBatch(at).toString() + " " + RtAllocLogic.freelistSpanForSize(span).toString() + " " + RtAllocLogic.freelistSpanForSize(span + 1).toString() + "\n";
+        at = at + 1;
+    }
+    let hoffs: Array<Int> = [0, 1, 2, 3, 7, 8, 9, 16, 24, 32, 33, 64, 100, 4096];
+    let hi = 0;
+    while hi < hoffs.length() {
+        out = out + "hoff " + hoffs[hi].toString() + " " + RtAllocLogic.headerOffset(hoffs[hi]).toString() + "\n";
+        hi = hi + 1;
+    }
+    let hsizes: Array<Int> = [0, 1, 48, 4097, 281474976710655, 281474976710656, 281474976710704];
+    let haligns: Array<Int> = [1, 8, 16, 32, 4096];
+    let ti = 0;
+    while ti < hsizes.length() {
+        let hai = 0;
+        while hai < haligns.length() {
+            let t = 0;
+            while t < 2 {
+                let tracked = t == 1;
+                let word = RtAllocLogic.packHeader(hsizes[ti], haligns[hai], tracked);
+                let parts = RtAllocLogic.unpackHeader(word);
+                out = out + "hdr " + hsizes[ti].toString() + " " + haligns[hai].toString() + " " + boolBit(tracked).toString() + " -> " + parts.size.toString() + " " + parts.align.toString() + " " + boolBit(parts.tracked).toString() + " " + RtAllocLogic.trackedKind(word).toString() + "\n";
+                t = t + 1;
+            }
+            hai = hai + 1;
+        }
+        ti = ti + 1;
+    }
+    let inst = 0;
+    while inst < 2 {
+        let ever = 0;
+        while ever < 2 {
+            let ha = 0;
+            while ha < 2 {
+                let hf = 0;
+                while hf < 2 {
+                    let code = RtAllocLogic.installDecision(inst == 1, ever == 1, ha == 1, hf == 1);
+                    let label = "ok-none";
+                    if code == 1 {
+                        label = "ok-some";
+                    }
+                    if code == 2 {
+                        label = "already";
+                    }
+                    if code == 3 {
+                        label = "too-late";
+                    }
+                    if code == 4 {
+                        label = "incomplete";
+                    }
+                    out = out + "inst " + inst.toString() + " " + ever.toString() + " " + ha.toString() + " " + hf.toString() + " " + label + "\n";
+                    hf = hf + 1;
+                }
+                ha = ha + 1;
+            }
+            ever = ever + 1;
+        }
+        inst = inst + 1;
+    }
+    let rels: Array<Int> = [0, 1, 2, 3, 4294967294, 4294967295];
+    let ri = 0;
+    while ri < rels.length() {
+        let step = RtAllocLogic.plainReleaseStep(rels[ri]);
+        out = out + "rel " + rels[ri].toString() + " " + step.count.toString() + " " + boolBit(step.destroy).toString() + "\n";
+        ri = ri + 1;
+    }
+    return out;
+}
+
+fn arenaNorm(arena: RtBumpArena, addr: Int, firsts: Array<Int>): String {
+    if addr == 0 {
+        return "null";
+    }
+    let i = 0;
+    while i < arena.bases.length() {
+        if addr >= arena.bases[i] && addr < arena.bases[i] + arena.caps[i] {
+            while firsts.length() <= i {
+                firsts.push(-1);
+            }
+            if firsts[i] < 0 {
+                firsts[i] = addr - arena.bases[i];
+            }
+            return "c" + i.toString() + "+" + ((addr - arena.bases[i]) - firsts[i]).toString();
+        }
+        i = i + 1;
+    }
+    return "ext" + addr.toString();
+}
+
+fn arenaState(arena: RtBumpArena, firsts: Array<Int>): String {
+    let caps = "";
+    let i = 0;
+    while i < arena.caps.length() {
+        if i > 0 {
+            caps = caps + ",";
+        }
+        caps = caps + arena.caps[i].toString();
+        i = i + 1;
+    }
+    let firstLast: Int = 0;
+    if arena.bases.length() > 0 && firsts.length() >= arena.bases.length() {
+        firstLast = firsts[arena.bases.length() - 1];
+        if firstLast < 0 {
+            firstLast = 0;
+        }
+    }
+    return "st chunks=" + arena.bases.length().toString() + " off=" + (arena.off - firstLast).toString() + " gen=" + arena.generation.toString() + " tracked=" + arena.tracked.length().toString() + " caps=" + caps;
+}
+
+fn driveArena(): String {
+    let out = "";
+    let arena = new RtBumpArena(1024);
+    let firsts: Array<Int> = [];
+    let a = arena.allocRaw(32, 8);
+    out = out + "a " + arenaNorm(arena, a, firsts) + " " + arenaState(arena, firsts) + "\n";
+    let b = arena.allocRaw(1000, 64);
+    out = out + "b " + arenaNorm(arena, b, firsts) + " " + arenaState(arena, firsts) + "\n";
+    let big = arena.allocRaw(70000, 8);
+    out = out + "big " + arenaNorm(arena, big, firsts) + " " + arenaState(arena, firsts) + "\n";
+    let bad1 = arena.allocRaw(8, 3);
+    out = out + "bad1 " + arenaNorm(arena, bad1, firsts) + " " + arenaState(arena, firsts) + "\n";
+    let bad2 = arena.allocRaw(8, 0);
+    out = out + "bad2 " + arenaNorm(arena, bad2, firsts) + " " + arenaState(arena, firsts) + "\n";
+    arena.track(a);
+    arena.track(b);
+    let popped = arena.popTracked();
+    out = out + "pop " + arenaNorm(arena, popped, firsts) + " tracked=" + arena.tracked.length().toString() + "\n";
+    arena.reset();
+    out = out + "reset " + arenaState(arena, firsts) + "\n";
+    let again = arena.allocRaw(32, 8);
+    out = out + "again " + arenaNorm(arena, again, firsts) + " " + arenaState(arena, firsts) + "\n";
+    arena.generation = 4294967295;
+    arena.reset();
+    out = out + "wrap " + arenaState(arena, firsts) + "\n";
+    arena.destroy();
+    return out;
+}
+
+fn flState(fl: RtFreelist): String {
+    let g = "";
+    let at = 0;
+    while at < 10 {
+        if at > 0 {
+            g = g + ",";
+        }
+        g = g + fl.global.lenAt(at).toString();
+        at = at + 1;
+    }
+    let c = "";
+    let bt = 0;
+    while bt < 10 {
+        if bt > 0 {
+            c = c + ",";
+        }
+        c = c + fl.cache.countAt(bt).toString();
+        bt = bt + 1;
+    }
+    return "st g=" + g + " c=" + c + " tot=" + fl.cachedTotal().toString();
+}
+
+fn flNorm(seen: Array<Int>, addr: Int): String {
+    if addr == 0 {
+        return "null";
+    }
+    let i = 0;
+    while i < seen.length() {
+        if seen[i] == addr {
+            return "id" + (i + 1).toString();
+        }
+        i = i + 1;
+    }
+    seen.push(addr);
+    return "id" + seen.length().toString();
+}
+
+fn driveFreelist(): String {
+    let out = "";
+    let fl = new RtFreelist();
+    let seen: Array<Int> = [];
+    let p1 = fl.allocFn(64, 3);
+    out = out + "p1inv " + flNorm(seen, p1) + " " + flState(fl) + "\n";
+    let p1b = fl.allocFn(64, 0);
+    out = out + "p1inv0 " + flNorm(seen, p1b) + " " + flState(fl) + "\n";
+    let p = fl.allocFn(80, 16);
+    out = out + "p1dir " + flNorm(seen, p) + " " + flState(fl) + "\n";
+    fl.freeFn(p, 80, 16);
+    out = out + "p1dirf " + flState(fl) + "\n";
+    let po = fl.allocFn(4097, 8);
+    out = out + "p1over " + flNorm(seen, po) + " " + flState(fl) + "\n";
+    fl.freeFn(po, 4097, 8);
+    out = out + "p1overf " + flState(fl) + "\n";
+    let pt = fl.allocFn(4096, 8);
+    out = out + "p1top " + flNorm(seen, pt) + " " + flState(fl) + "\n";
+    fl.freeFn(pt, 4096, 8);
+    let pt2 = fl.allocFn(4096, 8);
+    out = out + "p1top2 " + flNorm(seen, pt2) + " " + flState(fl) + "\n";
+    fl.freeFn(pt2, 4096, 8);
+    out = out + "p1top2f " + flState(fl) + "\n";
+    let ps = fl.allocFn(32, 8);
+    fl.freeFn(ps, 32, 8);
+    let ps3 = fl.allocFn(24, 8);
+    out = out + "p1small " + flNorm(seen, ps3) + " " + flState(fl) + "\n";
+    fl.freeFn(ps3, 24, 8);
+    let pb = fl.allocFn(16384, 8);
+    out = out + "p1big " + flNorm(seen, pb) + " " + flState(fl) + "\n";
+    fl.freeFn(pb, 16384, 8);
+    out = out + "p1bigf " + flState(fl) + "\n";
+    fl.resetForTest();
+    out = out + "phase2reset " + flState(fl) + "\n";
+    let seen2: Array<Int> = [];
+    let held: Array<Int> = [];
+    let i = 0;
+    while i < 140 {
+        let ptr = fl.allocFn(32, 8);
+        out = out + "p2a " + flNorm(seen2, ptr) + "\n";
+        held.push(ptr);
+        i = i + 1;
+    }
+    out = out + "p2alloc " + flState(fl) + "\n";
+    let j = 0;
+    while j < held.length() {
+        fl.freeFn(held[j], 32, 8);
+        j = j + 1;
+    }
+    out = out + "p2free " + flState(fl) + "\n";
+    let again = fl.allocFn(32, 8);
+    out = out + "p2again " + flNorm(seen2, again) + " " + flState(fl) + "\n";
+    fl.freeFn(again, 32, 8);
+    fl.resetForTest();
+    let seen3: Array<Int> = [];
+    let heldAddr: Array<Int> = [];
+    let heldSize: Array<Int> = [];
+    let heldAlign: Array<Int> = [];
+    let seed: Int = 12345;
+    let sizeTable: Array<Int> = [8, 24, 32, 56, 64, 100, 128, 500, 1024, 4096];
+    let alignTable: Array<Int> = [1, 2, 4, 8];
+    let op = 0;
+    while op < 400 {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        let x = (seed >> 33) & 2147483647;
+        if x % 3 == 0 && heldAddr.length() > 0 {
+            let vaddr = heldAddr[0];
+            let vsize = heldSize[0];
+            let valign = heldAlign[0];
+            let k = 1;
+            while k < heldAddr.length() {
+                heldAddr[k - 1] = heldAddr[k];
+                heldSize[k - 1] = heldSize[k];
+                heldAlign[k - 1] = heldAlign[k];
+                k = k + 1;
+            }
+            heldAddr.pop();
+            heldSize.pop();
+            heldAlign.pop();
+            fl.freeFn(vaddr, vsize, valign);
+            out = out + "op" + op.toString() + " free" + vsize.toString() + "x" + valign.toString() + " " + flNorm(seen3, vaddr) + "\n";
+        } else {
+            let size = sizeTable[x % sizeTable.length()];
+            let align = alignTable[(x / 7) % alignTable.length()];
+            let ptr = fl.allocFn(size, align);
+            out = out + "op" + op.toString() + " alloc" + size.toString() + "x" + align.toString() + " " + flNorm(seen3, ptr) + "\n";
+            if ptr != 0 && heldAddr.length() < 64 {
+                heldAddr.push(ptr);
+                heldSize.push(size);
+                heldAlign.push(align);
+            }
+        }
+        if (op + 1) % 50 == 0 {
+            out = out + "chk" + (op + 1).toString() + " " + flState(fl) + "\n";
+        }
+        op = op + 1;
+    }
+    return out;
+}
+
+test fn commonOracleDumpsMatch(): Void {
+    let root = fixturesRoot();
+    let pure = drivePure();
+    let arena = driveArena();
+    let freelist = driveFreelist();
+    assert(pure == readText(root + "common_fixtures/pure.txt"), "pure dump mismatch");
+    assert(arena == readText(root + "common_fixtures/arena.txt"), "arena dump mismatch");
+    assert(freelist == readText(root + "common_fixtures/freelist.txt"), "freelist dump mismatch");
+    let dir = Env.get("RNX_10H_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+        fs.writeText(dir + "/pure.txt", pure, .Overwrite);
+        fs.writeText(dir + "/arena.txt", arena, .Overwrite);
+        fs.writeText(dir + "/freelist.txt", freelist, .Overwrite);
+    }
+}

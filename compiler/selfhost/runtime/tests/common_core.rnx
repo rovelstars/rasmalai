@@ -1,0 +1,327 @@
+//! Tests ported 1:1 (adaptations noted per test) from the
+//! #[cfg(test)] module in compiler/runtime/src/native/common.rs for the
+//! core this slice ports: install decision, plain release step, arena
+//! bump/reset/track, freelist class routing, direct routing and reuse,
+//! overflow drain, churn balance, oversize failure.
+//!
+//! Adaptations: Rust Option becomes -1/0 sentinels (freelistClass,
+//! spanForSize, popTracked); the Rust global/TLS freelist state becomes
+//! one RtFreelist instance (its global lists plus its cache), so
+//! cross-thread and thread-exit tests become the explicit
+//! drainCacheToGlobal/fallback tests below; byte fills go through
+//! Pointer<Byte> writes; the oversize test covers the mask and the
+//! substrate layout guard, since rnx_alloc itself stays Rust substrate.
+import {
+    RtAllocLogic,
+    RtBumpArena,
+    RtFreelist
+} from "../lib";
+
+fn fillByte(ptr: Int, val: Int, n: Int): Void {
+    let i = 0;
+    while i < n {
+        unsafe {
+            Pointer.fromAddress<Byte>(ptr + i).write(val);
+        }
+        i = i + 1;
+    }
+}
+
+fn byteAt(ptr: Int, off: Int): Int {
+    let out: Int = 0;
+    unsafe {
+        out = Pointer.fromAddress<Byte>(ptr + off).read();
+    }
+    return out;
+}
+
+test fn installDecisionMatrix(): Void {
+    assert(RtAllocLogic.installDecision(false, false, false, false) == 0, "check");
+    assert(RtAllocLogic.installDecision(false, false, true, true) == 1, "check");
+    assert(RtAllocLogic.installDecision(false, true, true, true) == 3, "check");
+    assert(RtAllocLogic.installDecision(true, false, true, true) == 2, "check");
+    assert(RtAllocLogic.installDecision(true, false, false, false) == 2, "check");
+    assert(RtAllocLogic.installDecision(false, false, true, false) == 4, "check");
+    assert(RtAllocLogic.installDecision(false, false, false, true) == 4, "check");
+}
+
+test fn headerPackUnpack(): Void {
+    let parts = RtAllocLogic.unpackHeader(RtAllocLogic.packHeader(48, 8, false));
+    assert(parts.size == 48, "check");
+    assert(parts.align == 8, "check");
+    assert(!parts.tracked, "check");
+    assert(parts.kind == 0, "check");
+    let wide = RtAllocLogic.packHeader(4097, 32, true);
+    let back = RtAllocLogic.unpackHeader(wide);
+    assert(back.size == 4097, "check");
+    assert(back.align == 32, "check");
+    assert(back.tracked, "check");
+    assert(RtAllocLogic.trackedKind(wide) == 0, "check");
+    assert(RtAllocLogic.headerOffset(8) == 24, "check");
+    assert(RtAllocLogic.headerOffset(16) == 32, "check");
+    assert(RtAllocLogic.headerOffset(0) == 24, "check");
+    assert(RtAllocLogic.headerOffset(3) == 24, "check");
+    assert(RtAllocLogic.headerOffset(64) == 64, "check");
+}
+
+test fn plainReleaseStep(): Void {
+    let s0 = RtAllocLogic.plainReleaseStep(4294967295);
+    assert(s0.count == 4294967295, "check");
+    assert(!s0.destroy, "check");
+    let s1 = RtAllocLogic.plainReleaseStep(1);
+    assert(s1.count == 0, "check");
+    assert(s1.destroy, "check");
+    let s3 = RtAllocLogic.plainReleaseStep(3);
+    assert(s3.count == 2, "check");
+    assert(!s3.destroy, "check");
+    let s4 = RtAllocLogic.plainReleaseStep(0);
+    assert(s4.count == 4294967295, "check");
+    assert(!s4.destroy, "check");
+}
+
+test fn arenaBumpChunksReset(): Void {
+    let arena = new RtBumpArena(1024);
+    let a = arena.allocRaw(32, 8);
+    assert(a != 0, "check");
+    fillByte(a, 17, 32);
+    let b = arena.allocRaw(1000, 64);
+    assert(b != 0, "check");
+    assert(b % 64 == 0, "check");
+    fillByte(b, 34, 1000);
+    let big = arena.allocRaw(70000, 8);
+    assert(big != 0, "check");
+    fillByte(big, 51, 70000);
+    assert(byteAt(a, 0) == 17, "check");
+    assert(byteAt(b, 0) == 34, "check");
+    assert(byteAt(big, 69999) == 51, "check");
+    assert(arena.allocRaw(8, 3) == 0, "check");
+    assert(arena.allocRaw(8, 0) == 0, "check");
+    arena.reset();
+    let again = arena.allocRaw(32, 8);
+    assert(again == a, "check");
+    fillByte(again, 68, 32);
+    assert(byteAt(again, 0) == 68, "check");
+    arena.destroy();
+    assert(arena.allocRaw(8, 8) == 0, "check");
+    arena.destroy();
+}
+
+test fn arenaGenerationTracked(): Void {
+    let arena = new RtBumpArena(1024);
+    assert(arena.generationOf() == 1, "check");
+    assert(arena.popTracked() == 0, "check");
+    let a = arena.allocRaw(32, 8);
+    let b = arena.allocRaw(32, 8);
+    assert(a != 0 && b != 0, "check");
+    arena.track(a);
+    arena.track(b);
+    assert(arena.popTracked() == b, "check");
+    assert(arena.popTracked() == a, "check");
+    assert(arena.popTracked() == 0, "check");
+    arena.track(a);
+    arena.reset();
+    assert(arena.generationOf() == 2, "check");
+    assert(arena.popTracked() == 0, "check");
+    let fresh = new RtBumpArena(1024);
+    fresh.reset();
+    assert(fresh.generationOf() == 2, "check");
+    fresh.destroy();
+    arena.generation = 4294967295;
+    arena.reset();
+    assert(arena.generationOf() == 1, "check");
+    arena.track(a);
+    arena.track(b);
+    assert(arena.popTracked() == b, "check");
+    assert(arena.popTracked() == a, "check");
+    assert(arena.generationOf() == 1, "check");
+    arena.destroy();
+    assert(arena.generationOf() == 0, "check");
+}
+
+test fn freelistClassBoundaries(): Void {
+    assert(RtAllocLogic.freelistClass(0, 8) == 0, "check");
+    assert(RtAllocLogic.freelistClass(32, 8) == 0, "check");
+    assert(RtAllocLogic.freelistClass(33, 8) == 1, "check");
+    assert(RtAllocLogic.freelistClass(4096, 8) == 7, "check");
+    assert(RtAllocLogic.freelistClass(4097, 8) == 8, "check");
+    assert(RtAllocLogic.freelistClass(16384, 8) == 9, "check");
+    assert(RtAllocLogic.freelistClass(16385, 8) == -1, "check");
+    assert(RtAllocLogic.freelistClass(4096, 1) == 7, "check");
+    assert(RtAllocLogic.freelistClass(16, 16) == -1, "check");
+    assert(RtAllocLogic.freelistClass(80, 32) == -1, "check");
+    assert(RtAllocLogic.freelistClass(32, 0) == -1, "check");
+    assert(RtAllocLogic.freelistClass(32, 3) == -1, "check");
+    assert(RtAllocLogic.freelistSpan(0) == 32, "check");
+    assert(RtAllocLogic.freelistSpan(7) == 4096, "check");
+    assert(RtAllocLogic.freelistSpan(9) == 16384, "check");
+    assert(RtAllocLogic.freelistSpanForSize(1) == 32, "check");
+    assert(RtAllocLogic.freelistSpanForSize(16384) == 16384, "check");
+    assert(RtAllocLogic.freelistSpanForSize(16385) == -1, "check");
+    assert(RtAllocLogic.freelistSpanForSize(0) == -1, "check");
+    assert(RtAllocLogic.freelistHighWater(0) == 128, "check");
+    assert(RtAllocLogic.freelistHighWater(7) == 16, "check");
+    assert(RtAllocLogic.freelistHighWater(9) == 4, "check");
+    assert(RtAllocLogic.freelistBatch(9) == 4, "check");
+    assert(RtAllocLogic.freelistBatch(0) == 32, "check");
+}
+
+test fn freelistDirectRoutingReuse(): Void {
+    let fl = new RtFreelist();
+    assert(fl.allocFn(64, 3) == 0, "check");
+    assert(fl.allocFn(64, 0) == 0, "check");
+    let aligned = fl.allocFn(80, 16);
+    assert(aligned != 0, "check");
+    assert(aligned % 16 == 0, "check");
+    assert(fl.cachedTotal() == 0, "check");
+    fillByte(aligned, 22, 80);
+    fl.freeFn(aligned, 80, 16);
+    assert(fl.cachedTotal() == 0, "check");
+    let over = fl.allocFn(4097, 8);
+    assert(over != 0, "check");
+    assert(fl.cache.countAt(8) == RtAllocLogic.freelistBatch(8) - 1, "check");
+    fillByte(over, 119, 4097);
+    assert(byteAt(over, 4096) == 119, "check");
+    fl.freeFn(over, 4097, 8);
+    assert(fl.cache.countAt(8) == RtAllocLogic.freelistBatch(8), "check");
+    assert(fl.global.lenAt(8) == 0, "check");
+    let top = fl.allocFn(4096, 8);
+    assert(top != 0, "check");
+    assert(top % 16 == 0, "check");
+    assert(fl.cache.countAt(7) == RtAllocLogic.freelistBatch(7) - 1, "check");
+    fillByte(top, 64, 4096);
+    fl.freeFn(top, 4096, 8);
+    assert(fl.cache.countAt(7) == RtAllocLogic.freelistBatch(7), "check");
+    assert(fl.global.lenAt(7) == 0, "check");
+    let topAgain = fl.allocFn(4096, 8);
+    assert(topAgain == top, "check");
+    fl.freeFn(topAgain, 4096, 8);
+    let small = fl.allocFn(32, 8);
+    assert(small != 0, "check");
+    fl.freeFn(small, 32, 8);
+    let smaller = fl.allocFn(24, 8);
+    assert(smaller == small, "check");
+    fl.freeFn(smaller, 24, 8);
+    let big = fl.allocFn(16384, 8);
+    assert(big != 0, "check");
+    assert(big % 16 == 0, "check");
+    assert(fl.cache.countAt(9) == RtAllocLogic.freelistBatch(9) - 1, "check");
+    fillByte(big, 153, 16384);
+    assert(byteAt(big, 16383) == 153, "check");
+    fl.freeFn(big, 16384, 8);
+    assert(fl.cache.countAt(9) == RtAllocLogic.freelistBatch(9), "check");
+    assert(fl.global.lenAt(9) == 0, "check");
+    fl.resetForTest();
+    assert(fl.cachedTotal() == 0, "check");
+}
+
+test fn freelistOverflowDrainsHalf(): Void {
+    let fl = new RtFreelist();
+    let held: Array<Int> = [];
+    let i = 0;
+    while i < 140 {
+        let ptr = fl.allocFn(32, 8);
+        assert(ptr != 0, "check");
+        held.push(ptr);
+        i = i + 1;
+    }
+    assert(fl.cache.countAt(0) == 20, "check");
+    let j = 0;
+    while j < held.length() {
+        fl.freeFn(held[j], 32, 8);
+        j = j + 1;
+    }
+    assert(fl.global.lenAt(0) == 64, "check");
+    assert(fl.cache.countAt(0) == 96, "check");
+    let again = fl.allocFn(32, 8);
+    assert(again == held[held.length() - 1], "check");
+    assert(fl.cache.countAt(0) == 95, "check");
+    assert(fl.global.lenAt(0) == 64, "check");
+    fl.freeFn(again, 32, 8);
+    fl.resetForTest();
+    assert(fl.cachedTotal() == 0, "check");
+}
+
+test fn freelistDrainAndFallback(): Void {
+    let fl = new RtFreelist();
+    let a = fl.allocFn(128, 8);
+    let b = fl.allocFn(128, 8);
+    assert(a != 0 && b != 0, "check");
+    fillByte(a, 17, 128);
+    fillByte(b, 34, 128);
+    assert(fl.global.lenAt(2) == 0, "check");
+    fl.freeFn(a, 128, 8);
+    fl.freeFn(b, 128, 8);
+    fl.drainCacheToGlobal();
+    // The cache chain still holds the 30 refill remainders under a and
+    // b, so take_all walks and splices the full batch of 32, exactly as
+    // the Rust cache does; the Rust thread-exit test drains a fresh
+    // thread cache with no remainder and counts 2 there.
+    assert(fl.global.lenAt(2) == 32, "check");
+    assert(fl.cache.countAt(2) == 0, "check");
+    let c = fl.allocFnFallback(128, 8);
+    let d = fl.allocFnFallback(128, 8);
+    assert(c == b, "check");
+    assert(d == a, "check");
+    fl.freeFnFallback(c, 128, 8);
+    fl.freeFnFallback(d, 128, 8);
+    assert(fl.global.lenAt(2) == 32, "check");
+    fl.resetForTest();
+    assert(fl.cachedTotal() == 0, "check");
+}
+
+test fn freelistChurnBalance(): Void {
+    let fl = new RtFreelist();
+    let held: Array<Int> = [];
+    let h = 0;
+    while h < 4 {
+        let p = fl.allocFn(56, 8);
+        assert(p != 0, "check");
+        held.push(p);
+        h = h + 1;
+    }
+    let k = 0;
+    while k < held.length() {
+        fillByte(held[k], 238, 56);
+        k = k + 1;
+    }
+    let i = 0;
+    while i < 10000 {
+        let ptr = fl.allocFn(56, 8);
+        assert(ptr != 0, "check");
+        let want = i % 251;
+        fillByte(ptr, want, 56);
+        assert(byteAt(ptr, 0) == want, "check");
+        assert(byteAt(ptr, 55) == want, "check");
+        fl.freeFn(ptr, 56, 8);
+        i = i + 1;
+    }
+    let m = 0;
+    while m < held.length() {
+        assert(byteAt(held[m], 0) == 238, "check");
+        assert(byteAt(held[m], 55) == 238, "check");
+        fl.freeFn(held[m], 56, 8);
+        m = m + 1;
+    }
+    assert(fl.cachedTotal() == RtAllocLogic.freelistBatch(1), "check");
+    fl.resetForTest();
+    assert(fl.cachedTotal() == 0, "check");
+}
+
+test fn oversizeRequestFails(): Void {
+    let masked = RtAllocLogic.unpackHeader(RtAllocLogic.packHeader(281474976710656, 8, false));
+    assert(masked.size == 0, "check");
+    let arena = new RtBumpArena(1024);
+    assert(arena.allocRaw(4611686018427387904 + 1024, 8) == 0, "check");
+    arena.destroy();
+}
+
+test fn liveAddFlush(): Void {
+    let fl = new RtFreelist();
+    let before = fl.debugLiveCount();
+    fl.liveAdd(200);
+    assert(fl.debugLiveCount() == before + 200, "check");
+    fl.liveAdd(100);
+    assert(fl.debugLiveCount() == before + 300, "check");
+    fl.liveAdd(0 - 300);
+    assert(fl.debugLiveCount() == before, "check");
+}

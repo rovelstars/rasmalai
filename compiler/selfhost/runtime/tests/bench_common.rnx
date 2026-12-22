@@ -1,0 +1,77 @@
+//! Perf smoke for the native/common.rs arena/freelist core port (10h).
+//! Same op sequence as the Rust oracle bench mode (target/10h-out):
+//! 2,000 held class-1 allocations freed, 200,000 churn alloc/free
+//! pairs (every 97th kept, up to 128 held), then 50,000 arena bump
+//! allocations of 48 bytes. Prints elapsed ms and a checksum; the
+//! checksum must match a rerun.
+import {
+    RtBumpArena,
+    RtFreelist
+} from "../lib";
+import { Clock } from "@std/time";
+
+fn fillByte(ptr: Int, val: Int, n: Int): Void {
+    let i = 0;
+    while i < n {
+        unsafe {
+            Pointer.fromAddress<Byte>(ptr + i).write(val);
+        }
+        i = i + 1;
+    }
+}
+
+test fn benchCommonCore(): Void {
+    let fl = new RtFreelist();
+    let arena = new RtBumpArena(65536);
+    let start = Clock.mono();
+    let acc: Int = 0;
+    let held: Array<Int> = [];
+    let i = 0;
+    while i < 2000 {
+        let p = fl.allocFn(56, 8);
+        if p != 0 {
+            fillByte(p, i % 251, 56);
+            held.push(p);
+            acc = acc + (p % 251);
+        }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < held.length() {
+        fl.freeFn(held[j], 56, 8);
+        j = j + 1;
+    }
+    let kept: Array<Int> = [];
+    let n = 0;
+    while n < 200000 {
+        let p = fl.allocFn(56, 8);
+        if p != 0 {
+            fillByte(p, n % 251, 56);
+            acc = acc + (n % 251);
+            if n % 97 == 0 && kept.length() < 128 {
+                kept.push(p);
+            } else {
+                fl.freeFn(p, 56, 8);
+            }
+        }
+        n = n + 1;
+    }
+    let k = 0;
+    while k < kept.length() {
+        fl.freeFn(kept[k], 56, 8);
+        k = k + 1;
+    }
+    let m = 0;
+    while m < 50000 {
+        let p = arena.allocRaw(48, 8);
+        if p != 0 {
+            fillByte(p, 90, 48);
+            acc = acc + 90;
+        }
+        m = m + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("rnx benchCommon elapsed_ms=" + (elapsed / 1000000).toString() + " checksum=" + acc.toString() + " cached=" + fl.cachedTotal().toString());
+    arena.destroy();
+    fl.resetForTest();
+}

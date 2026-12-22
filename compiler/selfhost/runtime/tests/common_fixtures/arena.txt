@@ -1,0 +1,9 @@
+a c0+0 st chunks=1 off=32 gen=1 tracked=0 caps=1024
+b c1+0 st chunks=2 off=1000 gen=1 tracked=0 caps=1024,1064
+big c2+0 st chunks=3 off=70000 gen=1 tracked=0 caps=1024,1064,70008
+bad1 null st chunks=3 off=70000 gen=1 tracked=0 caps=1024,1064,70008
+bad2 null st chunks=3 off=70000 gen=1 tracked=0 caps=1024,1064,70008
+pop c1+0 tracked=1
+reset st chunks=1 off=0 gen=2 tracked=0 caps=1024
+again c0+0 st chunks=1 off=32 gen=2 tracked=0 caps=1024
+wrap st chunks=1 off=0 gen=1 tracked=0 caps=1024

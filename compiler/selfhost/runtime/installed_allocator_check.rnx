@@ -1,0 +1,265 @@
+//! Installed-path test for the common core port (10h): a
+//! #[GlobalAllocator] freelist written in rnx over the 10g
+//! recursion-safe shape (function-local static Int cells behind one
+//! mode-coded accessor, raw malloc-backed head/count arrays, the
+//! RtAllocLogic arithmetic from lib). Once installed, every rnx_alloc
+//! in this program dispatches through it, which is the path the
+//! library-form RtFreelist cannot take (its heap arrays would
+//! dispatch through itself). Single-threaded by construction: the
+//! raw-cell form carries no lock, so concurrent hook calls are the
+//! named gap versus the Rust per-class Mutex globals. This file
+//! lives at the package root, not in tests/: the test harness
+//! compiles every tests/ file into one program, so a GlobalAllocator
+//! there would install this allocator for sibling tests
+//! (verified: the worker-thread tests fail under it). Run directly
+//! with `rnx run installed_allocator_check.rnx` from this directory.
+import { RtAllocLogic } from "./lib";
+
+fn cellRead(base: Int, idx: Int): Int {
+    let v = unsafe {
+        Pointer.fromAddress<Int>(base + idx * 8).read()
+    };
+    return v;
+}
+
+fn cellWrite(base: Int, idx: Int, value: Int): Void {
+    unsafe {
+        Pointer.fromAddress<Int>(base + idx * 8).write(value);
+    }
+}
+
+#[GlobalAllocator]
+class InstalledFreelist {
+    static fn slot(mode: Int, value: Int): Int {
+        static let heads: Int = 0;
+        static let counts: Int = 0;
+        static let gHeads: Int = 0;
+        static let gCounts: Int = 0;
+        static let nAlloc: Int = 0;
+        static let nFree: Int = 0;
+        if mode == 0 {
+            return heads;
+        }
+        if mode == 1 {
+            heads = value;
+            return 0;
+        }
+        if mode == 2 {
+            return counts;
+        }
+        if mode == 3 {
+            counts = value;
+            return 0;
+        }
+        if mode == 4 {
+            return gHeads;
+        }
+        if mode == 5 {
+            gHeads = value;
+            return 0;
+        }
+        if mode == 6 {
+            return gCounts;
+        }
+        if mode == 7 {
+            gCounts = value;
+            return 0;
+        }
+        if mode == 20 {
+            nAlloc = nAlloc + 1;
+            return nAlloc;
+        }
+        if mode == 21 {
+            nFree = nFree + 1;
+            return nFree;
+        }
+        if mode == 22 {
+            return nAlloc;
+        }
+        return nFree;
+    }
+
+    static fn ensure(): Void {
+        if InstalledFreelist.slot(0, 0) != 0 {
+            return;
+        }
+        let mode = 1;
+        while mode <= 7 {
+            let raw: Int = unsafe {
+                malloc(80)
+            };
+            let cell = 0;
+            while cell < 10 {
+                cellWrite(raw, cell, 0);
+                cell = cell + 1;
+            }
+            InstalledFreelist.slot(mode, raw);
+            mode = mode + 2;
+        }
+    }
+
+    static fn sysAlloc(size: Int, align: Int): Int {
+        if size < 0 || size > 4611686018427387904 || align == 0 || !RtAllocLogic.isPow2(align) {
+            return 0;
+        }
+        let want = align;
+        if want < 8 {
+            want = 8;
+        }
+        let raw: Int = unsafe {
+            malloc(size + want + 16)
+        };
+        if raw == 0 {
+            return 0;
+        }
+        let aligned = RtAllocLogic.alignUpAddr(raw + 8, want);
+        cellWrite(aligned - 8, 0, raw);
+        return aligned;
+    }
+
+    static fn sysFree(ptr: Int, size: Int, align: Int): Void {
+        if ptr == 0 || size < 0 || size > 4611686018427387904 || align == 0 || !RtAllocLogic.isPow2(align) {
+            return;
+        }
+        let base = cellRead(ptr - 8, 0);
+        unsafe {
+            free(base);
+        }
+    }
+
+    static fn cachePop(at: Int): Int {
+        let heads = InstalledFreelist.slot(0, 0);
+        let head = cellRead(heads, at);
+        if head != 0 {
+            cellWrite(heads, at, cellRead(head, 0));
+            let counts = InstalledFreelist.slot(2, 0);
+            cellWrite(counts, at, cellRead(counts, at) - 1);
+        }
+        return head;
+    }
+
+    static fn alloc(size: Int, align: Int): Int {
+        InstalledFreelist.ensure();
+        InstalledFreelist.slot(20, 0);
+        let at = RtAllocLogic.freelistClass(size, align);
+        if at < 0 {
+            return InstalledFreelist.sysAlloc(size, align);
+        }
+        let hit = InstalledFreelist.cachePop(at);
+        if hit != 0 {
+            return hit;
+        }
+        let heads = InstalledFreelist.slot(0, 0);
+        let counts = InstalledFreelist.slot(2, 0);
+        let gHeads = InstalledFreelist.slot(4, 0);
+        let gCounts = InstalledFreelist.slot(6, 0);
+        let gHead = cellRead(gHeads, at);
+        if gHead != 0 {
+            let want = RtAllocLogic.freelistBatch(at);
+            let count = 0;
+            let last = gHead;
+            let cur = gHead;
+            while cur != 0 && count < want {
+                last = cur;
+                count = count + 1;
+                cur = cellRead(cur, 0);
+            }
+            cellWrite(last, 0, 0);
+            cellWrite(gHeads, at, cur);
+            cellWrite(gCounts, at, cellRead(gCounts, at) - count);
+            cellWrite(heads, at, gHead);
+            cellWrite(counts, at, count);
+            return InstalledFreelist.cachePop(at);
+        }
+        let span = RtAllocLogic.freelistSpan(at);
+        let batch = RtAllocLogic.freelistBatch(at);
+        let rHead: Int = 0;
+        let rCount = 0;
+        let done = false;
+        while !done {
+            let p = InstalledFreelist.sysAlloc(span, 16);
+            if p == 0 {
+                done = true;
+            } else {
+                cellWrite(p, 0, rHead);
+                rHead = p;
+                rCount = rCount + 1;
+                if rCount >= batch {
+                    done = true;
+                }
+            }
+        }
+        if rHead == 0 {
+            return 0;
+        }
+        cellWrite(heads, at, rHead);
+        cellWrite(counts, at, rCount);
+        return InstalledFreelist.cachePop(at);
+    }
+
+    static fn free(ptr: Int, size: Int, align: Int): Void {
+        if ptr == 0 {
+            return;
+        }
+        InstalledFreelist.ensure();
+        InstalledFreelist.slot(21, 0);
+        let at = RtAllocLogic.freelistClass(size, align);
+        if at < 0 {
+            InstalledFreelist.sysFree(ptr, size, align);
+            return;
+        }
+        let heads = InstalledFreelist.slot(0, 0);
+        let counts = InstalledFreelist.slot(2, 0);
+        cellWrite(ptr, 0, cellRead(heads, at));
+        cellWrite(heads, at, ptr);
+        cellWrite(counts, at, cellRead(counts, at) + 1);
+        let now = cellRead(counts, at);
+        if now > RtAllocLogic.freelistHighWater(at) {
+            let want = now / 2;
+            let head = cellRead(heads, at);
+            let tail = head;
+            let i = 1;
+            while i < want {
+                tail = cellRead(tail, 0);
+                i = i + 1;
+            }
+            let rest = cellRead(tail, 0);
+            cellWrite(tail, 0, 0);
+            cellWrite(heads, at, rest);
+            cellWrite(counts, at, now - want);
+            let gHeads = InstalledFreelist.slot(4, 0);
+            let gCounts = InstalledFreelist.slot(6, 0);
+            cellWrite(tail, 0, cellRead(gHeads, at));
+            cellWrite(gHeads, at, head);
+            cellWrite(gCounts, at, cellRead(gCounts, at) + want);
+        }
+    }
+}
+
+fn Main(): Int {
+    let a0 = InstalledFreelist.slot(22, 0);
+    let f0 = InstalledFreelist.slot(23, 0);
+    let s = "installed allocator scoped string";
+    let arr: Array<Int> = [1, 2, 3];
+    let p = InstalledFreelist.alloc(32, 8);
+    assert(p != 0, "direct alloc must succeed");
+    assert(p % 16 == 0, "class blocks are 16-aligned");
+    InstalledFreelist.free(p, 32, 8);
+    let q = InstalledFreelist.alloc(24, 8);
+    assert(q == p, "freelist reuse through the installed hook");
+    InstalledFreelist.free(q, 24, 8);
+    let big = InstalledFreelist.alloc(20000, 16);
+    assert(big != 0, "direct route must succeed");
+    assert(big % 16 == 0, "direct route honors alignment");
+    InstalledFreelist.free(big, 20000, 16);
+    let bad = InstalledFreelist.alloc(64, 3);
+    assert(bad == 0, "invalid alignment must fail like Layout");
+    let a1 = InstalledFreelist.slot(22, 0);
+    let f1 = InstalledFreelist.slot(23, 0);
+    assert(a1 > a0, "scoped work must allocate through the hook");
+    assert(f1 > f0, "scoped work must free through the hook");
+    assert(s.length() > 0, "string intact");
+    assert(arr.length() == 3, "array intact");
+    assert(arr[0] + arr[1] + arr[2] == 6, "array contents intact");
+    return 0;
+}

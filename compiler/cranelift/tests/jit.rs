@@ -655,6 +655,49 @@ fn Main(): Int {
 }
 "##;
 
+const UNSAFE_EXPR_FOREIGN: &str = r##"import {
+    fn malloc(n: Int): Int,
+    fn free(p: Int): Void
+} from native "c";
+
+fn Main(): Int {
+    let n: Int = 64;
+    let p = unsafe { malloc(n) };
+    if (p == 0) {
+        return 1;
+    }
+    unsafe {
+        let slot = Pointer.fromAddress<Int>(p);
+        slot.write(12345);
+        if (slot.read() != 12345) {
+            return 2;
+        }
+        free(p);
+    }
+    let q: Int = 0;
+    unsafe { q = malloc(32); }
+    if (q == 0) {
+        return 3;
+    }
+    free(q);
+    let v = unsafe {
+        let base: Int = 40;
+        base + 2
+    };
+    if (v != 42) {
+        return 4;
+    }
+    return 0;
+}
+"##;
+
+#[test]
+fn jit_unsafe_expr_foreign_result() {
+    let lir = jit_of(UNSAFE_EXPR_FOREIGN);
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
 #[test]
 fn jit_global_allocator_counting() {
     runtime::native::reset_allocator();

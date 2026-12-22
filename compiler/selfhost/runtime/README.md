@@ -1280,24 +1280,184 @@ allocator" section with the interface contract, timing,
 recursion and threading rules, the failure behavior, and a
 complete counting example verified under `rnx run`.
 
-## Recommended 10h slice
+## Slice 10h: `native/common` arena/freelist core port (landed)
 
-The `native/common` port next: arena and freelist logic over
-P1+P3, now that a program (and eventually the runtime package
-itself) can name its allocator in rnx. That slice also owes
-the checked allocation-failure path (creation sites that
-dereference null blocks today) if faithful ports need it,
-the interpreter/dev-path registration gap above, and the
-unsafe-expression foreign-result typing fix. P4
-`#[PanicHandler]` can follow on the same synthesized-init
-machinery. The `Shared<T>` thread-token shape can now be
-ported over the same accessor pattern (`HEAP_THREAD_TOKEN`
-in `value.rs` is a threadlocal cell with lazy token
-assignment), which unblocks its two Rust thread tests; a
-mutex wrapper for `TapeHandleTable.shared()` belongs with
-the `native/sync` port. After P3, the remaining value-side
-work is the `pretty` printer over module descriptor tables
-and the `MapTable` substrate decision, then machine/exec
-integration over the contexts landed in 10d (with
-`RtJsonContext.current()` as the per-thread machine context
-shape).
+Survey of `compiler/runtime/src/native/common.rs` (2,680 lines at
+HEAD 5dfc533c), split three ways:
+
+- Pure arithmetic, ported in `RtAllocLogic`: header pack/unpack and
+  `header_offset`, `align_up_addr`, freelist size-class/span/
+  high-water/batch rounding, `install_decision`, `plain_release_step`.
+  Rust `Option` becomes `-1` (class, span-for-size) or a holder.
+- Logic over substrate, ported as classes: `RnxArena` bump/reset/
+  generation/track (`RtBumpArena`), and the freelist hook pair
+  (`RtFreelist` over `RtFreelistGlobal` plus `RtFreelistCache`):
+  class routing, cache pop/push, take-all/take-some, global
+  splice/take, refill chains, the overflow drain-half rule, and the
+  `live_add` pending flush at 256 into a shared `AtomicInt` cell
+  (`byId(761020001)`, the `LIVE_ALLOCS` analogue).
+- Substrate, not ported: `std::alloc` chunk/block storage (here
+  `rtSysAlloc`/`rtSysFree`: malloc with the base pointer stashed
+  below the aligned block, the 10g counting-allocator shape; invalid
+  layouts return 0 exactly where Rust `Layout` fails), the per-class
+  `Mutex` globals (one explicit `RtFreelistGlobal`; callers
+  serialize, as the Rust arena contract already states for its own
+  instances), the Rust `thread_local!` cache (one explicit cache
+  per `RtFreelist`; its TLS-destruction branches become the
+  `allocFnFallback`/`freeFnFallback` entry points, and thread-exit
+  draining is the explicit `drainCacheToGlobal`), `__rnx_tls_*`
+  (10e substrate), `rnx_alloc`/`rnx_free` header stores and the
+  atomic retain/release counts (collections substrate; only the
+  pure `plainReleaseStep` arithmetic ports), string bodies,
+  `fmt_float`, and the CPU feature probe.
+
+Port shape (appended to `lib.rnx`, +724 lines after fmt): the
+substrate calls are module-private `rtSysAlloc`/`rtSysFree` plus
+link read/write helpers over `Pointer<Int>`; the freelist link
+lives in the first word of each block, exactly as in Rust, with
+address 0 as the null sentinel. `RtBumpArena.destroy` releases the
+chunks and bricks the instance (the Rust C API frees the arena
+object itself; the ported tests assert the bricked behavior).
+Installed-path form: `installed_allocator_check.rnx` at the
+package root is a `#[GlobalAllocator]` freelist in rnx over raw
+malloc-backed head/count cells and the same `RtAllocLogic`
+arithmetic, in the 10g recursion-safe shape (mode-coded static
+`Int` cells, no heap objects on the alloc/free path). It is not in
+`tests/` on purpose: the test harness compiles every `tests/` file
+into one program, so a `#[GlobalAllocator]` there installs for
+sibling tests too (verified during this slice: the two
+worker-thread TLS tests fail under it with `rnx_release on zero
+count`, and pass once the file moves out). Run it directly:
+`rnx run installed_allocator_check.rnx` from the package directory
+(exit 0 on Cranelift JIT; the LLVM `rnx build` binary also exits
+0). Its raw-cell form is single-threaded by construction; the
+lock is the named gap against the Rust per-class mutex globals.
+
+Unsafe-expression fix (compiler/lir, both backends): the 10g
+finding traced to `lower_expr_unsafe` in
+`compiler/lir/src/lower/expr.rs`, which lowered the block as
+statements and then emitted a `Null` constant, discarding the
+block value. `let p = unsafe { malloc(n) }` therefore typed `p`
+as managed/Any (reproduced before the fix: E108 on the foreign
+call argument). The fix follows the switch-case block pattern:
+lower all but the last statement as statements, lower a trailing
+expression statement as the block value (preserving its type),
+and keep the `Null` result for empty or non-expression tails.
+Regression tests in both JIT suites use the exact 10g shape
+(expression form, statement form, and a multi-statement block
+ending in an expression): `jit_unsafe_expr_foreign_result` and
+`llvm_unsafe_expr_foreign_result` pass. The deviation from the
+slice brief (which named `compiler/cranelift`) is deliberate: the
+typing decision is made in shared LIR lowering, so one fix covers
+both backends; the LLVM test is the parity evidence.
+
+Deferred, named:
+
+- Interpreter/dev-path registration (item 3): `run_source`
+  (`compiler/cli/src/lib.rs:276`) and `resolve_entry`
+  (`compiler/cli/src/lib.rs:268`) never install the allocator,
+  and the Cranelift dev path reaches `invoke`
+  (`compiler/cranelift/src/jit/mod.rs:637`) without the `Jit::call`
+  install. The fix belongs in `cli/` (install after lowering in
+  `run_source`, and on the dev entry path), which is outside this
+  slice. Until then those paths keep the default allocator.
+- Checked allocation failure (design only, per brief): Rust
+  creation sites already check `rnx_alloc` null and propagate it
+  (for example `native/collections.rs:3261` checks and returns
+  null; array growth at line 3312 panics on null), and the null
+  chain ends at backend-generated creation code that dereferences
+  without a check (SIGSEGV, the 10g finding). Two designs: (A)
+  panic inside `rnx_alloc` when dispatch returns null for a valid
+  layout (`native/common.rs:517`), keeping the early null returns
+  for oversize/invalid layouts that are contractual today; (B)
+  null checks at every backend creation site (object, array,
+  string, Any box) in `compiler/cranelift/src/jit/compile.rs` and
+  `compiler/llvm/src/codegen/`. Recommendation: A, as its own
+  slice with a full-tier null-caller audit, because B repeats the
+  check at many sites and A converts the segfault into the true
+  failure point. No prototype landed: A changes the embedder
+  visible `rnx_alloc` contract, and `compiler/runtime/` is outside
+  this slice's scope (item 3 was the only runtime allowance, and
+  it deferred to `cli/`).
+
+Equivalence evidence:
+
+- Oracle: `target/10h-out/oracle` (gitignored; sources kept,
+  binary and generated dumps removed after this slice) includes
+  lines 242-1356 of the real `native/common.rs` verbatim plus
+  `plain_release_step` (lines 1422-1427), behind two stubs
+  (`rnx_panic` panics if called, `heap_untrack` no-op; neither is
+  reached by the oracle sequences). Recreate: copy those ranges
+  into a `mod common` with the std imports, add the driver from
+  the description here, `rustc --edition 2021 -O`.
+- Dumps (committed in `tests/common_fixtures/`, 909 lines):
+  `pure.txt` (class/span/header-offset/header/install/release
+  sweeps), `arena.txt` (bump/chunk/reset/track/generation-wrap
+  script), `freelist.txt` (direct-routing script mirroring the
+  Rust test, the 140-block overflow sequence, and a 400-op LCG
+  churn with per-class global/cache counts at checkpoints).
+  Normalization: arena addresses print as chunk index plus offset
+  relative to that chunk's first allocation (absolute padding
+  depends on chunk-base alignment, which is malloc history, not
+  logic); freelist addresses print as first-seen ids. The LCG
+  churn stays inside freelist classes (size at most 16384, align
+  at most 8) because direct-route reuse after free-to-malloc is
+  malloc history; direct routing itself is pinned by the phase-1
+  fixed script. `tests/common_oracle.rnx` recomputes all three
+  dumps and compares byte for byte; the gated direction
+  (`RNX_10H_DUMP_DIR`) was diffed against a fresh oracle run:
+  0 mismatches on all three files.
+- Ported Rust tests 1:1 in `tests/common_core.rnx` (12 tests):
+  `install_decision_matrix`, `plain_release_step_...`,
+  `arena_bump_chunks_and_reset_rewinds_first_chunk`,
+  `arena_generation_and_tracked_log`,
+  `freelist_class_boundaries_and_align_routing`,
+  `freelist_direct_routing_and_reuse`,
+  `freelist_overflow_drains_half_and_keeps_warm_cache`,
+  `freelist_churn_balance_and_retained_cache` (10,000 iterations),
+  `oversize_request_fails_...` (mask plus substrate guard; the
+  `rnx_alloc` half stays Rust), plus header round-trips, an
+  explicit drain/fallback test replacing the Rust cross-thread
+  and thread-exit tests (explicit-instance model), and the live
+  flush. The Rust hook-install tests stay Rust-side: the hook is
+  substrate, and the installed rnx allocator above covers the
+  rnx-side path.
+
+Perf: same op sequence on both sides (2,000 held class-1 blocks
+freed, 200,000 churn alloc/free pairs of 56 bytes with every 97th
+kept up to 128, 50,000 arena bumps of 48 bytes; `tests/bench_common.rnx`
+against the oracle `bench` mode): Rust oracle 1-2 ms,
+rnx port 38 ms on this machine (checksum stable across runs;
+`cached=2016`). The fill loops dominate both sides (memset in
+Rust, per-byte `Pointer<Byte>` writes in rnx), so read the ratio
+as an upper bound on the bookkeeping gap, not a pure allocator
+throughput ratio.
+
+Files: `lib.rnx` (+724), `tests/common_core.rnx` (327),
+`tests/common_oracle.rnx` (358), `tests/common_fixtures/` (3
+files), `tests/bench_common.rnx` (77),
+`installed_allocator_check.rnx` (265), `compiler/lir/src/lower/expr.rs`
+(unsafe-expression value fix), JIT regression tests in
+`compiler/cranelift/tests/jit.rs` and `compiler/llvm/tests/jit.rs`,
+this README section. Verification: bounded `rnx test` in the
+runtime package (86 passed: 72 prior + 12 ported + oracle + bench),
+`package(lir) and kind(lib)` (155), both JIT binaries (105), the
+installed-allocator program on JIT and LLVM, `rnx fmt --check` on
+the touched rnx files. One load-related rerun during the slice
+(a threads_tls single failed once under parallel-agent load and
+passed on the rerun with no other change already covered above;
+the deterministic failures traced to the harness-program
+allocator, fixed by moving that file).
+
+## Recommended 10i slice
+
+P4 `#[PanicHandler]` on the same synthesized-init machinery as
+10g, which also unblocks the `rnx_panic` stub above. Then the
+checked allocation-failure slice (design A in the 10h section,
+with its null-caller audit across the canonical suite), the
+`cli/` registration parity fix for `run_source` and the dev path,
+and the `native/collections` representation port over P1+P3 (the
+largest remaining common-adjacent module; the freelist/arena core
+above is its substrate). The `Shared<T>` thread-token shape over
+the 10h accessor pattern and the `pretty` printer over module
+descriptor tables remain queued behind those.

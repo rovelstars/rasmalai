@@ -19,6 +19,10 @@
 //! braces, 91 and 93 are the array brackets, 58 is `:`, 44 is `,`.
 import { ByteBuffer } from "@std/bytes";
 import { AtomicInt } from "@std/sync";
+import {
+    fn malloc(n: Int): Int,
+    fn free(p: Int): Void
+} from native "c";
 
 export class ScanCarry {
     let inString: Bool;
@@ -6082,5 +6086,725 @@ export class RtJson {
             return new RtTypedResult(false, [], new JsonError("trailing characters", cur.pos, false));
         }
         return new RtTypedResult(true, slots, dummyTapeError());
+    }
+}
+
+// native/common.rs arena and freelist core (10h). The Rust module splits
+// into substrate (std alloc/dealloc, per-class Mutex globals, the Rust
+// thread_local cache, TLS slots, CPU probe, rnx_alloc header store) and
+// logic. The logic ports here over an explicit substrate surface:
+// rtSysAlloc/rtSysFree (malloc-backed aligned blocks) for chunk and
+// freelist block storage, an explicit RtFreelistGlobal for the mutex
+// globals (one caller serializes, as the Rust arena contract states for
+// its own instances), and an explicit RtFreelistCache for the thread
+// cache (the TLS-destruction fallback branches become allocFnFallback
+// and freeFnFallback entry points). Hosted constants only; the
+// freestanding variants stay Rust substrate.
+
+const COMMON_IMMORTAL: Int = 4294967295;
+const COMMON_HEADER_LEN: Int = 24;
+const COMMON_MIN_ALIGN: Int = 8;
+const COMMON_HDR_SIZE_MASK: Int = 281474976710655;
+const COMMON_ARENA_DEFAULT_CHUNK: Int = 65536;
+const COMMON_ARENA_CHUNK_ALIGN: Int = 16;
+const COMMON_FREELIST_MIN_CLASS: Int = 32;
+const COMMON_FREELIST_MAX_CLASS: Int = 16384;
+const COMMON_FREELIST_NUM_CLASSES: Int = 10;
+const COMMON_FREELIST_BATCH: Int = 32;
+const COMMON_FREELIST_HIGH_WATER_BYTES: Int = 65536;
+const COMMON_FREELIST_MAX_ALIGN: Int = 8;
+const COMMON_FREELIST_BLOCK_ALIGN: Int = 16;
+const COMMON_LIVE_FLUSH_AT: Int = 256;
+const COMMON_INT_MAX: Int = 9223372036854775807;
+const COMMON_LAYOUT_MAX: Int = 4611686018427387904;
+
+export class RtHeaderParts {
+    let size: Int;
+    let align: Int;
+    let tracked: Bool;
+    let kind: Int;
+
+    init(size: Int, align: Int, tracked: Bool, kind: Int) {
+        this.size = size;
+        this.align = align;
+        this.tracked = tracked;
+        this.kind = kind;
+    }
+}
+
+export class RtReleaseStep {
+    let count: Int;
+    let destroy: Bool;
+
+    init(count: Int, destroy: Bool) {
+        this.count = count;
+        this.destroy = destroy;
+    }
+}
+
+export class RtFreelistChain {
+    let head: Int;
+    let tail: Int;
+    let count: Int;
+
+    init(head: Int, tail: Int, count: Int) {
+        this.head = head;
+        this.tail = tail;
+        this.count = count;
+    }
+}
+
+export class RtAllocLogic {
+    static fn isPow2(v: Int): Bool {
+        if v <= 0 {
+            return false;
+        }
+        return (v & (v - 1)) == 0;
+    }
+
+    static fn alignUpAddr(value: Int, align: Int): Int {
+        return (value + (align - 1)) & (0 - align);
+    }
+
+    static fn saturatingAdd(a: Int, b: Int): Int {
+        if b > 0 && a > COMMON_INT_MAX - b {
+            return COMMON_INT_MAX;
+        }
+        return a + b;
+    }
+
+    static fn freelistClass(size: Int, align: Int): Int {
+        if align == 0 || !RtAllocLogic.isPow2(align) || align > COMMON_FREELIST_MAX_ALIGN || size > COMMON_FREELIST_MAX_CLASS {
+            return -1;
+        }
+        let span = COMMON_FREELIST_MIN_CLASS;
+        let at = 0;
+        while span < size {
+            span = span * 2;
+            at = at + 1;
+        }
+        return at;
+    }
+
+    static fn freelistSpan(at: Int): Int {
+        return COMMON_FREELIST_MIN_CLASS << at;
+    }
+
+    static fn freelistSpanForSize(size: Int): Int {
+        if size == 0 || size > COMMON_FREELIST_MAX_CLASS {
+            return -1;
+        }
+        let span = COMMON_FREELIST_MIN_CLASS;
+        while span < size {
+            span = span * 2;
+        }
+        return span;
+    }
+
+    static fn freelistHighWater(at: Int): Int {
+        let want = COMMON_FREELIST_HIGH_WATER_BYTES / RtAllocLogic.freelistSpan(at);
+        if want < 4 {
+            return 4;
+        }
+        if want > 128 {
+            return 128;
+        }
+        return want;
+    }
+
+    static fn freelistBatch(at: Int): Int {
+        let water = RtAllocLogic.freelistHighWater(at);
+        if water < COMMON_FREELIST_BATCH {
+            return water;
+        }
+        return COMMON_FREELIST_BATCH;
+    }
+
+    static fn headerOffset(alignIn: Int): Int {
+        let align = alignIn;
+        if align < COMMON_MIN_ALIGN {
+            align = COMMON_MIN_ALIGN;
+        }
+        let head = COMMON_HEADER_LEN;
+        if align > head {
+            head = align;
+        }
+        let units = (head + align - 1) / align;
+        return units * align;
+    }
+
+    static fn packHeader(size: Int, align: Int, tracked: Bool): Int {
+        let exp = 0;
+        let probe = align;
+        while probe > 1 {
+            probe = probe / 2;
+            exp = exp + 1;
+        }
+        let word = (size & COMMON_HDR_SIZE_MASK) | ((exp & 255) << 48);
+        if tracked {
+            let signBit = 0 - 9223372036854775807 - 1;
+            word = word | signBit;
+        }
+        return word;
+    }
+
+    static fn unpackHeader(word: Int): RtHeaderParts {
+        let size = word & COMMON_HDR_SIZE_MASK;
+        let align = 1 << ((word >> 48) & 255);
+        return new RtHeaderParts(size, align, word < 0, (word >> 56) & 15);
+    }
+
+    static fn trackedKind(word: Int): Int {
+        if word >= 0 {
+            return 0;
+        }
+        return (word >> 56) & 127;
+    }
+
+    static fn plainReleaseStep(count: Int): RtReleaseStep {
+        if count == COMMON_IMMORTAL {
+            return new RtReleaseStep(count, false);
+        }
+        let next = count - 1;
+        if next < 0 {
+            next = 4294967295;
+        }
+        return new RtReleaseStep(next, count == 1);
+    }
+
+    static fn installDecision(installed: Bool, everDispatched: Bool, hasAlloc: Bool, hasFree: Bool): Int {
+        if !hasAlloc && !hasFree {
+            if installed {
+                return 2;
+            }
+            return 0;
+        }
+        if hasAlloc && hasFree {
+            if installed {
+                return 2;
+            }
+            if everDispatched {
+                return 3;
+            }
+            return 1;
+        }
+        return 4;
+    }
+}
+
+fn rtLayoutOk(size: Int, align: Int): Bool {
+    if size < 0 || size > COMMON_LAYOUT_MAX {
+        return false;
+    }
+    if align == 0 || !RtAllocLogic.isPow2(align) {
+        return false;
+    }
+    return true;
+}
+
+fn rtSysAlloc(size: Int, align: Int): Int {
+    if !rtLayoutOk(size, align) {
+        return 0;
+    }
+    let want = align;
+    if want < 8 {
+        want = 8;
+    }
+    let raw: Int = unsafe {
+        malloc(size + want + 16)
+    };
+    if raw == 0 {
+        return 0;
+    }
+    let aligned = RtAllocLogic.alignUpAddr(raw + 8, want);
+    unsafe {
+        let slot = Pointer.fromAddress<Int>(aligned - 8);
+        slot.write(raw);
+    }
+    return aligned;
+}
+
+fn rtSysFree(ptr: Int, size: Int, align: Int): Void {
+    if ptr == 0 {
+        return;
+    }
+    if !rtLayoutOk(size, align) {
+        return;
+    }
+    let base: Int = 0;
+    unsafe {
+        let slot = Pointer.fromAddress<Int>(ptr - 8);
+        base = slot.read();
+    }
+    unsafe {
+        free(base);
+    }
+}
+
+fn rtLinkNext(ptr: Int): Int {
+    let out: Int = 0;
+    unsafe {
+        out = Pointer.fromAddress<Int>(ptr).read();
+    }
+    return out;
+}
+
+fn rtLinkSetNext(ptr: Int, next: Int): Void {
+    unsafe {
+        Pointer.fromAddress<Int>(ptr).write(next);
+    }
+}
+
+fn rtFreelistTail(head: Int): Int {
+    let tail = head;
+    if tail == 0 {
+        return tail;
+    }
+    let done = false;
+    while !done {
+        let next = rtLinkNext(tail);
+        if next == 0 {
+            done = true;
+        } else {
+            tail = next;
+        }
+    }
+    return tail;
+}
+
+export class RtBumpArena {
+    let bases: Array<Int>;
+    let caps: Array<Int>;
+    let off: Int;
+    let chunkBytes: Int;
+    let generation: Int;
+    let tracked: Array<Int>;
+    let destroyed: Bool;
+
+    init(chunkBytesIn: Int) {
+        this.bases = [];
+        this.caps = [];
+        this.off = 0;
+        if chunkBytesIn == 0 {
+            this.chunkBytes = COMMON_ARENA_DEFAULT_CHUNK;
+        } else {
+            this.chunkBytes = chunkBytesIn;
+        }
+        this.generation = 1;
+        this.tracked = [];
+        this.destroyed = false;
+    }
+
+    fn generationOf(): Int {
+        return this.generation;
+    }
+
+    fn chunkCount(): Int {
+        return this.bases.length();
+    }
+
+    fn offsetOf(): Int {
+        return this.off;
+    }
+
+    fn track(ptr: Int): Void {
+        this.tracked.push(ptr);
+    }
+
+    fn popTracked(): Int {
+        if this.tracked.length() == 0 {
+            return 0;
+        }
+        return rtPopInt(this.tracked);
+    }
+
+    fn bumpGenerationRaw(): Void {
+        let g = this.generation + 1;
+        if g > 4294967295 {
+            g = 0;
+        }
+        if g == 0 {
+            g = 1;
+        }
+        this.generation = g;
+    }
+
+    fn allocRaw(sizeIn: Int, align: Int): Int {
+        if this.destroyed {
+            return 0;
+        }
+        if align == 0 || !RtAllocLogic.isPow2(align) {
+            return 0;
+        }
+        let size = sizeIn;
+        if size < 1 {
+            size = 1;
+        }
+        let result: Int = 0;
+        let done = false;
+        while !done {
+            if this.bases.length() > 0 {
+                let lastIdx = this.bases.length() - 1;
+                let base = this.bases[lastIdx];
+                let cap = this.caps[lastIdx];
+                let start = RtAllocLogic.alignUpAddr(base + this.off, align);
+                if start + size <= base + cap {
+                    this.off = start - base + size;
+                    result = start;
+                    done = true;
+                }
+            }
+            if !done {
+                let capNeed = this.chunkBytes;
+                let want = RtAllocLogic.saturatingAdd(size, align);
+                if want > capNeed {
+                    capNeed = want;
+                }
+                let base = rtSysAlloc(capNeed, COMMON_ARENA_CHUNK_ALIGN);
+                if base == 0 {
+                    return 0;
+                }
+                this.bases.push(base);
+                this.caps.push(capNeed);
+                this.off = 0;
+            }
+        }
+        return result;
+    }
+
+    fn reset(): Void {
+        if this.destroyed {
+            return;
+        }
+        this.bumpGenerationRaw();
+        this.tracked = [];
+        if this.bases.length() == 0 {
+            return;
+        }
+        let i = 1;
+        while i < this.bases.length() {
+            rtSysFree(this.bases[i], this.caps[i], COMMON_ARENA_CHUNK_ALIGN);
+            i = i + 1;
+        }
+        while this.bases.length() > 1 {
+            rtPopInt(this.bases);
+            rtPopInt(this.caps);
+        }
+        this.off = 0;
+    }
+
+    fn destroy(): Void {
+        let i = 0;
+        while i < this.bases.length() {
+            rtSysFree(this.bases[i], this.caps[i], COMMON_ARENA_CHUNK_ALIGN);
+            i = i + 1;
+        }
+        this.bases = [];
+        this.caps = [];
+        this.tracked = [];
+        this.off = 0;
+        this.generation = 0;
+        this.destroyed = true;
+    }
+}
+
+export class RtFreelistGlobal {
+    let heads: Array<Int>;
+    let lens: Array<Int>;
+
+    init() {
+        this.heads = [];
+        this.lens = [];
+        let i = 0;
+        while i < COMMON_FREELIST_NUM_CLASSES {
+            this.heads.push(0);
+            this.lens.push(0);
+            i = i + 1;
+        }
+    }
+
+    fn headAt(at: Int): Int {
+        return this.heads[at];
+    }
+
+    fn lenAt(at: Int): Int {
+        return this.lens[at];
+    }
+
+    fn totalLen(): Int {
+        let total = 0;
+        let i = 0;
+        while i < COMMON_FREELIST_NUM_CLASSES {
+            total = total + this.lens[i];
+            i = i + 1;
+        }
+        return total;
+    }
+
+    fn spliceAt(at: Int, head: Int, tail: Int, count: Int): Void {
+        if head == 0 || count == 0 {
+            return;
+        }
+        rtLinkSetNext(tail, this.heads[at]);
+        this.heads[at] = head;
+        this.lens[at] = this.lens[at] + count;
+    }
+
+    fn takeAt(at: Int, want: Int): RtFreelistChain {
+        let head = this.heads[at];
+        if head == 0 {
+            return new RtFreelistChain(head, head, 0);
+        }
+        let count = 0;
+        let last = head;
+        let cur = head;
+        while cur != 0 && count < want {
+            last = cur;
+            count = count + 1;
+            cur = rtLinkNext(cur);
+        }
+        rtLinkSetNext(last, 0);
+        this.heads[at] = cur;
+        this.lens[at] = this.lens[at] - count;
+        return new RtFreelistChain(head, last, count);
+    }
+
+    fn resetAll(): Int {
+        let snapshot: Array<Int> = [];
+        let i = 0;
+        while i < COMMON_FREELIST_NUM_CLASSES {
+            snapshot.push(this.heads[i]);
+            this.heads[i] = 0;
+            this.lens[i] = 0;
+            i = i + 1;
+        }
+        let freed = 0;
+        let at = 0;
+        while at < COMMON_FREELIST_NUM_CLASSES {
+            let cur = snapshot[at];
+            while cur != 0 {
+                let next = rtLinkNext(cur);
+                rtSysFree(cur, RtAllocLogic.freelistSpan(at), COMMON_FREELIST_BLOCK_ALIGN);
+                freed = freed + 1;
+                cur = next;
+            }
+            at = at + 1;
+        }
+        return freed;
+    }
+}
+
+export class RtFreelistCache {
+    let heads: Array<Int>;
+    let counts: Array<Int>;
+    let livePending: Int;
+
+    init() {
+        this.heads = [];
+        this.counts = [];
+        let i = 0;
+        while i < COMMON_FREELIST_NUM_CLASSES {
+            this.heads.push(0);
+            this.counts.push(0);
+            i = i + 1;
+        }
+        this.livePending = 0;
+    }
+
+    fn countAt(at: Int): Int {
+        return this.counts[at];
+    }
+
+    fn totalCount(): Int {
+        let total = 0;
+        let i = 0;
+        while i < COMMON_FREELIST_NUM_CLASSES {
+            total = total + this.counts[i];
+            i = i + 1;
+        }
+        return total;
+    }
+
+    fn popAt(at: Int): Int {
+        let head = this.heads[at];
+        if head != 0 {
+            this.heads[at] = rtLinkNext(head);
+            this.counts[at] = this.counts[at] - 1;
+        }
+        return head;
+    }
+
+    fn pushAt(at: Int, ptr: Int): Void {
+        rtLinkSetNext(ptr, this.heads[at]);
+        this.heads[at] = ptr;
+        this.counts[at] = this.counts[at] + 1;
+    }
+
+    fn takeAllAt(at: Int): RtFreelistChain {
+        let head = this.heads[at];
+        let count = this.counts[at];
+        this.heads[at] = 0;
+        this.counts[at] = 0;
+        let tail = head;
+        if head != 0 {
+            tail = rtFreelistTail(head);
+        }
+        return new RtFreelistChain(head, tail, count);
+    }
+
+    fn takeSomeAt(at: Int, want: Int): RtFreelistChain {
+        if want < 1 {
+            return new RtFreelistChain(0, 0, 0);
+        }
+        let head = this.heads[at];
+        let tail = head;
+        let i = 1;
+        while i < want {
+            tail = rtLinkNext(tail);
+            i = i + 1;
+        }
+        let rest = rtLinkNext(tail);
+        rtLinkSetNext(tail, 0);
+        this.heads[at] = rest;
+        this.counts[at] = this.counts[at] - want;
+        return new RtFreelistChain(head, tail, want);
+    }
+
+    fn drainAllTo(global: RtFreelistGlobal): Void {
+        let at = 0;
+        while at < COMMON_FREELIST_NUM_CLASSES {
+            let chain = this.takeAllAt(at);
+            global.spliceAt(at, chain.head, chain.tail, chain.count);
+            at = at + 1;
+        }
+    }
+}
+
+export class RtFreelist {
+    let global: RtFreelistGlobal;
+    let cache: RtFreelistCache;
+
+    init() {
+        this.global = new RtFreelistGlobal();
+        this.cache = new RtFreelistCache();
+    }
+
+    static fn liveCell(): AtomicInt {
+        return AtomicInt.byId(761020001);
+    }
+
+    fn liveAdd(delta: Int): Void {
+        this.cache.livePending = this.cache.livePending + delta;
+        if this.cache.livePending >= COMMON_LIVE_FLUSH_AT || this.cache.livePending <= 0 - COMMON_LIVE_FLUSH_AT {
+            RtFreelist.liveCell().fetchAdd(this.cache.livePending);
+            this.cache.livePending = 0;
+        }
+    }
+
+    fn debugLiveCount(): Int {
+        return RtFreelist.liveCell().get() + this.cache.livePending;
+    }
+
+    fn refillChain(at: Int): RtFreelistChain {
+        let span = RtAllocLogic.freelistSpan(at);
+        let head: Int = 0;
+        let tail: Int = 0;
+        let count = 0;
+        let batch = RtAllocLogic.freelistBatch(at);
+        let i = 0;
+        while i < batch {
+            let ptr = rtSysAlloc(span, COMMON_FREELIST_BLOCK_ALIGN);
+            if ptr == 0 {
+                i = batch;
+            } else {
+                rtLinkSetNext(ptr, head);
+                head = ptr;
+                if count == 0 {
+                    tail = ptr;
+                }
+                count = count + 1;
+                i = i + 1;
+            }
+        }
+        return new RtFreelistChain(head, tail, count);
+    }
+
+    fn allocFn(size: Int, align: Int): Int {
+        let at = RtAllocLogic.freelistClass(size, align);
+        if at < 0 {
+            return rtSysAlloc(size, align);
+        }
+        let hit = this.cache.popAt(at);
+        if hit != 0 {
+            return hit;
+        }
+        let chain = this.global.takeAt(at, RtAllocLogic.freelistBatch(at));
+        if chain.count == 0 {
+            chain = this.refillChain(at);
+        }
+        if chain.count == 0 {
+            return 0;
+        }
+        this.cache.heads[at] = chain.head;
+        this.cache.counts[at] = chain.count;
+        return this.cache.popAt(at);
+    }
+
+    fn allocFnFallback(size: Int, align: Int): Int {
+        let at = RtAllocLogic.freelistClass(size, align);
+        if at < 0 {
+            return rtSysAlloc(size, align);
+        }
+        let chain = this.global.takeAt(at, 1);
+        if chain.count > 0 {
+            return chain.head;
+        }
+        return rtSysAlloc(RtAllocLogic.freelistSpan(at), COMMON_FREELIST_BLOCK_ALIGN);
+    }
+
+    fn freeFn(ptr: Int, size: Int, align: Int): Void {
+        if ptr == 0 {
+            return;
+        }
+        let at = RtAllocLogic.freelistClass(size, align);
+        if at < 0 {
+            rtSysFree(ptr, size, align);
+            return;
+        }
+        this.cache.pushAt(at, ptr);
+        if this.cache.counts[at] > RtAllocLogic.freelistHighWater(at) {
+            let drained = this.cache.takeSomeAt(at, this.cache.counts[at] / 2);
+            this.global.spliceAt(at, drained.head, drained.tail, drained.count);
+        }
+    }
+
+    fn freeFnFallback(ptr: Int, size: Int, align: Int): Void {
+        if ptr == 0 {
+            return;
+        }
+        let at = RtAllocLogic.freelistClass(size, align);
+        if at < 0 {
+            rtSysFree(ptr, size, align);
+            return;
+        }
+        rtLinkSetNext(ptr, 0);
+        this.global.spliceAt(at, ptr, ptr, 1);
+    }
+
+    fn drainCacheToGlobal(): Void {
+        if this.cache.livePending != 0 {
+            RtFreelist.liveCell().fetchAdd(this.cache.livePending);
+            this.cache.livePending = 0;
+        }
+        this.cache.drainAllTo(this.global);
+    }
+
+    fn resetForTest(): Void {
+        this.drainCacheToGlobal();
+        this.global.resetAll();
+    }
+
+    fn cachedTotal(): Int {
+        return this.global.totalLen() + this.cache.totalCount();
     }
 }

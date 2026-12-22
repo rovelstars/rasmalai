@@ -693,16 +693,72 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         self.unsafe_depth += 1;
-        let r = self.lower_block(b);
+        let r = self.lower_block_value(b, span);
         self.unsafe_depth -= 1;
-        r?;
-        let dst = self.local(LirType::Null);
-        self.emit(Instr::Const {
-            span,
-            dst,
-            lit: Lit::Null,
-        });
-        Ok((dst, Simple::Other))
+        r
+    }
+
+    fn lower_block_value(
+        &mut self,
+        b: &'ast A::Block,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        self.push_scope();
+        let (init, last) = b.stmts.split_at(b.stmts.len().saturating_sub(1));
+        for st in init {
+            if self.terminated {
+                return self.fail(self.err(Code::E108, "unreachable statement", st.span));
+            }
+            self.lower_stmt(&st.node, st.span)?;
+            if self.failed {
+                match self.diags.last().cloned() {
+                    Some(d) => return Err(d),
+                    None => {
+                        return self.ice("lowering failed with no diagnostic recorded", Some(st.span));
+                    }
+                }
+            }
+        }
+        let value = match last.first() {
+            Some(st) if matches!(st.node, A::Stmt::Expr(_)) && !self.terminated => {
+                if let A::Stmt::Expr(e) = &st.node {
+                    Some(self.lower_expr(&e.node, e.span)?)
+                } else {
+                    return self.ice("unsafe block pattern mismatch", Some(span));
+                }
+            }
+            Some(st) => {
+                if !self.terminated {
+                    self.lower_stmt(&st.node, st.span)?;
+                    if self.failed {
+                        match self.diags.last().cloned() {
+                            Some(d) => return Err(d),
+                            None => {
+                                return self.ice(
+                                    "lowering failed with no diagnostic recorded",
+                                    Some(st.span),
+                                );
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            None => None,
+        };
+        self.pop_scope();
+        match value {
+            Some(found) => Ok(found),
+            None => {
+                let dst = self.local(LirType::Null);
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
+                Ok((dst, Simple::Other))
+            }
+        }
     }
 
     pub(super) fn lower_expr_record(
