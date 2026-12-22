@@ -11,6 +11,7 @@ import {
     RtThreadSim,
     RtPoolTaskSim,
     RtHeapRoots,
+    RtSchedSim,
     RtNativeJsonContext,
     TapeHandleTable
 } from "../lib";
@@ -304,7 +305,10 @@ test fn heapRootSameFileAndAllModeled() {
     assert(!containsWord(strippedPending, inlineWord), "encoded inline pending word not kept");
     let boolPending = RtHeapRoots.heapRootWordsSameFile(ctx, ctx.anyBox(1, 1));
     assert(wordsEq(boolPending, same), "inline bool pending word skipped");
-    let all = RtHeapRoots.heapRootWordsAll(same, [4240000001, 999], [555, 999]);
+    let sched = new RtSchedSim();
+    sched.registerTask(4240000001, false, 1);
+    sched.registerTask(999, false, 1);
+    let all = RtHeapRoots.heapRootWordsAll(same, sched, [555, 999]);
     assert(wordsEq(all, [555, 999, 4230000001, 4240000001, 4240000002, 4240000004]), "all union sorted deduped");
     assert(RtHeapRoots.futuresWords().length() == 0, "futures source empty");
     assert(RtHeapRoots.errorWords().length() == 0, "error source empty");

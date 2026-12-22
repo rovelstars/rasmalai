@@ -10672,6 +10672,7 @@ export class RtNativeJsonContext {
     let heapDtors: Array<Int>;
     let heapElems: Array<RtNativeArray>;
     let heapCounts: Array<Int>;
+    let genBorrowed: Array<Int>;
     let nextHeapAddr: Int;
     let events: Array<String>;
     let writeError: String;
@@ -10699,6 +10700,7 @@ export class RtNativeJsonContext {
         this.heapDtors = [];
         this.heapElems = [];
         this.heapCounts = [];
+        this.genBorrowed = [];
         this.nextHeapAddr = 3145728;
         this.events = [];
         this.writeError = "";
@@ -11402,6 +11404,50 @@ export class RtNativeJsonContext {
 
     fn trackArray(elems: Array<Int>, dtorCode: Int): Int {
         return this.registerArrayAddr(this.reserveHeapAddr(), elems, dtorCode);
+    }
+
+    fn registerWordsAddr(addr: Int, words: Array<Int>, kindCode: Int): Int {
+        let arr = RtNativeArray.newArray(words.length(), 8);
+        let i = 0;
+        while i < words.length() {
+            arr.push(words[i], 8);
+            i = i + 1;
+        }
+        this.heapAddrs.push(addr);
+        this.heapKinds.push(kindCode);
+        this.heapDtors.push(RTJSON_DTOR_OTHER);
+        this.heapElems.push(arr);
+        this.heapCounts.push(1);
+        return addr;
+    }
+
+    fn trackWords(kindCode: Int, words: Array<Int>): Int {
+        return this.registerWordsAddr(this.reserveHeapAddr(), words, kindCode);
+    }
+
+    fn trackBoxCaptures(tags: Array<Int>, words: Array<Int>): Int {
+        let pairs: Array<Int> = [];
+        let i = 0;
+        while i < tags.length() {
+            pairs.push(tags[i]);
+            if i < words.length() {
+                pairs.push(words[i]);
+            } else {
+                pairs.push(0);
+            }
+            i = i + 1;
+        }
+        return this.registerWordsAddr(this.reserveHeapAddr(), pairs, 5);
+    }
+
+    fn genrefBorrowedAdd(word: Int): Void {
+        if rtSyncFindInt(this.genBorrowed, word) < 0 {
+            this.genBorrowed.push(word);
+        }
+    }
+
+    fn genrefIsBorrowed(word: Int): Bool {
+        return rtSyncFindInt(this.genBorrowed, word) >= 0;
     }
 
     fn trackOther(kindCode: Int): Int {
@@ -14488,6 +14534,1127 @@ export class RtThreadSim {
     }
 }
 
+const RT_SCHED_HASH: Int = -7046029254386353131;
+const RT_SCHED_SHARDS: Int = 4;
+const RT_SCHED_MIN_HEAP: Int = 4096;
+const RT_SCHED_MAX_HEAP: Int = 4611686018427387904;
+
+export class RtSchedPendingSim {
+    let id: Int;
+    let boxPtr: Int;
+    let arity3: Bool;
+
+    init(id: Int, boxPtr: Int, arity3: Bool) {
+        this.id = id;
+        this.boxPtr = boxPtr;
+        this.arity3 = arity3;
+    }
+}
+
+export class RtSchedTimerSim {
+    let id: Int;
+    let taskId: Int;
+    let seq: Int;
+    let value: Int;
+    let err: Int;
+    let deadline: Int;
+
+    init(id: Int, taskId: Int, seq: Int, value: Int, err: Int, deadline: Int) {
+        this.id = id;
+        this.taskId = taskId;
+        this.seq = seq;
+        this.value = value;
+        this.err = err;
+        this.deadline = deadline;
+    }
+}
+
+export class RtSchedHeapSim {
+    let deadline: Int;
+    let seq: Int;
+    let id: Int;
+
+    init(deadline: Int, seq: Int, id: Int) {
+        this.deadline = deadline;
+        this.seq = seq;
+        this.id = id;
+    }
+}
+
+export class RtSchedReadySim {
+    let id: Int;
+    let boxPtr: Int;
+    let value: Int;
+    let rawInt: Bool;
+    let err: Int;
+    let error: Int;
+    let withError: Bool;
+    let seq: Int;
+    let owner: Int;
+
+    init(id: Int, boxPtr: Int, value: Int, rawInt: Bool, err: Int, error: Int, withError: Bool) {
+        this.id = id;
+        this.boxPtr = boxPtr;
+        this.value = value;
+        this.rawInt = rawInt;
+        this.err = err;
+        this.error = error;
+        this.withError = withError;
+        this.seq = 0;
+        this.owner = 0;
+    }
+}
+
+export class RtSchedCallSim {
+    let boxPtr: Int;
+    let value: Int;
+    let rawInt: Bool;
+    let err: Int;
+    let error: Int;
+    let withError: Bool;
+
+    init(boxPtr: Int, value: Int, rawInt: Bool, err: Int, error: Int, withError: Bool) {
+        this.boxPtr = boxPtr;
+        this.value = value;
+        this.rawInt = rawInt;
+        this.err = err;
+        this.error = error;
+        this.withError = withError;
+    }
+}
+
+export class RtSchedReadyResult {
+    let has: Bool;
+    let call: RtSchedReadySim;
+
+    init() {
+        this.has = false;
+        this.call = new RtSchedReadySim(0, 0, 0, false, 0, 0, false);
+    }
+}
+
+export class RtSchedDueSim {
+    let deadline: Int;
+    let seq: Int;
+    let id: Int;
+    let shardIdx: Int;
+
+    init(deadline: Int, seq: Int, id: Int, shardIdx: Int) {
+        this.deadline = deadline;
+        this.seq = seq;
+        this.id = id;
+        this.shardIdx = shardIdx;
+    }
+}
+
+export class RtSchedShardSim {
+    let tasks: Array<RtSchedPendingSim>;
+    let timers: Array<RtSchedTimerSim>;
+    let heap: Array<RtSchedHeapSim>;
+    let readyOwners: Array<Int>;
+    let readyQueues: Array<Array<RtSchedReadySim>>;
+    let readyIds: Array<Int>;
+    let readyIdOwners: Array<Int>;
+    let ownerIds: Array<Int>;
+    let ownerVals: Array<Int>;
+
+    init() {
+        this.tasks = [];
+        this.timers = [];
+        this.heap = [];
+        this.readyOwners = [];
+        this.readyQueues = [];
+        this.readyIds = [];
+        this.readyIdOwners = [];
+        this.ownerIds = [];
+        this.ownerVals = [];
+    }
+}
+
+fn rtSchedBit(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+export class RtSchedSim {
+    let shards: Array<RtSchedShardSim>;
+    let nextId: Int;
+    let nextSeq: Int;
+    let events: Array<String>;
+
+    init() {
+        this.shards = [];
+        let i = 0;
+        while i < RT_SCHED_SHARDS {
+            this.shards.push(new RtSchedShardSim());
+            i = i + 1;
+        }
+        this.nextId = 1;
+        this.nextSeq = 1;
+        this.events = [];
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn shardIndex(task: Int): Int {
+        let h = task * RT_SCHED_HASH;
+        let top = (h >> 60) & 3;
+        return top;
+    }
+
+    fn nextIdVal(): Int {
+        let id = this.nextId;
+        this.nextId = this.nextId + 1;
+        return id;
+    }
+
+    fn nextSeqVal(): Int {
+        let seq = this.nextSeq;
+        this.nextSeq = this.nextSeq + 1;
+        return seq;
+    }
+
+    fn taskIndex(shardIdx: Int, id: Int): Int {
+        let tasks = this.shards[shardIdx].tasks;
+        let i = 0;
+        while i < tasks.length() {
+            if tasks[i].id == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn removeTaskAt(shardIdx: Int, at: Int): Void {
+        let shard = this.shards[shardIdx];
+        let out: Array<RtSchedPendingSim> = [];
+        let i = 0;
+        while i < shard.tasks.length() {
+            if i != at {
+                out.push(shard.tasks[i]);
+            }
+            i = i + 1;
+        }
+        shard.tasks = out;
+    }
+
+    fn timerIndex(shardIdx: Int, id: Int): Int {
+        let timers = this.shards[shardIdx].timers;
+        let i = 0;
+        while i < timers.length() {
+            if timers[i].id == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn removeTimerAt(shardIdx: Int, at: Int): Void {
+        let shard = this.shards[shardIdx];
+        let out: Array<RtSchedTimerSim> = [];
+        let i = 0;
+        while i < shard.timers.length() {
+            if i != at {
+                out.push(shard.timers[i]);
+            }
+            i = i + 1;
+        }
+        shard.timers = out;
+    }
+
+    fn removeHeapAt(shardIdx: Int, at: Int): Void {
+        let shard = this.shards[shardIdx];
+        let out: Array<RtSchedHeapSim> = [];
+        let i = 0;
+        while i < shard.heap.length() {
+            if i != at {
+                out.push(shard.heap[i]);
+            }
+            i = i + 1;
+        }
+        shard.heap = out;
+    }
+
+    fn ownersGet(shardIdx: Int, id: Int): Int {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.ownerIds, id);
+        if at >= 0 {
+            return shard.ownerVals[at];
+        }
+        return 0;
+    }
+
+    fn ownersInsert(shardIdx: Int, id: Int, owner: Int): Void {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.ownerIds, id);
+        if at >= 0 {
+            shard.ownerVals[at] = owner;
+            return;
+        }
+        shard.ownerIds.push(id);
+        shard.ownerVals.push(owner);
+    }
+
+    fn ownersRemove(shardIdx: Int, id: Int): Void {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.ownerIds, id);
+        if at >= 0 {
+            shard.ownerIds = rtSyncRemoveIntAt(shard.ownerIds, at);
+            shard.ownerVals = rtSyncRemoveIntAt(shard.ownerVals, at);
+        }
+    }
+
+    fn retainValue(value: Int): Void {
+        if value >= 0 && value < RT_SCHED_MIN_HEAP {
+            return;
+        }
+        if value >= 0 && value >= RT_SCHED_MAX_HEAP {
+            return;
+        }
+        if value < 0 {
+            return;
+        }
+        if (value & 7) != 0 {
+            this.events.push("retainAny:" + value.toString());
+        } else {
+            this.events.push("retain:" + value.toString());
+        }
+    }
+
+    fn byIdGet(shardIdx: Int, id: Int): Int {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.readyIds, id);
+        if at >= 0 {
+            return shard.readyIdOwners[at];
+        }
+        return -1;
+    }
+
+    fn byIdInsert(shardIdx: Int, id: Int, owner: Int): Void {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.readyIds, id);
+        if at >= 0 {
+            shard.readyIdOwners[at] = owner;
+            return;
+        }
+        shard.readyIds.push(id);
+        shard.readyIdOwners.push(owner);
+    }
+
+    fn byIdRemove(shardIdx: Int, id: Int): Void {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.readyIds, id);
+        if at >= 0 {
+            shard.readyIds = rtSyncRemoveIntAt(shard.readyIds, at);
+            shard.readyIdOwners = rtSyncRemoveIntAt(shard.readyIdOwners, at);
+        }
+    }
+
+    fn readyOwnerIndex(shardIdx: Int, owner: Int): Int {
+        return rtSyncFindInt(this.shards[shardIdx].readyOwners, owner);
+    }
+
+    fn readyEnsureOwner(shardIdx: Int, owner: Int): Int {
+        let shard = this.shards[shardIdx];
+        let at = rtSyncFindInt(shard.readyOwners, owner);
+        if at >= 0 {
+            return at;
+        }
+        shard.readyOwners.push(owner);
+        shard.readyQueues.push([]);
+        return shard.readyOwners.length() - 1;
+    }
+
+    fn readyRemoveOwnerAt(shardIdx: Int, at: Int): Void {
+        let shard = this.shards[shardIdx];
+        shard.readyOwners = rtSyncRemoveIntAt(shard.readyOwners, at);
+        let queues: Array<Array<RtSchedReadySim>> = [];
+        let i = 0;
+        while i < shard.readyQueues.length() {
+            if i != at {
+                queues.push(shard.readyQueues[i]);
+            }
+            i = i + 1;
+        }
+        shard.readyQueues = queues;
+    }
+
+    fn readyPush(shardIdx: Int, owner: Int, call: RtSchedReadySim): Void {
+        call.seq = this.nextSeqVal();
+        call.owner = owner;
+        this.byIdInsert(shardIdx, call.id, owner);
+        let oi = this.readyEnsureOwner(shardIdx, owner);
+        this.shards[shardIdx].readyQueues[oi].push(call);
+    }
+
+    fn readyHeadSeq(shardIdx: Int, owner: Int): Int {
+        let oi = this.readyOwnerIndex(shardIdx, owner);
+        if oi < 0 {
+            return -1;
+        }
+        let queue = this.shards[shardIdx].readyQueues[oi];
+        if queue.length() == 0 {
+            return -1;
+        }
+        return queue[0].seq;
+    }
+
+    fn readyValidHeadSeq(shardIdx: Int): Int {
+        let oi = this.readyMinOwnerIndex(shardIdx);
+        if oi < 0 {
+            return -1;
+        }
+        return this.shards[shardIdx].readyQueues[oi][0].seq;
+    }
+
+    fn readyMinOwnerIndex(shardIdx: Int): Int {
+        let shard = this.shards[shardIdx];
+        let best = -1;
+        let bestSeq = 0;
+        let has = false;
+        let i = 0;
+        while i < shard.readyOwners.length() {
+            let queue = shard.readyQueues[i];
+            if queue.length() > 0 {
+                if !has || queue[0].seq < bestSeq {
+                    has = true;
+                    bestSeq = queue[0].seq;
+                    best = i;
+                }
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    fn readyPopFrontAny(shardIdx: Int): RtSchedReadyResult {
+        let out = new RtSchedReadyResult();
+        let oi = this.readyMinOwnerIndex(shardIdx);
+        if oi < 0 {
+            return out;
+        }
+        let shard = this.shards[shardIdx];
+        let queue = shard.readyQueues[oi];
+        if queue.length() == 0 {
+            return out;
+        }
+        let call = queue[0];
+        let rest: Array<RtSchedReadySim> = [];
+        let i = 1;
+        while i < queue.length() {
+            rest.push(queue[i]);
+            i = i + 1;
+        }
+        if rest.length() == 0 {
+            this.readyRemoveOwnerAt(shardIdx, oi);
+        } else {
+            shard.readyQueues[oi] = rest;
+        }
+        this.byIdRemove(shardIdx, call.id);
+        out.has = true;
+        out.call = call;
+        return out;
+    }
+
+    fn readyTakeFor(shardIdx: Int, owner: Int, max: Int): Array<RtSchedReadySim> {
+        let out: Array<RtSchedReadySim> = [];
+        let steps = 0;
+        while out.length() < max && steps < 1000000 {
+            steps = steps + 1;
+            let shard = this.shards[shardIdx];
+            let oi = this.readyOwnerIndex(shardIdx, owner);
+            if oi < 0 {
+                break;
+            }
+            let queue = shard.readyQueues[oi];
+            if queue.length() == 0 {
+                break;
+            }
+            let call = queue[0];
+            let rest: Array<RtSchedReadySim> = [];
+            let i = 1;
+            while i < queue.length() {
+                rest.push(queue[i]);
+                i = i + 1;
+            }
+            if rest.length() == 0 {
+                this.readyRemoveOwnerAt(shardIdx, oi);
+            } else {
+                shard.readyQueues[oi] = rest;
+            }
+            this.byIdRemove(shardIdx, call.id);
+            out.push(call);
+        }
+        return out;
+    }
+
+    fn readyRemoveFrom(shardIdx: Int, owner: Int, id: Int): RtSchedReadyResult {
+        let out = new RtSchedReadyResult();
+        let oi = this.readyOwnerIndex(shardIdx, owner);
+        if oi < 0 {
+            return out;
+        }
+        let shard = this.shards[shardIdx];
+        let queue = shard.readyQueues[oi];
+        let pos = -1;
+        let i = 0;
+        while i < queue.length() {
+            if queue[i].id == id {
+                pos = i;
+            }
+            i = i + 1;
+        }
+        if pos < 0 {
+            return out;
+        }
+        let call = queue[pos];
+        let rest: Array<RtSchedReadySim> = [];
+        let j = 0;
+        while j < queue.length() {
+            if j != pos {
+                rest.push(queue[j]);
+            }
+            j = j + 1;
+        }
+        if rest.length() == 0 {
+            this.readyRemoveOwnerAt(shardIdx, oi);
+        } else {
+            shard.readyQueues[oi] = rest;
+        }
+        this.byIdRemove(shardIdx, id);
+        out.has = true;
+        out.call = call;
+        return out;
+    }
+
+    fn readyRemoveId(shardIdx: Int, id: Int): RtSchedReadyResult {
+        let out = new RtSchedReadyResult();
+        let owner = this.byIdGet(shardIdx, id);
+        if owner < 0 {
+            return out;
+        }
+        return this.readyRemoveFrom(shardIdx, owner, id);
+    }
+
+    fn readyMoveOwner(shardIdx: Int, id: Int, to: Int): Void {
+        let fromOwner = this.byIdGet(shardIdx, id);
+        if fromOwner < 0 {
+            return;
+        }
+        if fromOwner == to {
+            return;
+        }
+        let res = this.readyRemoveFrom(shardIdx, fromOwner, id);
+        if !res.has {
+            return;
+        }
+        let call = res.call;
+        call.owner = to;
+        this.byIdInsert(shardIdx, id, to);
+        let destOi = this.readyEnsureOwner(shardIdx, to);
+        let queue = this.shards[shardIdx].readyQueues[destOi];
+        let pos = queue.length();
+        let i = 0;
+        while i < queue.length() {
+            if pos == queue.length() && queue[i].seq > call.seq {
+                pos = i;
+            }
+            i = i + 1;
+        }
+        let rebuilt: Array<RtSchedReadySim> = [];
+        let j = 0;
+        while j < queue.length() {
+            if j == pos {
+                rebuilt.push(call);
+            }
+            rebuilt.push(queue[j]);
+            j = j + 1;
+        }
+        if pos == queue.length() {
+            rebuilt.push(call);
+        }
+        this.shards[shardIdx].readyQueues[destOi] = rebuilt;
+    }
+
+    fn readyIsEmpty(shardIdx: Int): Bool {
+        return this.shards[shardIdx].readyOwners.length() == 0;
+    }
+
+    fn registerTask(boxPtr: Int, arity3: Bool, owner: Int): Int {
+        if boxPtr == 0 {
+            return -1;
+        }
+        this.events.push("retain:" + boxPtr.toString());
+        let id = this.nextIdVal();
+        let si = this.shardIndex(id);
+        this.shards[si].tasks.push(new RtSchedPendingSim(id, boxPtr, arity3));
+        this.ownersInsert(si, id, owner);
+        return id;
+    }
+
+    fn signal(task: Int, value: Int, err: Int): Int {
+        let si = this.shardIndex(task);
+        let at = this.taskIndex(si, task);
+        if at < 0 {
+            return -1;
+        }
+        let pending = this.shards[si].tasks[at];
+        this.removeTaskAt(si, at);
+        this.retainValue(value);
+        let owner = this.ownersGet(si, task);
+        let call = new RtSchedReadySim(task, pending.boxPtr, value, false, err, 0, pending.arity3);
+        this.readyPush(si, owner, call);
+        return 0;
+    }
+
+    fn signalInt(task: Int, result: Int, err: Int): Int {
+        let si = this.shardIndex(task);
+        let at = this.taskIndex(si, task);
+        if at < 0 {
+            return -1;
+        }
+        let pending = this.shards[si].tasks[at];
+        this.removeTaskAt(si, at);
+        let owner = this.ownersGet(si, task);
+        let call = new RtSchedReadySim(task, pending.boxPtr, result, true, err, 0, pending.arity3);
+        this.readyPush(si, owner, call);
+        return 0;
+    }
+
+    fn signalError(task: Int, value: Int, err: Int, error: Int): Int {
+        let si = this.shardIndex(task);
+        let at = this.taskIndex(si, task);
+        if at < 0 {
+            return -1;
+        }
+        let pending = this.shards[si].tasks[at];
+        this.removeTaskAt(si, at);
+        this.retainValue(value);
+        let owner = this.ownersGet(si, task);
+        let call = new RtSchedReadySim(task, pending.boxPtr, value, false, err, error, pending.arity3);
+        this.readyPush(si, owner, call);
+        return 0;
+    }
+
+    fn after(task: Int, ms: Int, value: Int, err: Int, now: Int): Int {
+        let si = this.shardIndex(task);
+        if this.taskIndex(si, task) < 0 {
+            return -1;
+        }
+        let id = this.nextIdVal();
+        let seq = this.nextSeqVal();
+        let delay = ms;
+        if delay < 0 {
+            delay = 0;
+        }
+        let deadline = now + delay;
+        this.retainValue(value);
+        this.shards[si].timers.push(new RtSchedTimerSim(id, task, seq, value, err, deadline));
+        this.shards[si].heap.push(new RtSchedHeapSim(deadline, seq, id));
+        return id;
+    }
+
+    fn setTaskOwner(task: Int, owner: Int): Void {
+        let si = this.shardIndex(task);
+        this.ownersInsert(si, task, owner);
+        this.readyMoveOwner(si, task, owner);
+    }
+
+    fn promoteDue(now: Int): Array<Int> {
+        let stale: Array<Int> = [];
+        let due: Array<RtSchedDueSim> = [];
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            let steps = 0;
+            while steps < 1000000 {
+                steps = steps + 1;
+                let heap = this.shards[si].heap;
+                let best = -1;
+                let i = 0;
+                while i < heap.length() {
+                    if heap[i].deadline <= now {
+                        if best < 0 {
+                            best = i;
+                        } else if heap[i].deadline < heap[best].deadline {
+                            best = i;
+                        } else if heap[i].deadline == heap[best].deadline && heap[i].seq < heap[best].seq {
+                            best = i;
+                        } else if heap[i].deadline == heap[best].deadline && heap[i].seq == heap[best].seq && heap[i].id < heap[best].id {
+                            best = i;
+                        }
+                    }
+                    i = i + 1;
+                }
+                if best < 0 {
+                    break;
+                }
+                let entry = heap[best];
+                this.removeHeapAt(si, best);
+                due.push(new RtSchedDueSim(entry.deadline, entry.seq, entry.id, si));
+            }
+            si = si + 1;
+        }
+        let a = 0;
+        while a < due.length() {
+            let b = a + 1;
+            while b < due.length() {
+                let swap = false;
+                if due[b].deadline < due[a].deadline {
+                    swap = true;
+                } else if due[b].deadline == due[a].deadline && due[b].seq < due[a].seq {
+                    swap = true;
+                } else if due[b].deadline == due[a].deadline && due[b].seq == due[a].seq && due[b].id < due[a].id {
+                    swap = true;
+                } else if due[b].deadline == due[a].deadline && due[b].seq == due[a].seq && due[b].id == due[a].id && due[b].shardIdx < due[a].shardIdx {
+                    swap = true;
+                }
+                if swap {
+                    let tmp = due[a];
+                    due[a] = due[b];
+                    due[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let di = 0;
+        while di < due.length() {
+            let entry = due[di];
+            let sIdx = entry.shardIdx;
+            let tat = this.timerIndex(sIdx, entry.id);
+            if tat >= 0 {
+                let timer = this.shards[sIdx].timers[tat];
+                this.removeTimerAt(sIdx, tat);
+                if timer.seq != entry.seq {
+                    stale.push(timer.value);
+                } else {
+                    let pat = this.taskIndex(sIdx, timer.taskId);
+                    if pat < 0 {
+                        stale.push(timer.value);
+                    } else {
+                        let pending = this.shards[sIdx].tasks[pat];
+                        this.removeTaskAt(sIdx, pat);
+                        let owner = this.ownersGet(sIdx, timer.taskId);
+                        let call = new RtSchedReadySim(timer.taskId, pending.boxPtr, timer.value, false, timer.err, 0, false);
+                        this.readyPush(sIdx, owner, call);
+                    }
+                }
+            }
+            di = di + 1;
+        }
+        return stale;
+    }
+
+    fn takeNativeCalls(max: Int, now: Int): Array<RtSchedCallSim> {
+        let out: Array<RtSchedCallSim> = [];
+        if max <= 0 {
+            return out;
+        }
+        let stale = this.promoteDue(now);
+        let steps = 0;
+        while out.length() < max && steps < 1000000 {
+            steps = steps + 1;
+            let bestShard = -1;
+            let bestSeq = 0;
+            let hasBest = false;
+            let si = 0;
+            while si < RT_SCHED_SHARDS {
+                let seq = this.readyValidHeadSeq(si);
+                if seq >= 0 {
+                    if !hasBest || seq < bestSeq {
+                        hasBest = true;
+                        bestSeq = seq;
+                        bestShard = si;
+                    }
+                }
+                si = si + 1;
+            }
+            if bestShard < 0 {
+                break;
+            }
+            let res = this.readyPopFrontAny(bestShard);
+            if !res.has {
+                break;
+            }
+            this.ownersRemove(bestShard, res.call.id);
+            out.push(new RtSchedCallSim(res.call.boxPtr, res.call.value, res.call.rawInt, res.call.err, res.call.error, res.call.withError));
+        }
+        let vi = 0;
+        while vi < stale.length() {
+            this.events.push("releaseAny:" + stale[vi].toString());
+            vi = vi + 1;
+        }
+        return out;
+    }
+
+    fn takeNativeCallsFor(max: Int, owner: Int, now: Int): Array<RtSchedCallSim> {
+        let out: Array<RtSchedCallSim> = [];
+        if max <= 0 {
+            return out;
+        }
+        let stale = this.promoteDue(now);
+        let steps = 0;
+        while out.length() < max && steps < 1000000 {
+            steps = steps + 1;
+            let bestShard = -1;
+            let bestSeq = 0;
+            let hasBest = false;
+            let si = 0;
+            while si < RT_SCHED_SHARDS {
+                let seq = this.readyHeadSeq(si, owner);
+                if seq >= 0 {
+                    if !hasBest || seq < bestSeq {
+                        hasBest = true;
+                        bestSeq = seq;
+                        bestShard = si;
+                    }
+                }
+                si = si + 1;
+            }
+            if bestShard < 0 {
+                break;
+            }
+            let taken = this.readyTakeFor(bestShard, owner, 1);
+            if taken.length() == 0 {
+                break;
+            }
+            let call = taken[0];
+            this.ownersRemove(bestShard, call.id);
+            out.push(new RtSchedCallSim(call.boxPtr, call.value, call.rawInt, call.err, call.error, call.withError));
+        }
+        let vi = 0;
+        while vi < stale.length() {
+            this.events.push("releaseAny:" + stale[vi].toString());
+            vi = vi + 1;
+        }
+        return out;
+    }
+
+    fn drainCalls(max: Int, owner: Int, now: Int): Array<RtSchedCallSim> {
+        return this.takeNativeCallsFor(max, owner, now);
+    }
+
+    fn cancel(id: Int): Int {
+        let found = false;
+        let timerValues: Array<Int> = [];
+        this.ownersRemove(this.shardIndex(id), id);
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            let tat = this.timerIndex(si, id);
+            if tat >= 0 {
+                found = true;
+                timerValues.push(this.shards[si].timers[tat].value);
+                this.removeTimerAt(si, tat);
+            }
+            si = si + 1;
+        }
+        let sIdx = this.shardIndex(id);
+        let hasPending = false;
+        let pendingBox = 0;
+        let pat = this.taskIndex(sIdx, id);
+        if pat >= 0 {
+            found = true;
+            hasPending = true;
+            pendingBox = this.shards[sIdx].tasks[pat].boxPtr;
+            this.removeTaskAt(sIdx, pat);
+        }
+        let readyRes = this.readyRemoveId(sIdx, id);
+        if readyRes.has {
+            found = true;
+        }
+        let vi = 0;
+        while vi < timerValues.length() {
+            this.events.push("releaseAny:" + timerValues[vi].toString());
+            vi = vi + 1;
+        }
+        if hasPending {
+            this.events.push("closureRelease:" + pendingBox.toString());
+        }
+        if readyRes.has {
+            this.events.push("closureRelease:" + readyRes.call.boxPtr.toString());
+            if !readyRes.call.rawInt {
+                this.events.push("releaseAny:" + readyRes.call.value.toString());
+            }
+        }
+        if found {
+            return 0;
+        }
+        return -1;
+    }
+
+    fn ownerHasPending(owner: Int): Bool {
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            if this.readyHeadSeq(si, owner) >= 0 {
+                return true;
+            }
+            if rtSyncFindInt(this.shards[si].ownerVals, owner) >= 0 {
+                return true;
+            }
+            si = si + 1;
+        }
+        return false;
+    }
+
+    fn readyWorkPendingFor(owner: Int, anyWaiter: Bool): Bool {
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            if this.readyHeadSeq(si, owner) >= 0 {
+                return true;
+            }
+            if anyWaiter && !this.readyIsEmpty(si) {
+                return true;
+            }
+            si = si + 1;
+        }
+        return false;
+    }
+
+    fn nextTimerDelay(now: Int): Int {
+        let has = false;
+        let best = 0;
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            let heap = this.shards[si].heap;
+            let bi = -1;
+            let i = 0;
+            while i < heap.length() {
+                if bi < 0 {
+                    bi = i;
+                } else if heap[i].deadline < heap[bi].deadline {
+                    bi = i;
+                } else if heap[i].deadline == heap[bi].deadline && heap[i].seq < heap[bi].seq {
+                    bi = i;
+                } else if heap[i].deadline == heap[bi].deadline && heap[i].seq == heap[bi].seq && heap[i].id < heap[bi].id {
+                    bi = i;
+                }
+                i = i + 1;
+            }
+            if bi >= 0 {
+                if !has || heap[bi].deadline < best {
+                    has = true;
+                    best = heap[bi].deadline;
+                }
+            }
+            si = si + 1;
+        }
+        if !has {
+            return -1;
+        }
+        if best > now {
+            return best - now;
+        }
+        return 0;
+    }
+
+    fn heapRootWordsScheduler(): Array<Int> {
+        let out: Array<Int> = [];
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            let shard = this.shards[si];
+            let ti = 0;
+            while ti < shard.tasks.length() {
+                out.push(shard.tasks[ti].boxPtr);
+                ti = ti + 1;
+            }
+            let oi = 0;
+            while oi < shard.readyOwners.length() {
+                let queue = shard.readyQueues[oi];
+                let qi = 0;
+                while qi < queue.length() {
+                    out.push(queue[qi].boxPtr);
+                    if !queue[qi].rawInt {
+                        out.push(queue[qi].value);
+                    }
+                    qi = qi + 1;
+                }
+                oi = oi + 1;
+            }
+            let mi = 0;
+            while mi < shard.timers.length() {
+                out.push(shard.timers[mi].value);
+                mi = mi + 1;
+            }
+            si = si + 1;
+        }
+        return rtThreadDedupSorted(out);
+    }
+
+    fn clearAll(): Void {
+        let i = 0;
+        while i < RT_SCHED_SHARDS {
+            this.shards[i] = new RtSchedShardSim();
+            i = i + 1;
+        }
+    }
+
+    fn sortedPending(shardIdx: Int): Array<RtSchedPendingSim> {
+        let out: Array<RtSchedPendingSim> = [];
+        let i = 0;
+        while i < this.shards[shardIdx].tasks.length() {
+            out.push(this.shards[shardIdx].tasks[i]);
+            i = i + 1;
+        }
+        let a = 0;
+        while a < out.length() {
+            let b = a + 1;
+            while b < out.length() {
+                if out[b].id < out[a].id {
+                    let tmp = out[a];
+                    out[a] = out[b];
+                    out[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        return out;
+    }
+
+    fn sortedTimers(shardIdx: Int): Array<RtSchedTimerSim> {
+        let out: Array<RtSchedTimerSim> = [];
+        let i = 0;
+        while i < this.shards[shardIdx].timers.length() {
+            out.push(this.shards[shardIdx].timers[i]);
+            i = i + 1;
+        }
+        let a = 0;
+        while a < out.length() {
+            let b = a + 1;
+            while b < out.length() {
+                if out[b].id < out[a].id {
+                    let tmp = out[a];
+                    out[a] = out[b];
+                    out[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        return out;
+    }
+
+    fn sortedHeap(shardIdx: Int): Array<RtSchedHeapSim> {
+        let out: Array<RtSchedHeapSim> = [];
+        let i = 0;
+        while i < this.shards[shardIdx].heap.length() {
+            out.push(this.shards[shardIdx].heap[i]);
+            i = i + 1;
+        }
+        let a = 0;
+        while a < out.length() {
+            let b = a + 1;
+            while b < out.length() {
+                let swap = false;
+                if out[b].deadline < out[a].deadline {
+                    swap = true;
+                } else if out[b].deadline == out[a].deadline && out[b].seq < out[a].seq {
+                    swap = true;
+                } else if out[b].deadline == out[a].deadline && out[b].seq == out[a].seq && out[b].id < out[a].id {
+                    swap = true;
+                }
+                if swap {
+                    let tmp = out[a];
+                    out[a] = out[b];
+                    out[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        return out;
+    }
+
+    fn dumpText(): String {
+        let s = "SC[nid=" + this.nextId.toString() + "|ns=" + this.nextSeq.toString();
+        let si = 0;
+        while si < RT_SCHED_SHARDS {
+            let shard = this.shards[si];
+            s = s + "|S" + si.toString() + "[T[";
+            let tasks = this.sortedPending(si);
+            let ti = 0;
+            while ti < tasks.length() {
+                if ti > 0 {
+                    s = s + ",";
+                }
+                s = s + tasks[ti].id.toString() + ":" + tasks[ti].boxPtr.toString() + ":" + rtSchedBit(tasks[ti].arity3);
+                ti = ti + 1;
+            }
+            s = s + "]|TM[";
+            let timers = this.sortedTimers(si);
+            let mi = 0;
+            while mi < timers.length() {
+                if mi > 0 {
+                    s = s + ",";
+                }
+                s = s + timers[mi].id.toString() + ":" + timers[mi].taskId.toString() + ":" + timers[mi].seq.toString() + ":" + timers[mi].value.toString() + ":" + timers[mi].err.toString() + ":" + timers[mi].deadline.toString();
+                mi = mi + 1;
+            }
+            s = s + "]|H[";
+            let heap = this.sortedHeap(si);
+            let hi = 0;
+            while hi < heap.length() {
+                if hi > 0 {
+                    s = s + ",";
+                }
+                s = s + heap[hi].deadline.toString() + ":" + heap[hi].seq.toString() + ":" + heap[hi].id.toString();
+                hi = hi + 1;
+            }
+            s = s + "]|R[";
+            let ownersSorted = rtSyncSortedInts(shard.readyOwners);
+            let oi = 0;
+            while oi < ownersSorted.length() {
+                if oi > 0 {
+                    s = s + ";";
+                }
+                let owner = ownersSorted[oi];
+                let at = this.readyOwnerIndex(si, owner);
+                s = s + owner.toString() + "#";
+                let queue = shard.readyQueues[at];
+                let qi = 0;
+                while qi < queue.length() {
+                    if qi > 0 {
+                        s = s + ",";
+                    }
+                    let call = queue[qi];
+                    s = s + call.id.toString() + ":" + call.boxPtr.toString() + ":" + call.value.toString() + ":" + rtSchedBit(call.rawInt) + ":" + call.err.toString() + ":" + call.error.toString() + ":" + rtSchedBit(call.withError) + ":" + call.seq.toString() + ":" + call.owner.toString();
+                    qi = qi + 1;
+                }
+                oi = oi + 1;
+            }
+            s = s + "]|O[";
+            let ownerIdsSorted = rtSyncSortedInts(shard.ownerIds);
+            let ki = 0;
+            while ki < ownerIdsSorted.length() {
+                if ki > 0 {
+                    s = s + ",";
+                }
+                let oid = ownerIdsSorted[ki];
+                let oat = rtSyncFindInt(shard.ownerIds, oid);
+                s = s + oid.toString() + ":" + shard.ownerVals[oat].toString();
+                ki = ki + 1;
+            }
+            s = s + "]]";
+            si = si + 1;
+        }
+        s = s + "]";
+        return s;
+    }
+}
+
 export class RtHeapRoots {
     static fn futuresWords(): Array<Int> {
         return[];
@@ -14533,13 +15700,14 @@ export class RtHeapRoots {
         return rtThreadSortedUnsigned(out);
     }
 
-    static fn heapRootWordsAll(sameFile: Array<Int>, schedulerWords: Array<Int>, syncWords: Array<Int>): Array<Int> {
+    static fn heapRootWordsAll(sameFile: Array<Int>, sched: RtSchedSim, syncWords: Array<Int>): Array<Int> {
         let out: Array<Int> = [];
         let i = 0;
         while i < sameFile.length() {
             out.push(sameFile[i]);
             i = i + 1;
         }
+        let schedulerWords = sched.heapRootWordsScheduler();
         i = 0;
         while i < schedulerWords.length() {
             out.push(schedulerWords[i]);
@@ -14562,6 +15730,9 @@ export class RtHeapRoots {
         }
         if ctx.heapIndexOf(word) >= 0 {
             return word;
+        }
+        if ctx.genrefIsBorrowed(word) {
+            return -1;
         }
         if ctx.boxAddrOf(word) < 0 {
             return -1;
@@ -14622,7 +15793,7 @@ export class RtHeapRoots {
         }
         let src = 0;
         while src < n {
-            if nodeKind[src] == 1 {
+            if nodeKind[src] == 1 || nodeKind[src] == 3 || nodeKind[src] == 4 {
                 let arr = ctx.heapElems[nodeElemAt[src]];
                 let ei = 0;
                 while ei < arr.lenVal {
@@ -14638,6 +15809,28 @@ export class RtHeapRoots {
                         }
                     }
                     ei = ei + 1;
+                }
+            } else if nodeKind[src] == 5 {
+                let arr = ctx.heapElems[nodeElemAt[src]];
+                let ci = 0;
+                while ci + 1 < arr.lenVal {
+                    let tag = arr.getUnchecked(ci, 8);
+                    if tag != 9 {
+                        if tag == 7 || tag == 8 || tag == 5 || tag == 3 || tag == 4 {
+                            let word = arr.getUnchecked(ci + 1, 8);
+                            let target = RtHeapRoots.trialEdgeTarget(ctx, word);
+                            if target >= 0 {
+                                let tia = rtSyncFindInt(nodeAddr, target);
+                                if tia >= 0 {
+                                    if trial[tia] > 0 {
+                                        trial[tia] = trial[tia] - 1;
+                                    }
+                                    edges[src].push(tia);
+                                }
+                            }
+                        }
+                    }
+                    ci = ci + 2;
                 }
             }
             src = src + 1;

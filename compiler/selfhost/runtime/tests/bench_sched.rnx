@@ -1,0 +1,52 @@
+//! Phase 10u perf smoke: pocket op throughput (register,
+//! signal, take-all, timer after/promote) against the Rust
+//! oracle bench mode under target/10u-out/. 20 rounds on a
+//! fresh sim per round.
+import { RtSchedSim } from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchSchedPocket(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sim = new RtSchedSim();
+        let i = 0;
+        while i < 1000 {
+            let owner = 1 + (i % 4);
+            let bx = 9000000000 + i * 16;
+            let id = sim.registerTask(bx, false, owner);
+            checksum = checksum * 31 + id;
+            let sret = sim.signal(id, i, 0);
+            checksum = checksum * 31 + sret;
+            i = i + 1;
+        }
+        let calls = sim.takeNativeCalls(100000, 1000);
+        checksum = checksum * 31 + calls.length();
+        let ci = 0;
+        while ci < calls.length() {
+            checksum = checksum * 31 + calls[ci].value;
+            checksum = checksum * 31 + calls[ci].boxPtr;
+            ci = ci + 1;
+        }
+        let j = 0;
+        while j < 500 {
+            let bx2 = 9100000000 + j * 16;
+            let id2 = sim.registerTask(bx2, false, 7);
+            let tret = sim.after(id2, j % 50, 7000 + j, 0, 1000);
+            checksum = checksum * 31 + tret;
+            j = j + 1;
+        }
+        let calls2 = sim.takeNativeCalls(100000, 1049);
+        checksum = checksum * 31 + calls2.length();
+        let cj = 0;
+        while cj < calls2.length() {
+            checksum = checksum * 31 + calls2[cj].value;
+            cj = cj + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_sched ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == -2449368819613550640, "bench checksum stable");
+}

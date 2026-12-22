@@ -4273,3 +4273,285 @@ over the HEAP_TRACK edge sources once that substrate lands.
 The shared pool's modeled worker counter wants the @std/sync
 mutex substrate for per-pool queue locks before any
 concurrent caller leans on `RtThreadSim` directly.
+
+## Slice 10u boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/scheduler.rs` (1,509 lines at HEAD
+edcd9df0) and the root-word union site it feeds
+(`heap_root_words_scheduler` at scheduler.rs:469, called by
+`heap_root_words_all` at collections.rs:4046 alongside the
+same-file, sync, futures, and error sources). The module is the
+`__rnx_sched_*` task/timer substrate (9 exports; the Rust suite
+at lines 897-1509 has 26 tests, two of them the pure
+`ReadyQueue` unit tests). It splits into:
+
+- Pure bookkeeping, the pocket: `Pending` tasks
+  (task id -> closure box pointer plus arity3 flag), the
+  `ReadyQueue` (per-owner FIFO queues plus an id->owner index;
+  `push` stamps a global sequence number, `popFrontAny` picks
+  the owner whose front has the smallest sequence,
+  `takeFor`/`removeFrom`/`removeId` keep the other owners
+  queued, `moveOwner` re-inserts by sequence so global order
+  survives an owner change), `Timer` sleep registrations
+  (timer id -> task id, sequence, value, err) behind a
+  `BinaryHeap<Reverse<(deadline, seq, timerId)>>` deadline
+  heap, the owners map (task id -> owner thread id), and the
+  `State` shards (4 shards, `shardIndex` by multiplicative
+  hash top bits; single-task ops lock one shard, global-order
+  ops lock all in index order). Operations transcribed:
+  register (box 0 returns -1 before the retain; ids and
+  sequences come from `NEXT_ID`/`NEXT_SEQ` starting at 1 and
+  skipping non-positive draws), signal / signalInt /
+  signalError (first signal wins because the pending row is
+  removed; signal and signalError retain the value through
+  `retain_value`, signalInt stores a raw int), `after`
+  (timer only for a still-pending task, deadline from a
+  clamped non-negative delay), cancel (owner row, timer rows
+  in every shard, pending box, and ready call are removed;
+  releases run outside the locks in timer, pending,
+  ready-box, ready-value order; cancelling a task leaves its
+  timers orphaned), `takeNativeCalls` /
+  `takeNativeCallsFor` (promote due timers first, then take
+  by global sequence or by owner front sequence; stale timer
+  values release after the take), `promoteDue` (due heap
+  entries gathered across shards, sorted by deadline then
+  sequence then id, stale entries released as values, live
+  dues pushed to ready under the task owner recorded in the
+  owners map), `setTaskOwner`, and the pending queries
+  `ownerHasPending` / `readyWorkPendingFor` /
+  `nextTimerDelay`.
+- Root words (scheduler.rs:469-489): under all shard locks in
+  index order, `tasks[].box_ptr`, then per ready call its
+  `box_ptr` plus its `value` when `raw_int` is false, then
+  `timers[].value`; the concatenation is sorted and deduped
+  with no zero or inline filtering. A task's box sits in
+  tasks XOR ready at any instant.
+- Execution and OS substrate, stays Rust: `__rnx_sched_drain`
+  (closure invocation, box release, delivered-value release,
+  and the reentrant-callback loop), `pokeOwner` /
+  `pokeActivity` and the wake-slot condvar table,
+  `__rnx_sched_waitActivity` (reactor inline polling, owner
+  binding, generation waits), `schedOwner` thread-local owner
+  allocation, and the reactor poke hooks. The model therefore
+  takes the owner id and the clock reading as explicit
+  scripted parameters (register owner, `after` now,
+  promote/take now) and records poke decisions not at all.
+
+Port shape, top-down: (1) `RtSchedSim` in `lib.rnx` as an
+explicit-state model over the same structures: four
+`RtSchedShardSim` shards, each with pending tasks, timers, a
+deadline heap list, per-owner ready queues with their
+id->owner index, and the owners map, with the 10t
+event-log style for retain/release decisions
+(`retain_value` transcribed: unsigned below 4096 or at or
+above 2^62 is a no-op, a box-marked word takes the any
+retain, anything else the plain retain). Heap order in the
+model is the (deadline, seq, id) tuple order Rust's
+`Reverse` heap pops in; sequence numbers are globally
+unique, so cross-shard and cross-owner order is total.
+(2) `RtHeapRoots.heapRootWordsAll` takes the pocket sim in
+place of the caller-supplied scheduler word list and unions
+`sched.heapRootWordsScheduler()` exactly where Rust puts
+`heap_root_words_scheduler()`; the 10t corpora are re-seeded
+with pocket tasks carrying the same artificial words so
+their dumps stay byte-identical. (3) Trial-walk edges where
+they fall out: the modeled heap nodes gain obj (kind 3,
+words from offset 16), enum (kind 4, words from offset 24),
+and closure-box (kind 5, capture tag/word pairs, GenRef
+captures skipped, only obj/array/closure/str/ptr tags
+visited) edge sources over the words the tests register,
+and `trialEdgeTarget` gains the GenRef borrow arm as an
+explicit modeled borrowed set on the context (empty unless
+a test scripts a borrowed word), checked after the direct
+tracked hit and before the box payload arm, exactly as
+Rust orders it.
+
+Deferred, named: the drain execution loop and closure
+invocation/release cascade, wake slots and condvars, the
+wait-activity reactor loop, thread-local owner allocation,
+real clock reads (`Instant::now` stays the caller's scripted
+input), the GenRef slot table proper, and the real
+`HEAP_TRACK` registry substrate (the modeled heap arrays on
+`RtNativeJsonContext` remain the trial-walk node store).
+Modeled versus proven: wake order is not modeled at all
+(the substrate is out), timer firing is decision-level
+against the scripted clock (a due timer at exactly its
+deadline promotes, `deadline <= now`), and snapshot
+enumeration is sequential per shard, not atomic, exactly as
+in Rust.
+
+## Slice 10u: scheduler root-word pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtSchedSim` in `lib.rnx`: four `RtSchedShardSim` shards
+   carrying the Rust structures (pending tasks, timers, the
+   deadline heap list in (deadline, seq, id) pop order,
+   per-owner ready queues with the id-to-owner index by-id
+   table, and the owners map), a global id/sequence pair
+   from 1, and the transcribed operations: register (box 0
+   returns -1 before the retain event), signal, signalInt,
+   and signalError (first signal wins; signalInt stores a
+   raw int with no retain; the value retain classification
+   transcribes `retain_value`, including the 4096 and 2^62
+   unsigned bounds), `after` (scripted now, clamped delay,
+   timer only for a pending task), cancel (owner row, timer
+   rows in all shards, pending and ready rows, releases in
+   Rust order: timer values, pending box, ready box, ready
+   value, with the orphan-timer behavior kept), `promoteDue`
+   (due entries gathered across shards and sorted by
+   deadline, sequence, id, then shard index; stale timer
+   values collected and released by the take ops after their
+   loop, as in Rust), `takeNativeCalls` /
+   `takeNativeCallsFor` by global sequence or owner front
+   sequence, `setTaskOwner` through the sequence-preserving
+   `moveOwner`, and the pending queries. `drainCalls` is the
+   modeled take-level form of the execution loop: it takes
+   for one owner and invokes nothing (named in Deferred).
+2. Root wiring. `heapRootWordsScheduler` collects, per
+   shard in index order, task boxes, ready boxes and
+   non-raw values, and timer values, then sorts unsigned
+   and dedups with no zero or inline filtering, matching
+   `heap_root_words_scheduler`. `RtHeapRoots.heapRootWordsAll`
+   now takes the pocket sim in place of the caller-supplied
+   scheduler word list and unions its words where Rust
+   unions `heap_root_words_scheduler()`. The two 10t call
+   sites seed a sim with pocket tasks carrying the same
+   artificial box words the 10t corpus used as supplied
+   words, so the 10t gated dumps are byte-identical
+   (re-verified below).
+3. Trial-walk edges. `RtNativeJsonContext` gains
+   `trackWords`/`registerWordsAddr` (obj kind 3 and enum
+   kind 4 word lists), `trackBoxCaptures` (kind 5 tag/word
+   pairs), and a modeled `genBorrowed` word set.
+   `heapCycleSuspects` now walks array (kind 1) plus obj
+   and enum words, and closure-box captures skipping GenRef
+   captures (native tag 9) and visiting only obj (7),
+   array (8), closure (5), str (3), and ptr (4) tags, as in
+   Rust. `trialEdgeTarget` gains the GenRef borrow arm
+   between the direct tracked hit and the box payload arm,
+   over the modeled borrowed set (empty by default, so all
+   prior corpora are unchanged); the GenRef slot table
+   proper stays deferred.
+
+Modeled versus proven, explicitly: the owner id and every
+clock reading are scripted parameters (Rust reads
+`Instant::now` and a thread-local owner; both stay
+substrate), wake/poke decisions are not modeled (the
+condvar and reactor substrate is out), `drainCalls` proves
+take ordering only, never closure invocation or its
+release cascade, timer firing is exact-deadline decision
+logic against the scripted clock, and id/sequence overflow
+past i64 is unreachable in the model (Rust skips
+non-positive draws; the model counters start at 1 and the
+corpora stay far from wrap).
+
+Equivalence evidence:
+
+- The oracle (`target/10u-out/`, sources kept, binary and
+  generated dumps removed) extracts scheduler.rs lines
+  1-896 verbatim with transforms: scaffold `IntHashMap`
+  over std `HashMap` (T1; every dump sorts), Any/closure
+  substrate stubs logging retain/release events (T2),
+  reactor stub (T3), `Instant::now()` replaced by the
+  scripted clock (T4), driver wrappers inside the
+  scheduler module for the private promote/query helpers
+  and the state dump (T5), and a test-reset that also
+  restores `NEXT_ID`/`NEXT_SEQ` so each case starts at 1
+  (T6). The oracle register path uses the real
+  `sched_owner` (= 1 on the driver thread) plus
+  `setTaskOwner` for scripted owners, identical final
+  state to the model's explicit owner parameter.
+  Generation ran twice byte-identical.
+- Corpus: `tests/schedsim_fixtures/` (12 cases, seeds
+  `92000 + i * 104729`, 120 seeded ops each over 12 kinds:
+  register, signal, signalInt, signalError, after, cancel,
+  take-any, take-for, promote, set-owner, clock advance,
+  and the pending queries). Every op line pins the result,
+  the retain/release event stream, the full four-shard
+  dump, and the scheduler root list. Across the corpus:
+  1,440 ops, 40 nonempty takes, 43 closure releases, 14
+  any-release events (stale timers and cancels), and
+  boundary values at 4096, 4097, 2^62, and -5. Clock
+  advances and exact-deadline promotions are scripted ops,
+  never wall-clock reads. `tests/schedsim_oracle.rnx`
+  recomputes all 12 cases; the gated direction
+  (`RNX_10U_SIM_DUMP_DIR`) diffed identical against the
+  fixtures and against a fresh oracle generation.
+- Ported Rust tests 1:1 (bookkeeping surface) in
+  `tests/scheduler.rnx` (27 tests): the four `ReadyQueue`
+  unit tests over shard 0, `ready_queue_is_fifo_by_signal_order`,
+  `error_signal_delivers_handle_as_third_argument`,
+  `first_signal_wins`, `timers_use_deadline_then_insertion_order`,
+  `timer_for_signalled_task_is_skipped`,
+  `cancel_blocks_later_signals`,
+  `owner_filtered_take_only_delivers_that_owner`,
+  `cancel_removes_queued_call`,
+  `global_take_is_signal_order_across_shards_and_owners`,
+  `timer_promotion_keeps_deadline_then_insertion_order_across_shards`,
+  `owner_move_after_signal_moves_queued_call`,
+  `cancel_by_timer_id_blocks_promotion`,
+  `cancel_after_signal_suppresses_only_cancelled_call`,
+  `empty_takes_stay_empty_and_huge_max_is_bounded`,
+  and `root_words_snapshot_tracks_task_ready_and_timer_words`
+  (orphan timer value included), plus modeled forms of
+  `drain_is_reentrant` and
+  `drain_only_runs_registering_thread_tasks` at the take
+  level, a sequential form of
+  `root_words_snapshot_during_concurrent_insert_remove`,
+  and directed pins for the exact-deadline boundary, the
+  pending queries, the `heapRootWordsAll` wiring, and the
+  obj/enum/box trial edges with the GenRef borrow arm.
+  Deferred from the Rust suite, named: the two
+  wait-activity poke tests, the reentrant-destructor
+  cancel and stale-timer tests, and the concurrent
+  snapshot test proper (thread and condvar substrate).
+- Regression: bounded `rnx test --project runtime` passes
+  296 tests (267 prior + 27 directed + schedsim oracle +
+  bench). The 10t gated dumps (`RNX_10T_SIM_DUMP_DIR`)
+  diffed byte-identical against the committed
+  `threadtask_fixtures/` after the signature change. One
+  rerun note: the first gated attempt ran from the wrong
+  directory (repository root instead of the package) and
+  exited 1 with no dumps; the rerun from the package
+  directory passed in full, both runs recorded here.
+
+Perf: same op sequence on both sides with equal checksums
+(20 rounds on a fresh state per round: 1,000 register +
+signal ops over 4 owners, one take-all, then 500 timer
+registrations promoted by a second take-all at a scripted
+clock; checksum `-2449368819613550640` both sides). Rust
+oracle bench mode: 12 ms (two runs). rnx bench
+(`tests/bench_sched.rnx`, JIT): about 394 ms harness time,
+roughly 33x the oracle. The gap is the model's linear
+per-shard scans and queue rebuilds on the 1,000-entry
+ready lists in `takeNativeCalls` against in-place Rust
+queues, the same shape as the 10t 56x note; queue order
+itself uses Rust's own sequence-stamped per-owner queues,
+so the modeled structure matches where order matters.
+
+Files: `lib.rnx` (sched pocket, heap-track word/capture
+registration, trial edges, root wiring), `tests/scheduler.rnx`,
+`tests/schedsim_oracle.rnx`, `tests/bench_sched.rnx`,
+`tests/schedsim_fixtures/` (12 files), the two 10t call-site
+updates, this README section (boundary plus landed).
+Verification: bounded `rnx test` in the package (296
+passed), gated 10t and 10u dumps identical, `rnx fmt
+--check` clean on touched files. No Rust sources were
+touched.
+
+Deferred, named: the drain execution loop proper (closure
+invocation, delivered-value and box releases, reentrant
+callback effects), wake slots, condvars and the
+wait-activity reactor loop, thread-local owner allocation,
+real clock reads, the GenRef slot table proper, and the
+real `HEAP_TRACK` registry substrate behind the modeled
+heap arrays.
+
+Recommended 10v: the reactor request-table pocket (the
+bookkeeping inside `reactor.rs` over the still-Rust mio
+driver), or the heap-cycle marking completion over real
+`HEAP_TRACK` registration once the collections
+representation substrate lands. The scheduler execution
+loop proper wants the drain invocation surface threaded
+through modeled closures before it can move.

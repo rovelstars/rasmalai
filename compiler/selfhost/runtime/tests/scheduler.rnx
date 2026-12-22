@@ -1,0 +1,469 @@
+//! Phase 10u directed tests for the scheduler root-word
+//! pocket. Ported 1:1 from the Rust suite in
+//! compiler/runtime/src/scheduler.rs over the modeled
+//! single-threaded RtSchedSim; execution-loop tests (drain
+//! callbacks, wait-activity pokes, reentrant destructors)
+//! are modeled at the take level or deferred named in the
+//! README. The clock is a scripted parameter, never a read.
+import {
+    RtSchedSim,
+    RtSchedReadySim,
+    RtSchedCallSim,
+    RtHeapRoots,
+    RtNativeJsonContext,
+    TapeHandleTable
+} from "../lib";
+
+fn schedContains(words: Array<Int>, word: Int): Bool {
+    let i = 0;
+    while i < words.length() {
+        if words[i] == word {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn schedWordsEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn schedCallValues(calls: Array<RtSchedCallSim>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < calls.length() {
+        out.push(calls[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn schedReadyValues(calls: Array<RtSchedReadySim>): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < calls.length() {
+        out.push(calls[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn schedQueued(id: Int, value: Int): RtSchedReadySim {
+    return new RtSchedReadySim(id, 0, value, false, 0, 0, false);
+}
+
+test fn readyQueueFifoBySignalOrderModeled() {
+    let sim = new RtSchedSim();
+    let ta = sim.registerTask(8300000001000, false, 1);
+    let tb = sim.registerTask(8300000002000, false, 1);
+    assert(ta > 0 && tb > ta, "ids increase");
+    assert(sim.signal(tb, 20, 0) == 0, "signal b");
+    assert(sim.signal(ta, 10, 7) == 0, "signal a");
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [20, 10]), "fifo by signal order");
+    assert(calls[1].err == 7, "err rides along");
+}
+
+test fn errorSignalDeliversHandleThirdModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000011000, true, 1);
+    assert(sim.signalError(t, 7, 1, 42) == 0, "signal error");
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(calls.length() == 1, "one call");
+    assert(calls[0].value == 7 && calls[0].err == 1, "value and err");
+    assert(calls[0].withError && calls[0].error == 42, "error handle third");
+}
+
+test fn firstSignalWinsModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000012000, false, 1);
+    assert(sim.signal(t, 1, 0) == 0, "first signal");
+    assert(sim.signal(t, 2, 0) == -1, "second signal loses");
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [1]), "first value wins");
+}
+
+test fn drainReentrantModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000013000, false, 1);
+    assert(sim.signal(t, 1, 0) == 0, "signal");
+    let first = sim.drainCalls(1, 1, 1000);
+    assert(schedWordsEq(schedCallValues(first), [1]), "first delivery");
+    let t2 = sim.registerTask(8300000014000, false, 1);
+    assert(sim.signal(t2, 2, 0) == 0, "reentrant signal");
+    let rest = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(rest), [2]), "reentrant delivery next batch");
+}
+
+test fn timersUseDeadlineThenInsertionModeled() {
+    let sim = new RtSchedSim();
+    let ta = sim.registerTask(8300000015000, false, 1);
+    let tb = sim.registerTask(8300000016000, false, 1);
+    assert(sim.after(ta, 0, 11, 0, 1000) > 0, "after a");
+    assert(sim.after(tb, 0, 22, 0, 1000) > 0, "after b");
+    let early = sim.drainCalls(10, 1, 999);
+    assert(early.length() == 0, "nothing due before deadline");
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [11, 22]), "deadline then insertion order");
+}
+
+test fn timerForSignalledTaskSkippedModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000017000, false, 1);
+    assert(sim.after(t, 0, 11, 0, 1000) > 0, "after");
+    assert(sim.signal(t, 33, 1) == 0, "signal wins");
+    sim.clearEvents();
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [33]), "only signalled value delivered");
+    assert(calls[0].err == 1, "signal err");
+    assert(sim.eventDump().indexOf("releaseAny:11") >= 0, "stale timer value released");
+}
+
+test fn cancelBlocksLaterSignalsModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000018000, false, 1);
+    assert(sim.cancel(t) == 0, "cancel");
+    assert(sim.signal(t, 1, 0) == -1, "signal after cancel");
+    assert(sim.drainCalls(10, 1, 1000).length() == 0, "nothing drains");
+    assert(sim.cancel(t) == -1, "second cancel");
+}
+
+test fn perOwnerTakePreservesPushOrderModeled() {
+    let sim = new RtSchedSim();
+    sim.readyPush(0, 7, schedQueued(1, 10));
+    sim.readyPush(0, 9, schedQueued(2, 20));
+    sim.readyPush(0, 7, schedQueued(3, 30));
+    sim.readyPush(0, 9, schedQueued(4, 40));
+    sim.readyPush(0, 7, schedQueued(5, 50));
+    assert(schedWordsEq(schedReadyValues(sim.readyTakeFor(0, 7, 2)), [10, 30]), "owner 7 first two");
+    let popped = sim.readyPopFrontAny(0);
+    assert(popped.has && popped.call.value == 20, "global front is owner 9 head");
+    assert(schedWordsEq(schedReadyValues(sim.readyTakeFor(0, 7, 10)), [50]), "owner 7 rest");
+    let last = sim.readyPopFrontAny(0);
+    assert(last.has && last.call.value == 40, "last queued");
+    assert(!sim.readyPopFrontAny(0).has, "queue empty");
+    assert(sim.readyTakeFor(0, 9, 10).length() == 0, "owner 9 empty");
+}
+
+test fn globalPopIsPushOrderModeled() {
+    let sim = new RtSchedSim();
+    sim.readyPush(0, 3, schedQueued(1, 11));
+    sim.readyPush(0, 1, schedQueued(2, 22));
+    sim.readyPush(0, 3, schedQueued(3, 33));
+    sim.readyPush(0, 2, schedQueued(4, 44));
+    let got: Array<Int> = [];
+    let steps = 0;
+    while steps < 10 {
+        steps = steps + 1;
+        let popped = sim.readyPopFrontAny(0);
+        if !popped.has {
+            break;
+        }
+        got.push(popped.call.value);
+    }
+    assert(schedWordsEq(got, [11, 22, 33, 44]), "global push order");
+}
+
+test fn moveOwnerKeepsGlobalOrderModeled() {
+    let sim = new RtSchedSim();
+    sim.readyPush(0, 7, schedQueued(1, 10));
+    sim.readyPush(0, 9, schedQueued(2, 20));
+    sim.readyPush(0, 9, schedQueued(3, 30));
+    sim.readyMoveOwner(0, 1, 9);
+    assert(schedWordsEq(schedReadyValues(sim.readyTakeFor(0, 9, 10)), [10, 20, 30]), "moved call keeps sequence place");
+    assert(!sim.readyPopFrontAny(0).has, "queue empty after move take");
+}
+
+test fn removeIdLeavesOtherOwnersModeled() {
+    let sim = new RtSchedSim();
+    sim.readyPush(0, 7, schedQueued(1, 10));
+    sim.readyPush(0, 9, schedQueued(2, 20));
+    sim.readyPush(0, 7, schedQueued(3, 30));
+    let removed = sim.readyRemoveId(0, 2);
+    assert(removed.has && removed.call.value == 20, "remove by id");
+    assert(schedWordsEq(schedReadyValues(sim.readyTakeFor(0, 7, 10)), [10, 30]), "owner 7 intact");
+    assert(!sim.readyPopFrontAny(0).has, "queue empty");
+}
+
+test fn ownerFilteredTakeOnlyDeliversThatOwnerModeled() {
+    let sim = new RtSchedSim();
+    let ta = sim.registerTask(8300000019000, false, 1);
+    let tb = sim.registerTask(8300000020000, false, 1);
+    sim.setTaskOwner(ta, 77);
+    sim.setTaskOwner(tb, 88);
+    assert(sim.signal(tb, 20, 0) == 0, "signal b");
+    assert(sim.signal(ta, 10, 3) == 0, "signal a");
+    let mine = sim.takeNativeCallsFor(10, 77, 1000);
+    assert(mine.length() == 1 && mine[0].value == 10 && mine[0].err == 3, "owner 77 call");
+    assert(mine[0].boxPtr == 8300000019000, "owner 77 box");
+    let rest = sim.takeNativeCallsFor(10, 88, 1000);
+    assert(rest.length() == 1 && rest[0].value == 20, "owner 88 call");
+    assert(rest[0].boxPtr == 8300000020000, "owner 88 box");
+    assert(sim.takeNativeCallsFor(10, 77, 1000).length() == 0, "owner 77 drained");
+}
+
+test fn cancelRemovesQueuedCallModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000021000, false, 1);
+    assert(sim.signal(t, 1, 0) == 0, "signal");
+    assert(sim.cancel(t) == 0, "cancel queued");
+    assert(sim.drainCalls(10, 1, 1000).length() == 0, "cancelled call never drains");
+}
+
+test fn globalTakeSignalOrderAcrossShardsModeled() {
+    let sim = new RtSchedSim();
+    let tasks: Array<Int> = [];
+    let i = 0;
+    while i < 8 {
+        let task = sim.registerTask(8300000022000 + i * 1000, false, 1);
+        if i % 2 == 0 {
+            sim.setTaskOwner(task, 77);
+        } else {
+            sim.setTaskOwner(task, 88);
+        }
+        tasks.push(task);
+        i = i + 1;
+    }
+    let order: Array<Int> = [3, 0, 7, 1, 5, 2, 6, 4];
+    let oi = 0;
+    while oi < order.length() {
+        let at = order[oi];
+        assert(sim.signal(tasks[at], 100 + at, 0) == 0, "signal in permuted order");
+        oi = oi + 1;
+    }
+    let got = sim.takeNativeCalls(10, 1000);
+    assert(schedWordsEq(schedCallValues(got), [103, 100, 107, 101, 105, 102, 106, 104]), "global signal order across shards");
+}
+
+test fn timerPromotionDeadlineOrderAcrossShardsModeled() {
+    let sim = new RtSchedSim();
+    let tasks: Array<Int> = [];
+    let i = 0;
+    while i < 8 {
+        tasks.push(sim.registerTask(8300000030000 + i * 1000, false, 1));
+        i = i + 1;
+    }
+    let j = 0;
+    while j < tasks.length() {
+        assert(sim.after(tasks[j], 0, 200 + j, 0, 1000) > 0, "after each");
+        j = j + 1;
+    }
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [200, 201, 202, 203, 204, 205, 206, 207]), "timer deadline then insertion across shards");
+}
+
+test fn ownerMoveAfterSignalMovesQueuedCallModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000038000, false, 1);
+    sim.setTaskOwner(t, 77);
+    assert(sim.signal(t, 42, 0) == 0, "signal");
+    sim.setTaskOwner(t, 88);
+    assert(sim.takeNativeCallsFor(10, 77, 1000).length() == 0, "old owner sees nothing");
+    let mine = sim.takeNativeCallsFor(10, 88, 1000);
+    assert(mine.length() == 1 && mine[0].value == 42, "new owner gets call");
+}
+
+test fn drainOnlyRegisteringOwnerModeled() {
+    let sim = new RtSchedSim();
+    let tb = sim.registerTask(8300000039000, false, 88);
+    assert(sim.signal(tb, 22, 0) == 0, "signal other owner task");
+    let ta = sim.registerTask(8300000040000, false, 1);
+    assert(sim.drainCalls(10, 1, 1000).length() == 0, "other owner work not drained");
+    assert(sim.signal(ta, 11, 0) == 0, "signal own task");
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [11]), "only own call drained");
+    let other = sim.drainCalls(10, 88, 1000);
+    assert(schedWordsEq(schedCallValues(other), [22]), "other owner call intact");
+}
+
+test fn cancelByTimerIdBlocksPromotionModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000041000, false, 1);
+    let timerId = sim.after(t, 0, 11, 0, 1000);
+    assert(timerId > 0, "after");
+    assert(sim.cancel(timerId) == 0, "cancel timer id");
+    assert(sim.drainCalls(10, 1, 1005).length() == 0, "cancelled timer never promotes");
+    assert(sim.cancel(timerId) == -1, "second timer cancel");
+}
+
+test fn cancelAfterSignalSuppressesOnlyCancelledModeled() {
+    let sim = new RtSchedSim();
+    let tasks: Array<Int> = [];
+    let i = 0;
+    while i < 4 {
+        tasks.push(sim.registerTask(8300000042000 + i * 1000, false, 1));
+        i = i + 1;
+    }
+    assert(sim.signal(tasks[2], 22, 0) == 0, "signal 2");
+    assert(sim.signal(tasks[0], 20, 0) == 0, "signal 0");
+    assert(sim.cancel(tasks[2]) == 0, "cancel 2");
+    assert(sim.signal(tasks[3], 23, 0) == 0, "signal 3");
+    let calls = sim.drainCalls(10, 1, 1000);
+    assert(schedWordsEq(schedCallValues(calls), [20, 23]), "only cancelled suppressed");
+}
+
+test fn rootWordsSnapshotTracksTaskReadyTimerModeled() {
+    let sim = new RtSchedSim();
+    let aBox = 8300000050000;
+    let bBox = 8300000051000;
+    let cBox = 8300000052000;
+    let ta = sim.registerTask(aBox, false, 1);
+    let tb = sim.registerTask(bBox, false, 1);
+    let tc = sim.registerTask(cBox, false, 1);
+    let roots = sim.heapRootWordsScheduler();
+    assert(schedContains(roots, aBox), "task a box root");
+    assert(schedContains(roots, bBox), "task b box root");
+    let sorted = true;
+    let wi = 0;
+    while wi + 1 < roots.length() {
+        if roots[wi] >= roots[wi + 1] {
+            sorted = false;
+        }
+        wi = wi + 1;
+    }
+    assert(sorted, "roots sorted deduped");
+    assert(sim.signal(ta, 33, 0) == 0, "signal a");
+    let timer = sim.after(tb, 60000, 44, 0, 1000);
+    assert(timer > 0, "timer");
+    assert(sim.signalInt(tc, 55, 0) == 0, "signal int c");
+    roots = sim.heapRootWordsScheduler();
+    assert(schedContains(roots, aBox), "ready a box root");
+    assert(schedContains(roots, 33), "ready value root");
+    assert(schedContains(roots, bBox), "task b box root after timer");
+    assert(schedContains(roots, 44), "timer value root");
+    assert(schedContains(roots, cBox), "ready c box root");
+    assert(!schedContains(roots, 55), "raw int value not a root");
+    assert(sim.cancel(ta) == 0, "cancel a");
+    assert(sim.cancel(tb) == 0, "cancel b");
+    roots = sim.heapRootWordsScheduler();
+    assert(!schedContains(roots, aBox), "cancelled a box gone");
+    assert(!schedContains(roots, 33), "cancelled value gone");
+    assert(!schedContains(roots, bBox), "cancelled b box gone");
+    assert(schedContains(roots, 44), "orphan timer value kept");
+    assert(sim.cancel(timer) == 0, "cancel timer");
+    assert(sim.cancel(tc) == 0, "cancel c");
+    roots = sim.heapRootWordsScheduler();
+    assert(!schedContains(roots, 44), "cancelled timer value gone");
+    assert(!schedContains(roots, cBox), "cancelled c box gone");
+}
+
+test fn emptyTakesStayEmptyHugeMaxModeled() {
+    let sim = new RtSchedSim();
+    assert(sim.takeNativeCalls(10, 1000).length() == 0, "empty take");
+    assert(sim.takeNativeCalls(9223372036854775807, 1000).length() == 0, "huge max empty");
+    assert(sim.takeNativeCallsFor(10, 77, 1000).length() == 0, "empty owner take");
+    let t = sim.registerTask(8300000053000, false, 1);
+    assert(sim.signal(t, 5, 0) == 0, "signal");
+    let got = sim.takeNativeCalls(9223372036854775807, 1000);
+    assert(got.length() == 1 && got[0].value == 5, "huge max takes one");
+    assert(sim.takeNativeCalls(9223372036854775807, 1000).length() == 0, "drained empty");
+}
+
+test fn timerBoundaryExactDeadlineModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000054000, false, 1);
+    assert(sim.after(t, 60, 99, 3, 1000) > 0, "after 60ms");
+    assert(sim.nextTimerDelay(1000) == 60, "delay at registration");
+    assert(sim.nextTimerDelay(1059) == 1, "delay one ms before");
+    let early = sim.takeNativeCalls(10, 1059);
+    assert(early.length() == 0, "not due at 1059");
+    assert(schedContains(sim.heapRootWordsScheduler(), 99), "timer value root before due");
+    let stale = sim.promoteDue(1060);
+    assert(stale.length() == 0, "exact deadline promotes live");
+    assert(sim.nextTimerDelay(1060) == -1, "no timers after promotion");
+    let calls = sim.takeNativeCalls(10, 1060);
+    assert(schedWordsEq(schedCallValues(calls), [99]), "promoted call value");
+    assert(calls[0].err == 3, "timer err rides promotion");
+    assert(sim.after(t, 10, 5, 0, 2000) == -1, "after on completed task fails");
+    assert(sim.registerTask(0, false, 1) == -1, "register box zero fails");
+    assert(sim.after(888888, 10, 5, 0, 2000) == -1, "after on missing task fails");
+}
+
+test fn pendingQueriesModeled() {
+    let sim = new RtSchedSim();
+    let t = sim.registerTask(8300000055000, false, 77);
+    assert(sim.ownerHasPending(77), "owner row pending");
+    assert(!sim.ownerHasPending(88), "other owner not pending");
+    assert(!sim.readyWorkPendingFor(88, false), "no ready for other");
+    assert(!sim.readyWorkPendingFor(88, true), "no ready at all");
+    assert(sim.signal(t, 42, 0) == 0, "signal");
+    assert(sim.readyWorkPendingFor(77, false), "ready for owner");
+    assert(sim.readyWorkPendingFor(88, true), "any waiter sees ready");
+    assert(!sim.readyWorkPendingFor(88, false), "owner filter holds");
+    let taken = sim.takeNativeCallsFor(10, 77, 1000);
+    assert(taken.length() == 1, "taken");
+    assert(!sim.ownerHasPending(77), "owner row removed on take");
+}
+
+test fn sequentialRootSnapshotInsertRemoveModeled() {
+    let sim = new RtSchedSim();
+    let i = 0;
+    while i < 200 {
+        let word = 8300000000000 + i * 4096;
+        let task = sim.registerTask(word, false, 1);
+        assert(task > 0, "register in snapshot loop");
+        assert(schedContains(sim.heapRootWordsScheduler(), word), "inserted word is root");
+        assert(sim.cancel(task) == 0, "remove in snapshot loop");
+        assert(!schedContains(sim.heapRootWordsScheduler(), word), "removed word gone");
+        i = i + 1;
+    }
+}
+
+test fn heapRootWordsAllWiresSchedulerPocket() {
+    let sim = new RtSchedSim();
+    sim.registerTask(4240000001, false, 1);
+    let t2 = sim.registerTask(8300000056000, false, 1);
+    assert(sim.signalInt(t2, 999, 0) == 0, "raw int signal");
+    let t3 = sim.registerTask(8300000057000, false, 1);
+    assert(sim.after(t3, 60000, 555, 0, 1000) > 0, "timer value root");
+    let all = RtHeapRoots.heapRootWordsAll([], sim, [999]);
+    assert(schedWordsEq(all, [555, 999, 4240000001, 8300000056000, 8300000057000]), "all union includes scheduler pocket words");
+}
+
+test fn trialEdgesObjEnumBoxModeled() {
+    let ctx = new RtNativeJsonContext(new TapeHandleTable());
+    let a = ctx.reserveHeapAddr();
+    let b = ctx.reserveHeapAddr();
+    ctx.registerWordsAddr(a, [b], 3);
+    ctx.registerWordsAddr(b, [a], 4);
+    let suspects = RtHeapRoots.heapCycleSuspects(ctx, []);
+    assert(schedWordsEq(suspects, [a, b]), "obj enum cycle suspects");
+    let rooted = RtHeapRoots.heapCycleSuspects(ctx, [a]);
+    assert(rooted.length() == 0, "rooted obj enum cycle live");
+    let bx = ctx.trackBoxCaptures([7], [a]);
+    let viaBox = RtHeapRoots.heapCycleSuspects(ctx, [bx]);
+    assert(viaBox.length() == 0, "box capture obj tag edge reaches cycle");
+    let gx = ctx.trackBoxCaptures([9], [a]);
+    let viaGenrefCapture = RtHeapRoots.heapCycleSuspects(ctx, [gx]);
+    assert(schedWordsEq(viaGenrefCapture, [a, b]), "genref capture skipped");
+    let tagged = ctx.trackBoxCaptures([0, 8], [a, b]);
+    let viaTagged = RtHeapRoots.heapCycleSuspects(ctx, [tagged]);
+    assert(viaTagged.length() == 0, "untagged capture skipped but array tag reaches");
+}
+
+test fn trialEdgeGenrefBorrowArmModeled() {
+    let ctx = new RtNativeJsonContext(new TapeHandleTable());
+    let a = ctx.reserveHeapAddr();
+    let b = ctx.reserveHeapAddr();
+    ctx.registerArrayAddr(a, [b], 0);
+    ctx.registerArrayAddr(b, [a], 0);
+    let boxed = ctx.boxCreate(3, b);
+    let f = ctx.reserveHeapAddr();
+    ctx.registerArrayAddr(f, [boxed], 0);
+    let viaBox = RtHeapRoots.heapCycleSuspects(ctx, [f]);
+    assert(viaBox.length() == 0, "box payload edge reaches cycle");
+    ctx.genrefBorrowedAdd(boxed);
+    let viaBorrow = RtHeapRoots.heapCycleSuspects(ctx, [f]);
+    assert(schedWordsEq(viaBorrow, [a, b]), "borrowed genref word yields no edge");
+}

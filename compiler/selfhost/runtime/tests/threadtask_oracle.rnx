@@ -9,6 +9,7 @@ import {
     RtThreadSim,
     RtPoolTaskSim,
     RtHeapRoots,
+    RtSchedSim,
     RtNativeJsonContext,
     TapeHandleTable
 } from "../lib";
@@ -34,7 +35,7 @@ class RtThreadGen {
     let syncs: RtSyncSim;
     let ctx: RtNativeJsonContext;
     let pending: Int;
-    let sched: Array<Int>;
+    let sched: RtSchedSim;
     let threadIds: Array<Int>;
     let threadAlive: Array<Bool>;
     let boxHandles: Array<Int>;
@@ -49,12 +50,12 @@ class RtThreadGen {
         this.ctx = new RtNativeJsonContext(new TapeHandleTable());
         let pendPool: Array<Int> = [0, 4230000099, 4230000101, this.ctx.anyBox(0, 5)];
         this.pending = pendPool[caseIdx % 4];
-        if caseIdx % 3 == 0 {
-            this.sched = [];
-        } else if caseIdx % 3 == 1 {
-            this.sched = [999];
-        } else {
-            this.sched = [4240000001, 555];
+        this.sched = new RtSchedSim();
+        if caseIdx % 3 == 1 {
+            this.sched.registerTask(999, false, 1);
+        } else if caseIdx % 3 == 2 {
+            this.sched.registerTask(4240000001, false, 1);
+            this.sched.registerTask(555, false, 1);
         }
         this.threadIds = [];
         this.threadAlive = [];
