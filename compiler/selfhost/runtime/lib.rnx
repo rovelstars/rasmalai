@@ -29272,3 +29272,266 @@ export class RtLoweringClockEnv {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtLoweringPrintPlan {
+    let err: Int;
+    let out0: Int;
+    let out1: Int;
+    let out2: Int;
+
+    init(errIn: Int, o0: Int, o1: Int, o2: Int) {
+        this.err = errIn;
+        this.out0 = o0;
+        this.out1 = o1;
+        this.out2 = o2;
+    }
+}
+
+// Phase 10ay decision pocket for the print trio lowering
+// records, transcribed from io.rs: rnx_print_str skips a null
+// pointer or a zero length and otherwise writes the
+// from_utf8_lossy text (embedded NUL bytes pass through,
+// invalid sequences become U+FFFD per maximal subpart);
+// rnx_print_i64 writes the signed decimal (dec_i64_str over
+// unsigned_abs, so i64::MIN renders exactly); rnx_print_val
+// masks the tag to u32 and dispatches: TAG_INT (0) signed
+// decimal of the bits, TAG_UINT (10) unsigned decimal,
+// TAG_BOOL (1) true iff bits nonzero, TAG_FLOAT (2) the
+// hosted fmt_float_into text ({v:.1} when finite and
+// integral, else {v}), TAG_STR (3) null for zero bits else
+// the lossy substrate string; the default arm answers null
+// for zero bits, re-dispatches a boxed value through
+// any_box_tag on the unboxed payload (the STR box arm also
+// answers null for a zero payload), and otherwise prints
+// pretty_any_colored(bits, 1), whose color flag is
+// pretty_color_on(1): stdout is a tty and the cached pretty
+// profile is nonzero (RtPrettyProfile). Writes ignore
+// errors (let _ = write!(...)); the write-all loop resumes
+// after EINTR and after partial writes and stops on any
+// other error, with a zero return stopping as WriteZero.
+// Arm codes: 0 decI64, 1 decU64, 2 bool, 3 float, 4 strLossy,
+// 5 null, 6 prettyColored. Write kinds: 0 done, 1 continue,
+// 2 stop on error, 3 stop on zero write.
+export class RtLoweringPrint {
+    static fn decU64Text(bits: Int): String {
+        return rtDecU64Bits(bits);
+    }
+
+    static fn decI64Text(v: Int): String {
+        if v < 0 {
+            return "-" + rtDecU64Bits(0 - v);
+        }
+        return rtDecU64Bits(v);
+    }
+
+    static fn lossyBytes(bytes: Array<Int>): Array<Int> {
+        return rtLossyUtf8(bytes);
+    }
+
+    static fn floatText(bits: Int): String {
+        return Float.fromBits(bits).toString();
+    }
+
+    static fn hexOf(bytes: Array<Int>): String {
+        let hex = "0123456789abcdef";
+        let parts: Array<String> = [];
+        let i: Int = 0;
+        while i < bytes.length() {
+            let b: Int = bytes[i];
+            let hi: Int = (b >> 4) & 15;
+            let lo: Int = b & 15;
+            parts.push(hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1));
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    static fn strArm(ptrNull: Int, len: Int): RtLoweringPrintPlan {
+        if ptrNull != 0 {
+            return new RtLoweringPrintPlan(0, 0, 0, 0);
+        }
+        if len == 0 {
+            return new RtLoweringPrintPlan(0, 0, 0, 0);
+        }
+        return new RtLoweringPrintPlan(1, len, 0, 0);
+    }
+
+    static fn valArm(tag: Int, bits: Int, payload: Int, anyTag: Int, marker: Int): RtLoweringPrintPlan {
+        let t: Int = tag & 4294967295;
+        if t == 0 {
+            return new RtLoweringPrintPlan(0, bits, 0, 0);
+        }
+        if t == 10 {
+            return new RtLoweringPrintPlan(1, bits, 0, 0);
+        }
+        if t == 1 {
+            return new RtLoweringPrintPlan(2, bits, 0, 0);
+        }
+        if t == 2 {
+            return new RtLoweringPrintPlan(3, bits, 0, 0);
+        }
+        if t == 3 {
+            if bits == 0 {
+                return new RtLoweringPrintPlan(5, 0, 0, 0);
+            }
+            return new RtLoweringPrintPlan(4, bits, 0, 0);
+        }
+        if bits == 0 {
+            return new RtLoweringPrintPlan(5, 0, 0, 0);
+        }
+        if anyTag == 0 {
+            return new RtLoweringPrintPlan(0, payload, 0, 0);
+        }
+        if anyTag == 10 {
+            return new RtLoweringPrintPlan(1, payload, 0, 0);
+        }
+        if anyTag == 1 {
+            return new RtLoweringPrintPlan(2, payload, 0, 0);
+        }
+        if anyTag == 2 {
+            return new RtLoweringPrintPlan(3, payload, 0, 0);
+        }
+        if anyTag == 3 {
+            if marker == 4 {
+                if payload == 0 {
+                    return new RtLoweringPrintPlan(5, 0, 0, 0);
+                }
+                return new RtLoweringPrintPlan(4, payload, 0, 0);
+            }
+            return new RtLoweringPrintPlan(6, bits, 0, 0);
+        }
+        return new RtLoweringPrintPlan(6, bits, 0, 0);
+    }
+
+    static fn writeOutcome(rc: Int, errnoValue: Int, remaining: Int): RtLoweringPrintPlan {
+        if rc > 0 {
+            let left: Int = remaining - rc;
+            if left <= 0 {
+                return new RtLoweringPrintPlan(0, 0, 0, 0);
+            }
+            return new RtLoweringPrintPlan(1, 0, left, 0);
+        }
+        if rc == 0 {
+            return new RtLoweringPrintPlan(3, 0, remaining, 0);
+        }
+        if errnoValue == 4 {
+            return new RtLoweringPrintPlan(1, 4, remaining, 0);
+        }
+        return new RtLoweringPrintPlan(2, errnoValue, remaining, 0);
+    }
+
+    static fn prettyOn(ttyFd: Int, profile: Int): Int {
+        if RtPrettyProfile.colorOn(profile, ttyFd != 0) {
+            return 1;
+        }
+        return 0;
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let decVals: Array<Int> = [0, 1, 0 - 1, 42, 0 - 5, 100, 0 - 100, 9223372036854775807, 0 - 9223372036854775807 - 1, 0 - 9223372036854775807, 123456789, 0 - 123456789];
+        let di: Int = 0;
+        while di < decVals.length() {
+            let v: Int = decVals[di];
+            parts.push("dec64 v=" + v.toString() + " text=" + RtLoweringPrint.decI64Text(v));
+            di = di + 1;
+        }
+        let decU: Array<Int> = [0, 1, 7, 42, 100, 9223372036854775807, 0 - 1, 0 - 2, 1234567890123456789];
+        let ui: Int = 0;
+        while ui < decU.length() {
+            let b2: Int = decU[ui];
+            parts.push("decu64 bits=" + b2.toString() + " text=" + RtLoweringPrint.decU64Text(b2));
+            ui = ui + 1;
+        }
+        let pats: Array<Array<Int>> = [];
+        pats.push([]);
+        pats.push([0]);
+        pats.push([65, 0, 66]);
+        pats.push([255]);
+        pats.push([192, 175]);
+        pats.push([237, 160, 128]);
+        pats.push([226, 130]);
+        pats.push([240, 159, 146]);
+        pats.push([128, 128]);
+        pats.push([195, 40]);
+        pats.push([195, 169]);
+        pats.push([240, 159, 152, 128]);
+        pats.push([72, 105, 10]);
+        pats.push([255, 254, 253]);
+        pats.push([226, 130, 172]);
+        pats.push([0, 255, 0]);
+        pats.push([237, 160]);
+        pats.push([244, 144, 128, 128]);
+        pats.push([192]);
+        pats.push([65, 128, 66]);
+        let pi: Int = 0;
+        while pi < pats.length() {
+            let pat = pats[pi];
+            let out: Array<Int> = RtLoweringPrint.lossyBytes(pat);
+            parts.push("lossy idx=" + pi.toString() + " in=" + RtLoweringPrint.hexOf(pat) + " out=" + RtLoweringPrint.hexOf(out));
+            pi = pi + 1;
+        }
+        let floatBits: Array<Int> = [0, 0 - 9223372036854775807 - 1, 4607182418800017408, 0 - 4616189618054758400, 4609434218613702656, 4602678819172646912, 4591870180066957722, 4631107791820423168, 4636737291354636288, 9094988921128908188, 118622047889322841, 4612811918334230528, 4683220244930494464, 4614256656552045848, 9221120237041090560, 9218868437227405312, 0 - 4503599627370496, 1];
+        let fi: Int = 0;
+        while fi < floatBits.length() {
+            let fb: Int = floatBits[fi];
+            parts.push("float bits=" + fb.toString() + " text=" + RtLoweringPrint.floatText(fb));
+            fi = fi + 1;
+        }
+        let strNulls: Array<Int> = [1, 1, 0, 0, 0];
+        let strLens: Array<Int> = [0, 5, 0, 1, 4096];
+        let si: Int = 0;
+        while si < strNulls.length() {
+            let planS = RtLoweringPrint.strArm(strNulls[si], strLens[si]);
+            parts.push("strarm null=" + strNulls[si].toString() + " len=" + strLens[si].toString() + " arm=" + planS.err.toString());
+            si = si + 1;
+        }
+        let writeRcs: Array<Int> = [5, 3, 0, 0 - 1, 0 - 1, 0 - 1, 1, 8, 0 - 1];
+        let writeErrno: Array<Int> = [0, 0, 0, 4, 22, 32, 0, 0, 11];
+        let writeRems: Array<Int> = [5, 5, 5, 5, 5, 5, 1, 8, 3];
+        let wi: Int = 0;
+        while wi < writeRcs.length() {
+            let planW = RtLoweringPrint.writeOutcome(writeRcs[wi], writeErrno[wi], writeRems[wi]);
+            parts.push("write rc=" + writeRcs[wi].toString() + " errno=" + writeErrno[wi].toString() + " rem=" + writeRems[wi].toString() + " kind=" + planW.err.toString() + " code=" + planW.out0.toString() + " rem2=" + planW.out1.toString());
+            wi = wi + 1;
+        }
+        let valCases: Array<Array<Int>> = [];
+        valCases.push([0, 12345, 12345, 0, 1]);
+        valCases.push([10, 0 - 1, 0 - 1, 10, 5]);
+        valCases.push([1, 1, 1, 1, 2]);
+        valCases.push([1, 0, 0, 1, 2]);
+        valCases.push([1, 7, 7, 1, 2]);
+        valCases.push([2, 4607182418800017408, 4607182418800017408, 2, 3]);
+        valCases.push([3, 0, 0, 3, 3]);
+        valCases.push([3, 4096, 4096, 3, 4]);
+        valCases.push([4, 0, 0, 4, 0]);
+        valCases.push([4, 999, 42, 0, 1]);
+        valCases.push([4, 999, 0 - 1, 10, 5]);
+        valCases.push([4, 999, 1, 1, 2]);
+        valCases.push([4, 999, 4607182418800017408, 2, 3]);
+        valCases.push([4, 999, 0, 3, 4]);
+        valCases.push([4, 999, 4096, 3, 4]);
+        valCases.push([4, 999, 4096, 3, 6]);
+        valCases.push([4, 999, 4096, 3, 7]);
+        valCases.push([4, 4096, 4096, 4, 0]);
+        valCases.push([7, 8192, 8192, 4, 0]);
+        valCases.push([4294967295, 5, 5, 0, 1]);
+        let vi: Int = 0;
+        while vi < valCases.length() {
+            let c = valCases[vi];
+            let planV = RtLoweringPrint.valArm(c[0], c[1], c[2], c[3], c[4]);
+            parts.push("valarm tag=" + c[0].toString() + " bits=" + c[1].toString() + " payload=" + c[2].toString() + " anytag=" + c[3].toString() + " marker=" + c[4].toString() + " arm=" + planV.err.toString() + " out=" + planV.out0.toString());
+            vi = vi + 1;
+        }
+        let ti: Int = 0;
+        while ti < 2 {
+            let pr: Int = 0;
+            while pr < 4 {
+                parts.push("prettycol tty=" + ti.toString() + " profile=" + pr.toString() + " on=" + RtLoweringPrint.prettyOn(ti, pr).toString());
+                pr = pr + 1;
+            }
+            ti = ti + 1;
+        }
+        return parts.join("\n") + "\n";
+    }
+}

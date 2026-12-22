@@ -113,6 +113,38 @@
 //! together, so a program never mixes the wrapper monotonic
 //! origin with the Rust one: every rnx_clock_monotonic_nanos
 //! caller in a weakened link reads the wrapper origin.
+//!
+//! Phase 10ay adds the print trio (rnx_print_str,
+//! rnx_print_i64, rnx_print_val). These are lowering-class
+//! records only: trampoline_direct.rnx has never exported
+//! them (its nine exports are the direct class), so there
+//! is no duplicate-symbol upgrade to reconcile. Text
+//! shaping follows io.rs: str skips null or zero length and
+//! lossy-converts invalid UTF-8 through
+//! rnx_string_from_utf8 (the substrate constructor applies
+//! from_utf8_lossy, exactly native_str); i64 renders the
+//! unsigned magnitude so i64::MIN is exact; val masks the
+//! tag to u32 and dispatches TAG_INT/UINT/BOOL/FLOAT/STR,
+//! then the default arm (null for zero bits, boxed re-
+//! dispatch through the substrate rnx_any_tag and
+//! rnx_any_unbox with the marker-4 condition on the STR
+//! box arm, pretty through the substrate rnx_io_pretty
+//! with fd 1, float text through rnx_float_to_str which
+//! is fmt_float). Writes are a write-all loop on fd 1
+//! (resume on EINTR and partial writes, stop silently on
+//! any other error, matching write! with let _ =).
+//! Ordering limit, named: fd 1 writes bypass the Rust
+//! Stdout LineWriter buffer, so output interleaved with
+//! Rust-side stdout writes in the same process can
+//! reorder (probed in 10ay: a newline-less Rust partial
+//! stays buffered while the wrapper bytes pass it). No
+//! substrate entry writes through that buffer today; the
+//! missing export is __rnx_stdout_write_all(ptr, len) in
+//! native/io.rs (lock std::io::stdout, write_all, ignore
+//! the result). Until it exists these three stay out of
+//! the cli COVERED set. A negative length to rnx_print_str
+//! answers nothing here where Rust takes a huge usize
+//! (caller-contract violation path).
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -157,7 +189,11 @@ import {
     fn realloc(ptr: Int, size: Int): Int,
     fn clock_gettime(clk: Int, ts: Int): Int,
     fn nanosleep(req: Int, rem: Int): Int,
-    fn getenv(name: Int): Int
+    fn getenv(name: Int): Int,
+    fn rnx_any_tag(any: Int): Int,
+    fn rnx_any_unbox(any: Int): Int,
+    fn rnx_float_to_str(bits: Int): Int,
+    fn rnx_io_pretty(any: Int, fd: Int): Int
 } from native "c";
 
 export class LowerTable {
@@ -3842,4 +3878,272 @@ export fn rnx_env_has(key: Int): Bool {
         free(cstr);
     }
     return val != 0;
+}
+
+fn lowerWriteAll(buf: Int, len: Int): Void {
+    let done: Int = 0;
+    let off: Int = 0;
+    while done == 0 {
+        if off >= len {
+            done = 1;
+        } else {
+            let rc: Int = unsafe {
+                lowerI32(write(1, buf + off, len - off))
+            };
+            if rc > 0 {
+                off = off + rc;
+            } else if rc == 0 {
+                done = 1;
+            } else if lowerErrno() != 4 {
+                done = 1;
+            }
+        }
+    }
+}
+
+fn lowerDecU64Into(buf: Int, bits: Int): Int {
+    if bits == 0 {
+        lowerPutByte(buf + 19, 48);
+        return 19;
+    }
+    let curHi: Int = bits >> 32;
+    if curHi < 0 {
+        curHi = curHi + 4294967296;
+    }
+    let curLo: Int = bits & 4294967295;
+    let pos: Int = 20;
+    let more: Int = 1;
+    while more == 1 {
+        let qHi: Int = curHi / 10;
+        let remHi: Int = curHi % 10;
+        let num: Int = remHi * 4294967296 + curLo;
+        pos = pos - 1;
+        lowerPutByte(buf + pos, 48 + (num % 10));
+        curHi = qHi;
+        curLo = num / 10;
+        if curHi == 0 && curLo == 0 {
+            more = 0;
+        }
+    }
+    return pos;
+}
+
+fn lowerDecI64Into(buf: Int, v: Int): Int {
+    if v >= 0 {
+        return lowerDecU64Into(buf, v);
+    }
+    let start: Int = lowerDecU64Into(buf, 0 - v);
+    lowerPutByte(buf + start - 1, 45);
+    return start - 1;
+}
+
+fn lowerPrintDecI64(v: Int): Void {
+    let buf: Int = unsafe {
+        malloc(20)
+    };
+    if buf == 0 {
+        return;
+    }
+    let start: Int = lowerDecI64Into(buf, v);
+    lowerWriteAll(buf + start, 20 - start);
+    unsafe {
+        free(buf);
+    }
+}
+
+fn lowerPrintDecU64(bits: Int): Void {
+    let buf: Int = unsafe {
+        malloc(20)
+    };
+    if buf == 0 {
+        return;
+    }
+    let start: Int = lowerDecU64Into(buf, bits);
+    lowerWriteAll(buf + start, 20 - start);
+    unsafe {
+        free(buf);
+    }
+}
+
+fn lowerPrintNull(): Void {
+    let buf: Int = unsafe {
+        malloc(4)
+    };
+    if buf == 0 {
+        return;
+    }
+    lowerPutByte(buf, 110);
+    lowerPutByte(buf + 1, 117);
+    lowerPutByte(buf + 2, 108);
+    lowerPutByte(buf + 3, 108);
+    lowerWriteAll(buf, 4);
+    unsafe {
+        free(buf);
+    }
+}
+
+fn lowerPrintBool(payload: Int): Void {
+    let buf: Int = unsafe {
+        malloc(5)
+    };
+    if buf == 0 {
+        return;
+    }
+    let len: Int = 0;
+    if payload != 0 {
+        lowerPutByte(buf, 116);
+        lowerPutByte(buf + 1, 114);
+        lowerPutByte(buf + 2, 117);
+        lowerPutByte(buf + 3, 101);
+        len = 4;
+    } else {
+        lowerPutByte(buf, 102);
+        lowerPutByte(buf + 1, 97);
+        lowerPutByte(buf + 2, 108);
+        lowerPutByte(buf + 3, 115);
+        lowerPutByte(buf + 4, 101);
+        len = 5;
+    }
+    lowerWriteAll(buf, len);
+    unsafe {
+        free(buf);
+    }
+}
+
+fn lowerPrintPtrBytes(data: Int, len: Int): Void {
+    if len <= 0 {
+        return;
+    }
+    if lowerUtf8ValidAddr(data, len) == 1 {
+        lowerWriteAll(data, len);
+        return;
+    }
+    let norm: Int = unsafe {
+        rnx_string_from_utf8(data, len)
+    };
+    if norm == 0 {
+        return;
+    }
+    lowerWriteAll(norm + 32, lowerSlotAt(norm + 16));
+    unsafe {
+        lowerStrFree(norm);
+    }
+}
+
+fn lowerPrintSubStr(payload: Int): Void {
+    if payload == 0 {
+        lowerPrintNull();
+        return;
+    }
+    lowerPrintPtrBytes(payload + 32, lowerSlotAt(payload + 16));
+}
+
+fn lowerPrintFloatBits(bits: Int): Void {
+    let text: Int = unsafe {
+        rnx_float_to_str(bits)
+    };
+    if text == 0 {
+        return;
+    }
+    lowerWriteAll(text + 32, lowerSlotAt(text + 16));
+    unsafe {
+        lowerStrFree(text);
+    }
+}
+
+fn lowerPrintPretty(bits: Int): Void {
+    let text: Int = unsafe {
+        rnx_io_pretty(bits, 1)
+    };
+    if text == 0 {
+        return;
+    }
+    lowerWriteAll(text + 32, lowerSlotAt(text + 16));
+    unsafe {
+        lowerStrFree(text);
+    }
+}
+
+export fn rnx_print_str(ptr: Int, len: Int): Void {
+    if ptr == 0 {
+        return;
+    }
+    if len <= 0 {
+        return;
+    }
+    lowerPrintPtrBytes(ptr, len);
+}
+
+export fn rnx_print_i64(val: Int): Void {
+    lowerPrintDecI64(val);
+}
+
+export fn rnx_print_val(bits: Int, tag: Int): Void {
+    let t: Int = tag & 4294967295;
+    if t == 0 {
+        lowerPrintDecI64(bits);
+        return;
+    }
+    if t == 10 {
+        lowerPrintDecU64(bits);
+        return;
+    }
+    if t == 1 {
+        lowerPrintBool(bits);
+        return;
+    }
+    if t == 2 {
+        lowerPrintFloatBits(bits);
+        return;
+    }
+    if t == 3 {
+        lowerPrintSubStr(bits);
+        return;
+    }
+    if bits == 0 {
+        lowerPrintNull();
+        return;
+    }
+    let anyTag: Int = unsafe {
+        rnx_any_tag(bits)
+    };
+    if anyTag == 0 {
+        let payload0: Int = unsafe {
+            rnx_any_unbox(bits)
+        };
+        lowerPrintDecI64(payload0);
+        return;
+    }
+    if anyTag == 10 {
+        let payload1: Int = unsafe {
+            rnx_any_unbox(bits)
+        };
+        lowerPrintDecU64(payload1);
+        return;
+    }
+    if anyTag == 1 {
+        let payload2: Int = unsafe {
+            rnx_any_unbox(bits)
+        };
+        lowerPrintBool(payload2);
+        return;
+    }
+    if anyTag == 2 {
+        let payload3: Int = unsafe {
+            rnx_any_unbox(bits)
+        };
+        lowerPrintFloatBits(payload3);
+        return;
+    }
+    if anyTag == 3 {
+        let marker: Int = bits & 7;
+        if marker == 4 {
+            let payload4: Int = unsafe {
+                rnx_any_unbox(bits)
+            };
+            lowerPrintSubStr(payload4);
+            return;
+        }
+    }
+    lowerPrintPretty(bits);
 }

@@ -1,0 +1,116 @@
+//! Phase 10ay directed tests: RtLoweringPrint modeled
+//! decisions transcribed from io.rs. Decimal arms render
+//! unsigned magnitudes so i64::MIN is exact; the str arm
+//! skips only null or zero length and lossy-converts
+//! invalid bytes (NUL passes through); the float arm is the
+//! hosted fmt_float text; valArm masks the tag to u32,
+//! answers null for zero bits and zero STR payloads, and
+//! sends markers 6 and 7 plus unboxed words to pretty;
+//! writeOutcome resumes partial and EINTR writes and stops
+//! on zero writes and other errors.
+import { RtLoweringPrint } from "../lib";
+
+test fn loweringPrintDec64(): Void {
+    assert(RtLoweringPrint.decI64Text(0) == "0", "zero");
+    assert(RtLoweringPrint.decI64Text(1) == "1", "one");
+    assert(RtLoweringPrint.decI64Text(0 - 1) == "-1", "minus one");
+    assert(RtLoweringPrint.decI64Text(42) == "42", "forty-two");
+    assert(RtLoweringPrint.decI64Text(0 - 100) == "-100", "minus hundred");
+    assert(RtLoweringPrint.decI64Text(9223372036854775807) == "9223372036854775807", "i64 max");
+    assert(RtLoweringPrint.decI64Text(0 - 9223372036854775807 - 1) == "-9223372036854775808", "i64 min exact");
+    assert(RtLoweringPrint.decI64Text(0 - 9223372036854775807) == "-9223372036854775807", "i64 min plus one");
+}
+
+test fn loweringPrintDecU64(): Void {
+    assert(RtLoweringPrint.decU64Text(0) == "0", "zero");
+    assert(RtLoweringPrint.decU64Text(7) == "7", "seven");
+    assert(RtLoweringPrint.decU64Text(0 - 1) == "18446744073709551615", "u64 max bits");
+    assert(RtLoweringPrint.decU64Text(0 - 2) == "18446744073709551614", "u64 max minus one bits");
+    assert(RtLoweringPrint.decU64Text(1234567890123456789) == "1234567890123456789", "large positive");
+}
+
+test fn loweringPrintLossy(): Void {
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([])) == "", "empty");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([65, 0, 66])) == "410042", "embedded nul passes");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([255])) == "efbfbd", "lone ff replaced");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([192, 175])) == "efbfbdefbfbd", "overlong replaced per byte");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([226, 130])) == "efbfbd", "truncated three byte one replacement");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([237, 160, 128])) == "efbfbdefbfbdefbfbd", "surrogate bytes replaced per byte");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([195, 169])) == "c3a9", "valid two byte passes");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([240, 159, 152, 128])) == "f09f9880", "valid four byte passes");
+    assert(RtLoweringPrint.hexOf(RtLoweringPrint.lossyBytes([72, 105, 10])) == "48690a", "ascii and newline pass");
+}
+
+test fn loweringPrintFloatText(): Void {
+    assert(RtLoweringPrint.floatText(0) == "0.0", "positive zero hosted text");
+    assert(RtLoweringPrint.floatText(0 - 9223372036854775807 - 1) == "-0.0", "negative zero hosted text");
+    assert(RtLoweringPrint.floatText(4607182418800017408) == "1.0", "one hosted text");
+    assert(RtLoweringPrint.floatText(4609434218613702656) == "1.5", "one point five");
+    assert(RtLoweringPrint.floatText(9221120237041090560) == "NaN", "quiet nan");
+    assert(RtLoweringPrint.floatText(9218868437227405312) == "inf", "positive infinity");
+    assert(RtLoweringPrint.floatText(0 - 4503599627370496) == "-inf", "negative infinity");
+}
+
+test fn loweringPrintStrArm(): Void {
+    assert(RtLoweringPrint.strArm(1, 0).err == 0, "null zero skips");
+    assert(RtLoweringPrint.strArm(1, 5).err == 0, "null skips even with length");
+    assert(RtLoweringPrint.strArm(0, 0).err == 0, "zero length skips");
+    let go = RtLoweringPrint.strArm(0, 4096);
+    assert(go.err == 1, "non-empty writes");
+    assert(go.out0 == 4096, "write length kept");
+}
+
+test fn loweringPrintValArm(): Void {
+    assert(RtLoweringPrint.valArm(0, 12345, 12345, 0, 1).err == 0, "tag int dec");
+    assert(RtLoweringPrint.valArm(10, 0 - 1, 0 - 1, 10, 5).err == 1, "tag uint dec");
+    assert(RtLoweringPrint.valArm(1, 7, 7, 1, 2).err == 2, "tag bool");
+    assert(RtLoweringPrint.valArm(2, 4607182418800017408, 4607182418800017408, 2, 3).err == 3, "tag float");
+    assert(RtLoweringPrint.valArm(3, 0, 0, 3, 3).err == 5, "tag str zero null");
+    assert(RtLoweringPrint.valArm(3, 4096, 4096, 3, 4).err == 4, "tag str lossy");
+    assert(RtLoweringPrint.valArm(4, 0, 0, 4, 0).err == 5, "default zero bits null");
+    assert(RtLoweringPrint.valArm(4, 999, 42, 0, 1).err == 0, "boxed int payload");
+    assert(RtLoweringPrint.valArm(4, 999, 4607182418800017408, 2, 3).err == 3, "boxed float payload");
+    assert(RtLoweringPrint.valArm(4, 999, 0, 3, 4).err == 5, "boxed str zero payload null");
+    assert(RtLoweringPrint.valArm(4, 999, 4096, 3, 4).err == 4, "boxed str payload");
+    assert(RtLoweringPrint.valArm(4, 999, 4096, 3, 6).err == 6, "marker six pretty");
+    assert(RtLoweringPrint.valArm(4, 999, 4096, 3, 7).err == 6, "marker seven pretty");
+    assert(RtLoweringPrint.valArm(4, 4096, 4096, 4, 0).err == 6, "unboxed pretty");
+    assert(RtLoweringPrint.valArm(4294967295, 5, 5, 0, 1).err == 0, "masked max tag falls to box dispatch");
+    assert(RtLoweringPrint.valArm(4294967296, 5, 5, 0, 1).err == 0, "tag masked to zero is int arm");
+}
+
+test fn loweringPrintValArmPayload(): Void {
+    let boxed = RtLoweringPrint.valArm(4, 999, 42, 0, 1);
+    assert(boxed.out0 == 42, "boxed int keeps payload");
+    let pretty = RtLoweringPrint.valArm(4, 999, 4096, 3, 6);
+    assert(pretty.out0 == 999, "pretty keeps whole word");
+    let nullStr = RtLoweringPrint.valArm(3, 0, 0, 3, 3);
+    assert(nullStr.out0 == 0, "null arm zero payload");
+}
+
+test fn loweringPrintWriteOutcome(): Void {
+    let done = RtLoweringPrint.writeOutcome(5, 0, 5);
+    assert(done.err == 0, "full write done");
+    let partial = RtLoweringPrint.writeOutcome(3, 0, 5);
+    assert(partial.err == 1, "partial continues");
+    assert(partial.out1 == 2, "partial remaining shrinks");
+    let zero = RtLoweringPrint.writeOutcome(0, 0, 5);
+    assert(zero.err == 3, "zero write stops");
+    assert(zero.out1 == 5, "zero write keeps remaining");
+    let intr = RtLoweringPrint.writeOutcome(0 - 1, 4, 5);
+    assert(intr.err == 1, "eintr continues");
+    assert(intr.out0 == 4, "eintr code kept");
+    assert(intr.out1 == 5, "eintr remaining kept");
+    let pipe = RtLoweringPrint.writeOutcome(0 - 1, 32, 5);
+    assert(pipe.err == 2, "epipe stops silently");
+    assert(pipe.out0 == 32, "epipe code kept");
+    assert(RtLoweringPrint.writeOutcome(0 - 1, 22, 5).err == 2, "einval stops");
+}
+
+test fn loweringPrintPrettyOn(): Void {
+    assert(RtLoweringPrint.prettyOn(0, 3) == 0, "pipe never colors");
+    assert(RtLoweringPrint.prettyOn(1, 0) == 0, "profile zero never colors");
+    assert(RtLoweringPrint.prettyOn(1, 1) == 1, "tty profile one colors");
+    assert(RtLoweringPrint.prettyOn(1, 2) == 1, "tty profile two colors");
+    assert(RtLoweringPrint.prettyOn(1, 3) == 1, "tty profile three colors");
+}

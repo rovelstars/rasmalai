@@ -1,0 +1,101 @@
+dec64 v=0 text=0
+dec64 v=1 text=1
+dec64 v=-1 text=-1
+dec64 v=42 text=42
+dec64 v=-5 text=-5
+dec64 v=100 text=100
+dec64 v=-100 text=-100
+dec64 v=9223372036854775807 text=9223372036854775807
+dec64 v=-9223372036854775808 text=-9223372036854775808
+dec64 v=-9223372036854775807 text=-9223372036854775807
+dec64 v=123456789 text=123456789
+dec64 v=-123456789 text=-123456789
+decu64 bits=0 text=0
+decu64 bits=1 text=1
+decu64 bits=7 text=7
+decu64 bits=42 text=42
+decu64 bits=100 text=100
+decu64 bits=9223372036854775807 text=9223372036854775807
+decu64 bits=-1 text=18446744073709551615
+decu64 bits=-2 text=18446744073709551614
+decu64 bits=1234567890123456789 text=1234567890123456789
+lossy idx=0 in= out=
+lossy idx=1 in=00 out=00
+lossy idx=2 in=410042 out=410042
+lossy idx=3 in=ff out=efbfbd
+lossy idx=4 in=c0af out=efbfbdefbfbd
+lossy idx=5 in=eda080 out=efbfbdefbfbdefbfbd
+lossy idx=6 in=e282 out=efbfbd
+lossy idx=7 in=f09f92 out=efbfbd
+lossy idx=8 in=8080 out=efbfbdefbfbd
+lossy idx=9 in=c328 out=efbfbd28
+lossy idx=10 in=c3a9 out=c3a9
+lossy idx=11 in=f09f9880 out=f09f9880
+lossy idx=12 in=48690a out=48690a
+lossy idx=13 in=fffefd out=efbfbdefbfbdefbfbd
+lossy idx=14 in=e282ac out=e282ac
+lossy idx=15 in=00ff00 out=00efbfbd00
+lossy idx=16 in=eda0 out=efbfbdefbfbd
+lossy idx=17 in=f4908080 out=efbfbdefbfbdefbfbdefbfbd
+lossy idx=18 in=c0 out=efbfbd
+lossy idx=19 in=418042 out=41efbfbd42
+float bits=0 text=0.0
+float bits=-9223372036854775808 text=-0.0
+float bits=4607182418800017408 text=1.0
+float bits=-4616189618054758400 text=-1.0
+float bits=4609434218613702656 text=1.5
+float bits=4602678819172646912 text=0.5
+float bits=4591870180066957722 text=0.1
+float bits=4631107791820423168 text=42.0
+float bits=4636737291354636288 text=100.0
+float bits=9094988921128908188 text=1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160.0
+float bits=118622047889322841 text=0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+float bits=4612811918334230528 text=2.5
+float bits=4683220244930494464 text=123456.0
+float bits=4614256656552045848 text=3.141592653589793
+float bits=9221120237041090560 text=NaN
+float bits=9218868437227405312 text=inf
+float bits=-4503599627370496 text=-inf
+float bits=1 text=0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005
+strarm null=1 len=0 arm=0
+strarm null=1 len=5 arm=0
+strarm null=0 len=0 arm=0
+strarm null=0 len=1 arm=1
+strarm null=0 len=4096 arm=1
+write rc=5 errno=0 rem=5 kind=0 code=0 rem2=0
+write rc=3 errno=0 rem=5 kind=1 code=0 rem2=2
+write rc=0 errno=0 rem=5 kind=3 code=0 rem2=5
+write rc=-1 errno=4 rem=5 kind=1 code=4 rem2=5
+write rc=-1 errno=22 rem=5 kind=2 code=22 rem2=5
+write rc=-1 errno=32 rem=5 kind=2 code=32 rem2=5
+write rc=1 errno=0 rem=1 kind=0 code=0 rem2=0
+write rc=8 errno=0 rem=8 kind=0 code=0 rem2=0
+write rc=-1 errno=11 rem=3 kind=2 code=11 rem2=3
+valarm tag=0 bits=12345 payload=12345 anytag=0 marker=1 arm=0 out=12345
+valarm tag=10 bits=-1 payload=-1 anytag=10 marker=5 arm=1 out=-1
+valarm tag=1 bits=1 payload=1 anytag=1 marker=2 arm=2 out=1
+valarm tag=1 bits=0 payload=0 anytag=1 marker=2 arm=2 out=0
+valarm tag=1 bits=7 payload=7 anytag=1 marker=2 arm=2 out=7
+valarm tag=2 bits=4607182418800017408 payload=4607182418800017408 anytag=2 marker=3 arm=3 out=4607182418800017408
+valarm tag=3 bits=0 payload=0 anytag=3 marker=3 arm=5 out=0
+valarm tag=3 bits=4096 payload=4096 anytag=3 marker=4 arm=4 out=4096
+valarm tag=4 bits=0 payload=0 anytag=4 marker=0 arm=5 out=0
+valarm tag=4 bits=999 payload=42 anytag=0 marker=1 arm=0 out=42
+valarm tag=4 bits=999 payload=-1 anytag=10 marker=5 arm=1 out=-1
+valarm tag=4 bits=999 payload=1 anytag=1 marker=2 arm=2 out=1
+valarm tag=4 bits=999 payload=4607182418800017408 anytag=2 marker=3 arm=3 out=4607182418800017408
+valarm tag=4 bits=999 payload=0 anytag=3 marker=4 arm=5 out=0
+valarm tag=4 bits=999 payload=4096 anytag=3 marker=4 arm=4 out=4096
+valarm tag=4 bits=999 payload=4096 anytag=3 marker=6 arm=6 out=999
+valarm tag=4 bits=999 payload=4096 anytag=3 marker=7 arm=6 out=999
+valarm tag=4 bits=4096 payload=4096 anytag=4 marker=0 arm=6 out=4096
+valarm tag=7 bits=8192 payload=8192 anytag=4 marker=0 arm=6 out=8192
+valarm tag=4294967295 bits=5 payload=5 anytag=0 marker=1 arm=0 out=5
+prettycol tty=0 profile=0 on=0
+prettycol tty=0 profile=1 on=0
+prettycol tty=0 profile=2 on=0
+prettycol tty=0 profile=3 on=0
+prettycol tty=1 profile=0 on=0
+prettycol tty=1 profile=1 on=1
+prettycol tty=1 profile=2 on=1
+prettycol tty=1 profile=3 on=1

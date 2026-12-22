@@ -1,0 +1,127 @@
+//! Phase 10ay differential driver: every line of
+//! loweringprint_fixtures/loweringprint_decision_corpus.txt
+//! is a modeled print decision produced by the oracle
+//! extractor under target/10ay-out/ from io.rs branch order
+//! (rnx_print_str null/zero skip and from_utf8_lossy,
+//! rnx_print_i64 decimal, dec_u64_str/dec_i64_str over
+//! unsigned_abs, rnx_print_val tag and box dispatch with
+//! the marker-4 STR condition, hosted fmt_float text,
+//! write_all resume/stop outcomes, pretty_color_on).
+//! Recompute the dump with RtLoweringPrint.dumpTextNext and
+//! compare byte for byte. With RNX_10AY_DUMP_DIR set, the
+//! dump is written there for diffing against the fixture.
+import { RtLoweringPrint } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringprint_fixtures/loweringprint_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringPrintCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AY_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringprint_fixtures/loweringprint_decision_corpus.txt");
+    assert(text != "", "print corpus fixture present");
+    let dump = RtLoweringPrint.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/loweringprint_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed print corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nDec = 0;
+    let nDecU = 0;
+    let nLossy = 0;
+    let nFloat = 0;
+    let nStr = 0;
+    let nWrite = 0;
+    let nVal = 0;
+    let nPretty = 0;
+    let lossyRepl = 0;
+    let valPretty = 0;
+    let valNull = 0;
+    let writeCont = 0;
+    let prettyOnCount = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("dec64 ") {
+                nDec = nDec + 1;
+            } else if line.startsWith("decu64 ") {
+                nDecU = nDecU + 1;
+            } else if line.startsWith("lossy ") {
+                nLossy = nLossy + 1;
+                if line.indexOf("efbfbd") >= 0 {
+                    lossyRepl = lossyRepl + 1;
+                }
+            } else if line.startsWith("float ") {
+                nFloat = nFloat + 1;
+            } else if line.startsWith("strarm ") {
+                nStr = nStr + 1;
+            } else if line.startsWith("write ") {
+                nWrite = nWrite + 1;
+                if line.indexOf("kind=1") >= 0 {
+                    writeCont = writeCont + 1;
+                }
+            } else if line.startsWith("valarm ") {
+                nVal = nVal + 1;
+                if line.indexOf("arm=6") >= 0 {
+                    valPretty = valPretty + 1;
+                }
+                if line.indexOf("arm=5") >= 0 {
+                    valNull = valNull + 1;
+                }
+            } else if line.startsWith("prettycol ") {
+                nPretty = nPretty + 1;
+                if line.indexOf("on=1") >= 0 {
+                    prettyOnCount = prettyOnCount + 1;
+                }
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 101, "corpus total count got " + total.toString());
+    assert(nDec == 12, "dec64 grid count got " + nDec.toString());
+    assert(nDecU == 9, "decu64 grid count got " + nDecU.toString());
+    assert(nLossy == 20, "lossy grid count got " + nLossy.toString());
+    assert(nFloat == 18, "float grid count got " + nFloat.toString());
+    assert(nStr == 5, "strarm grid count got " + nStr.toString());
+    assert(nWrite == 9, "write grid count got " + nWrite.toString());
+    assert(nVal == 20, "valarm grid count got " + nVal.toString());
+    assert(nPretty == 8, "prettycol grid count got " + nPretty.toString());
+    assert(lossyRepl == 13, "lossy replacement count got " + lossyRepl.toString());
+    assert(valPretty == 4, "valarm pretty count got " + valPretty.toString());
+    assert(valNull == 3, "valarm null count got " + valNull.toString());
+    assert(writeCont == 2, "write continue count got " + writeCont.toString());
+    assert(prettyOnCount == 3, "pretty on count got " + prettyOnCount.toString());
+}

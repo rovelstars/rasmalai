@@ -12257,3 +12257,154 @@ Recommended next slice: the print trio
 (`rnx_print_*`), whose blocker is the Rust stdout lock
 and line-buffer ordering against raw fd 1 writes, then
 the remaining io.rs substrate pockets.
+
+## Slice 10ay: print trio decision pocket and wrappers; cli COVERED stays deferred (ordering gate)
+
+Survey disambiguation: `rnx_print_str`, `rnx_print_i64`,
+and `rnx_print_val` are lowering-class records only
+(`RtTrampolineMap`, token `std-io-stdout`, from 10al
+declarations). `trampoline_direct.rnx` has never exported
+them: its nine exports are the direct class from 10ao.
+There is no existing wrapper to upgrade and no duplicate
+symbol risk; this slice adds the first implementations in
+`trampoline_lowering.rnx`.
+
+Rust shapes transcribed from `native/io.rs`: `rnx_print_str`
+skips a null pointer or zero length and writes
+`String::from_utf8_lossy` bytes through `std::io::stdout()`
+(embedded NUL is valid UTF-8 and passes through; invalid
+sequences become U+FFFD per maximal subpart).
+`rnx_print_i64` writes the signed decimal.
+`rnx_print_val(bits, tag)` masks the tag to u32:
+TAG_INT 0 signed decimal, TAG_UINT 10 unsigned decimal,
+TAG_BOOL 1 true iff bits nonzero, TAG_FLOAT 2 the hosted
+`fmt_float_into` text, TAG_STR 3 null for zero bits else
+the lossy substrate string. The default arm answers null
+for zero bits, re-dispatches a boxed value through
+`any_box_tag` on the `rnx_any_unbox` payload (the STR box
+arm also answers null for a zero payload), and otherwise
+prints `pretty_any_colored(bits, 1)`, whose color flag is
+`pretty_color_on(1)` (tty on fd 1 and a nonzero cached
+profile). All arms ignore write errors (`let _ =`).
+
+Substrate-entry verdict: no exported symbol writes
+through the Rust `Stdout` buffer. The file handles
+(`rnx_file_from_handle` plus `rnx_file_write_text`) dup
+the fd into a `std::fs::File`, which is the same raw-write
+bypass. The missing export, named for a future runtime
+slice (out of scope here), is `__rnx_stdout_write_all(ptr,
+len)` in `native/io.rs`: lock `std::io::stdout()`,
+`write_all`, ignore the result. Lossy conversion stays
+wrapper-side through `rnx_string_from_utf8`.
+
+Landed, in order:
+
+1. Decision pocket `RtLoweringPrint` in `lib.rnx`
+   (+263 lines): `decI64Text` over the unsigned magnitude
+   (i64::MIN exact), `decU64Text`, `lossyBytes` over
+   `rtLossyUtf8`, `floatText` (hosted `fmt_float` via
+   `Float.toString`, which lowers to `rnx_float_to_str`),
+   `strArm` (null or zero length skips), `valArm` (tag
+   mask, scalar arms, boxed re-dispatch with the marker-4
+   condition on the STR arm, pretty fallback; arm codes 0
+   to 6), `writeOutcome` (done, resume on partial or
+   EINTR, stop on error or zero write), and `prettyOn`
+   over `RtPrettyProfile.colorOn`.
+2. Wrappers in `trampoline_lowering.rnx` (now 4,149
+   lines): the three exports over a shared fd-1 write-all
+   loop. Print_str normalizes invalid UTF-8 through
+   `rnx_string_from_utf8` only, like the fs paths.
+   Print_val float text goes through the substrate
+   `rnx_float_to_str` (which is `fmt_float`), boxed
+   dispatch through the substrate `rnx_any_tag` and
+   `rnx_any_unbox` (marker 6/7 words report TAG_STR there
+   but take the pretty arm here, matching `any_box_tag`
+   returning None), and the pretty arm through the
+   substrate `rnx_io_pretty(bits, 1)`. No string headers
+   are built by hand anywhere.
+3. Cli: unchanged. `LOWERING_COVERED` does not name the
+   trio, so the filtered cli build drops the three
+   exports (the same shape as the uncovered direct
+   exports). The ordering gate below is the reason.
+
+Evidence: the oracle extractor (kept under
+`target/10ay-out/`, a Rust program transcribing the io.rs
+helpers verbatim) generated
+`tests/loweringprint_fixtures/loweringprint_decision_corpus.txt`
+(101 lines: dec64 12, decu64 9, lossy 20, float 18, strarm
+5, write 9, valarm 20, prettycol 8) twice byte-identical
+(md5 `5818ccdc8d1f6827a3d96337e39d6964`). Directed tests
+(9) pin every branch; the oracle test recomputes the
+corpus and asserts the counts in-test (lossy replacement
+rows 13, valarm pretty 4, valarm null 3, write continues
+2, pretty on 3). Targeted subsets on the stable binary
+copy: `loweringPrint` 10 passed, `loweringFs` 18 passed,
+`stagebMmap` 6 passed, `trampoline` 14 passed. The gated
+10ay dump diffs byte-identical against the fixture.
+
+Hand-linked probe (`target/10ay-out/probe10ay/`): one C
+source against the Rust shared runtime and against the
+wrapper object ahead of it (`--allow-multiple-definition`)
+covers str null/zero/valid/NUL/invalid/truncated, every
+i64 edge, every val tag arm including NaN and infinity
+float text, boxed int/uint/bool/float/str arms, inline
+words, the pretty arm on untracked words (markers 0, 6,
+7, all `<unknown>`), and a tag that masks to TAG_INT.
+Stdout is byte-identical between the two binaries (md5
+`662bc038bac825c0d4c725a67d9a5943` for both). `nm` on the
+wrapper object: 41 `T` exports (the 38 covered lowering
+symbols plus the 3 print exports), exactly one
+`rnx_print_*` each, no strays, and no print symbol in the
+direct file (grep-confirmed).
+
+Mixed interleave probe (same directory, a Rust helper
+staticlib writing through `std::io::stdout()` beside the
+wrapper object, pipe read before exit): the sequence
+Rust `R1-NO-NL`, wrapper `W1`, sleep, Rust `R2-NL` lands
+as `W1R1-NO-NLR2-NL` with the wrapper bytes visible
+pre-exit, against the all-Rust ordering
+`R1-NO-NLW1R2-NL` with nothing visible pre-exit. An
+explicit Rust flush after both writes still leaves the
+wrapper bytes first. On `_exit` after a newline-less
+write the Rust bytes are lost (in the C-hosted helper;
+a Rust-hosted `main` return flushes at cleanup) while
+the wrapper bytes are already out. SIGPIPE: with the
+disposition ignored both sides survive silently; with
+the default disposition the wrapper write is killed by
+SIGPIPE (rc -13) while the Rust write survives, because
+touching std initializes the runtime SIGPIPE-ignore. In
+a Rust-hosted weakened link the disposition is already
+ignored before user code, so that arm matches the Rust
+behavior there; the ordering arm does not, in any host.
+Closed fd 1 is silent on both sides. This divergence is
+the named blocker: the trio stays out of cli COVERED
+until `__rnx_stdout_write_all` exists, at which point
+the wrappers swap the fd-1 loop for that entry and the
+mixed probe becomes the acceptance gate.
+
+Accepted limits, named: fd-1 ordering against Rust-side
+stdout writes (above); a negative length to
+`rnx_print_str` answers nothing where Rust takes a huge
+`usize` (caller-contract violation path); SIGPIPE in a
+C-hosted process with the default disposition (above).
+
+Deferred, named: `__rnx_stdout_write_all` substrate
+entry and the cli COVERED extension for the print trio;
+`rnx_fs_pool_depth`, `rnx_dns_lookup_start`,
+`rnx_io_pretty` (the standalone symbol, still Rust),
+the fd-handle file open/close family, and the non-corpus
+env setters/getters from 10ax.
+
+Stage B remaining lowering classes after 10ay: print
+trio (wrappers landed, COVERED deferred on the stdout
+substrate entry), `rnx_fs_pool_depth` (TLS substrate),
+`rnx_dns_lookup_start` (reactor), `rnx_io_pretty`
+(pretty dispatch over real fds). The direct, stageb,
+fs one-shot, clock, sleep, and env families are covered.
+
+Recommended next slice: land `__rnx_stdout_write_all`
+in the Rust runtime (one small io.rs addition), swap the
+wrapper write loop to it, rerun the mixed probe as the
+gate, and extend cli COVERED to the trio. That closes
+the lowering class except pool depth, dns, and io
+pretty.
