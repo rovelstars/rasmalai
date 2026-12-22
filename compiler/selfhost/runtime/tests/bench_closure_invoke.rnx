@@ -1,0 +1,67 @@
+//! Phase 10af perf smoke: invoke-decision throughput
+//! (invoke0/1/many rotation over genref-captured boxes with
+//! periodic invalidation) against the Rust oracle bench mode
+//! under target/10af-out/ (same op sequence, checksum
+//! asserted equal to the oracle value).
+import {
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel,
+    RtInvokeDecision
+} from "../lib";
+import { Clock } from "@std/time";
+
+fn foldDec(chk: Int, dec: RtInvokeDecision): Int {
+    let mut0 = chk * 1099511628211 + dec.kind;
+    let fidFold = dec.fid * 97;
+    let ncFold = dec.ncaps * 193;
+    let mut1 = (mut0 ^ fidFold) ^ ncFold;
+    let mut2 = mut1;
+    if dec.codeKnown {
+        mut2 = mut1 ^ dec.codeAddr;
+    }
+    let mut3 = mut2;
+    let i = 0;
+    while i < dec.args.length() {
+        let scaled = mut3 * 1099511628211;
+        mut3 = scaled ^ dec.args[i];
+        i = i + 1;
+    }
+    return mut3 + dec.msg.length();
+}
+
+test fn benchClosureInvokeDecisions(): Void {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(false);
+    let gen = new RtGenRefs(model);
+    let cls = new RtClosureDescs(model, false);
+    cls.registerClosureCode(9, 555000111);
+    let epochPool: Array<Int> = [0, 1, 4294967295];
+    let chk: Int = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 2000 {
+        let t = 1099511627776 + (round % 512) * 4096;
+        let p1 = gen.createGenRef(t, epochPool[round % 3]);
+        let p2 = gen.createGenRef(t, 7);
+        let box = cls.newBox(9, 3);
+        cls.closureSet(box, 0, 9, p1, 0, 0, 0, 0);
+        cls.closureSet(box, 1, 0, round, 0, 0, 0, 0);
+        cls.closureSet(box, 2, 9, p2, 0, 0, 0, 0);
+        if round % 97 == 0 && round > 0 {
+            let freed = gen.invalidateGenRef(t);
+            chk = chk ^ freed;
+        }
+        let dec = cls.invoke0(box);
+        if round % 3 == 1 {
+            dec = cls.invoke1(box, round);
+        } else if round % 3 == 2 {
+            dec = cls.invokeMany(box, [round, 2], 2, false);
+        }
+        chk = foldDec(chk, dec);
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("closure invoke bench iters=2000 checksum=" + chk.toString() + " ms=" + elapsed.toString());
+    assert(chk == 0 - 7505105817125935778, "bench checksum matches the Rust oracle");
+}

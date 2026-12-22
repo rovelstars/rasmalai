@@ -1,0 +1,367 @@
+//! Phase 10af directed tests: the native closure invocation
+//! decision pocket (decay gate, closure_args resolution, code
+//! lookup, argument marshalling) as explicit RtInvokeDecision
+//! values over RtClosureDescs + RtGenRefs, the drain/pool step
+//! compositions Rust wires after invoke returns, and the
+//! interpreter arena-form twin over RtArena (value_call decay
+//! check, GenRefOf/ClosureNew snapshots, GenRef.get).
+//! Real code dispatch stays substrate: decisions carry the
+//! code address and marshalled words, never a call result.
+import {
+    RtArena,
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel,
+    RtInterpInvoke,
+    RtValues
+} from "../lib";
+
+fn freshInvoke(fsMode: Bool): RtClosureDescs {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(fsMode);
+    let gen = new RtGenRefs(model);
+    let cls = new RtClosureDescs(model, fsMode);
+    cls.registerClosureCode(9, 555000111);
+    return cls;
+}
+
+fn genOf(cls: RtClosureDescs): RtGenRefs {
+    return new RtGenRefs(cls.model);
+}
+
+test fn invoke0DispatchResolvesCapsInOrder(): Void {
+    let mi = 0;
+    while mi < 2 {
+        let fsMode = mi == 1;
+        let cls = freshInvoke(fsMode);
+        let gen = genOf(cls);
+        let targetA = cls.model.allocObj(1, 0);
+        let targetB = cls.model.allocObj(1, 0);
+        let livePacked = gen.createGenRef(targetA, 0);
+        let deadPacked = gen.createGenRef(targetB, 0);
+        let strAddr = cls.model.allocStr();
+        let box = cls.newBox(9, 4);
+        cls.closureSet(box, 0, 9, livePacked, 0, 0, 0, 0);
+        cls.closureSet(box, 1, 0, 42, 0, 0, 0, 0);
+        cls.closureSet(box, 2, 9, deadPacked, 0, 0, 0, 0);
+        cls.closureSet(box, 3, 3, strAddr, 0, 0, 0, 0);
+        gen.invalidateGenRef(targetB);
+        let dec = cls.invoke0(box);
+        assert(dec.outcomeName() == "dispatch", "live box dispatches");
+        assert(dec.fid == 9 && dec.ncaps == 4, "fid and ncaps recorded");
+        assert(dec.codeKnown && dec.codeAddr == 555000111, "registered code recorded");
+        assert(dec.args.length() == 4, "four marshalled captures");
+        assert(dec.args[0] == targetA, "live genref resolves to target");
+        assert(dec.args[1] == 42, "scalar capture passes through");
+        assert(dec.args[2] == 0, "dead genref resolves to null word");
+        assert(dec.args[3] == strAddr, "string capture passes through");
+        assert(dec.msg == "" && dec.resultWord() == 0, "dispatch carries no panic");
+        assert(cls.model.countOf(targetA) == 1, "resolution does not retain");
+        assert(cls.model.countOf(box) == 1, "invocation does not release the box");
+        mi = mi + 1;
+    }
+}
+
+test fn decayBeatsBadAndUnknown(): Void {
+    let cls = freshInvoke(false);
+    let gen = genOf(cls);
+    let target = cls.model.allocObj(1, 0);
+    let packed = gen.createGenRef(target, 0);
+    gen.invalidateGenRef(target);
+    let deadFid = cls.newBox(424242, 2);
+    cls.closureSet(deadFid, 0, 0, 7, 0, 0, 0, 0);
+    cls.closureSet(deadFid, 1, 9, packed, 0, 0, 0, 0);
+    let dec = cls.invoke0(deadFid);
+    assert(dec.outcomeName() == "decay", "decay beats unknown closure");
+    assert(dec.resultWord() == 0, "decay returns word zero");
+    assert(!dec.codeKnown && dec.args.length() == 0, "decay never reaches code lookup");
+    let deadBig = cls.newBox(9, 9);
+    let i = 0;
+    while i < 8 {
+        cls.closureSet(deadBig, i, 0, i, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    cls.closureSet(deadBig, 8, 9, packed, 0, 0, 0, 0);
+    let decBig = cls.invoke0(deadBig);
+    assert(decBig.outcomeName() == "decay", "decay beats the over-eight bad gate");
+    assert(decBig.ncaps == 9, "decay still records the capture count");
+    let decMany = cls.invokeMany(deadFid, [1, 2, 3, 4, 5, 6, 7, 8], 8, false);
+    assert(decMany.outcomeName() == "decay", "decay beats too-many in invoke_many");
+}
+
+test fn badClosureOutcomes(): Void {
+    let cls = freshInvoke(false);
+    cls.registerClosureCode(9, 111);
+    let nullDec = cls.invoke0(0);
+    assert(nullDec.outcomeName() == "bad" && nullDec.msg == "bad closure", "null box is bad closure");
+    assert(nullDec.fid == -1 && nullDec.ncaps == -1, "null box records no fid");
+    let unknownDec = cls.invoke0(987654321);
+    assert(unknownDec.outcomeName() == "bad", "unknown modeled box is bad closure");
+    let bigLive = cls.newBox(9, 9);
+    let i = 0;
+    while i < 9 {
+        cls.closureSet(bigLive, i, 0, i + 1, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let bigDec = cls.invoke0(bigLive);
+    assert(bigDec.outcomeName() == "bad" && bigDec.fid == 9 && bigDec.ncaps == 9, "nine captures is bad closure even when live");
+    let eight = cls.newBox(9, 8);
+    let j = 0;
+    while j < 8 {
+        cls.closureSet(eight, j, 0, j + 1, 0, 0, 0, 0);
+        j = j + 1;
+    }
+    assert(cls.invoke0(eight).outcomeName() == "dispatch", "eight captures still dispatch");
+}
+
+test fn unknownClosureAndItsPrecedence(): Void {
+    let cls = freshInvoke(false);
+    let ghost = cls.newBox(777, 2);
+    cls.closureSet(ghost, 0, 0, 1, 0, 0, 0, 0);
+    cls.closureSet(ghost, 1, 0, 2, 0, 0, 0, 0);
+    let dec = cls.invoke0(ghost);
+    assert(dec.outcomeName() == "unknown" && dec.msg == "unknown closure", "unregistered fid is unknown closure");
+    assert(dec.args.length() == 2 && dec.args[0] == 1 && dec.args[1] == 2, "captures resolved before code lookup");
+    let ghost8 = cls.newBox(778, 8);
+    let i = 0;
+    while i < 8 {
+        cls.closureSet(ghost8, i, 0, i, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    assert(cls.invoke1(ghost8, 5).outcomeName() == "unknown", "unknown beats the invoke1 slice panic");
+    assert(cls.invokeMany(ghost, [1, 2, 3, 4, 5, 6, 7, 8], 8, false).outcomeName() == "unknown", "unknown beats too-many");
+}
+
+test fn invoke1MarshallingAndSlicePanic(): Void {
+    let cls = freshInvoke(false);
+    cls.registerClosureCode(5, 222);
+    let box = cls.newBox(5, 2);
+    cls.closureSet(box, 0, 0, 10, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 0, 20, 0, 0, 0, 0);
+    let dec = cls.invoke1(box, 99);
+    assert(dec.outcomeName() == "dispatch", "invoke1 dispatches");
+    assert(dec.args.length() == 3 && dec.args[0] == 99 && dec.args[1] == 10 && dec.args[2] == 20, "argument prepends captures");
+    let seven = cls.newBox(5, 7);
+    let i = 0;
+    while i < 7 {
+        cls.closureSet(seven, i, 0, i, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let dec7 = cls.invoke1(seven, 1);
+    assert(dec7.outcomeName() == "dispatch" && dec7.args.length() == 8, "seven captures plus argument is eight words");
+    let eight = cls.newBox(5, 8);
+    let j = 0;
+    while j < 8 {
+        cls.closureSet(eight, j, 0, j, 0, 0, 0, 0);
+        j = j + 1;
+    }
+    let dec8 = cls.invoke1(eight, 1);
+    assert(dec8.outcomeName() == "slice8", "eight captures overflow the invoke1 staging array");
+    assert(dec8.msg == "range end index 8 out of range for slice of length 8", "slice panic text transcribed");
+    assert(dec8.codeKnown && dec8.codeAddr == 222, "code lookup already happened");
+}
+
+test fn invokeManyMarshallingAndPrecedence(): Void {
+    let cls = freshInvoke(false);
+    cls.registerClosureCode(6, 333);
+    let box = cls.newBox(6, 2);
+    cls.closureSet(box, 0, 0, 10, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 0, 20, 0, 0, 0, 0);
+    let dec = cls.invokeMany(box, [7, 8, 9], 3, false);
+    assert(dec.outcomeName() == "dispatch", "invoke_many dispatches");
+    assert(dec.args.length() == 5 && dec.args[0] == 7 && dec.args[2] == 9 && dec.args[3] == 10 && dec.args[4] == 20, "argv precedes captures");
+    let dec0 = cls.invokeMany(box, [], 0, true);
+    assert(dec0.outcomeName() == "dispatch" && dec0.args.length() == 2, "null argv with zero argc never dereferences");
+    let argv7: Array<Int> = [1, 1, 1, 1, 1, 1, 1];
+    let tooMany = cls.invokeMany(box, argv7, 7, false);
+    assert(tooMany.outcomeName() == "toomany" && tooMany.msg == "callback has too many arguments and captures", "two captures plus seven args is too many");
+    let nullDec = cls.invokeMany(box, [1], 1, true);
+    assert(nullDec.outcomeName() == "nullargv" && nullDec.msg == "callback argument pointer is null", "null argv with argc above zero panics");
+    let bothBad = cls.invokeMany(box, argv7, 7, true);
+    assert(bothBad.outcomeName() == "toomany", "too-many beats null argv");
+    let fit = cls.invokeMany(box, [1, 2, 3, 4, 5, 6], 6, false);
+    assert(fit.outcomeName() == "dispatch" && fit.args.length() == 8, "six args plus two captures fills the vector");
+}
+
+test fn codeRegistryOverwriteAndZeroAddress(): Void {
+    let cls = freshInvoke(false);
+    let box = cls.newBox(31, 0);
+    assert(cls.invoke0(box).outcomeName() == "unknown", "unregistered before register");
+    cls.registerClosureCode(31, 111);
+    assert(cls.invoke0(box).codeAddr == 111, "first registration answers");
+    cls.registerClosureCode(31, 222);
+    assert(cls.invoke0(box).codeAddr == 222, "re-register overwrites");
+    cls.registerClosureCode(31, 0);
+    let dec = cls.invoke0(box);
+    assert(dec.outcomeName() == "dispatch" && dec.codeKnown && dec.codeAddr == 0, "registered zero address is a hit");
+    assert(dec.text().indexOf(":code=0:", 0) >= 0, "text shows code zero not missing");
+    assert(cls.closureCodeOf(999999) == -1, "missing fid reads sentinel");
+}
+
+test fn invokeReleasesNothing(): Void {
+    let cls = freshInvoke(false);
+    let gen = genOf(cls);
+    let target = cls.model.allocObj(1, 0);
+    let packed = gen.createGenRef(target, 0);
+    let strAddr = cls.model.allocStr();
+    let box = cls.newBox(9, 3);
+    cls.closureSet(box, 0, 9, packed, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 3, strAddr, 0, 0, 0, 0);
+    cls.closureSet(box, 2, 0, 5, 0, 0, 0, 0);
+    let eventsBefore = cls.events.length();
+    cls.invoke0(box);
+    cls.invoke1(box, 1);
+    cls.invokeMany(box, [1, 2], 2, false);
+    cls.drainStep(box, 1, 2, 3, true);
+    cls.poolStep(box, true, 1, true);
+    assert(cls.events.length() == eventsBefore, "invocation records no release events");
+    assert(cls.model.countOf(target) == 1, "genref target count untouched");
+    assert(cls.model.countOf(strAddr) == 1, "string capture count untouched");
+    assert(cls.model.countOf(box) == 1, "box count untouched");
+    assert(cls.resolvedCaps(box).length() == 3, "resolvedCaps legacy answer unchanged");
+}
+
+test fn drainStepReleasesUnlessPanicked(): Void {
+    let cls = freshInvoke(false);
+    let gen = genOf(cls);
+    cls.registerClosureCode(6, 333);
+    let box = cls.newBox(6, 6);
+    let i = 0;
+    while i < 6 {
+        cls.closureSet(box, i, 0, i + 1, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let okStep = cls.drainStep(box, 100, 7, 8, false);
+    assert(okStep.inv.outcomeName() == "dispatch" && okStep.inv.args.length() == 8, "drain two-word call fills eight");
+    assert(okStep.releaseBox && okStep.releaseDelivered && okStep.countIt, "drain releases and counts after dispatch");
+    let errStep = cls.drainStep(box, 100, 7, 8, true);
+    assert(errStep.inv.outcomeName() == "toomany", "drain three-word call overflows");
+    assert(!errStep.releaseBox && !errStep.releaseDelivered && !errStep.countIt, "panic aborts before releases");
+    let target = cls.model.allocObj(1, 0);
+    let packed = gen.createGenRef(target, 0);
+    gen.invalidateGenRef(target);
+    let deadBox = cls.newBox(6, 1);
+    cls.closureSet(deadBox, 0, 9, packed, 0, 0, 0, 0);
+    let deadStep = cls.drainStep(deadBox, 100, 7, 8, false);
+    assert(deadStep.inv.outcomeName() == "decay", "drain sees the decay outcome");
+    assert(deadStep.releaseBox && deadStep.releaseDelivered && deadStep.countIt, "decay still releases and counts in drain");
+    let badStep = cls.drainStep(0, 100, 7, 8, false);
+    assert(badStep.inv.outcomeName() == "bad" && !badStep.releaseBox && !badStep.countIt, "bad box aborts the drain step");
+}
+
+test fn poolStepFinishAndReleaseFlags(): Void {
+    let cls = freshInvoke(false);
+    cls.registerClosureCode(5, 222);
+    let box = cls.newBox(5, 1);
+    cls.closureSet(box, 0, 0, 10, 0, 0, 0, 0);
+    let withArg = cls.poolStep(box, true, 77, true);
+    assert(withArg.inv.outcomeName() == "dispatch" && withArg.inv.args[0] == 77, "pool once with arg uses invoke1 shape");
+    assert(withArg.finish && withArg.releaseBox, "pool once finishes then releases");
+    let noResult = cls.poolStep(box, false, 0, false);
+    assert(noResult.inv.outcomeName() == "dispatch" && !noResult.finish && noResult.releaseBox, "no result slot means no finish, still releases");
+    let badStep = cls.poolStep(0, false, 0, true);
+    assert(!badStep.finish && !badStep.releaseBox, "panic aborts before finish and release");
+    let eight = cls.newBox(5, 8);
+    let i = 0;
+    while i < 8 {
+        cls.closureSet(eight, i, 0, i, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let sliceStep = cls.poolStep(eight, true, 1, true);
+    assert(sliceStep.inv.outcomeName() == "slice8" && !sliceStep.finish && !sliceStep.releaseBox, "range-style invoke1 overflow aborts the step");
+}
+
+test fn legacyResolvedCapsKeepLargeBoxAnswer(): Void {
+    let cls = freshInvoke(false);
+    let box = cls.newBox(9, 9);
+    let i = 0;
+    while i < 9 {
+        cls.closureSet(box, i, 0, i * 3, 0, 0, 0, 0);
+        i = i + 1;
+    }
+    let caps = cls.resolvedCaps(box);
+    assert(caps.length() == 9 && caps[8] == 24, "landed resolvedCaps has no eight gate");
+    assert(cls.invoke0(box).outcomeName() == "bad", "invoke pocket applies the closure_args gate");
+}
+
+test fn interpNonClosureIsFatal(): Void {
+    let interp = new RtInterpInvoke(new RtArena());
+    let decInt = interp.valueCall(RtValues.intOf(3), []);
+    assert(decInt.outcomeName() == "fatal" && decInt.msg == "call of non-function", "int call is fatal");
+    let decNull = interp.valueCall(RtValues.nullOf(), [RtValues.intOf(1)]);
+    assert(decNull.outcomeName() == "fatal" && decNull.func == -1, "null call is fatal with no func");
+}
+
+test fn interpDecaySkipAndConvert(): Void {
+    let arena = new RtArena();
+    let interp = new RtInterpInvoke(arena);
+    let at = arena.alloc(0, []);
+    let liveGen = RtValues.genRefSomeOf(at.slot, at.epoch);
+    let clo = RtValues.closureOf(42, [RtValues.intOf(1), liveGen], false, true);
+    let dec = interp.valueCall(clo, [RtValues.intOf(7)]);
+    assert(dec.outcomeName() == "dispatch" && dec.func == 42, "live decay-this closure dispatches");
+    assert(dec.argv.length() == 3, "args then captures marshalled");
+    assert(dec.argv[2].tag == 7 && dec.argv[2].a == at.slot && dec.argv[2].b == at.epoch, "last genref converts to obj");
+    assert(arena.releaseIfLast(at.slot), "arena object released");
+    let dead = interp.valueCall(clo, []);
+    assert(dead.outcomeName() == "skip", "dead last genref skips without invoking");
+    let noneClo = RtValues.closureOf(42, [RtValues.genRefNoneOf(at.epoch)], false, true);
+    assert(interp.valueCall(noneClo, []).outcomeName() == "skip", "empty genref last capture skips");
+    let plainClo = RtValues.closureOf(42, [RtValues.intOf(1), liveGen], false, false);
+    let plain = interp.valueCall(plainClo, []);
+    assert(plain.outcomeName() == "dispatch", "no decay-this means no skip even when dead");
+    assert(plain.argv[1].tag == 15, "no decay-this leaves the genref capture as genref");
+}
+
+test fn interpMarshallingKeepsNonLastCaptures(): Void {
+    let arena = new RtArena();
+    let interp = new RtInterpInvoke(arena);
+    let at = arena.alloc(0, []);
+    let gen = RtValues.genRefSomeOf(at.slot, at.epoch);
+    let clo = RtValues.closureOf(9, [gen, gen], true, true);
+    let dec = interp.valueCall(clo, []);
+    assert(dec.argv.length() == 2, "two captures marshalled");
+    assert(dec.argv[0].tag == 15, "non-last genref capture stays genref");
+    assert(dec.argv[1].tag == 7, "last genref capture converts");
+    let empty = RtValues.closureOf(3, [], false, true);
+    let decEmpty = interp.valueCall(empty, [RtValues.boolOf(true)]);
+    assert(decEmpty.outcomeName() == "dispatch" && decEmpty.argv.length() == 1, "zero captures with decay-this dispatches args only");
+    let scalarLast = RtValues.closureOf(3, [gen, RtValues.intOf(5)], false, true);
+    let decScalar = interp.valueCall(scalarLast, []);
+    assert(decScalar.outcomeName() == "dispatch" && decScalar.argv[0].tag == 15, "scalar last capture means no decay check and no conversion");
+}
+
+test fn interpGenRefOfSnapshots(): Void {
+    let arena = new RtArena();
+    let interp = new RtInterpInvoke(arena);
+    let at = arena.alloc(0, []);
+    let obj = RtValues.objOf(at.slot, at.epoch);
+    let live = interp.genRefOfValue(obj);
+    assert(live.tag == 15 && live.a == 1 && live.b == at.slot && live.c == at.epoch, "live obj snapshots to some genref");
+    assert(arena.releaseIfLast(at.slot), "released for stale snapshot");
+    let stale = interp.genRefOfValue(obj);
+    assert(stale.tag == 15 && stale.a == 0 && stale.b == 0 && stale.c == at.epoch, "dead obj snapshots to none with epoch preserved");
+    let fromInt = interp.genRefOfValue(RtValues.intOf(4));
+    assert(fromInt.tag == 15 && fromInt.a == 0 && fromInt.c == 0, "non-obj snapshots to empty genref");
+    let snapInt = interp.decaySnapshot(RtValues.intOf(4));
+    assert(snapInt.tag == 0 && snapInt.a == 4, "decay snapshot leaves non-obj unchanged");
+    let snapObj = interp.decaySnapshot(obj);
+    assert(snapObj.tag == 15 && snapObj.a == 0, "decay snapshot of stale obj is none genref");
+}
+
+test fn interpGenRefGetRetainsOnlyLive(): Void {
+    let arena = new RtArena();
+    let interp = new RtInterpInvoke(arena);
+    let at = arena.alloc(0, []);
+    let gen = RtValues.genRefSomeOf(at.slot, at.epoch);
+    let got = interp.genRefGet(gen);
+    assert(got.tag == 7 && got.a == at.slot && got.b == at.epoch, "live get answers obj");
+    let cnt = arena.count(at.slot);
+    assert(cnt.ok && cnt.value == 2, "live get retained the arena object");
+    assert(!arena.releaseIfLast(at.slot), "release above last only decrements");
+    assert(arena.releaseIfLast(at.slot), "drop the object");
+    let dead = interp.genRefGet(gen);
+    assert(dead.tag == 5, "dead get answers null");
+    let noneGot = interp.genRefGet(RtValues.genRefNoneOf(0));
+    assert(noneGot.tag == 5, "empty genref get answers null");
+}

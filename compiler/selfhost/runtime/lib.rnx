@@ -25376,6 +25376,8 @@ export class RtClosureDescs {
     let descElemDtor: Array<Array<Int>>;
     let descHas: Array<Array<Bool>>;
     let events: Array<String>;
+    let codeFid: Array<Int>;
+    let codeAddr: Array<Int>;
 
     init(model: RtHeapModel, freestanding: Bool) {
         this.model = model;
@@ -25394,6 +25396,8 @@ export class RtClosureDescs {
         this.descElemDtor = [];
         this.descHas = [];
         this.events = [];
+        this.codeFid = [];
+        this.codeAddr = [];
     }
 
     static fn emptyRow(n: Int): Array<Int> {
@@ -25676,6 +25680,166 @@ export class RtClosureDescs {
         return out;
     }
 
+    fn registerClosureCode(fid: Int, addr: Int): Void {
+        let i = 0;
+        while i < this.codeFid.length() {
+            if this.codeFid[i] == fid {
+                this.codeAddr[i] = addr;
+                return;
+            }
+            i = i + 1;
+        }
+        this.codeFid.push(fid);
+        this.codeAddr.push(addr);
+    }
+
+    fn closureCodeKnown(fid: Int): Bool {
+        let i = 0;
+        while i < this.codeFid.length() {
+            if this.codeFid[i] == fid {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn closureCodeOf(fid: Int): Int {
+        let i = 0;
+        while i < this.codeFid.length() {
+            if this.codeFid[i] == fid {
+                return this.codeAddr[i];
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn invokePreamble(addr: Int): RtInvokeDecision {
+        let dec = new RtInvokeDecision(RT_INV_DISPATCH, -1, -1, false, -1, [], "");
+        let at = this.boxIndexOf(addr);
+        if at >= 0 {
+            dec.fid = this.boxFid[at];
+            dec.ncaps = this.boxNcps[at];
+        }
+        if this.decayDead(addr) {
+            dec.kind = RT_INV_DECAY;
+            return dec;
+        }
+        if addr == 0 || at < 0 || this.boxNcps[at] > 8 {
+            dec.kind = RT_INV_BAD;
+            dec.msg = "bad closure";
+            if addr == 0 || at < 0 {
+                dec.fid = -1;
+                dec.ncaps = -1;
+            }
+            return dec;
+        }
+        let caps: Array<Int> = [];
+        let i = 0;
+        while i < this.boxNcps[at] {
+            let val = this.capVal[at][i];
+            if this.capTag[at][i] == RT_NTAG_GENREF {
+                val = this.model.genrefBorrowedOf(val);
+            }
+            caps.push(val);
+            i = i + 1;
+        }
+        dec.args = caps;
+        if !this.closureCodeKnown(dec.fid) {
+            dec.kind = RT_INV_UNKNOWN;
+            dec.msg = "unknown closure";
+            return dec;
+        }
+        dec.codeKnown = true;
+        dec.codeAddr = this.closureCodeOf(dec.fid);
+        return dec;
+    }
+
+    fn invoke0(addr: Int): RtInvokeDecision {
+        return this.invokePreamble(addr);
+    }
+
+    fn invoke1(addr: Int, arg: Int): RtInvokeDecision {
+        let dec = this.invokePreamble(addr);
+        if dec.kind != RT_INV_DISPATCH {
+            return dec;
+        }
+        if dec.ncaps == 8 {
+            dec.kind = RT_INV_SLICE;
+            dec.msg = "range end index 8 out of range for slice of length 8";
+            return dec;
+        }
+        let full: Array<Int> = [];
+        full.push(arg);
+        let i = 0;
+        while i < dec.args.length() {
+            full.push(dec.args[i]);
+            i = i + 1;
+        }
+        dec.args = full;
+        return dec;
+    }
+
+    fn invokeMany(addr: Int, argv: Array<Int>, argc: Int, argvNull: Bool): RtInvokeDecision {
+        let dec = this.invokePreamble(addr);
+        if dec.kind != RT_INV_DISPATCH {
+            return dec;
+        }
+        if argc < 0 || dec.ncaps + argc > 8 {
+            dec.kind = RT_INV_TOO_MANY;
+            dec.msg = "callback has too many arguments and captures";
+            return dec;
+        }
+        if argc > 0 && argvNull {
+            dec.kind = RT_INV_NULL_ARGV;
+            dec.msg = "callback argument pointer is null";
+            return dec;
+        }
+        let full: Array<Int> = [];
+        let i = 0;
+        while i < argc {
+            if i < argv.length() {
+                full.push(argv[i]);
+            } else {
+                full.push(0);
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < dec.args.length() {
+            full.push(dec.args[j]);
+            j = j + 1;
+        }
+        dec.args = full;
+        return dec;
+    }
+
+    fn invokePanicked(kind: Int): Bool {
+        return kind == RT_INV_BAD || kind == RT_INV_UNKNOWN || kind == RT_INV_TOO_MANY || kind == RT_INV_NULL_ARGV || kind == RT_INV_SLICE;
+    }
+
+    fn drainStep(addr: Int, delivered: Int, errWord: Int, errorWord: Int, withError: Bool): RtDrainStepDecision {
+        let argv: Array<Int> = [];
+        argv.push(delivered);
+        argv.push(errWord);
+        if withError {
+            argv.push(errorWord);
+        }
+        let inv = this.invokeMany(addr, argv, argv.length(), false);
+        let panicked = this.invokePanicked(inv.kind);
+        return new RtDrainStepDecision(inv, !panicked, !panicked, !panicked);
+    }
+
+    fn poolStep(addr: Int, hasArg: Bool, arg: Int, hasResult: Bool): RtPoolStepDecision {
+        let inv = this.invoke0(addr);
+        if hasArg {
+            inv = this.invoke1(addr, arg);
+        }
+        let panicked = this.invokePanicked(inv.kind);
+        return new RtPoolStepDecision(inv, hasResult && !panicked, !panicked);
+    }
+
     fn descText(at: Int, idx: Int): String {
         if this.freestanding && !this.descHas[at][idx] {
             return "-";
@@ -25820,5 +25984,302 @@ export class RtGenRefs {
         }
         s = s + "]\n";
         return s;
+    }
+}
+
+const RT_INV_DISPATCH: Int = 0;
+const RT_INV_DECAY: Int = 1;
+const RT_INV_BAD: Int = 2;
+const RT_INV_UNKNOWN: Int = 3;
+const RT_INV_TOO_MANY: Int = 4;
+const RT_INV_NULL_ARGV: Int = 5;
+const RT_INV_SLICE: Int = 6;
+
+export class RtInvokeDecision {
+    let kind: Int;
+    let fid: Int;
+    let ncaps: Int;
+    let codeKnown: Bool;
+    let codeAddr: Int;
+    let args: Array<Int>;
+    let msg: String;
+
+    init(kind: Int, fid: Int, ncaps: Int, codeKnown: Bool, codeAddr: Int, args: Array<Int>, msg: String) {
+        this.kind = kind;
+        this.fid = fid;
+        this.ncaps = ncaps;
+        this.codeKnown = codeKnown;
+        this.codeAddr = codeAddr;
+        this.args = args;
+        this.msg = msg;
+    }
+
+    fn outcomeName(): String {
+        if this.kind == RT_INV_DISPATCH {
+            return "dispatch";
+        }
+        if this.kind == RT_INV_DECAY {
+            return "decay";
+        }
+        if this.kind == RT_INV_BAD {
+            return "bad";
+        }
+        if this.kind == RT_INV_UNKNOWN {
+            return "unknown";
+        }
+        if this.kind == RT_INV_TOO_MANY {
+            return "toomany";
+        }
+        if this.kind == RT_INV_NULL_ARGV {
+            return "nullargv";
+        }
+        return "slice8";
+    }
+
+    fn resultWord(): Int {
+        return 0;
+    }
+
+    fn text(): String {
+        let code = -1;
+        if this.codeKnown {
+            code = this.codeAddr;
+        }
+        let msg = this.msg;
+        if msg == "" {
+            msg = "-";
+        }
+        let joined = "";
+        let i = 0;
+        while i < this.args.length() {
+            if i > 0 {
+                joined = joined + ",";
+            }
+            joined = joined + this.args[i].toString();
+            i = i + 1;
+        }
+        return "inv:" + this.outcomeName() + ":fid=" + this.fid.toString() + ":nc=" + this.ncaps.toString() + ":code=" + code.toString() + ":args=[" + joined + "]:msg=" + msg;
+    }
+}
+
+export class RtDrainStepDecision {
+    let inv: RtInvokeDecision;
+    let releaseBox: Bool;
+    let releaseDelivered: Bool;
+    let countIt: Bool;
+
+    init(inv: RtInvokeDecision, releaseBox: Bool, releaseDelivered: Bool, countIt: Bool) {
+        this.inv = inv;
+        this.releaseBox = releaseBox;
+        this.releaseDelivered = releaseDelivered;
+        this.countIt = countIt;
+    }
+
+    fn bit(b: Bool): Int {
+        if b {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn text(): String {
+        return "drain:" + this.inv.text() + ":rb=" + this.bit(this.releaseBox).toString() + ":rd=" + this.bit(this.releaseDelivered).toString() + ":ct=" + this.bit(this.countIt).toString();
+    }
+}
+
+export class RtPoolStepDecision {
+    let inv: RtInvokeDecision;
+    let finish: Bool;
+    let releaseBox: Bool;
+
+    init(inv: RtInvokeDecision, finish: Bool, releaseBox: Bool) {
+        this.inv = inv;
+        this.finish = finish;
+        this.releaseBox = releaseBox;
+    }
+
+    fn bit(b: Bool): Int {
+        if b {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn text(): String {
+        return "pool:" + this.inv.text() + ":fin=" + this.bit(this.finish).toString() + ":rb=" + this.bit(this.releaseBox).toString();
+    }
+}
+
+const RT_INTERP_DISPATCH: Int = 0;
+const RT_INTERP_SKIP: Int = 1;
+const RT_INTERP_FATAL: Int = 2;
+
+export class RtInterpDecision {
+    let kind: Int;
+    let func: Int;
+    let argv: Array<RtValue>;
+    let msg: String;
+
+    init(kind: Int, func: Int, argv: Array<RtValue>, msg: String) {
+        this.kind = kind;
+        this.func = func;
+        this.argv = argv;
+        this.msg = msg;
+    }
+
+    fn outcomeName(): String {
+        if this.kind == RT_INTERP_DISPATCH {
+            return "dispatch";
+        }
+        if this.kind == RT_INTERP_SKIP {
+            return "skip";
+        }
+        return "fatal";
+    }
+
+    fn text(): String {
+        let msg = this.msg;
+        if msg == "" {
+            msg = "-";
+        }
+        let joined = "";
+        let i = 0;
+        while i < this.argv.length() {
+            if i > 0 {
+                joined = joined + ",";
+            }
+            joined = joined + rtInterpValueText(this.argv[i]);
+            i = i + 1;
+        }
+        return "interp:" + this.outcomeName() + ":f=" + this.func.toString() + ":argv=[" + joined + "]:msg=" + msg;
+    }
+}
+
+fn rtInterpValueText(v: RtValue): String {
+    if v.tag == RT_TAG_INT {
+        return "I" + v.a.toString();
+    }
+    if v.tag == RT_TAG_UINT {
+        return "U" + v.a.toString();
+    }
+    if v.tag == RT_TAG_FLOAT {
+        return "F" + v.a.toString();
+    }
+    if v.tag == RT_TAG_BOOL {
+        return "B" + v.a.toString();
+    }
+    if v.tag == RT_TAG_STR {
+        let joined = "";
+        let i = 0;
+        while i < v.bytes.length() {
+            if i > 0 {
+                joined = joined + ".";
+            }
+            joined = joined + v.bytes[i].toString();
+            i = i + 1;
+        }
+        return "S" + joined;
+    }
+    if v.tag == RT_TAG_NULL {
+        return "N";
+    }
+    if v.tag == RT_TAG_ARRAY {
+        return "A" + v.a.toString();
+    }
+    if v.tag == RT_TAG_OBJ {
+        return "O" + v.a.toString() + "." + v.b.toString();
+    }
+    if v.tag == RT_TAG_POINTER {
+        return "P" + v.a.toString();
+    }
+    if v.tag == RT_TAG_STACKTOKEN {
+        return "T" + v.a.toString();
+    }
+    if v.tag == RT_TAG_CLOSURE {
+        let joined = "";
+        let i = 0;
+        while i < v.items.length() {
+            if i > 0 {
+                joined = joined + ";";
+            }
+            joined = joined + rtInterpValueText(v.items[i]);
+            i = i + 1;
+        }
+        return "C" + v.a.toString() + "." + v.b.toString() + "." + v.c.toString() + "[" + joined + "]";
+    }
+    if v.tag == RT_TAG_GENREF {
+        return "G" + v.a.toString() + "." + v.b.toString() + "." + v.c.toString();
+    }
+    return "V" + v.tag.toString() + "." + v.a.toString() + "." + v.b.toString() + "." + v.c.toString() + "." + v.d.toString();
+}
+
+export class RtInterpInvoke {
+    let arena: RtArena;
+
+    init(arena: RtArena) {
+        this.arena = arena;
+    }
+
+    fn valueCall(f: RtValue, args: Array<RtValue>): RtInterpDecision {
+        if f.tag != RT_TAG_CLOSURE {
+            return new RtInterpDecision(RT_INTERP_FATAL, -1, [], "call of non-function");
+        }
+        let caps = f.items;
+        let decayThis = f.c == 1;
+        if decayThis && caps.length() > 0 {
+            let last = caps[caps.length() - 1];
+            if last.tag == RT_TAG_GENREF {
+                if last.a == 0 {
+                    return new RtInterpDecision(RT_INTERP_SKIP, -1, [], "");
+                }
+                if !this.arena.slotLive(last.b, last.c) {
+                    return new RtInterpDecision(RT_INTERP_SKIP, -1, [], "");
+                }
+            }
+        }
+        let argv: Array<RtValue> = [];
+        let i = 0;
+        while i < args.length() {
+            argv.push(args[i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < caps.length() {
+            let cap = caps[j];
+            if decayThis && j + 1 == caps.length() && cap.tag == RT_TAG_GENREF && cap.a == 1 {
+                argv.push(RtValues.objOf(cap.b, cap.c));
+            } else {
+                argv.push(cap);
+            }
+            j = j + 1;
+        }
+        return new RtInterpDecision(RT_INTERP_DISPATCH, f.a, argv, "");
+    }
+
+    fn genRefOfValue(v: RtValue): RtValue {
+        if v.tag == RT_TAG_OBJ {
+            let live = this.arena.slotLive(v.a, v.b);
+            let slot = 0;
+            if live {
+                slot = v.a;
+            }
+            return RtValues.genRefOf(live, slot, v.b);
+        }
+        return RtValues.genRefNoneOf(0);
+    }
+
+    fn decaySnapshot(v: RtValue): RtValue {
+        if v.tag == RT_TAG_OBJ {
+            return this.genRefOfValue(v);
+        }
+        return v;
+    }
+
+    fn genRefGet(v: RtValue): RtValue {
+        if v.tag == RT_TAG_GENREF && v.a == 1 && this.arena.slotLive(v.b, v.c) {
+            this.arena.retain(v.b);
+            return RtValues.objOf(v.b, v.c);
+        }
+        return RtValues.nullOf();
     }
 }

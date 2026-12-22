@@ -7613,3 +7613,346 @@ contacts landed here are the decisions the drain paths
 will consume), or the interpreter arena-form genref
 decision table over the 10d `RtArena` epochs if the
 machine port resumes first.
+
+## Slice 10af boundary (recorded before coding)
+
+Survey of the machine/exec closure-invocation wiring in
+`compiler/runtime/src/native/collections.rs` (hosted invoke
+family lines 4946-5096, freestanding twin lines 7549-7723;
+the two trees are decision-identical), `machine/exec.rs`
+(`value_call` line 1505, `ClosureNew`/`GenRefOf` snapshot
+lines 847-897, `GenRef.get` in `dyn_call` line 1616),
+`scheduler.rs` (`__rnx_sched_drain` line 812),
+`native/sync.rs` (`exec_pool_task` closure arms line 876),
+and `threads.rs` (`pool_interp_run`/`run_closure_task`
+line 406). Invocation decision map, transcribed in Rust
+order:
+
+1. `closure_decay_dead` first, in every
+   `rnx_closure_invoke*` entry: null box and zero captures
+   are not dead; otherwise dead exactly when the last
+   capture is genref-tagged and its borrowed read is null.
+   Dead returns word 0 without calling or releasing
+   anything. Precedence consequence: a box with more than
+   8 captures whose last capture is a dead genref still
+   returns 0 silently, because the decay check reads the
+   last capture before `closure_args` rejects the count.
+2. `closure_args` second: null box or `ncaps > 8` is the
+   `bad closure` panic. Otherwise captures resolve in
+   index order, genref captures replaced by their borrowed
+   read (possibly null), all others raw; nothing is
+   retained or released (10ae pinned this).
+3. `closure_code(fid)` third (`CLOSURE_CODE` map filled by
+   `rnx_closure_register`, insert-overwrite; the 1024-entry
+   threadlocal cache clear is unobservable and stays
+   substrate): a miss is the `unknown closure` panic.
+4. Argument marshalling fourth, per entry form:
+   invoke0 passes the resolved captures as-is.
+   invoke1 prepends its argument, copying captures into
+   slots `1..=ncaps` of a fixed 8-word array: at
+   `ncaps == 8` that slice panics before any call (a Rust
+   slice panic, not an `rnx_panic` message; the modeled
+   text is named as a transform). invoke_many checks
+   `ncaps + argc > 8` first (`callback has too many
+   arguments and captures`), then a null argv with
+   `argc > 0` (`callback argument pointer is null`), then
+   copies argv followed by the resolved captures. The
+   combined-failure order (decay over bad, bad over
+   unknown, unknown over too-many and over the invoke1
+   slice panic, too-many over null-argv) is the parity
+   risk this slice tests explicitly.
+5. `closure_call(code, caps)` itself (transmuted code
+   pointer, arity 0-7 named arms plus the 8-wide default
+   arm) is real dispatch and stays Rust substrate. The
+   port models the decision handed to it: the code
+   address and the final marshalled word vector. Every
+   dispatch that can reach it here has at most 8 words,
+   because the gates above bound it, so the default arm
+   and the 8-count arm coincide.
+
+By-address wiring where Rust actually wires invocation
+outcomes into landed modeled paths:
+
+- Scheduler drain (`__rnx_sched_drain`): per call,
+  `invoke_many(box, [delivered, err]` plus the error word
+  when `with_error`, argc 2 or 3), then unconditionally
+  `rnx_closure_release(box)` and `rnx_any_release(
+  delivered)`, then count it. A decayed box therefore
+  still releases and counts; a panicking invoke aborts
+  before either release. The 10x `RtDrainSim` already
+  scripts this shape over scripted box integers (panic
+  code 3 is its too-many arm), but its boxes are scheduler
+  integers, not `RtClosureDescs` boxes, so unifying box
+  identity inside `RtDrainSim` would perturb its fixtures
+  for no decision gain. This slice lands the drain-step
+  decision (`invokeMany` outcome plus release/count flags
+  as data) on `RtClosureDescs` and names the box-identity
+  unification inside the 10x sim as deferred.
+- Pool closure task (`exec_pool_task`, `PoolTarget::
+  Closure`): Once runs invoke1 (with arg) or invoke0,
+  then finishes the result task, then releases the box;
+  Range runs invoke1 per index, then releases the box
+  once and returns without finishing. The 10z sim scripts
+  outcomes the same way over its own box integers; this
+  slice lands the equivalent per-call decision pair on
+  `RtClosureDescs` for the same reason as drain.
+- Pool interpreter closure (`pool_interp_run` ->
+  `run_closure_task` in `threads.rs`): a distinct path
+  with no decay gate and no genref resolution
+  (`box_captures` maps bool/float/str/closure captures
+  and passes every other tag, genref included, through
+  as a plain int; `ncaps > 64` or a bad nested closure
+  makes the whole box bad). It is already modeled by the
+  10z `runClosureTask` over the dispatch sim's own box
+  shape; this slice does not re-model it over
+  `RtClosureDescs` and names that as deferred (the
+  capture-type conversion table is the only new decision
+  there, and it belongs with the dispatch-sim boxes).
+
+Interpreter arena twin (item 3, falls out cleanly):
+`value_call` over `RtValue` closures decides, before any
+execution: non-closure is the fatal error `call of
+non-function`; with `decay_this`, a last capture that is
+`GenRef{None}` or `GenRef{Some}` whose arena slot is dead
+returns `Null` without invoking; marshalling appends the
+captures after the call arguments, converting exactly the
+last capture from a live `GenRef{Some}` to `Obj{slot,
+epoch}` when `decay_this` is set (other captures pass
+through, genref captures included). The creation-side
+snapshots that feed it: `GenRefOf` and the `ClosureNew`
+decay-this last capture both map a live `Obj` to
+`GenRef{Some(slot), epoch}` and a dead `Obj` to
+`GenRef{None, epoch}` (epoch preserved), and `GenRef.get`
+retains the arena object on a live read and answers
+`Null` otherwise. All of this is pure bookkeeping over
+`RtArena.slotLive`/`retain` and ports as an explicit
+decision table; `run_fn_drained` execution stays
+substrate, as with native dispatch.
+
+Port shape, top-down:
+
+1. Invocation decision pocket on `RtClosureDescs`: a
+   modeled code registry (`registerClosureCode`/
+   `closureCodeOf`, insert-overwrite, presence tracked
+   separately from the address so a registered address 0
+   is a hit, exactly as the Rust map answers), and
+   `invoke0`/`invoke1`/`invokeMany` returning an explicit
+   `RtInvokeDecision` (outcome kind, fid, ncaps, code
+   hit/address, final marshalled words, panic message).
+   The methods mutate nothing: no box or capture release,
+   no retain, no events. That purity is the 10ae
+   no-release-at-invocation rule made structural.
+   `resolvedCaps`/`decayDead` keep their landed shapes
+   and answers for every input they already answered
+   (the invoke pocket applies its own `>8` gate at the
+   `closure_args` step without changing them).
+2. Drain/pool step decisions as compositions over the
+   pocket: `drainStep` (invoke outcome plus
+   release-box/release-delivered/count flags in Rust
+   drain order) and `poolStep` (invoke outcome plus
+   finish/release flags for the Once shape; Range is the
+   repeated invoke1 decision with one release, modeled
+   by the caller loop as in Rust). No edits to
+   `RtDrainSim` or `RtThreadJobSim`.
+3. Interpreter arena decisions: `RtInterpInvoke` over a
+   `RtArena` with `valueCall`, `genRefOfValue`,
+   `decaySnapshot`, and `genRefGet` transcribing the
+   exec.rs decisions above, returning an explicit
+   `RtInterpDecision` (dispatch-with-argv / skip-null /
+   fatal-non-function). Execution stays substrate.
+
+Out: actual closure code execution (native `closure_call`
+transmutation and interpreter `run_fn_drained`), the
+`CLOSURE_CODE` threadlocal cache, real pointer substrate,
+box-identity unification inside the 10x/10z sims, the
+`box_captures` conversion table over `RtClosureDescs`
+boxes, pretty color paths, and any Rust edit (none is
+expected).
+
+Equivalence: a Rust oracle under `target/10af-out/`
+extracts the hosted slot-table modules from the 10ae
+oracle verbatim and transcribes the invoke/drain/pool and
+interpreter decision text over modeled cells (named
+transforms: modeled box memory as capture pairs, modeled
+code registry as an insertion-ordered vector dumped in
+insertion order, argv memory beyond the modeled array as
+zero words, the invoke1 slice-panic message as a named
+modeled string, `Arena.get` as a live-slot map).
+Seeded corpora (invoke over live/dead/genref-borrowed
+closures, capture shapes including the 10ad descriptor
+modes through the shared heap model, interleaved
+decay/invalidate churn, combined-failure cases) with
+coverage counts asserted in-test, byte-identical dumps,
+the deterministic Rust invoke/decay surface ported 1:1
+where it exists, and an invoke-decision throughput bench
+on both sides with equal checksums.
+
+## Slice 10af: closure invocation decisions (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. Invocation decision pocket on `RtClosureDescs`
+   (+461 lines in `lib.rnx` with items 2 and 3): a modeled
+   code registry (`registerClosureCode` insert-overwrite,
+   `closureCodeKnown`/`closureCodeOf` with presence tracked
+   separately so a registered address 0 is a hit), and
+   pure decision methods `invoke0`/`invoke1`/`invokeMany`
+   returning `RtInvokeDecision` (outcome kind, fid, ncaps,
+   code hit/address, final marshalled words, panic
+   message). The Rust order is transcribed literally:
+   decay gate first (dead returns word 0, and beats both
+   the over-eight bad gate and unknown/too-many), then
+   the `closure_args` gate (null, unknown modeled box, or
+   `ncaps > 8` is `bad closure`), capture resolution in
+   index order through the 10ae table, code lookup
+   (`unknown closure`), then per-form marshalling:
+   invoke1's prepend with the eight-capture slice panic,
+   invoke_many's too-many check before its null-argv
+   check, argv words before captures. The methods mutate
+   nothing (no events, no counts), which makes the 10ae
+   no-release-at-invocation rule structural; a directed
+   test pins counts and the event list across all forms.
+   `decayDead`/`resolvedCaps` answers are unchanged,
+   including the nine-capture `resolvedCaps` result the
+   invoke gate then rejects.
+2. Drain/pool step decisions as data compositions over
+   the pocket: `drainStep` transcribes the per-call
+   `__rnx_sched_drain` sequence (invoke_many over
+   `[delivered, err]` plus the error word, then
+   release-box/release-delivered/count flags; decay still
+   releases and counts, a panic outcome aborts before
+   either release), and `poolStep` transcribes the
+   `exec_pool_task` Closure Once shape (invoke1/invoke0,
+   finish flag when a result slot exists, release flag;
+   Range is the caller repeating the invoke1 decision and
+   releasing once, as in Rust). `RtDrainSim` and
+   `RtThreadJobSim` were not edited: their boxes are
+   scripted scheduler integers, not `RtClosureDescs`
+   boxes, so box-identity unification inside those sims
+   stays deferred (named in the boundary).
+3. Interpreter arena twin over `RtArena`:
+   `RtInterpInvoke.valueCall` (non-closure fatal
+   `call of non-function`; `decay_this` with an empty or
+   dead last genref skips to `Null`; marshalling appends
+   captures after the arguments and converts exactly a
+   live last `GenRef{Some}` to `Obj`, leaving other
+   captures, genref captures included, untouched),
+   `genRefOfValue`/`decaySnapshot` (live `Obj` to
+   `GenRef{Some}`, dead `Obj` to `GenRef{None}` with the
+   epoch preserved, non-`Obj` to the empty genref for
+   `GenRefOf` and unchanged for the decay snapshot), and
+   `genRefGet` (arena retain plus `Obj` on a live read,
+   `Null` otherwise). Execution (`closure_call`
+   transmutation and `run_fn_drained`) stays substrate.
+
+Equivalence evidence:
+
+- The oracle (`target/10af-out/oracle.rs`, sources kept,
+  binary and generated dumps removed) extracts the hosted
+  and freestanding slot-table modules from the 10ae
+  oracle verbatim and transcribes the invoke family, the
+  drain/pool steps, and the interpreter decisions over
+  modeled cells behind the five named transforms in the
+  driver header. It generated `tests/
+  closureinvoke_fixtures/` (12 cases, seeds
+  `117000 + i * 104729`, 160 seeded ops each over 17
+  kinds: heap/genref churn from the 10ae driver, box
+  creation over 0..9 captures, code registration,
+  capture sets, invoke0/1/many, drain and pool steps,
+  and interpreter arena ops; cases 0-5 hosted, 6-11
+  freestanding). Coverage counted from the fixtures and
+  asserted in-test: every kind fires 97-126 times;
+  invoke outcomes dispatch 131, decay 29, bad 209,
+  unknown 184, too-many 11, null-argv 4, slice8 2;
+  interpreter dispatch 22, skip 2, plus 17 genref
+  snapshots and 26 genref gets. `tests/
+  closureinvoke_oracle.rnx` recomputes all 12 cases byte
+  for byte; the gated direction (`RNX_10AF_SIM_DUMP_DIR`)
+  diffed identical against the fixtures and a fresh
+  oracle generation.
+- Directed tests in `tests/closure_invoke.rnx` (16
+  tests): dispatch resolution order and no-retain, decay
+  precedence over bad/unknown/too-many including the
+  nine-capture dead box, bad-closure shapes, unknown
+  precedence over slice and too-many, invoke1 marshalling
+  and the eight-capture slice panic, invoke_many
+  marshalling with too-many before null-argv, registry
+  overwrite and the registered-zero hit, the
+  releases-nothing pin, drain release/count flags per
+  outcome (decay counts, panic does not), pool
+  finish/release flags, the legacy large-box
+  `resolvedCaps` answer, and the interpreter table
+  (fatal, skip/convert, non-last capture passthrough,
+  snapshots with preserved epochs, get-retains-live).
+  The invoke1 slice message is the verified std text for
+  the only reachable case (`range end index 8 out of
+  range for slice of length 8`, probed with a bounded
+  rustc snippet during the slice).
+- Regression: bounded `rnx test --project runtime`
+  passes 550 tests (531 prior + 16 directed + corpus +
+  gated + bench). Gated 10t, 10u, 10x, 10aa, 10ab, 10ad
+  and 10ae dumps regenerated and diffed identical; no
+  Rust sources were touched, so no Rust tiers were
+  needed. One full-suite attempt under heavy parallel
+  load (load average 33) exceeded its 120 s bound with no
+  output; the rerun with no other change already covered
+  by the filtered runs above passed in 31 s of test time.
+
+Perf: same op sequence on both sides (2,000 rounds: two
+genref creates over a 512-target cycle, a three-capture
+box, periodic invalidation, rotating invoke0/1/many,
+checksum folded over kind/fid/ncaps/code/marshalled
+words/message length). Rust oracle bench mode: about
+8 ms wall for the whole process, checksum
+`-7505105817125935778`. rnx bench (`tests/
+bench_closure_invoke.rnx`, JIT): about 198 ms single-test
+time, roughly 25x the oracle process time, checksum
+identical. The gap is the model's linear box/code scans
+and decision allocation against in-place Rust tables.
+
+Deviations and findings:
+
+- Invoke on an already-released modeled box still answers
+  from the retained modeled captures (the 10ad
+  unknown-box precedent); Rust would read freed memory.
+  Named boundary, unchanged from `decayDead`/
+  `resolvedCaps`.
+- Modeled argv memory beyond the array length reads as
+  zero, and a negative argc takes the too-many arm (Rust
+  `usize` wording; the wrapping-sum corner is not
+  modeled). Both are oracle transforms T2/T4; the corpus
+  only drives reads inside the modeled array.
+- The drain/pool wiring lands as step decisions, not
+  inside the 10x/10z sims, for the box-identity reason
+  named in the boundary. Their scripted outcome streams
+  are unchanged and their fixtures byte-identical.
+- The `threads.rs` `box_captures` conversion (bool/float/
+  str/closure mapping, 64-capture cap, no decay gate) is
+  not re-modeled over `RtClosureDescs` here; the 10z sim
+  already models it over its own box shape.
+
+Files: `lib.rnx` (+461 lines: code registry, invoke
+pocket, drain/pool steps, `RtInterpInvoke`),
+`tests/closure_invoke.rnx` (367), `tests/
+closureinvoke_oracle.rnx` (566), `tests/
+bench_closure_invoke.rnx` (67), `tests/
+closureinvoke_fixtures/` (12 files), this README section
+(boundary plus landed).
+Verification: bounded `rnx test --project runtime` (550
+passed), gated 10t/10u/10x/10aa/10ab/10ad/10ae/10af dumps
+identical, `rnx fmt --check` clean on touched files.
+
+Deferred, named: actual closure code execution (native
+`closure_call` and interpreter `run_fn_drained`), the
+`CLOSURE_CODE` threadlocal cache and poisoned-lock
+recoveries, box-identity unification inside the 10x
+drain and 10z thread-job sims (their scripted boxes are
+not `RtClosureDescs` boxes), the `threads.rs`
+`box_captures` conversion table over modeled boxes
+(64-cap, no decay gate, genref-as-int), pretty color
+paths, and real pointer substrate.
+
+Recommended 10ag: the `box_captures` pool-interpreter
+decision table over `RtClosureDescs` boxes (the last
+unmodeled closure-shape conversion), or pretty color
+paths if a consumer needs `rnx_io_pretty` parity first.

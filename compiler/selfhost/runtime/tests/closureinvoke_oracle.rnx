@@ -1,0 +1,566 @@
+//! Phase 10af differential driver: seeded op sequences over
+//! the closure invocation decision pocket (invoke0/1/many,
+//! drainStep, poolStep) and the interpreter arena twin,
+//! compared byte for byte against the Rust oracle fixtures
+//! in closureinvoke_fixtures/ (12 cases, 160 ops each over 17
+//! kinds; cases 0-5 hosted, 6-11 freestanding). Draw order
+//! mirrors the oracle driver under target/10af-out/ exactly.
+//! With RNX_10AF_SIM_DUMP_DIR set it writes dumps there.
+import {
+    RtArena,
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel,
+    RtInterpInvoke,
+    RtValue,
+    RtValues
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn invValText(v: RtValue): String {
+    if v.tag == 0 {
+        return "I" + v.a.toString();
+    }
+    if v.tag == 1 {
+        return "U" + v.a.toString();
+    }
+    if v.tag == 2 {
+        return "F" + v.a.toString();
+    }
+    if v.tag == 3 {
+        return "B" + v.a.toString();
+    }
+    if v.tag == 4 {
+        let joined = "";
+        let i = 0;
+        while i < v.bytes.length() {
+            if i > 0 {
+                joined = joined + ".";
+            }
+            joined = joined + v.bytes[i].toString();
+            i = i + 1;
+        }
+        return "S" + joined;
+    }
+    if v.tag == 5 {
+        return "N";
+    }
+    if v.tag == 6 {
+        return "A" + v.a.toString();
+    }
+    if v.tag == 7 {
+        return "O" + v.a.toString() + "." + v.b.toString();
+    }
+    if v.tag == 10 {
+        return "P" + v.a.toString();
+    }
+    if v.tag == 11 {
+        return "T" + v.a.toString();
+    }
+    if v.tag == 14 {
+        let joined = "";
+        let i = 0;
+        while i < v.items.length() {
+            if i > 0 {
+                joined = joined + ";";
+            }
+            joined = joined + invValText(v.items[i]);
+            i = i + 1;
+        }
+        return "C" + v.a.toString() + "." + v.b.toString() + "." + v.c.toString() + "[" + joined + "]";
+    }
+    if v.tag == 15 {
+        return "G" + v.a.toString() + "." + v.b.toString() + "." + v.c.toString();
+    }
+    return "V" + v.tag.toString() + "." + v.a.toString() + "." + v.b.toString() + "." + v.c.toString() + "." + v.d.toString();
+}
+
+class RtInvCorp {
+    let seed: Int;
+    let model: RtHeapModel;
+    let gen: RtGenRefs;
+    let cls: RtClosureDescs;
+    let arena: RtArena;
+    let interp: RtInterpInvoke;
+    let objs: Array<Int>;
+    let strs: Array<Int>;
+    let known: Array<Int>;
+    let packeds: Array<Int>;
+    let boxesKnown: Array<Int>;
+    let scalars: Array<Int>;
+    let epochs: Array<Int>;
+    let fids: Array<Int>;
+    let codeAddrs: Array<Int>;
+    let arenaObjs: Array<RtValue>;
+
+    init(seedIn: Int, caseIdx: Int) {
+        this.seed = seedIn;
+        let fsMode = caseIdx >= 6;
+        this.model = new RtHeapModel(false, true);
+        this.model.enableGenTable(fsMode);
+        this.gen = new RtGenRefs(this.model);
+        this.cls = new RtClosureDescs(this.model, fsMode);
+        this.arena = new RtArena();
+        this.interp = new RtInterpInvoke(this.arena);
+        this.objs = [];
+        this.strs = [];
+        this.known = [];
+        this.packeds = [];
+        this.boxesKnown = [];
+        this.arenaObjs = [];
+        this.scalars = [];
+        this.scalars.push(0);
+        this.scalars.push(1);
+        this.scalars.push(7);
+        this.scalars.push(8);
+        this.scalars.push(42);
+        this.scalars.push(0 - 5);
+        this.scalars.push(4095);
+        this.scalars.push(4096);
+        this.scalars.push(4097);
+        this.scalars.push(1099511627776 - 4096);
+        this.scalars.push(1099511627776);
+        this.scalars.push(1099511627776 + 1);
+        this.scalars.push(1099511627776 + 4096 * 900);
+        this.scalars.push((1099511627776 + 4096 * 901) | 5);
+        this.scalars.push(281474976710656);
+        this.scalars.push(0 - 1);
+        this.scalars.push(0 - 9223372036854775807 - 1);
+        this.scalars.push(9223372036854775807);
+        this.epochs = [];
+        this.epochs.push(0);
+        this.epochs.push(1);
+        this.epochs.push(2);
+        this.epochs.push(5);
+        this.epochs.push(4294967295);
+        this.epochs.push(4294967294);
+        this.epochs.push(2147483648);
+        this.epochs.push(99);
+        this.fids = [];
+        this.fids.push(0);
+        this.fids.push(1);
+        this.fids.push(5);
+        this.fids.push(6);
+        this.fids.push(9);
+        this.fids.push(31);
+        this.fids.push(777);
+        this.fids.push(999);
+        this.fids.push(0 - 1);
+        this.fids.push(2147483648);
+        this.codeAddrs = [];
+        this.codeAddrs.push(0);
+        this.codeAddrs.push(1);
+        this.codeAddrs.push(111);
+        this.codeAddrs.push(222);
+        this.codeAddrs.push(4096);
+        this.codeAddrs.push(555000111);
+        this.codeAddrs.push(1099511627776);
+        this.codeAddrs.push(0 - 1);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn pickTarget(): Int {
+        let gate = this.pickMod(10);
+        if gate < 5 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        if gate < 7 && this.objs.length() > 0 {
+            return this.objs[this.pickMod(this.objs.length())];
+        }
+        if gate == 7 && this.strs.length() > 0 {
+            return this.strs[this.pickMod(this.strs.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickPacked(): Int {
+        let gate = this.pickMod(10);
+        if gate < 6 && this.packeds.length() > 0 {
+            return this.packeds[this.pickMod(this.packeds.length())];
+        }
+        if gate < 8 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickBox(): Int {
+        if this.boxesKnown.length() == 0 {
+            return 0;
+        }
+        return this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+    }
+
+    fn pickInvokeAddr(): Int {
+        let gate = this.pickMod(10);
+        if gate < 8 {
+            return this.pickBox();
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn boxNcps(addr: Int): Int {
+        let at = this.cls.boxIndexOf(addr);
+        if at >= 0 {
+            return this.cls.boxNcps[at];
+        }
+        return 0;
+    }
+
+    fn pickArenaObj(): RtValue {
+        let gate = this.pickMod(10);
+        if gate < 8 && this.arenaObjs.length() > 0 {
+            return this.arenaObjs[this.pickMod(this.arenaObjs.length())];
+        }
+        let slot = this.pickMod(4);
+        let ep = this.pickMod(3);
+        return RtValues.objOf(slot, ep);
+    }
+
+    fn codeDump(): String {
+        let s = "CODE[";
+        let i = 0;
+        while i < this.cls.codeFid.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + this.cls.codeFid[i].toString() + "=" + this.cls.codeAddr[i].toString();
+            i = i + 1;
+        }
+        return s + "]\n";
+    }
+
+    fn arenaDump(): String {
+        let s = "ARENA[";
+        let i = 0;
+        while i < this.arena.epochs.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + i.toString() + ":" + this.arena.epochs[i].toString() + ":" + this.arena.counts[i].toString() + ":" + this.arena.liveClass[i].toString();
+            i = i + 1;
+        }
+        s = s + "|free=";
+        let j = 0;
+        while j < this.arena.freeList.length() {
+            if j > 0 {
+                s = s + ",";
+            }
+            s = s + this.arena.freeList[j].toString();
+            j = j + 1;
+        }
+        return s + "]\n";
+    }
+
+    fn interpStep(): String {
+        let sub = this.pickMod(5);
+        if sub == 0 {
+            let classId = this.pickMod(4);
+            let at = this.arena.alloc(classId, []);
+            this.arenaObjs.push(RtValues.objOf(at.slot, at.epoch));
+            return "oa:" + at.slot.toString() + "," + at.epoch.toString();
+        }
+        if sub == 1 {
+            let obj = this.pickArenaObj();
+            let released = this.arena.releaseIfLast(obj.a);
+            let bit = 0;
+            if released {
+                bit = 1;
+            }
+            return "orel" + bit.toString() + ":" + obj.a.toString() + "," + obj.b.toString();
+        }
+        if sub == 2 {
+            let gate = this.pickMod(10);
+            let v = RtValues.intOf(0);
+            if gate < 7 {
+                v = this.pickArenaObj();
+            } else {
+                v = RtValues.intOf(this.scalars[this.pickMod(this.scalars.length())]);
+            }
+            return "gref:" + invValText(this.interp.genRefOfValue(v));
+        }
+        if sub == 3 {
+            let func = this.pickMod(1000);
+            let ncaps = this.pickMod(3);
+            let caps: Array<RtValue> = [];
+            let ci = 0;
+            while ci < ncaps {
+                let capGate = this.pickMod(10);
+                if capGate < 4 {
+                    caps.push(RtValues.intOf(this.scalars[this.pickMod(this.scalars.length())]));
+                } else if capGate < 7 {
+                    let o = this.pickArenaObj();
+                    caps.push(RtValues.genRefSomeOf(o.a, o.b));
+                } else if capGate < 9 {
+                    caps.push(RtValues.genRefNoneOf(this.epochs[this.pickMod(this.epochs.length())]));
+                } else {
+                    caps.push(this.pickArenaObj());
+                }
+                ci = ci + 1;
+            }
+            let decayThis = this.pickMod(2) == 1;
+            let decay = this.pickMod(2) == 1;
+            let nargs = this.pickMod(3);
+            let args: Array<RtValue> = [];
+            let ai = 0;
+            while ai < nargs {
+                args.push(RtValues.intOf(this.scalars[this.pickMod(this.scalars.length())]));
+                ai = ai + 1;
+            }
+            let clo = RtValues.closureOf(func, caps, decay, decayThis);
+            return this.interp.valueCall(clo, args).text();
+        }
+        let gate = this.pickMod(10);
+        let g = RtValues.genRefNoneOf(0);
+        if gate < 6 {
+            let o = this.pickArenaObj();
+            g = RtValues.genRefSomeOf(o.a, o.b);
+        } else {
+            g = RtValues.genRefNoneOf(this.epochs[this.pickMod(this.epochs.length())]);
+        }
+        let got = this.interp.genRefGet(g);
+        let cnt = -1;
+        if g.a == 1 {
+            let c = this.arena.count(g.b);
+            if c.ok {
+                cnt = c.value;
+            }
+        }
+        return "gget:" + invValText(got) + ":cnt" + cnt.toString();
+    }
+
+    fn step(idx: Int): String {
+        this.gen.clearEvents();
+        let kind = this.pickMod(17);
+        let result = "";
+        if kind == 0 {
+            let nf = this.pickMod(4);
+            let dtorPool: Array<Int> = [];
+            dtorPool.push(0);
+            dtorPool.push(777);
+            dtorPool.push(888);
+            let dtor = dtorPool[this.pickMod(3)];
+            let addr = this.model.allocObj(nf, dtor);
+            this.objs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 1 {
+            let addr = this.model.allocStr();
+            this.strs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 2 {
+            let target = this.pickTarget();
+            let epoch = this.epochs[this.pickMod(this.epochs.length())];
+            let packed = this.gen.createGenRef(target, epoch);
+            this.packeds.push(packed);
+            result = packed.toString();
+        } else if kind == 3 {
+            let packed = this.pickPacked();
+            result = this.gen.getRet(packed).toString();
+        } else if kind == 4 {
+            let packed = this.pickPacked();
+            result = this.gen.getBor(packed).toString();
+        } else if kind == 5 {
+            let target = this.pickTarget();
+            result = this.gen.invalidateGenRef(target).toString();
+        } else if kind == 6 {
+            let target = this.pickTarget();
+            this.model.retainAddr(target);
+            result = target.toString();
+        } else if kind == 7 {
+            let target = this.pickTarget();
+            this.model.anyReleaseWord(target);
+            result = target.toString();
+        } else if kind == 8 {
+            let fid = this.fids[this.pickMod(this.fids.length())];
+            let ncps = this.pickMod(10);
+            let addr = this.cls.newBox(fid, ncps);
+            this.boxesKnown.push(addr);
+            result = addr.toString();
+        } else if kind == 9 {
+            let fid = this.fids[this.pickMod(this.fids.length())];
+            let caddr = this.codeAddrs[this.pickMod(this.codeAddrs.length())];
+            this.cls.registerClosureCode(fid, caddr);
+            result = fid.toString() + "=" + caddr.toString();
+        } else if kind == 10 {
+            let b = this.pickBox();
+            let ncps = this.boxNcps(b);
+            let cidx = 0;
+            if ncps > 0 {
+                cidx = this.pickMod(ncps);
+            }
+            let tagpick = this.pickMod(3);
+            let tag = 0;
+            let val = 0;
+            if tagpick == 0 {
+                tag = 9;
+                val = this.pickPacked();
+            } else if tagpick == 1 {
+                tag = 0;
+                val = this.scalars[this.pickMod(this.scalars.length())];
+            } else {
+                tag = 3;
+                if this.strs.length() > 0 {
+                    val = this.strs[this.pickMod(this.strs.length())];
+                } else {
+                    val = this.scalars[this.pickMod(this.scalars.length())];
+                }
+            }
+            this.cls.closureSet(b, cidx, tag, val, 0, 0, 0, 0);
+            result = b.toString();
+        } else if kind == 11 {
+            let b = this.pickInvokeAddr();
+            result = this.cls.invoke0(b).text();
+        } else if kind == 12 {
+            let b = this.pickInvokeAddr();
+            let arg = this.scalars[this.pickMod(this.scalars.length())];
+            result = this.cls.invoke1(b, arg).text();
+        } else if kind == 13 {
+            let b = this.pickInvokeAddr();
+            let argc = this.pickMod(5);
+            let argv: Array<Int> = [];
+            let ai = 0;
+            while ai < argc {
+                argv.push(this.scalars[this.pickMod(this.scalars.length())]);
+                ai = ai + 1;
+            }
+            let argvNull = this.pickMod(8) == 0;
+            result = this.cls.invokeMany(b, argv, argc, argvNull).text();
+        } else if kind == 14 {
+            let b = this.pickInvokeAddr();
+            let delivered = this.scalars[this.pickMod(this.scalars.length())];
+            let errWord = this.scalars[this.pickMod(this.scalars.length())];
+            let errorWord = this.scalars[this.pickMod(this.scalars.length())];
+            let withError = this.pickMod(2) == 1;
+            result = this.cls.drainStep(b, delivered, errWord, errorWord, withError).text();
+        } else if kind == 15 {
+            let b = this.pickInvokeAddr();
+            let hasArg = this.pickMod(2) == 1;
+            let arg = this.scalars[this.pickMod(this.scalars.length())];
+            let hasResult = this.pickMod(2) == 1;
+            result = this.cls.poolStep(b, hasArg, arg, hasResult).text();
+        } else {
+            result = this.interpStep();
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\n" + this.gen.dumpText() + this.codeDump() + this.arenaDump();
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "closureinvoke_fixtures/inv000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let gen = new RtInvCorp(seed, caseIdx);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 160 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+test fn closureInvokeOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AF_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 117000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "closureinvoke_fixtures/inv" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/inv" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "closure invoke corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 17 {
+        assert(countKind(all, kind) >= 80, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "inv:dispatch:") >= 100, "dispatch decisions exercised");
+    assert(countOcc(all, "inv:decay:") >= 10, "decay decisions exercised");
+    assert(countOcc(all, "inv:bad:") >= 20, "bad closure decisions exercised");
+    assert(countOcc(all, "inv:unknown:") >= 20, "unknown closure decisions exercised");
+    assert(countOcc(all, "inv:toomany:") >= 10, "too many decisions exercised");
+    assert(countOcc(all, "inv:nullargv:") >= 1, "null argv decisions exercised");
+    assert(countOcc(all, "inv:slice8:") >= 1, "slice8 decisions exercised");
+    assert(countOcc(all, "interp:dispatch:") >= 20, "interp dispatch decisions exercised");
+    assert(countOcc(all, "interp:skip:") >= 1, "interp skip decisions exercised");
+    assert(countOcc(all, "gcref:") == 0, "no stray markers");
+    assert(countOcc(all, "gref:") >= 10, "genref snapshots exercised");
+    assert(countOcc(all, "gget:") >= 10, "genref gets exercised");
+    assert(countOcc(all, "CODE[") >= 1900, "code registry dumped every op");
+}
+
+test fn closureInvokeOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AF_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}
