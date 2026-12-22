@@ -19585,6 +19585,9 @@ export class RtDispatchSim {
         if kind == 4 {
             return "N";
         }
+        if kind == 6 {
+            return "H" + this.valWord[id].toString();
+        }
         let s = "C" + this.valFunc[id].toString() + "[";
         let first = true;
         let i = 0;
@@ -20325,5 +20328,1164 @@ export class RtDispatchSim {
             m = m + 1;
         }
         return s + "]";
+    }
+}
+
+const RT_THREADJOB_STR_BASE: Int = 7600002000000;
+const RT_THREADJOB_BOX_BASE: Int = 7600003000000;
+
+export class RtThreadJobSim {
+    let d: RtDispatchSim;
+    let ts: RtThreadSim;
+    let events: Array<String>;
+    let wasm: Bool;
+    let nextToken: Int;
+    let slotTok: Array<Int>;
+    let slotDone: Array<Bool>;
+    let slotVal: Array<Int>;
+    let slotErrHas: Array<Bool>;
+    let slotErr: Array<String>;
+    let slotReg: Array<Bool>;
+    let slotGone: Array<Bool>;
+    let outTok: Array<Int>;
+    let outText: Array<String>;
+    let outCount: Array<Int>;
+    let errTok: Array<Int>;
+    let errHasA: Array<Bool>;
+    let errTextA: Array<String>;
+    let jobTok: Array<Int>;
+    let jobKind: Array<Int>;
+    let jobFunc: Array<Int>;
+    let jobResVal: Array<Int>;
+    let jobResKind: Array<Int>;
+    let jobErrText: Array<String>;
+    let jobThrowVal: Array<Int>;
+    let jobOutText: Array<String>;
+    let jobOutCount: Array<Int>;
+    let jobDisp: Array<Int>;
+    let jobCapTok: Array<Int>;
+    let jobCapVal: Array<Int>;
+    let holdVal: Array<Int>;
+    let holdErrHas: Array<Bool>;
+    let holdErr: Array<String>;
+    let holdOutText: Array<String>;
+    let holdOutCount: Array<Int>;
+    let pollRunsLeft: Int;
+    let strSeq: Int;
+    let boxSeq: Int;
+    let boxFail: Bool;
+    let boxAddr: Array<Int>;
+    let boxFunc: Array<Int>;
+    let boxGone: Array<Bool>;
+    let capBox: Array<Int>;
+    let capTag: Array<Int>;
+    let capVal: Array<Int>;
+    let capText: Array<String>;
+    let poolOrdFunc: Array<Int>;
+    let poolOrdCount: Array<Int>;
+    let resBox: Array<Int>;
+    let resTag: Array<Int>;
+    let resPayload: Array<Int>;
+    let resErrHas: Array<Bool>;
+    let resErr: Array<String>;
+
+    init(d: RtDispatchSim, ts: RtThreadSim) {
+        this.d = d;
+        this.ts = ts;
+        this.events = [];
+        this.wasm = false;
+        this.nextToken = 1;
+        this.slotTok = [];
+        this.slotDone = [];
+        this.slotVal = [];
+        this.slotErrHas = [];
+        this.slotErr = [];
+        this.slotReg = [];
+        this.slotGone = [];
+        this.outTok = [];
+        this.outText = [];
+        this.outCount = [];
+        this.errTok = [];
+        this.errHasA = [];
+        this.errTextA = [];
+        this.jobTok = [];
+        this.jobKind = [];
+        this.jobFunc = [];
+        this.jobResVal = [];
+        this.jobResKind = [];
+        this.jobErrText = [];
+        this.jobThrowVal = [];
+        this.jobOutText = [];
+        this.jobOutCount = [];
+        this.jobDisp = [];
+        this.jobCapTok = [];
+        this.jobCapVal = [];
+        this.holdVal = [];
+        this.holdErrHas = [];
+        this.holdErr = [];
+        this.holdOutText = [];
+        this.holdOutCount = [];
+        this.pollRunsLeft = 0;
+        this.strSeq = 0;
+        this.boxSeq = 0;
+        this.boxFail = false;
+        this.boxAddr = [];
+        this.boxFunc = [];
+        this.boxGone = [];
+        this.capBox = [];
+        this.capTag = [];
+        this.capVal = [];
+        this.capText = [];
+        this.poolOrdFunc = [];
+        this.poolOrdCount = [];
+        this.resBox = [];
+        this.resTag = [];
+        this.resPayload = [];
+        this.resErrHas = [];
+        this.resErr = [];
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn spawnFailedMsg(): String {
+        if this.wasm {
+            return "Threading is disabled in the web playground. Rasmalai threads require a native OS target.";
+        }
+        return RT_THREAD_SPAWN_FAILED;
+    }
+
+    fn slotIndexOf(token: Int): Int {
+        return rtSyncFindInt(this.slotTok, token);
+    }
+
+    fn slotInRegistry(token: Int): Bool {
+        let at = this.slotIndexOf(token);
+        if at < 0 {
+            return false;
+        }
+        return this.slotReg[at];
+    }
+
+    fn allocSlot(): Int {
+        let token = this.nextToken;
+        this.nextToken = this.nextToken + 1;
+        this.slotTok.push(token);
+        this.slotDone.push(false);
+        this.slotVal.push(-1);
+        this.slotErrHas.push(false);
+        this.slotErr.push("");
+        this.slotReg.push(true);
+        this.slotGone.push(false);
+        this.holdVal.push(-1);
+        this.holdErrHas.push(false);
+        this.holdErr.push("");
+        this.holdOutText.push("");
+        this.holdOutCount.push(0);
+        this.events.push("alloc:" + token.toString());
+        return token;
+    }
+
+    fn dropSlot(token: Int): Bool {
+        let at = this.slotIndexOf(token);
+        let had = false;
+        if at >= 0 {
+            had = this.slotReg[at];
+            this.slotReg[at] = false;
+            this.slotGone[at] = true;
+        }
+        this.events.push("dropSlot:" + token.toString());
+        return had;
+    }
+
+    fn completeSlot(token: Int, val: Int, errHas: Bool, err: String, outText: String, outCount: Int): String {
+        let at = this.slotIndexOf(token);
+        if at < 0 {
+            return "missing";
+        }
+        if this.slotGone[at] {
+            return "missing";
+        }
+        if this.slotDone[at] {
+            this.events.push("completeDup:" + token.toString());
+            return "dup";
+        }
+        this.slotDone[at] = true;
+        this.slotVal[at] = val;
+        this.slotErrHas[at] = errHas;
+        this.slotErr[at] = err;
+        this.holdVal[at] = val;
+        this.holdErrHas[at] = errHas;
+        this.holdErr[at] = err;
+        this.holdOutText[at] = outText;
+        this.holdOutCount[at] = outCount;
+        this.events.push("complete:" + token.toString() + ":" + this.d.valDump(val));
+        return "ok";
+    }
+
+    fn jobIndexOf(token: Int): Int {
+        return rtSyncFindInt(this.jobTok, token);
+    }
+
+    fn storeJob(token: Int, kind: Int, func: Int, resVal: Int, resKind: Int, errText: String, throwVal: Int, outText: String, outCount: Int, disp: Int, caps: Array<Int>): Void {
+        this.jobTok.push(token);
+        this.jobKind.push(kind);
+        this.jobFunc.push(func);
+        this.jobResVal.push(resVal);
+        this.jobResKind.push(resKind);
+        this.jobErrText.push(errText);
+        this.jobThrowVal.push(throwVal);
+        this.jobOutText.push(outText);
+        this.jobOutCount.push(outCount);
+        this.jobDisp.push(disp);
+        let i = 0;
+        while i < caps.length() {
+            this.jobCapTok.push(token);
+            this.jobCapVal.push(caps[i]);
+            i = i + 1;
+        }
+    }
+
+    fn submitSpawn(token: Int, submitFail: Bool): Int {
+        let r = this.ts.submitSharedJob(submitFail);
+        if r == "err" {
+            this.events.push("spawnFail:" + token.toString());
+            this.dropSlot(token);
+            return 0 - token;
+        }
+        let pool = this.ts.sharedEntry();
+        pool.queue[pool.queue.length() - 1].entry = token;
+        this.events.push("spawn:" + token.toString());
+        return token;
+    }
+
+    fn spawnPlain(func: Int, resVal: Int, resKind: Int, errText: String, throwVal: Int, outText: String, outCount: Int, disp: Int, submitFail: Bool): Int {
+        if this.wasm {
+            this.events.push("spawnWasm");
+            return -1;
+        }
+        let token = this.allocSlot();
+        let caps: Array<Int> = [];
+        this.storeJob(token, 0, func, resVal, resKind, errText, throwVal, outText, outCount, disp, caps);
+        return this.submitSpawn(token, submitFail);
+    }
+
+    fn spawnClosure(func: Int, caps: Array<Int>, resVal: Int, resKind: Int, errText: String, throwVal: Int, outText: String, outCount: Int, disp: Int, submitFail: Bool): Int {
+        if this.wasm {
+            this.events.push("spawnWasm");
+            return -1;
+        }
+        let token = this.allocSlot();
+        this.storeJob(token, 1, func, resVal, resKind, errText, throwVal, outText, outCount, disp, caps);
+        return this.submitSpawn(token, submitFail);
+    }
+
+    fn peekQueuedToken(): Int {
+        let pool = this.ts.sharedEntry();
+        if pool.queue.length() == 0 {
+            return -1;
+        }
+        return pool.queue[0].entry;
+    }
+
+    fn runJobBody(token: Int): String {
+        let at = this.jobIndexOf(token);
+        if at < 0 {
+            return "nojob";
+        }
+        let owner = 0;
+        if this.jobDisp[at] >= 1 {
+            owner = this.d.beginJob();
+            this.events.push("jobBegin:" + owner.toString());
+        }
+        this.events.push("run:" + token.toString() + ":f" + this.jobFunc[at].toString());
+        let kind = this.jobKind[at];
+        let rk = this.jobResKind[at];
+        let nullVal = this.d.newNullVal();
+        let val = this.jobResVal[at];
+        let errHas = false;
+        let err = "";
+        let outText = this.jobOutText[at];
+        let outCount = this.jobOutCount[at];
+        if rk == 3 {
+            this.events.push("panic:" + token.toString());
+            val = nullVal;
+            errHas = true;
+            err = "Thread panicked";
+            outText = "";
+            outCount = 0;
+        } else if kind == 0 {
+            if rk != 0 {
+                val = nullVal;
+            }
+        } else {
+            let ncaps = 0;
+            let ci = 0;
+            while ci < this.jobCapTok.length() {
+                if this.jobCapTok[ci] == token {
+                    ncaps = ncaps + 1;
+                }
+                ci = ci + 1;
+            }
+            if rk == 1 {
+                val = nullVal;
+                errHas = true;
+                err = this.jobErrText[at];
+                this.events.push("dropCaps:" + token.toString() + ":" + ncaps.toString());
+                this.events.push("workerErr:" + this.jobFunc[at].toString() + ":" + err);
+            } else if rk == 2 {
+                val = nullVal;
+                errHas = true;
+                err = "uncaught " + this.d.valDump(this.jobThrowVal[at]);
+                this.events.push("dropCaps:" + token.toString() + ":" + ncaps.toString());
+                this.events.push("workerErr:" + this.jobFunc[at].toString() + ":" + err);
+            } else {
+                this.events.push("dropCaps:" + token.toString() + ":" + ncaps.toString());
+            }
+        }
+        if this.jobDisp[at] >= 1 {
+            let sigVal = this.d.machSignal(this.d.newIntVal(999999), val, this.d.newIntVal(0));
+            this.events.push("jobSig:" + sigVal.toString());
+            this.d.endJob(owner);
+            this.events.push("jobEnd:" + owner.toString());
+        }
+        this.completeSlot(token, val, errHas, err, outText, outCount);
+        return "ran";
+    }
+
+    fn runNextJob(): String {
+        let token = this.peekQueuedToken();
+        if token < 0 {
+            this.events.push("runNext:empty");
+            return "empty";
+        }
+        this.runJobBody(token);
+        let r = this.ts.sharedPoolHelpOnce(true, 0, false, "", false);
+        this.events.push("runNext:" + token.toString() + r);
+        return "ran:" + token.toString();
+    }
+
+    fn helpOnceQ(): Bool {
+        if this.peekQueuedToken() < 0 {
+            return false;
+        }
+        this.runJobBody(this.peekQueuedToken());
+        let r = this.ts.sharedPoolHelpOnce(true, 0, false, "", false);
+        return r == "true";
+    }
+
+    fn helpOnce(): Bool {
+        let r = this.helpOnceQ();
+        if r {
+            this.events.push("help:1");
+        } else {
+            this.events.push("help:0");
+        }
+        return r;
+    }
+
+    fn pollInlineStepQ(): Bool {
+        if this.pollRunsLeft > 0 {
+            this.pollRunsLeft = this.pollRunsLeft - 1;
+            if this.peekQueuedToken() >= 0 {
+                this.runJobBody(this.peekQueuedToken());
+                let r = this.ts.sharedPoolHelpOnce(true, 0, false, "", false);
+                r = r;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn pollInlineStep(): Bool {
+        let r = this.pollInlineStepQ();
+        if r {
+            this.events.push("poll:1");
+        } else {
+            this.events.push("poll:0");
+        }
+        return r;
+    }
+
+    fn takeDone(token: Int): Bool {
+        let at = this.slotIndexOf(token);
+        if at < 0 {
+            return false;
+        }
+        if !this.slotDone[at] {
+            return false;
+        }
+        this.slotDone[at] = false;
+        return true;
+    }
+
+    fn awaitOnce(token: Int, inWorker: Bool): String {
+        if this.takeDone(token) {
+            return "done";
+        }
+        if inWorker {
+            let helped = this.helpOnceQ();
+            if this.takeDone(token) {
+                return "done";
+            }
+            if helped {
+                return "helped";
+            }
+            let polled = this.pollInlineStepQ();
+            if this.takeDone(token) {
+                return "done";
+            }
+            polled = polled;
+            return "waited";
+        }
+        let polled2 = this.pollInlineStepQ();
+        if this.takeDone(token) {
+            return "done";
+        }
+        if polled2 {
+            return "polled";
+        }
+        return "waited";
+    }
+
+    fn awaitSlot(token: Int, inWorker: Bool, maxSteps: Int): String {
+        let steps = 0;
+        while steps < maxSteps {
+            let r = this.awaitOnce(token, inWorker);
+            if r == "done" {
+                return "done";
+            }
+            steps = steps + 1;
+        }
+        if this.takeDone(token) {
+            return "done";
+        }
+        this.events.push("awaitTimeout:" + token.toString());
+        return "timeout";
+    }
+
+    fn outputInsert(token: Int, text: String, count: Int): Void {
+        let at = rtSyncFindInt(this.outTok, token);
+        if at >= 0 {
+            this.outText[at] = text;
+            this.outCount[at] = count;
+            return;
+        }
+        this.outTok.push(token);
+        this.outText.push(text);
+        this.outCount.push(count);
+    }
+
+    fn takeOutputTok(token: Int): String {
+        let at = rtSyncFindInt(this.outTok, token);
+        if at < 0 {
+            return "0:";
+        }
+        let s = this.outCount[at].toString() + ":" + this.outText[at];
+        this.outTok = rtSyncRemoveIntAt(this.outTok, at);
+        let texts: Array<String> = [];
+        let counts: Array<Int> = [];
+        let i = 0;
+        while i < this.outText.length() {
+            if i != at {
+                texts.push(this.outText[i]);
+                counts.push(this.outCount[i]);
+            }
+            i = i + 1;
+        }
+        this.outText = texts;
+        this.outCount = counts;
+        return s;
+    }
+
+    fn outcomeInsertTok(token: Int, errHas: Bool, err: String): Void {
+        let at = rtSyncFindInt(this.errTok, token);
+        if at >= 0 {
+            this.errHasA[at] = errHas;
+            this.errTextA[at] = err;
+            return;
+        }
+        this.errTok.push(token);
+        this.errHasA.push(errHas);
+        this.errTextA.push(err);
+    }
+
+    fn joinErrTextTok(token: Int): String {
+        let at = rtSyncFindInt(this.errTok, token);
+        if at < 0 {
+            return "";
+        }
+        let errHas = this.errHasA[at];
+        let err = this.errTextA[at];
+        this.errTok = rtSyncRemoveIntAt(this.errTok, at);
+        let hasOut: Array<Bool> = [];
+        let textOut: Array<String> = [];
+        let i = 0;
+        while i < this.errHasA.length() {
+            if i != at {
+                hasOut.push(this.errHasA[i]);
+                textOut.push(this.errTextA[i]);
+            }
+            i = i + 1;
+        }
+        this.errHasA = hasOut;
+        this.errTextA = textOut;
+        if errHas {
+            return err;
+        }
+        return "";
+    }
+
+    fn joinCore(token: Int, inWorker: Bool, maxSteps: Int): String {
+        if token < 0 {
+            return "err:" + this.spawnFailedMsg();
+        }
+        let at = this.slotIndexOf(token);
+        if at < 0 || !this.slotReg[at] {
+            return "err:join of dead thread " + token.toString();
+        }
+        this.slotReg[at] = false;
+        let r = this.awaitSlot(token, inWorker, maxSteps);
+        if r != "done" {
+            return "err:thread " + token.toString() + " join timed out after 30s";
+        }
+        let hat = this.slotIndexOf(token);
+        this.outputInsert(token, this.holdOutText[hat], this.holdOutCount[hat]);
+        if this.holdErrHas[hat] {
+            return "err:" + this.holdErr[hat];
+        }
+        return "ok:" + this.d.valDump(this.holdVal[hat]);
+    }
+
+    fn joinTok(token: Int, inWorker: Bool, maxSteps: Int): String {
+        return this.joinCore(token, inWorker, maxSteps);
+    }
+
+    fn joinValueTok(token: Int, inWorker: Bool, maxSteps: Int): String {
+        if token < 0 {
+            return "err:" + this.spawnFailedMsg();
+        }
+        let at = this.slotIndexOf(token);
+        if at >= 0 && this.slotReg[at] {
+            this.slotReg[at] = false;
+            let r = this.awaitSlot(token, inWorker, maxSteps);
+            if r != "done" {
+                return "err:thread " + token.toString() + " join timed out after 30s";
+            }
+            let hat = this.slotIndexOf(token);
+            this.outcomeInsertTok(token, this.holdErrHas[hat], this.holdErr[hat]);
+            return "ok:" + this.d.valDump(this.holdVal[hat]) + ":" + this.holdOutCount[hat].toString() + ":" + this.holdOutText[hat];
+        }
+        let core = this.joinCore(token, inWorker, maxSteps);
+        if core.slice(0, 3) == "ok:" {
+            let out = this.takeOutputTok(token);
+            return core + ":" + out;
+        }
+        let msg = core.slice(4, core.length());
+        let out2 = this.takeOutputTok(token);
+        this.outcomeInsertTok(token, true, msg);
+        return "ok:N:" + out2;
+    }
+
+    fn allocStr(text: String): Int {
+        let addr = RT_THREADJOB_STR_BASE + this.strSeq * 16;
+        this.strSeq = this.strSeq + 1;
+        this.events.push("allocStr:" + addr.toString());
+        return addr;
+    }
+
+    fn actualName(valId: Int): String {
+        let kind = this.d.valKind[valId];
+        if kind == 0 {
+            return "Int";
+        }
+        if kind == 2 {
+            return "Bool";
+        }
+        if kind == 3 {
+            return "Float";
+        }
+        if kind == 1 {
+            return "String";
+        }
+        if kind == 4 {
+            return "Null";
+        }
+        return "a heap value";
+    }
+
+    fn tagName(tag: Int): String {
+        if tag == 0 {
+            return "Int";
+        }
+        if tag == 1 {
+            return "Bool";
+        }
+        if tag == 2 {
+            return "Float";
+        }
+        if tag == 3 {
+            return "String";
+        }
+        if tag == 6 {
+            return "Null";
+        }
+        return "a value";
+    }
+
+    fn errText(has: Bool, err: String): String {
+        if has {
+            return err;
+        }
+        return "-";
+    }
+
+    fn outcomeOf(tag: Int, valId: Int): String {
+        let kind = this.d.valKind[valId];
+        if tag == 0 && kind == 0 {
+            return this.d.valWord[valId].toString() + ":-";
+        }
+        if tag == 1 && kind == 2 {
+            return this.d.valWord[valId].toString() + ":-";
+        }
+        if tag == 2 && kind == 3 {
+            return this.d.valWord[valId].toString() + ":-";
+        }
+        if tag == 3 && kind == 1 {
+            return this.allocStr(this.d.valText[valId]).toString() + ":-";
+        }
+        if tag == 6 && kind == 4 {
+            return "0:-";
+        }
+        return "0:task returned " + this.actualName(valId) + ", expected " + this.tagName(tag);
+    }
+
+    fn storeValueTok(valId: Int): String {
+        let kind = this.d.valKind[valId];
+        if kind == 0 {
+            return "0:" + this.d.valWord[valId].toString() + ":-";
+        }
+        if kind == 2 {
+            return "1:" + this.d.valWord[valId].toString() + ":-";
+        }
+        if kind == 3 {
+            return "2:" + this.d.valWord[valId].toString() + ":-";
+        }
+        if kind == 1 {
+            return "3:" + this.allocStr(this.d.valText[valId]).toString() + ":-";
+        }
+        if kind == 4 {
+            return "6:0:-";
+        }
+        return "0:0:task returned " + this.actualName(valId) + ", Thread.spawn supports Int/Bool/Float/String/Null results";
+    }
+
+    fn boxIndexOf(addr: Int): Int {
+        return rtSyncFindInt(this.boxAddr, addr);
+    }
+
+    fn boxNewRaw(func: Int): Int {
+        let addr = RT_THREADJOB_BOX_BASE + this.boxSeq * 16;
+        this.boxSeq = this.boxSeq + 1;
+        this.boxAddr.push(addr);
+        this.boxFunc.push(func);
+        this.boxGone.push(false);
+        return addr;
+    }
+
+    fn boxSet(addr: Int, tag: Int, val: Int, text: String): Void {
+        this.capBox.push(addr);
+        this.capTag.push(tag);
+        this.capVal.push(val);
+        this.capText.push(text);
+        this.events.push("boxSet:" + addr.toString() + ":" + tag.toString() + ":" + val.toString());
+    }
+
+    fn boxRelease(addr: Int): Void {
+        let at = this.boxIndexOf(addr);
+        if at >= 0 {
+            this.boxGone[at] = true;
+        }
+        this.events.push("boxRelease:" + addr.toString());
+    }
+
+    fn closureBoxOf(valId: Int): String {
+        if this.d.valKind[valId] != 5 {
+            return "err:expected a closure";
+        }
+        if this.boxFail {
+            return "err:out of memory";
+        }
+        let addr = this.boxNewRaw(this.d.valFunc[valId]);
+        this.events.push("boxNew:" + addr.toString());
+        let capIds: Array<Int> = [];
+        let ci = 0;
+        while ci < this.d.capVal.length() {
+            if this.d.capVal[ci] == valId {
+                capIds.push(this.d.capRef[ci]);
+            }
+            ci = ci + 1;
+        }
+        let i = 0;
+        while i < capIds.length() {
+            let cap = capIds[i];
+            let kind = this.d.valKind[cap];
+            if kind == 0 {
+                this.boxSet(addr, 0, this.d.valWord[cap], "");
+            } else if kind == 2 {
+                this.boxSet(addr, 1, this.d.valWord[cap], "");
+            } else if kind == 3 {
+                this.boxSet(addr, 2, this.d.valWord[cap], "");
+            } else if kind == 1 {
+                this.boxSet(addr, 3, this.allocStr(this.d.valText[cap]), this.d.valText[cap]);
+            } else if kind == 4 {
+                this.boxSet(addr, 0, 0, "");
+            } else if kind == 5 {
+                let inner = this.closureBoxOf(cap);
+                if inner.slice(0, 4) == "err:" {
+                    this.boxRelease(addr);
+                    return inner;
+                }
+                let innerAddr = 0;
+                let parsed = inner.slice(3, inner.length());
+                innerAddr = this.parseIntText(parsed);
+                this.boxSet(addr, 5, innerAddr, "");
+            } else {
+                this.boxRelease(addr);
+                return "err:closures cannot capture " + this.actualName(cap);
+            }
+            i = i + 1;
+        }
+        return "ok:" + addr.toString();
+    }
+
+    fn makeRawBox(func: Int, tags: Array<Int>, vals: Array<Int>, texts: Array<String>): Int {
+        let addr = this.boxNewRaw(func);
+        let i = 0;
+        while i < tags.length() {
+            this.boxSet(addr, tags[i], vals[i], texts[i]);
+            i = i + 1;
+        }
+        return addr;
+    }
+
+    fn boxCapturesDump(addr: Int, depth: Int): String {
+        let at = this.boxIndexOf(addr);
+        if at < 0 || depth > 16 {
+            return "none";
+        }
+        let tags: Array<Int> = [];
+        let vals: Array<Int> = [];
+        let texts: Array<String> = [];
+        let i = 0;
+        while i < this.capBox.length() {
+            if this.capBox[i] == addr {
+                tags.push(this.capTag[i]);
+                vals.push(this.capVal[i]);
+                texts.push(this.capText[i]);
+            }
+            i = i + 1;
+        }
+        if tags.length() > 64 {
+            return "none";
+        }
+        let s = "some:" + this.boxFunc[at].toString() + ":[";
+        let j = 0;
+        while j < tags.length() {
+            if j > 0 {
+                s = s + ";";
+            }
+            if tags[j] == 1 {
+                if vals[j] != 0 {
+                    s = s + "B1";
+                } else {
+                    s = s + "B0";
+                }
+            } else if tags[j] == 2 {
+                s = s + "F" + vals[j].toString();
+            } else if tags[j] == 3 {
+                s = s + "S" + texts[j];
+            } else if tags[j] == 5 {
+                let inner = this.boxCapturesDump(vals[j], depth + 1);
+                if inner == "none" {
+                    return "none";
+                }
+                s = s + inner.slice(5, inner.length());
+            } else {
+                s = s + "I" + vals[j].toString();
+            }
+            j = j + 1;
+        }
+        return s + "]";
+    }
+
+    fn boxCaptures(addr: Int): String {
+        if addr == 0 {
+            return "none";
+        }
+        return this.boxCapturesDump(addr, 0);
+    }
+
+    fn nextPoolOrd(func: Int): Int {
+        let at = rtSyncFindInt(this.poolOrdFunc, func);
+        if at < 0 {
+            this.poolOrdFunc.push(func);
+            this.poolOrdCount.push(0);
+            at = this.poolOrdFunc.length() - 1;
+        }
+        let ord = this.poolOrdCount[at];
+        this.poolOrdCount[at] = ord + 1;
+        return ord;
+    }
+
+    fn poolOutcomeKind(func: Int, ord: Int): Int {
+        let m = (func + ord) % 4;
+        if m < 0 {
+            m = m + 4;
+        }
+        return m;
+    }
+
+    fn poolOutcomeMsg(ord: Int): String {
+        if ord == 0 {
+            return "pool fatal a";
+        }
+        if ord == 1 {
+            return "pool fatal b";
+        }
+        return "pool fatal " + ord.toString();
+    }
+
+    fn taskFinish(resultBox: Int, tag: Int, payload: Int, errHas: Bool, err: String): Void {
+        if resultBox >= 0 {
+            this.ts.taskComplete(resultBox, tag, payload, errHas, err);
+            let at = rtSyncFindInt(this.resBox, resultBox);
+            if at >= 0 {
+                this.resTag[at] = tag;
+                this.resPayload[at] = payload;
+                this.resErrHas[at] = errHas;
+                this.resErr[at] = err;
+            } else {
+                this.resBox.push(resultBox);
+                this.resTag.push(tag);
+                this.resPayload.push(payload);
+                this.resErrHas.push(errHas);
+                this.resErr.push(err);
+            }
+            this.events.push("taskDone:" + resultBox.toString() + ":" + tag.toString() + ":" + payload.toString() + ":" + this.errText(errHas, err));
+        }
+    }
+
+    fn outcomeErrParts(text: String): Array<String> {
+        let parts: Array<String> = [];
+        let idx = text.indexOf(":");
+        if idx < 0 {
+            parts.push(text);
+            parts.push("-");
+            return parts;
+        }
+        parts.push(text.slice(0, idx));
+        parts.push(text.slice(idx + 1, text.length()));
+        return parts;
+    }
+
+    fn parseIntText(text: String): Int {
+        if text == "-" || text == "" {
+            return 0;
+        }
+        let neg = false;
+        let start = 0;
+        if text.slice(0, 1) == "-" {
+            neg = true;
+            start = 1;
+        }
+        let n = 0;
+        let i = start;
+        while i < text.length() {
+            let ch = text.slice(i, i + 1);
+            let digit = 0;
+            if ch == "0" {
+                digit = 0;
+            } else if ch == "1" {
+                digit = 1;
+            } else if ch == "2" {
+                digit = 2;
+            } else if ch == "3" {
+                digit = 3;
+            } else if ch == "4" {
+                digit = 4;
+            } else if ch == "5" {
+                digit = 5;
+            } else if ch == "6" {
+                digit = 6;
+            } else if ch == "7" {
+                digit = 7;
+            } else if ch == "8" {
+                digit = 8;
+            } else if ch == "9" {
+                digit = 9;
+            }
+            n = n * 10 + digit;
+            i = i + 1;
+        }
+        if neg {
+            return 0 - n;
+        }
+        return n;
+    }
+
+    fn poolInterpRun(func: Int, closureBox: Int, start: Int, end: Int, hasArg: Bool, arg: Int, isRange: Bool, resultBox: Int, retTag: Int): String {
+        if closureBox != 0 {
+            return this.runClosureTask(func, closureBox, start, end, hasArg, arg, isRange, resultBox, retTag);
+        }
+        if isRange {
+            let i = start;
+            let guardCount = 0;
+            while i < end && guardCount < 1000000 {
+                guardCount = guardCount + 1;
+                this.poolRunOnce(func, true, i, resultBox, retTag);
+                i = i + 1;
+            }
+        } else {
+            this.poolRunOnce(func, hasArg, arg, resultBox, retTag);
+        }
+        return "done";
+    }
+
+    fn poolRunOnce(func: Int, hasArg: Bool, arg: Int, resultBox: Int, retTag: Int): Void {
+        let ord = this.nextPoolOrd(func);
+        let kind = this.poolOutcomeKind(func, ord);
+        let effArg = arg;
+        if !hasArg {
+            effArg = 0;
+        }
+        this.events.push("poolRun:f" + func.toString() + ":o" + ord.toString() + ":k" + kind.toString() + ":a" + effArg.toString());
+        if kind == 0 {
+            if resultBox >= 0 {
+                let oc = this.outcomeOf(retTag, this.resultValFor(func, ord));
+                let parts = this.outcomeErrParts(oc);
+                this.taskFinish(resultBox, retTag, this.parseIntText(parts[0]), parts[1] != "-", parts[1]);
+            }
+        } else if kind == 2 {
+            if resultBox >= 0 {
+                this.taskFinish(resultBox, 0, 0, true, this.poolOutcomeMsg(ord));
+            }
+        } else if kind == 3 {
+            if resultBox >= 0 {
+                this.taskFinish(resultBox, 0, 0, true, "uncaught " + this.d.valDump(this.resultValFor(func, ord)));
+            }
+        } else {
+            if resultBox >= 0 {
+                let oc2 = this.outcomeOf(retTag, this.resultValFor(func, ord + 1));
+                let parts2 = this.outcomeErrParts(oc2);
+                this.taskFinish(resultBox, retTag, this.parseIntText(parts2[0]), parts2[1] != "-", parts2[1]);
+            }
+        }
+    }
+
+    fn resultValFor(func: Int, ord: Int): Int {
+        let m = (func + ord) % 5;
+        if m < 0 {
+            m = m + 5;
+        }
+        if m == 0 {
+            return this.d.newIntVal(4100 + ord);
+        }
+        if m == 1 {
+            return this.d.newStrVal("poolstr" + ord.toString());
+        }
+        if m == 2 {
+            return this.d.newBoolVal(1);
+        }
+        if m == 3 {
+            return this.d.newFloatVal(4607182418800017408);
+        }
+        return this.d.newNullVal();
+    }
+
+    fn runClosureTask(func: Int, closureBox: Int, start: Int, end: Int, hasArg: Bool, arg: Int, isRange: Bool, resultBox: Int, retTag: Int): String {
+        let caps = this.boxCapturesDump(closureBox, 0);
+        if caps == "none" {
+            this.taskFinish(resultBox, 0, 0, true, "bad closure box");
+            this.boxRelease(closureBox);
+            return "badbox";
+        }
+        let fidText = caps.slice(5, caps.length());
+        let colon = fidText.indexOf(":[");
+        let fid = this.parseIntText(fidText.slice(0, colon));
+        let capText = fidText.slice(colon + 1, fidText.length());
+        if isRange {
+            let i = start;
+            let guardCount = 0;
+            while i < end && guardCount < 1000000 {
+                guardCount = guardCount + 1;
+                let ord = this.nextPoolOrd(fid);
+                let kind = this.poolOutcomeKind(fid, ord);
+                this.events.push("poolRangeRun:" + i.toString() + ":f" + fid.toString() + ":o" + ord.toString() + ":" + capText);
+                if kind != 0 {
+                    break;
+                }
+                i = i + 1;
+            }
+            this.boxRelease(closureBox);
+            return "range";
+        }
+        if resultBox < 0 {
+            this.boxRelease(closureBox);
+            return "noresult";
+        }
+        let ord2 = this.nextPoolOrd(fid);
+        let kind2 = this.poolOutcomeKind(fid, ord2);
+        let argvText = capText;
+        if hasArg {
+            argvText = "[I" + arg.toString() + ";" + capText.slice(1, capText.length());
+        }
+        this.events.push("poolClosureRun:f" + fid.toString() + ":o" + ord2.toString() + ":" + argvText);
+        if kind2 == 0 {
+            let oc = this.outcomeOf(retTag, this.resultValFor(fid, ord2));
+            let parts = this.outcomeErrParts(oc);
+            this.taskFinish(resultBox, retTag, this.parseIntText(parts[0]), parts[1] != "-", parts[1]);
+        } else if kind2 == 2 {
+            this.taskFinish(resultBox, 0, 0, true, this.poolOutcomeMsg(ord2));
+        } else if kind2 == 3 {
+            this.taskFinish(resultBox, 0, 0, true, "uncaught " + this.d.valDump(this.resultValFor(fid, ord2)));
+        } else {
+            let oc2 = this.outcomeOf(retTag, this.resultValFor(fid, ord2 + 1));
+            let parts2 = this.outcomeErrParts(oc2);
+            this.taskFinish(resultBox, retTag, this.parseIntText(parts2[0]), parts2[1] != "-", parts2[1]);
+        }
+        this.boxRelease(closureBox);
+        return "done";
+    }
+
+    fn dumpText(): String {
+        let s = "TJ[w=";
+        if this.wasm {
+            s = s + "1";
+        } else {
+            s = s + "0";
+        }
+        s = s + "|nt=" + this.nextToken.toString() + "|poll=" + this.pollRunsLeft.toString() + "|str=" + this.strSeq.toString() + "|box=" + this.boxSeq.toString() + "]\nSL[";
+        let i = 0;
+        while i < this.slotTok.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + this.slotTok[i].toString() + ":";
+            if this.slotDone[i] {
+                s = s + "1:" + this.d.valDump(this.holdVal[i]) + ":" + this.errText(this.holdErrHas[i], this.holdErr[i]) + ":" + this.holdOutCount[i].toString() + ":" + this.holdOutText[i];
+            } else {
+                s = s + "0:-";
+            }
+            s = s + ":r";
+            if this.slotReg[i] {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            i = i + 1;
+        }
+        s = s + "]\nOU[";
+        let sortedOut = rtSyncSortedInts(this.outTok);
+        let oi = 0;
+        while oi < sortedOut.length() {
+            if oi > 0 {
+                s = s + ";";
+            }
+            let oat = rtSyncFindInt(this.outTok, sortedOut[oi]);
+            s = s + sortedOut[oi].toString() + ":" + this.outCount[oat].toString() + ":" + this.outText[oat];
+            oi = oi + 1;
+        }
+        s = s + "]\nER[";
+        let sortedErr = rtSyncSortedInts(this.errTok);
+        let ei = 0;
+        while ei < sortedErr.length() {
+            if ei > 0 {
+                s = s + ";";
+            }
+            let eat = rtSyncFindInt(this.errTok, sortedErr[ei]);
+            s = s + sortedErr[ei].toString() + ":" + this.errText(this.errHasA[eat], this.errTextA[eat]);
+            ei = ei + 1;
+        }
+        s = s + "]\nJB[";
+        let ji = 0;
+        while ji < this.jobTok.length() {
+            if ji > 0 {
+                s = s + ";";
+            }
+            s = s + this.jobTok[ji].toString() + ":k" + this.jobKind[ji].toString() + ":f" + this.jobFunc[ji].toString() + ":" + this.d.valDump(this.jobResVal[ji]) + ":rk" + this.jobResKind[ji].toString() + ":" + this.jobErrText[ji] + ":" + this.d.valDump(this.jobThrowVal[ji]) + ":" + this.jobOutCount[ji].toString() + ":" + this.jobOutText[ji] + ":d" + this.jobDisp[ji].toString() + ":caps[";
+            let firstCap = true;
+            let ci = 0;
+            while ci < this.jobCapTok.length() {
+                if this.jobCapTok[ci] == this.jobTok[ji] {
+                    if !firstCap {
+                        s = s + ";";
+                    }
+                    firstCap = false;
+                    s = s + this.d.valDump(this.jobCapVal[ci]);
+                }
+                ci = ci + 1;
+            }
+            s = s + "]";
+            ji = ji + 1;
+        }
+        s = s + "]\nBX[";
+        let bi = 0;
+        while bi < this.boxAddr.length() {
+            if bi > 0 {
+                s = s + ";";
+            }
+            s = s + this.boxAddr[bi].toString() + ":f" + this.boxFunc[bi].toString() + ":g";
+            if this.boxGone[bi] {
+                s = s + "1";
+            } else {
+                s = s + "0";
+            }
+            s = s + ":caps[";
+            let firstB = true;
+            let bci = 0;
+            while bci < this.capBox.length() {
+                if this.capBox[bci] == this.boxAddr[bi] {
+                    if !firstB {
+                        s = s + ";";
+                    }
+                    firstB = false;
+                    s = s + this.capTag[bci].toString() + "=" + this.capVal[bci].toString() + "=" + this.capText[bci];
+                }
+                bci = bci + 1;
+            }
+            s = s + "]]";
+            bi = bi + 1;
+        }
+        s = s + "]\nQ[";
+        let pool = this.ts.sharedEntry();
+        s = s + "live=" + pool.live.toString() + ":act=" + pool.active.toString() + ":q[";
+        let qi = 0;
+        while qi < pool.queue.length() {
+            if qi > 0 {
+                s = s + ";";
+            }
+            s = s + pool.queue[qi].entry.toString();
+            qi = qi + 1;
+        }
+        s = s + "]]\nRS[";
+        let ri = 0;
+        while ri < this.resBox.length() {
+            if ri > 0 {
+                s = s + ";";
+            }
+            s = s + this.resBox[ri].toString() + ":" + this.resTag[ri].toString() + ":" + this.resPayload[ri].toString() + ":" + this.errText(this.resErrHas[ri], this.resErr[ri]);
+            ri = ri + 1;
+        }
+        s = s + "]";
+        return s;
     }
 }

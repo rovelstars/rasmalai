@@ -1,0 +1,60 @@
+//! Phase 10z perf smoke: spawn/run/joinValue throughput against
+//! the Rust oracle bench mode under target/10z-out/. 20 rounds
+//! on a fresh sim per round, 300 spawns per round.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDispatchSim,
+    RtThreadSim,
+    RtThreadJobSim
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchThreadsJobThroughput(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sched = new RtSchedSim();
+        let fut = new RtFutureSim(sched);
+        let d = new RtDispatchSim(sched, fut);
+        let ts = new RtThreadSim();
+        let j = new RtThreadJobSim(d, ts);
+        let v = d.newIntVal(42);
+        let toks: Array<Int> = [];
+        let i = 0;
+        while i < 300 {
+            let tok = j.spawnPlain(7001, v, 0, "", v, "", 0, 0, false);
+            toks.push(tok);
+            checksum = checksum * 31 + tok;
+            i = i + 1;
+        }
+        let steps = 0;
+        while steps < 10000 {
+            let r = j.runNextJob();
+            if r == "empty" {
+                break;
+            }
+            steps = steps + 1;
+        }
+        checksum = checksum * 31 + steps;
+        let ti = 0;
+        while ti < toks.length() {
+            let outs = j.takeOutputTok(toks[ti]);
+            let colon = outs.indexOf(":");
+            let nlines = j.parseIntText(outs.slice(0, colon));
+            checksum = checksum * 31 + nlines;
+            let r2 = j.joinValueTok(toks[ti], false, 1000);
+            if r2.slice(0, 3) == "ok:" {
+                checksum = checksum * 31 + 1;
+            } else {
+                checksum = checksum * 31 + 0;
+            }
+            ti = ti + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_threads_job ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == 3005442018983652480, "bench checksum stable");
+}

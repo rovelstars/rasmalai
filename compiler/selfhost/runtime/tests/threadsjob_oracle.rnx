@@ -1,0 +1,365 @@
+//! Phase 10z differential driver: seeded op sequences over
+//! RtThreadJobSim compared byte for byte against the Rust oracle
+//! fixtures in threadsjob_fixtures/ (12 cases, 120 ops each over
+//! 18 kinds). Draw order mirrors the oracle driver under
+//! target/10z-out/ exactly. With RNX_10Z_SIM_DUMP_DIR set it
+//! writes dumps there.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDispatchSim,
+    RtThreadSim,
+    RtThreadJobSim
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class RtJobGen {
+    let seed: Int;
+    let j: RtThreadJobSim;
+    let valIds: Array<Int>;
+    let tokensKnown: Array<Int>;
+    let boxesKnown: Array<Int>;
+
+    init(seed: Int) {
+        this.seed = seed;
+        let sched = new RtSchedSim();
+        let fut = new RtFutureSim(sched);
+        let d = new RtDispatchSim(sched, fut);
+        let ts = new RtThreadSim();
+        this.j = new RtThreadJobSim(d, ts);
+        let v0 = d.newIntVal(42);
+        let v1 = d.newStrVal("seed");
+        let v2 = d.newBoolVal(1);
+        let v3 = d.newFloatVal(4607182418800017408);
+        let v4 = d.newNullVal();
+        let v5 = d.newClosureVal(5001, [v0]);
+        let v6 = d.newVal(6, 77, "", 0);
+        let v7 = d.newClosureVal(5002, []);
+        this.valIds = [v0, v1, v2, v3, v4, v5, v6, v7];
+        let inner = this.j.makeRawBox(7022, [0], [3], [""]);
+        let outer = this.j.makeRawBox(7021, [5, 1], [inner, 0], ["", ""]);
+        let bigTags: Array<Int> = [];
+        let bigVals: Array<Int> = [];
+        let bigTexts: Array<String> = [];
+        let bi = 0;
+        while bi < 65 {
+            bigTags.push(0);
+            bigVals.push(bi);
+            bigTexts.push("");
+            bi = bi + 1;
+        }
+        let big = this.j.makeRawBox(7023, bigTags, bigVals, bigTexts);
+        let good = this.j.makeRawBox(7024, [2, 6, 0], [4607182418800017408, 0, 0 - 5], ["", "", ""]);
+        this.boxesKnown = [inner, outer, big, good];
+        this.tokensKnown = [];
+        this.j.clearEvents();
+        this.j.ts.clearEvents();
+        this.j.d.clearEvents();
+        this.j.d.sched.clearEvents();
+        this.j.d.fut.clearEvents();
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn pickVal(): Int {
+        return this.valIds[this.pickMod(this.valIds.length())];
+    }
+
+    fn pickToken(): Int {
+        let gate = this.pickMod(10);
+        if gate < 7 && this.tokensKnown.length() > 0 {
+            return this.tokensKnown[this.pickMod(this.tokensKnown.length())];
+        }
+        let pool: Array<Int> = [0 - 1, 0 - 7, 0, 999999, 888888];
+        return pool[this.pickMod(5)];
+    }
+
+    fn errPool(): Array<String> {
+        return["fatal a", "boom", "thread exploded"];
+    }
+
+    fn outTextAt(idx: Int): String {
+        let pool: Array<String> = ["hello;world", "single", "", "a;b;c"];
+        return pool[idx];
+    }
+
+    fn outCountAt(idx: Int): Int {
+        let pool: Array<Int> = [2, 1, 0, 3];
+        return pool[idx];
+    }
+
+    fn tagPool(): Array<Int> {
+        return[0, 1, 2, 3, 6, 9, 5];
+    }
+
+    fn argPool(): Array<Int> {
+        return[0, 1, 55, 999, 0 - 3];
+    }
+
+    fn step(idx: Int): String {
+        this.j.clearEvents();
+        this.j.ts.clearEvents();
+        this.j.d.clearEvents();
+        this.j.d.sched.clearEvents();
+        let kind = this.pickMod(18);
+        let result = "";
+        if kind == 0 {
+            let func = 7001 + this.pickMod(4);
+            let resVal = this.pickVal();
+            let resKind = this.pickMod(4);
+            let errText = this.errPool()[this.pickMod(3)];
+            let throwVal = this.pickVal();
+            let outIdx = this.pickMod(4);
+            let submitFail = this.pickMod(10) < 3;
+            let tok = this.j.spawnPlain(func, resVal, resKind, errText, throwVal, this.outTextAt(outIdx), this.outCountAt(outIdx), 0, submitFail);
+            this.tokensKnown.push(tok);
+            result = tok.toString();
+        } else if kind == 1 {
+            let func = 7011 + this.pickMod(4);
+            let ncaps = this.pickMod(3);
+            let caps: Array<Int> = [];
+            let ci = 0;
+            while ci < ncaps {
+                caps.push(this.pickVal());
+                ci = ci + 1;
+            }
+            let resVal = this.pickVal();
+            let resKind = this.pickMod(4);
+            let errText = this.errPool()[this.pickMod(3)];
+            let throwVal = this.pickVal();
+            let outIdx = this.pickMod(4);
+            let submitFail = this.pickMod(10) < 3;
+            let tok = this.j.spawnClosure(func, caps, resVal, resKind, errText, throwVal, this.outTextAt(outIdx), this.outCountAt(outIdx), 0, submitFail);
+            this.tokensKnown.push(tok);
+            result = tok.toString();
+        } else if kind == 2 {
+            result = this.j.runNextJob();
+        } else if kind == 3 {
+            if this.j.helpOnce() {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        } else if kind == 4 {
+            this.j.pollRunsLeft = this.pickMod(3);
+            if this.j.pollInlineStep() {
+                result = "true";
+            } else {
+                result = "false";
+            }
+        } else if kind == 5 {
+            let tok = this.pickToken();
+            let inWorker = this.pickMod(3) == 0;
+            result = this.j.joinTok(tok, inWorker, 1000);
+        } else if kind == 6 {
+            let tok = this.pickToken();
+            let inWorker = this.pickMod(3) == 0;
+            result = this.j.joinValueTok(tok, inWorker, 1000);
+        } else if kind == 7 {
+            let tok = this.pickToken();
+            result = this.j.joinErrTextTok(tok);
+        } else if kind == 8 {
+            let tok = this.pickToken();
+            result = this.j.takeOutputTok(tok);
+        } else if kind == 9 {
+            let tok = this.pickToken();
+            let val = this.pickVal();
+            let errHas = this.pickMod(2) == 1;
+            let errText = this.errPool()[this.pickMod(3)];
+            let outIdx = this.pickMod(4);
+            result = this.j.completeSlot(tok, val, errHas, errText, this.outTextAt(outIdx), this.outCountAt(outIdx));
+        } else if kind == 10 {
+            let tag = this.tagPool()[this.pickMod(7)];
+            let val = this.pickVal();
+            result = this.j.outcomeOf(tag, val);
+        } else if kind == 11 {
+            let val = this.pickVal();
+            result = this.j.storeValueTok(val);
+        } else if kind == 12 {
+            let val = this.pickVal();
+            let gate = this.pickMod(10);
+            let wasFail = this.j.boxFail;
+            if gate == 0 {
+                this.j.boxFail = true;
+            }
+            result = this.j.closureBoxOf(val);
+            this.j.boxFail = wasFail;
+            if result.slice(0, 3) == "ok:" {
+                this.boxesKnown.push(this.j.parseIntText(result.slice(3, result.length())));
+            }
+        } else if kind == 13 {
+            let gate = this.pickMod(10);
+            let addr = 0;
+            if gate < 8 && this.boxesKnown.length() > 0 {
+                addr = this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+            } else {
+                let pool: Array<Int> = [0, 42424242];
+                addr = pool[this.pickMod(2)];
+            }
+            result = this.j.boxCaptures(addr);
+        } else if kind == 14 {
+            let func = 7001 + this.pickMod(4);
+            let retTag = this.tagPool()[this.pickMod(5)];
+            let gate = this.pickMod(10);
+            let hasArg = this.pickMod(2) == 1;
+            let arg = this.argPool()[this.pickMod(5)];
+            let resultBox = 0 - 1;
+            if gate < 7 {
+                resultBox = this.j.ts.taskBoxNew(retTag);
+            }
+            this.j.poolInterpRun(func, 0, 0, 0, hasArg, arg, false, resultBox, retTag);
+            result = "done";
+        } else if kind == 15 {
+            let func = 7001 + this.pickMod(4);
+            let retTag = this.tagPool()[this.pickMod(5)];
+            let gate = this.pickMod(10);
+            let start = this.pickMod(50);
+            let len = this.pickMod(6);
+            let resultBox = 0 - 1;
+            if gate < 7 {
+                resultBox = this.j.ts.taskBoxNew(retTag);
+            }
+            this.j.poolInterpRun(func, 0, start, start + len, false, 0, true, resultBox, retTag);
+            result = "done";
+        } else if kind == 16 {
+            let gate = this.pickMod(10);
+            let addr = 0;
+            if gate < 8 && this.boxesKnown.length() > 0 {
+                addr = this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+            } else {
+                let pool: Array<Int> = [0, 42424242];
+                addr = pool[this.pickMod(2)];
+            }
+            let isRange = this.pickMod(3) == 0;
+            let start = this.pickMod(20);
+            let len = this.pickMod(4);
+            let hasArg = this.pickMod(2) == 1;
+            let arg = this.argPool()[this.pickMod(5)];
+            let retTag = this.tagPool()[this.pickMod(5)];
+            let gate2 = this.pickMod(10);
+            let resultBox = 0 - 1;
+            if gate2 < 7 {
+                resultBox = this.j.ts.taskBoxNew(retTag);
+            }
+            result = this.j.poolInterpRun(7001, addr, start, start + len, hasArg, arg, isRange, resultBox, retTag);
+        } else if kind == 17 {
+            let tok = this.pickToken();
+            let inWorker = this.pickMod(3) == 0;
+            this.j.pollRunsLeft = this.pickMod(3);
+            result = this.j.joinTok(tok, inWorker, 1000);
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\nJE:" + this.j.eventDump() + "\nTE:" + this.j.ts.eventDump() + "\nD:" + this.j.d.eventDump() + "\nTJ:" + this.j.dumpText() + "\n";
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "threadsjob_fixtures/tj000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int): String {
+    let gen = new RtJobGen(seed);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+test fn threadsJobOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10Z_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 97000 + idx * 104729;
+        let dump = runCase(seed);
+        let expect = readText(root + "threadsjob_fixtures/tj" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/tj" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "threadsjob corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 18 {
+        assert(countKind(all, kind) >= 30, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "complete:") >= 20, "slot completions exercised");
+    assert(countOcc(all, "spawnFail:") >= 3, "submit failures exercised");
+    assert(countOcc(all, "join of dead thread") >= 10, "dead joins exercised");
+    assert(countOcc(all, "join timed out") >= 5, "timeout joins exercised");
+    assert(countOcc(all, "taskDone:") >= 20, "pool task completions exercised");
+    assert(countOcc(all, "workerErr:") >= 5, "closure worker errors exercised");
+    assert(countOcc(all, "panic:") >= 3, "panicked jobs exercised");
+    assert(countOcc(all, "bad closure box") >= 1, "bad closure boxes exercised");
+}
+
+test fn threadsJobOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10Z_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

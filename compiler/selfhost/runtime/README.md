@@ -5760,3 +5760,258 @@ real `HEAP_TRACK` registration once the collections
 representation substrate lands; or the `threads.rs` job
 driver pocket (spawn/join over the dispatch tables) since
 the owner/job bookkeeping it drives now has a model.
+
+## Slice 10z boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/threads.rs` (589 lines, 2 tests)
+at HEAD 5ab4116f, plus its call sites. One correction to the
+10y recommendation text above: `threads.rs` never registers a
+row in the 10y SCHED tables. `spawn_with` and
+`spawn_closure_with` allocate a slot (`NEXT` from 1, `SLOTS`
+BTreeMap token to slot) and submit one job to the shared pool
+(`submit_shared_job` in `native/sync.rs`, the 10t substrate);
+on submit failure the job is dropped, the slot registry row
+is removed, and `-token` is returned (wasm32 returns -1
+before any allocation). The job body (`thread_run` for plain
+spawn, the closure `run` for closure spawn) builds a fresh
+interpreter machine over shared heaps and runs one function;
+plain spawn maps any `ExecError` to `Value::Null` with no
+error, closure spawn maps `Fatal` to its message and `Throw`
+to `uncaught <display>`, drops the retained captures, and
+prints a worker-err line when an error is present; a panic
+in either body completes the slot with `Thread panicked` and
+empty output. `complete_slot` is first-wins and notifies
+unconditionally. `join` rejects negative tokens with the
+spawn-failure text, removes the registry row up front (a
+second join is `join of dead thread <token>`), awaits, stores
+the output in `OUTPUTS`, and surfaces a stored error as
+`Fatal`. `join_value` takes the slot path when a row is
+present (value and output returned directly, error recorded
+in `OUTCOME_ERRS` even when absent) and otherwise falls back
+through `join` plus `take_output`, converting a `Fatal` or
+`Throw` there into `(Null, output)` with the error recorded.
+`await_slot` is the only driver loop: in a shared-pool worker
+it helps the pool once per iteration, then polls the reactor
+inline in 2 ms slices; otherwise it polls inline in 1 ms
+slices and waits on the condvar only when the poll made no
+progress; the deadline is 30 s. `pool_interp_run` and
+`run_closure_task` are the pool-task bodies: range calls loop
+`run(Some(i))` per index (closure range stops at the first
+error and never completes the result box), single calls
+complete the result `TaskBox` through `outcome_of` on success
+or with the error message at `TAG_INT`, `box_captures` decodes
+a closure box (over 64 captures is bad, tag fallback is Int),
+and `closure_box_of` builds a box from a closure value
+(Null captures become `(TAG_INT, 0)`, an unsupported capture
+releases the box and errors). `store_value` is the
+`Thread.spawn` transport form of the same tag conversion.
+
+The pocket therefore splits three ways. Ported here:
+`RtThreadJobSim` over a held `RtDispatchSim` value table and a
+held `RtThreadSim` (10t shared-pool queue and TaskBox
+substrate, extended not duplicated): slot
+alloc/register/complete/drop, spawn plain/closure with
+scripted submit failure and scripted machine outcomes
+(ok/fatal/throw/panic, output lines), the `await_slot` loop
+as decision steps (help-once in a worker, poll-inline script,
+wait slice, 30 s deadline as a step outcome), `join`,
+`join_value` both paths, `take_output`, `join_error_text`,
+`outcome_of`, `store_value`, `closure_box_of`,
+`box_captures`, `pool_interp_run`, and `run_closure_task`.
+The dispatch contact is the interp-worker boundary in
+`machine/mod.rs` (`begin_sched_job`/`end_sched_job` around
+`call_inner`): a scripted job body may begin a dispatch job,
+signal/drain through the held `RtDispatchSim`, and end it
+(the 10y cleanup sweep discards leftovers), pinned directed
+because the oracle carries no dispatch tables. Substrate,
+stays Rust: OS thread creation and the shared-pool workers,
+condvar waits and reactor polling (scripted returns), the
+interpreter machine and `run_fn_public` bodies (scripts),
+heap sharing and capture drops (sink events), string
+allocation addresses (synthetic sequential), and closure
+box memory. Modeled versus proven, explicitly: equivalence
+is over identical seeded op sequences with identical scripted
+outcomes only; real scheduling, wake order, and thread
+identity are never exercised, and the modeled await loop is
+step-capped at every test.
+
+HEAP_TRACK registration (item 3) does not fall out: nothing
+in `threads.rs` registers a heap word, slot outcomes hold
+machine values behind tokens, and pool result boxes are the
+10t TaskBox substrate. Registration remains deferred named
+with the collections substrate, as in 10t/10w/10x/10y. The
+`threads.rs` slot registry (`NEXT`/`SLOTS`) is a different
+registry from the 10t sync.rs thread slots (`THREAD_NEXT_ID`/
+`THREAD_SLOTS`, different statics, different join surface);
+the port keeps them separate and says so in code.
+
+## Slice 10z: threads.rs spawn/join job-driver pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtThreadJobSim` in `lib.rnx` (+1,162 lines including a
+   kind-6 heap branch in `RtDispatchSim.valDump`, unused by
+   the 10y corpus) over a held `RtDispatchSim` (values are
+   dispatch value ids; `valDump` is the display) and a held
+   `RtThreadSim` (the 10t shared-pool queue and TaskBox
+   substrate: spawns submit through `submitSharedJob` with
+   the job token written into the queued entry, completions
+   land through `taskComplete`). Slot alloc/drop/complete
+   transcribed: tokens from 1 never reused, first completion
+   wins, spawn-failure drop makes the record uncompletable
+   (the job was dropped with its slot Arc), `join` removes
+   the registry row before awaiting (a timed-out join
+   consumes the handle; the later `join_value` falls back to
+   Null plus the dead-thread outcome), `join_value` takes
+   its direct slot path with the outcome row recorded even
+   when empty, outputs move through the `OUTPUTS` map only
+   on the `join` path. `awaitSlot` is the transcribed loop
+   as decision steps (worker help-once, poll-inline script
+   consumption, wait slices as returned step kinds) with a
+   caller-supplied step cap; the 30 s deadline is the modeled
+   timeout outcome text, never a sleep. Job bodies are
+   explicit spawn parameters (plain or closure, result value
+   id, ok/fatal/throw/panic kind, output lines): plain spawn
+   maps errors to Null with no error (the panic path still
+   records `Thread panicked` with empty output), closure
+   spawn maps Fatal and `uncaught <display>`, records the
+   capture-drop and worker-err events, and a scripted
+   dispatch flag wraps the body in the 10y
+   `beginJob`/`machSignal`/`endJob` boundary.
+2. Pool bodies over the same value table:
+   `outcomeOf`/`storeValueTok` tag matrices with synthetic
+   sequential string addresses, `closureBoxOf` (Null capture
+   becomes `(TAG_INT, 0)`, heap capture releases the box and
+   errors, null box is out of memory), `boxCaptures` over a
+   modeled box table (over-64 and bad nested boxes are bad;
+   tag fallback decodes as Int), `poolInterpRun` and
+   `runClosureTask` with scripted machine outcomes keyed by
+   (func, ordinal): range loops, closure range stopping at
+   the first error without completing, the no-result early
+   return before any run, bad-box completion at `TAG_INT`,
+   and the always-release closure guard.
+3. HEAP_TRACK registration (item 3) does not fall out:
+   nothing here registers a heap word. Deferred named with
+   the collections substrate.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences with identical scripted job
+outcomes, poll scripts, and submit-failure flags only (18
+kinds: spawn plain/closure, run-next, help-once, poll-step,
+join, join-value, join-err-text, take-output, direct
+complete, outcome-of, store-value, closure-box-of,
+box-captures, pool once, pool range, pool closure task,
+join-with-poll). The dispatch wrap inside job bodies is
+pinned directed only (the oracle carries no dispatch
+tables; composition of two verified pockets). Real thread
+scheduling, wake order, condvar waits, and reactor polling
+are substrate and never exercised; a direct complete on a
+join-removed slot lands in the model because the Rust job
+closure holds the slot Arc, and the oracle driver retains
+the same Arcs to prove it.
+
+Equivalence evidence:
+
+- The oracle (`target/10z-out/`, sources kept, binary and
+  generated dumps removed) includes the real `threads.rs`
+  verbatim with two transforms: the join deadline shortened
+  to 50 ms (texts unchanged, so timeout joins terminate in
+  the oracle; outcomes are identical because completion
+  sources are finite scripts), and `box_captures` reading
+  the stub box table instead of raw memory. Machine and
+  native stubs are scripted (per-token spawn outcomes
+  installed at job execution, the shared (func, ordinal)
+  pool outcome pattern, synthetic string/box addresses,
+  the shared-pool submit/help/poll queue). Generation ran
+  twice byte-identical.
+- Corpus: `tests/threadsjob_fixtures/` (12 cases, seeds
+  `97000 + i * 104729`, 120 seeded ops each over 18 kinds).
+  Every op line pins the result, the job/thread/dispatch
+  event streams, and the full pocket dump (slots, outputs,
+  outcome rows, job scripts, boxes, shared queue, task
+  results). Coverage counted from the fixtures and asserted
+  in the oracle test for the load-bearing counts: every
+  kind fires 69-94 times; 148 slot completions, 32 duplicate
+  completions, 32 closure worker errors, 29 panicked jobs,
+  239 pool task completions, 42 worker helps, 53 productive
+  polls, 8 modeled timeout joins, and 3 submit-failure
+  spawns (the spawn-failure path is pinned directed as
+  well). `tests/threadsjob_oracle.rnx` recomputes all 12
+  cases; the gated direction (`RNX_10Z_SIM_DUMP_DIR`) diffed
+  identical against the fixtures and a fresh generation.
+- Directed tests in `tests/threads_job.rnx` (18 tests): the
+  two Rust `thread_negative_tests` 1:1, spawn/run/join
+  roundtrip with outputs through both join forms, the
+  timed-out-join-consumes-handle sequence, plain-spawn
+  error-to-Null, closure Fatal/Throw with capture drop,
+  panic completion, submit failure consuming a token,
+  worker-help and poll completion of queued jobs,
+  first-completion-wins against later job completion, the
+  outcome/store tag matrices, closure box roundtrip and
+  bad shapes, pool once/range and closure-task bad-box and
+  no-result paths, the dispatch job wrap, and the wasm
+  spawn text. No real threads in the directed tests: the
+  deterministic Rust thread scenarios for this surface are
+  absence-of-sleep spawn/join roundtrips already proven
+  over `@std/sync` in 10t, and the substrate here is
+  scripted by construction.
+- Regression: bounded `rnx test` in the package passes 422
+  tests (401 prior + 18 directed + oracle corpus and gated
+  + bench). The always-on oracle suites for the prior
+  slices compare the same dumps to their fixtures, so the
+  `valDump` kind-6 branch and the appended class change no
+  prior output.
+
+Perf: same op sequence on both sides with equal checksums
+(20 rounds on a fresh state per round: 300 plain spawns,
+run-to-empty, then take-output plus join-value per token;
+checksum `3005442018983652480` both sides). Rust oracle
+bench mode: 7 ms. rnx bench (`tests/bench_threads_job.rnx`,
+JIT): about 59 ms single-test time, roughly 8x the oracle.
+The gap is the model's linear slot/job scans and per-op
+event strings against the Rust BTreeMap tables, the same
+shape as the 10t/10x notes; queue order and first-wins
+completion follow the Rust structures where observable.
+
+Deviations and findings:
+
+- The brief expected spawn registration into the 10y SCHED
+  tables; the survey found none (see the boundary). The
+  dispatch contact is the interp-worker job boundary only.
+- A timed-out Rust `join` consumes the handle: the value a
+  later job completion delivers is unreachable through
+  `join_value` (Null plus the dead-thread outcome). Pinned
+  directed and in the corpus; worth knowing before anyone
+  retries a timed-out join expecting the value.
+- `await_slot` in the oracle needed the shortened deadline
+  transform because the real loop sleeps in millisecond
+  slices up to 30 s per timeout; the model never sleeps.
+- No Rust sources were touched and no minimal hook was
+  needed.
+
+Files: `lib.rnx` (+1,162 lines: `RtThreadJobSim`),
+`tests/threads_job.rnx` (237), `tests/threadsjob_oracle.rnx`
+(365), `tests/bench_threads_job.rnx` (60),
+`tests/threadsjob_fixtures/` (12 files), this README
+section (boundary plus landed).
+Verification: bounded `rnx test` in the package (422
+passed), gated 10z dumps identical, `rnx fmt --check`
+clean on touched files. No Rust tiers were needed (no
+Rust touched).
+
+Deferred, named: real OS thread creation and shared-pool
+worker execution, condvar waits and reactor polling inside
+`await_slot` (scripted steps), the interpreter machine and
+real closure invocation in job bodies (scripted outcomes),
+heap sharing and capture drops (sink events), native
+closure-box memory (modeled table), `alloc_str` addresses
+(synthetic), machine/exec Promise dispatch beyond the 10y
+pocket, and HEAP_TRACK registration (nothing in this pocket
+registers a heap word).
+
+Recommended 11a: the collections representation substrate
+(`BoxSet`/`HEAP_TRACK` registration over real heap words),
+since the heap-cycle marking completion and this slice's
+registration item both wait on it; or the `native/sync` dep
+stack completion if the shared-pool modeled counter needs
+its mutex before concurrent callers lean on the sims.

@@ -1,0 +1,237 @@
+//! Phase 10z directed tests for the threads.rs spawn/join
+//! job-driver pocket over RtThreadJobSim. The two Rust
+//! thread_negative_tests port 1:1. Job bodies are scripted
+//! outcomes; no real threads, no sleeps, every await is
+//! step-capped.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDispatchSim,
+    RtThreadSim,
+    RtThreadJobSim
+} from "../lib";
+
+fn mkSim(): RtThreadJobSim {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let d = new RtDispatchSim(sched, fut);
+    let ts = new RtThreadSim();
+    return new RtThreadJobSim(d, ts);
+}
+
+fn hasEvent(j: RtThreadJobSim, needle: String): Bool {
+    return j.eventDump().indexOf(needle) >= 0;
+}
+
+test fn joinOfNegativeHandleReportsSpawnFailure(): Void {
+    let j = mkSim();
+    let r = j.joinTok(0 - 1, false, 4);
+    assert(r.slice(0, 4) == "err:", "negative join is an error");
+    assert(r.indexOf("dead thread") < 0, "not a dead-thread error");
+    assert(r.indexOf("failed to spawn") >= 0, "spawn failure text");
+}
+
+test fn joinValueOfNegativeHandleReportsSpawnFailure(): Void {
+    let j = mkSim();
+    let r = j.joinValueTok(0 - 7, false, 4);
+    assert(r.slice(0, 4) == "err:", "negative join_value is an error");
+    assert(r.indexOf("dead thread") < 0, "not a dead-thread error");
+    assert(r.indexOf("failed to spawn") >= 0, "spawn failure text");
+}
+
+test fn spawnRunJoinRoundtripOutputs(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(42);
+    let tok = j.spawnPlain(7001, v, 0, "", v, "hello;world", 2, 0, false);
+    assert(tok == 1, "first token is one");
+    assert(j.runNextJob() == "ran:1", "queued job runs");
+    let r = j.joinValueTok(tok, false, 4);
+    assert(r == "ok:I42:2:hello;world", "join_value pays value and output");
+    assert(j.joinErrTextTok(tok) == "", "no outcome error recorded");
+    assert(j.joinValueTok(tok, false, 4) == "ok:N:0:", "second join_value falls back to dead thread Null");
+    assert(j.joinErrTextTok(tok) == "join of dead thread 1", "fallback records dead-thread error");
+}
+
+test fn timedOutJoinConsumesHandle(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(42);
+    let tok = j.spawnPlain(7001, v, 0, "", v, "late", 1, 0, false);
+    assert(j.joinTok(tok, false, 2) == "err:thread 1 join timed out after 30s", "join before run times out in the model");
+    assert(j.runNextJob() == "ran:1", "queued job runs");
+    assert(j.joinValueTok(tok, false, 4) == "ok:N:0:", "timed-out handle falls back to Null");
+    assert(j.joinErrTextTok(tok) == "join of dead thread 1", "fallback records dead-thread error");
+}
+
+test fn plainSpawnErrorMapsToNullNoError(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(7);
+    let tok = j.spawnPlain(7002, v, 1, "fatal boom", v, "partial", 1, 0, false);
+    assert(j.runNextJob() == "ran:1", "job runs");
+    assert(j.joinTok(tok, false, 4) == "ok:N", "plain spawn error maps to Null");
+    assert(j.takeOutputTok(tok) == "1:partial", "output kept on error path");
+}
+
+test fn closureSpawnFatalAndThrowErrors(): Void {
+    let j = mkSim();
+    let cap = j.d.newIntVal(11);
+    let v = j.d.newIntVal(9);
+    let tok = j.spawnClosure(7003, [cap], v, 1, "closure fatal", v, "cout", 1, 0, false);
+    j.runNextJob();
+    assert(hasEvent(j, "dropCaps:1:1"), "captures dropped after closure run");
+    assert(j.joinTok(tok, false, 4) == "err:closure fatal", "fatal message surfaces");
+    assert(j.takeOutputTok(tok) == "1:cout", "output stored");
+    let tok2 = j.spawnClosure(7004, [], v, 2, "", v, "", 0, 0, false);
+    assert(tok2 == 2, "second token");
+    j.runNextJob();
+    assert(j.joinTok(tok2, false, 4) == "err:uncaught I9", "throw surfaces as uncaught");
+}
+
+test fn panicCompletesWithThreadPanicked(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(3);
+    let tok = j.spawnPlain(7005, v, 3, "", v, "lost", 1, 0, false);
+    j.runNextJob();
+    assert(hasEvent(j, "panic:1"), "panic event recorded");
+    assert(j.joinTok(tok, false, 4) == "err:Thread panicked", "panic error text");
+    assert(j.takeOutputTok(tok) == "0:", "panic output is empty");
+}
+
+test fn spawnSubmitFailureReturnsNegativeToken(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(5);
+    let tok = j.spawnPlain(7006, v, 0, "", v, "", 0, 0, true);
+    assert(tok == 0 - 1, "failed submit returns -token");
+    assert(!j.slotInRegistry(1), "slot registry row dropped");
+    assert(j.joinTok(tok, false, 2).indexOf("failed to spawn") >= 0, "negative join reports spawn failure");
+    let tok2 = j.spawnPlain(7006, v, 0, "", v, "", 0, 0, false);
+    assert(tok2 == 2, "failed alloc consumed token one");
+}
+
+test fn awaitInWorkerHelpsQueue(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(21);
+    let t1 = j.spawnPlain(7007, v, 0, "", v, "", 0, 0, false);
+    let t2 = j.spawnPlain(7008, v, 0, "", v, "", 0, 0, false);
+    assert(j.awaitOnce(t2, true) == "helped", "worker help runs the front job only");
+    assert(j.joinTok(t2, true, 8) == "ok:I21", "helping join completes both jobs");
+}
+
+test fn pollStepCompletesOtherJob(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(31);
+    let t1 = j.spawnPlain(7009, v, 0, "", v, "", 0, 0, false);
+    j.pollRunsLeft = 1;
+    assert(j.awaitOnce(t1, false) == "done", "poll progress completes the job");
+    assert(j.joinTok(t1, false, 2) == "err:thread 1 join timed out after 30s", "await already took the slot state");
+}
+
+test fn firstCompletionWinsForSlotState(): Void {
+    let j = mkSim();
+    let a = j.d.newIntVal(100);
+    let b = j.d.newIntVal(200);
+    let tok = j.spawnPlain(7010, a, 0, "", a, "first", 1, 0, false);
+    assert(j.completeSlot(tok, b, false, "", "direct", 1) == "ok", "direct completion first");
+    j.runNextJob();
+    assert(hasEvent(j, "completeDup:1"), "job completion loses");
+    assert(j.joinTok(tok, false, 4) == "ok:I200", "first completion wins");
+}
+
+test fn outcomeOfTagMatrix(): Void {
+    let j = mkSim();
+    let iv = j.d.newIntVal(0 - 5);
+    let bv = j.d.newBoolVal(1);
+    let fv = j.d.newFloatVal(4607182418800017408);
+    let sv = j.d.newStrVal("text");
+    let nv = j.d.newNullVal();
+    let hv = j.d.newVal(6, 77, "", 0);
+    assert(j.outcomeOf(0, iv) == "-5:-", "int outcome");
+    assert(j.outcomeOf(1, bv) == "1:-", "bool outcome");
+    assert(j.outcomeOf(2, fv) == "4607182418800017408:-", "float bits outcome");
+    assert(j.outcomeOf(3, sv) == "7600002000000:-", "string allocates");
+    assert(j.outcomeOf(6, nv) == "0:-", "null outcome");
+    assert(j.outcomeOf(0, sv) == "0:task returned String, expected Int", "mismatch names");
+    assert(j.outcomeOf(9, hv) == "0:task returned a heap value, expected a value", "unknown tag names");
+    assert(j.storeValueTok(hv) == "0:0:task returned a heap value, Thread.spawn supports Int/Bool/Float/String/Null results", "store rejects heap");
+    assert(j.storeValueTok(nv) == "6:0:-", "store null");
+}
+
+test fn closureBoxRoundtripAndBadCapture(): Void {
+    let j = mkSim();
+    let iv = j.d.newIntVal(17);
+    let sv = j.d.newStrVal("cap");
+    let nv = j.d.newNullVal();
+    let cl = j.d.newClosureVal(7011, [iv, sv, nv]);
+    let r = j.closureBoxOf(cl);
+    assert(r.slice(0, 3) == "ok:", "box built");
+    let addr = j.parseIntText(r.slice(3, r.length()));
+    assert(j.boxCaptures(addr) == "some:7011:[I17;Scap;I0]", "captures decode with Null as Int 0");
+    let hv = j.d.newVal(6, 5, "", 0);
+    let bad = j.d.newClosureVal(7012, [hv]);
+    assert(j.closureBoxOf(bad) == "err:closures cannot capture a heap value", "heap capture rejected");
+    assert(hasEvent(j, "boxRelease:"), "failed box released");
+    let notCl = j.d.newIntVal(1);
+    assert(j.closureBoxOf(notCl) == "err:expected a closure", "non-closure rejected");
+}
+
+test fn boxCapturesBadShapes(): Void {
+    let j = mkSim();
+    let tags: Array<Int> = [];
+    let vals: Array<Int> = [];
+    let texts: Array<String> = [];
+    let i = 0;
+    while i < 65 {
+        tags.push(0);
+        vals.push(i);
+        texts.push("");
+        i = i + 1;
+    }
+    let big = j.makeRawBox(7013, tags, vals, texts);
+    assert(j.boxCaptures(big) == "none", "over 64 captures is bad");
+    let inner = j.makeRawBox(7014, [0], [3], [""]);
+    let outer = j.makeRawBox(7015, [5, 1], [inner, 0], ["", ""]);
+    assert(j.boxCaptures(outer) == "some:7015:[7014:[I3];B0]", "nested closure decodes");
+}
+
+test fn poolInterpRangeAndOnce(): Void {
+    let j = mkSim();
+    let bx = j.ts.taskBoxNew(0);
+    let r = j.poolInterpRun(7001, 0, 10, 13, false, 0, true, bx, 0);
+    assert(r == "done", "range run done");
+    let dump = j.dumpText();
+    assert(dump.indexOf("RS[1:") >= 0, "range completions recorded");
+    let bx2 = j.ts.taskBoxNew(0);
+    let r2 = j.poolInterpRun(7001, 0, 0, 0, true, 55, false, bx2, 0);
+    assert(r2 == "done", "once run done");
+}
+
+test fn poolClosureTaskBadBoxAndNoResult(): Void {
+    let j = mkSim();
+    let bx = j.ts.taskBoxNew(0);
+    let r = j.poolInterpRun(7001, 42424242, 0, 0, false, 0, false, bx, 0);
+    assert(r == "badbox", "unknown box is bad closure box");
+    assert(hasEvent(j, "taskDone:1:0:0:bad closure box"), "bad box completes with error");
+    let good = j.makeRawBox(7016, [0], [8], [""]);
+    let r2 = j.poolInterpRun(7001, good, 0, 0, false, 0, false, 0 - 1, 0);
+    assert(r2 == "noresult", "no result slot runs nothing");
+    assert(hasEvent(j, "boxRelease:" + good.toString()), "box released by guard");
+}
+
+test fn jobDispatchBeginEndCleansReadyWork(): Void {
+    let j = mkSim();
+    let v = j.d.newIntVal(1);
+    let tok = j.spawnPlain(7017, v, 0, "", v, "", 0, 1, false);
+    j.runNextJob();
+    assert(hasEvent(j, "jobBegin:1"), "dispatch job began");
+    assert(hasEvent(j, "jobEnd:1"), "dispatch job ended");
+    assert(j.d.dumpText().indexOf("own=0") >= 0, "owner cleared after job");
+    assert(j.joinTok(tok, false, 4) == "ok:I1", "job value still delivered");
+}
+
+test fn wasmSpawnReturnsMinusOneWithoutAlloc(): Void {
+    let j = mkSim();
+    j.wasm = true;
+    let v = j.d.newIntVal(1);
+    assert(j.spawnPlain(7001, v, 0, "", v, "", 0, 0, false) == 0 - 1, "wasm spawn fails");
+    assert(j.nextToken == 1, "no token consumed");
+    assert(j.joinTok(0 - 1, false, 2).indexOf("web playground") >= 0, "wasm spawn failure text");
+}
