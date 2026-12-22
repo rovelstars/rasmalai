@@ -1,5 +1,5 @@
 use super::collections::{bytes_len_impl, bytes_state};
-use super::common::{IntHashMap, IntHashSet};
+use super::common::{IntHashMap, IntHashSet, alloc_str, native_str};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{Read, Write};
@@ -2514,6 +2514,295 @@ pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 
     }
 }
 
+fn set_last_error_forced(inner: &Inner, msg: String) {
+    let mut g = inner.last_error.lock().unwrap_or_else(|e| e.into_inner());
+    *g = msg;
+}
+
+fn lock_conn_forced(inner: &Inner) -> std::sync::MutexGuard<'_, ConnState> {
+    inner.conn.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(unix)]
+fn socket_inode(fd: libc::c_int) -> Option<(u64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        Some((st.st_ino as u64, st.st_dev as u64))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn fd_already_adopted(inner: &Inner, inode: (u64, u64)) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let conn = lock_conn_forced(inner);
+    for entry in conn.table.values() {
+        let arc = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let stream = lock_stream(&arc);
+        if socket_inode(stream.as_raw_fd()) == Some(inode) {
+            return true;
+        }
+    }
+    for entry in conn.listeners.values() {
+        if socket_inode(entry.listener.as_raw_fd()) == Some(inode) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn prepare_adopt_fd(fd: i64) -> Result<libc::c_int, i64> {
+    let r = current_reactor();
+    let raw = match libc::c_int::try_from(fd) {
+        Ok(v) if v >= 0 => v,
+        _ => {
+            set_last_error_forced(&r.inner, format!("reactor adopt failed: invalid fd `{fd}`"));
+            return Err(-1);
+        }
+    };
+    let dup_fd = unsafe { libc::dup(raw) };
+    if dup_fd < 0 {
+        set_last_error_forced(
+            &r.inner,
+            format!("reactor adopt failed: {}", std::io::Error::last_os_error()),
+        );
+        return Err(-1);
+    }
+    let mut sock_type: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let type_ok = unsafe {
+        libc::getsockopt(
+            dup_fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            &mut sock_type as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    } == 0
+        && sock_type == libc::SOCK_STREAM;
+    if !type_ok {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        set_last_error_forced(
+            &r.inner,
+            format!("reactor adopt failed: not a stream socket: {err}"),
+        );
+        return Err(-1);
+    }
+    let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFL, 0) };
+    if flags < 0 || unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        set_last_error_forced(&r.inner, format!("reactor adopt failed: {err}"));
+        return Err(-1);
+    }
+    if let Some(inode) = socket_inode(dup_fd)
+        && fd_already_adopted(&r.inner, inode)
+    {
+        unsafe { libc::close(dup_fd) };
+        set_last_error_forced(
+            &r.inner,
+            "reactor adopt failed: fd already adopted".to_string(),
+        );
+        return Err(-1);
+    }
+    Ok(dup_fd)
+}
+
+#[cfg(unix)]
+fn adopt_fd_unix(fd: i64, kind: i64) -> i64 {
+    use std::os::unix::io::FromRawFd;
+    let r = current_reactor();
+    let dup_fd = match prepare_adopt_fd(fd) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if kind == 2 {
+        let mut listener = unsafe { mio::net::TcpListener::from_raw_fd(dup_fd) };
+        let handle = alloc_handle(r);
+        let token = r.inner.alloc_token();
+        if let Err(e) = r
+            .registry
+            .register(&mut listener, token, mio::Interest::READABLE)
+        {
+            r.inner.recycle_token(token);
+            set_last_error_forced(&r.inner, format!("reactor register failed: {e}"));
+            return -1;
+        }
+        {
+            let mut conn = lock_conn_forced(&r.inner);
+            conn.listeners.insert(
+                handle,
+                ListenerEntry {
+                    listener,
+                    token,
+                    closed: false,
+                },
+            );
+            conn.token_map.insert(token, handle);
+        }
+        unsafe { libc::close(fd as libc::c_int) };
+        return handle;
+    }
+    let stream = unsafe { mio::net::TcpStream::from_raw_fd(dup_fd) };
+    let handle = alloc_handle(r);
+    let token = r.inner.alloc_token();
+    let stream = Arc::new(Mutex::new(stream));
+    {
+        let mut conn = lock_conn_forced(&r.inner);
+        conn.table.insert(
+            handle,
+            Arc::new(Mutex::new(SocketEntry {
+                stream: stream.clone(),
+                token,
+                read_buf: Vec::new(),
+                write_buf: Vec::new(),
+                write_pos: 0,
+                error: String::new(),
+                closed: false,
+                write_watch: kind == 1,
+            })),
+        );
+        conn.token_map.insert(token, handle);
+    }
+    let interest = if kind == 1 {
+        mio::Interest::READABLE | mio::Interest::WRITABLE
+    } else {
+        mio::Interest::READABLE
+    };
+    let registered = {
+        let mut s = stream.lock().unwrap_or_else(|e| e.into_inner());
+        r.registry.register(&mut *s, token, interest)
+    };
+    if let Err(e) = registered {
+        {
+            let mut conn = lock_conn_forced(&r.inner);
+            conn.table.remove(&handle);
+            conn.token_map.clear(token);
+        }
+        set_last_error_forced(&r.inner, format!("reactor register failed: {e}"));
+        return -1;
+    }
+    unsafe { libc::close(fd as libc::c_int) };
+    handle
+}
+
+pub(crate) fn adopt_fd(fd: i64, kind: i64) -> i64 {
+    let r = current_reactor();
+    if fd < 0 {
+        set_last_error_forced(&r.inner, format!("reactor adopt failed: invalid fd `{fd}`"));
+        return -1;
+    }
+    if !(1..=3).contains(&kind) {
+        set_last_error_forced(
+            &r.inner,
+            format!("reactor adopt failed: invalid kind `{kind}`"),
+        );
+        return -1;
+    }
+    #[cfg(unix)]
+    {
+        adopt_fd_unix(fd, kind)
+    }
+    #[cfg(not(unix))]
+    {
+        set_last_error_forced(
+            &r.inner,
+            "reactor adopt failed: unsupported on this target".to_string(),
+        );
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_adopt_fd(fd: i64, kind: i64) -> i64 {
+    adopt_fd(fd, kind)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_note_error(msg: *const u8) -> i64 {
+    if msg.is_null() {
+        return -1;
+    }
+    let text = native_str(msg);
+    set_last_error_forced(&current_reactor().inner, text);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_resolve_ip(host: *const u8) -> *mut u8 {
+    let host = native_str(host);
+    let r = current_reactor();
+    match resolve_host(&host) {
+        Ok(ip) => alloc_str(&ip.to_string()),
+        Err(msg) => {
+            set_last_error_forced(&r.inner, msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+pub(crate) fn dns_entry_start() -> i64 {
+    let r = current_reactor();
+    let slot_id = alloc_slot(r);
+    let slot = Arc::new(OpSlot::new());
+    let mut conn = lock_conn_forced(&r.inner);
+    conn.dns.insert(
+        slot_id,
+        DnsEntry {
+            slot,
+            ip: None,
+            err: None,
+        },
+    );
+    slot_id
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_entry_start() -> i64 {
+    dns_entry_start()
+}
+
+pub(crate) fn dns_entry_complete(slot_id: i64, ip: Option<String>, err: Option<String>) -> i64 {
+    let r = reactor_for_ref(slot_id);
+    let mut conn = lock_conn_forced(&r.inner);
+    let Some(entry) = conn.dns.get_mut(&slot_id) else {
+        return -1;
+    };
+    match (ip, err) {
+        (Some(ip), None) => {
+            entry.ip = Some(ip);
+            entry.slot.complete(0);
+        }
+        (_, Some(err)) => {
+            entry.err = Some(err);
+            entry.slot.complete(-1);
+        }
+        (None, None) => {
+            entry.err = Some("DNS resolution failed".to_string());
+            entry.slot.complete(-1);
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_entry_complete(slot: i64, ip: *const u8, err: *const u8) -> i64 {
+    let ip = if ip.is_null() {
+        None
+    } else {
+        Some(native_str(ip))
+    };
+    let err = if err.is_null() {
+        None
+    } else {
+        Some(native_str(err))
+    };
+    dns_entry_complete(slot, ip, err)
+}
+
 pub(crate) fn parked_wait(r: &'static Reactor, slot_id: i64, op: Op) -> i64 {
     ensure_reactor_thread(r);
     if slot_id <= 1 {
@@ -3374,4 +3663,241 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn adopt_stream_drives_connect_wait_through_poll_step() {
+        use std::os::unix::io::IntoRawFd;
+        let _guard = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let r = current_reactor();
+        let before = r.inner.next_handle.load(Ordering::Relaxed);
+        let fd = client.into_raw_fd();
+        let handle = unsafe { __rnx_reactor_adopt_fd(fd as i64, 1) };
+        assert!(handle > 0, "adopt failed: {}", net_error_text(-1));
+        assert_eq!(handle & REF_LOCAL_MASK, before & REF_LOCAL_MASK);
+        assert_eq!(handle.unsigned_abs() >> 32, r.id);
+        {
+            let conn = r.inner.conn.lock().unwrap();
+            let tokens = conn.token_map.tokens_for_handle(handle);
+            assert_eq!(tokens.len(), 1);
+            assert_ne!(tokens[0], WAKE_TOKEN);
+            let entry = conn.table.get(&handle).unwrap().lock().unwrap();
+            assert!(entry.write_watch);
+        }
+        assert_eq!(net_connect_wait(handle), 0);
+        assert_eq!(net_take_error(handle), 0);
+        assert_eq!(net_send_or_wait(handle, 65), 1);
+        let mut one = [0u8; 1];
+        server.read_exact(&mut one).unwrap();
+        assert_eq!(one, [65]);
+        server.write_all(b"hi").unwrap();
+        assert_eq!(net_recv_or_wait(handle, 16), 2);
+        assert_eq!(net_recv_get(handle, 0), 104);
+        assert_eq!(net_recv_get(handle, 1), 105);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_listener_and_accepted_stream_kinds_drive_accept_and_recv() {
+        use std::os::unix::io::IntoRawFd;
+        let _guard = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fd = listener.into_raw_fd();
+        let lh = unsafe { __rnx_reactor_adopt_fd(fd as i64, 2) };
+        assert!(lh > 0, "adopt listener failed: {}", net_error_text(-1));
+        assert_eq!(net_listener_port(lh), port as i64);
+        let ch = net_connect_start("127.0.0.1", port as i64);
+        assert!(ch > 0);
+        assert_eq!(net_connect_wait(ch), 0);
+        let first = net_listener_accept_start(lh);
+        let sh = if first < 0 { net_listener_accept_wait(-first) } else { first };
+        assert!(sh > 0);
+        {
+            let r = reactor_for_ref(sh);
+            let conn = r.inner.conn.lock().unwrap();
+            let entry = conn.table.get(&sh).unwrap().lock().unwrap();
+            assert!(!entry.write_watch);
+        }
+        assert_eq!(net_send_or_wait(ch, 65), 1);
+        assert_eq!(net_recv_or_wait(sh, 16), 1);
+        assert_eq!(net_recv_get(sh, 0), 65);
+        let (server, client_handle) = loopback_pair();
+        assert_eq!(net_connect_wait(client_handle), 0);
+        let server_fd = server.into_raw_fd();
+        let h3 = unsafe { __rnx_reactor_adopt_fd(server_fd as i64, 3) };
+        assert!(h3 > 0, "adopt accepted failed: {}", net_error_text(-1));
+        {
+            let r = reactor_for_ref(h3);
+            let conn = r.inner.conn.lock().unwrap();
+            let entry = conn.table.get(&h3).unwrap().lock().unwrap();
+            assert!(!entry.write_watch);
+        }
+        assert_eq!(net_send_or_wait(client_handle, 66), 1);
+        assert_eq!(net_recv_or_wait(h3, 16), 1);
+        assert_eq!(net_recv_get(h3, 0), 66);
+        assert_eq!(net_close(ch), 0);
+        assert_eq!(net_close(sh), 0);
+        assert_eq!(net_close(client_handle), 0);
+        assert_eq!(net_close(h3), 0);
+        assert_eq!(net_listener_close(lh), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_rejects_invalid_and_duplicate_without_consuming_fd() {
+        use std::os::unix::io::IntoRawFd;
+        let _guard = serial();
+        let r = current_reactor();
+        let before = r.inner.next_handle.load(Ordering::Relaxed);
+        assert_eq!(unsafe { __rnx_reactor_adopt_fd(-1, 1) }, -1);
+        assert!(net_error_text(-1).starts_with("reactor adopt failed: invalid fd"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let fd = client.into_raw_fd();
+        assert_eq!(unsafe { __rnx_reactor_adopt_fd(fd as i64, 99) }, -1);
+        assert!(net_error_text(-1).starts_with("reactor adopt failed: invalid kind"));
+        assert_eq!(r.inner.next_handle.load(Ordering::Relaxed), before);
+        let dup_fd = unsafe { libc::dup(fd) };
+        assert!(dup_fd >= 0);
+        let handle = unsafe { __rnx_reactor_adopt_fd(fd as i64, 1) };
+        assert!(handle > 0, "adopt failed: {}", net_error_text(-1));
+        assert_eq!(unsafe { __rnx_reactor_adopt_fd(dup_fd as i64, 1) }, -1);
+        assert_eq!(net_error_text(-1), "reactor adopt failed: fd already adopted");
+        assert_eq!(unsafe { libc::close(dup_fd) }, 0);
+        assert_eq!(net_connect_wait(handle), 0);
+        assert_eq!(net_close(handle), 0);
+        let null_fd = unsafe {
+            libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_RDONLY)
+        };
+        assert!(null_fd >= 0);
+        assert_eq!(unsafe { __rnx_reactor_adopt_fd(null_fd as i64, 1) }, -1);
+        assert!(
+            net_error_text(-1).starts_with("reactor adopt failed: not a stream socket"),
+            "non-socket text mismatch"
+        );
+        assert_eq!(unsafe { libc::close(null_fd) }, 0);
+    }
+
+    #[test]
+    fn note_error_and_resolve_ip_substrate_strings() {
+        let _guard = serial();
+        assert_eq!(unsafe { __rnx_reactor_note_error(alloc_str("adopt probe")) }, 0);
+        assert_eq!(net_error_text(-1), "adopt probe");
+        assert_eq!(net_error_text(-1), "");
+        assert_eq!(unsafe { __rnx_reactor_note_error(std::ptr::null()) }, -1);
+        assert_eq!(unsafe { __rnx_reactor_note_error(alloc_str("still probe")) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_note_error(std::ptr::null()) }, -1);
+        assert_eq!(net_error_text(-1), "still probe");
+        let literal = unsafe { __rnx_dns_resolve_ip(alloc_str("127.0.0.1")) };
+        assert!(!literal.is_null());
+        assert_eq!(native_str(literal), "127.0.0.1");
+        let empty = unsafe { __rnx_dns_resolve_ip(alloc_str("")) };
+        assert!(empty.is_null());
+        let text = net_error_text(-1);
+        assert!(text.starts_with("cannot resolve ``"), "text={text:?}");
+        let null_host = unsafe { __rnx_dns_resolve_ip(std::ptr::null()) };
+        assert!(null_host.is_null());
+        assert!(net_error_text(-1).starts_with("cannot resolve ``"));
+    }
+
+    #[test]
+    fn dns_entry_start_complete_cancel_and_row_removal_lifecycle() {
+        let _guard = serial();
+        let r = current_reactor();
+        let before = r.inner.next_slot.load(Ordering::Relaxed);
+        let slot = unsafe { __rnx_dns_entry_start() };
+        assert!(slot > 0);
+        assert_eq!(slot & REF_LOCAL_MASK, before & REF_LOCAL_MASK);
+        assert_eq!(slot.unsigned_abs() >> 32, r.id);
+        let slot_arc = {
+            let conn = r.inner.conn.lock().unwrap();
+            conn.dns.get(&slot).unwrap().slot.clone()
+        };
+        slot_arc.bind_task(977_301);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_301) }, 0);
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot, alloc_str("127.0.0.1"), std::ptr::null()) },
+            0
+        );
+        assert_eq!(dns_lookup_wait(slot), -4);
+        assert_eq!(dns_lookup_get(slot), "127.0.0.1");
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot, alloc_str("127.0.0.1"), std::ptr::null()) },
+            -1
+        );
+        let slot2 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot2, std::ptr::null(), alloc_str("boom")) },
+            0
+        );
+        assert_eq!(dns_lookup_wait(slot2), -1);
+        assert_eq!(dns_lookup_error(slot2), "boom");
+        let slot3 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(unsafe { __rnx_dns_entry_complete(slot3, std::ptr::null(), std::ptr::null()) }, 0);
+        assert_eq!(dns_lookup_wait(slot3), -1);
+        assert_eq!(dns_lookup_error(slot3), "DNS resolution failed");
+        let slot4 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(dns_lookup_get(slot4), "");
+        assert_eq!(
+            unsafe { __rnx_dns_entry_complete(slot4, alloc_str("127.0.0.1"), std::ptr::null()) },
+            -1
+        );
+        let slot5 = unsafe { __rnx_dns_entry_start() };
+        assert_eq!(
+            unsafe {
+                __rnx_dns_entry_complete(slot5, alloc_str("127.0.0.1"), alloc_str("err wins"))
+            },
+            0
+        );
+        assert_eq!(dns_lookup_wait(slot5), -1);
+        assert_eq!(dns_lookup_error(slot5), "err wins");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_leaves_tls_session_keying_and_token_rewrite_intact() {
+        use std::os::unix::io::IntoRawFd;
+        let _guard = serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let tcp = unsafe { __rnx_reactor_adopt_fd(client.into_raw_fd() as i64, 1) };
+        assert!(tcp > 0, "adopt failed: {}", net_error_text(-1));
+        let r = reactor_for_ref(tcp);
+        let tokens_before = {
+            let conn = r.inner.conn.lock().unwrap();
+            conn.token_map.tokens_for_handle(tcp)
+        };
+        assert_eq!(tokens_before.len(), 1);
+        let tls_handle = tls::tls_connect_start(tcp, "localhost");
+        assert!(tls_handle > 0 && tls_handle != tcp);
+        {
+            let conn = r.inner.conn.lock().unwrap();
+            assert!(conn.token_map.tokens_for_handle(tcp).is_empty());
+            assert_eq!(conn.token_map.tokens_for_handle(tls_handle), tokens_before);
+            assert!(conn.sessions.contains_key(&tls_handle));
+            assert!(!conn.sessions.contains_key(&tcp));
+        }
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let client2 = std::net::TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        let (_server2, _) = listener2.accept().unwrap();
+        let tcp2 = unsafe { __rnx_reactor_adopt_fd(client2.into_raw_fd() as i64, 1) };
+        assert!(tcp2 > 0 && tcp2 != tls_handle);
+        {
+            let conn = r.inner.conn.lock().unwrap();
+            assert_eq!(conn.token_map.tokens_for_handle(tls_handle), tokens_before);
+            assert!(conn.sessions.contains_key(&tls_handle));
+        }
+        assert_eq!(tls::tls_close(tls_handle), 0);
+        assert_eq!(net_close(tcp2), 0);
+    }
 }

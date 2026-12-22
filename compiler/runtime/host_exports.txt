@@ -10,6 +10,9 @@ __rnx_cpuid
 __rnx_cr3_read
 __rnx_cr3_write
 __rnx_dc_cvac
+__rnx_dns_entry_complete
+__rnx_dns_entry_start
+__rnx_dns_resolve_ip
 __rnx_future_cancel
 __rnx_future_poll
 __rnx_future_start
@@ -33,6 +36,7 @@ __rnx_port_in
 __rnx_port_out
 __rnx_pretty_color_on
 __rnx_rdtsc
+__rnx_reactor_adopt_fd
 __rnx_reactor_bind_accept
 __rnx_reactor_bind_connect
 __rnx_reactor_bind_dns
@@ -44,6 +48,7 @@ __rnx_reactor_bind_send_buf
 __rnx_reactor_bind_tls_recv
 __rnx_reactor_bind_tls_send
 __rnx_reactor_cancel_task
+__rnx_reactor_note_error
 __rnx_sched_after
 __rnx_sched_cancel
 __rnx_sched_drain

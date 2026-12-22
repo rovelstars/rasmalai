@@ -189,6 +189,35 @@ pub unsafe extern "C" fn __rnx_reactor_bind_dns(_slot: i64, _task: i64) -> i64 {
     -1
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_adopt_fd(_fd: i64, _kind: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_note_error(_msg: *const u8) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_resolve_ip(_host: *const u8) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_entry_start() -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dns_entry_complete(
+    _slot: i64,
+    _ip: *const u8,
+    _err: *const u8,
+) -> i64 {
+    -1
+}
+
 pub fn net_connect_start(_host: &str, _port: i64) -> i64 {
     -1
 }
