@@ -5121,3 +5121,350 @@ closures) over the landed `RtSchedSim` and `RtFutureSim`, since
 the futures `poll_cb` bridge now has both modeled substrates
 under it; the machine/exec `Promise` dispatch wiring follows
 once invocation can move.
+
+## Slice 10x boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/scheduler.rs` at HEAD a66e5034
+(1,509 lines; the 896-line non-test body is byte-identical to
+the 10u extract apart from that extract's scripted-clock
+transform) and its two execution partners.
+
+Drain execution loop, transcribed from
+`__rnx_sched_drain` (scheduler.rs:812-841) and its take path:
+
+- The loop is batch-shaped, not one-call-at-a-time.
+  `count` starts at 0; while `count < max`, one batch is taken
+  with `take_native_calls_for(max - count, owner)` (promote due
+  timers, then per-owner sequence order, owners row removed per
+  call), an empty batch breaks the loop, and only then is each
+  call in the batch invoked in batch order. Work registered or
+  signalled during an invocation therefore joins the NEXT batch,
+  never the current one, and runs only while `count < max`
+  still holds (the `drain_is_reentrant` Rust test, and its
+  max-exhaustion edge). There is no fairness rotation and no
+  step cap beyond `max` itself; owner filtering is the only
+  selection rule (a task runs only on its registered owner
+  thread), and timer promotion re-reads the clock on every
+  batch take.
+- Per call, in order: `delivered` is a fresh `rnx_any_box`
+  of TAG_INT when `raw_int`, else the stored value word;
+  `argc` is 3 with `[delivered, err, error]` when the pending
+  task was registered arity3 (`with_error` rides the Ready row
+  from register time, not from the signal kind), else 2 with
+  `[delivered, err, 0]`; `rnx_closure_invoke_many` runs (its
+  return value is discarded by drain); then
+  `rnx_closure_release(box)`, then `rnx_any_release(delivered)`;
+  only then does `count` increment. The release cascade inside
+  the box release runs capture releases in capture-index order
+  (`rnx_closure_dtor`, collections.rs:5245), and capture
+  destructors may re-enter the scheduler before the delivered
+  release runs (the reentrant-capture Rust test).
+- Stale timer values are released by the take itself, after
+  the batch is selected and before any invocation in it, and
+  their destructors may likewise re-enter (the stale-timer
+  Rust test). `promote_due` order (deadline, seq, id, then
+  shard) is already modeled in 10u.
+- Invocation failure modes in `rnx_closure_invoke_many`
+  (collections.rs:5061): a decay-dead GenRef-capture box
+  returns 0 without invoking; `ncaps + argc > 8` panics before
+  the call; an unknown fid or a bad box panics. A panic in the
+  callback reaches `rnx_panic` and aborts the process: drain
+  never returns, the panicking call's two releases never run,
+  and the rest of the already-taken batch is dropped untracked.
+- Nested drain is legal in Rust (all shard locks are released
+  between take and invoke), so a callback that drains gets the
+  next batch depth-first, before the outer batch's remaining
+  calls. The model allows bounded nesting through the same
+  script.
+
+Poll callback loop, from `native/futures.rs` (the 10w deferral):
+`poll_cb(value, err)` asserts the delivered word is a boxed
+`TAG_INT`, unboxes it as the future id, calls
+`__rnx_future_poll(id)`, and returns 0. It is the closure
+registered for the future's poll task, so it runs only when
+drain invokes that task: wakers signal the poll task
+(`signal_int`, raw int), drain boxes the id, `poll_cb` polls,
+and a ready/error poll signals the done task in turn, whose
+continuation the same drain picks up in its next batch while
+budget remains. A non-raw delivery to a poll task fails the
+tag assert and aborts (panic path above). Reactor completions
+enter the same loop through `signal_int` (`signal_task`,
+reactor.rs:1596), which is exactly the scheduler primitive;
+the 10v reactor sim logs those as `sig:` events and the bridge
+to a held `RtSchedSim` stays driver-mediated, as in Rust the
+two structures only meet at the signal call.
+
+Port shape, top-down: (1) `RtDrainSim` in `lib.rnx` over a
+held `RtSchedSim` + `RtFutureSim` pair: `schedDrain(max,
+owner, now)` transcribes the batch loop branch for branch
+(max <= 0 returns 0 without a take; per batch, stale timer
+releases are applied first, invoking nothing yet). Modeled
+closures are script tables keyed by box word and invocation
+ordinal: invoke-time effects (return a value, panic with a
+message code, register+signal a fresh task, signal /
+signalInt / signalError a pending task, cancel, explicit
+poll, saved-waker wake, register-only, `after`, nested drain),
+release-time effects run at the box-release point (the capture
+destructor re-entry shape), per-box capture lists released in
+index order with recursive closure-capture cascade, poll-box
+marks standing in for the `poll_cb` fid, and stale-value
+effects applied between take and invoke. Release order per
+call is pinned in the scheduler event stream: `closureRelease`
+(with capture lines and release effects interleaved) before
+`releaseBox` (raw int) or `releaseAny` (stored value). A
+scripted panic, a bad-tag poll delivery, or the
+`ncaps + argc > 8` check aborts the drain at that call: no
+credits, no releases, `leak:` lines for the panicking call and
+the batch remainder in batch order, and later drains return
+-99. Non-drain operations after an abort keep executing
+against the model state on both sides (a driver-modeled
+continuation, not process-dead semantics; the corpus poll
+tasks are signalled non-raw often enough that freezing would
+waste whole cases). `RtSchedSim` gains a
+`lastStale` record set by its take operations so the drain can
+apply stale effects after the take; this is not dumped and
+changes no 10u corpus line. (2) The poll loop above falls out
+of the poll-box mark plus `RtFutureSim.futurePoll`; done-task
+continuations are ordinary drained calls, so completion
+propagation into a second invocation in the same drain is
+covered by the same loop.
+
+Deferred, named: real closure invocation (the script stands in
+for the closure body, exactly as the 10w poll script stood in
+for `poll_fn`), the decay-dead GenRef capture check in
+`invoke_many` (GenRef slot table proper, already deferred),
+wake slots/condvars and `wait_activity` (substrate, already
+deferred), thread-local owner allocation (owner stays a
+scripted parameter), real clock reads (one scripted `now` per
+drain call; Rust re-reads per batch), OS-thread execution,
+the direct `RtReactorSim`-to-scheduler bridge beyond the
+`signalInt` primitive both sides share, machine/exec
+`Promise` dispatch, and stack checks. HEAP_TRACK registration
+(item 3 of the slice): nothing in the drain or poll paths
+registers a new heap word; taken calls leave the scheduler
+root set at take time (already pinned in 10u), the futures
+snapshot stays empty by Rust design (10w), and a box being
+invoked sits on no enumerable root list. Registration
+therefore does not fall out of 1-2 and remains deferred named
+with the collections substrate.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences with identical closure scripts
+only; real callback bodies, scheduling timing, and thread
+identity are never exercised. Panic/abort is modeled as the
+state above rather than a process exit, so post-abort drains
+pin -99 instead of a crash while other modeled ops continue.
+The batch-iteration guard (1,000,000)
+is a model safety bound Rust does not have; corpora stay far
+below it. Id/sequence wrap stays unreachable, as in 10u.
+
+## Slice 10x: scheduler drain execution-loop pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtDrainSim` in `lib.rnx` (+420 lines of pocket code
+   including the sched host hook below) over a held
+   `RtSchedSim` + `RtFutureSim` pair. `schedDrain(max, owner,
+   now)` transcribes the Rust batch loop branch for branch:
+   `max <= 0` returns 0 without a take; each batch is one
+   `takeNativeCallsFor(max - count, owner, now)`; stale timer
+   effects apply inside that take, before the batch invokes;
+   per call the order is `invoke:` (box, value, raw bit, err,
+   argc 2 or 3, error word), scripted body, `cret:` (the
+   invoke return drain discards), the release cascade (below),
+   then `releaseBox:` for a raw-int delivery or `releaseAny:`
+   for a stored value in the scheduler event stream. Reentrant
+   registrations join the next batch only, and only while
+   `count < max` (both edges pinned directed). Modeled
+   closures are script tables keyed by box word and invocation
+   ordinal: invoke effects (return value, panic code,
+   register+signal, signal, signalInt, signalError, cancel,
+   poll, saved-wake, register-only, `after`, nested drain),
+   release effects run at the box-release point (the capture
+   destructor re-entry shape), capture lists released in index
+   order with recursive closure-capture cascade, poll-box
+   marks standing in for the `poll_cb` fid, and stale-value
+   effects. A scripted panic, a bad-tag poll delivery, or
+   `ncaps + argc > 8` aborts at that call: `panic:` line, then
+   `leak:` lines for the panicking call and the batch remainder
+   in batch order, no credits and no releases for any of them,
+   and later drains return -99. Nested drain is depth-first
+   (the outer batch keeps its taken calls) and restores the
+   outer invocation's return slot and panic state. The batch
+   loop carries the named 1,000,000 guard (`guardStop`), which
+   no corpus reaches.
+2. Poll loop (item 2) falls out of the poll-box mark: a raw-int
+   delivery to a poll box unboxes to the future id and calls
+   `RtFutureSim.futurePoll` at the invoke point (`poll:` line
+   with its return); ready/error completions signal the done
+   task through the held sim, and the same drain invokes the
+   done continuation in its next batch (argc 3 when the done
+   task was registered arity3, error flag err 1). A non-raw
+   delivery to a poll box takes the bad-tag panic path. The
+   10w `poll_cb` deferral is closed; the direct
+   `RtReactorSim` bridge stays driver-mediated through
+   `signalInt`, the exact primitive Rust `signal_task` calls.
+3. Release cascades on the non-drain paths fall out of one
+   host hook: `RtSchedSim` gained a `lastStale` record and an
+   optional `RtDrainSim` host (set by `RtDrainSim.init`,
+   unset for every pre-10x caller, so no 10u/10w corpus line
+   moves). With a host linked, cancel runs the released box's
+   capture cascade and release effects between its
+   `closureRelease:` line and the ready-value release, exactly
+   where Rust's `rnx_closure_release` dtor runs, and takes run
+   stale-value effects immediately after each stale
+   `releaseAny:`. Without a host both hooks are inert.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences with identical closure scripts
+only (14 kinds: register, signal, signalInt, signalError,
+after, cancel, clock advance, drain, set-owner, future start,
+future poll, saved wake, future cancel, take-for). Real
+callback bodies, thread identity, and timing are never
+exercised; one scripted `now` covers a whole drain call where
+Rust re-reads per batch (the corpus clock only moves between
+ops, so this cannot diverge there). Post-abort non-drain ops
+keep executing against the model state (named in the
+boundary; the corpus poll tasks are signalled non-raw often
+enough that freezing would waste whole cases). Two panic
+corners are modeled past what the oracle can show: a panic
+inside a stale-release effect aborts at the batch with `panic:
+0:0:<code>` (the oracle's take-side panic is uncatchable at
+that site and no corpus or directed case scripts it), and a
+poll delivery is bad-tag exactly when non-raw (Rust checks the
+any-tag word, so a coincidental boxed-int word would pass).
+
+Equivalence evidence:
+
+- The oracle (`target/10x-out/`, sources kept, binary and
+  generated dumps removed) extracts scheduler.rs lines 1-896
+  (the 10u extract, byte-identical to HEAD apart from the
+  scripted-clock transform) and native/futures.rs lines 1-195
+  verbatim, with transforms: scaffold `IntHashMap` and
+  substrate stubs as in 10u (T1-T5, including synthetic
+  `rnx_any_box` addresses so raw deliveries round-trip); the
+  futures scheduler calls retargeted to a wrapper that calls
+  the real scheduler and logs the 10w-style fut events (T6);
+  drain instrumentation wrapping each call's
+  invoke+release block in `catch_unwind` (panic payloads log
+  the modeled panic/leak lines and set the aborted flag; later
+  drains return -99) and routing takes' stale releases
+  through a stale-effect stub (T7); and an invoke/release stub
+  pair executing the same script tables the rnx driver
+  installs (poll boxes run the real `__rnx_future_poll`).
+  Generation ran twice byte-identical.
+- Corpus: `tests/drainsim_fixtures/` (12 cases, seeds
+  `95000 + i * 104729`, 120 seeded ops each over 14 kinds).
+  Every op line pins the result, the drain stream, the
+  scheduler stream, the fut stream, both state dumps, and the
+  scheduler root list. Coverage across the corpus, counted
+  from the fixtures (and asserted in the oracle test for the
+  load-bearing ones): every kind fires 86-119 times (drain
+  96), 32 closure invocations, 28 scripted fx executions
+  across kinds 0/2/3/4/5/6/8, 5 nested drains, 8 release
+  effects, 2 stale effects, 4 poll_cb polls, 7 bad-tag panics
+  (in 7 of 12 cases, each followed by leak lines and -99
+  drains), and 9 leak lines. `tests/drainsim_oracle.rnx`
+  recomputes all 12 cases; the gated direction
+  (`RNX_10X_SIM_DUMP_DIR`) diffed identical against the
+  fixtures and against a fresh oracle generation. The first
+  corpus generation in this slice was discarded by the same
+  inspection: it had 28 invocations but zero nested drains
+  (the nested fx was scripted on a box the corpus never
+  invoked), so the nested row moved to a box that fires.
+- Ported Rust tests 1:1 in `tests/drain.rnx` (26 tests):
+  `ready_queue_is_fifo_by_signal_order`,
+  `error_signal_delivers_handle_as_third_argument`,
+  `first_signal_wins`, `drain_is_reentrant` (next-batch form),
+  `timers_use_deadline_then_insertion_order`,
+  `timer_for_signalled_task_is_skipped` (stale release pinned
+  before the invoke releases), `cancel_blocks_later_signals`,
+  `cancel_removes_queued_call`,
+  `drain_only_runs_registering_thread_tasks`,
+  `timer_promotion_keeps_deadline_then_insertion_order_across_shards`,
+  plus directed pins with no Rust-suite counterpart: the
+  partial-batch shapes under `max` (reentrant work waits when
+  the budget is spent, queued behind already-signalled work
+  otherwise), the stale-release destructor cancelling a dummy
+  task during the take, the capture-release cascade order
+  with a nested closure capture and its cancelling release
+  effect, a release-time cancel missing a batch-resident call
+  (taken calls cannot be recalled), raw-int `releaseBox` vs
+  stored-value `releaseAny`, scripted panic abort with leak
+  order and -99 afterwards, the too-many-args panic, nested
+  drain depth-first order, `max <= 0` taking nothing, the
+  futures `wake_from_poll_schedules_another_poll`,
+  error-flag argc3 done delivery, bad-tag poll panic, and
+  wakeSaved/`after` as invoke-time effects. Deferred from
+  the Rust suite, named: the two wait-activity poke tests and
+  the real-thread forms (condvar/thread substrate, already
+  deferred in 10u).
+- Regression: bounded `rnx test` in the package passes 378
+  tests (350 prior + 26 directed + oracle corpus + bench).
+  Gated 10u and 10w dumps (`RNX_10U_SIM_DUMP_DIR`,
+  `RNX_10W_SIM_DUMP_DIR`) diffed byte-identical against their
+  committed fixtures after the `RtSchedSim` host-hook change.
+  One flake on record: a gated full-suite run under the
+  parallel agent's load reported 377 passed / 1 failed; the
+  immediate rerun with the same env passed 378 with no change,
+  and the clean 378 run above stands.
+
+Perf: same op sequence on both sides with equal checksums
+(20 rounds on a fresh state per round: 1,000 register+signal
+ops, one `drain(100000)`, then 500 timer registrations
+promoted by a second drain; checksum `-1342742182763676592`
+both sides). Rust oracle bench mode: 19 ms. rnx bench
+(`tests/bench_drain.rnx`, JIT, single-test harness time):
+about 530 ms, roughly 28x the oracle. The gap is the model's
+per-call event-string building and linear script-table scans
+against in-place Rust queues, the same shape as the 10u 33x
+and 10w 135x notes; batch selection, release order, and poll
+propagation themselves follow the Rust structures where
+order is observable.
+
+Deviations and findings:
+
+- The cancel-path cascade was the last piece of the drain
+  release order hiding outside drain: Rust runs capture
+  destructors for every `rnx_closure_release`, including the
+  ones `__rnx_sched_cancel` performs, so the modeled cancel
+  needed the host hook rather than the drain loop alone. The
+  hook is inert without a linked drain, which keeps every
+  prior corpus byte-identical (verified above).
+- A nested drain clobbered the outer invocation's scripted
+  return value in the model (the nested batch's last invoke
+  reset it); the corpus caught it (cret 0 vs 7), and the
+  nested exec now saves and restores it, matching the oracle
+  stub, which keeps the return slot per invocation frame.
+- `guard` remains a banned identifier; the corpus coverage
+  counter follows the `guardCount` precedent. No Rust sources
+  were touched and no minimal hook was needed.
+
+Files: `lib.rnx` (+420 lines: `RtDrainSim`, `RtSchedSim`
+`lastStale` + host hook), `tests/drain.rnx` (394),
+`tests/drainsim_oracle.rnx` (443), `tests/bench_drain.rnx`
+(45), `tests/drainsim_fixtures/` (12 files), this README
+section (boundary plus landed).
+Verification: bounded `rnx test` in the package (378
+passed), gated 10u/10w/10x dumps identical, `rnx fmt --check`
+clean on touched files. No Rust tiers were needed (no Rust
+touched).
+
+Deferred, named: real closure invocation and the decay-dead
+GenRef capture check, wake slots/condvars and the
+wait-activity loop, thread-local owner allocation and real
+clock reads, OS-thread execution and pool driving, the direct
+`RtReactorSim`-to-scheduler bridge beyond the shared
+`signalInt` primitive, machine/exec `Promise` dispatch, stack
+checks, and HEAP_TRACK registration (nothing in the drain or
+poll paths registers a new heap word; taken calls leave the
+root set at take time, already pinned in 10u, and the futures
+snapshot stays empty by Rust design).
+
+Recommended 10y: the machine/exec `Promise` dispatch wiring
+that originates futures (the interpreter-side bridge that
+registers poll/done tasks and drives drain from
+`machine/builtin.rs`), since invocation over modeled closures
+now exists for it to dispatch into; or the heap-cycle marking
+completion over real `HEAP_TRACK` registration once the
+collections representation substrate lands.

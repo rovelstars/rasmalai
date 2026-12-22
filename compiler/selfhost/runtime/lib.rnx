@@ -14683,6 +14683,9 @@ export class RtSchedSim {
     let nextId: Int;
     let nextSeq: Int;
     let events: Array<String>;
+    let lastStale: Array<Int>;
+    let hasHost: Bool;
+    let host: RtDrainSim;
 
     init() {
         this.shards = [];
@@ -14694,6 +14697,9 @@ export class RtSchedSim {
         this.nextId = 1;
         this.nextSeq = 1;
         this.events = [];
+        this.lastStale = [];
+        this.host = new RtDrainSim(this, new RtFutureSim(this));
+        this.hasHost = false;
     }
 
     fn clearEvents(): Void {
@@ -15295,8 +15301,12 @@ export class RtSchedSim {
         let vi = 0;
         while vi < stale.length() {
             this.events.push("releaseAny:" + stale[vi].toString());
+            if this.hasHost {
+                this.host.staleApplied(stale[vi]);
+            }
             vi = vi + 1;
         }
+        this.lastStale = stale;
         return out;
     }
 
@@ -15338,8 +15348,12 @@ export class RtSchedSim {
         let vi = 0;
         while vi < stale.length() {
             this.events.push("releaseAny:" + stale[vi].toString());
+            if this.hasHost {
+                this.host.staleApplied(stale[vi]);
+            }
             vi = vi + 1;
         }
+        this.lastStale = stale;
         return out;
     }
 
@@ -15382,9 +15396,15 @@ export class RtSchedSim {
         }
         if hasPending {
             this.events.push("closureRelease:" + pendingBox.toString());
+            if this.hasHost {
+                this.host.cascadeAfterRelease(pendingBox, 0);
+            }
         }
         if readyRes.has {
             this.events.push("closureRelease:" + readyRes.call.boxPtr.toString());
+            if this.hasHost {
+                this.host.cascadeAfterRelease(readyRes.call.boxPtr, 0);
+            }
             if !readyRes.call.rawInt {
                 this.events.push("releaseAny:" + readyRes.call.value.toString());
             }
@@ -18972,5 +18992,405 @@ export class RtFutureSim {
         }
         s = s + "]]";
         return s;
+    }
+}
+
+export class RtDrainSim {
+    let sched: RtSchedSim;
+    let fut: RtFutureSim;
+    let events: Array<String>;
+    let aborted: Bool;
+    let drainDepth: Int;
+    let curNow: Int;
+    let curOwner: Int;
+    let fxPanicked: Bool;
+    let panicCode: Int;
+    let lastPanicCode: Int;
+    let fxRet: Int;
+    let pollBoxes: Array<Int>;
+    let invBoxes: Array<Int>;
+    let invCounts: Array<Int>;
+    let fxBox: Array<Int>;
+    let fxOrd: Array<Int>;
+    let fxKind: Array<Int>;
+    let fxA: Array<Int>;
+    let fxB: Array<Int>;
+    let fxC: Array<Int>;
+    let fxD: Array<Int>;
+    let relBox: Array<Int>;
+    let relKind: Array<Int>;
+    let relA: Array<Int>;
+    let relB: Array<Int>;
+    let relC: Array<Int>;
+    let relD: Array<Int>;
+    let capBox: Array<Int>;
+    let capTag: Array<Int>;
+    let capWord: Array<Int>;
+    let staleVal: Array<Int>;
+    let staleKind: Array<Int>;
+    let staleA: Array<Int>;
+    let staleB: Array<Int>;
+    let staleC: Array<Int>;
+    let staleD: Array<Int>;
+
+    init(sched: RtSchedSim, fut: RtFutureSim) {
+        this.sched = sched;
+        this.fut = fut;
+        this.events = [];
+        this.aborted = false;
+        this.drainDepth = 0;
+        this.curNow = 0;
+        this.curOwner = 0;
+        this.fxPanicked = false;
+        this.panicCode = 0;
+        this.lastPanicCode = 0;
+        this.fxRet = 0;
+        this.pollBoxes = [];
+        this.invBoxes = [];
+        this.invCounts = [];
+        this.fxBox = [];
+        this.fxOrd = [];
+        this.fxKind = [];
+        this.fxA = [];
+        this.fxB = [];
+        this.fxC = [];
+        this.fxD = [];
+        this.relBox = [];
+        this.relKind = [];
+        this.relA = [];
+        this.relB = [];
+        this.relC = [];
+        this.relD = [];
+        this.capBox = [];
+        this.capTag = [];
+        this.capWord = [];
+        this.staleVal = [];
+        this.staleKind = [];
+        this.staleA = [];
+        this.staleB = [];
+        this.staleC = [];
+        this.staleD = [];
+        sched.host = this;
+        sched.hasHost = true;
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn scriptInvoke(box: Int, ord: Int, kind: Int, a: Int, b: Int, c: Int, d: Int): Void {
+        this.fxBox.push(box);
+        this.fxOrd.push(ord);
+        this.fxKind.push(kind);
+        this.fxA.push(a);
+        this.fxB.push(b);
+        this.fxC.push(c);
+        this.fxD.push(d);
+    }
+
+    fn scriptRelease(box: Int, kind: Int, a: Int, b: Int, c: Int, d: Int): Void {
+        this.relBox.push(box);
+        this.relKind.push(kind);
+        this.relA.push(a);
+        this.relB.push(b);
+        this.relC.push(c);
+        this.relD.push(d);
+    }
+
+    fn scriptCaptures(box: Int, tags: Array<Int>, words: Array<Int>): Void {
+        let i = 0;
+        while i < tags.length() {
+            this.capBox.push(box);
+            this.capTag.push(tags[i]);
+            this.capWord.push(words[i]);
+            i = i + 1;
+        }
+    }
+
+    fn scriptStale(value: Int, kind: Int, a: Int, b: Int, c: Int, d: Int): Void {
+        this.staleVal.push(value);
+        this.staleKind.push(kind);
+        this.staleA.push(a);
+        this.staleB.push(b);
+        this.staleC.push(c);
+        this.staleD.push(d);
+    }
+
+    fn markPollBox(box: Int): Void {
+        let at = rtSyncFindInt(this.pollBoxes, box);
+        if at < 0 {
+            this.pollBoxes.push(box);
+        }
+    }
+
+    fn pollBoxHas(box: Int): Bool {
+        return rtSyncFindInt(this.pollBoxes, box) >= 0;
+    }
+
+    fn invokeCountOf(box: Int): Int {
+        let at = rtSyncFindInt(this.invBoxes, box);
+        if at < 0 {
+            return 0;
+        }
+        return this.invCounts[at];
+    }
+
+    fn captureCount(box: Int): Int {
+        let n = 0;
+        let i = 0;
+        while i < this.capBox.length() {
+            if this.capBox[i] == box {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn setPanic(code: Int): Void {
+        this.fxPanicked = true;
+        this.panicCode = code;
+        this.lastPanicCode = code;
+    }
+
+    fn pollRoutine(delivered: Int, rawInt: Bool): Void {
+        if !rawInt {
+            this.setPanic(2);
+            return;
+        }
+        let ret = this.fut.futurePoll(delivered);
+        this.events.push("poll:" + delivered.toString() + ":" + ret.toString());
+    }
+
+    fn execFx(prefix: String, kind: Int, a: Int, b: Int, c: Int, d: Int, delivered: Int, rawInt: Bool): Void {
+        this.events.push(prefix + kind.toString() + ":" + a.toString() + ":" + b.toString() + ":" + c.toString() + ":" + d.toString());
+        if kind == 0 {
+            this.fxRet = a;
+        } else if kind == 1 {
+            this.setPanic(a);
+        } else if kind == 2 {
+            let nid = this.sched.registerTask(a, false, this.curOwner);
+            let sret = this.sched.signal(nid, b, c);
+            this.events.push("regSig:" + a.toString() + ":" + nid.toString() + ":" + sret.toString());
+        } else if kind == 3 {
+            let ret = this.sched.signal(a, b, c);
+            this.events.push("sig:" + a.toString() + ":" + b.toString() + ":" + c.toString() + ":" + ret.toString());
+        } else if kind == 4 {
+            let ret = this.sched.signalInt(a, b, c);
+            this.events.push("sigInt:" + a.toString() + ":" + b.toString() + ":" + c.toString() + ":" + ret.toString());
+        } else if kind == 5 {
+            let ret = this.sched.signalError(a, b, c, d);
+            this.events.push("sigErr:" + a.toString() + ":" + b.toString() + ":" + c.toString() + ":" + d.toString() + ":" + ret.toString());
+        } else if kind == 6 {
+            let ret = this.sched.cancel(a);
+            this.events.push("cancel:" + a.toString() + ":" + ret.toString());
+        } else if kind == 7 {
+            this.pollRoutine(delivered, rawInt);
+        } else if kind == 8 {
+            let ret = this.fut.wakeSaved(a);
+            this.events.push("wakeSaved:" + a.toString() + ":" + ret.toString());
+        } else if kind == 9 {
+            let arity3 = b == 1;
+            let nid = this.sched.registerTask(a, arity3, this.curOwner);
+            this.events.push("regOnly:" + a.toString() + ":" + b.toString() + ":" + nid.toString());
+        } else if kind == 10 {
+            let nid = this.sched.after(a, b, c, d, this.curNow);
+            this.events.push("after:" + a.toString() + ":" + nid.toString());
+        } else if kind == 11 {
+            let nestOwner = this.curOwner;
+            if b != 0 {
+                nestOwner = b;
+            }
+            this.events.push("nestIn:" + (this.drainDepth + 1).toString() + ":" + a.toString() + ":" + nestOwner.toString());
+            let savedPanicked = this.fxPanicked;
+            let savedCode = this.panicCode;
+            let savedRet = this.fxRet;
+            let nret = this.schedDrain(a, nestOwner, this.curNow);
+            this.fxPanicked = savedPanicked;
+            this.panicCode = savedCode;
+            this.fxRet = savedRet;
+            this.events.push("nestOut:" + nret.toString());
+            if this.aborted {
+                this.setPanic(this.lastPanicCode);
+            }
+        }
+    }
+
+    fn runInvokeBody(box: Int, ord: Int, delivered: Int, rawInt: Bool): Void {
+        this.fxRet = 0;
+        if this.pollBoxHas(box) {
+            this.pollRoutine(delivered, rawInt);
+            return;
+        }
+        let i = 0;
+        while i < this.fxBox.length() && !this.fxPanicked {
+            if this.fxBox[i] == box && this.fxOrd[i] == ord {
+                this.execFx("fx:", this.fxKind[i], this.fxA[i], this.fxB[i], this.fxC[i], this.fxD[i], delivered, rawInt);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn cascadeAfterRelease(box: Int, depth: Int): Void {
+        this.fxPanicked = false;
+        let capIdx = 0;
+        let i = 0;
+        while i < this.capBox.length() {
+            if this.capBox[i] == box {
+                this.sched.events.push("cap:" + box.toString() + ":" + capIdx.toString() + ":" + this.capTag[i].toString() + ":" + this.capWord[i].toString());
+                if this.capTag[i] == 5 && depth < 8 {
+                    this.releaseCascade(this.capWord[i], depth + 1);
+                }
+                capIdx = capIdx + 1;
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < this.relBox.length() && !this.fxPanicked {
+            if this.relBox[j] == box {
+                this.execFx("relfx:", this.relKind[j], this.relA[j], this.relB[j], this.relC[j], this.relD[j], 0, false);
+            }
+            j = j + 1;
+        }
+    }
+
+    fn releaseCascade(box: Int, depth: Int): Void {
+        this.sched.events.push("closureRelease:" + box.toString());
+        this.cascadeAfterRelease(box, depth);
+    }
+
+    fn staleApplied(value: Int): Void {
+        this.fxPanicked = false;
+        let i = 0;
+        while i < this.staleVal.length() && !this.fxPanicked {
+            if this.staleVal[i] == value {
+                this.execFx("staleFx:" + value.toString() + ":", this.staleKind[i], this.staleA[i], this.staleB[i], this.staleC[i], this.staleD[i], value, false);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn leakRest(batch: Array<RtSchedCallSim>, fromIdx: Int): Void {
+        let i = fromIdx;
+        while i < batch.length() {
+            let call = batch[i];
+            let rawBit = 0;
+            if call.rawInt {
+                rawBit = 1;
+            }
+            let weBit = 0;
+            if call.withError {
+                weBit = 1;
+            }
+            this.events.push("leak:" + call.boxPtr.toString() + ":" + call.value.toString() + ":" + rawBit.toString() + ":" + call.err.toString() + ":" + call.error.toString() + ":" + weBit.toString());
+            i = i + 1;
+        }
+    }
+
+    fn nextOrdinal(box: Int): Int {
+        let at = rtSyncFindInt(this.invBoxes, box);
+        if at < 0 {
+            this.invBoxes.push(box);
+            this.invCounts.push(0);
+            at = this.invBoxes.length() - 1;
+        }
+        let ord = this.invCounts[at];
+        this.invCounts[at] = ord + 1;
+        return ord;
+    }
+
+    fn schedDrain(max: Int, owner: Int, now: Int): Int {
+        if this.aborted {
+            return -99;
+        }
+        let savedNow = this.curNow;
+        let savedOwner = this.curOwner;
+        this.drainDepth = this.drainDepth + 1;
+        this.curNow = now;
+        this.curOwner = owner;
+        let count = 0;
+        let steps = 0;
+        let stop = false;
+        while count < max && !stop {
+            if steps >= 1000000 {
+                this.events.push("guardStop");
+                break;
+            }
+            steps = steps + 1;
+            let batch = this.sched.takeNativeCallsFor(max - count, owner, now);
+            if batch.length() == 0 {
+                break;
+            }
+            if this.fxPanicked {
+                this.events.push("panic:0:0:" + this.panicCode.toString());
+                this.aborted = true;
+                this.leakRest(batch, 0);
+                break;
+            }
+            let bi = 0;
+            while bi < batch.length() && !stop {
+                let call = batch[bi];
+                let argc = 2;
+                let arg3 = 0;
+                if call.withError {
+                    argc = 3;
+                    arg3 = call.error;
+                }
+                let rawBit = 0;
+                if call.rawInt {
+                    rawBit = 1;
+                }
+                this.events.push("invoke:" + call.boxPtr.toString() + ":" + call.value.toString() + ":" + rawBit.toString() + ":" + call.err.toString() + ":" + argc.toString() + ":" + arg3.toString());
+                if this.captureCount(call.boxPtr) + argc > 8 {
+                    this.setPanic(3);
+                }
+                if this.fxPanicked {
+                    this.events.push("panic:" + call.boxPtr.toString() + ":" + call.value.toString() + ":" + this.panicCode.toString());
+                    this.aborted = true;
+                    this.leakRest(batch, bi);
+                    stop = true;
+                } else {
+                    let ord = this.nextOrdinal(call.boxPtr);
+                    this.fxPanicked = false;
+                    this.fxRet = 0;
+                    this.runInvokeBody(call.boxPtr, ord, call.value, call.rawInt);
+                    if this.fxPanicked {
+                        this.events.push("panic:" + call.boxPtr.toString() + ":" + call.value.toString() + ":" + this.panicCode.toString());
+                        this.aborted = true;
+                        this.leakRest(batch, bi);
+                        stop = true;
+                    } else {
+                        this.events.push("cret:" + call.boxPtr.toString() + ":" + this.fxRet.toString());
+                        this.fxPanicked = false;
+                        this.releaseCascade(call.boxPtr, 0);
+                        if this.fxPanicked {
+                            this.events.push("panic:" + call.boxPtr.toString() + ":" + call.value.toString() + ":" + this.panicCode.toString());
+                            this.aborted = true;
+                            this.leakRest(batch, bi);
+                            stop = true;
+                        } else {
+                            if call.rawInt {
+                                this.sched.events.push("releaseBox:" + call.value.toString());
+                            } else {
+                                this.sched.events.push("releaseAny:" + call.value.toString());
+                            }
+                            count = count + 1;
+                        }
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
+        this.drainDepth = this.drainDepth - 1;
+        this.curNow = savedNow;
+        this.curOwner = savedOwner;
+        return count;
     }
 }

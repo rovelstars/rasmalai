@@ -1,0 +1,45 @@
+//! Phase 10x perf smoke: drain throughput (register,
+//! signal, drain, timer after/promote) against the Rust
+//! oracle bench mode under target/10x-out/. 20 rounds on a
+//! fresh sim per round.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDrainSim
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchDrainExecution(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sched = new RtSchedSim();
+        let fut = new RtFutureSim(sched);
+        let drain = new RtDrainSim(sched, fut);
+        let i = 0;
+        while i < 1000 {
+            let id = sched.registerTask(8660000000000 + i * 16, false, 1);
+            checksum = checksum * 31 + id;
+            let sret = sched.signal(id, i, 0);
+            checksum = checksum * 31 + sret;
+            i = i + 1;
+        }
+        let drained = drain.schedDrain(100000, 1, 1000);
+        checksum = checksum * 31 + drained;
+        let j = 0;
+        while j < 500 {
+            let id2 = sched.registerTask(8670000000000 + j * 16, false, 1);
+            checksum = checksum * 31 + id2;
+            let tret = sched.after(id2, j % 50, 7000 + j, 0, 1000);
+            checksum = checksum * 31 + tret;
+            j = j + 1;
+        }
+        let drained2 = drain.schedDrain(100000, 1, 1049);
+        checksum = checksum * 31 + drained2;
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_drain ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == -1342742182763676592, "bench checksum stable");
+}

@@ -1,0 +1,394 @@
+//! Phase 10x directed tests: the Rust scheduler drain
+//! suite (scheduler.rs #[test] module) and the futures
+//! poll_cb tests (native/futures.rs) ported over RtDrainSim
+//! with scripted closure outcomes. The wait-activity poke
+//! tests and the real-thread forms stay Rust (condvar and
+//! thread substrate, named in the README). The clock is a
+//! scripted parameter, never a read.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDrainSim
+} from "../lib";
+
+fn newDrain(): RtDrainSim {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    return new RtDrainSim(sched, fut);
+}
+
+fn idxOf(text: String, needle: String): Int {
+    return text.indexOf(needle);
+}
+
+fn containsInt(items: Array<Int>, needle: Int): Bool {
+    let i = 0;
+    while i < items.length() {
+        if items[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn fifoBySignalOrderDrainsInOrder(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let ta = sched.registerTask(8500000001000, false, 1);
+    let tb = sched.registerTask(8500000002000, false, 1);
+    assert(sched.signal(tb, 20, 0) == 0, "signal b");
+    assert(sched.signal(ta, 10, 7) == 0, "signal a");
+    assert(d.schedDrain(10, 1, 1000) == 2, "drain runs two");
+    assert(d.eventDump() == "invoke:8500000002000:20:0:0:2:0,cret:8500000002000:0,invoke:8500000001000:10:0:7:2:0,cret:8500000001000:0", "fifo invoke order");
+    assert(sched.eventDump() == "retain:8500000001000,retain:8500000002000,closureRelease:8500000002000,releaseAny:20,closureRelease:8500000001000,releaseAny:10", "release order per call");
+}
+
+test fn errorSignalDeliversThirdArgumentOnDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000011000, true, 1);
+    assert(sched.signalError(t, 7, 1, 42) == 0, "signal error");
+    assert(d.schedDrain(10, 1, 1000) == 1, "one drained");
+    assert(d.eventDump() == "invoke:8500000011000:7:0:1:3:42,cret:8500000011000:0", "argc3 with error word");
+    assert(sched.eventDump() == "retain:8500000011000,closureRelease:8500000011000,releaseAny:7", "error word not separately released");
+}
+
+test fn firstSignalWinsOnDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000012000, false, 1);
+    assert(sched.signal(t, 1, 0) == 0, "first signal");
+    assert(sched.signal(t, 2, 0) == -1, "second signal loses");
+    assert(d.schedDrain(10, 1, 1000) == 1, "one drained");
+    assert(d.eventDump() == "invoke:8500000012000:1:0:0:2:0,cret:8500000012000:0", "first value wins");
+}
+
+test fn drainIsReentrantNextBatch(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000013000;
+    let boxC = 8500000014000;
+    d.scriptInvoke(boxA, 0, 2, boxC, 2, 0, 0);
+    let t = sched.registerTask(boxA, false, 1);
+    assert(sched.signal(t, 1, 0) == 0, "signal");
+    assert(d.schedDrain(10, 1, 1000) == 2, "reentrant call runs in same drain");
+    assert(d.eventDump() == "invoke:8500000013000:1:0:0:2:0,fx:2:8500000014000:2:0:0,regSig:8500000014000:2:0,cret:8500000013000:0,invoke:8500000014000:2:0:0:2:0,cret:8500000014000:0", "reentrant next-batch order");
+}
+
+test fn drainMaxExhaustionLeavesReentrantQueued(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000015000;
+    let boxB = 8500000016000;
+    let boxC = 8500000017000;
+    d.scriptInvoke(boxA, 0, 2, boxC, 2, 0, 0);
+    let ta = sched.registerTask(boxA, false, 1);
+    let tb = sched.registerTask(boxB, false, 1);
+    assert(sched.signal(ta, 1, 0) == 0, "signal a");
+    assert(sched.signal(tb, 3, 0) == 0, "signal b");
+    assert(d.schedDrain(2, 1, 1000) == 2, "budget spent on first batch");
+    assert(d.eventDump() == "invoke:8500000015000:1:0:0:2:0,fx:2:8500000017000:2:0:0,regSig:8500000017000:3:0,cret:8500000015000:0,invoke:8500000016000:3:0:0:2:0,cret:8500000016000:0", "reentrant call not in first batch");
+    assert(d.schedDrain(10, 1, 1000) == 1, "reentrant call drains later");
+}
+
+test fn drainBatchShapeSingleMax(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000018000;
+    let boxB = 8500000019000;
+    let boxC = 8500000020000;
+    d.scriptInvoke(boxA, 0, 2, boxC, 2, 0, 0);
+    let ta = sched.registerTask(boxA, false, 1);
+    let tb = sched.registerTask(boxB, false, 1);
+    assert(sched.signal(ta, 1, 0) == 0, "signal a");
+    assert(sched.signal(tb, 3, 0) == 0, "signal b");
+    assert(d.schedDrain(1, 1, 1000) == 1, "batch of one");
+    assert(d.schedDrain(10, 1, 1000) == 2, "rest drained");
+    assert(d.eventDump() == "invoke:8500000018000:1:0:0:2:0,fx:2:8500000020000:2:0:0,regSig:8500000020000:3:0,cret:8500000018000:0,invoke:8500000019000:3:0:0:2:0,cret:8500000019000:0,invoke:8500000020000:2:0:0:2:0,cret:8500000020000:0", "b before reentrant c by sequence");
+}
+
+test fn timersDeadlineThenInsertionDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let ta = sched.registerTask(8500000021000, false, 1);
+    let tb = sched.registerTask(8500000022000, false, 1);
+    assert(sched.after(ta, 0, 11, 0, 1000) > 0, "after a");
+    assert(sched.after(tb, 0, 22, 0, 1000) > 0, "after b");
+    assert(d.schedDrain(10, 1, 999) == 0, "nothing due early");
+    assert(d.schedDrain(10, 1, 1000) == 2, "both due at deadline");
+    assert(d.eventDump() == "invoke:8500000021000:11:0:0:2:0,cret:8500000021000:0,invoke:8500000022000:22:0:0:2:0,cret:8500000022000:0", "deadline then insertion");
+}
+
+test fn timerForSignalledTaskStaleReleasedFirst(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000023000, false, 1);
+    assert(sched.after(t, 0, 11, 0, 1000) > 0, "after");
+    assert(sched.signal(t, 33, 1) == 0, "signal wins");
+    assert(d.schedDrain(10, 1, 1000) == 1, "one drained");
+    assert(sched.eventDump() == "retain:8500000023000,releaseAny:11,closureRelease:8500000023000,releaseAny:33", "stale value released before invoke releases");
+    assert(d.eventDump() == "invoke:8500000023000:33:0:1:2:0,cret:8500000023000:0", "only signalled value invoked");
+}
+
+test fn staleReleaseEffectCancelsDuringTake(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000024000, false, 1);
+    let dummy = sched.registerTask(8500000025000, false, 1);
+    d.scriptStale(424242, 6, dummy, 0, 0, 0);
+    assert(sched.after(t, 0, 424242, 0, 1000) > 0, "after");
+    assert(sched.signal(t, 33, 0) == 0, "signal wins");
+    assert(d.schedDrain(10, 1, 1000) == 1, "signalled call drains");
+    assert(sched.signal(dummy, 1, 0) == -1, "stale dtor cancelled dummy during take");
+    assert(idxOf(d.eventDump(), "staleFx:424242:6:") >= 0, "stale effect logged");
+    assert(idxOf(d.eventDump(), "staleFx:424242:6:") < idxOf(d.eventDump(), "invoke:"), "stale effect before first invoke");
+}
+
+test fn cancelBlocksLaterSignalsOnDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000026000, false, 1);
+    assert(sched.cancel(t) == 0, "cancel");
+    assert(sched.signal(t, 1, 0) == -1, "signal after cancel");
+    assert(d.schedDrain(10, 1, 1000) == 0, "nothing drains");
+    assert(d.eventDump() == "-", "nothing invoked");
+}
+
+test fn cancelRemovesQueuedCallFromDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000027000, false, 1);
+    assert(sched.signal(t, 1, 0) == 0, "signal");
+    assert(sched.cancel(t) == 0, "cancel queued");
+    assert(d.schedDrain(10, 1, 1000) == 0, "cancelled call never drains");
+}
+
+test fn drainOnlyRunsOwningThreadTasks(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let tb = sched.registerTask(8500000028000, false, 88);
+    assert(sched.signal(tb, 22, 0) == 0, "signal other owner task");
+    let ta = sched.registerTask(8500000029000, false, 1);
+    assert(d.schedDrain(10, 1, 1000) == 0, "other owner work not drained");
+    assert(sched.signal(ta, 11, 0) == 0, "signal own task");
+    assert(d.schedDrain(10, 1, 1000) == 1, "own call drained");
+    assert(d.eventDump() == "invoke:8500000029000:11:0:0:2:0,cret:8500000029000:0", "only own call invoked");
+    assert(d.schedDrain(10, 88, 1000) == 1, "other owner call intact for its owner");
+}
+
+test fn rawIntDeliveredReleaseBoxForm(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000030000, false, 1);
+    assert(sched.signalInt(t, 55, 0) == 0, "signal int");
+    assert(d.schedDrain(10, 1, 1000) == 1, "drained");
+    assert(sched.eventDump() == "retain:8500000030000,closureRelease:8500000030000,releaseBox:55", "fresh int box released");
+    assert(d.eventDump() == "invoke:8500000030000:55:1:0:2:0,cret:8500000030000:0", "raw delivery logged");
+}
+
+test fn panicScriptedAbortsRestOfBatch(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000031000;
+    let boxB = 8500000032000;
+    let boxC = 8500000033000;
+    d.scriptInvoke(boxB, 0, 1, 1, 0, 0, 0);
+    let ta = sched.registerTask(boxA, false, 1);
+    let tb = sched.registerTask(boxB, false, 1);
+    let tc = sched.registerTask(boxC, false, 1);
+    assert(sched.signal(ta, 10, 0) == 0, "signal a");
+    assert(sched.signal(tb, 20, 0) == 0, "signal b");
+    assert(sched.signal(tc, 30, 0) == 0, "signal c");
+    assert(d.schedDrain(10, 1, 1000) == 1, "count stops at panic call");
+    assert(d.eventDump() == "invoke:8500000031000:10:0:0:2:0,cret:8500000031000:0,invoke:8500000032000:20:0:0:2:0,fx:1:1:0:0:0,panic:8500000032000:20:1,leak:8500000032000:20:0:0:0:0,leak:8500000033000:30:0:0:0:0", "panic then batch leaks in order");
+    assert(sched.eventDump() == "retain:8500000031000,retain:8500000032000,retain:8500000033000,closureRelease:8500000031000,releaseAny:10", "panicking and leaked calls never released");
+    assert(d.schedDrain(10, 1, 1000) == -99, "dead process drains nothing");
+}
+
+test fn pollCbWakeFromPollSchedulesAnotherPoll(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let fut = d.fut;
+    let pollBox = 8500000034000;
+    let doneBox = 8500000035000;
+    d.markPollBox(pollBox);
+    let pollTask = sched.registerTask(pollBox, false, 1);
+    let doneTask = sched.registerTask(doneBox, false, 1);
+    let id = fut.startPlanned(pollTask, doneTask, 910000101, 101, 102, true, 1, 2, 1, 42, 0);
+    assert(id > 0, "start ok");
+    assert(fut.pollsOf(id) == 1, "one poll at start");
+    assert(d.schedDrain(4, 1, 0) == 2, "poll call plus done call");
+    assert(fut.pollsOf(id) == 2, "second poll ran through drain");
+    assert(fut.dropsOf(id) == 1, "completed and dropped");
+    let ev = d.eventDump();
+    assert(idxOf(ev, "poll:" + id.toString() + ":1") >= 0, "poll_cb polled");
+    assert(idxOf(ev, "poll:" + id.toString() + ":1") < idxOf(ev, "invoke:8500000035000:42:0:0:2:0"), "done continuation invoked after poll");
+}
+
+test fn pollCbErrorFlagDeliversArgc3ToDone(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let fut = d.fut;
+    let pollBox = 8500000036000;
+    let doneBox = 8500000037000;
+    d.markPollBox(pollBox);
+    let pollTask = sched.registerTask(pollBox, false, 1);
+    let doneTask = sched.registerTask(doneBox, true, 1);
+    let id = fut.startPlanned(pollTask, doneTask, 910000102, 101, 102, true, 1, 2, 2, 777, 4242);
+    assert(id > 0, "start ok");
+    assert(d.schedDrain(4, 1, 0) == 2, "poll plus error done");
+    assert(d.eventDump().indexOf("invoke:8500000037000:777:0:1:3:4242") >= 0, "done invoked argc3 err1 error word");
+}
+
+test fn pollCbBadTagDeliveryPanics(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let fut = d.fut;
+    let pollBox = 8500000038000;
+    d.markPollBox(pollBox);
+    let pollTask = sched.registerTask(pollBox, false, 1);
+    let id = fut.startPlanned(pollTask, 77, 910000103, 101, 102, true, 0, 9, 1, 42, 0);
+    assert(id > 0, "start ok");
+    assert(sched.signal(pollTask, 77, 0) == 0, "non-raw delivery to poll task");
+    assert(d.schedDrain(4, 1, 0) == 0, "panic before any completion");
+    assert(d.eventDump() == "invoke:8500000038000:77:0:0:2:0,panic:8500000038000:77:2,leak:8500000038000:77:0:0:0:0", "bad tag panics like the assert");
+    assert(fut.pollsOf(id) == 1, "poll body never ran");
+}
+
+test fn nestedDrainRunsNextBatchDepthFirst(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000039000;
+    let boxC = 8500000040000;
+    let ta = sched.registerTask(boxA, false, 1);
+    let tc = sched.registerTask(boxC, false, 1);
+    d.scriptInvoke(boxA, 0, 3, tc, 55, 0, 0);
+    d.scriptInvoke(boxA, 0, 11, 10, 0, 0, 0);
+    assert(sched.signal(ta, 1, 0) == 0, "signal a");
+    assert(d.schedDrain(10, 1, 1000) == 1, "outer count only");
+    assert(d.eventDump() == "invoke:8500000039000:1:0:0:2:0,fx:3:" + tc.toString() + ":55:0:0,sig:" + tc.toString() + ":55:0:0,fx:11:10:0:0:0,nestIn:2:10:1,invoke:8500000040000:55:0:0:2:0,cret:8500000040000:0,nestOut:1,cret:8500000039000:0", "nested batch inside outer invoke");
+}
+
+test fn tooManyArgsAndCapturesPanics(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let box = 8500000041000;
+    d.scriptCaptures(box, [3, 3, 3, 3, 3, 3, 3], [1001, 1002, 1003, 1004, 1005, 1006, 1007]);
+    let t = sched.registerTask(box, false, 1);
+    assert(sched.signal(t, 5, 0) == 0, "signal");
+    assert(d.schedDrain(10, 1, 1000) == 0, "invoke_many panics before the call");
+    assert(d.eventDump() == "invoke:8500000041000:5:0:0:2:0,panic:8500000041000:5:3,leak:8500000041000:5:0:0:0:0", "too many args panic");
+}
+
+test fn captureReleaseCascadeOrderWithNestedClosure(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000042000;
+    let inner = 8500000043000;
+    let dummyBox = 8500000044000;
+    d.scriptCaptures(boxA, [3, 5, 7], [777001, inner, 777002]);
+    d.scriptCaptures(inner, [4], [777003]);
+    let ta = sched.registerTask(boxA, false, 1);
+    let dummy = sched.registerTask(dummyBox, false, 1);
+    d.scriptRelease(boxA, 6, dummy, 0, 0, 0);
+    assert(sched.signal(ta, 5, 0) == 0, "signal");
+    assert(d.schedDrain(10, 1, 1000) == 1, "drained");
+    assert(sched.signal(dummy, 1, 0) == -1, "capture dtor cancelled dummy");
+    assert(sched.eventDump() == "retain:8500000042000,retain:8500000044000,closureRelease:8500000042000,cap:8500000042000:0:3:777001,cap:8500000042000:1:5:8500000043000,closureRelease:8500000043000,cap:8500000043000:0:4:777003,cap:8500000042000:2:7:777002,closureRelease:8500000044000,releaseAny:5", "capture order then release effect then delivered release");
+}
+
+test fn releaseCancelCannotRecallTakenBatchCall(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000045000;
+    let boxE = 8500000046000;
+    let ta = sched.registerTask(boxA, false, 1);
+    let te = sched.registerTask(boxE, false, 1);
+    d.scriptRelease(boxA, 6, te, 0, 0, 0);
+    assert(sched.signal(ta, 1, 0) == 0, "signal a");
+    assert(sched.signal(te, 2, 0) == 0, "signal e");
+    assert(d.schedDrain(10, 1, 1000) == 2, "taken batch call still invoked");
+    assert(d.eventDump() == "invoke:8500000045000:1:0:0:2:0,cret:8500000045000:0,relfx:6:" + te.toString() + ":0:0:0,cancel:" + te.toString() + ":-1,invoke:8500000046000:2:0:0:2:0,cret:8500000046000:0", "cancel misses batch-resident call");
+}
+
+test fn drainMaxZeroAndNegativeTakeNothing(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let t = sched.registerTask(8500000047000, false, 1);
+    assert(sched.signal(t, 5, 0) == 0, "signal");
+    assert(d.schedDrain(0, 1, 1000) == 0, "zero max");
+    assert(d.schedDrain(-5, 1, 1000) == 0, "negative max");
+    assert(d.eventDump() == "-", "nothing invoked");
+    assert(d.schedDrain(10, 1, 1000) == 1, "call still queued");
+}
+
+test fn timerPromotionAcrossShardsDrainsInOrder(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let tasks: Array<Int> = [];
+    let i = 0;
+    while i < 8 {
+        tasks.push(sched.registerTask(8500000050000 + i * 1000, false, 1));
+        i = i + 1;
+    }
+    let j = 0;
+    while j < tasks.length() {
+        assert(sched.after(tasks[j], 0, 200 + j, 0, 1000) > 0, "after each");
+        j = j + 1;
+    }
+    assert(d.schedDrain(10, 1, 1000) == 8, "all timers drain");
+    let ev = d.eventDump();
+    let lastAt = -1;
+    let k = 0;
+    while k < 8 {
+        let at = idxOf(ev, "invoke:" + (8500000050000 + k * 1000).toString() + ":" + (200 + k).toString() + ":");
+        assert(at > lastAt, "deadline insertion order across shards");
+        lastAt = at;
+        k = k + 1;
+    }
+}
+
+test fn wakeSavedEffectQueuesPollThroughDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let fut = d.fut;
+    let pollBox = 8500000060000;
+    let wakerBox = 8500000061000;
+    d.markPollBox(pollBox);
+    let pollTask = sched.registerTask(pollBox, false, 1);
+    let id = fut.startPlanned(pollTask, 77, 910000104, 101, 102, true, 0, 1000000, 1, 42, 0);
+    assert(id > 0, "start ok");
+    let tw = sched.registerTask(wakerBox, false, 1);
+    d.scriptInvoke(wakerBox, 0, 8, id, 0, 0, 0);
+    assert(sched.signal(tw, 9, 0) == 0, "signal waker task");
+    assert(d.schedDrain(10, 1, 0) == 2, "wake task plus poll task");
+    assert(fut.pollsOf(id) == 2, "wake became a poll through drain");
+}
+
+test fn afterEffectSchedulesWithinSameDrain(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let boxA = 8500000062000;
+    let boxY = 8500000063000;
+    let ta = sched.registerTask(boxA, false, 1);
+    let ty = sched.registerTask(boxY, false, 1);
+    d.scriptInvoke(boxA, 0, 10, ty, 0, 55, 0);
+    assert(sched.signal(ta, 1, 0) == 0, "signal a");
+    assert(d.schedDrain(10, 1, 1000) == 2, "timer promoted on next batch take");
+    assert(d.eventDump().indexOf("invoke:8500000063000:55:0:0:2:0") >= 0, "timer value invoked");
+}
+
+test fn heapRootsDropDrainedWords(): Void {
+    let d = newDrain();
+    let sched = d.sched;
+    let box = 8500000064000;
+    let t = sched.registerTask(box, false, 1);
+    assert(sched.signalInt(t, 55, 0) == 0, "signal int");
+    let roots = sched.heapRootWordsScheduler();
+    assert(containsInt(roots, box), "ready box is a root before drain");
+    assert(d.schedDrain(10, 1, 1000) == 1, "drained");
+    roots = sched.heapRootWordsScheduler();
+    assert(!containsInt(roots, box), "drained box leaves roots at take");
+    assert(roots.length() == 0, "no scheduler roots remain");
+}

@@ -1,0 +1,443 @@
+//! Phase 10x differential driver: seeded op sequences over
+//! RtDrainSim + RtSchedSim + RtFutureSim compared byte for
+//! byte against the Rust oracle fixtures in
+//! drainsim_fixtures/ (12 cases, 120 ops each over 14 kinds).
+//! Draw order, pools, and closure scripts mirror the oracle
+//! driver under target/10x-out/ exactly. With
+//! RNX_10X_SIM_DUMP_DIR set it writes dumps there.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDrainSim,
+    RtSchedCallSim
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn joinInts(words: Array<Int>): String {
+    let s = "";
+    let i = 0;
+    while i < words.length() {
+        if i > 0 {
+            s = s + ",";
+        }
+        s = s + words[i].toString();
+        i = i + 1;
+    }
+    return s;
+}
+
+fn bitOf(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn callsText(calls: Array<RtSchedCallSim>): String {
+    if calls.length() == 0 {
+        return "-";
+    }
+    let s = "";
+    let i = 0;
+    while i < calls.length() {
+        if i > 0 {
+            s = s + ",";
+        }
+        let c = calls[i];
+        s = s + c.boxPtr.toString() + ":" + c.value.toString() + ":" + bitOf(c.rawInt) + ":" + c.err.toString() + ":" + c.error.toString() + ":" + bitOf(c.withError);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn bx(base: Int, i: Int): Int {
+    return base + i * 4096;
+}
+
+class RtDrainGen {
+    let seed: Int;
+    let now: Int;
+    let sched: RtSchedSim;
+    let fut: RtFutureSim;
+    let drain: RtDrainSim;
+    let pollTasks: Array<Int>;
+    let doneTasks: Array<Int>;
+    let allTasks: Array<Int>;
+    let timerIds: Array<Int>;
+    let futIds: Array<Int>;
+    let attempt: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+        this.now = 1000;
+        this.sched = new RtSchedSim();
+        this.fut = new RtFutureSim(this.sched);
+        this.drain = new RtDrainSim(this.sched, this.fut);
+        this.pollTasks = [];
+        this.doneTasks = [];
+        this.allTasks = [];
+        this.timerIds = [];
+        this.futIds = [];
+        this.attempt = 0;
+        let pb = 8600000000000;
+        let db = 8610000000000;
+        let nb = 8620000000000;
+        let reg01 = 8630000000000;
+        let inner = 8640000000000;
+        let i = 0;
+        while i < 3 {
+            let p = this.sched.registerTask(bx(pb, i), false, 1);
+            this.pollTasks.push(p);
+            this.allTasks.push(p);
+            this.drain.markPollBox(bx(pb, i));
+            i = i + 1;
+        }
+        let j = 0;
+        while j < 3 {
+            let arity3 = j == 0;
+            let d = this.sched.registerTask(bx(db, j), arity3, 1);
+            this.doneTasks.push(d);
+            this.allTasks.push(d);
+            j = j + 1;
+        }
+        let owners: Array<Int> = [1, 1, 2, 1, 2, 1];
+        let k = 0;
+        while k < 6 {
+            let t = this.sched.registerTask(bx(nb, k), false, owners[k]);
+            this.allTasks.push(t);
+            k = k + 1;
+        }
+        this.drain.scriptInvoke(bx(nb, 0), 0, 2, reg01, 201, 0, 0);
+        this.drain.scriptInvoke(bx(nb, 0), 0, 0, 7, 0, 0, 0);
+        this.drain.scriptInvoke(bx(nb, 0), 0, 11, 10, 0, 0, 0);
+        this.drain.scriptInvoke(bx(nb, 1), 0, 3, 4, 55, 1, 0);
+        this.drain.scriptInvoke(bx(nb, 1), 0, 11, 10, 0, 0, 0);
+        this.drain.scriptInvoke(bx(nb, 2), 0, 6, 10, 0, 0, 0);
+        this.drain.scriptInvoke(bx(nb, 3), 0, 5, 1, 66, 1, 99);
+        this.drain.scriptInvoke(bx(nb, 4), 0, 8, 1, 0, 0, 0);
+        this.drain.scriptInvoke(bx(nb, 5), 0, 10, 7, 0, 88, 0);
+        this.drain.scriptInvoke(reg01, 0, 4, 2, 1, 0, 0);
+        this.drain.scriptRelease(bx(nb, 0), 3, 11, 77, 0, 0);
+        this.drain.scriptRelease(bx(nb, 2), 6, 12, 0, 0, 0);
+        this.drain.scriptCaptures(bx(nb, 1), [3, 5], [777001, inner]);
+        this.drain.scriptCaptures(inner, [4], [777003]);
+        this.drain.scriptStale(424242, 6, 10, 0, 0, 0);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn valPool(): Int {
+        let pool: Array<Int> = [0, 1, 42, 777, 4096, 424242, 4611686018427387904, -5, 123456789, 8600000000001];
+        return pool[this.pickMod(10)];
+    }
+
+    fn errPool(): Int {
+        let pool: Array<Int> = [0, 0, 5, -9, 4242];
+        return pool[this.pickMod(5)];
+    }
+
+    fn errorPool(): Int {
+        let pool: Array<Int> = [0, 42, 99, 4242];
+        return pool[this.pickMod(4)];
+    }
+
+    fn intPool(): Int {
+        let pool: Array<Int> = [0, 1, 42, 777, -5, 999];
+        return pool[this.pickMod(6)];
+    }
+
+    fn msPool(): Int {
+        let pool: Array<Int> = [0, 1, 5, 60, 60000];
+        return pool[this.pickMod(5)];
+    }
+
+    fn maxPool(): Int {
+        let pool: Array<Int> = [0, 1, 2, 4, 10, -1];
+        return pool[this.pickMod(6)];
+    }
+
+    fn ownerPool(): Int {
+        let pool: Array<Int> = [1, 1, 1, 2];
+        return pool[this.pickMod(4)];
+    }
+
+    fn ownerDrainPool(): Int {
+        let pool: Array<Int> = [1, 1, 2];
+        return pool[this.pickMod(3)];
+    }
+
+    fn pickTask(): Int {
+        let n = this.allTasks.length();
+        let pick = this.pickMod(n + 3);
+        if pick < n {
+            return this.allTasks[pick];
+        }
+        if pick == n {
+            return 0;
+        }
+        if pick == n + 1 {
+            return -5;
+        }
+        return 777777;
+    }
+
+    fn pickCancel(): Int {
+        let n = this.allTasks.length() + this.timerIds.length();
+        let pick = this.pickMod(n + 2);
+        if pick < this.allTasks.length() {
+            return this.allTasks[pick];
+        }
+        if pick < n {
+            return this.timerIds[pick - this.allTasks.length()];
+        }
+        if pick == n {
+            return -777;
+        }
+        return 888888;
+    }
+
+    fn pickFut(): Int {
+        let n = this.futIds.length();
+        let pick = this.pickMod(n + 3);
+        if pick < n {
+            return this.futIds[pick];
+        }
+        if pick == n {
+            return 0;
+        }
+        if pick == n + 1 {
+            return -777;
+        }
+        return 888888;
+    }
+
+    fn flagPick(): Int {
+        let pool: Array<Int> = [0, 0, 0, 1, 2, 3, -1, 1];
+        return pool[this.pickMod(8)];
+    }
+
+    fn wakePick(): Int {
+        let pool: Array<Int> = [0, 1, 2, 0, 3];
+        return pool[this.pickMod(5)];
+    }
+
+    fn boxPool(): Int {
+        let pick = this.pickMod(16);
+        if pick < 3 {
+            return bx(8600000000000, pick);
+        }
+        if pick < 6 {
+            return bx(8610000000000, pick - 3);
+        }
+        if pick < 12 {
+            return bx(8620000000000, pick - 6);
+        }
+        if pick == 12 {
+            return 8630000000000;
+        }
+        return bx(8650000000000, pick - 13);
+    }
+
+    fn step(k: Int): String {
+        this.sched.clearEvents();
+        this.fut.clearEvents();
+        this.drain.clearEvents();
+        let kind = this.pickMod(14);
+        let result = "";
+        if kind == 0 {
+            let bxv = this.boxPool();
+            let arity3 = this.pickMod(4) == 0;
+            let owner = this.ownerPool();
+            let id = this.sched.registerTask(bxv, arity3, owner);
+            if id > 0 {
+                this.allTasks.push(id);
+            }
+            result = id.toString();
+        } else if kind == 1 {
+            let task = this.pickTask();
+            let value = this.valPool();
+            let err = this.errPool();
+            result = this.sched.signal(task, value, err).toString();
+        } else if kind == 2 {
+            let task = this.pickTask();
+            let value = this.intPool();
+            let err = this.errPool();
+            result = this.sched.signalInt(task, value, err).toString();
+        } else if kind == 3 {
+            let task = this.pickTask();
+            let value = this.valPool();
+            let err = this.errPool();
+            let error = this.errorPool();
+            result = this.sched.signalError(task, value, err, error).toString();
+        } else if kind == 4 {
+            let task = this.pickTask();
+            let ms = this.msPool();
+            let value = this.valPool();
+            let err = this.errPool();
+            let id = this.sched.after(task, ms, value, err, this.now);
+            if id > 0 {
+                this.timerIds.push(id);
+            }
+            result = id.toString();
+        } else if kind == 5 {
+            let id = this.pickCancel();
+            result = this.sched.cancel(id).toString();
+        } else if kind == 6 {
+            let pool: Array<Int> = [0, 1, 5, 60];
+            this.now = this.now + pool[this.pickMod(4)];
+            result = this.now.toString();
+        } else if kind == 7 {
+            let max = this.maxPool();
+            let owner = this.ownerDrainPool();
+            let ret = this.drain.schedDrain(max, owner, this.now);
+            result = "d" + max.toString() + ":" + owner.toString() + "=" + ret.toString();
+        } else if kind == 8 {
+            let task = this.pickTask();
+            let owner = this.ownerDrainPool();
+            this.sched.setTaskOwner(task, owner);
+            result = owner.toString();
+        } else if kind == 9 {
+            let pollTask = this.pollTasks[this.pickMod(3)];
+            let doneTask = this.doneTasks[this.pickMod(3)];
+            let saves = this.pickMod(2) == 1;
+            let flags: Array<Int> = [];
+            let values: Array<Int> = [];
+            let errors: Array<Int> = [];
+            let wakes: Array<Int> = [];
+            let s = 0;
+            while s < 4 {
+                flags.push(this.flagPick());
+                wakes.push(this.wakePick());
+                values.push(this.valPool());
+                errors.push(this.errPool());
+                s = s + 1;
+            }
+            this.attempt = this.attempt + 1;
+            let ptr = 910000000 + this.attempt * 4096;
+            let id = this.fut.startScripted(pollTask, doneTask, ptr, 101, 102, saves, flags, values, errors, wakes);
+            if id > 0 {
+                this.futIds.push(id);
+            }
+            result = id.toString();
+        } else if kind == 10 {
+            let id = this.pickFut();
+            result = this.fut.futurePoll(id).toString();
+        } else if kind == 11 {
+            let id = this.pickFut();
+            result = this.fut.wakeSaved(id).toString();
+        } else if kind == 12 {
+            let id = this.pickFut();
+            result = this.fut.futureCancel(id).toString();
+        } else {
+            let max = this.maxPool();
+            let owner = this.ownerDrainPool();
+            let calls = this.sched.takeNativeCallsFor(max, owner, this.now);
+            result = "t" + max.toString() + ":" + owner.toString() + "=" + callsText(calls);
+            let i = 0;
+            while i < calls.length() {
+                if calls[i].rawInt {
+                    this.fut.futurePoll(calls[i].value);
+                }
+                i = i + 1;
+            }
+        }
+        let roots = this.sched.heapRootWordsScheduler();
+        let line = k.toString() + " k=" + kind.toString() + " r=" + result + " e=" + this.drain.eventDump() + " se=" + this.sched.eventDump() + " fe=" + this.fut.eventDump() + " " + this.sched.dumpText() + " " + this.fut.dumpText() + " RW=[" + joinInts(roots) + "]\n";
+        return line;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "drainsim_fixtures/ds000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int): String {
+    let gen = new RtDrainGen(seed);
+    let out = "seed " + seed.toString() + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+test fn drainOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10X_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 95000 + idx * 104729;
+        let dump = runCase(seed);
+        let expect = readText(root + "drainsim_fixtures/ds" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/ds" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "drainsim corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    assert(countOcc(all, " k=7 r=d") >= 50, "corpus actually drains");
+    assert(countOcc(all, "invoke:") >= 25, "corpus actually invokes closures");
+    assert(countOcc(all, "poll:") >= 3, "poll_cb loop exercised");
+    assert(countOcc(all, "nestIn:") >= 3, "nested drain exercised");
+    assert(countOcc(all, "panic:") >= 5, "bad-tag poll panic exercised");
+}
