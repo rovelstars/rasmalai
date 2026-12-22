@@ -1,0 +1,241 @@
+CASE 71000
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]

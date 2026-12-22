@@ -1,0 +1,241 @@
+CASE 1432477
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]
+FD none
+MAP[]
+DUP none
+MAP[]

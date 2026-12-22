@@ -1,0 +1,241 @@
+CASE 1327748
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]
+CLOSE noreg
+MAP[]
+REM 0
+MAP[]

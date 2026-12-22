@@ -1,0 +1,134 @@
+//! Phase 10p directed tests for the TAPE_UPGRADED registry port:
+//! (id, root) -> raw-map side-table ids over TapeHandleTable, with
+//! the Rust lock order DOCS before UPGRADED. Raw pointers are
+//! modeled as caller-chosen nonzero map ids; 0 is the null pointer
+//! and is also a legitimate stored value, distinguished from an
+//! absent entry only through presence (upgradedPresent / count /
+//! dump), exactly as the Rust map distinguishes them internally
+//! while tape_upgrade_get and the release return value do not.
+import {
+    JsonDoc,
+    JsonTape,
+    TapeHandleTable
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn parseOk(text: String): JsonDoc {
+    let res = JsonTape.parseTape(ByteBuffer.fromString(text));
+    assert(res.ok, "parse should succeed: " + text);
+    return res.doc;
+}
+
+test fn upgradeGetSetAbsentAndOverwrite() {
+    let table = new TapeHandleTable();
+    let doc = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h0 = table.materialize(doc, 0);
+    let h1 = table.materialize(doc, 1);
+    assert(table.upgradeGet(h0) == 0, "absent reads null");
+    assert(!table.upgradedPresent(h0), "absent is not present");
+    assert(table.upgradedCount() == 0, "empty registry");
+    table.upgradeSet(h0, 7001);
+    assert(table.upgradeGet(h0) == 7001, "set then get");
+    assert(table.upgradedPresent(h0), "present after set");
+    assert(table.upgradeGet(h1) == 0, "other root of same doc is absent");
+    table.upgradeSet(h0, 7002);
+    assert(table.upgradeGet(h0) == 7002, "overwrite replaces");
+    assert(table.upgradedCount() == 1, "overwrite keeps one entry");
+    table.upgradeSet(h1, 7003);
+    assert(table.upgradedDump() == "1:0=7002,1:1=7003", "dump sorted by id then root");
+    assert(table.upgradedCount() == 2, "root zero is a legitimate key");
+}
+
+test fn upgradePresentNullIsStored() {
+    let table = new TapeHandleTable();
+    let doc = parseOk("[1,2]");
+    let h = table.materialize(doc, 0);
+    table.upgradeSet(h, 0);
+    assert(table.upgradeGet(h) == 0, "present null reads null");
+    assert(table.upgradedPresent(h), "present null is present");
+    assert(table.upgradedCount() == 1, "present null counts");
+    assert(table.upgradedDump() == "1:0=0", "present null dumps");
+    assert(table.releaseWithUpgraded(h) == 0, "final release returns the null map");
+    assert(table.upgradedCount() == 0, "final release removes the present-null entry");
+}
+
+test fn upgradeBadIdsAreIgnored() {
+    let table = new TapeHandleTable();
+    table.enableRealLock();
+    let doc = parseOk("42");
+    let h = table.materialize(doc, 0);
+    table.clearLockLog();
+    let zeroId = table.pack(0, 0);
+    let overBound = table.pack(16777216, 0);
+    assert(table.upgradeGet(zeroId) == 0, "zero id reads null");
+    assert(table.upgradeGet(overBound) == 0, "over-bound id reads null");
+    table.upgradeSet(zeroId, 7001);
+    table.upgradeSet(overBound, 7001);
+    assert(table.lockLogText() == "", "id gate precedes the upgraded lock");
+    assert(table.upgradedCount() == 0, "bad ids insert nothing");
+    assert(table.upgradeGet(h) == 0, "live handle unaffected");
+    assert(table.lockLogText() == "lockU unlockU", "good id takes the upgraded lock alone");
+    assert(table.release(h), "cleanup");
+}
+
+test fn upgradedUnknownDocStillStores() {
+    let table = new TapeHandleTable();
+    let bogus = table.pack(999, 3);
+    table.upgradeSet(bogus, 7009);
+    assert(table.upgradeGet(bogus) == 7009, "get does not consult the docs table");
+    assert(table.upgradedDump() == "999:3=7009", "unknown-doc entry dumps");
+    assert(table.releaseWithUpgraded(bogus) == -1, "release of unknown doc is None");
+    assert(table.upgradedCount() == 1, "release without the doc entry keeps the upgraded entry");
+}
+
+test fn resolveUpgradedCodesAndNesting() {
+    let table = new TapeHandleTable();
+    table.enableRealLock();
+    let doc = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h = table.materialize(doc, 0);
+    table.clearLockLog();
+    assert(table.resolveUpgraded(h) == -1, "resolve absent");
+    assert(table.lockLogText() == "lock lockU unlockU unlock", "resolve nests upgraded inside docs");
+    table.upgradeSet(h, 7101);
+    table.clearLockLog();
+    assert(table.resolveUpgraded(h) == 7101, "resolve present");
+    assert(table.lockLogText() == "lock lockU unlockU unlock", "resolve present nesting");
+    let badRoot = table.pack(TapeHandleTable.idOf(h), 99);
+    table.clearLockLog();
+    assert(table.resolveUpgraded(badRoot) == -2, "resolve out of bounds fails");
+    assert(table.lockLogText() == "lock unlock", "bounds failure precedes the upgraded lock");
+    assert(table.resolveFastRoot(h) == 0, "failed resolve remembered the slot");
+    assert(table.resolveUpgraded(table.pack(555, 0)) == -2, "resolve unknown doc fails");
+    assert(table.resolveUpgraded(table.pack(0, 0)) == -2, "resolve bad id fails");
+    assert(table.release(h), "cleanup");
+}
+
+test fn finalReleaseRemovesOnlyItsRoot() {
+    let table = new TapeHandleTable();
+    table.enableRealLock();
+    let doc = parseOk("\u{7b}\"a\":1\u{7d}");
+    let h0 = table.materialize(doc, 0);
+    let h1 = table.materialize(doc, 1);
+    table.upgradeSet(h0, 7200);
+    table.upgradeSet(h1, 7201);
+    assert(table.retain(h0), "second reference keeps the doc alive");
+    assert(table.releaseWithUpgraded(h0) == -1, "release above one is None");
+    assert(table.upgradedCount() == 2, "non-final release removes nothing");
+    assert(table.refCountOf(h0) == 2, "two references remain after the above-one release");
+    assert(table.releaseFast(h0), "fast release down to one");
+    table.clearLockLog();
+    assert(table.releaseWithUpgraded(h0) == 7200, "final release returns its root map");
+    assert(table.lockLogText() == "lock unlock lock lockU unlockU unlock", "final release nests upgraded in phase two");
+    assert(table.upgradedCount() == 1, "only the released root entry is removed");
+    assert(table.upgradeGet(h0) == 0, "removed root reads null");
+    assert(!table.upgradedPresent(h0), "removed root is absent");
+    assert(table.upgradeGet(h1) == 7201, "surviving root still resolves");
+    assert(table.upgradedPresent(h1), "surviving root is present");
+    assert(table.upgradedDump() == "1:1=7201", "surviving root stays under the dead id");
+    let h1b = table.materialize(doc, 1);
+    assert(TapeHandleTable.idOf(h1b) == 2, "rematerialize draws a fresh id");
+    assert(table.upgradeGet(h1b) == 0, "fresh id has no upgraded entries");
+    assert(table.upgradedDump() == "1:1=7201", "stale entry persists under the old id as in Rust");
+    assert(!table.retain(h1), "stale id handle retains nothing once gone");
+    assert(table.release(h1b), "cleanup");
+}

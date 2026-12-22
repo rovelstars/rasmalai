@@ -1,0 +1,77 @@
+//! Phase 10p real-thread tests for the upgraded registry over the
+//! shared table: barrier-released workers set and read their own
+//! (id, root) entries concurrently, contend on one shared key, and
+//! resolve through the nested DOCS -> UPGRADED lock order. The main
+//! thread touches shared() first (the 10o static-let mitigation:
+//! concurrent first touch of a static let is not yet safe in the
+//! stage-0 runtime). Synchronization is barrier based, never
+//! sleeps; the shared-key outcome is asserted as a set member.
+import {
+    JsonDoc,
+    JsonTape,
+    TapeHandleTable
+} from "../lib";
+import {
+    AtomicInt,
+    Barrier,
+    Thread
+} from "@std/sync";
+import { ByteBuffer } from "@std/bytes";
+
+fn parseOk(text: String): JsonDoc {
+    let res = JsonTape.parseTape(ByteBuffer.fromString(text));
+    assert(res.ok, "parse should succeed: " + text);
+    return res.doc;
+}
+
+fn upWorker(): Int {
+    let marker = AtomicInt.byId(761401101).fetchAdd(1);
+    let table = TapeHandleTable.shared();
+    let doc = parseOk("\u{7b}\"u\":1\u{7d}");
+    Barrier.byId(761401102, 4).wait();
+    let h = table.materialize(doc, 0);
+    let mine = TapeHandleTable.idOf(h) * 100 + 7;
+    table.upgradeSet(h, mine);
+    Barrier.byId(761401103, 4).wait();
+    let code = 0;
+    if table.upgradeGet(h) == mine {
+        code = code + 1;
+    }
+    if table.upgradedPresent(h) {
+        code = code + 2;
+    }
+    if table.resolveUpgraded(h) == mine {
+        code = code + 4;
+    }
+    Barrier.byId(761401104, 4).wait();
+    table.upgradeSet(table.pack(777001, 0), 9100 + marker);
+    Barrier.byId(761401105, 4).wait();
+    let sharedVal = table.upgradeGet(table.pack(777001, 0));
+    if sharedVal >= 9100 && sharedVal <= 9103 {
+        code = code + 8;
+    }
+    AtomicInt.byId(761401120 + marker).set(code);
+    return marker;
+}
+
+test fn upgradedRegistryConcurrentWorkers() {
+    let table = TapeHandleTable.shared();
+    assert(table.upgradedCount() == 0, "shared upgraded registry starts empty");
+    let w1 = Thread.spawn(upWorker);
+    let w2 = Thread.spawn(upWorker);
+    let w3 = Thread.spawn(upWorker);
+    let w4 = Thread.spawn(upWorker);
+    w1.join().unwrap();
+    w2.join().unwrap();
+    w3.join().unwrap();
+    w4.join().unwrap();
+    let i = 0;
+    while i < 4 {
+        assert(AtomicInt.byId(761401120 + i).get() == 15, "worker completed every phase");
+        i = i + 1;
+    }
+    assert(table.upgradedCount() == 5, "four worker entries and one shared key");
+    let sharedVal = table.upgradeGet(table.pack(777001, 0));
+    assert(sharedVal >= 9100 && sharedVal <= 9103, "shared key holds a worker value");
+    assert(table.resolveUpgraded(table.pack(777001, 0)) == -2, "shared key has no docs entry");
+}

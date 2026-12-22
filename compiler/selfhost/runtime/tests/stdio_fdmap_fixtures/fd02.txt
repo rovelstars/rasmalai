@@ -1,0 +1,241 @@
+CASE 280458
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]
+STDIN 0
+MAP[]
+CCLOSE notcached
+MAP[]

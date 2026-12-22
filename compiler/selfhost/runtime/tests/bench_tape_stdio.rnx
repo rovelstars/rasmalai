@@ -1,0 +1,76 @@
+//! Phase 10p perf smoke. Same op sequences as the oracle bench
+//! modes (target/10p-out/): 200,000 iterations of upgraded-registry
+//! materialize/set/get/resolve/retain/releaseFast/release over an
+//! explicit TapeHandleTable, and 200,000 iterations of fd-map
+//! insert/fdOf/isStdin/remove over RtStdioFdMap. Checksums must
+//! match the oracle prints exactly (650269 and -66646); the
+//! harness elapsed times are the JIT numbers the README compares.
+//! The rnx side runs the explicit-instance forms without the real
+//! mutexes, the decision-level model used throughout the port.
+import {
+    JsonDoc,
+    JsonTape,
+    RtStdioFdMap,
+    TapeHandleTable
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+test fn benchTapeUpgraded() {
+    let res = JsonTape.parseTape(ByteBuffer.fromString("[1,2,3]"));
+    assert(res.ok, "bench doc parses");
+    let doc: JsonDoc = res.doc;
+    let table = new TapeHandleTable();
+    let checksum = 0;
+    let i = 0;
+    while i < 200000 {
+        let h = table.materialize(doc, 0);
+        table.upgradeSet(h, 7000 + i % 97);
+        checksum = checksum ^ table.upgradeGet(h);
+        let code = table.resolveUpgraded(h);
+        if code == 0 - 2 {
+            checksum = checksum ^ 999;
+        } else if code >= 0 {
+            checksum = checksum ^ code;
+        }
+        if table.retain(h) {
+            checksum = checksum + 1;
+        }
+        if table.releaseFast(h) {
+            checksum = checksum + 2;
+        }
+        let rel = table.releaseWithUpgraded(h);
+        if rel == 0 - 1 {
+            checksum = checksum ^ 555;
+        } else {
+            checksum = checksum ^ rel;
+        }
+        i = i + 1;
+    }
+    assert(checksum == 650269, "upgraded bench checksum matches oracle");
+}
+
+test fn benchStdioFdMap() {
+    let map = new RtStdioFdMap();
+    let base = 127543348822016;
+    let checksum = 0;
+    let i = 0;
+    while i < 200000 {
+        let h = base + (i % 1024) * 16;
+        let fd = i % 3;
+        map.insert(h, fd);
+        checksum = checksum ^ map.fdOf(h);
+        if map.isStdinHandle(h) {
+            checksum = checksum + 1;
+        }
+        if map.remove(h) {
+            checksum = checksum + 2;
+        }
+        let after = -7;
+        if map.has(h) {
+            after = map.fdOf(h);
+        }
+        checksum = checksum ^ after;
+        i = i + 1;
+    }
+    assert(checksum == 0 - 66646, "fdmap bench checksum matches oracle");
+}

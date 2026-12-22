@@ -2869,3 +2869,275 @@ table, which is the last deferred piece of the tape
 registry. The `Array.pop()` release fault and the
 concurrent-first-touch static-let race want compiler-side
 decisions before any port leans on either.
+
+## Slice 10p boundary (recorded before coding)
+
+Survey of the Rust registries at HEAD 07fe25c6:
+
+- `TAPE_UPGRADED` (json_tape.rs lines 929-935, 1040-1046,
+  1102-1156): one `Mutex<IntHashMap<(u32, u32), RawMap>>`
+  keyed by (doc id, root). It carries no refcount of its own:
+  entry lifetime is the doc entry's. `tape_upgrade_get`
+  takes the UPGRADED lock alone and returns the raw pointer
+  or null (bad id also null, no lock). `tape_upgrade_set`
+  takes it alone, inserts or overwrites, and stores a null
+  pointer as a present entry. `tape_resolve` takes DOCS,
+  remembers into TLS, bounds-checks, then nests UPGRADED
+  inside DOCS for the lookup (order DOCS before UPGRADED,
+  the only nesting in the registry). `tape_release` in its
+  final phase re-takes DOCS, removes the doc entry, then
+  nests UPGRADED to remove the one entry for (id, this
+  handle's root) and returns it as `Some(ptr)`; entries for
+  other roots of the same doc survive under the dead id.
+  The consumers are the native JSON writer paths in
+  `native/collections.rs` (`json_write_gmap` over the raw
+  map); those stay Rust with the machine glue. There are no
+  Rust tests for the upgrade functions.
+- `STDIO_HANDLES` (native/io.rs lines 1109-1126): one
+  `RwLock<BTreeMap<usize, i64>>` from raw handle to fd.
+  The accessor is named `stdio_write()` because it returns
+  the write guard; `stdio_fd_of` is the read-guard lookup
+  (null handle reads `None` before any lock) and
+  `is_stdin_handle` is `stdio_fd_of(handle) == Some(0)`.
+  Writes happen in `file_from_handle_impl` (all three cfg
+  arms, after `file_register`, and on unix before the
+  stdio-cache insert) and the one removal is in
+  `rnx_file_close`, after the cache close is not
+  `Decremented` and `file_unregister` succeeds. Readers
+  that matter: `file_read_impl` and `file_read_bytes_impl`
+  take the stdin serial lock only for fd 0. The Rust test
+  `stdio_handles_parallel_balance` (8 threads x 400 over
+  0x7400... addresses) ports 1:1.
+
+Port shape, top-down: (1) `TapeHandleTable` gains the
+upgraded side tables (parallel id/root/map arrays, raw
+pointers modeled as caller-chosen map ids with 0 as null)
+behind a second mutex taken in exactly the Rust phases,
+with lock-log tokens `lockU`/`unlockU` on the same timeline
+as the docs tokens so nesting is dump-observable. (2)
+`RtStdioFdMap` transcribes the handle-to-fd map with
+read/write lock tokens (`rlock`/`wlock`) and a
+`fileCloseStep` helper carrying the `rnx_file_close`
+ordering over `RtStdioCache`. The `Array.pop()` kill and
+the static-let race are investigated with bounded repros;
+fixes land only if the owning layer is inside this slice.
+
+## Slice 10p: upgraded registry, stdio fd map, pop and static-let investigations
+
+Items 1 and 2 landed. Items 3 and 4 are root-caused and
+deferred named (below): both owning layers are in
+`compiler/lir`, outside this slice's sanctioned dirs, and
+neither fix is small enough to land safely from the runtime
+side.
+
+1. Upgraded registry. `TapeHandleTable` gains `upIds` /
+   `upRoots` / `upMaps` side tables and `upMutex`
+   (`Mutex.byId` ids from `AtomicInt.byId(761071050)`).
+   `upgradeGet` / `upgradeSet` take the upgraded lock alone
+   after the id gate, matching Rust. `resolveUpgraded`
+   transcribes `tape_resolve` (docs lock held, remember,
+   bounds check, nested upgraded lookup) and returns Rust
+   `None` as -2, absent as -1, else the stored map id
+   (0 for a present null). `releaseWithUpgraded` returns
+   -1 for Rust `None` and the stored map id (0 for absent
+   or present null) on the final release, removing only
+   the released handle's root entry under the nested lock;
+   `release` is its boolean wrapper, unchanged for callers.
+   `resolveRoot` now holds the docs lock through the bounds
+   check and the nested upgraded lookup as Rust does
+   (remembering before the check), where the 10o port
+   unlocked first; the three lock-log expectations in
+   `tests/tape_mutex.rnx` now pin the nested sequences.
+   Presence vs null is observable only through
+   `upgradedPresent` / `upgradedCount` / `upgradedDump`
+   (sorted by id then root), as in Rust the distinction is
+   internal to the map. Removal truncates by rebuild, not
+   `Array.pop()` (item 3).
+2. Stdio fd map. `RtStdioFdMap` holds handle/fd pairs with
+   `insert` (overwrite), `remove` (by rebuild), `fdOf`
+   (-1 absent; handle 0 always absent, matching the Rust
+   null check before the lock), `has` (presence, for the
+   fd -1 case), `isStdinHandle` (one read lock, no lock for
+   handle 0), `count` and a sorted `dumpText` (BTreeMap
+   order; handles here are positive, so signed order is
+   unsigned order). One modeled `Mutex` stands for the
+   RwLock in lock-enabled mode: readers serialize where
+   Rust shares them, which changes no outcome, only
+   contention. `RtStdioFdMap.fileCloseStep(cache, map,
+   handle, registered)` transcribes `rnx_file_close` lines
+   587-593: a `Decremented` cache close returns `dec`, an
+   unregistered handle returns `noreg`, otherwise the fd
+   entry is removed (`fin-removed` / `fin-absent`).
+
+Equivalence evidence:
+
+- Upgraded corpus: the oracle (`target/10p-out/
+  upgraded_oracle.rs`, sources kept, binary removed) reuses
+  the 10o verbatim registry extraction of json_tape.rs
+  (materialize/resolve/retain/release/upgrade region) with
+  a new seeded driver. Corpus in `tests/
+  tape_upgraded_fixtures/` (16 cases, seeds `61000 + i *
+  104729`, 120 ops each over materialize/set/get/resolve/
+  retain/release/set-null/is-handle/get-present/
+  release-fast, with per-op sorted upgraded-map dumps).
+  Documents are 4/2/1/3-word stubs so resolve bounds
+  failures occur in the stream; handles for never-
+  materialized slots use packed ids 900+slot, pinning that
+  upgrade get/set never consult the docs table. Generation
+  ran twice byte-identical. `tests/tape_upgraded_oracle.rnx`
+  recomputes every case; the gated direction
+  (`RNX_10P_UPGRADED_DUMP_DIR`) diffed identical against
+  the fixtures.
+- Fd-map corpus: the oracle (`target/10p-out/
+  fdmap_oracle.rs`) extracts the `StdioCache` region
+  byte-identically (verified by diff against io.rs lines
+  470-528) over the real `BTreeMap` behind `STDIO_HANDLES`.
+  Corpus in `tests/stdio_fdmap_fixtures/` (16 cases, seeds
+  `71000 + i * 104729`, 120 ops each over insert/remove/
+  fd-of/stdin/from-handle/close-step/dup/cache-close with
+  per-op sorted map dumps, including handle 0 and fd -1).
+  `tests/stdio_fdmap_oracle.rnx` recomputes every case;
+  gated (`RNX_10P_FDMAP_DUMP_DIR`) identical.
+- Directed tests: `tests/tape_upgraded.rnx` (absent vs
+  present-null, overwrite, bad-id gate with no lock,
+  unknown-doc storage, resolve codes and nesting order,
+  final-release single-root removal with stale entries
+  under the dead id) and `tests/stdio_fdmap.rnx`
+  (insert/overwrite/remove, null handle, negative fd,
+  lock tokens, close-step ordering). There are no Rust
+  upgraded tests to port; the directed sequences are read
+  off the Rust source. Ported 1:1: `stdio_handles_
+  parallel_balance` (8 workers x 400, per-worker code
+  2800). Thread tests: `tests/tape_upgraded_threads.rnx`
+  (4 barrier-released workers setting, reading and
+  resolving their own entries plus one shared-key
+  contention phase asserted as a set member).
+- Perf (`tests/bench_tape_stdio.rnx`, 200,000 iterations
+  each side, checksums equal: upgraded 650269, fdmap
+  -66646): upgraded oracle 43-44 ms, rnx JIT about
+  210-250 ms (about 5x; the rnx side materializes per
+  iteration over list scans where Rust hits the by_ptr
+  map). Fdmap oracle 5-7 ms, rnx JIT about 57-65 ms
+  (about 10x; linear scans and rebuild removals against
+  the BTreeMap).
+
+### Item 3 finding: `Array.pop()` kills native code on heap-range scalars
+
+Repro (bounded, `(ulimit -v 4194304; timeout 60 rnx run
+...)`, programs kept under `target/10p-out/repro/` during
+the slice): pushing 131941395333120 (0x780000000000) on an
+`Array<Int>` and popping it segfaults (exit 139, core
+dumped) on the Cranelift JIT and on `--backend llvm`, in
+both bound and statement forms, and through a helper
+return. Controls: pop of 42 works and returns 42; index
+get of the same large value works; boxing the same value
+as `Any` works; 18014398509481984 (2^54, heap-box range)
+pops correctly; 0x780000000007 (low bits set) pops
+correctly; the interpreter backend runs the repro cleanly
+with the correct value. gdb on the Cranelift run stops in
+`rnx_any_release` with its argument register holding the
+raw popped word 0x780000000000, called from JIT code
+before the next statement executes.
+
+Root cause, two halves. First, the compiler side: pop
+lowering (`compiler/lir/src/lower/calls/intrinsics.rs`
+lines 1699-1716) calls `__rnx_array_pop` into an `Any`
+temporary, boxes it into the element-typed destination,
+and a native ownership pass then emits `rnx_any_release`
+on the pre-box raw temporary (the exact emission site in
+the temp_sweep/ARC family was not isolated; the call and
+its raw argument are gdb-proven). Releasing a scalar that
+was just consumed by boxing is meaningless but was
+designed to be harmless: `rnx_any_release` is documented
+to pass arbitrary scalars through untouched
+(collections.rs lines 3422-3426). Second, the runtime
+side breaks that contract: the release path consults
+`heap_tracked`, which speculatively dereferences the word
+at `any - 8` (collections.rs line 3748) for any value in
+[2^40, 2^48) with low bits zero, before the registry
+check. 0x780000000000 sits in that window and is unmapped,
+hence the segfault; 42 is below the window, 2^54 is above
+it, and the ...007 value fails the mask test, matching
+the repro matrix exactly.
+
+Why no fix lands here: the owning layers are LIR
+lowering / temp_sweep (stop releasing the pre-box scalar
+temporary for scalar-element pops) and `heap_tracked` in
+the runtime. The runtime half alone cannot be gated
+safely from this slice: the header-word read is the
+primary tracking mechanism (the registry mirror is off by
+default on 64-bit; `mark_tracked` stamps the header on
+every tracked block), so skipping the deref breaks
+tracked-object detection. A correct runtime gate needs a
+membership-first redesign of `heap_tracked`. Both fixes
+are compiler/runtime ownership work outside this slice's
+dirs (`compiler/lir` is not sanctioned here; `compiler/
+runtime` changes to `heap_tracked` are not small). Landed
+instead: this record, the repro matrix, and the standing
+port rule (rebuild-truncate, never `Array.pop()` on
+handle-like values). A regression test cannot land with
+the deferral: added to any native suite it crashes the
+harness process. Recommended fix slice: (a) temp_sweep /
+pop lowering stops emitting the release for the scalar
+branch, with JIT tests on both backends popping the
+2^40..2^48 window; or (b) `heap_tracked` membership-first
+redesign. Either closes it; (a) matches the ownership
+decision to the pass that made it.
+
+### Item 4 finding: concurrent first touch of `static let`
+
+Survey of the lowering (`compiler/lir/src/lower/stmt.rs`
+`lower_stmt_var_static`, lines 758-814): load flag slot,
+branch if nonzero to the load path, else evaluate the
+initializer, retain, store value, store flag 1. There is
+no lock, no compare-and-swap, and no fence on any path;
+`threadlocal let` shares the shape per thread. The
+interpreter mirrors the same slots.
+
+Repro (bounded, same harness, 8 barrier-released workers
+racing one `static let` whose initializer counts its own
+runs through an `AtomicInt`): 6 of 6 runs raced, printing
+2-6 initializations and distinct ids per worker (for
+example `inits=3 id3 id1 id2 id3 id1 id3 id3 id1`), exit
+0. So the 10o finding stands with a deterministic shape:
+the race is in the lowering, not in any one backend, and
+`TapeHandleTable.shared()` plus the new
+`fdBalanceShared()` test helper both rely on the
+main-thread-first-touch mitigation until it is fixed.
+
+Why no fix lands here: once-initialization needs a
+synchronized flag protocol in `lower_stmt_var_static`
+(CAS 0 to in-progress with a spin/load wait, or a
+per-slot lock builtin), mirrored in the interpreter and
+carried through both backends and the CLI stream if a new
+instruction is chosen. That is `compiler/lir` work,
+outside this slice's sanctioned dirs, and it is not a
+`compiler/cli` fix. No racy test lands with the deferral
+(it would fail nondeterministically); the barrier repro
+above is the regression shape to land with the fix.
+
+Files: `lib.rnx` (+412/-13: upgraded side tables, locks
+and resolve/release forms on `TapeHandleTable`,
+`RtStdioFdMap` with `fileCloseStep`), `tests/
+tape_upgraded.rnx` (134), `tests/tape_upgraded_threads.rnx`
+(77), `tests/tape_upgraded_oracle.rnx` (181),
+`tests/tape_upgraded_fixtures/` (16 files),
+`tests/stdio_fdmap.rnx` (148), `tests/stdio_fdmap_oracle.rnx`
+(154), `tests/stdio_fdmap_fixtures/` (16 files),
+`tests/bench_tape_stdio.rnx` (76), `tests/tape_mutex.rnx`
+(lock-log expectations updated to the nested sequences),
+this README section. Suite: bounded `rnx test` in the
+package passes 205 tests (189 prior + 16 new) three times
+consecutively; `rnx fmt --check` clean on touched files.
+No Rust or compiler sources touched, so no Rust tiers
+apply. The four pre-existing `benches/*.rnx` tweaks and
+the parallel agent's `rustdep/` work were left alone.
+
+Recommended 10q: the two compiler-side ownership fixes
+above as one LIR slice (pop release emission and
+static-let once-initialization, each with its barrier /
+window regression tests on both backends), then the
+native JSON writer over upgraded maps in
+`native/collections.rs` (`json_write_gmap` consumers of
+`tape_upgrade_get`) over the registry landed here, or the
+sync port proper.

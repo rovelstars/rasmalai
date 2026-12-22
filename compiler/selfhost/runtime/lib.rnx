@@ -205,9 +205,10 @@ export class JsonScanner {
 // strings may hold bytes that are not valid UTF-8 (the Rust parser passes
 // raw input bytes >= 0x80 through inside strings).
 //
-// Deferrals (see README.md): tape handle upgraded-map raw pointers, the
-// machine Value conversion (builtin_json.rs), and typed decode
-// (parse_typed / TypedVal). Phase 10f collapses the registries onto the
+// Deferrals (see README.md): the machine Value conversion
+// (builtin_json.rs). The upgraded-map registry landed in Phase 10p
+// over the locked table below (raw pointers modeled as side-table
+// map ids). Phase 10f collapses the registries onto the
 // P2 threadlocal substrate in the Rust shapes: the handle table fast
 // slot is a threadlocal (the TLS_DOC cell), the intern path has a
 // threadlocal one-entry memo (keyed by document identity, hash and
@@ -2662,6 +2663,10 @@ export class TapeHandleTable {
     let nextSerial: Int;
     let serial: Int;
     let docsMutex: Mutex;
+    let upMutex: Mutex;
+    let upIds: Array<Int>;
+    let upRoots: Array<Int>;
+    let upMaps: Array<Int>;
     let useLock: Bool;
     let lockLog: Array<String>;
 
@@ -2670,11 +2675,16 @@ export class TapeHandleTable {
         this.entryRefs = [];
         this.entrySerials = [];
         this.entryDocs = [];
+        this.upIds = [];
+        this.upRoots = [];
+        this.upMaps = [];
         this.nextId = 1;
         this.nextSerial = 1;
         this.serial = nextTapeTableSerial();
         let mid = AtomicInt.byId(761070050).fetchAdd(1);
         this.docsMutex = Mutex.byId(761070000 + mid);
+        let uid = AtomicInt.byId(761071050).fetchAdd(1);
+        this.upMutex = Mutex.byId(761071000 + uid);
         this.useLock = false;
         this.lockLog = [];
     }
@@ -2713,6 +2723,170 @@ export class TapeHandleTable {
         }
         this.lockLog.push("unlock");
         this.docsMutex.unlock();
+    }
+
+    fn lockUpgraded(): Bool {
+        if !this.useLock {
+            return false;
+        }
+        this.upMutex.lock();
+        this.lockLog.push("lockU");
+        return true;
+    }
+
+    fn unlockUpgraded(held: Bool): Void {
+        if !held {
+            return;
+        }
+        this.lockLog.push("unlockU");
+        this.upMutex.unlock();
+    }
+
+    fn upgradedIndex(id: Int, root: Int): Int {
+        let i = 0;
+        while i < this.upIds.length() {
+            if this.upIds[i] == id && this.upRoots[i] == root {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn upgradedRemoveAt(at: Int): Void {
+        let last = this.upIds.length() - 1;
+        if at != last {
+            this.upIds[at] = this.upIds[last];
+            this.upRoots[at] = this.upRoots[last];
+            this.upMaps[at] = this.upMaps[last];
+        }
+        let ids: Array<Int> = [];
+        let roots: Array<Int> = [];
+        let maps: Array<Int> = [];
+        let i = 0;
+        while i + 1 < this.upIds.length() {
+            ids.push(this.upIds[i]);
+            roots.push(this.upRoots[i]);
+            maps.push(this.upMaps[i]);
+            i = i + 1;
+        }
+        this.upIds = ids;
+        this.upRoots = roots;
+        this.upMaps = maps;
+    }
+
+    fn upgradeGet(handle: Int): Int {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return 0;
+        }
+        let held = this.lockUpgraded();
+        let at = this.upgradedIndex(id, TapeHandleTable.rootOf(handle));
+        let out = 0;
+        if at >= 0 {
+            out = this.upMaps[at];
+        }
+        this.unlockUpgraded(held);
+        return out;
+    }
+
+    fn upgradedPresent(handle: Int): Bool {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return false;
+        }
+        return this.upgradedIndex(id, TapeHandleTable.rootOf(handle)) >= 0;
+    }
+
+    fn upgradeSet(handle: Int, mapId: Int): Void {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return;
+        }
+        let held = this.lockUpgraded();
+        let root = TapeHandleTable.rootOf(handle);
+        let at = this.upgradedIndex(id, root);
+        if at >= 0 {
+            this.upMaps[at] = mapId;
+        } else {
+            this.upIds.push(id);
+            this.upRoots.push(root);
+            this.upMaps.push(mapId);
+        }
+        this.unlockUpgraded(held);
+    }
+
+    fn upgradedCount(): Int {
+        return this.upIds.length();
+    }
+
+    fn upgradedDump(): String {
+        let ids: Array<Int> = [];
+        let roots: Array<Int> = [];
+        let maps: Array<Int> = [];
+        let i = 0;
+        while i < this.upIds.length() {
+            ids.push(this.upIds[i]);
+            roots.push(this.upRoots[i]);
+            maps.push(this.upMaps[i]);
+            i = i + 1;
+        }
+        let a = 0;
+        while a < ids.length() {
+            let b = a + 1;
+            while b < ids.length() {
+                if ids[b] < ids[a] || (ids[b] == ids[a] && roots[b] < roots[a]) {
+                    let ti = ids[a];
+                    ids[a] = ids[b];
+                    ids[b] = ti;
+                    let tr = roots[a];
+                    roots[a] = roots[b];
+                    roots[b] = tr;
+                    let tm = maps[a];
+                    maps[a] = maps[b];
+                    maps[b] = tm;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let parts: Array<String> = [];
+        let j = 0;
+        while j < ids.length() {
+            parts.push(ids[j].toString() + ":" + roots[j].toString() + "=" + maps[j].toString());
+            j = j + 1;
+        }
+        return parts.join(",");
+    }
+
+    fn resolveUpgraded(handle: Int): Int {
+        let id = TapeHandleTable.idOf(handle);
+        if !this.idOk(id) {
+            return -2;
+        }
+        let held = this.lockDocs();
+        let at = this.findById(id);
+        if at < 0 {
+            this.unlockDocs(held);
+            return -2;
+        }
+        let serial = this.entrySerials[at];
+        let wordsLen = this.entryDocs[at].words.length();
+        this.rememberDoc(id, serial);
+        let root = TapeHandleTable.rootOf(handle);
+        if root >= wordsLen {
+            this.unlockDocs(held);
+            return -2;
+        }
+        let heldU = this.lockUpgraded();
+        let uat = this.upgradedIndex(id, root);
+        let out = -1;
+        if uat >= 0 {
+            out = this.upMaps[uat];
+        }
+        this.unlockUpgraded(heldU);
+        this.unlockDocs(held);
+        return out;
     }
 
     fn newRefsCell(): AtomicInt {
@@ -2856,36 +3030,49 @@ export class TapeHandleTable {
     }
 
     fn release(handle: Int): Bool {
+        return this.releaseWithUpgraded(handle) >= 0;
+    }
+
+    fn releaseWithUpgraded(handle: Int): Int {
         let id = TapeHandleTable.idOf(handle);
         if !this.idOk(id) {
-            return false;
+            return -1;
         }
         let heldA = this.lockDocs();
         let at = this.findById(id);
         if at < 0 {
             this.unlockDocs(heldA);
-            return false;
+            return -1;
         }
         let cell = this.entryRefs[at];
         this.unlockDocs(heldA);
         if cell.get() < 1 {
-            return false;
+            return -1;
         }
         let prev = cell.fetchAdd(0 - 1);
         if prev > 1 {
-            return false;
+            return -1;
         }
         let heldB = this.lockDocs();
         if cell.get() != 0 {
             this.unlockDocs(heldB);
-            return false;
+            return -1;
         }
         let at2 = this.findById(id);
         if at2 >= 0 {
             this.removeAt(at2);
         }
+        let heldU = this.lockUpgraded();
+        let root = TapeHandleTable.rootOf(handle);
+        let uat = this.upgradedIndex(id, root);
+        let out = 0;
+        if uat >= 0 {
+            out = this.upMaps[uat];
+            this.upgradedRemoveAt(uat);
+        }
+        this.unlockUpgraded(heldU);
         this.unlockDocs(heldB);
-        return true;
+        return out;
     }
 
     fn removeAt(at: Int): Void {
@@ -2952,12 +3139,15 @@ export class TapeHandleTable {
         }
         let serial = this.entrySerials[at];
         let wordsLen = this.entryDocs[at].words.length();
-        this.unlockDocs(held);
         this.rememberDoc(id, serial);
         let root = TapeHandleTable.rootOf(handle);
         if root >= wordsLen {
+            this.unlockDocs(held);
             return -1;
         }
+        let heldU = this.lockUpgraded();
+        this.unlockUpgraded(heldU);
+        this.unlockDocs(held);
         return root;
     }
 
@@ -9990,5 +10180,214 @@ export class RtStdioCache {
         }
         this.removeRevAt(revAt);
         return RT_STDIO_NOT_CACHED;
+    }
+}
+
+export class RtStdioFdMap {
+    let handles: Array<Int>;
+    let fds: Array<Int>;
+    let mapMutex: Mutex;
+    let useLock: Bool;
+    let lockLog: Array<String>;
+
+    init() {
+        this.handles = [];
+        this.fds = [];
+        let n = AtomicInt.byId(761093001).fetchAdd(1);
+        this.mapMutex = Mutex.byId(761093000 + n);
+        this.useLock = false;
+        this.lockLog = [];
+    }
+
+    fn enableLock(): Void {
+        this.useLock = true;
+    }
+
+    fn lockLogText(): String {
+        return this.lockLog.join(" ");
+    }
+
+    fn clearLockLog(): Void {
+        while this.lockLog.length() > 0 {
+            let rest: Array<String> = [];
+            let i = 0;
+            while i + 1 < this.lockLog.length() {
+                rest.push(this.lockLog[i]);
+                i = i + 1;
+            }
+            this.lockLog = rest;
+        }
+    }
+
+    fn lockWrite(): Bool {
+        if !this.useLock {
+            return false;
+        }
+        this.mapMutex.lock();
+        this.lockLog.push("wlock");
+        return true;
+    }
+
+    fn unlockWrite(held: Bool): Void {
+        if !held {
+            return;
+        }
+        this.lockLog.push("wunlock");
+        this.mapMutex.unlock();
+    }
+
+    fn lockRead(): Bool {
+        if !this.useLock {
+            return false;
+        }
+        this.mapMutex.lock();
+        this.lockLog.push("rlock");
+        return true;
+    }
+
+    fn unlockRead(held: Bool): Void {
+        if !held {
+            return;
+        }
+        this.lockLog.push("runlock");
+        this.mapMutex.unlock();
+    }
+
+    fn indexOfHandle(handle: Int): Int {
+        let i = 0;
+        while i < this.handles.length() {
+            if this.handles[i] == handle {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn insert(handle: Int, fd: Int): Void {
+        let held = this.lockWrite();
+        let at = this.indexOfHandle(handle);
+        if at >= 0 {
+            this.fds[at] = fd;
+        } else {
+            this.handles.push(handle);
+            this.fds.push(fd);
+        }
+        this.unlockWrite(held);
+    }
+
+    fn withoutHandleAt(at: Int): Void {
+        let hs: Array<Int> = [];
+        let fs: Array<Int> = [];
+        let i = 0;
+        while i < this.handles.length() {
+            if i != at {
+                hs.push(this.handles[i]);
+                fs.push(this.fds[i]);
+            }
+            i = i + 1;
+        }
+        this.handles = hs;
+        this.fds = fs;
+    }
+
+    fn remove(handle: Int): Bool {
+        let held = this.lockWrite();
+        let at = this.indexOfHandle(handle);
+        let found = at >= 0;
+        if found {
+            this.withoutHandleAt(at);
+        }
+        this.unlockWrite(held);
+        return found;
+    }
+
+    fn has(handle: Int): Bool {
+        if handle == 0 {
+            return false;
+        }
+        let held = this.lockRead();
+        let found = this.indexOfHandle(handle) >= 0;
+        this.unlockRead(held);
+        return found;
+    }
+
+    fn fdOf(handle: Int): Int {
+        if handle == 0 {
+            return -1;
+        }
+        let held = this.lockRead();
+        let at = this.indexOfHandle(handle);
+        let out = -1;
+        if at >= 0 {
+            out = this.fds[at];
+        }
+        this.unlockRead(held);
+        return out;
+    }
+
+    fn isStdinHandle(handle: Int): Bool {
+        if handle == 0 {
+            return false;
+        }
+        let held = this.lockRead();
+        let at = this.indexOfHandle(handle);
+        let out = false;
+        if at >= 0 && this.fds[at] == 0 {
+            out = true;
+        }
+        this.unlockRead(held);
+        return out;
+    }
+
+    fn count(): Int {
+        return this.handles.length();
+    }
+
+    fn dumpText(): String {
+        let hs: Array<Int> = [];
+        let fs: Array<Int> = [];
+        let i = 0;
+        while i < this.handles.length() {
+            hs.push(this.handles[i]);
+            fs.push(this.fds[i]);
+            i = i + 1;
+        }
+        let a = 0;
+        while a < hs.length() {
+            let b = a + 1;
+            while b < hs.length() {
+                if hs[b] < hs[a] {
+                    let th = hs[a];
+                    hs[a] = hs[b];
+                    hs[b] = th;
+                    let tf = fs[a];
+                    fs[a] = fs[b];
+                    fs[b] = tf;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let parts: Array<String> = [];
+        let j = 0;
+        while j < hs.length() {
+            parts.push(hs[j].toString() + "=" + fs[j].toString());
+            j = j + 1;
+        }
+        return parts.join(",");
+    }
+
+    static fn fileCloseStep(cache: RtStdioCache, fdmap: RtStdioFdMap, handle: Int, registered: Bool): String {
+        if cache.closeHandle(handle) == RT_STDIO_DECREMENTED {
+            return "dec";
+        }
+        if !registered {
+            return "noreg";
+        }
+        if fdmap.remove(handle) {
+            return "fin-removed";
+        }
+        return "fin-absent";
     }
 }

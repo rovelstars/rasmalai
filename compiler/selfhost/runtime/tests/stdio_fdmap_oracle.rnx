@@ -1,0 +1,154 @@
+//! Differential dump driver for the stdio fd map port (10p).
+//! Recomputes the seeded cases (16 cases, 120 ops each) generated
+//! by the Rust oracle under target/10p-out/, whose StdioCache
+//! region is byte-identical to native/io.rs lines 470-528 and
+//! whose fd map is the real BTreeMap behind STDIO_HANDLES, over
+//! the same draw order, and compares against
+//! tests/stdio_fdmap_fixtures/. With RNX_10P_FDMAP_DUMP_DIR set
+//! it writes dumps there.
+import {
+    RtStdioCache,
+    RtStdioFdMap
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+class FdLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "stdio_fdmap_fixtures/fd00.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn genCase(seed: Int): String {
+    let cache = new RtStdioCache();
+    let map = new RtStdioFdMap();
+    let base = 127543348822016;
+    let handles: Array<Int> = [];
+    handles.push(0);
+    handles.push(base);
+    handles.push(base + 16);
+    handles.push(base + 32);
+    handles.push(base + 1048576);
+    handles.push(130841883705345);
+    let fds: Array<Int> = [];
+    fds.push(0);
+    fds.push(1);
+    fds.push(2);
+    fds.push(7);
+    fds.push(0 - 1);
+    let out = "CASE " + seed.toString() + "\n";
+    let lcg = new FdLcg(seed);
+    let op = 0;
+    while op < 120 {
+        let kind = lcg.draw() % 8;
+        let h = handles[lcg.draw() % 6];
+        let fd = fds[lcg.draw() % 5];
+        let aux = lcg.draw() % 2;
+        if kind == 0 {
+            map.insert(h, fd);
+            out = out + "INS h=" + h.toString() + " fd=" + fd.toString() + "\n";
+        } else if kind == 1 {
+            let removed = 0;
+            if map.remove(h) {
+                removed = 1;
+            }
+            out = out + "REM " + removed.toString() + "\n";
+        } else if kind == 2 {
+            if map.has(h) {
+                out = out + "FD some=" + map.fdOf(h).toString() + "\n";
+            } else {
+                out = out + "FD none\n";
+            }
+        } else if kind == 3 {
+            let v = 0;
+            if map.isStdinHandle(h) {
+                v = 1;
+            }
+            out = out + "STDIN " + v.toString() + "\n";
+        } else if kind == 4 {
+            map.insert(h, fd);
+            cache.insertHandle(fd, aux == 1, h);
+            out = out + "FROMH fd=" + fd.toString() + " rd=" + aux.toString() + "\n";
+        } else if kind == 5 {
+            out = out + "CLOSE " + RtStdioFdMap.fileCloseStep(cache, map, h, aux == 1) + "\n";
+        } else if kind == 6 {
+            let v = cache.dupExisting(fd, aux == 1);
+            if v == 0 - 1 {
+                out = out + "DUP none\n";
+            } else {
+                out = out + "DUP some=" + v.toString() + "\n";
+            }
+        } else {
+            let c = cache.closeHandle(h);
+            let name = "fin";
+            if c == 0 {
+                name = "notcached";
+            } else if c == 1 {
+                name = "dec";
+            }
+            out = out + "CCLOSE " + name + "\n";
+        }
+        out = out + "MAP[" + map.dumpText() + "]\n";
+        op = op + 1;
+    }
+    return out;
+}
+
+fn caseName(i: Int): String {
+    if i < 10 {
+        return "fd0" + i.toString() + ".txt";
+    }
+    return "fd" + i.toString() + ".txt";
+}
+
+test fn fdMapCasesMatchRustOracle() {
+    let root = fixturesRoot();
+    let dumpDir = Env.get("RNX_10P_FDMAP_DUMP_DIR");
+    let i = 0;
+    while i < 16 {
+        let text = genCase(71000 + i * 104729);
+        let expected = readText(root + "stdio_fdmap_fixtures/" + caseName(i));
+        assert(expected.length() > 0, "fixture present: " + caseName(i));
+        assert(text == expected, "fdmap case matches: " + caseName(i));
+        if dumpDir.length() > 0 {
+            fs.writeText(dumpDir + "/" + caseName(i), text, .Overwrite);
+        }
+        i = i + 1;
+    }
+}

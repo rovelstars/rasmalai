@@ -1,0 +1,148 @@
+//! Phase 10p directed tests for the stdio fd map port
+//! (STDIO_HANDLES in native/io.rs: handle -> fd under one RwLock)
+//! and the rnx_file_close ordering that removes from it, plus the
+//! ported Rust test stdio_handles_parallel_balance.
+import {
+    RtStdioCache,
+    RtStdioFdMap
+} from "../lib";
+import {
+    AtomicInt,
+    Thread
+} from "@std/sync";
+
+const FD_HANDLE_A: Int = 127543348822017;
+const FD_HANDLE_B: Int = 127543348822018;
+const FD_HANDLE_C: Int = 127543348822019;
+
+test fn fdMapInsertLookupOverwriteRemove() {
+    let map = new RtStdioFdMap();
+    assert(map.fdOf(FD_HANDLE_A) == -1, "absent reads -1");
+    assert(!map.has(FD_HANDLE_A), "absent has no entry");
+    assert(!map.isStdinHandle(FD_HANDLE_A), "absent is not stdin");
+    assert(map.count() == 0, "empty map");
+    map.insert(FD_HANDLE_B, 2);
+    map.insert(FD_HANDLE_A, 0);
+    map.insert(FD_HANDLE_C, 7);
+    assert(map.fdOf(FD_HANDLE_A) == 0, "fd zero stored");
+    assert(map.isStdinHandle(FD_HANDLE_A), "fd zero is stdin");
+    assert(!map.isStdinHandle(FD_HANDLE_B), "fd two is not stdin");
+    assert(!map.isStdinHandle(FD_HANDLE_C), "fd seven is not stdin");
+    assert(map.count() == 3, "three entries");
+    assert(map.dumpText() == "127543348822017=0,127543348822018=2,127543348822019=7", "dump sorted by handle");
+    map.insert(FD_HANDLE_A, 9);
+    assert(map.fdOf(FD_HANDLE_A) == 9, "insert overwrites");
+    assert(!map.isStdinHandle(FD_HANDLE_A), "overwrite drops stdin");
+    assert(map.count() == 3, "overwrite keeps count");
+    assert(map.remove(FD_HANDLE_B), "remove present");
+    assert(!map.remove(FD_HANDLE_B), "remove absent");
+    assert(map.fdOf(FD_HANDLE_B) == -1, "removed reads absent");
+    assert(map.dumpText() == "127543348822017=9,127543348822019=7", "dump after remove");
+}
+
+test fn fdMapNullHandleAndNegativeFd() {
+    let map = new RtStdioFdMap();
+    map.enableLock();
+    assert(map.fdOf(0) == -1, "null handle reads absent");
+    assert(!map.has(0), "null handle has no entry");
+    assert(!map.isStdinHandle(0), "null handle is not stdin");
+    assert(map.lockLogText() == "", "null handle takes no lock");
+    map.insert(FD_HANDLE_A, 0 - 1);
+    assert(map.has(FD_HANDLE_A), "negative fd is stored");
+    assert(map.fdOf(FD_HANDLE_A) == 0 - 1, "negative fd reads back");
+    assert(!map.isStdinHandle(FD_HANDLE_A), "negative fd is not stdin");
+    assert(map.lockLogText() == "wlock wunlock rlock runlock rlock runlock rlock runlock", "write lock on insert, read locks on lookups");
+}
+
+test fn fdMapLockTokens() {
+    let map = new RtStdioFdMap();
+    map.enableLock();
+    map.insert(FD_HANDLE_A, 0);
+    assert(map.lockLogText() == "wlock wunlock", "insert takes the write lock");
+    map.clearLockLog();
+    assert(map.fdOf(FD_HANDLE_A) == 0, "lookup hit");
+    assert(map.lockLogText() == "rlock runlock", "lookup takes the read lock once");
+    map.clearLockLog();
+    assert(map.isStdinHandle(FD_HANDLE_A), "stdin check hit");
+    assert(map.lockLogText() == "rlock runlock", "stdin check takes one read lock");
+    map.clearLockLog();
+    assert(map.remove(FD_HANDLE_A), "remove hit");
+    assert(map.lockLogText() == "wlock wunlock", "remove takes the write lock");
+}
+
+test fn fileCloseStepOrdering() {
+    let cache = new RtStdioCache();
+    let map = new RtStdioFdMap();
+    cache.insertHandle(1, false, FD_HANDLE_A);
+    map.insert(FD_HANDLE_A, 1);
+    let dup = cache.dupExisting(1, false);
+    assert(dup == FD_HANDLE_A, "dup returns the cached handle");
+    assert(RtStdioFdMap.fileCloseStep(cache, map, FD_HANDLE_A, true) == "dec", "decremented close leaves the fd map");
+    assert(map.has(FD_HANDLE_A), "fd map survives a decremented close");
+    assert(RtStdioFdMap.fileCloseStep(cache, map, FD_HANDLE_A, true) == "fin-removed", "final close removes the fd map entry");
+    assert(!map.has(FD_HANDLE_A), "fd map entry gone after final close");
+    map.insert(FD_HANDLE_B, 2);
+    assert(RtStdioFdMap.fileCloseStep(cache, map, FD_HANDLE_B, false) == "noreg", "unregistered close leaves the fd map");
+    assert(map.has(FD_HANDLE_B), "fd map survives an unregistered close");
+    assert(RtStdioFdMap.fileCloseStep(cache, map, FD_HANDLE_B, true) == "fin-removed", "registered close removes even without a cache entry");
+    assert(RtStdioFdMap.fileCloseStep(cache, map, FD_HANDLE_C, true) == "fin-absent", "registered close without an fd entry");
+}
+
+fn fdBalanceShared(): RtStdioFdMap {
+    static let sharedMap: RtStdioFdMap = makeSharedFdMap();
+    return sharedMap;
+}
+
+fn makeSharedFdMap(): RtStdioFdMap {
+    let m = new RtStdioFdMap();
+    m.enableLock();
+    return m;
+}
+
+fn fdBalanceWorker(): Int {
+    let map = fdBalanceShared();
+    let t = AtomicInt.byId(761401001).fetchAdd(1);
+    let code = 0;
+    let i = 0;
+    while i < 400 {
+        let addr = 127543348822016 + t * 1048576 + i * 16;
+        let fd = i % 3;
+        map.insert(addr, fd);
+        if map.fdOf(addr) == fd {
+            code = code + 1;
+        }
+        if map.isStdinHandle(addr) == (fd == 0) {
+            code = code + 2;
+        }
+        map.remove(addr);
+        if map.fdOf(addr) == -1 {
+            code = code + 4;
+        }
+        i = i + 1;
+    }
+    return code;
+}
+
+test fn stdioHandlesParallelBalance() {
+    let warm = fdBalanceShared();
+    assert(warm.count() == 0, "shared fd map starts empty");
+    let w1 = Thread.spawn(fdBalanceWorker);
+    let w2 = Thread.spawn(fdBalanceWorker);
+    let w3 = Thread.spawn(fdBalanceWorker);
+    let w4 = Thread.spawn(fdBalanceWorker);
+    let w5 = Thread.spawn(fdBalanceWorker);
+    let w6 = Thread.spawn(fdBalanceWorker);
+    let w7 = Thread.spawn(fdBalanceWorker);
+    let w8 = Thread.spawn(fdBalanceWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    let r5: Int = w5.join().unwrap();
+    let r6: Int = w6.join().unwrap();
+    let r7: Int = w7.join().unwrap();
+    let r8: Int = w8.join().unwrap();
+    assert(r1 == 2800 && r2 == 2800 && r3 == 2800 && r4 == 2800, "first four workers balanced");
+    assert(r5 == 2800 && r6 == 2800 && r7 == 2800 && r8 == 2800, "last four workers balanced");
+    assert(fdBalanceShared().count() == 0, "shared fd map empty after balance");
+}
