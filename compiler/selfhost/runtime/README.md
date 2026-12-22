@@ -3349,3 +3349,404 @@ maps, or the sync port proper. The port can now use
 statics freely; the main-thread-first-touch mitigation
 in the shared-table tests is no longer required (the
 tests keep it harmlessly).
+
+## Slice 10r boundary (recorded before coding)
+
+Survey of the native JSON writer paths at HEAD 4d57e5a7.
+Hosted copy in `compiler/runtime/src/native/collections.rs`
+(freestanding copy at line 10957+ is the same logic with the
+`core` spellings; the port targets the hosted shape once):
+
+- Formatting core (lines 1404-1584): the `JsonSink` trait
+  (`String` and `JsonBufSink`-byte-buffer impls),
+  `json_push_int` (wrapping magnitude, i64::MIN safe),
+  `json_escape_into` (only `"` `\` LF CR TAB BS FF get short
+  escapes; other bytes below 0x20 become `\u00xx` lowercase
+  hex; 0x7F and all bytes >= 0x20 pass through raw),
+  `json_fmt_float_into` (non-finite prints `null`; finite
+  integral prints Rust `{f:.1}`; otherwise Rust Display
+  `{f}`, the shortest round-trip decimal with no exponent
+  ever; an 8-entry TLS rendered-text memo keyed by bits is
+  perf-only and invisible in output).
+- `json_write_gmap` (1586-1618): snapshots the generic map
+  first (snapshot retains every active key and value through
+  `gkey_retain`/`gval_retain`: inline words and words below
+  `MIN_HEAP_ADDR` (0x1000) are skipped, heap-box members are
+  retained, other words are retained only when
+  `heap_tracked`). It then writes `{`, skips pairs whose key
+  is not an `ANY_BOX_STR` heap box or whose unboxed string
+  pointer is null (skips do not touch the comma state), and
+  writes each kept pair as escaped `native_str` key (lossy
+  UTF-8 over the string bytes), `:`, and a recursive native
+  write at depth+1. After `}` it releases every snapshot
+  pair in snapshot order (`gkey_release`, then
+  `gval_release` over the raw value word), kept or skipped.
+- `json_write_tape_map` (1620-1646): the upgraded-map
+  consultation point. Fast arm: `tape_resolve_fast` hits
+  (TLS slot for the id, root in bounds), then
+  `tape_upgrade_get(handle)`; a non-null upgraded map goes
+  to `json_write_gmap`, otherwise `tape_write_doc` over the
+  doc at the same depth. Slow arm: `tape_resolve` (locks
+  DOCS, remembers into TLS before the bounds check, nests
+  UPGRADED for the lookup; lock order DOCS before UPGRADED,
+  the only nesting); `None` writes `null`, a non-null
+  `upgraded` field goes to the gmap writer, otherwise the
+  tape writer. A present-but-null upgraded entry reads as
+  null in both arms and falls back to the tape writer.
+- `json_write_native` (1648-1723), dispatch order:
+  depth > 64 panics `json max depth exceeded`; inline-tag
+  words (55-bit payload, check pattern) print bool or the
+  payload as int (inline uint rides here, printed as
+  signed); heap-box words dispatch on the low marker
+  (int, bool `payload != 0`, float bits, and every other
+  marker including a heap uint box falls into the string
+  arm over `native_str(payload)`); word 0 prints `null`;
+  a tape handle whose `tape_resolve_fast` hits goes to the
+  tape-map writer; a `json_map_contains` word (registered
+  generic map pointer; zero, inline, and box-marked words
+  never match) goes to the gmap writer; any other word
+  still reported by `tape_is_handle` goes to the slow
+  tape-map writer; a heap-tracked elem-8 array whose dtor
+  is `json_elem_dtor_addr` writes `[` elements `]` at
+  depth+1; a heap-tracked proxy array (same shape, proxy
+  dtor) of length 1 unwraps to its single element at
+  depth+1 and of any other length falls through; everything
+  else prints `null`. No retain or release happens on the
+  scalar, tape, or array arms; releases happen only in the
+  gmap writer, after the closing brace.
+- Entry points (1742-1768): `rnx_json_stringify` writes
+  into a reusable string buffer and returns a new string;
+  `rnx_json_stringify_into` writes through `JsonBufSink`
+  into a byte buffer at a clamped start offset, panicking
+  `byte buffer out of bounds` on a null buffer, a negative
+  position, or overflow past the buffer end (bytes written
+  before the overflow stay written), and returns the
+  written length.
+- Tape-to-native materialization feeding the writer
+  (1098-1402): `tape_to_any` (null word 0, boxed scalars
+  through `rnx_any_box` so in-range ints and all bools
+  inline-encode, strings through `json_box_str`, arrays as
+  tracked elem-8 native arrays, objects as tape handles
+  through materialize-fast-then-materialize),
+  `tape_upgrade` (existing upgraded map wins; otherwise
+  resolve or panic `null map handle`, create a generic map,
+  register it in the json-map set, store it in
+  `TAPE_UPGRADED` before filling, then set each pair and
+  release the key box and the value (tape-element release
+  for handles, any-release otherwise) per pair), and
+  `rnx_json_parse` (proxy-wraps a root that is a registered
+  map or a live tape handle), `rnx_json_unwrap` (map and
+  handle words pass with a tape retain for handles; a
+  length-1 proxy array unwraps with untrack and array
+  release; anything else panics `json object expected`).
+  `json_deep_free_map` (1306-1328) is the release cascade
+  behind `rnx_gmap_free` on registered maps: unregister,
+  take all entries, release each key, then recurse into
+  registered-map values, tape-free handle values, or
+  any-release the rest.
+- Value-level surface (`machine/builtin_json.rs`, 189
+  lines): `json_from_tape`, `typed_to_value`, `json_write`,
+  `gmap_key`, retain/release-ref already landed in 10d as
+  `RtJsonContext` (`jsonFromTape`/`typedToValue`/
+  `jsonWrite`) over `RtValue`/`RtGMapState`. The machine
+  writer differs from the native writer in depth-failure
+  shape only (a `Fatal` error return where native panics)
+  and in reaching maps through `json_maps` membership on
+  `Pointer` values; its float and escape rendering is the
+  same `json_fmt_float_into`/`json_escape_into` core. The
+  10d deferred machine-coupled pieces (real `Machine`
+  tables, `drop_value` cascades, the `__rnx_json_*` exec
+  dispatch in `machine/builtin.rs`/`exec.rs`) stay
+  deferred here.
+- Rust tests over this surface: `escape_plain_passthrough`,
+  `escape_table_exact`, `escape_mixed_runs`,
+  `float_into_matches_fmt_float`,
+  `float_cache_repeat_stable`, `push_int_exact` (the
+  hedging test module at collections.rs 1770+), and
+  `json_upgraded_map_repeated_get_free_cycles_do_not_drift`
+  plus `json_maps_parallel_balance` (the common-adjacent
+  test module at 2139+). No other direct writer tests exist;
+  most coverage is through `rnx_json_stringify` in product
+  tests.
+
+Port shape, top-down: (1) `RtNativeJson` over an explicit
+`RtNativeJsonContext` holding the 10p `TapeHandleTable`,
+a generic-map store keyed by synthetic map addresses
+(words stay raw `Int` bit patterns, as in Rust), the
+json-map registry set, heap-box membership and payloads,
+the string pool behind `native_str`, tracked native
+arrays (elem/proxy/other dtors) over `RtNativeArray`
+slots, and a retain/release event log. Word helpers
+transcribe `any_inline_tag`/`any_inline_payload`,
+`any_box_addr` membership (the inline threadlocal image
+arm is unobservable on the writer paths: inline words
+return earlier or fail the str-marker test),
+`rust` any-box creation (inline encode when in range,
+heap box otherwise), `gkey_of`/`gval_of` canonicalization
+for map set/get/delete, and the retain/release decision
+tables. The writer transcribes the dispatch order above;
+depth failure returns an error result carrying the
+partial text in place of the Rust panic-abort (the 10d
+precedent), and a gmap whose nested write fails does not
+run its post-write releases, matching abort semantics.
+`stringifyInto` models `JsonBufSink` as write-then-copy
+with the same prefix bytes and overflow error.
+(2) `tapeToAny`, `tapeUpgrade`, `jsonParseNative`
+(the proxy wrap) and `jsonUnwrap` transcribe the
+materialization releases, so upgraded maps, dangling
+handles, and proxies reach the writer in the same states
+Rust produces; the round-trip corpus also runs the 10d
+value-level `jsonFromTape` + `jsonWrite` on the same
+documents and pins both texts. (3)
+`TapeHandleTable.shared()` main-thread-first-touch
+mitigation removal is attempted only if a bounded
+barrier probe (8 workers racing the first `shared()`
+call, no main-thread touch, in a fresh process) passes
+repeatedly under the 10q once-init; the thread tests
+change minimally (mitigation lines and comments only)
+and only on that evidence.
+
+## Slice 10r: native JSON writer over upgraded maps (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. Native writer core. `lib.rnx` gains
+   `RtNativeJsonContext` (the explicit registry holder: tape
+   table from 10p, box membership/payloads/counts, string
+   pool, generic-map store keyed by synthetic addresses,
+   json-map registry via the new `RtJsonMapRegistry`,
+   heap-tracked arrays over `RtNativeArray` slots with
+   elem/proxy/other dtors and refcounts, and a
+   retain/release event log) plus `RtNativeJsonResult` /
+   `RtNativeJsonWordResult` holders. Words stay raw `Int`
+   bit patterns. Transcribed: `any_inline_tag` /
+   `any_inline_payload` / inline encode (55-bit payload,
+   check pattern), any-box creation (inline encode in
+   range, heap box otherwise, pass-through for already
+   boxed), `gkey_of` / `gval_of` canonicalization for map
+   set/get/delete, the `gkey_retain` / `gval_retain` /
+   `gkey_release` / `gval_release` decision tables, the
+   `JsonSink` chunk semantics (see the sink finding
+   below), `json_write_native` in Rust dispatch order,
+   `json_write_gmap` over a retaining snapshot with
+   post-write releases in snapshot order (skipped pairs
+   included), and `json_write_tape_map` with the fast arm
+   (`resolveFastRoot` + `upgradeGet`) before the slow arm
+   (`resolveUpgraded`, DOCS before UPGRADED nesting through
+   the 10p table). Depth failure returns an error result
+   with partial bytes; a gmap frame whose nested write
+   fails runs no post-write releases (abort semantics).
+   A heap-tracked array release at refcount zero cascades
+   through `jsonReleaseBits` per element, matching the
+   `rnx_any_release` tracked cascade the writer's
+   snapshot releases can trigger. `stringifyInto` models
+   `JsonBufSink` with a chunk-checking sink limit.
+2. Materialization and round trip. `tapeToAny` (parent
+   array address reserved before children are converted,
+   matching Rust allocation order), `tapeUpgrade`
+   (register and store the map before filling, per-pair
+   key/value releases, tape-element release for handle
+   values), `jsonParseNative` (proxy wrap for map/handle
+   roots), `jsonUnwrap`, `gmapGetAny` / `tapeRead` /
+   `tapeKeyMatches` (the `rnx_gmap_get` tape fast path),
+   and `gmapFree` with `jsonDeepFreeMap` (unregister, take
+   all, per-entry key release then recurse / tape-free /
+   any-release). The 10d value-level `jsonFromTape` +
+   `jsonWrite` round trip runs in the corpus (`vround`
+   ops) on valid-UTF-8 documents, where it is byte-equal
+   to the tape writer; the invalid-UTF-8 divergence
+   (lossy replacement versus `<invalid>`) is pinned by a
+   directed test.
+3. Mitigation removal. Landed on probe evidence: a fresh
+   process with 8 barrier-released workers racing the
+   first `TapeHandleTable.shared()` call (no main-thread
+   touch) printed one shared serial and `same=8` in 11 of
+   11 bounded runs (10 Cranelift JIT, 1 LLVM). The
+   first-touch lines in `tape_shared_threads.rnx` are
+   removed, the stale comment in
+   `tape_upgraded_threads.rnx` is updated, and
+   `sharedFirstTouchRaceIsOneInstance` pins one instance
+   across barrier-released workers in-suite. The true
+   first-touch race itself stays covered by the 10q LIR
+   regression tests.
+
+Equivalence evidence:
+
+- The oracle (`target/10r-out/oracle.rs`, sources kept,
+  binary and bench document removed) is a single-file
+  rustc build (edition 2024) extracting verbatim: the
+  `GenericMapState` region and gmap accessors (retains and
+  releases included), `json_box_str` / `tape_box_tape_str`
+  / `tape_to_any` / `tape_upgrade` / `tape_free_map`,
+  `json_release_bits` / `tape_release_elem` /
+  `json_deep_free_map`, `rnx_json_parse` /
+  `rnx_json_unwrap`, the `JsonSink` formatting core, and
+  `json_write_gmap` / `json_write_tape_map` /
+  `json_write_native` / `rnx_json_stringify_into`, plus
+  the whole `json_tape.rs` (registry and `tape_write_doc`)
+  and `json_scanner.rs` in scaffold modules. Eleven
+  documented transforms (T1-T11 in
+  `target/10r-out/build_oracle.py`): single-set json-map
+  registry, `heap_tracked` registry lookup, omitted
+  inline box image, model substrate stubs with an event
+  log, drop-to-model-removal, fresh stringify buffer,
+  std `HashMap` for `IntHashMap`, a tape `refs_of`
+  readout, omitted dtor slot readers, omitted
+  `rnx_json_parse_err` (10b surface), and
+  `extern "C"` to `extern "Rust"` so oracle panics
+  unwind into the driver catch. One further transform
+  landed during the oracle bring-up after the first
+  build: box payload reads through `addr+8` become model
+  lookups (T12 in the script header), because synthetic
+  addresses are not mapped memory; the values read are
+  identical.
+- Corpus: 16 spec cases in
+  `tests/json_writer_fixtures/` (32 files), interpreted by
+  both the oracle and `tests/json_writer_oracle.rnx`:
+  scalar words (inline/box/raw incl. tape-magic garbage),
+  float edges (NaN payloads, signaling NaN, infinities,
+  subnormals, negative zero, 1e20, max f64), strings
+  (all controls, DEL, unicode, five invalid-UTF-8 shapes,
+  marker 5/6/7 boxes, null payload), generic maps
+  (unregistered map, skipped non-string and null keys,
+  duplicate overwrite, delete), arrays (elem/proxy/other/
+  untracked), tape objects (tape path, upgrade, mutation
+  after upgrade, dangling handles after two-phase frees),
+  nested upgrade, parsewrap/unwrap, depth chains at
+  63/64/65/70 direct and through a tape offset, whole
+  `stringify_into` surface, 25 cycles of the Rust drift
+  test shape with refcount pins, shared subtrees and a
+  cyclic map, invalid-UTF-8 tape strings, upgraded
+  present-null and overwrite states, and tape scalars
+  with duplicate keys. Per-op dumps pin the word, the
+  output text hex (or error plus partial), and the
+  retain/release event stream, so release ordering is
+  compared, not just output. Generation ran twice with
+  byte-identical output; the gated direction
+  (`RNX_10R_DUMP_DIR`) diffed identical against the
+  fixtures. Float rendering parity was verified case by
+  case: finite values go through the same integral
+  `{f:.1}` / Display split as Rust because rnx
+  `Float.toString()` is the native `fmt_float` (probed
+  directly on 20 values including 5e-324 and max f64
+  before coding); non-finite values print `null` in both.
+- Ported Rust tests 1:1 in `tests/json_writer.rnx`:
+  `escape_plain_passthrough`, `escape_table_exact`,
+  `escape_mixed_runs`, `float_into_matches_fmt_float`,
+  `float_cache_repeat_stable`, `push_int_exact`,
+  `json_maps_parallel_balance` (over
+  `RtJsonMapRegistry`; the Rust test's per-iteration map
+  allocation/drop is unobservable in the registry
+  balance), and
+  `json_upgraded_map_repeated_get_free_cycles_do_not_drift`
+  (1000 iterations with a per-iteration refcount pin the
+  Rust test does not assert). Directed additions pin the
+  depth-error partial text, chunk-atomic overflow, the
+  lossy value round trip, and the truncated-sequence
+  bound below.
+- Suite: bounded `rnx test --project runtime` passes 220
+  tests (205 prior + 12 directed + oracle corpus + bench
+  + shared first-touch race). One load/timing note: no
+  reruns were needed for the final full pass; an earlier
+  directed-test failure was a wrong negative-infinity bit
+  literal in the new test itself, fixed and re-verified.
+
+Perf: same op sequence on both sides (623,723-byte
+document, 6,000 item objects under an `items` root; per
+iteration parse, `tape_to_any`, `tape_upgrade`,
+stringify of the upgraded map; checksums equal,
+19378573 per iteration on both sides, 387571460 over
+20). Rust oracle: 20 iterations in 179 ms. rnx bench
+(`tests/bench_json_writer.rnx`, JIT): 3,769 ms, roughly
+21x the oracle for the full pipeline. Phase breakdown
+on this machine (single iteration): parse 144 ms,
+upgrade 3 ms, stringify 46 ms. The parse share is the
+known 10b cost; the writer share is dominated by
+per-chunk byte-array pushes against in-place Rust
+`String` pushes. An initial quadratic `arrayElemAt`
+walk in `tapeToAny` (4.5 s per iteration) was replaced
+with cursor walks in `tapeToAny` and `writeTapeInto`
+before measuring; the landed 10d `jsonFromTape` keeps
+its per-index walks (small documents only in its
+corpus) and is noted as a follow-up, not changed here.
+
+Deviations and new findings:
+
+- Sink chunk atomicity (behavioral, found by c11):
+  `JsonBufSink::write_bytes` checks the whole chunk
+  before copying, so an overflowing `push_str` writes
+  nothing (an overflowing int chunk leaves the buffer
+  untouched, not partially filled). The first port
+  draft copied the accepted prefix byte-wise and
+  diverged; the landed sink checks per chunk with Rust
+  chunk boundaries (int/float/literal texts whole, escape
+  runs and escapes separate, single bytes single), and
+  overflow wins over a later depth error exactly as the
+  sink panic fires first in Rust.
+- `validUtf8Bytes` off-by-one (pre-existing 10b helper,
+  fixed here): the continuation bound read
+  `i + need >= end + 1`, so a sequence truncated exactly
+  at the slice end read one byte past the slice (panic
+  on a whole-array input such as `[0xC3]`, wrong verdict
+  possible on pooled tape strings). The bound is now
+  `i + need >= end`. All prior corpora still pass (the
+  full 220-test suite includes the 10b tape fixtures and
+  the 10d value fixtures); no fixture changed.
+- Allocation order in `tapeToAny`: Rust allocates the
+  array before converting elements; the port reserves
+  the parent address first. Observable only in modelled
+  word dumps and in heap-address reuse order.
+- Depth failure shape: error result with partial bytes
+  (10d precedent) instead of panic-abort; gmap frames on
+  the failing path skip post-write releases, matching
+  abort semantics. The oracle catches the Rust panics
+  and compares message plus partial text.
+- Modelled substrate, named: box refcounts are explicit
+  counters (retain/release at count zero frees and logs,
+  including the string payload release event); tracked
+  array refcounts likewise, with the cascade at zero.
+  `any_box_addr` inline image arm omitted (T3, argued
+  unobservable on writer paths). The 8-entry float memo
+  is not ported (perf only). `rnx_json_release_elem` /
+  proxy dtor slot readers are not ported (the writer
+  never invokes dtors; their logic rides
+  `jsonReleaseBits`). No Rust sources were touched and
+  no minimal hook was needed.
+
+Deferred, named: machine/exec JSON dispatch (the
+`__rnx_json_*` wiring in `machine/builtin.rs` /
+`exec.rs` stays Rust); reactor/async io; the sync port
+proper; pretty/`PrettyCtx`; `rnx_json_parse_typed` over
+native arrays (10d covers the value-level typed decode);
+the `jsonFromTape` cursor-walk cleanup noted under
+Perf; `Any`-box/`HEAP_TRACK` substrate proper (box set
+growth, header-word tracking).
+
+Files: `lib.rnx` (+1,585 lines: sink helpers,
+`RtJsonMapRegistry`, `RtNativeJsonContext` with writer,
+materialization and release cascades, `docOf` accessor,
+the `validUtf8Bytes` bound fix), `tests/json_writer.rnx`
+(300), `tests/json_writer_oracle.rnx` (512),
+`tests/bench_json_writer.rnx` (65),
+`tests/json_writer_fixtures/` (32 files),
+`tests/tape_shared_threads.rnx` (mitigation lines
+removed, first-touch race test added),
+`tests/tape_upgraded_threads.rnx` (comment update), this
+README section (boundary plus this section). Oracle
+sources remain under `target/10r-out/` (`oracle.rs`,
+`build_oracle.py`, `gen_specs.py`); the binary and bench
+document were removed. Verification: bounded
+`rnx test --project runtime` 220 passed (twice, before
+and after `rnx fmt`), gated dumps identical,
+`rnx fmt --check` clean on touched files, git status
+shows only `compiler/selfhost/runtime/` changes from
+this slice (the `benches/*.rnx` tweaks and the parallel
+`rustdep/` work predate it and were left alone).
+
+Recommended 10s: the sync port proper (the largest
+remaining `native/` module over the 10m/10p lock
+shapes), or the `jsonFromTape` cursor-walk cleanup plus
+machine/exec JSON dispatch retirement once the exec
+surface moves. The `validUtf8Bytes` fix wants a Rust-side
+look only if the same bound pattern exists in the
+freestanding tape copy's helpers.

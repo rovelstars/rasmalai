@@ -1,0 +1,300 @@
+//! Phase 10r directed tests for the native JSON writer port.
+//! Ported 1:1 from the Rust suites in
+//! compiler/runtime/src/native/collections.rs:
+//! escape_plain_passthrough, escape_table_exact,
+//! escape_mixed_runs, float_into_matches_fmt_float,
+//! float_cache_repeat_stable, push_int_exact (the writer test
+//! module), json_maps_parallel_balance and
+//! json_upgraded_map_repeated_get_free_cycles_do_not_drift (the
+//! common-adjacent test module). Additions pin the depth error,
+//! the value-level lossy round trip, and the validUtf8Bytes
+//! truncated-sequence bound.
+import {
+    JsonTape,
+    TapeHandleTable,
+    RtNativeJsonContext,
+    RtJsonMapRegistry,
+    RtJsonContext,
+    RtByteBuffer,
+    RtArena,
+    RtArrayTable,
+    RtGenericMapTable
+} from "../lib";
+import {
+    AtomicInt,
+    Barrier,
+    Thread
+} from "@std/sync";
+import { ByteBuffer } from "@std/bytes";
+
+fn bytesOf(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn newCtx(): RtNativeJsonContext {
+    return new RtNativeJsonContext(new TapeHandleTable());
+}
+
+fn escapedText(ctx: RtNativeJsonContext, input: Array<Int>): Array<Int> {
+    return ctx.escapeOf(input);
+}
+
+test fn escapePlainPassthrough() {
+    let ctx = newCtx();
+    assert(escapedText(ctx, bytesOf("")).length() == 0, "empty stays empty");
+    assert(bytesEq(escapedText(ctx, bytesOf("name-7")), bytesOf("name-7")), "plain name passthrough");
+    assert(bytesEq(escapedText(ctx, bytesOf("hello world")), bytesOf("hello world")), "sentence passthrough");
+    assert(bytesEq(escapedText(ctx, bytesOf("é😀")), bytesOf("é😀")), "unicode passthrough");
+}
+
+test fn escapeTableExact() {
+    let ctx = newCtx();
+    assert(bytesEq(escapedText(ctx, bytesOf("a\"b")), bytesOf("a\\\"b")), "quote escaped");
+    assert(bytesEq(escapedText(ctx, bytesOf("a\\b")), bytesOf("a\\\\b")), "backslash escaped");
+    let mixed: Array<Int> = [97, 10, 98, 13, 99, 9, 100];
+    let mixedWant: Array<Int> = [97, 92, 110, 98, 92, 114, 99, 92, 116, 100];
+    assert(bytesEq(escapedText(ctx, mixed), mixedWant), "lf cr tab escaped");
+    let bsff: Array<Int> = [8, 12];
+    let bsffWant: Array<Int> = [92, 98, 92, 102];
+    assert(bytesEq(escapedText(ctx, bsff), bsffWant), "backspace formfeed escaped");
+    let ctrl: Array<Int> = [1, 31];
+    assert(bytesEq(escapedText(ctx, ctrl), bytesOf("\\u0001\\u001f")), "control bytes unicode escaped");
+    let nul: Array<Int> = [0];
+    assert(bytesEq(escapedText(ctx, nul), bytesOf("\\u0000")), "nul escaped");
+    let del: Array<Int> = [120, 127, 121];
+    assert(bytesEq(escapedText(ctx, del), del), "del passes through raw");
+}
+
+test fn escapeMixedRuns() {
+    let ctx = newCtx();
+    assert(bytesEq(escapedText(ctx, bytesOf("ab\"cd\\ef\ngh")), bytesOf("ab\\\"cd\\\\ef\\ngh")), "mixed runs exact");
+    assert(bytesEq(escapedText(ctx, bytesOf("\"")), bytesOf("\\\"")), "single quote");
+    assert(bytesEq(escapedText(ctx, bytesOf("\n")), bytesOf("\\n")), "single newline");
+}
+
+fn floatTextOf(ctx: RtNativeJsonContext, f: Float): String {
+    let w = ctx.anyBox(2, f.toBits());
+    let res = ctx.stringify(w);
+    assert(res.ok, "float write ok");
+    return res.text;
+}
+
+test fn floatIntoMatchesFmtFloat() {
+    let ctx = newCtx();
+    assert(floatTextOf(ctx, 0.0) == "0.0", "zero");
+    assert(floatTextOf(ctx, -0.0) == "-0.0", "negative zero");
+    assert(floatTextOf(ctx, 1.5) == "1.5", "one point five");
+    assert(floatTextOf(ctx, -0.005) == "-0.005", "negative small");
+    assert(floatTextOf(ctx, 3.1415) == "3.1415", "pi approx");
+    assert(floatTextOf(ctx, 3.0) == "3.0", "integral three");
+    assert(floatTextOf(ctx, 1000.0) == "1000.0", "integral thousand");
+    assert(floatTextOf(ctx, 1e20) == "100000000000000000000.0", "integral 1e20 expanded");
+    assert(floatTextOf(ctx, -12.0) == "-12.0", "integral negative");
+    assert(floatTextOf(ctx, 3.25) == "3.25", "three twenty five");
+    assert(floatTextOf(ctx, Float.fromBits(9221120237041090560)) == "null", "nan writes null");
+    assert(floatTextOf(ctx, Float.fromBits(9218868437227405312)) == "null", "infinity writes null");
+    assert(floatTextOf(ctx, Float.fromBits(-4503599627370496)) == "null", "negative infinity writes null");
+}
+
+test fn floatCacheRepeatStable() {
+    let ctx = newCtx();
+    assert(floatTextOf(ctx, 1.5) == "1.5", "first 1.5");
+    let i = 0;
+    while i < 20 {
+        assert(floatTextOf(ctx, 1.5) == "1.5", "repeat 1.5 stable");
+        assert(floatTextOf(ctx, 2.5) == "2.5", "repeat 2.5 stable");
+        i = i + 1;
+    }
+    assert(floatTextOf(ctx, 1.5) == "1.5", "final 1.5 stable");
+}
+
+test fn pushIntExact() {
+    let ctx = newCtx();
+    let values: Array<Int> = [0, 7, -7, 12345, 9223372036854775807, 0 - 9223372036854775807 - 1, 1, -1, 10, -10, 100, 2147483647, -2147483648];
+    let i = 0;
+    while i < values.length() {
+        let n = values[i];
+        let w = ctx.anyBox(0, n);
+        let res = ctx.stringify(w);
+        assert(res.ok, "int write ok");
+        assert(res.text == n.toString(), "int text exact for " + n.toString());
+        i = i + 1;
+    }
+}
+
+class JsonMapBox {
+    let reg: RtJsonMapRegistry;
+
+    init() {
+        this.reg = new RtJsonMapRegistry();
+    }
+}
+
+fn jsonMapBox(): JsonMapBox {
+    static let box: JsonMapBox = new JsonMapBox();
+    return box;
+}
+
+fn jsonMapWorker(): Int {
+    let marker = AtomicInt.byId(761552100).fetchAdd(1);
+    Barrier.byId(761552101, 4).wait();
+    let reg = jsonMapBox().reg;
+    let code = 0;
+    let i = 0;
+    while i < 250 {
+        let addr = 2097152 + marker * 1000000 + i * 16;
+        reg.add(addr);
+        if reg.containsAddr(addr) {
+            code = code + 1;
+        }
+        reg.remove(addr);
+        if !reg.containsAddr(addr) {
+            code = code + 1;
+        }
+        i = i + 1;
+    }
+    AtomicInt.byId(761552120 + marker).set(code);
+    return marker;
+}
+
+test fn jsonMapsParallelBalance() {
+    AtomicInt.byId(761552100).set(0);
+    let m = 0;
+    while m < 4 {
+        AtomicInt.byId(761552120 + m).set(-1);
+        m = m + 1;
+    }
+    let w1 = Thread.spawn(jsonMapWorker);
+    let w2 = Thread.spawn(jsonMapWorker);
+    let w3 = Thread.spawn(jsonMapWorker);
+    let w4 = Thread.spawn(jsonMapWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 + r2 + r3 + r4 == 6, "markers distinct");
+    let k = 0;
+    while k < 4 {
+        assert(AtomicInt.byId(761552120 + k).get() == 500, "worker add contains remove balance");
+        k = k + 1;
+    }
+    assert(jsonMapBox().reg.count() == 0, "registry empty after workers");
+}
+
+test fn jsonUpgradedMapRepeatedCyclesDoNotDrift() {
+    let ctx = newCtx();
+    let res = ctx.jsonParseNative(bytesOf("\u{7b}\"a\":\u{7b}\"b\":42\u{7d},\"z\":1\u{7d}"));
+    assert(res.ok, "parse ok");
+    let root = ctx.jsonUnwrap(res.word);
+    assert(root.ok, "unwrap root proxy");
+    let rootWord = root.word;
+    let up = ctx.tapeUpgrade(rootWord);
+    assert(up >= 0 && ctx.lastError == "", "upgrade ok");
+    let ka = ctx.boxStrBytes(bytesOf("a"));
+    let kb = ctx.boxStrBytes(bytesOf("b"));
+    let kz = ctx.boxStrBytes(bytesOf("z"));
+    let iter = 0;
+    while iter < 1000 {
+        let alias = ctx.gmapGetAny(up, ka);
+        assert(ctx.tapes.isHandle(alias), "alias is a tape handle");
+        let a = ctx.jsonUnwrap(alias);
+        assert(a.ok, "first unwrap ok");
+        let aAgain = ctx.jsonUnwrap(alias);
+        assert(aAgain.ok, "second unwrap ok");
+        assert(a.word == aAgain.word, "both unwraps agree");
+        let v = ctx.gmapGetAny(a.word, kb);
+        let s = ctx.stringify(v);
+        assert(s.ok && s.text == "42", "nested value stringifies to 42");
+        ctx.gmapFree(aAgain.word);
+        ctx.gmapFree(a.word);
+        assert(ctx.tapes.refCountOf(rootWord) == 1, "entry refcount does not drift");
+        iter = iter + 1;
+    }
+    let z = ctx.gmapGetAny(up, kz);
+    let zs = ctx.stringify(z);
+    assert(zs.ok && zs.text == "1", "sibling value still 1");
+    let whole = ctx.stringify(up);
+    assert(whole.ok && whole.text == "\u{7b}\"a\":\u{7b}\"b\":42\u{7d},\"z\":1\u{7d}", "upgraded root text stable");
+    ctx.gmapFree(rootWord);
+    ctx.anyRelease(ka);
+    ctx.anyRelease(kb);
+    ctx.anyRelease(kz);
+}
+
+test fn nativeWriterDepthErrorPartialText() {
+    let ctx = newCtx();
+    let w = ctx.anyBox(0, 7);
+    let i = 0;
+    while i < 70 {
+        let elems: Array<Int> = [];
+        elems.push(w);
+        w = ctx.trackArray(elems, 0);
+        i = i + 1;
+    }
+    let res = ctx.stringify(w);
+    assert(!res.ok, "depth chain fails");
+    assert(res.errorMsg == "json max depth exceeded", "depth error message exact");
+    assert(res.bytes.length() == 65, "partial text is 65 open brackets");
+    let j = 0;
+    while j < res.bytes.length() {
+        assert(res.bytes[j] == 91, "partial prefix all brackets");
+        j = j + 1;
+    }
+}
+
+test fn valueRoundTripLossyString() {
+    let raw: Array<Int> = [123, 34, 115, 34, 58, 34, 255, 65, 34, 125];
+    let parsed = JsonTape.parseTape(ByteBuffer.fromArray(raw));
+    assert(parsed.ok, "invalid utf8 doc parses as tape");
+    let vctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    let vr = vctx.jsonFromTape(parsed.doc, 0);
+    assert(vr.ok, "jsonFromTape ok");
+    let wr = vctx.jsonWrite(vr.value);
+    assert(wr.ok, "value jsonWrite ok");
+    let want: Array<Int> = [123, 34, 115, 34, 58, 34, 239, 191, 189, 65, 34, 125];
+    assert(bytesEq(bytesOf(wr.text), want), "lossy replacement in value write");
+    let viaTape = JsonTape.writeDoc(parsed.doc, 0);
+    assert(viaTape == "\u{7b}\"s\":\"<invalid>\"\u{7d}", "tape writer invalid placeholder differs by design");
+}
+
+test fn truncatedSequenceAtPoolEndIsInvalid() {
+    let ctx = newCtx();
+    let w = ctx.boxStrLossy([195]);
+    let res = ctx.stringify(w);
+    assert(res.ok, "lossy single lead byte writes");
+    let want: Array<Int> = [34, 239, 191, 189, 34];
+    assert(bytesEq(res.bytes, want), "truncated sequence becomes one replacement char");
+}
+
+test fn stringifyIntoChunkAtomicOverflow() {
+    let ctx = newCtx();
+    let w = ctx.anyBox(0, 12345);
+    let buf = RtByteBuffer.alloc(4);
+    let res = ctx.stringifyInto(w, buf, 0);
+    assert(!res.ok, "overflow fails");
+    assert(res.errorMsg == "byte buffer out of bounds", "overflow message exact");
+    assert(buf.bytesData.length() == 4, "buffer shape kept");
+    let i = 0;
+    while i < 4 {
+        assert(buf.bytesData[i] == 0, "int chunk not partially written");
+        i = i + 1;
+    }
+    let buf2 = RtByteBuffer.alloc(5);
+    let res2 = ctx.stringifyInto(w, buf2, 0);
+    assert(res2.ok && res2.written == 5, "exact fit writes");
+    assert(buf2.bytesData[0] == 49 && buf2.bytesData[4] == 53, "exact fit bytes");
+}

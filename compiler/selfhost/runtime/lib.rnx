@@ -2184,7 +2184,7 @@ fn validUtf8Bytes(pool: Array<Int>, start: Int, len: Int): Bool {
         } else {
             return false;
         }
-        if i + need >= end + 1 {
+        if i + need >= end {
             return false;
         }
         let j = 1;
@@ -3174,6 +3174,15 @@ export class TapeHandleTable {
             return -1;
         }
         return this.entryRefs[at].get();
+    }
+
+    fn docOf(handle: Int): JsonDoc {
+        let id = TapeHandleTable.idOf(handle);
+        let at = this.findById(id);
+        if at < 0 {
+            return emptyTapeDoc();
+        }
+        return this.entryDocs[at];
     }
 }
 
@@ -10389,5 +10398,1587 @@ export class RtStdioFdMap {
             return "fin-removed";
         }
         return "fin-absent";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native JSON writer (Phase 10r), loBound compiler/runtime/src/native/
+// collections.rs lines 426-1768 (hosted copy) and the tape registry in
+// json_tape.rs lines 907-1214: JsonSink formatting (push int, escape,
+// float), json_write_native dispatch, json_write_gmap over a snapshot
+// with post-write releases, json_write_tape_map with its fast/slow
+// upgraded-map consultation, tape_to_any / tape_upgrade materialization,
+// rnx_json_parse proxy wrap, rnx_json_unwrap, and the stringify entry
+// points. Words stay raw Int bit patterns exactly as in Rust; heap
+// objects are modeled by explicit synthetic addresses in per-context
+// registries (boxes, string pool, generic maps, tracked arrays), which
+// keeps word dumps byte-stable across the oracle and this port.
+// Substrate modeled, not ported: ANY_BOXES shard locks (membership is a
+// scan here), the 64 json-map shards (one list; shard choice is
+// unobservable), heap_tracked header-word dereference (registry lookup
+// by exact address; synthetic addresses pass every Rust guard),
+// any_box_addr threadlocal image for inline words (unobservable on the
+// writer paths: inline words return earlier or fail the str-marker
+// test), the rendered-float memo (perf only), and string/block storage
+// (the string pool stands in for str_alloc blocks). Depth failure
+// returns an error result with the partial bytes in place of the Rust
+// panic-abort; a gmap frame whose nested write fails skips its
+// post-write releases, matching abort semantics.
+
+const RTJSON_INLINE_NONE: Int = -1;
+const RTJSON_INLINE_INT: Int = 0;
+const RTJSON_INLINE_BOOL: Int = 1;
+const RTJSON_INLINE_UINT: Int = 2;
+
+const RTJSON_TOP_INT: Int = -2305843009213693952;
+const RTJSON_TOP_BOOL: Int = -4611686018427387904;
+const RTJSON_TOP_UINT: Int = -6917529027641081856;
+const RTJSON_TOP_CHECK: Int = 1441151880758558720;
+const RTJSON_PAYLOAD_MASK: Int = 36028797018963967;
+const RTJSON_INLINE_INT_MIN: Int = -18014398509481984;
+const RTJSON_INLINE_INT_MAX: Int = 18014398509481983;
+const RTJSON_INLINE_UINT_MAX: Int = 36028797018963967;
+const RTJSON_MIN_HEAP: Int = 4096;
+const RTJSON_MAX_DEPTH: Int = 64;
+
+const RTJSON_DTOR_ELEM: Int = 0;
+const RTJSON_DTOR_PROXY: Int = 1;
+const RTJSON_DTOR_OTHER: Int = 2;
+
+fn rtJsonInlineTag(word: Int): Int {
+    if ((word >> 58) & 7) != 5 {
+        return RTJSON_INLINE_NONE;
+    }
+    let top = (word >> 61) & 7;
+    let marker = word & 7;
+    if top == 7 && marker == 1 {
+        return RTJSON_INLINE_INT;
+    }
+    if top == 6 && marker == 2 {
+        return RTJSON_INLINE_BOOL;
+    }
+    if top == 5 && marker == 5 {
+        return RTJSON_INLINE_UINT;
+    }
+    return RTJSON_INLINE_NONE;
+}
+
+fn rtJsonInlinePayload(word: Int, tag: Int): Int {
+    let low = (word >> 3) & RTJSON_PAYLOAD_MASK;
+    if tag == RTJSON_INLINE_INT {
+        if low >= 18014398509481984 {
+            return low - 36028797018963968;
+        }
+        return low;
+    }
+    if tag == RTJSON_INLINE_BOOL {
+        return (word >> 3) & 1;
+    }
+    return low;
+}
+
+fn rtJsonInlineEncode(tag: Int, payload: Int): Int {
+    if tag == RTJSON_INLINE_INT {
+        if payload >= RTJSON_INLINE_INT_MIN && payload <= RTJSON_INLINE_INT_MAX {
+            return RTJSON_TOP_INT | RTJSON_TOP_CHECK | ((payload & RTJSON_PAYLOAD_MASK) << 3) | 1;
+        }
+        return 0;
+    }
+    if tag == RTJSON_INLINE_BOOL {
+        let bit = 0;
+        if payload != 0 {
+            bit = 1;
+        }
+        return RTJSON_TOP_BOOL | RTJSON_TOP_CHECK | (bit << 3) | 2;
+    }
+    if tag == RTJSON_INLINE_UINT {
+        if payload >= 0 && payload <= RTJSON_INLINE_UINT_MAX {
+            return RTJSON_TOP_UINT | RTJSON_TOP_CHECK | (payload << 3) | 5;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+fn rtJsonPushInt(acc: Array<Int>, n: Int): Void {
+    let text = RtIoLogic.decI64(n);
+    let bytes = rtBytesOfText(text);
+    let i = 0;
+    while i < bytes.length() {
+        acc.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn rtJsonPushText(acc: Array<Int>, text: String): Void {
+    let bytes = rtBytesOfText(text);
+    let i = 0;
+    while i < bytes.length() {
+        acc.push(bytes[i]);
+        i = i + 1;
+    }
+}
+
+fn rtJsonEscapeInto(acc: Array<Int>, bytes: Array<Int>): Void {
+    let hex = "0123456789abcdef";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        if b == 34 {
+            acc.push(92);
+            acc.push(34);
+        } else if b == 92 {
+            acc.push(92);
+            acc.push(92);
+        } else if b == 10 {
+            acc.push(92);
+            acc.push(110);
+        } else if b == 13 {
+            acc.push(92);
+            acc.push(114);
+        } else if b == 9 {
+            acc.push(92);
+            acc.push(116);
+        } else if b == 8 {
+            acc.push(92);
+            acc.push(98);
+        } else if b == 12 {
+            acc.push(92);
+            acc.push(102);
+        } else if b <= 31 {
+            acc.push(92);
+            acc.push(117);
+            acc.push(48);
+            acc.push(48);
+            acc.push(hex.charCodeAt((b >> 4) & 15));
+            acc.push(hex.charCodeAt(b & 15));
+        } else {
+            acc.push(b);
+        }
+        i = i + 1;
+    }
+}
+
+export class RtNativeJsonResult {
+    let ok: Bool;
+    let bytes: Array<Int>;
+    let text: String;
+    let errorMsg: String;
+    let written: Int;
+
+    init(ok: Bool, bytes: Array<Int>, text: String, errorMsg: String, written: Int) {
+        this.ok = ok;
+        this.bytes = bytes;
+        this.text = text;
+        this.errorMsg = errorMsg;
+        this.written = written;
+    }
+}
+
+export class RtNativeJsonWordResult {
+    let ok: Bool;
+    let word: Int;
+    let errorMsg: String;
+
+    init(ok: Bool, word: Int, errorMsg: String) {
+        this.ok = ok;
+        this.word = word;
+        this.errorMsg = errorMsg;
+    }
+}
+
+export class RtJsonMapRegistry {
+    let addrs: Array<Int>;
+    let mutex: Mutex;
+
+    init() {
+        this.addrs = [];
+        let mid = AtomicInt.byId(761551001).fetchAdd(1);
+        this.mutex = Mutex.byId(761551000 + mid);
+    }
+
+    fn add(addr: Int): Void {
+        this.mutex.lock();
+        let found = false;
+        let i = 0;
+        while i < this.addrs.length() {
+            if this.addrs[i] == addr {
+                found = true;
+            }
+            i = i + 1;
+        }
+        if !found {
+            this.addrs.push(addr);
+        }
+        this.mutex.unlock();
+    }
+
+    fn remove(addr: Int): Void {
+        this.mutex.lock();
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.addrs.length() {
+            if this.addrs[i] != addr {
+                out.push(this.addrs[i]);
+            }
+            i = i + 1;
+        }
+        this.addrs = out;
+        this.mutex.unlock();
+    }
+
+    fn containsAddr(addr: Int): Bool {
+        this.mutex.lock();
+        let found = false;
+        let i = 0;
+        while i < this.addrs.length() {
+            if this.addrs[i] == addr {
+                found = true;
+            }
+            i = i + 1;
+        }
+        this.mutex.unlock();
+        return found;
+    }
+
+    fn count(): Int {
+        this.mutex.lock();
+        let n = this.addrs.length();
+        this.mutex.unlock();
+        return n;
+    }
+}
+
+export class RtNativeJsonContext {
+    let tapes: TapeHandleTable;
+    let boxAddrs: Array<Int>;
+    let boxPayloads: Array<Int>;
+    let boxCounts: Array<Int>;
+    let nextBoxAddr: Int;
+    let strPtrs: Array<Int>;
+    let strPool: Array<Array<Int>>;
+    let nextStrPtr: Int;
+    let mapAddrs: Array<Int>;
+    let mapKeys: Array<Array<Int>>;
+    let mapVals: Array<Array<Int>>;
+    let mapActive: Array<Array<Bool>>;
+    let nextMapAddr: Int;
+    let jsonMaps: RtJsonMapRegistry;
+    let heapAddrs: Array<Int>;
+    let heapKinds: Array<Int>;
+    let heapDtors: Array<Int>;
+    let heapElems: Array<RtNativeArray>;
+    let heapCounts: Array<Int>;
+    let nextHeapAddr: Int;
+    let events: Array<String>;
+    let writeError: String;
+    let lastError: String;
+    let sinkLimit: Int;
+    let sinkOverflow: Bool;
+
+    init(tapes: TapeHandleTable) {
+        this.tapes = tapes;
+        this.boxAddrs = [];
+        this.boxPayloads = [];
+        this.boxCounts = [];
+        this.nextBoxAddr = 1048576;
+        this.strPtrs = [];
+        this.strPool = [];
+        this.nextStrPtr = 4194304;
+        this.mapAddrs = [];
+        this.mapKeys = [];
+        this.mapVals = [];
+        this.mapActive = [];
+        this.nextMapAddr = 2097152;
+        this.jsonMaps = new RtJsonMapRegistry();
+        this.heapAddrs = [];
+        this.heapKinds = [];
+        this.heapDtors = [];
+        this.heapElems = [];
+        this.heapCounts = [];
+        this.nextHeapAddr = 3145728;
+        this.events = [];
+        this.writeError = "";
+        this.lastError = "";
+        this.sinkLimit = -1;
+        this.sinkOverflow = false;
+    }
+
+    fn sinkPush(acc: Array<Int>, chunk: Array<Int>): Bool {
+        if this.sinkLimit >= 0 && acc.length() + chunk.length() > this.sinkLimit {
+            this.sinkOverflow = true;
+            return false;
+        }
+        let i = 0;
+        while i < chunk.length() {
+            acc.push(chunk[i]);
+            i = i + 1;
+        }
+        return true;
+    }
+
+    fn sinkPushByte(acc: Array<Int>, b: Int): Bool {
+        let chunk: Array<Int> = [];
+        chunk.push(b);
+        return this.sinkPush(acc, chunk);
+    }
+
+    fn sinkPushText(acc: Array<Int>, text: String): Bool {
+        return this.sinkPush(acc, rtBytesOfText(text));
+    }
+
+    fn sinkPushInt(acc: Array<Int>, n: Int): Bool {
+        return this.sinkPush(acc, rtBytesOfText(RtIoLogic.decI64(n)));
+    }
+
+    fn escapeIntoSink(acc: Array<Int>, bytes: Array<Int>): Bool {
+        let hex = "0123456789abcdef";
+        let start = 0;
+        let i = 0;
+        while i < bytes.length() {
+            let b = bytes[i];
+            let repCode = -1;
+            if b == 34 {
+                repCode = 34;
+            } else if b == 92 {
+                repCode = 92;
+            } else if b == 10 {
+                repCode = 110;
+            } else if b == 13 {
+                repCode = 114;
+            } else if b == 9 {
+                repCode = 116;
+            } else if b == 8 {
+                repCode = 98;
+            } else if b == 12 {
+                repCode = 102;
+            }
+            if repCode == -1 && b > 31 {
+                i = i + 1;
+                continue;
+            }
+            if start < i {
+                let run: Array<Int> = [];
+                let j = start;
+                while j < i {
+                    run.push(bytes[j]);
+                    j = j + 1;
+                }
+                if !this.sinkPush(acc, run) {
+                    return false;
+                }
+            }
+            if repCode >= 0 {
+                let rep: Array<Int> = [];
+                rep.push(92);
+                rep.push(repCode);
+                if !this.sinkPush(acc, rep) {
+                    return false;
+                }
+            } else {
+                let rep2: Array<Int> = [];
+                rep2.push(92);
+                rep2.push(117);
+                rep2.push(48);
+                rep2.push(48);
+                rep2.push(hex.charCodeAt((b >> 4) & 15));
+                rep2.push(hex.charCodeAt(b & 15));
+                if !this.sinkPush(acc, rep2) {
+                    return false;
+                }
+            }
+            i = i + 1;
+            start = i;
+        }
+        if start < bytes.length() {
+            let tail: Array<Int> = [];
+            let j2 = start;
+            while j2 < bytes.length() {
+                tail.push(bytes[j2]);
+                j2 = j2 + 1;
+            }
+            if !this.sinkPush(acc, tail) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn hex(word: Int): String {
+        return hexWord16(word);
+    }
+
+    fn boxIndexOfAddr(addr: Int): Int {
+        let i = 0;
+        while i < this.boxAddrs.length() {
+            if this.boxAddrs[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn boxAddrOf(word: Int): Int {
+        if word >= 0 && word < RTJSON_MIN_HEAP {
+            return -1;
+        }
+        if (word & 7) == 0 {
+            return -1;
+        }
+        if rtJsonInlineTag(word) >= 0 {
+            return -1;
+        }
+        let addr = word & (0 - 8);
+        if this.boxIndexOfAddr(addr) >= 0 {
+            return addr;
+        }
+        return -1;
+    }
+
+    fn boxPayloadOf(word: Int): Int {
+        let at = this.boxIndexOfAddr(word & (0 - 8));
+        if at < 0 {
+            return 0;
+        }
+        return this.boxPayloads[at];
+    }
+
+    fn boxCountOf(word: Int): Int {
+        let at = this.boxIndexOfAddr(word & (0 - 8));
+        if at < 0 {
+            return -1;
+        }
+        return this.boxCounts[at];
+    }
+
+    fn heapIndexOf(word: Int): Int {
+        let i = 0;
+        while i < this.heapAddrs.length() {
+            if this.heapAddrs[i] == word {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn heapTracked(word: Int): Bool {
+        return this.heapIndexOf(word) >= 0;
+    }
+
+    fn wordLtMinHeap(word: Int): Bool {
+        return word >= 0 && word < RTJSON_MIN_HEAP;
+    }
+
+    fn anyRetain(word: Int): Void {
+        if this.boxAddrOf(word) >= 0 {
+            let at = this.boxIndexOfAddr(word & (0 - 8));
+            this.boxCounts[at] = this.boxCounts[at] + 1;
+            this.events.push("ret:" + this.hex(word));
+            return;
+        }
+        let hat = this.heapIndexOf(word);
+        if hat >= 0 {
+            this.heapCounts[hat] = this.heapCounts[hat] + 1;
+            this.events.push("ret:" + this.hex(word));
+        }
+    }
+
+    fn anyRelease(word: Int): Void {
+        let addr = this.boxAddrOf(word);
+        if addr >= 0 {
+            let at = this.boxIndexOfAddr(addr);
+            this.events.push("rel:" + this.hex(word));
+            this.boxCounts[at] = this.boxCounts[at] - 1;
+            if this.boxCounts[at] == 0 {
+                let payload = this.boxPayloads[at];
+                if (word & 7) == 4 && payload != 0 && (payload & 7) == 0 {
+                    this.events.push("strrel:" + this.hex(payload));
+                }
+                this.events.push("boxfree:" + this.hex(addr));
+                this.removeBoxAt(at);
+            }
+            return;
+        }
+        let hat = this.heapIndexOf(word);
+        if hat >= 0 {
+            this.events.push("rel:" + this.hex(word));
+            this.heapCounts[hat] = this.heapCounts[hat] - 1;
+            if this.heapCounts[hat] == 0 {
+                let arr = this.heapElems[hat];
+                let kindCode = this.heapKinds[hat];
+                let dtorCode = this.heapDtors[hat];
+                let elems: Array<Int> = [];
+                let i = 0;
+                while i < arr.lenVal {
+                    elems.push(arr.getUnchecked(i, 8));
+                    i = i + 1;
+                }
+                this.removeHeapAt(hat);
+                if kindCode == 1 && dtorCode != RTJSON_DTOR_OTHER {
+                    let j = 0;
+                    while j < elems.length() {
+                        this.jsonReleaseBits(elems[j]);
+                        j = j + 1;
+                    }
+                }
+                if kindCode == 1 {
+                    this.events.push("arrfree:" + this.hex(word));
+                } else {
+                    this.events.push("heapfree:" + this.hex(word));
+                }
+            }
+        }
+    }
+
+    fn removeBoxAt(at: Int): Void {
+        let addrs: Array<Int> = [];
+        let payloads: Array<Int> = [];
+        let counts: Array<Int> = [];
+        let i = 0;
+        while i < this.boxAddrs.length() {
+            if i != at {
+                addrs.push(this.boxAddrs[i]);
+                payloads.push(this.boxPayloads[i]);
+                counts.push(this.boxCounts[i]);
+            }
+            i = i + 1;
+        }
+        this.boxAddrs = addrs;
+        this.boxPayloads = payloads;
+        this.boxCounts = counts;
+    }
+
+    fn gkeyRetain(word: Int): Void {
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        if this.wordLtMinHeap(word) {
+            return;
+        }
+        if word != 0 && (this.boxAddrOf(word) >= 0 || this.heapTracked(word)) {
+            this.anyRetain(word);
+        }
+    }
+
+    fn gkeyRelease(word: Int): Void {
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        if this.wordLtMinHeap(word) {
+            return;
+        }
+        if word != 0 && (this.boxAddrOf(word) >= 0 || this.heapTracked(word)) {
+            this.anyRelease(word);
+        }
+    }
+
+    fn gvalRetain(word: Int): Void {
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        if this.wordLtMinHeap(word) {
+            return;
+        }
+        if word != 0 && (this.boxAddrOf(word) >= 0 || this.heapTracked(word)) {
+            this.anyRetain(word);
+        }
+    }
+
+    fn gvalRelease(word: Int): Void {
+        if rtJsonInlineTag(word) >= 0 {
+            return;
+        }
+        if this.wordLtMinHeap(word) {
+            return;
+        }
+        if word != 0 && (this.boxAddrOf(word) >= 0 || this.heapTracked(word)) {
+            this.anyRelease(word);
+        }
+    }
+
+    fn jsonMapAdd(addr: Int): Void {
+        this.jsonMaps.add(addr);
+    }
+
+    fn jsonMapHas(addr: Int): Bool {
+        return this.jsonMaps.containsAddr(addr);
+    }
+
+    fn jsonMapRemove(addr: Int): Void {
+        this.jsonMaps.remove(addr);
+    }
+
+    fn jsonMapContains(word: Int): Bool {
+        if word == 0 {
+            return false;
+        }
+        if rtJsonInlineTag(word) >= 0 {
+            return false;
+        }
+        if (word & 7) != 0 {
+            return false;
+        }
+        return this.jsonMaps.containsAddr(word);
+    }
+
+    fn allocStrPtr(bytes: Array<Int>): Int {
+        let ptr = this.nextStrPtr;
+        this.nextStrPtr = this.nextStrPtr + 16;
+        this.strPtrs.push(ptr);
+        this.strPool.push(rtCopyBytes(bytes));
+        return ptr;
+    }
+
+    fn nativeStrBytes(payload: Int): Array<Int> {
+        if payload == 0 {
+            return[];
+        }
+        let i = 0;
+        while i < this.strPtrs.length() {
+            if this.strPtrs[i] == payload {
+                return rtCopyBytes(this.strPool[i]);
+            }
+            i = i + 1;
+        }
+        return[];
+    }
+
+    fn nativeStrLossyBytes(payload: Int): Array<Int> {
+        return rtLossyUtf8(this.nativeStrBytes(payload));
+    }
+
+    fn boxCreate(marker: Int, payload: Int): Int {
+        let addr = this.nextBoxAddr;
+        this.nextBoxAddr = this.nextBoxAddr + 16;
+        if marker == 4 && payload != 0 && (payload & 7) == 0 {
+            this.events.push("strret:" + this.hex(payload));
+        }
+        this.boxAddrs.push(addr);
+        this.boxPayloads.push(payload);
+        this.boxCounts.push(1);
+        return addr | marker;
+    }
+
+    fn anyBox(tag: Int, payload: Int): Int {
+        let wantInline = RTJSON_INLINE_NONE;
+        let marker = 0;
+        if tag == 0 {
+            wantInline = RTJSON_INLINE_INT;
+            marker = 1;
+        } else if tag == 1 {
+            wantInline = RTJSON_INLINE_BOOL;
+            marker = 2;
+        } else if tag == 2 {
+            marker = 3;
+        } else if tag == 3 {
+            marker = 4;
+        } else if tag == 4 {
+            wantInline = RTJSON_INLINE_UINT;
+            marker = 5;
+        }
+        if wantInline >= 0 && rtJsonInlineTag(payload) == wantInline {
+            return payload;
+        }
+        if rtJsonInlineTag(payload) < 0 && this.boxAddrOf(payload) >= 0 {
+            this.anyRetain(payload);
+            return payload;
+        }
+        if marker == 0 {
+            return payload;
+        }
+        if wantInline >= 0 {
+            let encoded = rtJsonInlineEncode(wantInline, payload);
+            if encoded != 0 {
+                return encoded;
+            }
+        }
+        return this.boxCreate(marker, payload);
+    }
+
+    fn boxStrBytes(bytes: Array<Int>): Int {
+        let ptr = this.allocStrPtr(bytes);
+        let word = this.anyBox(3, ptr);
+        this.events.push("strrel:" + this.hex(ptr));
+        return word;
+    }
+
+    fn boxStrLossy(bytes: Array<Int>): Int {
+        if validUtf8Bytes(bytes, 0, bytes.length()) {
+            return this.boxStrBytes(bytes);
+        }
+        return this.boxStrBytes(rtLossyUtf8(bytes));
+    }
+
+    fn canonKeyOf(word: Int): RtGMapKey {
+        let tag = rtJsonInlineTag(word);
+        if tag == RTJSON_INLINE_INT {
+            return RtGMapKey.keyInt(rtJsonInlinePayload(word, tag));
+        }
+        if tag == RTJSON_INLINE_BOOL {
+            return RtGMapKey.keyBool(rtJsonInlinePayload(word, tag) != 0);
+        }
+        if tag >= 0 {
+            return RtGMapKey.keyObj(word, 0);
+        }
+        if (word & 7) == 0 {
+            return RtGMapKey.keyObj(word, 0);
+        }
+        if this.boxAddrOf(word) >= 0 {
+            let payload = this.boxPayloadOf(word);
+            let marker = word & 7;
+            if marker == 1 {
+                return RtGMapKey.keyInt(payload);
+            }
+            if marker == 2 {
+                return RtGMapKey.keyBool((payload & 1) != 0);
+            }
+            if marker == 3 {
+                let bits = payload;
+                let expBits = (bits >> 52) & 2047;
+                let fracBits = bits & 4503599627370495;
+                if expBits == 2047 && fracBits != 0 {
+                    bits = 9221120237041090560;
+                }
+                return RtGMapKey.keyFloatBits(bits);
+            }
+            return RtGMapKey.keyStrBytes(this.nativeStrLossyBytes(payload));
+        }
+        return RtGMapKey.keyObj(word, 0);
+    }
+
+    fn newGmapAddr(): Int {
+        let addr = this.nextMapAddr;
+        this.nextMapAddr = this.nextMapAddr + 16;
+        this.mapAddrs.push(addr);
+        this.mapKeys.push([]);
+        this.mapVals.push([]);
+        this.mapActive.push([]);
+        return addr;
+    }
+
+    fn mapIndexOf(addr: Int): Int {
+        let i = 0;
+        while i < this.mapAddrs.length() {
+            if this.mapAddrs[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn gmapSet(mapAddr: Int, krepr: Int, vrepr: Int): Void {
+        let at = this.mapIndexOf(mapAddr);
+        if at < 0 {
+            this.lastError = "null map handle";
+            return;
+        }
+        let key = this.canonKeyOf(krepr);
+        let keys = this.mapKeys[at];
+        let i = 0;
+        while i < keys.length() {
+            if this.mapActive[at][i] {
+                if RtGMapKey.keyEq(this.canonKeyOf(keys[i]), key) {
+                    this.gvalRetain(vrepr);
+                    this.gvalRelease(this.mapVals[at][i]);
+                    this.mapVals[at][i] = vrepr;
+                    if keys[i] != krepr {
+                        this.gkeyRetain(krepr);
+                        this.gkeyRelease(keys[i]);
+                        keys[i] = krepr;
+                    }
+                    return;
+                }
+            }
+            i = i + 1;
+        }
+        this.gkeyRetain(krepr);
+        this.gvalRetain(vrepr);
+        keys.push(krepr);
+        this.mapVals[at].push(vrepr);
+        this.mapActive[at].push(true);
+    }
+
+    fn gmapGet(mapAddr: Int, krepr: Int): Int {
+        let at = this.mapIndexOf(mapAddr);
+        if at < 0 {
+            return 0;
+        }
+        let key = this.canonKeyOf(krepr);
+        let i = 0;
+        while i < this.mapKeys[at].length() {
+            if this.mapActive[at][i] {
+                if RtGMapKey.keyEq(this.canonKeyOf(this.mapKeys[at][i]), key) {
+                    let v = this.mapVals[at][i];
+                    this.gvalRetain(v);
+                    return v;
+                }
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn gmapDelete(mapAddr: Int, krepr: Int): Bool {
+        let at = this.mapIndexOf(mapAddr);
+        if at < 0 {
+            return false;
+        }
+        let key = this.canonKeyOf(krepr);
+        let i = 0;
+        while i < this.mapKeys[at].length() {
+            if this.mapActive[at][i] {
+                if RtGMapKey.keyEq(this.canonKeyOf(this.mapKeys[at][i]), key) {
+                    this.mapActive[at][i] = false;
+                    this.gkeyRelease(this.mapKeys[at][i]);
+                    this.gvalRelease(this.mapVals[at][i]);
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn snapshotPairs(mapAddr: Int, keysOut: Array<Int>, valsOut: Array<Int>): Void {
+        let at = this.mapIndexOf(mapAddr);
+        if at < 0 {
+            return;
+        }
+        let i = 0;
+        while i < this.mapKeys[at].length() {
+            if this.mapActive[at][i] {
+                let k = this.mapKeys[at][i];
+                let v = this.mapVals[at][i];
+                this.gkeyRetain(k);
+                this.gvalRetain(v);
+                keysOut.push(k);
+                valsOut.push(v);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn removeMapAt(at: Int): Void {
+        let addrs: Array<Int> = [];
+        let keys: Array<Array<Int>> = [];
+        let vals: Array<Array<Int>> = [];
+        let actives: Array<Array<Bool>> = [];
+        let i = 0;
+        while i < this.mapAddrs.length() {
+            if i != at {
+                addrs.push(this.mapAddrs[i]);
+                keys.push(this.mapKeys[i]);
+                vals.push(this.mapVals[i]);
+                actives.push(this.mapActive[i]);
+            }
+            i = i + 1;
+        }
+        this.mapAddrs = addrs;
+        this.mapKeys = keys;
+        this.mapVals = vals;
+        this.mapActive = actives;
+    }
+
+    fn deepFreeMap(mapAddr: Int): Void {
+        if mapAddr == 0 {
+            return;
+        }
+        this.jsonMapRemove(mapAddr);
+        let at = this.mapIndexOf(mapAddr);
+        if at < 0 {
+            return;
+        }
+        let keys = this.mapKeys[at];
+        let vals = this.mapVals[at];
+        let actives = this.mapActive[at];
+        this.mapKeys[at] = [];
+        this.mapVals[at] = [];
+        this.mapActive[at] = [];
+        let i = 0;
+        while i < keys.length() {
+            if actives[i] {
+                this.anyRelease(keys[i]);
+                let vb = vals[i];
+                if this.jsonMapContains(vb) {
+                    this.deepFreeMap(vb);
+                } else if !this.tapeReleaseElem(vb) {
+                    this.anyRelease(vb);
+                }
+            }
+            i = i + 1;
+        }
+        let at2 = this.mapIndexOf(mapAddr);
+        if at2 >= 0 {
+            this.events.push("mapfree:" + this.hex(mapAddr));
+            this.removeMapAt(at2);
+        }
+    }
+
+    fn tapeFreeMap(handle: Int): Void {
+        let up = this.tapes.releaseWithUpgraded(handle);
+        if up >= 0 && up != 0 {
+            this.deepFreeMap(up);
+        }
+    }
+
+    fn tapeReleaseElem(word: Int): Bool {
+        if this.tapes.releaseFast(word) {
+            return true;
+        }
+        if !this.tapes.isHandle(word) {
+            return false;
+        }
+        this.tapeFreeMap(word);
+        return true;
+    }
+
+    fn jsonReleaseBits(word: Int): Void {
+        if this.jsonMapContains(word) {
+            this.deepFreeMap(word);
+            return;
+        }
+        if this.tapeReleaseElem(word) {
+            return;
+        }
+        this.anyRelease(word);
+    }
+
+    fn gmapFree(word: Int): Void {
+        this.lastError = "";
+        if word == 0 {
+            return;
+        }
+        if this.jsonMapContains(word) {
+            this.deepFreeMap(word);
+            return;
+        }
+        if this.tapes.isHandle(word) {
+            this.tapeFreeMap(word);
+            return;
+        }
+        let at = this.mapIndexOf(word);
+        if at < 0 {
+            this.lastError = "null map handle";
+            return;
+        }
+        let i = 0;
+        while i < this.mapKeys[at].length() {
+            if this.mapActive[at][i] {
+                this.gkeyRelease(this.mapKeys[at][i]);
+                this.gvalRelease(this.mapVals[at][i]);
+            }
+            i = i + 1;
+        }
+        this.events.push("mapfree:" + this.hex(word));
+        this.removeMapAt(at);
+    }
+
+    fn reserveHeapAddr(): Int {
+        let addr = this.nextHeapAddr;
+        this.nextHeapAddr = this.nextHeapAddr + 4096;
+        return addr;
+    }
+
+    fn registerArrayAddr(addr: Int, elems: Array<Int>, dtorCode: Int): Int {
+        let arr = RtNativeArray.newArray(elems.length(), 8);
+        let i = 0;
+        while i < elems.length() {
+            arr.push(elems[i], 8);
+            i = i + 1;
+        }
+        this.heapAddrs.push(addr);
+        this.heapKinds.push(1);
+        this.heapDtors.push(dtorCode);
+        this.heapElems.push(arr);
+        this.heapCounts.push(1);
+        return addr;
+    }
+
+    fn trackArray(elems: Array<Int>, dtorCode: Int): Int {
+        return this.registerArrayAddr(this.reserveHeapAddr(), elems, dtorCode);
+    }
+
+    fn trackOther(kindCode: Int): Int {
+        let addr = this.nextHeapAddr;
+        this.nextHeapAddr = this.nextHeapAddr + 4096;
+        this.heapAddrs.push(addr);
+        this.heapKinds.push(kindCode);
+        this.heapDtors.push(RTJSON_DTOR_OTHER);
+        this.heapElems.push(RtNativeArray.newArray(0, 8));
+        this.heapCounts.push(1);
+        return addr;
+    }
+
+    fn allocUntrackedAddr(): Int {
+        let addr = this.nextHeapAddr;
+        this.nextHeapAddr = this.nextHeapAddr + 4096;
+        return addr;
+    }
+
+    fn untrack(word: Int): Void {
+        let at = this.heapIndexOf(word);
+        if at >= 0 {
+            this.removeHeapAt(at);
+        }
+    }
+
+    fn removeHeapAt(at: Int): Void {
+        let addrs: Array<Int> = [];
+        let kinds: Array<Int> = [];
+        let dtors: Array<Int> = [];
+        let elems: Array<RtNativeArray> = [];
+        let counts: Array<Int> = [];
+        let i = 0;
+        while i < this.heapAddrs.length() {
+            if i != at {
+                addrs.push(this.heapAddrs[i]);
+                kinds.push(this.heapKinds[i]);
+                dtors.push(this.heapDtors[i]);
+                elems.push(this.heapElems[i]);
+                counts.push(this.heapCounts[i]);
+            }
+            i = i + 1;
+        }
+        this.heapAddrs = addrs;
+        this.heapKinds = kinds;
+        this.heapDtors = dtors;
+        this.heapElems = elems;
+        this.heapCounts = counts;
+    }
+
+    fn tapeToAny(doc: JsonDoc, idx: Int): Int {
+        let tag = JsonTape.tagAt(doc, idx);
+        if tag == TAPE_NULL {
+            return 0;
+        }
+        if tag == TAPE_BOOL {
+            let b = 0;
+            if JsonTape.boolAt(doc, idx) {
+                b = 1;
+            }
+            return this.anyBox(1, b);
+        }
+        if tag == TAPE_INT {
+            return this.anyBox(0, JsonTape.intAt(doc, idx));
+        }
+        if tag == TAPE_FLOAT {
+            return this.anyBox(2, JsonTape.floatAt(doc, idx).toBits());
+        }
+        if tag == TAPE_STR {
+            return this.boxStrLossy(JsonTape.strBytesAt(doc, idx));
+        }
+        if tag == TAPE_ARRAY {
+            let addr = this.reserveHeapAddr();
+            let elems: Array<Int> = [];
+            let count = JsonTape.arrayCount(doc, idx);
+            let cur = idx + 1;
+            let i = 0;
+            while i < count {
+                elems.push(this.tapeToAny(doc, cur));
+                cur = cur + docNodeWords(doc, cur);
+                i = i + 1;
+            }
+            return this.registerArrayAddr(addr, elems, RTJSON_DTOR_ELEM);
+        }
+        let h = this.tapes.materializeFast(doc, idx);
+        if h < 0 {
+            h = this.tapes.materialize(doc, idx);
+        }
+        return h;
+    }
+
+    fn tapeUpgrade(handle: Int): Int {
+        this.lastError = "";
+        let live = this.tapes.upgradeGet(handle);
+        if live != 0 {
+            return live;
+        }
+        if this.tapes.resolveRoot(handle) < 0 {
+            this.lastError = "null map handle";
+            return -1;
+        }
+        let mapAddr = this.newGmapAddr();
+        this.jsonMapAdd(mapAddr);
+        this.tapes.upgradeSet(handle, mapAddr);
+        let doc = this.tapes.docOf(handle);
+        let root = TapeHandleTable.rootOf(handle);
+        let pairs = JsonTape.objectCount(doc, root);
+        let p = 0;
+        while p < pairs {
+            let k = JsonTape.objectKeyAt(doc, root, p);
+            let v = JsonTape.objectValAt(doc, root, p);
+            let kb = this.boxStrLossy(JsonTape.keyBytesAt(doc, k));
+            let vb = this.tapeToAny(doc, v);
+            this.gmapSet(mapAddr, kb, vb);
+            this.anyRelease(kb);
+            if TapeHandleTable.hasMagic(vb) {
+                this.tapeReleaseElem(vb);
+            } else {
+                this.anyRelease(vb);
+            }
+            p = p + 1;
+        }
+        return mapAddr;
+    }
+
+    fn jsonParseNative(bytes: Array<Int>): RtNativeJsonWordResult {
+        let buf = ByteBuffer.fromArray(rtCopyBytes(bytes));
+        let res = JsonTape.parseTape(buf);
+        if !res.ok {
+            let msg = "";
+            if res.error.isDepth {
+                msg = "json max depth exceeded";
+            } else {
+                msg = "json parse error: " + res.error.msg + " at offset " + res.error.offset.toString();
+            }
+            return new RtNativeJsonWordResult(false, 0, msg);
+        }
+        let word = this.tapeToAny(res.doc, 0);
+        if this.jsonMapContains(word) || this.tapes.isHandle(word) {
+            let elems: Array<Int> = [];
+            elems.push(word);
+            let proxy = this.trackArray(elems, RTJSON_DTOR_PROXY);
+            return new RtNativeJsonWordResult(true, proxy, "");
+        }
+        return new RtNativeJsonWordResult(true, word, "");
+    }
+
+    fn jsonUnwrap(word: Int): RtNativeJsonWordResult {
+        if word == 0 {
+            return new RtNativeJsonWordResult(false, 0, "json object expected");
+        }
+        if this.jsonMapContains(word) || this.tapes.isHandle(word) {
+            if TapeHandleTable.hasMagic(word) {
+                this.tapes.retain(word);
+            }
+            return new RtNativeJsonWordResult(true, word, "");
+        }
+        let at = this.heapIndexOf(word);
+        let isProxy = false;
+        if at >= 0 && this.heapKinds[at] == 1 && this.heapDtors[at] == RTJSON_DTOR_PROXY {
+            isProxy = true;
+        }
+        if !isProxy {
+            return new RtNativeJsonWordResult(false, 0, "json object expected");
+        }
+        if this.heapElems[at].lenVal != 1 {
+            return new RtNativeJsonWordResult(false, 0, "json object expected");
+        }
+        let bits = this.heapElems[at].getUnchecked(0, 8);
+        this.untrack(word);
+        if !this.jsonMapContains(bits) && !this.tapes.isHandle(bits) {
+            return new RtNativeJsonWordResult(false, 0, "json object expected");
+        }
+        return new RtNativeJsonWordResult(true, bits, "");
+    }
+
+    fn writeTapeInto(doc: JsonDoc, idx: Int, depth: Int, acc: Array<Int>): Bool {
+        if depth > RTJSON_MAX_DEPTH {
+            this.writeError = "json max depth exceeded";
+            return false;
+        }
+        let tag = JsonTape.tagAt(doc, idx);
+        if tag == TAPE_NULL {
+            return this.sinkPushText(acc, "null");
+        }
+        if tag == TAPE_BOOL {
+            if JsonTape.boolAt(doc, idx) {
+                return this.sinkPushText(acc, "true");
+            }
+            return this.sinkPushText(acc, "false");
+        }
+        if tag == TAPE_INT {
+            return this.sinkPushInt(acc, JsonTape.intAt(doc, idx));
+        }
+        if tag == TAPE_FLOAT {
+            let f = JsonTape.floatAt(doc, idx);
+            if !rtIsFiniteBits(f.toBits()) {
+                return this.sinkPushText(acc, "null");
+            }
+            return this.sinkPushText(acc, rtJsonFloatText(f));
+        }
+        if tag == TAPE_STR {
+            if !this.sinkPushByte(acc, 34) {
+                return false;
+            }
+            let bytes = JsonTape.strBytesAt(doc, idx);
+            if validUtf8Bytes(bytes, 0, bytes.length()) {
+                if !this.escapeIntoSink(acc, bytes) {
+                    return false;
+                }
+            } else if !this.sinkPushText(acc, "<invalid>") {
+                return false;
+            }
+            return this.sinkPushByte(acc, 34);
+        }
+        if tag == TAPE_ARRAY {
+            if !this.sinkPushByte(acc, 91) {
+                return false;
+            }
+            let count = JsonTape.arrayCount(doc, idx);
+            let cur = idx + 1;
+            let i = 0;
+            let first = true;
+            while i < count {
+                if !first {
+                    if !this.sinkPushByte(acc, 44) {
+                        return false;
+                    }
+                }
+                first = false;
+                if !this.writeTapeInto(doc, cur, depth + 1, acc) {
+                    return false;
+                }
+                cur = cur + docNodeWords(doc, cur);
+                i = i + 1;
+            }
+            return this.sinkPushByte(acc, 93);
+        }
+        if !this.sinkPushByte(acc, 123) {
+            return false;
+        }
+        let pairs = JsonTape.objectCount(doc, idx);
+        let cur2 = idx + 1;
+        let j = 0;
+        let first2 = true;
+        while j < pairs {
+            if !first2 {
+                if !this.sinkPushByte(acc, 44) {
+                    return false;
+                }
+            }
+            first2 = false;
+            if !this.sinkPushByte(acc, 34) {
+                return false;
+            }
+            let k = cur2;
+            let v = cur2 + 1;
+            let kb = JsonTape.keyBytesAt(doc, k);
+            if validUtf8Bytes(kb, 0, kb.length()) {
+                if !this.escapeIntoSink(acc, kb) {
+                    return false;
+                }
+            } else if !this.sinkPushText(acc, "<invalid>") {
+                return false;
+            }
+            if !this.sinkPushByte(acc, 34) {
+                return false;
+            }
+            if !this.sinkPushByte(acc, 58) {
+                return false;
+            }
+            if !this.writeTapeInto(doc, v, depth + 1, acc) {
+                return false;
+            }
+            cur2 = v + docNodeWords(doc, v);
+            j = j + 1;
+        }
+        return this.sinkPushByte(acc, 125);
+    }
+
+    fn writeGmap(mapAddr: Int, depth: Int, acc: Array<Int>): Bool {
+        let keys: Array<Int> = [];
+        let vals: Array<Int> = [];
+        this.snapshotPairs(mapAddr, keys, vals);
+        if !this.sinkPushByte(acc, 123) {
+            return false;
+        }
+        let first = true;
+        let i = 0;
+        while i < keys.length() {
+            let krepr = keys[i];
+            let vbits = vals[i];
+            if this.boxAddrOf(krepr) >= 0 && (krepr & 7) == 4 {
+                let payload = this.boxPayloadOf(krepr);
+                if payload != 0 {
+                    if !first {
+                        if !this.sinkPushByte(acc, 44) {
+                            return false;
+                        }
+                    }
+                    first = false;
+                    if !this.sinkPushByte(acc, 34) {
+                        return false;
+                    }
+                    if !this.escapeIntoSink(acc, this.nativeStrLossyBytes(payload)) {
+                        return false;
+                    }
+                    if !this.sinkPushByte(acc, 34) {
+                        return false;
+                    }
+                    if !this.sinkPushByte(acc, 58) {
+                        return false;
+                    }
+                    if !this.writeNative(vbits, depth + 1, acc) {
+                        return false;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if !this.sinkPushByte(acc, 125) {
+            return false;
+        }
+        let j = 0;
+        while j < keys.length() {
+            this.gkeyRelease(keys[j]);
+            this.gvalRelease(vals[j]);
+            j = j + 1;
+        }
+        return true;
+    }
+
+    fn writeTapeMap(handle: Int, depth: Int, acc: Array<Int>): Bool {
+        let fastRoot = this.tapes.resolveFastRoot(handle);
+        if fastRoot >= 0 {
+            let up = this.tapes.upgradeGet(handle);
+            if up != 0 {
+                return this.writeGmap(up, depth, acc);
+            }
+            let doc = this.tapes.docOf(handle);
+            return this.writeTapeInto(doc, fastRoot, depth, acc);
+        }
+        let upRes = this.tapes.resolveUpgraded(handle);
+        if upRes == -2 {
+            rtJsonPushText(acc, "null");
+            return true;
+        }
+        if upRes > 0 {
+            return this.writeGmap(upRes, depth, acc);
+        }
+        let doc2 = this.tapes.docOf(handle);
+        return this.writeTapeInto(doc2, TapeHandleTable.rootOf(handle), depth, acc);
+    }
+
+    fn writeNative(word: Int, depth: Int, acc: Array<Int>): Bool {
+        if depth > RTJSON_MAX_DEPTH {
+            this.writeError = "json max depth exceeded";
+            return false;
+        }
+        let tag = rtJsonInlineTag(word);
+        if tag >= 0 {
+            let payload = rtJsonInlinePayload(word, tag);
+            if tag == RTJSON_INLINE_BOOL {
+                if payload != 0 {
+                    return this.sinkPushText(acc, "true");
+                }
+                return this.sinkPushText(acc, "false");
+            }
+            return this.sinkPushInt(acc, payload);
+        }
+        if this.boxAddrOf(word) >= 0 {
+            let payload = this.boxPayloadOf(word);
+            let marker = word & 7;
+            if marker == 1 {
+                return this.sinkPushInt(acc, payload);
+            }
+            if marker == 2 {
+                if payload != 0 {
+                    return this.sinkPushText(acc, "true");
+                }
+                return this.sinkPushText(acc, "false");
+            }
+            if marker == 3 {
+                return this.sinkPushText(acc, rtJsonFloatText(Float.fromBits(payload)));
+            }
+            if !this.sinkPushByte(acc, 34) {
+                return false;
+            }
+            if !this.escapeIntoSink(acc, this.nativeStrLossyBytes(payload)) {
+                return false;
+            }
+            return this.sinkPushByte(acc, 34);
+        }
+        if word == 0 {
+            return this.sinkPushText(acc, "null");
+        }
+        if TapeHandleTable.idOf(word) != 0 {
+            if this.tapes.resolveFastRoot(word) >= 0 {
+                return this.writeTapeMap(word, depth, acc);
+            }
+        }
+        if this.jsonMapContains(word) {
+            return this.writeGmap(word, depth, acc);
+        }
+        if this.tapes.isHandle(word) {
+            return this.writeTapeMap(word, depth, acc);
+        }
+        let at = this.heapIndexOf(word);
+        if at >= 0 && this.heapKinds[at] == 1 {
+            if this.heapDtors[at] == RTJSON_DTOR_ELEM {
+                if !this.sinkPushByte(acc, 91) {
+                    return false;
+                }
+                let elems = this.heapElems[at];
+                let i = 0;
+                while i < elems.lenVal {
+                    if i > 0 {
+                        if !this.sinkPushByte(acc, 44) {
+                            return false;
+                        }
+                    }
+                    if !this.writeNative(elems.getUnchecked(i, 8), depth + 1, acc) {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                return this.sinkPushByte(acc, 93);
+            }
+            if this.heapDtors[at] == RTJSON_DTOR_PROXY && this.heapElems[at].lenVal == 1 {
+                return this.writeNative(this.heapElems[at].getUnchecked(0, 8), depth + 1, acc);
+            }
+        }
+        return this.sinkPushText(acc, "null");
+    }
+
+    fn stringify(word: Int): RtNativeJsonResult {
+        this.writeError = "";
+        let acc: Array<Int> = [];
+        if !this.writeNative(word, 0, acc) {
+            return new RtNativeJsonResult(false, acc, rtTextOfBytes(acc), this.writeError, -1);
+        }
+        return new RtNativeJsonResult(true, acc, rtTextOfBytes(acc), "", acc.length());
+    }
+
+    fn stringifyInto(word: Int, buf: RtByteBuffer, pos: Int): RtNativeJsonResult {
+        if buf.isNull || pos < 0 {
+            return new RtNativeJsonResult(false, [], "", "byte buffer out of bounds", -1);
+        }
+        let blen = buf.len();
+        let start = pos;
+        if start > blen {
+            start = blen;
+        }
+        let capLimit = blen - start;
+        this.writeError = "";
+        this.sinkOverflow = false;
+        this.sinkLimit = capLimit;
+        let acc: Array<Int> = [];
+        let okWrite = this.writeNative(word, 0, acc);
+        this.sinkLimit = -1;
+        let i = 0;
+        while i < acc.length() {
+            buf.bytesData[start + i] = acc[i];
+            i = i + 1;
+        }
+        if this.sinkOverflow {
+            return new RtNativeJsonResult(false, acc, rtTextOfBytes(acc), "byte buffer out of bounds", -1);
+        }
+        if !okWrite {
+            return new RtNativeJsonResult(false, acc, rtTextOfBytes(acc), this.writeError, -1);
+        }
+        return new RtNativeJsonResult(true, acc, rtTextOfBytes(acc), "", acc.length());
+    }
+
+    fn escapeOf(bytes: Array<Int>): Array<Int> {
+        let acc: Array<Int> = [];
+        rtJsonEscapeInto(acc, bytes);
+        return acc;
+    }
+
+    fn anyTagOf(word: Int): Int {
+        let tag = rtJsonInlineTag(word);
+        if tag == RTJSON_INLINE_INT {
+            return 0;
+        }
+        if tag == RTJSON_INLINE_BOOL {
+            return 1;
+        }
+        if tag == RTJSON_INLINE_UINT {
+            return 10;
+        }
+        if this.boxAddrOf(word) >= 0 {
+            let marker = word & 7;
+            if marker == 1 {
+                return 0;
+            }
+            if marker == 2 {
+                return 1;
+            }
+            if marker == 3 {
+                return 2;
+            }
+            if marker == 5 {
+                return 10;
+            }
+            return 3;
+        }
+        return 4;
+    }
+
+    fn anyUnboxWord(word: Int): Int {
+        let tag = rtJsonInlineTag(word);
+        if tag >= 0 {
+            return rtJsonInlinePayload(word, tag);
+        }
+        if this.boxAddrOf(word) >= 0 {
+            return this.boxPayloadOf(word);
+        }
+        return word;
+    }
+
+    fn tapeKeyMatches(stored: Array<Int>, key: Int): Bool {
+        if this.anyTagOf(key) != 3 {
+            return false;
+        }
+        let payload = this.anyUnboxWord(key);
+        if payload == 0 {
+            return stored.length() == 0;
+        }
+        let kb = this.nativeStrBytes(payload);
+        if kb.length() != stored.length() {
+            return false;
+        }
+        let i = 0;
+        while i < kb.length() {
+            if kb[i] != stored[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    fn tapeRead(handle: Int, key: Int): Int {
+        let up = this.tapes.upgradeGet(handle);
+        if up != 0 {
+            return this.gmapGet(up, key);
+        }
+        let root = this.tapes.resolveFastRoot(handle);
+        if root < 0 {
+            root = this.tapes.resolveRoot(handle);
+        }
+        if root < 0 {
+            return 0;
+        }
+        let doc = this.tapes.docOf(handle);
+        let pairs = JsonTape.objectCount(doc, root);
+        let p = 0;
+        while p < pairs {
+            let k = JsonTape.objectKeyAt(doc, root, p);
+            if this.tapeKeyMatches(JsonTape.keyBytesAt(doc, k), key) {
+                return this.tapeToAny(doc, JsonTape.objectValAt(doc, root, p));
+            }
+            p = p + 1;
+        }
+        return 0;
+    }
+
+    fn gmapGetAny(word: Int, key: Int): Int {
+        if this.tapes.isHandle(word) {
+            return this.tapeRead(word, key);
+        }
+        return this.gmapGet(word, key);
+    }
+
+    fn dumpEvents(): String {
+        return this.events.join(",");
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
     }
 }

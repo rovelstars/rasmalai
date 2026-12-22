@@ -1,10 +1,8 @@
 //! Phase 10p real-thread tests for the upgraded registry over the
 //! shared table: barrier-released workers set and read their own
 //! (id, root) entries concurrently, contend on one shared key, and
-//! resolve through the nested DOCS -> UPGRADED lock order. The main
-//! thread touches shared() first (the 10o static-let mitigation:
-//! concurrent first touch of a static let is not yet safe in the
-//! stage-0 runtime). Synchronization is barrier based, never
+//! resolve through the nested DOCS -> UPGRADED lock order.
+//! Synchronization is barrier based, never
 //! sleeps; the shared-key outcome is asserted as a set member.
 import {
     JsonDoc,

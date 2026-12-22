@@ -1,0 +1,512 @@
+//! Phase 10r differential dump driver for the native JSON writer
+//! port. Interprets the committed specs in
+//! tests/json_writer_fixtures/ against RtNativeJsonContext and
+//! compares the dump byte for byte with the Rust oracle
+//! expectations (target/10r-out/oracle, verbatim extraction of the
+//! collections.rs writer and the json_tape.rs registry; see
+//! compiler/selfhost/runtime/README.md slice 10r). With
+//! RNX_10R_DUMP_DIR set it writes dumps there.
+import {
+    JsonDoc,
+    TapeKeyIndex,
+    JsonTape,
+    TapeHandleTable,
+    RtNativeJsonContext,
+    RtJsonContext,
+    RtArena,
+    RtArrayTable,
+    RtGenericMapTable,
+    RtByteBuffer
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { ByteBuffer } from "@std/bytes";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "json_writer_fixtures/c01.exp");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn hexValOf(ch: Int): Int {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48;
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87;
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55;
+    }
+    return 0;
+}
+
+fn bytesOfHex(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    if text == "-" {
+        return out;
+    }
+    let i = 0;
+    while i + 1 < text.length() {
+        out.push(hexValOf(text.charCodeAt(i)) * 16 + hexValOf(text.charCodeAt(i + 1)));
+        i = i + 2;
+    }
+    return out;
+}
+
+fn hexOfBytes(bytes: Array<Int>): String {
+    if bytes.length() == 0 {
+        return "-";
+    }
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i];
+        parts.push(digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1));
+        parts.push(digits.slice(b & 15, (b & 15) + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn hexOfWord(w: Int): String {
+    let digits = "0123456789abcdef";
+    let parts: Array<String> = [];
+    let shift = 60;
+    while shift >= 0 {
+        let d = (w >> shift) & 15;
+        parts.push(digits.slice(d, d + 1));
+        shift = shift - 4;
+    }
+    return parts.join("");
+}
+
+fn parseDec(text: String): Int {
+    let neg = false;
+    let start = 0;
+    if text.length() > 0 && text.charCodeAt(0) == 45 {
+        neg = true;
+        start = 1;
+    }
+    let v = 0;
+    let i = start;
+    while i < text.length() {
+        let d = text.charCodeAt(i) - 48;
+        if neg {
+            v = v * 10 - d;
+        } else {
+            v = v * 10 + d;
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+fn parseHex16(text: String): Int {
+    let v = 0;
+    let i = 0;
+    while i < text.length() {
+        v = v * 16 + hexValOf(text.charCodeAt(i));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn splitTokens(line: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i <= line.length() {
+        let atEnd = i == line.length();
+        if atEnd {
+            out.push(line.slice(start, i));
+        } else if line.charCodeAt(i) == 32 {
+            out.push(line.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn splitLines(text: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let i = 0;
+    while i < text.length() {
+        if text.charCodeAt(i) == 10 {
+            out.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < text.length() {
+        out.push(text.slice(start, text.length()));
+    }
+    return out;
+}
+
+fn splitCommas(text: String): Array<String> {
+    let out: Array<String> = [];
+    if text == "-" {
+        return out;
+    }
+    let start = 0;
+    let i = 0;
+    while i <= text.length() {
+        let atEnd = i == text.length();
+        if atEnd {
+            out.push(text.slice(start, i));
+        } else if text.charCodeAt(i) == 44 {
+            out.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+class WriterCase {
+    let ctx: RtNativeJsonContext;
+    let names: Array<String>;
+    let words: Array<Int>;
+    let docNames: Array<String>;
+    let docs: Array<JsonDoc>;
+    let lines: Array<String>;
+
+    init() {
+        this.ctx = new RtNativeJsonContext(new TapeHandleTable());
+        this.names = [];
+        this.words = [];
+        this.docNames = [];
+        this.docs = [];
+        this.lines = [];
+    }
+
+    fn setWord(name: String, w: Int): Void {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                this.words[i] = w;
+                return;
+            }
+            i = i + 1;
+        }
+        this.names.push(name);
+        this.words.push(w);
+    }
+
+    fn wordOf(name: String): Int {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return this.words[i];
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn setDoc(name: String, doc: JsonDoc): Void {
+        let i = 0;
+        while i < this.docNames.length() {
+            if this.docNames[i] == name {
+                this.docs[i] = doc;
+                return;
+            }
+            i = i + 1;
+        }
+        this.docNames.push(name);
+        this.docs.push(doc);
+    }
+
+    fn docOf(name: String): JsonDoc {
+        let i = 0;
+        while i < this.docNames.length() {
+            if this.docNames[i] == name {
+                return this.docs[i];
+            }
+            i = i + 1;
+        }
+        return new JsonDoc([], [], [], [], new TapeKeyIndex());
+    }
+
+    fn emit(s: String): Void {
+        this.lines.push(s + "\n");
+    }
+
+    fn exec(line: String): Void {
+        let t = splitTokens(line);
+        let op = t[0];
+        let ctx = this.ctx;
+        if op == "str" {
+            let w = ctx.boxStrBytes(bytesOfHex(t[2]));
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "strlossy" {
+            let w = ctx.boxStrLossy(bytesOfHex(t[2]));
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "boxint" {
+            let w = ctx.anyBox(0, parseDec(t[2]));
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "boxbool" {
+            let w = ctx.anyBox(1, parseDec(t[2]));
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "boxfloat" {
+            let w = ctx.anyBox(2, parseHex16(t[2]));
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "boxuint" {
+            let w = ctx.anyBox(4, parseDec(t[2]));
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "boxother" {
+            let payload = 0;
+            if t[3] != "-" {
+                payload = ctx.anyUnboxWord(this.wordOf(t[3]));
+            }
+            let w = ctx.boxCreate(parseDec(t[2]), payload);
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "rawword" {
+            let w = parseHex16(t[2]);
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "rawint" {
+            let w = parseDec(t[2]);
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "gmap" {
+            let addr = ctx.newGmapAddr();
+            ctx.jsonMapAdd(addr);
+            this.setWord(t[1], addr);
+            this.emit("W " + t[1] + " " + hexOfWord(addr));
+        } else if op == "gmapraw" {
+            let addr = ctx.newGmapAddr();
+            this.setWord(t[1], addr);
+            this.emit("W " + t[1] + " " + hexOfWord(addr));
+        } else if op == "gset" {
+            ctx.gmapSet(this.wordOf(t[1]), this.wordOf(t[2]), this.wordOf(t[3]));
+            this.emit("GS " + t[1]);
+        } else if op == "gdel" {
+            let b = 0;
+            if ctx.gmapDelete(this.wordOf(t[1]), this.wordOf(t[2])) {
+                b = 1;
+            }
+            this.emit("GD " + b.toString());
+        } else if op == "gget" {
+            let w = ctx.gmapGet(this.wordOf(t[1]), this.wordOf(t[2]));
+            this.emit("GG " + hexOfWord(w));
+        } else if op == "tget" {
+            let w = ctx.gmapGetAny(this.wordOf(t[1]), this.wordOf(t[2]));
+            this.emit("TG " + hexOfWord(w));
+        } else if op == "tgetname" {
+            let w = ctx.gmapGetAny(this.wordOf(t[2]), this.wordOf(t[3]));
+            this.setWord(t[1], w);
+            this.emit("TG " + hexOfWord(w));
+        } else if op == "arr" {
+            let dtor = 2;
+            if t[2] == "elem" {
+                dtor = 0;
+            } else if t[2] == "proxy" {
+                dtor = 1;
+            }
+            let elems: Array<Int> = [];
+            let parts2 = splitCommas(t[3]);
+            let i = 0;
+            while i < parts2.length() {
+                elems.push(this.wordOf(parts2[i]));
+                i = i + 1;
+            }
+            let w = ctx.trackArray(elems, dtor);
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "arrnone" {
+            let w = ctx.allocUntrackedAddr();
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "otherheap" {
+            let w = ctx.trackOther(7);
+            this.setWord(t[1], w);
+            this.emit("W " + t[1] + " " + hexOfWord(w));
+        } else if op == "parse" {
+            let res = JsonTape.parseTape(ByteBuffer.fromArray(bytesOfHex(t[3])));
+            if !res.ok {
+                let msg = "";
+                if res.error.isDepth {
+                    msg = "json max depth exceeded";
+                } else {
+                    msg = "json parse error: " + res.error.msg + " at offset " + res.error.offset.toString();
+                }
+                this.setWord(t[1], 0);
+                this.emit("PERR " + msg);
+            } else {
+                this.setDoc(t[2], res.doc);
+                let w = ctx.tapeToAny(res.doc, 0);
+                this.setWord(t[1], w);
+                this.emit("PW " + hexOfWord(w));
+            }
+        } else if op == "parsewrap" {
+            let res = ctx.jsonParseNative(bytesOfHex(t[2]));
+            if res.ok {
+                this.setWord(t[1], res.word);
+                this.emit("PW " + hexOfWord(res.word));
+            } else {
+                this.setWord(t[1], 0);
+                this.emit("PERR " + res.errorMsg);
+            }
+        } else if op == "mat" {
+            let w = ctx.tapes.materialize(this.docOf(t[2]), parseDec(t[3]));
+            this.setWord(t[1], w);
+            this.emit("MW " + hexOfWord(w));
+        } else if op == "upgrade" {
+            let w = ctx.tapeUpgrade(this.wordOf(t[2]));
+            if ctx.lastError != "" {
+                this.setWord(t[1], 0);
+                this.emit("UGERR " + ctx.lastError);
+            } else {
+                this.setWord(t[1], w);
+                this.emit("UGW " + hexOfWord(w));
+            }
+        } else if op == "setnull" {
+            ctx.tapes.upgradeSet(this.wordOf(t[1]), 0);
+            this.emit("SN " + t[1]);
+        } else if op == "setupgrade" {
+            ctx.tapes.upgradeSet(this.wordOf(t[1]), this.wordOf(t[2]));
+            this.emit("SU " + t[1]);
+        } else if op == "write" {
+            let res = ctx.stringify(this.wordOf(t[1]));
+            if res.ok {
+                this.emit("W " + hexOfBytes(res.bytes));
+            } else {
+                this.emit("WERR " + res.errorMsg + "|" + hexOfBytes(res.bytes));
+            }
+        } else if op == "writeinto" {
+            let buf = RtByteBuffer.alloc(parseDec(t[2]));
+            let res = ctx.stringifyInto(this.wordOf(t[1]), buf, parseDec(t[3]));
+            let okTxt = "0";
+            if res.ok {
+                okTxt = "1";
+            }
+            let errTxt = res.errorMsg;
+            if res.ok {
+                errTxt = "-";
+            }
+            this.emit("WI " + okTxt + " " + res.written.toString() + " " + errTxt + " " + hexOfBytes(buf.bytesData));
+        } else if op == "unwrap" {
+            let res = ctx.jsonUnwrap(this.wordOf(t[2]));
+            if res.ok {
+                this.setWord(t[1], res.word);
+                this.emit("UW " + hexOfWord(res.word));
+            } else {
+                this.setWord(t[1], 0);
+                this.emit("UWERR " + res.errorMsg);
+            }
+        } else if op == "freegmap" {
+            ctx.gmapFree(this.wordOf(t[1]));
+            let errTxt = "-";
+            if ctx.lastError != "" {
+                errTxt = ctx.lastError;
+            }
+            this.emit("FG " + errTxt);
+        } else if op == "vround" {
+            let vctx = new RtJsonContext(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+            let vr = vctx.jsonFromTape(this.docOf(t[1]), 0);
+            if !vr.ok {
+                this.emit("VWERR " + vr.errorMsg + "|-");
+            } else {
+                let wr = vctx.jsonWrite(vr.value);
+                if !wr.ok {
+                    this.emit("VWERR " + wr.errorMsg + "|-");
+                } else {
+                    this.emit("VW " + hexOfBytes(ByteBuffer.fromString(wr.text).toArray()) + " -");
+                }
+            }
+        } else if op == "twrite" {
+            let text = JsonTape.writeDoc(this.docOf(t[1]), parseDec(t[2]));
+            this.emit("TW " + hexOfBytes(ByteBuffer.fromString(text).toArray()));
+        } else if op == "dumpword" {
+            this.emit("WDW " + hexOfWord(this.wordOf(t[1])));
+        } else if op == "boxcount" {
+            this.emit("BC " + ctx.boxCountOf(this.wordOf(t[1])).toString());
+        } else if op == "refcount" {
+            this.emit("RC " + ctx.tapes.refCountOf(this.wordOf(t[1])).toString());
+        } else {
+            this.emit("BADOP " + op);
+        }
+        let ev = ctx.dumpEvents();
+        if ev == "" {
+            this.emit("EV -");
+        } else {
+            this.emit("EV " + ev);
+        }
+        ctx.clearEvents();
+    }
+}
+
+fn caseName(i: Int): String {
+    if i < 10 {
+        return "c0" + i.toString();
+    }
+    return "c" + i.toString();
+}
+
+fn runCase(specText: String, name: String): String {
+    let wc = new WriterCase();
+    wc.emit("CASE " + name);
+    let lines = splitLines(specText);
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            wc.exec(line);
+        }
+        i = i + 1;
+    }
+    return wc.lines.join("");
+}
+
+test fn writerCasesMatchRustOracle() {
+    let root = fixturesRoot();
+    let dumpDir = Env.get("RNX_10R_DUMP_DIR");
+    let i = 1;
+    while i <= 16 {
+        let name = caseName(i);
+        let spec = readText(root + "json_writer_fixtures/" + name + ".spec");
+        assert(spec.length() > 0, "writer spec present: " + name);
+        let expected = readText(root + "json_writer_fixtures/" + name + ".exp");
+        assert(expected.length() > 0, "writer fixture present: " + name);
+        let text = runCase(spec, name);
+        assert(text == expected, "native writer case matches: " + name);
+        if dumpDir.length() > 0 {
+            fs.writeText(dumpDir + "/" + name + ".exp", text, .Overwrite);
+        }
+        i = i + 1;
+    }
+}

@@ -1,0 +1,37 @@
+CASE c08
+PW 0000000000300000
+EV -
+W 7b226b223a317d
+EV -
+UW 5400000100000000
+EV -
+W 7b226b223a317d
+EV -
+RC 1
+EV -
+UWERR json object expected
+EV -
+RC 1
+EV -
+W BI f400000000000029
+EV -
+UWERR json object expected
+EV -
+W Z0 0000000000000000
+EV -
+UWERR json object expected
+EV -
+W AR 0000000000301000
+EV -
+UWERR json object expected
+EV -
+PW f400000000000151
+EV -
+W 3432
+EV -
+PW 0000000000302000
+EV -
+W 5b312c325d
+EV -
+UWERR json object expected
+EV -

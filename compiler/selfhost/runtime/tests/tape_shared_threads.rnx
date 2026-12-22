@@ -163,8 +163,6 @@ fn coherenceWorker(): Int {
 }
 
 test fn sharedDistinctDocsConcurrentMaterialize() {
-    let firstTouch = TapeHandleTable.shared();
-    assert(firstTouch == TapeHandleTable.shared(), "shared is one instance");
     AtomicInt.byId(761301001).set(0);
     let m = 0;
     while m < 4 {
@@ -292,4 +290,41 @@ test fn sharedFastSlotCoherenceUnderContention() {
     assert(table.releaseFast(hA), "main releaseFast toward cleanup");
     assert(!table.release(hA), "main release to one");
     assert(table.release(hA), "main cleanup");
+}
+
+fn sharedRaceWorker(): Int {
+    let marker = AtomicInt.byId(761305001).fetchAdd(1);
+    Barrier.byId(761305002, 4).wait();
+    let table = TapeHandleTable.shared();
+    AtomicInt.byId(761305010 + marker).set(table.serial);
+    if table == TapeHandleTable.shared() {
+        return marker + 1;
+    }
+    return marker;
+}
+
+test fn sharedFirstTouchRaceIsOneInstance() {
+    AtomicInt.byId(761305001).set(0);
+    let m = 0;
+    while m < 4 {
+        AtomicInt.byId(761305010 + m).set(-1);
+        m = m + 1;
+    }
+    let w1 = Thread.spawn(sharedRaceWorker);
+    let w2 = Thread.spawn(sharedRaceWorker);
+    let w3 = Thread.spawn(sharedRaceWorker);
+    let w4 = Thread.spawn(sharedRaceWorker);
+    let r1: Int = w1.join().unwrap();
+    let r2: Int = w2.join().unwrap();
+    let r3: Int = w3.join().unwrap();
+    let r4: Int = w4.join().unwrap();
+    assert(r1 + r2 + r3 + r4 == 10, "markers distinct and shared stable per worker");
+    let serial = AtomicInt.byId(761305010).get();
+    assert(serial > 0, "workers recorded the shared serial");
+    let k = 0;
+    while k < 4 {
+        assert(AtomicInt.byId(761305010 + k).get() == serial, "one shared instance across workers");
+        k = k + 1;
+    }
+    assert(TapeHandleTable.shared().serial == serial, "main sees the same instance");
 }

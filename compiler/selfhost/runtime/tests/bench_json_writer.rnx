@@ -1,0 +1,65 @@
+//! Perf smoke for the native JSON writer: parse, tape_to_any,
+//! tape_upgrade, and stringify over the upgraded root map, 20
+//! iterations over target/10r-out/bench.json when present (skips
+//! silently otherwise). Method and numbers are in ../README.md.
+import {
+    JsonTape,
+    TapeHandleTable,
+    RtNativeJsonContext
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Clock } from "@std/time";
+import { ByteBuffer } from "@std/bytes";
+
+test fn benchNativeWriter() {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/../../../target/10r-out/bench.json");
+    candidates.push(Env.cwd() + "/../../target/10r-out/bench.json");
+    candidates.push(Env.cwd() + "/target/10r-out/bench.json");
+    let input = ByteBuffer.allocate(0);
+    let found = false;
+    let i = 0;
+    while i < candidates.length() {
+        let read = fs.readBytes(candidates[i]);
+        if read.isOk() {
+            input = read.unwrap();
+            found = true;
+            break;
+        }
+        i = i + 1;
+    }
+    if !found {
+        println!("bench skipped: bench.json missing");
+        assert(true, "skip");
+        return;
+    }
+    let probe = JsonTape.parseTape(ByteBuffer.fromArray(input.toArray()));
+    assert(probe.ok, "bench document parses");
+    let iters = 20;
+    let start = Clock.mono();
+    let checksum = 0;
+    let outLen = 0;
+    let round = 0;
+    while round < iters {
+        let ctx = new RtNativeJsonContext(new TapeHandleTable());
+        let res = JsonTape.parseTape(ByteBuffer.fromArray(input.toArray()));
+        assert(res.ok, "bench parse ok");
+        let w = ctx.tapeToAny(res.doc, 0);
+        let up = ctx.tapeUpgrade(w);
+        assert(up >= 0 && ctx.lastError == "", "bench upgrade ok");
+        let written = ctx.stringify(up);
+        assert(written.ok, "bench write ok");
+        outLen = written.bytes.length();
+        checksum = checksum + outLen * 31;
+        let j = 0;
+        while j < written.bytes.length() {
+            checksum = checksum + written.bytes[j];
+            j = j + 997;
+        }
+        round = round + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("rnx nativeWriter iters=20 in_bytes=" + input.length().toString() + " out_len=" + outLen.toString() + " checksum=" + checksum.toString() + " elapsed_ms=" + (elapsed / 1000000).toString());
+    assert(checksum != 0, "empty bench");
+}
