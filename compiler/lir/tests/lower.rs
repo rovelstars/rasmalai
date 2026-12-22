@@ -2124,3 +2124,30 @@ fn layout_intrinsics_reject_invalid_uses() {
         }
     }
 }
+
+#[test]
+fn global_allocator_synthesizes_registration_fn() {
+    let src = "#[GlobalAllocator]\nclass Counting {\n    static fn alloc(size: Int, align: Int): Int { return 0; }\n    static fn free(ptr: Int, size: Int, align: Int): Void {}\n}\nfn Main(): Int { return 0; }\n";
+    let m = compile(src);
+    let init = m
+        .functions
+        .iter()
+        .find(|f| &*f.name == "__rnx_global_allocator_init")
+        .expect("registration fn");
+    assert!(init.is_pub);
+    let mut funcs = Vec::new();
+    for block in &init.blocks {
+        for ins in &block.instrs {
+            if let lir::instr::Instr::ClosureNew { func, .. } = ins {
+                funcs.push(m.functions[*func].name.to_string());
+            }
+        }
+    }
+    assert_eq!(funcs, vec!["Counting.alloc".to_string(), "Counting.free".to_string()]);
+}
+
+#[test]
+fn no_global_allocator_no_registration_fn() {
+    let m = compile("fn Main(): Int { return 0; }\n");
+    assert!(m.functions.iter().all(|f| &*f.name != "__rnx_global_allocator_init"));
+}

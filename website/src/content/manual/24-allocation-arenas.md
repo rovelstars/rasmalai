@@ -1,6 +1,6 @@
 ---
 title: "Allocation Arenas"
-description: "Bump allocation with bulk release from @std/alloc: FrameArena, reset, and the set-once global arena."
+description: "Bump allocation with bulk release from @std/alloc: FrameArena, reset, the set-once global arena, and the #[GlobalAllocator] attribute."
 section: "Memory, Systems, and Concurrency"
 icon: "HardDrive"
 ---
@@ -110,6 +110,106 @@ fn Main(): Int {
 }
 ```
 
+## The global allocator
+
+`#[GlobalAllocator]` replaces the allocator behind every normal allocation in the program. Mark one class with the attribute and give it two static methods:
+
+<!-- rnx-example: fragment signature sketch; the method bodies are the counting allocator below -->
+```rnx
+#[GlobalAllocator]
+class Counting {
+    static fn alloc(size: Int, align: Int): Int { ... }
+    static fn free(ptr: Int, size: Int, align: Int): Void { ... }
+}
+```
+
+`alloc` returns the block address as an `Int`, aligned to `align`, or 0 when the request cannot be served. `free` gets back the same address `alloc` returned, plus the total block size (the runtime header is included) and the alignment. The header is the runtime's business. Your two methods only serve raw blocks.
+
+Only one class in a program may carry the attribute, and the attribute is only allowed on classes. The compiler rejects a second registration, an attribute on anything else, a generic class, and a class whose `alloc` or `free` is missing, not static, or has a different signature. All of these are E108 errors with spans pointing at the attribute or the method.
+
+Registration happens at program entry, before `Main` runs and before the first allocation. There is no install call to forget and no ordering to get wrong in your own code. Allocations the host made before entry (such as argument setup inside the runtime) never pass through your allocator, because the install runs before the first allocation dispatches and the runtime refuses a second install.
+
+A counting allocator over `malloc` looks like this in full:
+
+<!-- rnx-example: host-example needs native malloc and entry-time allocator registration, which the wasm checker does not provide -->
+```rnx
+import {
+    fn malloc(n: Int): Int,
+    fn free(p: Int): Void
+} from native "c";
+
+#[GlobalAllocator]
+class Counting {
+    static fn bump(which: Int): Int {
+        static let allocs: Int = 0;
+        static let frees: Int = 0;
+        if which == 1 {
+            allocs += 1;
+            return allocs;
+        }
+        if which == 2 {
+            frees += 1;
+            return frees;
+        }
+        if which == 3 {
+            return allocs;
+        }
+        return frees;
+    }
+
+    static fn alloc(size: Int, align: Int): Int {
+        let want = align;
+        if want < 8 {
+            want = 8;
+        }
+        let p: Int = 0;
+        unsafe {
+            p = malloc(size + want + 16);
+        }
+        if p == 0 {
+            return 0;
+        }
+        let aligned = (p + want + 15) / want * want;
+        unsafe {
+            let slot = Pointer.fromAddress<Int>(aligned - 8);
+            slot.write(p);
+        }
+        Counting.bump(1);
+        return aligned;
+    }
+
+    static fn free(ptr: Int, size: Int, align: Int): Void {
+        Counting.bump(2);
+        let orig: Int = 0;
+        unsafe {
+            let slot = Pointer.fromAddress<Int>(ptr - 8);
+            orig = slot.read();
+        }
+        unsafe {
+            free(orig);
+        }
+    }
+}
+
+fn Main(): Int {
+    let s = "first string";
+    let t = s + s;
+    println!(t.length(), Counting.bump(3) > 0);
+    return 0;
+}
+```
+
+That prints `24 true`: the concatenation allocated through `Counting.alloc`, and the counter saw it.
+
+Two rules keep an allocator like this safe:
+
+- `alloc` and `free` must not allocate rnx objects, strings, or arrays. Those allocations go through the allocator itself, so the call would recurse before the first block exists. Back the allocator with `malloc`, a preallocated arena, or another substrate that does not dispatch through `rnx_alloc`. Counter state that lives in plain static variables (as above) is fine for one thread. For concurrent use, guard it with the atomic substrate from `@std/sync`, and note that building an `AtomicInt` handle allocates an object, so create handles before the allocator goes live or behind a plain flag that routes early calls around the counter.
+- `alloc` and `free` run on every thread that allocates, with no lock held for you. The pair must be safe to call concurrently from any thread, and `free` must accept blocks allocated on other threads.
+
+Returning 0 from `alloc` signals failure, and failure is fatal today: the string, array, and object creation paths dereference the returned block without a null check, so a refusing allocator crashes the process instead of raising an error you can catch. Write `alloc` to return 0 only when the underlying substrate truly has no memory, and expect the program to stop there.
+
+`installGlobalArena()` and `#[GlobalAllocator]` use the same set-once runtime hook. A program gets one or the other, never both: installing a second allocator after the first one is live stops the program.
+
 ## Arena blocks
 
 An arena block ties object allocation to a `FrameArena` for the length of a block:
@@ -216,5 +316,6 @@ That prints `1`, then `-1`.
 - `reset()` rewinds the arena and `destroy()` releases the chunks. Both invalidate every outstanding block.
 - An instance arena belongs to one thread at a time.
 - `installGlobalArena()` must be the first statement in `Main`. A late or repeated install stops the program.
+- `#[GlobalAllocator]` on one class replaces the program allocator at entry. `alloc`/`free` must not allocate rnx values, must be thread-safe, and a 0 return from `alloc` crashes the program today.
 - An `arena` block allocates class objects from a `FrameArena` until block exit, then runs destructors in reverse order, invalidates generations, and resets the arena. Frame objects may not escape the block.
 - `globalReset()` is locked and safe to call from any thread, but it invalidates blocks other threads may still point at.

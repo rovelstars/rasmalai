@@ -2857,6 +2857,39 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if &**n == "__rnx_set_global_allocator" {
+                    let mut pair: Vec<usize> = Vec::new();
+                    if let Some(cur) = lir.functions.iter().find(|f| &*f.name == fname) {
+                        for b in &cur.blocks {
+                            for ins in &b.instrs {
+                                if let Instr::ClosureNew { dst: cdst, func, .. } = ins
+                                    && (*cdst == args[0] || *cdst == args[1])
+                                {
+                                    pair.push(*func);
+                                }
+                            }
+                        }
+                    }
+                    if pair.len() != 2 {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "llvm subset: global allocator args are not function names",
+                        ));
+                    }
+                    let setter = cx.bytes_fns.get("rnx_set_allocator").copied().ok_or_else(|| {
+                        Diagnostic::new(Code::E108, "llvm subset: missing runtime `rnx_set_allocator`")
+                    })?;
+                    let mut ptrs = Vec::new();
+                    for id in &pair {
+                        let fname2 = &lir.functions[*id].name;
+                        let fv = cx.func_get(fname2).ok_or_else(|| {
+                            Diagnostic::new(Code::E108, format!("llvm subset: unknown global allocator fn `{fname2}`"))
+                        })?;
+                        ptrs.push(fv.as_global_value().as_pointer_value());
+                    }
+                    cx.builder.build_call(setter, &[ptrs[0].into(), ptrs[1].into()], "").map_err(err)?;
+                    return Ok(());
+                }
                 if &**n == "__rnx_hw_register_code" {
                     let fid = load(cx, args[0])?;
                     let mut handler: Option<usize> = None;

@@ -50,6 +50,7 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
         .finish();
     l.synthesize_dtors();
     l.resolve_arena_dtors();
+    l.synthesize_global_allocator(&expanded);
     if let Some(d) = l.diags.into_iter().next() {
         return Err(d);
     }

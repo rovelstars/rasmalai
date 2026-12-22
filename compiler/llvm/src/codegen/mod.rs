@@ -27,6 +27,24 @@ pub struct Jit<'ctx> {
     engine: inkwell::execution_engine::ExecutionEngine<'ctx>,
     vec_rets: BTreeSet<Arc<str>>,
     epoch: u64,
+    global_allocator: Option<(Arc<str>, Arc<str>)>,
+    global_allocator_done: std::sync::atomic::AtomicBool,
+}
+
+pub(super) fn global_allocator_fn_names(lir: &Module) -> Option<(Arc<str>, Arc<str>)> {
+    let init = lir.functions.iter().find(|f| &*f.name == "__rnx_global_allocator_init")?;
+    let mut names: Vec<Arc<str>> = Vec::new();
+    for block in &init.blocks {
+        for ins in &block.instrs {
+            if let Instr::ClosureNew { func, .. } = ins {
+                names.push(lir.functions[*func].name.clone());
+            }
+        }
+    }
+    if names.len() != 2 {
+        return None;
+    }
+    Some((names[0].clone(), names[1].clone()))
 }
 
 // Dropping the ExecutionEngine releases the memory its code lives in.
@@ -2068,6 +2086,8 @@ impl<'ctx> Jit<'ctx> {
             funcs,
             engine,
             epoch,
+            global_allocator: global_allocator_fn_names(lir),
+            global_allocator_done: std::sync::atomic::AtomicBool::new(false),
             vec_rets: lir
                 .functions
                 .iter()
@@ -2079,6 +2099,19 @@ impl<'ctx> Jit<'ctx> {
 
     pub fn call(&self, name: &str, args: &[i64]) -> Result<i64, Diagnostic> {
         runtime::guard::guard_install();
+        if !self.global_allocator_done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some((alloc_name, free_name)) = &self.global_allocator {
+                let (alloc_addr, free_addr) = {
+                    let _guard = jit_lock();
+                    let a = self.engine.get_function_address(alloc_name).map_err(|e| Diagnostic::new(Code::E108, format!("addr: {e}")))?;
+                    let b = self.engine.get_function_address(free_name).map_err(|e| Diagnostic::new(Code::E108, format!("addr: {e}")))?;
+                    (a, b)
+                };
+                let alloc_fn: runtime::native::RnxAllocFn = unsafe { std::mem::transmute(alloc_addr) };
+                let free_fn: runtime::native::RnxFreeFn = unsafe { std::mem::transmute(free_addr) };
+                unsafe { runtime::native::rnx_set_allocator(Some(alloc_fn), Some(free_fn)) };
+            }
+        }
         // Holds this module's code mapped for the duration of the call, and
         // covers any worker this call detaches.
         let _residency = runtime::native::JitResidency::enter(self.epoch);
@@ -2913,6 +2946,26 @@ fn synthesize_glue<'ctx>(
     let mut main_params = main_fn.get_param_iter();
     let argc = main_params.next().map(|v| v.into_int_value());
     let argv = main_params.next().map(|v| v.into_pointer_value());
+    if let Some((alloc_name, free_name)) = global_allocator_fn_names(lir) {
+        let setter = module.get_function("rnx_set_allocator").ok_or_else(|| {
+            Diagnostic::new(Code::E108, "build: missing runtime `rnx_set_allocator`")
+        })?;
+        let alloc_fv = funcs.get(&*alloc_name).copied().ok_or_else(|| {
+            Diagnostic::new(Code::E108, format!("build: missing global allocator `{alloc_name}`"))
+        })?;
+        let free_fv = funcs.get(&*free_name).copied().ok_or_else(|| {
+            Diagnostic::new(Code::E108, format!("build: missing global allocator `{free_name}`"))
+        })?;
+        wb.build_call(
+            setter,
+            &[
+                alloc_fv.as_global_value().as_pointer_value().into(),
+                free_fv.as_global_value().as_pointer_value().into(),
+            ],
+            "",
+        )
+        .map_err(err)?;
+    }
     match (argc, argv) {
         (Some(argc), Some(argv)) => {
             wb.build_call(init, &[argc.into(), argv.into()], "")

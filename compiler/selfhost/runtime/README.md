@@ -517,6 +517,13 @@ runtime hook. Size: roughly 300-500 lines plus tests. Risk: medium,
 mostly in init ordering (registration must precede the first
 allocation, including allocator-adjacent statics).
 
+Status: landed in 10g (see the 10g section below). Two recorded
+deviations from the sketch: registration rides on a synthesized
+public LIR function instead of new IR or a module field (the CLI
+cache stream constraint), and semantic validation accepts both the
+pre-desugar static members and the post-desugar lifted functions.
+The runtime hook is unchanged.
+
 ### P4. `#[PanicHandler]`
 
 Shape: at most one function marked `#[PanicHandler]` with signature
@@ -1112,18 +1119,185 @@ sources touched; no new substrate gap found (the missing mutex
 around `shared()` is named above as port work, in the `native/sync`
 slice, not a substrate gap).
 
-## Recommended 10g slice
+## Slice 10g: P3 `#[GlobalAllocator]` registration (landed)
 
-P3 `#[GlobalAllocator]` registration next: larger than one
-registry, and it unblocks the `native/common` arena/freelist
-logic and the `native/collections` representations rather than
-one registry at a time. The `Shared<T>` thread-token shape can
-now be ported over the same accessor pattern (`HEAP_THREAD_TOKEN`
-in `value.rs` is a threadlocal cell with lazy token assignment),
-which unblocks its two Rust thread tests; a mutex wrapper for
-`TapeHandleTable.shared()` belongs with the `native/sync` port.
-After P3, the remaining value-side work is the `pretty` printer
-over module descriptor tables and the `MapTable` substrate
-decision, then machine/exec integration over the contexts landed
-in 10d (with `RtJsonContext.current()` as the per-thread machine
-context shape).
+`#[GlobalAllocator]` on one class with static
+`alloc(size: Int, align: Int): Int` and
+`free(ptr: Int, size: Int, align: Int): Void` methods. The
+compiler registers the pair with the existing
+`rnx_set_allocator` hook (`native/common.rs`) at program entry,
+before the entry function runs. No runtime change was needed:
+the hook already has install-once semantics, the
+`AlreadyInstalled` / `TooLateAfterFirstAlloc` /
+`IncompletePair` diagnostics, and both dispatch paths
+(`alloc_dispatch` / `free_dispatch`), so every `rnx_alloc` and
+`rnx_free` block routes through the registered pair and blocks
+allocated before registration never exist in practice (the hook
+refuses a late install instead of mixing allocators).
+
+Semantics as implemented:
+
+- Registration timing: native entry points install before the
+  first user allocation. The Cranelift JIT installs inside
+  `Jit::call` (the path `rnx run` and the `rnx test` harness
+  use), once per `Jit` instance. The LLVM object glue calls
+  `rnx_set_allocator` in the synthesized `main` before
+  `rnx_init` and before the entry wrapper. The LLVM JIT
+  installs in `Jit::call` on first use. Allocations the host
+  made before entry (Rust-side argument setup and the like)
+  are not dispatched through the hook at all; the first
+  `rnx_alloc` dispatch in the program already sees the custom
+  allocator. The install is process-wide and set-once through
+  the runtime hook, so embedders running several programs in
+  one process reset between programs (the existing
+  `reset_allocator` embedder API, as the arena tests already
+  do).
+- Recursion: once installed, the allocator's own rnx
+  allocations dispatch through itself. `alloc`/`free` must
+  therefore be backed by substrate that does not dispatch
+  (`malloc`, a preallocated arena, or runtime calls that use
+  the Rust allocator), and any counter handle creation must
+  happen behind a plain flag that routes early calls around
+  the counter until the handle exists. The test programs use
+  exactly that shape (a mode-coded accessor over
+  function-local statics: arm first, count after). The manual
+  states both rules.
+- Failure: `alloc` returning 0 is fatal today. Verified on
+  both backends with string and array creation: `rnx_alloc`
+  returns null and the JIT/LLVM creation paths dereference
+  the block without a null check (SIGSEGV, exit 139). There
+  is no catchable allocation-failure error yet; a checked
+  failure path is follow-up work in the creation sites, not
+  in the hook.
+- Threading: the pair is called from every allocating thread
+  with no lock held. The interface contract (stated in the
+  manual) requires concurrent-call safety in both methods and
+  `free` accepting blocks allocated on other threads. The
+  counting test allocator meets it with `@std/sync` atomic
+  cells behind the arm flag.
+- Not covered: the interpreter (`run_source` / comptime
+  execution) and the Cranelift dev hot-reload path
+  (`resolve_entry` + `invoke`) do not install the allocator;
+  programs run there keep the default allocator and allocator
+  side effects (counters) stay at zero. Native entry points
+  above are the supported paths. The freestanding build uses
+  the same hook shape; nothing freestanding-specific was
+  added.
+
+Deviations from the 10a sketch, with reasons:
+
+- No new IR instruction and no new `Module` field. The CLI
+  LIR cache stream serializes functions but not new module
+  fields, and a new instruction variant needs CLI stream arms;
+  `cli/` is outside this slice. Registration instead rides on
+  a synthesized public LIR function
+  `__rnx_global_allocator_init` holding two `ClosureNew`
+  references (alloc, then free) and a
+  `__rnx_set_global_allocator` builtin call, following the
+  `__rnx_hw_register_code` precedent. `is_pub` keeps it alive
+  through dead-function elimination, function ids ride the
+  existing stream encoding, and the shake remap keeps them
+  correct after dead-function removal. Backends read the two
+  function ids at entry time and emit the `rnx_set_allocator`
+  call themselves; the synthesized body also compiles (the
+  builtin handlers mirror `hw_register_code`) but is never
+  executed, because executing it would allocate closure
+  objects before the install and trip the hook's too-late
+  guard. Both backends gained the builtin to their
+  `check_supported` allowlists so the body type-checks.
+- Desugar lifts static methods out of the class into
+  top-level functions (`Counting.alloc`) before semantic
+  check and LIR lowering, so members no longer hold the
+  statics at those stages. Frontend validation accepts both
+  shapes (a declared static member pre-desugar, or the lifted
+  top-level function post-desugar, with an instance method in
+  the class rejected as not static); LIR lookup goes through
+  `fn_index` with the class method map as fallback.
+- The slice brief described the attribute on "a static
+  holding an Allocator-interface value". rnx has no mutable
+  module-level statics and class static fields are rejected
+  (the P2 finding), so the 10a shape stands: the attribute is
+  on the class, the interface is its two static methods. A
+  `free` with no return annotation counts as `Void`.
+- The selfhost frontend/LIR ports (`compiler/selfhost/semantic`,
+  `compiler/selfhost/lir`) were not updated in this slice;
+  they lag the Rust frontend by one attribute until their
+  next port pass.
+
+Validation (all E108 with spans, `KNOWN_ATTRS` registration
+in `macros.rs`, program-wide scan in `semantic/walker.rs`):
+only on classes, no arguments, at most one per program,
+non-generic, both methods present, static, exact signatures
+(no defaults, no `throws`, not async, no type parameters).
+
+Finding (pre-existing, not fixed here): in the Cranelift JIT,
+`let p = unsafe { malloc(n) }` compiled the foreign result as
+an `Any` value (the disassembly shows the result discarded
+and `rnx_any_retain(0)` / `rnx_any_unbox(0)` calls instead),
+so the allocator saw address 0 and the program crashed at the
+first allocation site. The statement form
+(`let p: Int = 0; unsafe { p = malloc(n); }`) compiles
+correctly. The manual example and every test program use the
+statement form. Worth a separate look at unsafe-block
+expression typing in LIR lowering.
+
+Tests and evidence:
+
+- Frontend: 7 cases in `tests/suites/global_allocator.rs`
+  (valid, duplicate, missing `free`, instance method, wrong
+  signature, on a function, with an argument).
+- LIR: synthesized registration function carries the alloc
+  and free ids in order; absent attribute synthesizes
+  nothing (`compiler/lir/tests/lower.rs`).
+- Execution, both backends (`jit_global_allocator_counting`,
+  `llvm_global_allocator_counting`): a malloc-backed counting
+  allocator; the program asserts its scoped work allocates
+  and frees balanced, nonzero counts. Exact-sequence probes
+  run by hand (bounded): counting program delta 26 allocs /
+  23 frees on Cranelift JIT and on the LLVM release binary
+  (3 blocks live at the snapshot: the string, the box, and
+  one temporary); two worker threads allocating concurrently
+  delta 106 / 104 on both backends (2 live thread handles),
+  deterministic across runs because the counters are atomic
+  cells and the bounds are per-iteration lower bounds.
+- Mutation check: the counting probe with the attribute line
+  removed prints deltas 0 / 0 and returns its failure code,
+  so a silently ignored registration fails the e2e loudly.
+- Failing allocator (always returns 0): both backends crash
+  with SIGSEGV at the first string/array creation, as
+  recorded under Failure above.
+- Tiers: `package(frontend) and kind(lib)` +
+  `package(lir) and kind(lib)` + `package(runtime) and
+  kind(lib)` (1,957 tests), `package(cranelift)` +
+  `package(llvm)` (180 tests), the 11 targeted
+  global-allocator tests by name, and `rnx test --project
+  runtime` (72 tests, bounded) all pass. Programs without
+  the attribute are unchanged: no registration function is
+  synthesized and dispatch keeps the default path.
+
+Docs: manual 24 ("Allocation Arenas") gained a "The global
+allocator" section with the interface contract, timing,
+recursion and threading rules, the failure behavior, and a
+complete counting example verified under `rnx run`.
+
+## Recommended 10h slice
+
+The `native/common` port next: arena and freelist logic over
+P1+P3, now that a program (and eventually the runtime package
+itself) can name its allocator in rnx. That slice also owes
+the checked allocation-failure path (creation sites that
+dereference null blocks today) if faithful ports need it,
+the interpreter/dev-path registration gap above, and the
+unsafe-expression foreign-result typing fix. P4
+`#[PanicHandler]` can follow on the same synthesized-init
+machinery. The `Shared<T>` thread-token shape can now be
+ported over the same accessor pattern (`HEAP_THREAD_TOKEN`
+in `value.rs` is a threadlocal cell with lazy token
+assignment), which unblocks its two Rust thread tests; a
+mutex wrapper for `TapeHandleTable.shared()` belongs with
+the `native/sync` port. After P3, the remaining value-side
+work is the `pretty` printer over module descriptor tables
+and the `MapTable` substrate decision, then machine/exec
+integration over the contexts landed in 10d (with
+`RtJsonContext.current()` as the per-thread machine context
+shape).

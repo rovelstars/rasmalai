@@ -1080,6 +1080,36 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if &**n == "__rnx_set_global_allocator" => {
+                        let mut pair: Vec<usize> = Vec::new();
+                        if self.cur_func != usize::MAX {
+                            for b in &self.lir.functions[self.cur_func].blocks {
+                                for ins in &b.instrs {
+                                    if let Instr::ClosureNew { dst: cdst, func, .. } = ins {
+                                        if *cdst == args[0] || *cdst == args[1] {
+                                            pair.push(*func);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if pair.len() != 2 {
+                            return Err("__rnx_set_global_allocator args are not function names".to_string());
+                        }
+                        let set_fid = *self.bytes_fns.get("rnx_set_allocator").ok_or_else(|| {
+                            "cranelift subset: missing runtime `rnx_set_allocator`".to_string()
+                        })?;
+                        let set_callee = self.module.declare_func_in_func(set_fid, &mut b.func);
+                        let mut addrs = Vec::new();
+                        for id in &pair {
+                            let fname = self.lir.functions[*id].name.clone();
+                            let fid = *self.ids.get(&*fname).ok_or("unknown global allocator fn".to_string())?;
+                            let fr = self.module.declare_func_in_func(fid, &mut b.func);
+                            addrs.push(b.ins().func_addr(types::I64, fr));
+                        }
+                        b.ins().call(set_callee, &[addrs[0], addrs[1]]);
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if &**n == "__rnx_hw_register_code" => {
                         let mut handler: Option<usize> = None;
                         if self.cur_func != usize::MAX {

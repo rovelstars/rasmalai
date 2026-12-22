@@ -1015,6 +1015,7 @@ fn run_scope_check_with<'m>(
     for diag in runtime_issues {
         checker.diags.push(diag);
     }
+    checker.check_global_allocator(module);
     for decl in module.decls.iter() {
         let cache_key = if cache.is_some() {
             scope_cache_key(decl)

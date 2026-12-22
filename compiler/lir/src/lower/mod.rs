@@ -210,6 +210,7 @@ fn lower_expanded_impl<'x>(
         .finish();
     l.synthesize_dtors();
     l.resolve_arena_dtors();
+    l.synthesize_global_allocator(m);
     stage_trace(&mut step, "lir dtors");
     if let Some(d) = l.diags.into_iter().next() {
         return Err(d);
@@ -2367,6 +2368,69 @@ impl<'x> Lower<'x> {
             }
         }
         self.out.classes = classes;
+    }
+
+    fn synthesize_global_allocator(&mut self, m: &A::Module) {
+        for decl in m.decls.iter() {
+            let A::Decl::Class { name, attrs, .. } = &decl.node else {
+                continue;
+            };
+            if !attrs.iter().any(|a| &*a.name == "GlobalAllocator") {
+                continue;
+            }
+            let Some(ci) = self.out.class_index.get(name.as_ref()).copied() else {
+                continue;
+            };
+            let class = &self.out.classes[ci];
+            let alloc_id = class
+                .methods
+                .get("alloc")
+                .map(|m| m.id)
+                .or_else(|| self.out.fn_index.get(format!("{name}.alloc").as_str()).copied());
+            let free_id = class
+                .methods
+                .get("free")
+                .map(|m| m.id)
+                .or_else(|| self.out.fn_index.get(format!("{name}.free").as_str()).copied());
+            let (Some(alloc_id), Some(free_id)) = (alloc_id, free_id) else {
+                continue;
+            };
+            let span = decl.span;
+            let id = self.out.functions.len();
+            self.out.functions.push(Function {
+                name: Arc::from("__rnx_global_allocator_init"),
+                params: Arc::from(Vec::new()),
+                sig_params: Arc::from(Vec::new()),
+                ret: LirType::Void,
+                throws: false,
+                is_unsafe: false,
+                method_self: false,
+                is_pub: true,
+                is_closure: false,
+                target_features: Arc::from(Vec::new()),
+                naked: false,
+                section: Arc::from(""),
+                align: 0,
+                asm_export: None,
+                locals: vec![LirType::Closure, LirType::Closure],
+                blocks: vec![Block {
+                    instrs: vec![
+                        Instr::ClosureNew { span, dst: 0, func: alloc_id, captures: Vec::new(), decay: false, decay_this: false },
+                        Instr::ClosureNew { span, dst: 1, func: free_id, captures: Vec::new(), decay: false, decay_this: false },
+                        Instr::Call(Box::new(CallData {
+                            span,
+                            dsts: Vec::new(),
+                            err: None,
+                            target: CallTarget::Builtin(Arc::from("__rnx_set_global_allocator")),
+                            args: vec![0, 1],
+                        })),
+                    ],
+                    term: Terminator::Ret(Vec::new()),
+                }],
+            });
+            self.out.fn_index.insert(Arc::from("__rnx_global_allocator_init"), id);
+            return;
+        }
     }
 
     fn synthesize_dtors(&mut self) {

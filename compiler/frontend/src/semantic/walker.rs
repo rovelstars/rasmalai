@@ -1918,6 +1918,145 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    fn global_allocator_member_diag(&mut self, class: &str, member: &str, span: Span) {
+        let want = if member == "alloc" {
+            format!("`#[GlobalAllocator]` class `{class}` must declare `static fn alloc(size: Int, align: Int): Int`")
+        } else {
+            format!("`#[GlobalAllocator]` class `{class}` must declare `static fn free(ptr: Int, size: Int, align: Int): Void`")
+        };
+        self.diags.push(Diagnostic::new(Code::E108, want).with_span(self.span(span)));
+    }
+
+    fn global_allocator_check_member(&mut self, module: &Module, class: &str, members: &[Spanned<ClassMember>], want: &str, params: &[&str], ret: &str, attr_span: Span) {
+        let lifted = format!("{class}.{want}");
+        let mut found: Vec<(&FnDecl, Span, bool)> = Vec::new();
+        for m in members {
+            if let ClassMember::Method(f) = &m.node {
+                if &*f.name == want {
+                    found.push((f, m.span, true));
+                }
+            }
+        }
+        if found.is_empty() {
+            for decl in module.decls.iter() {
+                let Decl::Fn(f) = &decl.node else {
+                    continue;
+                };
+                if &*f.name == lifted.as_str() {
+                    found.push((f, decl.span, false));
+                }
+            }
+        }
+        if found.is_empty() {
+            self.global_allocator_member_diag(class, want, attr_span);
+            return;
+        }
+        if found.len() > 1 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, format!("`#[GlobalAllocator]` class `{class}` declares `{want}` more than once"))
+                    .with_span(self.span(found[1].1)),
+            );
+            return;
+        }
+        let (f, span, in_class) = found[0];
+        let sig_ok = (!in_class || f.is_static)
+            && !f.is_async
+            && !f.throws
+            && f.type_params.is_empty()
+            && f.params.len() == params.len()
+            && f.params.iter().zip(params.iter()).all(|(p, want_ty)| {
+                p.default.is_none()
+                    && p.ty.as_ref().and_then(ty_name).map(|t| crate::prelude::short_name(&t).to_string()) == Some(want_ty.to_string())
+            })
+            && (f.ret.as_ref().and_then(ty_name).map(|t| crate::prelude::short_name(&t).to_string()) == Some(ret.to_string())
+                || (ret == "Void" && f.ret.is_none()));
+        if in_class && !f.is_static {
+            self.diags.push(
+                Diagnostic::new(Code::E108, format!("`#[GlobalAllocator]` class `{class}` method `{want}` must be static"))
+                    .with_span(self.span(span)),
+            );
+        } else if !sig_ok {
+            self.global_allocator_member_diag(class, want, span);
+        }
+    }
+
+    pub(super) fn check_global_allocator(&mut self, module: &Module) {
+        let mut first: Option<(String, Span)> = None;
+        let mut non_class = |this: &mut Self, attrs: &[Attr]| {
+            for attr in attrs {
+                if &*attr.name == "GlobalAllocator" {
+                    this.diags.push(
+                        Diagnostic::new(Code::E108, "`#[GlobalAllocator]` is only allowed on classes")
+                            .with_span(this.span(attr.span)),
+                    );
+                }
+            }
+        };
+        for decl in module.decls.iter() {
+            match &decl.node {
+                Decl::Class { name, type_params, members, attrs, .. } => {
+                    for attr in attrs {
+                        if &*attr.name != "GlobalAllocator" {
+                            continue;
+                        }
+                        if !attr.args.is_empty() {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, "`#[GlobalAllocator]` takes no arguments")
+                                    .with_span(self.span(attr.span)),
+                            );
+                        }
+                        if let Some((first_name, _)) = &first {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, format!("only one `#[GlobalAllocator]` class is allowed per program; `{name}` is a second one after `{first_name}`"))
+                                    .with_span(self.span(attr.span)),
+                            );
+                            continue;
+                        }
+                        first = Some((name.to_string(), attr.span));
+                        if !type_params.is_empty() {
+                            self.diags.push(
+                                Diagnostic::new(Code::E108, format!("`#[GlobalAllocator]` class `{name}` cannot be generic"))
+                                    .with_span(self.span(attr.span)),
+                            );
+                            continue;
+                        }
+                        self.global_allocator_check_member(module, &name, members, "alloc", &["Int", "Int"], "Int", attr.span);
+                        self.global_allocator_check_member(module, &name, members, "free", &["Int", "Int", "Int"], "Void", attr.span);
+                    }
+                    for m in members {
+                        match &m.node {
+                            ClassMember::Method(f) => non_class(self, &f.attrs),
+                            ClassMember::Field(fd) => non_class(self, &fd.attrs),
+                            _ => {}
+                        }
+                    }
+                }
+                Decl::Struct { attrs, members, .. } => {
+                    non_class(self, &attrs[..]);
+                    for m in members {
+                        match &m.node {
+                            ClassMember::Method(f) => non_class(self, &f.attrs),
+                            ClassMember::Field(fd) => non_class(self, &fd.attrs),
+                            _ => {}
+                        }
+                    }
+                }
+                Decl::Record { attrs, .. } | Decl::Enum { attrs, .. } => non_class(self, &attrs[..]),
+                Decl::Fn(f) => non_class(self, &f.attrs),
+                Decl::Trait { members, .. } | Decl::Interface { members, .. } | Decl::Extension { members, .. } => {
+                    for m in members {
+                        match &m.node {
+                            ClassMember::Method(f) => non_class(self, &f.attrs),
+                            ClassMember::Field(fd) => non_class(self, &fd.attrs),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn check_regex_literal(&mut self, value: &Spanned<Expr>) {
         let Expr::Interp(parts) = &value.node else {
             return;

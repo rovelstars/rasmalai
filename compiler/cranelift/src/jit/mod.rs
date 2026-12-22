@@ -317,6 +317,8 @@ pub struct Jit {
     foreign_ids: BTreeMap<(Arc<str>, Arc<str>), FuncId>,
     imports: BTreeMap<Arc<str>, usize>,
     epoch: u64,
+    global_allocator: Option<(usize, usize)>,
+    global_allocator_done: bool,
 }
 
 // Dropping a JITModule releases the memory its code lives in. Workers
@@ -695,6 +697,16 @@ impl Jit {
         };
         if args.len() > 4 {
             return Err(Diagnostic::new(Code::E108, "jit arity > 4 pending"));
+        }
+        if !self.global_allocator_done {
+            self.global_allocator_done = true;
+            if let Some((alloc, free)) = self.global_allocator {
+                let set: unsafe extern "C" fn(Option<runtime::native::RnxAllocFn>, Option<runtime::native::RnxFreeFn>) =
+                    unsafe { std::mem::transmute(runtime::native::rnx_set_allocator as *const u8) };
+                let alloc_fn: runtime::native::RnxAllocFn = unsafe { std::mem::transmute(alloc as *const u8) };
+                let free_fn: runtime::native::RnxFreeFn = unsafe { std::mem::transmute(free as *const u8) };
+                unsafe { set(Some(alloc_fn), Some(free_fn)) };
+            }
         }
         let v = unsafe {
             match args.len() {
