@@ -64,6 +64,34 @@
 //! path); a zero-length write return is reported as an
 //! OS error with the current errno where Rust reports
 //! its WriteZero text.
+//!
+//! Phase 10aw adds the remaining 17 fs.rs one-shot exports
+//! (mkdir, remove, remove_all, copy, rename, move, symlink,
+//! canonicalize, read_link, read_dir, glob, each with its
+//! _err twin where fs.rs has one) over the same substrate.
+//! Branch order follows fs.rs literally: mkdir runs the
+//! 0777 mkdir syscall, or the DirBuilder create_dir_all
+//! recursion (retry after the parent only on ENOENT, accept
+//! EEXIST only for a directory, empty path is ok); remove
+//! and remove_all try unlink first, treat ENOENT as a false
+//! result, and otherwise fall through to rmdir / the
+//! recursive walk whose error becomes the text; copy checks
+//! only the destination, applies the mode-1 exists skip,
+//! then opens the source, rejects a non-regular source with
+//! the std copy tail before creating the destination, copies
+//! the bytes, and finally fchmods the destination to the
+//! source mode masked to 0777; move checks both endpoints
+//! (from first) and falls back from a failed rename to the
+//! copy run plus unlink, reporting the fallback error;
+//! read_dir sorts the lossy names; glob transcribes the
+//! fs_glob_walk recursion (literal prefix, starstar walk over
+//! sorted subdirectories, wildcard components matched byte
+//! wise, final sort). A NUL byte in a glob pattern yields an
+//! empty successful result, matching the symlink_metadata
+//! guards in fs_glob_impl. Remove_all snapshots the entry
+//! names before deleting (Rust streams the directory) and
+//! stops at the first error, as std does; entry order is the
+//! directory order in both.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -83,6 +111,8 @@ import {
     fn rnx_str_free(ptr: Int): Void as lowerStrFree,
     fn rnx_array_new(cap: Int, elem: Int): Int as lowerArrayNew,
     fn rnx_array_push(arr: Int, val: Int, elem: Int): Void as lowerArrayPush,
+    fn rnx_array_len(arr: Int): Int as lowerArrayLen,
+    fn rnx_array_get(arr: Int, idx: Int, elem: Int): Int as lowerArrayGet,
     fn rnx_bytes_alloc(cap: Int): Int as lowerBytesAlloc,
     fn rnx_bytes_data(buf: Int): Int as lowerBytesData,
     fn rnx_bytes_len(buf: Int): Int as lowerBytesLen,
@@ -90,7 +120,20 @@ import {
     fn __rnx_check_protected_write(path: Int): Void,
     fn __rnx_is_protected_path(path: Int): Bool,
     fn rnx_export_pop(): Void,
-    fn __errno_location(): Int
+    fn __errno_location(): Int,
+    fn mkdir(path: Int, mode: Int): Int,
+    fn rmdir(path: Int): Int,
+    fn unlink(path: Int): Int,
+    fn rename(oldPath: Int, newPath: Int): Int,
+    fn symlink(target: Int, link: Int): Int,
+    fn readlink(path: Int, buf: Int, size: Int): Int,
+    fn realpath(path: Int, resolved: Int): Int,
+    fn opendir(name: Int): Int,
+    fn readdir(dir: Int): Int,
+    fn closedir(dir: Int): Int,
+    fn fchmod(fd: Int, mode: Int): Int,
+    fn fstat(fd: Int, buf: Int): Int,
+    fn realloc(ptr: Int, size: Int): Int
 } from native "c";
 
 export class LowerTable {
@@ -103,6 +146,10 @@ export class LowerTable {
     let f5: Int;
     let statErrno: Int;
     let statNul: Int;
+    let globErrno: Int;
+    let globBase: Int;
+    let copyKind: Int;
+    let resultBool: Int;
 
     init() {
         this.lastErr = 0;
@@ -114,6 +161,10 @@ export class LowerTable {
         this.f5 = 0;
         this.statErrno = 0;
         this.statNul = 0;
+        this.globErrno = 0;
+        this.globBase = 0;
+        this.copyKind = 0;
+        this.resultBool = 0;
     }
 }
 
@@ -453,6 +504,89 @@ fn lowerPutOpWord(buf: Int, pos: Int, kind: Int): Int {
         p = lowerPut(buf, p, 109);
         p = lowerPut(buf, p, 111);
         p = lowerPut(buf, p, 100);
+    } else if kind == 8 {
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 107);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 114);
+    } else if kind == 9 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 10 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 65);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 108);
+    } else if kind == 11 {
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 122);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 12 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 76);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 107);
+    } else if kind == 13 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 100);
+        p = lowerPut(buf, p, 68);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 114);
+    } else if kind == 14 {
+        p = lowerPut(buf, p, 103);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 98);
+    } else if kind == 15 {
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 112);
+        p = lowerPut(buf, p, 121);
+    } else if kind == 16 {
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 17 {
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 118);
+        p = lowerPut(buf, p, 101);
+    } else if kind == 18 {
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 107);
     } else {
         p = lowerPut(buf, p, 115);
         p = lowerPut(buf, p, 116);
@@ -483,6 +617,39 @@ fn lowerOpLen(kind: Int): Int {
     }
     if kind == 6 {
         return 5;
+    }
+    if kind == 8 {
+        return 5;
+    }
+    if kind == 9 {
+        return 6;
+    }
+    if kind == 10 {
+        return 9;
+    }
+    if kind == 11 {
+        return 12;
+    }
+    if kind == 12 {
+        return 8;
+    }
+    if kind == 13 {
+        return 7;
+    }
+    if kind == 14 {
+        return 4;
+    }
+    if kind == 15 {
+        return 4;
+    }
+    if kind == 16 {
+        return 6;
+    }
+    if kind == 17 {
+        return 4;
+    }
+    if kind == 18 {
+        return 7;
     }
     return 4;
 }
@@ -569,6 +736,81 @@ fn lowerPutTailCodes(buf: Int, pos: Int, tailKind: Int): Int {
         p = lowerPut(buf, p, 116);
         p = lowerPut(buf, p, 101);
     }
+    if tailKind == 4 {
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 99);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 112);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 104);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 103);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 115);
+        p = lowerPut(buf, p, 121);
+        p = lowerPut(buf, p, 109);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 110);
+        p = lowerPut(buf, p, 107);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 116);
+        p = lowerPut(buf, p, 111);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 101);
+        p = lowerPut(buf, p, 103);
+        p = lowerPut(buf, p, 117);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 97);
+        p = lowerPut(buf, p, 114);
+        p = lowerPut(buf, p, 32);
+        p = lowerPut(buf, p, 102);
+        p = lowerPut(buf, p, 105);
+        p = lowerPut(buf, p, 108);
+        p = lowerPut(buf, p, 101);
+    }
     return p;
 }
 
@@ -578,6 +820,9 @@ fn lowerTailLen(tailKind: Int): Int {
     }
     if tailKind == 2 {
         return 42;
+    }
+    if tailKind == 4 {
+        return 73;
     }
     return 0;
 }
@@ -1328,6 +1573,2013 @@ export fn rnx_fs_fsync_err(path: Int): Int {
 export fn rnx_fs_chmod_err(path: Int, mode: Int): Int {
     let rc: Int = lowerChmodCore(path, mode);
     if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+fn lowerClearErrno(): Void {
+    let loc: Int = unsafe {
+        __errno_location()
+    };
+    if loc != 0 {
+        lowerPutSlot(loc, 0);
+    }
+}
+
+fn lowerCmpC(a: Int, b: Int): Int {
+    let i: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 1048576 {
+        fuel = fuel + 1;
+        let ba: Int = lowerByteAt(a + i);
+        let bb: Int = lowerByteAt(b + i);
+        if ba != bb {
+            return ba - bb;
+        }
+        if ba == 0 {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn lowerCmpSub(a: Int, b: Int): Int {
+    let la: Int = lowerRawLen(a);
+    let lb: Int = lowerRawLen(b);
+    let n: Int = la;
+    if lb < n {
+        n = lb;
+    }
+    let i: Int = 0;
+    while i < n {
+        let ba: Int = lowerByteAt(a + 32 + i);
+        let bb: Int = lowerByteAt(b + 32 + i);
+        if ba != bb {
+            return ba - bb;
+        }
+        i = i + 1;
+    }
+    return la - lb;
+}
+
+fn lowerDupC(src: Int): Int {
+    let n: Int = lowerCStrLen(src);
+    let out: Int = unsafe {
+        malloc(n + 1)
+    };
+    if out == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < n {
+        lowerPutByte(out + i, lowerByteAt(src + i));
+        i = i + 1;
+    }
+    lowerPutByte(out + n, 0);
+    return out;
+}
+
+fn lowerConcat(a: Int, b: Int, slash: Int): Int {
+    let la: Int = lowerCStrLen(a);
+    let lb: Int = lowerCStrLen(b);
+    let out: Int = unsafe {
+        malloc(la + lb + slash + 1)
+    };
+    if out == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < la {
+        lowerPutByte(out + i, lowerByteAt(a + i));
+        i = i + 1;
+    }
+    let pos: Int = la;
+    if slash == 1 {
+        lowerPutByte(out + pos, 47);
+        pos = pos + 1;
+    }
+    let j: Int = 0;
+    while j < lb {
+        lowerPutByte(out + pos + j, lowerByteAt(b + j));
+        j = j + 1;
+    }
+    lowerPutByte(out + pos + lb, 0);
+    return out;
+}
+
+fn lowerListNew(): Int {
+    let list: Int = unsafe {
+        malloc(24)
+    };
+    if list == 0 {
+        return 0;
+    }
+    let arr: Int = unsafe {
+        malloc(128)
+    };
+    if arr == 0 {
+        unsafe {
+            free(list);
+        }
+        return 0;
+    }
+    lowerPutSlot(list, 16);
+    lowerPutSlot(list + 8, 0);
+    lowerPutSlot(list + 16, arr);
+    return list;
+}
+
+fn lowerListPush(list: Int, item: Int): Int {
+    let cap: Int = lowerSlotAt(list);
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    if count >= cap {
+        let newCap: Int = cap * 2;
+        let next: Int = unsafe {
+            realloc(arr, newCap * 8)
+        };
+        if next == 0 {
+            return 0;
+        }
+        lowerPutSlot(list, newCap);
+        lowerPutSlot(list + 16, next);
+        arr = next;
+    }
+    lowerPutSlot(arr + count * 8, item);
+    lowerPutSlot(list + 8, count + 1);
+    return 1;
+}
+
+fn lowerListFree(list: Int): Void {
+    if list == 0 {
+        return;
+    }
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    let i: Int = 0;
+    while i < count {
+        let item: Int = lowerSlotAt(arr + i * 8);
+        if item != 0 {
+            unsafe {
+                free(item);
+            }
+        }
+        i = i + 1;
+    }
+    unsafe {
+        free(arr);
+        free(list);
+    }
+}
+
+fn lowerListSort(list: Int): Void {
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    let a: Int = 1;
+    while a < count {
+        let key: Int = lowerSlotAt(arr + a * 8);
+        let b: Int = a - 1;
+        while b >= 0 && lowerCmpC(lowerSlotAt(arr + b * 8), key) > 0 {
+            lowerPutSlot(arr + (b + 1) * 8, lowerSlotAt(arr + b * 8));
+            b = b - 1;
+        }
+        lowerPutSlot(arr + (b + 1) * 8, key);
+        a = a + 1;
+    }
+}
+
+fn lowerSubListSort(list: Int): Void {
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    let a: Int = 1;
+    while a < count {
+        let key: Int = lowerSlotAt(arr + a * 8);
+        let b: Int = a - 1;
+        while b >= 0 && lowerCmpSub(lowerSlotAt(arr + b * 8), key) > 0 {
+            lowerPutSlot(arr + (b + 1) * 8, lowerSlotAt(arr + b * 8));
+            b = b - 1;
+        }
+        lowerPutSlot(arr + (b + 1) * 8, key);
+        a = a + 1;
+    }
+}
+
+fn lowerSubListFree(list: Int): Void {
+    if list == 0 {
+        return;
+    }
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    let i: Int = 0;
+    while i < count {
+        let item: Int = lowerSlotAt(arr + i * 8);
+        if item != 0 {
+            unsafe {
+                lowerStrFree(item);
+            }
+        }
+        i = i + 1;
+    }
+    unsafe {
+        free(arr);
+        free(list);
+    }
+}
+
+fn lowerIsDirC(cpath: Int): Int {
+    let buf: Int = unsafe {
+        malloc(144)
+    };
+    if buf == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 144);
+    }
+    let rc: Int = unsafe {
+        lowerI32(lstat(cpath, buf))
+    };
+    let ok: Int = 0;
+    if rc == 0 {
+        let rawMode: Int = lowerSlotAt(buf + 24) & 4294967295;
+        if (rawMode & 61440) == 16384 {
+            ok = 1;
+        }
+    }
+    unsafe {
+        free(buf);
+    }
+    return ok;
+}
+
+fn lowerExistsC(cpath: Int): Int {
+    let buf: Int = unsafe {
+        malloc(144)
+    };
+    if buf == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 144);
+    }
+    let rc: Int = unsafe {
+        lowerI32(stat(cpath, buf))
+    };
+    unsafe {
+        free(buf);
+    }
+    if rc == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerMakeErr2(kind: Int, fdata: Int, flen: Int, tdata: Int, tlen: Int, tailKind: Int, errnum: Int): Int {
+    let tailLen: Int = lowerTailLen(tailKind);
+    let osText: Int = 0;
+    let osTextLen: Int = 0;
+    if tailKind == 0 {
+        osText = unsafe {
+            strerror(errnum & 4294967295)
+        };
+        osTextLen = lowerCStrLen(osText);
+        tailLen = osTextLen + 11 + lowerDigitsOf(errnum) + 1;
+    }
+    let total: Int = lowerOpLen(kind) + 14 + flen + 6 + tlen + 3 + tailLen;
+    let out: Int = lowerScratch(total);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = lowerPutOpWord(out, 32, kind);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 102);
+    p = lowerPut(out, p, 97);
+    p = lowerPut(out, p, 105);
+    p = lowerPut(out, p, 108);
+    p = lowerPut(out, p, 101);
+    p = lowerPut(out, p, 100);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 102);
+    p = lowerPut(out, p, 114);
+    p = lowerPut(out, p, 111);
+    p = lowerPut(out, p, 109);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 96);
+    p = lowerPutBytes(out, p, fdata, flen);
+    p = lowerPut(out, p, 96);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 116);
+    p = lowerPut(out, p, 111);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 96);
+    p = lowerPutBytes(out, p, tdata, tlen);
+    p = lowerPut(out, p, 96);
+    p = lowerPut(out, p, 58);
+    p = lowerPut(out, p, 32);
+    if tailKind == 0 {
+        p = lowerPutBytes(out, p, osText, osTextLen);
+        p = lowerPut(out, p, 32);
+        p = lowerPut(out, p, 40);
+        p = lowerPut(out, p, 111);
+        p = lowerPut(out, p, 115);
+        p = lowerPut(out, p, 32);
+        p = lowerPut(out, p, 101);
+        p = lowerPut(out, p, 114);
+        p = lowerPut(out, p, 114);
+        p = lowerPut(out, p, 111);
+        p = lowerPut(out, p, 114);
+        p = lowerPut(out, p, 32);
+        p = lowerPutI64(out, p, errnum);
+        p = lowerPut(out, p, 41);
+    } else {
+        p = lowerPutTailCodes(out, p, tailKind);
+    }
+    return lowerFinishString(out, total);
+}
+
+fn lowerMakeGlobEmptyErr(): Int {
+    let out: Int = lowerScratch(30);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = 32;
+    p = lowerPut(out, p, 103);
+    p = lowerPut(out, p, 108);
+    p = lowerPut(out, p, 111);
+    p = lowerPut(out, p, 98);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 112);
+    p = lowerPut(out, p, 97);
+    p = lowerPut(out, p, 116);
+    p = lowerPut(out, p, 116);
+    p = lowerPut(out, p, 101);
+    p = lowerPut(out, p, 114);
+    p = lowerPut(out, p, 110);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 109);
+    p = lowerPut(out, p, 117);
+    p = lowerPut(out, p, 115);
+    p = lowerPut(out, p, 116);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 110);
+    p = lowerPut(out, p, 111);
+    p = lowerPut(out, p, 116);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 98);
+    p = lowerPut(out, p, 101);
+    p = lowerPut(out, p, 32);
+    p = lowerPut(out, p, 101);
+    p = lowerPut(out, p, 109);
+    p = lowerPut(out, p, 112);
+    p = lowerPut(out, p, 116);
+    p = lowerPut(out, p, 121);
+    return lowerFinishString(out, 30);
+}
+
+fn lowerSetGlobErr(baseC: Int, errnum: Int): Void {
+    let table = lowerTable();
+    table.globErrno = errnum;
+    if table.globBase != 0 {
+        unsafe {
+            free(table.globBase);
+        }
+        table.globBase = 0;
+    }
+    if baseC != 0 {
+        table.globBase = lowerDupC(baseC);
+    }
+}
+
+fn lowerMakeGlobErr(): Int {
+    let table = lowerTable();
+    let blen: Int = 0;
+    if table.globBase != 0 {
+        blen = lowerCStrLen(table.globBase);
+    }
+    return lowerMakeErr(14, table.globBase, blen, 0, table.globErrno, 0);
+}
+
+fn lowerNameIsDot(name: Int): Int {
+    if lowerByteAt(name) == 46 && lowerByteAt(name + 1) == 0 {
+        return 1;
+    }
+    if lowerByteAt(name) == 46 && lowerByteAt(name + 1) == 46 && lowerByteAt(name + 2) == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerParentC(cpath: Int): Int {
+    let n0: Int = lowerCStrLen(cpath);
+    let n: Int = n0;
+    while n > 1 && lowerByteAt(cpath + n - 1) == 47 {
+        n = n - 1;
+    }
+    let last: Int = -1;
+    let i: Int = 0;
+    while i < n {
+        if lowerByteAt(cpath + i) == 47 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    let plen: Int = 0;
+    if last == 0 {
+        plen = 1;
+    } else if last > 0 {
+        plen = last;
+    }
+    let out: Int = unsafe {
+        malloc(plen + 1)
+    };
+    if out == 0 {
+        return 0;
+    }
+    let j: Int = 0;
+    while j < plen {
+        lowerPutByte(out + j, lowerByteAt(cpath + j));
+        j = j + 1;
+    }
+    lowerPutByte(out + plen, 0);
+    return out;
+}
+
+fn lowerMkdirAllC(cpath: Int): Int {
+    if lowerCStrLen(cpath) == 0 {
+        return 0;
+    }
+    let rc: Int = unsafe {
+        lowerI32(mkdir(cpath, 511))
+    };
+    if rc == 0 {
+        return 0;
+    }
+    let firstErr: Int = lowerErrno();
+    if firstErr == 17 {
+        if lowerIsDirC(cpath) == 1 {
+            return 0;
+        }
+        return firstErr;
+    }
+    if firstErr != 2 {
+        return firstErr;
+    }
+    let parent: Int = lowerParentC(cpath);
+    if parent == 0 {
+        return firstErr;
+    }
+    let parentErr: Int = lowerMkdirAllC(parent);
+    unsafe {
+        free(parent);
+    }
+    if parentErr != 0 {
+        return parentErr;
+    }
+    let rc2: Int = unsafe {
+        lowerI32(mkdir(cpath, 511))
+    };
+    if rc2 == 0 {
+        return 0;
+    }
+    let retryErr: Int = lowerErrno();
+    if retryErr == 17 && lowerIsDirC(cpath) == 1 {
+        return 0;
+    }
+    return retryErr;
+}
+
+fn lowerMkdirCore(path: Int, recursive: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(path);
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(8, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let errnum: Int = 0;
+    if recursive == 0 {
+        let rc: Int = unsafe {
+            lowerI32(mkdir(cpath, 511))
+        };
+        if rc != 0 {
+            errnum = lowerErrno();
+        }
+    } else {
+        errnum = lowerMkdirAllC(cpath);
+    }
+    unsafe {
+        free(cpath);
+    }
+    if errnum != 0 {
+        table.lastErr = lowerMakeErr(8, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    lowerFreeNorm(norm);
+    return 0;
+}
+
+fn lowerRemoveWalk(cpath: Int): Int {
+    let dir: Int = unsafe {
+        opendir(cpath)
+    };
+    if dir == 0 {
+        return lowerErrno();
+    }
+    let names: Int = lowerListNew();
+    if names == 0 {
+        unsafe {
+            closedir(dir);
+        }
+        return lowerErrno();
+    }
+    let entryErr: Int = 0;
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 1048576 {
+            done = 1;
+        } else {
+            lowerClearErrno();
+            let ent: Int = unsafe {
+                readdir(dir)
+            };
+            if ent == 0 {
+                if lowerErrno() != 0 {
+                    entryErr = lowerErrno();
+                }
+                done = 1;
+            } else {
+                let nameAt: Int = ent + 19;
+                if lowerNameIsDot(nameAt) == 0 {
+                    let dup: Int = lowerDupC(nameAt);
+                    if dup != 0 {
+                        lowerListPush(names, dup);
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        closedir(dir);
+    }
+    if entryErr != 0 {
+        lowerListFree(names);
+        return entryErr;
+    }
+    let count: Int = lowerSlotAt(names + 8);
+    let arr: Int = lowerSlotAt(names + 16);
+    let i: Int = 0;
+    while i < count {
+        let child: Int = lowerConcat(cpath, lowerSlotAt(arr + i * 8), 1);
+        if child == 0 {
+            lowerListFree(names);
+            return lowerErrno();
+        }
+        let buf: Int = unsafe {
+            malloc(144)
+        };
+        if buf == 0 {
+            unsafe {
+                free(child);
+            }
+            lowerListFree(names);
+            return lowerErrno();
+        }
+        unsafe {
+            memset(buf, 0, 144);
+        }
+        let src: Int = unsafe {
+            lowerI32(lstat(child, buf))
+        };
+        if src != 0 {
+            let e: Int = lowerErrno();
+            unsafe {
+                free(buf);
+                free(child);
+            }
+            lowerListFree(names);
+            return e;
+        }
+        let rawMode: Int = lowerSlotAt(buf + 24) & 4294967295;
+        unsafe {
+            free(buf);
+        }
+        if (rawMode & 61440) == 16384 {
+            let e2: Int = lowerRemoveWalk(child);
+            unsafe {
+                free(child);
+            }
+            if e2 != 0 {
+                lowerListFree(names);
+                return e2;
+            }
+        } else {
+            let rc: Int = unsafe {
+                lowerI32(unlink(child))
+            };
+            if rc != 0 {
+                let e3: Int = lowerErrno();
+                unsafe {
+                    free(child);
+                }
+                lowerListFree(names);
+                return e3;
+            }
+            unsafe {
+                free(child);
+            }
+        }
+        i = i + 1;
+    }
+    lowerListFree(names);
+    let rc2: Int = unsafe {
+        lowerI32(rmdir(cpath))
+    };
+    if rc2 == 0 {
+        return 0;
+    }
+    return lowerErrno();
+}
+
+fn lowerRemoveCore(path: Int, allFlag: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    table.resultBool = 0;
+    lowerProtected(path);
+    let kind: Int = 9;
+    if allFlag == 1 {
+        kind = 10;
+    }
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(kind, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(unlink(cpath))
+    };
+    if rc == 0 {
+        table.resultBool = 1;
+        unsafe {
+            free(cpath);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let firstErr: Int = lowerErrno();
+    if firstErr == 2 {
+        unsafe {
+            free(cpath);
+        }
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let secondErr: Int = 0;
+    if allFlag == 0 {
+        let rc2: Int = unsafe {
+            lowerI32(rmdir(cpath))
+        };
+        if rc2 == 0 {
+            table.resultBool = 1;
+            unsafe {
+                free(cpath);
+            }
+            lowerFreeNorm(norm);
+            return 0;
+        }
+        secondErr = lowerErrno();
+    } else {
+        secondErr = lowerRemoveWalk(cpath);
+        if secondErr == 0 {
+            table.resultBool = 1;
+            unsafe {
+                free(cpath);
+            }
+            lowerFreeNorm(norm);
+            return 0;
+        }
+    }
+    unsafe {
+        free(cpath);
+    }
+    if secondErr == 2 {
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    table.lastErr = lowerMakeErr(kind, pdata, plen, 0, secondErr, 0);
+    lowerFreeNorm(norm);
+    return 1;
+}
+
+fn lowerCopyRun(fdata: Int, flen: Int, tdata: Int, tlen: Int): Int {
+    if lowerHasNulAddr(fdata, flen) == 1 {
+        return 0 - 2;
+    }
+    let cfrom: Int = lowerCopyCString(fdata, flen);
+    if cfrom == 0 {
+        let e0: Int = lowerErrno();
+        if e0 == 0 {
+            return 12;
+        }
+        return e0;
+    }
+    let fdIn: Int = unsafe {
+        lowerI32(open(cfrom, 524288, 438))
+    };
+    if fdIn < 0 {
+        let e1: Int = lowerErrno();
+        unsafe {
+            free(cfrom);
+        }
+        return e1;
+    }
+    let statBuf: Int = unsafe {
+        malloc(144)
+    };
+    if statBuf == 0 {
+        unsafe {
+            close(fdIn);
+            free(cfrom);
+        }
+        return 12;
+    }
+    unsafe {
+        memset(statBuf, 0, 144);
+    }
+    let srcRc: Int = unsafe {
+        lowerI32(fstat(fdIn, statBuf))
+    };
+    if srcRc != 0 {
+        let e2: Int = lowerErrno();
+        unsafe {
+            free(statBuf);
+            close(fdIn);
+            free(cfrom);
+        }
+        return e2;
+    }
+    let rawMode: Int = lowerSlotAt(statBuf + 24) & 4294967295;
+    unsafe {
+        free(statBuf);
+    }
+    if (rawMode & 61440) != 32768 {
+        unsafe {
+            close(fdIn);
+            free(cfrom);
+        }
+        return 0 - 1;
+    }
+    if lowerHasNulAddr(tdata, tlen) == 1 {
+        unsafe {
+            close(fdIn);
+            free(cfrom);
+        }
+        return 0 - 3;
+    }
+    let cto: Int = lowerCopyCString(tdata, tlen);
+    if cto == 0 {
+        unsafe {
+            close(fdIn);
+            free(cfrom);
+        }
+        return 12;
+    }
+    let perm: Int = rawMode & 511;
+    let fdOut: Int = unsafe {
+        lowerI32(open(cto, (1 | 64 | 512 | 524288), 438))
+    };
+    unsafe {
+        free(cto);
+    }
+    if fdOut < 0 {
+        let e3: Int = lowerErrno();
+        unsafe {
+            close(fdIn);
+            free(cfrom);
+        }
+        return e3;
+    }
+    let chunk: Int = unsafe {
+        malloc(8192)
+    };
+    if chunk == 0 {
+        unsafe {
+            close(fdOut);
+            close(fdIn);
+            free(cfrom);
+        }
+        return 12;
+    }
+    let failErrno: Int = 0;
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 4194304 {
+            failErrno = lowerErrno();
+            done = 1;
+        } else {
+            let n: Int = unsafe {
+                lowerI32(read(fdIn, chunk, 8192))
+            };
+            if n < 0 {
+                if lowerErrno() == 4 {
+                    done = 0;
+                } else {
+                    failErrno = lowerErrno();
+                    done = 1;
+                }
+            } else if n == 0 {
+                done = 1;
+            } else {
+                let off: Int = 0;
+                while off < n {
+                    let w: Int = unsafe {
+                        lowerI32(write(fdOut, chunk + off, n - off))
+                    };
+                    if w < 0 {
+                        if lowerErrno() == 4 {
+                            off = off;
+                        } else {
+                            failErrno = lowerErrno();
+                            off = n;
+                        }
+                    } else if w == 0 {
+                        failErrno = lowerErrno();
+                        off = n;
+                    } else {
+                        off = off + w;
+                    }
+                }
+                if failErrno != 0 {
+                    done = 1;
+                }
+            }
+        }
+    }
+    unsafe {
+        free(chunk);
+    }
+    if failErrno == 0 {
+        let crc: Int = unsafe {
+            lowerI32(fchmod(fdOut, perm))
+        };
+        if crc != 0 {
+            failErrno = lowerErrno();
+        }
+    }
+    unsafe {
+        close(fdOut);
+        close(fdIn);
+        free(cfrom);
+    }
+    return failErrno;
+}
+
+fn lowerCopyErrText(kind: Int, fdata: Int, flen: Int, tdata: Int, tlen: Int, code: Int): Int {
+    if code == 0 - 1 {
+        return lowerMakeErr2(kind, fdata, flen, tdata, tlen, 4, 0);
+    }
+    if code == 0 - 2 || code == 0 - 3 {
+        return lowerMakeErr2(kind, fdata, flen, tdata, tlen, 2, 0);
+    }
+    return lowerMakeErr2(kind, fdata, flen, tdata, tlen, 0, code);
+}
+
+fn lowerCopyCore(fromPath: Int, to: Int, mode: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(to);
+    let normF: Int = lowerPathData(fromPath);
+    let fdata: Int = lowerEffPath(fromPath, normF);
+    let flen: Int = lowerEffLen(fromPath, normF);
+    let normT: Int = lowerPathData(to);
+    let tdata: Int = lowerEffPath(to, normT);
+    let tlen: Int = lowerEffLen(to, normT);
+    if mode == 1 && lowerHasNulAddr(tdata, tlen) == 0 {
+        let cto: Int = lowerCopyCString(tdata, tlen);
+        if cto != 0 {
+            let exists: Int = lowerExistsC(cto);
+            unsafe {
+                free(cto);
+            }
+            if exists == 1 {
+                lowerFreeNorm(normF);
+                lowerFreeNorm(normT);
+                return 0;
+            }
+        }
+    }
+    let code: Int = lowerCopyRun(fdata, flen, tdata, tlen);
+    if code == 0 {
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 0;
+    }
+    table.lastErr = lowerCopyErrText(15, fdata, flen, tdata, tlen, code);
+    lowerFreeNorm(normF);
+    lowerFreeNorm(normT);
+    return 1;
+}
+
+fn lowerRenameCore(fromPath: Int, to: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(fromPath);
+    lowerProtected(to);
+    let normF: Int = lowerPathData(fromPath);
+    let fdata: Int = lowerEffPath(fromPath, normF);
+    let flen: Int = lowerEffLen(fromPath, normF);
+    let normT: Int = lowerPathData(to);
+    let tdata: Int = lowerEffPath(to, normT);
+    let tlen: Int = lowerEffLen(to, normT);
+    if lowerHasNulAddr(fdata, flen) == 1 || lowerHasNulAddr(tdata, tlen) == 1 {
+        table.lastErr = lowerMakeErr2(16, fdata, flen, tdata, tlen, 2, 0);
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 1;
+    }
+    let cfrom: Int = lowerCopyCString(fdata, flen);
+    let cto: Int = lowerCopyCString(tdata, tlen);
+    if cfrom == 0 || cto == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(rename(cfrom, cto))
+    };
+    let errnum: Int = 0;
+    if rc != 0 {
+        errnum = lowerErrno();
+    }
+    unsafe {
+        free(cfrom);
+        free(cto);
+    }
+    if errnum != 0 {
+        table.lastErr = lowerMakeErr2(16, fdata, flen, tdata, tlen, 0, errnum);
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 1;
+    }
+    lowerFreeNorm(normF);
+    lowerFreeNorm(normT);
+    return 0;
+}
+
+fn lowerMoveCore(fromPath: Int, to: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(fromPath);
+    lowerProtected(to);
+    let normF: Int = lowerPathData(fromPath);
+    let fdata: Int = lowerEffPath(fromPath, normF);
+    let flen: Int = lowerEffLen(fromPath, normF);
+    let normT: Int = lowerPathData(to);
+    let tdata: Int = lowerEffPath(to, normT);
+    let tlen: Int = lowerEffLen(to, normT);
+    let renamed: Int = 0;
+    if lowerHasNulAddr(fdata, flen) == 0 && lowerHasNulAddr(tdata, tlen) == 0 {
+        let cfrom: Int = lowerCopyCString(fdata, flen);
+        let cto: Int = lowerCopyCString(tdata, tlen);
+        if cfrom != 0 && cto != 0 {
+            let rc: Int = unsafe {
+                lowerI32(rename(cfrom, cto))
+            };
+            if rc == 0 {
+                renamed = 1;
+            }
+        }
+        if cfrom != 0 {
+            unsafe {
+                free(cfrom);
+            }
+        }
+        if cto != 0 {
+            unsafe {
+                free(cto);
+            }
+        }
+    }
+    if renamed == 1 {
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 0;
+    }
+    let code: Int = lowerCopyRun(fdata, flen, tdata, tlen);
+    if code != 0 {
+        table.lastErr = lowerCopyErrText(17, fdata, flen, tdata, tlen, code);
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 1;
+    }
+    let cfrom2: Int = lowerCopyCString(fdata, flen);
+    if cfrom2 == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 1;
+    }
+    let rc2: Int = unsafe {
+        lowerI32(unlink(cfrom2))
+    };
+    let errnum: Int = 0;
+    if rc2 != 0 {
+        errnum = lowerErrno();
+    }
+    unsafe {
+        free(cfrom2);
+    }
+    if errnum != 0 {
+        table.lastErr = lowerMakeErr2(17, fdata, flen, tdata, tlen, 0, errnum);
+        lowerFreeNorm(normF);
+        lowerFreeNorm(normT);
+        return 1;
+    }
+    lowerFreeNorm(normF);
+    lowerFreeNorm(normT);
+    return 0;
+}
+
+fn lowerSymlinkCore(target: Int, link: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    lowerProtected(link);
+    let normT: Int = lowerPathData(target);
+    let tdata: Int = lowerEffPath(target, normT);
+    let tlen: Int = lowerEffLen(target, normT);
+    let normL: Int = lowerPathData(link);
+    let ldata: Int = lowerEffPath(link, normL);
+    let llen: Int = lowerEffLen(link, normL);
+    if lowerHasNulAddr(tdata, tlen) == 1 || lowerHasNulAddr(ldata, llen) == 1 {
+        table.lastErr = lowerMakeErr2(18, tdata, tlen, ldata, llen, 2, 0);
+        lowerFreeNorm(normT);
+        lowerFreeNorm(normL);
+        return 1;
+    }
+    let ct: Int = lowerCopyCString(tdata, tlen);
+    let cl: Int = lowerCopyCString(ldata, llen);
+    if ct == 0 || cl == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(normT);
+        lowerFreeNorm(normL);
+        return 1;
+    }
+    let rc: Int = unsafe {
+        lowerI32(symlink(ct, cl))
+    };
+    let errnum: Int = 0;
+    if rc != 0 {
+        errnum = lowerErrno();
+    }
+    unsafe {
+        free(ct);
+        free(cl);
+    }
+    if errnum != 0 {
+        table.lastErr = lowerMakeErr2(18, tdata, tlen, ldata, llen, 0, errnum);
+        lowerFreeNorm(normT);
+        lowerFreeNorm(normL);
+        return 1;
+    }
+    lowerFreeNorm(normT);
+    lowerFreeNorm(normL);
+    return 0;
+}
+
+fn lowerCanonCore(path: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(11, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let resolved: Int = unsafe {
+        realpath(cpath, 0)
+    };
+    unsafe {
+        free(cpath);
+    }
+    if resolved == 0 {
+        let errnum: Int = lowerErrno();
+        table.lastErr = lowerMakeErr(11, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let rlen: Int = lowerCStrLen(resolved);
+    let made: Int = unsafe {
+        rnx_string_from_utf8(resolved, rlen)
+    };
+    unsafe {
+        free(resolved);
+    }
+    lowerFreeNorm(norm);
+    return made;
+}
+
+fn lowerReadLinkCore(path: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(12, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cap: Int = 1024;
+    let buf: Int = unsafe {
+        malloc(cap)
+    };
+    if buf == 0 {
+        unsafe {
+            free(cpath);
+        }
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let made: Int = 0;
+    let errnum: Int = 0;
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 16 {
+            errnum = lowerErrno();
+            done = 1;
+        } else {
+            let n: Int = unsafe {
+                lowerI32(readlink(cpath, buf, cap))
+            };
+            if n < 0 {
+                errnum = lowerErrno();
+                done = 1;
+            } else if n < cap {
+                made = unsafe {
+                    rnx_string_from_utf8(buf, n)
+                };
+                done = 1;
+            } else {
+                let newCap: Int = cap * 2;
+                let next: Int = unsafe {
+                    realloc(buf, newCap)
+                };
+                if next == 0 {
+                    errnum = lowerErrno();
+                    done = 1;
+                } else {
+                    buf = next;
+                    cap = newCap;
+                }
+            }
+        }
+    }
+    unsafe {
+        free(buf);
+        free(cpath);
+    }
+    if made == 0 && errnum == 0 {
+        errnum = lowerErrno();
+    }
+    if errnum != 0 {
+        table.lastErr = lowerMakeErr(12, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    lowerFreeNorm(norm);
+    return made;
+}
+
+fn lowerReadDirCore(path: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    let norm: Int = lowerPathData(path);
+    let pdata: Int = lowerEffPath(path, norm);
+    let plen: Int = lowerEffLen(path, norm);
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        table.lastErr = lowerMakeErr(13, pdata, plen, 2, 0, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let cpath: Int = lowerCopyCString(pdata, plen);
+    if cpath == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let dir: Int = unsafe {
+        opendir(cpath)
+    };
+    unsafe {
+        free(cpath);
+    }
+    if dir == 0 {
+        let errnum: Int = lowerErrno();
+        table.lastErr = lowerMakeErr(13, pdata, plen, 0, errnum, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let list: Int = lowerListNew();
+    if list == 0 {
+        unsafe {
+            closedir(dir);
+        }
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let entryErr: Int = 0;
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 1048576 {
+            done = 1;
+        } else {
+            lowerClearErrno();
+            let ent: Int = unsafe {
+                readdir(dir)
+            };
+            if ent == 0 {
+                if lowerErrno() != 0 {
+                    entryErr = lowerErrno();
+                }
+                done = 1;
+            } else {
+                let nameAt: Int = ent + 19;
+                if lowerNameIsDot(nameAt) == 0 {
+                    let made: Int = unsafe {
+                        rnx_string_from_utf8(nameAt, lowerCStrLen(nameAt))
+                    };
+                    if made != 0 {
+                        lowerListPush(list, made);
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        closedir(dir);
+    }
+    if entryErr != 0 {
+        lowerSubListFree(list);
+        table.lastErr = lowerMakeErr(13, pdata, plen, 0, entryErr, 0);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    lowerSubListSort(list);
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    let out: Int = unsafe {
+        lowerArrayNew(count, 8)
+    };
+    if out != 0 {
+        let i: Int = 0;
+        while i < count {
+            unsafe {
+                lowerArrayPush(out, lowerSlotAt(arr + i * 8), 8);
+            }
+            i = i + 1;
+        }
+    }
+    unsafe {
+        free(arr);
+        free(list);
+    }
+    lowerFreeNorm(norm);
+    return out;
+}
+
+fn lowerHasWildC(comp: Int): Int {
+    let n: Int = lowerCStrLen(comp);
+    let i: Int = 0;
+    while i < n {
+        let b: Int = lowerByteAt(comp + i);
+        if b == 42 || b == 63 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn lowerIsStarStarC(comp: Int): Int {
+    if lowerByteAt(comp) == 42 && lowerByteAt(comp + 1) == 42 && lowerByteAt(comp + 2) == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerGlobMatchC(pat: Int, name: Int): Int {
+    let plen: Int = lowerCStrLen(pat);
+    let nlen: Int = lowerCStrLen(name);
+    let px: Int = 0;
+    let nx: Int = 0;
+    let star: Int = -1;
+    let mark: Int = 0;
+    let fuel: Int = 0;
+    while nx < nlen {
+        fuel = fuel + 1;
+        if fuel > 1048576 {
+            return 0;
+        }
+        if px < plen && (lowerByteAt(pat + px) == 63 || lowerByteAt(pat + px) == lowerByteAt(name + nx)) {
+            px = px + 1;
+            nx = nx + 1;
+        } else if px < plen && lowerByteAt(pat + px) == 42 {
+            star = px;
+            mark = nx;
+            px = px + 1;
+        } else if star >= 0 {
+            px = star + 1;
+            mark = mark + 1;
+            nx = mark;
+        } else {
+            return 0;
+        }
+    }
+    while px < plen && lowerByteAt(pat + px) == 42 {
+        px = px + 1;
+    }
+    if px == plen {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerCollectNames(baseC: Int, mode: Int, comp: Int, names: Int): Int {
+    let dir: Int = unsafe {
+        opendir(baseC)
+    };
+    if dir == 0 {
+        lowerSetGlobErr(baseC, lowerErrno());
+        return 1;
+    }
+    let done: Int = 0;
+    let fuel: Int = 0;
+    while done == 0 {
+        fuel = fuel + 1;
+        if fuel > 1048576 {
+            done = 1;
+        } else {
+            lowerClearErrno();
+            let ent: Int = unsafe {
+                readdir(dir)
+            };
+            if ent == 0 {
+                if lowerErrno() != 0 {
+                    lowerSetGlobErr(baseC, lowerErrno());
+                    unsafe {
+                        closedir(dir);
+                    }
+                    return 1;
+                }
+                done = 1;
+            } else {
+                let nameAt: Int = ent + 19;
+                if lowerNameIsDot(nameAt) == 0 {
+                    let take: Int = 0;
+                    if mode == 0 {
+                        let dtype: Int = lowerByteAt(ent + 18);
+                        if dtype == 4 {
+                            take = 1;
+                        } else if dtype == 0 {
+                            let child: Int = lowerConcat(baseC, nameAt, 1);
+                            if child != 0 {
+                                if lowerIsDirC(child) == 1 {
+                                    take = 1;
+                                }
+                                unsafe {
+                                    free(child);
+                                }
+                            }
+                        }
+                    } else {
+                        if lowerGlobMatchC(comp, nameAt) == 1 {
+                            take = 1;
+                        }
+                    }
+                    if take == 1 {
+                        let dup: Int = lowerDupC(nameAt);
+                        if dup != 0 {
+                            lowerListPush(names, dup);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        closedir(dir);
+    }
+    return 0;
+}
+
+fn lowerGlobWalk(baseC: Int, comps: Int, idx: Int, out: Int): Int {
+    let table = lowerTable();
+    let n: Int = lowerSlotAt(comps + 8);
+    let arr: Int = lowerSlotAt(comps + 16);
+    if idx >= n {
+        let buf: Int = unsafe {
+            malloc(144)
+        };
+        if buf != 0 {
+            unsafe {
+                memset(buf, 0, 144);
+            }
+            let rc: Int = unsafe {
+                lowerI32(lstat(baseC, buf))
+            };
+            unsafe {
+                free(buf);
+            }
+            if rc == 0 {
+                let dup: Int = lowerDupC(baseC);
+                if dup != 0 {
+                    lowerListPush(out, dup);
+                }
+            }
+        }
+        return 0;
+    }
+    let comp: Int = lowerSlotAt(arr + idx * 8);
+    if lowerIsStarStarC(comp) == 1 {
+        let rc0: Int = lowerGlobWalk(baseC, comps, idx + 1, out);
+        if rc0 != 0 {
+            return 1;
+        }
+        let dirs: Int = lowerListNew();
+        if dirs == 0 {
+            lowerSetGlobErr(baseC, lowerErrno());
+            return 1;
+        }
+        let crc: Int = lowerCollectNames(baseC, 0, comp, dirs);
+        if crc != 0 {
+            lowerListFree(dirs);
+            return 1;
+        }
+        lowerListSort(dirs);
+        let dcount: Int = lowerSlotAt(dirs + 8);
+        let darr: Int = lowerSlotAt(dirs + 16);
+        let i: Int = 0;
+        while i < dcount {
+            let next: Int = lowerConcat(baseC, lowerSlotAt(darr + i * 8), 1);
+            if next == 0 {
+                lowerListFree(dirs);
+                lowerSetGlobErr(baseC, lowerErrno());
+                return 1;
+            }
+            let rc: Int = lowerGlobWalk(next, comps, idx, out);
+            unsafe {
+                free(next);
+            }
+            if rc != 0 {
+                lowerListFree(dirs);
+                return 1;
+            }
+            i = i + 1;
+        }
+        lowerListFree(dirs);
+        return 0;
+    }
+    if lowerHasWildC(comp) == 0 {
+        let next2: Int = 0;
+        if lowerCStrLen(baseC) == 1 && lowerByteAt(baseC) == 47 {
+            next2 = lowerConcat(baseC, comp, 0);
+        } else if lowerCStrLen(baseC) == 0 {
+            next2 = lowerDupC(comp);
+        } else {
+            next2 = lowerConcat(baseC, comp, 1);
+        }
+        if next2 == 0 {
+            return 0;
+        }
+        let buf2: Int = unsafe {
+            malloc(144)
+        };
+        let exists: Int = 0;
+        if buf2 != 0 {
+            unsafe {
+                memset(buf2, 0, 144);
+            }
+            let rc2: Int = unsafe {
+                lowerI32(lstat(next2, buf2))
+            };
+            unsafe {
+                free(buf2);
+            }
+            if rc2 == 0 {
+                exists = 1;
+            }
+        }
+        let rc3: Int = 0;
+        if exists == 1 {
+            rc3 = lowerGlobWalk(next2, comps, idx + 1, out);
+        }
+        unsafe {
+            free(next2);
+        }
+        return rc3;
+    }
+    let names: Int = lowerListNew();
+    if names == 0 {
+        lowerSetGlobErr(baseC, lowerErrno());
+        return 1;
+    }
+    let crc2: Int = lowerCollectNames(baseC, 1, comp, names);
+    if crc2 != 0 {
+        lowerListFree(names);
+        return 1;
+    }
+    lowerListSort(names);
+    let count: Int = lowerSlotAt(names + 8);
+    let narr: Int = lowerSlotAt(names + 16);
+    let j: Int = 0;
+    while j < count {
+        let nameItem: Int = lowerSlotAt(narr + j * 8);
+        let next3: Int = 0;
+        if lowerCStrLen(baseC) == 0 {
+            next3 = lowerDupC(nameItem);
+        } else {
+            next3 = lowerConcat(baseC, nameItem, 1);
+        }
+        if next3 == 0 {
+            lowerListFree(names);
+            lowerSetGlobErr(baseC, lowerErrno());
+            return 1;
+        }
+        let rc4: Int = lowerGlobWalk(next3, comps, idx + 1, out);
+        unsafe {
+            free(next3);
+        }
+        if rc4 != 0 {
+            lowerListFree(names);
+            return 1;
+        }
+        j = j + 1;
+    }
+    lowerListFree(names);
+    return 0;
+}
+
+fn lowerStrArrayFromList(list: Int): Int {
+    let count: Int = lowerSlotAt(list + 8);
+    let arr: Int = lowerSlotAt(list + 16);
+    let out: Int = unsafe {
+        lowerArrayNew(count, 8)
+    };
+    if out == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < count {
+        let item: Int = lowerSlotAt(arr + i * 8);
+        let made: Int = unsafe {
+            rnx_string_from_utf8(item, lowerCStrLen(item))
+        };
+        unsafe {
+            lowerArrayPush(out, made, 8);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn lowerEmptyArray(): Int {
+    let out: Int = unsafe {
+        lowerArrayNew(0, 8)
+    };
+    return out;
+}
+
+fn lowerGlobCore(pattern: Int): Int {
+    let table = lowerTable();
+    table.lastErr = 0;
+    let norm: Int = lowerPathData(pattern);
+    let pdata: Int = lowerEffPath(pattern, norm);
+    let plen: Int = lowerEffLen(pattern, norm);
+    if plen == 0 {
+        table.lastErr = lowerMakeGlobEmptyErr();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    if lowerHasNulAddr(pdata, plen) == 1 {
+        lowerFreeNorm(norm);
+        return lowerEmptyArray();
+    }
+    let absolute: Int = 0;
+    if lowerByteAt(pdata) == 47 {
+        absolute = 1;
+    }
+    let comps: Int = lowerListNew();
+    if comps == 0 {
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let segStart: Int = 0;
+    let pos: Int = 0;
+    while pos <= plen {
+        if pos == plen || lowerByteAt(pdata + pos) == 47 {
+            if pos > segStart {
+                let seg: Int = lowerCopyCString(pdata + segStart, pos - segStart);
+                if seg != 0 {
+                    lowerListPush(comps, seg);
+                }
+            }
+            segStart = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    let n: Int = lowerSlotAt(comps + 8);
+    let carr: Int = lowerSlotAt(comps + 16);
+    let literal: Int = 0;
+    while literal < n {
+        let comp: Int = lowerSlotAt(carr + literal * 8);
+        if lowerHasWildC(comp) == 1 || lowerIsStarStarC(comp) == 1 {
+            break;
+        }
+        literal = literal + 1;
+    }
+    let baseC: Int = 0;
+    if absolute == 1 {
+        baseC = unsafe {
+            malloc(2)
+        };
+        if baseC != 0 {
+            lowerPutByte(baseC, 47);
+            lowerPutByte(baseC + 1, 0);
+        }
+    } else {
+        baseC = unsafe {
+            malloc(1)
+        };
+        if baseC != 0 {
+            lowerPutByte(baseC, 0);
+        }
+    }
+    if baseC == 0 {
+        lowerListFree(comps);
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    let bi: Int = 0;
+    while bi < literal {
+        let comp2: Int = lowerSlotAt(carr + bi * 8);
+        let nb: Int = 0;
+        if lowerCStrLen(baseC) == 1 && lowerByteAt(baseC) == 47 {
+            nb = lowerConcat(baseC, comp2, 0);
+        } else if lowerCStrLen(baseC) == 0 {
+            nb = lowerDupC(comp2);
+        } else {
+            nb = lowerConcat(baseC, comp2, 1);
+        }
+        unsafe {
+            free(baseC);
+        }
+        baseC = nb;
+        if baseC == 0 {
+            break;
+        }
+        bi = bi + 1;
+    }
+    if baseC == 0 {
+        lowerListFree(comps);
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    if lowerCStrLen(baseC) == 0 {
+        let dot: Int = unsafe {
+            malloc(2)
+        };
+        unsafe {
+            free(baseC);
+        }
+        if dot == 0 {
+            lowerListFree(comps);
+            table.lastErr = lowerEmptyString();
+            lowerFreeNorm(norm);
+            return 0;
+        }
+        lowerPutByte(dot, 46);
+        lowerPutByte(dot + 1, 0);
+        baseC = dot;
+    }
+    if literal == n {
+        let outList: Int = lowerListNew();
+        if outList == 0 {
+            unsafe {
+                free(baseC);
+            }
+            lowerListFree(comps);
+            lowerFreeNorm(norm);
+            return lowerEmptyArray();
+        }
+        let cpat: Int = lowerCopyCString(pdata, plen);
+        let exists2: Int = 0;
+        if cpat != 0 {
+            let buf: Int = unsafe {
+                malloc(144)
+            };
+            if buf != 0 {
+                unsafe {
+                    memset(buf, 0, 144);
+                }
+                let rc: Int = unsafe {
+                    lowerI32(lstat(cpat, buf))
+                };
+                unsafe {
+                    free(buf);
+                }
+                if rc == 0 {
+                    exists2 = 1;
+                }
+            }
+            unsafe {
+                free(cpat);
+            }
+        }
+        if exists2 == 1 {
+            let dup: Int = lowerCopyCString(pdata, plen);
+            if dup != 0 {
+                lowerListPush(outList, dup);
+            }
+        }
+        let madeArr: Int = lowerStrArrayFromList(outList);
+        lowerListFree(outList);
+        unsafe {
+            free(baseC);
+        }
+        lowerListFree(comps);
+        lowerFreeNorm(norm);
+        return madeArr;
+    }
+    if literal > 0 && lowerExistsL(baseC) == 0 {
+        unsafe {
+            free(baseC);
+        }
+        lowerListFree(comps);
+        lowerFreeNorm(norm);
+        return lowerEmptyArray();
+    }
+    let outList2: Int = lowerListNew();
+    if outList2 == 0 {
+        unsafe {
+            free(baseC);
+        }
+        lowerListFree(comps);
+        table.lastErr = lowerEmptyString();
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    if table.globBase != 0 {
+        unsafe {
+            free(table.globBase);
+        }
+        table.globBase = 0;
+    }
+    table.globErrno = 0;
+    let rcWalk: Int = lowerGlobWalk(baseC, comps, literal, outList2);
+    unsafe {
+        free(baseC);
+    }
+    lowerListFree(comps);
+    if rcWalk != 0 {
+        table.lastErr = lowerMakeGlobErr();
+        lowerListFree(outList2);
+        lowerFreeNorm(norm);
+        return 0;
+    }
+    lowerListSort(outList2);
+    let madeArr2: Int = lowerStrArrayFromList(outList2);
+    lowerListFree(outList2);
+    lowerFreeNorm(norm);
+    return madeArr2;
+}
+
+fn lowerExistsL(cpath: Int): Int {
+    let buf: Int = unsafe {
+        malloc(144)
+    };
+    if buf == 0 {
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 144);
+    }
+    let rc: Int = unsafe {
+        lowerI32(lstat(cpath, buf))
+    };
+    unsafe {
+        free(buf);
+    }
+    if rc == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerFreeStrArray(arr: Int): Void {
+    if arr == 0 {
+        return;
+    }
+    let count: Int = unsafe {
+        lowerArrayLen(arr)
+    };
+    let i: Int = 0;
+    while i < count {
+        let item: Int = unsafe {
+            lowerArrayGet(arr, i, 8)
+        };
+        if item != 0 {
+            unsafe {
+                lowerStrFree(item);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+export fn rnx_fs_mkdir_err(path: Int, recursive: Int): Int {
+    let rc: Int = lowerMkdirCore(path, recursive);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_remove(path: Int): Bool {
+    let table = lowerTable();
+    lowerRemoveCore(path, 0);
+    return table.resultBool == 1;
+}
+
+export fn rnx_fs_remove_err(path: Int): Int {
+    let rc: Int = lowerRemoveCore(path, 0);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_remove_all(path: Int): Bool {
+    let table = lowerTable();
+    lowerRemoveCore(path, 1);
+    return table.resultBool == 1;
+}
+
+export fn rnx_fs_remove_all_err(path: Int): Int {
+    let rc: Int = lowerRemoveCore(path, 1);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_copy_err(fromPath: Int, to: Int, mode: Int): Int {
+    let rc: Int = lowerCopyCore(fromPath, to, mode);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_rename_err(fromPath: Int, to: Int): Int {
+    let rc: Int = lowerRenameCore(fromPath, to);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_move_err(fromPath: Int, to: Int): Int {
+    let rc: Int = lowerMoveCore(fromPath, to);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_symlink_err(target: Int, link: Int): Int {
+    let rc: Int = lowerSymlinkCore(target, link);
+    if rc == 0 {
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_canonicalize(path: Int): Int {
+    let made: Int = lowerCanonCore(path);
+    if made != 0 {
+        return made;
+    }
+    return lowerEmptyString();
+}
+
+export fn rnx_fs_canonicalize_err(path: Int): Int {
+    let made: Int = lowerCanonCore(path);
+    if made != 0 {
+        unsafe {
+            lowerStrFree(made);
+        }
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_read_link(path: Int): Int {
+    let made: Int = lowerReadLinkCore(path);
+    if made != 0 {
+        return made;
+    }
+    return lowerEmptyString();
+}
+
+export fn rnx_fs_read_link_err(path: Int): Int {
+    let made: Int = lowerReadLinkCore(path);
+    if made != 0 {
+        unsafe {
+            lowerStrFree(made);
+        }
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_read_dir(path: Int): Int {
+    let made: Int = lowerReadDirCore(path);
+    if made != 0 {
+        return made;
+    }
+    return lowerEmptyArray();
+}
+
+export fn rnx_fs_read_dir_err(path: Int): Int {
+    let made: Int = lowerReadDirCore(path);
+    if made != 0 {
+        lowerFreeStrArray(made);
+        return lowerEmptyString();
+    }
+    return lowerErrResult();
+}
+
+export fn rnx_fs_glob(pattern: Int): Int {
+    let made: Int = lowerGlobCore(pattern);
+    if made != 0 {
+        return made;
+    }
+    return lowerEmptyArray();
+}
+
+export fn rnx_fs_glob_err(pattern: Int): Int {
+    let made: Int = lowerGlobCore(pattern);
+    if made != 0 {
+        lowerFreeStrArray(made);
         return lowerEmptyString();
     }
     return lowerErrResult();

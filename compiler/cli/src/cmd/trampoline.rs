@@ -34,6 +34,23 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_fs_truncate_err",
     "rnx_fs_fsync_err",
     "rnx_fs_chmod_err",
+    "rnx_fs_mkdir_err",
+    "rnx_fs_remove",
+    "rnx_fs_remove_err",
+    "rnx_fs_remove_all",
+    "rnx_fs_remove_all_err",
+    "rnx_fs_copy_err",
+    "rnx_fs_rename_err",
+    "rnx_fs_move_err",
+    "rnx_fs_symlink_err",
+    "rnx_fs_canonicalize",
+    "rnx_fs_canonicalize_err",
+    "rnx_fs_read_link",
+    "rnx_fs_read_link_err",
+    "rnx_fs_read_dir",
+    "rnx_fs_read_dir_err",
+    "rnx_fs_glob",
+    "rnx_fs_glob_err",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";

@@ -1,0 +1,199 @@
+mkdir case=0 protct=0 rec=0 first=0 firstdir=0 parent=0 retry=0 retrydir=0 err=0 errno=0 ok=1
+mkdir case=0 protct=0 rec=1 first=0 firstdir=0 parent=0 retry=0 retrydir=0 err=0 errno=0 ok=1
+mkdir case=0 protct=1 rec=0 first=0 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=0 protct=1 rec=1 first=0 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=1 protct=0 rec=0 first=2 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=2 ok=0
+mkdir case=1 protct=0 rec=1 first=2 firstdir=0 parent=0 retry=0 retrydir=0 err=0 errno=0 ok=1
+mkdir case=1 protct=1 rec=0 first=2 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=1 protct=1 rec=1 first=2 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=2 protct=0 rec=0 first=2 firstdir=0 parent=13 retry=0 retrydir=0 err=2 errno=2 ok=0
+mkdir case=2 protct=0 rec=1 first=2 firstdir=0 parent=13 retry=0 retrydir=0 err=3 errno=13 ok=0
+mkdir case=2 protct=1 rec=0 first=2 firstdir=0 parent=13 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=2 protct=1 rec=1 first=2 firstdir=0 parent=13 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=3 protct=0 rec=0 first=2 firstdir=0 parent=0 retry=17 retrydir=0 err=2 errno=2 ok=0
+mkdir case=3 protct=0 rec=1 first=2 firstdir=0 parent=0 retry=17 retrydir=0 err=4 errno=17 ok=0
+mkdir case=3 protct=1 rec=0 first=2 firstdir=0 parent=0 retry=17 retrydir=0 err=1 errno=0 ok=0
+mkdir case=3 protct=1 rec=1 first=2 firstdir=0 parent=0 retry=17 retrydir=0 err=1 errno=0 ok=0
+mkdir case=4 protct=0 rec=0 first=2 firstdir=0 parent=0 retry=17 retrydir=1 err=2 errno=2 ok=0
+mkdir case=4 protct=0 rec=1 first=2 firstdir=0 parent=0 retry=17 retrydir=1 err=0 errno=17 ok=1
+mkdir case=4 protct=1 rec=0 first=2 firstdir=0 parent=0 retry=17 retrydir=1 err=1 errno=0 ok=0
+mkdir case=4 protct=1 rec=1 first=2 firstdir=0 parent=0 retry=17 retrydir=1 err=1 errno=0 ok=0
+mkdir case=5 protct=0 rec=0 first=17 firstdir=1 parent=0 retry=0 retrydir=0 err=2 errno=17 ok=0
+mkdir case=5 protct=0 rec=1 first=17 firstdir=1 parent=0 retry=0 retrydir=0 err=0 errno=17 ok=1
+mkdir case=5 protct=1 rec=0 first=17 firstdir=1 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=5 protct=1 rec=1 first=17 firstdir=1 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=6 protct=0 rec=0 first=17 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=17 ok=0
+mkdir case=6 protct=0 rec=1 first=17 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=17 ok=0
+mkdir case=6 protct=1 rec=0 first=17 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=6 protct=1 rec=1 first=17 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=7 protct=0 rec=0 first=20 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=20 ok=0
+mkdir case=7 protct=0 rec=1 first=20 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=20 ok=0
+mkdir case=7 protct=1 rec=0 first=20 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=7 protct=1 rec=1 first=20 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=8 protct=0 rec=0 first=13 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=13 ok=0
+mkdir case=8 protct=0 rec=1 first=13 firstdir=0 parent=0 retry=0 retrydir=0 err=2 errno=13 ok=0
+mkdir case=8 protct=1 rec=0 first=13 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+mkdir case=8 protct=1 rec=1 first=13 firstdir=0 parent=0 retry=0 retrydir=0 err=1 errno=0 ok=0
+remove protct=0 unlink=0 second=0 err=0 errno=0 result=1
+removeall protct=0 unlink=0 walk=0 err=0 errno=0 result=1
+remove protct=1 unlink=0 second=0 err=1 errno=0 result=0
+removeall protct=1 unlink=0 walk=0 err=1 errno=0 result=0
+remove protct=0 unlink=0 second=2 err=0 errno=0 result=1
+removeall protct=0 unlink=0 walk=2 err=0 errno=0 result=1
+remove protct=1 unlink=0 second=2 err=1 errno=0 result=0
+removeall protct=1 unlink=0 walk=2 err=1 errno=0 result=0
+remove protct=0 unlink=0 second=39 err=0 errno=0 result=1
+removeall protct=0 unlink=0 walk=39 err=0 errno=0 result=1
+remove protct=1 unlink=0 second=39 err=1 errno=0 result=0
+removeall protct=1 unlink=0 walk=39 err=1 errno=0 result=0
+remove protct=0 unlink=0 second=20 err=0 errno=0 result=1
+removeall protct=0 unlink=0 walk=20 err=0 errno=0 result=1
+remove protct=1 unlink=0 second=20 err=1 errno=0 result=0
+removeall protct=1 unlink=0 walk=20 err=1 errno=0 result=0
+remove protct=0 unlink=2 second=0 err=0 errno=0 result=0
+removeall protct=0 unlink=2 walk=0 err=0 errno=0 result=0
+remove protct=1 unlink=2 second=0 err=1 errno=0 result=0
+removeall protct=1 unlink=2 walk=0 err=1 errno=0 result=0
+remove protct=0 unlink=2 second=2 err=0 errno=0 result=0
+removeall protct=0 unlink=2 walk=2 err=0 errno=0 result=0
+remove protct=1 unlink=2 second=2 err=1 errno=0 result=0
+removeall protct=1 unlink=2 walk=2 err=1 errno=0 result=0
+remove protct=0 unlink=2 second=39 err=0 errno=0 result=0
+removeall protct=0 unlink=2 walk=39 err=0 errno=0 result=0
+remove protct=1 unlink=2 second=39 err=1 errno=0 result=0
+removeall protct=1 unlink=2 walk=39 err=1 errno=0 result=0
+remove protct=0 unlink=2 second=20 err=0 errno=0 result=0
+removeall protct=0 unlink=2 walk=20 err=0 errno=0 result=0
+remove protct=1 unlink=2 second=20 err=1 errno=0 result=0
+removeall protct=1 unlink=2 walk=20 err=1 errno=0 result=0
+remove protct=0 unlink=21 second=0 err=0 errno=0 result=1
+removeall protct=0 unlink=21 walk=0 err=0 errno=0 result=1
+remove protct=1 unlink=21 second=0 err=1 errno=0 result=0
+removeall protct=1 unlink=21 walk=0 err=1 errno=0 result=0
+remove protct=0 unlink=21 second=2 err=0 errno=0 result=0
+removeall protct=0 unlink=21 walk=2 err=0 errno=0 result=0
+remove protct=1 unlink=21 second=2 err=1 errno=0 result=0
+removeall protct=1 unlink=21 walk=2 err=1 errno=0 result=0
+remove protct=0 unlink=21 second=39 err=5 errno=39 result=0
+removeall protct=0 unlink=21 walk=39 err=5 errno=39 result=0
+remove protct=1 unlink=21 second=39 err=1 errno=0 result=0
+removeall protct=1 unlink=21 walk=39 err=1 errno=0 result=0
+remove protct=0 unlink=21 second=20 err=5 errno=20 result=0
+removeall protct=0 unlink=21 walk=20 err=5 errno=20 result=0
+remove protct=1 unlink=21 second=20 err=1 errno=0 result=0
+removeall protct=1 unlink=21 walk=20 err=1 errno=0 result=0
+remove protct=0 unlink=13 second=0 err=0 errno=0 result=1
+removeall protct=0 unlink=13 walk=0 err=0 errno=0 result=1
+remove protct=1 unlink=13 second=0 err=1 errno=0 result=0
+removeall protct=1 unlink=13 walk=0 err=1 errno=0 result=0
+remove protct=0 unlink=13 second=2 err=0 errno=0 result=0
+removeall protct=0 unlink=13 walk=2 err=0 errno=0 result=0
+remove protct=1 unlink=13 second=2 err=1 errno=0 result=0
+removeall protct=1 unlink=13 walk=2 err=1 errno=0 result=0
+remove protct=0 unlink=13 second=39 err=5 errno=39 result=0
+removeall protct=0 unlink=13 walk=39 err=5 errno=39 result=0
+remove protct=1 unlink=13 second=39 err=1 errno=0 result=0
+removeall protct=1 unlink=13 walk=39 err=1 errno=0 result=0
+remove protct=0 unlink=13 second=20 err=5 errno=20 result=0
+removeall protct=0 unlink=13 walk=20 err=5 errno=20 result=0
+remove protct=1 unlink=13 second=20 err=1 errno=0 result=0
+removeall protct=1 unlink=13 walk=20 err=1 errno=0 result=0
+copy case=0 protct=0 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=0 err=3 errno=0
+copy case=0 protct=1 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=0 err=1 errno=0
+copy case=1 protct=0 mode=1 exists=1 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=6 errno=0
+copy case=1 protct=1 mode=1 exists=1 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=1 errno=0
+copy case=2 protct=0 mode=1 exists=0 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=2 errno=2
+copy case=2 protct=1 mode=1 exists=0 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=1 errno=0
+copy case=3 protct=0 mode=0 exists=1 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=2 errno=2
+copy case=3 protct=1 mode=0 exists=1 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=1 errno=0
+copy case=4 protct=0 mode=0 exists=0 srcopen=2 regular=0 destopen=1 copy=0 perm=0 err=2 errno=2
+copy case=4 protct=1 mode=0 exists=0 srcopen=2 regular=0 destopen=1 copy=0 perm=0 err=1 errno=0
+copy case=5 protct=0 mode=0 exists=0 srcopen=0 regular=0 destopen=0 copy=0 perm=0 err=3 errno=0
+copy case=5 protct=1 mode=0 exists=0 srcopen=0 regular=0 destopen=0 copy=0 perm=0 err=1 errno=0
+copy case=6 protct=0 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=21 perm=0 err=3 errno=0
+copy case=6 protct=1 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=21 perm=0 err=1 errno=0
+copy case=7 protct=0 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=13 err=3 errno=0
+copy case=7 protct=1 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=13 err=1 errno=0
+copy case=8 protct=0 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=0 err=3 errno=0
+copy case=8 protct=1 mode=0 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=0 err=1 errno=0
+copy case=9 protct=0 mode=2 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=0 err=3 errno=0
+copy case=9 protct=1 mode=2 exists=0 srcopen=0 regular=0 destopen=1 copy=0 perm=0 err=1 errno=0
+copyperm rawmode=33188 perm=420
+copyperm rawmode=16877 perm=493
+copyperm rawmode=33261 perm=493
+copyperm rawmode=35309 perm=493
+copyperm rawmode=0 perm=0
+copyperm rawmode=-1 perm=511
+rename protfrom=0 protto=0 errno=0 err=0 outerrno=0 endpoint=0
+rename protfrom=0 protto=1 errno=0 err=1 outerrno=0 endpoint=2
+rename protfrom=1 protto=0 errno=0 err=1 outerrno=0 endpoint=1
+rename protfrom=1 protto=1 errno=0 err=1 outerrno=0 endpoint=1
+rename protfrom=0 protto=0 errno=2 err=2 outerrno=2 endpoint=0
+rename protfrom=0 protto=1 errno=2 err=1 outerrno=0 endpoint=2
+rename protfrom=1 protto=0 errno=2 err=1 outerrno=0 endpoint=1
+rename protfrom=1 protto=1 errno=2 err=1 outerrno=0 endpoint=1
+rename protfrom=0 protto=0 errno=21 err=2 outerrno=21 endpoint=0
+rename protfrom=0 protto=1 errno=21 err=1 outerrno=0 endpoint=2
+rename protfrom=1 protto=0 errno=21 err=1 outerrno=0 endpoint=1
+rename protfrom=1 protto=1 errno=21 err=1 outerrno=0 endpoint=1
+move case=0 protfrom=0 protto=0 err=0 errno=0 endpoint=0
+move case=0 protfrom=0 protto=1 err=1 errno=0 endpoint=2
+move case=0 protfrom=1 protto=0 err=1 errno=0 endpoint=1
+move case=0 protfrom=1 protto=1 err=1 errno=0 endpoint=1
+move case=1 protfrom=0 protto=0 err=0 errno=0 endpoint=0
+move case=1 protfrom=0 protto=1 err=1 errno=0 endpoint=2
+move case=1 protfrom=1 protto=0 err=1 errno=0 endpoint=1
+move case=1 protfrom=1 protto=1 err=1 errno=0 endpoint=1
+move case=2 protfrom=0 protto=0 err=2 errno=13 endpoint=0
+move case=2 protfrom=0 protto=1 err=1 errno=0 endpoint=2
+move case=2 protfrom=1 protto=0 err=1 errno=0 endpoint=1
+move case=2 protfrom=1 protto=1 err=1 errno=0 endpoint=1
+move case=3 protfrom=0 protto=0 err=3 errno=0 endpoint=0
+move case=3 protfrom=0 protto=1 err=1 errno=0 endpoint=2
+move case=3 protfrom=1 protto=0 err=1 errno=0 endpoint=1
+move case=3 protfrom=1 protto=1 err=1 errno=0 endpoint=1
+move case=4 protfrom=0 protto=0 err=4 errno=13 endpoint=0
+move case=4 protfrom=0 protto=1 err=1 errno=0 endpoint=2
+move case=4 protfrom=1 protto=0 err=1 errno=0 endpoint=1
+move case=4 protfrom=1 protto=1 err=1 errno=0 endpoint=1
+move case=5 protfrom=0 protto=0 err=0 errno=0 endpoint=0
+move case=5 protfrom=0 protto=1 err=1 errno=0 endpoint=2
+move case=5 protfrom=1 protto=0 err=1 errno=0 endpoint=1
+move case=5 protfrom=1 protto=1 err=1 errno=0 endpoint=1
+symlink protct=0 errno=0 err=0 outerrno=0
+symlink protct=1 errno=0 err=1 outerrno=0
+symlink protct=0 errno=17 err=2 outerrno=17
+symlink protct=1 errno=17 err=1 outerrno=0
+symlink protct=0 errno=2 err=2 outerrno=2
+symlink protct=1 errno=2 err=1 outerrno=0
+oneshot op=canonicalize errno=0 err=0 outerrno=0
+oneshot op=canonicalize errno=2 err=2 outerrno=2
+oneshot op=canonicalize errno=20 err=2 outerrno=20
+oneshot op=readlink errno=0 err=0 outerrno=0
+oneshot op=readlink errno=2 err=2 outerrno=2
+oneshot op=readlink errno=20 err=2 outerrno=20
+oneshot op=readdir errno=0 err=0 outerrno=0
+oneshot op=readdir errno=2 err=2 outerrno=2
+oneshot op=readdir errno=20 err=2 outerrno=20
+globmatch idx=0 match=1
+globmatch idx=1 match=1
+globmatch idx=2 match=1
+globmatch idx=3 match=1
+globmatch idx=4 match=0
+globmatch idx=5 match=1
+globmatch idx=6 match=1
+globmatch idx=7 match=1
+globplan idx=0 emptyerr=1 absolute=0 comps=0 literal=0 allliteral=0 base=.
+globplan idx=1 emptyerr=0 absolute=1 comps=0 literal=0 allliteral=1 base=/
+globplan idx=2 emptyerr=0 absolute=0 comps=1 literal=1 allliteral=1 base=a
+globplan idx=3 emptyerr=0 absolute=1 comps=2 literal=2 allliteral=1 base=/a/b
+globplan idx=4 emptyerr=0 absolute=0 comps=1 literal=0 allliteral=0 base=.
+globplan idx=5 emptyerr=0 absolute=1 comps=2 literal=0 allliteral=0 base=/
+globplan idx=6 emptyerr=0 absolute=0 comps=3 literal=1 allliteral=0 base=a
+globplan idx=7 emptyerr=0 absolute=0 comps=2 literal=1 allliteral=0 base=a
+globplan idx=8 emptyerr=0 absolute=0 comps=1 literal=0 allliteral=0 base=.
+globplan idx=9 emptyerr=0 absolute=0 comps=3 literal=2 allliteral=0 base=a/b
+sort idx=0 out=alpha,mid,zeta
+sort idx=1 out=a,a,b,b
+sort idx=2 out=
+sort idx=3 out=A,a,aa,aaa

@@ -28636,4 +28636,430 @@ export class RtLoweringFs {
         }
         return parts.join("\n") + "\n";
     }
+
+    static fn mkdirOutcome(protectedHit: Int, recursive: Int, firstErrno: Int, firstIsDir: Int, parentErrno: Int, retryErrno: Int, retryIsDir: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if recursive == 0 {
+            if firstErrno == 0 {
+                return new RtLoweringFsPlan(0, 0, 0, firstErrno, 1, 0, 0, 0, 0, 0);
+            }
+            return new RtLoweringFsPlan(2, 0, 0, firstErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if firstErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 0, firstErrno, 1, 0, 0, 0, 0, 0);
+        }
+        if firstErrno == 17 && firstIsDir == 1 {
+            return new RtLoweringFsPlan(0, 0, 0, firstErrno, 1, 0, 0, 0, 0, 0);
+        }
+        if firstErrno != 2 {
+            return new RtLoweringFsPlan(2, 0, 0, firstErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if parentErrno != 0 {
+            return new RtLoweringFsPlan(3, 0, 0, parentErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if retryErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 0, retryErrno, 1, 0, 0, 0, 0, 0);
+        }
+        if retryErrno == 17 && retryIsDir == 1 {
+            return new RtLoweringFsPlan(0, 0, 0, retryErrno, 1, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(4, 0, 0, retryErrno, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn removeOutcome(protectedHit: Int, unlinkErrno: Int, secondErrno: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if unlinkErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 1, 0, 1, 0, 0, 0, 0, 0);
+        }
+        if unlinkErrno == 2 {
+            return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if secondErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 1, 0, 1, 0, 0, 0, 0, 0);
+        }
+        if secondErrno == 2 {
+            return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(5, 0, 0, secondErrno, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn copyOutcome(protectedDest: Int, mode: Int, destExists: Int, srcOpenErrno: Int, srcRegular: Int, destOpenErrno: Int, copyErrno: Int, permErrno: Int): RtLoweringFsPlan {
+        if protectedDest == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if mode == 1 && destExists == 1 {
+            return new RtLoweringFsPlan(6, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if srcOpenErrno != 0 {
+            return new RtLoweringFsPlan(2, 0, 0, srcOpenErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if srcRegular == 0 {
+            return new RtLoweringFsPlan(3, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if destOpenErrno != 0 {
+            return new RtLoweringFsPlan(4, 0, 0, destOpenErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if copyErrno != 0 {
+            return new RtLoweringFsPlan(5, 0, 0, copyErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if permErrno != 0 {
+            return new RtLoweringFsPlan(7, 0, 0, permErrno, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, 0, 0, 0, 1, 0, 0, 0, 0, 0);
+    }
+
+    static fn copyPerm(rawMode: Int): Int {
+        return (rawMode & 4294967295) & 511;
+    }
+
+    static fn renameOutcome(protectedFrom: Int, protectedTo: Int, renameErrno: Int): RtLoweringFsPlan {
+        if protectedFrom == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 1, 0, 0, 0, 0, 0);
+        }
+        if protectedTo == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 2, 0, 0, 0, 0, 0);
+        }
+        if renameErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(2, 0, 0, renameErrno, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn moveOutcome(protectedFrom: Int, protectedTo: Int, renameErrno: Int, copyErrno: Int, copyNotRegular: Int, removeErrno: Int): RtLoweringFsPlan {
+        if protectedFrom == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 1, 0, 0, 0, 0, 0);
+        }
+        if protectedTo == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 2, 0, 0, 0, 0, 0);
+        }
+        if renameErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if copyNotRegular == 1 {
+            return new RtLoweringFsPlan(3, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if copyErrno != 0 {
+            return new RtLoweringFsPlan(2, 0, 0, copyErrno, 0, 0, 0, 0, 0, 0);
+        }
+        if removeErrno != 0 {
+            return new RtLoweringFsPlan(4, 0, 0, removeErrno, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn symlinkOutcome(protectedLink: Int, symlinkErrno: Int): RtLoweringFsPlan {
+        if protectedLink == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if symlinkErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(2, 0, 0, symlinkErrno, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn oneShotOutcome(protectedHit: Int, opErrno: Int): RtLoweringFsPlan {
+        if protectedHit == 1 {
+            return new RtLoweringFsPlan(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if opErrno == 0 {
+            return new RtLoweringFsPlan(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+        return new RtLoweringFsPlan(2, 0, 0, opErrno, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn globMatchBytes(pat: Array<Int>, name: Array<Int>): Int {
+        let px: Int = 0;
+        let nx: Int = 0;
+        let star: Int = -1;
+        let mark: Int = 0;
+        let fuel: Int = 0;
+        while nx < name.length() {
+            fuel = fuel + 1;
+            if fuel > 1048576 {
+                return 0;
+            }
+            if px < pat.length() && ((pat[px] & 255) == 63 || (pat[px] & 255) == (name[nx] & 255)) {
+                px = px + 1;
+                nx = nx + 1;
+            } else if px < pat.length() && (pat[px] & 255) == 42 {
+                star = px;
+                mark = nx;
+                px = px + 1;
+            } else if star >= 0 {
+                px = star + 1;
+                mark = mark + 1;
+                nx = mark;
+            } else {
+                return 0;
+            }
+        }
+        while px < pat.length() && (pat[px] & 255) == 42 {
+            px = px + 1;
+        }
+        if px == pat.length() {
+            return 1;
+        }
+        return 0;
+    }
+
+    static fn globLiteralCount(comps: Array<String>): Int {
+        let n: Int = 0;
+        while n < comps.length() {
+            let comp: String = comps[n];
+            let hasWild: Int = 0;
+            if comp.indexOf("*") >= 0 || comp.indexOf("?") >= 0 {
+                hasWild = 1;
+            }
+            if hasWild == 1 || comp == "**" {
+                return n;
+            }
+            n = n + 1;
+        }
+        return n;
+    }
+
+    static fn sortedNames(names: Array<String>): Array<String> {
+        let out: Array<String> = [];
+        let i: Int = 0;
+        while i < names.length() {
+            out.push(names[i]);
+            i = i + 1;
+        }
+        let a: Int = 1;
+        while a < out.length() {
+            let key: String = out[a];
+            let b: Int = a - 1;
+            while b >= 0 && out[b] > key {
+                out[b + 1] = out[b];
+                b = b - 1;
+            }
+            out[b + 1] = key;
+            a = a + 1;
+        }
+        return out;
+    }
+
+    static fn globBaseText(pattern: String, literal: Int, absolute: Int): String {
+        let base: String = "";
+        if absolute == 1 {
+            base = "/";
+        }
+        let comps: Array<String> = pattern.split("/");
+        let kept: Array<String> = [];
+        let ci: Int = 0;
+        while ci < comps.length() {
+            if comps[ci].length() > 0 {
+                kept.push(comps[ci]);
+            }
+            ci = ci + 1;
+        }
+        let i: Int = 0;
+        while i < literal {
+            if base == "/" {
+                base = base + kept[i];
+            } else if base.length() == 0 {
+                base = kept[i];
+            } else {
+                base = base + "/" + kept[i];
+            }
+            i = i + 1;
+        }
+        if base.length() == 0 {
+            base = ".";
+        }
+        return base;
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let firstErrs: Array<Int> = [0, 2, 2, 2, 2, 17, 17, 20, 13];
+        let firstDirs: Array<Int> = [0, 0, 0, 0, 0, 1, 0, 0, 0];
+        let parentErrs: Array<Int> = [0, 0, 13, 0, 0, 0, 0, 0, 0];
+        let retryErrs: Array<Int> = [0, 0, 0, 17, 17, 0, 0, 0, 0];
+        let retryDirs: Array<Int> = [0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let miCase: Int = 0;
+        while miCase < firstErrs.length() {
+            let prot: Int = 0;
+            while prot < 2 {
+                let rec: Int = 0;
+                while rec < 2 {
+                    let plan = RtLoweringFs.mkdirOutcome(prot, rec, firstErrs[miCase], firstDirs[miCase], parentErrs[miCase], retryErrs[miCase], retryDirs[miCase]);
+                    parts.push("mkdir case=" + miCase.toString() + " protct=" + prot.toString() + " rec=" + rec.toString() + " first=" + firstErrs[miCase].toString() + " firstdir=" + firstDirs[miCase].toString() + " parent=" + parentErrs[miCase].toString() + " retry=" + retryErrs[miCase].toString() + " retrydir=" + retryDirs[miCase].toString() + " err=" + plan.err.toString() + " errno=" + plan.field0.toString() + " ok=" + plan.field1.toString());
+                    rec = rec + 1;
+                }
+                prot = prot + 1;
+            }
+            miCase = miCase + 1;
+        }
+        let unlinkErrs: Array<Int> = [0, 2, 21, 13];
+        let secondErrs: Array<Int> = [0, 2, 39, 20];
+        let ui: Int = 0;
+        while ui < unlinkErrs.length() {
+            let si: Int = 0;
+            while si < secondErrs.length() {
+                let prot2: Int = 0;
+                while prot2 < 2 {
+                    let plan2 = RtLoweringFs.removeOutcome(prot2, unlinkErrs[ui], secondErrs[si]);
+                    parts.push("remove protct=" + prot2.toString() + " unlink=" + unlinkErrs[ui].toString() + " second=" + secondErrs[si].toString() + " err=" + plan2.err.toString() + " errno=" + plan2.field0.toString() + " result=" + plan2.outLen.toString());
+                    let plan3 = RtLoweringFs.removeOutcome(prot2, unlinkErrs[ui], secondErrs[si]);
+                    parts.push("removeall protct=" + prot2.toString() + " unlink=" + unlinkErrs[ui].toString() + " walk=" + secondErrs[si].toString() + " err=" + plan3.err.toString() + " errno=" + plan3.field0.toString() + " result=" + plan3.outLen.toString());
+                    prot2 = prot2 + 1;
+                }
+                si = si + 1;
+            }
+            ui = ui + 1;
+        }
+        let copyCases: Array<Array<Int>> = [];
+        copyCases.push([0, 0, 0, 0, 1, 0, 0, 0]);
+        copyCases.push([1, 1, 2, 0, 0, 0, 0, 0]);
+        copyCases.push([1, 0, 2, 0, 0, 0, 0, 0]);
+        copyCases.push([0, 1, 2, 0, 0, 0, 0, 0]);
+        copyCases.push([0, 0, 2, 0, 1, 0, 0, 0]);
+        copyCases.push([0, 0, 0, 0, 0, 0, 0, 0]);
+        copyCases.push([0, 0, 0, 0, 1, 21, 0, 0]);
+        copyCases.push([0, 0, 0, 0, 1, 0, 13, 0]);
+        copyCases.push([0, 0, 0, 0, 1, 0, 0, 13]);
+        copyCases.push([2, 0, 0, 0, 1, 0, 0, 0]);
+        let cci: Int = 0;
+        while cci < copyCases.length() {
+            let cc: Array<Int> = copyCases[cci];
+            let prot3: Int = 0;
+            while prot3 < 2 {
+                let plan4 = RtLoweringFs.copyOutcome(prot3, cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], cc[6]);
+                parts.push("copy case=" + cci.toString() + " protct=" + prot3.toString() + " mode=" + cc[0].toString() + " exists=" + cc[1].toString() + " srcopen=" + cc[2].toString() + " regular=" + cc[3].toString() + " destopen=" + cc[4].toString() + " copy=" + cc[5].toString() + " perm=" + cc[6].toString() + " err=" + plan4.err.toString() + " errno=" + plan4.field0.toString());
+                prot3 = prot3 + 1;
+            }
+            cci = cci + 1;
+        }
+        let permModes: Array<Int> = [33188, 16877, 33261, 35309, 0, -1];
+        let pmi: Int = 0;
+        while pmi < permModes.length() {
+            parts.push("copyperm rawmode=" + permModes[pmi].toString() + " perm=" + RtLoweringFs.copyPerm(permModes[pmi]).toString());
+            pmi = pmi + 1;
+        }
+        let renErrs: Array<Int> = [0, 2, 21];
+        let rci: Int = 0;
+        while rci < renErrs.length() {
+            let pf: Int = 0;
+            while pf < 2 {
+                let pt: Int = 0;
+                while pt < 2 {
+                    let plan5 = RtLoweringFs.renameOutcome(pf, pt, renErrs[rci]);
+                    parts.push("rename protfrom=" + pf.toString() + " protto=" + pt.toString() + " errno=" + renErrs[rci].toString() + " err=" + plan5.err.toString() + " outerrno=" + plan5.field0.toString() + " endpoint=" + plan5.field1.toString());
+                    pt = pt + 1;
+                }
+                pf = pf + 1;
+            }
+            rci = rci + 1;
+        }
+        let movRename: Array<Int> = [0, 18, 18, 18, 18, 2];
+        let movCopy: Array<Int> = [0, 0, 13, 0, 0, 0];
+        let movReg: Array<Int> = [0, 0, 0, 1, 0, 0];
+        let movRemove: Array<Int> = [0, 0, 0, 0, 13, 0];
+        let mvi: Int = 0;
+        while mvi < movRename.length() {
+            let pf2: Int = 0;
+            while pf2 < 2 {
+                let pt2: Int = 0;
+                while pt2 < 2 {
+                    let plan6 = RtLoweringFs.moveOutcome(pf2, pt2, movRename[mvi], movCopy[mvi], movReg[mvi], movRemove[mvi]);
+                    parts.push("move case=" + mvi.toString() + " protfrom=" + pf2.toString() + " protto=" + pt2.toString() + " err=" + plan6.err.toString() + " errno=" + plan6.field0.toString() + " endpoint=" + plan6.field1.toString());
+                    pt2 = pt2 + 1;
+                }
+                pf2 = pf2 + 1;
+            }
+            mvi = mvi + 1;
+        }
+        let symErrs: Array<Int> = [0, 17, 2];
+        let syi: Int = 0;
+        while syi < symErrs.length() {
+            let prot4: Int = 0;
+            while prot4 < 2 {
+                let plan7 = RtLoweringFs.symlinkOutcome(prot4, symErrs[syi]);
+                parts.push("symlink protct=" + prot4.toString() + " errno=" + symErrs[syi].toString() + " err=" + plan7.err.toString() + " outerrno=" + plan7.field0.toString());
+                prot4 = prot4 + 1;
+            }
+            syi = syi + 1;
+        }
+        let oneOps: Array<String> = ["canonicalize", "readlink", "readdir"];
+        let oneErrs: Array<Int> = [0, 2, 20];
+        let oi3: Int = 0;
+        while oi3 < oneOps.length() {
+            let ei: Int = 0;
+            while ei < oneErrs.length() {
+                let plan8 = RtLoweringFs.oneShotOutcome(0, oneErrs[ei]);
+                parts.push("oneshot op=" + oneOps[oi3] + " errno=" + oneErrs[ei].toString() + " err=" + plan8.err.toString() + " outerrno=" + plan8.field0.toString());
+                ei = ei + 1;
+            }
+            oi3 = oi3 + 1;
+        }
+        let pats: Array<Array<Int>> = [];
+        pats.push([42, 46, 114, 110, 120]);
+        pats.push([63, 46, 114, 110, 120]);
+        pats.push([42, 42]);
+        pats.push([97, 42, 98]);
+        pats.push([97, 63, 98]);
+        pats.push([42]);
+        pats.push([]);
+        pats.push([97, 98]);
+        let namesG: Array<Array<Int>> = [];
+        namesG.push([97, 46, 114, 110, 120]);
+        namesG.push([97, 46, 114, 110, 120]);
+        namesG.push([120, 121]);
+        namesG.push([97, 120, 120, 98]);
+        namesG.push([97, 98]);
+        namesG.push([]);
+        namesG.push([]);
+        namesG.push([97, 98]);
+        let gi: Int = 0;
+        while gi < pats.length() {
+            parts.push("globmatch idx=" + gi.toString() + " match=" + RtLoweringFs.globMatchBytes(pats[gi], namesG[gi]).toString());
+            gi = gi + 1;
+        }
+        let globPats: Array<String> = ["", "/", "a", "/a/b", "*.txt", "/**/*.rnx", "a/*/b", "a/**", "**", "a/b/*.txt"];
+        let gpi: Int = 0;
+        while gpi < globPats.length() {
+            let gp: String = globPats[gpi];
+            let absolute: Int = 0;
+            if gp.length() > 0 && gp.startsWith("/") {
+                absolute = 1;
+            }
+            let compsG: Array<String> = [];
+            let rawComps: Array<String> = gp.split("/");
+            let rci2: Int = 0;
+            while rci2 < rawComps.length() {
+                if rawComps[rci2].length() > 0 {
+                    compsG.push(rawComps[rci2]);
+                }
+                rci2 = rci2 + 1;
+            }
+            let lit: Int = RtLoweringFs.globLiteralCount(compsG);
+            let emptyErr: Int = 0;
+            if gp.length() == 0 {
+                emptyErr = 1;
+            }
+            let allLit: Int = 0;
+            if lit == compsG.length() && emptyErr == 0 {
+                allLit = 1;
+            }
+            parts.push("globplan idx=" + gpi.toString() + " emptyerr=" + emptyErr.toString() + " absolute=" + absolute.toString() + " comps=" + compsG.length().toString() + " literal=" + lit.toString() + " allliteral=" + allLit.toString() + " base=" + RtLoweringFs.globBaseText(gp, lit, absolute));
+            gpi = gpi + 1;
+        }
+        let sortSets: Array<Array<String>> = [];
+        sortSets.push(["zeta", "alpha", "mid"]);
+        sortSets.push(["b", "a", "b", "a"]);
+        sortSets.push([]);
+        sortSets.push(["aa", "a", "aaa", "A"]);
+        let ssi: Int = 0;
+        while ssi < sortSets.length() {
+            let sorted: Array<String> = RtLoweringFs.sortedNames(sortSets[ssi]);
+            parts.push("sort idx=" + ssi.toString() + " out=" + sorted.join(","));
+            ssi = ssi + 1;
+        }
+        return parts.join("\n") + "\n";
+    }
 }

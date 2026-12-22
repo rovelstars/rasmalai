@@ -11919,3 +11919,181 @@ cluster (read_dir/read_link/canonicalize/mkdir/
 remove/rename/symlink are the thin libc forwards;
 glob, copy, move and remove_all carry walk logic),
 then clocks and env.
+
+## Slice 10aw: remaining fs one-shot cluster; cli cache key and COVERED extended (landed)
+
+Survey of the rest of `fs.rs`: 17 exports in 11 operation
+families remained (`rnx_fs_mkdir_err`; `rnx_fs_remove{,_err}`;
+`rnx_fs_remove_all{,_err}`; `rnx_fs_copy_err`;
+`rnx_fs_rename_err`; `rnx_fs_move_err`;
+`rnx_fs_symlink_err`; `rnx_fs_canonicalize{,_err}`;
+`rnx_fs_read_link{,_err}`; `rnx_fs_read_dir{,_err}`;
+`rnx_fs_glob{,_err}`). All 17 landed in this slice.
+Returns are substrate strings, substrate string arrays, or
+bools, none carries an fd, so the 10av handle gate passes
+for the whole cluster. Directory order is not observable
+in `read_dir` or `glob`: `fs_read_dir_impl` sorts the
+names and `fs_glob_impl` sorts at every walk level and
+again at the end, so raw `readdir` order on either side
+cannot affect the result. The Rust probe below confirms
+the sorted outputs; no order-parity deferral was needed.
+
+Semantics pinned by probing the Rust archive before
+coding (hand-linked C probe, same source against the Rust
+archive and against the wrappers):
+
+- `mkdir` recursive is the DirBuilder algorithm:
+  `create_dir_all` accepts EEXIST only for a directory,
+  retries after creating the parent only on ENOENT, and
+  treats the empty path as success. An existing file gives
+  EEXIST from the first call, a path through a file gives
+  ENOTDIR from the first call.
+- `remove` and `remove_all` try `remove_file` first;
+  ENOENT is a false result with an empty error; any other
+  unlink error falls through to `remove_dir` or
+  `remove_dir_all`, and the error text carries the second
+  errno (a non-empty directory reports ENOTEMPTY from
+  rmdir, not EISDIR from unlink).
+- `copy` checks only the destination before the mode-1
+  exists skip, so a protected destination traps even when
+  the copy would be skipped. `std::fs::copy` then opens
+  the source, rejects a non-regular source with its own
+  tail text before creating the destination (`the source
+  path is neither a regular file nor a symlink to a
+  regular file`), copies the bytes, and sets the
+  destination permissions from the source mode masked to
+  0777 (a setuid source copies as 0755, probed). The
+  protected check on the destination precedes all of it.
+- `rename` and `move` check both endpoints, from first,
+  before any syscall. `move` falls back from any rename
+  failure to copy plus `remove_file`, and reports the
+  fallback error under the move prefix; the rename errno
+  is discarded (a missing source reports the copy ENOENT).
+- `symlink` checks only the link endpoint.
+- `read_dir` names are the lossy file names sorted; a
+  directory read error surfaces as `readDir failed`.
+- `glob` never reports a NUL pattern: the
+  `symlink_metadata` guards make any pattern component
+  containing a NUL byte prune to an empty successful
+  result (probed). The empty pattern is the one named
+  error (`glob pattern must not be empty`).
+- `remove_all` on a tree whose subdirectory is read-only
+  stops at the first failing unlink (EACCES) and leaves
+  the remaining siblings in place (probed), so the walk
+  is stop-on-first-error in directory order.
+- `canonicalize` is `realpath`; `read_link` is a growing
+  `readlink` buffer; both report the plain OS error text.
+
+Landed, in order:
+
+1. Decision pocket extensions on `RtLoweringFs` in
+   `lib.rnx` (+426 lines): `mkdirOutcome` (protected,
+   single, first-call EEXIST/ENOTDIR, parent failure,
+   retry outcomes), `removeOutcome` (shared by remove and
+   remove_all, second-errno text), `copyOutcome` (dest
+   trap, mode-1 skip, source open, non-regular, dest open,
+   copy loop, dest permissions) plus `copyPerm` masking to
+   0777, `renameOutcome` and `moveOutcome` (endpoint order
+   recorded in the plan), `symlinkOutcome`,
+   `oneShotOutcome`, `globMatchBytes` (the Rust star match
+   byte for byte), `globLiteralCount`, `sortedNames`, and
+   `globBaseText`.
+2. Wrappers in `trampoline_lowering.rnx` (now 3,586
+   lines): the 17 exports over `mkdir`/`rmdir`/`unlink`/
+   `rename`/`symlink`/`readlink`/`realpath`/`opendir`/
+   `readdir`/`closedir`/`fchmod`/`fstat` with the 10av
+   conventions (signed-32 masking, aliased substrate
+   imports, no array literals, invalid UTF-8 normalized
+   through `rnx_string_from_utf8` only). Internal walks
+   use malloc string lists with bytewise insertion sorts.
+   `remove_all` snapshots entry names before deleting
+   (Rust streams the open directory; snapshot order is
+   the same directory order) and stops at the first error.
+   Two-path error texts (`copy`/`rename`/`move`/`symlink`
+   failed from X to Y) go through a new `lowerMakeErr2`
+   beside the single-path builder. The `from` parameter
+   name is spelled `fromPath`: `from` is a banned
+   identifier in this compiler.
+3. Cli: `cmd/build.rs` now hashes the lowering source in
+   the trampoline cache key beside the direct and stageb
+   sources (the one-line follow-up named in 10av), and
+   `LOWERING_COVERED` in `cmd/trampoline.rs` names all 33
+   lowering exports (16 from 10av plus these 17), so the
+   archive weakening covers them and the filter test
+   asserts each rewritten import survives.
+
+Evidence: the oracle extractor (kept under
+`target/10aw-out/`, 23 anchors into `fs.rs`) generated
+`tests/loweringfs2_fixtures/lowering2_decision_corpus.txt`
+(199 lines: mkdir 36, remove 32, remove_all 32, copy 20,
+copyperm 6, rename 12, move 24, symlink 6, oneshot 9,
+globmatch 8, globplan 10, sort 4) twice byte-identical
+(md5 `dbaa4a0e128d4494c0343850a1aca170`). Directed tests
+(6) pin every branch above; the oracle test recomputes
+the corpus and asserts the counts in-test (mkdir traps
+18, mkdir parent failures 1, remove second-errno rows 4,
+copy skips 1, copy traps 10, move from-endpoint rows 12,
+glob matches 7). Targeted subsets on the stable binary
+copy: `loweringFs` 18 passed (10 from 10av plus 8 new,
+gated 10av corpus untouched), `stagebMmap` 6 passed. The
+gated 10aw dump diffs byte-identical against the fixture.
+No full suite run, per the targeted verification policy
+for this slice.
+
+Hand-linked probe (`target/10aw-out/probe10aw/probe.c`):
+one C source linked against the Rust shared runtime and
+against the wrapper `user.o` ahead of it
+(`--allow-multiple-definition`). The main arm (mkdir
+single/recursive/existing-file/through-file/empty/dot/
+root, remove and remove_all including the read-only
+mid-walk failure with remaining-tree state, copy
+permissions 0600/0755/setuid and mode-1 skip including a
+missing source, copy of a directory source and to a
+directory, rename and move including both fallback error
+arms, symlink and read_link relative and absolute,
+canonicalize, embedded NUL in every path position,
+read_dir sorted output, glob star/starstar/tail/qmark/
+literal/through-file/missing-prefix cases) is
+byte-identical between the two binaries once the scratch
+directory name is aligned (md5
+`1c4ac161a4092e0ee400a5417742b1b7` for both outputs).
+Protected arms match Rust exactly for mkdir (plain exit 1
+and export-boundary longjmp with byte-equal
+`rnx_last_error`), remove, remove_all, copy destination,
+rename from and to, move from and to, and symlink link:
+ten arms, each exiting 1 with the same S301 stderr in
+plain mode. `nm` on the wrapper `user.o`: exactly the 33
+expected `T` exports (16 old plus 17 new), no strays.
+
+Cli tier: `cargo nextest run -p cli --profile ci
+--cargo-profile ci-test -E 'test(trampoline)'` passes
+14/14 on the retry (the first attempt failed inside the
+shared build with a parallel agent's cargo run; the
+rerun is clean). `rnx fmt --check` is clean on every
+touched `.rnx` file. `rustfmt --check` on the two touched
+cli files shows only pre-existing diffs outside the
+touched hunks.
+
+Accepted limits, named: glob and read_dir ordering and
+matching work on raw name bytes, so an invalid UTF-8 file
+name sorts and matches by its raw bytes where Rust sorts
+and matches the lossy replacement text (valid names,
+everything the probe and stdlib exercise, are exact);
+the `_err` exports for read_dir and glob free the array
+elements but leak the substrate array container (there
+is no array-free substrate entry); `remove_all` snapshots
+names before deleting, so a directory mutated during the
+walk can differ from the streaming Rust walk.
+
+Deferred, named: unchanged (file open/close Box<File>
+handles, clocks, env, sleep, `rnx_print_*`, pool depth,
+dns, io pretty). The fs one-shot family in `fs.rs` is now
+fully covered: 33 of 42 `rnx_fs_*` exports, the remaining
+9 being the mmap eight (stageb, already covered) and
+`rnx_fs_pool_depth`.
+
+Recommended next slice: clocks and env from the lowering
+survey (wall clock and sleep are close libc forwards;
+monotonic needs the first-call origin anchors, and env
+needs the non-Unicode empty-answer rule), then the
+print trio.

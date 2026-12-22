@@ -82,6 +82,12 @@ fn build_key(
                 .as_bytes()
                 .to_vec(),
         );
+        owned.push(
+            cli::host_exec::embedded_source(super::trampoline::LOWERING_SOURCE_REL)
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+        );
     }
     if let Some(cfg) = &manifest {
         for (name, target) in &cfg.entries.bins {

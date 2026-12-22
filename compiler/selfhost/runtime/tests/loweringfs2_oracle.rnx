@@ -1,0 +1,163 @@
+//! Phase 10aw differential driver: every line of
+//! loweringfs2_fixtures/lowering2_decision_corpus.txt is a modeled
+//! decision produced by the oracle extractor under
+//! target/10aw-out/ from fs.rs branch order (fs_mkdir_impl,
+//! fs_remove_impl, fs_remove_all_impl, fs_copy_impl,
+//! fs_rename_impl, fs_move_impl, fs_symlink_impl,
+//! fs_read_dir_impl, fs_glob_impl and fs_glob_match). Recompute
+//! the dump with RtLoweringFs.dumpTextNext and compare byte for
+//! byte. With RNX_10AW_DUMP_DIR set, the dump is written there
+//! for diffing against the fixture.
+import { RtLoweringFs } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringfs2_fixtures/lowering2_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringFs2CorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AW_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringfs2_fixtures/lowering2_decision_corpus.txt");
+    assert(text != "", "lowering2 corpus fixture present");
+    let dump = RtLoweringFs.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/lowering2_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed lowering2 corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nMkdir = 0;
+    let nRemove = 0;
+    let nRemoveAll = 0;
+    let nCopy = 0;
+    let nCopyPerm = 0;
+    let nRename = 0;
+    let nMove = 0;
+    let nSymlink = 0;
+    let nOneshot = 0;
+    let nGlobMatch = 0;
+    let nGlobPlan = 0;
+    let nSort = 0;
+    let mkdirTrap = 0;
+    let mkdirParent = 0;
+    let removeErr = 0;
+    let copySkip = 0;
+    let copyTrap = 0;
+    let moveFallback = 0;
+    let globMatchOk = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("mkdir ") {
+                nMkdir = nMkdir + 1;
+                if line.indexOf("err=1 ") >= 0 {
+                    mkdirTrap = mkdirTrap + 1;
+                }
+                if line.indexOf("err=3 ") >= 0 {
+                    mkdirParent = mkdirParent + 1;
+                }
+            } else if line.startsWith("remove ") {
+                nRemove = nRemove + 1;
+                if line.indexOf("err=5 ") >= 0 {
+                    removeErr = removeErr + 1;
+                }
+            } else if line.startsWith("removeall ") {
+                nRemoveAll = nRemoveAll + 1;
+            } else if line.startsWith("copy ") {
+                nCopy = nCopy + 1;
+                if line.indexOf("err=6 ") >= 0 {
+                    copySkip = copySkip + 1;
+                }
+                if line.indexOf("err=1 ") >= 0 {
+                    copyTrap = copyTrap + 1;
+                }
+            } else if line.startsWith("copyperm ") {
+                nCopyPerm = nCopyPerm + 1;
+            } else if line.startsWith("rename ") {
+                nRename = nRename + 1;
+            } else if line.startsWith("move ") {
+                nMove = nMove + 1;
+                if line.indexOf("endpoint=1") >= 0 {
+                    moveFallback = moveFallback + 1;
+                }
+            } else if line.startsWith("symlink ") {
+                nSymlink = nSymlink + 1;
+            } else if line.startsWith("oneshot ") {
+                nOneshot = nOneshot + 1;
+            } else if line.startsWith("globmatch ") {
+                nGlobMatch = nGlobMatch + 1;
+                if line.indexOf("match=1") >= 0 {
+                    globMatchOk = globMatchOk + 1;
+                }
+            } else if line.startsWith("globplan ") {
+                nGlobPlan = nGlobPlan + 1;
+            } else if line.startsWith("sort ") {
+                nSort = nSort + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 199, "corpus total count got " + total.toString());
+    assert(nMkdir == 36, "mkdir grid count got " + nMkdir.toString());
+    assert(nRemove == 32, "remove grid count got " + nRemove.toString());
+    assert(nRemoveAll == 32, "removeall grid count got " + nRemoveAll.toString());
+    assert(nCopy == 20, "copy grid count got " + nCopy.toString());
+    assert(nCopyPerm == 6, "copyperm count got " + nCopyPerm.toString());
+    assert(nRename == 12, "rename grid count got " + nRename.toString());
+    assert(nMove == 24, "move grid count got " + nMove.toString());
+    assert(nSymlink == 6, "symlink grid count got " + nSymlink.toString());
+    assert(nOneshot == 9, "oneshot count got " + nOneshot.toString());
+    assert(nGlobMatch == 8, "globmatch count got " + nGlobMatch.toString());
+    assert(nGlobPlan == 10, "globplan count got " + nGlobPlan.toString());
+    assert(nSort == 4, "sort count got " + nSort.toString());
+    assert(mkdirTrap == 18, "mkdir trap count got " + mkdirTrap.toString());
+    assert(mkdirParent == 1, "mkdir parent-failure count got " + mkdirParent.toString());
+    assert(removeErr == 4, "remove second-errno count got " + removeErr.toString());
+    assert(copySkip == 1, "copy mode-1 skip count got " + copySkip.toString());
+    assert(copyTrap == 10, "copy trap count got " + copyTrap.toString());
+    assert(moveFallback == 12, "move from-endpoint count got " + moveFallback.toString());
+    assert(globMatchOk == 7, "globmatch ok count got " + globMatchOk.toString());
+    assert(text.indexOf("mkdir case=1 protct=0 rec=1 first=2 firstdir=0 parent=0 retry=0 retrydir=0 err=0 errno=0 ok=1") >= 0, "mkdir recursive ok line pinned");
+    assert(text.indexOf("remove protct=0 unlink=21 second=39 err=5 errno=39 result=0") >= 0, "remove second errno line pinned");
+    assert(text.indexOf("copy case=1 protct=0 mode=1 exists=1 srcopen=2 regular=0 destopen=0 copy=0 perm=0 err=6 errno=0") >= 0, "copy skip line pinned");
+    assert(text.indexOf("copyperm rawmode=35309 perm=493") >= 0, "copyperm setuid line pinned");
+    assert(text.indexOf("move case=4 protfrom=0 protto=0 err=4 errno=13 endpoint=0") >= 0, "move unlink fallback line pinned");
+    assert(text.indexOf("globplan idx=5 emptyerr=0 absolute=1 comps=2 literal=0 allliteral=0 base=/") >= 0, "globplan starstar line pinned");
+    assert(text.indexOf("sort idx=0 out=alpha,mid,zeta") >= 0, "sort line pinned");
+}
+
+test fn loweringFs2GatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AW_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

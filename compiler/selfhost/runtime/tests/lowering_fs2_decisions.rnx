@@ -1,0 +1,144 @@
+//! Phase 10aw directed tests: RtLoweringFs modeled decisions for
+//! the remaining fs.rs one-shots. Branch order transcribed from
+//! fs_mkdir_impl (protected check, then create_dir or
+//! create_dir_all, whose DirBuilder algorithm retries after the
+//! parent only on ENOENT and accepts EEXIST only for a directory),
+//! fs_remove_impl / fs_remove_all_impl (unlink first, ENOENT is a
+//! false result, any other unlink error falls through to
+//! remove_dir / remove_dir_all whose error becomes the text),
+//! fs_copy_impl (protected dest, mode-1 exists skip, then
+//! std::fs::copy: source open, regular-file check, dest create,
+//! copy loop, dest permissions from the source mode masked to
+//! 0777), fs_rename_impl and fs_move_impl (both endpoints
+//! protected-checked from first, rename, then copy and unlink
+//! fallback), fs_symlink_impl (link endpoint only), and the
+//! glob walk split (empty pattern, literal prefix, byte match).
+import { RtLoweringFs } from "../lib";
+
+test fn loweringFs2MkdirBranches(): Void {
+    let trapped = RtLoweringFs.mkdirOutcome(1, 1, 2, 0, 0, 0, 0);
+    assert(trapped.err == 1, "mkdir protected traps before any call");
+    let singleOk = RtLoweringFs.mkdirOutcome(0, 0, 0, 0, 13, 13, 0);
+    assert(singleOk.err == 0, "mkdir single ok ignores parent retry fields");
+    let singleErr = RtLoweringFs.mkdirOutcome(0, 0, 17, 1, 0, 0, 0);
+    assert(singleErr.err == 2 && singleErr.field0 == 17, "mkdir single exists errors even for a dir");
+    let recDir = RtLoweringFs.mkdirOutcome(0, 1, 17, 1, 0, 0, 0);
+    assert(recDir.err == 0, "mkdir recursive accepts existing dir");
+    let recFile = RtLoweringFs.mkdirOutcome(0, 1, 17, 0, 0, 0, 0);
+    assert(recFile.err == 2 && recFile.field0 == 17, "mkdir recursive rejects existing file with first errno");
+    let throughFile = RtLoweringFs.mkdirOutcome(0, 1, 20, 0, 0, 0, 0);
+    assert(throughFile.err == 2 && throughFile.field0 == 20, "mkdir recursive through a file is ENOTDIR first");
+    let parentFail = RtLoweringFs.mkdirOutcome(0, 1, 2, 0, 13, 0, 0);
+    assert(parentFail.err == 3 && parentFail.field0 == 13, "mkdir recursive parent failure stops");
+    let retryOk = RtLoweringFs.mkdirOutcome(0, 1, 2, 0, 0, 0, 0);
+    assert(retryOk.err == 0, "mkdir recursive retry ok");
+    let retryDir = RtLoweringFs.mkdirOutcome(0, 1, 2, 0, 0, 17, 1);
+    assert(retryDir.err == 0, "mkdir recursive retry accepts a dir that appeared");
+    let retryFile = RtLoweringFs.mkdirOutcome(0, 1, 2, 0, 0, 17, 0);
+    assert(retryFile.err == 4 && retryFile.field0 == 17, "mkdir recursive retry rejects a file that appeared");
+    let retryFail = RtLoweringFs.mkdirOutcome(0, 1, 2, 0, 0, 13, 0);
+    assert(retryFail.err == 4 && retryFail.field0 == 13, "mkdir recursive retry failure is last");
+}
+
+test fn loweringFs2RemoveBranches(): Void {
+    let trapped = RtLoweringFs.removeOutcome(1, 0, 0);
+    assert(trapped.err == 1, "remove protected traps first");
+    let unlinked = RtLoweringFs.removeOutcome(0, 0, 39);
+    assert(unlinked.err == 0 && unlinked.outLen == 1, "remove unlink ok is true");
+    let missing = RtLoweringFs.removeOutcome(0, 2, 39);
+    assert(missing.err == 0 && missing.outLen == 0, "remove ENOENT from unlink is false with no second call");
+    let rmdirOk = RtLoweringFs.removeOutcome(0, 21, 0);
+    assert(rmdirOk.err == 0 && rmdirOk.outLen == 1, "remove falls through to rmdir on EISDIR");
+    let rmdirMissing = RtLoweringFs.removeOutcome(0, 21, 2);
+    assert(rmdirMissing.err == 0 && rmdirMissing.outLen == 0, "remove rmdir ENOENT is false");
+    let notEmpty = RtLoweringFs.removeOutcome(0, 21, 39);
+    assert(notEmpty.err == 5 && notEmpty.field0 == 39, "remove error text carries the rmdir errno");
+    let notDir = RtLoweringFs.removeOutcome(0, 13, 20);
+    assert(notDir.err == 5 && notDir.field0 == 20, "remove error text carries second errno not the unlink one");
+}
+
+test fn loweringFs2RemoveAllBranches(): Void {
+    let trapped = RtLoweringFs.removeOutcome(1, 2, 2);
+    assert(trapped.err == 1, "removeAll protected traps first");
+    let walkOk = RtLoweringFs.removeOutcome(0, 21, 0);
+    assert(walkOk.err == 0 && walkOk.outLen == 1, "removeAll walk ok is true");
+    let walkErr = RtLoweringFs.removeOutcome(0, 21, 13);
+    assert(walkErr.err == 5 && walkErr.field0 == 13, "removeAll mid-walk error is the walk errno and stops the walk");
+}
+
+test fn loweringFs2CopyBranches(): Void {
+    let trapped = RtLoweringFs.copyOutcome(1, 1, 1, 0, 1, 0, 0, 0);
+    assert(trapped.err == 1, "copy protected dest traps before the mode-1 skip");
+    let skip = RtLoweringFs.copyOutcome(0, 1, 1, 2, 0, 0, 0, 0);
+    assert(skip.err == 6, "copy mode 1 with existing dest skips even a missing source");
+    let noSkip = RtLoweringFs.copyOutcome(0, 1, 0, 2, 0, 0, 0, 0);
+    assert(noSkip.err == 2 && noSkip.field0 == 2, "copy mode 1 without dest opens the source");
+    let srcErr = RtLoweringFs.copyOutcome(0, 0, 0, 13, 0, 0, 0, 0);
+    assert(srcErr.err == 2 && srcErr.field0 == 13, "copy source open failure first");
+    let notReg = RtLoweringFs.copyOutcome(0, 0, 0, 0, 0, 21, 0, 0);
+    assert(notReg.err == 3, "copy non-regular source rejected before dest open");
+    let destErr = RtLoweringFs.copyOutcome(0, 0, 0, 0, 1, 21, 0, 0);
+    assert(destErr.err == 4 && destErr.field0 == 21, "copy dest open failure");
+    let copyErr = RtLoweringFs.copyOutcome(0, 0, 0, 0, 1, 0, 13, 0);
+    assert(copyErr.err == 5 && copyErr.field0 == 13, "copy loop failure");
+    let permErr = RtLoweringFs.copyOutcome(0, 0, 0, 0, 1, 0, 0, 13);
+    assert(permErr.err == 7 && permErr.field0 == 13, "copy dest permissions failure is last");
+    let ok = RtLoweringFs.copyOutcome(0, 2, 1, 0, 1, 0, 0, 0);
+    assert(ok.err == 0, "copy mode 2 overwrites an existing dest");
+    assert(RtLoweringFs.copyPerm(33188) == 420, "copy perm of 0644 file");
+    assert(RtLoweringFs.copyPerm(33261) == 493, "copy perm of a 0755 file keeps exec");
+    assert(RtLoweringFs.copyPerm(35309) == 493, "copy perm drops the setuid bit");
+    assert(RtLoweringFs.copyPerm(-1) == 511, "copy perm masks to 0777");
+}
+
+test fn loweringFs2RenameMoveSymlinkBranches(): Void {
+    let trapFrom = RtLoweringFs.renameOutcome(1, 1, 0);
+    assert(trapFrom.err == 1 && trapFrom.field1 == 1, "rename checks the from endpoint first");
+    let trapTo = RtLoweringFs.renameOutcome(0, 1, 0);
+    assert(trapTo.err == 1 && trapTo.field1 == 2, "rename checks the to endpoint second");
+    let renOk = RtLoweringFs.renameOutcome(0, 0, 0);
+    assert(renOk.err == 0, "rename ok");
+    let renErr = RtLoweringFs.renameOutcome(0, 0, 21);
+    assert(renErr.err == 2 && renErr.field0 == 21, "rename errno");
+    let moveTrap = RtLoweringFs.moveOutcome(0, 1, 0, 0, 0, 0);
+    assert(moveTrap.err == 1 && moveTrap.field1 == 2, "move checks both endpoints before rename");
+    let moveRenOk = RtLoweringFs.moveOutcome(0, 0, 0, 13, 1, 13);
+    assert(moveRenOk.err == 0, "move rename success ignores fallback fields");
+    let moveReg = RtLoweringFs.moveOutcome(0, 0, 18, 0, 1, 0);
+    assert(moveReg.err == 3, "move fallback non-regular source");
+    let moveCopyErr = RtLoweringFs.moveOutcome(0, 0, 18, 2, 0, 13);
+    assert(moveCopyErr.err == 2 && moveCopyErr.field0 == 2, "move fallback reports the copy errno not the rename errno");
+    let moveRemErr = RtLoweringFs.moveOutcome(0, 0, 18, 0, 0, 13);
+    assert(moveRemErr.err == 4 && moveRemErr.field0 == 13, "move fallback reports the unlink errno after a good copy");
+    let moveFallbackOk = RtLoweringFs.moveOutcome(0, 0, 18, 0, 0, 0);
+    assert(moveFallbackOk.err == 0, "move fallback copy plus unlink ok");
+    let symTrap = RtLoweringFs.symlinkOutcome(1, 0);
+    assert(symTrap.err == 1, "symlink link endpoint traps");
+    let symErr = RtLoweringFs.symlinkOutcome(0, 17);
+    assert(symErr.err == 2 && symErr.field0 == 17, "symlink errno");
+    assert(RtLoweringFs.oneShotOutcome(0, 0).err == 0, "oneshot ok");
+    let shotErr = RtLoweringFs.oneShotOutcome(0, 20);
+    assert(shotErr.err == 2 && shotErr.field0 == 20, "oneshot errno");
+}
+
+test fn loweringFs2GlobMatchAndSort(): Void {
+    assert(RtLoweringFs.globMatchBytes([42, 46, 114, 110, 120], [97, 46, 114, 110, 120]) == 1, "star matches a name");
+    assert(RtLoweringFs.globMatchBytes([63, 46, 114, 110, 120], [97, 46, 114, 110, 120]) == 1, "qmark matches one byte");
+    assert(RtLoweringFs.globMatchBytes([97, 63, 98], [97, 98]) == 0, "qmark needs a byte");
+    assert(RtLoweringFs.globMatchBytes([97, 42, 98], [97, 120, 120, 98]) == 1, "star backtracks");
+    assert(RtLoweringFs.globMatchBytes([42], []) == 1, "star matches empty");
+    assert(RtLoweringFs.globMatchBytes([], []) == 1, "empty matches empty");
+    assert(RtLoweringFs.globMatchBytes([97, 98], [97, 99]) == 0, "literal mismatch");
+    assert(RtLoweringFs.globMatchBytes([42, 42], [120, 121]) == 1, "double star in one component");
+    let sorted = RtLoweringFs.sortedNames(["zeta", "alpha", "mid"]);
+    assert(sorted[0] == "alpha" && sorted[1] == "mid" && sorted[2] == "zeta", "names sort lexicographically");
+    let sortedDup = RtLoweringFs.sortedNames(["b", "a", "b", "a"]);
+    assert(sortedDup.join(",") == "a,a,b,b", "sort keeps duplicates");
+    assert(RtLoweringFs.globLiteralCount(["a", "b", "*.txt"]) == 2, "literal prefix stops at the wildcard");
+    assert(RtLoweringFs.globLiteralCount(["**", "x"]) == 0, "starstar is not a literal prefix component");
+    assert(RtLoweringFs.globLiteralCount(["a", "b"]) == 2, "all literal");
+    assert(RtLoweringFs.globBaseText("/**/*.rnx", 0, 1) == "/", "absolute wildcard base is root");
+    assert(RtLoweringFs.globBaseText("*.txt", 0, 0) == ".", "relative wildcard base is dot");
+    assert(RtLoweringFs.globBaseText("a/b/*.txt", 2, 0) == "a/b", "relative literal base joins");
+    assert(RtLoweringFs.globBaseText("/a/b/*.txt", 2, 1) == "/a/b", "absolute literal base joins without a double slash");
+}
