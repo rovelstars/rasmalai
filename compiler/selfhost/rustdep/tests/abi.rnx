@@ -45,6 +45,18 @@ import {
     lowerItems,
     lowerItemsWithHints,
     lowerItemsWithPromise,
+    lowerItemsWithTraits,
+    AbiLowerPair,
+    AbiUnsupportedItem,
+    opaqueConstructorFnsOf,
+    structDefaultCtorFnsOf,
+    parseConstructorSignatureOf,
+    snakeIdentOf,
+    ConstructorParamKind,
+    ConstructorResult,
+    ConstructorSignature,
+    StructField,
+    StructFieldKind,
     setCallSiteHints,
     callSiteHintsSnapshot,
     setSeededBitflags,
@@ -64,6 +76,14 @@ import {
     Map,
     Set
 } from "@std/collections";
+import {
+    TraitBound,
+    TraitDef,
+    TraitMethodDef,
+    TraitSetKind,
+    implTraitTy,
+    tupleKey2
+} from "../types";
 
 fn item(name: String, signature: String, doc: String, kind: RustItemKind): RustItem {
     let it = makeRustItem(name, kind);
@@ -886,4 +906,705 @@ test fn borrowAsyncResultRejectsWithMarshallingRule() {
     assert(pair.fns.length() == 0, "borrow fns");
     assert(pair.unsupported.length() == 1, "borrow unsupported");
     assert(pair.unsupported[0].reason == "signature needs an explicit marshalling rule: \"fn() -> &Point\"", "borrow reason: " + pair.unsupported[0].reason);
+}
+
+fn tdef(name: String, methods: Array<TraitMethodDef>, supertraits: Array<TraitBound>): TraitDef {
+    let def = new TraitDef();
+    def.crateName = "probe";
+    def.name = name;
+    def.path = [name];
+    def.rustPath = "crate::probe::" + name;
+    def.methods = methods;
+    def.supertraits = supertraits;
+    return def;
+}
+
+fn tdefCustom(crateName: String?, name: String, path: Array<String>, rustPath: String, methods: Array<TraitMethodDef>, supertraits: Array<TraitBound>): TraitDef {
+    let def = new TraitDef();
+    def.crateName = crateName;
+    def.name = name;
+    def.path = path;
+    def.rustPath = rustPath;
+    def.methods = methods;
+    def.supertraits = supertraits;
+    return def;
+}
+
+fn tmethod(name: String, params: Array<NamedTy>, result: RnxTy?): TraitMethodDef {
+    return new TraitMethodDef(name, sig(params, result), "", new Map<String, RnxTy>(), false);
+}
+
+fn tmethodBody(name: String, params: Array<NamedTy>, result: RnxTy?): TraitMethodDef {
+    return new TraitMethodDef(name, sig(params, result), "", new Map<String, RnxTy>(), true);
+}
+
+fn implBound(short: String): TraitBound {
+    return new TraitBound([short], []);
+}
+
+fn implTy(bounds: Array<TraitBound>, target: RnxTy): RnxTy {
+    return implTraitTy(TraitSetKind.Impl, bounds, [], null, target);
+}
+
+fn sliceOf(ty: RnxTy): RnxTy {
+    return RnxTy.Ref(false, RnxTy.Slice(ty));
+}
+
+fn opaqueInfoOf(rnxName: String, facadeName: String, variantIndex: Int): OpaqueInfo {
+    return new OpaqueInfo(rnxName, "crate::probe::" + rnxName, ["probe"], "rnx_probe_" + rnxName + "_destroy", "rust" + rnxName + "Destroy", "", false, facadeName, null, variantIndex, [], [], false);
+}
+
+fn findRnxFn(fns: Array<BridgeFn>, rnxName: String): BridgeFn? {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].rnxName == rnxName {
+            return fns[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn findSymbolFn(fns: Array<BridgeFn>, symbol: String): BridgeFn? {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].symbol == symbol {
+            return fns[i];
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn anyBridgeHas(fns: Array<BridgeFn>, text: String): Bool {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].bridgeCode.contains(text) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anyRnxName(fns: Array<BridgeFn>, rnxName: String): Bool {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].rnxName == rnxName {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anySymbolHas(fns: Array<BridgeFn>, text: String): Bool {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].symbol.contains(text) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anyWrapperHas(fns: Array<BridgeFn>, text1: String, text2: String): Bool {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].wrapperBody.contains(text1) && fns[i].wrapperBody.contains(text2) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn anyFnWithBridgeTexts(fns: Array<BridgeFn>, wrapperText: String, bridgeTexts: Array<String>): Bool {
+    let i = 0;
+    while i < fns.length() {
+        if fns[i].wrapperBody.contains(wrapperText) {
+            let j = 0;
+            let all = true;
+            while j < bridgeTexts.length() {
+                if !fns[i].bridgeCode.contains(bridgeTexts[j]) {
+                    all = false;
+                }
+                j = j + 1;
+            }
+            if all {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn unsupportedHas(pair: AbiLowerPair, text: String): Bool {
+    let i = 0;
+    while i < pair.unsupported.length() {
+        if pair.unsupported[i].reason.contains(text) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn unsupportedTexts(items: Array<AbiUnsupportedItem>): String {
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < items.length() {
+        parts.push(items[i].name + ": " + items[i].reason);
+        i = i + 1;
+    }
+    return parts.join(" | ");
+}
+
+fn opaqueHas(pair: AbiLowerPair, key: String): Bool {
+    let i = 0;
+    while i < pair.opaqueKeys.length() {
+        if pair.opaqueKeys[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn opaqueList(pair: AbiLowerPair): String {
+    return pair.opaqueKeys.join(",");
+}
+
+fn countText(haystack: String, needle: String): Int {
+    let count = 0;
+    let idx = haystack.indexOf(needle);
+    while idx >= 0 {
+        count = count + 1;
+        idx = haystack.indexOf(needle, idx + needle.length());
+    }
+    return count;
+}
+
+test fn supertraitAdapterImplementsSubAndSuper() {
+    let superDef = tdef("Super", [tmethod("on_super", [new NamedTy("self", named("Self"))], null)], []);
+    let subDef = tdef("Sub", [tmethod("on_sub", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null)], [implBound("Super")]);
+    let ty = implTy([implBound("Sub")], named("Sub"));
+    let caller = titem("with_sub", RustItemKind.Function, [new NamedTy("sub", ty)], null);
+    let pair = lowerItemsWithTraits("consumer", [caller], [subDef, superDef], [], null);
+    assert(pair.unsupported.length() == 0, "supertrait unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(opaqueHas(pair, "SubImpl"), "supertrait opaque: " + opaqueList(pair));
+    let call = findRnxFn(pair.fns, "withSub");
+    assert(call != null, "supertrait call missing");
+    assert((call as BridgeFn).wrapperBody.contains("sub: SubImpl"), "supertrait wrapper: " + (call as BridgeFn).wrapperBody);
+    assert(anyBridgeHas(pair.fns, "impl crate::probe::Sub for RnxSubImpl"), "supertrait sub impl");
+    assert(anyBridgeHas(pair.fns, "impl crate::probe::Super for RnxSubImpl"), "supertrait super impl");
+}
+
+test fn multiTraitImplParameterBindsASetAdapter() {
+    let handler = tdef("Handler", [tmethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null)], []);
+    let logger = tdef("Logger", [tmethod("on_event", [new NamedTy("self", named("Self")), new NamedTy("code", RnxTy.I32)], null)], []);
+    let ty = implTy([implBound("Handler"), implBound("Logger")], named("Handler"));
+    let caller = titem("with_both", RustItemKind.Function, [new NamedTy("both", ty)], null);
+    let pair = lowerItemsWithTraits("consumer", [caller], [handler, logger], [], null);
+    assert(pair.unsupported.length() == 0, "set unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(opaqueHas(pair, "HandlerLoggerImpl"), "set opaque: " + opaqueList(pair));
+    let call = findRnxFn(pair.fns, "withBoth");
+    assert(call != null, "set call missing");
+    assert((call as BridgeFn).wrapperBody.contains("both: HandlerLoggerImpl"), "set wrapper: " + (call as BridgeFn).wrapperBody);
+    assert(anyBridgeHas(pair.fns, "impl crate::probe::Handler for RnxHandlerLoggerImpl"), "set handler impl");
+    assert(anyBridgeHas(pair.fns, "impl crate::probe::Logger for RnxHandlerLoggerImpl"), "set logger impl");
+}
+
+test fn genericParamWithTwoTraitBoundsBindsASetAdapter() {
+    let handler = tdef("Handler", [tmethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null)], []);
+    let logger = tdef("Logger", [tmethod("on_event", [new NamedTy("self", named("Self")), new NamedTy("code", RnxTy.I32)], null)], []);
+    let caller = titem("drive_both", RustItemKind.Function, [new NamedTy("both", named("H"))], null);
+    let bounds: Array<String> = ["Handler", "Logger"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [handler, logger], [], null);
+    assert(pair.unsupported.length() == 0, "generic set unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(opaqueHas(pair, "HandlerLoggerImpl"), "generic set opaque: " + opaqueList(pair));
+    let call = findRnxFn(pair.fns, "driveBoth");
+    assert(call != null, "generic set call missing");
+    assert((call as BridgeFn).wrapperBody.contains("both: HandlerLoggerImpl"), "generic set wrapper: " + (call as BridgeFn).wrapperBody);
+}
+
+test fn genericFnWithStdTraitBoundsMonomorphizes() {
+    let func = titem("scale", RustItemKind.Function, [new NamedTy("value", named("T")), new NamedTy("by", named("T"))], named("T"));
+    func.isGeneric = true;
+    func.fnTypeParams = ["T"];
+    let bounds: Array<String> = ["Add", "Copy"];
+    func.traitBounds.set("T", bounds);
+    func.reachable = true;
+    let pair = lowerItems("probe", [func], [["i32"]]);
+    assert(pair.unsupported.length() == 0, "std bounds unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(anyRnxName(pair.fns, "scale"), "std bounds fn missing");
+}
+
+test fn implTraitReturnIsUnsupportedWithReturnWording() {
+    let handler = tdef("Handler", [tmethod("on_start", [new NamedTy("self", named("Self"))], null)], []);
+    let ty = implTy([implBound("Handler")], named("Handler"));
+    let caller = titem("make_handler", RustItemKind.Function, [], ty);
+    let pair = lowerItemsWithTraits("consumer", [caller], [handler], [], null);
+    assert(unsupportedHas(pair, "impl Handler return has no concrete type binding"), "return wording: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn dynTwoNonAutoTraitsAreRejectedE0225() {
+    let ty = RnxTy.ImplTrait(TraitSetKind.Dyn, "Alpha", [implBound("Alpha"), implBound("Beta")], [], null, named("Alpha"));
+    let caller = titem("use_dyn", RustItemKind.Function, [new NamedTy("x", ty)], null);
+    let pair = lowerItems("consumer", [caller], []);
+    assert(unsupportedHas(pair, "E0225"), "dyn reject: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn concreteHintGateRejectsTypeMissingOneBound() {
+    let mine = titem("Mine", RustItemKind.Struct, [], null);
+    mine.typedSignature = null;
+    mine.path = ["Mine"];
+    mine.rustDefPath = ["Mine"];
+    mine.shape = TypeShape.Struct([], [new NamedTy("handle", RnxTy.U64)], false);
+    mine.reachable = true;
+    let ty = implTy([implBound("Alpha"), implBound("Beta")], named("Alpha"));
+    let caller = titem("use_both", RustItemKind.Function, [new NamedTy("x", ty)], null);
+    caller.traitImpls.add(tupleKey2("Alpha", "Mine"));
+    caller.traitImpls.add(tupleKey2("Beta", "Other"));
+    let row: Array<String> = ["Mine"];
+    let hints = new Map<String, Array<Array<String>>>();
+    hints.set("useboth", [row]);
+    let state = new AbiState();
+    setCallSiteHints(state, hints);
+    let pair = lowerItemsWithHints("consumer", [mine, caller], [], state);
+    assert(unsupportedHas(pair, "impl Alpha + Beta parameter has no concrete type binding"), "hint gate: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn implTraitArgumentBindsToAForeignTraitAdapter() {
+    let def = tdef("Handler", [tmethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null)], []);
+    let ty = implTy([implBound("Handler")], named("Handler"));
+    let caller = titem("with_handlers", RustItemKind.Function, [new NamedTy("handler", ty)], null);
+    let pair = lowerItemsWithTraits("consumer", [caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "foreign unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(opaqueHas(pair, "HandlerImpl"), "foreign opaque: " + opaqueList(pair));
+    let call = findRnxFn(pair.fns, "withHandlers");
+    assert(call != null, "foreign call missing");
+    assert((call as BridgeFn).wrapperBody.contains("handler: HandlerImpl"), "foreign wrapper: " + (call as BridgeFn).wrapperBody);
+    assert(anyBridgeHas(pair.fns, "impl crate::probe::Handler for RnxHandlerImpl"), "foreign impl");
+}
+
+test fn multipleImplTraitAdaptersBindEvenWhenOneMethodIsUnlowerable() {
+    let simple = tdefCustom(null, "ActionHandler", ["probe", "ActionHandler"], "crate::probe::ActionHandler", [tmethod("do_action", [new NamedTy("self", named("Self"))], null)], []);
+    let partial = tdefCustom(null, "ActivationHandler", ["probe", "ActivationHandler"], "crate::probe::ActivationHandler", [tmethod("request_initial_tree", [new NamedTy("self", named("Self"))], RnxTy.Option(named("NoShape")))], []);
+    let tyA = implTy([implBound("ActionHandler")], named("ActionHandler"));
+    let tyB = implTy([implBound("ActivationHandler")], named("ActivationHandler"));
+    let caller = titem("with_direct_handlers", RustItemKind.Function, [new NamedTy("action", tyA), new NamedTy("activation", tyB)], null);
+    let pair = lowerItemsWithTraits("consumer", [caller], [simple, partial], [], null);
+    assert(unsupportedHas(pair, "request_initial_tree"), "partial payload: " + unsupportedTexts(pair.unsupported));
+    assert(unsupportedHas(pair, "handler impl is incomplete"), "partial incomplete: " + unsupportedTexts(pair.unsupported));
+    assert(opaqueHas(pair, "ActionHandlerImpl"), "partial kept: " + opaqueList(pair));
+    assert(!opaqueHas(pair, "ActivationHandlerImpl"), "partial dropped: " + opaqueList(pair));
+    assert(findRnxFn(pair.fns, "withDirectHandlers") == null, "partial caller must not lower");
+}
+
+test fn traitAdapterCachesOneTrampolinePerCallbackSignature() {
+    let alpha = tmethod("alpha", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32);
+    let beta = tmethod("beta", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32);
+    let def = tdefCustom(null, "Handler", ["probe", "Handler"], "crate::probe::Handler", [alpha, beta], []);
+    let caller = titem("drive", RustItemKind.Function, [new NamedTy("handler", named("H"))], null);
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "cache unsupported: " + unsupportedTexts(pair.unsupported));
+    let reg = findSymbolFn(pair.fns, "rnx_probe_handler_impl_register");
+    assert(reg != null, "cache register missing");
+    let r = reg as BridgeFn;
+    let lines = r.bridgeCode.split("\n");
+    let trampolinePrefix = "extern \"C\" fn rnx_probe_trampoline_";
+    let defs: Array<String> = [];
+    let li = 0;
+    while li < lines.length() {
+        if lines[li].startsWith(trampolinePrefix) {
+            defs.push(lines[li]);
+        }
+        li = li + 1;
+    }
+    assert(defs.length() == 1, "cache defs: " + r.bridgeCode);
+    let fnPrefix = "extern \"C\" fn ";
+    let defText = defs[0].split("(")[0];
+    let symbol = defText.slice(fnPrefix.length(), defText.length());
+    assert(countText(r.bridgeCode, symbol) == 3, "cache symbol count: " + r.bridgeCode);
+}
+
+test fn traitAdapterSkipsImplWhenARequiredMethodDoesNotLower() {
+    let alpha = tmethod("alpha", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32);
+    let beta = tmethod("beta", [new NamedTy("self", named("Self"))], RnxTy.Unsupported("opaque payload"));
+    let def = tdefCustom(null, "Handler", ["probe", "Handler"], "crate::probe::Handler", [alpha, beta], []);
+    let caller = titem("drive", RustItemKind.Function, [new NamedTy("handler", named("H"))], null);
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [], null);
+    assert(findSymbolFn(pair.fns, "rnx_probe_handler_impl_register") == null, "incomplete register must not emit");
+    assert(unsupportedHas(pair, "required methods do not lower"), "incomplete reason: " + unsupportedTexts(pair.unsupported));
+}
+
+test fn traitAdapterEmitsEmptyImplWhenOnlyDefaultMethodsDoNotLower() {
+    let start = tmethodBody("start", [new NamedTy("self", named("Self"))], RnxTy.Option(RnxTy.Ref(false, RnxTy.I32)));
+    let def = tdefCustom(null, "Handler", ["probe", "Handler"], "crate::probe::Handler", [start], []);
+    let caller = titem("drive", RustItemKind.Function, [new NamedTy("handler", named("H"))], null);
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [], null);
+    let reg = findSymbolFn(pair.fns, "rnx_probe_handler_impl_register");
+    assert(reg != null, "empty impl register missing");
+    let r = reg as BridgeFn;
+    assert(r.bridgeCode.contains("impl crate::probe::Handler for RnxHandlerImpl"), "empty impl: " + r.bridgeCode);
+    assert(!r.bridgeCode.contains("fn start("), "default method must be skipped: " + r.bridgeCode);
+    assert(anyRnxName(pair.fns, "drive"), "drive fn missing");
+}
+
+test fn traitAdapterMapsForeignNamedTypesToOpaqueHandles() {
+    let eventLoop = RnxTy.Ref(false, RnxTy.Named(["host", "EventLoop"], []));
+    let windowEvent = RnxTy.Named(["host", "Event"], []);
+    let resumed = tmethod("resumed", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("event_loop", eventLoop)], null);
+    let windowEventMethod = tmethod("window_event", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("event_loop", eventLoop), new NamedTy("event", windowEvent)], null);
+    let def = tdefCustom(null, "EventDriver", ["host", "EventDriver"], "crate::host::EventDriver", [resumed, windowEventMethod], []);
+    let caller = titem("run_app", RustItemKind.Function, [new NamedTy("handler", named("A"))], null);
+    let bounds: Array<String> = ["EventDriver"];
+    caller.traitBounds.set("A", bounds);
+    let pair = lowerItemsWithTraits("host", [caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "foreign named unsupported: " + unsupportedTexts(pair.unsupported));
+    let reg = findSymbolFn(pair.fns, "rnx_host_event_driver_impl_register");
+    assert(reg != null, "foreign named register missing");
+    let r = reg as BridgeFn;
+    assert(r.bridgeCode.contains("extern \"C\" fn rnx_host_trampoline_"), "foreign named trampoline: " + r.bridgeCode);
+    assert(r.bridgeCode.contains("&host::EventLoop"), "foreign named event loop");
+    assert(r.bridgeCode.contains("host::Event"), "foreign named event");
+    assert(r.bridgeCode.contains("__a0 as *const _ as u64"), "foreign named cast");
+    assert(r.wrapperBody.contains("resumed: fn(Int): Void"), "foreign named resumed: " + r.wrapperBody);
+    assert(r.wrapperBody.contains("windowEvent: fn(Int, Int): Void"), "foreign named windowEvent: " + r.wrapperBody);
+}
+
+test fn traitAdapterWrapsBorrowedHandlesAndInvalidatesThemAfterTheCallback() {
+    let eventLoop = RnxTy.Ref(false, RnxTy.Named(["host", "EventLoop"], []));
+    let resumed = tmethod("resumed", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("event_loop", eventLoop)], null);
+    let def = tdefCustom(null, "Driver", ["host", "Driver"], "crate::host::Driver", [resumed], []);
+    let handle = titem("EventLoop", RustItemKind.Struct, [], null);
+    handle.shape = TypeShape.Struct([], [], false);
+    handle.reachable = true;
+    let caller = titem("run_app", RustItemKind.Function, [new NamedTy("handler", named("D"))], null);
+    let bounds: Array<String> = ["Driver"];
+    caller.traitBounds.set("D", bounds);
+    let pair = lowerItemsWithTraits("host", [handle, caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "borrow unsupported: " + unsupportedTexts(pair.unsupported));
+    let reg = findSymbolFn(pair.fns, "rnx_host_driver_impl_register");
+    assert(reg != null, "borrow register missing");
+    let r = reg as BridgeFn;
+    assert(r.wrapperBody.contains("resumed: fn(EventLoop): Void"), "borrow wrapper: " + r.wrapperBody);
+    assert(r.wrapperBody.contains("EventLoop.wrap(__raw0)"), "borrow wrap");
+    assert(r.wrapperBody.contains("__w0.handle = 0"), "borrow invalidate");
+}
+
+test fn traitAdapterWrapsByValueOpaquePayloadsAndInvalidatesThemAfterTheCallback() {
+    let windowEventMethod = tmethod("window_event", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("id", named("WindowId")), new NamedTy("event", named("WindowEvent"))], null);
+    let def = tdefCustom(null, "Driver", ["host", "Driver"], "crate::host::Driver", [windowEventMethod], []);
+    let id = titem("WindowId", RustItemKind.Struct, [], null);
+    id.path = ["host", "WindowId"];
+    id.rustDefPath = ["host", "WindowId"];
+    id.shape = TypeShape.Struct([], [], false);
+    id.reachable = true;
+    let event = titem("WindowEvent", RustItemKind.Struct, [], null);
+    event.path = ["host", "WindowEvent"];
+    event.rustDefPath = ["host", "WindowEvent"];
+    event.shape = TypeShape.Struct([], [], false);
+    event.reachable = true;
+    let caller = titem("run_app", RustItemKind.Function, [new NamedTy("handler", named("D"))], null);
+    let bounds: Array<String> = ["Driver"];
+    caller.traitBounds.set("D", bounds);
+    let pair = lowerItemsWithTraits("host", [id, event, caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "byvalue unsupported: " + unsupportedTexts(pair.unsupported));
+    let reg = findSymbolFn(pair.fns, "rnx_host_driver_impl_register");
+    assert(reg != null, "byvalue register missing");
+    let r = reg as BridgeFn;
+    assert(r.wrapperBody.contains("windowEvent: fn(WindowId, WindowEvent): Void"), "byvalue wrapper: " + r.wrapperBody);
+    assert(r.wrapperBody.contains("WindowId.wrap(__raw0)"), "byvalue id wrap");
+    assert(r.wrapperBody.contains("WindowEvent.wrap(__raw1)"), "byvalue event wrap");
+    assert(r.wrapperBody.contains("__w0.handle = 0"), "byvalue id invalidate");
+    assert(r.wrapperBody.contains("__w1.handle = 0"), "byvalue event invalidate");
+    assert(r.bridgeCode.contains("__a0 as *const _ as u64"), "byvalue cast");
+}
+
+test fn traitAdapterOmitsUnitPayloadsFromTheRnxCallbackSignature() {
+    let eventLoop = RnxTy.Ref(false, RnxTy.Named(["host", "EventLoop"], []));
+    let userEvent = tmethod("user_event", [new NamedTy("self", RnxTy.Ref(true, named("Self"))), new NamedTy("event_loop", eventLoop), new NamedTy("event", RnxTy.Unit)], null);
+    let def = tdefCustom(null, "Handler", ["host", "Handler"], "crate::host::Handler", [userEvent], []);
+    let handle = titem("EventLoop", RustItemKind.Struct, [], null);
+    handle.shape = TypeShape.Struct([], [], false);
+    handle.reachable = true;
+    let caller = titem("run_app", RustItemKind.Function, [new NamedTy("handler", named("H"))], null);
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("host", [handle, caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "unit unsupported: " + unsupportedTexts(pair.unsupported));
+    let reg = findSymbolFn(pair.fns, "rnx_host_handler_impl_register");
+    assert(reg != null, "unit register missing");
+    let r = reg as BridgeFn;
+    assert(r.wrapperBody.contains("userEvent: fn(EventLoop): Void"), "unit wrapper: " + r.wrapperBody);
+    assert(!r.wrapperBody.contains("userEvent(__w0, __raw1)"), "unit payload must be omitted: " + r.wrapperBody);
+}
+
+test fn traitAdapterReportsUnsupportedReferenceParameters() {
+    let onSlice = tmethod("on_slice", [new NamedTy("self", named("Self")), new NamedTy("nums", sliceOf(RnxTy.I32))], null);
+    let def = tdefCustom(null, "Handler", ["probe", "Handler"], "crate::probe::Handler", [onSlice], []);
+    let caller = titem("drive", RustItemKind.Function, [new NamedTy("handler", named("H"))], null);
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [], null);
+    assert(unsupportedHas(pair, "unsupported reference parameter `nums`"), "ref reject: " + unsupportedTexts(pair.unsupported));
+    assert(unsupportedHas(pair, "handler impl is incomplete"), "ref incomplete: " + unsupportedTexts(pair.unsupported));
+    assert(findSymbolFn(pair.fns, "rnx_probe_handler_impl_register") == null, "ref reject register");
+    assert(findRnxFn(pair.fns, "drive") == null, "ref reject drive");
+}
+
+test fn unrelatedMonomorphDoesNotHideAForeignTraitAdapter() {
+    let onTick = tmethod("on_tick", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null);
+    let def = tdefCustom(null, "Handler", ["probe", "Handler"], "crate::probe::Handler", [onTick], []);
+    let caller = titem("drive", RustItemKind.Function, [new NamedTy("handler", RnxTy.Ref(true, named("H")))], null);
+    caller.isGeneric = true;
+    caller.typeParams = ["H"];
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [["i32"]], null);
+    assert(pair.unsupported.length() == 0, "monomorph unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(opaqueHas(pair, "HandlerImpl"), "monomorph opaque: " + opaqueList(pair));
+    let drive = findRnxFn(pair.fns, "drive");
+    assert(drive != null, "monomorph drive missing");
+    assert((drive as BridgeFn).wrapperBody.contains("handler: HandlerImpl"), "monomorph wrapper: " + (drive as BridgeFn).wrapperBody);
+}
+
+test fn foreignTraitWithUnlowerableMethodIsReported() {
+    let bad = tmethod("bad", [new NamedTy("self", named("Self")), new NamedTy("bad", named("NoShape"))], null);
+    let def = tdefCustom(null, "Odd", ["probe", "Odd"], "crate::probe::Odd", [bad], []);
+    let caller = titem("use_it", RustItemKind.Function, [new NamedTy("h", RnxTy.Ref(true, named("O")))], null);
+    let bounds: Array<String> = ["Odd"];
+    caller.traitBounds.set("O", bounds);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [], null);
+    assert(unsupportedHas(pair, "method `bad` has a payload that does not lower"), "odd payload: " + unsupportedTexts(pair.unsupported));
+    assert(unsupportedHas(pair, "handler impl is incomplete"), "odd incomplete: " + unsupportedTexts(pair.unsupported));
+    assert(!opaqueHas(pair, "OddImpl"), "odd opaque dropped: " + opaqueList(pair));
+    assert(!anySymbolHas(pair.fns, "use_it"), "odd caller must not lower");
+}
+
+test fn foreignTraitBindsTypeParameterFromCallSite() {
+    let onStart = tmethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("value", named("T"))], null);
+    let onTick = tmethod("on_tick", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32);
+    let def = tdefCustom(null, "Handler", ["probe", "Handler"], "crate::probe::Handler", [onStart, onTick], []);
+    def.typeParams = ["T"];
+    let defaults: Array<RnxTy? > = [null];
+    def.typeParamDefaults = defaults;
+    let caller = titem("drive", RustItemKind.Function, [new NamedTy("handler", RnxTy.Ref(true, named("H"))), new NamedTy("times", RnxTy.I32)], RnxTy.I32);
+    let bounds: Array<String> = ["Handler"];
+    caller.traitBounds.set("H", bounds);
+    caller.traitBoundArgs.set(tupleKey2("H", "Handler"), [RnxTy.I32]);
+    let pair = lowerItemsWithTraits("probe", [caller], [def], [], null);
+    assert(pair.unsupported.length() == 0, "type param unsupported: " + unsupportedTexts(pair.unsupported));
+    let ctor = findRnxFn(pair.fns, "create");
+    assert(ctor != null, "type param ctor missing");
+    assert((ctor as BridgeFn).bridgeCode.contains("impl crate::probe::Handler<i32> for RnxHandlerImplI32"), "type param impl: " + (ctor as BridgeFn).bridgeCode);
+    assert((ctor as BridgeFn).wrapperBody.contains("fn create(onStart: fn(Int): Void"), "type param wrapper: " + (ctor as BridgeFn).wrapperBody);
+    assert(opaqueHas(pair, "HandlerImplI32"), "type param opaque: " + opaqueList(pair));
+    let drive = findRnxFn(pair.fns, "drive");
+    assert(drive != null, "type param drive missing");
+    assert((drive as BridgeFn).wrapperBody.contains("handler: HandlerImplI32"), "type param drive wrapper: " + (drive as BridgeFn).wrapperBody);
+}
+
+test fn defaultTraitImplSynthesizesAnOpaqueDefaultConstructor() {
+    let value = titem("Options", RustItemKind.Struct, [], null);
+    value.shape = TypeShape.Struct([], [], false);
+    value.reachable = true;
+    value.traitImpls.add(tupleKey2("Default", "Options"));
+    let pair = lowerItems("probe", [value], []);
+    assert(pair.unsupported.length() == 0, "default ctor unsupported: " + unsupportedTexts(pair.unsupported));
+    assert(anyFnWithBridgeTexts(pair.fns, "static fn default_(): Options", ["::default()"]), "default ctor missing");
+}
+
+test fn defaultTraitImplSynthesizesAValueStructDefaultConstructor() {
+    let descriptor = titem("Descriptor", RustItemKind.Struct, [], null);
+    descriptor.path = ["probe", "Descriptor"];
+    descriptor.rustDefPath = ["probe", "Descriptor"];
+    descriptor.shape = TypeShape.Struct([], [new NamedTy("width", RnxTy.I32)], true);
+    descriptor.reachable = true;
+    descriptor.traitImpls.add(tupleKey2("Default", "Descriptor"));
+    let pair = lowerItems("probe", [descriptor], []);
+    assert(pair.unsupported.length() == 0, "value ctor unsupported: " + unsupportedTexts(pair.unsupported));
+    let found = false;
+    let fi = 0;
+    while fi < pair.fns.length() {
+        let f = pair.fns[fi];
+        if f.wrapperBody.contains("fn defaultDescriptor(): Descriptor")
+        && f.bridgeCode.contains("::default()")
+        && f.wrapperBody.contains("ByteBuffer.allocate") {
+            found = true;
+        }
+        fi = fi + 1;
+    }
+    assert(found, "value ctor missing");
+}
+
+test fn structDefaultCtorGeneratesFromHasDefaultCtorWithoutLocalItem() {
+    let fields: Array<StructField> = [new StructField("width", "Int", AbiSlot.Int, StructFieldKind.ScalarF("u32"))];
+    let info = new StructInfo("Descriptor", "crate::parley::style::Descriptor", ["parley", "style", "Descriptor"], fields, null, null, "", [], true);
+    let structs = new Map<String, StructInfo>();
+    structs.set("Descriptor", info);
+    let fns = structDefaultCtorFnsOf("rodio", [], structs, new Map<String, EnumInfo>(), new Map<String, OpaqueInfo>());
+    assert(fns.length() == 1, "struct ctor count: " + fns.length().toString());
+    assert(fns[0].nativeAlias == "rustParleyDescriptorDefault", "struct ctor alias: " + fns[0].nativeAlias);
+    assert(fns[0].importLine.contains("as rustParleyDescriptorDefault"), "struct ctor import: " + fns[0].importLine);
+}
+
+test fn derefToANumericSliceExposesAViewAndEagerClose() {
+    let view = titem("BufferView", RustItemKind.Struct, [], null);
+    view.shape = TypeShape.Struct([], [], false);
+    view.reachable = true;
+    view.derefTargets.add("[u8]");
+    let pair = lowerItems("probe", [view], []);
+    assert(pair.unsupported.length() == 0, "deref unsupported: " + unsupportedTexts(pair.unsupported));
+    let slice = findRnxFn(pair.fns, "asSlice");
+    assert(slice != null, "deref accessor missing");
+    let s = slice as BridgeFn;
+    assert(s.wrapperBody.contains("fn asSlice(): UInt8View"), "deref wrapper: " + s.wrapperBody);
+    assert(s.wrapperBody.contains("if this.handle == 0"), "deref guard");
+    assert(s.bridgeCode.contains("rnx_bytes_alloc"), "deref bridge");
+    assert(anyWrapperHas(pair.fns, "fn close(): Void", "this.handle = 0"), "eager close missing");
+}
+
+test fn opaqueConstructorNamesAreSnakeCased() {
+    assert(snakeIdentOf("fromRgba8") == "from_rgba8", "snake: " + snakeIdentOf("fromRgba8"));
+}
+
+test fn constructorSignatureRejectsUnsupportedScalar() {
+    let r1 = parseConstructorSignatureOf("fn(value: i32) -> Self", null);
+    assert(!r1.ok, "i32 should fail");
+    assert(r1.reason.contains("unsupported parameter type `i32`") && r1.reason.contains("expected f64"), "i32 reason: " + r1.reason);
+    let r2 = parseConstructorSignatureOf("fn() -> Rect", null);
+    assert(!r2.ok, "Rect should fail");
+    assert(r2.reason.contains("must return `Self`"), "Rect reason: " + r2.reason);
+}
+
+test fn constructorSignatureAcceptsU16MutBytesAndOptionalSelf() {
+    let r = parseConstructorSignatureOf("fn(width: u16, height: u16, buf: &mut [u8]) -> Option<Self>", null);
+    assert(r.ok, "u16 sig: " + r.reason);
+    let s = r.sig as ConstructorSignature;
+    assert(s.result == ConstructorResult.Optional, "u16 result");
+    assert(s.params.length() == 3, "u16 params");
+    assert(s.params[0].rustType == "u16", "u16 rust type");
+    assert(s.params[0].rnxType == "Int", "u16 rnx type");
+    assert(s.params[2].rnxType == "UInt8View", "bytes rnx type");
+    assert(s.params[2].kind == ConstructorParamKind.MutBytes, "bytes kind");
+}
+
+test fn constructorSignatureRejectsImmutableBytesAndOptionalOther() {
+    let ok = parseConstructorSignatureOf("fn(buf: &[u8]) -> Self", null);
+    assert(ok.ok, "bytes sig: " + ok.reason);
+    let s = ok.sig as ConstructorSignature;
+    assert(s.params[0].kind == ConstructorParamKind.Bytes, "bytes kind");
+    assert(s.params[0].rnxType == "UInt8View", "bytes rnx type");
+    let bad = parseConstructorSignatureOf("fn(x: f64) -> Option<Rect>", null);
+    assert(!bad.ok, "other optional should fail");
+    assert(bad.reason.contains("must return `Self`"), "other reason: " + bad.reason);
+}
+
+test fn constructorSignatureAcceptsStringsOpaquesAndResultSelf() {
+    let r = parseConstructorSignatureOf("fn(path: String, inner: File) -> Result<Self>", null);
+    assert(r.ok, "string sig: " + r.reason);
+    let s = r.sig as ConstructorSignature;
+    assert(s.result == ConstructorResult.Result, "string result");
+    assert(s.params[0].kind == ConstructorParamKind.String, "path kind");
+    assert(s.params[0].rnxType == "String", "path rnx type");
+    assert(s.params[1].kind == ConstructorParamKind.Opaque, "inner kind");
+    assert(s.params[1].rnxType == "File", "inner rnx type");
+    let r2 = parseConstructorSignatureOf("fn(path: str) -> Self", null);
+    assert(r2.ok, "str sig: " + r2.reason);
+    let s2 = r2.sig as ConstructorSignature;
+    assert(s2.params[0].rustType == "str", "str rust type");
+    assert(s2.params[0].kind == ConstructorParamKind.String, "str kind");
+}
+
+test fn constructorSignatureAcceptsU8Scalars() {
+    let r = parseConstructorSignatureOf("fn(r: u8, g: u8, b: u8, a: u8) -> Self", null);
+    assert(r.ok, "u8 sig: " + r.reason);
+    let s = r.sig as ConstructorSignature;
+    assert(s.params.length() == 4, "u8 params");
+    let i = 0;
+    while i < s.params.length() {
+        assert(s.params[i].rustType == "u8" && s.params[i].rnxType == "Int", "u8 param " + i.toString());
+        i = i + 1;
+    }
+}
+
+test fn constructorSignatureAcceptsBoxedTraitObject() {
+    let r = parseConstructorSignatureOf("fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay>) -> Self", null);
+    assert(r.ok, "boxed sig: " + r.reason);
+    let s = r.sig as ConstructorSignature;
+    assert(s.params.length() == 1, "boxed params");
+    assert(s.params[0].kind == ConstructorParamKind.BoxedTraitObject, "boxed kind");
+    assert(s.params[0].rustType == "ProbeHandle", "boxed rust type");
+    assert(s.params[0].traitPath == "crate::probe::HasDisplay", "boxed trait path: " + s.params[0].traitPath);
+}
+
+test fn constructorSignatureAcceptsBoxedTraitObjectWithAutos() {
+    let r = parseConstructorSignatureOf("fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay + Send + Sync + 'static>) -> Self", null);
+    assert(r.ok, "autos sig: " + r.reason);
+    let s = r.sig as ConstructorSignature;
+    assert(s.params[0].traitPath == "crate::probe::HasDisplay + Send + Sync + 'static", "autos path: " + s.params[0].traitPath);
+    let bad = parseConstructorSignatureOf("fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay + crate::probe::Other>) -> Self", null);
+    assert(!bad.ok, "two traits should fail");
+    assert(bad.reason.contains("E0225"), "E0225: " + bad.reason);
+}
+
+test fn u64ConstructorParameterCastsToU64() {
+    let externals = new Map<String, String>();
+    externals.set("NodeId", "crate::accesskit::NodeId");
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("NodeId", opaqueInfoOf("NodeId", "NodeId", 0));
+    let fromMap = new Map<String, String>();
+    fromMap.set("from", "fn(id: u64) -> Self");
+    let constructors = new Map<String, Map<String, String>>();
+    constructors.set("NodeId", fromMap);
+    let result = opaqueConstructorFnsOf("accesskit", externals, constructors, opaques, new Map<String, EnumInfo>(), new Map<String, StructInfo>(), null);
+    assert(result.unsupported.length() == 0, "u64 ctor unsupported: " + unsupportedTexts(result.unsupported));
+    assert(anyBridgeHas(result.fns, "crate::accesskit::NodeId::from(id as u64)"), "u64 ctor bridge");
+}
+
+test fn constructorTemplateSupportsConstExpression() {
+    let externals = new Map<String, String>();
+    externals.set("TreeId", "crate::accesskit::TreeId");
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("TreeId", opaqueInfoOf("TreeId", "TreeId", 0));
+    let rootMap = new Map<String, String>();
+    rootMap.set("root", "fn() -> Self = ::accesskit::TreeId::ROOT");
+    let constructors = new Map<String, Map<String, String>>();
+    constructors.set("TreeId", rootMap);
+    let result = opaqueConstructorFnsOf("accesskit", externals, constructors, opaques, new Map<String, EnumInfo>(), new Map<String, StructInfo>(), null);
+    assert(result.unsupported.length() == 0, "template unsupported: " + unsupportedTexts(result.unsupported));
+    assert(anyBridgeHas(result.fns, "let value = ::accesskit::TreeId::ROOT;"), "template bridge");
+}
+
+test fn boxedTraitConstructorBoxesTheConcreteHandle() {
+    let state = new AbiState();
+    let ids = new Map<String, TypeIdentity>();
+    ids.set("ProbeHandle", new TypeIdentity("ProbeProbeHandle", "crate::probe::ProbeHandle"));
+    setTypeIdentitys(state, ids);
+    let opaques = new Map<String, OpaqueInfo>();
+    opaques.set("Descriptor", opaqueInfoOf("Descriptor", "Descriptor", 0));
+    let externals = new Map<String, String>();
+    externals.set("Descriptor", "crate::probe::Descriptor");
+    let ctorMap = new Map<String, String>();
+    ctorMap.set("newWithDisplay", "fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay>) -> Self");
+    let constructors = new Map<String, Map<String, String>>();
+    constructors.set("Descriptor", ctorMap);
+    let result = opaqueConstructorFnsOf("probe", externals, constructors, opaques, new Map<String, EnumInfo>(), new Map<String, StructInfo>(), state);
+    assert(result.unsupported.length() == 0, "boxed ctor unsupported: " + unsupportedTexts(result.unsupported));
+    assert(result.fns.length() == 1, "boxed ctor count: " + result.fns.length().toString());
+    assert(result.fns[0].bridgeCode.contains("Box::new(*Box::from_raw(display as *mut crate::probe::ProbeHandle))"), "boxed ctor bridge: " + result.fns[0].bridgeCode);
+    assert(result.fns[0].wrapperBody.contains("display: ProbeProbeHandle"), "boxed ctor wrapper: " + result.fns[0].wrapperBody);
+    assert(result.fns[0].wrapperBody.contains("display.handle = 0"), "boxed ctor clear");
 }

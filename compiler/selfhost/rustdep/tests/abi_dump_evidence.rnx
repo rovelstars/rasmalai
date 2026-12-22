@@ -12,8 +12,14 @@ import {
     RustItem,
     RustItemKind,
     RnxTy,
+    TraitBound,
+    TraitDef,
+    TraitMethodDef,
+    TraitSetKind,
     TypeShape,
+    implTraitTy,
     makeRustItem,
+    tupleKey2,
     tyText
 } from "../types";
 import {
@@ -23,6 +29,7 @@ import { Env } from "@std/env";
 import fs from "@std/fs";
 import { Clock } from "@std/time";
 import {
+    AbiLowerPair,
     AbiSnapshot,
     AbiState,
     AbiUnsupportedItem,
@@ -36,6 +43,8 @@ import {
     lowerItems,
     lowerItemsWithHints,
     lowerItemsWithPromise,
+    lowerItemsWithTraits,
+    lowerItemsWithConfig,
     collectEnums,
     collectStructs,
     setCallSiteHints,
@@ -1443,4 +1452,350 @@ fn medianOf3(times: Array<Int>): Int {
         hi = times[2];
     }
     return times[0] + times[1] + times[2] - lo - hi;
+}
+
+fn cat3SelfRef(mutable: Bool): RnxTy {
+    return RnxTy.Ref(mutable, named("Self"));
+}
+
+fn cat3TraitMethod(name: String, params: Array<NamedTy>, result: RnxTy?, hasBody: Bool): TraitMethodDef {
+    return new TraitMethodDef(name, new FnSig(params, result), "", new Map<String, RnxTy>(), hasBody);
+}
+
+fn cat3TraitDef(crateName: String?, name: String, path: Array<String>, rustPath: String, methods: Array<TraitMethodDef>, supertraits: Array<TraitBound>): TraitDef {
+    let def = new TraitDef();
+    def.crateName = crateName;
+    def.name = name;
+    def.path = path;
+    def.rustPath = rustPath;
+    def.methods = methods;
+    def.supertraits = supertraits;
+    return def;
+}
+
+fn cat3TraitProbe(name: String, methods: Array<TraitMethodDef>, supertraits: Array<TraitBound>): TraitDef {
+    return cat3TraitDef("probe", name, [name], "crate::probe::" + name, methods, supertraits);
+}
+
+fn cat3OpaqueStruct(name: String, path: String, defPath: String, allPublic: Bool): RustItem {
+    let it = item(name, "", "", RustItemKind.Struct, null, null);
+    it.path = [path];
+    it.rustDefPath = [defPath];
+    it.shape = TypeShape.Struct([], [], allPublic);
+    it.reachable = true;
+    return it;
+}
+
+fn cat3StructItem(name: String, module: String, fields: Array<NamedTy>, allPublic: Bool): RustItem {
+    let it = item(name, "", "", RustItemKind.Struct, null, null);
+    it.path = [module, name];
+    it.rustDefPath = [module, name];
+    it.shape = TypeShape.Struct([], fields, allPublic);
+    it.reachable = true;
+    return it;
+}
+
+fn cat3ImplTrait(bounds: Array<TraitBound>, target: RnxTy): RnxTy {
+    return implTraitTy(TraitSetKind.Impl, bounds, [], null, target);
+}
+
+fn cat3Bound(short: String): TraitBound {
+    return new TraitBound([short], []);
+}
+
+fn cat3StringMap(pairs: Array<Array<String>>): Map<String, String> {
+    let out = new Map<String, String>();
+    let i = 0;
+    while i < pairs.length() {
+        out.set(pairs[i][0], pairs[i][1]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cat3NestedMap(outer: Array<Array<String>>, inner: Array<Array<Array<String>>>): Map<String, Map<String, String>> {
+    let out = new Map<String, Map<String, String>>();
+    let i = 0;
+    while i < outer.length() {
+        out.set(outer[i][0], cat3StringMap(inner[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cat3DumpPair(parts: Array<String>, pair: AbiLowerPair): String {
+    parts.push("--unsupported " + pair.unsupported.length().toString() + "--\n");
+    let ui = 0;
+    while ui < pair.unsupported.length() {
+        let u = pair.unsupported[ui];
+        ui = ui + 1;
+        parts.push("U " + listDebug(u.modulePath) + " " + u.name + " " + u.reason + "\n");
+    }
+    parts.push("--fns " + pair.fns.length().toString() + "--\n");
+    let fi = 0;
+    while fi < pair.fns.length() {
+        parts.push(fnDumpText(pair.fns[fi]));
+        fi = fi + 1;
+    }
+    parts.push("--opaques--\n");
+    let oi = 0;
+    while oi < pair.opaqueKeys.length() {
+        parts.push("O " + q(pair.opaqueKeys[oi]) + "\n");
+        oi = oi + 1;
+    }
+    return parts.join("");
+}
+
+fn cat3ModuleDump(label: String, module: String, items: Array<RustItem>, traits: Array<TraitDef>, monos: Array<Array<String>>, hints: AbiState?): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let pair = lowerItems(module, items, monos);
+    if traits.length() > 0 {
+        pair = lowerItemsWithTraits(module, items, traits, monos, hints);
+    } else if hints != null {
+        pair = lowerItemsWithHints(module, items, monos, hints as AbiState);
+    }
+    return cat3DumpPair(parts, pair);
+}
+
+fn cat3CtorDump(label: String, module: String, items: Array<RustItem>, externals: Map<String, String>, constructors: Map<String, Map<String, String>>): String {
+    let parts: Array<String> = [];
+    parts.push("=== " + label + " ===\n");
+    let pair = lowerItemsWithConfig(module, items, externals, constructors);
+    return cat3DumpPair(parts, pair);
+}
+
+fn cat3CasesFor(which: String): Array<String> {
+    let out: Array<String> = [];
+    if which == "adaptersuper" {
+        let superDef = cat3TraitProbe("Super", [cat3TraitMethod("on_super", [new NamedTy("self", named("Self"))], null, false)], []);
+        let subDef = cat3TraitProbe("Sub", [cat3TraitMethod("on_sub", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null, false)], [cat3Bound("Super")]);
+        let ty = cat3ImplTrait([cat3Bound("Sub")], named("Sub"));
+        let caller = item("with_sub", "", "", RustItemKind.Function, null, sig([new NamedTy("sub", ty)], null));
+        out.push(cat3ModuleDump("adaptersuper", "consumer", [caller], [subDef, superDef], [], null));
+    } else if which == "adapterset" {
+        let handler = cat3TraitProbe("Handler", [cat3TraitMethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null, false)], []);
+        let logger = cat3TraitProbe("Logger", [cat3TraitMethod("on_event", [new NamedTy("self", named("Self")), new NamedTy("code", RnxTy.I32)], null, false)], []);
+        let ty = cat3ImplTrait([cat3Bound("Handler"), cat3Bound("Logger")], named("Handler"));
+        let caller = item("with_both", "", "", RustItemKind.Function, null, sig([new NamedTy("both", ty)], null));
+        out.push(cat3ModuleDump("adapterset", "consumer", [caller], [handler, logger], [], null));
+    } else if which == "adaptergenericset" {
+        let handler = cat3TraitProbe("Handler", [cat3TraitMethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null, false)], []);
+        let logger = cat3TraitProbe("Logger", [cat3TraitMethod("on_event", [new NamedTy("self", named("Self")), new NamedTy("code", RnxTy.I32)], null, false)], []);
+        let caller = item("drive_both", "", "", RustItemKind.Function, null, sig([new NamedTy("both", named("H"))], null));
+        let bounds: Array<String> = ["Handler", "Logger"];
+        caller.traitBounds.set("H", bounds);
+        out.push(cat3ModuleDump("adaptergenericset", "probe", [caller], [handler, logger], [], null));
+    } else if which == "adapterforeign" {
+        let def = cat3TraitProbe("Handler", [cat3TraitMethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], null, false)], []);
+        let ty = cat3ImplTrait([cat3Bound("Handler")], named("Handler"));
+        let caller = item("with_handlers", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", ty)], null));
+        out.push(cat3ModuleDump("adapterforeign", "consumer", [caller], [def], [], null));
+    } else if which == "adapterpartial" {
+        let simple = cat3TraitDef(null, "ActionHandler", ["probe::ActionHandler"], "crate::probe::ActionHandler", [cat3TraitMethod("do_action", [new NamedTy("self", named("Self"))], null, false)], []);
+        let partial = cat3TraitDef(null, "ActivationHandler", ["probe::ActivationHandler"], "crate::probe::ActivationHandler", [cat3TraitMethod("request_initial_tree", [new NamedTy("self", named("Self"))], RnxTy.Option(named("NoShape")), false)], []);
+        let tyA = cat3ImplTrait([cat3Bound("ActionHandler")], named("ActionHandler"));
+        let tyB = cat3ImplTrait([cat3Bound("ActivationHandler")], named("ActivationHandler"));
+        let caller = item("with_direct_handlers", "", "", RustItemKind.Function, null, sig([new NamedTy("action", tyA), new NamedTy("activation", tyB)], null));
+        out.push(cat3ModuleDump("adapterpartial", "consumer", [caller], [simple, partial], [], null));
+    } else if which == "adaptercache" {
+        let def = cat3TraitDef(null, "Handler", ["probe::Handler"], "crate::probe::Handler", [cat3TraitMethod("alpha", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32, false), cat3TraitMethod("beta", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32, false)], []);
+        let caller = item("drive", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("H"))], null));
+        let bounds: Array<String> = ["Handler"];
+        caller.traitBounds.set("H", bounds);
+        out.push(cat3ModuleDump("adaptercache", "probe", [caller], [def], [], null));
+    } else if which == "adapterincomplete" {
+        let def = cat3TraitDef(null, "Handler", ["probe::Handler"], "crate::probe::Handler", [cat3TraitMethod("alpha", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32, false), cat3TraitMethod("beta", [new NamedTy("self", named("Self"))], RnxTy.Unsupported("opaque payload"), false)], []);
+        let caller = item("drive", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("H"))], null));
+        let bounds: Array<String> = ["Handler"];
+        caller.traitBounds.set("H", bounds);
+        out.push(cat3ModuleDump("adapterincomplete", "probe", [caller], [def], [], null));
+    } else if which == "adapterempty" {
+        let def = cat3TraitDef(null, "Handler", ["probe::Handler"], "crate::probe::Handler", [cat3TraitMethod("start", [new NamedTy("self", named("Self"))], RnxTy.Option(RnxTy.Ref(false, RnxTy.I32)), true)], []);
+        let caller = item("drive", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("H"))], null));
+        let bounds: Array<String> = ["Handler"];
+        caller.traitBounds.set("H", bounds);
+        out.push(cat3ModuleDump("adapterempty", "probe", [caller], [def], [], null));
+    } else if which == "adapteropaque" {
+        let eventLoop = RnxTy.Ref(false, RnxTy.Named(["host", "EventLoop"], []));
+        let windowEvent = RnxTy.Named(["host", "Event"], []);
+        let def = cat3TraitDef(null, "EventDriver", ["host::EventDriver"], "crate::host::EventDriver", [cat3TraitMethod("resumed", [new NamedTy("self", cat3SelfRef(true)), new NamedTy("event_loop", eventLoop)], null, false), cat3TraitMethod("window_event", [new NamedTy("self", cat3SelfRef(true)), new NamedTy("event_loop", eventLoop), new NamedTy("event", windowEvent)], null, false)], []);
+        let caller = item("run_app", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("A"))], null));
+        let bounds: Array<String> = ["EventDriver"];
+        caller.traitBounds.set("A", bounds);
+        out.push(cat3ModuleDump("adapteropaque", "host", [caller], [def], [], null));
+    } else if which == "adapterborrow" {
+        let eventLoop = RnxTy.Ref(false, RnxTy.Named(["host", "EventLoop"], []));
+        let def = cat3TraitDef(null, "Driver", ["host::Driver"], "crate::host::Driver", [cat3TraitMethod("resumed", [new NamedTy("self", cat3SelfRef(true)), new NamedTy("event_loop", eventLoop)], null, false)], []);
+        let handle = cat3OpaqueStruct("EventLoop", "host::EventLoop", "host::EventLoop", false);
+        let caller = item("run_app", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("D"))], null));
+        let bounds: Array<String> = ["Driver"];
+        caller.traitBounds.set("D", bounds);
+        out.push(cat3ModuleDump("adapterborrow", "host", [handle, caller], [def], [], null));
+    } else if which == "adapterbyvalue" {
+        let def = cat3TraitDef(null, "Driver", ["host::Driver"], "crate::host::Driver", [cat3TraitMethod("window_event", [new NamedTy("self", cat3SelfRef(true)), new NamedTy("id", named("WindowId")), new NamedTy("event", named("WindowEvent"))], null, false)], []);
+        let id = cat3OpaqueStruct("WindowId", "host::WindowId", "host::WindowId", false);
+        let event = cat3OpaqueStruct("WindowEvent", "host::WindowEvent", "host::WindowEvent", false);
+        let caller = item("run_app", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("D"))], null));
+        let bounds: Array<String> = ["Driver"];
+        caller.traitBounds.set("D", bounds);
+        out.push(cat3ModuleDump("adapterbyvalue", "host", [id, event, caller], [def], [], null));
+    } else if which == "adapterunit" {
+        let eventLoop = RnxTy.Ref(false, RnxTy.Named(["host", "EventLoop"], []));
+        let def = cat3TraitDef(null, "Handler", ["host::Handler"], "crate::host::Handler", [cat3TraitMethod("user_event", [new NamedTy("self", cat3SelfRef(true)), new NamedTy("event_loop", eventLoop), new NamedTy("event", RnxTy.Unit)], null, false)], []);
+        let handle = cat3OpaqueStruct("EventLoop", "host::EventLoop", "host::EventLoop", false);
+        let caller = item("run_app", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("H"))], null));
+        let bounds: Array<String> = ["Handler"];
+        caller.traitBounds.set("H", bounds);
+        out.push(cat3ModuleDump("adapterunit", "host", [handle, caller], [def], [], null));
+    } else if which == "adapterrefreject" {
+        let sliceI32 = RnxTy.Ref(false, RnxTy.Slice(RnxTy.I32));
+        let def = cat3TraitDef(null, "Handler", ["probe::Handler"], "crate::probe::Handler", [cat3TraitMethod("on_slice", [new NamedTy("self", named("Self")), new NamedTy("nums", sliceI32)], null, false)], []);
+        let caller = item("drive", "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("H"))], null));
+        let bounds: Array<String> = ["Handler"];
+        caller.traitBounds.set("H", bounds);
+        out.push(cat3ModuleDump("adapterrefreject", "probe", [caller], [def], [], null));
+    } else if which == "adapterdyn" {
+        let ty = RnxTy.ImplTrait(TraitSetKind.Dyn, "Alpha", [cat3Bound("Alpha"), cat3Bound("Beta")], [], null, named("Alpha"));
+        let caller = item("use_dyn", "", "", RustItemKind.Function, null, sig([new NamedTy("x", ty)], null));
+        out.push(cat3ModuleDump("adapterdyn", "consumer", [caller], [], [], null));
+    } else if which == "adapterhint" {
+        let mine = cat3OpaqueStruct("Mine", "Mine", "Mine", false);
+        let ty = cat3ImplTrait([cat3Bound("Alpha"), cat3Bound("Beta")], named("Alpha"));
+        let caller = item("use_both", "", "", RustItemKind.Function, null, sig([new NamedTy("x", ty)], null));
+        caller.traitImpls.add(tupleKey2("Alpha", "Mine"));
+        caller.traitImpls.add(tupleKey2("Beta", "Other"));
+        let row: Array<String> = ["Mine"];
+        let rows: Array<Array<String>> = [row];
+        let hints = new Map<String, Array<Array<String>>>();
+        hints.set("useboth", rows);
+        let state = new AbiState();
+        setCallSiteHints(state, hints);
+        out.push(cat3ModuleDump("adapterhint", "consumer", [mine, caller], [], [], state));
+    } else if which == "adapterret" {
+        let handler = cat3TraitProbe("Handler", [cat3TraitMethod("on_start", [new NamedTy("self", named("Self"))], null, false)], []);
+        let ty = cat3ImplTrait([cat3Bound("Handler")], named("Handler"));
+        let caller = item("make_handler", "", "", RustItemKind.Function, null, sig([], ty));
+        out.push(cat3ModuleDump("adapterret", "consumer", [caller], [handler], [], null));
+    } else if which == "ctoropaque" {
+        let value = item("Options", "", "", RustItemKind.Struct, null, null);
+        value.shape = TypeShape.Struct([], [], false);
+        value.traitImpls.add(tupleKey2("Default", "Options"));
+        out.push(cat3ModuleDump("ctoropaque", "probe", [value], [], [], null));
+    } else if which == "ctorstruct" {
+        let descriptor = cat3StructItem("Descriptor", "probe", [new NamedTy("width", RnxTy.I32)], true);
+        descriptor.traitImpls.add(tupleKey2("Default", "Descriptor"));
+        out.push(cat3ModuleDump("ctorstruct", "probe", [descriptor], [], [], null));
+    } else if which == "ctorderef" {
+        let view = item("BufferView", "", "", RustItemKind.Struct, null, null);
+        view.shape = TypeShape.Struct([], [], false);
+        view.derefTargets.add("[u8]");
+        out.push(cat3ModuleDump("ctorderef", "probe", [view], [], [], null));
+    } else if which == "ctortable" {
+        let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
+        let externals = cat3StringMap([["Device", "probe::Device"]]);
+        let constructors = cat3NestedMap([["Device"]], [[["new", "fn(w: u64, h: u64) -> Self"]]]);
+        out.push(cat3CtorDump("ctortable", "probe", [dev], externals, constructors));
+    } else if which == "ctortablestring" {
+        let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
+        let externals = cat3StringMap([["Device", "probe::Device"]]);
+        let constructors = cat3NestedMap([["Device"]], [[["open", "fn(path: String) -> Result<Self>"]]]);
+        out.push(cat3CtorDump("ctortablestring", "probe", [dev], externals, constructors));
+    } else if which == "ctortablebytes" {
+        let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
+        let externals = cat3StringMap([["Device", "probe::Device"]]);
+        let constructors = cat3NestedMap([["Device"]], [[["fromBytes", "fn(data: &mut [u8]) -> Option<Self>"]]]);
+        out.push(cat3CtorDump("ctortablebytes", "probe", [dev], externals, constructors));
+    } else if which == "ctortableboxed" {
+        let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
+        let externals = cat3StringMap([["Device", "probe::Device"]]);
+        let constructors = cat3NestedMap([["Device"]], [[["wrapBox", "(inner: Box<dyn Probe>) -> Device"]]]);
+        out.push(cat3CtorDump("ctortableboxed", "probe", [dev], externals, constructors));
+    } else if which == "ctortabletemplate" {
+        let dev = cat3OpaqueStruct("Device", "probe::Device", "probe::Device", false);
+        let externals = cat3StringMap([["Device", "probe::Device"]]);
+        let constructors = cat3NestedMap([["Device"]], [[["root", "fn() -> Self = ::probe::Device::ROOT"]]]);
+        out.push(cat3CtorDump("ctortabletemplate", "probe", [dev], externals, constructors));
+    } else if which == "ctormissing" {
+        let constructors = cat3NestedMap([["Ghost"]], [[["new", "fn() -> Self"]]]);
+        out.push(cat3CtorDump("ctormissing", "probe", [], new Map<String, String>(), constructors));
+    } else if which == "ownervalues" {
+        let point = cat3StructItem("Point", "probe", [new NamedTy("x", RnxTy.I32), new NamedTy("y", RnxTy.I32)], true);
+        let area = item("area", "", "", RustItemKind.Method, "Point", sig([new NamedTy("self", cat3SelfRef(false))], RnxTy.F64));
+        out.push(cat3ModuleDump("ownervalues", "probe", [point, area], [], [], null));
+    }
+    return out;
+}
+
+test fn cat3AbiDumpEvidence() {
+    let dir = Env.get("RNX_CAT3_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ownervalues"];
+    let ci = 0;
+    while ci < caseNames.length() {
+        let texts = cat3CasesFor(caseNames[ci]);
+        fs.writeText(dir + "/" + caseNames[ci] + ".txt", texts[0], .Overwrite);
+        ci = ci + 1;
+    }
+    assert(true, "cat3 abi evidence written");
+}
+
+test fn cat3TraitPerfEvidence() {
+    let dir = Env.get("RNX_ABI_DUMP_DIR");
+    if dir.length() == 0 {
+        return;
+    }
+    let handler = cat3TraitProbe("Handler", [cat3TraitMethod("on_start", [new NamedTy("self", named("Self")), new NamedTy("count", RnxTy.I32)], RnxTy.I32, false)], []);
+    let items: Array<RustItem> = [];
+    let bounds: Array<String> = ["Handler"];
+    let i = 0;
+    while i < 200 {
+        let suffix = i.toString();
+        let caller = item("drive_" + suffix, "", "", RustItemKind.Function, null, sig([new NamedTy("handler", named("H")), new NamedTy("a", RnxTy.I32)], RnxTy.I32));
+        caller.traitBounds.set("H", bounds);
+        items.push(caller);
+        items.push(item("scalar_" + suffix, "", "", RustItemKind.Function, null, sig([new NamedTy("a", RnxTy.I32), new NamedTy("b", RnxTy.F64)], RnxTy.I32)));
+        let descriptor = cat3StructItem("Desc_" + suffix, "probe", [new NamedTy("width", RnxTy.I32)], true);
+        descriptor.traitImpls.add(tupleKey2("Default", "Desc_" + suffix));
+        items.push(descriptor);
+        i = i + 1;
+    }
+    let times: Array<Int> = [];
+    let fnCount = 0;
+    let outLen = 0;
+    let run = 0;
+    while run < 3 {
+        let t0 = Clock.mono().nanos;
+        let pair = lowerItemsWithTraits("probe", items, [handler], [], null);
+        let ms = (Clock.mono().nanos - t0) / 1000000;
+        times.push(ms);
+        fnCount = pair.fns.length();
+        outLen = 0;
+        let fi = 0;
+        while fi < pair.fns.length() {
+            outLen = outLen + pair.fns[fi].bridgeCode.length() + pair.fns[fi].wrapperBody.length();
+            fi = fi + 1;
+        }
+        run = run + 1;
+    }
+    let lo = times[0];
+    if times[1] < lo {
+        lo = times[1];
+    }
+    if times[2] < lo {
+        lo = times[2];
+    }
+    let hi = times[0];
+    if times[1] > hi {
+        hi = times[1];
+    }
+    if times[2] > hi {
+        hi = times[2];
+    }
+    let median = times[0] + times[1] + times[2] - lo - hi;
+    let text = "cat3traitperf n=200 items=600 fns=" + fnCount.toString() + " bytes=" + outLen.toString() + " median_ms=" + median.toString() + "\n";
+    fs.writeText(dir + "/rnx-cat3traitperf.txt", text, .Overwrite);
+    assert(true, "cat3 trait perf written");
 }
