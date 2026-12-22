@@ -708,6 +708,153 @@ fn jit_global_allocator_counting() {
     assert_eq!(result.unwrap(), 0);
 }
 
+const FAIL_ALLOCATOR_BODY: &str = r##"import {
+    fn malloc(n: Int): Int,
+    fn free(p: Int): Void
+} from native "c";
+import { AtomicInt } from "@std/sync";
+
+#[GlobalAllocator]
+class Counting {
+    static fn bump(mode: Int): Int {
+        static let armed: Int = 0;
+        static let cell: AtomicInt? = null;
+        static let failOnce: Int = 0;
+        static let failAlways: Int = 0;
+        if (mode == 9001 || mode == 9003 || mode == 9004) {
+            armed = 1;
+            if (cell == null) {
+                cell = AtomicInt.byId(910010001);
+            }
+            if (mode == 9003) {
+                failOnce = 1;
+            }
+            if (mode == 9004) {
+                failAlways = 1;
+            }
+            return 0;
+        }
+        if (armed == 0 || cell == null) {
+            return -1;
+        }
+        if (mode == 9005) {
+            if (failAlways == 1) {
+                return 1;
+            }
+            if (failOnce == 1) {
+                failOnce = 0;
+                return 1;
+            }
+            return 0;
+        }
+        return cell.fetchAdd(mode);
+    }
+
+    static fn armFailOnce(): Void {
+        Counting.bump(9003);
+    }
+
+    static fn armFailAlways(): Void {
+        Counting.bump(9004);
+    }
+
+    static fn rawAlloc(size: Int, align: Int): Int {
+        let want = align;
+        if (want < 8) {
+            want = 8;
+        }
+        let p: Int = 0;
+        unsafe {
+            p = malloc(size + want + 16);
+        }
+        if (p == 0) {
+            return 0;
+        }
+        let aligned = (p + want + 15) / want * want;
+        unsafe {
+            let slot = Pointer.fromAddress<Int>(aligned - 8);
+            slot.write(p);
+        }
+        return aligned;
+    }
+
+    static fn alloc(size: Int, align: Int): Int {
+        if (Counting.bump(9005) == 1) {
+            return 0;
+        }
+        let p = Counting.rawAlloc(size, align);
+        if (p != 0) {
+            Counting.bump(1);
+        }
+        return p;
+    }
+
+    static fn free(ptr: Int, size: Int, align: Int): Void {
+        Counting.bump(4294967296);
+        unsafe {
+            let slot = Pointer.fromAddress<Int>(ptr - 8);
+            free(slot.read());
+        }
+    }
+}
+
+class Box {
+    let v: Int;
+    init(v: Int) {
+        this.v = v;
+    }
+}
+
+fn work(): Int {
+    let s = "allocator work string";
+    let b = new Box(41);
+    return s.length() + b.v;
+}
+
+"##;
+
+#[test]
+fn jit_alloc_failure_child() {
+    let mode = std::env::var("RNX_ALLOC_FAIL_CHILD").unwrap_or_default();
+    if !mode.is_empty() {
+        let main_src = if mode == "handler-always" {
+            "fn Main(): Int {\n    Counting.armFailAlways();\n    let a = [1, 2, 3];\n    return a[0] + work();\n}\n"
+        } else {
+            "fn Main(): Int {\n    Counting.armFailOnce();\n    let a = [1, 2, 3];\n    return a[0] + work();\n}\n"
+        };
+        let src = if mode == "none" {
+            format!("{FAIL_ALLOCATOR_BODY}{main_src}")
+        } else {
+            format!("{PANIC_HANDLER_SRC}{FAIL_ALLOCATOR_BODY}{main_src}")
+        };
+        let lir = jit_of(&src);
+        let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+        let _ = jit.call("Main", &[]);
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for (mode, expect_marker) in [("handler", 1usize), ("handler-always", 0), ("none", 0)] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "jit_alloc_failure_child", "--nocapture"])
+            .env("RNX_ALLOC_FAIL_CHILD", mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{mode}: child recovered: stdout `{stdout}` stderr `{stderr}`");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(out.status.signal(), Some(6), "{mode}: expected SIGABRT, stdout `{stdout}` stderr `{stderr}`");
+        }
+        let markers = stdout.matches("PANIC-HANDLER: rnx_alloc out of memory").count();
+        assert_eq!(markers, expect_marker, "{mode}: markers in stdout `{stdout}` stderr `{stderr}`");
+        assert!(stderr.contains("rnx panic: rnx_alloc out of memory"), "{mode}: stderr `{stderr}`");
+    }
+    runtime::native::reset_allocator();
+    runtime::native::reset_panic_handler();
+}
+
 const PANIC_BOOM: &str = r##"fn boom(): Int {
     let a = [1, 2];
     let s = 0;

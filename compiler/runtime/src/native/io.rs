@@ -241,11 +241,17 @@ pub(crate) fn try_dispatch_panic_handler(msg: &str) -> bool {
     let Some(handler) = panic_handler_active() else {
         return false;
     };
+    // The flag is set before alloc_str: building the handler string
+    // allocates, and an allocation failure there panics through
+    // rnx_alloc; with the flag already set that nested panic skips
+    // dispatch and takes the default print-and-abort path instead of
+    // recursing into another handler-string allocation.
+    IN_PANIC_HANDLER.with(|flag| flag.set(true));
     let text = alloc_str(msg);
     if text.is_null() {
+        IN_PANIC_HANDLER.with(|flag| flag.set(false));
         return false;
     }
-    IN_PANIC_HANDLER.with(|flag| flag.set(true));
     unsafe { handler(text) };
     IN_PANIC_HANDLER.with(|flag| flag.set(false));
     true

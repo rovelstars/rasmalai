@@ -60,6 +60,133 @@ fn test_diagnostic_tolerance() {
     assert_eq!(runner.call("Main", &[]).unwrap(), 3);
 }
 
+const DEV_COUNTING: &str = r##"import {
+    fn malloc(n: Int): Int,
+    fn free(p: Int): Void
+} from native "c";
+import { AtomicInt } from "@std/sync";
+
+#[GlobalAllocator]
+class Counting {
+    static fn bump(mode: Int): Int {
+        static let armed: Int = 0;
+        static let cell: AtomicInt? = null;
+        if (mode == 9001) {
+            armed = 1;
+            if (cell == null) {
+                cell = AtomicInt.byId(910010001);
+            }
+            return 0;
+        }
+        if (armed == 0 || cell == null) {
+            return -1;
+        }
+        if (mode == 9002) {
+            return cell.get();
+        }
+        return cell.fetchAdd(mode);
+    }
+
+    static fn arm(): Void {
+        Counting.bump(9001);
+    }
+
+    static fn allocCount(): Int {
+        let packed = Counting.bump(9002);
+        if (packed < 0) {
+            return 0;
+        }
+        return packed % 4294967296;
+    }
+
+    static fn freeCount(): Int {
+        let packed = Counting.bump(9002);
+        if (packed < 0) {
+            return 0;
+        }
+        return packed / 4294967296;
+    }
+
+    static fn rawAlloc(size: Int, align: Int): Int {
+        let want = align;
+        if (want < 8) {
+            want = 8;
+        }
+        let p: Int = 0;
+        unsafe {
+            p = malloc(size + want + 16);
+        }
+        if (p == 0) {
+            return 0;
+        }
+        let aligned = (p + want + 15) / want * want;
+        unsafe {
+            let slot = Pointer.fromAddress<Int>(aligned - 8);
+            slot.write(p);
+        }
+        return aligned;
+    }
+
+    static fn alloc(size: Int, align: Int): Int {
+        let p = Counting.rawAlloc(size, align);
+        if (p != 0) {
+            Counting.bump(1);
+        }
+        return p;
+    }
+
+    static fn free(ptr: Int, size: Int, align: Int): Void {
+        Counting.bump(4294967296);
+        unsafe {
+            let slot = Pointer.fromAddress<Int>(ptr - 8);
+            free(slot.read());
+        }
+    }
+}
+
+class Box {
+    let v: Int;
+    init(v: Int) {
+        this.v = v;
+    }
+}
+
+fn work(): Int {
+    let s = "allocator work string";
+    let b = new Box(41);
+    return s.length() + b.v;
+}
+
+fn Main(): Int {
+    Counting.arm();
+    let a0 = Counting.allocCount();
+    let f0 = Counting.freeCount();
+    let n = work();
+    let a1 = Counting.allocCount();
+    let f1 = Counting.freeCount();
+    if (n != 62) {
+        return 11;
+    }
+    if (a1 - a0 <= 0) {
+        return 12;
+    }
+    if (f1 - f0 <= 0) {
+        return 13;
+    }
+    return 0;
+}
+"##;
+
+#[test]
+fn test_dev_path_installs_global_allocator() {
+    runtime::native::reset_allocator();
+    let (_g, f) = fresh_file("alloc", DEV_COUNTING);
+    let mut runner = DevRunner::new(&f, "Main", true, frontend::native::NativePrefer::None).unwrap_or_else(|e| panic!("{e:?}"));
+    let result = runner.call("Main", &[]);
+    runtime::native::reset_allocator();
+    assert_eq!(result.unwrap(), 0);
+}
+
 #[test]
 fn test_structural_change_restarts() {
     let (_g, f) = fresh_file("struct", V1);

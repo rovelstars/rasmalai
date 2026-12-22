@@ -1022,7 +1022,8 @@ impl DevRunner {
         ACTIVE.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
         runtime::native::dev::install(dev_install_callback);
         let (addr, epoch) = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.jit.ensure_registrations();
             state.jit.entry_addr(name, args.len())?
         };
         let result = unsafe { Jit::invoke(addr, epoch, args) };
@@ -1033,7 +1034,8 @@ impl DevRunner {
         ACTIVE.with(|slot| *slot.borrow_mut() = Some(self.state.clone()));
         runtime::native::dev::install(dev_install_callback);
         let (addr, epoch) = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.jit.ensure_registrations();
             state.jit.entry_addr(&state.entry, 0)?
         };
         // The Jit borrow is dropped before the call so the app loop can

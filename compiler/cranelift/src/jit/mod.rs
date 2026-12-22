@@ -666,6 +666,28 @@ impl Jit {
         }
     }
 
+    pub fn ensure_registrations(&mut self) {
+        if !self.panic_handler_done {
+            self.panic_handler_done = true;
+            if let Some(handler) = self.panic_handler {
+                let set: unsafe extern "C" fn(Option<runtime::native::RnxPanicHandlerFn>) =
+                    unsafe { std::mem::transmute(runtime::native::rnx_set_panic_handler as *const u8) };
+                let handler_fn: runtime::native::RnxPanicHandlerFn = unsafe { std::mem::transmute(handler as *const u8) };
+                unsafe { set(Some(handler_fn)) };
+            }
+        }
+        if !self.global_allocator_done {
+            self.global_allocator_done = true;
+            if let Some((alloc, free)) = self.global_allocator {
+                let set: unsafe extern "C" fn(Option<runtime::native::RnxAllocFn>, Option<runtime::native::RnxFreeFn>) =
+                    unsafe { std::mem::transmute(runtime::native::rnx_set_allocator as *const u8) };
+                let alloc_fn: runtime::native::RnxAllocFn = unsafe { std::mem::transmute(alloc as *const u8) };
+                let free_fn: runtime::native::RnxFreeFn = unsafe { std::mem::transmute(free as *const u8) };
+                unsafe { set(Some(alloc_fn), Some(free_fn)) };
+            }
+        }
+    }
+
     pub fn call(&mut self, name: &str, args: &[i64]) -> Result<i64, Diagnostic> {
         runtime::guard::guard_install();
         // Holds this module's code mapped for the duration of the call, and
@@ -700,25 +722,7 @@ impl Jit {
         if args.len() > 4 {
             return Err(Diagnostic::new(Code::E108, "jit arity > 4 pending"));
         }
-        if !self.panic_handler_done {
-            self.panic_handler_done = true;
-            if let Some(handler) = self.panic_handler {
-                let set: unsafe extern "C" fn(Option<runtime::native::RnxPanicHandlerFn>) =
-                    unsafe { std::mem::transmute(runtime::native::rnx_set_panic_handler as *const u8) };
-                let handler_fn: runtime::native::RnxPanicHandlerFn = unsafe { std::mem::transmute(handler as *const u8) };
-                unsafe { set(Some(handler_fn)) };
-            }
-        }
-        if !self.global_allocator_done {
-            self.global_allocator_done = true;
-            if let Some((alloc, free)) = self.global_allocator {
-                let set: unsafe extern "C" fn(Option<runtime::native::RnxAllocFn>, Option<runtime::native::RnxFreeFn>) =
-                    unsafe { std::mem::transmute(runtime::native::rnx_set_allocator as *const u8) };
-                let alloc_fn: runtime::native::RnxAllocFn = unsafe { std::mem::transmute(alloc as *const u8) };
-                let free_fn: runtime::native::RnxFreeFn = unsafe { std::mem::transmute(free as *const u8) };
-                unsafe { set(Some(alloc_fn), Some(free_fn)) };
-            }
-        }
+        self.ensure_registrations();
         let v = unsafe {
             match args.len() {
                 0 => {

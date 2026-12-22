@@ -4124,7 +4124,7 @@ pub unsafe extern "C" fn rnx_any_box(tag: u32, payload: u64) -> u64 {
         return word;
     }
     unsafe {
-        let out = rnx_alloc(ANY_BOX_SIZE, 8);
+        let out = rnx_alloc_inner(ANY_BOX_SIZE, 8);
         if out.is_null() {
             return payload;
         }
@@ -7257,7 +7257,7 @@ pub mod freestanding_floor {
             return word;
         }
         unsafe {
-            let out = rnx_alloc(ANY_BOX_SIZE, 8);
+            let out = rnx_alloc_inner(ANY_BOX_SIZE, 8);
             if out.is_null() {
                 return payload;
             }

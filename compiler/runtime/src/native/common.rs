@@ -502,8 +502,7 @@ pub(crate) fn read_header(ptr: *const u8) -> (usize, usize, bool) {
     unsafe { unpack_header((ptr as *const u64).read_unaligned()) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_alloc(size: usize, align: usize) -> *mut u8 {
+pub(crate) unsafe fn rnx_alloc_inner(size: usize, align: usize) -> *mut u8 {
     if size as u64 > HDR_SIZE_MASK {
         return core::ptr::null_mut();
     }
@@ -522,6 +521,25 @@ pub unsafe extern "C" fn rnx_alloc(size: usize, align: usize) -> *mut u8 {
         live_add(1);
         base.add(offset)
     }
+}
+
+// A null from dispatch for a valid layout is fatal: backend creation
+// sites dereference the block without a check, so propagating the null
+// is a segfault, not a recoverable failure. Invalid layouts keep the
+// contractual early null. Callers with a real null fallback use
+// rnx_alloc_inner directly. Freestanding keeps null propagation: its
+// rnx_panic loops forever and its checked callers handle null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_alloc(size: usize, align: usize) -> *mut u8 {
+    let base = unsafe { rnx_alloc_inner(size, align) };
+    #[cfg(not(feature = "freestanding"))]
+    if base.is_null()
+        && size as u64 <= HDR_SIZE_MASK
+        && body_layout(size, align).is_some()
+    {
+        rnx_panic(b"rnx_alloc out of memory\0".as_ptr(), "rnx_alloc out of memory".len());
+    }
+    base
 }
 
 pub(crate) unsafe fn mark_tracked(ptr: *mut u8, kind: u64, aux1: u64, aux2: u64) {
@@ -2658,6 +2676,20 @@ mod allocator_tests {
     #[test]
     fn oversize_request_fails_instead_of_truncating_header() {
         assert!(unsafe { rnx_alloc(1usize << 48, 8) }.is_null());
+    }
+
+    unsafe extern "C" fn failing_alloc(_size: usize, _align: usize) -> *mut u8 {
+        core::ptr::null_mut()
+    }
+
+    #[test]
+    fn inner_alloc_returns_null_on_dispatch_failure() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        reset_allocator_for_test();
+        install_allocator_global(Some(failing_alloc), Some(counting_free)).unwrap();
+        assert!(unsafe { rnx_alloc_inner(48, 8) }.is_null());
+        assert!(unsafe { rnx_alloc(48, usize::MAX) }.is_null());
+        reset_allocator_for_test();
     }
 
     #[cfg(not(feature = "freestanding"))]

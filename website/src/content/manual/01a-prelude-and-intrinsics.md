@@ -67,14 +67,14 @@ The function takes the panic message as a `String` and returns `Void`. That mess
 
 Only one function in a program may carry the attribute, and it must be a plain top-level function with exactly that signature: no type parameters, no `throws`, not async, and no parameter default. The compiler rejects a second registration, an attribute on a class or a method, and any other signature with an E108 error pointing at the attribute.
 
-Registration happens at program entry, before `Main` runs, and it is set-once for the life of the process. Your code does not install anything by hand. On the native run and build paths the compiler registers the handler before the entry function starts. The interpreter and dev hot-reload paths do not install it yet, so programs there keep the default path.
+Registration happens at program entry, before `Main` runs, and it is set-once for the life of the process. Your code does not install anything by hand. On the native run and build paths the compiler registers the handler before the entry function starts. The dev hot-reload path installs it the same way. The interpreter does not install it yet, so interpreted programs keep the default path.
 
 The handler is expected not to return. A panic cannot resume where it stopped, so if the handler does return, the runtime prints the usual `rnx panic: <message>` line to stderr and aborts, exactly as it would have without a handler. That line is also what a program with no handler prints, byte for byte.
 
 Two rules follow from where the handler runs:
 
 - A panic inside the handler does not dispatch to the handler again. The runtime prints the default line for the inner panic and aborts at once.
-- The handler runs on the thread that panicked, in a context where allocation may already be the thing that failed. The runtime builds the message `String` through the normal allocator before calling you, and falls back to the default path if that allocation fails. Keep the handler small and write its output with the print macros, as in the example. Do not build large structures or acquire locks that the panicking code may have held.
+- The handler runs on the thread that panicked, in a context where allocation may already be the thing that failed. The runtime builds the message `String` through the normal allocator before calling you. If that allocation fails, the nested allocation panic skips the handler and takes the default print-and-abort path, so a failing allocator cannot recurse inside the panic path. Keep the handler small and write its output with the print macros, as in the example. Do not build large structures or acquire locks that the panicking code may have held.
 
 `println!("panic caught: {}", msg);` in the handler of a program that reads past the end of an array prints `panic caught: index out of bounds` on stdout, followed by the default `rnx panic: index out of bounds` line on stderr and an abort.
 

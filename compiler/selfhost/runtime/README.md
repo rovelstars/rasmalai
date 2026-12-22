@@ -1566,17 +1566,120 @@ handler" subsection after the `PanicIf!` paragraph, with the
 signature, timing, noreturn and reentrancy rules, the allocation
 warning, and thread semantics as implemented.
 
-## Recommended 10j slice
+## Slice 10j: checked allocation failure (design A) and dev-path registration parity (landed)
 
-The checked allocation-failure slice (design A in the 10h section:
-a null from `rnx_alloc` dispatch panics inside `rnx_alloc` for a
-valid layout, with its null-caller audit across the canonical
-suite). With P4 landed, that panic now reaches a registered handler
-when one exists, which is part of the audit. Then the `cli/`
-registration parity fix for `run_source` and the dev path (now
-covering both the allocator and the panic handler), and the
-`native/collections` representation port over P1+P3 (the largest
-remaining common-adjacent module; the freelist/arena core above is
-its substrate). The `Shared<T>` thread-token shape over the 10h
-accessor pattern and the `pretty` printer over module descriptor
-tables remain queued behind those.
+Design A from the 10h section landed in `rnx_alloc`
+(`compiler/runtime/src/native/common.rs`). A null from the dispatch
+(custom hook or the default freelist path) for a valid layout now
+panics with the message `rnx_alloc out of memory` instead of
+propagating the null into backend creation code that dereferences
+it (SIGSEGV, exit 139, the 10g finding). The panic goes through
+`rnx_panic`, so a registered `#[PanicHandler]` (10i) runs first
+when one exists, followed by the default `rnx panic:` line and
+abort. The default allocator is covered by the same check: its
+`std::alloc` failure surfaces as a dispatch null and takes the
+panic path. Freestanding keeps null propagation (its `rnx_panic`
+loops forever, and its checked callers handle null); the panic
+branch is `#[cfg(not(feature = "freestanding"))]`.
+
+Null-caller audit (every production `rnx_alloc` call site in
+`native/common.rs` and `native/collections.rs`, plus the growth
+paths around them):
+
+| Site | Disposition |
+| --- | --- |
+| `rnx_alloc` early returns (size over the 2^48 header mask, `body_layout` failure) | Keep null. Contractual for invalid layouts; existing oversize test plus a new invalid-align case pin it. |
+| `rnx_alloc` dispatch null, valid layout | Now panics (`rnx_alloc out of memory`). |
+| `rnx_any_box` (hosted and freestanding copies) | Keep null through the new internal `rnx_alloc_inner`: on failure it still returns the raw payload unboxed, the pre-existing graceful fallback. This was the one audited site with a real null fallback, so it is the one caller kept off the panic path. |
+| `rnx_array_new` (both copies): inline block, header block, separate data buffer | Now panics for valid layouts (was: return null into a backend deref). The invalid-layout null return is unchanged. |
+| `rnx_array_push` growth (both copies) | Valid-layout failure now panics inside `rnx_alloc` with the generic message; its own `array push out of memory` check still covers invalid-layout nulls (oversize growth). |
+| `rnx_closure_new` (both copies) | Now panics for valid layouts (was: return null into a backend deref). |
+| `str_alloc` / `alloc_str` (`common.rs`) and their callers across `io.rs`, `collections.rs`, `string.rs` | Now panic for valid layouts via `rnx_alloc`; the null checks stay for invalid layouts (string lengths that cannot form a layout). |
+| Panic-handler message build (`try_dispatch_panic_handler`, `native/io.rs`) | Keep the fallback, hardened: the in-handler flag is now set before `alloc_str` runs, so an allocation failure while building the handler string panics into the default print-and-abort path instead of recursing into another handler-string allocation. Verified by the fail-always test mode below (no marker, one default line, abort, no hang). |
+| `bytes_alloc_impl` (`collections.rs`) | Unchanged, and not on this path: it allocates through `rnx_freelist_alloc_fn` / `std::alloc` directly and already panics `byte buffer out of memory` on null. Finding: it never consults a custom `#[GlobalAllocator]` hook, which predates this slice. |
+| Arena paths (`alloc_raw`, `rnx_arena_alloc`, chunk growth) | Keep null, unchanged. They allocate chunks directly, never through `rnx_alloc`, and their invalid-argument nulls are tested today. An arena installed as the global hook still gets the panic conversion at the `rnx_alloc` dispatch point. |
+| Freelist paths (`rnx_freelist_alloc_fn`, refill, system alloc) | Unchanged: they return null on `std::alloc` failure, which hosted `rnx_alloc` now converts to the panic; direct callers (`bytes_alloc_impl`) keep handling null themselves. |
+| Test-only call sites (sync, pretty, scheduler, collections test helpers) | Assert non-null as before; an OOM there now aborts through the panic path instead of failing the assert. |
+
+Registration parity, split by path:
+
+- Dev hot-reload (cranelift): landed. `Jit::ensure_registrations`
+  (extracted from `Jit::call`, panic handler first, then the
+  allocator) is now called from `DevRunner::call` and
+  `run_entry` in `compiler/cli/src/dev.rs` before the
+  `resolve_entry` address goes to `Jit::invoke`, closing the gap
+  the 10h section recorded. A `DevRunner` counting test
+  (`test_dev_path_installs_global_allocator`) pins it. Set-once
+  semantics are unchanged: a hot swap that introduces an
+  allocator or handler into a program that started without one
+  does not retro-install, matching the single-compile `Jit::call`
+  behavior.
+- Interpreter (`run_source` and the interpreter branch of
+  `run_files`): deferred as a whole, on measured evidence. The
+  counting program under `--backend interpreter` still returns
+  its zero-delta code and the fail-once program returns normally,
+  because the interpreter heap (`Arena`/`ArrayTable` in
+  `machine/`) deliberately never routes through `rnx_alloc`, and
+  interpreted functions have no native entry pointer to register
+  as a C hook without a same-`Machine` reentrant bridge (statics
+  are per-`Machine`, and `Machine::call` dispatches to a worker
+  thread). That bridge is a dedicated slice, not a minimal cli
+  touch. Until it lands the interpreter keeps the default
+  allocator and the default panic path, as the manual states.
+
+Tests and evidence:
+
+- Runtime unit: `inner_alloc_returns_null_on_dispatch_failure`
+  (failing hook: inner path null, invalid-layout public path
+  null) plus the pre-existing oversize test.
+- Execution, both backends, child-process pattern like 10i
+  (`jit_alloc_failure_child`, `llvm_alloc_failure_child`): a
+  counting allocator armed to fail once (handler mode), fail
+  always (handler-always mode), or fail once with no handler
+  (none mode). Handler mode: `PANIC-HANDLER: rnx_alloc out of
+  memory` once on stdout, the default line on stderr, SIGABRT.
+  Handler-always: no marker, default line, SIGABRT, completes
+  under the harness with no hang and no recursion. None: default
+  line only, SIGABRT. No mode dies with SIGSEGV.
+- Manual probes (bounded, `ulimit -v` 4 GiB, timeout 120):
+  Cranelift JIT and LLVM JIT (`rnx run --backend llvm`) and the
+  LLVM release binary (`rnx build`) all reproduce the three
+  modes above byte for byte in shape (handler, handler-always,
+  none), exit 134 under the shell.
+- Mutation check, by construction: the none mode is the handler
+  program without the attribute, and it produces no marker; the
+  fail-always mode proves the handler-string allocation failure
+  cannot recurse.
+- Tiers: `package(runtime) and kind(lib)` (384),
+  `package(cranelift)` + `package(llvm)` (186),
+  `package(cli) and kind(lib)` (217), `binary(dev_hot_reload)`
+  (5), the targeted alloc-failure/counting/panic-handler tests
+  by name, and bounded `rnx test --project runtime` (86) all
+  pass. The canonical full gate is the parent's pre-push job.
+
+Finding (pre-existing, not changed here): the counting probe
+returns its zero-delta code under a manual `rnx run` at the
+default optimization level on both backends, and passes at
+`-O 0` on both. The optimizer is removing or scalarizing the
+counted allocations in `work()` at opt level 1; the counting
+tests run through the JIT harness at its existing setting and
+are unaffected.
+
+Docs: manual 24 ("Allocation Arenas") now states the checked
+failure behavior, the handler interplay, and the dev-path
+install; manual 01a ("Prelude and Intrinsics") updates the
+panic-handler registration paths and the allocation-failure
+rule for handlers.
+
+## Recommended 10k slice
+
+The `native/collections` representation port proper over P1+P3
+(the largest remaining common-adjacent module; the freelist/arena
+core above is its substrate), now that allocation failure has
+checked semantics at the dispatch point the port builds on. The
+`Shared<T>` thread-token shape over the 10h accessor pattern and
+the `pretty` printer over module descriptor tables remain queued
+behind that. The interpreter registration bridge (same-`Machine`
+reentrant hook dispatch, or a documented decision that the
+interpreter heap stays outside `rnx_alloc` by design) is the
+named follow-up for the deferred half of 10j item 2.
