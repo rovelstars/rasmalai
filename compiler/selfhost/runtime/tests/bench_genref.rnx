@@ -1,0 +1,40 @@
+//! Phase 10ae perf smoke: slot-table churn (create, borrowed
+//! read, invalidate over a 512-target cycle) against the Rust
+//! oracle bench mode under target/10ae-out/ (same op sequence,
+//! checksum asserted equal to the oracle value).
+import {
+    RtGenRefs,
+    RtHeapModel
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchGenrefChurn(): Void {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(false);
+    let f = new RtGenRefs(model);
+    let chk: Int = 0;
+    let freed: Int = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 2000 {
+        let j = 0;
+        while j < 8 {
+            let t = 1099511627776 + ((round * 8 + j) % 512) * 4096;
+            let p1 = f.createGenRef(t, round);
+            let p2 = f.createGenRef(t, 7);
+            chk = chk ^ f.getBor(p1);
+            let b = f.getBor(p2);
+            chk = chk ^ (b * 1099511628211);
+            freed = freed + f.invalidateGenRef(t);
+            chk = chk ^ (p1 ^ p2);
+            chk = chk * (1099511628211 ^ (round + j));
+            j = j + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("genref bench iters=16000 checksum=" + chk.toString() + " freed=" + freed.toString() + " ms=" + elapsed.toString());
+    assert(chk == 0 - 6374951931551677178, "bench checksum matches the Rust oracle");
+    assert(freed == 32000, "every iteration frees both slots");
+    assert(model.genState.active == 0, "active drained");
+}

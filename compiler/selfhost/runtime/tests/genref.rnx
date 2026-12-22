@@ -1,0 +1,377 @@
+//! Phase 10ae directed tests: the native GenRef slot table over
+//! RtGenTableState/RtGenRefs, the trial-walk borrowed consultation,
+//! and the closure-invocation contacts (closure_decay_dead and
+//! closure_args resolution) on RtClosureDescs. Rust tests ported
+//! 1:1 from genref_tests in native/collections.rs:
+//! create_get_roundtrip, null_inputs_stay_null,
+//! invalidate_clears_all_matches, reused_slot_rejects_stale_epoch,
+//! get_retains_the_object, recycled_slot_epochs_reject_all_stale_handles,
+//! invalidate_after_free_is_a_noop, plus
+//! genref_weak_edge_does_not_save_a_suspect from the cycle-suspect
+//! suite. concurrent_get_and_invalidate ports as sequential
+//! decision sequences only (pins/seqlock are substrate).
+import {
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel
+} from "../lib";
+
+fn freshGen(fsMode: Bool): RtGenRefs {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(fsMode);
+    return new RtGenRefs(model);
+}
+
+fn hasAddr(list: Array<Int>, addr: Int): Bool {
+    let i = 0;
+    while i < list.length() {
+        if list[i] == addr {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn createGetRoundtripBothModes(): Void {
+    let mi = 0;
+    while mi < 2 {
+        let fsMode = mi == 1;
+        let f = freshGen(fsMode);
+        let p = f.model.allocObj(1, 0);
+        let packed = f.createGenRef(p, 0);
+        assert(packed != 0, "packed nonzero");
+        assert(f.getRet(packed) == p, "get returns target");
+        assert(f.model.countOf(p) == 2, "get retained");
+        f.model.anyReleaseWord(p);
+        f.invalidateGenRef(p);
+        assert(f.getRet(packed) == 0, "get null after invalidate");
+        mi = mi + 1;
+    }
+}
+
+test fn nullInputsStayNullBothModes(): Void {
+    let mi = 0;
+    while mi < 2 {
+        let fsMode = mi == 1;
+        let f = freshGen(fsMode);
+        assert(f.createGenRef(0, 7) == 0, "create null is zero");
+        assert(f.getRet(0) == 0, "get zero is null");
+        assert(f.getRet(-1) == 0, "get all-ones is null");
+        assert(f.getBor(0) == 0, "borrowed zero is null");
+        assert(f.getBor(-1) == 0, "borrowed all-ones is null");
+        assert(f.invalidateGenRef(0) == 0, "invalidate null frees none");
+        assert(f.model.genState.active == 0, "active stays zero");
+        mi = mi + 1;
+    }
+}
+
+test fn invalidateClearsAllMatches(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let a = f.createGenRef(p, 3);
+    let b = f.createGenRef(p, 3);
+    assert(a != b, "handles differ");
+    assert((a & 4294967295) == 3, "first epoch is object epoch");
+    let st = f.model.genState;
+    assert(st.packedLocal(a) == 0, "first slot is local zero");
+    assert(st.packedLocal(b) == 1, "second slot is local one");
+    assert(f.getRet(a) == p, "first get works");
+    assert(f.invalidateGenRef(p) == 2, "invalidate frees both");
+    assert(f.getRet(a) == 0, "first dead after invalidate");
+    assert(f.getRet(b) == 0, "second dead after invalidate");
+    assert(f.model.genState.active == 0, "active drained");
+}
+
+test fn reusedSlotRejectsStaleEpoch(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let stale = f.createGenRef(p, 0);
+    assert(f.invalidateGenRef(p) == 1, "stale slot freed");
+    let freshPacked = f.createGenRef(p, 0);
+    let st = f.model.genState;
+    assert(st.packedLocal(freshPacked) == st.packedLocal(stale), "same slot reused (free list top)");
+    assert(st.packedEpoch(freshPacked) == st.packedEpoch(stale) + 2, "epoch bumped past invalidation");
+    assert(f.getRet(stale) == 0, "stale rejected");
+    assert(f.getRet(freshPacked) == p, "fresh accepted");
+}
+
+test fn getRetainsTheObject(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let packed = f.createGenRef(p, 0);
+    assert(f.model.countOf(p) == 1, "count one after create");
+    assert(f.getBor(packed) == p, "borrowed returns target");
+    assert(f.model.countOf(p) == 1, "borrowed does not retain");
+    assert(f.getRet(packed) == p, "get returns target");
+    assert(f.model.countOf(p) == 2, "get retains");
+    f.model.anyReleaseWord(p);
+    assert(f.model.countOf(p) == 1, "release drops the get retain");
+    f.invalidateGenRef(p);
+    assert(f.getRet(packed) == 0, "dead after invalidate");
+    assert(f.model.countOf(p) == 1, "dead get does not retain");
+}
+
+test fn recycledSlotEpochsRejectAllStaleHandles(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let stale: Array<Int> = [];
+    let rounds = 0;
+    while rounds < 8 {
+        let packed = f.createGenRef(p, 0);
+        assert(packed != 0, "packed nonzero each round");
+        assert(f.getRet(packed) == p, "fresh handle works each round");
+        f.model.anyReleaseWord(p);
+        let si = 0;
+        while si < stale.length() {
+            assert(f.getRet(stale[si]) == 0, "every stale handle stays dead");
+            si = si + 1;
+        }
+        f.invalidateGenRef(p);
+        stale.push(packed);
+        rounds = rounds + 1;
+    }
+    assert(f.model.countOf(p) == 1, "base ref survives the rounds");
+}
+
+test fn invalidateAfterFreeIsANoop(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let packed = f.createGenRef(p, 0);
+    let shard = f.model.genState.shardForPtr(p);
+    f.invalidateGenRef(p);
+    let freeLen = f.model.genState.freeStack[shard].length();
+    assert(f.invalidateGenRef(p) == 0, "second invalidate frees none");
+    assert(f.model.genState.freeStack[shard].length() == freeLen, "free list not pushed twice");
+    assert(f.getRet(packed) == 0, "still dead");
+}
+
+test fn freeListReuseOrderIsLifo(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let a = f.createGenRef(p, 5);
+    let b = f.createGenRef(p, 5);
+    let c = f.createGenRef(p, 5);
+    let st = f.model.genState;
+    assert(st.packedLocal(a) == 0, "first pop is slot zero");
+    assert(st.packedLocal(b) == 1, "second pop is slot one");
+    assert(st.packedLocal(c) == 2, "third pop is slot two");
+    assert(f.invalidateGenRef(p) == 3, "all three freed in creation order");
+    let a2 = f.createGenRef(p, 5);
+    let b2 = f.createGenRef(p, 5);
+    let c2 = f.createGenRef(p, 5);
+    assert(st.packedLocal(a2) == 2, "last freed is first reused");
+    assert(st.packedLocal(b2) == 1, "then the middle slot");
+    assert(st.packedLocal(c2) == 0, "then the first slot");
+    assert(st.packedEpoch(a2) == 7, "reuse bumps epoch past the invalidation bump");
+}
+
+test fn epochDominanceWrapAndFreshZero(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let st = f.model.genState;
+    let shard = st.shardForPtr(p);
+    let maxPacked = f.createGenRef(p, 4294967295);
+    assert(st.packedEpoch(maxPacked) == 4294967295, "fresh slot takes max object epoch");
+    assert(f.getBor(maxPacked) == p, "max epoch handle borrows");
+    f.invalidateGenRef(p);
+    let slot = st.slotAt(shard, st.packedLocal(maxPacked));
+    assert(slot[2] == 1, "invalidate wrap raises epoch to one");
+    let zeroPacked = f.createGenRef(p, 0);
+    assert(st.packedEpoch(zeroPacked) == 2, "reuse bumps and floor of one applies");
+    f.invalidateGenRef(p);
+    let bigPacked = f.createGenRef(p, 99);
+    assert(st.packedEpoch(bigPacked) == 99, "larger object epoch dominates the bump");
+    f.invalidateGenRef(p);
+    let q = f.model.allocObj(1, 0);
+    let freshZero = f.createGenRef(q, 0);
+    assert(st.packedEpoch(freshZero) == 0, "fresh slot takes zero object epoch verbatim");
+    assert(f.getBor(freshZero) == q, "epoch zero handle still borrows its target");
+    assert(f.getRet(freshZero) == q, "epoch zero handle still upgrades");
+}
+
+test fn packedFormatAndShardPins(): Void {
+    let f = freshGen(false);
+    let p0 = f.model.allocObj(1, 0);
+    let p1 = f.model.allocObj(1, 0);
+    let p2 = f.model.allocObj(1, 0);
+    let st = f.model.genState;
+    assert(st.shardForPtr(p0) == 4, "shard pin for first modeled address");
+    assert(st.shardForPtr(p1) == 12, "shard pin for second modeled address");
+    assert(st.shardForPtr(p2) == 3, "shard pin for third modeled address");
+    let packed = f.createGenRef(p0, 9);
+    assert(((packed >> 56) & 255) == 71, "hosted tag byte is 0x47");
+    assert(st.packedShard(packed) == 4, "packed sid encodes the shard");
+    assert(st.packedEpoch(packed) == 9, "packed low word is the epoch");
+    let fsModel = new RtHeapModel(false, true);
+    fsModel.enableGenTable(true);
+    let fs = new RtGenRefs(fsModel);
+    let fsPacked = fs.createGenRef(p0, 9);
+    assert(((fsPacked >> 56) & 255) == 0, "freestanding packed has no tag byte");
+    assert(fs.model.genrefBorrowedOf(packed) == 0, "hosted handle misses in the freestanding table (unmasked sid)");
+    assert(f.model.genrefBorrowedOf(fsPacked) == p0, "hosted table masks sid and ignores the tag byte, so the untagged handle resolves the same slot");
+}
+
+test fn bogusPackedWordsStayNull(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let packed = f.createGenRef(p, 4);
+    assert(f.getRet(packed + 1) == 0, "wrong epoch is null");
+    assert(f.getBor(packed + 1) == 0, "wrong epoch borrowed is null");
+    assert(f.getRet(1099511627776) == 0, "plain address word has sid zero");
+    assert(f.model.countOf(p) == 1, "bogus reads never retain");
+}
+
+test fn chunkGrowthAtRealPoolBoundary(): Void {
+    let f = freshGen(false);
+    let p = f.model.allocObj(1, 0);
+    let st = f.model.genState;
+    let shard = st.shardForPtr(p);
+    let lastPacked = 0;
+    let i = 0;
+    while i < 1025 {
+        lastPacked = f.createGenRef(p, 1);
+        i = i + 1;
+    }
+    assert(st.packedLocal(lastPacked) == 1024, "1025th create grows into chunk one");
+    assert(st.slotCount[shard] == 1025, "slot count grows past the pool");
+    assert(st.chunkLens[shard] == 2, "second chunk published");
+    assert(st.active == 1025, "active tracks every create");
+    assert(f.invalidateGenRef(p) == 1025, "invalidate frees the whole by-target list");
+}
+
+test fn maxChunksDenialWithSimLimits(): Void {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTableLimits(false, 4, 2);
+    let f = new RtGenRefs(model);
+    let p = model.allocObj(1, 0);
+    let st = model.genState;
+    let shard = st.shardForPtr(p);
+    let i = 0;
+    while i < 8 {
+        assert(f.createGenRef(p, 1) != 0, "creates fit within two chunks");
+        i = i + 1;
+    }
+    assert(f.createGenRef(p, 1) == 0, "ninth create denied at max chunks");
+    assert(st.active == 8, "denied create unwinds the active increment");
+    assert(st.slotCount[shard] == 8, "denied create consumes no slot");
+    assert(f.invalidateGenRef(p) == 8, "all eight freed");
+    assert(f.createGenRef(p, 1) != 0, "freed slots serve new creates");
+}
+
+test fn weakGenrefEdgeDoesNotSaveSuspect(): Void {
+    let f = freshGen(false);
+    let model = f.model;
+    let r = model.allocObj(2, 0);
+    let x = model.allocObj(1, 0);
+    let packed = f.createGenRef(x, 0);
+    assert(f.getRet(packed) == x, "get returns the target");
+    model.anyReleaseWord(x);
+    assert(f.getBor(packed) == x, "borrowed still resolves");
+    model.setWord(r, 0, packed);
+    model.retainAddr(x);
+    model.setWord(x, 0, x);
+    model.anyReleaseWord(x);
+    assert(model.countOf(x) == 1, "self link leaves one ref");
+    let suspects = model.cycleSuspects([]);
+    assert(hasAddr(suspects, x), "weak edge does not save the suspect");
+    assert(!hasAddr(suspects, r), "the genref holder is not flagged");
+    f.invalidateGenRef(x);
+    assert(f.getBor(packed) == 0, "invalidated handle no longer borrows");
+}
+
+test fn trialEdgeConsultsTableWhenEnabledAndFallsBackWhenNot(): Void {
+    let f = freshGen(false);
+    let model = f.model;
+    let x = model.allocObj(1, 0);
+    let packed = f.createGenRef(x, 0);
+    let nodes: Array<Int> = [];
+    nodes.push(x);
+    assert(model.trialEdgeTarget(x, nodes) == x, "direct node word is an edge");
+    assert(model.trialEdgeTarget(packed, nodes) == -1, "live genref word is not an edge");
+    f.invalidateGenRef(x);
+    assert(model.trialEdgeTarget(packed, nodes) == -1, "dead genref word falls through to no edge");
+    let legacy = new RtHeapModel(false, true);
+    let lx = legacy.allocObj(1, 0);
+    let lnodes: Array<Int> = [];
+    lnodes.push(lx);
+    legacy.genrefBorrowedAdd(424242);
+    assert(legacy.trialEdgeTarget(424242, lnodes) == -1, "legacy borrowed set still consulted when table disabled");
+    assert(legacy.trialEdgeTarget(424243, lnodes) == -1, "unknown word has no edge either way");
+}
+
+test fn closureDecayDeadDecisions(): Void {
+    let mi = 0;
+    while mi < 2 {
+        let fsMode = mi == 1;
+        let model = new RtHeapModel(false, true);
+        model.enableGenTable(fsMode);
+        let f = new RtGenRefs(model);
+        let cls = new RtClosureDescs(model, fsMode);
+        let target = model.allocObj(1, 0);
+        let packed = f.createGenRef(target, 0);
+        assert(!cls.decayDead(0), "null box is not dead");
+        let empty = cls.newBox(1, 0);
+        assert(!cls.decayDead(empty), "zero captures is not dead");
+        let live = cls.newBox(2, 2);
+        cls.closureSet(live, 0, 0, 42, 0, 0, 0, 0);
+        cls.closureSet(live, 1, 9, packed, 0, 0, 0, 0);
+        assert(!cls.decayDead(live), "live genref last capture is not dead");
+        let scalarLast = cls.newBox(3, 2);
+        cls.closureSet(scalarLast, 0, 9, packed, 0, 0, 0, 0);
+        cls.closureSet(scalarLast, 1, 0, 42, 0, 0, 0, 0);
+        assert(!cls.decayDead(scalarLast), "scalar last capture is not dead");
+        f.invalidateGenRef(target);
+        assert(cls.decayDead(live), "dead genref last capture is dead");
+        assert(!cls.decayDead(scalarLast), "scalar last capture still not dead");
+        mi = mi + 1;
+    }
+}
+
+test fn resolvedCapsResolveGenrefWithoutRelease(): Void {
+    let model = new RtHeapModel(false, true);
+    model.enableGenTable(false);
+    let f = new RtGenRefs(model);
+    let cls = new RtClosureDescs(model, false);
+    let targetA = model.allocObj(1, 0);
+    let targetB = model.allocObj(1, 0);
+    let livePacked = f.createGenRef(targetA, 0);
+    let deadPacked = f.createGenRef(targetB, 0);
+    let strAddr = model.allocStr();
+    let box = cls.newBox(9, 4);
+    cls.closureSet(box, 0, 9, livePacked, 0, 0, 0, 0);
+    cls.closureSet(box, 1, 0, 42, 0, 0, 0, 0);
+    cls.closureSet(box, 2, 9, deadPacked, 0, 0, 0, 0);
+    cls.closureSet(box, 3, 3, strAddr, 0, 0, 0, 0);
+    f.invalidateGenRef(targetB);
+    let caps = cls.resolvedCaps(box);
+    assert(caps.length() == 4, "four resolved captures");
+    assert(caps[0] == targetA, "live genref resolves to its target");
+    assert(caps[1] == 42, "scalar capture passes through");
+    assert(caps[2] == 0, "dead genref resolves to null");
+    assert(caps[3] == strAddr, "string capture passes through");
+    assert(model.countOf(targetA) == 1, "borrowed resolution does not retain");
+    assert(model.countOf(box) == 1, "invocation resolution does not release the box");
+    assert(cls.resolvedCaps(0).length() == 0, "null box resolves to no captures");
+    assert(cls.resolvedCaps(987654321).length() == 0, "unknown box resolves to no captures");
+}
+
+test fn genrefCaptureReleaseDoesNotTouchTarget(): Void {
+    let mi = 0;
+    while mi < 2 {
+        let fsMode = mi == 1;
+        let model = new RtHeapModel(false, true);
+        model.enableGenTable(fsMode);
+        let f = new RtGenRefs(model);
+        let cls = new RtClosureDescs(model, fsMode);
+        let p = model.allocObj(1, 0);
+        let packed = f.createGenRef(p, 0);
+        let b = cls.newBox(7, 1);
+        cls.closureSet(b, 0, 9, packed, 0, 0, 0, 0);
+        cls.closureRelease(b);
+        assert(model.countOf(p) == 1, "box release leaves the genref target alone");
+        assert(f.getRet(packed) == p, "genref still resolves after box release");
+        assert(model.countOf(p) == 2, "get retains after box release");
+        mi = mi + 1;
+    }
+}

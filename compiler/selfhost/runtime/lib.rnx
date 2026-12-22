@@ -22106,6 +22106,392 @@ export class RtHeapTrack {
     }
 }
 
+const RT_GEN_SHARDS: Int = 16;
+const RT_GEN_POOL: Int = 1024;
+const RT_GEN_MAX_CHUNKS: Int = 256;
+const RT_GEN_TAG: Int = 71;
+const RT_GEN_GOLDEN: Int = -7046029254386353131;
+
+export class RtGenTableState {
+    let freestanding: Bool;
+    let enabled: Bool;
+    let pool: Int;
+    let maxChunks: Int;
+    let active: Int;
+    let slotCount: Array<Int>;
+    let chunkLens: Array<Int>;
+    let freeStack: Array<Array<Int>>;
+    let bytAddr: Array<Array<Int>>;
+    let bytIdxs: Array<Array<Array<Int>>>;
+    let slotSeq: Array<Array<Int>>;
+    let slotTarget: Array<Array<Int>>;
+    let slotEpoch: Array<Array<Int>>;
+    let slotPins: Array<Array<Int>>;
+
+    init(freestandingIn: Bool, poolIn: Int, maxChunksIn: Int) {
+        this.freestanding = freestandingIn;
+        this.enabled = false;
+        this.pool = poolIn;
+        this.maxChunks = maxChunksIn;
+        this.active = 0;
+        this.slotCount = [];
+        this.chunkLens = [];
+        this.freeStack = [];
+        this.bytAddr = [];
+        this.bytIdxs = [];
+        this.slotSeq = [];
+        this.slotTarget = [];
+        this.slotEpoch = [];
+        this.slotPins = [];
+        let s = 0;
+        while s < RT_GEN_SHARDS {
+            this.slotCount.push(0);
+            this.chunkLens.push(0);
+            this.freeStack.push([]);
+            this.bytAddr.push([]);
+            let rows: Array<Array<Int>> = [];
+            this.bytIdxs.push(rows);
+            this.slotSeq.push([]);
+            this.slotTarget.push([]);
+            this.slotEpoch.push([]);
+            this.slotPins.push([]);
+            s = s + 1;
+        }
+    }
+
+    fn freshFreeRow(): Array<Int> {
+        let row: Array<Int> = [];
+        let i = this.pool - 1;
+        while i >= 0 {
+            row.push(i);
+            i = i - 1;
+        }
+        return row;
+    }
+
+    fn enable(): Void {
+        this.enabled = true;
+        let s = 0;
+        while s < RT_GEN_SHARDS {
+            if !this.freestanding {
+                this.slotCount[s] = this.pool;
+                this.chunkLens[s] = 1;
+                this.freeStack[s] = this.freshFreeRow();
+            }
+            s = s + 1;
+        }
+    }
+
+    fn ensurePool(shard: Int): Void {
+        if this.chunkLens[shard] == 0 {
+            this.chunkLens[shard] = 1;
+            this.slotCount[shard] = this.pool;
+            this.freeStack[shard] = this.freshFreeRow();
+        }
+    }
+
+    fn shardForPtr(addr: Int): Int {
+        return rtHeapShrU(addr * RT_GEN_GOLDEN, 60) & 15;
+    }
+
+    fn sidOf(packed: Int): Int {
+        if this.freestanding {
+            return rtHeapShrU(packed, 32) & 4294967295;
+        }
+        return rtHeapShrU(packed, 32) & 16777215;
+    }
+
+    fn shardForPacked(packed: Int): Int {
+        let sid = this.sidOf(packed);
+        if sid == 0 {
+            return 0;
+        }
+        return (sid - 1) % RT_GEN_SHARDS;
+    }
+
+    fn resolveSlot(packed: Int): Array<Int> {
+        let out: Array<Int> = [];
+        let sid = this.sidOf(packed);
+        if sid == 0 {
+            return out;
+        }
+        let shard = (sid - 1) % RT_GEN_SHARDS;
+        let local = (sid - 1) / RT_GEN_SHARDS;
+        if local >= this.slotCount[shard] {
+            return out;
+        }
+        if local / this.pool >= this.chunkLens[shard] {
+            return out;
+        }
+        out.push(shard);
+        out.push(local);
+        return out;
+    }
+
+    fn slotAt(shard: Int, idx: Int): Array<Int> {
+        let out: Array<Int> = [];
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        if idx < this.slotTarget[shard].length() {
+            out[0] = this.slotSeq[shard][idx];
+            out[1] = this.slotTarget[shard][idx];
+            out[2] = this.slotEpoch[shard][idx];
+            out[3] = this.slotPins[shard][idx];
+        }
+        return out;
+    }
+
+    fn ensureSlot(shard: Int, idx: Int): Void {
+        while this.slotTarget[shard].length() <= idx {
+            this.slotSeq[shard].push(0);
+            this.slotTarget[shard].push(0);
+            this.slotEpoch[shard].push(0);
+            this.slotPins[shard].push(0);
+        }
+    }
+
+    fn slotWrite(shard: Int, idx: Int, target: Int, epoch: Int): Void {
+        this.ensureSlot(shard, idx);
+        this.slotSeq[shard][idx] = (this.slotSeq[shard][idx] + 2) & 4294967295;
+        this.slotTarget[shard][idx] = target;
+        this.slotEpoch[shard][idx] = epoch;
+    }
+
+    fn bytAppend(shard: Int, target: Int, idx: Int): Void {
+        let row = this.bytAddr[shard];
+        let i = 0;
+        while i < row.length() {
+            if row[i] == target {
+                this.bytIdxs[shard][i].push(idx);
+                return;
+            }
+            i = i + 1;
+        }
+        this.bytAddr[shard].push(target);
+        let fresh: Array<Int> = [];
+        fresh.push(idx);
+        this.bytIdxs[shard].push(fresh);
+    }
+
+    fn tableCreate(target: Int, objEpoch: Int, shard: Int): Int {
+        if this.freestanding {
+            this.ensurePool(shard);
+        }
+        let idx = 0;
+        if this.freeStack[shard].length() > 0 {
+            idx = this.freeStack[shard].pop();
+        } else {
+            idx = this.slotCount[shard];
+            if idx / this.pool == this.chunkLens[shard] {
+                if idx / this.pool >= this.maxChunks {
+                    return 0;
+                }
+                this.chunkLens[shard] = this.chunkLens[shard] + 1;
+            }
+            this.slotCount[shard] = this.slotCount[shard] + 1;
+        }
+        let cur = this.slotAt(shard, idx);
+        let epoch = objEpoch;
+        if !(cur[2] == 0 && cur[1] == 0) {
+            epoch = (cur[2] + 1) & 4294967295;
+            if objEpoch > epoch {
+                epoch = objEpoch;
+            }
+            if epoch < 1 {
+                epoch = 1;
+            }
+        }
+        this.slotWrite(shard, idx, target, epoch);
+        this.bytAppend(shard, target, idx);
+        let global = idx * RT_GEN_SHARDS + shard;
+        let packed = ((global + 1) << 32) | epoch;
+        if !this.freestanding {
+            packed = packed | (RT_GEN_TAG << 56);
+        }
+        return packed;
+    }
+
+    fn invalidateShard(shard: Int, target: Int): Int {
+        if target == 0 {
+            return 0;
+        }
+        let at = -1;
+        let i = 0;
+        while i < this.bytAddr[shard].length() {
+            if this.bytAddr[shard][i] == target {
+                at = i;
+            }
+            i = i + 1;
+        }
+        if at < 0 {
+            return 0;
+        }
+        let idxs = this.bytIdxs[shard][at];
+        let keptAddr: Array<Int> = [];
+        let keptIdxs: Array<Array<Int>> = [];
+        let k = 0;
+        while k < this.bytAddr[shard].length() {
+            if k != at {
+                keptAddr.push(this.bytAddr[shard][k]);
+                keptIdxs.push(this.bytIdxs[shard][k]);
+            }
+            k = k + 1;
+        }
+        this.bytAddr[shard] = keptAddr;
+        this.bytIdxs[shard] = keptIdxs;
+        let freed = 0;
+        let j = 0;
+        while j < idxs.length() {
+            let idx = idxs[j];
+            let cur = this.slotAt(shard, idx);
+            if cur[1] == target {
+                let epoch = (cur[2] + 1) & 4294967295;
+                if epoch < 1 {
+                    epoch = 1;
+                }
+                this.slotWrite(shard, idx, 0, epoch);
+                this.freeStack[shard].push(idx);
+                freed = freed + 1;
+            }
+            j = j + 1;
+        }
+        return freed;
+    }
+
+    fn borrowedOf(packed: Int): Int {
+        let want = packed & 4294967295;
+        let res = this.resolveSlot(packed);
+        if res.length() == 0 {
+            return 0;
+        }
+        let cur = this.slotAt(res[0], res[1]);
+        if cur[1] != 0 && cur[2] == want {
+            return cur[1];
+        }
+        return 0;
+    }
+
+    fn packedShard(packed: Int): Int {
+        return this.shardForPacked(packed);
+    }
+
+    fn packedLocal(packed: Int): Int {
+        let sid = this.sidOf(packed);
+        if sid == 0 {
+            return -1;
+        }
+        return (sid - 1) / RT_GEN_SHARDS;
+    }
+
+    fn packedEpoch(packed: Int): Int {
+        return packed & 4294967295;
+    }
+
+    fn shardTouched(shard: Int): Bool {
+        if this.bytAddr[shard].length() > 0 {
+            return true;
+        }
+        if !this.freestanding && this.freeStack[shard].length() != this.pool {
+            return true;
+        }
+        let i = 0;
+        while i < this.slotTarget[shard].length() {
+            if this.slotSeq[shard][i] != 0 || this.slotTarget[shard][i] != 0 || this.slotEpoch[shard][i] != 0 || this.slotPins[shard][i] != 0 {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn intsText(vals: Array<Int>): String {
+        let s = "[";
+        let i = 0;
+        while i < vals.length() {
+            if i > 0 {
+                s = s + ",";
+            }
+            s = s + vals[i].toString();
+            i = i + 1;
+        }
+        return s + "]";
+    }
+
+    fn runsText(vals: Array<Int>): String {
+        let s = "[";
+        let i = 0;
+        let first = true;
+        while i < vals.length() {
+            let j = i;
+            if i + 1 < vals.length() {
+                let step = vals[i + 1] - vals[i];
+                if step == 1 || step == 0 - 1 {
+                    while j + 1 < vals.length() && vals[j + 1] - vals[j] == step {
+                        j = j + 1;
+                    }
+                }
+            }
+            if !first {
+                s = s + ",";
+            }
+            first = false;
+            if j > i + 1 {
+                s = s + vals[i].toString() + ".." + vals[j].toString();
+            } else if j == i + 1 {
+                s = s + vals[i].toString() + "," + vals[j].toString();
+            } else {
+                s = s + vals[i].toString();
+            }
+            i = j + 1;
+        }
+        return s + "]";
+    }
+
+    fn dumpText(): String {
+        let mode = "hosted";
+        if this.freestanding {
+            mode = "fs";
+        }
+        let s = "GENS[mode=" + mode + ",act=" + this.active.toString() + ",pool=" + this.pool.toString() + ",max=" + this.maxChunks.toString() + "]\n";
+        let shard = 0;
+        while shard < RT_GEN_SHARDS {
+            s = s + "SH" + shard.toString() + ":sc=" + this.slotCount[shard].toString() + ",ch=" + this.chunkLens[shard].toString();
+            if this.shardTouched(shard) {
+                s = s + ",free=" + this.runsText(this.freeStack[shard]) + ",slots=[";
+                let i = 0;
+                let first = true;
+                while i < this.slotTarget[shard].length() {
+                    if this.slotSeq[shard][i] != 0 || this.slotTarget[shard][i] != 0 || this.slotEpoch[shard][i] != 0 || this.slotPins[shard][i] != 0 {
+                        if !first {
+                            s = s + ";";
+                        }
+                        first = false;
+                        s = s + i.toString() + ":" + this.slotTarget[shard][i].toString() + "," + this.slotEpoch[shard][i].toString() + "," + this.slotSeq[shard][i].toString() + "," + this.slotPins[shard][i].toString();
+                    }
+                    i = i + 1;
+                }
+                s = s + "],byt=[";
+                let b = 0;
+                let bfirst = true;
+                while b < this.bytAddr[shard].length() {
+                    if !bfirst {
+                        s = s + ";";
+                    }
+                    bfirst = false;
+                    s = s + this.bytAddr[shard][b].toString() + ":" + this.intsText(this.bytIdxs[shard][b]);
+                    b = b + 1;
+                }
+                s = s + "]";
+            }
+            s = s + "\n";
+            shard = shard + 1;
+        }
+        return s;
+    }
+}
+
 export class RtHeapModel {
     let track: RtHeapTrack;
     let boxes: RtAnyBoxRegistry;
@@ -22119,12 +22505,16 @@ export class RtHeapModel {
     let boxCellPayload: Array<Int>;
     let boxCellCount: Array<Int>;
     let genBorrowed: Array<Int>;
+    let genState: RtGenTableState;
+    let genEnabled: Bool;
     let events: Array<String>;
     let panicMsg: String;
 
     init(freestanding: Bool, defaultEnabled: Bool) {
         this.track = new RtHeapTrack(freestanding, defaultEnabled);
         this.boxes = new RtAnyBoxRegistry();
+        this.genState = new RtGenTableState(freestanding, RT_GEN_POOL, RT_GEN_MAX_CHUNKS);
+        this.genEnabled = false;
         this.nextAddr = RT_HEAP_ADDR_BASE;
         this.cellAddr = [];
         this.cellCount = [];
@@ -22543,6 +22933,28 @@ export class RtHeapModel {
         return rtSyncFindInt(this.genBorrowed, word) >= 0;
     }
 
+    fn enableGenTable(freestandingMode: Bool): Void {
+        this.genState = new RtGenTableState(freestandingMode, RT_GEN_POOL, RT_GEN_MAX_CHUNKS);
+        this.genState.enable();
+        this.genEnabled = true;
+    }
+
+    fn enableGenTableLimits(freestandingMode: Bool, pool: Int, maxChunks: Int): Void {
+        this.genState = new RtGenTableState(freestandingMode, pool, maxChunks);
+        this.genState.enable();
+        this.genEnabled = true;
+    }
+
+    fn genrefBorrowedOf(word: Int): Int {
+        if this.genEnabled {
+            return this.genState.borrowedOf(word);
+        }
+        if this.genrefIsBorrowed(word) {
+            return word;
+        }
+        return 0;
+    }
+
     fn trialEdgeTarget(word: Int, nodeAddrs: Array<Int>): Int {
         if word == 0 || rtJsonInlineTag(word) >= 0 {
             return -1;
@@ -22550,7 +22962,7 @@ export class RtHeapModel {
         if rtSyncFindInt(nodeAddrs, word) >= 0 {
             return word;
         }
-        if this.genrefIsBorrowed(word) {
+        if this.genrefBorrowedOf(word) != 0 {
             return -1;
         }
         let ba = this.boxAddrOf(word);
@@ -25228,6 +25640,42 @@ export class RtClosureDescs {
         this.model.removeCell(addr);
     }
 
+    fn decayDead(addr: Int): Bool {
+        if addr == 0 {
+            return false;
+        }
+        let at = this.boxIndexOf(addr);
+        if at < 0 {
+            return false;
+        }
+        let ncps = this.boxNcps[at];
+        if ncps == 0 {
+            return false;
+        }
+        if this.capTag[at][ncps - 1] != RT_NTAG_GENREF {
+            return false;
+        }
+        return this.model.genrefBorrowedOf(this.capVal[at][ncps - 1]) == 0;
+    }
+
+    fn resolvedCaps(addr: Int): Array<Int> {
+        let out: Array<Int> = [];
+        let at = this.boxIndexOf(addr);
+        if at < 0 {
+            return out;
+        }
+        let i = 0;
+        while i < this.boxNcps[at] {
+            let val = this.capVal[at][i];
+            if this.capTag[at][i] == RT_NTAG_GENREF {
+                val = this.model.genrefBorrowedOf(val);
+            }
+            out.push(val);
+            i = i + 1;
+        }
+        return out;
+    }
+
     fn descText(at: Int, idx: Int): String {
         if this.freestanding && !this.descHas[at][idx] {
             return "-";
@@ -25289,5 +25737,88 @@ export class RtClosureDescs {
         }
         s = s + "]\n";
         return s + this.model.dumpText();
+    }
+}
+
+export class RtGenRefs {
+    let model: RtHeapModel;
+    let events: Array<String>;
+
+    init(modelIn: RtHeapModel) {
+        this.model = modelIn;
+        this.events = [];
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn createGenRef(target: Int, objEpoch: Int): Int {
+        let st = this.model.genState;
+        let epoch = objEpoch & 4294967295;
+        let packed = 0;
+        if target != 0 {
+            if !st.freestanding {
+                st.active = st.active + 1;
+            }
+            packed = st.tableCreate(target, epoch, st.shardForPtr(target));
+            if !st.freestanding && packed == 0 {
+                st.active = st.active - 1;
+            }
+        }
+        this.events.push("gcr:" + target.toString() + ":ep" + epoch.toString() + ":" + hexWord16(packed));
+        return packed;
+    }
+
+    fn getRet(packed: Int): Int {
+        let target = this.model.genState.borrowedOf(packed);
+        if target != 0 {
+            this.model.retainAddr(target);
+        }
+        this.events.push("ggr:" + hexWord16(packed) + ":" + target.toString());
+        return target;
+    }
+
+    fn getBor(packed: Int): Int {
+        let target = this.model.genState.borrowedOf(packed);
+        this.events.push("ggb:" + hexWord16(packed) + ":" + target.toString());
+        return target;
+    }
+
+    fn invalidateGenRef(target: Int): Int {
+        let st = this.model.genState;
+        let freed = 0;
+        if target != 0 && (st.freestanding || st.active != 0) {
+            freed = st.invalidateShard(st.shardForPtr(target), target);
+            if !st.freestanding && freed != 0 {
+                st.active = st.active - freed;
+            }
+        }
+        this.events.push("ginv:" + target.toString() + ":" + freed.toString());
+        return freed;
+    }
+
+    fn dumpText(): String {
+        let s = this.model.genState.dumpText();
+        s = s + "CNT[";
+        let i = 0;
+        while i < this.model.cellAddr.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + this.model.cellAddr[i].toString() + ":" + this.model.cellCount[i].toString();
+            i = i + 1;
+        }
+        s = s + "]\nEVG[";
+        let e = 0;
+        while e < this.events.length() {
+            if e > 0 {
+                s = s + ";";
+            }
+            s = s + this.events[e];
+            e = e + 1;
+        }
+        s = s + "]\n";
+        return s;
     }
 }

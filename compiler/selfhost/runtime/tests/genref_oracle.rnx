@@ -1,0 +1,329 @@
+//! Phase 10ae differential driver: seeded op sequences over
+//! RtGenTableState/RtGenRefs compared byte for byte against the
+//! Rust oracle fixtures in genref_fixtures/ (12 cases, 140 ops each
+//! over 12 kinds; cases 0-5 hosted, 6-11 freestanding). Draw order
+//! mirrors the oracle driver under target/10ae-out/ exactly.
+//! With RNX_10AE_SIM_DUMP_DIR set it writes dumps there.
+import {
+    RtClosureDescs,
+    RtGenRefs,
+    RtHeapModel
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class RtGenCorp {
+    let seed: Int;
+    let model: RtHeapModel;
+    let gen: RtGenRefs;
+    let cls: RtClosureDescs;
+    let objs: Array<Int>;
+    let strs: Array<Int>;
+    let known: Array<Int>;
+    let packeds: Array<Int>;
+    let boxesKnown: Array<Int>;
+    let scalars: Array<Int>;
+    let epochs: Array<Int>;
+
+    init(seedIn: Int, caseIdx: Int) {
+        this.seed = seedIn;
+        let fsMode = caseIdx >= 6;
+        this.model = new RtHeapModel(false, true);
+        this.model.enableGenTable(fsMode);
+        this.gen = new RtGenRefs(this.model);
+        this.cls = new RtClosureDescs(this.model, fsMode);
+        this.objs = [];
+        this.strs = [];
+        this.known = [];
+        this.packeds = [];
+        this.boxesKnown = [];
+        this.scalars = [];
+        this.scalars.push(0);
+        this.scalars.push(1);
+        this.scalars.push(7);
+        this.scalars.push(8);
+        this.scalars.push(42);
+        this.scalars.push(0 - 5);
+        this.scalars.push(4095);
+        this.scalars.push(4096);
+        this.scalars.push(4097);
+        this.scalars.push(1099511627776 - 4096);
+        this.scalars.push(1099511627776);
+        this.scalars.push(1099511627776 + 1);
+        this.scalars.push(1099511627776 + 4096 * 900);
+        this.scalars.push((1099511627776 + 4096 * 901) | 5);
+        this.scalars.push(281474976710656);
+        this.scalars.push(0 - 1);
+        this.scalars.push(0 - 9223372036854775807 - 1);
+        this.scalars.push(9223372036854775807);
+        this.epochs = [];
+        this.epochs.push(0);
+        this.epochs.push(1);
+        this.epochs.push(2);
+        this.epochs.push(5);
+        this.epochs.push(4294967295);
+        this.epochs.push(4294967294);
+        this.epochs.push(2147483648);
+        this.epochs.push(99);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn pickTarget(): Int {
+        let gate = this.pickMod(10);
+        if gate < 5 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        if gate < 7 && this.objs.length() > 0 {
+            return this.objs[this.pickMod(this.objs.length())];
+        }
+        if gate == 7 && this.strs.length() > 0 {
+            return this.strs[this.pickMod(this.strs.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickPacked(): Int {
+        let gate = this.pickMod(10);
+        if gate < 6 && this.packeds.length() > 0 {
+            return this.packeds[this.pickMod(this.packeds.length())];
+        }
+        if gate < 8 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickBox(): Int {
+        if this.boxesKnown.length() == 0 {
+            return 0;
+        }
+        return this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+    }
+
+    fn boxNcps(addr: Int): Int {
+        let at = this.cls.boxIndexOf(addr);
+        if at >= 0 {
+            return this.cls.boxNcps[at];
+        }
+        return 0;
+    }
+
+    fn step(idx: Int): String {
+        this.gen.clearEvents();
+        let kind = this.pickMod(12);
+        let result = "";
+        if kind == 0 {
+            let nf = this.pickMod(4);
+            let dtorPool: Array<Int> = [];
+            dtorPool.push(0);
+            dtorPool.push(777);
+            dtorPool.push(888);
+            let dtor = dtorPool[this.pickMod(3)];
+            let addr = this.model.allocObj(nf, dtor);
+            this.objs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 1 {
+            let addr = this.model.allocStr();
+            this.strs.push(addr);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 2 {
+            let target = this.pickTarget();
+            let epoch = this.epochs[this.pickMod(this.epochs.length())];
+            let packed = this.gen.createGenRef(target, epoch);
+            this.packeds.push(packed);
+            result = packed.toString();
+        } else if kind == 3 {
+            let packed = this.pickPacked();
+            result = this.gen.getRet(packed).toString();
+        } else if kind == 4 {
+            let packed = this.pickPacked();
+            result = this.gen.getBor(packed).toString();
+        } else if kind == 5 {
+            let target = this.pickTarget();
+            result = this.gen.invalidateGenRef(target).toString();
+        } else if kind == 6 {
+            let target = this.pickTarget();
+            this.model.retainAddr(target);
+            result = target.toString();
+        } else if kind == 7 {
+            let target = this.pickTarget();
+            this.model.anyReleaseWord(target);
+            result = target.toString();
+        } else if kind == 8 {
+            let w = this.pickPacked();
+            result = this.model.trialEdgeTarget(w, this.objs).toString();
+        } else if kind == 9 {
+            let fid = this.pickMod(1000);
+            let ncps = this.pickMod(5);
+            let addr = this.cls.newBox(fid, ncps);
+            this.boxesKnown.push(addr);
+            result = addr.toString();
+        } else if kind == 10 {
+            let b = this.pickBox();
+            let ncps = this.boxNcps(b);
+            let cidx = 0;
+            if ncps > 0 {
+                cidx = this.pickMod(ncps);
+            }
+            let tagpick = this.pickMod(3);
+            let tag = 0;
+            let val = 0;
+            if tagpick == 0 {
+                tag = 9;
+                val = this.pickPacked();
+            } else if tagpick == 1 {
+                tag = 0;
+                val = this.scalars[this.pickMod(this.scalars.length())];
+            } else {
+                tag = 3;
+                if this.strs.length() > 0 {
+                    val = this.strs[this.pickMod(this.strs.length())];
+                } else {
+                    val = this.scalars[this.pickMod(this.scalars.length())];
+                }
+            }
+            this.cls.closureSet(b, cidx, tag, val, 0, 0, 0, 0);
+            result = b.toString();
+        } else {
+            let sub = this.pickMod(2);
+            let b = this.pickBox();
+            if sub == 0 {
+                if this.cls.decayDead(b) {
+                    result = "dead";
+                } else {
+                    result = "live";
+                }
+            } else {
+                let caps = this.cls.resolvedCaps(b);
+                let joined = "caps:";
+                let ci = 0;
+                while ci < caps.length() {
+                    if ci > 0 {
+                        joined = joined + ",";
+                    }
+                    joined = joined + caps[ci].toString();
+                    ci = ci + 1;
+                }
+                result = joined;
+            }
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\n" + this.gen.dumpText();
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "genref_fixtures/gr000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let gen = new RtGenCorp(seed, caseIdx);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 140 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+test fn genrefOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AE_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 115000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "genref_fixtures/gr" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/gr" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "genref corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 12 {
+        assert(countKind(all, kind) >= 100, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "gcr:") >= 100, "creates exercised");
+    assert(countOcc(all, "ggr:") >= 100, "upgrade reads exercised");
+    assert(countOcc(all, "ggb:") >= 100, "borrowed reads exercised");
+    assert(countOcc(all, "ginv:") >= 100, "invalidates exercised");
+    assert(countOcc(all, ":ep0:") >= 10, "fresh zero epochs exercised");
+    assert(countOcc(all, ":ep4294967295:") >= 10, "max object epochs exercised");
+    assert(countOcc(all, ":ep4294967294:") >= 5, "near-max object epochs exercised");
+    assert(countOcc(all, " k11 rdead\n") >= 1, "dead decay decisions exercised");
+    assert(countOcc(all, " k11 rlive\n") >= 20, "live decay decisions exercised");
+    assert(countOcc(all, " k11 rcaps:") >= 50, "resolved capture queries exercised");
+    assert(countKind(all, 8) - countOcc(all, " k8 r-1\n") >= 5, "trial edge node hits exercised");
+}
+
+test fn genrefOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AE_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

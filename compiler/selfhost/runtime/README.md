@@ -7238,3 +7238,378 @@ over `RtClosureDescs` (the scheduler drain and thread-task
 paths that release boxes by address), or the pretty color
 profile substrate if a consumer needs `rnx_io_pretty`
 parity first.
+
+## Slice 10ae boundary (recorded before coding)
+
+Survey of the GenRef slot table in hosted
+`compiler/runtime/src/native/collections.rs` (lines 2223-2419,
+2926-3203 at HEAD 9f635c2a), its freestanding twin (lines
+7819-8083), and the machine/exec closure-invocation contacts.
+
+Slot table decision map (hosted; freestanding divergences named
+after). 16 shards (`GENREF_SHARDS`), shard for a target pointer
+is `((addr * 0x9E3779B97F4A7C15) wrapping >> 60) % 16` (the
+modulus is a no-op on a 4-bit shift). Each shard is a
+`SlotTable`: chunks of 1024 `GenSlot`s (`SLOT_POOL`, max 256
+chunks), `slot_count` starting at 1024 with the first chunk
+published, and a free list prefilled `0..1024` reversed, so
+`pop` hands out 0, 1, 2, ... in order. When the free list is
+empty, `create` takes `idx = slot_count`, pushes a new chunk
+when `idx / 1024 == chunks.len()` (returning 0 at 256 chunks),
+and increments `slot_count`. Reuse is LIFO: `invalidate`
+pushes freed indices in by-target list order (creation order
+for that target), so the last slot freed for a target is the
+first reused shard-wide.
+
+A `GenSlot` is `(seq, target, epoch, pins)`, all zero at chunk
+creation. `write` adds 2 to the wrapping u32 `seq` around the
+target/epoch stores (seqlock). `create` reads the current
+epoch/target relaxed: a fresh slot (epoch 0 and target 0)
+takes the object's epoch word (`u32` at `ptr + 4`) verbatim,
+even 0; any other slot takes
+`max(cur_epoch.wrapping_add(1), obj_epoch, 1)` in u32, so a
+wrap to 0 is raised to at least 1 and a larger object epoch
+wins over the bump. The slot then records the target, the
+index is appended to `by_target[target]`, and the packed
+handle is `((idx * 16 + shard + 1) << 32) | epoch |
+(0x47 << 56)`. `invalidate(ptr)` removes the by-target entry
+and, for each index whose slot target still equals the
+pointer, writes `(0, max(epoch.wrapping_add(1), 1))`, waits
+for pins to drain, and pushes the index on the free list;
+the count freed is returned. The C wrapper keeps a global
+`GENREF_ACTIVE`: create increments before taking the shard
+lock and decrements on lock failure or a 0 packed result;
+invalidate returns early on a null pointer or a zero active
+count and decrements by the freed count.
+
+Reads. `genref_slot_ptr` extracts
+`sid = (packed >> 32) & 0xFFFFFF`, returns none for sid 0,
+and resolves `local = (sid - 1) / 16` in shard
+`(sid - 1) % 16` (the 0x47 tag byte is not checked); a local
+at or past the shard `slot_count`, or in an unpublished
+chunk, is none. `read_matching` (the borrowed read) returns
+the target when it is nonzero and the slot epoch equals the
+packed low 32 bits, else null, with no retain.
+`genref_get_retained` (the upgrade read) additionally pins
+the slot, revalidates the seqlock snapshot, retains the
+target refcount, revalidates, and undoes the retain (unless
+immortal) when the snapshot moved; single-threaded, the
+decision collapses to epoch-and-target match plus one
+retain. `u64::MAX` as a packed handle resolves to a local
+past `slot_count` and reads null on both paths.
+
+Freestanding divergences, transcribed as a mode, not
+special-cased away: the packed handle has no 0x47 tag byte;
+sid extraction is unmasked (`(packed >> 32) as u32`), so a
+hosted handle read through the freestanding table resolves
+to a huge local and misses; `slot_count` starts at 0 and the
+pool is ensured lazily on first create per shard, so reads
+before any create all miss; there is no active counter and
+no early return on it; `by_target` is a `BTreeMap` there
+(unobservable: invalidate removes exactly one key).
+
+Consultation points where Rust reads the table:
+
+- `trial_edge_target` (hosted line 3848): after the
+  registered-node test, a word whose borrowed read is
+  non-null is not an edge (the weak edge does not save a
+  suspect); the 10aa port models exactly this decision as
+  the `genBorrowed` word set on `RtHeapModel`.
+- `closure_args` (line 4946): a capture tagged genref is
+  replaced by its borrowed read (possibly null) in the
+  argument vector; no retain.
+- `closure_decay_dead` (line 5147): null box and zero
+  captures are not dead; otherwise dead exactly when the
+  last capture is genref-tagged and its borrowed read is
+  null. Every `rnx_closure_invoke*` entry checks it first
+  and returns 0 when dead, without calling or releasing
+  anything.
+- `heap_destroy` does not consult the table (no invalidate
+  call anywhere in the release cascades; invalidation is
+  driven by the callers that free objects, through
+  `rnx_genref_invalidate` from compiled code and tests).
+- Interpreter side (`machine/exec.rs`): `GenRefOf` and
+  `decay_this` closure creation snapshot
+  `(slot, epoch)` pairs validated against the interpreter
+  arena, `value_call` returns null without invoking when a
+  decayed last capture is an empty or dead genref, and
+  `GenRef.get` retains the arena object on a live read.
+  That is a second, arena-indexed genref representation
+  over `value.rs` `Arena` epochs, not the native slot
+  table; the 10d `RtValue` genref arm already models its
+  shape. This slice ports the native table and the
+  native invocation contacts; the interpreter arena form
+  stays with the machine port.
+
+Invocation release behaviour, pinned before coding so the
+port does not invent it: `rnx_closure_invoke0/1/many` and
+`closure_args` release nothing at invocation exit. The box
+refcount, capture refcounts, and (freestanding) descriptor
+registry are untouched by a call; genref captures resolve
+borrowed, never retained. Capture release happens only at
+`rnx_closure_set` overwrite and at `rnx_closure_release`
+(the 10ad surface), by box address.
+
+Modeling boundary, stated plainly. Real slots are atomics in
+chunk memory keyed by real pointer identity; the port
+models targets as explicit integers (the `RtHeapModel`
+synthetic addresses, plus scalar pool words), slot fields as
+plain integer arrays per shard, and the object epoch word
+as an explicit create parameter (the value Rust reads at
+`ptr + 4`). The seqlock/pin retry loops collapse to their
+single-threaded decision (seq is even between operations,
+pins are zero between operations); concurrent
+get/invalidate contention stays Rust substrate, as in
+10aa/10m. Equivalence is at the decision and dump level
+over identical seeded op sequences: identical packed
+handles (shard, local index, epoch), slot contents,
+free-list contents and reuse order, by-target lists,
+borrowed/upgrade outcomes, and modeled refcount effects.
+
+Port shape, top-down:
+
+1. `RtGenTableState` in `lib.rnx`: 16 shard tables (slot
+   fields, free stacks, by-target lists, slot counts, chunk
+   counts) with the hosted/freestanding mode switch above,
+   the real constants (pool 1024, max chunks 256) as
+   instance fields, and a named sim-only `withLimits`
+   constructor so the max-chunk denial is testable without
+   262k operations (the 10m state-injection precedent; the
+   decision text is identical, only the limits differ).
+   Methods transcribe `create`/`invalidate`/`slotPtr`/
+   `readMatching` branch for branch and return the packed
+   handle as a signed word (bit patterns ride in `Int`, as
+   since 10b).
+2. Wiring where Rust consults the table: `RtHeapModel`
+   gains an opt-in table state (disabled by default, so
+   the 10aa corpus and its `GEN[]` dump stay byte-identical
+   and the legacy borrowed set remains the fallback
+   decision). With the table enabled,
+   `trialEdgeTarget` resolves the borrowed arm through the
+   table — the real consultation replacing the modeled
+   set — and `RtHeapRoots.trialEdgeTargetTracked` inherits
+   it unchanged. Upgrade reads retain through the modeled
+   cells (`retainAddr`, immortal-aware, as in 10aa).
+3. Closure-invocation contacts on `RtClosureDescs` (10ad),
+   extending its landed paths without duplicating them:
+   `decayDead(addr)` transcribes `closure_decay_dead` over
+   the modeled captures and the table borrowed read, and
+   `resolvedCaps(addr)` transcribes `closure_args`
+   capture resolution (genref captures borrowed, others
+   raw) and mutates nothing, pinning the no-release-at-
+   invocation rule. The interpreter `value_call` decay
+   check is the arena-form twin and stays named with the
+   machine port; it reduces to the same last-capture
+   borrowed decision over a different substrate.
+
+Out: real pointer cells and chunk memory, seqlock/pin
+concurrency, the interpreter arena genref form, pretty
+color paths, drain/exec wiring beyond the two contacts
+above, and any Rust edit (none is expected: the table is
+instance-shaped in Rust, so the oracle extracts it
+verbatim behind a per-case driver).
+
+Equivalence: a Rust oracle under `target/10ae-out/`
+extracts the hosted `GenSlot`/`SlotTable`/`GenrefShard`
+and the freestanding `SlotTable` verbatim, with named
+transforms (per-case shard vec and active counter in place
+of the statics, explicit object-epoch parameter, modeled
+refcount map for the retain arm, insertion-ordered
+by-target dump in place of hash-map iteration). Seeded
+corpora over slot alloc/free/borrow/upgrade churn
+including generation wraparound edges (object epoch
+`u32::MAX` fresh, invalidate wrap to 1), interleaved
+trial-edge decisions over genref words, and closure
+decay/resolved-capture queries, with coverage counts
+asserted in-test. The deterministic Rust `genref_tests`
+surface and the `genref_weak_edge_does_not_save_a_suspect`
+scenario port 1:1; the concurrent test ports as its
+sequential decision sequence only. Perf: slot-op
+throughput on an identical churn sequence, checksum equal
+on both sides.
+
+## Slice 10ae: GenRef slot table and closure-invocation contacts (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtGenTableState` in `lib.rnx` (+533 lines with the wiring):
+   16 shard tables over explicit integer slot fields
+   (`seq`/`target`/`epoch`/`pins`), LIFO free stacks
+   prefilled reversed (first pop is slot 0), chunk growth at
+   the 1024 pool boundary, the fresh/reused epoch rule
+   (`obj_epoch` verbatim on a fresh slot, otherwise
+   `max(cur_epoch.wrapping_add(1), obj_epoch, 1)` in u32),
+   invalidation in by-target creation order with the
+   `max(epoch.wrapping_add(1), 1)` write, and both packed
+   shapes (hosted tag byte `0x47` with masked sid,
+   freestanding untagged with unmasked sid and lazy pool).
+   `GENREF_ACTIVE` is modeled in hosted mode only, including
+   the decrement on a max-chunk denial. SlotCount/chunk
+   publication starts at one full pool hosted, zero
+   freestanding, exactly as in Rust. `RtGenRefs` wraps a
+   `RtHeapModel` by composition (the `RtAnyDecode`
+   precedent) and transcribes the C wrappers: create with
+   the active-counter arms, the upgrade read collapsing to
+   the borrowed decision plus the modeled retain, the
+   borrowed read with no retain, and invalidate with the
+   active-zero gate. Free lists dump run-length encoded
+   (`1023..5` style) so the corpus stays at precedent
+   fixture sizes while pinning every stack element.
+2. Wiring where Rust consults the table: `RtHeapModel`
+   gains an opt-in table (disabled by default; enablement
+   is explicit because every 10aa fixture must stay
+   byte-identical). `genrefBorrowedOf` resolves through the
+   table when enabled and through the legacy 10aa borrowed
+   set when not, and `trialEdgeTarget` now consults it, so
+   `RtHeapRoots.trialEdgeTargetTracked` inherits the real
+   consultation unchanged. `heap_destroy` consults nothing
+   in Rust and was not given an invalidation here.
+3. Closure-invocation contacts on `RtClosureDescs`, extending
+   the 10ad paths: `decayDead` transcribes
+   `closure_decay_dead` (null box and zero captures false,
+   otherwise last-capture genref borrowed-or-null), and
+   `resolvedCaps` transcribes `closure_args` resolution
+   (genref captures borrowed, others raw) while mutating
+   nothing, pinning the Rust rule that invocation releases
+   no captures. Both consult the same table state through
+   `RtHeapModel.genrefBorrowedOf`; no logic is duplicated.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences driving identical explicit
+targets (modeled addresses plus a scalar pool including
+negative and `2^48` words). The seqlock and pin loops
+collapse to their single-threaded decision; the retained
+read's undo arm is unreachable single-threaded and is
+named, not modeled. `decayDead` on an unknown modeled box
+answers false where Rust would read the memory at the
+pointer (the 10ad unknown-box precedent).
+
+Equivalence evidence:
+
+- The oracle (`target/10ae-out/oracle.rs`, sources kept,
+  binary and generated dumps removed) extracts the hosted
+  `GenSlot`/`SlotTable`/`GenrefShard` and shard helpers and
+  the freestanding `GenSlot`/`SlotTable` and shard helpers
+  verbatim from `collections.rs` by anchor (extract.py),
+  assembled by assemble.py behind six named transforms
+  (per-case drivers for the statics, `IntHashMap` alias to
+  std `HashMap` for the lookup-only by-target map with an
+  insertion-ordered dump mirror, freestanding lock wrapper
+  dropped, explicit object-epoch parameter, retained-loop
+  collapse, freestanding freed-count computation). Regeneration
+  of the corpus is byte-identical, verified twice.
+- Corpus: `tests/genref_fixtures/` (12 cases, seeds
+  `115000 + i * 104729`, 140 seeded ops each over 12 kinds:
+  obj/str allocation, genref create with drawn object
+  epochs, upgrade read, borrowed read, invalidate, modeled
+  retain/release, trial-edge decision, closure box creation,
+  genref capture set, decay/resolved-capture query; cases
+  0-5 hosted, 6-11 freestanding). Coverage counted from the
+  fixtures and asserted in the oracle test: every kind
+  fires 124-161 times; 130 creates, 156 upgrade reads, 134
+  borrowed reads, 124 invalidates (27 freeing a positive
+  count); object epochs 0 (18), `u32::MAX` (27),
+  `u32::MAX-1` (15), `2^31` (14); 14 trial-edge node hits;
+  decay answers dead 1, live 55, resolved-capture queries
+  91. `tests/genref_oracle.rnx` recomputes all 12 cases;
+  the gated direction (`RNX_10AE_SIM_DUMP_DIR`) diffed
+  identical against the committed fixtures and a fresh
+  oracle generation.
+- Directed tests in `tests/genref.rnx` (18 tests): the
+  deterministic Rust `genref_tests` surface 1:1
+  (`create_get_roundtrip`, `null_inputs_stay_null`,
+  `invalidate_clears_all_matches`,
+  `reused_slot_rejects_stale_epoch`, `get_retains_the_object`,
+  `recycled_slot_epochs_reject_all_stale_handles`,
+  `invalidate_after_free_is_a_noop`; each run in both modes
+  where the shape allows), plus pins for LIFO reuse order
+  (slots 0,1,2 out, 2,1,0 back in), epoch dominance and the
+  `u32::MAX` invalidate wrap to 1, the fresh epoch-0 handle
+  still borrowing, shard pins for the first modeled
+  addresses (4, 12, 3), the hosted/freestanding packed
+  cross-reads (hosted handle misses freestanding on the
+  unmasked sid; freestanding handle resolves hosted because
+  the sid mask ignores the tag byte), chunk growth at the
+  real 1024 pool boundary, max-chunk denial through the
+  sim-limits constructor, bogus packed words, the
+  `genref_weak_edge_does_not_save_a_suspect` scenario over
+  `cycleSuspects`, the trial-edge table consultation with
+  its legacy fallback, and the closure contacts
+  (`decayDead` matrix in both modes, `resolvedCaps` with
+  no retain and no box release, genref capture release
+  leaving the target untouched in both modes).
+- Regression: bounded `rnx test` in the package passes 531
+  tests (510 prior + 18 directed + oracle corpus and gated
+  + bench). Gated 10t, 10u, 10x, 10aa, 10ab, 10ad and 10ae
+  dumps diffed identical against their committed fixtures.
+
+Perf: same op sequence on both sides with the checksum
+asserted equal in the rnx bench (16,000 iterations: two
+creates, two borrowed reads, one invalidate over a
+512-target cycle; checksum signed `-6374951931551677178`,
+freed 32000, active drained, on both sides). Rust oracle
+bench mode: the whole process runs in about 7 ms wall.
+rnx bench (`tests/bench_genref.rnx`, JIT): about 88 ms
+single-test time, roughly 12x the oracle process time; the
+gap is the model's per-shard list scans and event strings
+against in-place Rust tables.
+
+Deviations and findings:
+
+- A fresh slot created with object epoch 0 packs epoch 0,
+  and the handle still borrows and upgrades (target nonzero
+  and epoch equal). Transcribed and pinned; the generation
+  therefore does not start at 1.
+- The create-side epoch wrap (`cur_epoch` at `u32::MAX` with
+  target 0) is unreachable through the public API today:
+  invalidation always writes `max(wrapped + 1, 1)`, so a
+  zero-target slot never holds `u32::MAX`. The reachable
+  wrap is invalidate-side (max epoch object invalidated
+  writes epoch 1), pinned in the directed tests.
+- Hosted packed handles carry a tag byte the reader never
+  checks; freestanding handles carry none and its reader
+  does not mask the sid. The cross-mode asymmetry is
+  transcribed and pinned in both directions.
+- The first directed-test draft hit the 10m precedence
+  trap (`a & mask == 3` without parentheses): LIR reported
+  the bitwise E108 at the `scanTail` lines in `lib.rnx`,
+  exactly the misattribution 10m recorded. Parenthesized;
+  no walker change was needed or made.
+- Two oracle-side printing bugs were found and fixed during
+  bring-up (borrowed results printed unsigned for negative
+  targets; the trial-edge coverage assert miscounted its
+  own marker). Both were oracle-driver text, not fixture
+  drift: regeneration after the fixes is byte-identical.
+- No Rust sources were touched and no minimal hook was
+  needed.
+
+Files: `lib.rnx` (+533 lines: `RtGenTableState`,
+`RtGenRefs`, heap-model wiring, closure contacts),
+`tests/genref.rnx` (377), `tests/genref_oracle.rnx` (329),
+`tests/bench_genref.rnx` (40), `tests/genref_fixtures/`
+(12 files), this README section (boundary plus landed).
+Verification: bounded `rnx test` in the package (531
+passed), gated 10t/10u/10x/10aa/10ab/10ad/10ae dumps
+identical, `rnx fmt --check` clean on touched files. No
+Rust tiers were needed (no Rust touched).
+
+Deferred, named: real pointer cells and chunk memory,
+seqlock/pin concurrency (`concurrent_get_and_invalidate`
+stays Rust-only beyond its sequential decision sequences),
+the interpreter arena genref form (`machine/exec.rs`
+`GenRefOf`/`value_call` decay check over `Arena` epochs;
+reduces to the same last-capture borrowed decision over a
+different substrate), the invoke call dispatch itself
+(`rnx_closure_invoke*` code pointers; the decay and
+capture-resolution decisions before it are landed), drain
+and exec wiring that releases boxes by address, the
+poisoned-lock create-failure arm, pretty color paths, and
+the freestanding `heap_tracked` interplay beyond the
+hosted track shape the corpus drives.
+
+Recommended 10af: machine/exec closure-invocation wiring
+over `RtClosureDescs` (the `decayDead`/`resolvedCaps`
+contacts landed here are the decisions the drain paths
+will consume), or the interpreter arena-form genref
+decision table over the 10d `RtArena` epochs if the
+machine port resumes first.
