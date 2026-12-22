@@ -9466,7 +9466,10 @@ fn lowerAbiCore(module: String, items: Array<RustItem>, monomorphs: Array<Array<
             }
             sig = new FnSig(resParams, resResult);
             let callSuffix = "";
-            if item.isGeneric {
+            // An empty binding tuple (adapter-injected callback params with
+            // no monomorphs) renders no turbofish; the oracle's render_generics
+            // returns an empty string for empty types.
+            if item.isGeneric && argTexts.length() != 0 {
                 callSuffix = "::<" + argTexts.join(", ") + ">";
             }
             let displayName = suffix;

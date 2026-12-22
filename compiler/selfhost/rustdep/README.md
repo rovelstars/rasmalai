@@ -128,11 +128,13 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 26
+  comparison with the Rust oracle. The Cat3 harness mirrors 27
   oracle fixtures (adapter, constructor, and owner-method
-  cases), all byte-identical; four oracle fixtures stay
-  unmirrored because their inputs are deferred (the JSON vtable
-  case, the opaque method case, and the two facade cases).
+  cases, including the JSON vtable case, which feeds the oracle
+  `TRAIT_VTABLE_JSON` through `parseTraitDefs` and
+  `parseRustdocJson` before lowering), all byte-identical; three
+  oracle fixtures stay unmirrored because their inputs are
+  deferred (the opaque method case and the two facade cases).
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
   fuel limit on `rnx build` both reject a program of this size
@@ -649,8 +651,7 @@ Deferred to later Phase 7 slices, with their tests:
   (about 800 lines closing over the adapter machinery), the
   opaque method tables (`opaqueMethodFns`, which needs the
   `TypeIndexes` enum buckets and the tagged rebuild), the
-  rustdoc-JSON vtable parsing entry points, the blanket-impl
-  owner substitution and the `RESOLUTION_HINTS` owner-resolution
+  blanket-impl owner substitution and the `RESOLUTION_HINTS` owner-resolution
   hints, and the workspace-registry canonicalization and routing
   that the selfhost config model does not carry. One narrowing
   stays inside the landed adapter path: for a generic function

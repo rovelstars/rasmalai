@@ -14,7 +14,9 @@ import {
     RustItemKind,
     RnxTy,
     TypeShape,
-    makeRustItem
+    makeRustItem,
+    parseRustdocJson,
+    parseTraitDefs
 } from "../lib";
 import {
     AbiSnapshot,
@@ -1607,4 +1609,57 @@ test fn boxedTraitConstructorBoxesTheConcreteHandle() {
     assert(result.fns[0].bridgeCode.contains("Box::new(*Box::from_raw(display as *mut crate::probe::ProbeHandle))"), "boxed ctor bridge: " + result.fns[0].bridgeCode);
     assert(result.fns[0].wrapperBody.contains("display: ProbeProbeHandle"), "boxed ctor wrapper: " + result.fns[0].wrapperBody);
     assert(result.fns[0].wrapperBody.contains("display.handle = 0"), "boxed ctor clear");
+}
+
+fn vtableFixtureJson(): String {
+    return "\{\n      \"root\": \"0:1\",\n      \"index\": \{\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"probe\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:2\", \"0:5\"]}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": \"Handler\", \"visibility\": \"public\",\n          \"kind\": \{\"trait\": null}, \"attrs\": [], \"docs\": \"A handler.\",\n          \"inner\": \{\"trait\": \{\n            \"items\": [\"0:3\", \"0:4\"],\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"bounds\": []\n          }}\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"on_start\", \"visibility\": \"default\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"Self\"}}}], [\"count\", \{\"primitive\": \"i32\"}]], \"output\": null, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"header\": \{\"is_unsafe\": false, \"is_async\": false}\n          }}\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"on_tick\", \"visibility\": \"default\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": false, \"type\": \{\"generic\": \"Self\"}}}], [\"count\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"header\": \{\"is_unsafe\": false, \"is_async\": false}\n          }}\n        },\n        \"0:5\": \{\n          \"id\": \"0:5\", \"name\": \"drive\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"handler\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"H\"}}}], [\"times\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [\{\"name\": \"H\", \"kind\": \{\"type\": \{\"bounds\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Handler\", \"id\": \"0:2\", \"args\": null}}}]}}}]},\n            \"header\": \{}\n          }}\n        }\n      }\n    }";
+}
+
+test fn traitAdapterUsesAReprCvtableAndTaggedCallbackHandles() {
+    let json = vtableFixtureJson();
+    let tr = parseTraitDefs(json);
+    let traits: Array<TraitDef> = [];
+    switch tr {
+        case.Ok(t):
+        traits = t;
+        pass;
+        case.Err(e):
+        assert(false, "vtable traits: " + e);
+        pass;
+        default:
+        pass;
+    }
+    let parsed = parseRustdocJson(json);
+    let items: Array<RustItem> = [];
+    switch parsed {
+        case.Ok(list):
+        items = list;
+        pass;
+        case.Err(e):
+        assert(false, "vtable items: " + e);
+        pass;
+        default:
+        pass;
+    }
+    let pair = lowerItemsWithTraits("probe", items, traits, [], null);
+    assert(pair.unsupported.length() == 0, "vtable unsupported: " + unsupportedTexts(pair.unsupported));
+    let register = findSymbolFn(pair.fns, "rnx_probe_handler_impl_register");
+    assert(register != null, "vtable register missing");
+    let r = register as BridgeFn;
+    let code = r.bridgeCode;
+    assert(code.contains("#[repr(C)]\npub struct RnxHandlerImplVtable"), "vtable struct: " + code);
+    assert(code.contains("pub on_start: extern \"C\" fn(usize, i32) -> ()"), "on_start field: " + code);
+    assert(code.contains("pub on_tick: extern \"C\" fn(usize, i32) -> i32"), "on_tick field: " + code);
+    assert(code.contains("static RNX_HANDLER_IMPL_VTABLE"), "vtable static: " + code);
+    assert(countText(code, "extern \"C\" fn rnx_probe_trampoline_") == 2, "trampoline count: " + code);
+    assert(code.contains("(__handle & !1usize) as *mut u8"), "handle mask: " + code);
+    assert(code.contains("(self.vtable.on_tick)("), "vtable call: " + code);
+    assert(code.contains("self.__cb_on_tick.ptr() as usize | 1usize"), "tagged handle: " + code);
+    assert(code.contains("impl crate::probe::Handler for RnxHandlerImpl"), "trait impl: " + code);
+    assert(code.contains("rnx_closure_invoke_many"), "closure invoke: " + code);
+    let destroy = findSymbolFn(pair.fns, "rnx_probe_handler_impl_destroy");
+    assert(destroy != null, "vtable destroy missing");
+    assert((destroy as BridgeFn).bridgeCode.contains("drop(Box::from_raw(handle as *mut RnxHandlerImpl))"), "destroy bridge: " + (destroy as BridgeFn).bridgeCode);
+    assert(opaqueHas(pair, "HandlerImpl"), "vtable opaque: " + opaqueHas(pair, "HandlerImpl"));
+    assert(r.wrapperBody.contains("fn create(onStart: fn(Int): Void, onTick: fn(Int): Int)"), "vtable wrapper: " + r.wrapperBody);
 }

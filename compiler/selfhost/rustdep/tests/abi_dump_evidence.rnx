@@ -63,6 +63,10 @@ import {
     exportsFromItems,
     wrapperRnxSource
 } from "../wrapper";
+import {
+    parseRustdocJson,
+    parseTraitDefs
+} from "../lib";
 
 fn named(name: String): RnxTy {
     return RnxTy.Named([name], []);
@@ -1565,6 +1569,10 @@ fn cat3CtorDump(label: String, module: String, items: Array<RustItem>, externals
     return cat3DumpPair(parts, pair);
 }
 
+fn cat3VtableJson(): String {
+    return "\{\n      \"root\": \"0:1\",\n      \"index\": \{\n        \"0:1\": \{\n          \"id\": \"0:1\", \"name\": \"probe\", \"visibility\": \"public\",\n          \"kind\": \{\"module\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"module\": \{\"items\": [\"0:2\", \"0:5\"]}}\n        },\n        \"0:2\": \{\n          \"id\": \"0:2\", \"name\": \"Handler\", \"visibility\": \"public\",\n          \"kind\": \{\"trait\": null}, \"attrs\": [], \"docs\": \"A handler.\",\n          \"inner\": \{\"trait\": \{\n            \"items\": [\"0:3\", \"0:4\"],\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"bounds\": []\n          }}\n        },\n        \"0:3\": \{\n          \"id\": \"0:3\", \"name\": \"on_start\", \"visibility\": \"default\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"Self\"}}}], [\"count\", \{\"primitive\": \"i32\"}]], \"output\": null, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"header\": \{\"is_unsafe\": false, \"is_async\": false}\n          }}\n        },\n        \"0:4\": \{\n          \"id\": \"0:4\", \"name\": \"on_tick\", \"visibility\": \"default\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"self\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": false, \"type\": \{\"generic\": \"Self\"}}}], [\"count\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [], \"where_predicates\": []},\n            \"header\": \{\"is_unsafe\": false, \"is_async\": false}\n          }}\n        },\n        \"0:5\": \{\n          \"id\": \"0:5\", \"name\": \"drive\", \"visibility\": \"public\",\n          \"kind\": \{\"function\": null}, \"attrs\": [], \"docs\": \"\",\n          \"inner\": \{\"function\": \{\n            \"sig\": \{\"inputs\": [[\"handler\", \{\"borrowed_ref\": \{\"lifetime\": null, \"is_mutable\": true, \"type\": \{\"generic\": \"H\"}}}], [\"times\", \{\"primitive\": \"i32\"}]], \"output\": \{\"primitive\": \"i32\"}, \"is_c_variadic\": false},\n            \"generics\": \{\"params\": [\{\"name\": \"H\", \"kind\": \{\"type\": \{\"bounds\": [\{\"trait_bound\": \{\"trait\": \{\"path\": \"Handler\", \"id\": \"0:2\", \"args\": null}}}]}}}]},\n            \"header\": \{}\n          }}\n        }\n      }\n    }";
+}
+
 fn cat3CasesFor(which: String): Array<String> {
     let out: Array<String> = [];
     if which == "adaptersuper" {
@@ -1677,6 +1685,33 @@ fn cat3CasesFor(which: String): Array<String> {
         let ty = cat3ImplTrait([cat3Bound("Handler")], named("Handler"));
         let caller = item("make_handler", "", "", RustItemKind.Function, null, sig([], ty));
         out.push(cat3ModuleDump("adapterret", "consumer", [caller], [handler], [], null));
+    } else if which == "adaptervtable" {
+        let json = cat3VtableJson();
+        let tr = parseTraitDefs(json);
+        let traits: Array<TraitDef> = [];
+        switch tr {
+            case.Ok(t):
+            traits = t;
+            pass;
+            case.Err(e):
+            assert(false, "vtable trait parse: " + e);
+            pass;
+            default:
+            pass;
+        }
+        let parsed = parseRustdocJson(json);
+        let items: Array<RustItem> = [];
+        switch parsed {
+            case.Ok(list):
+            items = list;
+            pass;
+            case.Err(e):
+            assert(false, "vtable item parse: " + e);
+            pass;
+            default:
+            pass;
+        }
+        out.push(cat3ModuleDump("adaptervtable", "probe", items, traits, [], null));
     } else if which == "ctoropaque" {
         let value = item("Options", "", "", RustItemKind.Struct, null, null);
         value.shape = TypeShape.Struct([], [], false);
@@ -1732,7 +1767,7 @@ test fn cat3AbiDumpEvidence() {
     if dir.length() == 0 {
         return;
     }
-    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ownervalues"];
+    const caseNames: Array<String> = ["adaptersuper", "adapterset", "adaptergenericset", "adapterforeign", "adapterpartial", "adaptercache", "adapterincomplete", "adapterempty", "adapteropaque", "adapterborrow", "adapterbyvalue", "adapterunit", "adapterrefreject", "adapterdyn", "adapterhint", "adapterret", "adaptervtable", "ctoropaque", "ctorstruct", "ctorderef", "ctortable", "ctortablestring", "ctortablebytes", "ctortableboxed", "ctortabletemplate", "ctormissing", "ownervalues"];
     let ci = 0;
     while ci < caseNames.length() {
         let texts = cat3CasesFor(caseNames[ci]);
