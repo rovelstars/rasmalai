@@ -122,6 +122,62 @@ fn stock_build_without_trampoline_still_runs() {
     assert_eq!(String::from_utf8(run.stdout).unwrap(), "stock hello\n");
 }
 
+fn build_stock(tag: &str, source: &str) -> (std::path::PathBuf, crate::scratch::Scratch) {
+    let dir = crate::scratch::dir(&format!("trampoline-{tag}"));
+    let src = dir.join("main.rnx");
+    std::fs::write(&src, source).unwrap();
+    let rnx = env!("CARGO_BIN_EXE_rnx");
+    let build = std::process::Command::new(rnx)
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "stock build failed: {} {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bin = String::from_utf8_lossy(&build.stdout)
+        .lines()
+        .rev()
+        .find_map(|l| {
+            l.strip_prefix("artifact: ")
+                .map(|s| s.trim().trim_end_matches(" (fresh)").to_string())
+        })
+        .expect("build prints artifact path");
+    (std::path::PathBuf::from(bin), dir)
+}
+
+#[test]
+fn trampoline_archive_print_interleave_orders_and_defines_trio_once() {
+    // Trio writes buffer in the shared Rust Stdout LineWriter in
+    // both builds: enough volume flushes most of it mid-run, the
+    // println! File-path write lands in order, and any unflushed
+    // tail is lost at exit in both. Final bytes must match the
+    // stock (all-Rust) build byte for byte.
+    let source = "import {\n    fn rnx_print_str(ptr: Int, len: Int): Void,\n    fn rnx_print_i64(val: Int): Void,\n    fn rnx_print_val(bits: Int, tag: Int): Void,\n    fn rnx_sleep_nanos(ns: Int): Void\n} from native \"c\";\n\nfn Main(): Int {\n    unsafe {\n        rnx_print_str(0, 5);\n        rnx_print_val(7, 0);\n    }\n    let i: Int = 0;\n    while i < 5000 {\n        unsafe {\n            rnx_print_i64(42);\n        }\n        i = i + 1;\n    }\n    unsafe {\n        rnx_sleep_nanos(800000000);\n    }\n    println!(\"R2-NL\");\n    return 42;\n}\n";
+    let (bin, _dir) = build_with_trampoline("print", source, true);
+    let (stock_bin, _stock_dir) = build_stock("print-stock", source);
+    let tramp = std::process::Command::new(&bin).output().unwrap();
+    let stock = std::process::Command::new(&stock_bin).output().unwrap();
+    assert_eq!(tramp.status.code().unwrap(), 42);
+    assert_eq!(stock.status.code().unwrap(), 42);
+    assert_eq!(
+        tramp.stdout, stock.stdout,
+        "trampoline bytes differ from stock"
+    );
+    let text = String::from_utf8(tramp.stdout).unwrap();
+    assert!(text.starts_with("74242"), "trio bytes landed: {text:.16}");
+    assert!(text.contains("R2-NL\n"), "println landed: {text:.16}");
+    assert!(text.len() > 8000, "buffered volume flushed: {}", text.len());
+
+    let nm = nm_defined(&bin);
+    for symbol in ["rnx_print_str", "rnx_print_i64", "rnx_print_val"] {
+        assert_eq!(defined_once(&nm, symbol), 1, "{symbol} defined once");
+    }
+}
+
 #[test]
 fn trampoline_archive_mmap_read_runs_and_protected_write_traps() {
     let dir = crate::scratch::dir("trampoline-mmap");

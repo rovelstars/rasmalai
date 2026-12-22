@@ -130,21 +130,20 @@
 //! rnx_any_unbox with the marker-4 condition on the STR
 //! box arm, pretty through the substrate rnx_io_pretty
 //! with fd 1, float text through rnx_float_to_str which
-//! is fmt_float). Writes are a write-all loop on fd 1
-//! (resume on EINTR and partial writes, stop silently on
-//! any other error, matching write! with let _ =).
-//! Ordering limit, named: fd 1 writes bypass the Rust
-//! Stdout LineWriter buffer, so output interleaved with
-//! Rust-side stdout writes in the same process can
-//! reorder (probed in 10ay: a newline-less Rust partial
-//! stays buffered while the wrapper bytes pass it). No
-//! substrate entry writes through that buffer today; the
-//! missing export is __rnx_stdout_write_all(ptr, len) in
-//! native/io.rs (lock std::io::stdout, write_all, ignore
-//! the result). Until it exists these three stay out of
-//! the cli COVERED set. A negative length to rnx_print_str
-//! answers nothing here where Rust takes a huge usize
-//! (caller-contract violation path).
+//! is fmt_float). Writes go through the substrate
+//! __rnx_stdout_write_all entry (10ba swap): one call
+//! locks std::io::stdout and write_alls with no explicit
+//! flush, so partial writes and EINTR resume substrate-
+//! side and the shared LineWriter buffer orders wrapper
+//! bytes against Rust-side stdout writes exactly as the
+//! Rust print trio does. The i64 result is ignored,
+//! matching the let _ = convention on every Rust print
+//! arm. (10ay wrote fd 1 directly and bypassed that
+//! buffer; the mixed interleave probe proved the
+//! reorder and named this entry as the fix.) A negative
+//! length to rnx_print_str answers nothing here where
+//! Rust takes a huge usize (caller-contract violation
+//! path).
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -171,6 +170,7 @@ import {
     fn rnx_bytes_len(buf: Int): Int as lowerBytesLen,
     fn rnx_bytes_free(buf: Int): Void as lowerBytesFree,
     fn __rnx_check_protected_write(path: Int): Void,
+    fn __rnx_stdout_write_all(ptr: Int, len: Int): Int,
     fn __rnx_is_protected_path(path: Int): Bool,
     fn rnx_export_pop(): Void,
     fn __errno_location(): Int,
@@ -3881,24 +3881,16 @@ export fn rnx_env_has(key: Int): Bool {
 }
 
 fn lowerWriteAll(buf: Int, len: Int): Void {
-    let done: Int = 0;
-    let off: Int = 0;
-    while done == 0 {
-        if off >= len {
-            done = 1;
-        } else {
-            let rc: Int = unsafe {
-                lowerI32(write(1, buf + off, len - off))
-            };
-            if rc > 0 {
-                off = off + rc;
-            } else if rc == 0 {
-                done = 1;
-            } else if lowerErrno() != 4 {
-                done = 1;
-            }
-        }
+    if buf == 0 {
+        return;
     }
+    if len <= 0 {
+        return;
+    }
+    let rc: Int = unsafe {
+        __rnx_stdout_write_all(buf, len)
+    };
+    let ignored: Int = rc;
 }
 
 fn lowerDecU64Into(buf: Int, bits: Int): Int {

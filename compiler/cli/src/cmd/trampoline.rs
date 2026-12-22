@@ -56,6 +56,9 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_env_get",
     "rnx_env_has",
     "rnx_sleep_nanos",
+    "rnx_print_str",
+    "rnx_print_i64",
+    "rnx_print_val",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -550,6 +553,10 @@ mod tests {
                 "{name} aliased import must survive filtering"
             );
         }
+        assert!(
+            out.contains("fn __rnx_stdout_write_all("),
+            "__rnx_stdout_write_all import must survive filtering"
+        );
         assert!(out.contains("export class LowerTable"));
         assert!(!out.contains("export fn rnx_fs_mmap("));
         assert!(!out.contains("export fn rnx_io_is_tty("));

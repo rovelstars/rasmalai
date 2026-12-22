@@ -12408,3 +12408,121 @@ wrapper write loop to it, rerun the mixed probe as the
 gate, and extend cli COVERED to the trio. That closes
 the lowering class except pool depth, dns, and io
 pretty.
+
+## Slice 10ba: print wrappers swapped to __rnx_stdout_write_all; cli COVERED extended (gate green)
+
+The substrate entry landed in `native/io.rs` (3fdef4f4):
+`__rnx_stdout_write_all(ptr, len) -> i64` locks
+`std::io::stdout()`, `write_all`s with no explicit flush,
+returns the length or -1, and answers 0 without reading
+for a null pointer or zero length. The freestanding twin
+returns -1 as a no-op, matching the freestanding Rust
+`rnx_print_*` stubs, which write nothing either.
+
+Swap, in `trampoline_lowering.rnx` only: the fd-1
+write-all loop in `lowerWriteAll` is replaced by one
+`__rnx_stdout_write_all(buf, len)` call (imported from
+native "c" beside `__rnx_check_protected_write`), with a
+null or non-positive length guard on the wrapper side.
+The i64 result is ignored, matching the `let _ =`
+convention on every Rust print arm in io.rs; partial
+writes and EINTR resume substrate-side inside
+`write_all`. Every shaping path is unchanged: decI64 and
+decU64 over the unsigned magnitude, lossy conversion
+through `rnx_string_from_utf8` wrapper-side (the entry
+takes raw bytes), the val tag dispatch, float text
+through `rnx_float_to_str`, and the pretty arm through
+`rnx_io_pretty`. No flush is added anywhere.
+
+Mixed-probe gate (`target/10ba-out/probe10ba/`, the 10ay
+`mixed.c` protocol hand-linked against the Rust runtime
+archive and against the wrapper `user.o` ahead of it
+with `--allow-multiple-definition`; a Rust helper
+staticlib provides the Rust-side stdout writes). Per arm,
+wrapper binary against all-Rust baseline:
+
+- (a) mixed: Rust `R1-NO-NL`, wrapper `W1`, sleep, Rust
+  `R2-NL\n`. Pre-exit capture empty on both; final bytes
+  `R1-NO-NLW1R2-NL\n` identical. The `mixedflush` arm
+  (explicit Rust flush after both writes) matches too:
+  `R1-NO-NLW1` visible, then `R2-NL\n`.
+- (b) wraponly: nothing pre-exit, final
+  `R1-NO-NLW1R2-NL\n` identical.
+- (c) _exit arm: wrapper bytes dropped exactly like the
+  Rust partial (`exitloss-wrap` stdout is empty, same as
+  `exitloss-rust`), because the bytes now sit in the
+  shared LineWriter buffer.
+- (d) SIGPIPE default arm: survives on both sides in the
+  C-hosted probe (rc 0, `survived` on stderr). Touching
+  `std::io::stdout()` inside the substrate entry
+  initializes the runtime SIGPIPE-ignore before the
+  write, so the dead-pipe write returns an error the
+  entry reports as -1 and the wrapper ignores, the same
+  outcome as the Rust trio here. In a Rust-hosted link
+  the disposition is already ignored before user code.
+- (e) single-arm byte identity (the 10ay `probe.c`
+  corpus) and closed-fd: stdout byte-identical between
+  the two binaries, md5 `662bc038bac825c0d4c725a67d9a5943`
+  for both under `setarch -R` (the same md5 10ay
+  recorded). Without address randomization the pretty
+  arm on the untracked stack word is run-dependent on
+  both sides equally (segment 38 reads `<unknown>` or
+  `Unknown` depending on the stack address), so the
+  paired no-ASLR run is the identity evidence. Closed
+  fd 1 is silent on both sides.
+
+Logs: `mixed-rust.txt` and `mixed-wrap.txt` in the probe
+directory are byte-identical. `nm` on the wrapper
+`user.o` (built `--lib --cpu-versions baseline`): `U
+__rnx_stdout_write_all`, and the `T` export set is
+unchanged at 41 (the 38 covered lowering symbols plus
+the print trio), diffed against the 10ay object. The
+decision corpus is untouched by construction and by
+evidence: the gated dump (`RNX_10AY_DUMP_DIR`) diffs
+byte-identical against the 10ay dump and the committed
+fixture.
+
+Cli: `LOWERING_COVERED` in `compiler/cli/src/cmd/trampoline.rs`
+now names `rnx_print_str`, `rnx_print_i64`, and
+`rnx_print_val` (41 covered lowering symbols), so the
+archive weakening covers the Rust definitions (verified
+`T` in the runtime archive by `nm`, and weakened by the
+existing weaken unit test) and the filtered lowering
+build keeps the trio. The filter unit test asserts the
+`__rnx_stdout_write_all` import survives filtering
+(name-in-kept-text, the 10au precedent). New integration
+test `trampoline_archive_print_interleave_orders_and_defines_trio_once`:
+under `--trampoline-archive`, a program mixing direct
+trio calls with a `println!` runs byte-identical to the
+same program in a stock build (both buffer trio writes
+in the shared LineWriter, flush on volume, and land the
+File-path `println!` in the same place), and `nm` shows
+each trio symbol defined exactly once. Targeted tiers:
+cli `test(trampoline)` 15 passed; selfhost subsets on
+the stable binary copy: `loweringPrint` 10, `loweringFs`
+18, `loweringFs2` 8, `loweringClock` 8, `stagebMmap` 6,
+`trampoline` 14, all passed. `rnx fmt --check` clean on
+the wrapper file; rustfmt shows only pre-existing diffs
+outside the touched hunks. No full suite run, per the
+targeted verification policy for this slice.
+
+Accepted limits, named: the freestanding twin returns
+-1 and writes nothing, the same no-op behavior as the
+freestanding Rust `rnx_print_*` stubs, so freestanding
+print output diverges from hosted on both sides equally
+by design; SIGPIPE disposition in a non-Rust-hosted link
+is the caller's disposition until the first
+`std::io::stdout()` touch inside the entry initializes
+the ignore (which is also what the Rust trio does); a
+negative length to `rnx_print_str` still answers nothing
+where Rust takes a huge `usize` (caller-contract
+violation path, unchanged from 10ay).
+
+Stage B remaining lowering classes after 10ba:
+`rnx_fs_pool_depth` (TLS substrate),
+`rnx_dns_lookup_start` (reactor), `rnx_io_pretty` (the
+standalone symbol, pretty dispatch over real fds), the
+fd-handle file open/close family, and the reactor
+classes behind the net trio (`rnx_net_*`). The direct,
+stageb, fs one-shot, clock, sleep, env, and print
+families are covered.
