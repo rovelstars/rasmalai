@@ -246,14 +246,26 @@
 //! __rnx_dns_entry_start, __rnx_dns_entry_complete).
 //! Sockets are libc nonblocking streams adopted kind 1
 //! (connect) or kind 2 (listener); the wrapper keeps no
-//! fd state past the adopt call. Named-host connect and
-//! dns resolve synchronously in the wrapper (the Rust
-//! pending_dns and FIFO worker shapes have no exported
-//! submission entry), so the pending window and its
-//! cancel timing differ; the settled texts match. Only
-//! rnx_net_listener_bind is drop-in covered: its Rust
-//! body is already synchronous. Accept stays on the
+//! fd state past the adopt call. Accept stays on the
 //! existing Rust export over adopted listeners.
+//!
+//! Phase 10bj replaces the named-host paths with the
+//! pending shapes over the 10bi substrate
+//! (__rnx_reactor_pending_start/fail/succeed,
+//! __rnx_dns_submit). Named dns submits the entry to
+//! the Rust FIFO worker and returns at once, exactly
+//! like the Rust body. Named connect mints the pending
+//! handle and runs the resolve+connect job inline,
+//! settling through pending_succeed or pending_fail
+//! before returning: a job thread is not available to
+//! this object, because Thread.spawn closures resolve
+//! through the closure registry that only executable
+//! builds populate (__rnx_closure_init), and lib
+//! objects emit no registration. The settled texts,
+//! the handle consumption, and the register-failure
+//! arm match the internal job; the pending window
+//! (cancel and take-error timing during resolve) does
+//! not exist yet. Literal paths are unchanged.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -330,6 +342,10 @@ import {
     fn __rnx_dns_resolve_ip(host: Int): Int,
     fn __rnx_dns_entry_start(): Int,
     fn __rnx_dns_entry_complete(slot: Int, ip: Int, err: Int): Int,
+    fn __rnx_reactor_pending_start(): Int,
+    fn __rnx_reactor_pending_fail(handle: Int, msg: Int): Int,
+    fn __rnx_reactor_pending_succeed(handle: Int, fd: Int): Int,
+    fn __rnx_dns_submit(slot: Int, host: Int): Int,
     fn rnx_net_error_text(handle: Int): Int,
     fn rnx_mutex_lock(id: Int): Void,
     fn rnx_mutex_unlock(id: Int): Void,
@@ -7427,11 +7443,11 @@ fn lowerNetNoteText(textPtr: Int): Void {
     let ignored2: Int = ignored;
 }
 
-fn lowerNetNoteInvalidPort(port: Int): Void {
+fn lowerNetMakeInvalidPortText(port: Int): Int {
     let total: Int = 16 + lowerDigitsOf(port) + 2;
     let scratch: Int = lowerScratch(total + 8);
     if scratch == 0 {
-        return;
+        return 0;
     }
     let buf: Int = scratch + 32;
     let p: Int = 0;
@@ -7454,17 +7470,26 @@ fn lowerNetNoteInvalidPort(port: Int): Void {
     let made: Int = unsafe {
         rnx_string_from_utf8(buf, p)
     };
-    lowerNetNoteText(made);
     unsafe {
-        lowerStrFree(made);
         free(scratch);
+    }
+    return made;
+}
+
+fn lowerNetNoteInvalidPort(port: Int): Void {
+    let made: Int = lowerNetMakeInvalidPortText(port);
+    if made != 0 {
+        lowerNetNoteText(made);
+        unsafe {
+            lowerStrFree(made);
+        }
     }
 }
 
-fn lowerNetNoteVerbErr(isBind: Int, family: Int, ip: Int, port: Int, errnum: Int): Void {
+fn lowerNetMakeVerbErrText(isBind: Int, family: Int, ip: Int, port: Int, errnum: Int): Int {
     let addr: Int = lowerNetFormatAddr(family, ip, port);
     if addr == 0 {
-        return;
+        return 0;
     }
     let addrLen: Int = lowerCStrLen(addr);
     let osText: Int = unsafe {
@@ -7481,7 +7506,7 @@ fn lowerNetNoteVerbErr(isBind: Int, family: Int, ip: Int, port: Int, errnum: Int
         unsafe {
             free(addr);
         }
-        return;
+        return 0;
     }
     let buf: Int = scratch + 32;
     let p: Int = 0;
@@ -7529,11 +7554,20 @@ fn lowerNetNoteVerbErr(isBind: Int, family: Int, ip: Int, port: Int, errnum: Int
     let made: Int = unsafe {
         rnx_string_from_utf8(buf, p)
     };
-    lowerNetNoteText(made);
     unsafe {
-        lowerStrFree(made);
         free(scratch);
         free(addr);
+    }
+    return made;
+}
+
+fn lowerNetNoteVerbErr(isBind: Int, family: Int, ip: Int, port: Int, errnum: Int): Void {
+    let made: Int = lowerNetMakeVerbErrText(isBind, family, ip, port, errnum);
+    if made != 0 {
+        lowerNetNoteText(made);
+        unsafe {
+            lowerStrFree(made);
+        }
     }
 }
 
@@ -7731,31 +7765,235 @@ fn lowerNetConnectSock(family: Int, ip: Int, port: Int): Int {
     return 0 - 1;
 }
 
-export fn rnx_net_connect_start(host: Int, port: Int): Int {
-    let resolved: Int = lowerNetResolve16(host);
-    if resolved == 0 {
-        return 0 - 1;
-    }
-    let family: Int = lowerByteAt(resolved);
-    let ip: Int = resolved + 1;
-    if port < 0 || port > 65535 {
-        lowerNetNoteInvalidPort(port);
+fn lowerNetFreeJobArgs(hostCopy: Int, tmp: Int): Void {
+    if hostCopy != 0 {
         unsafe {
-            free(resolved);
+            lowerStrFree(hostCopy);
         }
-        return 0 - 1;
     }
-    let fd: Int = lowerNetConnectSock(family, ip, port);
-    if fd < 0 {
+    if tmp != 0 {
         unsafe {
-            free(resolved);
+            free(tmp);
         }
-        return 0 - 1;
     }
-    let h: Int = lowerNetAdoptOrClose(fd, 1);
+}
+
+fn lowerNetFailPending(h: Int, text: Int): Void {
+    if text == 0 {
+        return;
+    }
+    let rc: Int = unsafe {
+        __rnx_reactor_pending_fail(h, text)
+    };
+    let ignored: Int = rc;
     unsafe {
-        free(resolved);
+        lowerStrFree(text);
     }
+}
+
+fn lowerNetMakeCannotResolveText(hostCopy: Int): Int {
+    let len: Int = lowerRawLen(hostCopy);
+    let total: Int = 16 + len + 1;
+    let scratch: Int = lowerScratch(total + 8);
+    if scratch == 0 {
+        return 0;
+    }
+    let buf: Int = scratch + 32;
+    let p: Int = 0;
+    p = lowerPut(buf, p, 99);
+    p = lowerPut(buf, p, 97);
+    p = lowerPut(buf, p, 110);
+    p = lowerPut(buf, p, 110);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 116);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 114);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 115);
+    p = lowerPut(buf, p, 111);
+    p = lowerPut(buf, p, 108);
+    p = lowerPut(buf, p, 118);
+    p = lowerPut(buf, p, 101);
+    p = lowerPut(buf, p, 32);
+    p = lowerPut(buf, p, 96);
+    p = lowerPutBytes(buf, p, hostCopy + 32, len);
+    p = lowerPut(buf, p, 96);
+    let made: Int = unsafe {
+        rnx_string_from_utf8(buf, p)
+    };
+    unsafe {
+        free(scratch);
+    }
+    return made;
+}
+
+fn lowerNetConnectJob(h: Int, hostCopy: Int, port: Int): Void {
+    let ipstr: Int = unsafe {
+        __rnx_dns_resolve_ip(hostCopy)
+    };
+    if ipstr == 0 {
+        // Resolve errors are take-on-read: this take must stay the next net call after the null resolve.
+        let reason: Int = unsafe {
+            rnx_net_error_text(0 - 1)
+        };
+        lowerNetFailPending(h, reason);
+        lowerNetFreeJobArgs(hostCopy, 0);
+        return;
+    }
+    let tmp: Int = unsafe {
+        malloc(16)
+    };
+    if tmp == 0 {
+        unsafe {
+            lowerStrFree(ipstr);
+        }
+        lowerNetFreeJobArgs(hostCopy, 0);
+        return;
+    }
+    unsafe {
+        memset(tmp, 0, 16);
+    }
+    let family: Int = lowerNetParseIp(ipstr + 32, lowerRawLen(ipstr), tmp);
+    unsafe {
+        lowerStrFree(ipstr);
+    }
+    if family == 0 {
+        lowerNetFailPending(h, lowerNetMakeCannotResolveText(hostCopy));
+        lowerNetFreeJobArgs(hostCopy, tmp);
+        return;
+    }
+    if port < 0 || port > 65535 {
+        lowerNetFailPending(h, lowerNetMakeInvalidPortText(port));
+        lowerNetFreeJobArgs(hostCopy, tmp);
+        return;
+    }
+    let domain: Int = 2;
+    if family == 6 {
+        domain = 10;
+    }
+    let fd: Int = unsafe {
+        socket(domain, 1 | 2048, 0)
+    };
+    if fd < 0 {
+        let errnum: Int = lowerErrno();
+        lowerNetFailPending(h, lowerNetMakeVerbErrText(0, family, tmp, port, errnum));
+        lowerNetFreeJobArgs(hostCopy, tmp);
+        return;
+    }
+    let addr: Int = lowerNetMakeSockaddr(family, tmp, port);
+    if addr == 0 {
+        unsafe {
+            close(fd);
+        }
+        lowerNetFreeJobArgs(hostCopy, tmp);
+        return;
+    }
+    let alen: Int = 16;
+    if family == 6 {
+        alen = 28;
+    }
+    let rc: Int = unsafe {
+        connect(fd, addr, alen)
+    };
+    let errnum2: Int = 0;
+    if rc != 0 {
+        errnum2 = lowerErrno();
+    }
+    unsafe {
+        free(addr);
+    }
+    if rc == 0 || errnum2 == 115 {
+        let sr: Int = unsafe {
+            __rnx_reactor_pending_succeed(h, fd)
+        };
+        if sr == 0 {
+            lowerNetFreeJobArgs(hostCopy, tmp);
+            return;
+        }
+        let txt: Int = unsafe {
+            rnx_net_error_text(0 - 1)
+        };
+        unsafe {
+            close(fd);
+        }
+        if txt != 0 {
+            if lowerRawLen(txt) > 0 {
+                lowerNetFailPending(h, txt);
+            } else {
+                unsafe {
+                    lowerStrFree(txt);
+                }
+            }
+        }
+        lowerNetFreeJobArgs(hostCopy, tmp);
+        return;
+    }
+    unsafe {
+        close(fd);
+    }
+    lowerNetFailPending(h, lowerNetMakeVerbErrText(0, family, tmp, port, errnum2));
+    lowerNetFreeJobArgs(hostCopy, tmp);
+}
+
+export fn rnx_net_connect_start(host: Int, port: Int): Int {
+    let norm: Int = lowerPathData(host);
+    let data: Int = lowerEffPath(host, norm);
+    let len: Int = lowerEffLen(host, norm);
+    let tmp: Int = unsafe {
+        malloc(16)
+    };
+    if tmp == 0 {
+        lowerFreeNorm(norm);
+        return 0 - 1;
+    }
+    unsafe {
+        memset(tmp, 0, 16);
+    }
+    let family: Int = lowerNetParseIp(data, len, tmp);
+    if family != 0 {
+        if port < 0 || port > 65535 {
+            lowerNetNoteInvalidPort(port);
+            unsafe {
+                free(tmp);
+            }
+            lowerFreeNorm(norm);
+            return 0 - 1;
+        }
+        let fd: Int = lowerNetConnectSock(family, tmp, port);
+        if fd < 0 {
+            unsafe {
+                free(tmp);
+            }
+            lowerFreeNorm(norm);
+            return 0 - 1;
+        }
+        let h: Int = lowerNetAdoptOrClose(fd, 1);
+        unsafe {
+            free(tmp);
+        }
+        lowerFreeNorm(norm);
+        return h;
+    }
+    let hostCopy: Int = unsafe {
+        rnx_string_from_utf8(data, len)
+    };
+    unsafe {
+        free(tmp);
+    }
+    lowerFreeNorm(norm);
+    if hostCopy == 0 {
+        return 0 - 1;
+    }
+    let h: Int = unsafe {
+        __rnx_reactor_pending_start()
+    };
+    if h < 0 {
+        unsafe {
+            lowerStrFree(hostCopy);
+        }
+        return 0 - 1;
+    }
+    lowerNetConnectJob(h, hostCopy, port);
     return h;
 }
 
@@ -7927,95 +8165,10 @@ export fn rnx_dns_lookup_start(host: Int): Int {
         lowerFreeNorm(norm);
         return slot;
     }
-    let ipstr: Int = unsafe {
-        __rnx_dns_resolve_ip(host)
+    let rcSubmit: Int = unsafe {
+        __rnx_dns_submit(slot, host)
     };
-    if ipstr != 0 {
-        let rcOk: Int = unsafe {
-            __rnx_dns_entry_complete(slot, ipstr, 0)
-        };
-        let ignoredOk: Int = rcOk;
-        unsafe {
-            lowerStrFree(ipstr);
-            free(tmp);
-        }
-        lowerFreeNorm(norm);
-        return slot;
-    }
-    // Resolve errors are take-on-read: this take must stay the next net call after the null resolve.
-    let errText: Int = unsafe {
-        rnx_net_error_text(0 - 1)
-    };
-    let errLen: Int = lowerRawLen(errText);
-    let prefix: Int = 33;
-    let mid: Int = 4;
-    let suffixLen: Int = 2;
-    let total: Int = prefix + len + mid + errLen + suffixLen + 8;
-    let scratch: Int = lowerScratch(total + 8);
-    let madeErr: Int = 0;
-    if scratch != 0 {
-        let buf: Int = scratch + 32;
-        let p: Int = 0;
-        p = lowerPut(buf, p, 68);
-        p = lowerPut(buf, p, 78);
-        p = lowerPut(buf, p, 83);
-        p = lowerPut(buf, p, 32);
-        p = lowerPut(buf, p, 114);
-        p = lowerPut(buf, p, 101);
-        p = lowerPut(buf, p, 115);
-        p = lowerPut(buf, p, 111);
-        p = lowerPut(buf, p, 108);
-        p = lowerPut(buf, p, 117);
-        p = lowerPut(buf, p, 116);
-        p = lowerPut(buf, p, 105);
-        p = lowerPut(buf, p, 111);
-        p = lowerPut(buf, p, 110);
-        p = lowerPut(buf, p, 32);
-        p = lowerPut(buf, p, 102);
-        p = lowerPut(buf, p, 97);
-        p = lowerPut(buf, p, 105);
-        p = lowerPut(buf, p, 108);
-        p = lowerPut(buf, p, 101);
-        p = lowerPut(buf, p, 100);
-        p = lowerPut(buf, p, 32);
-        p = lowerPut(buf, p, 102);
-        p = lowerPut(buf, p, 111);
-        p = lowerPut(buf, p, 114);
-        p = lowerPut(buf, p, 32);
-        p = lowerPut(buf, p, 104);
-        p = lowerPut(buf, p, 111);
-        p = lowerPut(buf, p, 115);
-        p = lowerPut(buf, p, 116);
-        p = lowerPut(buf, p, 32);
-        p = lowerPut(buf, p, 96);
-        p = lowerPutBytes(buf, p, data, len);
-        p = lowerPut(buf, p, 96);
-        p = lowerPut(buf, p, 58);
-        p = lowerPut(buf, p, 32);
-        if errText != 0 {
-            p = lowerPutBytes(buf, p, errText + 32, errLen);
-        }
-        madeErr = unsafe {
-            rnx_string_from_utf8(buf, p)
-        };
-        unsafe {
-            free(scratch);
-        }
-    }
-    let rcErr: Int = unsafe {
-        __rnx_dns_entry_complete(slot, 0, madeErr)
-    };
-    let ignoredErr: Int = rcErr;
-    if madeErr != 0 {
-        unsafe {
-            lowerStrFree(madeErr);
-        }
-    }
-    if errText != 0 {
-        unsafe {
-            lowerStrFree(errText);
-        }
-    }
+    let ignoredSubmit: Int = rcSubmit;
     unsafe {
         free(tmp);
     }

@@ -13576,3 +13576,178 @@ the take-error instant and the cancel window as explicit
 arms. After that, the DNS worker submission entry so
 `rnx_dns_lookup_start` can complete on the Rust FIFO
 worker instead of synchronously.
+
+## Slice 10bj: named connect pending settles and dns FIFO submission
+
+The substrate slice landed at HEAD 21982049:
+`__rnx_reactor_pending_start` mints the handle and the
+`None` pending row, `__rnx_reactor_pending_fail` writes
+the message once and wakes, `__rnx_reactor_pending_succeed`
+adopts a caller fd into the preminted handle (prepare
+arms leave the pending row `None` with the caller fd
+open; the register arm settles the register text), and
+`__rnx_dns_submit` enqueues a DNS entry on the existing
+FIFO worker. Reader semantics verified in reactor.rs
+before coding: `net_take_error` needs a table row (-1
+both pending and after fail), `net_error_text(handle)`
+takes the pending message once leaving `Some("")`, and
+`net_close` removes the pending row and returns -1.
+
+### Job model decision: no job thread from lib objects
+
+The internal connect job runs on the single DNS FIFO
+worker, so a wrapper thread would not preserve
+cross-ordering against dns_lookup completions; there is
+also no generic worker submission entry, and resolving
+through a dns entry still needs a continuation thread.
+Thread.spawn was surveyed as the job mechanism and
+does not work from this object: spawn closures resolve
+through the runtime closure registry, which only
+executable builds populate (`__rnx_closure_init` is
+emitted by the executable codegen path; lib objects
+emit thunk symbols with no registration calls), fn
+names are not values in rnx, and trampoline products
+export no dynamic symbols for a dlsym lookup. A
+hand-linked experiment confirmed both halves: a
+capturing closure spawn from a `--lib` object panics
+"unknown closure" in the worker, and the same program
+as a normal product runs correctly because the product
+init registers its closures. The wrapper therefore
+runs the named-connect job inline between
+`pending_start` and the return: texts, handle
+consumption, and the register arm match the internal
+job, and the pending window collapses. Spawn failure
+has no arm to define because no spawn happens; the
+inline path is the only path. Named dns takes the
+substrate FIFO worker, so its ordering is exact.
+
+### Per-symbol shapes as implemented
+
+- `rnx_dns_lookup_start`: literal arm unchanged
+  (entry start, canonical complete inline). Named arm
+  is now `__rnx_dns_entry_start` plus
+  `__rnx_dns_submit(slot, host)`; a -1 submit return
+  already carries the spawn-failure error in the
+  entry, and the slot id returns either way, matching
+  the Rust body. The synchronous resolve and its
+  hand-built error text are deleted.
+- `rnx_net_connect_start`: literal arm unchanged
+  (10bh: port check, nonblocking connect, adopt).
+  Named arm mints the pending handle, copies the host
+  substrate string, and runs the job inline: resolve
+  through `__rnx_dns_resolve_ip` (null takes the
+  reason with `rnx_net_error_text(-1)` as the next net
+  call on the same thread, straight-line, then
+  `pending_fail` with that text: the substrate note
+  already holds the full `cannot resolve ...` reason,
+  so no second wrap), port check through the shared
+  invalid-port text builder, nonblocking connect
+  (0 or EINPROGRESS proceeds), then
+  `pending_succeed`: success transfers ownership, the
+  register arm has already settled the pending text
+  and the wrapper closes its fd, and the prepare arm
+  is told apart by the substrate last-error text it
+  notes (`reactor adopt failed: ...`), which the job
+  takes and passes to `pending_fail` after closing
+  its fd. Any other connect errno closes the fd and
+  fails with the shared `connect failed: ...` text.
+  The 10bh text builders now return substrate strings
+  (`lowerNetMakeInvalidPortText`,
+  `lowerNetMakeVerbErrText`) with the note helpers as
+  thin delegates, so bind and literal texts are
+  byte-identical to 10bh.
+
+### Equivalence evidence
+
+The differential probe is one rnx product (raw native
+imports, loopback only) built stock and with
+`--trampoline-archive`, in `target/10bj-out/probe/`
+(scratch). Arms run cancel-first in a fresh process:
+dns FIFO blockers (200 invalid submits) fill the Rust
+worker so the internal job cannot settle before the
+cancel, and no `*_wait` has spawned the reactor thread
+yet when bind+cancel run. With the wrapper entries
+temporarily covered, every settled arm is
+byte-identical to stock (modulo ephemeral ports and
+the fd lines below): cancel bind/cancel returns 0/0,
+landed take and fresh wait 0 after release, fail text
+taken once then empty with wait -1 and take -1, named
+bad-port text through the pending row, refused named
+connect text `connect failed: Connection refused (os
+error 111)` with take polling to 111, dns literal,
+empty, FIFO (invalid first, localhost second), and
+dns cancel (-4 wait, ip lands) texts, literal pair
+roundtrip, and bad-port/bind texts. The only
+functional diffs are the two predicted transients:
+`pre_take` reads 0 on the wrapper (job already settled
+inline) against -1 on stock (job still pending), in
+the cancel arm and the succeed take arm. Fd counts
+differ by one reactor (+4 fds: three eventpoll-labeled
+dups and one eventfd, stable across repeated runs).
+Root cause is substrate-side: `dns_submit_entry`
+completes through `dns_entry_complete`, whose
+`reactor_for_ref` calls `current_reactor()` on the DNS
+worker thread and lazily creates a second reactor
+there; the internal job captures `inner` and creates
+none. The HEAD (10bh) trampoline build matches stock
+fd counts, so the delta is new with FIFO submission.
+
+Decision corpora are unchanged: the gated dump diffs
+byte-identical against the 10bf fixture (md5
+`a704d4de1913284b1ecc2c338af6658a`). Targeted subsets
+on the stable binary copy: `loweringNet` 10 passed,
+`loweringDns` 2 passed, `loweringFs` 18 passed,
+`loweringPrint` 10 passed. The wrapper object exports
+the same covered set and references the pending trio
+and dns_submit; the temporary-cover probe binary is
+the nm evidence shape (defined T for
+`rnx_net_connect_start`, `rnx_dns_lookup_start`).
+
+### Cli verdicts
+
+Neither symbol joins `LOWERING_COVERED` this slice.
+Connect keeps the (a) timing diffs with one step
+closer shape than 10bh (pending handle minted, texts
+settled through the pending row, handle consumed on
+named failure): the cancel window and the take-error
+transient differ by construction until a job thread
+exists in lib objects. Dns is blocked only by the
++4 fd substrate artifact above; every dns arm
+including FIFO order and cancel is byte-identical.
+Filter-survival unit asserts for the pending trio and
+dns_submit imports land with the integration
+mixed-link regression test (named localhost
+connect+send/recv and dns in a trampoline product,
+stock-identical stdout). Observable (a)-vs-internal
+diff table for connect: immediate -1 return on named
+failure (10bh) vs handle plus pending text (now,
+matching internal); cancel during resolve settles -4
+internal, completes before bind wrapper; take_error
+transient -1 internal, settled 0/-1 wrapper.
+
+Accepted limits, named: named connect has no pending
+window (inline job, see above); the resolve-fail take
+and the prepare-arm take read per-reactor last-error
+state, so concurrent failing jobs on different threads
+could cross-take reasons (the internal single worker
+cannot); OOM arms leave the pending row unsettled
+exactly where the 10bh paths returned -1 silently;
+dns FIFO submission carries the +4 fd reactor
+artifact until the substrate captures its reactor at
+submit time.
+
+Stage B remaining after 10bj: `rnx_net_connect_start`
+(named pending window; blocked on lib-object closure
+registration or a substrate generic-job submission
+entry), `rnx_dns_lookup_start` (one substrate reactor
+capture away from covered), and the reactor
+request-table, task-bind, and TLS classes behind them.
+
+Recommended next slice: substrate, in `compiler/runtime`
+(first the one-line reactor capture in
+`dns_submit_entry` so the worker completion creates no
+second reactor; then lib-object closure registration
+or a generic FIFO job entry that runs a registered
+wrapper job, which unblocks the connect pending
+window), then re-run this probe with both symbols
+covered and the fd and pre_take arms as the gate.
