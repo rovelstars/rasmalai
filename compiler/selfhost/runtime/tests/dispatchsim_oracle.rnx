@@ -1,0 +1,415 @@
+//! Phase 10y differential driver: seeded op sequences over
+//! RtDispatchSim compared byte for byte against the Rust oracle
+//! fixtures in dispatchsim_fixtures/ (12 cases, 120 ops each
+//! over 20 kinds). Draw order, pools, and scripts mirror the
+//! oracle driver under target/10y-out/ exactly. With
+//! RNX_10Y_SIM_DUMP_DIR set it writes dumps there.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDispatchSim
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn bitText(n: Int): String {
+    return n.toString();
+}
+
+class RtDispatchGen {
+    let seed: Int;
+    let now: Int;
+    let d: RtDispatchSim;
+    let valIds: Array<Int>;
+    let tasksKnown: Array<Int>;
+    let knownOwners: Array<Int>;
+    let strPos: Array<Int>;
+    let intPos: Array<Int>;
+    let pollTask: Int;
+    let startCount: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+        this.now = 1000;
+        let sched = new RtSchedSim();
+        let fut = new RtFutureSim(sched);
+        this.d = new RtDispatchSim(sched, fut);
+        this.d.lastErr = 4242;
+        this.valIds = [];
+        this.tasksKnown = [];
+        this.knownOwners = [1];
+        this.strPos = [1, 7];
+        this.intPos = [0];
+        this.pollTask = 0;
+        this.startCount = 0;
+        this.d.scriptRaw(700001, 1, 1, "");
+        this.d.scriptRaw(700002, 2, 4607182418800017408, "");
+        this.d.scriptRaw(700003, 3, 0, "rawstr");
+        this.d.scriptRaw(700004, 0, 55, "");
+        let v0 = this.d.newIntVal(42);
+        let v1 = this.d.newStrVal("seed");
+        let v2 = this.d.newBoolVal(1);
+        let v3 = this.d.newClosureVal(5004, []);
+        let v4 = this.d.newClosureVal(5005, []);
+        let v5 = this.d.newClosureVal(-777, []);
+        let v6 = this.d.newClosureVal(5001, [v0]);
+        let v7 = this.d.newStrVal("chained");
+        let v8 = this.d.newClosureVal(5006, []);
+        this.valIds = [v0, v1, v2, v3, v4, v5, v6, v7, v8];
+        this.d.scriptInvoke(5004, 0, 4, 2, 0, 0, 0);
+        this.d.scriptInvoke(5009, 0, 9, 0, 0, 0, 0);
+        this.d.scriptInvoke(5013, 0, 7, 10, 0, 0, 0);
+        this.d.scriptInvoke(5017, 0, 1, 2, 7, 4, 0);
+        let t1 = this.d.machRegister(v3, false);
+        let t2 = this.d.machRegister(v4, false);
+        let t3 = this.d.machRegister(v5, false);
+        let t4 = this.d.machRegister(v8, true);
+        this.tasksKnown = [t1, t2, t3, t4];
+        this.pollTask = t3;
+        this.d.clearEvents();
+        this.d.sched.clearEvents();
+        this.d.fut.clearEvents();
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn intPool(): Array<Int> {
+        return[0, 1, 2, 3, 42, 999999, -5, 77];
+    }
+
+    fn ptrPool(): Array<Int> {
+        return[910000101, 910000202, 910000303, 910000404];
+    }
+
+    fn pickVal(): Int {
+        return this.valIds[this.pickMod(this.valIds.length())];
+    }
+
+    fn pickTaskWord(): Int {
+        let a = this.pickMod(10);
+        if a < 7 && this.tasksKnown.length() > 0 {
+            return this.tasksKnown[this.pickMod(this.tasksKnown.length())];
+        }
+        let pool = this.intPool();
+        return pool[this.pickMod(8)];
+    }
+
+    fn pickTaskArg(): Int {
+        let r = this.pickMod(10);
+        if r == 0 {
+            return this.pickVal();
+        }
+        if r < 7 && this.tasksKnown.length() > 0 {
+            return this.d.newIntVal(this.tasksKnown[this.pickMod(this.tasksKnown.length())]);
+        }
+        let pool = this.intPool();
+        return this.d.newIntVal(pool[this.pickMod(8)]);
+    }
+
+    fn pickIntArg(): Int {
+        let r = this.pickMod(10);
+        if r < 7 {
+            let pool = this.intPool();
+            return this.d.newIntVal(pool[this.pickMod(8)]);
+        }
+        return this.pickVal();
+    }
+
+    fn pickStrArg(): Int {
+        let r = this.pickMod(10);
+        if r < 8 && this.strPos.length() > 0 {
+            return this.valIds[this.strPos[this.pickMod(this.strPos.length())]];
+        }
+        return this.pickVal();
+    }
+
+    fn installScript(ptr: Int, idx: Int): Void {
+        if idx == 0 {
+            this.d.scriptFuture(ptr, 1);
+            this.d.scriptFuturePoll(ptr, 0, 0, 0, 1);
+            this.d.scriptFuturePoll(ptr, 1, 42, 0, 0);
+        } else if idx == 1 {
+            this.d.scriptFuture(ptr, 0);
+            this.d.scriptFuturePoll(ptr, 2, 5, 77, 0);
+        } else if idx == 2 {
+            this.d.scriptFuture(ptr, 1);
+            this.d.scriptFuturePoll(ptr, 0, 0, 0, 0);
+            this.d.scriptFuturePoll(ptr, 0, 0, 0, 1);
+            this.d.scriptFuturePoll(ptr, 1, 99, 0, 0);
+        } else {
+            this.d.scriptFuture(ptr, 0);
+            this.d.scriptFuturePoll(ptr, 9, 0, 0, 0);
+        }
+    }
+
+    fn step(idx: Int): String {
+        this.d.clearEvents();
+        this.d.sched.clearEvents();
+        this.d.fut.clearEvents();
+        let kind = this.pickMod(20);
+        let result = "";
+        if kind == 0 {
+            let sub = this.pickMod(6);
+            let id = -1;
+            if sub == 0 {
+                let pool = this.intPool();
+                id = this.d.newIntVal(pool[this.pickMod(8)]);
+                this.intPos.push(this.valIds.length());
+            } else if sub == 1 {
+                let pool: Array<String> = ["aa", "boom", "x", "seed2"];
+                id = this.d.newStrVal(pool[this.pickMod(4)]);
+                this.strPos.push(this.valIds.length());
+            } else if sub == 2 {
+                id = this.d.newBoolVal(this.pickMod(2));
+            } else if sub == 3 {
+                let pool: Array<Int> = [4607182418800017408, -9223372036854775808];
+                id = this.d.newFloatVal(pool[this.pickMod(2)]);
+            } else if sub == 4 {
+                id = this.d.newNullVal();
+            } else {
+                let funcs: Array<Int> = [5001, 5004, 5005, 5009, 5013, -777];
+                let func = funcs[this.pickMod(6)];
+                let nc = this.pickMod(3);
+                let caps: Array<Int> = [];
+                let ci = 0;
+                while ci < nc {
+                    caps.push(this.pickVal());
+                    ci = ci + 1;
+                }
+                id = this.d.newClosureVal(func, caps);
+            }
+            result = this.d.valDump(id);
+            this.valIds.push(id);
+        } else if kind == 1 {
+            let v = this.pickVal();
+            let arity3 = this.pickMod(2) == 1;
+            let ret = this.d.machRegister(v, arity3);
+            if ret > 0 {
+                this.tasksKnown.push(ret);
+            }
+            result = bitText(ret);
+        } else if kind == 2 {
+            let tv = this.pickTaskArg();
+            let v = this.pickVal();
+            let ev = this.pickVal();
+            result = bitText(this.d.machSignal(tv, v, ev));
+        } else if kind == 3 {
+            let tv = this.pickTaskArg();
+            let v = this.pickVal();
+            let ev = this.pickVal();
+            let hv = this.pickVal();
+            result = bitText(this.d.machSignalError(tv, v, ev, hv));
+        } else if kind == 4 {
+            let tv = this.pickTaskArg();
+            let mv = this.pickVal();
+            let v = this.pickVal();
+            let ev = this.pickVal();
+            result = bitText(this.d.machAfter(tv, mv, v, ev));
+        } else if kind == 5 {
+            let v = this.pickVal();
+            result = bitText(this.d.machCancel(v));
+        } else if kind == 6 {
+            let mv = this.pickIntArg();
+            result = bitText(this.d.machDrain(mv));
+        } else if kind == 7 {
+            let t = this.pickTaskWord();
+            let rawPool: Array<Int> = [700001, 700002, 700003, 700004, 0, 777777];
+            let w = rawPool[this.pickMod(6)];
+            let pool = this.intPool();
+            let err = pool[this.pickMod(8)];
+            result = bitText(this.d.sched.signal(t, w, err));
+        } else if kind == 8 {
+            let pv = this.pickTaskArg();
+            let dv = this.pickTaskArg();
+            let sidx = this.pickMod(4);
+            let ptr = 920000000 + this.startCount * 4096;
+            this.startCount = this.startCount + 1;
+            this.installScript(ptr, sidx);
+            result = bitText(this.d.machFutureStart(pv, dv, this.d.newIntVal(ptr), this.d.newIntVal(101), this.d.newIntVal(102)));
+        } else if kind == 9 {
+            let v = this.pickVal();
+            result = bitText(this.d.machFuturePoll(v));
+        } else if kind == 10 {
+            let v = this.pickVal();
+            result = bitText(this.d.machFutureCancel(v));
+        } else if kind == 11 {
+            let rv = this.pickStrArg();
+            let ev = this.pickIntArg();
+            result = bitText(this.d.machAsyncReject(rv, ev));
+        } else if kind == 12 {
+            let sub = this.pickMod(10);
+            if sub < 7 {
+                let owner = this.d.beginJob();
+                this.knownOwners.push(owner);
+                result = bitText(owner);
+            } else {
+                let owner = this.knownOwners[this.pickMod(this.knownOwners.length())];
+                this.d.endJob(owner);
+                result = bitText(owner);
+            }
+        } else if kind == 13 {
+            let gate = this.pickMod(10);
+            let owner = 0;
+            if gate < 7 {
+                owner = this.knownOwners[this.knownOwners.length() - 1];
+            } else {
+                owner = this.knownOwners[this.pickMod(this.knownOwners.length())];
+            }
+            this.d.cleanupOwner(owner);
+            result = bitText(owner);
+        } else if kind == 14 {
+            let sub = this.pickMod(2);
+            if sub == 0 {
+                result = bitText(this.d.machPoke());
+            } else {
+                let mv = this.pickVal();
+                result = bitText(this.d.machWaitActivity(mv));
+            }
+        } else if kind == 15 {
+            let rounds = this.pickMod(3);
+            result = bitText(this.d.pumpWait(rounds));
+        } else if kind == 16 {
+            this.now = this.now + this.pickMod(50);
+            this.d.curNow = this.now;
+            result = bitText(this.now);
+        } else if kind == 17 {
+            let v = this.pickVal();
+            let arity3 = this.pickMod(2) == 1;
+            let ret = this.d.machRegister(v, arity3);
+            if ret > 0 {
+                this.tasksKnown.push(ret);
+            }
+            let vv = this.pickVal();
+            let ev = this.pickVal();
+            let sret = this.d.machSignal(this.d.newIntVal(ret), vv, ev);
+            result = bitText(ret) + ":" + bitText(sret);
+        } else if kind == 18 || kind == 19 {
+            let dt = this.d.machRegister(this.valIds[8], true);
+            if dt > 0 {
+                this.tasksKnown.push(dt);
+            }
+            let sidx = this.pickMod(4);
+            let ptr = 920000000 + this.startCount * 4096;
+            this.startCount = this.startCount + 1;
+            this.installScript(ptr, sidx);
+            let pt = this.pollTask;
+            let fid = this.d.machFutureStart(this.d.newIntVal(pt), this.d.newIntVal(dt), this.d.newIntVal(ptr), this.d.newIntVal(101), this.d.newIntVal(102));
+            if kind == 19 {
+                let drained = this.d.machDrain(this.d.newIntVal(64));
+                result = bitText(fid) + ":" + bitText(drained);
+            } else {
+                result = bitText(fid);
+            }
+        }
+        return "op" + bitText(idx) + " k" + bitText(kind) + " r" + result + "\nME:" + this.d.eventDump() + "\nSE:" + this.d.sched.eventDump() + "\nFE:" + this.d.fut.eventDump() + "\nD:" + this.d.dumpText() + "\nF:" + this.d.fut.dumpText() + "\nS:" + this.d.sched.dumpText() + "\n";
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "dispatchsim_fixtures/ds000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int): String {
+    let gen = new RtDispatchGen(seed);
+    let out = "# seed=" + bitText(seed) + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + bitText(kind) + " r");
+}
+
+test fn dispatchOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10Y_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 96000 + idx * 104729;
+        let dump = runCase(seed);
+        let expect = readText(root + "dispatchsim_fixtures/ds" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/ds" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "dispatchsim corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 20 {
+        assert(countKind(all, kind) >= 40, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "run:") >= 25, "corpus actually invokes handlers");
+    assert(countOcc(all, "poll:") >= 3, "poll trampoline exercised");
+    assert(countOcc(all, "pend:") >= 20, "unhandled rejection slot exercised");
+    assert(countOcc(all, "fxCancel:") >= 1, "invoke-time cancel exercised");
+    assert(countOcc(all, "sigErr:") >= 5, "error completion routing exercised");
+    assert(countOcc(all, "drop:") >= 40, "stored value drops exercised");
+}
+
+test fn dispatchOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10Y_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

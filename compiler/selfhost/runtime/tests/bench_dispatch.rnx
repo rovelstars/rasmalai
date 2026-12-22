@@ -1,0 +1,47 @@
+//! Phase 10y perf smoke: machine dispatch throughput
+//! (register, signal, take-one drain, timer after/promote)
+//! against the Rust oracle bench mode under target/10y-out/.
+//! 20 rounds on a fresh sim per round.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDispatchSim
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchDispatchThroughput(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sched = new RtSchedSim();
+        let fut = new RtFutureSim(sched);
+        let d = new RtDispatchSim(sched, fut);
+        let cl = d.newClosureVal(5001, []);
+        let i = 0;
+        while i < 1000 {
+            let task = d.machRegister(cl, false);
+            checksum = checksum * 31 + task;
+            let sret = d.machSignal(d.newIntVal(task), d.newIntVal(i), d.newIntVal(0));
+            checksum = checksum * 31 + sret;
+            i = i + 1;
+        }
+        let drained = d.machDrain(d.newIntVal(100000));
+        checksum = checksum * 31 + drained;
+        let j = 0;
+        while j < 500 {
+            let task2 = d.machRegister(cl, false);
+            checksum = checksum * 31 + task2;
+            let tret = d.machAfter(d.newIntVal(task2), d.newIntVal(j % 50), d.newIntVal(7000 + j), d.newIntVal(0));
+            checksum = checksum * 31 + tret;
+            j = j + 1;
+        }
+        d.curNow = d.curNow + 49;
+        let drained2 = d.machDrain(d.newIntVal(100000));
+        checksum = checksum * 31 + drained2;
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_dispatch ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == -1342742182763676592, "bench checksum stable");
+}

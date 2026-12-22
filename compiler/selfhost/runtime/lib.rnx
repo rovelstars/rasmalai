@@ -19394,3 +19394,936 @@ export class RtDrainSim {
         return count;
     }
 }
+
+export class RtDispatchSim {
+    let sched: RtSchedSim;
+    let fut: RtFutureSim;
+    let drain: RtDrainSim;
+    let events: Array<String>;
+    let curOwner: Int;
+    let nextOwner: Int;
+    let curNow: Int;
+    let tokNext: Int;
+    let boxSeq: Int;
+    let boxFail: Bool;
+    let valKind: Array<Int>;
+    let valWord: Array<Int>;
+    let valText: Array<String>;
+    let valFunc: Array<Int>;
+    let capVal: Array<Int>;
+    let capRef: Array<Int>;
+    let tasksBox: Array<Int>;
+    let tasksTask: Array<Int>;
+    let tasksVal: Array<Int>;
+    let tasksOwner: Array<Int>;
+    let byIdTask: Array<Int>;
+    let byIdBox: Array<Int>;
+    let tokWord: Array<Int>;
+    let tokTask: Array<Int>;
+    let tokOwner: Array<Int>;
+    let svTok: Array<Int>;
+    let svVal: Array<Int>;
+    let pendReason: String;
+    let pendHandle: Int;
+    let hasPend: Bool;
+    let lastErr: Int;
+    let waitVals: Array<Int>;
+    let waitIdx: Int;
+    let rawWord: Array<Int>;
+    let rawTag: Array<Int>;
+    let rawPay: Array<Int>;
+    let rawText: Array<String>;
+    let invFunc: Array<Int>;
+    let invOrd: Array<Int>;
+    let invKind: Array<Int>;
+    let invA: Array<Int>;
+    let invB: Array<Int>;
+    let invC: Array<Int>;
+    let invD: Array<Int>;
+    let invFuncs: Array<Int>;
+    let invCounts: Array<Int>;
+    let futPtr: Array<Int>;
+    let futSaves: Array<Int>;
+    let fsPtr: Array<Int>;
+    let fsFlag: Array<Int>;
+    let fsValue: Array<Int>;
+    let fsError: Array<Int>;
+    let fsWakes: Array<Int>;
+    let pumpSettled: Bool;
+    let totalInvokes: Int;
+
+    init(sched: RtSchedSim, fut: RtFutureSim) {
+        this.sched = sched;
+        this.fut = fut;
+        this.drain = new RtDrainSim(sched, fut);
+        this.events = [];
+        this.curOwner = 0;
+        this.nextOwner = 1;
+        this.curNow = 1000;
+        this.tokNext = 1;
+        this.boxSeq = 0;
+        this.boxFail = false;
+        this.valKind = [];
+        this.valWord = [];
+        this.valText = [];
+        this.valFunc = [];
+        this.capVal = [];
+        this.capRef = [];
+        this.tasksBox = [];
+        this.tasksTask = [];
+        this.tasksVal = [];
+        this.tasksOwner = [];
+        this.byIdTask = [];
+        this.byIdBox = [];
+        this.tokWord = [];
+        this.tokTask = [];
+        this.tokOwner = [];
+        this.svTok = [];
+        this.svVal = [];
+        this.pendReason = "";
+        this.pendHandle = 0;
+        this.hasPend = false;
+        this.lastErr = 0;
+        this.waitVals = [];
+        this.waitIdx = 0;
+        this.rawWord = [];
+        this.rawTag = [];
+        this.rawPay = [];
+        this.rawText = [];
+        this.invFunc = [];
+        this.invOrd = [];
+        this.invKind = [];
+        this.invA = [];
+        this.invB = [];
+        this.invC = [];
+        this.invD = [];
+        this.invFuncs = [];
+        this.invCounts = [];
+        this.futPtr = [];
+        this.futSaves = [];
+        this.fsPtr = [];
+        this.fsFlag = [];
+        this.fsValue = [];
+        this.fsError = [];
+        this.fsWakes = [];
+        this.pumpSettled = false;
+        this.totalInvokes = 0;
+        let w = 0;
+        while w < 64 {
+            this.waitVals.push(w % 3);
+            w = w + 1;
+        }
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn newVal(kind: Int, word: Int, text: String, func: Int): Int {
+        this.valKind.push(kind);
+        this.valWord.push(word);
+        this.valText.push(text);
+        this.valFunc.push(func);
+        return this.valKind.length() - 1;
+    }
+
+    fn newIntVal(word: Int): Int {
+        return this.newVal(0, word, "", 0);
+    }
+
+    fn newStrVal(text: String): Int {
+        return this.newVal(1, 0, text, 0);
+    }
+
+    fn newBoolVal(word: Int): Int {
+        return this.newVal(2, word, "", 0);
+    }
+
+    fn newFloatVal(bits: Int): Int {
+        return this.newVal(3, bits, "", 0);
+    }
+
+    fn newNullVal(): Int {
+        return this.newVal(4, 0, "", 0);
+    }
+
+    fn newClosureVal(func: Int, caps: Array<Int>): Int {
+        let id = this.newVal(5, 0, "", func);
+        let i = 0;
+        while i < caps.length() {
+            this.capVal.push(id);
+            this.capRef.push(caps[i]);
+            i = i + 1;
+        }
+        return id;
+    }
+
+    fn valDump(id: Int): String {
+        let kind = this.valKind[id];
+        if kind == 0 {
+            return "I" + this.valWord[id].toString();
+        }
+        if kind == 1 {
+            return "S" + this.valText[id];
+        }
+        if kind == 2 {
+            if this.valWord[id] != 0 {
+                return "B1";
+            }
+            return "B0";
+        }
+        if kind == 3 {
+            return "F" + this.valWord[id].toString();
+        }
+        if kind == 4 {
+            return "N";
+        }
+        let s = "C" + this.valFunc[id].toString() + "[";
+        let first = true;
+        let i = 0;
+        while i < this.capVal.length() {
+            if this.capVal[i] == id {
+                if !first {
+                    s = s + ";";
+                }
+                first = false;
+                s = s + this.valDump(this.capRef[i]);
+            }
+            i = i + 1;
+        }
+        return s + "]";
+    }
+
+    fn schedOwner(): Int {
+        if this.curOwner != 0 {
+            return this.curOwner;
+        }
+        let nxt = this.nextOwner;
+        this.nextOwner = this.nextOwner + 1;
+        this.curOwner = nxt;
+        return nxt;
+    }
+
+    fn beginJob(): Int {
+        let owner = this.nextOwner;
+        this.nextOwner = this.nextOwner + 1;
+        this.curOwner = owner;
+        return owner;
+    }
+
+    fn setOwner(owner: Int): Void {
+        this.curOwner = owner;
+    }
+
+    fn findBox(box: Int): Int {
+        let i = 0;
+        while i < this.tasksBox.length() {
+            if this.tasksBox[i] == box {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn findTaskRow(task: Int): Int {
+        let i = 0;
+        while i < this.byIdTask.length() {
+            if this.byIdTask[i] == task {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn findTok(word: Int): Int {
+        let i = 0;
+        while i < this.tokWord.length() {
+            if this.tokWord[i] == word {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn findSv(word: Int): Int {
+        let i = 0;
+        while i < this.svTok.length() {
+            if this.svTok[i] == word {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn removeAtInt(arr: Array<Int>, at: Int): Void {
+        let rebuilt: Array<Int> = [];
+        let j = 0;
+        while j < arr.length() {
+            if j != at {
+                rebuilt.push(arr[j]);
+            }
+            j = j + 1;
+        }
+        let k = 0;
+        while k < rebuilt.length() {
+            arr[k] = rebuilt[k];
+            k = k + 1;
+        }
+        while arr.length() > rebuilt.length() {
+            arr.pop();
+        }
+    }
+
+    fn dropValEvent(id: Int): Void {
+        this.events.push("drop:" + this.valDump(id));
+    }
+
+    fn storeValue(id: Int): Int {
+        let n = this.tokNext;
+        this.tokNext = this.tokNext + 1;
+        let token = 4611686018427387904 | (n << 3);
+        this.events.push("retain:" + this.valDump(id));
+        this.svTok.push(token);
+        this.svVal.push(id);
+        return token;
+    }
+
+    fn svTake(word: Int): Int {
+        let at = this.findSv(word);
+        if at < 0 {
+            return -1;
+        }
+        let v = this.svVal[at];
+        this.removeAtInt(this.svTok, at);
+        this.removeAtInt(this.svVal, at);
+        return v;
+    }
+
+    fn tokInsert(word: Int, task: Int, owner: Int): Void {
+        this.tokWord.push(word);
+        this.tokTask.push(task);
+        this.tokOwner.push(owner);
+    }
+
+    fn forgetToken(word: Int): Void {
+        let at = this.findTok(word);
+        if at >= 0 {
+            this.removeAtInt(this.tokWord, at);
+            this.removeAtInt(this.tokTask, at);
+            this.removeAtInt(this.tokOwner, at);
+        }
+    }
+
+    fn forgetTokensForTask(task: Int): Void {
+        let toks: Array<Int> = [];
+        let i = 0;
+        while i < this.tokWord.length() {
+            if this.tokTask[i] == task {
+                toks.push(this.tokWord[i]);
+            }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < toks.length() {
+            this.forgetToken(toks[j]);
+            j = j + 1;
+        }
+        let k = 0;
+        while k < toks.length() {
+            let v = this.svTake(toks[k]);
+            if v >= 0 {
+                this.dropValEvent(v);
+            }
+            k = k + 1;
+        }
+    }
+
+    fn removeTaskRow(box: Int): Int {
+        let at = this.findBox(box);
+        if at < 0 {
+            return -1;
+        }
+        let v = this.tasksVal[at];
+        this.removeAtInt(this.tasksBox, at);
+        this.removeAtInt(this.tasksTask, at);
+        this.removeAtInt(this.tasksVal, at);
+        this.removeAtInt(this.tasksOwner, at);
+        return v;
+    }
+
+    fn removeById(task: Int): Void {
+        let at = this.findTaskRow(task);
+        if at >= 0 {
+            this.removeAtInt(this.byIdTask, at);
+            this.removeAtInt(this.byIdBox, at);
+        }
+    }
+
+    fn relAnyMach(word: Int): Void {
+        this.sched.events.push("releaseAny:" + word.toString());
+    }
+
+    fn scriptFuture(ptr: Int, saves: Int): Void {
+        this.futPtr.push(ptr);
+        this.futSaves.push(saves);
+    }
+
+    fn scriptFuturePoll(ptr: Int, flag: Int, value: Int, error: Int, wakes: Int): Void {
+        this.fsPtr.push(ptr);
+        this.fsFlag.push(flag);
+        this.fsValue.push(value);
+        this.fsError.push(error);
+        this.fsWakes.push(wakes);
+    }
+
+    fn scriptRaw(word: Int, tag: Int, payload: Int, text: String): Void {
+        this.rawWord.push(word);
+        this.rawTag.push(tag);
+        this.rawPay.push(payload);
+        this.rawText.push(text);
+    }
+
+    fn scriptInvoke(func: Int, ord: Int, kind: Int, a: Int, b: Int, c: Int, d: Int): Void {
+        this.invFunc.push(func);
+        this.invOrd.push(ord);
+        this.invKind.push(kind);
+        this.invA.push(a);
+        this.invB.push(b);
+        this.invC.push(c);
+        this.invD.push(d);
+    }
+
+    fn nextOrdinal(func: Int): Int {
+        let at = rtSyncFindInt(this.invFuncs, func);
+        if at < 0 {
+            this.invFuncs.push(func);
+            this.invCounts.push(0);
+            at = this.invFuncs.length() - 1;
+        }
+        let ord = this.invCounts[at];
+        this.invCounts[at] = ord + 1;
+        return ord;
+    }
+
+    fn execInvokeFx(kind: Int, a: Int, b: Int, c: Int, d: Int): Void {
+        if kind == 1 {
+            let ret = this.machSignal(this.newIntVal(a), b, this.newIntVal(c));
+            this.events.push("fxSig:" + a.toString() + ":" + ret.toString());
+        } else if kind == 2 {
+            let ret = this.machSignalError(this.newIntVal(a), b, this.newIntVal(c), this.newIntVal(d));
+            this.events.push("fxSigErr:" + a.toString() + ":" + ret.toString());
+        } else if kind == 3 {
+            let ret = this.machAfter(this.newIntVal(a), this.newIntVal(b), c, this.newIntVal(d));
+            this.events.push("fxAfter:" + a.toString() + ":" + ret.toString());
+        } else if kind == 4 {
+            let ret = this.machCancel(this.newIntVal(a));
+            this.events.push("fxCancel:" + a.toString() + ":" + ret.toString());
+        } else if kind == 5 {
+            let ret = this.fut.futurePoll(a);
+            this.events.push("fxFutPoll:" + a.toString() + ":" + ret.toString());
+        } else if kind == 6 {
+            let ret = this.fut.wakeSaved(a);
+            this.events.push("fxWakeSaved:" + a.toString() + ":" + ret.toString());
+        } else if kind == 7 {
+            let ret = this.machDrain(this.newIntVal(a));
+            this.events.push("fxNestDrain:" + a.toString() + ":" + ret.toString());
+        } else if kind == 8 {
+            let ret = this.machRegister(b, c == 1);
+            this.events.push("fxReg:" + b.toString() + ":" + ret.toString());
+        } else if kind == 9 {
+            this.pumpSettled = true;
+            this.events.push("fxSettle");
+        }
+    }
+
+    fn runInvoke(func: Int, argv0: Int, argvDump: String): Void {
+        this.events.push("run:" + func.toString() + ":" + argvDump);
+        this.totalInvokes = this.totalInvokes + 1;
+        if func == -777 {
+            let w = 0;
+            if this.valKind[argv0] == 0 {
+                w = this.valWord[argv0];
+            }
+            let ret = this.fut.futurePoll(w);
+            this.events.push("poll:" + w.toString() + ":" + ret.toString());
+            return;
+        }
+        let ord = this.nextOrdinal(func);
+        let i = 0;
+        while i < this.invFunc.length() {
+            if this.invFunc[i] == func && this.invOrd[i] == ord {
+                this.execInvokeFx(this.invKind[i], this.invA[i], this.invB[i], this.invC[i], this.invD[i]);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn machRegister(valId: Int, arity3: Bool): Int {
+        if this.valKind[valId] != 5 {
+            return -1;
+        }
+        if this.boxFail {
+            return -1;
+        }
+        let box = 8800000000000 + this.boxSeq * 16;
+        this.boxSeq = this.boxSeq + 1;
+        let owner = this.schedOwner();
+        let task = this.sched.registerTask(box, arity3, owner);
+        this.sched.events.push("closureRelease:" + box.toString());
+        if task > 0 {
+            let i = 0;
+            while i < this.capVal.length() {
+                if this.capVal[i] == valId {
+                    this.events.push("shared:" + this.valDump(this.capRef[i]));
+                }
+                i = i + 1;
+            }
+            this.tasksBox.push(box);
+            this.tasksTask.push(task);
+            this.tasksVal.push(valId);
+            this.tasksOwner.push(owner);
+            this.byIdTask.push(task);
+            this.byIdBox.push(box);
+            this.sched.setTaskOwner(task, owner);
+        }
+        return task;
+    }
+
+    fn machSignal(taskVal: Int, valId: Int, errVal: Int): Int {
+        if this.valKind[taskVal] != 0 {
+            return -1;
+        }
+        if this.valKind[errVal] != 0 {
+            return -1;
+        }
+        let token = this.storeValue(valId);
+        let task = this.valWord[taskVal];
+        let ret = this.sched.signal(task, token, this.valWord[errVal]);
+        if ret == 0 {
+            this.tokInsert(token, task, this.schedOwner());
+        } else {
+            let v = this.svTake(token);
+            if v >= 0 {
+                this.dropValEvent(v);
+            }
+        }
+        return ret;
+    }
+
+    fn machSignalError(taskVal: Int, valId: Int, errVal: Int, errHandleVal: Int): Int {
+        if this.valKind[taskVal] != 0 {
+            return -1;
+        }
+        if this.valKind[errVal] != 0 {
+            return -1;
+        }
+        if this.valKind[errHandleVal] != 0 {
+            return -1;
+        }
+        let token = this.storeValue(valId);
+        let task = this.valWord[taskVal];
+        let ret = this.sched.signalError(task, token, this.valWord[errVal], this.valWord[errHandleVal]);
+        if ret == 0 {
+            this.tokInsert(token, task, this.schedOwner());
+        } else {
+            let v = this.svTake(token);
+            if v >= 0 {
+                this.dropValEvent(v);
+            }
+        }
+        return ret;
+    }
+
+    fn machAfter(taskVal: Int, msVal: Int, valId: Int, errVal: Int): Int {
+        if this.valKind[taskVal] != 0 {
+            return -1;
+        }
+        if this.valKind[msVal] != 0 {
+            return -1;
+        }
+        if this.valKind[errVal] != 0 {
+            return -1;
+        }
+        let token = this.storeValue(valId);
+        let task = this.valWord[taskVal];
+        let ret = this.sched.after(task, this.valWord[msVal], token, this.valWord[errVal], this.curNow);
+        if ret > 0 {
+            this.tokInsert(token, task, this.schedOwner());
+        } else {
+            let v = this.svTake(token);
+            if v >= 0 {
+                this.dropValEvent(v);
+            }
+        }
+        return ret;
+    }
+
+    fn machCancel(idVal: Int): Int {
+        if this.valKind[idVal] != 0 {
+            return -1;
+        }
+        let id = this.valWord[idVal];
+        let at = this.findTaskRow(id);
+        if at >= 0 {
+            let box = this.byIdBox[at];
+            this.removeById(id);
+            this.removeTaskRow(box);
+        }
+        this.forgetTokensForTask(id);
+        return this.sched.cancel(id);
+    }
+
+    fn machPoke(): Int {
+        this.events.push("poke");
+        return 1;
+    }
+
+    fn machWaitActivity(msVal: Int): Int {
+        if this.valKind[msVal] != 0 {
+            return 0;
+        }
+        let ret = 0;
+        if this.waitIdx < this.waitVals.length() {
+            ret = this.waitVals[this.waitIdx];
+            this.waitIdx = this.waitIdx + 1;
+        }
+        this.events.push("wait:" + this.valWord[msVal].toString() + ":" + ret.toString());
+        return ret;
+    }
+
+    fn machFutureStart(pollVal: Int, doneVal: Int, ptrVal: Int, pfVal: Int, dfVal: Int): Int {
+        if this.valKind[pollVal] != 0 {
+            return -1;
+        }
+        if this.valKind[doneVal] != 0 {
+            return -1;
+        }
+        if this.valKind[ptrVal] != 0 {
+            return -1;
+        }
+        if this.valKind[pfVal] != 0 {
+            return -1;
+        }
+        if this.valKind[dfVal] != 0 {
+            return -1;
+        }
+        let ptr = this.valWord[ptrVal];
+        let saves = 0;
+        let si = 0;
+        while si < this.futPtr.length() {
+            if this.futPtr[si] == ptr {
+                saves = this.futSaves[si];
+            }
+            si = si + 1;
+        }
+        let flags: Array<Int> = [];
+        let values: Array<Int> = [];
+        let errors: Array<Int> = [];
+        let wakes: Array<Int> = [];
+        let i = 0;
+        while i < this.fsPtr.length() {
+            if this.fsPtr[i] == ptr {
+                flags.push(this.fsFlag[i]);
+                values.push(this.fsValue[i]);
+                errors.push(this.fsError[i]);
+                wakes.push(this.fsWakes[i]);
+            }
+            i = i + 1;
+        }
+        return this.fut.startScripted(this.valWord[pollVal], this.valWord[doneVal], ptr, this.valWord[pfVal], this.valWord[dfVal], saves == 1, flags, values, errors, wakes);
+    }
+
+    fn machFuturePoll(idVal: Int): Int {
+        if this.valKind[idVal] != 0 {
+            return -1;
+        }
+        return this.fut.futurePoll(this.valWord[idVal]);
+    }
+
+    fn machFutureCancel(idVal: Int): Int {
+        if this.valKind[idVal] != 0 {
+            return -1;
+        }
+        return this.fut.futureCancel(this.valWord[idVal]);
+    }
+
+    fn machAsyncReject(reasonVal: Int, errVal: Int): Int {
+        if this.valKind[reasonVal] == 1 && this.valKind[errVal] == 0 {
+            let errW = this.valWord[errVal];
+            let handle = errW;
+            if handle <= 0 {
+                handle = this.lastErr;
+            }
+            this.pendReason = this.valText[reasonVal];
+            this.pendHandle = handle;
+            this.hasPend = true;
+            this.events.push("pend:" + this.pendReason + ":" + handle.toString());
+        }
+        return 1;
+    }
+
+    fn valueFromRaw(word: Int): Int {
+        if word == 0 {
+            return this.newNullVal();
+        }
+        let i = 0;
+        while i < this.rawWord.length() {
+            if this.rawWord[i] == word {
+                let tag = this.rawTag[i];
+                if tag == 1 {
+                    return this.newBoolVal(this.rawPay[i]);
+                }
+                if tag == 2 {
+                    return this.newFloatVal(this.rawPay[i]);
+                }
+                if tag == 3 {
+                    return this.newStrVal(this.rawText[i]);
+                }
+                return this.newIntVal(this.rawPay[i]);
+            }
+            i = i + 1;
+        }
+        return this.newIntVal(word);
+    }
+
+    fn machDrain(maxVal: Int): Int {
+        if this.valKind[maxVal] != 0 {
+            return -1;
+        }
+        let max = this.valWord[maxVal];
+        let owner = this.schedOwner();
+        let count = 0;
+        let steps = 0;
+        while count < max {
+            if steps >= 1000000 {
+                this.events.push("guardStop");
+                break;
+            }
+            steps = steps + 1;
+            let batch = this.sched.takeNativeCallsFor(1, owner, this.curNow);
+            if batch.length() == 0 {
+                break;
+            }
+            let call = batch[0];
+            let at = this.findBox(call.boxPtr);
+            let entryVal = -1;
+            let entryTask = 0;
+            if at >= 0 {
+                entryVal = this.tasksVal[at];
+                entryTask = this.tasksTask[at];
+                this.removeAtInt(this.tasksBox, at);
+                this.removeAtInt(this.tasksTask, at);
+                this.removeAtInt(this.tasksVal, at);
+                this.removeAtInt(this.tasksOwner, at);
+            }
+            let retained = -1;
+            let argv0 = -1;
+            if call.rawInt {
+                argv0 = this.newIntVal(call.value);
+            } else {
+                this.forgetToken(call.value);
+                let svat = this.findSv(call.value);
+                if svat >= 0 {
+                    retained = this.svVal[svat];
+                    this.removeAtInt(this.svTok, svat);
+                    this.removeAtInt(this.svVal, svat);
+                    argv0 = retained;
+                } else {
+                    argv0 = this.valueFromRaw(call.value);
+                }
+            }
+            if entryVal >= 0 {
+                this.removeById(entryTask);
+                let dump = this.valDump(argv0) + ";" + "I" + call.err.toString();
+                if call.withError {
+                    dump = dump + ";" + "I" + call.error.toString();
+                }
+                let ci = 0;
+                while ci < this.capVal.length() {
+                    if this.capVal[ci] == entryVal {
+                        dump = dump + ";" + this.valDump(this.capRef[ci]);
+                    }
+                    ci = ci + 1;
+                }
+                this.runInvoke(this.valFunc[entryVal], argv0, dump);
+            }
+            if retained >= 0 {
+                this.dropValEvent(retained);
+            }
+            this.sched.events.push("closureRelease:" + call.boxPtr.toString());
+            if !call.rawInt {
+                this.relAnyMach(call.value);
+            }
+            count = count + 1;
+        }
+        return count;
+    }
+
+    fn pumpWait(rounds: Int): Int {
+        this.pumpSettled = false;
+        let used = 0;
+        let total = 0;
+        while used < rounds && !this.pumpSettled {
+            let n = this.machDrain(this.newIntVal(64));
+            total = total + n;
+            used = used + 1;
+            if this.pumpSettled {
+                break;
+            }
+            let w = this.machWaitActivity(this.newIntVal(10));
+            w = w;
+        }
+        return total;
+    }
+
+    fn cleanupOwner(owner: Int): Void {
+        if owner == 0 {
+            return;
+        }
+        let passes = 0;
+        let progress = true;
+        while progress {
+            if passes >= 1000000 {
+                this.events.push("guardStop");
+                break;
+            }
+            passes = passes + 1;
+            progress = false;
+            let calls = this.sched.takeNativeCallsFor(9223372036854775807, owner, this.curNow);
+            let ci = 0;
+            while ci < calls.length() {
+                progress = true;
+                let call = calls[ci];
+                let at = this.findBox(call.boxPtr);
+                if at >= 0 {
+                    let t = this.tasksTask[at];
+                    this.removeAtInt(this.tasksBox, at);
+                    this.removeAtInt(this.tasksTask, at);
+                    this.removeAtInt(this.tasksVal, at);
+                    this.removeAtInt(this.tasksOwner, at);
+                    this.removeById(t);
+                }
+                if !call.rawInt {
+                    this.forgetToken(call.value);
+                    let v = this.svTake(call.value);
+                    if v >= 0 {
+                        this.dropValEvent(v);
+                    }
+                }
+                this.sched.events.push("closureRelease:" + call.boxPtr.toString());
+                if !call.rawInt {
+                    this.relAnyMach(call.value);
+                }
+                ci = ci + 1;
+            }
+            let pendingBoxes: Array<Int> = [];
+            let pendingTasks: Array<Int> = [];
+            let bi = 0;
+            while bi < this.tasksBox.length() {
+                if this.tasksOwner[bi] == owner {
+                    pendingBoxes.push(this.tasksBox[bi]);
+                    pendingTasks.push(this.tasksTask[bi]);
+                }
+                bi = bi + 1;
+            }
+            let pj = 0;
+            while pj < pendingBoxes.length() {
+                this.removeTaskRow(pendingBoxes[pj]);
+                pj = pj + 1;
+            }
+            if pendingBoxes.length() > 0 {
+                progress = true;
+            }
+            let pi = 0;
+            while pi < pendingTasks.length() {
+                let t = pendingTasks[pi];
+                this.removeById(t);
+                this.forgetTokensForTask(t);
+                let ret = this.sched.cancel(t);
+                ret = ret;
+                pi = pi + 1;
+            }
+        }
+        let toks: Array<Int> = [];
+        let ti = 0;
+        while ti < this.tokWord.length() {
+            if this.tokOwner[ti] == owner {
+                toks.push(this.tokWord[ti]);
+            }
+            ti = ti + 1;
+        }
+        let tj = 0;
+        while tj < toks.length() {
+            this.forgetToken(toks[tj]);
+            let v = this.svTake(toks[tj]);
+            if v >= 0 {
+                this.dropValEvent(v);
+            }
+            tj = tj + 1;
+        }
+    }
+
+    fn endJob(owner: Int): Void {
+        this.cleanupOwner(owner);
+        if this.curOwner == owner {
+            this.curOwner = 0;
+        }
+    }
+
+    fn dumpText(): String {
+        let s = "MD[own=" + this.curOwner.toString() + "|nxt=" + this.nextOwner.toString() + "|tok=" + this.tokNext.toString() + "|box=" + this.boxSeq.toString() + "|wait=" + this.waitIdx.toString() + "|inv=" + this.totalInvokes.toString();
+        if this.hasPend {
+            s = s + "|pend=" + this.pendReason + ":" + this.pendHandle.toString();
+        } else {
+            s = s + "|pend=-";
+        }
+        s = s + "]\nT[";
+        let i = 0;
+        while i < this.tasksBox.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + this.tasksBox[i].toString() + ":" + this.tasksTask[i].toString() + ":" + this.valDump(this.tasksVal[i]) + ":" + this.tasksOwner[i].toString();
+            i = i + 1;
+        }
+        s = s + "]\nI[";
+        let j = 0;
+        while j < this.byIdTask.length() {
+            if j > 0 {
+                s = s + ";";
+            }
+            s = s + this.byIdTask[j].toString() + ":" + this.byIdBox[j].toString();
+            j = j + 1;
+        }
+        s = s + "]\nK[";
+        let k = 0;
+        while k < this.tokWord.length() {
+            if k > 0 {
+                s = s + ";";
+            }
+            s = s + this.tokWord[k].toString() + ":" + this.tokTask[k].toString() + ":" + this.tokOwner[k].toString();
+            k = k + 1;
+        }
+        s = s + "]\nV[";
+        let m = 0;
+        while m < this.svTok.length() {
+            if m > 0 {
+                s = s + ";";
+            }
+            s = s + this.svTok[m].toString() + ":" + this.valDump(this.svVal[m]);
+            m = m + 1;
+        }
+        return s + "]";
+    }
+}

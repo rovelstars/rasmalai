@@ -5468,3 +5468,295 @@ registers poll/done tasks and drives drain from
 now exists for it to dispatch into; or the heap-cycle marking
 completion over real `HEAP_TRACK` registration once the
 collections representation substrate lands.
+
+## Slice 10y boundary (recorded before coding)
+
+Survey at HEAD fa1b265d. The deferred "machine/exec Promise
+dispatch" name resolves to three concrete Rust sites, none of
+them in `machine/exec.rs` (the 1,837-line exec loop has no
+Promise, poll, or future handling at all; its only drain is
+`drain_defers`):
+
+- `compiler/runtime/src/machine/builtin.rs` lines 1-212 and
+  the matching dispatch arms (3085-3092, 3828-4037). This is
+  the interpreter bridge: four global tables (`SCHED_TASKS`
+  box to (task, closure Value, owner), `SCHED_BY_ID`,
+  `SCHED_VALUE_TOKENS` token to (task, owner),
+  `SCHED_VALUES` token to stored Value), the token mint
+  (`0x4000000000000000 | (n << 3)`, n from 1, with a machine
+  retain), the owner cell (`sched_owner` lazy, `begin_sched_job`
+  fresh per job), `cleanup_sched_owner` (the job-end sweep:
+  take and discard the owner's ready calls releasing their
+  stored values, cancel the owner's pending tasks forgetting
+  their value tokens, then forget any tokens left for the
+  owner), and `sched_value_from_raw` (the fallback decode of
+  a word no token owns: 0 is Null, TAG_BOOL/TAG_FLOAT/TAG_STR
+  decode by payload, anything else is Int). The arms are
+  shape-driven: `__rnx_future_start/poll/cancel` and
+  `__rnx_sched_register/register3/signal/signal_error/after/
+  cancel/drain` return Int(-1) on a pattern miss (start and
+  signal family store the value and register or drop the
+  token bookkeeping by the native result; register creates a
+  native box with `rnx_closure_new(0, 0)`, registers it,
+  releases it at once, retains the closure's captures into
+  the machine via `shared`, and only then records the rows;
+  `__rnx_async_reject` resolves the handle, sets the pending
+  error, and returns 1 even on a pattern miss).
+- `compiler/runtime/src/native/futures.rs` lines 98-195
+  (10w pocket): the entry points the bridge arms forward to.
+  Poll/done tasks themselves are registered by the callers
+  of `__rnx_future_start`, never by futures.rs: the RustDep
+  bridge (`frontend/src/rustdep/bridge.rs`, the poll
+  trampoline closure registered as `RNX_FUTURE_POLL_FID`)
+  registers the poll task, the generated starter registers
+  the done task arity3, and completion routes
+  `poll_entry` -> cancel poll task -> signal/signal_error
+  the done task. That registration pairing is dispatch
+  shape; the trampoline registration machinery is rustdep's
+  (out of bounds here).
+- Drain-driving decisions. Generated code pumps
+  `__rnx_sched_drain(64)` (the async transform's entry pump
+  in `frontend/src/async_expand.rs`, and stdlib
+  `Promise.wait`'s loop with `wait_activity(1)` between
+  pumps). Inside the interpreter the drain arm reimplements
+  the loop one call at a time: while `count < max`, take
+  exactly one call for the current owner, forget its value
+  token and recover the stored Value (or decode the raw
+  word by the fallback), invoke the recorded closure with
+  `[value, err]` plus the error word when `with_error` plus
+  captures, drop the retained clone, release the box (and
+  the any word when not raw), count. This differs from the
+  native batch drain modeled in 10x: a callback that
+  cancels a still-queued sibling prevents its invocation
+  here, where the native batch has already taken it.
+  `__rnx_sched_poke` always returns 1; `wait_activity` is
+  the condvar substrate.
+
+Dispatch logic (the pocket) versus substrate (stays Rust):
+pocket is the four tables and their insert/remove/drop
+order, the token mint, owner/job bookkeeping including the
+job-end sweep, the arm shape checks and return values, the
+poll/done pairing as recorded rows plus the future start/
+poll/cancel forwarding, completion routing order (take,
+recover, invoke, drop retained, release), the
+unhandled-rejection pending slot (`set_pending_error`:
+reason word stored when the allocation is non-null, handle
+always stored; `resolve_error_handle`: positive passes
+through, else the last-error handle), and the pump decision
+(drain(64), check settled, wait, repeat; bounded in the
+model). Substrate is the exec loop and `run_fn_public`
+invocation itself (invoke bodies are scripts, as in 10x),
+`Value` manipulation (`retain_value`/`drop_value`/`shared`
+become explicit sink events over an explicit value-id
+table; values are modeled, never machine Values), the
+native closure box and any-word allocation, `alloc_str` for
+the pending reason, real clock reads, condvar waits
+(scripted returns), and OS thread execution. HEAP_TRACK
+(item 3): nothing in this pocket registers a heap word;
+stored values are machine Values behind synthetic tokens,
+and the retain/drop sinks are accounting only, so
+registration stays deferred named with the collections
+substrate (the futures snapshot remains empty by Rust
+design, 10w).
+
+Port shape, top-down: (1) `RtDispatchSim` in `lib.rnx` over
+held `RtSchedSim` + `RtFutureSim` (+ the 10x `RtDrainSim`
+host linked for stale/cancel script hooks, no native-drain
+scripts installed): an explicit value table (kind word/text/
+func/captures), the four tables as parallel arrays in
+insertion order (box keys are synthetic and increasing, so
+insertion order matches the Rust `BTreeMap` iteration the
+sweep observes), the nine arms transcribed branch for
+branch, the take-one machine drain, the job sweep, the
+pending-error slot, and scripted invoke bodies keyed by
+closure func and ordinal (the poll trampoline func forwards
+its Int argv0 to `RtFutureSim.futurePoll`). (2) The pump
+decision as a bounded helper over the machine drain.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences with identical value tables,
+invoke scripts, and wait scripts only; executor order,
+real threads, clock reads, and condvar timing are substrate
+and never exercised. One scripted `now` per drain op (Rust
+re-reads per batch; the corpus clock moves only between
+ops). The model safety bounds (pump rounds, sweep passes)
+are named in code; corpora stay far below them.
+
+## Slice 10y: machine Promise dispatch pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtDispatchSim` in `lib.rnx` (+933 lines) over held
+   `RtSchedSim` + `RtFutureSim` (with the 10x `RtDrainSim`
+   host linked, no native-drain scripts installed). An
+   explicit value table (Int/Str/Bool/Float-bits/Null/
+   Closure with capture ids) stands in for machine `Value`;
+   retain/drop/shared are sink events over it. The four
+   Rust tables port as parallel arrays in insertion order
+   (synthetic boxes and tokens are minted in increasing
+   order, so insertion order matches the `BTreeMap`
+   iteration the job sweep observes), with the token mint
+   `4611686018427387904 | (n << 3)`, the lazy/from-1 owner
+   cells, `beginJob`/`endJob`, and the arms branch for
+   branch: `machRegister` (non-closure and null-box both
+   return -1 with no row; immediate box release; captures
+   shared before the row insert), `machSignal`/
+   `machSignalError`/`machAfter` (store first, token
+   recorded only on the native success result, stored
+   value dropped on failure), `machCancel` (rows removed
+   before the token sweep, then the native cancel),
+   `machPoke` (always 1), `machWaitActivity` (scripted
+   substrate returns), `machFutureStart`/`Poll`/`Cancel`
+   (all-Int shape checks forwarding to `RtFutureSim` with
+   per-ptr poll scripts), and `machAsyncReject` (the
+   pending slot: positive handle passes through, zero
+   resolves to the scripted last-error handle, shape miss
+   still returns 1). Poll/trampoline closures (func -777)
+   forward their Int argv0 to `futurePoll` at the invoke
+   point; other invoke bodies are scripts keyed by func
+   and ordinal (signal, signalError, after, cancel,
+   futurePoll, wakeSaved, nested drain, register, settle).
+2. Drain-driving hookup (item 2) falls out as the
+   transcribed machine drain: take exactly one call per
+   iteration for the current owner (the divergence from
+   the native batch drain is pinned directed: a sibling
+   cancelled by an earlier invoke never runs), recover the
+   stored value or decode the raw word by the fallback
+   (bool/float/str/int, 0 is Null), drop the retained
+   clone after the invoke, then box and any releases.
+   `pumpWait(rounds)` transcribes the generated
+   `drain(64)` + settled-check + `wait_activity(10)` loop
+   with the named round bound. The job-end sweep
+   (`cleanupOwner`) transcribes branch for branch over the
+   same tables.
+3. HEAP_TRACK registration (item 3) does not fall out:
+   stored values sit behind synthetic tokens, not heap
+   words, and the futures snapshot stays empty by Rust
+   design (10w). Registration remains deferred named with
+   the collections substrate.
+
+Modeled versus proven, explicitly: equivalence is over
+identical seeded op sequences with identical value tables,
+poll scripts, invoke scripts, and wait scripts only (20
+kinds: makeValue, register, signal, signalError, after,
+cancel, drain, rawSignal, futureStart, futurePoll,
+futureCancel, asyncReject, job begin/end, cleanup, poke/
+wait, pumpWait, clock, register+signal, poll/done pair,
+pair+drain). Real closure bodies (the interpreter invoke),
+executor order, thread identity, clock reads, and condvar
+timing are never exercised. The oracle's native owner is
+synced to the machine owner at register (transform T9 in
+the oracle header): the real arm relies on both
+thread-locals coinciding, which the single-threaded model
+cannot diverge on.
+
+Equivalence evidence:
+
+- The oracle (`target/10y-out/`, sources kept, binary and
+  generated dumps removed) reuses the 10x scaffold (real
+  scheduler and futures extracts) and adds: `mach_extract.rs`,
+  builtin.rs lines 1-212 verbatim with transforms T8
+  (`Machine<'_>` renamed to the scaffold `MiniMachine`, the
+  `super::*` import dropped, `Float`/`Str` payload shapes
+  adjusted to the modeled value enum, two visibility
+  widenings); the dispatch arms transcribed as free
+  functions over `MiniMachine` (T9); retain/drop/shared
+  sink logging and scripted `run_fn_public` (T10); and
+  synthetic box/any-tag/wait-queue stubs (T11). Generation
+  ran twice byte-identical.
+- Corpus: `tests/dispatchsim_fixtures/` (12 cases, seeds
+  `96000 + i * 104729`, 120 seeded ops each over 20 kinds).
+  Every op line pins the result, the machine/scheduler/
+  future event streams, and all three state dumps.
+  Coverage across the corpus, counted from the fixtures
+  (and asserted in the oracle test for the load-bearing
+  ones): every kind fires 59-96 times, 43 handler
+  invocations, 4 poll-trampoline polls, 35 pending-slot
+  writes, 56 error completions, 80 stored-value drops, and
+  1 invoke-time cancel (the remaining invoke scripts are
+  pinned directed below). `tests/dispatchsim_oracle.rnx`
+  recomputes all 12 cases; the gated direction
+  (`RNX_10Y_SIM_DUMP_DIR`) diffed identical against the
+  fixtures and against a fresh oracle generation.
+- Directed tests in `tests/dispatch.rnx` (20 tests): the
+  machine/mod.rs worker-job shapes (`signalOnly` with job
+  cleanup discarding ready work, `signalAndDrain`,
+  `registerOnly` then native cancel -1), the futures
+  poll/done pairings through dispatch registration
+  (wake-from-poll completes in one drain budget loop,
+  error flag routes err 1 with the error word, cancel
+  blocks the queued wake), arm shape checks, token
+  lifecycle on signal/signalError/after failure, the
+  take-one cancel-sibling divergence, all six raw-word
+  fallback kinds, the job sweep, pumpWait settle, nested
+  drain, chained signal in one drain, owner filtering,
+  null-box registration, and the wait script.
+- Regression: bounded `rnx test` in the package passes
+  401 tests (378 prior + 20 directed + oracle corpus +
+  bench). Gated 10u, 10w, and 10x dumps diffed
+  byte-identical against their committed fixtures.
+
+Perf: same op sequence on both sides with equal checksums
+(20 rounds on a fresh state per round: 1,000
+register+signal ops, one take-one drain, then 500 timer
+registrations promoted by a second drain; checksum
+`-1342742182763676592` both sides). Rust oracle bench mode:
+40 ms wall including process startup. rnx bench
+(`tests/bench_dispatch.rnx`, JIT, single-test harness
+time): about 2,200 ms, roughly 55x the oracle wall time.
+The gap is the model's linear table scans and per-op
+event-string building against the Rust `BTreeMap` tables,
+the same shape as the 10x 28x note; token minting, sweep
+order, and take-one routing themselves follow the Rust
+structures where order is observable.
+
+Deviations and findings:
+
+- The first corpus generation was byte-identical but
+  weak: uniform picks rarely aligned register, signal,
+  and drain, giving 5 invocations and no poll or pending
+  writes (the 10x inspection lesson again). The driver
+  now biases task/owner/reason picks toward live rows and
+  adds three composite kinds (register+signal, poll/done
+  pair, pair+drain); the regenerated corpus has the
+  counts above.
+- Poll scripts keyed by synthetic ptr collide when one
+  ptr starts a second future: the real `poll_fn` state is
+  per-future, so the stub advanced the first future's
+  script. Starts now use a fresh ptr per attempt with the
+  script installed at start time on both sides.
+- The cleanup sweep logs nothing on the Rust side when it
+  cancels pending tasks; an invented `can:` event in the
+  model was removed rather than kept as a model-only
+  trace.
+- `machDrain` counts every taken call, including calls
+  with no recorded closure row, exactly as the Rust arm
+  does (the count increments outside the entry branch).
+- No Rust sources were touched and no minimal hook was
+  needed.
+
+Files: `lib.rnx` (+933 lines: `RtDispatchSim`),
+`tests/dispatch.rnx` (342), `tests/dispatchsim_oracle.rnx`
+(415), `tests/bench_dispatch.rnx` (47),
+`tests/dispatchsim_fixtures/` (12 files), this README
+section (boundary plus landed).
+Verification: bounded `rnx test` in the package (401
+passed), gated 10u/10w/10x/10y dumps identical,
+`rnx fmt --check` clean on touched files. No Rust tiers
+were needed (no Rust touched).
+
+Deferred, named: the interpreter exec loop and real
+closure invocation (`run_fn_public` bodies are scripts),
+machine `Value` retain/drop internals (sink events only),
+`alloc_str` for the pending reason, real clock reads and
+condvar waits (scripted returns), OS-thread execution and
+job driving (`begin_sched_job` callers in `threads.rs`),
+the rustdep poll-trampoline registration machinery, and
+HEAP_TRACK registration (nothing in the dispatch paths
+registers a heap word; tokens are synthetic).
+
+Recommended 10z: the heap-cycle marking completion over
+real `HEAP_TRACK` registration once the collections
+representation substrate lands; or the `threads.rs` job
+driver pocket (spawn/join over the dispatch tables) since
+the owner/job bookkeeping it drives now has a model.

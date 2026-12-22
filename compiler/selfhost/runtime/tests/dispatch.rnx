@@ -1,0 +1,342 @@
+//! Phase 10y directed tests: the machine builtin sched-bridge
+//! arms over RtDispatchSim. The machine/mod.rs worker-job test
+//! ports as modeled job sequences; the futures poll/done
+//! pairings port from native/futures.rs shapes through the
+//! dispatch register/start/drain path. Pins cover the arm
+//! shape checks, token lifecycle, the take-one machine drain
+//! (a sibling cancelled by an earlier invoke never runs), the
+//! raw-word fallback decode, job-end cleanup, and the pending
+//! unhandled-rejection slot.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtDispatchSim
+} from "../lib";
+
+fn mkDispatch(): RtDispatchSim {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    return new RtDispatchSim(sched, fut);
+}
+
+fn hasEvent(d: RtDispatchSim, needle: String): Bool {
+    let parts = d.eventDump().split(",");
+    let i = 0;
+    while i < parts.length() {
+        if parts[i] == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn machDumpHas(d: RtDispatchSim, needle: String): Bool {
+    return d.dumpText().indexOf(needle) >= 0;
+}
+
+test fn signalOnlyJobCleanupDiscardsReady(): Void {
+    let d = mkDispatch();
+    let round = 0;
+    while round < 3 {
+        let owner = d.beginJob();
+        let cl = d.newClosureVal(5001, []);
+        let task = d.machRegister(cl, false);
+        assert(task > 0, "register returns a task");
+        let sig = d.machSignal(d.newIntVal(task), d.newIntVal(42), d.newIntVal(0));
+        assert(sig == 0, "signal queued");
+        d.endJob(owner);
+        assert(d.sched.takeNativeCallsFor(10, owner, 1000).length() == 0, "job end discarded the ready call");
+        let drained = d.machDrain(d.newIntVal(10));
+        assert(drained == 0, "drain after job end sees no leftover");
+        round = round + 1;
+    }
+}
+
+test fn signalAndDrainRunsHandlerOnce(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let cl = d.newClosureVal(5001, []);
+    let task = d.machRegister(cl, false);
+    assert(d.machSignal(d.newIntVal(task), d.newIntVal(42), d.newIntVal(0)) == 0, "signal queued");
+    let drained = d.machDrain(d.newIntVal(10));
+    assert(drained == 1, "drain ran the handler");
+    assert(d.totalInvokes == 1, "handler invoked once");
+    assert(hasEvent(d, "run:5001:I42;I0"), "argv is value then err");
+    assert(d.machDrain(d.newIntVal(10)) == 0, "second drain empty");
+    d.endJob(owner);
+}
+
+test fn registerOnlyJobEndCancelsNativeTask(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let cl = d.newClosureVal(5001, []);
+    let task = d.machRegister(cl, false);
+    assert(task > 0, "task registered");
+    d.endJob(owner);
+    assert(d.sched.cancel(task) == -1, "native cancel finds nothing after job cleanup");
+}
+
+test fn armShapeChecksReturnDefaults(): Void {
+    let d = mkDispatch();
+    let notClosure = d.newIntVal(5);
+    assert(d.machRegister(notClosure, false) == -1, "register needs a closure value");
+    let cl = d.newClosureVal(5001, []);
+    let task = d.machRegister(cl, false);
+    let strTask = d.newStrVal("x");
+    assert(d.machSignal(strTask, d.newIntVal(1), d.newIntVal(0)) == -1, "signal task must be Int");
+    assert(d.machSignalError(d.newIntVal(task), d.newIntVal(1), strTask, d.newIntVal(0)) == -1, "signalError err must be Int");
+    assert(d.machAfter(d.newIntVal(task), strTask, d.newIntVal(1), d.newIntVal(0)) == -1, "after ms must be Int");
+    assert(d.machCancel(strTask) == -1, "cancel id must be Int");
+    assert(d.machFutureStart(strTask, d.newIntVal(1), d.newIntVal(2), d.newIntVal(3), d.newIntVal(4)) == -1, "futureStart args must be Int");
+    assert(d.machFuturePoll(strTask) == -1, "futurePoll id must be Int");
+    assert(d.machFutureCancel(strTask) == -1, "futureCancel id must be Int");
+    assert(d.machDrain(strTask) == -1, "drain max must be Int");
+    assert(d.machWaitActivity(strTask) == 0, "waitActivity ms must be Int");
+    assert(!hasEvent(d, "retain:I1"), "shape misses store nothing");
+}
+
+test fn signalFailureDropsStoredValue(): Void {
+    let d = mkDispatch();
+    let ret = d.machSignal(d.newIntVal(999999), d.newStrVal("lost"), d.newIntVal(0));
+    assert(ret == -1, "unknown task rejects the signal");
+    assert(hasEvent(d, "drop:Slost"), "stored value dropped on failure");
+    assert(machDumpHas(d, "K[]"), "no token recorded");
+    assert(machDumpHas(d, "V[]"), "no stored value kept");
+}
+
+test fn signalErrorDeliversThirdArg(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let cl = d.newClosureVal(5002, []);
+    let task = d.machRegister(cl, true);
+    let ret = d.machSignalError(d.newIntVal(task), d.newStrVal("boom"), d.newIntVal(1), d.newIntVal(77));
+    assert(ret == 0, "signalError queued");
+    assert(d.machDrain(d.newIntVal(10)) == 1, "drain ran handler");
+    assert(hasEvent(d, "run:5002:Sboom;I1;I77"), "arity3 argv carries the error word");
+    assert(hasEvent(d, "drop:Sboom"), "retained clone dropped after invoke");
+    assert(machDumpHas(d, "K[]"), "token forgotten at drain");
+    d.endJob(owner);
+}
+
+test fn afterStoresTokenAndFiresAtDeadline(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let miss = d.machAfter(d.newIntVal(888888), d.newIntVal(5), d.newIntVal(9), d.newIntVal(0));
+    assert(miss == -1, "after on unknown task fails");
+    assert(hasEvent(d, "drop:I9"), "failed after drops the stored value");
+    let cl = d.newClosureVal(5003, []);
+    let task = d.machRegister(cl, false);
+    let tid = d.machAfter(d.newIntVal(task), d.newIntVal(5), d.newIntVal(33), d.newIntVal(2));
+    assert(tid > 0, "after registered a timer");
+    assert(d.machDrain(d.newIntVal(10)) == 0, "timer not due yet");
+    d.curNow = 1005;
+    assert(d.machDrain(d.newIntVal(10)) == 1, "timer promoted at deadline");
+    assert(hasEvent(d, "run:5003:I33;I2"), "timer value and err delivered");
+    d.endJob(owner);
+}
+
+test fn takeOneDrainCancelSiblingSkips(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let clB = d.newClosureVal(5005, []);
+    let taskB = d.machRegister(clB, false);
+    let clA = d.newClosureVal(5004, []);
+    let taskA = d.machRegister(clA, false);
+    d.scriptInvoke(5004, 0, 4, taskB, 0, 0, 0);
+    assert(d.machSignal(d.newIntVal(taskA), d.newIntVal(1), d.newIntVal(0)) == 0, "A queued");
+    assert(d.machSignal(d.newIntVal(taskB), d.newIntVal(2), d.newIntVal(0)) == 0, "B queued");
+    let drained = d.machDrain(d.newIntVal(64));
+    assert(drained == 1, "only A counted");
+    assert(d.totalInvokes == 1, "B never invoked: take-one sees the cancel");
+    assert(hasEvent(d, "run:5004:I1;I0"), "A ran");
+    assert(!hasEvent(d, "run:5005:I2;I0"), "B skipped");
+    d.endJob(owner);
+}
+
+test fn pollDonePairingOverDispatch(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let pollCl = d.newClosureVal(-777, []);
+    let pollTask = d.machRegister(pollCl, false);
+    let doneCl = d.newClosureVal(5006, []);
+    let doneTask = d.machRegister(doneCl, true);
+    let ptr = 910000101;
+    d.scriptFuture(ptr, 1);
+    d.scriptFuturePoll(ptr, 0, 0, 0, 1);
+    d.scriptFuturePoll(ptr, 1, 42, 0, 0);
+    let fid = d.machFutureStart(d.newIntVal(pollTask), d.newIntVal(doneTask), d.newIntVal(ptr), d.newIntVal(101), d.newIntVal(102));
+    assert(fid > 0, "future started");
+    assert(d.fut.pollsOf(fid) == 1, "start polled once");
+    let drained = d.machDrain(d.newIntVal(64));
+    assert(drained == 2, "poll invocation then done invocation in one drain budget loop");
+    assert(d.fut.pollsOf(fid) == 2, "second poll ran from the wake");
+    assert(d.fut.dropsOf(fid) == 1, "ready dropped the future");
+    assert(hasEvent(d, "run:5006:I42;I0;I0"), "done continuation received the value");
+    d.endJob(owner);
+}
+
+test fn errorFlagRoutesSignalErrorToDone(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let pollTask = d.machRegister(d.newClosureVal(-777, []), false);
+    let doneTask = d.machRegister(d.newClosureVal(5007, []), true);
+    let ptr = 910000202;
+    d.scriptFuture(ptr, 0);
+    d.scriptFuturePoll(ptr, 2, 5, 77, 0);
+    let fid = d.machFutureStart(d.newIntVal(pollTask), d.newIntVal(doneTask), d.newIntVal(ptr), d.newIntVal(101), d.newIntVal(102));
+    assert(fid > 0, "future started and completed at once");
+    assert(d.fut.dropsOf(fid) == 1, "error completion dropped the future");
+    assert(d.machDrain(d.newIntVal(64)) == 1, "done invoked once");
+    assert(hasEvent(d, "run:5007:I5;I1;I77"), "error flag routes err 1 with the error word");
+    d.endJob(owner);
+}
+
+test fn futureCancelOverDispatchBlocksDrain(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let pollTask = d.machRegister(d.newClosureVal(-777, []), false);
+    let doneTask = d.machRegister(d.newClosureVal(5008, []), true);
+    let ptr = 910000303;
+    d.scriptFuture(ptr, 1);
+    d.scriptFuturePoll(ptr, 0, 0, 0, 1);
+    d.scriptFuturePoll(ptr, 1, 42, 0, 0);
+    let fid = d.machFutureStart(d.newIntVal(pollTask), d.newIntVal(doneTask), d.newIntVal(ptr), d.newIntVal(101), d.newIntVal(102));
+    assert(fid > 0, "future started");
+    assert(d.machFutureCancel(d.newIntVal(fid)) == 0, "cancel succeeds");
+    assert(d.machFuturePoll(d.newIntVal(fid)) == -1, "cancelled future is gone");
+    assert(d.machDrain(d.newIntVal(64)) == 0, "queued wake was cancelled with the future");
+    d.endJob(owner);
+}
+
+test fn asyncRejectPendingSlot(): Void {
+    let d = mkDispatch();
+    d.lastErr = 4242;
+    assert(d.machAsyncReject(d.newStrVal("boom"), d.newIntVal(0)) == 1, "reject reports 1");
+    assert(d.pendHandle == 4242, "zero handle resolves to the last error handle");
+    assert(d.pendReason == "boom", "reason stored");
+    assert(d.machAsyncReject(d.newStrVal("again"), d.newIntVal(7)) == 1, "reject reports 1");
+    assert(d.pendHandle == 7, "positive handle passes through");
+    assert(d.machAsyncReject(d.newIntVal(3), d.newIntVal(9)) == 1, "shape miss still reports 1");
+    assert(d.pendHandle == 7, "shape miss leaves the slot alone");
+    assert(hasEvent(d, "pend:boom:4242"), "pending event recorded");
+}
+
+test fn cleanupOwnerSweepDropsAndCancels(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let clA = d.newClosureVal(5011, []);
+    let taskA = d.machRegister(clA, false);
+    let clB = d.newClosureVal(5012, []);
+    let taskB = d.machRegister(clB, false);
+    assert(d.machSignal(d.newIntVal(taskA), d.newStrVal("ready"), d.newIntVal(0)) == 0, "A queued ready");
+    let tid = d.machAfter(d.newIntVal(taskB), d.newIntVal(50), d.newStrVal("timer"), d.newIntVal(0));
+    assert(tid > 0, "B armed a timer");
+    d.endJob(owner);
+    assert(machDumpHas(d, "T[]"), "sweep clears the task rows");
+    assert(hasEvent(d, "drop:Sready"), "ready stored value dropped by the sweep");
+    assert(hasEvent(d, "drop:Stimer"), "timer stored value dropped by the sweep");
+    assert(d.sched.cancel(taskB) == -1, "native task gone after sweep");
+}
+
+test fn rawWordFallbackDecodeKinds(): Void {
+    let cases = 0;
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    d.scriptRaw(700001, 1, 1, "");
+    d.scriptRaw(700002, 2, 4607182418800017408, "");
+    d.scriptRaw(700003, 3, 0, "rawstr");
+    d.scriptRaw(700004, 0, 55, "");
+    let words: Array<Int> = [700001, 700002, 700003, 700004, 0, 777777];
+    let wants: Array<String> = ["B1", "F4607182418800017408", "Srawstr", "I55", "N", "I777777"];
+    let i = 0;
+    while i < words.length() {
+        let cl = d.newClosureVal(5020, []);
+        let task = d.machRegister(cl, false);
+        let sret = d.sched.signal(task, words[i], 3);
+        assert(sret == 0, "raw signal queued");
+        assert(d.machDrain(d.newIntVal(10)) == 1, "raw delivery drained");
+        assert(hasEvent(d, "run:5020:" + wants[i] + ";I3"), "fallback decoded argv0 " + wants[i]);
+        cases = cases + 1;
+        i = i + 1;
+    }
+    assert(cases == 6, "all fallback kinds exercised");
+    d.endJob(owner);
+}
+
+test fn pumpWaitSettlesAfterDrain64(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let cl = d.newClosureVal(5009, []);
+    let task = d.machRegister(cl, false);
+    d.scriptInvoke(5009, 0, 9, 0, 0, 0, 0);
+    assert(d.machSignal(d.newIntVal(task), d.newIntVal(1), d.newIntVal(0)) == 0, "queued");
+    let total = d.pumpWait(3);
+    assert(total == 1, "pump drained the settling handler");
+    assert(d.pumpSettled, "settled flag raised by the invoke");
+    assert(d.totalInvokes == 1, "one invoke");
+    d.endJob(owner);
+}
+
+test fn pokeAndWaitScript(): Void {
+    let d = mkDispatch();
+    assert(d.machPoke() == 1, "poke always returns 1");
+    assert(d.machWaitActivity(d.newIntVal(5)) == 0, "first scripted wait returns 0");
+    assert(d.machWaitActivity(d.newIntVal(5)) == 1, "second scripted wait returns 1");
+    assert(d.machWaitActivity(d.newIntVal(5)) == 2, "third scripted wait returns 2");
+    assert(hasEvent(d, "wait:5:1"), "wait event recorded");
+}
+
+test fn nestedDrainInsideInvoke(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let clB = d.newClosureVal(5014, []);
+    let taskB = d.machRegister(clB, false);
+    let clA = d.newClosureVal(5013, []);
+    let taskA = d.machRegister(clA, false);
+    d.scriptInvoke(5013, 0, 7, 10, 0, 0, 0);
+    assert(d.machSignal(d.newIntVal(taskA), d.newIntVal(1), d.newIntVal(0)) == 0, "A queued");
+    assert(d.machSignal(d.newIntVal(taskB), d.newIntVal(2), d.newIntVal(0)) == 0, "B queued");
+    let drained = d.machDrain(d.newIntVal(64));
+    assert(drained == 1, "outer drain counted only its own take");
+    assert(d.totalInvokes == 2, "nested drain ran B inside A");
+    assert(hasEvent(d, "fxNestDrain:10:1"), "nested result reported");
+    d.endJob(owner);
+}
+
+test fn boxFailureRegisterReturnsMinusOne(): Void {
+    let d = mkDispatch();
+    d.boxFail = true;
+    let cl = d.newClosureVal(5015, []);
+    assert(d.machRegister(cl, false) == -1, "null box rejects the registration");
+    assert(machDumpHas(d, "T[]"), "no row recorded");
+}
+
+test fn drainRespectsOwnerFilter(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let cl = d.newClosureVal(5016, []);
+    let task = d.machRegister(cl, false);
+    assert(d.machSignal(d.newIntVal(task), d.newIntVal(1), d.newIntVal(0)) == 0, "queued under owner 1");
+    d.setOwner(2);
+    assert(d.machDrain(d.newIntVal(10)) == 0, "foreign owner drain takes nothing");
+    d.setOwner(owner);
+    assert(d.machDrain(d.newIntVal(10)) == 1, "owning drain takes it");
+    d.endJob(owner);
+}
+
+test fn invokeSignalDuringDrainChainsNextTake(): Void {
+    let d = mkDispatch();
+    let owner = d.beginJob();
+    let clB = d.newClosureVal(5018, []);
+    let taskB = d.machRegister(clB, false);
+    let valB = d.newStrVal("chained");
+    let clA = d.newClosureVal(5017, []);
+    let taskA = d.machRegister(clA, false);
+    d.scriptInvoke(5017, 0, 1, taskB, valB, 4, 0);
+    assert(d.machSignal(d.newIntVal(taskA), d.newIntVal(1), d.newIntVal(0)) == 0, "A queued");
+    let drained = d.machDrain(d.newIntVal(64));
+    assert(drained == 2, "chained signal taken in the same drain");
+    assert(hasEvent(d, "run:5018:Schained;I4"), "B received the chained value");
+    d.endJob(owner);
+}
