@@ -163,6 +163,37 @@ test fn strippedPipelineDropsSymtabAndRuns() throws {
     assert(stripped.out.get(0) == 0x7f, "ELF magic");
 }
 
+fn runOracleStrip(machine: String, entry: String, work: String, objNames: Array<String>): ByteBuffer throws {
+    let oracle = oraclePath();
+    assert(fs.isFile(oracle), "oracle binary missing: build it with cargo build in /tmp/opencode/linkoracle, or set LINK_ORACLE");
+    let goldenPath = work + "/golden-strip-" + machine + ".bin";
+    let args: Array<String> = ["--strip", machine, entry, goldenPath];
+    let i = 0;
+    while i < objNames.length() {
+        args.push(work + "/" + objNames[i]);
+        i = i + 1;
+    }
+    let run = Process.run(oracle, args);
+    assert(run.exitCode == 0, "oracle strip run: " + run.stderrText());
+    let golden = fs.readBytes(goldenPath);
+    assert(golden.isOk(), "read golden strip");
+    return golden.unwrap();
+}
+
+test fn strippedPipelineMatchesOracleByteForByte() throws {
+    let root = sandboxRoot();
+    let work = root + "/linker-elf-stripcmp";
+    fs.removeAll(work);
+    assert(fs.mkdirAll(work).isOk(), "mkdir work");
+    let start = assemble(work, "start", "x86_64-unknown-linux-gnu", START_X86);
+    let foo = assemble(work, "foo", "x86_64-unknown-linux-gnu", FOO_X86);
+    let stripped = linkStaticBytes([start, foo], ["start.o", "foo.o"], [true, true], "_start", 62, true, true, true, false, 0x400000);
+    let golden = runOracleStrip("x86_64", "_start", work, ["start.o", "foo.o"]);
+    assert(stripped.out.len() == golden.length(), "stripped length " + decOf(stripped.out.len()) + " vs " + decOf(golden.length()));
+    let d = firstDiff(golden, stripped.out);
+    assert(d < 0, "stripped byte mismatch at " + decOf(d));
+}
+
 fn decOf(v: Int): String {
     if v == 0 {
         return "0";

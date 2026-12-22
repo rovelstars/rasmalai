@@ -1964,7 +1964,9 @@ export class TableLayout {
 
 fn tableLayout(layout: Layout, symdata: SymtabData, strip: Bool): TableLayout {
     let shnum = 1 + layout.order.length();
-    if !strip {
+    if strip {
+        shnum = shnum + 1;
+    } else {
         shnum = shnum + 3;
     }
     let shoff = nextMultipleOf(layout.fileSize, 8);

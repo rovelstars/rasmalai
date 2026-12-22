@@ -120,9 +120,12 @@ helpers (`seed_synthetics`, `synth_list`, `fill_synthetics`, the `pie_*` set,
 cd /tmp/opencode/linkoracle && cargo build
 ```
 
-Usage: `linkoracle <x86_64|aarch64> <entry> <out.bin> <obj...>`. The tests look
-for the binary at `/tmp/opencode/linkoracle/target/debug/linkoracle`; set
-`LINK_ORACLE` to point elsewhere. All four ELF tests pass:
+Usage: `linkoracle [--strip] <x86_64|aarch64> <entry> <out.bin> <obj...>`. The
+`--strip` form writes the stripped image and patches the build-id in memory
+(zero the note descriptor, SHA-1 the whole image, copy the digest back), the
+same steps as `patch_build_id` in `native.rs`. The tests look for the binary
+at `/tmp/opencode/linkoracle/target/debug/linkoracle`; set `LINK_ORACLE` to
+point elsewhere. All five ELF tests pass:
 
 - `x86StaticPipelineMatchesOracle`: static `_start` + `foo`, byte-compare.
 - `x86StaticPipelineWithDataMatchesOracle`: `.data`, `.bss`, `.init_array`,
@@ -131,6 +134,8 @@ for the binary at `/tmp/opencode/linkoracle/target/debug/linkoracle`; set
   byte-compare (base `0x400000`, machine 183).
 - `strippedPipelineDropsSymtabAndRuns`: structural check that stripping shrinks
   the image and keeps the ELF magic.
+- `strippedPipelineMatchesOracleByteForByte`: stripped image compared
+  byte-for-byte against the oracle run with `--strip`, build-id included.
 
 The Mach-O oracle lives in `target/macho-out` (inside the repo, gitignored, on
 disk because `/tmp` quota is tight): a Cargo workspace that path-depends on
@@ -532,6 +537,12 @@ These are deliberate, and none changes output on the tested inputs:
   input; the ELF byte-compare tests never exercised the stripped path, so
   the bug was latent. Fixed to `(b << 30) | (b >>> 2)`; the driver corpus
   (`archive_idents` sha1 fallback) now byte-matches the Rust `sha1`.
+- `writer.rnx` `tableLayout` counted section headers for a stripped image as
+  `1 + order` where Rust counts `1 + order + 1` (the `.shstrtab` header is
+  always emitted). Stripped images came out 64 bytes short with the last
+  header overlapping the string table. Fixed to add 1 when `strip` is set;
+  `strippedPipelineMatchesOracleByteForByte` locks the whole stripped image,
+  build-id included.
 - `driver.rnx` `parseManifest` rejects `\uXXXX` escapes at or above 0x80
   with the "bad unicode" error where Rust accepts the scalar. Raw non-ASCII
   text parses by slice copy, and manifests written by `escJson` only ever
@@ -606,13 +617,14 @@ Deferred with reasons, no silent stubs:
 
 ## Tests
 
-52 tests in `tests/elf.rnx`, `tests/macho.rnx`, `tests/pe.rnx`,
+53 tests in `tests/elf.rnx`, `tests/macho.rnx`, `tests/pe.rnx`,
 `tests/wasm.rnx`, and `tests/driver.rnx`, all passing. Byte-comparison
 against the Rust oracles on x86_64, aarch64, and wasm fixture objects, the
 eight `wasm.rs` unit-test ports, the four `pe.rs` unit-test ports, the two
 `macho.rs` unit-test ports, the LEB canonical-form pin, and four structural
 checks (strip, common-reference rejection, ADDR32 rejection,
-duplicate-symbol rejection) plus the two wasm rejection checks. The six
+duplicate-symbol rejection) plus the two wasm rejection checks and the
+stripped-ELF byte-compare. The six
 driver tests compare selection, manifest, flush, parse, argv, and misc
 decision dumps byte-for-byte against the `drvlink` oracle on the seeded
 corpora listed under Equivalence.
