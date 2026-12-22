@@ -12526,3 +12526,215 @@ fd-handle file open/close family, and the reactor
 classes behind the net trio (`rnx_net_*`). The direct,
 stageb, fs one-shot, clock, sleep, env, and print
 families are covered.
+
+## Slice 10bb: pool depth wrapper landed over substrate TLS; io_pretty deferred on note-table getters
+
+Survey corrections to the standing deferral names. Neither
+symbol is what its one-line deferral suggested.
+
+`rnx_fs_pool_depth(delta: i64) -> i64` (`native/fs.rs:672-687`)
+is not a thread-pool queue depth. It is a per-OS-thread
+`Cell<i64>` starting at 0: `next = max(current + delta, 0)`
+is stored and returned, so delta 0 reads the depth and
+negatives clamp at zero (addition wraps in the release
+build, and a wrapped negative sum clamps). Stdlib fs async
+entries use it as a reentrancy flag: a pool worker applies
++1 before its operation and -1 after, and an async entry
+reading a positive depth on its own thread runs inline
+instead of submitting (`compiler/stdlib/src/fs/lib.rnx`
+read/write/stat async bodies). There is no pool object,
+lock, or queue behind it, and uninitialized threads read 0
+by construction. The substrate already exports the truth:
+`__rnx_tls_load`/`__rnx_tls_store` (`native/common.rs:1129,1149`,
+`host_exports.txt:53-54`) over a per-thread slot map, which
+is exactly the Cell's isolation (fresh thread 0, pooled
+thread keeps its value across tasks). No new Rust export
+was needed. One Rust-internal caller bypasses the C symbol:
+the interpreter dispatch (`machine/builtin.rs:1855`) calls
+`fs_pool_depth_impl` directly, so comptime execution keeps
+the Rust counter even in a weakened link (named limit,
+same shape as the other covered families).
+
+`rnx_io_pretty(any: u64, fd: i64) -> *mut u8`
+(`native/pretty.rs:876-878`) does not write to the fd. It
+returns `alloc_str(pretty_any_colored(any, fd))`; the fd
+only selects the color flag through `pretty_color_on(fd)`
+(cached isatty per fd, then once-cached env profile, 10ai).
+So there is no stdout-lock or fd-write ordering question
+for this symbol (the 10ay/10ba gate does not apply), and
+the profile/tty inputs are wrapper-available (getenv and
+isatty composition over the landed `RtPrettyCache`/`RtPrettyProfile`
+decisions). The blocker is the Walker tables. The Rust
+walker reads four stores with no exported getter:
+`CLASS_FIELDS` (`class_fields_of`/`_position`/`_present`),
+`ENUM_SCHEMA` (`enum_schema_of`), `NAMESPACES`
+(`namespace_of`), and the heap track (`heap_kind_of`,
+`collections.rs:3690`, `pub(crate)`); `any_box_addr`
+(`collections.rs:4074`) and the gmap snapshot path
+(`gmap_live_ptr` + `gmap_state(live).snapshot()`) are
+likewise crate-internal. Exported today and usable:
+`rnx_obj_class`, `rnx_type_name`, `rnx_any_tag`,
+`rnx_any_unbox`, `rnx_array_len`/`rnx_array_get`, and the
+gmap cursor (`rnx_gmap_next_key`/`rnx_gmap_key_at` resolve
+the live pointer inside). That is a multi-export substrate
+surface, not the single verdict-returning export of the
+10at/10az pattern, so no `compiler/runtime/` export was
+landed in this slice and the wrapper stays deferred.
+
+Landed, in order:
+
+1. Decision pocket `RtLoweringPoolDepth` (+ plan and
+   per-thread table classes) in `lib.rnx` (+127 lines):
+   `applyDelta(current, delta)` transcribes the clamp
+   (plan err = clamped flag, out0 = next, out1 = raw
+   wrapping sum, out2 = current); `RtLoweringPoolDepthTable`
+   models the thread_local isolation over explicit thread
+   keys. The Rust test
+   `pool_depth_nests_and_stays_thread_local` (fs.rs:1180)
+   ports 1:1 over the table.
+2. Wrapper in `trampoline_lowering.rnx` (+43 lines with
+   header): `rnx_fs_pool_depth` over one substrate TLS
+   slot, 910101. The slot is hand-picked in the reserved
+   high range (the common.rs tls test uses 910001/910002
+   transiently): the compiler assigns threadlocal slots
+   sequentially from 0 per compilation (`StaticAlloc`,
+   lir lower/mod.rs:261), and `TlsLoad` passes the raw slot
+   to `__rnx_tls_load` (llvm mem.rs:809), so a separately
+   compiled program's own threadlocals cannot reach 910101
+   short of ~455k statics. A `threadlocal let` in the
+   wrapper source would instead take a low sequential slot
+   in the wrapper's own compilation and collide with the
+   linked program's slot 0. In a weakened cli link the
+   wrapper is the only definition of the symbol, so every
+   compiled caller shares this one slot per thread and the
+   counter is truthful; a hand-linked mixed binary resolves
+   the symbol once for all callers the same way.
+3. Cli COVERED extended (`compiler/cli/src/cmd/trampoline.rs`
+   only): `LOWERING_COVERED` names all 42 lowering exports
+   (41 prior plus `rnx_fs_pool_depth`); the filter unit test
+   asserts the `__rnx_tls_load`/`__rnx_tls_store` imports
+   survive filtering. The build cache key in `cmd/build.rs`
+   already hashes the lowering source (10aw) and this slice
+   appends to that file, so no build.rs change was needed.
+
+Evidence: the oracle (`target/10bb-out/oracle/oracle.rs`,
+kept out of tree) extracts the fs.rs cell verbatim and
+drives five deterministic blocks (main, three spawned
+threads joined in order, main again). It generated
+`tests/loweringpooldepth_fixtures/pooldepth_decision_corpus.txt`
+(31 lines: thread 0: 10, thread 1: 7, thread 2: 5, thread 3:
+9 edge steps, 7 clamp rows, the i64::MAX then +1 wrap row)
+twice byte-identical (md5
+`26907b089e3e365ce6cf038a0bc6bc68`). Directed tests (3) pin
+the Rust test sequence 1:1, the clamp/wrap edges
+(`9223372036854775807 + 1` wraps to i64::MIN then clamps to
+0; the i64::MIN delta clamps from any depth), and table
+isolation; the oracle test recomputes the corpus and
+asserts the counts in-test. Targeted subsets on the stable
+binary copy: `poolDepth` 3 passed, `loweringPoolDepth` 2
+passed (gated dump diffs byte-identical against the
+fixture), `loweringPrint` 10 passed, `loweringFs` 18
+passed, `stagebMmap` 6 passed, `trampoline` 14 passed.
+
+Hand-linked probe (`target/10bb-out/probe10bb/probe.c`):
+one C source against the Rust shared runtime and against
+the wrapper `user.o` ahead of it
+(`--allow-multiple-definition`). Arms: the main-thread
+nest/clamp sequence; a fresh spawned thread reading 0 and
+running its own sequence while main holds depth 2; a
+condvar handshake with the worker held at depth 3 while
+main reads its own 2, then worker drains 3,2,1,0,0; and the
+edge block (i64::MAX, +1 wrap, i64::MIN deltas). Outputs
+are byte-identical between the two binaries (md5
+`4ca0196e52261bc404a25bd5a3041c22` for both, three wrap runs
+identical), and `nm` on the wrap binary shows
+`rnx_fs_pool_depth` defined once from `user.o`. Equivalence
+here is exact values, not ranges: every arm is
+deterministic by construction (the handshake holds the
+worker still; no timing assert anywhere). `nm` on the
+wrapper `user.o`: exactly 42 `T` exports (the 41 covered
+lowering symbols plus pool depth), `U __rnx_tls_load` and
+`U __rnx_tls_store`, and `U rnx_io_pretty` for the print
+pretty arm, confirming that symbol is still Rust.
+
+Cli tier: `cargo nextest run -p cli --profile ci
+--cargo-profile ci-test -E 'test(trampoline)'` passes
+16/16, including the new
+`trampoline_archive_pool_depth_matches_stock_and_defines_once`
+(trampoline bytes equal stock bytes over the nest/clamp/wrap
+sequence, symbol defined once) and the weakening assertion
+over all 42 names. `rnx fmt --check` is clean on every
+touched `.rnx` file. No full suite run, per the targeted
+verification policy for this slice.
+
+Accepted limits, named: the interpreter dispatch keeps the
+Rust counter (above); the freestanding twin of
+`__rnx_tls_load` has a 256-slot global array, so slot
+910101 reads 0 and stores nothing there and the wrapper
+would answer `max(delta, 0)` per call instead of the
+freestanding Rust stub's flat 0 (the trampoline archive is
+hosted ELF Linux glibc only, so no supported link reaches
+that arm); concurrent same-thread calls cannot occur (the
+Cell contract is per-thread, and the wrapper load/store
+pair is no more atomic than the Rust cell get/set pair).
+
+Deferred, named: `rnx_io_pretty` standalone wrapper. The
+decision half already landed (10ah `RtPrettyPlain.ioPretty`
+over modeled profile/isTty, 10ai `RtPrettyCache.colorOnFd`
+with miss-probes-once and first-wins profile semantics);
+the execution wrapper needs this exact substrate surface
+(proposed signatures for a parent-decided runtime slice,
+10at shape: one `#[no_mangle]` fn in pretty.rs plus a
+freestanding twin, `host_exports.txt` entry, and Rust
+tests each):
+
+- `pub unsafe extern "C" fn __rnx_pretty_color_on(fd: i64) -> i64`
+  (1 when the shared cached tty/profile conjunction holds;
+  freestanding twin 0). This is the one verdict-returning
+  export; on its own it unblocks nothing.
+- `pub unsafe extern "C" fn __rnx_note_fields_desc(idx: u64) -> *mut u8`
+  (alloc_str of the `name:kind,...` desc `rnx_note_fields`
+  accepts, null when the class is unnoted), and the twins
+  `__rnx_note_enum_desc(enu: u64, variant: u64) -> *mut u8`
+  (`Name:kind,...`) and `__rnx_note_namespace_desc(idx: u64) -> *mut u8`
+  (`alias|name:kind,...` with the same escaping the setter
+  parses). Re-encoding the desc strings reuses the setter
+  formats; returning substrate arrays would need new
+  walking accessors instead.
+- `pub unsafe extern "C" fn __rnx_heap_kind(any: u64) -> i64`
+  (`heap_kind_of` mapped, -1 when none) and
+  `pub unsafe extern "C" fn __rnx_any_box_addr(any: u64) -> i64`
+  (0 when not a box).
+- `pub unsafe extern "C" fn __rnx_gmap_snapshot(handle: *mut u8, out: *mut u8) -> i64`
+  (fills a substrate `u64` array with retained k/v pairs in
+  snapshot order, returns -1 when the live pointer is null;
+  caller releases each pair with `rnx_any_release` after
+  printing, exactly as the Rust walker does). The exported
+  cursor pair could substitute with a live-view caveat;
+  snapshot keeps the retain pairing exact.
+
+With those exports the wrapper is a direct port: color from
+`__rnx_pretty_color_on(fd)`, walk with the exported note
+accessors over substrate arrays/strings, return
+`rnx_string_from_utf8` text. The mixed-cache hazard then
+disappears because the wrapper and every Rust-internal
+caller share the one pretty_color_on cache; env changes
+mid-process stay first-wins on both sides. Also unchanged:
+`rnx_dns_lookup_start` (reactor), the fd-handle file
+open/close family, and the reactor classes behind the net
+trio.
+
+Stage B remaining lowering classes after 10bb:
+`rnx_io_pretty` (standalone symbol, blocked on the note
+getter exports above), `rnx_dns_lookup_start` (reactor),
+the fd-handle file open/close family, and the reactor
+classes. The direct, stageb, fs one-shot (pool depth
+included), clock, sleep, env, and print families are
+covered: 42 of the 46 lowering records.
+
+Recommended next slice: the io_pretty substrate export
+set above (one pretty.rs slice in the 10at shape), then the
+wrapper port with the color-profile matrix probe (env-forced
+profiles, tty and pipe fds, env change after first call on
+both arms). After that the lowering class is closed except
+dns.

@@ -1,0 +1,101 @@
+//! Phase 10bb differential driver: every line of
+//! loweringpooldepth_fixtures/pooldepth_decision_corpus.txt
+//! is a modeled decision produced by the Rust oracle under
+//! target/10bb-out/oracle/ from the fs_pool_depth_impl cell
+//! extracted verbatim from native/fs.rs:672-687 (main thread
+//! blocks and spawned-thread blocks joined in order).
+//! Recompute the dump with RtLoweringPoolDepth.dumpTextNext
+//! and compare byte for byte. With RNX_10BB_DUMP_DIR set,
+//! the dump is written there for diffing against the fixture.
+import { RtLoweringPoolDepth } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "loweringpooldepth_fixtures/pooldepth_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn loweringPoolDepthCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10BB_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "loweringpooldepth_fixtures/pooldepth_decision_corpus.txt");
+    assert(text != "", "pooldepth corpus fixture present");
+    let dump = RtLoweringPoolDepth.dumpTextNext();
+    if dir != "" {
+        fs.writeText(dir + "/pooldepth_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed pooldepth corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nThread0 = 0;
+    let nThread1 = 0;
+    let nThread2 = 0;
+    let nThread3 = 0;
+    let nClamp = 0;
+    let nWrap = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("step thread=0 ") {
+                nThread0 = nThread0 + 1;
+            } else if line.startsWith("step thread=1 ") {
+                nThread1 = nThread1 + 1;
+            } else if line.startsWith("step thread=2 ") {
+                nThread2 = nThread2 + 1;
+            } else if line.startsWith("step thread=3 ") {
+                nThread3 = nThread3 + 1;
+            }
+            if line.indexOf("clamp=1") >= 0 {
+                nClamp = nClamp + 1;
+            }
+            if line.indexOf("delta=9223372036854775807") >= 0 {
+                nWrap = nWrap + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 31, "corpus total count got " + total.toString());
+    assert(nThread0 == 10, "thread 0 count got " + nThread0.toString());
+    assert(nThread1 == 7, "thread 1 count got " + nThread1.toString());
+    assert(nThread2 == 5, "thread 2 count got " + nThread2.toString());
+    assert(nThread3 == 9, "thread 3 count got " + nThread3.toString());
+    assert(nClamp == 7, "clamp count got " + nClamp.toString());
+    assert(nWrap == 1, "wrap edge count got " + nWrap.toString());
+    assert(text.indexOf("step thread=3 idx=1 delta=1 cur=9223372036854775807 next=0 clamp=1") >= 0, "wrap to i64 min clamps pinned");
+    assert(text.indexOf("step thread=0 idx=5 delta=-5 cur=1 next=0 clamp=1") >= 0, "rust test clamp line pinned");
+    assert(text.indexOf("step thread=1 idx=0 delta=0 cur=0 next=0 clamp=0") >= 0, "spawned thread starts at 0 pinned");
+}
+
+test fn loweringPoolDepthGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10BB_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

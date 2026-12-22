@@ -59,6 +59,7 @@ pub(super) const LOWERING_COVERED: &[&str] = &[
     "rnx_print_str",
     "rnx_print_i64",
     "rnx_print_val",
+    "rnx_fs_pool_depth",
 ];
 
 pub(super) const SOURCE_REL: &str = "runtime/trampoline_direct.rnx";
@@ -557,6 +558,12 @@ mod tests {
             out.contains("fn __rnx_stdout_write_all("),
             "__rnx_stdout_write_all import must survive filtering"
         );
+        for name in ["__rnx_tls_load", "__rnx_tls_store"] {
+            assert!(
+                out.contains(&format!("fn {name}(")),
+                "{name} import must survive filtering"
+            );
+        }
         assert!(out.contains("export class LowerTable"));
         assert!(!out.contains("export fn rnx_fs_mmap("));
         assert!(!out.contains("export fn rnx_io_is_tty("));

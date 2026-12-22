@@ -179,6 +179,31 @@ fn trampoline_archive_print_interleave_orders_and_defines_trio_once() {
 }
 
 #[test]
+fn trampoline_archive_pool_depth_matches_stock_and_defines_once() {
+    // The wrapper counter lives in one substrate TLS slot; the
+    // sequence pins nest, read-back, clamp at zero, and the
+    // i64 wrap edge on the main thread. Stock and trampoline
+    // builds must print identical values.
+    let source = "import {\n    fn rnx_fs_pool_depth(delta: Int): Int\n} from native \"c\";\n\nfn Main(): Int {\n    let a: Int = unsafe { rnx_fs_pool_depth(0) };\n    let b: Int = unsafe { rnx_fs_pool_depth(1) };\n    let c: Int = unsafe { rnx_fs_pool_depth(1) };\n    let d: Int = unsafe { rnx_fs_pool_depth(0) };\n    let e: Int = unsafe { rnx_fs_pool_depth(-1) };\n    let f: Int = unsafe { rnx_fs_pool_depth(-5) };\n    let g: Int = unsafe { rnx_fs_pool_depth(9223372036854775807) };\n    let h: Int = unsafe { rnx_fs_pool_depth(1) };\n    println!(\"pool:\", a, b, c, d, e, f, g, h);\n    if a == 0 && b == 1 && c == 2 && d == 2 && e == 1 && f == 0 && g == 9223372036854775807 && h == 0 {\n        return 42;\n    }\n    return 1;\n}\n";
+    let (bin, _dir) = build_with_trampoline("pooldepth", source, true);
+    let (stock_bin, _stock_dir) = build_stock("pooldepth-stock", source);
+    let tramp = std::process::Command::new(&bin).output().unwrap();
+    let stock = std::process::Command::new(&stock_bin).output().unwrap();
+    assert_eq!(tramp.status.code().unwrap(), 42);
+    assert_eq!(stock.status.code().unwrap(), 42);
+    assert_eq!(
+        tramp.stdout, stock.stdout,
+        "trampoline pool depth bytes differ from stock"
+    );
+    let nm = nm_defined(&bin);
+    assert_eq!(
+        defined_once(&nm, "rnx_fs_pool_depth"),
+        1,
+        "rnx_fs_pool_depth defined once"
+    );
+}
+
+#[test]
 fn trampoline_archive_mmap_read_runs_and_protected_write_traps() {
     let dir = crate::scratch::dir("trampoline-mmap");
     let normal = dir.path().join("normal.bin");

@@ -144,6 +144,33 @@
 //! length to rnx_print_str answers nothing here where
 //! Rust takes a huge usize (caller-contract violation
 //! path).
+//!
+//! Phase 10bb adds rnx_fs_pool_depth (fs.rs:672-687). The
+//! counter is a per-OS-thread Cell<i64> starting at 0, not a
+//! pool queue: next = max(current + delta, 0) is stored and
+//! returned, so delta 0 reads the depth and negatives clamp
+//! at zero. Stdlib fs async workers apply +1 around their
+//! operation and async entries read depth 0 to decide inline
+//! execution. The wrapper state is one substrate TLS slot
+//! through the existing __rnx_tls_load/__rnx_tls_store
+//! entries (native/common.rs, host_exports.txt:53-54), which
+//! gives the same per-thread isolation as the Rust
+//! thread_local Cell: a fresh OS thread reads 0, pooled
+//! threads keep their value across tasks. The slot number
+//! 910101 is hand-picked in the reserved high range (the
+//! Rust tls test uses 910001/910002 transiently): the
+//! compiler assigns threadlocal slots sequentially from 0
+//! per compilation (lir lower/mod.rs StaticAlloc), so a
+//! separately compiled program's own threadlocals cannot
+//! reach it short of ~455k statics. When the cli weakening
+//! links this wrapper ahead of the archive it is the only
+//! definition of rnx_fs_pool_depth in the program, so every
+//! compiled caller reads and writes this one slot; the
+//! interpreter dispatch in machine/builtin.rs still calls
+//! the Rust fs_pool_depth_impl directly, so comptime
+//! execution keeps its own counter (named limit, same shape
+//! as the other covered families). Addition wraps like the
+//! release Rust build; a wrapped negative sum clamps to 0.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -171,6 +198,8 @@ import {
     fn rnx_bytes_free(buf: Int): Void as lowerBytesFree,
     fn __rnx_check_protected_write(path: Int): Void,
     fn __rnx_stdout_write_all(ptr: Int, len: Int): Int,
+    fn __rnx_tls_load(slot: Int): Int,
+    fn __rnx_tls_store(slot: Int, value: Int): Void,
     fn __rnx_is_protected_path(path: Int): Bool,
     fn rnx_export_pop(): Void,
     fn __errno_location(): Int,
@@ -4138,4 +4167,18 @@ export fn rnx_print_val(bits: Int, tag: Int): Void {
         }
     }
     lowerPrintPretty(bits);
+}
+
+export fn rnx_fs_pool_depth(delta: Int): Int {
+    let cur: Int = unsafe {
+        __rnx_tls_load(910101)
+    };
+    let next: Int = cur + delta;
+    if next < 0 {
+        next = 0;
+    }
+    unsafe {
+        __rnx_tls_store(910101, next);
+    }
+    return next;
 }

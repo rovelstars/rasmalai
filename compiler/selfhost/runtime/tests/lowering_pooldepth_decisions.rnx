@@ -1,0 +1,63 @@
+//! Phase 10bb directed tests: RtLoweringPoolDepth modeled
+//! decisions transcribed from native/fs.rs:672-687. The
+//! counter is a per-thread cell starting at 0: each call
+//! stores and returns max(current + delta, 0). The first
+//! test ports the Rust pool_depth_nests_and_stays_thread_local
+//! sequence 1:1 over the modeled table (thread keys stand in
+//! for OS threads).
+import {
+    RtLoweringPoolDepth,
+    RtLoweringPoolDepthTable
+} from "../lib";
+
+test fn poolDepthNestsAndStaysThreadLocal(): Void {
+    let table = new RtLoweringPoolDepthTable();
+    assert(table.applyFor(0, 0) == 0, "fresh thread reads 0");
+    assert(table.applyFor(0, 1) == 1, "first increment");
+    assert(table.applyFor(0, 1) == 2, "nested increment");
+    assert(table.applyFor(0, 0) == 2, "delta 0 reads current");
+    assert(table.applyFor(0, 0 - 1) == 1, "decrement");
+    assert(table.applyFor(0, 0 - 5) == 0, "over-decrement clamps at 0");
+    assert(table.applyFor(1, 0) == 0, "other thread starts at 0");
+    assert(table.applyFor(0, 0) == 0, "first thread unchanged by second");
+}
+
+test fn poolDepthApplyDeltaClampsAndWraps(): Void {
+    let plan0 = RtLoweringPoolDepth.applyDelta(0, 0);
+    assert(plan0.err == 0, "zero delta no clamp");
+    assert(plan0.out0 == 0, "zero delta next");
+    assert(plan0.out1 == 0, "zero delta raw");
+    assert(plan0.out2 == 0, "zero delta current");
+    let neg = RtLoweringPoolDepth.applyDelta(0, 0 - 1);
+    assert(neg.err == 1, "negative sum clamps");
+    assert(neg.out0 == 0, "negative sum next zero");
+    assert(neg.out1 == 0 - 1, "negative sum raw kept");
+    let exact = RtLoweringPoolDepth.applyDelta(3, 0 - 3);
+    assert(exact.err == 0, "exact drain does not clamp");
+    assert(exact.out0 == 0, "exact drain next zero");
+    let toMax = RtLoweringPoolDepth.applyDelta(0, 9223372036854775807);
+    assert(toMax.err == 0, "i64 max no clamp");
+    assert(toMax.out0 == 9223372036854775807, "i64 max stored");
+    let wrap = RtLoweringPoolDepth.applyDelta(9223372036854775807, 1);
+    assert(wrap.err == 1, "wrapped sum clamps");
+    assert(wrap.out0 == 0, "wrapped sum next zero");
+    assert(wrap.out1 == 0 - 9223372036854775807 - 1, "wrapped raw is i64 min");
+    let fromMin = RtLoweringPoolDepth.applyDelta(0, 0 - 9223372036854775807 - 1);
+    assert(fromMin.err == 1, "i64 min delta clamps");
+    assert(fromMin.out0 == 0, "i64 min delta next zero");
+    let deepNeg = RtLoweringPoolDepth.applyDelta(5, 0 - 9223372036854775807 - 1);
+    assert(deepNeg.err == 1, "deep negative clamps");
+    assert(deepNeg.out0 == 0, "deep negative next zero");
+}
+
+test fn poolDepthTableIsolatesThreads(): Void {
+    let table = new RtLoweringPoolDepthTable();
+    assert(table.applyFor(7, 4) == 4, "thread 7 depth");
+    assert(table.applyFor(9, 1) == 1, "thread 9 depth");
+    assert(table.currentFor(7) == 4, "thread 7 kept");
+    assert(table.currentFor(9) == 1, "thread 9 kept");
+    assert(table.currentFor(12345) == 0, "unseen thread reads 0");
+    assert(table.applyFor(9, 0 - 2) == 0, "thread 9 clamps alone");
+    assert(table.currentFor(7) == 4, "thread 7 unaffected");
+    assert(table.applyFor(7, 0 - 4) == 0, "thread 7 drains");
+}

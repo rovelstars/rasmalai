@@ -29535,3 +29535,130 @@ export class RtLoweringPrint {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtLoweringPoolDepthPlan {
+    let err: Int;
+    let out0: Int;
+    let out1: Int;
+    let out2: Int;
+
+    init(errIn: Int, o0: Int, o1: Int, o2: Int) {
+        this.err = errIn;
+        this.out0 = o0;
+        this.out1 = o1;
+        this.out2 = o2;
+    }
+}
+
+// Phase 10bb decision pocket for the fs pool depth lowering
+// record, transcribed from native/fs.rs:672-687. The counter
+// is not a thread-pool queue depth: it is a per-OS-thread
+// Cell<i64> starting at 0. Each call computes
+// next = max(current + delta, 0), stores next, and returns it,
+// so delta 0 reads the current depth and a negative delta can
+// never drive the stored value below zero. The stdlib fs
+// async entries use it as a reentrancy flag: a pool worker
+// applies +1 before running the operation and -1 after, and
+// an async entry that reads a positive depth on its own
+// thread runs inline instead of submitting to the pool.
+// Plan fields: err = clamped (1 when current + delta wrapped
+// or summed below zero, so the stored value was clamped to
+// 0), out0 = next, out1 = the raw wrapping sum, out2 =
+// current. The table class models the thread_local isolation
+// with an explicit thread key; the wrapper reads the same
+// isolation from the substrate TLS slot table.
+export class RtLoweringPoolDepth {
+    static fn applyDelta(current: Int, delta: Int): RtLoweringPoolDepthPlan {
+        let raw: Int = current + delta;
+        let clamped: Int = 0;
+        let next: Int = raw;
+        if raw < 0 {
+            next = 0;
+            clamped = 1;
+        }
+        return new RtLoweringPoolDepthPlan(clamped, next, raw, current);
+    }
+
+    static fn dumpTextNext(): String {
+        let parts: Array<String> = [];
+        let table = new RtLoweringPoolDepthTable();
+        let blockThreads: Array<Int> = [0, 1, 2, 3, 0];
+        let block0: Array<Int> = [0, 1, 1, 0, 0 - 1, 0 - 5, 0];
+        let block1: Array<Int> = [0, 3, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 2];
+        let block2: Array<Int> = [5, 0 - 2, 0, 0 - 3, 1];
+        let block3: Array<Int> = [];
+        block3.push(9223372036854775807);
+        block3.push(1);
+        block3.push(0);
+        block3.push(0 - 9223372036854775807 - 1);
+        block3.push(5);
+        block3.push(0 - 9223372036854775807 - 1);
+        block3.push(0 - 1);
+        block3.push(2);
+        block3.push(0 - 9223372036854775807);
+        let block4: Array<Int> = [7, 0 - 7, 0];
+        let blocks: Array<Array<Int>> = [];
+        blocks.push(block0);
+        blocks.push(block1);
+        blocks.push(block2);
+        blocks.push(block3);
+        blocks.push(block4);
+        let bi: Int = 0;
+        while bi < blockThreads.length() {
+            let thread: Int = blockThreads[bi];
+            let deltas = blocks[bi];
+            let di: Int = 0;
+            while di < deltas.length() {
+                let delta: Int = deltas[di];
+                let cur: Int = table.currentFor(thread);
+                let plan = RtLoweringPoolDepth.applyDelta(cur, delta);
+                let next: Int = table.applyFor(thread, delta);
+                parts.push("step thread=" + thread.toString() + " idx=" + di.toString() + " delta=" + delta.toString() + " cur=" + cur.toString() + " next=" + next.toString() + " clamp=" + plan.err.toString());
+                di = di + 1;
+            }
+            bi = bi + 1;
+        }
+        return parts.join("\n") + "\n";
+    }
+}
+
+export class RtLoweringPoolDepthTable {
+    let threads: Array<Int>;
+    let depths: Array<Int>;
+
+    init() {
+        this.threads = [];
+        this.depths = [];
+    }
+
+    fn indexOf(thread: Int): Int {
+        let i: Int = 0;
+        while i < this.threads.length() {
+            if this.threads[i] == thread {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+
+    fn currentFor(thread: Int): Int {
+        let idx: Int = this.indexOf(thread);
+        if idx < 0 {
+            return 0;
+        }
+        return this.depths[idx];
+    }
+
+    fn applyFor(thread: Int, delta: Int): Int {
+        let idx: Int = this.indexOf(thread);
+        if idx < 0 {
+            this.threads.push(thread);
+            this.depths.push(0);
+            idx = this.threads.length() - 1;
+        }
+        let plan = RtLoweringPoolDepth.applyDelta(this.depths[idx], delta);
+        this.depths[idx] = plan.out0;
+        return plan.out0;
+    }
+}
