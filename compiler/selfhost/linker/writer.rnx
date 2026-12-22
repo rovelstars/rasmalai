@@ -2255,7 +2255,7 @@ fn processBlock(h: Array<Int>, chunk: Array<Int>, base: Int) {
         let t = (rot + f + e + k + w[i]) & 4294967295;
         e = d;
         d = c;
-        c = ((b >>> 30) | (b << 2)) & 4294967295;
+        c = ((b << 30) | (b >>> 2)) & 4294967295;
         b = a;
         a = t;
         i = i + 1;

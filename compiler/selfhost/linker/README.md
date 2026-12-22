@@ -21,6 +21,7 @@ on fixture inputs. The Mach-O, PE, and wasm writers are ported the same way.
 | `macho.rnx` | `macho.rs` |
 | `pe.rnx` | `pe.rs` |
 | `wasm.rnx` | `wasm.rs` |
+| `driver.rnx` | `lib.rs` cc paths, `selection.rs`, `plan.rs`, `lto.rs`, the `archive_idents` decision in `native.rs`, and the LTO gates in `compiler/cli/src/cmd/build.rs` |
 | `lib.rnx` | package facade |
 
 The ELF entry point is `linkStaticBytes`:
@@ -376,6 +377,44 @@ fixture surface. Nineteen wasm tests pass:
 - `wasmUnknownRelocRejectedLikeOracle`, `wasmMissingStartRejectedLikeOracle`:
   structural checks that the port and the oracle fail with the same error text.
 
+The driver oracle lives in `target/linkerdrv-out/oracle` (inside the repo,
+gitignored, on disk): a Cargo workspace that path-depends on
+`compiler/linker` and `compiler/sysroot`, calls the real
+`selection::resolve_driver` and `plan` manifest functions, and replays the
+private helpers (`select_runtime_members`, `bridge_archives_first`,
+`link_argument_order`, `output_name`, the staging and argv construction in
+`lib.rs`/`lto.rs`) from verbatim copies. Build it once:
+
+```sh
+cd target/linkerdrv-out/oracle && cargo build
+```
+
+Usage: `drvlink <sel|plan|flush|parse|argv|misc> <spec.tsv> <dump.txt>
+[workdir]`. The tests look for
+`target/linkerdrv-out/oracle/target/debug/drvlink` relative to the repo
+root; set `DRV_ORACLE` to point elsewhere. Six driver tests pass against
+seeded corpora (xorshift draws, `(draw >> 16) % n` picks):
+
+- `driverSelectionMatchesOracle`: 240 selection cases (flag/env/config
+  precedence, invalid names, OS, presence subsets, rust-lld dir), dump
+  compared byte-for-byte including the system-fallback record and the
+  `describe()` text.
+- `driverPlanMatchesOracle`: 60 manifest cases. The written
+  `link-plan.json` bytes compare against `manifestText`, the re-read parse
+  dump compares, and the `LivePlan::load` hit/miss decision compares.
+- `driverFlushMatchesOracle`: 30 `LivePlan::blank` + `flush` cases, file
+  bytes compared.
+- `driverParseMatchesOracle`: 18 hand-written manifest texts (valid,
+  whitespace, unknown-field skips, bad escapes, bad unicode, overflow
+  numbers, truncation), parse dumps and error texts compared.
+- `driverArgvMatchesOracle`: 70 argv cases (20 static cc, 15 dynamic cc,
+  15 LTO, 10 staging, 10 LTO staging), argv records compared.
+- `driverMiscMatchesOracle`: 271 decision cases (12 target gates with the
+  real sysroot parse on the oracle side, 12 config extracts, 7 flag
+  rejections, 60 retry decisions, 30 archive idents, 40 runtime member
+  selections, 24 shared-runtime dir searches, 6 rust-lld paths, 8 output
+  names, 40 LTO-enable gates, 32 bridge LTO choices).
+
 Run from `compiler/selfhost`:
 
 ```sh
@@ -488,16 +527,67 @@ These are deliberate, and none changes output on the tested inputs:
   so the two agree on every exercised path. `add_name` sizes names with
   `String.length()` (character count) where Rust uses byte length, same as the
   archive-name note above.
+- `writer.rnx` SHA-1 rotated `b` by 2 instead of 30 in the round update
+  (`(b >>> 30) | (b << 2)`), so build-id digests diverged from Rust on every
+  input; the ELF byte-compare tests never exercised the stripped path, so
+  the bug was latent. Fixed to `(b << 30) | (b >>> 2)`; the driver corpus
+  (`archive_idents` sha1 fallback) now byte-matches the Rust `sha1`.
+- `driver.rnx` `parseManifest` rejects `\uXXXX` escapes at or above 0x80
+  with the "bad unicode" error where Rust accepts the scalar. Raw non-ASCII
+  text parses by slice copy, and manifests written by `escJson` only ever
+  emit `\u00XX` for control characters, so written manifests round-trip;
+  only hand-written manifests with high `\u` escapes diverge.
+- Driver probe results enter as modeled data: PATH presence lists, stat
+  results (`stat_ok`/size/mtime), sysroot descriptor fields (known/os/libc),
+  and shared-runtime file existence are caller inputs, matching Rust locally
+  at each call site. The decisions consuming them are transcribed literally;
+  the probing itself is substrate (see "Driver orchestration boundary").
+
+## Driver orchestration boundary
+
+The driver half (`lib.rs` cc paths, `selection.rs`, `plan.rs`, `lto.rs`, the
+`archive_idents` decision in `native.rs`, and the LTO gates in
+`compiler/cli/src/cmd/build.rs`) splits into decisions and substrate:
+
+- Decisions (ported in `driver.rnx`, verified against a Rust oracle):
+  linker selection (`resolve_driver`: flag/env/config/auto precedence,
+  candidate order per requested kind and target OS, presence probes as data,
+  warnings, rust-lld `-B` prefix, `system_fallback`, flag-rejection patterns,
+  `extract_build_linker` config text scan); the link plan manifest
+  (`plan.rs` JSON text byte-for-byte, manifest parse with the same error
+  texts, `LivePlan` load-match decisions, `storable`, flush member order);
+  cc argv construction for the static, dynamic, and LTO paths (input staging
+  names, object/archive/lib ordering, `-L`/`-l` placement, release flags,
+  rpath join, bridge-archive-first ordering, CRT head/tail order); the
+  archive-ident choice (known sha256, stat, unhashed, or sha1 fallback gated
+  on manifest presence); runtime member selection input handling; the
+  musl/non-Linux cc gates; the shared-runtime directory candidate order; and
+  the CLI LTO gates (`lto_enabled` conjunction, dev bridge LTO source rule).
+- Substrate (named, not ported): actual `cc`/`rust-lld` process spawning and
+  its stderr capture, `memmap2` mapping of path inputs, `stat` of archive
+  files (`file_stat` results enter as modeled data), `collect`/plugin
+  probing of the sysroot (`system_file_in`, `system_search_dirs_for`,
+  `find_rust_lld` running rustc), config file discovery by walking parent
+  directories, and the `Project.config` read. These stay out because rnx has
+  no process-spawn/mmap equivalent in this package, and a modeled decision
+  with the probe results as inputs is the same seam the writers used for
+  path-based inputs. The earlier blanket deferral of the cc driver stands
+  for the spawn itself; the argv and selection decisions around it are pure
+  and are now ported.
 
 ## Deferred
 
 Deferred with reasons, no silent stubs:
 
-- cc/ld driver invocation, sysroot/CRT/pack logic, `/usr/lib/gcc` probing:
-  the Rust crate builds these on top of `memmap2`, file handles, and process
-  plumbing that has no rnx equivalent here yet.
-- `plan.rs` cache, `lto.rs`, `selection.rs`: separate crates' worth of logic
-  with no byte-level surface to verify against.
+- cc/ld driver invocation (the spawn), sysroot/CRT/pack logic, `/usr/lib/gcc`
+  probing: the Rust crate builds these on top of `memmap2`, file handles, and
+  process plumbing that has no rnx equivalent here yet. The argv and
+  selection decisions around the spawn are ported; see "Driver orchestration
+  boundary" above.
+- `plan.rs` file writes (temp file, rename, stale `link-plan.bin` removal),
+  `lto.rs` rusc sysroot probing, `selection.rs` PATH probing and config file
+  discovery: file/process substrate. The manifest text, load-match decisions,
+  selection decisions, and LTO argv construction are ported.
 - `ArchiveRefKnown` static-lifetime inputs: rnx has no equivalent lifetime
   story for borrowed archive views; members are copied instead.
 - `macho.rs` path inputs (`ObjectPath`, `LibraryPath`, the `with_mapped_file`
@@ -516,10 +606,13 @@ Deferred with reasons, no silent stubs:
 
 ## Tests
 
-46 tests in `tests/elf.rnx`, `tests/macho.rnx`, `tests/pe.rnx`, and
-`tests/wasm.rnx`, all passing. Byte-comparison against the Rust oracles on
-x86_64, aarch64, and wasm fixture objects, the eight `wasm.rs` unit-test ports,
-the four `pe.rs` unit-test ports, the two `macho.rs` unit-test ports, the LEB
-canonical-form pin, and four structural checks (strip, common-reference
-rejection, ADDR32 rejection, duplicate-symbol rejection) plus the two wasm
-rejection checks.
+52 tests in `tests/elf.rnx`, `tests/macho.rnx`, `tests/pe.rnx`,
+`tests/wasm.rnx`, and `tests/driver.rnx`, all passing. Byte-comparison
+against the Rust oracles on x86_64, aarch64, and wasm fixture objects, the
+eight `wasm.rs` unit-test ports, the four `pe.rs` unit-test ports, the two
+`macho.rs` unit-test ports, the LEB canonical-form pin, and four structural
+checks (strip, common-reference rejection, ADDR32 rejection,
+duplicate-symbol rejection) plus the two wasm rejection checks. The six
+driver tests compare selection, manifest, flush, parse, argv, and misc
+decision dumps byte-for-byte against the `drvlink` oracle on the seeded
+corpora listed under Equivalence.

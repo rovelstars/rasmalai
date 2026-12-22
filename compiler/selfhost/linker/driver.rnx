@@ -1,0 +1,1510 @@
+//! Driver orchestration decisions ported from `compiler/linker/src/lib.rs`,
+//! `selection.rs`, `plan.rs`, and `lto.rs`, plus the `archive_idents`
+//! decision and the LTO gates from `compiler/cli/src/cmd/build.rs`.
+//! Process spawning, mmap, stat, and sysroot probing stay substrate; every
+//! fn here takes the probe results as modeled inputs.
+import { Set } from "@std/collections";
+import {
+    decString,
+    cmpString
+} from "./bytesx";
+import { sha1 } from "./writer";
+
+export const LK_AUTO: Int = 0;
+export const LK_WILD: Int = 1;
+export const LK_MOLD: Int = 2;
+export const LK_LLD: Int = 3;
+export const LK_SYSTEM: Int = 4;
+
+export const LS_FLAG: Int = 0;
+export const LS_ENV: Int = 1;
+export const LS_CONFIG: Int = 2;
+export const LS_AUTO: Int = 3;
+
+export const LM_OFF: Int = 0;
+export const LM_THIN: Int = 1;
+export const LM_FAT: Int = 2;
+
+export const IN_OBJ_BYTES: Int = 0;
+export const IN_OBJ_PATH: Int = 1;
+export const IN_ARC_BYTES: Int = 2;
+export const IN_ARC_REF: Int = 3;
+export const IN_ARC_REF_KNOWN: Int = 4;
+export const IN_ARC_PATH: Int = 5;
+export const IN_LIB: Int = 6;
+
+const HEXD: String = "0123456789abcdef";
+const DIGITS10: String = "0123456789";
+const PRINTABLE: String = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\u{7b}|\u{7d}~";
+const CONTROL32: String = "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}";
+
+export class MaybeStr {
+    let present: Bool;
+    let value: String;
+
+    init(present: Bool, value: String) {
+        this.present = present;
+        this.value = value;
+    }
+}
+
+fn someStr(value: String): MaybeStr {
+    return new MaybeStr(true, value);
+}
+
+fn noStr(): MaybeStr {
+    return new MaybeStr(false, "");
+}
+
+fn strJoinParts(parts: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < parts.length() {
+        out = out + parts[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pushAll(target: Array<String>, source: Array<String>) {
+    let i = 0;
+    while i < source.length() {
+        target.push(source[i]);
+        i = i + 1;
+    }
+}
+
+fn joinColon(items: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + ":";
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn joinPath(a: String, b: String): String {
+    if a == "" {
+        return b;
+    }
+    if a.endsWith("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn fileNameOf(path: String): String {
+    let end = path.length();
+    while end > 0 && path.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return "";
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if path.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    return path.slice(cut + 1, end);
+}
+
+fn parentOf(path: String): String {
+    let end = path.length();
+    while end > 0 && path.charCodeAt(end - 1) == 47 {
+        end = end - 1;
+    }
+    let cut = -1;
+    let i = 0;
+    while i < end {
+        if path.charCodeAt(i) == 47 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut < 0 {
+        return "";
+    }
+    if cut == 0 {
+        return "/";
+    }
+    return path.slice(0, cut);
+}
+
+fn outputName(path: String): String {
+    let name = fileNameOf(path);
+    if name == "" {
+        return "a.out";
+    }
+    return name;
+}
+
+fn probeHas(present: Array<String>, name: String): Bool {
+    let i = 0;
+    while i < present.length() {
+        if present[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn linkerKindParse(text: String): Int {
+    let lowered = text.trim().toLowerCase();
+    if lowered == "auto" {
+        return LK_AUTO;
+    }
+    if lowered == "wild" {
+        return LK_WILD;
+    }
+    if lowered == "mold" {
+        return LK_MOLD;
+    }
+    if lowered == "lld" {
+        return LK_LLD;
+    }
+    if lowered == "system" {
+        return LK_SYSTEM;
+    }
+    return -1;
+}
+
+fn linkerKindLabel(kind: Int): String {
+    if kind == LK_AUTO {
+        return "auto";
+    }
+    if kind == LK_WILD {
+        return "wild";
+    }
+    if kind == LK_MOLD {
+        return "mold";
+    }
+    if kind == LK_LLD {
+        return "lld";
+    }
+    if kind == LK_SYSTEM {
+        return "system";
+    }
+    return "";
+}
+
+fn linkerSourceLabel(source: Int): String {
+    if source == LS_FLAG {
+        return "flag";
+    }
+    if source == LS_ENV {
+        return "env RNX_LINKER";
+    }
+    if source == LS_CONFIG {
+        return "Project.config build.linker";
+    }
+    return "auto";
+}
+
+export class DriverChoice {
+    let driver: String;
+    let prefixArgs: Array<String>;
+    let effective: Int;
+    let requested: Int;
+    let source: Int;
+    let warnings: Array<String>;
+
+    init(driver: String, prefixArgs: Array<String>, effective: Int, requested: Int, source: Int, warnings: Array<String>) {
+        this.driver = driver;
+        this.prefixArgs = prefixArgs;
+        this.effective = effective;
+        this.requested = requested;
+        this.source = source;
+        this.warnings = warnings;
+    }
+}
+
+fn driverDescribe(choice: DriverChoice): String {
+    let label = linkerKindLabel(choice.effective);
+    if choice.effective == LK_LLD {
+        let i = 0;
+        while i < choice.prefixArgs.length() {
+            if choice.prefixArgs[i].startsWith("-B") {
+                label = "lld (rust-lld)";
+            }
+            i = i + 1;
+        }
+    }
+    return label + " via " + choice.driver + " (requested " + linkerKindLabel(choice.requested) + ", source " + linkerSourceLabel(choice.source) + ")";
+}
+
+fn driverSystemFallback(choice: DriverChoice): DriverChoice {
+    return new DriverChoice(choice.driver, [], LK_SYSTEM, choice.requested, choice.source, []);
+}
+
+class ReqSel {
+    let kind: Int;
+    let source: Int;
+
+    init(kind: Int, source: Int) {
+        this.kind = kind;
+        this.source = source;
+    }
+}
+
+class PrefixChoice {
+    let set: Bool;
+    let args: Array<String>;
+
+    init(set: Bool, args: Array<String>) {
+        this.set = set;
+        this.args = args;
+    }
+}
+
+fn requestedFrom(explicit: MaybeStr, env: MaybeStr, config: MaybeStr): ReqSel throws {
+    let values: Array<MaybeStr> = [explicit, env, config];
+    let sources: Array<Int> = [LS_FLAG, LS_ENV, LS_CONFIG];
+    let i = 0;
+    while i < 3 {
+        let entry = values[i];
+        if entry.present {
+            let kind = linkerKindParse(entry.value);
+            if kind < 0 {
+                throw "linker: invalid linker `" + entry.value + "` from " + linkerSourceLabel(sources[i]) + ": expected auto, wild, mold, lld, or system";
+            }
+            return new ReqSel(kind, sources[i]);
+        }
+        i = i + 1;
+    }
+    return new ReqSel(LK_AUTO, LS_AUTO);
+}
+
+fn candidateKinds(requested: Int, targetOs: String): Array<Int> {
+    if requested == LK_AUTO {
+        if targetOs == "linux" {
+            return[LK_WILD, LK_MOLD, LK_LLD, LK_SYSTEM];
+        }
+        return[LK_MOLD, LK_LLD, LK_SYSTEM];
+    }
+    if requested == LK_WILD {
+        return[LK_WILD, LK_LLD, LK_SYSTEM];
+    }
+    if requested == LK_MOLD {
+        return[LK_MOLD, LK_LLD, LK_SYSTEM];
+    }
+    if requested == LK_LLD {
+        return[LK_LLD, LK_SYSTEM];
+    }
+    return[LK_SYSTEM];
+}
+
+fn wildPresent(present: Array<String>): Bool {
+    return probeHas(present, "wild") || probeHas(present, "ld.wild");
+}
+
+fn lldChoice(present: Array<String>, rustLldDir: MaybeStr): PrefixChoice {
+    if probeHas(present, "ld.lld") {
+        return new PrefixChoice(true, ["-fuse-ld=lld"]);
+    }
+    if rustLldDir.present {
+        return new PrefixChoice(true, ["-B" + rustLldDir.value, "-fuse-ld=lld"]);
+    }
+    return new PrefixChoice(false, []);
+}
+
+fn resolveDriver(explicit: MaybeStr, env: MaybeStr, config: MaybeStr, targetOs: String, present: Array<String>, rustLldDir: MaybeStr): DriverChoice throws {
+    let req = requestedFrom(explicit, env, config);
+    let requested = req.kind;
+    let source = req.source;
+    let driver = "";
+    let found = false;
+    let drivers: Array<String> = ["cc", "gcc", "clang"];
+    let di = 0;
+    while di < drivers.length() {
+        if probeHas(present, drivers[di]) {
+            driver = drivers[di];
+            found = true;
+            break;
+        }
+        di = di + 1;
+    }
+    if !found {
+        throw "linker: no C driver found: install gcc or clang";
+    }
+    let warnings: Array<String> = [];
+    if requested != LK_AUTO && requested != LK_SYSTEM {
+        let missing = false;
+        if requested == LK_WILD {
+            missing = targetOs != "linux" || !wildPresent(present);
+        } else if requested == LK_MOLD {
+            missing = !probeHas(present, "mold");
+        } else if requested == LK_LLD {
+            missing = !lldChoice(present, rustLldDir).set;
+        }
+        if missing {
+            warnings.push("linker `" + linkerKindLabel(requested) + "` requested via " + linkerSourceLabel(source) + " is not available; falling back");
+        }
+    }
+    let candidates = candidateKinds(requested, targetOs);
+    let ci = 0;
+    while ci < candidates.length() {
+        let kind = candidates[ci];
+        let choice = new PrefixChoice(false, []);
+        if kind == LK_WILD {
+            if targetOs == "linux" && wildPresent(present) {
+                choice = new PrefixChoice(true, ["-fuse-ld=wild"]);
+            }
+        } else if kind == LK_MOLD {
+            if probeHas(present, "mold") {
+                choice = new PrefixChoice(true, ["-fuse-ld=mold"]);
+            }
+        } else if kind == LK_LLD {
+            choice = lldChoice(present, rustLldDir);
+        } else if kind == LK_SYSTEM {
+            choice = new PrefixChoice(true, []);
+        }
+        if choice.set {
+            return new DriverChoice(driver, choice.args, kind, requested, source, warnings);
+        }
+        ci = ci + 1;
+    }
+    throw "linker: no C driver found: install gcc or clang";
+}
+
+fn isLinkerFlagRejection(stderrText: String): Bool {
+    let text = stderrText.toLowerCase();
+    let patterns: Array<String> = ["-fuse-ld", "unrecognized command", "unknown option", "unsupported option", "cannot find linker", "unable to find linker", "linker input file not found"];
+    let i = 0;
+    while i < patterns.length() {
+        if text.contains(patterns[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn drvIsIdent(cp: Int): Bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95 || cp == 45;
+}
+
+fn drvIsWs(cp: Int): Bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 12 || cp == 13;
+}
+
+fn drvSkipWs(text: String, start: Int): Int {
+    let i = start;
+    while i < text.length() && drvIsWs(text.charCodeAt(i)) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn drvSkipWsQuotes(text: String, start: Int): Int {
+    let i = start;
+    while i < text.length() {
+        let cp = text.charCodeAt(i);
+        if !drvIsWs(cp) && cp != 34 && cp != 39 {
+            break;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn drvFindWord(text: String, startAt: Int, word: String): Int {
+    let wl = word.length();
+    let i = startAt;
+    while i + wl <= text.length() {
+        if text.slice(i, i + wl) == word {
+            let beforeOk = i == 0 || !drvIsIdent(text.charCodeAt(i - 1));
+            let afterOk = i + wl >= text.length() || !drvIsIdent(text.charCodeAt(i + wl));
+            if beforeOk && afterOk {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn drvBalancedBlock(text: String, open: Int): MaybeStr {
+    let depth = 0;
+    let i = open;
+    while i < text.length() {
+        let cp = text.charCodeAt(i);
+        if cp == 123 {
+            depth = depth + 1;
+        } else if cp == 125 {
+            depth = depth - 1;
+            if depth == 0 {
+                return someStr(text.slice(open + 1, i));
+            }
+        } else if cp == 34 || cp == 39 {
+            let quote = cp;
+            i = i + 1;
+            while i < text.length() && text.charCodeAt(i) != quote {
+                i = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return noStr();
+}
+
+fn drvExtractInBlock(block: String): MaybeStr {
+    let start = drvFindWord(block, 0, "linker");
+    if start < 0 {
+        return noStr();
+    }
+    let j = drvSkipWs(block, start + 6);
+    if j >= block.length() || block.charCodeAt(j) != 58 {
+        return noStr();
+    }
+    j = drvSkipWs(block, j + 1);
+    if j >= block.length() || (block.charCodeAt(j) != 34 && block.charCodeAt(j) != 39) {
+        return noStr();
+    }
+    let quote = block.charCodeAt(j);
+    let valueStart = j + 1;
+    let end = valueStart;
+    while end < block.length() && block.charCodeAt(end) != quote {
+        end = end + 1;
+    }
+    if end >= block.length() {
+        return noStr();
+    }
+    return someStr(block.slice(valueStart, end));
+}
+
+fn extractBuildLinker(text: String): MaybeStr {
+    let i = 0;
+    while i < text.length() {
+        let start = drvFindWord(text, i, "build");
+        if start < 0 {
+            return noStr();
+        }
+        let j = start + 5;
+        j = drvSkipWsQuotes(text, j);
+        if j >= text.length() || text.charCodeAt(j) != 58 {
+            i = start + 5;
+            continue;
+        }
+        j = drvSkipWs(text, j + 1);
+        if j >= text.length() || text.charCodeAt(j) != 123 {
+            i = start + 5;
+            continue;
+        }
+        let block = drvBalancedBlock(text, j);
+        if !block.present {
+            return noStr();
+        }
+        return drvExtractInBlock(block.value);
+    }
+    return noStr();
+}
+
+fn ccRetryWithSystem(effective: Int, outcome: Int, stderrText: String): Bool {
+    let retryable = effective != LK_SYSTEM;
+    if outcome == 1 && retryable {
+        return true;
+    }
+    if outcome == 3 && retryable && isLinkerFlagRejection(stderrText) {
+        return true;
+    }
+    return false;
+}
+
+fn ccLinkGate(triple: String, descKnown: Bool, descOs: String, descLibc: String): String {
+    if descKnown && descLibc == "musl" {
+        return "linker: unsupported target `target `" + triple + "` needs the native static link (musl links fully static, no C driver); unset RNX_NATIVE_LINK=0`";
+    }
+    if descKnown && descOs == "linux" {
+        return "";
+    }
+    return "linker: unsupported target `" + triple + "`";
+}
+
+fn sharedRuntimeCandidates(hasEnv: Bool, envDir: String, exeDir: String): Array<String> {
+    let out: Array<String> = [];
+    if hasEnv {
+        out.push(envDir);
+    }
+    out.push(exeDir);
+    if fileNameOf(exeDir) == "deps" {
+        out.push(parentOf(exeDir));
+    }
+    return out;
+}
+
+fn findSharedRuntimeDir(hasEnv: Bool, envDir: String, exeDir: String, presentDirs: Array<String>): String {
+    let candidates = sharedRuntimeCandidates(hasEnv, envDir, exeDir);
+    let i = 0;
+    while i < candidates.length() {
+        if probeHas(presentDirs, candidates[i]) {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn rustLldPath(sysroot: String, hostTriple: String): String {
+    let inner = joinPath(joinPath(sysroot, "lib/rustlib"), hostTriple);
+    return joinPath(inner, "bin/gcc-ld/ld.lld");
+}
+
+fn bridgeDevLto(sourceBuiltIn: Bool, configMode: Int): Int {
+    if sourceBuiltIn {
+        return LM_OFF;
+    }
+    return configMode;
+}
+
+fn bridgeLtoChoice(isDev: Bool, devMode: Int, ltoEnabled: Bool, resolvedMode: Int): Int {
+    if isDev {
+        return devMode;
+    }
+    if ltoEnabled {
+        return resolvedMode;
+    }
+    return LM_OFF;
+}
+
+fn ltoEnabledGate(release: Bool, ltoMode: Int, isLib: Bool, isWasm: Bool, isCoff: Bool, isMacho: Bool, hasRust: Bool, llvmCompatible: Bool): Bool {
+    return release && ltoMode != LM_OFF && !isLib && !isWasm && !isCoff && !isMacho && hasRust && llvmCompatible;
+}
+
+export class ArchiveIdent {
+    let tag: String;
+    let path: String;
+    let size: Int;
+    let mtimeSecs: Int;
+    let mtimeNanos: Int;
+
+    init(tag: String, path: String, size: Int, mtimeSecs: Int, mtimeNanos: Int) {
+        this.tag = tag;
+        this.path = path;
+        this.size = size;
+        this.mtimeSecs = mtimeSecs;
+        this.mtimeNanos = mtimeNanos;
+    }
+}
+
+export class MemberKey {
+    let archive: Int;
+    let member: Int;
+    let name: String;
+
+    init(archive: Int, member: Int, name: String) {
+        this.archive = archive;
+        this.member = member;
+        this.name = name;
+    }
+}
+
+export class PlanData {
+    let toolchain: String;
+    let opts: String;
+    let archives: Array<ArchiveIdent>;
+    let members: Array<MemberKey>;
+    let userDefined: Array<String>;
+    let userUnresolved: Array<String>;
+
+    init(toolchain: String, opts: String, archives: Array<ArchiveIdent>, members: Array<MemberKey>, userDefined: Array<String>, userUnresolved: Array<String>) {
+        this.toolchain = toolchain;
+        this.opts = opts;
+        this.archives = archives;
+        this.members = members;
+        this.userDefined = userDefined;
+        this.userUnresolved = userUnresolved;
+    }
+}
+
+export class PlanPull {
+    let archive: Int;
+    let member: Int;
+    let name: String;
+
+    init(archive: Int, member: Int, name: String) {
+        this.archive = archive;
+        this.member = member;
+        this.name = name;
+    }
+}
+
+fn sortedSetOf(items: Array<String>): Array<String> {
+    let set = new Set<String>();
+    let i = 0;
+    while i < items.length() {
+        set.add(items[i]);
+        i = i + 1;
+    }
+    return set.sortedValues();
+}
+
+fn escJsonInto(parts: Array<String>, s: String) {
+    let seg = 0;
+    let i = 0;
+    while i < s.length() {
+        let cp = s.charCodeAt(i);
+        let special = cp == 34 || cp == 92 || cp == 10 || cp == 13 || cp == 9 || cp < 32;
+        if special {
+            if seg < i {
+                parts.push(s.slice(seg, i));
+            }
+            if cp == 34 {
+                parts.push("\\\"");
+            } else if cp == 92 {
+                parts.push("\\\\");
+            } else if cp == 10 {
+                parts.push("\\n");
+            } else if cp == 13 {
+                parts.push("\\r");
+            } else if cp == 9 {
+                parts.push("\\t");
+            } else {
+                let hex = "\\u";
+                hex = hex + HEXD.slice(cp >> 12, (cp >> 12) + 1);
+                hex = hex + HEXD.slice((cp >> 8) & 15, ((cp >> 8) & 15) + 1);
+                hex = hex + HEXD.slice((cp >> 4) & 15, ((cp >> 4) & 15) + 1);
+                hex = hex + HEXD.slice(cp & 15, (cp & 15) + 1);
+                parts.push(hex);
+            }
+            seg = i + 1;
+        }
+        i = i + 1;
+    }
+    if seg < s.length() {
+        parts.push(s.slice(seg, s.length()));
+    }
+}
+
+fn manifestText(plan: PlanData): String {
+    let parts: Array<String> = [];
+    parts.push("\u{7b}\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"");
+    escJsonInto(parts, plan.toolchain);
+    parts.push("\",\"opts\":\"");
+    escJsonInto(parts, plan.opts);
+    parts.push("\",\"archives\":[");
+    let i = 0;
+    while i < plan.archives.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        let a = plan.archives[i];
+        parts.push("\u{7b}\"tag\":\"");
+        escJsonInto(parts, a.tag);
+        parts.push("\",\"path\":\"");
+        escJsonInto(parts, a.path);
+        parts.push("\",\"size\":" + decString(a.size) + ",\"mtime\":[" + decString(a.mtimeSecs) + "," + decString(a.mtimeNanos) + "]}");
+        i = i + 1;
+    }
+    parts.push("],\"members\":[");
+    i = 0;
+    while i < plan.members.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        let m = plan.members[i];
+        parts.push("\u{7b}\"a\":" + decString(m.archive) + ",\"m\":" + decString(m.member) + ",\"name\":\"");
+        escJsonInto(parts, m.name);
+        parts.push("\"}");
+        i = i + 1;
+    }
+    parts.push("],\"user_defined\":[");
+    i = 0;
+    while i < plan.userDefined.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push("\"");
+        escJsonInto(parts, plan.userDefined[i]);
+        parts.push("\"");
+        i = i + 1;
+    }
+    parts.push("],\"user_unresolved\":[");
+    i = 0;
+    while i < plan.userUnresolved.length() {
+        if i > 0 {
+            parts.push(",");
+        }
+        parts.push("\"");
+        escJsonInto(parts, plan.userUnresolved[i]);
+        parts.push("\"");
+        i = i + 1;
+    }
+    parts.push("]}");
+    return strJoinParts(parts);
+}
+
+class ManifestCursor {
+    let text: String;
+    let pos: Int;
+
+    init(text: String) {
+        this.text = text;
+        this.pos = 0;
+    }
+}
+
+fn planErr(what: String): String {
+    return "linker: link-plan.json: " + what;
+}
+
+fn curSkipWs(cur: ManifestCursor) {
+    while cur.pos < cur.text.length() {
+        let cp = cur.text.charCodeAt(cur.pos);
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            cur.pos = cur.pos + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn curPeek(cur: ManifestCursor): Int {
+    curSkipWs(cur);
+    if cur.pos >= cur.text.length() {
+        return -1;
+    }
+    return cur.text.charCodeAt(cur.pos);
+}
+
+fn curExpect(cur: ManifestCursor, tok: String) throws {
+    curSkipWs(cur);
+    let tl = tok.length();
+    if cur.pos + tl <= cur.text.length() && cur.text.slice(cur.pos, cur.pos + tl) == tok {
+        cur.pos = cur.pos + tl;
+        return;
+    }
+    throw planErr("unexpected token");
+}
+
+fn charOfCode(cp: Int): String throws {
+    if cp >= 32 && cp < 127 {
+        return PRINTABLE.slice(cp - 32, cp - 31);
+    }
+    if cp < 32 {
+        return CONTROL32.slice(cp, cp + 1);
+    }
+    if cp == 127 {
+        return "\u{7f}";
+    }
+    throw planErr("bad unicode");
+}
+
+fn hexVal(cp: Int): Int {
+    if cp >= 48 && cp <= 57 {
+        return cp - 48;
+    }
+    if cp >= 97 && cp <= 102 {
+        return cp - 87;
+    }
+    if cp >= 65 && cp <= 70 {
+        return cp - 55;
+    }
+    return -1;
+}
+
+fn curString(cur: ManifestCursor): String throws {
+    curExpect(cur, "\"");
+    let parts: Array<String> = [];
+    let seg = cur.pos;
+    while true {
+        if cur.pos >= cur.text.length() {
+            throw planErr("unterminated string");
+        }
+        let cp = cur.text.charCodeAt(cur.pos);
+        if cp == 34 {
+            if seg < cur.pos {
+                parts.push(cur.text.slice(seg, cur.pos));
+            }
+            cur.pos = cur.pos + 1;
+            return strJoinParts(parts);
+        }
+        if cp == 92 {
+            if seg < cur.pos {
+                parts.push(cur.text.slice(seg, cur.pos));
+            }
+            cur.pos = cur.pos + 1;
+            if cur.pos >= cur.text.length() {
+                throw planErr("bad escape");
+            }
+            let e = cur.text.charCodeAt(cur.pos);
+            cur.pos = cur.pos + 1;
+            if e == 34 {
+                parts.push("\"");
+            } else if e == 92 {
+                parts.push("\\");
+            } else if e == 47 {
+                parts.push("/");
+            } else if e == 110 {
+                parts.push("\n");
+            } else if e == 114 {
+                parts.push("\u{d}");
+            } else if e == 116 {
+                parts.push("\u{9}");
+            } else if e == 117 {
+                if cur.pos + 4 > cur.text.length() {
+                    throw planErr("bad unicode");
+                }
+                let cpVal = 0;
+                let hi = 0;
+                while hi < 4 {
+                    let hv = hexVal(cur.text.charCodeAt(cur.pos + hi));
+                    if hv < 0 {
+                        throw planErr("bad unicode");
+                    }
+                    cpVal = cpVal * 16 + hv;
+                    hi = hi + 1;
+                }
+                cur.pos = cur.pos + 4;
+                if cpVal > 1114111 || (cpVal >= 55296 && cpVal <= 57343) {
+                    throw planErr("bad unicode");
+                }
+                parts.push(charOfCode(cpVal));
+            } else {
+                throw planErr("bad escape");
+            }
+            seg = cur.pos;
+            continue;
+        }
+        if cp < 32 {
+            throw planErr("control character");
+        }
+        cur.pos = cur.pos + 1;
+    }
+    throw planErr("unterminated string");
+}
+
+fn curNumber(cur: ManifestCursor): Int throws {
+    curSkipWs(cur);
+    let start = cur.pos;
+    while cur.pos < cur.text.length() {
+        let cp = cur.text.charCodeAt(cur.pos);
+        if cp < 48 || cp > 57 {
+            break;
+        }
+        cur.pos = cur.pos + 1;
+    }
+    if start == cur.pos {
+        throw planErr("expected number");
+    }
+    let digits = cur.text.slice(start, cur.pos);
+    if digits.length() > 20 {
+        throw planErr("bad number");
+    }
+    if digits.length() == 20 && cmpString(digits, "18446744073709551615") > 0 {
+        throw planErr("bad number");
+    }
+    let u: UInt = 0;
+    let i = 0;
+    while i < digits.length() {
+        u = u * 10 + UInt(digits.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    return u as Int;
+}
+
+fn curStartsWith(cur: ManifestCursor, lit: String): Bool {
+    if cur.pos + lit.length() > cur.text.length() {
+        return false;
+    }
+    return cur.text.slice(cur.pos, cur.pos + lit.length()) == lit;
+}
+
+fn curSkipValue(cur: ManifestCursor) throws {
+    let first = curPeek(cur);
+    if first < 0 {
+        throw planErr("unexpected end");
+    }
+    if first == 34 {
+        let ignored = curString(cur);
+        return;
+    }
+    if first == 123 {
+        curExpect(cur, "\u{7b}");
+        if curPeek(cur) == 125 {
+            cur.pos = cur.pos + 1;
+            return;
+        }
+        while true {
+            let keyIgnored = curString(cur);
+            curExpect(cur, ":");
+            curSkipValue(cur);
+            let p = curPeek(cur);
+            if p < 0 {
+                throw planErr("unexpected end");
+            }
+            if p == 44 {
+                cur.pos = cur.pos + 1;
+            } else if p == 125 {
+                cur.pos = cur.pos + 1;
+                return;
+            } else {
+                throw planErr("expected , or \u{7d}");
+            }
+        }
+    }
+    if first == 91 {
+        curExpect(cur, "[");
+        if curPeek(cur) == 93 {
+            cur.pos = cur.pos + 1;
+            return;
+        }
+        while true {
+            curSkipValue(cur);
+            let p = curPeek(cur);
+            if p < 0 {
+                throw planErr("unexpected end");
+            }
+            if p == 44 {
+                cur.pos = cur.pos + 1;
+            } else if p == 93 {
+                cur.pos = cur.pos + 1;
+                return;
+            } else {
+                throw planErr("expected , or ]");
+            }
+        }
+    }
+    if (first >= 48 && first <= 57) || first == 45 {
+        if cur.text.charCodeAt(cur.pos) == 45 {
+            cur.pos = cur.pos + 1;
+        }
+        while cur.pos < cur.text.length() {
+            let cp = cur.text.charCodeAt(cur.pos);
+            let digit = cp >= 48 && cp <= 57;
+            if digit || cp == 46 || cp == 101 || cp == 69 || cp == 43 || cp == 45 {
+                cur.pos = cur.pos + 1;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+    let lits: Array<String> = ["true", "false", "null"];
+    let li = 0;
+    while li < lits.length() {
+        if curStartsWith(cur, lits[li]) {
+            cur.pos = cur.pos + lits[li].length();
+            return;
+        }
+        li = li + 1;
+    }
+    throw planErr("unexpected value");
+}
+
+fn curStringArray(cur: ManifestCursor): Array < String > throws {
+    curExpect(cur, "[");
+    let out: Array<String> = [];
+    if curPeek(cur) == 93 {
+        cur.pos = cur.pos + 1;
+        return out;
+    }
+    while true {
+        out.push(curString(cur));
+        curSkipWs(cur);
+        let p = curPeek(cur);
+        if p == 44 {
+            cur.pos = cur.pos + 1;
+        } else if p == 93 {
+            cur.pos = cur.pos + 1;
+            return out;
+        } else {
+            throw planErr("expected , or ]");
+        }
+    }
+    throw planErr("expected , or ]");
+}
+
+fn parseManifest(text: String): PlanData throws {
+    let cur = new ManifestCursor(text);
+    curExpect(cur, "\u{7b}");
+    let magic = "";
+    let version: Int = 0;
+    let toolchain = "";
+    let opts = "";
+    let archives: Array<ArchiveIdent> = [];
+    let members: Array<MemberKey> = [];
+    let userDefined: Array<String> = [];
+    let userUnresolved: Array<String> = [];
+    while true {
+        curSkipWs(cur);
+        if curPeek(cur) == 125 {
+            break;
+        }
+        let name = curString(cur);
+        curExpect(cur, ":");
+        if name == "magic" {
+            magic = curString(cur);
+        } else if name == "version" {
+            version = curNumber(cur);
+        } else if name == "toolchain" {
+            toolchain = curString(cur);
+        } else if name == "opts" {
+            opts = curString(cur);
+        } else if name == "user_defined" {
+            userDefined = curStringArray(cur);
+        } else if name == "user_unresolved" {
+            userUnresolved = curStringArray(cur);
+        } else if name == "archives" {
+            curExpect(cur, "[");
+            if curPeek(cur) == 93 {
+                cur.pos = cur.pos + 1;
+            } else {
+                while true {
+                    curExpect(cur, "\u{7b}");
+                    let tag = "";
+                    let path = "";
+                    let size: Int = 0;
+                    let mtimeSecs: Int = 0;
+                    let mtimeNanos: Int = 0;
+                    while true {
+                        curSkipWs(cur);
+                        if curPeek(cur) == 125 {
+                            cur.pos = cur.pos + 1;
+                            break;
+                        }
+                        let f = curString(cur);
+                        curExpect(cur, ":");
+                        if f == "tag" {
+                            tag = curString(cur);
+                        } else if f == "path" {
+                            path = curString(cur);
+                        } else if f == "size" {
+                            size = curNumber(cur);
+                        } else if f == "mtime" {
+                            curExpect(cur, "[");
+                            mtimeSecs = curNumber(cur);
+                            curExpect(cur, ",");
+                            mtimeNanos = curNumber(cur);
+                            curExpect(cur, "]");
+                        } else {
+                            curSkipValue(cur);
+                        }
+                        curSkipWs(cur);
+                        let p = curPeek(cur);
+                        if p == 44 {
+                            cur.pos = cur.pos + 1;
+                        } else if p == 125 {
+                            continue;
+                        } else {
+                            throw planErr("expected , or \u{7d}");
+                        }
+                    }
+                    archives.push(new ArchiveIdent(tag, path, size, mtimeSecs, mtimeNanos));
+                    curSkipWs(cur);
+                    let p2 = curPeek(cur);
+                    if p2 == 44 {
+                        cur.pos = cur.pos + 1;
+                    } else if p2 == 93 {
+                        cur.pos = cur.pos + 1;
+                        break;
+                    } else {
+                        throw planErr("expected , or ]");
+                    }
+                }
+            }
+        } else if name == "members" {
+            curExpect(cur, "[");
+            if curPeek(cur) == 93 {
+                cur.pos = cur.pos + 1;
+            } else {
+                while true {
+                    curExpect(cur, "\u{7b}");
+                    let ma: Int = 0;
+                    let mm: Int = 0;
+                    let mname = "";
+                    while true {
+                        curSkipWs(cur);
+                        if curPeek(cur) == 125 {
+                            cur.pos = cur.pos + 1;
+                            break;
+                        }
+                        let f = curString(cur);
+                        curExpect(cur, ":");
+                        if f == "a" {
+                            ma = curNumber(cur);
+                        } else if f == "m" {
+                            mm = curNumber(cur);
+                        } else if f == "name" {
+                            mname = curString(cur);
+                        } else {
+                            curSkipValue(cur);
+                        }
+                        curSkipWs(cur);
+                        let p = curPeek(cur);
+                        if p == 44 {
+                            cur.pos = cur.pos + 1;
+                        } else if p == 125 {
+                            continue;
+                        } else {
+                            throw planErr("expected , or \u{7d}");
+                        }
+                    }
+                    members.push(new MemberKey(ma, mm, mname));
+                    curSkipWs(cur);
+                    let p2 = curPeek(cur);
+                    if p2 == 44 {
+                        cur.pos = cur.pos + 1;
+                    } else if p2 == 93 {
+                        cur.pos = cur.pos + 1;
+                        break;
+                    } else {
+                        throw planErr("expected , or ]");
+                    }
+                }
+            }
+        } else {
+            curSkipValue(cur);
+        }
+        curSkipWs(cur);
+        let tail = curPeek(cur);
+        if tail == 44 {
+            cur.pos = cur.pos + 1;
+        } else if tail == 125 {
+            continue;
+        } else if tail < 0 {
+            throw planErr("unexpected end");
+        } else {
+            throw planErr("expected , or \u{7d}");
+        }
+    }
+    if magic != "RNXLNK02" || version != 3 {
+        throw planErr("version mismatch");
+    }
+    return new PlanData(toolchain, opts, archives, members, userDefined, userUnresolved);
+}
+
+fn sameStrings(a: Array<String>, b: Array<String>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn liveLoadMatches(manifest: PlanData, toolchain: String, opts: String, idents: Array<ArchiveIdent>, userDefined: Array<String>, userUnresolved: Array<String>): Bool {
+    if manifest.toolchain != toolchain || manifest.opts != opts {
+        return false;
+    }
+    if !sameStrings(manifest.userDefined, sortedSetOf(userDefined)) {
+        return false;
+    }
+    if !sameStrings(manifest.userUnresolved, sortedSetOf(userUnresolved)) {
+        return false;
+    }
+    if manifest.archives.length() != idents.length() {
+        return false;
+    }
+    let i = 0;
+    while i < idents.length() {
+        let a = manifest.archives[i];
+        let b = idents[i];
+        if a.tag != b.tag || a.path != b.path || a.size != b.size || a.mtimeSecs != b.mtimeSecs || a.mtimeNanos != b.mtimeNanos {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn planStorable(archives: Array<ArchiveIdent>): Bool {
+    let i = 0;
+    while i < archives.length() {
+        if archives[i].tag == "unhashed" {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn blankPlanData(toolchain: String, opts: String, idents: Array<ArchiveIdent>, userDefined: Array<String>, userUnresolved: Array<String>): PlanData {
+    return new PlanData(toolchain, opts, idents, [], sortedSetOf(userDefined), sortedSetOf(userUnresolved));
+}
+
+fn flushPlanData(toolchain: String, opts: String, idents: Array<ArchiveIdent>, userDefined: Array<String>, userUnresolved: Array<String>, pulls: Array<PlanPull>): PlanData {
+    let members: Array<MemberKey> = [];
+    let i = 0;
+    while i < pulls.length() {
+        members.push(new MemberKey(pulls[i].archive, pulls[i].member, pulls[i].name));
+        i = i + 1;
+    }
+    return new PlanData(toolchain, opts, idents, members, sortedSetOf(userDefined), sortedSetOf(userUnresolved));
+}
+
+export class ArchiveStatInput {
+    let knownSha: MaybeStr;
+    let label: String;
+    let size: Int;
+    let statOk: Bool;
+    let statSize: Int;
+    let statSecs: Int;
+    let statNanos: Int;
+    let bytes: Array<Int>;
+
+    init(knownSha: MaybeStr, label: String, size: Int, statOk: Bool, statSize: Int, statSecs: Int, statNanos: Int, bytes: Array<Int>) {
+        this.knownSha = knownSha;
+        this.label = label;
+        this.size = size;
+        this.statOk = statOk;
+        this.statSize = statSize;
+        this.statSecs = statSecs;
+        this.statNanos = statNanos;
+        this.bytes = bytes;
+    }
+}
+
+fn sha1HexOf(data: Array<Int>): String {
+    let digest = sha1(data);
+    let out = "";
+    let i = 0;
+    while i < digest.length() {
+        let b = digest[i];
+        out = out + HEXD.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+        out = out + HEXD.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn archiveIdentFor(one: ArchiveStatInput, manifestPresent: Bool): ArchiveIdent {
+    if one.knownSha.present {
+        return new ArchiveIdent("sha256:" + one.knownSha.value, "", one.size, 0, 0);
+    }
+    if one.statOk {
+        return new ArchiveIdent("path:" + one.label, one.label, one.statSize, one.statSecs, one.statNanos);
+    }
+    if !manifestPresent {
+        return new ArchiveIdent("unhashed", one.label, one.size, 0, 0);
+    }
+    return new ArchiveIdent("sha1:" + sha1HexOf(one.bytes), one.label, one.size, 0, 0);
+}
+
+fn archiveIdents(inputs: Array<ArchiveStatInput>, manifestPresent: Bool): Array<ArchiveIdent> {
+    let out: Array<ArchiveIdent> = [];
+    let i = 0;
+    while i < inputs.length() {
+        out.push(archiveIdentFor(inputs[i], manifestPresent));
+        i = i + 1;
+    }
+    return out;
+}
+
+export class DriverInput {
+    let kind: Int;
+    let payload: String;
+
+    init(kind: Int, payload: String) {
+        this.kind = kind;
+        this.payload = payload;
+    }
+}
+
+export class ArgOrder {
+    let objects: Array<String>;
+    let libs: Array<String>;
+
+    init(objects: Array<String>, libs: Array<String>) {
+        this.objects = objects;
+        this.libs = libs;
+    }
+}
+
+fn linkArgumentOrder(staged: Array<String>): ArgOrder {
+    let objects: Array<String> = [];
+    let libs: Array<String> = [];
+    let i = 0;
+    while i < staged.length() {
+        if staged[i].startsWith("-l") {
+            libs.push(staged[i]);
+        } else {
+            objects.push(staged[i]);
+        }
+        i = i + 1;
+    }
+    return new ArgOrder(objects, libs);
+}
+
+fn stageInputs(inputs: Array<DriverInput>, dir: String): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < inputs.length() {
+        let input = inputs[i];
+        if input.kind == IN_OBJ_BYTES {
+            out.push(joinPath(dir, "mod" + decString(i) + ".o"));
+        } else if input.kind == IN_OBJ_PATH || input.kind == IN_ARC_PATH {
+            out.push(input.payload);
+        } else if input.kind == IN_LIB {
+            out.push("-l" + input.payload);
+        } else {
+            out.push(joinPath(dir, "lib" + decString(i) + ".a"));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+export class LtoStage {
+    let objects: Array<String>;
+    let archives: Array<String>;
+    let libs: Array<String>;
+
+    init(objects: Array<String>, archives: Array<String>, libs: Array<String>) {
+        this.objects = objects;
+        this.archives = archives;
+        this.libs = libs;
+    }
+}
+
+fn stageLtoInputs(inputs: Array<DriverInput>, dir: String): LtoStage {
+    let objects: Array<String> = [];
+    let archives: Array<String> = [];
+    let libs: Array<String> = [];
+    let i = 0;
+    while i < inputs.length() {
+        let input = inputs[i];
+        if input.kind == IN_OBJ_BYTES {
+            objects.push(joinPath(dir, "bitcode" + decString(i) + ".bc"));
+        } else if input.kind == IN_OBJ_PATH {
+            objects.push(input.payload);
+        } else if input.kind == IN_LIB {
+            libs.push(input.payload);
+        } else if input.kind == IN_ARC_PATH {
+            archives.push(input.payload);
+        } else {
+            archives.push(joinPath(dir, "archive" + decString(i) + ".a"));
+        }
+        i = i + 1;
+    }
+    return new LtoStage(objects, archives, libs);
+}
+
+fn bridgeKey(path: String): Int {
+    if fileNameOf(path).startsWith("librnx_rust_bridge") {
+        return 0;
+    }
+    return 1;
+}
+
+fn bridgeArchivesFirst(archives: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < archives.length() {
+        out.push(archives[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < out.length() {
+        let cur = out[a];
+        let key = bridgeKey(cur);
+        let j = a - 1;
+        while j >= 0 && bridgeKey(out[j]) > key {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn ccStaticArgv(choice: DriverChoice, staged: Array<String>, release: Bool, libDirs: Array<String>, output: String): Array<String> {
+    let args: Array<String> = [choice.driver];
+    pushAll(args, choice.prefixArgs);
+    args.push("-Wl,--allow-multiple-definition");
+    if release {
+        args.push("-Wl,--gc-sections");
+        args.push("-s");
+    }
+    let i = 0;
+    while i < libDirs.length() {
+        args.push("-L" + libDirs[i]);
+        i = i + 1;
+    }
+    let order = linkArgumentOrder(staged);
+    pushAll(args, order.objects);
+    pushAll(args, order.libs);
+    let fixed: Array<String> = ["gcc_s", "pthread", "dl", "m", "c"];
+    i = 0;
+    while i < fixed.length() {
+        args.push("-l" + fixed[i]);
+        i = i + 1;
+    }
+    args.push("-o");
+    args.push(output);
+    return args;
+}
+
+fn ccDynamicArgv(choice: DriverChoice, staged: Array<String>, libDir: String, libDirs: Array<String>, libs: Array<String>, output: String): Array<String> {
+    let args: Array<String> = [choice.driver];
+    pushAll(args, choice.prefixArgs);
+    args.push("-O0");
+    args.push("-Wl,--build-id=none");
+    pushAll(args, staged);
+    args.push("-L" + libDir);
+    let i = 0;
+    while i < libDirs.length() {
+        args.push("-L" + libDirs[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < libs.length() {
+        args.push("-l" + libs[i]);
+        i = i + 1;
+    }
+    let runpathItems: Array<String> = [libDir];
+    pushAll(runpathItems, libDirs);
+    args.push("-Wl,-rpath," + joinColon(runpathItems));
+    let fixed: Array<String> = ["pthread", "dl", "m", "c"];
+    i = 0;
+    while i < fixed.length() {
+        args.push("-l" + fixed[i]);
+        i = i + 1;
+    }
+    args.push("-o");
+    args.push(output);
+    return args;
+}
+
+fn ltoArgv(lld: String, libDirs: Array<String>, crt: Array<String>, objects: Array<String>, archivesIn: Array<String>, crtEnd: Array<String>, libs: Array<String>, output: String): Array<String> {
+    let args: Array<String> = [lld, "--sysroot=/", "--eh-frame-hdr", "-m", "elf_x86_64", "-pie", "--allow-multiple-definition", "-dynamic-linker", "/lib64/ld-linux-x86-64.so.2"];
+    let i = 0;
+    while i < libDirs.length() {
+        args.push("-L");
+        args.push(libDirs[i]);
+        i = i + 1;
+    }
+    pushAll(args, crt);
+    pushAll(args, objects);
+    pushAll(args, bridgeArchivesFirst(archivesIn));
+    pushAll(args, crtEnd);
+    args.push("--no-as-needed");
+    let fixed: Array<String> = ["c", "m", "pthread", "dl", "gcc_s"];
+    i = 0;
+    while i < fixed.length() {
+        args.push("-l" + fixed[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < libs.length() {
+        args.push("-l" + libs[i]);
+        i = i + 1;
+    }
+    args.push("-o");
+    args.push(output);
+    return args;
+}

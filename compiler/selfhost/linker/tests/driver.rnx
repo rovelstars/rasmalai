@@ -1,0 +1,1065 @@
+//! Differential tests for the driver orchestration port (`driver.rnx`).
+//!
+//! Seeded corpora drive both the rnx port and the Rust oracle binary
+//! (`drvlink`, built from `target/linkerdrv-out/oracle`, which path-depends
+//! on `compiler/linker` and calls the real `selection`/`plan` functions plus
+//! verbatim copies of the private helpers). Spec files and dumps are
+//! compared byte-for-byte. Point `DRV_ORACLE` elsewhere to override the
+//! oracle path; scratch goes under `target/linkerdrv-out/testwork`.
+import {
+    LK_AUTO,
+    LK_WILD,
+    LK_MOLD,
+    LK_LLD,
+    LK_SYSTEM,
+    LS_FLAG,
+    LS_ENV,
+    LS_CONFIG,
+    LS_AUTO,
+    LM_OFF,
+    LM_THIN,
+    LM_FAT,
+    IN_OBJ_BYTES,
+    IN_OBJ_PATH,
+    IN_ARC_BYTES,
+    IN_ARC_REF,
+    IN_ARC_REF_KNOWN,
+    IN_ARC_PATH,
+    IN_LIB,
+    MaybeStr,
+    someStr,
+    noStr,
+    outputName,
+    linkerKindLabel,
+    linkerSourceLabel,
+    DriverChoice,
+    driverDescribe,
+    driverSystemFallback,
+    resolveDriver,
+    isLinkerFlagRejection,
+    extractBuildLinker,
+    ccRetryWithSystem,
+    ccLinkGate,
+    findSharedRuntimeDir,
+    rustLldPath,
+    bridgeDevLto,
+    bridgeLtoChoice,
+    ltoEnabledGate,
+    ArchiveIdent,
+    MemberKey,
+    PlanData,
+    PlanPull,
+    sortedSetOf,
+    manifestText,
+    parseManifest,
+    liveLoadMatches,
+    planStorable,
+    flushPlanData,
+    ArchiveStatInput,
+    archiveIdents,
+    DriverInput,
+    stageInputs,
+    stageLtoInputs,
+    bridgeArchivesFirst,
+    ccStaticArgv,
+    ccDynamicArgv,
+    ltoArgv,
+    ObjectSymbolSets,
+    selectRuntimeMembers
+} from "../lib";
+import { decString } from "../bytesx";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+import { Process } from "@std/process";
+import { Set } from "@std/collections";
+
+const TAB: String = "\u{9}";
+const US: String = "\u{1f}";
+const RS: String = "\u{1e}";
+const GS: String = "\u{1d}";
+const HEXD: String = "0123456789abcdef";
+
+class Rng {
+    let state: Int;
+
+    init(seed: Int) {
+        this.state = seed;
+    }
+
+    fn next(): Int {
+        let x = this.state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        this.state = x;
+        return x;
+    }
+
+    fn below(n: Int): Int {
+        let u: UInt = this.next() as UInt;
+        return Int((u >> 16) % UInt(n));
+    }
+}
+
+fn repoRoot(): String {
+    return Env.cwd() + "/../../..";
+}
+
+fn workDir(name: String): String {
+    let root = Env.get("LINKDRV_WORK");
+    if root == "" {
+        root = repoRoot() + "/target/linkerdrv-out/testwork";
+    }
+    let work = root + "/" + name;
+    fs.removeAll(work);
+    let made = fs.mkdirAll(work);
+    assert(made.isOk(), "mkdir work " + name);
+    return work;
+}
+
+fn oraclePath(): String {
+    let p = Env.get("DRV_ORACLE");
+    if p == "" {
+        p = repoRoot() + "/target/linkerdrv-out/oracle/target/debug/drvlink";
+    }
+    return p;
+}
+
+fn escSpec(s: String): String {
+    let parts: Array<String> = [];
+    let seg = 0;
+    let i = 0;
+    while i < s.length() {
+        let cp = s.charCodeAt(i);
+        if cp == 92 || cp == 9 || cp == 10 || cp == 13 {
+            if seg < i {
+                parts.push(s.slice(seg, i));
+            }
+            if cp == 92 {
+                parts.push("\\\\");
+            } else if cp == 9 {
+                parts.push("\\t");
+            } else if cp == 10 {
+                parts.push("\\n");
+            } else {
+                parts.push("\\r");
+            }
+            seg = i + 1;
+        }
+        i = i + 1;
+    }
+    if seg < s.length() {
+        parts.push(s.slice(seg, s.length()));
+    }
+    let out = "";
+    let j = 0;
+    while j < parts.length() {
+        out = out + parts[j];
+        j = j + 1;
+    }
+    if out == "-" {
+        return "\\-";
+    }
+    return out;
+}
+
+fn bitStr(b: Bool): String {
+    if b {
+        return "1";
+    }
+    return "0";
+}
+
+fn encMaybe(m: MaybeStr): String {
+    if !m.present {
+        return "-";
+    }
+    return escSpec(m.value);
+}
+
+fn encList(items: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + US;
+        }
+        out = out + escSpec(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn encArchives(archives: Array<ArchiveIdent>): String {
+    let out = "";
+    let i = 0;
+    while i < archives.length() {
+        if i > 0 {
+            out = out + US;
+        }
+        let a = archives[i];
+        out = out + escSpec(a.tag) + RS + escSpec(a.path) + RS + decString(a.size) + RS + decString(a.mtimeSecs) + RS + decString(a.mtimeNanos);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn encMembers(members: Array<MemberKey>): String {
+    let out = "";
+    let i = 0;
+    while i < members.length() {
+        if i > 0 {
+            out = out + US;
+        }
+        let m = members[i];
+        out = out + decString(m.archive) + RS + decString(m.member) + RS + escSpec(m.name);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn encInputs(inputs: Array<DriverInput>): String {
+    let out = "";
+    let i = 0;
+    while i < inputs.length() {
+        if i > 0 {
+            out = out + US;
+        }
+        out = out + decString(inputs[i].kind) + RS + escSpec(inputs[i].payload);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hexOf(data: Array<Int>): String {
+    let out = "";
+    let i = 0;
+    while i < data.length() {
+        let b = data[i];
+        out = out + HEXD.slice((b >> 4) & 15, ((b >> 4) & 15) + 1) + HEXD.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn runOracleMode(mode: String, work: String): String throws {
+    let oracle = oraclePath();
+    assert(fs.isFile(oracle), "drv oracle missing: cargo build in target/linkerdrv-out/oracle, or set DRV_ORACLE");
+    let specPath = work + "/spec.tsv";
+    let dumpPath = work + "/dump.txt";
+    let args: Array<String> = [mode, specPath, dumpPath];
+    if mode == "plan" || mode == "flush" || mode == "parse" {
+        args.push(work + "/oracle-out");
+    }
+    let run = Process.run(oracle, args);
+    assert(run.exitCode == 0, "oracle " + mode + ": " + run.stderrText());
+    let dump = fs.readText(dumpPath);
+    assert(dump.isOk(), "read dump " + mode);
+    return dump.unwrap();
+}
+
+fn writeSpec(work: String, text: String) throws {
+    let w = fs.writeText(work + "/spec.tsv", text, .Overwrite);
+    assert(w.isOk(), "write spec");
+}
+
+fn sameTextFile(aPath: String, bPath: String): Bool {
+    let a = fs.readBytes(aPath);
+    let b = fs.readBytes(bPath);
+    if !a.isOk() || !b.isOk() {
+        return false;
+    }
+    let ab = a.unwrap();
+    let bb = b.unwrap();
+    if ab.length() != bb.length() {
+        return false;
+    }
+    let i = 0;
+    while i < ab.length() {
+        if ab.readUInt8(i) != bb.readUInt8(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pickOf(rng: Rng, pool: Array<String>): String {
+    return pool[rng.below(pool.length())];
+}
+
+fn maybeOf(rng: Rng): MaybeStr {
+    let d = rng.below(8);
+    if d < 3 {
+        return noStr();
+    }
+    let pool: Array<String> = ["auto", "wild", "mold", "lld", "system", "bogus", "gold", "", " MOLD ", "Wild", " lld", "SYSTEM", "AUTO"];
+    return someStr(pool[rng.below(pool.length())]);
+}
+
+test fn driverSelectionMatchesOracle() throws {
+    let work = workDir("sel");
+    let rng = new Rng(88172645463325252);
+    let spec = "";
+    let expected = "";
+    let countWild = 0;
+    let countMold = 0;
+    let countLld = 0;
+    let countSystem = 0;
+    let countErr = 0;
+    let countWarn = 0;
+    let cases = 240;
+    let i = 0;
+    while i < cases {
+        let explicit = maybeOf(rng);
+        let env = maybeOf(rng);
+        let config = maybeOf(rng);
+        let osPool: Array<String> = ["linux", "linux", "linux", "macos", "windows", "freebsd"];
+        let targetOs = pickOf(rng, osPool);
+        let bits = rng.next();
+        let bu: UInt = bits as UInt;
+        let names: Array<String> = ["cc", "gcc", "clang", "wild", "ld.wild", "mold", "ld.lld"];
+        let present: Array<String> = [];
+        let ni = 0;
+        while ni < names.length() {
+            if Int((bu >> UInt(ni)) & UInt(1)) == 1 {
+                present.push(names[ni]);
+            }
+            ni = ni + 1;
+        }
+        let rustDir = noStr();
+        if rng.below(3) == 0 {
+            rustDir = someStr("/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
+        }
+        spec = spec + encMaybe(explicit) + TAB + encMaybe(env) + TAB + encMaybe(config) + TAB + escSpec(targetOs) + TAB + encList(present) + TAB + encMaybe(rustDir) + "\n";
+        let threw = false;
+        let msg = "";
+        let choice: DriverChoice? = null;
+        try {
+            choice = resolveDriver(explicit, env, config, targetOs, present, rustDir);
+        } catch (err) {
+            threw = true;
+            msg = err as String;
+        }
+        if threw {
+            countErr = countErr + 1;
+            expected = expected + "ERR" + TAB + escSpec(msg) + "\n";
+        } else {
+            let c = choice as DriverChoice;
+            if c.effective == LK_WILD {
+                countWild = countWild + 1;
+            } else if c.effective == LK_MOLD {
+                countMold = countMold + 1;
+            } else if c.effective == LK_LLD {
+                countLld = countLld + 1;
+            } else {
+                countSystem = countSystem + 1;
+            }
+            if c.warnings.length() > 0 {
+                countWarn = countWarn + 1;
+            }
+            expected = expected + "OK" + TAB + escSpec(c.driver) + TAB + linkerKindLabel(c.effective) + TAB + linkerKindLabel(c.requested) + TAB + linkerSourceLabel(c.source) + TAB + encList(c.prefixArgs) + TAB + encList(c.warnings) + TAB + escSpec(driverDescribe(c)) + "\n";
+            let fb = driverSystemFallback(c);
+            expected = expected + "FB" + TAB + escSpec(fb.driver) + TAB + linkerKindLabel(fb.effective) + TAB + linkerKindLabel(fb.requested) + TAB + linkerSourceLabel(fb.source) + TAB + encList(fb.prefixArgs) + "\n";
+        }
+        i = i + 1;
+    }
+    writeSpec(work, spec);
+    let dump = runOracleMode("sel", work);
+    assert(dump == expected, "selection dump mismatch");
+    assert(cases == 240, "case count");
+    assert(countWild > 0, "wild coverage " + decString(countWild));
+    assert(countMold > 0, "mold coverage " + decString(countMold));
+    assert(countLld > 0, "lld coverage " + decString(countLld));
+    assert(countSystem > 0, "system coverage " + decString(countSystem));
+    assert(countErr > 0, "error coverage " + decString(countErr));
+    assert(countWarn > 0, "warning coverage " + decString(countWarn));
+}
+
+fn symPool(): Array<String> {
+    return["alpha", "beta_fn", "gamma", "delta_fn", "main", "printf", "malloc", "_start", "user_fn", "c_fn"];
+}
+
+fn randSymbols(rng: Rng, maxCount: Int): Array<String> {
+    let pool = symPool();
+    let n = rng.below(maxCount + 1);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < n {
+        out.push(pool[rng.below(pool.length())]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn randArchives(rng: Rng): Array<ArchiveIdent> {
+    let tags: Array<String> = ["sha256:00ab", "path:/usr/lib/libc.a", "unhashed", "sha1:deadbeef", "path:relative/libx.a"];
+    let paths: Array<String> = ["/usr/lib/libc.a", "relative/libx.a", ""];
+    let sizes: Array<Int> = [0, 10, 7000522, 4294967295];
+    let n = rng.below(4);
+    let out: Array<ArchiveIdent> = [];
+    let i = 0;
+    while i < n {
+        out.push(new ArchiveIdent(pickOf(rng, tags), pickOf(rng, paths), sizes[rng.below(sizes.length())], rng.below(2000000000), rng.below(1000000000)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cloneArchives(archives: Array<ArchiveIdent>): Array<ArchiveIdent> {
+    let out: Array<ArchiveIdent> = [];
+    let i = 0;
+    while i < archives.length() {
+        let a = archives[i];
+        out.push(new ArchiveIdent(a.tag, a.path, a.size, a.mtimeSecs, a.mtimeNanos));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cloneMembers(members: Array<MemberKey>): Array<MemberKey> {
+    let out: Array<MemberKey> = [];
+    let i = 0;
+    while i < members.length() {
+        out.push(new MemberKey(members[i].archive, members[i].member, members[i].name));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn planDumpLine(back: PlanData): String {
+    return "PLAN" + TAB + escSpec(back.toolchain) + TAB + escSpec(back.opts) + TAB + encArchives(back.archives) + TAB + encMembers(back.members) + TAB + encList(back.userDefined) + TAB + encList(back.userUnresolved) + "\n";
+}
+
+test fn driverPlanMatchesOracle() throws {
+    let work = workDir("plan");
+    let rng = new Rng(144269504088896340);
+    let toolchains: Array<String> = ["rnx=0.1.0 llvm=22 rt=abc", "t", "with \"quote\" and \\ backslash", "tab\u{9}here", "nl\nhere", "ctl\u{1}\u{1f}end", "unicod\u{e9}", "", "-"];
+    let optsPool: Array<String> = ["entry=_start icf=1", "o", "", "release=true opt=2"];
+    let memberNames: Array<String> = ["foo.o", "bar/baz.o", "x.o", "mod-1.o"];
+    let spec = "";
+    let expected = "";
+    let cases = 60;
+    let countLoad1 = 0;
+    let countLoad0 = 0;
+    let countUnhashed = 0;
+    let i = 0;
+    while i < cases {
+        let toolchain = pickOf(rng, toolchains);
+        let opts = pickOf(rng, optsPool);
+        let archives = randArchives(rng);
+        let members: Array<MemberKey> = [];
+        let nMembers = rng.below(5);
+        let mi = 0;
+        while mi < nMembers {
+            members.push(new MemberKey(rng.below(3), rng.below(10), pickOf(rng, memberNames)));
+            mi = mi + 1;
+        }
+        let userDefined = randSymbols(rng, 4);
+        let userUnresolved = randSymbols(rng, 4);
+        let ctxToolchain = toolchain;
+        if rng.below(4) == 0 {
+            ctxToolchain = toolchain + "-other";
+        }
+        let ctxOpts = opts;
+        if rng.below(4) == 0 {
+            ctxOpts = opts + "x";
+        }
+        let loadIdents = cloneArchives(archives);
+        if loadIdents.length() > 0 && rng.below(4) == 0 {
+            let first = loadIdents[0];
+            loadIdents[0] = new ArchiveIdent(first.tag, first.path, first.size + 1, first.mtimeSecs, first.mtimeNanos);
+        }
+        let loadDef = randSymbols(rng, 0);
+        let j = 0;
+        while j < userDefined.length() {
+            loadDef.push(userDefined[j]);
+            j = j + 1;
+        }
+        let loadUnres = randSymbols(rng, 0);
+        j = 0;
+        while j < userUnresolved.length() {
+            loadUnres.push(userUnresolved[j]);
+            j = j + 1;
+        }
+        if rng.below(4) == 0 {
+            loadUnres.push("extra_sym");
+        }
+        spec = spec + escSpec(toolchain) + TAB + escSpec(opts) + TAB + encArchives(archives) + TAB + encMembers(members) + TAB + encList(userDefined) + TAB + encList(userUnresolved) + TAB + escSpec(ctxToolchain) + TAB + escSpec(ctxOpts) + TAB + encArchives(loadIdents) + TAB + encList(loadDef) + TAB + encList(loadUnres) + "\n";
+        let plan = new PlanData(toolchain, opts, archives, members, userDefined, userUnresolved);
+        let text = manifestText(plan);
+        let expPath = work + "/expected" + decString(i) + ".json";
+        let wrote = fs.writeText(expPath, text, .Overwrite);
+        assert(wrote.isOk(), "write expected manifest");
+        let threw = false;
+        let msg = "";
+        let back: PlanData? = null;
+        try {
+            back = parseManifest(text);
+        } catch (err) {
+            threw = true;
+            msg = err as String;
+        }
+        if threw {
+            expected = expected + "PLANERR" + TAB + escSpec(msg) + "\n";
+        } else {
+            expected = expected + planDumpLine(back as PlanData);
+        }
+        let loaded = false;
+        if !threw {
+            loaded = liveLoadMatches(back as PlanData, ctxToolchain, ctxOpts, loadIdents, loadDef, loadUnres);
+        }
+        if loaded {
+            countLoad1 = countLoad1 + 1;
+            expected = expected + "LOAD" + TAB + "1\n";
+        } else {
+            countLoad0 = countLoad0 + 1;
+            expected = expected + "LOAD" + TAB + "0\n";
+        }
+        if !planStorable(archives) {
+            countUnhashed = countUnhashed + 1;
+        }
+        i = i + 1;
+    }
+    writeSpec(work, spec);
+    let dump = runOracleMode("plan", work);
+    assert(dump == expected, "plan dump mismatch");
+    let ci = 0;
+    while ci < cases {
+        let gotPath = work + "/oracle-out/case" + decString(ci) + ".json";
+        let expPath = work + "/expected" + decString(ci) + ".json";
+        assert(sameTextFile(gotPath, expPath), "manifest bytes case " + decString(ci));
+        ci = ci + 1;
+    }
+    assert(cases == 60, "case count");
+    assert(countLoad1 > 0, "load-hit coverage " + decString(countLoad1));
+    assert(countLoad0 > 0, "load-miss coverage " + decString(countLoad0));
+    assert(countUnhashed > 0, "unhashed coverage " + decString(countUnhashed));
+}
+
+test fn driverFlushMatchesOracle() throws {
+    let work = workDir("flush");
+    let rng = new Rng(2862933555777941757);
+    let spec = "";
+    let expected = "";
+    let cases = 30;
+    let i = 0;
+    while i < cases {
+        let toolchain = "tc" + decString(rng.below(100));
+        let opts = "opts" + decString(rng.below(10));
+        let archives = randArchives(rng);
+        let userDefined = randSymbols(rng, 3);
+        let userUnresolved = randSymbols(rng, 3);
+        let pulls: Array<PlanPull> = [];
+        let nPulls = rng.below(4);
+        let pj = 0;
+        while pj < nPulls {
+            pulls.push(new PlanPull(rng.below(2), rng.below(8), "m" + decString(pj) + ".o"));
+            pj = pj + 1;
+        }
+        spec = spec + escSpec(toolchain) + TAB + escSpec(opts) + TAB + encArchives(archives) + TAB + encList(userDefined) + TAB + encList(userUnresolved) + TAB + encMembers(pullKeys(pulls)) + "\n";
+        let planData = flushPlanData(toolchain, opts, archives, userDefined, userUnresolved, pulls);
+        let expPath = work + "/expected" + decString(i) + ".json";
+        let wrote = fs.writeText(expPath, manifestText(planData), .Overwrite);
+        assert(wrote.isOk(), "write expected flush");
+        expected = expected + "FOK\n";
+        i = i + 1;
+    }
+    writeSpec(work, spec);
+    let dump = runOracleMode("flush", work);
+    assert(dump == expected, "flush dump mismatch");
+    let ci = 0;
+    while ci < cases {
+        assert(sameTextFile(work + "/oracle-out/flush" + decString(ci) + ".json", work + "/expected" + decString(ci) + ".json"), "flush bytes case " + decString(ci));
+        ci = ci + 1;
+    }
+}
+
+fn pullKeys(pulls: Array<PlanPull>): Array<MemberKey> {
+    let out: Array<MemberKey> = [];
+    let i = 0;
+    while i < pulls.length() {
+        out.push(new MemberKey(pulls[i].archive, pulls[i].member, pulls[i].name));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pokDump(back: PlanData): String {
+    let storable = "0";
+    if planStorable(back.archives) {
+        storable = "1";
+    }
+    return "POK" + TAB + escSpec(back.toolchain) + TAB + escSpec(back.opts) + TAB + encArchives(back.archives) + TAB + encMembers(back.members) + TAB + encList(back.userDefined) + TAB + encList(back.userUnresolved) + TAB + storable + "\n";
+}
+
+test fn driverParseMatchesOracle() throws {
+    let work = workDir("parse");
+    let ob = "\u{7b}";
+    let cb = "\u{7d}";
+    let raws: Array<String> = [
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3" + cb,
+        ob + " \"magic\" : \"RNXLNK02\" , \"version\" : 3 , \"toolchain\" : \"t\" , \"extra\" : " + ob + "\"n\":[1,-2.5e3,true,null,\"s\"]" + cb + " " + cb,
+        ob + "\"magic\":\"NOPE\",\"version\":3" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":2" + cb,
+        "",
+        ob + "not json",
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"bad\\xescape\"" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"ctrl\u{1}raw\"" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"unterminated",
+        ob + "\"magic\":\"RNXLNK02\",\"version\":99999999999999999999" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"archives\":[" + ob + "\"tag\":\"unhashed\",\"path\":\"p\",\"size\":5,\"mtime\":[1,2],\"zz\":42" + cb + "],\"members\":[],\"user_defined\":[\"a\",\"b\"],\"user_unresolved\":[]" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"user_defined\":\"notarray\"" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"\\u0041\\u0001\\u0009\"" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"\\ud800\"" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"toolchain\":\"a\\/b\\\\c\\\"d\"" + cb,
+        ob + cb,
+        ob + "\"version\":3,\"magic\":\"RNXLNK02\",\"members\":[" + ob + "\"a\":1,\"m\":2,\"name\":\"x.o\",\"q\":[true]" + cb + "]" + cb,
+        ob + "\"magic\":\"RNXLNK02\",\"version\":3,\"archives\":[" + ob + "\"tag\":\"t\"" + cb + " }" + cb];
+        let spec = "";
+        let expected = "";
+        let i = 0;
+        while i < raws.length() {
+            spec = spec + escSpec(raws[i]) + "\n";
+            let threw = false;
+            let msg = "";
+            let back: PlanData? = null;
+            try {
+                back = parseManifest(raws[i]);
+            } catch (err) {
+                threw = true;
+                msg = err as String;
+            }
+            if threw {
+                expected = expected + "PERR" + TAB + escSpec(msg) + "\n";
+            } else {
+                expected = expected + pokDump(back as PlanData);
+            }
+            i = i + 1;
+        }
+    writeSpec(work, spec);
+    let dump = runOracleMode("parse", work);
+    let expWrote = fs.writeText(work + "/expected.txt", expected, .Overwrite);
+    assert(expWrote.isOk(), "write expected parse dump");
+    assert(dump == expected, "parse dump mismatch");
+    assert(raws.length() == 18, "case count " + decString(raws.length()));
+}
+
+fn randStaged(rng: Rng): Array<String> {
+    let pool: Array<String> = ["/tmp/stage/mod0.o", "/tmp/stage/lib1.a", "-lfontconfig", "/tmp/stage/lib2.a", "-lasound", "plain.o", "-lm"];
+    let n = rng.below(7);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < n {
+        out.push(pool[rng.below(pool.length())]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn randPaths(rng: Rng, pool: Array<String>, maxCount: Int): Array<String> {
+    let n = rng.below(maxCount + 1);
+    let out: Array<String> = [];
+    let i = 0;
+    while i < n {
+        out.push(pool[rng.below(pool.length())]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn argsDump(args: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < args.length() {
+        out = out + "A" + TAB + escSpec(args[i]) + "\n";
+        i = i + 1;
+    }
+    return out + "END\n";
+}
+
+fn randInputs(rng: Rng): Array<DriverInput> {
+    let payloads: Array<String> = ["/src/a.o", "/src/libx.a", "m", "foo", "/src/b.o"];
+    let n = rng.below(6);
+    let out: Array<DriverInput> = [];
+    let i = 0;
+    while i < n {
+        let kind = rng.below(7);
+        out.push(new DriverInput(kind, payloads[rng.below(payloads.length())]));
+        i = i + 1;
+    }
+    return out;
+}
+
+test fn driverArgvMatchesOracle() throws {
+    let work = workDir("argv");
+    let rng = new Rng(3202034522624059733);
+    let spec = "";
+    let expected = "";
+    let counts = [0, 0, 0, 0, 0];
+    let prefixPool: Array<Array<String>> = [[], ["-fuse-ld=wild"], ["-B/rust/x", "-fuse-ld=lld"], ["-fuse-ld=mold"]];
+    let dirPool: Array<String> = ["/usr/lib", "/opt/lib", "/rust/lib"];
+    let i = 0;
+    while i < 20 {
+        let prefix = prefixPool[rng.below(prefixPool.length())];
+        let choice = new DriverChoice("cc", prefix, LK_SYSTEM, LK_AUTO, LS_AUTO, []);
+        let staged = randStaged(rng);
+        let release = rng.below(2) == 0;
+        let libDirs = randPaths(rng, dirPool, 3);
+        spec = spec + "static" + TAB + "cc" + TAB + encList(prefix) + TAB + encList(staged) + TAB + bitStr(release) + TAB + encList(libDirs) + TAB + "/out/prog\n";
+        expected = expected + argsDump(ccStaticArgv(choice, staged, release, libDirs, "/out/prog"));
+        counts[0] = counts[0] + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 15 {
+        let prefix = prefixPool[rng.below(prefixPool.length())];
+        let choice = new DriverChoice("gcc", prefix, LK_SYSTEM, LK_AUTO, LS_AUTO, []);
+        let staged = randStaged(rng);
+        let libDir = pickOf(rng, dirPool);
+        let libDirs = randPaths(rng, dirPool, 2);
+        let libs = randPaths(rng, ["runtime_native", "foo", "bar"], 3);
+        spec = spec + "dynamic" + TAB + "gcc" + TAB + encList(prefix) + TAB + encList(staged) + TAB + escSpec(libDir) + TAB + encList(libDirs) + TAB + encList(libs) + TAB + "/out/prog\n";
+        expected = expected + argsDump(ccDynamicArgv(choice, staged, libDir, libDirs, libs, "/out/prog"));
+        counts[1] = counts[1] + 1;
+        i = i + 1;
+    }
+    let bridgeMoved = 0;
+    i = 0;
+    while i < 15 {
+        let libDirs = randPaths(rng, dirPool, 3);
+        let crt: Array<String> = ["/usr/lib/Scrt1.o", "/usr/lib/crti.o", "/usr/lib/crtbeginS.o"];
+        let crtEnd: Array<String> = ["/usr/lib/crtendS.o", "/usr/lib/crtn.o"];
+        let objects = randPaths(rng, ["/t/bitcode0.bc", "/t/bitcode2.bc"], 2);
+        let archives = randPaths(rng, ["/link/libruntime_native.a", "/link/librnx_rust_bridge.a", "/link/libother.a", "/link/librnx_rust_bridge_extra.a"], 4);
+        let libs = randPaths(rng, ["foo", "bar"], 2);
+        spec = spec + "lto" + TAB + "/rust/bin/gcc-ld/ld.lld" + TAB + encList(libDirs) + TAB + encList(crt) + TAB + encList(crtEnd) + TAB + encList(objects) + TAB + encList(archives) + TAB + encList(libs) + TAB + "/out/prog\n";
+        let sorted = bridgeArchivesFirst(archives);
+        if archives.length() > 1 && sorted[0] != archives[0] {
+            bridgeMoved = bridgeMoved + 1;
+        }
+        expected = expected + argsDump(ltoArgv("/rust/bin/gcc-ld/ld.lld", libDirs, crt, objects, archives, crtEnd, libs, "/out/prog"));
+        counts[2] = counts[2] + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 10 {
+        let inputs = randInputs(rng);
+        spec = spec + "stage" + TAB + "/tmp/stage" + TAB + encInputs(inputs) + "\n";
+        expected = expected + argsDump(stageInputs(inputs, "/tmp/stage"));
+        counts[3] = counts[3] + 1;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 10 {
+        let inputs = randInputs(rng);
+        spec = spec + "ltostage" + TAB + "/tmp/lto" + TAB + encInputs(inputs) + "\n";
+        let stage = stageLtoInputs(inputs, "/tmp/lto");
+        expected = expected + "O" + TAB + encList(stage.objects) + "\nA" + TAB + encList(stage.archives) + "\nL" + TAB + encList(stage.libs) + "\n";
+        counts[4] = counts[4] + 1;
+        i = i + 1;
+    }
+    writeSpec(work, spec);
+    let dump = runOracleMode("argv", work);
+    assert(dump == expected, "argv dump mismatch");
+    assert(counts[0] == 20 && counts[1] == 15 && counts[2] == 15 && counts[3] == 10 && counts[4] == 10, "argv case counts");
+    assert(bridgeMoved > 0, "bridge reorder coverage " + decString(bridgeMoved));
+}
+
+fn gateModel(triple: String): Array<String> {
+    if triple == "x86_64-unknown-linux-gnu" {
+        return["1", "linux", "glibc"];
+    }
+    if triple == "x86_64-unknown-linux-musl" {
+        return["1", "linux", "musl"];
+    }
+    if triple == "aarch64-unknown-linux-musl" {
+        return["1", "linux", "musl"];
+    }
+    if triple == "aarch64-unknown-linux-gnu" {
+        return["1", "linux", "glibc"];
+    }
+    if triple == "aarch64-apple-darwin" {
+        return["1", "macos", "libsystem"];
+    }
+    if triple == "x86_64-pc-windows-gnu" {
+        return["1", "windows", "mingw"];
+    }
+    if triple == "wasm32-unknown-wasi" {
+        return["1", "wasi", "none"];
+    }
+    if triple == "x86_64-unknown-uefi" {
+        return["1", "uefi", "none"];
+    }
+    if triple == "x86_64-unknown-none" {
+        return["1", "none", "none"];
+    }
+    return["0", "", ""];
+}
+
+fn modeLabel(mode: Int): String {
+    if mode == LM_THIN {
+        return "thin";
+    }
+    if mode == LM_FAT {
+        return "fat";
+    }
+    return "off";
+}
+
+test fn driverMiscMatchesOracle() throws {
+    let work = workDir("misc");
+    let rng = new Rng(3935559000370003845);
+    let spec = "";
+    let expected = "";
+    let triples: Array<String> = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-gnu", "wasm32-unknown-wasi", "x86_64-unknown-uefi", "x86_64-unknown-none", "x86_64-pc-windows-msvc", "riscv64-unknown-linux-gnu", "bogus-triple"];
+    let ti = 0;
+    while ti < triples.length() {
+        let triple = triples[ti];
+        spec = spec + "gate" + TAB + escSpec(triple) + "\n";
+        let model = gateModel(triple);
+        let gate = ccLinkGate(triple, model[0] == "1", model[1], model[2]);
+        if gate == "" {
+            expected = expected + "GOK\n";
+        } else {
+            expected = expected + "GERR" + TAB + escSpec(gate) + "\n";
+        }
+        ti = ti + 1;
+    }
+    let ob = "\u{7b}";
+    let cb = "\u{7d}";
+    let configs: Array<String> = [
+        "export default \u{7b}\n    project: \u{7b} name: \"demo\" \u{7d},\n    build: \u{7b} linker: \"mold\" \u{7d}\n\u{7d}\n",
+        "export default \u{7b} build: \u{7b}\n linker: 'lld',\n\u{7d} \u{7d}",
+        "export default \u{7b} project: \u{7b} name: \"rebuild\" \u{7d} \u{7d}",
+        "export default \u{7b} dependencies: \u{7b} linker: \"mold\" \u{7d} \u{7d}",
+        "export default \u{7b} build: \u{7b} other: 1 \u{7d}, build: \u{7b} linker: \"wild\" \u{7d} \u{7d}",
+        "export default \u{7b} build \u{7b} linker: \"mold\" \u{7d} \u{7d}",
+        "export default \u{7b} build: \u{7b} linker: mold \u{7d} \u{7d}",
+        "export default \u{7b} build: \u{7b} note: \"linker: \\\"\u{7d}\" , linker: \"mold\" \u{7d} \u{7d}",
+        "export default \u{7b} buildings: \u{7b} linker: \"mold\" \u{7d} \u{7d}",
+        "export default \u{7b} build: \u{7b} linkerX: \"mold\" \u{7d} \u{7d}",
+        "x build",
+        ""];
+        let ci2 = 0;
+        while ci2 < configs.length() {
+            spec = spec + "extract" + TAB + escSpec(configs[ci2]) + "\n";
+            let got = extractBuildLinker(configs[ci2]);
+            if got.present {
+                expected = expected + "X" + TAB + escSpec(got.value) + "\n";
+            } else {
+                expected = expected + "XNONE\n";
+            }
+            ci2 = ci2 + 1;
+        }
+    let stderrs: Array<String> = ["cc1: error: unrecognized command-line option '-fuse-ld=wild'", "clang: error: unknown option -fuse-ld=mold", "undefined reference to `main`", "/usr/bin/ld: cannot find -lm", "Cannot Find Linker here", "LINKER INPUT FILE NOT FOUND: x", ""];
+    let si = 0;
+    while si < stderrs.length() {
+        spec = spec + "reject" + TAB + escSpec(stderrs[si]) + "\n";
+        let v = isLinkerFlagRejection(stderrs[si]);
+        expected = expected + "R" + TAB + bitStr(v) + "\n";
+        si = si + 1;
+    }
+    let kinds: Array<Int> = [LK_AUTO, LK_WILD, LK_MOLD, LK_LLD, LK_SYSTEM];
+    let ri = 0;
+    while ri < 60 {
+        let kind = kinds[rng.below(kinds.length())];
+        let outcome = 1 + rng.below(3);
+        let stderrText = stderrs[rng.below(stderrs.length())];
+        spec = spec + "retry" + TAB + linkerKindLabel(kind) + TAB + decString(outcome) + TAB + escSpec(stderrText) + "\n";
+        let v = ccRetryWithSystem(kind, outcome, stderrText);
+        expected = expected + "RT" + TAB + bitStr(v) + "\n";
+        ri = ri + 1;
+    }
+    let ii = 0;
+    while ii < 30 {
+        let manifestPresent = rng.below(2) == 0;
+        let items = "";
+        let rendered: Array<ArchiveStatInput> = [];
+        let n = rng.below(3);
+        let ai = 0;
+        while ai < n {
+            let known = rng.below(3) == 0;
+            let sha = noStr();
+            if known {
+                sha = someStr("ab12cd");
+            }
+            let label = "/lib/lib" + decString(ai) + ".a";
+            let size = rng.below(100000);
+            let statOk = rng.below(2) == 0;
+            let statSize = rng.below(100000);
+            let bytes: Array<Int> = [];
+            let nb = rng.below(70);
+            let bi = 0;
+            while bi < nb {
+                bytes.push(rng.below(256));
+                bi = bi + 1;
+            }
+            rendered.push(new ArchiveStatInput(sha, label, size, statOk, statSize, rng.below(1000), rng.below(1000), bytes));
+            if ai > 0 {
+                items = items + US;
+            }
+            let knownField = "-";
+            if known {
+                knownField = "ab12cd";
+            }
+            items = items + knownField + RS + escSpec(label) + RS + decString(size) + RS + bitStr(statOk) + RS + decString(statSize) + RS + decString(rendered[ai].statSecs) + RS + decString(rendered[ai].statNanos) + RS + hexOf(bytes);
+            ai = ai + 1;
+        }
+        spec = spec + "idents" + TAB + bitStr(manifestPresent) + TAB + items + "\n";
+        let idents = archiveIdents(rendered, manifestPresent);
+        let flat: Array<String> = [];
+        let fi = 0;
+        while fi < idents.length() {
+            flat.push(idents[fi].tag);
+            flat.push(idents[fi].path);
+            flat.push(decString(idents[fi].size));
+            flat.push(decString(idents[fi].mtimeSecs));
+            flat.push(decString(idents[fi].mtimeNanos));
+            fi = fi + 1;
+        }
+        expected = expected + "ID" + TAB + encList(flat) + "\n";
+        ii = ii + 1;
+    }
+    let pulledNonempty = 0;
+    let pulledEmpty = 0;
+    let ui = 0;
+    while ui < 40 {
+        let userDefinedList = randSymbols(rng, 3);
+        let userUndefList = randSymbols(rng, 3);
+        let seeds = randSymbols(rng, 2);
+        let members: Array<ObjectSymbolSets> = [];
+        let memberField = "";
+        let nMembers = rng.below(6);
+        let mi = 0;
+        while mi < nMembers {
+            let provides = randSymbols(rng, 3);
+            let defined = randSymbols(rng, 0);
+            let k = 0;
+            while k < provides.length() {
+                let dup = false;
+                let q = 0;
+                while q < defined.length() {
+                    if defined[q] == provides[k] {
+                        dup = true;
+                    }
+                    q = q + 1;
+                }
+                if !dup {
+                    defined.push(provides[k]);
+                }
+                k = k + 1;
+            }
+            let undef = randSymbols(rng, 2);
+            members.push(new ObjectSymbolSets(provides, defined, undef));
+            if mi > 0 {
+                memberField = memberField + US;
+            }
+            memberField = memberField + encListGs(provides) + RS + encListGs(defined) + RS + encListGs(undef);
+            mi = mi + 1;
+        }
+        spec = spec + "runtime" + TAB + encList(userDefinedList) + TAB + encList(userUndefList) + TAB + encList(seeds) + TAB + memberField + "\n";
+        let defSet = new Set<String>();
+        let di = 0;
+        while di < userDefinedList.length() {
+            defSet.add(userDefinedList[di]);
+            di = di + 1;
+        }
+        let pulled = selectRuntimeMembers(defSet, userUndefList, seeds, members);
+        let sortedPulled = pulled.sortedValues();
+        let renderedPulled: Array<String> = [];
+        let pi = 0;
+        while pi < sortedPulled.length() {
+            renderedPulled.push(decString(sortedPulled[pi]));
+            pi = pi + 1;
+        }
+        if renderedPulled.length() > 0 {
+            pulledNonempty = pulledNonempty + 1;
+        } else {
+            pulledEmpty = pulledEmpty + 1;
+        }
+        expected = expected + "PUL" + TAB + encList(renderedPulled) + "\n";
+        ui = ui + 1;
+    }
+    let exeDirs: Array<String> = ["/opt/rnx/bin", "/opt/rnx/target/debug/deps", "/deps", "rel/bin"];
+    let sri = 0;
+    while sri < 24 {
+        let hasEnv = rng.below(2) == 0;
+        let envDir = pickOf(rng, ["/shared/rt", "/opt/rt"]);
+        let exeDir = pickOf(rng, exeDirs);
+        let present = randPaths(rng, ["/shared/rt", "/opt/rt", "/opt/rnx/bin", "/opt/rnx/target/debug/deps", "/opt/rnx/target/debug", "/deps", "/", "rel/bin", "rel"], 3);
+        spec = spec + "sharedrt" + TAB + bitStr(hasEnv) + TAB + escSpec(envDir) + TAB + escSpec(exeDir) + TAB + encList(present) + "\n";
+        let found = findSharedRuntimeDir(hasEnv, envDir, exeDir, present);
+        if found == "" {
+            expected = expected + "SRNONE\n";
+        } else {
+            expected = expected + "SR" + TAB + escSpec(found) + "\n";
+        }
+        sri = sri + 1;
+    }
+    let rli = 0;
+    while rli < 6 {
+        let sysroot = pickOf(rng, ["/rust", "/rust/", "/opt/sysroot"]);
+        let host = pickOf(rng, ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]);
+        spec = spec + "rustlld" + TAB + escSpec(sysroot) + TAB + escSpec(host) + "\n";
+        expected = expected + "RL" + TAB + escSpec(rustLldPath(sysroot, host)) + "\n";
+        rli = rli + 1;
+    }
+    let onPaths: Array<String> = ["/a/b.bin", "/", "a.out", "foo/", "/a//b", "", "rel", "/x/y/z.o"];
+    let oni = 0;
+    while oni < onPaths.length() {
+        spec = spec + "outputname" + TAB + escSpec(onPaths[oni]) + "\n";
+        expected = expected + "ON" + TAB + escSpec(outputName(onPaths[oni])) + "\n";
+        oni = oni + 1;
+    }
+    let lei = 0;
+    while lei < 40 {
+        let release = rng.below(2) == 0;
+        let mode = rng.below(3);
+        let isLib = rng.below(2) == 0;
+        let isWasm = rng.below(2) == 0;
+        let isCoff = rng.below(2) == 0;
+        let isMacho = rng.below(2) == 0;
+        let hasRust = rng.below(2) == 0;
+        let llvmCompat = rng.below(2) == 0;
+        spec = spec + "ltoenabled" + TAB + bitStr(release) + TAB + bitStr(mode != LM_OFF) + TAB + bitStr(isLib) + TAB + bitStr(isWasm) + TAB + bitStr(isCoff) + TAB + bitStr(isMacho) + TAB + bitStr(hasRust) + TAB + bitStr(llvmCompat) + "\n";
+        let v = ltoEnabledGate(release, mode, isLib, isWasm, isCoff, isMacho, hasRust, llvmCompat);
+        expected = expected + "LE" + TAB + bitStr(v) + "\n";
+        lei = lei + 1;
+    }
+    let bdi = 0;
+    while bdi < 16 {
+        let builtIn = rng.below(2) == 0;
+        let cfgMode = rng.below(3);
+        spec = spec + "bridgedev" + TAB + bitStr(builtIn) + TAB + modeLabel(cfgMode) + "\n";
+        expected = expected + "BD" + TAB + escSpec(modeLabel(bridgeDevLto(builtIn, cfgMode))) + "\n";
+        let isDev = rng.below(2) == 0;
+        let devMode = rng.below(3);
+        let enabled = rng.below(2) == 0;
+        let resolved = rng.below(3);
+        spec = spec + "bridgechoice" + TAB + bitStr(isDev) + TAB + modeLabel(devMode) + TAB + bitStr(enabled) + TAB + modeLabel(resolved) + "\n";
+        expected = expected + "BC" + TAB + escSpec(modeLabel(bridgeLtoChoice(isDev, devMode, enabled, resolved))) + "\n";
+        bdi = bdi + 1;
+    }
+    writeSpec(work, spec);
+    let dump = runOracleMode("misc", work);
+    let expWrote2 = fs.writeText(work + "/expected.txt", expected, .Overwrite);
+    assert(expWrote2.isOk(), "write expected misc dump");
+    assert(dump == expected, "misc dump mismatch");
+    assert(triples.length() == 12, "gate count");
+    assert(pulledNonempty > 0, "runtime pulled coverage " + decString(pulledNonempty));
+    assert(pulledEmpty > 0, "runtime empty coverage " + decString(pulledEmpty));
+}
+
+fn encListGs(items: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + GS;
+        }
+        out = out + escSpec(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
