@@ -1767,6 +1767,8 @@ pub mod io {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_print_str(ptr: *const u8, len: usize) {}
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_stdout_write_all(ptr: *const u8, len: usize) -> i64 { let _ = (ptr, len); -1 }
+#[unsafe(no_mangle)]
 pub extern "C" fn rnx_print_i64(val: i64) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {}

@@ -134,6 +134,25 @@ pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_stdout_write_all(ptr: *const u8, len: usize) -> i64 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    unsafe {
+        let bytes = std::slice::from_raw_parts(ptr, len);
+        let stdout = std::io::stdout();
+        let mut locked = stdout.lock();
+        // No explicit flush: the shared LineWriter buffer must flush
+        // exactly when the rnx_print_* writes into it flush, or
+        // mixed Rust/wrapper stdout ordering diverges.
+        match locked.write_all(bytes) {
+            Ok(()) => len as i64,
+            Err(_) => -1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod print_val_tests {
     use super::*;
@@ -149,6 +168,186 @@ mod print_val_tests {
         }
         assert_eq!(dec_i64_str(i64::MIN, &mut buf), "-9223372036854775808");
         assert_eq!(dec_u64_str(u64::MAX, &mut buf), "18446744073709551615");
+    }
+}
+
+#[cfg(test)]
+mod stdout_write_all_tests {
+    use super::*;
+
+    fn run_child(mode: &str) -> std::process::Output {
+        let exe = std::env::current_exe().unwrap();
+        std::process::Command::new(&exe)
+            .args(["stdout_write_all_child_process", "--nocapture"])
+            .env("RNX_10AZ_STDOUT_CHILD", mode)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn stdout_write_all_null_zero_noop() {
+        let byte = [b'x'];
+        assert_eq!(unsafe { __rnx_stdout_write_all(std::ptr::null(), 5) }, 0);
+        assert_eq!(unsafe { __rnx_stdout_write_all(std::ptr::null(), 0) }, 0);
+        assert_eq!(unsafe { __rnx_stdout_write_all(byte.as_ptr(), 0) }, 0);
+    }
+
+    #[test]
+    fn stdout_write_all_child_process() {
+        let mode = std::env::var("RNX_10AZ_STDOUT_CHILD").unwrap_or_default();
+        if !mode.is_empty() {
+            match mode.as_str() {
+                "basics" => {
+                    let payload = b"hello\0world\n";
+                    let ret = unsafe { __rnx_stdout_write_all(payload.as_ptr(), payload.len()) };
+                    println!("ret={ret}");
+                }
+                "nullzero" => {
+                    let byte = [b'x'];
+                    let a = unsafe { __rnx_stdout_write_all(std::ptr::null(), 5) };
+                    let b = unsafe { __rnx_stdout_write_all(std::ptr::null(), 0) };
+                    let c = unsafe { __rnx_stdout_write_all(byte.as_ptr(), 0) };
+                    let mark = b"MARK\n";
+                    let d = unsafe { __rnx_stdout_write_all(mark.as_ptr(), mark.len()) };
+                    println!("rets={a},{b},{c},{d}");
+                }
+                "large" => {
+                    let pat = b"0123456789abcdef";
+                    let mut payload = Vec::with_capacity(100_000);
+                    while payload.len() < 100_000 {
+                        payload.extend_from_slice(pat);
+                    }
+                    payload.truncate(100_000);
+                    let head = b"BEGIN-LARGE\n";
+                    let tail = b"\nEND-LARGE\n";
+                    let ra = unsafe { __rnx_stdout_write_all(head.as_ptr(), head.len()) };
+                    let rb = unsafe { __rnx_stdout_write_all(payload.as_ptr(), payload.len()) };
+                    let rc = unsafe { __rnx_stdout_write_all(tail.as_ptr(), tail.len()) };
+                    println!("rets={ra},{rb},{rc}");
+                }
+                "interleave-entry" => {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"R1-NO-NL");
+                    let mid = b"W1";
+                    let ret = unsafe { __rnx_stdout_write_all(mid.as_ptr(), mid.len()) };
+                    let _ = out.write_all(b"R2-NL\n");
+                    println!("ret={ret}");
+                }
+                "interleave-rust" => {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"R1-NO-NL");
+                    let _ = out.write_all(b"W1");
+                    let _ = out.write_all(b"R2-NL\n");
+                    println!("ret=rust");
+                }
+                #[cfg(target_os = "linux")]
+                "sigpipe" => {
+                    unsafe extern "C" {
+                        fn signal(signum: i32, handler: usize) -> usize;
+                        fn pipe(fds: *mut i32) -> i32;
+                        fn dup(oldfd: i32) -> i32;
+                        fn dup2(oldfd: i32, newfd: i32) -> i32;
+                        fn close(fd: i32) -> i32;
+                    }
+                    const SIGPIPE: i32 = 13;
+                    const SIG_IGN: usize = 1;
+                    unsafe {
+                        let before = signal(SIGPIPE, SIG_IGN);
+                        let saved = dup(1);
+                        assert!(saved >= 0);
+                        let mut fds = [0i32; 2];
+                        assert_eq!(pipe(fds.as_mut_ptr()), 0);
+                        assert_eq!(dup2(fds[1], 1), 1);
+                        close(fds[0]);
+                        close(fds[1]);
+                        let payload = b"PIPE\n";
+                        let ret = __rnx_stdout_write_all(payload.as_ptr(), payload.len());
+                        let after = signal(SIGPIPE, SIG_IGN);
+                        assert_eq!(dup2(saved, 1), 1);
+                        close(saved);
+                        println!("ret={ret} before={before} after={after}");
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let basics = run_child("basics");
+        let basics_out = String::from_utf8_lossy(&basics.stdout).into_owned();
+        assert!(basics.status.success(), "basics child: {basics_out}");
+        assert!(
+            basics_out.contains("hello\u{0}world\nret=12"),
+            "basics child stdout `{basics_out}`"
+        );
+
+        let nullzero = run_child("nullzero");
+        let nullzero_out = String::from_utf8_lossy(&nullzero.stdout).into_owned();
+        assert!(nullzero.status.success(), "nullzero child: {nullzero_out}");
+        assert!(nullzero_out.contains("MARK\n"), "nullzero child stdout `{nullzero_out}`");
+        assert!(
+            nullzero_out.contains("rets=0,0,0,5"),
+            "nullzero child stdout `{nullzero_out}`"
+        );
+
+        let large = run_child("large");
+        assert!(large.status.success(), "large child failed");
+        let large_bytes = &large.stdout;
+        let begin = b"BEGIN-LARGE\n";
+        let tail = b"\nEND-LARGE\n";
+        let start = large_bytes
+            .windows(begin.len())
+            .position(|w| w == begin)
+            .expect("large child missing begin sentinel");
+        let body_start = start + begin.len();
+        let end = large_bytes[body_start..]
+            .windows(tail.len())
+            .position(|w| w == tail)
+            .expect("large child missing end sentinel")
+            + body_start;
+        let pat = b"0123456789abcdef";
+        let mut expected = Vec::with_capacity(100_000);
+        while expected.len() < 100_000 {
+            expected.extend_from_slice(pat);
+        }
+        expected.truncate(100_000);
+        assert_eq!(&large_bytes[body_start..end], expected.as_slice());
+        let large_out = String::from_utf8_lossy(large_bytes).into_owned();
+        assert!(
+            large_out.contains("rets=12,100000,11"),
+            "large child rets missing in `{}`",
+            &large_out[large_out.len().saturating_sub(200)..]
+        );
+
+        let entry = run_child("interleave-entry");
+        let entry_out = String::from_utf8_lossy(&entry.stdout).into_owned();
+        assert!(entry.status.success(), "interleave-entry child: {entry_out}");
+        assert!(
+            entry_out.contains("R1-NO-NLW1R2-NL\nret=2"),
+            "interleave-entry child stdout `{entry_out}`"
+        );
+        let rust = run_child("interleave-rust");
+        let rust_out = String::from_utf8_lossy(&rust.stdout).into_owned();
+        assert!(rust.status.success(), "interleave-rust child: {rust_out}");
+        assert!(
+            rust_out.contains("R1-NO-NLW1R2-NL\n"),
+            "interleave-rust child stdout `{rust_out}`"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let sigpipe = run_child("sigpipe");
+            let sigpipe_out = String::from_utf8_lossy(&sigpipe.stdout).into_owned();
+            assert!(
+                sigpipe.status.success(),
+                "sigpipe child killed or failed: status {:?} stdout `{sigpipe_out}`",
+                sigpipe.status
+            );
+            assert!(
+                sigpipe_out.contains("ret=-1 before=1 after=1"),
+                "sigpipe child stdout `{sigpipe_out}`"
+            );
+        }
     }
 }
 

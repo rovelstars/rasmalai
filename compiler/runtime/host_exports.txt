@@ -46,6 +46,7 @@ __rnx_sched_register3
 __rnx_sched_signal
 __rnx_sched_signal_error
 __rnx_sched_wait_activity
+__rnx_stdout_write_all
 __rnx_sync_evict
 __rnx_sysreg_read
 __rnx_sysreg_write
