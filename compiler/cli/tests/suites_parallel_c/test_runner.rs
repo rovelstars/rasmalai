@@ -1340,8 +1340,8 @@ fn test_rnx_test_serial_group_overlaps_parallel_work() {
         eprintln!("skip: needs at least 2 cores");
         return;
     }
-    let grouped = "import { Duration, sleep } from \"@std/time\";\n#[Serial]\ntest fn a_group_one() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"one\");\n}\n#[Serial]\ntest fn b_group_two() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"two\");\n}\ntest fn c_parallel_sleep() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"parallel\");\n}\n";
-    let all_serial = "import { Duration, sleep } from \"@std/time\";\n#[Serial]\ntest fn a_group_one() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"one\");\n}\n#[Serial]\ntest fn b_group_two() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"two\");\n}\n#[Serial]\ntest fn c_parallel_sleep() {\n    sleep(new Duration(1500000000)).wait();\n    assert(true, \"parallel\");\n}\n";
+    let grouped = "import { Duration, sleep } from \"@std/time\";\n#[Serial]\ntest fn a_group_one() {\n    sleep(new Duration(3000000000)).wait();\n    assert(true, \"one\");\n}\n#[Serial]\ntest fn b_group_two() {\n    sleep(new Duration(3000000000)).wait();\n    assert(true, \"two\");\n}\ntest fn c_parallel_sleep() {\n    sleep(new Duration(3000000000)).wait();\n    assert(true, \"parallel\");\n}\n";
+    let all_serial = "import { Duration, sleep } from \"@std/time\";\n#[Serial]\ntest fn a_group_one() {\n    sleep(new Duration(3000000000)).wait();\n    assert(true, \"one\");\n}\n#[Serial]\ntest fn b_group_two() {\n    sleep(new Duration(3000000000)).wait();\n    assert(true, \"two\");\n}\n#[Serial]\ntest fn c_parallel_sleep() {\n    sleep(new Duration(3000000000)).wait();\n    assert(true, \"parallel\");\n}\n";
     let (_g1, grouped_root) = proj(
         "groupoverlap",
         "calc",
@@ -1365,8 +1365,8 @@ fn test_rnx_test_serial_group_overlaps_parallel_work() {
     assert!(text.contains("tests: 3 passed, 0 failed in "), "{text}");
 
     assert!(
-        grouped_elapsed + std::time::Duration::from_millis(700) < serial_elapsed,
-        "group wall {grouped_elapsed:?} should beat all-serial wall {serial_elapsed:?} by over 700 ms"
+        grouped_elapsed + std::time::Duration::from_millis(1200) < serial_elapsed,
+        "group wall {grouped_elapsed:?} should beat all-serial wall {serial_elapsed:?} by over 1200 ms"
     );
 }
 
