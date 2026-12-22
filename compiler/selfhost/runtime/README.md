@@ -12738,3 +12738,157 @@ wrapper port with the color-profile matrix probe (env-forced
 profiles, tty and pipe fds, env change after first call on
 both arms). After that the lowering class is closed except
 dns.
+
+## Slice 10bd: rnx_io_pretty wrapper landed over the 10bc getters; cli COVERED extended (gate green)
+
+The substrate getters landed in 10bc (`pretty.rs:896-985`):
+`__rnx_pretty_color_on`, `__rnx_note_fields_desc`,
+`__rnx_note_enum_desc`, `__rnx_note_namespace_desc`,
+`__rnx_heap_kind`, `__rnx_any_box_addr`, and
+`__rnx_gmap_snapshot`, plus freestanding twins in
+`freestanding_stub.rs`. The wrapper appends to
+`trampoline_lowering.rnx` (+1,672 lines with the phase
+header; no new source file, so the `cmd/build.rs` cache
+key already hashing `LOWERING_SOURCE_REL` contents
+covers it and no build.rs change was needed):
+`rnx_io_pretty(anyBits, fd)` calls
+`__rnx_pretty_color_on(fd)` exactly once, then walks
+with 1:1 pretty.rs Walker arms over a per-call
+`PrettyCtx` (growable byte buffer via malloc/realloc,
+pointer stack capped at 64 slots; nesting is already
+bounded by the depth cap 3): `fmt_any` (null, box
+payload read at `addr+8` immediately after
+`__rnx_any_box_addr` returns and before any other decode
+on the thread, heap-kind arms 2=str/1=array/3=obj/4=enum/
+else `<fn>`, then the array-kind fallback, then the
+enum-instance fallback, then `rnx_obj_class` with
+idx==0 string bytes, fields-present objects, else
+`<unknown>`), `fmt_elem` (kinds 1/10/2/3/4/6/7/8, rest
+any), `fmt_array_ptr` (noted kind/aux or any, elements
+via `rnx_array_get`), `fmt_obj_ptr` (namespace desc
+first, then shortened `rnx_type_name` with the substrate
+`Unknown` fallback exactly matching `type_name_get`
+absence, Map/Set by shortened name, noted fields at
+`16+i*8`, absent fields `Name{...}`, empty-but-present
+desc `Name{}`), `fmt_namespace` (split-escaped export
+scan, alias and names unescaped, kinds verbatim,
+`str=` unescaped only when a backslash is present,
+`int=`/`bool=`/`float=` parses with Rust `parse`
+failure-to-zero rules), `fmt_gmap`/`fmt_set` (handle/
+inner field-position scans over a copied fields desc,
+snapshot pairs released with `rnx_any_release` right
+after each pair prints, shell released with
+`rnx_release_array(snap, 8, 0)`), and the enum arms
+(desc null prints `Unknown`, name shortened at the
+last dot, payloads at `24+i*8`, trailing-colon desc
+yields one empty kind = any). Desc substrate strings
+are copied out and freed with `rnx_str_free` before
+any recursion descends. Paint/key coloring transcribes
+the Walker codes (36 num, 32 str, 35 bool/null, 33 key
+with inner color suppressed). The result returns
+through `rnx_string_from_utf8` over the ctx buffer,
+like `alloc_str`. The print trio pretty arm now calls
+this export, so the substrate `rnx_io_pretty` import
+is gone; trim is ASCII-whitespace based (the Rust
+`trim` is Unicode, but note descs are compiler-emitted
+ASCII tokens; the probe covers spaced segments).
+
+Accepted limits, named: the array-kind unpack
+(magic 0x4B4E bits 48..64, kind bits 0..8 in 1..10,
+aux bits 8..48, pointer guards `>>48==0`, aligned,
+`>=1<<40`) and the enum-instance unpack (bit63 at +8,
+enu masked, variant at +16) are replicated
+wrapper-side from `pretty.rs` `array_kind_of` /
+`enum_inst_of` text, as the 10bc flag anticipated; the
+probe exercises both fallback arms (noted-only array,
+untracked enum instance) with byte identity, so the
+replication is evidence-backed, not guessed. A
+per-call ctx replaces the Rust per-call Walker, so
+concurrent calls on different threads do not share
+buffer/stack state. Freestanding: the getter twins
+return 0/null/-1 there, the wrapper walks the same
+fallbacks over null descs (hosted-only link in
+practice, same named shape as 10bb).
+
+Differential probe (`target/10bd-out/probe10bd/probe.c`,
+one C source hand-linked against the Rust runtime
+archive and against the wrapper `user.o` ahead of it
+with `--allow-multiple-definition`): value trees built
+via substrate constructors (`rnx_any_box` inline and
+heap boxes across int/uint/bool/float/str markers,
+`rnx_string_from_utf8` strings including a hand-built
+invalid-UTF-8 string, noted-kind arrays, a heap-tracked
+array, an array cycle, a depth-5 noted-array chain,
+tracked and untracked objects with all field kinds, a
+self-cycle node, a depth-5 node chain, ghost and
+unknown-class objects in both tracked (`Name{...}` /
+`Unknown{...}`) and untracked (`<unknown>`) arms,
+empty-fields and lonely-field objects, tracked and
+fallback enum instances including bare, trailing-colon,
+unknown-variant, and depth-5 nested enums, a heap-box
+`<fn>`, gmap Map and Set objects with entries, a
+no-handle-field Map, a null-handle Map, an empty Map,
+a null/no-inner-field Set, and three namespaces with
+escape-heavy descs) x fd matrix (1, /dev/null, 99, -1).
+Pipe arm byte-identical (md5
+`d96de5e44068fa356f7541ba1e396cc7` both, three repeat
+wrap runs identical). Color matrix under `script(1)`
+pty, identical in all five configurations (md5
+`9dcdbf47dadf513dacf401e526f0fa64` for the
+256color arm): TERM=xterm-256color colored,
+NO_COLOR=1 plain, TERM=dumb plain,
+COLORTERM=truecolor with TERM=dumb colored, no TERM
+variables plain. Mid-process env change arm (`flip`):
+called under a pty with TERM=xterm, then setenv
+TERM=dumb, then NO_COLOR=1, then restore; all four
+outputs stay colored on both arms (shared substrate
+cache first-wins, md5 `8f0c0d6e242b32021b52a91d30097e00`
+both). Release discipline: 1,000x pretty over the map
+tree in every probe run, checksum and gmap snapshot
+length unchanged after, map still prints identically;
+no crash, no leak-shaped drift.
+
+`nm` on the wrapper `user.o` (built `--lib
+--cpu-versions baseline`): exactly 43 `T` exports
+(the prior 42 plus `rnx_io_pretty`), `U` imports
+include the seven 10bc getters plus `rnx_obj_class`,
+`rnx_type_name`, `rnx_any_release`, and
+`rnx_release_array` (aliased `lowerReleaseArray`,
+dtor null) over the existing substrate set.
+
+Cli: `LOWERING_COVERED` in
+`compiler/cli/src/cmd/trampoline.rs` now names
+`rnx_io_pretty` (43 covered lowering symbols); the
+filter unit test asserts the seven getter imports,
+`rnx_obj_class`, `rnx_type_name`, `rnx_any_release`,
+and the `lowerReleaseArray` alias survive filtering.
+New integration test
+`trampoline_archive_io_pretty_matches_stock_and_defines_once`:
+direct `rnx_io_pretty` calls (null, boxed int/uint/
+bool/float) written with raw fd writes plus a
+`println!` of a real array run byte-identical under
+`--trampoline-archive` and stock, and `nm` shows
+`rnx_io_pretty` defined once. Targeted tiers: cli
+`test(trampoline) or test(embedded_lowering)` 17
+passed; selfhost subsets on the stable binary copy:
+`pretty` 56 passed (10ac plain, 10ah colored, and
+10ai cache corpora unchanged; `lib.rnx` untouched
+this slice), `loweringPrint` 10, `loweringFs` 18,
+`stagebMmap` 6, `loweringPoolDepth` 2, all passed.
+`rnx fmt --check` clean on the wrapper file; rustfmt
+shows only pre-existing diffs outside the touched cli
+hunks. No full suite run, per the targeted
+verification policy for this slice.
+
+Stage B remaining lowering classes after 10bd:
+`rnx_dns_lookup_start` (reactor), the fd-handle file
+open/close family, and the reactor classes behind the
+net trio (`rnx_net_*`). The direct, stageb, fs
+one-shot (pool depth included), clock, sleep, env,
+print, and io_pretty families are covered: 43 of the
+46 lowering records.
+
+Recommended next slice: the fd-handle file family
+(`rnx_file_open` et al. over the io.rs FILES table
+shape), or `rnx_dns_lookup_start` if the reactor
+request-table pocket is preferred first.

@@ -204,6 +204,34 @@ fn trampoline_archive_pool_depth_matches_stock_and_defines_once() {
 }
 
 #[test]
+fn trampoline_archive_io_pretty_matches_stock_and_defines_once() {
+    // Direct rnx_io_pretty calls on null and boxed values plus
+    // a println! of a real array (the print_val pretty arm)
+    // must produce byte-identical stdout in stock and
+    // trampoline builds under a pipe (color off both sides).
+    let source = "import { ByteBuffer } from \"@std/bytes\";\nimport {\n    fn rnx_io_pretty(any: Int, fd: Int): Int,\n    fn rnx_any_box(tag: Int, payload: Int): Int,\n    fn rnx_str_free(ptr: Int): Void,\n    fn write(fd: Int, buf: Int, count: Int): Int\n} from native \"c\";\n\nfn show(any: Int): Void {\n    unsafe {\n        let text: Int = rnx_io_pretty(any, 1);\n        if text != 0 {\n            let len: Int = Pointer.fromAddress<Int>(text + 16).read() + 0;\n            write(1, text + 32, len);\n            rnx_str_free(text);\n        }\n        let nl: ByteBuffer = ByteBuffer.fromString(\"\\n\");\n        write(1, nl.address(), 1);\n    }\n}\n\nfn Main(): Int {\n    show(0);\n    show(unsafe { rnx_any_box(0, 42) });\n    show(unsafe { rnx_any_box(10, -1) });\n    show(unsafe { rnx_any_box(1, 1) });\n    show(unsafe { rnx_any_box(2, 4607182418800017408) });\n    let arr: Array<Int> = [7, 8, 9];\n    println!(\"arr:\", arr);\n    println!(\"end\");\n    return 42;\n}\n";
+    let (bin, _dir) = build_with_trampoline("pretty", source, true);
+    let (stock_bin, _stock_dir) = build_stock("pretty-stock", source);
+    let tramp = std::process::Command::new(&bin).output().unwrap();
+    let stock = std::process::Command::new(&stock_bin).output().unwrap();
+    assert_eq!(tramp.status.code().unwrap(), 42);
+    assert_eq!(stock.status.code().unwrap(), 42);
+    assert_eq!(
+        tramp.stdout, stock.stdout,
+        "trampoline pretty bytes differ from stock"
+    );
+    let text = String::from_utf8(tramp.stdout).unwrap();
+    assert!(text.starts_with("null\n42\n"), "pretty landed: {text:.32}");
+    assert!(text.contains("end\n"), "tail landed: {text:.32}");
+    let nm = nm_defined(&bin);
+    assert_eq!(
+        defined_once(&nm, "rnx_io_pretty"),
+        1,
+        "rnx_io_pretty defined once"
+    );
+}
+
+#[test]
 fn trampoline_archive_mmap_read_runs_and_protected_write_traps() {
     let dir = crate::scratch::dir("trampoline-mmap");
     let normal = dir.path().join("normal.bin");

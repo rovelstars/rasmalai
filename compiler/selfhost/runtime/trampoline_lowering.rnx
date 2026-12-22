@@ -171,6 +171,44 @@
 //! execution keeps its own counter (named limit, same shape
 //! as the other covered families). Addition wraps like the
 //! release Rust build; a wrapped negative sum clamps to 0.
+//!
+//! Phase 10bd adds rnx_io_pretty (native/pretty.rs:892-894),
+//! the standalone pretty walker over the 10bc substrate
+//! getters (__rnx_pretty_color_on once per call,
+//! __rnx_any_box_addr with the payload word at addr+8 read
+//! before any other decode on this thread,
+//! __rnx_heap_kind, the three __rnx_note_*_desc getters,
+//! and __rnx_gmap_snapshot with per-pair rnx_any_release
+//! right after printing each pair and
+//! rnx_release_array(snap, 8, None) after). Walker arms
+//! transcribe pretty.rs 1:1 over a per-call PrettyCtx
+//! (growable byte buffer plus the depth-capped pointer
+//! stack, cap 3 matching PRETTY_MAX_DEPTH): fmt_any,
+//! fmt_elem, fmt_array_ptr, fmt_obj_ptr (namespace first,
+//! then Map/Set by shortened type name, then noted fields
+//! at slots 16+i*8 or Name{...} when absent),
+//! fmt_namespace (alias and export names unescaped, kinds
+//! verbatim, str= unescaped only when a backslash is
+//! present), fmt_gmap/fmt_set (handle/inner field position
+//! scans over the fields desc), and the enum arms (desc
+//! null prints Unknown, name shortened at the last dot,
+//! payloads at 24+i*8). Type names come from
+//! rnx_type_name (substrate answers Unknown when absent,
+//! exactly the Walker fallback) shortened at the last
+//! dot. Desc substrate strings are copied out and freed
+//! with rnx_str_free before any recursion. The array-kind
+//! unpack (magic 0x4B4E at bits 48..64, kind bits 0..8,
+//! aux bits 8..48, ptr guards 1<<40 and >>48) and the
+//! enum-instance unpack (bit63 at +8, enu masked, variant
+//! at +16) are replicated wrapper-side from pretty.rs
+//! array_kind_of/enum_inst_of. The print trio pretty arm
+//! now calls this export instead of the substrate symbol,
+//! so the import is gone. Float text goes through
+//! rnx_float_to_str (fmt_float); string payloads are
+//! lossy-normalized through rnx_string_from_utf8 when
+//! invalid, exactly native_str. The result is built in
+//! the ctx buffer and returned through
+//! rnx_string_from_utf8, like alloc_str in Rust.
 import {
     fn open(path: Int, flags: Int, mode: Int): Int,
     fn close(fd: Int): Int,
@@ -222,7 +260,17 @@ import {
     fn rnx_any_tag(any: Int): Int,
     fn rnx_any_unbox(any: Int): Int,
     fn rnx_float_to_str(bits: Int): Int,
-    fn rnx_io_pretty(any: Int, fd: Int): Int
+    fn __rnx_pretty_color_on(fd: Int): Int,
+    fn __rnx_note_fields_desc(idx: Int): Int,
+    fn __rnx_note_enum_desc(enu: Int, variant: Int): Int,
+    fn __rnx_note_namespace_desc(idx: Int): Int,
+    fn __rnx_heap_kind(anyBits: Int): Int,
+    fn __rnx_any_box_addr(anyBits: Int): Int,
+    fn __rnx_gmap_snapshot(handle: Int): Int,
+    fn rnx_obj_class(ptr: Int): Int,
+    fn rnx_type_name(idx: Int): Int,
+    fn rnx_any_release(anyBits: Int): Void,
+    fn rnx_release_array(arr: Int, elem: Int, dtor: Int): Void as lowerReleaseArray
 } from native "c";
 
 export class LowerTable {
@@ -4181,4 +4229,1626 @@ export fn rnx_fs_pool_depth(delta: Int): Int {
         __rnx_tls_store(910101, next);
     }
     return next;
+}
+
+class PrettyCtx {
+    let buf: Int;
+    let len: Int;
+    let cap: Int;
+    let color: Int;
+    let stackBuf: Int;
+    let stackLen: Int;
+
+    init() {
+        this.buf = 0;
+        this.len = 0;
+        this.cap = 0;
+        this.color = 0;
+        this.stackBuf = 0;
+        this.stackLen = 0;
+    }
+}
+
+fn lowerPrettyEnsure(ctx: PrettyCtx, need: Int): Void {
+    let total: Int = ctx.len + need;
+    if total <= ctx.cap {
+        return;
+    }
+    let newCap: Int = ctx.cap;
+    if newCap < 64 {
+        newCap = 64;
+    }
+    while newCap < total {
+        newCap = newCap * 2;
+    }
+    let nb: Int = 0;
+    if ctx.buf != 0 {
+        nb = unsafe {
+            realloc(ctx.buf, newCap)
+        };
+    } else {
+        nb = unsafe {
+            malloc(newCap)
+        };
+    }
+    if nb == 0 {
+        return;
+    }
+    ctx.buf = nb;
+    ctx.cap = newCap;
+}
+
+fn lowerPrettyAppendByte(ctx: PrettyCtx, b: Int): Void {
+    lowerPrettyEnsure(ctx, 1);
+    if ctx.buf == 0 {
+        return;
+    }
+    lowerPutByte(ctx.buf + ctx.len, b);
+    ctx.len = ctx.len + 1;
+}
+
+fn lowerPrettyAppendBytes(ctx: PrettyCtx, src: Int, n: Int): Void {
+    if src == 0 {
+        return;
+    }
+    if n <= 0 {
+        return;
+    }
+    lowerPrettyEnsure(ctx, n);
+    if ctx.buf == 0 {
+        return;
+    }
+    let i: Int = 0;
+    while i < n {
+        lowerPutByte(ctx.buf + ctx.len + i, lowerByteAt(src + i));
+        i = i + 1;
+    }
+    ctx.len = ctx.len + n;
+}
+
+fn lowerPrettyAppendLossy(ctx: PrettyCtx, src: Int, n: Int): Void {
+    if src == 0 {
+        return;
+    }
+    if n <= 0 {
+        return;
+    }
+    if lowerUtf8ValidAddr(src, n) == 1 {
+        lowerPrettyAppendBytes(ctx, src, n);
+        return;
+    }
+    let norm: Int = unsafe {
+        rnx_string_from_utf8(src, n)
+    };
+    if norm == 0 {
+        return;
+    }
+    lowerPrettyAppendBytes(ctx, norm + 32, lowerSlotAt(norm + 16));
+    unsafe {
+        lowerStrFree(norm);
+    }
+}
+
+fn lowerPrettyAppendUnescape(ctx: PrettyCtx, src: Int, n: Int): Void {
+    let i: Int = 0;
+    while i < n {
+        let b: Int = lowerByteAt(src + i);
+        if b == 92 {
+            if i + 1 >= n {
+                lowerPrettyAppendByte(ctx, 92);
+                i = i + 1;
+            } else {
+                let o: Int = lowerByteAt(src + i + 1);
+                if o == 112 {
+                    lowerPrettyAppendByte(ctx, 124);
+                } else if o == 115 {
+                    lowerPrettyAppendByte(ctx, 59);
+                } else if o == 99 {
+                    lowerPrettyAppendByte(ctx, 58);
+                } else if o == 109 {
+                    lowerPrettyAppendByte(ctx, 44);
+                } else if o == 101 {
+                    lowerPrettyAppendByte(ctx, 61);
+                } else if o == 92 {
+                    lowerPrettyAppendByte(ctx, 92);
+                } else {
+                    lowerPrettyAppendByte(ctx, 92);
+                    lowerPrettyAppendByte(ctx, o);
+                }
+                i = i + 2;
+            }
+        } else {
+            lowerPrettyAppendByte(ctx, b);
+            i = i + 1;
+        }
+    }
+}
+
+fn lowerPrettyRangeHasBackslash(src: Int, n: Int): Int {
+    let i: Int = 0;
+    while i < n {
+        if lowerByteAt(src + i) == 92 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn lowerPrettyPaintOpen(ctx: PrettyCtx, d1: Int, d2: Int): Void {
+    if ctx.color == 0 {
+        return;
+    }
+    lowerPrettyAppendByte(ctx, 27);
+    lowerPrettyAppendByte(ctx, 91);
+    lowerPrettyAppendByte(ctx, d1);
+    lowerPrettyAppendByte(ctx, d2);
+    lowerPrettyAppendByte(ctx, 109);
+}
+
+fn lowerPrettyPaintClose(ctx: PrettyCtx): Void {
+    if ctx.color == 0 {
+        return;
+    }
+    lowerPrettyAppendByte(ctx, 27);
+    lowerPrettyAppendByte(ctx, 91);
+    lowerPrettyAppendByte(ctx, 48);
+    lowerPrettyAppendByte(ctx, 109);
+}
+
+fn lowerPrettyNumI64(ctx: PrettyCtx, v: Int): Void {
+    lowerPrettyPaintOpen(ctx, 51, 54);
+    let buf: Int = unsafe {
+        malloc(20)
+    };
+    if buf != 0 {
+        let start: Int = lowerDecI64Into(buf, v);
+        lowerPrettyAppendBytes(ctx, buf + start, 20 - start);
+        unsafe {
+            free(buf);
+        }
+    }
+    lowerPrettyPaintClose(ctx);
+}
+
+fn lowerPrettyNumU64(ctx: PrettyCtx, bits: Int): Void {
+    lowerPrettyPaintOpen(ctx, 51, 54);
+    let buf: Int = unsafe {
+        malloc(20)
+    };
+    if buf != 0 {
+        let start: Int = lowerDecU64Into(buf, bits);
+        lowerPrettyAppendBytes(ctx, buf + start, 20 - start);
+        unsafe {
+            free(buf);
+        }
+    }
+    lowerPrettyPaintClose(ctx);
+}
+
+fn lowerPrettyBoolLit(ctx: PrettyCtx, truth: Int): Void {
+    lowerPrettyPaintOpen(ctx, 51, 53);
+    if truth != 0 {
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 114);
+        lowerPrettyAppendByte(ctx, 117);
+        lowerPrettyAppendByte(ctx, 101);
+    } else {
+        lowerPrettyAppendByte(ctx, 102);
+        lowerPrettyAppendByte(ctx, 97);
+        lowerPrettyAppendByte(ctx, 108);
+        lowerPrettyAppendByte(ctx, 115);
+        lowerPrettyAppendByte(ctx, 101);
+    }
+    lowerPrettyPaintClose(ctx);
+}
+
+fn lowerPrettyNull(ctx: PrettyCtx): Void {
+    lowerPrettyPaintOpen(ctx, 51, 53);
+    lowerPrettyAppendByte(ctx, 110);
+    lowerPrettyAppendByte(ctx, 117);
+    lowerPrettyAppendByte(ctx, 108);
+    lowerPrettyAppendByte(ctx, 108);
+    lowerPrettyPaintClose(ctx);
+}
+
+fn lowerPrettyStrTok(ctx: PrettyCtx, src: Int, n: Int): Void {
+    lowerPrettyPaintOpen(ctx, 51, 50);
+    lowerPrettyAppendLossy(ctx, src, n);
+    lowerPrettyPaintClose(ctx);
+}
+
+fn lowerPrettyStrPtr(ctx: PrettyCtx, ptr: Int): Void {
+    let n: Int = lowerSlotAt(ptr + 16);
+    if n < 0 {
+        n = 0;
+    }
+    lowerPrettyStrTok(ctx, ptr + 32, n);
+}
+
+fn lowerPrettyFloatTok(ctx: PrettyCtx, bits: Int): Void {
+    lowerPrettyPaintOpen(ctx, 51, 54);
+    let text: Int = unsafe {
+        rnx_float_to_str(bits)
+    };
+    if text != 0 {
+        lowerPrettyAppendBytes(ctx, text + 32, lowerSlotAt(text + 16));
+        unsafe {
+            lowerStrFree(text);
+        }
+    }
+    lowerPrettyPaintClose(ctx);
+}
+
+fn lowerPrettyKeyRange(ctx: PrettyCtx, src: Int, n: Int): Void {
+    if ctx.color != 0 {
+        lowerPrettyAppendByte(ctx, 27);
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 51);
+        lowerPrettyAppendByte(ctx, 51);
+        lowerPrettyAppendByte(ctx, 109);
+        lowerPrettyAppendBytes(ctx, src, n);
+        lowerPrettyAppendByte(ctx, 27);
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 48);
+        lowerPrettyAppendByte(ctx, 109);
+    } else {
+        lowerPrettyAppendBytes(ctx, src, n);
+    }
+}
+
+fn lowerPrettyKeyUnescape(ctx: PrettyCtx, src: Int, n: Int): Void {
+    if ctx.color != 0 {
+        lowerPrettyAppendByte(ctx, 27);
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 51);
+        lowerPrettyAppendByte(ctx, 51);
+        lowerPrettyAppendByte(ctx, 109);
+        lowerPrettyAppendUnescape(ctx, src, n);
+        lowerPrettyAppendByte(ctx, 27);
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 48);
+        lowerPrettyAppendByte(ctx, 109);
+    } else {
+        lowerPrettyAppendUnescape(ctx, src, n);
+    }
+}
+
+fn lowerPrettyIsWs(b: Int): Int {
+    if b == 32 {
+        return 1;
+    }
+    if b >= 9 && b <= 13 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerPrettyTrimLo(src: Int, n: Int): Int {
+    let i: Int = 0;
+    let done: Int = 0;
+    while done == 0 {
+        if i >= n {
+            done = 1;
+        } else if lowerPrettyIsWs(lowerByteAt(src + i)) == 1 {
+            i = i + 1;
+        } else {
+            done = 1;
+        }
+    }
+    return i;
+}
+
+fn lowerPrettyTrimHi(src: Int, n: Int): Int {
+    let end: Int = n;
+    let done: Int = 0;
+    while done == 0 {
+        if end <= 0 {
+            done = 1;
+        } else if lowerPrettyIsWs(lowerByteAt(src + end - 1)) == 1 {
+            end = end - 1;
+        } else {
+            done = 1;
+        }
+    }
+    return end;
+}
+
+fn lowerPrettyFindByte(src: Int, n: Int, needle: Int): Int {
+    let i: Int = 0;
+    while i < n {
+        if lowerByteAt(src + i) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn lowerPrettyRangeEq(src: Int, n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, need: Int): Int {
+    if n != need {
+        return 0;
+    }
+    if need > 0 && lowerByteAt(src) != a {
+        return 0;
+    }
+    if need > 1 && lowerByteAt(src + 1) != b {
+        return 0;
+    }
+    if need > 2 && lowerByteAt(src + 2) != c {
+        return 0;
+    }
+    if need > 3 && lowerByteAt(src + 3) != d {
+        return 0;
+    }
+    if need > 4 && lowerByteAt(src + 4) != e {
+        return 0;
+    }
+    if need > 5 && lowerByteAt(src + 5) != f {
+        return 0;
+    }
+    return 1;
+}
+
+fn lowerPrettyRangeStarts(src: Int, n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, need: Int): Int {
+    if n < need {
+        return 0;
+    }
+    if need > 0 && lowerByteAt(src) != a {
+        return 0;
+    }
+    if need > 1 && lowerByteAt(src + 1) != b {
+        return 0;
+    }
+    if need > 2 && lowerByteAt(src + 2) != c {
+        return 0;
+    }
+    if need > 3 && lowerByteAt(src + 3) != d {
+        return 0;
+    }
+    if need > 4 && lowerByteAt(src + 4) != e {
+        return 0;
+    }
+    if need > 5 && lowerByteAt(src + 5) != f {
+        return 0;
+    }
+    return 1;
+}
+
+fn lowerPrettyParseU64(src: Int, n: Int, failVal: Int): Int {
+    let i: Int = 0;
+    if i < n && lowerByteAt(src + i) == 43 {
+        i = i + 1;
+    }
+    let digits: Int = 0;
+    let hi: Int = 0;
+    let lo: Int = 0;
+    while i < n {
+        let b: Int = lowerByteAt(src + i);
+        if b < 48 || b > 57 {
+            return failVal;
+        }
+        let digit: Int = b - 48;
+        let loTotal: Int = lo * 10 + digit;
+        let carry: Int = loTotal / 4294967296;
+        let hiTotal: Int = hi * 10 + carry;
+        if hiTotal > 4294967295 {
+            return failVal;
+        }
+        hi = hiTotal;
+        lo = loTotal & 4294967295;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return failVal;
+    }
+    return (hi << 32) | lo;
+}
+
+fn lowerPrettyParseI64(src: Int, n: Int): Int {
+    let i: Int = 0;
+    let neg: Int = 0;
+    if i < n && lowerByteAt(src + i) == 43 {
+        i = i + 1;
+    } else if i < n && lowerByteAt(src + i) == 45 {
+        neg = 1;
+        i = i + 1;
+    }
+    let limitHi: Int = 2147483647;
+    let limitLo: Int = 4294967295;
+    if neg == 1 {
+        limitHi = 2147483648;
+        limitLo = 0;
+    }
+    let digits: Int = 0;
+    let hi: Int = 0;
+    let lo: Int = 0;
+    while i < n {
+        let b: Int = lowerByteAt(src + i);
+        if b < 48 || b > 57 {
+            return 0;
+        }
+        let digit: Int = b - 48;
+        let loTotal: Int = lo * 10 + digit;
+        let carry: Int = loTotal / 4294967296;
+        let hiTotal: Int = hi * 10 + carry;
+        if hiTotal > 4294967295 {
+            return 0;
+        }
+        hi = hiTotal;
+        lo = loTotal & 4294967295;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return 0;
+    }
+    if hi > limitHi {
+        return 0;
+    }
+    if hi == limitHi && lo > limitLo {
+        return 0;
+    }
+    let mag: Int = (hi << 32) | lo;
+    if neg == 1 {
+        return 0 - mag;
+    }
+    return mag;
+}
+
+fn lowerPrettyFieldKind(src: Int, n: Int): Int {
+    let loOff: Int = lowerPrettyTrimLo(src, n);
+    let hiOff: Int = lowerPrettyTrimHi(src, n);
+    let addr: Int = src + loOff;
+    let ln: Int = hiOff - loOff;
+    if lowerPrettyRangeStarts(addr, ln, 101, 110, 117, 109, 58, 0, 5) == 1 {
+        return 8;
+    }
+    if lowerPrettyRangeEq(addr, ln, 105, 110, 116, 0, 0, 0, 3) == 1 {
+        return 1;
+    }
+    if lowerPrettyRangeEq(addr, ln, 98, 111, 111, 108, 0, 0, 4) == 1 {
+        return 2;
+    }
+    if lowerPrettyRangeEq(addr, ln, 102, 108, 111, 97, 116, 0, 5) == 1 {
+        return 3;
+    }
+    if lowerPrettyRangeEq(addr, ln, 115, 116, 114, 0, 0, 0, 3) == 1 {
+        return 4;
+    }
+    if lowerPrettyRangeEq(addr, ln, 97, 114, 114, 97, 121, 0, 5) == 1 {
+        return 6;
+    }
+    if lowerPrettyRangeEq(addr, ln, 111, 98, 106, 0, 0, 0, 3) == 1 {
+        return 7;
+    }
+    return 5;
+}
+
+fn lowerPrettyFieldAux(src: Int, n: Int): Int {
+    let loOff: Int = lowerPrettyTrimLo(src, n);
+    let hiOff: Int = lowerPrettyTrimHi(src, n);
+    let addr: Int = src + loOff;
+    let ln: Int = hiOff - loOff;
+    if lowerPrettyRangeStarts(addr, ln, 101, 110, 117, 109, 58, 0, 5) == 1 {
+        let restAddr: Int = addr + 5;
+        let restLen: Int = ln - 5;
+        let rLo: Int = lowerPrettyTrimLo(restAddr, restLen);
+        let rHi: Int = lowerPrettyTrimHi(restAddr, restLen);
+        return lowerPrettyParseU64(restAddr + rLo, rHi - rLo, 0 - 1);
+    }
+    return 0;
+}
+
+fn lowerPrettyCopyDesc(sub: Int): Int {
+    if sub == 0 {
+        return 0;
+    }
+    let n: Int = lowerSlotAt(sub + 16);
+    if n < 0 {
+        n = 0;
+    }
+    let base: Int = unsafe {
+        malloc(n + 8)
+    };
+    if base == 0 {
+        unsafe {
+            lowerStrFree(sub);
+        }
+        return 0;
+    }
+    lowerPutSlot(base, n);
+    let i: Int = 0;
+    while i < n {
+        lowerPutByte(base + 8 + i, lowerByteAt(sub + 32 + i));
+        i = i + 1;
+    }
+    unsafe {
+        lowerStrFree(sub);
+    }
+    return base;
+}
+
+fn lowerPrettyStackHas(ctx: PrettyCtx, key: Int): Int {
+    let i: Int = 0;
+    while i < ctx.stackLen {
+        if lowerSlotAt(ctx.stackBuf + i * 8) == key {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn lowerPrettyStackPush(ctx: PrettyCtx, key: Int): Void {
+    if ctx.stackBuf == 0 {
+        return;
+    }
+    if ctx.stackLen >= 64 {
+        return;
+    }
+    lowerPutSlot(ctx.stackBuf + ctx.stackLen * 8, key);
+    ctx.stackLen = ctx.stackLen + 1;
+}
+
+fn lowerPrettyStackPop(ctx: PrettyCtx): Void {
+    if ctx.stackLen > 0 {
+        ctx.stackLen = ctx.stackLen - 1;
+    }
+}
+
+fn lowerPrettyArrayKind(ptr: Int): Int {
+    if ptr == 0 {
+        return 0 - 1;
+    }
+    if (ptr & 7) != 0 {
+        return 0 - 1;
+    }
+    if (ptr >> 48) != 0 {
+        return 0 - 1;
+    }
+    if ptr < 1099511627776 {
+        return 0 - 1;
+    }
+    let word: Int = lowerSlotAt(ptr + 8);
+    if (word >> 48) != 19278 {
+        return 0 - 1;
+    }
+    let kind: Int = word & 255;
+    if kind == 0 || kind > 10 {
+        return 0 - 1;
+    }
+    return kind;
+}
+
+fn lowerPrettyArrayKindAux(ptr: Int): Int {
+    let word: Int = lowerSlotAt(ptr + 8);
+    return (word >> 8) & 1099511627775;
+}
+
+fn lowerPrettyEnumInstHas(ptr: Int): Int {
+    let word: Int = lowerSlotAt(ptr + 8);
+    if word < 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lowerPrettyEnumInstEnu(ptr: Int): Int {
+    let word: Int = lowerSlotAt(ptr + 8);
+    return word & 9223372036854775807;
+}
+
+fn lowerPrettyFmtField(ctx: PrettyCtx, src: Int, n: Int, slot: Int, depth: Int): Void {
+    let kind: Int = lowerPrettyFieldKind(src, n);
+    let aux: Int = lowerPrettyFieldAux(src, n);
+    lowerPrettyFmtElem(ctx, kind, aux, slot, depth);
+}
+
+fn lowerPrettyScalarBox(ctx: PrettyCtx, payload: Int, marker: Int): Void {
+    if marker == 1 {
+        lowerPrettyNumI64(ctx, payload);
+    } else if marker == 5 {
+        lowerPrettyNumU64(ctx, payload);
+    } else if marker == 2 {
+        lowerPrettyBoolLit(ctx, payload & 1);
+    } else if marker == 3 {
+        lowerPrettyFloatTok(ctx, payload);
+    } else if payload == 0 {
+        lowerPrettyNull(ctx);
+    } else {
+        lowerPrettyStrPtr(ctx, payload);
+    }
+}
+
+fn lowerPrettyFmtArray(ctx: PrettyCtx, ptr: Int, depth: Int): Void {
+    if depth >= 3 {
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        return;
+    }
+    if lowerPrettyStackHas(ctx, ptr) == 1 {
+        lowerPrettyAppendByte(ctx, 60);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 121);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 108);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 62);
+        return;
+    }
+    let elemKind: Int = 5;
+    let elemAux: Int = 0;
+    let noted: Int = lowerPrettyArrayKind(ptr);
+    if noted >= 0 {
+        elemKind = noted;
+        elemAux = lowerPrettyArrayKindAux(ptr);
+    }
+    let len: Int = unsafe {
+        lowerArrayLen(ptr)
+    };
+    lowerPrettyStackPush(ctx, ptr);
+    lowerPrettyAppendByte(ctx, 91);
+    let i: Int = 0;
+    while i < len {
+        if i > 0 {
+            lowerPrettyAppendByte(ctx, 44);
+            lowerPrettyAppendByte(ctx, 32);
+        }
+        let bits: Int = unsafe {
+            lowerArrayGet(ptr, i, 8)
+        };
+        lowerPrettyFmtElem(ctx, elemKind, elemAux, bits, depth + 1);
+        i = i + 1;
+    }
+    lowerPrettyAppendByte(ctx, 93);
+    lowerPrettyStackPop(ctx);
+}
+
+fn lowerPrettyFieldPosition(idx: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, need: Int): Int {
+    let sub: Int = unsafe {
+        __rnx_note_fields_desc(idx)
+    };
+    if sub == 0 {
+        return 0 - 1;
+    }
+    let base: Int = lowerPrettyCopyDesc(sub);
+    if base == 0 {
+        return 0 - 1;
+    }
+    let data: Int = base + 8;
+    let len: Int = lowerSlotAt(base);
+    let result: Int = 0 - 1;
+    let segStart: Int = 0;
+    let emitted: Int = 0;
+    let i: Int = 0;
+    let done: Int = 0;
+    while done == 0 && result < 0 {
+        if i >= len {
+            let segLo: Int = lowerPrettyTrimLo(data + segStart, len - segStart);
+            let segHi: Int = lowerPrettyTrimHi(data + segStart, len - segStart);
+            if segHi > segLo {
+                let tAddr: Int = data + segStart + segLo;
+                let tLen: Int = segHi - segLo;
+                let colon: Int = lowerPrettyFindByte(tAddr, tLen, 58);
+                let nameAddr: Int = tAddr;
+                let nameLen: Int = tLen;
+                if colon >= 0 {
+                    let nLo: Int = lowerPrettyTrimLo(tAddr, colon);
+                    let nHi: Int = lowerPrettyTrimHi(tAddr, colon);
+                    nameAddr = tAddr + nLo;
+                    nameLen = nHi - nLo;
+                }
+                if lowerPrettyRangeEq(nameAddr, nameLen, a, b, c, d, e, f, need) == 1 {
+                    result = emitted;
+                }
+            }
+            done = 1;
+        } else if lowerByteAt(data + i) == 44 {
+            let segLen0: Int = i - segStart;
+            let segLo0: Int = lowerPrettyTrimLo(data + segStart, segLen0);
+            let segHi0: Int = lowerPrettyTrimHi(data + segStart, segLen0);
+            if segHi0 > segLo0 {
+                let tAddr0: Int = data + segStart + segLo0;
+                let tLen0: Int = segHi0 - segLo0;
+                let colon0: Int = lowerPrettyFindByte(tAddr0, tLen0, 58);
+                let nameAddr0: Int = tAddr0;
+                let nameLen0: Int = tLen0;
+                if colon0 >= 0 {
+                    let nLo0: Int = lowerPrettyTrimLo(tAddr0, colon0);
+                    let nHi0: Int = lowerPrettyTrimHi(tAddr0, colon0);
+                    nameAddr0 = tAddr0 + nLo0;
+                    nameLen0 = nHi0 - nLo0;
+                }
+                if lowerPrettyRangeEq(nameAddr0, nameLen0, a, b, c, d, e, f, need) == 1 {
+                    result = emitted;
+                } else {
+                    emitted = emitted + 1;
+                }
+            }
+            segStart = i + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    unsafe {
+        free(base);
+    }
+    return result;
+}
+
+fn lowerPrettyFmtGmap(ctx: PrettyCtx, ptr: Int, depth: Int): Void {
+    let idx: Int = unsafe {
+        rnx_obj_class(ptr)
+    };
+    let pos: Int = lowerPrettyFieldPosition(idx, 104, 97, 110, 100, 108, 101, 6);
+    if pos < 0 {
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let handle: Int = lowerSlotAt(ptr + 16 + pos * 8);
+    if handle == 0 {
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let snap: Int = unsafe {
+        __rnx_gmap_snapshot(handle)
+    };
+    if snap == 0 {
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    lowerPrettyAppendByte(ctx, 123);
+    let snapLen: Int = unsafe {
+        lowerArrayLen(snap)
+    };
+    let pairCount: Int = snapLen / 2;
+    let i: Int = 0;
+    while i < pairCount {
+        if i > 0 {
+            lowerPrettyAppendByte(ctx, 44);
+            lowerPrettyAppendByte(ctx, 32);
+        }
+        let k: Int = unsafe {
+            lowerArrayGet(snap, i * 2, 8)
+        };
+        let v: Int = unsafe {
+            lowerArrayGet(snap, i * 2 + 1, 8)
+        };
+        if ctx.color != 0 {
+            ctx.color = 0;
+            lowerPrettyAppendByte(ctx, 27);
+            lowerPrettyAppendByte(ctx, 91);
+            lowerPrettyAppendByte(ctx, 51);
+            lowerPrettyAppendByte(ctx, 51);
+            lowerPrettyAppendByte(ctx, 109);
+            lowerPrettyFmtAny(ctx, k, depth + 1);
+            ctx.color = 1;
+            lowerPrettyAppendByte(ctx, 27);
+            lowerPrettyAppendByte(ctx, 91);
+            lowerPrettyAppendByte(ctx, 48);
+            lowerPrettyAppendByte(ctx, 109);
+        } else {
+            lowerPrettyFmtAny(ctx, k, depth + 1);
+        }
+        lowerPrettyAppendByte(ctx, 58);
+        lowerPrettyAppendByte(ctx, 32);
+        lowerPrettyFmtAny(ctx, v, depth + 1);
+        unsafe {
+            rnx_any_release(k);
+        }
+        unsafe {
+            rnx_any_release(v);
+        }
+        i = i + 1;
+    }
+    lowerPrettyAppendByte(ctx, 125);
+    unsafe {
+        lowerReleaseArray(snap, 8, 0);
+    }
+}
+
+fn lowerPrettyFmtSet(ctx: PrettyCtx, ptr: Int, depth: Int): Void {
+    let idx: Int = unsafe {
+        rnx_obj_class(ptr)
+    };
+    let pos: Int = lowerPrettyFieldPosition(idx, 105, 110, 110, 101, 114, 0, 5);
+    if pos < 0 {
+        lowerPrettyAppendByte(ctx, 83);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let mapPtr: Int = lowerSlotAt(ptr + 16 + pos * 8);
+    if mapPtr == 0 {
+        lowerPrettyAppendByte(ctx, 83);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let midx: Int = unsafe {
+        rnx_obj_class(mapPtr)
+    };
+    let hpos: Int = lowerPrettyFieldPosition(midx, 104, 97, 110, 100, 108, 101, 6);
+    if hpos < 0 {
+        lowerPrettyAppendByte(ctx, 83);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let handle: Int = lowerSlotAt(mapPtr + 16 + hpos * 8);
+    if handle == 0 {
+        lowerPrettyAppendByte(ctx, 83);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let snap: Int = unsafe {
+        __rnx_gmap_snapshot(handle)
+    };
+    if snap == 0 {
+        lowerPrettyAppendByte(ctx, 83);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    lowerPrettyAppendByte(ctx, 91);
+    let snapLen: Int = unsafe {
+        lowerArrayLen(snap)
+    };
+    let pairCount: Int = snapLen / 2;
+    let i: Int = 0;
+    while i < pairCount {
+        if i > 0 {
+            lowerPrettyAppendByte(ctx, 44);
+            lowerPrettyAppendByte(ctx, 32);
+        }
+        let k: Int = unsafe {
+            lowerArrayGet(snap, i * 2, 8)
+        };
+        let v: Int = unsafe {
+            lowerArrayGet(snap, i * 2 + 1, 8)
+        };
+        lowerPrettyFmtAny(ctx, k, depth + 1);
+        unsafe {
+            rnx_any_release(k);
+        }
+        unsafe {
+            rnx_any_release(v);
+        }
+        i = i + 1;
+    }
+    lowerPrettyAppendByte(ctx, 93);
+    unsafe {
+        lowerReleaseArray(snap, 8, 0);
+    }
+}
+
+fn lowerPrettyNsValid(data: Int, segStart: Int, segEnd: Int): Int {
+    let segLen: Int = segEnd - segStart;
+    let segLo: Int = lowerPrettyTrimLo(data + segStart, segLen);
+    let segHi: Int = lowerPrettyTrimHi(data + segStart, segLen);
+    if segHi <= segLo {
+        return 0;
+    }
+    if lowerPrettyFindByte(data + segStart + segLo, segHi - segLo, 58) < 0 {
+        return 0;
+    }
+    return 1;
+}
+
+fn lowerPrettyNsCount(data: Int, len: Int, bar: Int): Int {
+    if bar < 0 {
+        return 0;
+    }
+    let count: Int = 0;
+    let segStart: Int = bar + 1;
+    let i: Int = segStart;
+    let done: Int = 0;
+    while done == 0 {
+        if i >= len {
+            if lowerPrettyNsValid(data, segStart, len) == 1 {
+                count = count + 1;
+            }
+            done = 1;
+        } else if lowerByteAt(data + i) == 92 {
+            if i + 1 >= len {
+                i = len;
+            } else {
+                i = i + 2;
+            }
+        } else if lowerByteAt(data + i) == 44 {
+            if lowerPrettyNsValid(data, segStart, i) == 1 {
+                count = count + 1;
+            }
+            segStart = i + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn lowerPrettyNsSegment(ctx: PrettyCtx, data: Int, segStart: Int, segEnd: Int, emitted: Int): Int {
+    let segLen: Int = segEnd - segStart;
+    let segLo: Int = lowerPrettyTrimLo(data + segStart, segLen);
+    let segHi: Int = lowerPrettyTrimHi(data + segStart, segLen);
+    if segHi <= segLo {
+        return emitted;
+    }
+    let tAddr: Int = data + segStart + segLo;
+    let tLen: Int = segHi - segLo;
+    let colon: Int = lowerPrettyFindByte(tAddr, tLen, 58);
+    if colon < 0 {
+        return emitted;
+    }
+    let nLo: Int = lowerPrettyTrimLo(tAddr, colon);
+    let nHi: Int = lowerPrettyTrimHi(tAddr, colon);
+    let nameAddr: Int = tAddr + nLo;
+    let nameLen: Int = nHi - nLo;
+    let kindRawAddr: Int = tAddr + colon + 1;
+    let kindRawLen: Int = tLen - colon - 1;
+    let kLo: Int = lowerPrettyTrimLo(kindRawAddr, kindRawLen);
+    let kHi: Int = lowerPrettyTrimHi(kindRawAddr, kindRawLen);
+    let kindAddr: Int = kindRawAddr + kLo;
+    let kindLen: Int = kHi - kLo;
+    if emitted > 0 {
+        lowerPrettyAppendByte(ctx, 44);
+        lowerPrettyAppendByte(ctx, 32);
+    }
+    lowerPrettyKeyUnescape(ctx, nameAddr, nameLen);
+    lowerPrettyAppendByte(ctx, 58);
+    lowerPrettyAppendByte(ctx, 32);
+    if lowerPrettyRangeEq(kindAddr, kindLen, 102, 110, 0, 0, 0, 0, 2) == 1 {
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 70);
+        lowerPrettyAppendByte(ctx, 117);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 116);
+        lowerPrettyAppendByte(ctx, 105);
+        lowerPrettyAppendByte(ctx, 111);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 58);
+        lowerPrettyAppendByte(ctx, 32);
+        lowerPrettyAppendUnescape(ctx, nameAddr, nameLen);
+        lowerPrettyAppendByte(ctx, 93);
+    } else if lowerPrettyRangeEq(kindAddr, kindLen, 99, 108, 97, 115, 115, 0, 5) == 1 {
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 67);
+        lowerPrettyAppendByte(ctx, 108);
+        lowerPrettyAppendByte(ctx, 97);
+        lowerPrettyAppendByte(ctx, 115);
+        lowerPrettyAppendByte(ctx, 115);
+        lowerPrettyAppendByte(ctx, 58);
+        lowerPrettyAppendByte(ctx, 32);
+        lowerPrettyAppendUnescape(ctx, nameAddr, nameLen);
+        lowerPrettyAppendByte(ctx, 93);
+    } else if lowerPrettyRangeEq(kindAddr, kindLen, 101, 110, 117, 109, 0, 0, 4) == 1 {
+        lowerPrettyAppendByte(ctx, 91);
+        lowerPrettyAppendByte(ctx, 69);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 117);
+        lowerPrettyAppendByte(ctx, 109);
+        lowerPrettyAppendByte(ctx, 58);
+        lowerPrettyAppendByte(ctx, 32);
+        lowerPrettyAppendUnescape(ctx, nameAddr, nameLen);
+        lowerPrettyAppendByte(ctx, 93);
+    } else if lowerPrettyRangeEq(kindAddr, kindLen, 110, 117, 108, 108, 0, 0, 4) == 1 {
+        lowerPrettyNull(ctx);
+    } else if lowerPrettyRangeStarts(kindAddr, kindLen, 105, 110, 116, 61, 0, 0, 4) == 1 {
+        lowerPrettyNumI64(ctx, lowerPrettyParseI64(kindAddr + 4, kindLen - 4));
+    } else if lowerPrettyRangeStarts(kindAddr, kindLen, 98, 111, 111, 108, 61, 0, 5) == 1 {
+        lowerPrettyBoolLit(ctx, lowerPrettyRangeEq(kindAddr + 5, kindLen - 5, 116, 114, 117, 101, 0, 0, 4));
+    } else if lowerPrettyRangeStarts(kindAddr, kindLen, 102, 108, 111, 97, 116, 61, 6) == 1 {
+        lowerPrettyFloatTok(ctx, lowerPrettyParseU64(kindAddr + 6, kindLen - 6, 0));
+    } else if lowerPrettyRangeStarts(kindAddr, kindLen, 115, 116, 114, 61, 0, 0, 4) == 1 {
+        lowerPrettyPaintOpen(ctx, 51, 50);
+        if lowerPrettyRangeHasBackslash(kindAddr + 4, kindLen - 4) == 1 {
+            lowerPrettyAppendUnescape(ctx, kindAddr + 4, kindLen - 4);
+        } else {
+            lowerPrettyAppendBytes(ctx, kindAddr + 4, kindLen - 4);
+        }
+        lowerPrettyPaintClose(ctx);
+    } else {
+        lowerPrettyAppendByte(ctx, 60);
+        lowerPrettyAppendByte(ctx, 117);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 107);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 111);
+        lowerPrettyAppendByte(ctx, 119);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 62);
+    }
+    return emitted + 1;
+}
+
+fn lowerPrettyFmtNamespace(ctx: PrettyCtx, base: Int, depth: Int): Void {
+    if depth >= 3 {
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        unsafe {
+            free(base);
+        }
+        return;
+    }
+    let data: Int = base + 8;
+    let len: Int = lowerSlotAt(base);
+    let bar: Int = lowerPrettyFindByte(data, len, 124);
+    lowerPrettyAppendByte(ctx, 91);
+    lowerPrettyAppendByte(ctx, 77);
+    lowerPrettyAppendByte(ctx, 111);
+    lowerPrettyAppendByte(ctx, 100);
+    lowerPrettyAppendByte(ctx, 117);
+    lowerPrettyAppendByte(ctx, 108);
+    lowerPrettyAppendByte(ctx, 101);
+    lowerPrettyAppendByte(ctx, 32);
+    let aliasEnd: Int = len;
+    if bar >= 0 {
+        aliasEnd = bar;
+    }
+    let aLo: Int = lowerPrettyTrimLo(data, aliasEnd);
+    let aHi: Int = lowerPrettyTrimHi(data, aliasEnd);
+    lowerPrettyAppendUnescape(ctx, data + aLo, aHi - aLo);
+    let count: Int = lowerPrettyNsCount(data, len, bar);
+    if count == 0 {
+        lowerPrettyAppendByte(ctx, 93);
+        lowerPrettyAppendByte(ctx, 32);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 125);
+        unsafe {
+            free(base);
+        }
+        return;
+    }
+    lowerPrettyAppendByte(ctx, 93);
+    lowerPrettyAppendByte(ctx, 32);
+    lowerPrettyAppendByte(ctx, 123);
+    lowerPrettyAppendByte(ctx, 32);
+    let emitted: Int = 0;
+    let segStart: Int = bar + 1;
+    let i: Int = segStart;
+    let done: Int = 0;
+    while done == 0 {
+        if i >= len {
+            emitted = lowerPrettyNsSegment(ctx, data, segStart, len, emitted);
+            done = 1;
+        } else if lowerByteAt(data + i) == 92 {
+            if i + 1 >= len {
+                i = len;
+            } else {
+                i = i + 2;
+            }
+        } else if lowerByteAt(data + i) == 44 {
+            emitted = lowerPrettyNsSegment(ctx, data, segStart, i, emitted);
+            segStart = i + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    lowerPrettyAppendByte(ctx, 32);
+    lowerPrettyAppendByte(ctx, 125);
+    unsafe {
+        free(base);
+    }
+}
+
+fn lowerPrettyFmtObj(ctx: PrettyCtx, ptr: Int, depth: Int): Void {
+    if depth >= 3 {
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        return;
+    }
+    if lowerPrettyStackHas(ctx, ptr) == 1 {
+        lowerPrettyAppendByte(ctx, 60);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 121);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 108);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 62);
+        return;
+    }
+    let idx: Int = unsafe {
+        rnx_obj_class(ptr)
+    };
+    let nsSub: Int = unsafe {
+        __rnx_note_namespace_desc(idx)
+    };
+    if nsSub != 0 {
+        let nsBase: Int = lowerPrettyCopyDesc(nsSub);
+        lowerPrettyStackPush(ctx, ptr);
+        if nsBase != 0 {
+            lowerPrettyFmtNamespace(ctx, nsBase, depth);
+        }
+        lowerPrettyStackPop(ctx);
+        return;
+    }
+    let nameSub: Int = unsafe {
+        rnx_type_name(idx)
+    };
+    let nameBase: Int = lowerPrettyCopyDesc(nameSub);
+    if nameBase == 0 {
+        lowerPrettyAppendByte(ctx, 85);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 107);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 111);
+        lowerPrettyAppendByte(ctx, 119);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        return;
+    }
+    let nameData: Int = nameBase + 8;
+    let nameLenAll: Int = lowerSlotAt(nameBase);
+    let dot: Int = 0 - 1;
+    let ni: Int = 0;
+    while ni < nameLenAll {
+        if lowerByteAt(nameData + ni) == 46 {
+            dot = ni;
+        }
+        ni = ni + 1;
+    }
+    let nameStart: Int = dot + 1;
+    let nameAddr: Int = nameData + nameStart;
+    let nameLen: Int = nameLenAll - nameStart;
+    if lowerPrettyRangeEq(nameAddr, nameLen, 77, 97, 112, 0, 0, 0, 3) == 1 {
+        lowerPrettyStackPush(ctx, ptr);
+        lowerPrettyFmtGmap(ctx, ptr, depth);
+        lowerPrettyStackPop(ctx);
+        unsafe {
+            free(nameBase);
+        }
+        return;
+    }
+    if lowerPrettyRangeEq(nameAddr, nameLen, 83, 101, 116, 0, 0, 0, 3) == 1 {
+        lowerPrettyStackPush(ctx, ptr);
+        lowerPrettyFmtSet(ctx, ptr, depth);
+        lowerPrettyStackPop(ctx);
+        unsafe {
+            free(nameBase);
+        }
+        return;
+    }
+    let fieldsSub: Int = unsafe {
+        __rnx_note_fields_desc(idx)
+    };
+    if fieldsSub == 0 {
+        lowerPrettyAppendBytes(ctx, nameAddr, nameLen);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        unsafe {
+            free(nameBase);
+        }
+        return;
+    }
+    let fieldsBase: Int = lowerPrettyCopyDesc(fieldsSub);
+    if fieldsBase == 0 {
+        lowerPrettyAppendBytes(ctx, nameAddr, nameLen);
+        lowerPrettyAppendByte(ctx, 123);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 125);
+        unsafe {
+            free(nameBase);
+        }
+        return;
+    }
+    let fData: Int = fieldsBase + 8;
+    let fLen: Int = lowerSlotAt(fieldsBase);
+    lowerPrettyStackPush(ctx, ptr);
+    lowerPrettyAppendBytes(ctx, nameAddr, nameLen);
+    lowerPrettyAppendByte(ctx, 123);
+    let segStart: Int = 0;
+    let fieldIdx: Int = 0;
+    let i: Int = 0;
+    let done: Int = 0;
+    while done == 0 {
+        if i >= fLen {
+            let segLenF: Int = fLen - segStart;
+            let segLoF: Int = lowerPrettyTrimLo(fData + segStart, segLenF);
+            let segHiF: Int = lowerPrettyTrimHi(fData + segStart, segLenF);
+            if segHiF > segLoF {
+                let tAddrF: Int = fData + segStart + segLoF;
+                let tLenF: Int = segHiF - segLoF;
+                let colonF: Int = lowerPrettyFindByte(tAddrF, tLenF, 58);
+                let fnameAddr: Int = tAddrF;
+                let fnameLen: Int = tLenF;
+                let fkindAddr: Int = tAddrF + tLenF;
+                let fkindLen: Int = 0;
+                if colonF >= 0 {
+                    let fnLo: Int = lowerPrettyTrimLo(tAddrF, colonF);
+                    let fnHi: Int = lowerPrettyTrimHi(tAddrF, colonF);
+                    fnameAddr = tAddrF + fnLo;
+                    fnameLen = fnHi - fnLo;
+                    let fkRawAddr: Int = tAddrF + colonF + 1;
+                    let fkRawLen: Int = tLenF - colonF - 1;
+                    let fkLo: Int = lowerPrettyTrimLo(fkRawAddr, fkRawLen);
+                    let fkHi: Int = lowerPrettyTrimHi(fkRawAddr, fkRawLen);
+                    fkindAddr = fkRawAddr + fkLo;
+                    fkindLen = fkHi - fkLo;
+                }
+                if fieldIdx > 0 {
+                    lowerPrettyAppendByte(ctx, 44);
+                    lowerPrettyAppendByte(ctx, 32);
+                }
+                lowerPrettyKeyRange(ctx, fnameAddr, fnameLen);
+                lowerPrettyAppendByte(ctx, 58);
+                lowerPrettyAppendByte(ctx, 32);
+                let slotValF: Int = lowerSlotAt(ptr + 16 + fieldIdx * 8);
+                lowerPrettyFmtField(ctx, fkindAddr, fkindLen, slotValF, depth + 1);
+                fieldIdx = fieldIdx + 1;
+            }
+            done = 1;
+        } else if lowerByteAt(fData + i) == 44 {
+            let segLenC: Int = i - segStart;
+            let segLoC: Int = lowerPrettyTrimLo(fData + segStart, segLenC);
+            let segHiC: Int = lowerPrettyTrimHi(fData + segStart, segLenC);
+            if segHiC > segLoC {
+                let tAddrC: Int = fData + segStart + segLoC;
+                let tLenC: Int = segHiC - segLoC;
+                let colonC: Int = lowerPrettyFindByte(tAddrC, tLenC, 58);
+                let fnameAddrC: Int = tAddrC;
+                let fnameLenC: Int = tLenC;
+                let fkindAddrC: Int = tAddrC + tLenC;
+                let fkindLenC: Int = 0;
+                if colonC >= 0 {
+                    let fnLoC: Int = lowerPrettyTrimLo(tAddrC, colonC);
+                    let fnHiC: Int = lowerPrettyTrimHi(tAddrC, colonC);
+                    fnameAddrC = tAddrC + fnLoC;
+                    fnameLenC = fnHiC - fnLoC;
+                    let fkRawAddrC: Int = tAddrC + colonC + 1;
+                    let fkRawLenC: Int = tLenC - colonC - 1;
+                    let fkLoC: Int = lowerPrettyTrimLo(fkRawAddrC, fkRawLenC);
+                    let fkHiC: Int = lowerPrettyTrimHi(fkRawAddrC, fkRawLenC);
+                    fkindAddrC = fkRawAddrC + fkLoC;
+                    fkindLenC = fkHiC - fkLoC;
+                }
+                if fieldIdx > 0 {
+                    lowerPrettyAppendByte(ctx, 44);
+                    lowerPrettyAppendByte(ctx, 32);
+                }
+                lowerPrettyKeyRange(ctx, fnameAddrC, fnameLenC);
+                lowerPrettyAppendByte(ctx, 58);
+                lowerPrettyAppendByte(ctx, 32);
+                let slotValC: Int = lowerSlotAt(ptr + 16 + fieldIdx * 8);
+                lowerPrettyFmtField(ctx, fkindAddrC, fkindLenC, slotValC, depth + 1);
+                fieldIdx = fieldIdx + 1;
+            }
+            segStart = i + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    lowerPrettyAppendByte(ctx, 125);
+    lowerPrettyStackPop(ctx);
+    unsafe {
+        free(fieldsBase);
+    }
+    unsafe {
+        free(nameBase);
+    }
+}
+
+fn lowerPrettyFmtEnumParts(ctx: PrettyCtx, ptr: Int, enu: Int, variant: Int, depth: Int): Void {
+    let sub: Int = unsafe {
+        __rnx_note_enum_desc(enu, variant)
+    };
+    if sub == 0 {
+        lowerPrettyAppendByte(ctx, 85);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 107);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 111);
+        lowerPrettyAppendByte(ctx, 119);
+        lowerPrettyAppendByte(ctx, 110);
+        return;
+    }
+    let base: Int = lowerPrettyCopyDesc(sub);
+    if base == 0 {
+        lowerPrettyAppendByte(ctx, 85);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 107);
+        lowerPrettyAppendByte(ctx, 110);
+        lowerPrettyAppendByte(ctx, 111);
+        lowerPrettyAppendByte(ctx, 119);
+        lowerPrettyAppendByte(ctx, 110);
+        return;
+    }
+    let data: Int = base + 8;
+    let len: Int = lowerSlotAt(base);
+    let colon: Int = lowerPrettyFindByte(data, len, 58);
+    let nameEnd: Int = len;
+    if colon >= 0 {
+        nameEnd = colon;
+    }
+    let dot: Int = 0 - 1;
+    let ni: Int = 0;
+    while ni < nameEnd {
+        if lowerByteAt(data + ni) == 46 {
+            dot = ni;
+        }
+        ni = ni + 1;
+    }
+    lowerPrettyAppendBytes(ctx, data + dot + 1, nameEnd - dot - 1);
+    if colon >= 0 {
+        lowerPrettyAppendByte(ctx, 40);
+        let segStart: Int = colon + 1;
+        let idx: Int = 0;
+        let i: Int = segStart;
+        let done: Int = 0;
+        while done == 0 {
+            if i >= len {
+                if idx > 0 {
+                    lowerPrettyAppendByte(ctx, 44);
+                    lowerPrettyAppendByte(ctx, 32);
+                }
+                let slotValF: Int = lowerSlotAt(ptr + 24 + idx * 8);
+                lowerPrettyFmtField(ctx, data + segStart, len - segStart, slotValF, depth + 1);
+                idx = idx + 1;
+                done = 1;
+            } else if lowerByteAt(data + i) == 44 {
+                if idx > 0 {
+                    lowerPrettyAppendByte(ctx, 44);
+                    lowerPrettyAppendByte(ctx, 32);
+                }
+                let slotValC: Int = lowerSlotAt(ptr + 24 + idx * 8);
+                lowerPrettyFmtField(ctx, data + segStart, i - segStart, slotValC, depth + 1);
+                idx = idx + 1;
+                segStart = i + 1;
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        }
+        lowerPrettyAppendByte(ctx, 41);
+    }
+    unsafe {
+        free(base);
+    }
+}
+
+fn lowerPrettyFmtEnumNoted(ctx: PrettyCtx, ptr: Int, enuHint: Int, depth: Int): Void {
+    if depth >= 3 {
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        return;
+    }
+    if lowerPrettyStackHas(ctx, ptr) == 1 {
+        lowerPrettyAppendByte(ctx, 60);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 121);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 108);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 62);
+        return;
+    }
+    let variant: Int = lowerSlotAt(ptr + 16);
+    let enu: Int = enuHint;
+    if lowerPrettyEnumInstHas(ptr) == 1 {
+        enu = lowerPrettyEnumInstEnu(ptr);
+    }
+    lowerPrettyStackPush(ctx, ptr);
+    lowerPrettyFmtEnumParts(ctx, ptr, enu, variant, depth);
+    lowerPrettyStackPop(ctx);
+}
+
+fn lowerPrettyFmtEnumPtr(ctx: PrettyCtx, ptr: Int, depth: Int): Void {
+    if depth >= 3 {
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        lowerPrettyAppendByte(ctx, 46);
+        return;
+    }
+    if lowerPrettyStackHas(ctx, ptr) == 1 {
+        lowerPrettyAppendByte(ctx, 60);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 121);
+        lowerPrettyAppendByte(ctx, 99);
+        lowerPrettyAppendByte(ctx, 108);
+        lowerPrettyAppendByte(ctx, 101);
+        lowerPrettyAppendByte(ctx, 62);
+        return;
+    }
+    let variant: Int = lowerSlotAt(ptr + 16);
+    let enu: Int = 0 - 1;
+    if lowerPrettyEnumInstHas(ptr) == 1 {
+        enu = lowerPrettyEnumInstEnu(ptr);
+    }
+    lowerPrettyStackPush(ctx, ptr);
+    lowerPrettyFmtEnumParts(ctx, ptr, enu, variant, depth);
+    lowerPrettyStackPop(ctx);
+}
+
+fn lowerPrettyFmtElem(ctx: PrettyCtx, kind: Int, aux: Int, bits: Int, depth: Int): Void {
+    if kind == 1 {
+        lowerPrettyNumI64(ctx, bits);
+    } else if kind == 10 {
+        lowerPrettyNumU64(ctx, bits);
+    } else if kind == 2 {
+        lowerPrettyBoolLit(ctx, bits & 1);
+    } else if kind == 3 {
+        lowerPrettyFloatTok(ctx, bits);
+    } else if kind == 4 {
+        if bits == 0 {
+            lowerPrettyNull(ctx);
+        } else {
+            lowerPrettyStrPtr(ctx, bits);
+        }
+    } else if kind == 6 {
+        if bits == 0 {
+            lowerPrettyNull(ctx);
+        } else {
+            lowerPrettyFmtArray(ctx, bits, depth);
+        }
+    } else if kind == 7 {
+        if bits == 0 {
+            lowerPrettyNull(ctx);
+        } else {
+            lowerPrettyFmtObj(ctx, bits, depth);
+        }
+    } else if kind == 8 {
+        if bits == 0 {
+            lowerPrettyNull(ctx);
+        } else {
+            lowerPrettyFmtEnumNoted(ctx, bits, aux, depth);
+        }
+    } else {
+        lowerPrettyFmtAny(ctx, bits, depth);
+    }
+}
+
+fn lowerPrettyFmtAny(ctx: PrettyCtx, bits: Int, depth: Int): Void {
+    if bits == 0 {
+        lowerPrettyNull(ctx);
+        return;
+    }
+    let boxAddr: Int = unsafe {
+        __rnx_any_box_addr(bits)
+    };
+    if boxAddr != 0 {
+        let payload: Int = lowerSlotAt(boxAddr + 8);
+        let marker: Int = bits & 7;
+        lowerPrettyScalarBox(ctx, payload, marker);
+        return;
+    }
+    let heapKind: Int = unsafe {
+        __rnx_heap_kind(bits)
+    };
+    if heapKind != 0 - 1 {
+        if heapKind == 2 {
+            lowerPrettyStrPtr(ctx, bits);
+        } else if heapKind == 1 {
+            lowerPrettyFmtArray(ctx, bits, depth);
+        } else if heapKind == 3 {
+            lowerPrettyFmtObj(ctx, bits, depth);
+        } else if heapKind == 4 {
+            lowerPrettyFmtEnumPtr(ctx, bits, depth);
+        } else {
+            lowerPrettyAppendByte(ctx, 60);
+            lowerPrettyAppendByte(ctx, 102);
+            lowerPrettyAppendByte(ctx, 110);
+            lowerPrettyAppendByte(ctx, 62);
+        }
+        return;
+    }
+    let noted: Int = lowerPrettyArrayKind(bits);
+    if noted >= 0 {
+        lowerPrettyFmtArray(ctx, bits, depth);
+        return;
+    }
+    if lowerPrettyEnumInstHas(bits) == 1 {
+        lowerPrettyFmtEnumPtr(ctx, bits, depth);
+        return;
+    }
+    let idx: Int = unsafe {
+        rnx_obj_class(bits)
+    };
+    if idx == 0 {
+        lowerPrettyStrPtr(ctx, bits);
+        return;
+    }
+    let fieldsSub: Int = unsafe {
+        __rnx_note_fields_desc(idx)
+    };
+    if fieldsSub != 0 {
+        unsafe {
+            lowerStrFree(fieldsSub);
+        }
+        lowerPrettyFmtObj(ctx, bits, depth);
+        return;
+    }
+    lowerPrettyAppendByte(ctx, 60);
+    lowerPrettyAppendByte(ctx, 117);
+    lowerPrettyAppendByte(ctx, 110);
+    lowerPrettyAppendByte(ctx, 107);
+    lowerPrettyAppendByte(ctx, 110);
+    lowerPrettyAppendByte(ctx, 111);
+    lowerPrettyAppendByte(ctx, 119);
+    lowerPrettyAppendByte(ctx, 110);
+    lowerPrettyAppendByte(ctx, 62);
+}
+
+export fn rnx_io_pretty(anyBits: Int, fd: Int): Int {
+    let ctx = new PrettyCtx();
+    let col: Int = unsafe {
+        __rnx_pretty_color_on(fd)
+    };
+    if col != 0 {
+        ctx.color = 1;
+    }
+    ctx.buf = unsafe {
+        malloc(64)
+    };
+    if ctx.buf != 0 {
+        ctx.cap = 64;
+    }
+    ctx.stackBuf = unsafe {
+        malloc(512)
+    };
+    lowerPrettyFmtAny(ctx, anyBits, 0);
+    let made: Int = 0;
+    if ctx.buf != 0 {
+        made = unsafe {
+            rnx_string_from_utf8(ctx.buf, ctx.len)
+        };
+        unsafe {
+            free(ctx.buf);
+        }
+    } else {
+        made = lowerEmptyString();
+    }
+    if ctx.stackBuf != 0 {
+        unsafe {
+            free(ctx.stackBuf);
+        }
+    }
+    return made;
 }
