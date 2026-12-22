@@ -1,0 +1,54 @@
+str s0 6869
+obj p 2 0
+noc p 5
+ntname 5 6d6f642e506f696e74
+nfields 5 783a696e742c6e616d653a737472
+setw p 0 w42
+setw p 1 as0
+q ap
+obj bare 1 0
+noc bare 6
+ntname 6 6d6f642e42617265
+q abare
+obj anon 1 0
+noc anon 9
+q aanon
+obj lost 0 0
+noc lost 6
+untrk lost
+q alost
+obj lost2 0 0
+noc lost2 9
+untrk lost2
+q alost2
+nfields 5 7a3a626f6f6c
+q ap
+enu e1 0 w0,w42,as0
+ninst e1 -9223372036854775801
+nenum 7 0 6d6f642e5661723a696e742c737472
+q ae1
+enu e2 0 w3,w42
+ninst e2 -9223372036854775801
+q ae2
+enu e3 0 w0,w42
+q ae3
+enu e4 0 w0,w9,as0
+arr ea 8 0 ae4,w0
+nak ea 8 7
+q aea
+enu e5 0 w0,w11
+ninst e5 -9223372036854775800
+nenum 8 0 6d6f642e4f746865723a696e74
+arr eb 8 0 ae5
+nak eb 8 7
+q aeb
+enu e6 0 w0,ae1
+ninst e6 -9223372036854775799
+nenum 9 0 6d6f642e577261703a656e756d3a37
+q ae6
+clo cl 0 -
+q acl
+str su 776f726c64
+untrk su
+noc su 0
+q asu

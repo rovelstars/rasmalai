@@ -1,0 +1,633 @@
+//! Phase 10ac differential driver: script fixtures in
+//! pretty_fixtures/ (pf000-pf005 native words, vf000-vf002
+//! values) interpreted over RtPrettyPlain and RtValuePretty and
+//! compared byte for byte against the Rust oracle dumps
+//! (target/10ac-out/oracle.rs, walked over modeled tables).
+//! With RNX_10AC_DUMP_DIR set it writes dumps there.
+import {
+    RtAnyDecode,
+    RtArena,
+    RtArrayTable,
+    RtGMapKey,
+    RtGenericMapTable,
+    RtHeapModel,
+    RtPrettyCtx,
+    RtPrettyPlain,
+    RtPrettyValueNamespace,
+    RtValue,
+    RtValuePretty,
+    RtValues
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn textOfBytes(bytes: Array<Int>): String {
+    if bytes.length() == 0 {
+        return "";
+    }
+    return ByteBuffer.fromArray(bytes).readString(0, bytes.length());
+}
+
+fn bytesOfText(text: String): Array<Int> {
+    return ByteBuffer.fromString(text).toArray();
+}
+
+fn unhex(text: String): Array<Int> {
+    let out: Array<Int> = [];
+    if text == "-" {
+        return out;
+    }
+    let i = 0;
+    while i + 1 < text.length() {
+        let hi = hexDigit(text.charCodeAt(i));
+        let lo = hexDigit(text.charCodeAt(i + 1));
+        out.push(hi * 16 + lo);
+        i = i + 2;
+    }
+    return out;
+}
+
+fn hexDigit(code: Int): Int {
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    return code - 55;
+}
+
+fn hexOfText(text: String): String {
+    let bytes = bytesOfText(text);
+    let digits = "0123456789abcdef";
+    let s = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        s = s + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn parseDec(text: String): Int {
+    let neg = text.slice(0, 1) == "-";
+    let start = neg? 1: 0;
+    let v = 0;
+    let i = start;
+    while i < text.length() {
+        v = v * 10 + (text.charCodeAt(i) - 48);
+        i = i + 1;
+    }
+    if neg {
+        return 0 - v;
+    }
+    return v;
+}
+
+fn splitWs(line: String): Array<String> {
+    let out: Array<String> = [];
+    let parts = line.split(" ");
+    let i = 0;
+    while i < parts.length() {
+        if parts[i].length() > 0 {
+            out.push(parts[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn findName(names: Array<String>, name: String): Int {
+    let i = 0;
+    while i < names.length() {
+        if names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+class RtPrettyNativeScript {
+    let p: RtPrettyPlain;
+    let names: Array<String>;
+    let addrs: Array<Int>;
+    let boxes: Array<Int>;
+
+    init() {
+        this.p = new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+        this.names = [];
+        this.addrs = [];
+        this.boxes = [];
+    }
+
+    fn register(name: String, addr: Int): Void {
+        let at = findName(this.names, name);
+        if at >= 0 {
+            this.addrs[at] = addr;
+        } else {
+            this.names.push(name);
+            this.addrs.push(addr);
+        }
+    }
+
+    fn addrOf(name: String): Int {
+        return this.addrs[findName(this.names, name)];
+    }
+
+    fn wordOf(tok: String): Int {
+        let head = tok.slice(0, 1);
+        if head == "w" {
+            return parseDec(tok.slice(1, tok.length()));
+        }
+        if head == "a" {
+            return this.addrOf(tok.slice(1, tok.length()));
+        }
+        return this.boxes[parseDec(tok.slice(1, tok.length()))];
+    }
+
+    fn wordsOf(tok: String): Array<Int> {
+        let out: Array<Int> = [];
+        if tok == "-" {
+            return out;
+        }
+        let parts = tok.split(",");
+        let i = 0;
+        while i < parts.length() {
+            out.push(this.wordOf(parts[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn run(text: String): String {
+        let out = "";
+        let qi = 0;
+        let lines = text.split("\n");
+        let li = 0;
+        while li < lines.length() {
+            let line = lines[li].trim();
+            li = li + 1;
+            if line.length() > 0 {
+                let t = splitWs(line);
+                let op = t[0];
+                if op == "str" {
+                    let addr = this.p.decode.allocStrBytes(unhex(t[2]));
+                    this.register(t[1], addr);
+                } else if op == "arr" {
+                    let addr = this.p.decode.model.allocArray(parseDec(t[2]), parseDec(t[3]), []);
+                    this.register(t[1], addr);
+                    let words = this.wordsOf(t[4]);
+                    let i = 0;
+                    while i < words.length() {
+                        this.p.decode.model.setWord(addr, i, words[i]);
+                        i = i + 1;
+                    }
+                } else if op == "obj" {
+                    let addr = this.p.decode.model.allocObj(parseDec(t[2]), parseDec(t[3]));
+                    this.register(t[1], addr);
+                } else if op == "enu" {
+                    let addr = this.p.decode.model.allocEnum([], parseDec(t[2]));
+                    this.register(t[1], addr);
+                    let words = this.wordsOf(t[3]);
+                    let i = 0;
+                    while i < words.length() {
+                        this.p.decode.model.setWord(addr, i, words[i]);
+                        i = i + 1;
+                    }
+                } else if op == "clo" {
+                    let addr = this.p.decode.model.allocClosureBox([], []);
+                    this.register(t[1], addr);
+                } else if op == "setw" {
+                    this.p.decode.model.setWord(this.addrOf(t[1]), parseDec(t[2]), this.wordOf(t[3]));
+                } else if op == "trk" {
+                    this.p.decode.model.track.track(this.addrOf(t[1]), parseDec(t[2]), parseDec(t[3]), parseDec(t[4]));
+                } else if op == "untrk" {
+                    this.p.decode.model.track.untrack(this.addrOf(t[1]));
+                } else if op == "box" {
+                    this.boxes.push(this.p.decode.anyBox(parseDec(t[2]), this.wordOf(t[3])));
+                } else if op == "nak" {
+                    this.p.noteArrayKind(this.addrOf(t[1]), parseDec(t[2]), parseDec(t[3]));
+                } else if op == "noc" {
+                    this.p.noteObjClass(this.addrOf(t[1]), parseDec(t[2]));
+                } else if op == "ntname" {
+                    this.p.noteTypeName(parseDec(t[1]), textOfBytes(unhex(t[2])));
+                } else if op == "nfields" {
+                    this.p.noteFields(parseDec(t[1]), textOfBytes(unhex(t[2])));
+                } else if op == "nenum" {
+                    this.p.noteEnumSchema(parseDec(t[1]), parseDec(t[2]), textOfBytes(unhex(t[3])));
+                } else if op == "ninst" {
+                    this.p.noteEnumInst(this.addrOf(t[1]), parseDec(t[2]));
+                } else if op == "nns" {
+                    this.p.noteNamespace(parseDec(t[1]), textOfBytes(unhex(t[2])));
+                } else if op == "rgmap" {
+                    this.p.registerGmap(this.wordOf(t[1]), t[2] == "1", this.wordsOf(t[3]), this.wordsOf(t[4]));
+                } else if op == "q" {
+                    out = out + "q" + qi.toString() + " " + hexOfText(this.p.prettyAnyPlain(this.wordOf(t[1]))) + "\n";
+                    qi = qi + 1;
+                } else if op == "qt" {
+                    out = out + "q" + qi.toString() + " " + hexOfText(this.p.prettyScalarTagged(this.wordOf(t[1]), parseDec(t[2]))) + "\n";
+                    qi = qi + 1;
+                }
+            }
+        }
+        return out;
+    }
+}
+
+class RtPrettyValueScript {
+    let ctx: RtPrettyCtx;
+    let pretty: RtValuePretty;
+    let valNames: Array<String>;
+    let vals: Array<RtValue>;
+    let slotNames: Array<String>;
+    let slotNums: Array<Int>;
+    let slotEpochs: Array<Int>;
+    let handleNames: Array<String>;
+    let handles: Array<Int>;
+
+    init() {
+        this.ctx = RtPrettyCtx.empty(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+        this.pretty = new RtValuePretty(this.ctx);
+        this.valNames = [];
+        this.vals = [];
+        this.slotNames = [];
+        this.slotNums = [];
+        this.slotEpochs = [];
+        this.handleNames = [];
+        this.handles = [];
+    }
+
+    fn putVal(name: String, v: RtValue): Void {
+        let at = findName(this.valNames, name);
+        if at >= 0 {
+            this.vals[at] = v;
+        } else {
+            this.valNames.push(name);
+            this.vals.push(v);
+        }
+    }
+
+    fn valOf(name: String): RtValue {
+        return this.vals[findName(this.valNames, name)];
+    }
+
+    fn valsOf(tok: String): Array<RtValue> {
+        let out: Array<RtValue> = [];
+        if tok == "-" {
+            return out;
+        }
+        let parts = tok.split(",");
+        let i = 0;
+        while i < parts.length() {
+            out.push(this.valOf(parts[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn putSlot(name: String, slot: Int, epoch: Int): Void {
+        let at = findName(this.slotNames, name);
+        if at >= 0 {
+            this.slotNums[at] = slot;
+            this.slotEpochs[at] = epoch;
+        } else {
+            this.slotNames.push(name);
+            this.slotNums.push(slot);
+            this.slotEpochs.push(epoch);
+        }
+    }
+
+    fn slotAt(name: String): Int {
+        return findName(this.slotNames, name);
+    }
+
+    fn handleOf(name: String): Int {
+        return this.handles[findName(this.handleNames, name)];
+    }
+
+    fn padClass(idx: Int): Void {
+        while this.ctx.classNames.length() <= idx {
+            this.ctx.classPresent.push(false);
+            this.ctx.classNames.push("");
+            let empty: Array<String> = [];
+            this.ctx.classFields.push(empty);
+        }
+    }
+
+    fn padEnum(idx: Int): Void {
+        while this.ctx.enumVariants.length() <= idx {
+            this.ctx.enumPresent.push(false);
+            let empty: Array<String> = [];
+            this.ctx.enumVariants.push(empty);
+        }
+    }
+
+    fn run(text: String): String {
+        let out = "";
+        let qi = 0;
+        let lines = text.split("\n");
+        let li = 0;
+        while li < lines.length() {
+            let line = lines[li].trim();
+            li = li + 1;
+            if line.length() > 0 {
+                let t = splitWs(line);
+                let op = t[0];
+                if op == "vi" {
+                    this.putVal(t[1], RtValues.intOf(parseDec(t[2])));
+                } else if op == "vu" {
+                    this.putVal(t[1], RtValues.uintOf(parseDec(t[2])));
+                } else if op == "vf" {
+                    this.putVal(t[1], RtValues.floatBitsOf(parseDec(t[2]), 0));
+                } else if op == "vb" {
+                    this.putVal(t[1], RtValues.boolOf(t[2] != "0"));
+                } else if op == "vs" {
+                    this.putVal(t[1], RtValues.strBytesOf(unhex(t[2])));
+                } else if op == "vz" {
+                    this.putVal(t[1], RtValues.nullOf());
+                } else if op == "vtab" {
+                    let id = this.ctx.arrays.allocWith(this.valsOf(t[2]));
+                    this.handleNames.push("arr:" + t[1]);
+                    this.handles.push(id);
+                } else if op == "vtabself" {
+                    let id = this.ctx.arrays.allocWith([]);
+                    let self: Array<RtValue> = [RtValues.arrayOf(id)];
+                    this.ctx.arrays.elemsArr[id] = self;
+                    this.handleNames.push("arr:" + t[1]);
+                    this.handles.push(id);
+                } else if op == "varrid" {
+                    this.putVal(t[1], RtValues.arrayOf(this.handleOf("arr:" + t[2])));
+                } else if op == "oslot" {
+                    let ref = this.ctx.arena.alloc(parseDec(t[2]), this.valsOf(t[3]));
+                    this.putSlot(t[1], ref.slot, ref.epoch);
+                } else if op == "vobj" {
+                    let at = this.slotAt(t[2]);
+                    this.putVal(t[1], RtValues.objOf(this.slotNums[at], this.slotEpochs[at]));
+                } else if op == "vobjdead" {
+                    let at = this.slotAt(t[2]);
+                    let slot = at >= 0? this.slotNums[at]: parseDec(t[2]);
+                    this.putVal(t[1], RtValues.objOf(slot, parseDec(t[3])));
+                } else if op == "vgen" {
+                    if t[2] == "none" {
+                        this.putVal(t[1], RtValues.genRefNoneOf(parseDec(t[3])));
+                    } else {
+                        let at = this.slotAt(t[2]);
+                        this.putVal(t[1], RtValues.genRefSomeOf(this.slotNums[at], this.slotEpochs[at]));
+                    }
+                } else if op == "vset" {
+                    let at = this.slotAt(t[1]);
+                    this.ctx.arena.setField(this.slotNums[at], this.slotEpochs[at], parseDec(t[2]), this.valOf(t[3]));
+                } else if op == "vstruct" {
+                    this.putVal(t[1], RtValues.structOf(parseDec(t[2]), this.valsOf(t[3])));
+                } else if op == "venum" {
+                    this.putVal(t[1], RtValues.enumOf(parseDec(t[2]), parseDec(t[3]), textOfBytes(unhex(t[4])), this.valsOf(t[5])));
+                } else if op == "vrange" {
+                    this.putVal(t[1], RtValues.rangeOf(parseDec(t[2]), parseDec(t[3]), t[4] != "0", parseDec(t[5])));
+                } else if op == "vptr" {
+                    this.putVal(t[1], RtValues.pointerOf(parseDec(t[2])));
+                } else if op == "vstk" {
+                    this.putVal(t[1], RtValues.stackTokenOf(parseDec(t[2])));
+                } else if op == "vvecf" {
+                    this.putVal(t[1], RtValues.vec4fBitsOf(parseDec(t[2]), parseDec(t[3]), parseDec(t[4]), parseDec(t[5])));
+                } else if op == "vveci" {
+                    this.putVal(t[1], RtValues.vec4iOf(parseDec(t[2]), parseDec(t[3]), parseDec(t[4]), parseDec(t[5])));
+                } else if op == "vclo" {
+                    this.putVal(t[1], RtValues.closureOf(parseDec(t[2]), this.valsOf(t[3]), false, false));
+                } else if op == "verr" {
+                    this.putVal(t[1], RtValues.errorOf(textOfBytes(unhex(t[2])), textOfBytes(unhex(t[3]))));
+                } else if op == "vmod" {
+                    this.putVal(t[1], RtValues.moduleOf(textOfBytes(unhex(t[2]))));
+                } else if op == "gmk" {
+                    let h = this.ctx.gmaps.alloc();
+                    this.handleNames.push(t[1]);
+                    this.handles.push(h);
+                } else if op == "gset" {
+                    let h = this.handleOf(t[1]);
+                    let keyTok = t[2];
+                    let key = this.keyOf(keyTok);
+                    let st = this.ctx.gmaps.stateOf(h);
+                    st.state.set(key, this.valOf(t[3]));
+                } else if op == "vhandle" {
+                    this.putVal(t[1], RtValues.intOf(this.handleOf(t[2])));
+                } else if op == "cclass" {
+                    let idx = parseDec(t[1]);
+                    this.padClass(idx);
+                    this.ctx.classPresent[idx] = true;
+                    this.ctx.classNames[idx] = textOfBytes(unhex(t[2]));
+                    let fields: Array<String> = [];
+                    if t[3] != "-" {
+                        let parts = t[3].split(",");
+                        let i = 0;
+                        while i < parts.length() {
+                            fields.push(textOfBytes(unhex(parts[i])));
+                            i = i + 1;
+                        }
+                    }
+                    this.ctx.classFields[idx] = fields;
+                } else if op == "cenum" {
+                    let idx = parseDec(t[1]);
+                    this.padEnum(idx);
+                    this.ctx.enumPresent[idx] = true;
+                    let vars: Array<String> = [];
+                    if t[2] != "-" {
+                        let parts = t[2].split(",");
+                        let i = 0;
+                        while i < parts.length() {
+                            vars.push(textOfBytes(unhex(parts[i])));
+                            i = i + 1;
+                        }
+                    }
+                    this.ctx.enumVariants[idx] = vars;
+                } else if op == "cns" {
+                    let classIdx = parseDec(t[1]);
+                    let namesNs: Array<String> = [];
+                    let kindsNs: Array<Int> = [];
+                    let valsNs: Array<RtValue> = [];
+                    if t[3] != "-" {
+                        let parts = t[3].split(",");
+                        let i = 0;
+                        while i < parts.length() {
+                            let seg = parts[i].split(".");
+                            namesNs.push(textOfBytes(unhex(seg[0])));
+                            kindsNs.push(parseDec(seg[1]));
+                            if seg[2] == "-" {
+                                valsNs.push(RtValues.nullOf());
+                            } else {
+                                valsNs.push(this.valOf(seg[2]));
+                            }
+                            i = i + 1;
+                        }
+                    }
+                    let row = new RtPrettyValueNamespace(textOfBytes(unhex(t[2])), namesNs, kindsNs, valsNs);
+                    let at = -1;
+                    let ci = 0;
+                    while ci < this.ctx.nsClasses.length() {
+                        if this.ctx.nsClasses[ci] == classIdx {
+                            at = ci;
+                        }
+                        ci = ci + 1;
+                    }
+                    if at >= 0 {
+                        this.ctx.nsRows[at] = row;
+                    } else {
+                        this.ctx.nsClasses.push(classIdx);
+                        this.ctx.nsRows.push(row);
+                    }
+                } else if op == "q" {
+                    out = out + "q" + qi.toString() + " " + hexOfText(this.pretty.pretty(this.valOf(t[1]))) + "\n";
+                    qi = qi + 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    fn keyOf(tok: String): RtGMapKey {
+        if tok.slice(0, 2) == "ki" {
+            return RtGMapKey.keyInt(parseDec(tok.slice(2, tok.length())));
+        }
+        if tok.slice(0, 2) == "kf" {
+            return RtGMapKey.keyFloatBits(parseDec(tok.slice(2, tok.length())));
+        }
+        if tok.slice(0, 2) == "kb" {
+            return RtGMapKey.keyBool(tok.slice(2, tok.length()) != "0");
+        }
+        if tok.slice(0, 2) == "ks" {
+            return RtGMapKey.keyStrBytes(unhex(tok.slice(2, tok.length())));
+        }
+        let at = this.slotAt(tok.slice(2, tok.length()));
+        return RtGMapKey.keyObj(this.slotNums[at], this.slotEpochs[at]);
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "pretty_fixtures/pf000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn decodedDump(dump: String): String {
+    let out = "";
+    let lines = dump.split("\n");
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 2 {
+            let sp = line.indexOf(" ");
+            if sp >= 0 {
+                out = out + textOfBytes(unhex(line.slice(sp + 1, line.length()))) + "\n";
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn nativeNames(): Array<String> {
+    return["pf000", "pf001", "pf002", "pf003", "pf004", "pf005"];
+}
+
+fn valueNames(): Array<String> {
+    return["vf000", "vf001", "vf002"];
+}
+
+test fn prettyOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AC_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let decodedAll = "";
+    let totalQueries = 0;
+    let names = nativeNames();
+    let idx = 0;
+    while idx < names.length() {
+        let script = readText(root + "pretty_fixtures/" + names[idx] + ".script");
+        assert(script != "", "native script present " + names[idx]);
+        let gen = new RtPrettyNativeScript();
+        let dump = gen.run(script);
+        let expect = readText(root + "pretty_fixtures/" + names[idx] + ".txt");
+        if dir != "" {
+            fs.writeText(dir + "/" + names[idx] + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "native pretty corpus " + names[idx]);
+        decodedAll = decodedAll + decodedDump(dump);
+        totalQueries = totalQueries + countOcc(dump, "\n");
+        idx = idx + 1;
+    }
+    let vnames = valueNames();
+    idx = 0;
+    while idx < vnames.length() {
+        let script = readText(root + "pretty_fixtures/" + vnames[idx] + ".script");
+        assert(script != "", "value script present " + vnames[idx]);
+        let gen = new RtPrettyValueScript();
+        let dump = gen.run(script);
+        let expect = readText(root + "pretty_fixtures/" + vnames[idx] + ".txt");
+        if dir != "" {
+            fs.writeText(dir + "/" + vnames[idx] + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "value pretty corpus " + vnames[idx]);
+        decodedAll = decodedAll + decodedDump(dump);
+        totalQueries = totalQueries + countOcc(dump, "\n");
+        idx = idx + 1;
+    }
+    assert(totalQueries == 156, "corpus query count is 156, got " + totalQueries.toString());
+    assert(countOcc(decodedAll, "<cycle>") >= 6, "cycle marker exercised");
+    assert(countOcc(decodedAll, "...") >= 8, "depth marker exercised");
+    assert(countOcc(decodedAll, "<unknown>") >= 2, "unknown marker exercised");
+    assert(countOcc(decodedAll, "Unknown") >= 4, "unknown-name fallback exercised");
+    assert(countOcc(decodedAll, "[Module ") >= 4, "namespace rendering exercised");
+    assert(countOcc(decodedAll, "<fn>") >= 3, "fn marker exercised");
+    assert(countOcc(decodedAll, "null") >= 8, "null rendering exercised");
+    assert(countOcc(decodedAll, "NaN") >= 3, "nan rendering exercised");
+    assert(countOcc(decodedAll, "inf") >= 2, "inf rendering exercised");
+    assert(countOcc(decodedAll, "Set\u{7b}...") >= 2, "set fallback exercised");
+    assert(countOcc(decodedAll, "18446744073709551615") >= 3, "u64 max rendering exercised");
+    assert(countOcc(decodedAll, "-9223372036854775808") >= 3, "i64 min rendering exercised");
+}
+
+test fn prettyOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AC_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

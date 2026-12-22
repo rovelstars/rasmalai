@@ -1,0 +1,51 @@
+str s0 6869
+arr ai 8 0 w0,w1,w-1,w42,w-9223372036854775808
+nak ai 1 0
+q aai
+arr au 8 0 w-1,w0,w100
+nak au 10 0
+q aau
+arr ab 8 0 w0,w1,w2,w3
+nak ab 2 0
+q aab
+arr af 8 0 w4607182418800017408,w9221120237041090560,w9218868437227405312
+nak af 3 0
+q aaf
+arr as_ 8 0 as0,w0
+nak as_ 4 0
+q aas_
+box b0 0 w42
+box b1 2 w4607182418800017408
+arr aa 8 0 b0,b1,as0,w0
+nak aa 5 0
+q aaa
+arr a9 8 0 b0
+nak a9 9 0
+q aa9
+arr ae 8 0 -
+nak ae 1 0
+q aae
+arr an 8 0 w0
+nak an 6 0
+q aan
+arr ao 8 0 w0
+nak ao 7 0
+q aao
+arr d1 8 0 w7
+nak d1 1 0
+arr d2 8 0 ad1
+nak d2 6 0
+arr d3 8 0 ad2
+nak d3 6 0
+arr d4 8 0 ad3
+nak d4 6 0
+q ad4
+q ad3
+q ad2
+q ad1
+arr u1 8 0 w5,w6
+nak u1 1 0
+untrk u1
+q au1
+arr t1 8 0 b0
+q at1

@@ -23205,3 +23205,1716 @@ export class RtAnyDecode {
         return this.model.dumpText() + this.strPoolText();
     }
 }
+
+const RT_PRETTY_MAX_DEPTH: Int = 3;
+
+const RT_KIND_INT: Int = 1;
+const RT_KIND_BOOL: Int = 2;
+const RT_KIND_FLOAT: Int = 3;
+const RT_KIND_STR: Int = 4;
+const RT_KIND_ANY: Int = 5;
+const RT_KIND_ARRAY: Int = 6;
+const RT_KIND_OBJ: Int = 7;
+const RT_KIND_ENUM: Int = 8;
+const RT_KIND_UINT: Int = 10;
+
+const RT_PRETTY_TAG_INT: Int = 0;
+const RT_PRETTY_TAG_BOOL: Int = 1;
+const RT_PRETTY_TAG_FLOAT: Int = 2;
+const RT_PRETTY_TAG_STR: Int = 3;
+
+fn rtPrettyStartsWith(text: String, prefix: String): Bool {
+    if text.length() < prefix.length() {
+        return false;
+    }
+    return text.slice(0, prefix.length()) == prefix;
+}
+
+fn rtPrettyBraceOpen(): String {
+    return "\u{7b}";
+}
+
+fn rtPrettyBraceClose(): String {
+    return "\u{7d}";
+}
+
+fn rtPrettySplitText(text: String, sep: String): Array<String> {
+    let out: Array<String> = [];
+    let start = 0;
+    let done = false;
+    while !done {
+        let at = text.indexOf(sep, start);
+        if at < 0 {
+            out.push(text.slice(start, text.length()));
+            done = true;
+        } else {
+            out.push(text.slice(start, at));
+            start = at + sep.length();
+        }
+    }
+    return out;
+}
+
+fn rtPrettyShortName(name: String): String {
+    let cut = -1;
+    let i = 0;
+    while i < name.length() {
+        if name.charCodeAt(i) == 46 {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut < 0 {
+        return name;
+    }
+    return name.slice(cut + 1, name.length());
+}
+
+fn rtPrettyParseU64Limit(text: String, limitHi: Int, limitLo: Int): Int {
+    let hasHi = false;
+    let hi = 0;
+    let lo = 0;
+    let i = 0;
+    if text.length() == 0 {
+        return 0;
+    }
+    while i < text.length() {
+        let code = text.charCodeAt(i);
+        if code < 48 || code > 57 {
+            return -1;
+        }
+        let digit = code - 48;
+        let loTimes = lo * 10 + digit;
+        let carry = loTimes / 4294967296;
+        let nlo = loTimes - carry * 4294967296;
+        let nhi = hi * 10 + carry;
+        if nhi > 4294967295 {
+            return -1;
+        }
+        if nhi > limitHi || (nhi == limitHi && nlo > limitLo) {
+            return -1;
+        }
+        hi = nhi;
+        lo = nlo;
+        hasHi = true;
+        i = i + 1;
+    }
+    if !hasHi {
+        return -1;
+    }
+    return (hi << 32) | lo;
+}
+
+fn rtPrettyParseI64(text: String): Int {
+    if text.length() == 0 {
+        return 0;
+    }
+    let neg = false;
+    let body = text;
+    let first = text.charCodeAt(0);
+    if first == 45 {
+        neg = true;
+        body = text.slice(1, text.length());
+    } else if first == 43 {
+        body = text.slice(1, text.length());
+    }
+    if body.length() == 0 {
+        return 0;
+    }
+    if neg {
+        let mag = rtPrettyParseU64Limit(body, 2147483648, 0);
+        if mag == -1 {
+            return 0;
+        }
+        if mag == 2147483648 << 32 {
+            return 0 - 9223372036854775807 - 1;
+        }
+        return 0 - mag;
+    }
+    let mag2 = rtPrettyParseU64Limit(body, 2147483647, 4294967295);
+    if mag2 == -1 {
+        return 0;
+    }
+    return mag2;
+}
+
+fn rtPrettyParseU64(text: String): Int {
+    if text.length() == 0 {
+        return 0;
+    }
+    let body = text;
+    if text.charCodeAt(0) == 43 {
+        body = text.slice(1, text.length());
+    }
+    if body.length() == 0 {
+        return 0;
+    }
+    let mag = rtPrettyParseU64Limit(body, 4294967295, 4294967295);
+    if mag == -1 {
+        return 0;
+    }
+    return mag;
+}
+
+export class RtPrettyPair {
+    let name: String;
+    let kind: String;
+
+    init(name: String, kind: String) {
+        this.name = name;
+        this.kind = kind;
+    }
+}
+
+export class RtPrettyKind {
+    let kind: Int;
+    let aux: Int;
+
+    init(kind: Int, aux: Int) {
+        this.kind = kind;
+        this.aux = aux;
+    }
+}
+
+export class RtPrettyEnumSchema {
+    let has: Bool;
+    let name: String;
+    let kinds: Array<String>;
+
+    init(has: Bool, name: String, kinds: Array<String>) {
+        this.has = has;
+        this.name = name;
+        this.kinds = kinds;
+    }
+}
+
+export class RtPrettyNamespace {
+    let alias: String;
+    let names: Array<String>;
+    let kinds: Array<String>;
+
+    init(alias: String, names: Array<String>, kinds: Array<String>) {
+        this.alias = alias;
+        this.names = names;
+        this.kinds = kinds;
+    }
+}
+
+export class RtPrettyEnumInst {
+    let has: Bool;
+    let enu: Int;
+    let variant: Int;
+
+    init(has: Bool, enu: Int, variant: Int) {
+        this.has = has;
+        this.enu = enu;
+        this.variant = variant;
+    }
+}
+
+export class RtPrettyGmapSnap {
+    let live: Bool;
+    let keys: Array<Int>;
+    let vals: Array<Int>;
+
+    init(live: Bool, keys: Array<Int>, vals: Array<Int>) {
+        this.live = live;
+        this.keys = keys;
+        this.vals = vals;
+    }
+}
+
+export class RtPrettyPlain {
+    let decode: RtAnyDecode;
+    let stack: Array<Int>;
+    let kindAddr: Array<Int>;
+    let kindWords: Array<Int>;
+    let classAddr: Array<Int>;
+    let classIdxs: Array<Int>;
+    let typeIdxs: Array<Int>;
+    let typeNames: Array<String>;
+    let fieldIdxs: Array<Int>;
+    let fieldRows: Array<Array<RtPrettyPair>>;
+    let schemaEnus: Array<Int>;
+    let schemaVars: Array<Int>;
+    let schemaNames: Array<String>;
+    let schemaKinds: Array<Array<String>>;
+    let nsIdxs: Array<Int>;
+    let nsRows: Array<RtPrettyNamespace>;
+    let instAddr: Array<Int>;
+    let instWords: Array<Int>;
+    let gmapHandles: Array<Int>;
+    let gmapSnaps: Array<RtPrettyGmapSnap>;
+
+    init(decode: RtAnyDecode) {
+        this.decode = decode;
+        this.stack = [];
+        this.kindAddr = [];
+        this.kindWords = [];
+        this.classAddr = [];
+        this.classIdxs = [];
+        this.typeIdxs = [];
+        this.typeNames = [];
+        this.fieldIdxs = [];
+        this.fieldRows = [];
+        this.schemaEnus = [];
+        this.schemaVars = [];
+        this.schemaNames = [];
+        this.schemaKinds = [];
+        this.nsIdxs = [];
+        this.nsRows = [];
+        this.instAddr = [];
+        this.instWords = [];
+        this.gmapHandles = [];
+        this.gmapSnaps = [];
+    }
+
+    static fn packKindWord(kind: Int, aux: Int): Int {
+        return (kind & 255) | ((aux & 1099511627775) << 8) | (19278 << 48);
+    }
+
+    static fn unpackKindWord(word: Int): RtPrettyKind {
+        if (word >> 48) != 19278 {
+            return new RtPrettyKind(-1, 0);
+        }
+        let kind = word & 255;
+        if kind == 0 || kind > 10 {
+            return new RtPrettyKind(-1, 0);
+        }
+        return new RtPrettyKind(kind, (word >> 8) & 1099511627775);
+    }
+
+    static fn shortName(name: String): String {
+        return rtPrettyShortName(name);
+    }
+
+    static fn parsePairs(desc: String): Array<RtPrettyPair> {
+        let out: Array<RtPrettyPair> = [];
+        let parts = rtPrettySplitText(desc, ",");
+        let i = 0;
+        while i < parts.length() {
+            let part = parts[i].trim();
+            if part.length() > 0 {
+                let colon = part.indexOf(":");
+                if colon >= 0 {
+                    out.push(new RtPrettyPair(part.slice(0, colon).trim(), part.slice(colon + 1, part.length()).trim()));
+                } else {
+                    out.push(new RtPrettyPair(part, ""));
+                }
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    static fn splitEscaped(text: String, sep: String): Array<String> {
+        let out: Array<String> = [];
+        let cur = "";
+        let i = 0;
+        while i < text.length() {
+            let c = text.slice(i, i + 1);
+            if c == "\\" {
+                if i + 1 < text.length() {
+                    cur = cur + "\\" + text.slice(i + 1, i + 2);
+                    i = i + 2;
+                } else {
+                    cur = cur + "\\";
+                    i = i + 1;
+                }
+            } else if c == sep {
+                out.push(cur);
+                cur = "";
+                i = i + 1;
+            } else {
+                cur = cur + c;
+                i = i + 1;
+            }
+        }
+        out.push(cur);
+        return out;
+    }
+
+    static fn unescape(text: String): String {
+        let out = "";
+        let i = 0;
+        while i < text.length() {
+            let c = text.slice(i, i + 1);
+            if c == "\\" {
+                if i + 1 >= text.length() {
+                    out = out + "\\";
+                    i = i + 1;
+                } else {
+                    let o = text.slice(i + 1, i + 2);
+                    if o == "p" {
+                        out = out + "|";
+                    } else if o == "s" {
+                        out = out + ";";
+                    } else if o == "c" {
+                        out = out + ":";
+                    } else if o == "m" {
+                        out = out + ",";
+                    } else if o == "e" {
+                        out = out + "=";
+                    } else if o == "\\" {
+                        out = out + "\\";
+                    } else {
+                        out = out + "\\" + o;
+                    }
+                    i = i + 2;
+                }
+            } else {
+                out = out + c;
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    static fn fieldKindOf(desc: String): RtPrettyKind {
+        let trimmed = desc.trim();
+        if rtPrettyStartsWith(trimmed, "enum:") {
+            let rest = trimmed.slice(5, trimmed.length()).trim();
+            let body = rest;
+            if body.length() > 0 && body.charCodeAt(0) == 43 {
+                body = body.slice(1, body.length());
+            }
+            let aux = rtPrettyParseU64Limit(body, 4294967295, 4294967295);
+            return new RtPrettyKind(RT_KIND_ENUM, aux);
+        }
+        if trimmed == "int" {
+            return new RtPrettyKind(RT_KIND_INT, 0);
+        }
+        if trimmed == "bool" {
+            return new RtPrettyKind(RT_KIND_BOOL, 0);
+        }
+        if trimmed == "float" {
+            return new RtPrettyKind(RT_KIND_FLOAT, 0);
+        }
+        if trimmed == "str" {
+            return new RtPrettyKind(RT_KIND_STR, 0);
+        }
+        if trimmed == "array" {
+            return new RtPrettyKind(RT_KIND_ARRAY, 0);
+        }
+        if trimmed == "obj" {
+            return new RtPrettyKind(RT_KIND_OBJ, 0);
+        }
+        return new RtPrettyKind(RT_KIND_ANY, 0);
+    }
+
+    fn noteArrayKind(addr: Int, kind: Int, aux: Int): Void {
+        let word = RtPrettyPlain.packKindWord(kind, aux);
+        let i = 0;
+        while i < this.kindAddr.length() {
+            if this.kindAddr[i] == addr {
+                this.kindWords[i] = word;
+                return;
+            }
+            i = i + 1;
+        }
+        this.kindAddr.push(addr);
+        this.kindWords.push(word);
+    }
+
+    fn arrayKindOf(addr: Int): RtPrettyKind {
+        if addr == 0 || (addr & 7) != 0 || addr < 0 {
+            return new RtPrettyKind(-1, 0);
+        }
+        if (addr >> 48) != 0 {
+            return new RtPrettyKind(-1, 0);
+        }
+        if addr < 1099511627776 {
+            return new RtPrettyKind(-1, 0);
+        }
+        let i = 0;
+        while i < this.kindAddr.length() {
+            if this.kindAddr[i] == addr {
+                return RtPrettyPlain.unpackKindWord(this.kindWords[i]);
+            }
+            i = i + 1;
+        }
+        return new RtPrettyKind(-1, 0);
+    }
+
+    fn noteObjClass(addr: Int, idx: Int): Void {
+        let i = 0;
+        while i < this.classAddr.length() {
+            if this.classAddr[i] == addr {
+                this.classIdxs[i] = idx;
+                return;
+            }
+            i = i + 1;
+        }
+        this.classAddr.push(addr);
+        this.classIdxs.push(idx);
+    }
+
+    fn objClassOf(addr: Int): Int {
+        let i = 0;
+        while i < this.classAddr.length() {
+            if this.classAddr[i] == addr {
+                return this.classIdxs[i];
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    fn noteTypeName(idx: Int, name: String): Void {
+        let i = 0;
+        while i < this.typeIdxs.length() {
+            if this.typeIdxs[i] == idx {
+                this.typeNames[i] = name;
+                return;
+            }
+            i = i + 1;
+        }
+        this.typeIdxs.push(idx);
+        this.typeNames.push(name);
+    }
+
+    fn typeNameOf(idx: Int): RtTextResult {
+        let i = 0;
+        while i < this.typeIdxs.length() {
+            if this.typeIdxs[i] == idx {
+                return new RtTextResult(true, this.typeNames[i]);
+            }
+            i = i + 1;
+        }
+        return new RtTextResult(false, "");
+    }
+
+    fn fieldsAt(idx: Int): Int {
+        let i = 0;
+        while i < this.fieldIdxs.length() {
+            if this.fieldIdxs[i] == idx {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn noteFields(idx: Int, desc: String): Void {
+        if this.fieldsAt(idx) >= 0 {
+            return;
+        }
+        this.fieldIdxs.push(idx);
+        this.fieldRows.push(RtPrettyPlain.parsePairs(desc));
+    }
+
+    fn fieldsPresent(idx: Int): Bool {
+        return this.fieldsAt(idx) >= 0;
+    }
+
+    fn fieldsOf(idx: Int): Array<RtPrettyPair> {
+        let at = this.fieldsAt(idx);
+        if at < 0 {
+            return[];
+        }
+        return this.fieldRows[at];
+    }
+
+    fn fieldsPosition(idx: Int, fieldName: String): Int {
+        let at = this.fieldsAt(idx);
+        if at < 0 {
+            return -1;
+        }
+        let rows = this.fieldRows[at];
+        let i = 0;
+        while i < rows.length() {
+            if rows[i].name == fieldName {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn schemaAt(enu: Int, variant: Int): Int {
+        let i = 0;
+        while i < this.schemaEnus.length() {
+            if this.schemaEnus[i] == enu && this.schemaVars[i] == variant {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn noteEnumSchema(enu: Int, variant: Int, desc: String): Void {
+        if this.schemaAt(enu, variant) >= 0 {
+            return;
+        }
+        let name = desc.trim();
+        let kinds: Array<String> = [];
+        let colon = desc.indexOf(":");
+        if colon >= 0 {
+            name = desc.slice(0, colon).trim();
+            let rawKinds = rtPrettySplitText(desc.slice(colon + 1, desc.length()), ",");
+            let i = 0;
+            while i < rawKinds.length() {
+                kinds.push(rawKinds[i].trim());
+                i = i + 1;
+            }
+        }
+        this.schemaEnus.push(enu);
+        this.schemaVars.push(variant);
+        this.schemaNames.push(name);
+        this.schemaKinds.push(kinds);
+    }
+
+    fn enumSchemaOf(enu: Int, variant: Int): RtPrettyEnumSchema {
+        let at = this.schemaAt(enu, variant);
+        if at < 0 {
+            return new RtPrettyEnumSchema(false, "", []);
+        }
+        return new RtPrettyEnumSchema(true, this.schemaNames[at], this.schemaKinds[at]);
+    }
+
+    fn namespaceAt(idx: Int): Int {
+        let i = 0;
+        while i < this.nsIdxs.length() {
+            if this.nsIdxs[i] == idx {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn noteNamespace(idx: Int, desc: String): Void {
+        if this.namespaceAt(idx) >= 0 {
+            return;
+        }
+        let bar = desc.indexOf("|");
+        if bar < 0 {
+            return;
+        }
+        let alias = RtPrettyPlain.unescape(desc.slice(0, bar).trim());
+        let names: Array<String> = [];
+        let kinds: Array<String> = [];
+        let parts = RtPrettyPlain.splitEscaped(desc.slice(bar + 1, desc.length()), ",");
+        let i = 0;
+        while i < parts.length() {
+            let part = parts[i].trim();
+            if part.length() > 0 {
+                let colon = part.indexOf(":");
+                if colon >= 0 {
+                    names.push(RtPrettyPlain.unescape(part.slice(0, colon).trim()));
+                    kinds.push(part.slice(colon + 1, part.length()).trim());
+                }
+            }
+            i = i + 1;
+        }
+        this.nsIdxs.push(idx);
+        this.nsRows.push(new RtPrettyNamespace(alias, names, kinds));
+    }
+
+    fn namespaceOf(idx: Int): RtTextResult {
+        let at = this.namespaceAt(idx);
+        if at < 0 {
+            return new RtTextResult(false, "");
+        }
+        return new RtTextResult(true, this.nsRows[at].alias);
+    }
+
+    fn namespaceRowOf(idx: Int): RtPrettyNamespace {
+        let at = this.namespaceAt(idx);
+        if at < 0 {
+            return new RtPrettyNamespace("", [], []);
+        }
+        return this.nsRows[at];
+    }
+
+    fn noteEnumInst(addr: Int, word: Int): Void {
+        let i = 0;
+        while i < this.instAddr.length() {
+            if this.instAddr[i] == addr {
+                this.instWords[i] = word;
+                return;
+            }
+            i = i + 1;
+        }
+        this.instAddr.push(addr);
+        this.instWords.push(word);
+    }
+
+    fn enumInstOf(addr: Int): RtPrettyEnumInst {
+        let word = 0;
+        let i = 0;
+        while i < this.instAddr.length() {
+            if this.instAddr[i] == addr {
+                word = this.instWords[i];
+            }
+            i = i + 1;
+        }
+        if word >= 0 {
+            return new RtPrettyEnumInst(false, 0, 0);
+        }
+        let variant = this.cellWordOf(addr, 0);
+        return new RtPrettyEnumInst(true, word & 9223372036854775807, variant);
+    }
+
+    fn registerGmap(handle: Int, live: Bool, keys: Array<Int>, vals: Array<Int>): Void {
+        let i = 0;
+        while i < this.gmapHandles.length() {
+            if this.gmapHandles[i] == handle {
+                this.gmapSnaps[i] = new RtPrettyGmapSnap(live, keys, vals);
+                return;
+            }
+            i = i + 1;
+        }
+        this.gmapHandles.push(handle);
+        this.gmapSnaps.push(new RtPrettyGmapSnap(live, keys, vals));
+    }
+
+    fn gmapOf(handle: Int): RtPrettyGmapSnap {
+        let i = 0;
+        while i < this.gmapHandles.length() {
+            if this.gmapHandles[i] == handle {
+                return this.gmapSnaps[i];
+            }
+            i = i + 1;
+        }
+        return new RtPrettyGmapSnap(false, [], []);
+    }
+
+    fn cellWordOf(addr: Int, idx: Int): Int {
+        let at = this.decode.model.cellIndexOf(addr);
+        if at < 0 {
+            return 0;
+        }
+        let words = this.decode.model.cellWords[at];
+        if idx < 0 || idx >= words.length() {
+            return 0;
+        }
+        return words[idx];
+    }
+
+    fn cellLenOf(addr: Int): Int {
+        let at = this.decode.model.cellIndexOf(addr);
+        if at < 0 {
+            return 0;
+        }
+        return this.decode.model.cellWords[at].length();
+    }
+
+    fn strTextOf(addr: Int): String {
+        return rtTextOfBytes(rtLossyUtf8(this.decode.nativeStrBytes(addr)));
+    }
+
+    fn stackHas(addr: Int): Bool {
+        let i = 0;
+        while i < this.stack.length() {
+            if this.stack[i] == addr {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn stackPop(): Void {
+        if this.stack.length() > 0 {
+            rtPopInt(this.stack);
+        }
+    }
+
+    fn fmtScalarBox(payload: Int, marker: Int, parts: Array<String>): Void {
+        if marker == 1 {
+            parts.push(payload.toString());
+        } else if marker == 5 {
+            parts.push(rtDecU64Bits(payload));
+        } else if marker == 2 {
+            if (payload & 1) != 0 {
+                parts.push("true");
+            } else {
+                parts.push("false");
+            }
+        } else if marker == 3 {
+            parts.push(rtDisplayFloat(Float.fromBits(payload)));
+        } else if payload == 0 {
+            parts.push("null");
+        } else {
+            parts.push(this.strTextOf(payload));
+        }
+    }
+
+    fn fmtAny(bits: Int, depth: Int, parts: Array<String>): Void {
+        if bits == 0 {
+            parts.push("null");
+            return;
+        }
+        let ba = this.decode.boxAddrOf(bits);
+        if ba != -1 {
+            let payload = ba == -2? this.decode.inlinePayloadOf(bits): this.decode.model.boxPayloadOfAddr(ba);
+            this.fmtScalarBox(payload, bits & 7, parts);
+            return;
+        }
+        let kind = this.decode.model.track.heapKindOf(bits);
+        if kind != 0 {
+            if kind == RT_HEAP_STR {
+                parts.push(this.strTextOf(bits));
+            } else if kind == RT_HEAP_ARRAY {
+                this.fmtArray(bits, depth, parts);
+            } else if kind == RT_HEAP_OBJ {
+                this.fmtObj(bits, depth, parts);
+            } else if kind == RT_HEAP_ENUM {
+                this.fmtEnumPtr(bits, depth, parts);
+            } else {
+                parts.push("<fn>");
+            }
+            return;
+        }
+        let noted = this.arrayKindOf(bits);
+        if noted.kind >= 0 {
+            this.fmtArray(bits, depth, parts);
+            return;
+        }
+        let inst = this.enumInstOf(bits);
+        if inst.has {
+            this.fmtEnumPtr(bits, depth, parts);
+            return;
+        }
+        let idx = this.objClassOf(bits);
+        if idx == 0 {
+            parts.push(this.strTextOf(bits));
+        } else if this.fieldsPresent(idx) {
+            this.fmtObj(bits, depth, parts);
+        } else {
+            parts.push("<unknown>");
+        }
+    }
+
+    fn fmtElem(kind: Int, aux: Int, bits: Int, depth: Int, parts: Array<String>): Void {
+        if kind == RT_KIND_INT {
+            parts.push(bits.toString());
+        } else if kind == RT_KIND_UINT {
+            parts.push(rtDecU64Bits(bits));
+        } else if kind == RT_KIND_BOOL {
+            if (bits & 1) != 0 {
+                parts.push("true");
+            } else {
+                parts.push("false");
+            }
+        } else if kind == RT_KIND_FLOAT {
+            parts.push(rtDisplayFloat(Float.fromBits(bits)));
+        } else if kind == RT_KIND_STR {
+            if bits == 0 {
+                parts.push("null");
+            } else {
+                parts.push(this.strTextOf(bits));
+            }
+        } else if kind == RT_KIND_ARRAY {
+            if bits == 0 {
+                parts.push("null");
+            } else {
+                this.fmtArray(bits, depth, parts);
+            }
+        } else if kind == RT_KIND_OBJ {
+            if bits == 0 {
+                parts.push("null");
+            } else {
+                this.fmtObj(bits, depth, parts);
+            }
+        } else if kind == RT_KIND_ENUM {
+            if bits == 0 {
+                parts.push("null");
+            } else {
+                this.fmtEnumNoted(bits, aux, depth, parts);
+            }
+        } else {
+            this.fmtAny(bits, depth, parts);
+        }
+    }
+
+    fn fmtField(fkind: String, slot: Int, depth: Int, parts: Array<String>): Void {
+        let fk = RtPrettyPlain.fieldKindOf(fkind);
+        this.fmtElem(fk.kind, fk.aux, slot, depth, parts);
+    }
+
+    fn fmtArray(addr: Int, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        if this.stackHas(addr) {
+            parts.push("<cycle>");
+            return;
+        }
+        let noted = this.arrayKindOf(addr);
+        let kind = RT_KIND_ANY;
+        let aux = 0;
+        if noted.kind >= 0 {
+            kind = noted.kind;
+            aux = noted.aux;
+        }
+        let len = this.cellLenOf(addr);
+        this.stack.push(addr);
+        parts.push("[");
+        let i = 0;
+        while i < len {
+            if i > 0 {
+                parts.push(", ");
+            }
+            let bits = this.cellWordOf(addr, i);
+            this.fmtElem(kind, aux, bits, depth + 1, parts);
+            i = i + 1;
+        }
+        parts.push("]");
+        this.stackPop();
+    }
+
+    fn fmtObjectName(idx: Int): String {
+        let full = this.typeNameOf(idx);
+        if !full.ok {
+            return "Unknown";
+        }
+        return rtPrettyShortName(full.text);
+    }
+
+    fn fmtObj(addr: Int, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        if this.stackHas(addr) {
+            parts.push("<cycle>");
+            return;
+        }
+        let idx = this.objClassOf(addr);
+        let ns = this.namespaceOf(idx);
+        if ns.ok {
+            this.stack.push(addr);
+            this.fmtNamespace(this.namespaceRowOf(idx), depth, parts);
+            this.stackPop();
+            return;
+        }
+        let name = this.fmtObjectName(idx);
+        if name == "Map" {
+            this.stack.push(addr);
+            this.fmtGmap(addr, depth, parts);
+            this.stackPop();
+            return;
+        }
+        if name == "Set" {
+            this.stack.push(addr);
+            this.fmtSet(addr, depth, parts);
+            this.stackPop();
+            return;
+        }
+        if !this.fieldsPresent(idx) {
+            parts.push(name);
+            parts.push(rtPrettyBraceOpen() + "..." + rtPrettyBraceClose());
+            return;
+        }
+        let rows = this.fieldsOf(idx);
+        this.stack.push(addr);
+        parts.push(name);
+        parts.push(rtPrettyBraceOpen());
+        let i = 0;
+        while i < rows.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            let slot = this.cellWordOf(addr, i);
+            parts.push(rows[i].name);
+            parts.push(": ");
+            this.fmtField(rows[i].kind, slot, depth + 1, parts);
+            i = i + 1;
+        }
+        parts.push(rtPrettyBraceClose());
+        this.stackPop();
+    }
+
+    fn fmtNamespace(ns: RtPrettyNamespace, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        parts.push("[Module ");
+        parts.push(ns.alias);
+        if ns.names.length() == 0 {
+            parts.push("] " + rtPrettyBraceOpen() + rtPrettyBraceClose());
+            return;
+        }
+        parts.push("] " + rtPrettyBraceOpen() + " ");
+        let i = 0;
+        while i < ns.names.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            let name = ns.names[i];
+            let kind = ns.kinds[i];
+            parts.push(name);
+            parts.push(": ");
+            if kind == "fn" {
+                parts.push("[Function: " + name + "]");
+            } else if kind == "class" {
+                parts.push("[Class: " + name + "]");
+            } else if kind == "enum" {
+                parts.push("[Enum: " + name + "]");
+            } else if kind == "null" {
+                parts.push("null");
+            } else if rtPrettyStartsWith(kind, "int=") {
+                parts.push(rtPrettyParseI64(kind.slice(4, kind.length())).toString());
+            } else if rtPrettyStartsWith(kind, "bool=") {
+                if kind.slice(5, kind.length()) == "true" {
+                    parts.push("true");
+                } else {
+                    parts.push("false");
+                }
+            } else if rtPrettyStartsWith(kind, "float=") {
+                let bits = rtPrettyParseU64(kind.slice(6, kind.length()));
+                parts.push(rtDisplayFloat(Float.fromBits(bits)));
+            } else if rtPrettyStartsWith(kind, "str=") {
+                let v = kind.slice(4, kind.length());
+                if v.indexOf("\\") >= 0 {
+                    parts.push(RtPrettyPlain.unescape(v));
+                } else {
+                    parts.push(v);
+                }
+            } else {
+                parts.push("<unknown>");
+            }
+            i = i + 1;
+        }
+        parts.push(" " + rtPrettyBraceClose());
+    }
+
+    fn fmtGmap(addr: Int, depth: Int, parts: Array<String>): Void {
+        let idx = this.objClassOf(addr);
+        let pos = this.fieldsPosition(idx, "handle");
+        if pos < 0 {
+            parts.push(rtPrettyBraceOpen() + rtPrettyBraceClose());
+            return;
+        }
+        let handle = this.cellWordOf(addr, pos);
+        if handle == 0 {
+            parts.push(rtPrettyBraceOpen() + rtPrettyBraceClose());
+            return;
+        }
+        let snap = this.gmapOf(handle);
+        if !snap.live {
+            parts.push(rtPrettyBraceOpen() + rtPrettyBraceClose());
+            return;
+        }
+        parts.push(rtPrettyBraceOpen());
+        let i = 0;
+        while i < snap.keys.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            this.fmtAny(snap.keys[i], depth + 1, parts);
+            parts.push(": ");
+            this.fmtAny(snap.vals[i], depth + 1, parts);
+            i = i + 1;
+        }
+        parts.push(rtPrettyBraceClose());
+    }
+
+    fn fmtSet(addr: Int, depth: Int, parts: Array<String>): Void {
+        let idx = this.objClassOf(addr);
+        let pos = this.fieldsPosition(idx, "inner");
+        if pos < 0 {
+            parts.push("Set" + rtPrettyBraceOpen() + "..." + rtPrettyBraceClose());
+            return;
+        }
+        let mapPtr = this.cellWordOf(addr, pos);
+        if mapPtr == 0 {
+            parts.push("Set" + rtPrettyBraceOpen() + "..." + rtPrettyBraceClose());
+            return;
+        }
+        let midx = this.objClassOf(mapPtr);
+        let hpos = this.fieldsPosition(midx, "handle");
+        if hpos < 0 {
+            parts.push("Set" + rtPrettyBraceOpen() + "..." + rtPrettyBraceClose());
+            return;
+        }
+        let handle = this.cellWordOf(mapPtr, hpos);
+        if handle == 0 {
+            parts.push("Set" + rtPrettyBraceOpen() + "..." + rtPrettyBraceClose());
+            return;
+        }
+        let snap = this.gmapOf(handle);
+        if !snap.live {
+            parts.push("Set" + rtPrettyBraceOpen() + "..." + rtPrettyBraceClose());
+            return;
+        }
+        parts.push("[");
+        let i = 0;
+        while i < snap.keys.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            this.fmtAny(snap.keys[i], depth + 1, parts);
+            i = i + 1;
+        }
+        parts.push("]");
+    }
+
+    fn fmtEnumParts(addr: Int, enu: Int, variant: Int, depth: Int, parts: Array<String>): Void {
+        let schema = this.enumSchemaOf(enu, variant);
+        if !schema.has {
+            parts.push("Unknown");
+            return;
+        }
+        parts.push(rtPrettyShortName(schema.name));
+        if schema.kinds.length() > 0 {
+            parts.push("(");
+            let i = 0;
+            while i < schema.kinds.length() {
+                if i > 0 {
+                    parts.push(", ");
+                }
+                let slot = this.cellWordOf(addr, 1 + i);
+                let fk = RtPrettyPlain.fieldKindOf(schema.kinds[i]);
+                this.fmtElem(fk.kind, fk.aux, slot, depth + 1, parts);
+                i = i + 1;
+            }
+            parts.push(")");
+        }
+    }
+
+    fn fmtEnumNoted(addr: Int, hint: Int, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        if this.stackHas(addr) {
+            parts.push("<cycle>");
+            return;
+        }
+        let variant = this.cellWordOf(addr, 0);
+        let inst = this.enumInstOf(addr);
+        let enu = hint;
+        if inst.has {
+            enu = inst.enu;
+        }
+        this.stack.push(addr);
+        this.fmtEnumParts(addr, enu, variant, depth, parts);
+        this.stackPop();
+    }
+
+    fn fmtEnumPtr(addr: Int, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        if this.stackHas(addr) {
+            parts.push("<cycle>");
+            return;
+        }
+        let variant = this.cellWordOf(addr, 0);
+        let inst = this.enumInstOf(addr);
+        let enu = -1;
+        if inst.has {
+            enu = inst.enu;
+        }
+        this.stack.push(addr);
+        this.fmtEnumParts(addr, enu, variant, depth, parts);
+        this.stackPop();
+    }
+
+    fn prettyAnyPlain(bits: Int): String {
+        let parts: Array<String> = [];
+        this.stack = [];
+        this.fmtAny(bits, 0, parts);
+        return parts.join("");
+    }
+
+    fn prettyScalarTagged(bits: Int, tag: Int): String {
+        if tag == RT_PRETTY_TAG_INT {
+            return bits.toString();
+        }
+        if tag == RT_PRETTY_TAG_BOOL {
+            if bits != 0 {
+                return "true";
+            }
+            return "false";
+        }
+        if tag == RT_PRETTY_TAG_FLOAT {
+            return rtDisplayFloat(Float.fromBits(bits));
+        }
+        if tag == RT_PRETTY_TAG_STR {
+            if bits == 0 {
+                return "null";
+            }
+            return this.strTextOf(bits);
+        }
+        return this.prettyAnyPlain(bits);
+    }
+}
+
+export class RtPrettyValueNamespace {
+    let alias: String;
+    let names: Array<String>;
+    let kinds: Array<Int>;
+    let vals: Array<RtValue>;
+
+    init(alias: String, names: Array<String>, kinds: Array<Int>, vals: Array<RtValue>) {
+        this.alias = alias;
+        this.names = names;
+        this.kinds = kinds;
+        this.vals = vals;
+    }
+}
+
+export class RtPrettyCtx {
+    let arena: RtArena;
+    let arrays: RtArrayTable;
+    let gmaps: RtGenericMapTable;
+    let classPresent: Array<Bool>;
+    let classNames: Array<String>;
+    let classFields: Array<Array<String>>;
+    let enumPresent: Array<Bool>;
+    let enumVariants: Array<Array<String>>;
+    let nsClasses: Array<Int>;
+    let nsRows: Array<RtPrettyValueNamespace>;
+
+    init(arena: RtArena, arrays: RtArrayTable, gmaps: RtGenericMapTable, classPresent: Array<Bool>, classNames: Array<String>, classFields: Array<Array<String>>, enumPresent: Array<Bool>, enumVariants: Array<Array<String>>, nsClasses: Array<Int>, nsRows: Array<RtPrettyValueNamespace>) {
+        this.arena = arena;
+        this.arrays = arrays;
+        this.gmaps = gmaps;
+        this.classPresent = classPresent;
+        this.classNames = classNames;
+        this.classFields = classFields;
+        this.enumPresent = enumPresent;
+        this.enumVariants = enumVariants;
+        this.nsClasses = nsClasses;
+        this.nsRows = nsRows;
+    }
+
+    static fn empty(arena: RtArena, arrays: RtArrayTable, gmaps: RtGenericMapTable): RtPrettyCtx {
+        return new RtPrettyCtx(arena, arrays, gmaps, [], [], [], [], [], [], []);
+    }
+
+    fn classFullName(idx: Int): RtTextResult {
+        if idx < 0 || idx >= this.classNames.length() {
+            return new RtTextResult(false, "");
+        }
+        if idx >= this.classPresent.length() || !this.classPresent[idx] {
+            return new RtTextResult(false, "");
+        }
+        return new RtTextResult(true, this.classNames[idx]);
+    }
+
+    fn fieldNameOf(classIdx: Int, fieldIdx: Int): RtTextResult {
+        if !this.classFullName(classIdx).ok {
+            return new RtTextResult(false, "");
+        }
+        if classIdx >= this.classFields.length() {
+            return new RtTextResult(false, "");
+        }
+        let names = this.classFields[classIdx];
+        if fieldIdx < 0 || fieldIdx >= names.length() {
+            return new RtTextResult(false, "");
+        }
+        return new RtTextResult(true, names[fieldIdx]);
+    }
+
+    fn fieldPositionOf(classIdx: Int, fieldName: String): Int {
+        if classIdx < 0 || classIdx >= this.classFields.length() {
+            return -1;
+        }
+        if !this.classFullName(classIdx).ok {
+            return -1;
+        }
+        let names = this.classFields[classIdx];
+        let i = 0;
+        while i < names.length() {
+            if names[i] == fieldName {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn variantNameOf(enu: Int, variant: Int): RtTextResult {
+        if enu < 0 || enu >= this.enumVariants.length() {
+            return new RtTextResult(false, "");
+        }
+        if enu >= this.enumPresent.length() || !this.enumPresent[enu] {
+            return new RtTextResult(false, "");
+        }
+        let names = this.enumVariants[enu];
+        if variant < 0 || variant >= names.length() {
+            return new RtTextResult(false, "");
+        }
+        return new RtTextResult(true, names[variant]);
+    }
+
+    fn namespaceOfClass(classIdx: Int): RtPrettyValueNamespace {
+        let i = 0;
+        while i < this.nsClasses.length() {
+            if this.nsClasses[i] == classIdx {
+                return this.nsRows[i];
+            }
+            i = i + 1;
+        }
+        return new RtPrettyValueNamespace("", [], [], []);
+    }
+
+    fn hasNamespaceOfClass(classIdx: Int): Bool {
+        let i = 0;
+        while i < this.nsClasses.length() {
+            if this.nsClasses[i] == classIdx {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+export class RtValuePretty {
+    let ctx: RtPrettyCtx;
+    let stackKind: Array<Int>;
+    let stackA: Array<Int>;
+    let stackB: Array<Int>;
+    let stackC: Array<Int>;
+
+    init(ctx: RtPrettyCtx) {
+        this.ctx = ctx;
+        this.stackKind = [];
+        this.stackA = [];
+        this.stackB = [];
+        this.stackC = [];
+    }
+
+    fn stackHas(kind: Int, a: Int, b: Int, c: Int): Bool {
+        let i = 0;
+        while i < this.stackKind.length() {
+            if this.stackKind[i] == kind && this.stackA[i] == a && this.stackB[i] == b && this.stackC[i] == c {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn stackPush(kind: Int, a: Int, b: Int, c: Int): Void {
+        this.stackKind.push(kind);
+        this.stackA.push(a);
+        this.stackB.push(b);
+        this.stackC.push(c);
+    }
+
+    fn stackPop(): Void {
+        if this.stackKind.length() > 0 {
+            rtPopInt(this.stackKind);
+            rtPopInt(this.stackA);
+            rtPopInt(this.stackB);
+            rtPopInt(this.stackC);
+        }
+    }
+
+    fn pretty(v: RtValue): String {
+        let parts: Array<String> = [];
+        this.stackKind = [];
+        this.stackA = [];
+        this.stackB = [];
+        this.stackC = [];
+        this.prettyInto(v, 0, parts);
+        return parts.join("");
+    }
+
+    fn lossyText(bytes: Array<Int>): String {
+        return rtTextOfBytes(rtLossyUtf8(bytes));
+    }
+
+    fn prettyInto(v: RtValue, depth: Int, parts: Array<String>): Void {
+        let t = v.tag;
+        if t == RT_TAG_INT {
+            parts.push(v.a.toString());
+            return;
+        }
+        if t == RT_TAG_UINT {
+            parts.push(rtDecU64Bits(v.a));
+            return;
+        }
+        if t == RT_TAG_FLOAT {
+            parts.push(rtDisplayFloat(Float.fromBits(v.a)));
+            return;
+        }
+        if t == RT_TAG_BOOL {
+            if v.a != 0 {
+                parts.push("true");
+            } else {
+                parts.push("false");
+            }
+            return;
+        }
+        if t == RT_TAG_STR {
+            parts.push(this.lossyText(v.bytes));
+            return;
+        }
+        if t == RT_TAG_NULL {
+            parts.push("null");
+            return;
+        }
+        if t == RT_TAG_ARRAY {
+            if depth >= RT_PRETTY_MAX_DEPTH {
+                parts.push("...");
+                return;
+            }
+            if this.stackHas(0, v.a, 0, 0) {
+                parts.push("<cycle>");
+                return;
+            }
+            let got = this.ctx.arrays.elemsOf(v.a);
+            if !got.ok {
+                parts.push("<unknown>");
+                return;
+            }
+            this.stackPush(0, v.a, 0, 0);
+            parts.push("[");
+            let i = 0;
+            while i < got.elems.length() {
+                if i > 0 {
+                    parts.push(", ");
+                }
+                this.prettyInto(got.elems[i], depth + 1, parts);
+                i = i + 1;
+            }
+            parts.push("]");
+            this.stackPop();
+            return;
+        }
+        if t == RT_TAG_OBJ {
+            this.prettyObj(v.a, v.b, depth, parts);
+            return;
+        }
+        if t == RT_TAG_STRUCT {
+            if depth >= RT_PRETTY_MAX_DEPTH {
+                parts.push("...");
+                return;
+            }
+            let dig = RtValues.digest(v, 0);
+            if this.stackHas(2, v.a, dig, 0) {
+                parts.push("<cycle>");
+                return;
+            }
+            this.stackPush(2, v.a, dig, 0);
+            let full = this.ctx.classFullName(v.a);
+            let name = "Unknown";
+            if full.ok {
+                name = rtPrettyShortName(full.text);
+            }
+            parts.push(name);
+            parts.push(rtPrettyBraceOpen());
+            let i = 0;
+            while i < v.items.length() {
+                if i > 0 {
+                    parts.push(", ");
+                }
+                let fname = this.ctx.fieldNameOf(v.a, i);
+                if fname.ok {
+                    parts.push(fname.text);
+                } else {
+                    parts.push("?");
+                }
+                parts.push(": ");
+                this.prettyInto(v.items[i], depth + 1, parts);
+                i = i + 1;
+            }
+            parts.push(rtPrettyBraceClose());
+            this.stackPop();
+            return;
+        }
+        if t == RT_TAG_ENUM {
+            if depth >= RT_PRETTY_MAX_DEPTH {
+                parts.push("...");
+                return;
+            }
+            let dig2 = RtValues.digest(v, 0);
+            if this.stackHas(3, v.a, v.b, dig2) {
+                parts.push("<cycle>");
+                return;
+            }
+            this.stackPush(3, v.a, v.b, dig2);
+            let vname = this.ctx.variantNameOf(v.a, v.b);
+            if vname.ok {
+                parts.push(rtPrettyShortName(vname.text));
+            } else {
+                parts.push(rtPrettyShortName(this.lossyText(v.bytes)));
+            }
+            if v.items.length() > 0 {
+                parts.push("(");
+                let i = 0;
+                while i < v.items.length() {
+                    if i > 0 {
+                        parts.push(", ");
+                    }
+                    this.prettyInto(v.items[i], depth + 1, parts);
+                    i = i + 1;
+                }
+                parts.push(")");
+            }
+            this.stackPop();
+            return;
+        }
+        if t == RT_TAG_GENREF {
+            if v.a == 0 {
+                parts.push("<empty>");
+                return;
+            }
+            let cls = this.ctx.arena.getClass(v.b, v.c);
+            if !cls.ok {
+                parts.push("null");
+                return;
+            }
+            this.prettyObj(v.b, v.c, depth, parts);
+            return;
+        }
+        if t == RT_TAG_RANGE {
+            parts.push(v.a.toString());
+            parts.push("..");
+            parts.push(v.b.toString());
+            return;
+        }
+        if t == RT_TAG_ERROR {
+            parts.push(v.text);
+            return;
+        }
+        if t == RT_TAG_CLOSURE {
+            parts.push("<fn>");
+            return;
+        }
+        if t == RT_TAG_POINTER {
+            parts.push("<ptr#" + v.a.toString() + ">");
+            return;
+        }
+        if t == RT_TAG_STACKTOKEN {
+            parts.push("<stack#" + v.a.toString() + ">");
+            return;
+        }
+        if t == RT_TAG_VEC4F {
+            parts.push("Vec4f(" + rtDisplayF32(Float32.fromBits(v.a)) + ", " + rtDisplayF32(Float32.fromBits(v.b)) + ", " + rtDisplayF32(Float32.fromBits(v.c)) + ", " + rtDisplayF32(Float32.fromBits(v.d)) + ")");
+            return;
+        }
+        if t == RT_TAG_VEC4I {
+            parts.push("Vec4i(" + v.a.toString() + ", " + v.b.toString() + ", " + v.c.toString() + ", " + v.d.toString() + ")");
+            return;
+        }
+        if t == RT_TAG_MODULE {
+            parts.push("<" + this.lossyText(v.bytes) + ">");
+            return;
+        }
+        parts.push("<" + this.lossyText(v.bytes) + ">");
+    }
+
+    fn prettyObj(slot: Int, epoch: Int, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        if this.stackHas(1, slot, epoch, 0) {
+            parts.push("<cycle>");
+            return;
+        }
+        let cls = this.ctx.arena.getClass(slot, epoch);
+        if !cls.ok {
+            parts.push("null");
+            return;
+        }
+        let classIdx = cls.value;
+        if this.ctx.hasNamespaceOfClass(classIdx) {
+            this.stackPush(1, slot, epoch, 0);
+            this.prettyNamespace(this.ctx.namespaceOfClass(classIdx), depth, parts);
+            this.stackPop();
+            return;
+        }
+        let full = this.ctx.classFullName(classIdx);
+        let name = "Unknown";
+        if full.ok {
+            name = rtPrettyShortName(full.text);
+        }
+        if name == "Map" {
+            this.stackPush(1, slot, epoch, 0);
+            this.prettyGmap(slot, epoch, classIdx, depth, parts);
+            this.stackPop();
+            return;
+        }
+        if name == "Set" {
+            this.stackPush(1, slot, epoch, 0);
+            this.prettySet(slot, epoch, classIdx, depth, parts);
+            this.stackPop();
+            return;
+        }
+        let got = this.ctx.arena.fields(slot, epoch);
+        if !got.ok {
+            parts.push("null");
+            return;
+        }
+        this.stackPush(1, slot, epoch, 0);
+        parts.push(name);
+        parts.push(rtPrettyBraceOpen());
+        let i = 0;
+        while i < got.fields.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            let fname = this.ctx.fieldNameOf(classIdx, i);
+            if fname.ok {
+                parts.push(fname.text);
+            } else {
+                parts.push("?");
+            }
+            parts.push(": ");
+            this.prettyInto(got.fields[i], depth + 1, parts);
+            i = i + 1;
+        }
+        parts.push(rtPrettyBraceClose());
+        this.stackPop();
+    }
+
+    fn prettyNamespace(ns: RtPrettyValueNamespace, depth: Int, parts: Array<String>): Void {
+        if depth >= RT_PRETTY_MAX_DEPTH {
+            parts.push("...");
+            return;
+        }
+        parts.push("[Module ");
+        parts.push(ns.alias);
+        if ns.names.length() == 0 {
+            parts.push("] " + rtPrettyBraceOpen() + rtPrettyBraceClose());
+            return;
+        }
+        parts.push("] " + rtPrettyBraceOpen() + " ");
+        let i = 0;
+        while i < ns.names.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            parts.push(ns.names[i]);
+            parts.push(": ");
+            let k = ns.kinds[i];
+            if k == 0 {
+                parts.push("[Function: " + ns.names[i] + "]");
+            } else if k == 1 {
+                parts.push("[Class: " + ns.names[i] + "]");
+            } else if k == 2 {
+                parts.push("[Enum: " + ns.names[i] + "]");
+            } else if k == 3 {
+                this.prettyInto(ns.vals[i], depth + 1, parts);
+            } else {
+                parts.push("<unknown>");
+            }
+            i = i + 1;
+        }
+        parts.push(" " + rtPrettyBraceClose());
+    }
+
+    fn mapHandleOf(slot: Int, epoch: Int, classIdx: Int): Int {
+        let pos = this.ctx.fieldPositionOf(classIdx, "handle");
+        if pos < 0 {
+            return -1;
+        }
+        let got = this.ctx.arena.fields(slot, epoch);
+        if !got.ok || pos >= got.fields.length() {
+            return -1;
+        }
+        let f = got.fields[pos];
+        if f.tag != RT_TAG_INT {
+            return -1;
+        }
+        return f.a;
+    }
+
+    fn prettyGmap(slot: Int, epoch: Int, classIdx: Int, depth: Int, parts: Array<String>): Void {
+        let handle = this.mapHandleOf(slot, epoch, classIdx);
+        if handle == -1 || handle == 0 {
+            if handle == -1 {
+                parts.push(rtPrettyBraceOpen() + rtPrettyBraceClose());
+                return;
+            }
+        }
+        let entries = this.ctx.gmaps.activeEntries(handle);
+        if !entries.ok {
+            parts.push(rtPrettyBraceOpen() + rtPrettyBraceClose());
+            return;
+        }
+        parts.push(rtPrettyBraceOpen());
+        let i = 0;
+        while i < entries.keys.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            this.keyValueInto(entries.keys[i], depth, parts);
+            parts.push(": ");
+            this.prettyInto(entries.vals[i], depth + 1, parts);
+            i = i + 1;
+        }
+        parts.push(rtPrettyBraceClose());
+    }
+
+    fn prettySet(slot: Int, epoch: Int, classIdx: Int, depth: Int, parts: Array<String>): Void {
+        let miss = "Set" + rtPrettyBraceOpen() + "..." + rtPrettyBraceClose();
+        let pos = this.ctx.fieldPositionOf(classIdx, "inner");
+        if pos < 0 {
+            parts.push(miss);
+            return;
+        }
+        let got = this.ctx.arena.fields(slot, epoch);
+        if !got.ok || pos >= got.fields.length() {
+            parts.push(miss);
+            return;
+        }
+        let inner = got.fields[pos];
+        if inner.tag != RT_TAG_OBJ {
+            parts.push(miss);
+            return;
+        }
+        let mcls = this.ctx.arena.getClass(inner.a, inner.b);
+        if !mcls.ok {
+            parts.push(miss);
+            return;
+        }
+        let handle = this.mapHandleOf(inner.a, inner.b, mcls.value);
+        if handle == -1 {
+            parts.push(miss);
+            return;
+        }
+        let entries = this.ctx.gmaps.activeEntries(handle);
+        if !entries.ok {
+            parts.push(miss);
+            return;
+        }
+        parts.push("[");
+        let i = 0;
+        while i < entries.keys.length() {
+            if i > 0 {
+                parts.push(", ");
+            }
+            this.keyValueInto(entries.keys[i], depth, parts);
+            i = i + 1;
+        }
+        parts.push("]");
+    }
+
+    fn keyValueInto(k: RtGMapKey, depth: Int, parts: Array<String>): Void {
+        if k.tag == 0 {
+            parts.push(k.a.toString());
+            return;
+        }
+        if k.tag == 1 {
+            parts.push(rtDisplayFloat(Float.fromBits(k.a)));
+            return;
+        }
+        if k.tag == 2 {
+            if k.a != 0 {
+                parts.push("true");
+            } else {
+                parts.push("false");
+            }
+            return;
+        }
+        if k.tag == 3 {
+            parts.push(this.lossyText(k.bytes));
+            return;
+        }
+        this.prettyObj(k.a, k.b, depth, parts);
+    }
+}

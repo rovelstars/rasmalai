@@ -1,0 +1,105 @@
+//! Phase 10ac perf smoke: pretty throughput over the largest
+//! bench structures (native: 10 mids x 50 leaves x 50 ints,
+//! 10 queries; value: depth-6 binary struct tree, 2000 queries).
+//! Mirrors the oracle bench mode under target/10ac-out/ exactly,
+//! including the dump byte checksums.
+import {
+    RtAnyDecode,
+    RtArena,
+    RtArrayTable,
+    RtGenericMapTable,
+    RtHeapModel,
+    RtPrettyCtx,
+    RtPrettyPlain,
+    RtValue,
+    RtValuePretty,
+    RtValues
+} from "../lib";
+import { ByteBuffer } from "@std/bytes";
+
+fn hexOfText(text: String): String {
+    let bytes = ByteBuffer.fromString(text).toArray();
+    let digits = "0123456789abcdef";
+    let s = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        s = s + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn dumpLineSum(sum: Int, idx: Int, text: String): Int {
+    let line = "q" + idx.toString() + " " + hexOfText(text) + "\n";
+    let bytes = ByteBuffer.fromString(line).toArray();
+    let total = sum;
+    let i = 0;
+    while i < bytes.length() {
+        total = total + bytes[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+test fn benchPrettyNativeChecksum(): Void {
+    let p = new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+    let leafElems: Array<Int> = [];
+    let li = 0;
+    while li < 50 {
+        leafElems.push(li);
+        li = li + 1;
+    }
+    let leaf = p.decode.model.allocArray(8, 0, leafElems);
+    p.noteArrayKind(leaf, 1, 0);
+    let midElems: Array<Int> = [];
+    let mi = 0;
+    while mi < 50 {
+        midElems.push(leaf);
+        mi = mi + 1;
+    }
+    let mid = p.decode.model.allocArray(8, 0, midElems);
+    p.noteArrayKind(mid, 6, 0);
+    let topElems: Array<Int> = [];
+    let ti = 0;
+    while ti < 10 {
+        topElems.push(mid);
+        ti = ti + 1;
+    }
+    let top = p.decode.model.allocArray(8, 0, topElems);
+    p.noteArrayKind(top, 6, 0);
+    let checksum = 0;
+    let q = 0;
+    while q < 10 {
+        checksum = dumpLineSum(checksum, q, p.prettyAnyPlain(top));
+        q = q + 1;
+    }
+    assert(checksum == 109478045, "native bench checksum matches oracle");
+}
+
+test fn benchPrettyValueChecksum(): Void {
+    let ctx = RtPrettyCtx.empty(new RtArena(), new RtArrayTable(), new RtGenericMapTable());
+    ctx.classPresent.push(false);
+    ctx.classPresent.push(true);
+    ctx.classNames.push("");
+    ctx.classNames.push("mod.B");
+    let emptyFields: Array<String> = [];
+    ctx.classFields.push(emptyFields);
+    let fields: Array<String> = ["a", "b"];
+    ctx.classFields.push(fields);
+    let pretty = new RtValuePretty(ctx);
+    let cur: RtValue = RtValues.structOf(1, [RtValues.intOf(1)]);
+    let lvl = 0;
+    while lvl < 6 {
+        let pair: Array<RtValue> = [cur, cur];
+        cur = RtValues.structOf(1, pair);
+        lvl = lvl + 1;
+    }
+    let checksum = 0;
+    let q = 0;
+    while q < 2000 {
+        checksum = dumpLineSum(checksum, q, pretty.pretty(cur));
+        q = q + 1;
+    }
+    assert(checksum == 26900720, "value bench checksum matches oracle");
+}

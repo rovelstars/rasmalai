@@ -1,0 +1,83 @@
+cclass 1 6d6f642e506f696e74 78,79
+cclass 2 7374642e4d6170 68616e646c65
+cclass 3 7374642e536574 696e6e6572
+cclass 4 6d6f642e426f78 76616c
+cclass 5 6d6f642e4e73 68616e646c65
+cenum 0 6d6f642e4f70742e536f6d65,6d6f642e4f70742e4e6f6e65
+vi i1 1
+vi i3 3
+vi i5 5
+vs sv 76
+vs sk 6b
+vz zz
+oslot o1 1 i1,sv
+vobj vo1 o1
+q vo1
+vgen g1 o1
+q g1
+vgen g0 none 7
+q g0
+oslot bx 4 zz
+vobj vbx bx
+vset bx 0 vbx
+q vbx
+oslot ma 4 zz
+oslot mb 4 zz
+vobj vma ma
+vobj vmb mb
+vset ma 0 vmb
+vset mb 0 vma
+q vma
+vobjdead dead1 99 1
+q dead1
+vobjdead dead2 o1 99
+q dead2
+gmk h1
+gset h1 ki5 sv
+gset h1 ks6b i3
+oslot mo 2 zz
+vhandle vh1 h1
+vset mo 0 vh1
+vobj vmo mo
+q vmo
+gmk h2
+gset h2 kf4607182418800017408 i1
+gset h2 kb1 i3
+gset h2 kb0 i5
+gset h2 ki-7 sv
+vhandle vh2 h2
+oslot mo2 2 vh2
+vobj vmo2 mo2
+q vmo2
+gmk h3
+oslot mo3 2 zz
+vhandle vh3 h3
+vset mo3 0 vh3
+vobj vmo3 mo3
+gset h3 komo3 i1
+q vmo3
+oslot so 3 vmo
+vobj vso so
+q vso
+oslot sb 3 i1
+vobj vsb sb
+q vsb
+oslot sb2 3 zz
+vobj vsb2 sb2
+q vsb2
+oslot mw 2 sv
+vobj vmw mw
+q vmw
+vi i999 999
+oslot mu 2 i999
+vobj vmu mu
+q vmu
+cns 5 616c 72756e.0.-,506f696e74.1.-,636f756e74.3.i1
+oslot nso 5 vh1
+vobj vnso nso
+q vnso
+cclass 6 6d6f642e456d707479 68616e646c65
+cns 6 656d707479 -
+oslot eso 6 vh1
+vobj veso eso
+q veso

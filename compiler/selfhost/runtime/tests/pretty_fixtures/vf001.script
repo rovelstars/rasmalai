@@ -1,0 +1,50 @@
+cclass 1 6d6f642e506f696e74 78,79
+cclass 2 7374642e4d6170 68616e646c65
+cclass 3 7374642e536574 696e6e6572
+cclass 4 6d6f642e426f78 76616c
+cclass 5 6d6f642e4e73 68616e646c65
+cenum 0 6d6f642e4f70742e536f6d65,6d6f642e4f70742e4e6f6e65
+vi i1 1
+vi i42 42
+vs sa 61
+vs sz 7a
+vstruct st1 1 i1,sa
+q st1
+vstruct st2 99 i1
+q st2
+vstruct st3 1 -
+q st3
+vstruct st4 1 i1,i42,sa
+q st4
+vstruct inner 4 i42
+vstruct outer 4 inner,inner
+q outer
+venum e1 0 0 6d6f642e4f70742e4e6f6e65 i42
+q e1
+venum e2 0 9 6d6f642e4f70742e4e6f6e65 -
+q e2
+venum e3 9 0 612e622e44656570 i1
+q e3
+venum e4 0 1 7a7a7a -
+q e4
+vtab t1 i1,sa
+varrid a1 t1
+q a1
+vtabself tself
+varrid aself tself
+q aself
+vtab tout a1,a1
+varrid aout tout
+q aout
+vtab d1 i42
+varrid ad1 d1
+vtab d2 ad1
+varrid ad2 d2
+vtab d3 ad2
+varrid ad3 d3
+vtab d4 ad3
+varrid ad4 d4
+q ad4
+q ad3
+q ad2
+q ad1

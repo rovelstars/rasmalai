@@ -6657,3 +6657,275 @@ image consumers outside collections (`pretty` plain
 decoding over `RtAnyDecode`), or the closure capture
 descriptor pocket (`CLOSURE_DESCS`) whose capture
 release cascade consumes the same decode surface.
+
+## Slice 10ac boundary (recorded before coding)
+
+Survey of the two Rust pretty surfaces at HEAD 4fe15542. There are
+two, and they are twins with different inputs; the 10d deferral
+named the first, this slice ports both plain paths.
+
+- `value.rs` `Value::pretty` over a `PrettyCtx` (module, arena,
+  array table, generic map table, color): the interpreter side.
+  Scalars paint through the same dec helpers and `fmt_float_into`
+  as the native side. `PRETTY_MAX_DEPTH` is 3 in both files.
+  Depth cuts composite entry (`...`), the cycle check runs after
+  the depth check, and the cycle stack pops on every exit, so a
+  shared subtree off the current path reprints in full (no
+  memoization). Cycle identities: array id, obj slot+epoch, and
+  for struct/enum a digest of the value itself (`PrettyId::Struct`
+  / `PrettyId::Enum` carry `value_digest(self, 0)`), so two equal
+  structs nested inside themselves read as a cycle even when
+  they are distinct allocations; that false-positive shape is
+  transcribed, not fixed. Strings print raw (no quotes, no
+  escaping; `str_tok` only paints). The descriptor-dependent
+  arms are: obj/struct class name and field names from the
+  module, enum variant name from the module (falling back to the
+  name carried in the enum value), namespace exports, and the
+  Map/Set special cases keyed by short class name with the
+  `handle`/`inner` field positions from the class descriptor.
+  Every other arm (scalars, range, error message, module text,
+  pointer/stack tokens, vec4, closure `<fn>`, genref delegation
+  at the same depth, unknown array id `<unknown>`, dead obj/fields
+  `null`) is descriptor-free.
+- `native/pretty.rs` `Walker` over raw heap words: the native
+  side. Entry `fmt_any`: word 0 is `null`; a registered Any box
+  (or the inline scratch image) decodes by marker (int/uint/bool/
+  float bits, else string payload or `null` for a zero payload);
+  a heap-tracked kind dispatches str (lossy UTF-8, raw)/array/
+  obj/enum/`<fn>`; then the noted array-kind word, then the enum
+  instance word (bit 63), then class index 0 reads as a string,
+  a noted class renders as an object, anything else is
+  `<unknown>`. Element rendering by noted kind (`KIND_*` 1/2/3/4/
+  5/6/7/8/10, anything else falls back to `fmt_any`), a zero word
+  under str/array/obj/enum kinds is `null`, scalars ignore depth,
+  and composites cut at depth 3 then cycle by pointer identity.
+  Descriptor-dependent arms: class fields (`CLASS_FIELDS`, parsed
+  `name:kinds` pairs, first note wins), enum schema
+  (`ENUM_SCHEMA`, `Name:kind,kind` per variant), namespaces
+  (`NAMESPACES`, `alias|name:kind,...` with the `\\p \\s \\c \\m \\e \\\\`
+  unescape set), type names for obj rendering and the Map/Set
+  short-name specials, and the generic-map snapshot behind a
+  `handle` field. The noted array-kind word (magic `0x4B4E` at
+  bits 48+, kind byte, aux) is a memory word in Rust; here it is
+  an explicit per-address note, the same modeled-cell boundary
+  as 10aa/10ab.
+
+Port shape, top-down:
+
+1. `RtPrettyPlain` in `lib.rnx` over `RtAnyDecode` (composition,
+   so the 10aa/10ab fixtures stay byte-identical): dec helpers,
+   `shortName`, `parsePairs`, `fieldKindOf`, kind-word pack/
+   unpack, the three note registries (first note wins, exactly
+   as the Rust maps), explicit type-name and modeled generic-map
+   snapshot tables, and the Walker transcription with color off
+   (`prettyAnyPlain`, `prettyScalarTagged`). String bytes come
+   from the modeled pool and pass the 10d lossy conversion
+   before printing, matching `from_utf8_lossy(str_bytes(..))`.
+   Object/array/enum cell words come from `RtHeapModel` cells.
+   The modeled gmap snapshot replaces `gmap_state(live).snapshot()`
+   plus its retain/release side effects (named: releases are
+   substrate accounting, not text decisions).
+2. `RtValuePretty` in `lib.rnx` over an explicit context
+   (`RtArena`, `RtArrayTable`, `RtGenericMapTable` plus name
+   tables in the `RtValues.typeTag` precedent): class full names
+   and field names per class, enum variant names per enum,
+   namespace rows keyed by class full name. Missing descriptors
+   follow the Rust fallbacks (`Unknown`, `?`, the enum value's
+   carried name). Floats reuse the 10d display machinery
+   (`rtDisplayFloat`); the hosted `fmt_float_into` and the Rust
+   `Display` float arm are the same rule (integral finite values
+   take one decimal), and freestanding `fmt_float_into` is the
+   plain Rust spelling, named as a divergence if the corpus
+   ever targets the freestanding build. Struct/enum cycle
+   identity uses the landed `RtValues.digest`.
+3. Closure capture descriptors do not fall out of either walker
+   (both print `<fn>` without reading captures); deferred to
+   their own slice as before.
+
+Out: color rendering and its env/tty profile substrate
+(`pretty_any_colored`, `rnx_io_pretty`; the plain walker is the
+landed surface and the Rust color tests for dec/short-name are
+ported without the paint arms), machine/exec dispatch wiring,
+the `pretty_untrack` write (Rust substrate; the modeled
+untrack event already exists in 10aa), and any Rust edit.
+
+Equivalence: a Rust oracle under `target/10ac-out/` includes
+the real `native/pretty.rs` walker decisions and the real
+`value.rs` pretty decisions over modeled backing tables (the
+10aa/10ab extraction method), generating corpora over scalar
+edges, float bit patterns, string bytes (control, unicode,
+invalid UTF-8), nested arrays/objects past depth 3, shared and
+cyclic subtrees (pointer cycles native-side, id/digest cycles
+value-side), noted-kind element rendering including unknown
+kinds and zero words, enum schema hit/miss, namespace exports
+of every kind, Map/Set shapes, and missing-descriptor fallbacks.
+Coverage counts are asserted in-test; the Rust `#[cfg(test)]`
+suites port 1:1 for the plain surface (dec helpers, short name,
+boxed scalar edges, key-color test reduced to its plain half is
+noted where it happens).
+
+## Slice 10ac: pretty plain decoding (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtPrettyPlain` in `lib.rnx` (+1,713 lines with item 2) wraps
+   `RtAnyDecode` by composition and transcribes the native
+   `Walker` with color off: `prettyAnyPlain` (the unit word, a
+   registered or inline-scratch Any box by marker, heap-tracked
+   kind dispatch, noted array-kind word, enum instance word,
+   class-index fallbacks), `prettyScalarTagged`, and the noted
+   element kinds (`KIND_*` 1/2/3/4/5/6/7/8/10, anything else back
+   to `fmt_any`). Depth cuts composite entry at 3 before the
+   cycle check, the pointer stack pops on every exit (shared
+   subtrees reprint), scalars ignore depth, and zero words under
+   str/array/obj/enum kinds read `null`. Strings print raw after
+   the 10d lossy conversion (no quotes, no escaping anywhere in
+   either Rust walker). The three note registries transcribe
+   with first-note-wins over the Rust maps (`rnx_note_fields`,
+   `rnx_note_enum`, `rnx_note_namespace`, including the
+   `split_escaped`/`unescape` pair and the `int=`/`bool=`/
+   `float=`/`str=` export kinds), plus explicit modeled tables
+   for the noted array-kind word, obj class index, type names,
+   enum instance words, and generic-map snapshots. The modeled
+   gmap/set snapshot replaces `gmap_state(live).snapshot()` and
+   drops the per-pair `rnx_any_release` calls (substrate
+   accounting, not text decisions).
+2. `RtValuePretty` over `RtPrettyCtx` (the landed `RtArena`,
+   `RtArrayTable`, `RtGenericMapTable` plus explicit descriptor
+   tables in the `typeTag` precedent: class presence/names/field
+   names, enum variant names, namespace rows keyed by class
+   index with const values held as `RtValue`s) transcribes the
+   `value.rs` pretty arms: scalars through the 10d display
+   machinery (hosted `fmt_float_into` and the Rust float display
+   arm are the same rule, verified in the corpus), arrays from
+   the table with `<unknown>` for a dead id, struct/enum cycle
+   identity by the landed `RtValues.digest`, obj rendering with
+   the Rust fallbacks (`Unknown`, `?`, dead slot or fields as
+   `null`), Map/Set through the `handle`/`inner` field positions,
+   genref delegation at the same depth, and the descriptor-free
+   arms (range, pointer/stack tokens, vec4, error message,
+   module text, closure `<fn>`) byte-identical to their display
+   formulas. Color stays off on both sides.
+3. Closure capture descriptors did not fall out: both walkers
+   print `<fn>` without reading captures. Deferred unchanged.
+
+Equivalence evidence:
+
+- The oracle (`target/10ac-out/oracle.rs`, sources kept,
+  binary and generated dumps removed) transcribes both Rust
+  walkers over modeled backing tables and executes script
+  fixtures (`tests/pretty_fixtures/`, 9 scripts + 9 dumps,
+  156 queries). `tests/pretty_oracle.rnx` interprets the same
+  scripts over `RtPrettyPlain`/`RtValuePretty`: native scalars
+  and boxes (inline bounds, u64 max, float bit patterns
+  including signaling NaN patterns and subnormal 5e-324
+  bits), string lossy edges (control bytes, euro sign, each
+  maximal-subpart failure shape), every noted element kind
+  plus unknown-kind fallback, depth chains cutting at exactly
+  3 with scalars still printing at depth 3, self and mutual
+  pointer cycles, a cycle hidden behind the depth cap reading
+  `...`, shared-subtree reprints, obj/enum/namespace/Map/Set
+  descriptor hits and misses, first-note-wins registries, and
+  every value-side arm including digest-cycle shapes, dead
+  slots by slot and by epoch, and all gmap key kinds. All 156
+  dumps match byte for byte; coverage markers (`<cycle>`,
+  `...`, `<unknown>`, `Unknown`, `[Module `, `<fn>`, `null`,
+  `NaN`, `inf`, `Set{...}`, u64 max, i64 min) are counted from
+  the decoded dumps and asserted in-test. The gated direction
+  (`RNX_10AC_DUMP_DIR`) diffed identical against the fixtures.
+- Directed tests in `tests/pretty.rnx` (23 tests): the Rust
+  plain-surface tests ported 1:1 (`dec_helpers_match_to_string`
+  as int/uint element arrays at the i64/u64 edges,
+  `short_name_takes_suffix_without_allocating`,
+  `plain_scalars_have_no_escapes`, `pretty_boxed_int_edges`,
+  `pretty_boxed_float_edges` including the
+  `pretty_scalar_tagged` float pins), plus pins for the lossy
+  string shapes, depth and cycle edges on both sides, element
+  kind rendering, descriptor fallbacks, registry parsers
+  (`parsePairs`, `fieldKindOf` including the invalid `enum:`
+  aux sentinel, kind-word pack/unpack and the below-2^40
+  array-kind guard), and the value-side tables for arrays,
+  objects, maps, sets and namespaces. The color-only Rust
+  tests (profile rules, tty caches, walker key paint) stay
+  Rust-side; their plain halves are the plain walker tests.
+- Regression: bounded `rnx test --project runtime` passes 493
+  tests (466 prior + 23 directed + oracle corpus and gated +
+  2 bench), from both the package directory and
+  `compiler/selfhost`. The 10b/10d oracle suites pass unchanged
+  in the full run, so the shared display/digest paths are
+  untouched.
+
+Perf: same constructions and query counts on both sides with
+equal dump checksums. Native: 10 queries over a
+10-mid/50-leaf/50-int tree (250,000 element visits per query);
+Rust oracle bench mode (build plus queries) 31 ms, rnx bench
+(`tests/bench_pretty.rnx`, JIT) about 3.5 s single-test time,
+checksum `109478045` both sides. Value: 2,000 queries over a
+depth-6 binary struct tree (digest recomputed per struct
+node); Rust oracle 16 ms, rnx about 165 ms, checksum
+`26900720` both sides. The native gap is dominated by
+per-element part pushes and the final join (the oracle bench
+at the original 20x100x100 scale took 494 ms in Rust and did
+not finish in 180 s in rnx, which is why the landed bench uses
+the smaller tree); the decisions and output bytes are
+identical either way.
+
+Deviations and findings:
+
+- Strings are never escaped by either Rust walker: control
+  bytes, braces, commas and quotes print raw inside the
+  surrounding structural punctuation. The corpus pins this;
+  any caller needing quoted output does not get it from
+  pretty in Rust today either.
+- Struct/enum cycle identity is `value_digest(self, 0)`, so
+  the cycle arm can only fire on a digest collision between a
+  value and a strict subterm: equal sibling structs reprint
+  (stack pops), and a struct nested in itself reprints at
+  every level until the depth cap. Transcribed and pinned in
+  both corpora; the arm is effectively dead code in Rust too.
+- The depth check runs before the cycle check, so a cycle
+  that first reappears at depth 3 prints `...`, not
+  `<cycle>`. Pinned.
+- A tracked object with a noted class but no noted fields
+  prints `Name{...}` (native) while the same shape through
+  `fmt_any` on an untracked word prints `<unknown>`; both
+  shapes are pinned separately.
+- Nested array literals as constructor arguments for nested
+  tables corrupted the heap in this slice's first test draft
+  (`rnx_free size mismatch` at exit, empty field names on
+  readback). Building the tables with pushes fixed it; worth
+  a separate look at nested literal typing for
+  `Array<Array<String>>` parameters. The landed tests build
+  all nested tables by pushes.
+- Freestanding `fmt_float_into` is the plain Rust spelling
+  (no forced one-decimal form); the port follows the hosted
+  rule through the 10d machinery, matching the hosted build
+  both corpora target. Named boundary, not a divergence in
+  the landed surface.
+- No Rust sources were touched and no minimal hook was
+  needed.
+
+Files: `lib.rnx` (+1,713 lines: `RtPrettyPlain`,
+`RtValuePretty`, `RtPrettyCtx`, registry holders, parsers),
+`tests/pretty.rnx` (471), `tests/pretty_oracle.rnx` (633),
+`tests/bench_pretty.rnx` (105), `tests/pretty_fixtures/`
+(18 files), this README section (boundary plus landed).
+Verification: bounded `rnx test --project runtime` (493
+passed, both invocation forms), gated 10ac dumps identical,
+`rnx fmt --check` clean on touched files. No Rust tiers were
+needed (no Rust touched).
+
+Deferred, named: color rendering (`pretty_any_colored`,
+`rnx_io_pretty`, env profile and tty caches), the
+`pretty_untrack` memory write (the modeled untrack event from
+10aa stands), machine/exec dispatch wiring for both walkers,
+the closure capture descriptor pocket (`CLOSURE_DESCS`; the
+capture-release cascade still waits on it), and the
+freestanding float spelling noted above.
+
+Recommended 10ad: the closure capture descriptor pocket
+(`CLOSURE_DESCS` capture/release cascade over the 10ab decode
+surface), now that both pretty readers that consult capture
+shapes only to print `<fn>` are landed; or the `pretty.rs`
+color profile substrate if a consumer needs `rnx_io_pretty`
+parity first.

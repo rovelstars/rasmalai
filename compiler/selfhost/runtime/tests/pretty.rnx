@@ -1,0 +1,471 @@
+//! Phase 10ac directed tests: plain pretty decoding over
+//! RtAnyDecode words (RtPrettyPlain, the native/pretty.rs Walker
+//! with color off) and over RtValue (RtValuePretty, the value.rs
+//! pretty arms over explicit descriptor tables). Rust tests
+//! ported 1:1 for the plain surface: dec helpers, short_name,
+//! boxed int/float edges, plain scalars. The color-only Rust
+//! tests (profile rules, walker key paint, tty caches) stay
+//! Rust-side per the boundary; the plain half of the key test
+//! is the plain walker itself.
+import {
+    RtAnyDecode,
+    RtArena,
+    RtArrayTable,
+    RtGMapKey,
+    RtGenericMapTable,
+    RtHeapModel,
+    RtPrettyCtx,
+    RtPrettyPlain,
+    RtPrettyValueNamespace,
+    RtValue,
+    RtValuePretty,
+    RtValues
+} from "../lib";
+
+fn i64Min(): Int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+fn freshPretty(): RtPrettyPlain {
+    return new RtPrettyPlain(new RtAnyDecode(new RtHeapModel(false, true)));
+}
+
+fn ob(): String {
+    return "\u{7b}";
+}
+
+fn cb(): String {
+    return "\u{7d}";
+}
+
+test fn shortNameSuffix(): Void {
+    assert(RtPrettyPlain.shortName("a.b.Map") == "Map", "short_name dotted");
+    assert(RtPrettyPlain.shortName("Map") == "Map", "short_name plain");
+    assert(RtPrettyPlain.shortName("a.b.") == "", "short_name trailing dot");
+    assert(RtPrettyPlain.shortName("") == "", "short_name empty");
+    assert(RtPrettyPlain.shortName(".x") == "x", "short_name leading dot");
+}
+
+test fn plainNullWord(): Void {
+    let p = freshPretty();
+    assert(p.prettyAnyPlain(0) == "null", "plain scalars have no escapes");
+    assert(p.prettyScalarTagged(0, 3) == "null", "tagged str null");
+    assert(p.prettyScalarTagged(5, 0) == "5", "tagged int");
+    assert(p.prettyScalarTagged(0 - 5, 0) == "-5", "tagged int negative");
+    assert(p.prettyScalarTagged(0, 1) == "false", "tagged bool false");
+    assert(p.prettyScalarTagged(1, 1) == "true", "tagged bool true");
+    assert(p.prettyScalarTagged(7, 1) == "true", "tagged bool nonzero");
+    assert(p.prettyScalarTagged(0, 99) == "null", "tagged fallback any");
+}
+
+test fn decIntArrayEdges(): Void {
+    let p = freshPretty();
+    let lo = i64Min();
+    let vals: Array<Int> = [0, 1, -1, 42, -5, 100, -100, 9223372036854775807, lo, lo + 1];
+    let addr = p.decode.model.allocArray(8, 0, vals);
+    p.noteArrayKind(addr, 1, 0);
+    assert(p.prettyAnyPlain(addr) == "[0, 1, -1, 42, -5, 100, -100, 9223372036854775807, -9223372036854775808, -9223372036854775807]", "dec i64 edges");
+}
+
+test fn decUintArrayEdges(): Void {
+    let p = freshPretty();
+    let vals: Array<Int> = [0, 1, 7, 42, 100, -1, -2];
+    let addr = p.decode.model.allocArray(8, 0, vals);
+    p.noteArrayKind(addr, 10, 0);
+    assert(p.prettyAnyPlain(addr) == "[0, 1, 7, 42, 100, 18446744073709551615, 18446744073709551614]", "dec u64 edges");
+}
+
+test fn boxedIntEdges(): Void {
+    let p = freshPretty();
+    let lo = i64Min();
+    let word = p.decode.anyBox(0, lo);
+    assert(p.prettyAnyPlain(word) == "-9223372036854775808", "boxed i64 min");
+    let maxu = p.decode.anyBox(10, -1);
+    assert(p.prettyAnyPlain(maxu) == "18446744073709551615", "boxed u64 max");
+    let zero = p.decode.anyBox(0, 0);
+    assert(p.prettyAnyPlain(zero) == "0", "boxed zero");
+    let bt = p.decode.anyBox(1, 1);
+    assert(p.prettyAnyPlain(bt) == "true", "boxed bool true");
+    let bf = p.decode.anyBox(1, 9);
+    assert(p.prettyAnyPlain(bf) == "true", "boxed bool payload masked");
+    let fu = p.decode.anyBox(10, 123456789);
+    assert(p.prettyAnyPlain(fu) == "123456789", "boxed uint small");
+}
+
+test fn boxedFloatEdges(): Void {
+    let p = freshPretty();
+    let vals: Array<Float> = [Float(0.0), Float(-0.0), Float(1.0), Float(1.5), Float(-2.25)];
+    let expect: Array<String> = ["0.0", "-0.0", "1.0", "1.5", "-2.25"];
+    let i = 0;
+    while i < vals.length() {
+        let boxed = p.decode.anyBox(2, vals[i].toBits());
+        assert(p.prettyAnyPlain(boxed) == expect[i], "boxed float edge " + expect[i]);
+        i = i + 1;
+    }
+    let inf = p.decode.anyBox(2, Float.fromBits(9218868437227405312).toBits());
+    assert(p.prettyAnyPlain(inf) == "inf", "boxed inf");
+    let ninfBits = (0 - 9223372036854775807 - 1) | 9218868437227405312;
+    let ninf = p.decode.anyBox(2, ninfBits);
+    assert(p.prettyAnyPlain(ninf) == "-inf", "boxed neg inf");
+    let nan = p.decode.anyBox(2, 9221120237041090560);
+    assert(p.prettyAnyPlain(nan) == "NaN", "boxed nan");
+    assert(p.prettyScalarTagged(4607182418800017408, 2) == "1.0", "tagged float one");
+    assert(p.prettyScalarTagged(9221120237041090560, 2) == "NaN", "tagged float nan");
+}
+
+test fn boxedStrAndNullPayload(): Void {
+    let p = freshPretty();
+    let saddr = p.decode.allocStrBytes([104, 105]);
+    let boxed = p.decode.anyBox(3, saddr);
+    assert(p.prettyAnyPlain(boxed) == "hi", "boxed str payload");
+    let zeroBox = p.decode.anyBox(3, 0);
+    assert(p.prettyAnyPlain(zeroBox) == "null", "boxed str zero payload is null");
+}
+
+test fn stringLossyAndRaw(): Void {
+    let p = freshPretty();
+    let raw = p.decode.allocStrBytes([97, 44, 98, 58, 32, 91, 120, 93]);
+    assert(p.prettyAnyPlain(raw) == "a,b: [x]", "string prints raw without quotes");
+    let bytes: Array<Int> = [104, 105, 0, 255, 226, 130, 172, 237, 160, 128, 195];
+    let addr = p.decode.allocStrBytes(bytes);
+    let text = p.prettyAnyPlain(addr);
+    assert(text.slice(0, 2) == "hi", "lossy prefix kept");
+    assert(text.charCodeAt(2) == 0, "lossy keeps nul byte");
+    assert(text.charCodeAt(3) == 65533, "lossy replacement for ff");
+    assert(text.charCodeAt(4) == 8364, "lossy keeps euro sign");
+    assert(text.charCodeAt(5) == 65533, "lossy surrogate lead replaced");
+    assert(text.charCodeAt(6) == 65533, "lossy stray continuation replaced");
+    assert(text.charCodeAt(7) == 65533, "lossy trailing continuation replaced");
+    assert(text.charCodeAt(8) == 65533, "lossy truncated lead replaced");
+    assert(text.length() == 9, "lossy char count");
+}
+
+test fn depthCapArrays(): Void {
+    let p = freshPretty();
+    let a1 = p.decode.model.allocArray(8, 0, [7]);
+    let a2 = p.decode.model.allocArray(8, 0, [a1]);
+    let a3 = p.decode.model.allocArray(8, 0, [a2]);
+    let a4 = p.decode.model.allocArray(8, 0, [a3]);
+    p.noteArrayKind(a1, 1, 0);
+    p.noteArrayKind(a2, 6, 0);
+    p.noteArrayKind(a3, 6, 0);
+    p.noteArrayKind(a4, 6, 0);
+    assert(p.prettyAnyPlain(a4) == "[[[...]]]", "depth cap cuts composite at 3");
+    assert(p.prettyAnyPlain(a2) == "[[7]]", "scalar at depth 3 still prints");
+    assert(p.prettyAnyPlain(a3) == "[[[7]]]", "depth two array renders");
+}
+
+test fn cycleAndSharedArrays(): Void {
+    let p = freshPretty();
+    let cyc = p.decode.model.allocArray(8, 0, []);
+    p.decode.model.setWord(cyc, 0, cyc);
+    p.noteArrayKind(cyc, 6, 0);
+    assert(p.prettyAnyPlain(cyc) == "[<cycle>]", "self cycle");
+    let inner = p.decode.model.allocArray(8, 0, [1, 2]);
+    p.noteArrayKind(inner, 1, 0);
+    let outer = p.decode.model.allocArray(8, 0, [inner, inner]);
+    p.noteArrayKind(outer, 6, 0);
+    assert(p.prettyAnyPlain(outer) == "[[1, 2], [1, 2]]", "shared subtree reprints after pop");
+    let deep = p.decode.model.allocArray(8, 0, [cyc]);
+    p.noteArrayKind(deep, 6, 0);
+    assert(p.prettyAnyPlain(deep) == "[[<cycle>]]", "cycle one level down");
+}
+
+test fn elemKindRendering(): Void {
+    let p = freshPretty();
+    let saddr = p.decode.allocStrBytes([104, 105]);
+    let bools = p.decode.model.allocArray(8, 0, [0, 1, 2]);
+    p.noteArrayKind(bools, 2, 0);
+    assert(p.prettyAnyPlain(bools) == "[false, true, false]", "bool elems mask bit0");
+    let floats = p.decode.model.allocArray(8, 0, [4607182418800017408]);
+    p.noteArrayKind(floats, 3, 0);
+    assert(p.prettyAnyPlain(floats) == "[1.0]", "float elems fmt_float");
+    let strs = p.decode.model.allocArray(8, 0, [saddr, 0]);
+    p.noteArrayKind(strs, 4, 0);
+    assert(p.prettyAnyPlain(strs) == "[hi, null]", "str elems and zero null");
+    let nulls = p.decode.model.allocArray(8, 0, [0]);
+    p.noteArrayKind(nulls, 6, 0);
+    assert(p.prettyAnyPlain(nulls) == "[null]", "array elem zero null");
+    let boxWord = p.decode.anyBox(0, 42);
+    let anys = p.decode.model.allocArray(8, 0, [boxWord]);
+    p.noteArrayKind(anys, 9, 0);
+    assert(p.prettyAnyPlain(anys) == "[42]", "unknown kind falls back to any");
+    let anyKind = p.decode.model.allocArray(8, 0, [boxWord]);
+    p.noteArrayKind(anyKind, 5, 0);
+    assert(p.prettyAnyPlain(anyKind) == "[42]", "any kind decodes box");
+}
+
+test fn objFieldsAndFallbacks(): Void {
+    let p = freshPretty();
+    let saddr = p.decode.allocStrBytes([104, 105]);
+    let obj = p.decode.model.allocObj(2, 0);
+    p.decode.model.setWord(obj, 0, 42);
+    p.decode.model.setWord(obj, 1, saddr);
+    p.noteObjClass(obj, 5);
+    p.noteTypeName(5, "mod.Point");
+    p.noteFields(5, "x:int,name:str");
+    assert(p.prettyAnyPlain(obj) == "Point" + ob() + "x: 42, name: hi" + cb(), "obj fields render");
+    let bare = p.decode.model.allocObj(1, 0);
+    p.noteObjClass(bare, 6);
+    p.noteTypeName(6, "mod.Bare");
+    assert(p.prettyAnyPlain(bare) == "Bare" + ob() + "..." + cb(), "obj without noted fields");
+    let anon = p.decode.model.allocObj(1, 0);
+    p.noteObjClass(anon, 9);
+    assert(p.prettyAnyPlain(anon) == "Unknown" + ob() + "..." + cb(), "tracked obj without type name or fields");
+    let lost = p.decode.model.allocObj(0, 0);
+    p.decode.model.track.untrack(lost);
+    p.noteObjClass(lost, 6);
+    assert(p.prettyAnyPlain(lost) == "<unknown>", "untracked obj with class note but no fields reads unknown");
+}
+
+test fn objCycleAndDepth(): Void {
+    let p = freshPretty();
+    let obj = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(obj, 0, obj);
+    p.noteObjClass(obj, 5);
+    p.noteTypeName(5, "mod.Node");
+    p.noteFields(5, "next:obj");
+    assert(p.prettyAnyPlain(obj) == "Node" + ob() + "next: <cycle>" + cb(), "obj self cycle");
+}
+
+test fn enumSchemaPaths(): Void {
+    let p = freshPretty();
+    let saddr = p.decode.allocStrBytes([120]);
+    let enu = p.decode.model.allocEnum([0, 42, saddr], 0);
+    let instWord = (0 - 9223372036854775807 - 1) | 7;
+    p.noteEnumInst(enu, instWord);
+    p.noteEnumSchema(7, 0, "mod.Var:int,str");
+    assert(p.prettyAnyPlain(enu) == "Var(42, x)", "enum tracked schema payload");
+    let bare = p.decode.model.allocEnum([3, 42], 0);
+    p.noteEnumInst(bare, instWord);
+    assert(p.prettyAnyPlain(bare) == "Unknown", "enum variant without schema");
+    let arr = p.decode.model.allocArray(8, 0, [enu, 0]);
+    p.noteArrayKind(arr, 8, 7);
+    assert(p.prettyAnyPlain(arr) == "[Var(42, x), null]", "enum elems via noted kind and hint");
+    let noInst = p.decode.model.allocEnum([0, 9], 0);
+    let arr2 = p.decode.model.allocArray(8, 0, [noInst]);
+    p.noteArrayKind(arr2, 8, 7);
+    assert(p.prettyAnyPlain(arr2) == "[Var(9, null)]", "enum hint used when inst word absent");
+}
+
+test fn namespaceNativeExports(): Void {
+    let p = freshPretty();
+    let obj = p.decode.model.allocObj(0, 0);
+    p.noteObjClass(obj, 11);
+    p.noteNamespace(11, "al|run:fn,Point:class,Opt:enum,nothing:null,count:int=-7,flag:bool=true,ratio:float=4607182418800017408,label:str=hi\\sthere,mystery:zzz");
+    let expect = "[Module al] " + ob() + " run: [Function: run], Point: [Class: Point], Opt: [Enum: Opt], nothing: null, count: -7, flag: true, ratio: 1.0, label: hi;there, mystery: <unknown> " + cb();
+    assert(p.prettyAnyPlain(obj) == expect, "namespace exports all kinds");
+    let empty = p.decode.model.allocObj(0, 0);
+    p.noteObjClass(empty, 12);
+    p.noteNamespace(12, "empty|");
+    assert(p.prettyAnyPlain(empty) == "[Module empty] " + ob() + cb(), "namespace no exports");
+    let noBar = p.decode.model.allocObj(0, 0);
+    p.noteObjClass(noBar, 13);
+    p.noteNamespace(13, "no separator here");
+    p.noteTypeName(13, "mod.Plain");
+    assert(p.prettyAnyPlain(noBar) == "Plain" + ob() + "..." + cb(), "namespace without pipe is not registered");
+}
+
+test fn mapAndSetNative(): Void {
+    let p = freshPretty();
+    let handle = 777;
+    let kWord = p.decode.anyBox(0, 5);
+    let vWord = p.decode.anyBox(1, 1);
+    let s1 = p.decode.allocStrBytes([118]);
+    let s2 = p.decode.allocStrBytes([107]);
+    p.registerGmap(handle, true, [kWord, s2], [s1, vWord]);
+    let mapObj = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(mapObj, 0, handle);
+    p.noteObjClass(mapObj, 20);
+    p.noteTypeName(20, "std.Map");
+    p.noteFields(20, "handle:int");
+    assert(p.prettyAnyPlain(mapObj) == ob() + "5: v, k: true" + cb(), "native map renders snapshot");
+    let dead = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(dead, 0, 888);
+    p.noteObjClass(dead, 20);
+    p.registerGmap(888, false, [], []);
+    assert(p.prettyAnyPlain(dead) == ob() + cb(), "native map dead live pointer");
+    let inner = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(inner, 0, handle);
+    p.noteObjClass(inner, 20);
+    let setObj = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(setObj, 0, inner);
+    p.noteObjClass(setObj, 21);
+    p.noteTypeName(21, "std.Set");
+    p.noteFields(21, "inner:obj");
+    assert(p.prettyAnyPlain(setObj) == "[5, k]", "native set renders keys");
+    let broken = p.decode.model.allocObj(1, 0);
+    p.decode.model.setWord(broken, 0, 0);
+    p.noteObjClass(broken, 21);
+    assert(p.prettyAnyPlain(broken) == "Set" + ob() + "..." + cb(), "native set missing inner");
+}
+
+test fn closureBoxPrintsFn(): Void {
+    let p = freshPretty();
+    let addr = p.decode.model.allocClosureBox([3, 4], [42, 0]);
+    assert(p.prettyAnyPlain(addr) == "<fn>", "closure box kind prints fn");
+}
+
+test fn registryNotesFirstWinsAndParsers(): Void {
+    let p = freshPretty();
+    p.noteFields(5, "x:int");
+    p.noteFields(5, "y:str");
+    let rows = p.fieldsOf(5);
+    assert(rows.length() == 1 && rows[0].name == "x" && rows[0].kind == "int", "fields first note wins");
+    let parsed = RtPrettyPlain.parsePairs("a:int, b ,c: str,,");
+    assert(parsed.length() == 3, "parse pairs count");
+    assert(parsed[1].name == "b" && parsed[1].kind == "", "parse pairs bare name");
+    assert(parsed[2].kind == "str", "parse pairs kind trimmed");
+    p.noteEnumSchema(7, 0, "mod.Var:int");
+    p.noteEnumSchema(7, 0, "mod.Other:str");
+    assert(p.enumSchemaOf(7, 0).name == "mod.Var", "enum schema first note wins");
+    let fk = RtPrettyPlain.fieldKindOf(" enum:12 ");
+    assert(fk.kind == 8 && fk.aux == 12, "field kind enum aux");
+    let fkBad = RtPrettyPlain.fieldKindOf("enum:xyz");
+    assert(fkBad.kind == 8 && fkBad.aux == -1, "field kind enum invalid aux sentinel");
+    assert(RtPrettyPlain.fieldKindOf("int").kind == 1, "field kind int");
+    assert(RtPrettyPlain.fieldKindOf("obj").kind == 7, "field kind obj");
+    assert(RtPrettyPlain.fieldKindOf("whatever").kind == 5, "field kind fallback any");
+    assert(RtPrettyPlain.unescape("a\\pb\\sc\\md\\ce\\\\f\\qg\\") == "a|b;c,d:e\\f\\qg\\", "unescape set");
+    let split = RtPrettyPlain.splitEscaped("a\\,b,c,", ",");
+    assert(split.length() == 3 && split[0] == "a\\,b" && split[1] == "c" && split[2] == "", "split escaped keeps pair");
+    let word = RtPrettyPlain.packKindWord(6, 1099511627775);
+    let back = RtPrettyPlain.unpackKindWord(word);
+    assert(back.kind == 6 && back.aux == 1099511627775, "kind word round trip");
+    assert(RtPrettyPlain.unpackKindWord(RtPrettyPlain.packKindWord(0, 0)).kind == -1, "kind word zero rejected");
+    assert(RtPrettyPlain.unpackKindWord(RtPrettyPlain.packKindWord(11, 0)).kind == -1, "kind word over range rejected");
+    assert(RtPrettyPlain.unpackKindWord(12345).kind == -1, "kind word magic required");
+    p.noteArrayKind(4096, 6, 0);
+    assert(p.arrayKindOf(4096).kind == -1, "array kind guard below 2^40");
+}
+
+fn valueCtx(): RtPrettyCtx {
+    let arena = new RtArena();
+    let arrays = new RtArrayTable();
+    let gmaps = new RtGenericMapTable();
+    let classPresent: Array<Bool> = [false, true, true, true, true, true];
+    let classNames: Array<String> = ["", "mod.Point", "std.Map", "std.Set", "mod.Box", "mod.Ns"];
+    let classFields: Array<Array<String>> = [];
+    let row0: Array<String> = [];
+    let row1: Array<String> = ["x", "y"];
+    let row2: Array<String> = ["handle"];
+    let row3: Array<String> = ["inner"];
+    let row4: Array<String> = ["val"];
+    let row5: Array<String> = ["handle"];
+    classFields.push(row0);
+    classFields.push(row1);
+    classFields.push(row2);
+    classFields.push(row3);
+    classFields.push(row4);
+    classFields.push(row5);
+    let enumPresent: Array<Bool> = [true];
+    let enumVariants: Array<Array<String>> = [];
+    let variants0: Array<String> = ["mod.Opt.Some", "mod.Opt.None"];
+    enumVariants.push(variants0);
+    let nsClasses: Array<Int> = [5];
+    let nsRows: Array<RtPrettyValueNamespace> = [];
+    let nsNames: Array<String> = ["run", "Point", "count"];
+    let nsKinds: Array<Int> = [0, 1, 3];
+    let nsVals: Array<RtValue> = [RtValues.nullOf(), RtValues.nullOf(), RtValues.intOf(42)];
+    nsRows.push(new RtPrettyValueNamespace("al", nsNames, nsKinds, nsVals));
+    return new RtPrettyCtx(arena, arrays, gmaps, classPresent, classNames, classFields, enumPresent, enumVariants, nsClasses, nsRows);
+}
+
+test fn valueScalarsPlain(): Void {
+    let pretty = new RtValuePretty(valueCtx());
+    assert(pretty.pretty(RtValues.intOf(-5)) == "-5", "value int");
+    assert(pretty.pretty(RtValues.uintOf(-1)) == "18446744073709551615", "value uint");
+    assert(pretty.pretty(RtValues.floatOf(Float(1.0), 0)) == "1.0", "value float one");
+    assert(pretty.pretty(RtValues.floatOf(Float(1.5), 0)) == "1.5", "value float");
+    assert(pretty.pretty(RtValues.floatBitsOf(9221120237041090560, 0)) == "NaN", "value float nan");
+    assert(pretty.pretty(RtValues.floatBitsOf(9218868437227405312, 0)) == "inf", "value float inf");
+    assert(pretty.pretty(RtValues.boolOf(true)) == "true", "value bool");
+    assert(pretty.pretty(RtValues.strOf("hi")) == "hi", "value str raw");
+    let bad = pretty.pretty(RtValues.strBytesOf([255, 97]));
+    assert(bad.charCodeAt(0) == 65533 && bad.slice(1, 2) == "a", "value str lossy");
+    assert(pretty.pretty(RtValues.nullOf()) == "null", "value null");
+    assert(pretty.pretty(RtValues.rangeOf(2, 9, true, 1)) == "2..9", "value range");
+    assert(pretty.pretty(RtValues.pointerOf(77)) == "<ptr#77>", "value pointer");
+    assert(pretty.pretty(RtValues.stackTokenOf(3)) == "<stack#3>", "value stack token");
+    assert(pretty.pretty(RtValues.vec4iOf(1, -2, 3, 4)) == "Vec4i(1, -2, 3, 4)", "value vec4i");
+    assert(pretty.pretty(RtValues.vec4fOf(Float32(2.0), Float32(1.5), Float32(0.0), Float32(-0.0))) == "Vec4f(2, 1.5, 0, -0)", "value vec4f");
+    assert(pretty.pretty(RtValues.closureOf(9, [RtValues.intOf(1)], false, false)) == "<fn>", "value closure");
+    assert(pretty.pretty(RtValues.errorOf("E", "boom")) == "boom", "value error message");
+    assert(pretty.pretty(RtValues.moduleOf("std")) == "<std>", "value module");
+    assert(pretty.pretty(RtValues.genRefNoneOf(4)) == "<empty>", "value genref none");
+}
+
+test fn valueStructAndEnum(): Void {
+    let pretty = new RtValuePretty(valueCtx());
+    let s = RtValues.structOf(1, [RtValues.intOf(1), RtValues.strOf("a")]);
+    assert(pretty.pretty(s) == "Point" + ob() + "x: 1, y: a" + cb(), "value struct fields");
+    let anon = RtValues.structOf(99, [RtValues.intOf(1)]);
+    assert(pretty.pretty(anon) == "Unknown" + ob() + "?: 1" + cb(), "value struct missing descriptor");
+    let someE = RtValues.enumOf(0, 0, "mod.Opt.None", [RtValues.intOf(3)]);
+    assert(pretty.pretty(someE) == "Some(3)", "value enum variant from table");
+    let noneE = RtValues.enumOf(0, 9, "mod.Opt.None", []);
+    assert(pretty.pretty(noneE) == "None", "value enum variant fallback carried name");
+    let nested = RtValues.structOf(4, [RtValues.structOf(4, [RtValues.intOf(7)])]);
+    assert(pretty.pretty(nested) == "Box" + ob() + "val: Box" + ob() + "val: 7" + cb() + cb(), "value struct nested reprints");
+}
+
+test fn valueArrayTablePaths(): Void {
+    let ctx = valueCtx();
+    let pretty = new RtValuePretty(ctx);
+    let innerId = ctx.arrays.allocWith([RtValues.intOf(1), RtValues.intOf(2)]);
+    assert(pretty.pretty(RtValues.arrayOf(innerId)) == "[1, 2]", "value array from table");
+    assert(pretty.pretty(RtValues.arrayOf(999)) == "<unknown>", "value array unknown id");
+    let cycId = ctx.arrays.allocWith([]);
+    ctx.arrays.elemsArr[cycId] = [RtValues.arrayOf(cycId)];
+    assert(pretty.pretty(RtValues.arrayOf(cycId)) == "[<cycle>]", "value array cycle");
+    let outerId = ctx.arrays.allocWith([RtValues.arrayOf(innerId), RtValues.arrayOf(innerId)]);
+    assert(pretty.pretty(RtValues.arrayOf(outerId)) == "[[1, 2], [1, 2]]", "value array shared reprints");
+    let d1 = ctx.arrays.allocWith([RtValues.intOf(7)]);
+    let d2 = ctx.arrays.allocWith([RtValues.arrayOf(d1)]);
+    let d3 = ctx.arrays.allocWith([RtValues.arrayOf(d2)]);
+    let d4 = ctx.arrays.allocWith([RtValues.arrayOf(d3)]);
+    assert(pretty.pretty(RtValues.arrayOf(d4)) == "[[[...]]]", "value array depth cap");
+    assert(pretty.pretty(RtValues.arrayOf(d2)) == "[[7]]", "value array scalar at depth cap edge");
+}
+
+test fn valueObjPaths(): Void {
+    let ctx = valueCtx();
+    let pretty = new RtValuePretty(ctx);
+    let slot = ctx.arena.alloc(1, [RtValues.intOf(1), RtValues.strOf("z")]);
+    let obj = RtValues.objOf(slot.slot, slot.epoch);
+    assert(pretty.pretty(obj) == "Point" + ob() + "x: 1, y: z" + cb(), "value obj fields");
+    assert(pretty.pretty(RtValues.genRefSomeOf(slot.slot, slot.epoch)) == "Point" + ob() + "x: 1, y: z" + cb(), "value genref delegates obj");
+    assert(pretty.pretty(RtValues.objOf(99, 1)) == "null", "value obj dead slot null");
+    assert(pretty.pretty(RtValues.genRefSomeOf(99, 1)) == "null", "value genref dead null");
+    let boxSlot = ctx.arena.alloc(4, [RtValues.nullOf()]);
+    ctx.arena.setField(boxSlot.slot, boxSlot.epoch, 0, RtValues.objOf(boxSlot.slot, boxSlot.epoch));
+    let boxObj = RtValues.objOf(boxSlot.slot, boxSlot.epoch);
+    assert(pretty.pretty(boxObj) == "Box" + ob() + "val: <cycle>" + cb(), "value obj cycle");
+}
+
+test fn valueMapSetNamespace(): Void {
+    let ctx = valueCtx();
+    let pretty = new RtValuePretty(ctx);
+    let handle = ctx.gmaps.alloc();
+    let st = ctx.gmaps.stateOf(handle);
+    assert(st.ok, "gmap state present");
+    st.state.set(new RtGMapKey(0, 5, 0, "", []), RtValues.strOf("v"));
+    st.state.set(new RtGMapKey(3, 0, 0, "k", [107]), RtValues.intOf(2));
+    let mapSlot = ctx.arena.alloc(2, [RtValues.intOf(handle)]);
+    let mapObj = RtValues.objOf(mapSlot.slot, mapSlot.epoch);
+    assert(pretty.pretty(mapObj) == ob() + "5: v, k: 2" + cb(), "value map renders entries");
+    let innerSlot = ctx.arena.alloc(2, [RtValues.intOf(handle)]);
+    let innerObj = RtValues.objOf(innerSlot.slot, innerSlot.epoch);
+    let setSlot = ctx.arena.alloc(3, [innerObj]);
+    let setObj = RtValues.objOf(setSlot.slot, setSlot.epoch);
+    assert(pretty.pretty(setObj) == "[5, k]", "value set renders keys");
+    let brokenSlot = ctx.arena.alloc(3, [RtValues.intOf(1)]);
+    let broken = RtValues.objOf(brokenSlot.slot, brokenSlot.epoch);
+    assert(pretty.pretty(broken) == "Set" + ob() + "..." + cb(), "value set inner not obj");
+    let nsSlot = ctx.arena.alloc(5, [RtValues.intOf(0)]);
+    let nsObj = RtValues.objOf(nsSlot.slot, nsSlot.epoch);
+    let expectNs = "[Module al] " + ob() + " run: [Function: run], Point: [Class: Point], count: 42 " + cb();
+    assert(pretty.pretty(nsObj) == expectNs, "value namespace exports");
+    let emptySlot = ctx.arena.alloc(2, [RtValues.intOf(handle)]);
+    assert(pretty.pretty(RtValues.objOf(emptySlot.slot, emptySlot.epoch)) == ob() + "5: v, k: 2" + cb(), "value map still map");
+}

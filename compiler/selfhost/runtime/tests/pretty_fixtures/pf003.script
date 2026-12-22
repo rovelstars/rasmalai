@@ -1,0 +1,37 @@
+arr c 8 0 -
+nak c 6 0
+setw c 0 ac
+q ac
+arr x 8 0 w1,w2
+nak x 1 0
+arr o 8 0 ax,ax
+nak o 6 0
+q ao
+arr ma 8 0 -
+arr mb 8 0 -
+nak ma 6 0
+nak mb 6 0
+setw ma 0 amb
+setw mb 0 ama
+q ama
+q amb
+arr e0 8 0 -
+arr e1 8 0 ae0
+arr e2 8 0 ae1
+arr e3 8 0 ae2
+nak e0 6 0
+nak e1 6 0
+nak e2 6 0
+nak e3 6 0
+setw e0 0 ae0
+q ae3
+obj oc 1 0
+noc oc 5
+ntname 5 6d6f642e4e6f6465
+nfields 5 6e6578743a6f626a
+setw oc 0 aoc
+q aoc
+enu ec 0 w0,aec
+ninst ec -9223372036854775801
+nenum 7 0 6d6f642e5661723a656e756d3a37
+q aec

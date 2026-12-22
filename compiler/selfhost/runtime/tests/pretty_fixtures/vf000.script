@@ -1,0 +1,58 @@
+vi i0 -5
+vi i1 -9223372036854775808
+vu u0 18446744073709551615
+vu u1 0
+vf f0 0
+vf f1 9223372036854775808
+vf f2 4607182418800017408
+vf f3 4611686018427387904
+vf f4 9221120237041090560
+vf f5 9218868437227405312
+vf f6 5
+vf f7 4532438902780925952
+vb b0 1
+vb b1 0
+vz z0
+vs s0 6869
+vs s1 ff61
+vs s2 -
+vs s3 00e282ac
+vrange r0 -3 9 1 2
+vrange r1 0 0 0 0
+vptr p0 -77
+vstk t0 3
+vvecf v0 1065353216 1069547520 2147483648 2143289344
+vveci v1 1 -2 3 -2147483648
+vclo c0 9 -
+vclo c1 3 i0,s0
+verr e0 546167 626f6f6d3a205b785d
+vmod m0 7374642e636f7265
+q i0
+q i1
+q u0
+q u1
+q f0
+q f1
+q f2
+q f3
+q f4
+q f5
+q f6
+q f7
+q b0
+q b1
+q z0
+q s0
+q s1
+q s2
+q s3
+q r0
+q r1
+q p0
+q t0
+q v0
+q v1
+q c0
+q c1
+q e0
+q m0
