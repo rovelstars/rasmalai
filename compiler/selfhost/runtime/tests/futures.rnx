@@ -1,0 +1,334 @@
+//! Phase 10w directed tests: the Rust native/futures.rs test suite
+//! ported 1:1 (thread and concurrent forms as sequential modeled
+//! forms, named below) over RtFutureSim plus RtSchedSim, plus branch
+//! pins for the invalid-flag, error-flag, validation, and waker
+//! handle paths the Rust suite does not reach.
+import {
+    RtSchedSim,
+    RtFutureSim,
+    RtHeapRoots
+} from "../lib";
+
+fn drainPolls(fut: RtFutureSim, max: Int): Int {
+    let calls = fut.sched.takeNativeCalls(max, 0);
+    let n = 0;
+    let i = 0;
+    while i < calls.length() {
+        let c = calls[i];
+        if c.rawInt {
+            fut.futurePoll(c.value);
+        }
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn countEvent(fut: RtFutureSim, needle: String): Int {
+    let text = fut.eventDump();
+    let commas = text.split(",");
+    let n = 0;
+    let i = 0;
+    while i < commas.length() {
+        if commas[i] == needle {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn startPollsOnceAndReadyDropsFuture(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let id = fut.startPlanned(10, 11, 910000001, 101, 102, true, 0, 1, 1, 42, 0);
+    assert(id > 0, "start returns positive id");
+    assert(fut.pollsOf(id) == 1, "polled once at start");
+    assert(fut.dropsOf(id) == 1, "ready drops the future");
+    assert(fut.futurePoll(id) == -1, "completed future leaves the table");
+    assert(!fut.inTable(id), "entry removed after completion");
+}
+
+test fn wakeFromPollSchedulesAnotherPoll(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000004096, false, 1);
+    let id = fut.startPlanned(task, 11, 910000002, 101, 102, true, 1, 2, 1, 42, 0);
+    assert(id > 0, "start returns id");
+    assert(fut.pollsOf(id) == 1, "one poll at start");
+    assert(fut.dropsOf(id) == 0, "pending keeps the future");
+    assert(drainPolls(fut, 4) == 1, "the during-poll wake queued one poll call");
+    assert(fut.pollsOf(id) == 2, "drain polled again");
+    assert(fut.dropsOf(id) == 1, "second poll completed and dropped");
+}
+
+test fn firstWakeWins(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000008192, false, 1);
+    let id = fut.startPlanned(task, 11, 910000003, 101, 102, true, 2, 3, 1, 42, 0);
+    assert(id > 0, "start returns id");
+    assert(fut.pollsOf(id) == 1, "one poll at start");
+    assert(countEvent(fut, "sigInt:" + task.toString() + ":" + id.toString() + ":0:0") == 1, "first wake queued the poll task");
+    assert(countEvent(fut, "sigInt:" + task.toString() + ":" + id.toString() + ":0:-1") == 1, "second wake coalesced onto the ready task");
+    assert(drainPolls(fut, 4) == 1, "exactly one queued poll call");
+    assert(fut.pollsOf(id) == 2, "still pending before ready_at");
+    assert(fut.futureCancel(id) == 0, "cancel succeeds");
+    assert(fut.dropsOf(id) == 1, "cancel dropped the future once");
+}
+
+test fn helperThreadWakeModeledAsSavedWake(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000012288, false, 1);
+    let id = fut.startPlanned(task, 11, 910000004, 101, 102, true, 0, 2, 1, 42, 0);
+    assert(id > 0, "start returns id");
+    assert(fut.pollsOf(id) == 1, "one poll at start");
+    assert(fut.dropsOf(id) == 0, "pending");
+    assert(fut.wakeSaved(id) == 0, "scripted saved-waker wake queues the poll");
+    assert(drainPolls(fut, 4) == 1, "one queued poll");
+    assert(fut.pollsOf(id) == 2, "second poll ran");
+    assert(fut.dropsOf(id) == 1, "completed and dropped");
+}
+
+test fn cancelDropsFutureAndBlocksLaterWakes(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000016384, false, 1);
+    let id = fut.startPlanned(task, 11, 910000005, 101, 102, true, 0, 2, 1, 42, 0);
+    assert(id > 0, "start returns id");
+    assert(fut.pollsOf(id) == 1, "one poll at start");
+    assert(fut.futureCancel(id) == 0, "cancel succeeds");
+    assert(fut.dropsOf(id) == 1, "cancel dropped once");
+    assert(fut.futurePoll(id) == -1, "cancelled future is gone");
+    assert(fut.wakeSaved(id) == -2, "saved waker sees the dead live flag");
+    assert(drainPolls(fut, 4) == 0, "no poll queued after cancel");
+}
+
+test fn shardedFuturesSequentialBalance(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let i = 0;
+    while i < 200 {
+        let ptr = 920000001 + i * 4096;
+        let id = fut.startPlanned(930000001 + i * 2, 930000002 + i * 2, ptr, 101, 102, true, 0, 1000000, 1, 42, 0);
+        assert(id > 0, "start returns id");
+        assert(fut.pollsOf(id) == 1, "polled once at start");
+        assert(fut.shardIndex(id) >= 0 && fut.shardIndex(id) < 16, "shard in range");
+        assert(fut.inTable(id), "pending stays in table");
+        assert(fut.futurePoll(id) == 0, "extra poll stays pending");
+        assert(fut.pollsOf(id) == 2, "poll count advances");
+        assert(fut.wakeSaved(id) == -1, "unregistered poll task signals -1");
+        assert(fut.futureCancel(id) == 0, "cancel succeeds");
+        assert(fut.dropsOf(id) == 1, "dropped once");
+        assert(fut.futurePoll(id) == -1, "gone after cancel");
+        assert(fut.futureCancel(id) == -1, "second cancel misses");
+        assert(!fut.inTable(id), "removed from table");
+        i = i + 1;
+    }
+}
+
+test fn shardIndexPins16(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let expect: Array<Int> = [9, 3, 13, 7, 1, 11, 5, 15, 8, 2, 12, 6, 0, 10, 4, 14];
+    let i = 0;
+    while i < 16 {
+        assert(fut.shardIndex(i + 1) == expect[i], "shard pin id " + (i + 1).toString());
+        i = i + 1;
+    }
+}
+
+test fn rootWordsSnapshotIsEmptyForPendingAndCancelledFutures(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let id = fut.startPlanned(10, 11, 910000006, 101, 102, true, 0, 1000000, 1, 42, 0);
+    assert(id > 0, "start returns id");
+    assert(fut.pollsOf(id) == 1, "one poll");
+    assert(fut.heapRootWordsFutures().length() == 0, "pending future yields no roots");
+    assert(RtHeapRoots.futuresWords().length() == 0, "union source stays empty");
+    assert(fut.futureCancel(id) == 0, "cancel succeeds");
+    assert(fut.dropsOf(id) == 1, "dropped");
+    assert(fut.heapRootWordsFutures().length() == 0, "cancelled future yields no roots");
+    let doneId = fut.startPlanned(10, 11, 910000007, 101, 102, true, 0, 1, 1, 42, 0);
+    assert(fut.heapRootWordsFutures().length() == 0, "completed future yields no roots");
+    assert(doneId > 0, "second start ok");
+}
+
+test fn rootWordsSnapshotDuringSequentialStartCancel(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let i = 0;
+    while i < 100 {
+        let base = 940000001 + i * 2;
+        let id = fut.startPlanned(base, base + 1, 950000001 + i * 4096, 101, 102, false, 0, 1000000, 1, 42, 0);
+        assert(id > 0, "start ok");
+        assert(fut.heapRootWordsFutures().length() == 0, "empty at pending");
+        assert(fut.futureCancel(id) == 0, "cancel ok");
+        assert(fut.heapRootWordsFutures().length() == 0, "empty after cancel");
+        i = i + 1;
+    }
+}
+
+test fn invalidFlagKeepsEntryLiveAndQueued(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let flags: Array<Int> = [3, 0, 1];
+    let values: Array<Int> = [7, 0, 42];
+    let errors: Array<Int> = [9, 0, 0];
+    let wakes: Array<Int> = [0, 0, 0];
+    let id = fut.startScripted(10, 11, 910000008, 101, 102, true, flags, values, errors, wakes);
+    assert(id > 0, "start returns id despite invalid first flag");
+    assert(fut.pollsOf(id) == 1, "poll fn ran");
+    assert(fut.dropsOf(id) == 0, "invalid flag does not drop");
+    assert(fut.liveOf(id), "invalid flag keeps live");
+    assert(fut.inTable(id), "invalid flag keeps the row");
+    assert(fut.futurePoll(id) == 0, "next scripted poll pending");
+    assert(fut.futurePoll(id) == 1, "third scripted poll ready");
+    assert(fut.dropsOf(id) == 1, "ready dropped once");
+}
+
+test fn errorFlagSignalsDoneWithErrorWord(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let done = sched.registerTask(8300000020480, true, 1);
+    let id = fut.startPlanned(10, done, 910000009, 101, 102, true, 0, 1, 2, 777, 4242);
+    assert(id > 0, "start returns id");
+    assert(fut.dropsOf(id) == 1, "error completion drops");
+    assert(countEvent(fut, "sigErr:" + done.toString() + ":777:1:4242:0") == 1, "signal_error logged with err 1");
+    let calls = sched.takeNativeCalls(4, 0);
+    assert(calls.length() == 1, "done call queued");
+    assert(!calls[0].rawInt, "done value is not raw");
+    assert(calls[0].value == 777, "done value delivered");
+    assert(calls[0].err == 1, "error flag sets err 1");
+    assert(calls[0].error == 4242, "error word delivered");
+    assert(calls[0].withError, "withError set");
+}
+
+test fn completionCancelsQueuedPollWake(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000024576, false, 1);
+    let before = fut.startPlanned(task, 11, 910000010, 101, 102, true, 1, 1, 1, 42, 0);
+    assert(before > 0, "start ok");
+    assert(fut.pollsOf(before) == 1, "one poll");
+    assert(fut.dropsOf(before) == 1, "ready in the same poll that woke");
+    assert(countEvent(fut, "sigInt:" + task.toString() + ":" + before.toString() + ":0:0") == 1, "wake queued the poll task");
+    assert(countEvent(fut, "cancelSched:" + task.toString() + ":0") == 1, "completion cancelled the queued poll call");
+    assert(drainPolls(fut, 4) == 0, "queued poll call was removed by completion");
+}
+
+test fn startValidationConsumesNoId(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    assert(fut.futureStart(0, 11, 910000011, 101, 102) == -1, "poll_task 0 rejected");
+    assert(fut.futureStart(10, -1, 910000011, 101, 102) == -1, "done_task negative rejected");
+    assert(fut.futureStart(10, 11, 0, 101, 102) == -1, "ptr 0 rejected");
+    assert(fut.futureStart(10, 11, 910000011, 0, 102) == -1, "poll_fn 0 rejected");
+    assert(fut.futureStart(10, 11, 910000011, 101, -7) == -1, "drop_fn negative rejected");
+    let id = fut.futureStart(10, 11, 910000011, 101, 102);
+    assert(id == 1, "rejected starts consumed no id");
+    assert(fut.pollsOf(id) == 1, "valid start polled once");
+    assert(fut.inTable(id), "empty script stays pending");
+    assert(fut.futureCancel(id) == 0, "cleanup cancel");
+}
+
+test fn pollAndCancelUnknownIdsMiss(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    assert(fut.futurePoll(0) == -1, "poll 0 misses");
+    assert(fut.futurePoll(-1) == -1, "poll -1 misses");
+    assert(fut.futurePoll(888888) == -1, "poll 888888 misses");
+    assert(fut.futureCancel(0) == -1, "cancel 0 misses");
+    assert(fut.futureCancel(888888) == -1, "cancel 888888 misses");
+    assert(fut.wakeSaved(9999) == -1, "wake saved on unknown misses");
+    assert(fut.wakeEntry(9999) == -1, "wake entry on unknown misses");
+    assert(fut.cloneWakerFor(9999) == -1, "clone on unknown misses");
+}
+
+test fn externalWakeCoalescesOnScheduler(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000028672, false, 1);
+    let id = fut.startPlanned(task, 11, 910000012, 101, 102, true, 0, 3, 1, 42, 0);
+    assert(fut.wakeSaved(id) == 0, "first external wake queues");
+    assert(fut.wakeSaved(id) == -1, "second external wake coalesces");
+    assert(fut.wakeEntry(id) == -1, "entry wake coalesces too");
+    assert(drainPolls(fut, 4) == 1, "one queued poll");
+    assert(fut.pollsOf(id) == 2, "second poll pending");
+    assert(fut.wakeSaved(id) == -1, "poll task is single-shot: its pending row was consumed by the first signal");
+    assert(fut.futurePoll(id) == 1, "direct poll reaches ready");
+    assert(fut.pollsOf(id) == 3, "third poll ready");
+    assert(fut.dropsOf(id) == 1, "dropped at ready");
+}
+
+test fn wakerCloneDropCounting(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let task = sched.registerTask(8300000032768, false, 1);
+    let id = fut.startPlanned(task, 11, 910000013, 101, 102, true, 0, 1000000, 1, 42, 0);
+    assert(fut.wakerRefCount(id) == 2, "base plus saved clone");
+    let h1 = fut.cloneWakerFor(id);
+    assert(h1 > 0, "clone from saved");
+    assert(fut.wakerRefCount(id) == 3, "clone counted");
+    assert(fut.dropDriverWaker(h1) == 2, "drop returns remaining count");
+    assert(fut.wakeDriverWaker(h1) == -1, "dropped handle cannot wake");
+    let h2 = fut.cloneWakerFor(id);
+    assert(h2 > 0, "second clone");
+    assert(fut.wakerRefCount(id) == 3, "second clone counted");
+    assert(fut.wakeDriverWakerConsume(h2) == 0, "consuming wake queues");
+    assert(fut.wakerRefCount(id) == 2, "consuming wake dropped its clone");
+    assert(fut.wakeDriverWakerConsume(h2) == -1, "consumed handle is dead");
+    assert(fut.futureCancel(id) == 0, "cancel");
+    assert(fut.wakerRefCount(id) == 1, "only the saved clone survives cancel");
+    assert(fut.wakeSaved(id) == -2, "saved clone wakes into the dead flag");
+}
+
+test fn cloneAfterCompletionFromSavedWaker(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let id = fut.startPlanned(10, 11, 910000014, 101, 102, true, 0, 1, 1, 42, 0);
+    assert(fut.dropsOf(id) == 1, "completed at start");
+    assert(fut.wakerRefCount(id) == 1, "saved clone survives completion");
+    let h = fut.cloneWakerFor(id);
+    assert(h > 0, "clone from saved after completion");
+    assert(fut.wakeDriverWaker(h) == -2, "wake sees the dead flag");
+    assert(fut.wakeSaved(id) == -2, "saved wake sees the dead flag");
+    assert(fut.wakeEntry(id) == -1, "no entry clone after removal");
+}
+
+test fn pendingPollReturnsZeroAndStays(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let id = fut.startPlanned(10, 11, 910000015, 101, 102, false, 0, 3, 1, 42, 0);
+    assert(fut.futurePoll(id) == 0, "second poll pending");
+    assert(fut.inTable(id), "still in table");
+    assert(fut.dropsOf(id) == 0, "not dropped");
+    assert(fut.futurePoll(id) == 1, "third poll ready");
+    assert(fut.dropsOf(id) == 1, "dropped at ready");
+}
+
+test fn cancelSignalsNothingToDone(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let done = sched.registerTask(8300000036864, false, 1);
+    let id = fut.startPlanned(10, done, 910000016, 101, 102, true, 0, 1000000, 1, 42, 0);
+    assert(fut.futureCancel(id) == 0, "cancel ok");
+    let calls = sched.takeNativeCalls(4, 0);
+    assert(calls.length() == 0, "cancel never signals done");
+    assert(countEvent(fut, "cancelSched:" + done.toString() + ":-1") == 0, "done was pending so its sched cancel found it");
+    assert(countEvent(fut, "cancelSched:" + done.toString() + ":0") == 1, "done task cancelled by future cancel");
+}
+
+test fn readyValueDeliveredToDoneTask(): Void {
+    let sched = new RtSchedSim();
+    let fut = new RtFutureSim(sched);
+    let done = sched.registerTask(8300000040960, false, 1);
+    let id = fut.startPlanned(10, done, 910000017, 101, 102, true, 0, 1, 1, 42, 0);
+    assert(id > 0, "start ok");
+    let calls = sched.takeNativeCalls(4, 0);
+    assert(calls.length() == 1, "done call queued");
+    assert(calls[0].value == 42, "ready value delivered");
+    assert(calls[0].err == 0, "ready err zero");
+    assert(!calls[0].withError, "no error word on ready");
+}

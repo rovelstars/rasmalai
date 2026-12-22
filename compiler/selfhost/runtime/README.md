@@ -4866,3 +4866,258 @@ over the landed scheduler and reactor sims, since its
 poll/cancel bridging now has both modeled substrates under
 it. The mio driver proper wants the Stage B foreign-declaration
 surface (epoll/kqueue wrappers) before it can move.
+
+## Slice 10w boundary (recorded before coding)
+
+Survey of `compiler/runtime/src/native/futures.rs` (504 lines at HEAD
+b352dfe3, 8 tests, 3 `__rnx_future_*` exports) and its two substrate
+contact points. The module is the future state machine proper; the
+503-line file splits into pure bookkeeping (the pocket) and two
+substrate edges that stay Rust:
+
+- Pocket, ported in 10w: the future table (16 shards,
+  `reg_shard(key) = (key.wrapping_mul(0x9E3779B97F4A7C15) >> 60)`,
+  `BTreeMap` per shard), id allocation (`NEXT_ID` from 1, skipping
+  non-positive draws), `FutureEntry` bookkeeping (`future` ptr,
+  `poll_task`/`done_task`, `live` flag, `dropped` flag claimed by
+  `claim_drop` swap-once), and the three operations transcribed
+  branch for branch. `__rnx_future_start` validates all five
+  arguments positive before drawing an id (a rejected start consumes
+  no id), inserts the entry, polls once, and returns the id even
+  when that first poll already completed and removed the entry.
+  `poll_entry` returns -1 without invoking `poll_fn` when `dropped`
+  is already claimed; flag 0 (pending) returns 0 and keeps the
+  entry; a flag other than 0/1/2 returns -1 and keeps the entry
+  live and undropped (no live-off, no drop, no removal, no signal);
+  flag 1 (ready) / 2 (error) sets `live` false, drops the future
+  exactly once under the claim, drops the per-entry lock, removes
+  the table row, cancels the poll task, then signals the done task
+  (`signal` with err 0 for flag 1, `signal_error` with err 1 and the
+  error word for flag 2) and returns 1. `__rnx_future_poll` is a
+  table lookup plus `poll_entry` (-1 on a miss).
+  `__rnx_future_cancel` removes the row first (-1 on a miss), sets
+  `live` false, drops the future once under the poll lock and the
+  claim, then cancels both the poll and the done task and returns
+  0; it never signals done.
+- Waker, ported where separable: `TaskWaker{id, poll_task, live}`
+  is created once per future; `wake_by_ref` is a live check plus
+  `signal_int(poll_task, id, 0)`, and `wake(self)` is the consuming
+  form of the same. Clone/drop counting is `Arc` strong counting in
+  Rust with no `Drop` side effect on `TaskWaker`, so the count
+  itself is unobservable there beyond handle lifetime; the model
+  counts handles explicitly (entry base, the clone a future saves
+  on its first poll, driver clones) and pins wake-after-drop and
+  the destroy-at-zero point in directed tests, while the corpus
+  pins the observable wake outcomes. Wake coalescing is not
+  futures logic: it falls out of the scheduler's first-signal-wins
+  (`signal_int` on an already-ready task returns -1), inherited by
+  delegating to `RtSchedSim`.
+- Heap roots: `heap_root_words_futures()` returns an empty vector
+  unconditionally, with the reason recorded in the Rust comment
+  (the outcome word is a `poll_entry` stack local signalled to the
+  done task, and the future pointer is opaque, not a tracked heap
+  word). Item 3 of the slice therefore falls out as the empty
+  snapshot over pending, cancelled, and completed entries; there
+  is no separable `HEAP_TRACK` registration pocket in this module,
+  and the substrate tracking stays Rust.
+- Substrate, stays Rust (OUT): the `poll_fn`/`drop_fn` C pointers
+  and the opaque future allocation they operate on (the model
+  takes the poll outcome script, the during-poll wake count, and
+  the first-poll waker save as explicit per-future parameters,
+  the 10v scripted-completion precedent), the per-entry
+  `poll_lock` serialization against a concurrent drop (a
+  single-threaded model has no concurrent poll/drop interleaving
+  to serialize), real executor threads and OS wake delivery (a
+  helper-thread wake is modeled as a scripted saved-waker wake),
+  the scheduler execution loop that turns a ready poll task back
+  into a poll (the `poll_cb` bridge; the model driver performs
+  the same take-then-poll step explicitly), and the
+  machine/exec `Promise` dispatch wiring that originates futures
+  in the interpreter.
+
+Port shape, top-down: (1) `RtFutureSim` in `lib.rnx` over a held
+`RtSchedSim`: tombstone-retained entry records (the table holds
+live rows only, as in Rust; tombstones keep polls/drops/live/
+dropped observable after removal), the 16-shard index, the
+scripted poll plan per entry (flag/value/error/wakes per poll
+number, first-poll save flag), and scheduler calls delegated to
+the held sim (`signalInt` for wakes, `signal`/`signalError` for
+completion, `cancel` for poll/done cancellation) with the call
+and its return logged as the completion/wake event stream.
+(2) Waker handles as an explicit table over the same records:
+base/saved/driver-clone handles with alive flags and a refcount,
+`wakeWaker` returning the `signalInt` result when live, -2 when
+the future is no longer live, and -1 for a dead or unknown
+handle. (3) `heapRootWordsFutures()` returning the empty list,
+matching `RtHeapRoots.futuresWords()`.
+
+Modeled versus proven, explicitly: equivalence is over identical
+scripted poll-outcome and wake sequences only; real executor
+scheduling order, concurrent poll/drop serialization, and OS
+wake timing are substrate and are never exercised. The outcome
+script stands in for the `poll_fn` body, so a poll that wakes
+during the poll is modeled as wakes-then-outcome in that order,
+matching the Rust test futures the oracle encodes. Id overflow
+past i64 is unreachable in the model (the corpora stay far from
+wrap, as in 10u).
+
+## Slice 10w: native futures pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtFutureSim` in `lib.rnx` (+509 lines after fmt) over a held
+   `RtSchedSim`: tombstone-retained entry records with the Rust
+   fields (id from 1 skipping non-positive draws, synthetic ptr,
+   poll/done tasks, `live`, `dropped`, table membership, poll and
+   drop counts), the 16-shard index by the verbatim
+   multiplicative-hash top nibble, and the three operations
+   branch for branch: `futureStart`/`startScripted`/`startPlanned`
+   (all-positive validation before the id draw, insert, one poll,
+   id returned even when that poll completes), `futurePoll`
+   (table miss -1, dropped -1 without invoking the script, flag 0
+   returns 0 and stays, any other flag than 1/2 returns -1 and
+   stays live in the table, flags 1/2 set live false, claim-drop
+   once, remove the row, cancel the poll task, then signal or
+   signal-error the done task and return 1), and `futureCancel`
+   (remove first, live false, claim-drop once, cancel poll then
+   done, return 0, never signals done). Scheduler calls delegate
+   to the held sim and are logged with their returns as the event
+   stream (`sigInt:`, `sig:`, `sigErr:`, `cancelSched:`, `drop:`).
+   The per-entry poll script (flag/value/error/wakes per poll
+   number, first-poll waker save) is an explicit parameter
+   standing in for the `poll_fn` body; `startPlanned` builds one
+   from the Rust test future's wake-first/ready-at shape.
+2. Waker handles as an explicit table: one base handle per entry
+   (dropped when the row leaves the table), the saved clone a
+   future takes on its first poll, and driver clones from
+   `cloneWakerFor` (saved clone if present, else the entry waker
+   while in the table). `wakeWaker`/`wakeSaved`/`wakeEntry`
+   return the held sim's `signalInt` result when the future is
+   live, -2 when it is not, and -1 for a dead or unknown handle;
+   the consuming form drops its handle after waking, as Rust
+   `Wake::wake(self)` does. `wakerRefCount` counts alive handles
+   per future (the model's counterpart to the Rust `Arc` count,
+   which has no `Drop` side effect and is otherwise unobservable).
+   Wake coalescing is inherited from the scheduler sim: the
+   first wake consumes the poll task's pending row, later wakes
+   return -1 until the task is re-registered.
+3. Heap roots: `heapRootWordsFutures()` returns the empty list
+   for pending, cancelled, and completed entries alike, matching
+   `heap_root_words_futures()` and the existing
+   `RtHeapRoots.futuresWords()` union source. No `HEAP_TRACK`
+   registration pocket exists in this module to port; the
+   substrate tracking stays Rust.
+
+Modeled versus proven, explicitly: equivalence is over identical
+scripted poll-outcome and wake sequences only (12 scripted kinds
+below); real executor scheduling order, the `poll_lock`
+serialization of concurrent poll against drop, helper-thread and
+OS wake delivery, and the machine/exec `Promise` dispatch that
+originates futures stay Rust substrate. The drain step that
+turns a ready poll task back into a poll (the Rust `poll_cb`
+bridge) is performed explicitly by test drivers over
+`takeNativeCallsFor`, not by the pocket.
+
+Equivalence evidence:
+
+- The oracle (`target/10w-out/`, sources kept, binary and
+  generated dumps removed) extracts futures.rs lines 1-195
+  verbatim with transforms: scheduler calls retargeted to a stub
+  module implementing the 10u signal/cancel/take semantics over
+  pending/ready lists (T1; `with_error` carries the pending
+  task's arity3 exactly as Rust sets it), scripted `poll_fn`/
+  `drop_fn` stubs keyed by the synthetic ptr implementing the
+  TestFuture shape (poll count, first-poll saved-waker clone,
+  during-poll wakes, scripted outcome slot) and the drop counter
+  (T2), and driver wrappers inside the module for the shard
+  index, entry flags/waker, and a per-case reset of `NEXT_ID`
+  and the shards (T3). Generation ran twice byte-identical.
+- Corpus: `tests/futuresim_fixtures/` (12 cases, seeds
+  `94000 + i * 104729`, 120 seeded ops each over 12 kinds:
+  scripted start, poll, cancel, saved-wake, entry-wake, clone,
+  handle wake, consuming wake, handle drop, drain-poll, root
+  query, and shard query). Every op line pins the result, the
+  event stream, the full future/handle dump, and the scheduler
+  pending/ready lists. Across the corpus: 82 `sigInt` events, 27
+  scheduler cancels, 21 future drops, and 5 error signals.
+  `tests/futuresim_oracle.rnx` recomputes all 12 cases; the
+  gated direction (`RNX_10W_SIM_DUMP_DIR`) and a fresh oracle
+  generation both diffed identical against the fixtures.
+- Ported Rust tests 1:1 in `tests/futures.rnx` (20 tests):
+  `start_polls_once_and_ready_drops_future`,
+  `wake_from_poll_schedules_another_poll`, `first_wake_wins`,
+  `cancel_drops_future_and_blocks_later_wakes`, and
+  `root_words_snapshot_is_empty_for_pending_and_cancelled_futures`
+  directly; modeled sequential forms of
+  `helper_thread_wake_resumes_suspended_future` (scripted saved
+  wake), `sharded_futures_parallel_balance` (200 sequential
+  start/poll/wake/cancel rounds plus the 16 shard pins), and
+  `root_words_snapshot_during_concurrent_start_cancel` (100
+  sequential start/cancel rounds). Deferred from the Rust
+  suite, named: the real helper thread, the 8-thread parallel
+  balance, and the concurrent snapshot loop (thread substrate).
+  Directed pins beyond the Rust suite: the invalid-flag branch
+  (entry stays live and queued), the error flag (done receives
+  err 1 and the error word), the start validation matrix (no id
+  consumed), completion cancelling a queued during-poll wake,
+  the single-shot poll task (a post-drain wake signals -1), and
+  waker clone/drop counting including clone-from-saved after
+  completion.
+
+Perf: same op sequence on both sides with equal checksums
+(20 rounds on a fresh state per round: 1,000 futures started
+with a during-poll wake, drained to a second poll, woken from
+the saved waker, and polled to ready; checksum
+`-3514750795628412272` both sides). Rust oracle bench mode:
+8 ms. rnx bench (`tests/bench_futures.rnx`, JIT): about
+1,080 ms harness time, roughly 135x the oracle. The gap is the
+model's linear tombstone and handle scans (`entryIndex` over
+every started future per op) against the Rust sharded
+`BTreeMap`s, the same shape as the 10v 65x note; shard choice
+and scheduler ready order themselves follow the Rust structures
+where order is observable.
+
+Deviations and findings:
+
+- The first corpus generation was byte-identical but vacuous:
+  no start ever succeeded, because the driver's LCG picks modulo
+  12 locked the kind sequence away from the start kind (the
+  per-op draw counts were too uniform to break the low-bit
+  cycle). Inspection of the generated fixtures caught it before
+  landing; all driver picks now take bits 16 and up
+  (`(draw() >> 16) % n`) on both sides, and the regenerated
+  corpus has the event counts above. Worth remembering for
+  future sim drivers with near-uniform draw counts.
+- The oracle stub initially set `with_error` true on
+  signal-error ready calls; the real scheduler sets it from the
+  pending task's arity3, which the 10u model already follows.
+  The stub now carries arity3 (false for every registration the
+  futures drivers make), and the corpora agree.
+- `guard` is a banned identifier in stage-0 rnx; the during-poll
+  wake loop counter is named `guardCount`, following the
+  existing lib.rnx precedent.
+- No Rust sources were touched and no minimal hook was needed.
+
+Files: `lib.rnx` (+509 lines pocket), `tests/futures.rnx`
+(334), `tests/futuresim_oracle.rnx` (399),
+`tests/bench_futures.rnx` (47), `tests/futuresim_fixtures/`
+(12 files), this README section (boundary plus landed).
+Verification: bounded `rnx test` in the package passes 350
+tests (328 prior + 20 directed + oracle corpus + bench),
+gated 10w dumps identical, `rnx fmt --check` clean on touched
+files. No Rust tiers were needed (no Rust touched).
+
+Deferred, named: the executor execution loop proper (the
+`poll_cb` drain-and-invoke bridge over modeled closures), the
+per-entry poll lock against concurrent poll/drop, real
+executor/helper threads and OS wake delivery, the machine/exec
+`Promise` dispatch wiring that originates futures, and the
+real `HEAP_TRACK` substrate (the futures snapshot is empty by
+Rust design, so nothing here registers).
+
+Recommended 10x: the scheduler drain execution-loop pocket
+(closure invocation and its release cascade over modeled
+closures) over the landed `RtSchedSim` and `RtFutureSim`, since
+the futures `poll_cb` bridge now has both modeled substrates
+under it; the machine/exec `Promise` dispatch wiring follows
+once invocation can move.

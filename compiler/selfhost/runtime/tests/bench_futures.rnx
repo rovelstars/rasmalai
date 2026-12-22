@@ -1,0 +1,47 @@
+//! Phase 10w perf smoke: pocket op throughput (start with a
+//! during-poll wake, drain-poll, saved wake, final poll to ready)
+//! against the Rust oracle bench mode under target/10w-out/.
+//! 20 rounds on a fresh sim per round.
+import {
+    RtSchedSim,
+    RtFutureSim
+} from "../lib";
+import { Clock } from "@std/time";
+
+test fn benchFuturesPocket(): Void {
+    let start = Clock.mono();
+    let checksum = 0;
+    let round = 0;
+    while round < 20 {
+        let sched = new RtSchedSim();
+        let fut = new RtFutureSim(sched);
+        let pollTask = sched.registerTask(8600000000000, false, 1);
+        let doneTask = sched.registerTask(8610000000000, false, 1);
+        let i = 0;
+        while i < 1000 {
+            let flags: Array<Int> = [0, 0, 1];
+            let values: Array<Int> = [0, 0, 42];
+            let errors: Array<Int> = [0, 0, 0];
+            let wakes: Array<Int> = [1, 0, 0];
+            let id = fut.startScripted(pollTask, doneTask, 970000001 + i * 4096, 101, 102, true, flags, values, errors, wakes);
+            checksum = checksum * 31 + id;
+            let calls = sched.takeNativeCallsFor(4, 1, 0);
+            let ci = 0;
+            while ci < calls.length() {
+                if calls[ci].rawInt {
+                    fut.futurePoll(calls[ci].value);
+                }
+                ci = ci + 1;
+            }
+            fut.wakeSaved(id);
+            fut.futurePoll(id);
+            checksum = checksum * 31 + fut.pollsOf(id);
+            checksum = checksum * 31 + fut.dropsOf(id);
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = (Clock.mono().nanos - start.nanos) / 1000000;
+    println!("bench_futures ms=" + elapsed.toString() + " checksum=" + checksum.toString());
+    assert(checksum == -3514750795628412272, "bench checksum stable");
+}

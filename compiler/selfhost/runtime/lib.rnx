@@ -18465,3 +18465,512 @@ export class RtReactorSim {
         return s;
     }
 }
+
+export class RtFutureEntrySim {
+    let id: Int;
+    let ptr: Int;
+    let pollTask: Int;
+    let doneTask: Int;
+    let live: Bool;
+    let dropped: Bool;
+    let inTable: Bool;
+    let polls: Int;
+    let drops: Int;
+    let savesFirst: Bool;
+    let baseHandle: Int;
+    let savedHandle: Int;
+    let scriptFlags: Array<Int>;
+    let scriptValues: Array<Int>;
+    let scriptErrors: Array<Int>;
+    let scriptWakes: Array<Int>;
+
+    init(id: Int, ptr: Int, pollTask: Int, doneTask: Int, savesFirst: Bool, flags: Array<Int>, values: Array<Int>, errors: Array<Int>, wakes: Array<Int>) {
+        this.id = id;
+        this.ptr = ptr;
+        this.pollTask = pollTask;
+        this.doneTask = doneTask;
+        this.live = true;
+        this.dropped = false;
+        this.inTable = true;
+        this.polls = 0;
+        this.drops = 0;
+        this.savesFirst = savesFirst;
+        this.baseHandle = 0;
+        this.savedHandle = 0;
+        this.scriptFlags = flags;
+        this.scriptValues = values;
+        this.scriptErrors = errors;
+        this.scriptWakes = wakes;
+    }
+}
+
+export class RtWakerEntrySim {
+    let hid: Int;
+    let driverId: Int;
+    let futId: Int;
+    let pollTask: Int;
+    let alive: Bool;
+
+    init(hid: Int, driverId: Int, futId: Int, pollTask: Int) {
+        this.hid = hid;
+        this.driverId = driverId;
+        this.futId = futId;
+        this.pollTask = pollTask;
+        this.alive = true;
+    }
+}
+
+export class RtFutureSim {
+    let sched: RtSchedSim;
+    let nextId: Int;
+    let nextWaker: Int;
+    let nextDriverWaker: Int;
+    let entries: Array<RtFutureEntrySim>;
+    let wakers: Array<RtWakerEntrySim>;
+    let events: Array<String>;
+
+    init(sched: RtSchedSim) {
+        this.sched = sched;
+        this.nextId = 1;
+        this.nextWaker = 1;
+        this.nextDriverWaker = 1;
+        this.entries = [];
+        this.wakers = [];
+        this.events = [];
+    }
+
+    fn clearEvents(): Void {
+        this.events = [];
+    }
+
+    fn eventDump(): String {
+        if this.events.length() == 0 {
+            return "-";
+        }
+        return this.events.join(",");
+    }
+
+    fn shardIndex(id: Int): Int {
+        let h = id * -7046029254386353131;
+        return (h >> 60) & 15;
+    }
+
+    fn nextIdVal(): Int {
+        let id = this.nextId;
+        let steps = 0;
+        while id <= 0 && steps < 1000000 {
+            this.nextId = this.nextId + 1;
+            id = this.nextId;
+            steps = steps + 1;
+        }
+        this.nextId = this.nextId + 1;
+        return id;
+    }
+
+    fn entryIndex(id: Int): Int {
+        let i = 0;
+        while i < this.entries.length() {
+            if this.entries[i].id == id {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn wakerIndex(hid: Int): Int {
+        let i = 0;
+        while i < this.wakers.length() {
+            if this.wakers[i].hid == hid {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn driverWakerIndex(driverId: Int): Int {
+        let i = 0;
+        while i < this.wakers.length() {
+            if this.wakers[i].driverId == driverId && driverId > 0 {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn newWaker(futId: Int, pollTask: Int, driverId: Int): Int {
+        let hid = this.nextWaker;
+        this.nextWaker = this.nextWaker + 1;
+        this.wakers.push(new RtWakerEntrySim(hid, driverId, futId, pollTask));
+        return hid;
+    }
+
+    fn wakerRefCount(futId: Int): Int {
+        let n = 0;
+        let i = 0;
+        while i < this.wakers.length() {
+            if this.wakers[i].futId == futId && this.wakers[i].alive {
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    fn wakeByRef(futId: Int, pollTask: Int): Int {
+        let at = this.entryIndex(futId);
+        if at < 0 {
+            return -2;
+        }
+        if !this.entries[at].live {
+            return -2;
+        }
+        let ret = this.sched.signalInt(pollTask, futId, 0);
+        this.events.push("sigInt:" + pollTask.toString() + ":" + futId.toString() + ":0:" + ret.toString());
+        return ret;
+    }
+
+    fn wakeWaker(hid: Int): Int {
+        let at = this.wakerIndex(hid);
+        if at < 0 {
+            return -1;
+        }
+        if !this.wakers[at].alive {
+            return -1;
+        }
+        return this.wakeByRef(this.wakers[at].futId, this.wakers[at].pollTask);
+    }
+
+    fn wakeWakerConsume(hid: Int): Int {
+        let at = this.wakerIndex(hid);
+        if at < 0 {
+            return -1;
+        }
+        if !this.wakers[at].alive {
+            return -1;
+        }
+        let ret = this.wakeByRef(this.wakers[at].futId, this.wakers[at].pollTask);
+        this.wakers[at].alive = false;
+        return ret;
+    }
+
+    fn wakeDriverWaker(driverId: Int): Int {
+        let at = this.driverWakerIndex(driverId);
+        if at < 0 {
+            return -1;
+        }
+        return this.wakeWaker(this.wakers[at].hid);
+    }
+
+    fn wakeDriverWakerConsume(driverId: Int): Int {
+        let at = this.driverWakerIndex(driverId);
+        if at < 0 {
+            return -1;
+        }
+        return this.wakeWakerConsume(this.wakers[at].hid);
+    }
+
+    fn dropDriverWaker(driverId: Int): Int {
+        let at = this.driverWakerIndex(driverId);
+        if at < 0 {
+            return -1;
+        }
+        if !this.wakers[at].alive {
+            return -1;
+        }
+        let futId = this.wakers[at].futId;
+        this.wakers[at].alive = false;
+        return this.wakerRefCount(futId);
+    }
+
+    fn wakeSaved(futId: Int): Int {
+        let at = this.entryIndex(futId);
+        if at < 0 {
+            return -1;
+        }
+        if this.entries[at].savedHandle == 0 {
+            return -1;
+        }
+        return this.wakeByRef(futId, this.entries[at].pollTask);
+    }
+
+    fn wakeEntry(futId: Int): Int {
+        let at = this.entryIndex(futId);
+        if at < 0 {
+            return -1;
+        }
+        if !this.entries[at].inTable {
+            return -1;
+        }
+        return this.wakeByRef(futId, this.entries[at].pollTask);
+    }
+
+    fn cloneWakerFor(futId: Int): Int {
+        let at = this.entryIndex(futId);
+        if at < 0 {
+            return -1;
+        }
+        let src = this.entries[at].savedHandle;
+        if src == 0 {
+            if !this.entries[at].inTable {
+                return -1;
+            }
+            src = this.entries[at].baseHandle;
+        }
+        let sat = this.wakerIndex(src);
+        if sat < 0 {
+            return -1;
+        }
+        if !this.wakers[sat].alive {
+            return -1;
+        }
+        let driverId = this.nextDriverWaker;
+        this.nextDriverWaker = this.nextDriverWaker + 1;
+        this.newWaker(futId, this.wakers[sat].pollTask, driverId);
+        return driverId;
+    }
+
+    fn claimDrop(entry: RtFutureEntrySim): Bool {
+        if entry.dropped {
+            return false;
+        }
+        entry.dropped = true;
+        return true;
+    }
+
+    fn doDrop(entry: RtFutureEntrySim): Void {
+        entry.drops = entry.drops + 1;
+        this.events.push("drop:" + entry.ptr.toString());
+    }
+
+    fn removeFromTable(entry: RtFutureEntrySim): Void {
+        entry.inTable = false;
+        let at = this.wakerIndex(entry.baseHandle);
+        if at >= 0 {
+            this.wakers[at].alive = false;
+        }
+    }
+
+    fn pollEntry(entry: RtFutureEntrySim, flag: Int, value: Int, error: Int): Int {
+        if flag == 0 {
+            return 0;
+        }
+        if flag != 1 && flag != 2 {
+            return -1;
+        }
+        entry.live = false;
+        if this.claimDrop(entry) {
+            this.doDrop(entry);
+        }
+        let pollTask = entry.pollTask;
+        let doneTask = entry.doneTask;
+        let id = entry.id;
+        this.removeFromTable(entry);
+        let retC = this.sched.cancel(pollTask);
+        this.events.push("cancelSched:" + pollTask.toString() + ":" + retC.toString());
+        if flag == 2 {
+            let ret = this.sched.signalError(doneTask, value, 1, error);
+            this.events.push("sigErr:" + doneTask.toString() + ":" + value.toString() + ":1:" + error.toString() + ":" + ret.toString());
+        } else {
+            let ret = this.sched.signal(doneTask, value, 0);
+            this.events.push("sig:" + doneTask.toString() + ":" + value.toString() + ":0:" + ret.toString());
+        }
+        return 1;
+    }
+
+    fn futurePoll(id: Int): Int {
+        let at = this.entryIndex(id);
+        if at < 0 {
+            return -1;
+        }
+        let entry = this.entries[at];
+        if !entry.inTable {
+            return -1;
+        }
+        if entry.dropped {
+            return -1;
+        }
+        let slot = entry.polls;
+        entry.polls = entry.polls + 1;
+        if slot == 0 && entry.savesFirst && entry.savedHandle == 0 {
+            entry.savedHandle = this.newWaker(id, entry.pollTask, 0);
+        }
+        let flag = 0;
+        let value = 0;
+        let error = 0;
+        let wakes = 0;
+        if slot < entry.scriptFlags.length() {
+            flag = entry.scriptFlags[slot];
+            value = entry.scriptValues[slot];
+            error = entry.scriptErrors[slot];
+            wakes = entry.scriptWakes[slot];
+        }
+        let w = 0;
+        let guardCount = 0;
+        while w < wakes && guardCount < 1000000 {
+            this.wakeByRef(id, entry.pollTask);
+            w = w + 1;
+            guardCount = guardCount + 1;
+        }
+        return this.pollEntry(entry, flag, value, error);
+    }
+
+    fn startScripted(pollTask: Int, doneTask: Int, ptr: Int, pollFn: Int, dropFn: Int, savesFirst: Bool, flags: Array<Int>, values: Array<Int>, errors: Array<Int>, wakes: Array<Int>): Int {
+        if pollTask <= 0 || doneTask <= 0 || ptr <= 0 || pollFn <= 0 || dropFn <= 0 {
+            return -1;
+        }
+        let id = this.nextIdVal();
+        let entry = new RtFutureEntrySim(id, ptr, pollTask, doneTask, savesFirst, flags, values, errors, wakes);
+        entry.baseHandle = this.newWaker(id, pollTask, 0);
+        this.entries.push(entry);
+        let ignored = this.futurePoll(id);
+        ignored = ignored;
+        return id;
+    }
+
+    fn startPlanned(pollTask: Int, doneTask: Int, ptr: Int, pollFn: Int, dropFn: Int, savesFirst: Bool, wakeFirst: Int, readyAt: Int, readyFlag: Int, readyValue: Int, readyError: Int): Int {
+        let flags: Array<Int> = [];
+        let values: Array<Int> = [];
+        let errors: Array<Int> = [];
+        let wakes: Array<Int> = [];
+        let len = readyAt + 1;
+        if len < 2 {
+            len = 2;
+        }
+        if readyAt > 10000 {
+            len = 2;
+        }
+        let i = 0;
+        while i < len {
+            let wake = 0;
+            if i == 0 {
+                wake = wakeFirst;
+            }
+            if i >= readyAt - 1 && readyAt <= 10000 {
+                flags.push(readyFlag);
+                values.push(readyValue);
+                errors.push(readyError);
+            } else {
+                flags.push(0);
+                values.push(0);
+                errors.push(0);
+            }
+            wakes.push(wake);
+            i = i + 1;
+        }
+        return this.startScripted(pollTask, doneTask, ptr, pollFn, dropFn, savesFirst, flags, values, errors, wakes);
+    }
+
+    fn futureStart(pollTask: Int, doneTask: Int, ptr: Int, pollFn: Int, dropFn: Int): Int {
+        let empty: Array<Int> = [];
+        return this.startScripted(pollTask, doneTask, ptr, pollFn, dropFn, false, empty, empty, empty, empty);
+    }
+
+    fn futureCancel(id: Int): Int {
+        let at = this.entryIndex(id);
+        if at < 0 {
+            return -1;
+        }
+        let entry = this.entries[at];
+        if !entry.inTable {
+            return -1;
+        }
+        entry.live = false;
+        this.removeFromTable(entry);
+        if this.claimDrop(entry) {
+            this.doDrop(entry);
+        }
+        let retP = this.sched.cancel(entry.pollTask);
+        this.events.push("cancelSched:" + entry.pollTask.toString() + ":" + retP.toString());
+        let retD = this.sched.cancel(entry.doneTask);
+        this.events.push("cancelSched:" + entry.doneTask.toString() + ":" + retD.toString());
+        return 0;
+    }
+
+    fn inTable(id: Int): Bool {
+        let at = this.entryIndex(id);
+        if at < 0 {
+            return false;
+        }
+        return this.entries[at].inTable;
+    }
+
+    fn pollsOf(id: Int): Int {
+        let at = this.entryIndex(id);
+        if at < 0 {
+            return -1;
+        }
+        return this.entries[at].polls;
+    }
+
+    fn dropsOf(id: Int): Int {
+        let at = this.entryIndex(id);
+        if at < 0 {
+            return -1;
+        }
+        return this.entries[at].drops;
+    }
+
+    fn liveOf(id: Int): Bool {
+        let at = this.entryIndex(id);
+        if at < 0 {
+            return false;
+        }
+        return this.entries[at].live;
+    }
+
+    fn heapRootWordsFutures(): Array<Int> {
+        return[];
+    }
+
+    fn dumpText(): String {
+        let s = "FU[nid=" + this.nextId.toString() + "|E[";
+        let i = 0;
+        while i < this.entries.length() {
+            if i > 0 {
+                s = s + ",";
+            }
+            let e = this.entries[i];
+            let savedBit = 0;
+            if e.savedHandle != 0 {
+                savedBit = 1;
+            }
+            let liveBit = 0;
+            if e.live {
+                liveBit = 1;
+            }
+            let dropBit = 0;
+            if e.dropped {
+                dropBit = 1;
+            }
+            let inBit = 0;
+            if e.inTable {
+                inBit = 1;
+            }
+            s = s + e.id.toString() + ":" + e.ptr.toString() + ":" + e.pollTask.toString() + ":" + e.doneTask.toString() + ":" + liveBit.toString() + ":" + dropBit.toString() + ":" + inBit.toString() + ":" + e.polls.toString() + ":" + e.drops.toString() + ":" + savedBit.toString();
+            i = i + 1;
+        }
+        s = s + "]|HW[";
+        let firstHw = true;
+        let j = 0;
+        while j < this.wakers.length() {
+            let w = this.wakers[j];
+            if w.driverId > 0 {
+                if !firstHw {
+                    s = s + ",";
+                }
+                firstHw = false;
+                let aliveBit = 0;
+                if w.alive {
+                    aliveBit = 1;
+                }
+                s = s + w.driverId.toString() + ":" + w.futId.toString() + ":" + aliveBit.toString();
+            }
+            j = j + 1;
+        }
+        s = s + "]]";
+        return s;
+    }
+}
