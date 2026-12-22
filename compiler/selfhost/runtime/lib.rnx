@@ -22774,3 +22774,434 @@ export class RtHeapModel {
         return s;
     }
 }
+
+const RT_GKEY_INT: Int = 1;
+const RT_GKEY_FLOAT: Int = 2;
+const RT_GKEY_BOOL: Int = 3;
+const RT_GKEY_STR: Int = 4;
+const RT_GKEY_OBJ: Int = 5;
+
+const RT_ANY_TAG_PTR: Int = 4;
+const RT_ANY_TAG_UINT: Int = 10;
+
+const RT_ANY_CANON_NAN: Int = 9221120237041090560;
+
+fn rtAnyFnv1a(bytes: Array<Int>): Int {
+    let h = -3750763034362895579;
+    let i = 0;
+    while i < bytes.length() {
+        h = h ^ bytes[i];
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+export class RtGKeyWord {
+    let kind: Int;
+    let bits: Int;
+    let text: Array<Int>;
+    let hasText: Bool;
+
+    init(kind: Int, bits: Int, text: Array<Int>, hasText: Bool) {
+        this.kind = kind;
+        this.bits = bits;
+        this.text = text;
+        this.hasText = hasText;
+    }
+
+    fn textHex(): String {
+        if !this.hasText {
+            return "-";
+        }
+        let digits = "0123456789abcdef";
+        let s = "";
+        let i = 0;
+        while i < this.text.length() {
+            let b = this.text[i] & 255;
+            s = s + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
+            i = i + 1;
+        }
+        return s;
+    }
+}
+
+export class RtGValWord {
+    let kind: Int;
+    let bits: Int;
+
+    init(kind: Int, bits: Int) {
+        this.kind = kind;
+        this.bits = bits;
+    }
+}
+
+export class RtAnyDecode {
+    let model: RtHeapModel;
+    let strAddrs: Array<Int>;
+    let strBytes: Array<Array<Int>>;
+
+    init(model: RtHeapModel) {
+        this.model = model;
+        this.strAddrs = [];
+        this.strBytes = [];
+    }
+
+    static fn emptyBytes(): Array<Int> {
+        let out: Array<Int> = [];
+        return out;
+    }
+
+    fn allocStrBytes(bytes: Array<Int>): Int {
+        let addr = this.model.allocStr();
+        let at = this.strIndexOf(addr);
+        if at >= 0 {
+            this.strBytes[at] = rtCopyBytes(bytes);
+        } else {
+            this.strAddrs.push(addr);
+            this.strBytes.push(rtCopyBytes(bytes));
+        }
+        return addr;
+    }
+
+    fn registerStrBytes(addr: Int, bytes: Array<Int>): Void {
+        let at = this.strIndexOf(addr);
+        if at >= 0 {
+            this.strBytes[at] = rtCopyBytes(bytes);
+        } else {
+            this.strAddrs.push(addr);
+            this.strBytes.push(rtCopyBytes(bytes));
+        }
+    }
+
+    fn strIndexOf(addr: Int): Int {
+        let i = 0;
+        while i < this.strAddrs.length() {
+            if this.strAddrs[i] == addr {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn nativeStrBytes(payload: Int): Array<Int> {
+        if payload == 0 {
+            return RtAnyDecode.emptyBytes();
+        }
+        let at = this.strIndexOf(payload);
+        if at >= 0 {
+            return rtCopyBytes(this.strBytes[at]);
+        }
+        return RtAnyDecode.emptyBytes();
+    }
+
+    fn inlineTagOf(word: Int): Int {
+        let t = rtJsonInlineTag(word);
+        if t == RTJSON_INLINE_INT {
+            return RT_ANY_TAG_INT;
+        }
+        if t == RTJSON_INLINE_BOOL {
+            return RT_ANY_TAG_BOOL;
+        }
+        if t == RTJSON_INLINE_UINT {
+            return RT_ANY_TAG_UINT;
+        }
+        return -1;
+    }
+
+    fn inlinePayloadOf(word: Int): Int {
+        return rtJsonInlinePayload(word, rtJsonInlineTag(word));
+    }
+
+    fn boxAddrOf(word: Int): Int {
+        return this.model.boxAddrOf(word);
+    }
+
+    fn boxPayloadOfWord(word: Int): Int {
+        if this.inlineTagOf(word) >= 0 {
+            return this.inlinePayloadOf(word);
+        }
+        let ba = this.model.boxAddrOf(word);
+        if ba >= 0 {
+            return this.model.boxPayloadOfAddr(ba);
+        }
+        return 0;
+    }
+
+    fn anyBox(tag: Int, payload: Int): Int {
+        return this.model.anyBoxNative(tag, payload);
+    }
+
+    fn anyUnbox(word: Int): Int {
+        if this.inlineTagOf(word) >= 0 {
+            return this.inlinePayloadOf(word);
+        }
+        let ba = this.model.boxAddrOf(word);
+        if ba >= 0 {
+            return this.model.boxPayloadOfAddr(ba);
+        }
+        return word;
+    }
+
+    fn retainCountWord(payload: Int): Void {
+        let at = this.model.cellIndexOf(payload);
+        if at >= 0 {
+            this.model.retainAddr(payload);
+            this.model.events.push("ret:" + hexWord16(payload));
+        }
+    }
+
+    fn anyUnboxHeap(word: Int): Int {
+        if this.inlineTagOf(word) >= 0 {
+            return word;
+        }
+        let payload = word;
+        let ba = this.model.boxAddrOf(word);
+        if ba >= 0 && (word & 7) == 4 {
+            payload = this.model.boxPayloadOfAddr(ba);
+        }
+        if payload != 0 && (payload & 7) == 0 {
+            this.retainCountWord(payload);
+        }
+        return payload;
+    }
+
+    fn anyTag(word: Int): Int {
+        let t = this.inlineTagOf(word);
+        if t >= 0 {
+            return t;
+        }
+        if this.model.boxAddrOf(word) >= 0 {
+            let marker = word & 7;
+            if marker == 1 {
+                return RT_ANY_TAG_INT;
+            }
+            if marker == 2 {
+                return RT_ANY_TAG_BOOL;
+            }
+            if marker == 3 {
+                return RT_ANY_TAG_FLOAT;
+            }
+            if marker == 5 {
+                return RT_ANY_TAG_UINT;
+            }
+            return RT_ANY_TAG_STR;
+        }
+        return RT_ANY_TAG_PTR;
+    }
+
+    fn anyBoxTag(word: Int): Int {
+        let t = this.inlineTagOf(word);
+        if t >= 0 {
+            return t;
+        }
+        if this.model.boxAddrOf(word) < 0 {
+            return -1;
+        }
+        let marker = word & 7;
+        if marker == 1 {
+            return RT_ANY_TAG_INT;
+        }
+        if marker == 2 {
+            return RT_ANY_TAG_BOOL;
+        }
+        if marker == 3 {
+            return RT_ANY_TAG_FLOAT;
+        }
+        if marker == 4 {
+            return RT_ANY_TAG_STR;
+        }
+        if marker == 5 {
+            return RT_ANY_TAG_UINT;
+        }
+        return -1;
+    }
+
+    fn gkeyCanonFloat(bits: Int): Int {
+        let expBits = (bits >> 52) & 2047;
+        let fracBits = bits & 4503599627370495;
+        if expBits == 2047 && fracBits != 0 {
+            return RT_ANY_CANON_NAN;
+        }
+        return bits;
+    }
+
+    fn gkeyOf(word: Int): RtGKeyWord {
+        let t = this.inlineTagOf(word);
+        if t >= 0 {
+            if t == RT_ANY_TAG_INT {
+                return new RtGKeyWord(RT_GKEY_INT, this.inlinePayloadOf(word), RtAnyDecode.emptyBytes(), false);
+            }
+            if t == RT_ANY_TAG_BOOL {
+                return new RtGKeyWord(RT_GKEY_BOOL, this.inlinePayloadOf(word), RtAnyDecode.emptyBytes(), false);
+            }
+            return new RtGKeyWord(RT_GKEY_OBJ, word, RtAnyDecode.emptyBytes(), false);
+        }
+        if (word & 7) == 0 {
+            return new RtGKeyWord(RT_GKEY_OBJ, word, RtAnyDecode.emptyBytes(), false);
+        }
+        let ba = this.model.boxAddrOf(word);
+        if ba < 0 {
+            return new RtGKeyWord(RT_GKEY_OBJ, word, RtAnyDecode.emptyBytes(), false);
+        }
+        let payload = this.model.boxPayloadOfAddr(ba);
+        let marker = word & 7;
+        if marker == 1 {
+            return new RtGKeyWord(RT_GKEY_INT, payload, RtAnyDecode.emptyBytes(), false);
+        }
+        if marker == 2 {
+            return new RtGKeyWord(RT_GKEY_BOOL, payload & 1, RtAnyDecode.emptyBytes(), false);
+        }
+        if marker == 3 {
+            return new RtGKeyWord(RT_GKEY_FLOAT, this.gkeyCanonFloat(payload), RtAnyDecode.emptyBytes(), false);
+        }
+        let text = this.nativeStrBytes(payload);
+        return new RtGKeyWord(RT_GKEY_STR, rtAnyFnv1a(text), text, true);
+    }
+
+    fn gvalOf(word: Int): RtGValWord {
+        let t = this.inlineTagOf(word);
+        if t >= 0 {
+            if t == RT_ANY_TAG_INT {
+                return new RtGValWord(RT_GKEY_INT, word);
+            }
+            if t == RT_ANY_TAG_BOOL {
+                return new RtGValWord(RT_GKEY_BOOL, word);
+            }
+            return new RtGValWord(RT_GKEY_OBJ, word);
+        }
+        if (word & 7) == 0 {
+            return new RtGValWord(RT_GKEY_OBJ, word);
+        }
+        if this.model.boxAddrOf(word) >= 0 {
+            let marker = word & 7;
+            if marker == 1 {
+                return new RtGValWord(RT_GKEY_INT, word);
+            }
+            if marker == 2 {
+                return new RtGValWord(RT_GKEY_BOOL, word);
+            }
+            if marker == 3 {
+                return new RtGValWord(RT_GKEY_FLOAT, word);
+            }
+            return new RtGValWord(RT_GKEY_STR, word);
+        }
+        return new RtGValWord(RT_GKEY_OBJ, word);
+    }
+
+    fn gvalIsBoxWord(word: Int): Bool {
+        if word == 0 {
+            return false;
+        }
+        if this.inlineTagOf(word) >= 0 {
+            return false;
+        }
+        return this.model.boxAddrOf(word) >= 0;
+    }
+
+    fn gvalIsBox(v: RtGValWord): Bool {
+        return this.gvalIsBoxWord(v.bits);
+    }
+
+    fn belowMinHeap(word: Int): Bool {
+        return rtHeapWordLt(word, RT_HEAP_MIN_ADDR);
+    }
+
+    fn gkeyRetainWord(word: Int): Void {
+        if this.inlineTagOf(word) >= 0 {
+            return;
+        }
+        if this.belowMinHeap(word) {
+            return;
+        }
+        if word != 0 && this.model.boxAddrOf(word) >= 0 {
+            this.model.anyRetainWord(word);
+            return;
+        }
+        if word != 0 && this.model.track.heapTracked(word).has {
+            this.model.anyRetainWord(word);
+        }
+    }
+
+    fn gkeyReleaseWord(word: Int): Void {
+        if this.inlineTagOf(word) >= 0 {
+            return;
+        }
+        if this.belowMinHeap(word) {
+            return;
+        }
+        if word != 0 && this.model.boxAddrOf(word) >= 0 {
+            this.model.anyReleaseWord(word);
+            return;
+        }
+        if word != 0 && this.model.track.heapTracked(word).has {
+            this.model.anyReleaseWord(word);
+        }
+    }
+
+    fn gvalRetainWord(word: Int): Void {
+        if this.inlineTagOf(word) >= 0 {
+            return;
+        }
+        if this.belowMinHeap(word) {
+            return;
+        }
+        if this.gvalIsBoxWord(word) {
+            this.model.anyRetainWord(word);
+            return;
+        }
+        if word != 0 && this.model.track.heapTracked(word).has {
+            this.model.anyRetainWord(word);
+        }
+    }
+
+    fn gvalReleaseWord(word: Int): Void {
+        if this.inlineTagOf(word) >= 0 {
+            return;
+        }
+        if this.belowMinHeap(word) {
+            return;
+        }
+        if this.gvalIsBoxWord(word) {
+            this.model.anyReleaseWord(word);
+            return;
+        }
+        if word != 0 && this.model.track.heapTracked(word).has {
+            this.model.anyReleaseWord(word);
+        }
+    }
+
+    fn gvalRetain(v: RtGValWord): Void {
+        this.gvalRetainWord(v.bits);
+    }
+
+    fn gvalRelease(v: RtGValWord): Void {
+        this.gvalReleaseWord(v.bits);
+    }
+
+    fn strPoolText(): String {
+        let s = "STRPOOL[";
+        let i = 0;
+        while i < this.strAddrs.length() {
+            if i > 0 {
+                s = s + ";";
+            }
+            s = s + this.strAddrs[i].toString() + "=";
+            let digits = "0123456789abcdef";
+            let bytes = this.strBytes[i];
+            let j = 0;
+            while j < bytes.length() {
+                let b = bytes[j] & 255;
+                s = s + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return s + "]\n";
+    }
+
+    fn dumpText(): String {
+        return this.model.dumpText() + this.strPoolText();
+    }
+}

@@ -6372,3 +6372,288 @@ slice lands is the gate those entries consult; or the
 `native/collections` closure capture descriptor pocket
 (`CLOSURE_DESCS`) if the capture-release cascade is the
 nearer consumer.
+
+## Slice 10ab boundary (recorded before coding)
+
+Survey of the `Any` decode and generic-map gate decisions in
+hosted `compiler/runtime/src/native/collections.rs` at HEAD
+98176300, against what 10aa already landed (`RtHeapTrack`,
+`RtAnyBoxRegistry`, `RtHeapModel` in `lib.rnx`):
+
+- Constants (transcribed, never rounded): box mask `0b111`
+  with markers int 1, bool 2, float 3, str 4, uint 5,
+  box size 16; inline subtypes at bits 63..61 (int
+  `0b111`, bool `0b110`, uint `0b101`), check `0b101` at
+  bits 60..58, payload mask `(1 << 55) - 1`, int range
+  `[-2^54, 2^54 - 1]`, uint max `2^55 - 1`; `MIN_HEAP_ADDR`
+  is `0x1000`; tags int 0, bool 1, float 2, str 3, ptr 4,
+  uint 10 (in `native/common.rs`); gkey kinds int 1,
+  float 2, bool 3, str 4, obj 5. The rnx inline helpers
+  (`rtJsonInlineTag`/`rtJsonInlinePayload`/
+  `rtJsonInlineEncode`, landed with the 10p json writer)
+  already state these; 10ab reuses them and maps their
+  result codes to the Rust tag values (uint inline code 2
+  maps to tag 10, the one place the code spaces differ).
+- `any_inline_tag`: check bits must be `0b101`, then the
+  (subtype, low marker) pair must match exactly. Payload:
+  int sign-extends from bit 54 of the 55-bit field, bool
+  is bit 3, anything else is the raw 55-bit field.
+- `any_box_addr`: below `MIN_HEAP_ADDR` (unsigned) or
+  low bits zero means none; an inline word returns the
+  thread-local scratch image address with the payload
+  word at image+8 (modeled here as the `-2` sentinel
+  `RtHeapModel.boxAddrOf` already returns, with the
+  payload taken from `any_inline_payload`; no Rust caller
+  frees or retains through that address, and every
+  retain/release entry checks the inline arm first, so
+  the sentinel is unobservable except as presence);
+  otherwise the address is the word with low bits cleared
+  and membership in `ANY_BOXES` decides. Already landed
+  as `RtHeapModel.boxAddrOf` over the modeled registry.
+- `rnx_any_box`: inline passthrough when the payload's
+  inline subtype equals the requested tag; heap-box
+  passthrough (retain and return) when the payload is a
+  registered box; marker zero returns the payload raw;
+  inline encode when in range; otherwise allocate a
+  16-byte box `[count=1][payload]`, retaining a non-null
+  8-aligned string payload first, register the address,
+  and return `addr | marker`. Already landed as
+  `RtHeapModel.anyBoxNative` in 10aa (allocation failure
+  keeps the Rust raw-payload fallback there; the modeled
+  allocator never fails, named). The 10p
+  `RtNativeJsonContext.anyBox` runs over its own parallel
+  lists and stays untouched.
+- `rnx_any_unbox`: inline payload, else box payload word,
+  else the word itself.
+- `rnx_any_unbox_heap`: inline words return themselves;
+  a registered str-marker box returns its payload word,
+  anything else returns the word; then a non-null
+  8-aligned result takes `retain_count`. Modeled as a
+  modeled-cell retain (no cell, no effect, matching the
+  10aa boundary for dereferences).
+- `rnx_any_tag`: inline tag, else registered-box marker
+  dispatch (1 int, 2 bool, 3 float, 5 uint, anything else
+  str, so markers 6 and 7 read as str), else ptr. The
+  separate `any_box_tag` helper returns none for markers
+  6 and 7; both are ported, the divergence is the point.
+- `gkey_of` / `gval_of` (the 10d `RtGMapState` list logic
+  takes pre-classified `RtGMapKey`s from `RtValue`s; the
+  word-level classification here is the remaining Rust
+  decision): inline int/bool classify by payload, other
+  inline words are obj by value with the whole word as
+  bits; words with low bits zero are obj by value (the
+  box set is not consulted, which is also the fast path
+  for scalar keys forwarded straight to the native map);
+  a registered box classifies by marker: int payload,
+  bool payload masked to one bit, float payload through
+  NaN canonicalization, anything else str with bits the
+  FNV-1a hash (`0xCBF29CE484222325`, prime
+  `0x100000001B3`, over the modeled string bytes at the
+  payload word) and the text carried. `gval_of` carries
+  the whole word as bits in every arm and classifies
+  1/2/3/4(str)/5 by the same dispatch, with inline uint
+  reading obj.
+- Gates: `gval_is_box` (nonzero, not inline, registered
+  box); `gval_retain`/`gval_release` and
+  `gkey_retain`/`gkey_release` all run the same ladder:
+  inline returns, below `MIN_HEAP_ADDR` (unsigned)
+  returns, then a registered box retains/releases via
+  `rnx_any_*` and returns, then a nonzero heap-tracked
+  word (`heap_tracked` from 10aa: header cell first,
+  registry fallback, the `>>48` and below-2^40 guards)
+  retains/releases. Gval gates read only `bits`; the
+  `kind` field never participates. These wire into the
+  10aa `anyRetainWord`/`anyReleaseWord` arms; no new
+  retain logic is added.
+- Out: real heap words and box allocation (Rust substrate,
+  modeled ids and cells per 10aa), the GenRef slot table
+  proper (the borrowed decision stays the 10aa modeled
+  set; nothing in the decode/gate surface consults it),
+  machine/exec `Any` integration, the pretty and json
+  native readers that also dispatch on these words (they
+  consume the decode decisions but are separate slices),
+  and the freestanding copies beyond parity (the hosted
+  decisions above are the port target; the freestanding
+  `heap_tracked` shape already landed in 10aa).
+
+Port shape: one new facade, `RtAnyDecode`, wrapping a
+`RtHeapModel` (composition, so `RtHeapModel.dumpText` and
+the 10aa fixtures stay byte-identical) plus a modeled
+string pool keyed by modeled string addresses (the
+`allocStr` cells from 10aa, given byte contents for the
+gkey str arm). Decode methods delegate box creation,
+membership, tracking, and retain/release to the model;
+the new logic is only the inline/tag/mask dispatch, the
+unbox arms, the gkey/gval classification, the float
+canonicalization, the FNV-1a, and the four gate ladders.
+Equivalence: a Rust oracle under `target/10ab-out/`
+extending the 10aa extraction with the verbatim decode
+and gate functions over modeled cells, seeded corpora
+spanning every mask and range boundary, coverage counts
+asserted in the oracle test, and a decode/gate
+throughput bench on both sides.
+
+## Slice 10ab: Any decode decisions and gval/gkey gates (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtAnyDecode` in `lib.rnx` (+431 lines) wraps a
+   `RtHeapModel` by composition and adds only the decode
+   and gate decisions: `inlineTagOf`/`inlinePayloadOf`
+   over the existing `rtJsonInline*` helpers (mapping the
+   uint inline code to tag 10), `anyUnbox`,
+   `anyUnboxHeap` (with the modeled `retainCountWord`),
+   `anyTag` (marker 6/7 fall to str) and `anyBoxTag`
+   (marker 6/7 are none), `boxPayloadOfWord` (inline
+   payload, box payload, else 0), `anyBox` delegating to
+   the 10aa `anyBoxNative`, and `dumpText` appending a
+   `STRPOOL` section so `RtHeapModel.dumpText` and the
+   10aa fixtures are byte-identical. The inline scratch
+   image address (`any_box_addr` on an inline word)
+   stays the 10aa `-2` sentinel: presence and payload are
+   observable, the image address itself is never freed or
+   retained through by any Rust caller.
+2. `gkeyOf`/`gvalOf` classify words branch for branch
+   over the modeled registries, returning `RtGKeyWord`
+   (kind, bits, modeled text bytes, hasText) and
+   `RtGValWord` (kind, bits = the whole word in every
+   arm). The str arm reads modeled string bytes at the
+   box payload (pool miss reads empty, the modeled
+   boundary for a payload that is not a modeled string)
+   and hashes them with `rtAnyFnv1a`, the verbatim
+   `fnv1a_bytes`. Float payloads pass
+   `gkeyCanonFloat` (any NaN pattern canonicalizes to
+   `f64::NAN` bits). Two Rust traps are pinned by
+   directed tests: a heap-boxed uint (marker 5) reads
+   str in both `gkey_of` and `gval_of` dispatch clauses
+   even though `rnx_any_tag` returns TAG_UINT for it,
+   and markers 6/7 read str in `rnx_any_tag` but none in
+   `any_box_tag`.
+3. The four gate ladders (`gkeyRetainWord`,
+   `gkeyReleaseWord`, `gvalRetainWord`,
+   `gvalReleaseWord`, plus the `RtGValWord` forms and
+   `gvalIsBoxWord`) transcribe the Rust order exactly
+   (inline, below-minimum unsigned, registered box,
+   then nonzero heap-tracked) and delegate every
+   retain/release to the 10aa `anyRetainWord`/
+   `anyReleaseWord` arms. No new retain logic exists in
+   this slice. The GenRef slot table proper did not
+   fall out: no decode or gate decision consults it (the
+   trial walk in 10aa already models borrowed-or-not),
+   so it stays deferred named as recorded.
+
+Equivalence evidence:
+
+- The oracle (`target/10ab-out/oracle.rs`, sources kept,
+  binary and generated dumps removed) extends the 10aa
+  extraction with verbatim `any_inline_payload`,
+  `fnv1a_bytes`, `gkey_canon_float`, and the
+  `rnx_any_unbox`/`unbox_heap`/`tag`/`any_box_tag`/
+  `gkey_of`/`gval_of`/gate decision text over the same
+  modeled cells; the named transforms are the modeled
+  string pool for `native_str` and the modeled-cell
+  `retain_count`. Generation ran twice byte-identical.
+- Corpus: `tests/anydecode_fixtures/` (12 cases, seeds
+  `112000 + i * 104729`, 120 seeded ops each over 18
+  kinds: object/str-bytes/array creation, track,
+  untrack, header-only mark, any-box, unbox,
+  unbox-heap, tag, box-tag, gkey, gval, the four gates,
+  and box-address decode). The scalar pool spans the
+  boundary words: 0, 4095/4096/4097, 2^40-4096, 2^40,
+  2^40+1, 2^48-8/2^48/2^48+8, -1, i64 min/max, the
+  inline int/bool/uint bounds, four near-inline
+  mutations (check bit, marker, zero marker, subtype),
+  NaN bit patterns, and the int/uint range edges
+  (2^54, 2^55). Coverage counted from the fixtures and
+  asserted in the oracle test: every kind fires 67-102
+  times; gkey classifications read int 4, float 6, bool
+  1, str 4, obj 56; gval reads int 3, float 1, bool 2,
+  str 6, obj 62 with 10 box detections; 46 any-tag ptr
+  fallbacks, 57 box-tag nones, 13 inline-image
+  presences, 7 string box retains, 11 box frees.
+  `tests/any_decode_oracle.rnx` recomputes all 12 cases
+  byte for byte; the gated direction
+  (`RNX_10AB_SIM_DUMP_DIR`) diffed identical against the
+  committed fixtures and a fresh oracle generation.
+- Directed tests in `tests/any_decode.rnx` (20 tests):
+  the deterministic Rust `any_box_tests` surface
+  (`scalar_roundtrip`, `inline_int_bounds_and_box_fallback`,
+  `inline_bool_and_uint`,
+  `float_stays_boxed_and_preserves_bits`,
+  `string_stays_boxed`,
+  `inline_scalars_do_not_allocate_in_a_loop`,
+  `rebox_of_inline_word_is_idempotent`,
+  `passthrough_is_identity`,
+  `heap_unbox_retains_string_payload`,
+  `heap_unbox_retains_raw_string`) ported 1:1 over
+  modeled cells, plus pins for the gkey/gval kind
+  matrix, NaN canonicalization (signaling and negative
+  NaN, negative zero untouched), the boxed-uint str
+  trap, markers 6/7, near-inline mutations decoding as
+  ptr, the full gate ladder (inline, below-minimum,
+  untracked masked, tracked, box, stale box), and the
+  tracked range guards at 2^40 and 2^48. The
+  json/pretty decode assertions in the Rust suite stay
+  with the 10p writer suite that already covers them.
+- Regression: bounded `rnx test --project runtime`
+  passes 466 tests (443 prior + 20 directed + oracle
+  corpus and gated + bench). Gated 10aa
+  (`RNX_10AA_SIM_DUMP_DIR`), 10t and 10u dumps diffed
+  identical against their committed fixtures.
+
+Perf: same op sequence on both sides with equal
+checksums (100,000 rounds over a fixed 27-word list:
+inline bounds, heap boxes including a signaling-NaN
+float box and an out-of-range uint box, a tracked
+object, and danger-zone scalars; per word: unbox, tag,
+box-tag, gkey, gval, unbox-heap, and both gate pairs;
+checksum `7237791870170390624` both sides). Rust oracle
+bench mode: 307-331 ms. rnx bench
+(`tests/bench_any_decode.rnx`, JIT): about 6.8-8.6 s
+single-test time, roughly 22x the oracle. The gap is
+the model's linear registry/cell scans and per-op
+allocations against in-place Rust tables; the decode
+and gate decisions are identical work.
+
+Deviations and findings:
+
+- A heap-boxed uint reads as str in `gkey_of` and
+  `gval_of` (their dispatch clauses list only markers
+  1/2/3 before the str arm) while `rnx_any_tag` returns
+  TAG_UINT. Transcribed and pinned; worth a Rust-side
+  look only if a caller ever keys boxed uints.
+- `gkey_of` on a str box whose payload is not a modeled
+  string reads empty text here; real Rust dereferences
+  the payload as a string pointer. Same modeled-memory
+  boundary as 10aa's header cells, stated in the
+  boundary section.
+- `rnx_any_box` allocation failure (raw payload
+  fallback) is not modeled: the modeled allocator never
+  fails, per the 10aa precedent.
+- No Rust sources were touched and no minimal hook was
+  needed.
+
+Files: `lib.rnx` (+431 lines: `RtGKeyWord`,
+`RtGValWord`, `RtAnyDecode`, `rtAnyFnv1a`, gate/kind
+constants), `tests/any_decode.rnx` (484),
+`tests/any_decode_oracle.rnx` (363),
+`tests/bench_any_decode.rnx` (54),
+`tests/anydecode_fixtures/` (12 files), this README
+section (boundary plus landed).
+Verification: bounded `rnx test --project runtime`
+(466 passed), gated 10aa/10t/10u/10ab dumps identical,
+`rnx fmt --check` clean on touched files. No Rust
+tiers were needed (no Rust touched).
+
+Deferred, named: the real heap-word substrate (real
+box allocation and string pointers), the GenRef slot
+table proper, machine/exec `Any` integration, and the
+pretty/json native readers over these decode decisions
+(the 10p writer covers the json reader over its own
+lists; the pretty reader over `RtHeapModel` remains).
+
+Recommended 10ac: the `any_box_addr` inline scratch
+image consumers outside collections (`pretty` plain
+decoding over `RtAnyDecode`), or the closure capture
+descriptor pocket (`CLOSURE_DESCS`) whose capture
+release cascade consumes the same decode surface.

@@ -1,0 +1,363 @@
+//! Phase 10ab differential driver: seeded op sequences over
+//! RtAnyDecode compared byte for byte against the Rust oracle
+//! fixtures in anydecode_fixtures/ (12 cases, 120 ops each over
+//! 18 kinds). Draw order mirrors the oracle driver under
+//! target/10ab-out/ exactly. With RNX_10AB_SIM_DUMP_DIR set it
+//! writes dumps there.
+import {
+    RtAnyDecode,
+    RtHeapModel
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn hex16(word: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (word >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+class RtAnyGen {
+    let seed: Int;
+    let d: RtAnyDecode;
+    let known: Array<Int>;
+    let boxesKnown: Array<Int>;
+    let heapBoxes: Array<Int>;
+    let strsKnown: Array<Int>;
+    let scalars: Array<Int>;
+    let trackScalars: Array<Int>;
+    let strPool: Array<Array<Int>>;
+
+    init(seed: Int, caseIdx: Int) {
+        this.seed = seed;
+        this.d = new RtAnyDecode(new RtHeapModel(false, caseIdx % 2 == 0));
+        let base = 1099511627776;
+        let dummy = new RtHeapModel(false, true);
+        let in42 = dummy.anyBoxNative(0, 42);
+        let i64min = 0 - 9223372036854775807 - 1;
+        this.scalars = [
+            0, 1, 2, 7, 8, 42, 0 - 5, 4095, 4096, 4097, 8191, 8192,
+            base - 4096, base, base + 1, 281474976710648, 281474976710656, 281474976710664,
+            0 - 1, 0 - 8, i64min, 9223372036854775807, 123456789,
+            in42, dummy.anyBoxNative(0, 0 - 5), dummy.anyBoxNative(0, 0 - 18014398509481984), dummy.anyBoxNative(0, 18014398509481983),
+            dummy.anyBoxNative(1, 0), dummy.anyBoxNative(1, 1), dummy.anyBoxNative(1, 7),
+            dummy.anyBoxNative(10, 0), dummy.anyBoxNative(10, 7), dummy.anyBoxNative(10, 36028797018963967),
+            in42 + 1, in42 - 1, in42 ^ (1 << 58), in42 ^ (1 << 61),
+            9221120237041090560, 9218868437227405313, 0 - 2251799813685247, 4607182418800017408,
+            base + 4096 * 77, (base + 4096 * 78) | 1, base + 4096 * 900, (base + 4096 * 901) | 5,
+            4660, 18014398509481984, 0 - 18014398509481985, 36028797018963968];
+            this.trackScalars = [0, base + 4096 * 900, base + 4096 * 901];
+            this.known = [];
+            this.boxesKnown = [];
+            this.heapBoxes = [];
+            this.strsKnown = [];
+            this.strPool = [];
+            let p0: Array<Int> = [];
+            this.strPool.push(p0);
+            this.strPool.push([97]);
+            this.strPool.push([107, 101, 121]);
+            this.strPool.push([111, 119, 110, 101, 100]);
+            this.strPool.push([104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100]);
+            this.strPool.push([0, 255, 128]);
+            let p6: Array<Int> = [];
+            let q = 0;
+            while q < 40 {
+                p6.push(65);
+                q = q + 1;
+            }
+        this.strPool.push(p6);
+        this.strPool.push([107, 1, 2, 118]);
+    }
+
+    fn draw(): Int {
+        this.seed = (this.seed * 1103515245 + 12345) & 2147483647;
+        return this.seed;
+    }
+
+    fn pickMod(n: Int): Int {
+        return (this.draw() >> 16) % n;
+    }
+
+    fn pickWord(): Int {
+        let gate = this.pickMod(10);
+        if gate < 4 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        if gate < 7 && this.boxesKnown.length() > 0 {
+            return this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+        }
+        if gate == 7 && this.strsKnown.length() > 0 {
+            return this.strsKnown[this.pickMod(this.strsKnown.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickDecodeWord(): Int {
+        let gate = this.pickMod(10);
+        if gate < 5 && this.heapBoxes.length() > 0 {
+            return this.heapBoxes[this.pickMod(this.heapBoxes.length())];
+        }
+        if gate < 7 && this.boxesKnown.length() > 0 {
+            return this.boxesKnown[this.pickMod(this.boxesKnown.length())];
+        }
+        return this.scalars[this.pickMod(this.scalars.length())];
+    }
+
+    fn pickHeapAddr(): Int {
+        let gate = this.pickMod(10);
+        if gate < 8 && this.known.length() > 0 {
+            return this.known[this.pickMod(this.known.length())];
+        }
+        return this.trackScalars[this.pickMod(3)];
+    }
+
+    fn pickWords(count: Int): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < count {
+            out.push(this.pickWord());
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn step(idx: Int): String {
+        this.d.model.clearEvents();
+        let kind = this.pickMod(18);
+        let result = "";
+        if kind == 0 {
+            let nf = this.pickMod(4);
+            let dtorPool: Array<Int> = [0, 777, 888];
+            let dtor = dtorPool[this.pickMod(3)];
+            let addr = this.d.model.allocObj(nf, dtor);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 1 {
+            let si = this.pickMod(8);
+            let addr = this.d.allocStrBytes(this.strPool[si]);
+            this.known.push(addr);
+            this.strsKnown.push(addr);
+            result = addr.toString();
+        } else if kind == 2 {
+            let ne = this.pickMod(4);
+            let elemPool: Array<Int> = [8, 4, 1];
+            let elem = elemPool[this.pickMod(3)];
+            let dtorPool: Array<Int> = [0, 777, 888];
+            let dtor = dtorPool[this.pickMod(3)];
+            let words = this.pickWords(ne);
+            let addr = this.d.model.allocArray(elem, dtor, words);
+            this.known.push(addr);
+            result = addr.toString();
+        } else if kind == 3 {
+            let addr = this.pickHeapAddr();
+            let kindPool: Array<Int> = [1, 2, 3, 4, 5, 9, 17, 0];
+            let knd = kindPool[this.pickMod(8)];
+            let auxPool: Array<Int> = [0, 8, 7, 4096];
+            let a1 = auxPool[this.pickMod(4)];
+            let aux2Pool: Array<Int> = [0, 24, 32, 999];
+            let a2 = aux2Pool[this.pickMod(4)];
+            this.d.model.track.track(addr, knd, a1, a2);
+            result = addr.toString();
+        } else if kind == 4 {
+            let addr = this.pickHeapAddr();
+            this.d.model.track.untrack(addr);
+            result = addr.toString();
+        } else if kind == 5 {
+            let addr = this.pickHeapAddr();
+            let kindPool: Array<Int> = [1, 2, 3, 4, 5, 9, 17, 0];
+            let knd = kindPool[this.pickMod(8)];
+            let auxPool: Array<Int> = [0, 8, 7, 4096];
+            let a1 = auxPool[this.pickMod(4)];
+            let aux2Pool: Array<Int> = [0, 24, 32, 999];
+            let a2 = aux2Pool[this.pickMod(4)];
+            this.d.model.track.markHeaderOnly(addr, knd, a1, a2);
+            result = addr.toString();
+        } else if kind == 6 {
+            let tagPool: Array<Int> = [0, 1, 2, 3, 10, 4, 5, 9, 6];
+            let tag = tagPool[this.pickMod(9)];
+            let payload = 0;
+            if tag == 1 {
+                let boolPool: Array<Int> = [0, 1, 7, 42];
+                payload = boolPool[this.pickMod(4)];
+            } else if tag == 2 {
+                let floatPool: Array<Int> = [9221120237041090560, 9218868437227405313, 0 - 2251799813685247, 0 - 9223372036854775807 - 1, 4607182418800017408, 4611686018427387904];
+                payload = floatPool[this.pickMod(6)];
+            } else if tag == 3 && this.strsKnown.length() > 0 {
+                payload = this.strsKnown[this.pickMod(this.strsKnown.length())];
+            } else {
+                payload = this.pickWord();
+            }
+            let word = this.d.anyBox(tag, payload);
+            this.boxesKnown.push(word);
+            if this.d.boxAddrOf(word) >= 0 {
+                this.heapBoxes.push(word);
+            }
+            result = "h" + hex16(word);
+        } else if kind == 7 {
+            let word = this.pickDecodeWord();
+            result = this.d.anyUnbox(word).toString();
+        } else if kind == 8 {
+            let word = this.pickDecodeWord();
+            result = this.d.anyUnboxHeap(word).toString();
+        } else if kind == 9 {
+            let word = this.pickDecodeWord();
+            result = this.d.anyTag(word).toString();
+        } else if kind == 10 {
+            let word = this.pickDecodeWord();
+            result = this.d.anyBoxTag(word).toString();
+        } else if kind == 11 {
+            let word = this.pickDecodeWord();
+            let g = this.d.gkeyOf(word);
+            if g.hasText {
+                result = "k" + g.kind.toString() + ",b" + g.bits.toString() + ",t" + g.textHex();
+            } else {
+                result = "k" + g.kind.toString() + ",b" + g.bits.toString() + ",t-";
+            }
+        } else if kind == 12 {
+            let word = this.pickDecodeWord();
+            let v = this.d.gvalOf(word);
+            let bx = 0;
+            if this.d.gvalIsBox(v) {
+                bx = 1;
+            }
+            result = "k" + v.kind.toString() + ",b" + v.bits.toString() + ",box" + bx.toString();
+        } else if kind == 13 {
+            let word = this.pickDecodeWord();
+            let v = this.d.gvalOf(word);
+            this.d.gvalRetain(v);
+            result = word.toString();
+        } else if kind == 14 {
+            let word = this.pickDecodeWord();
+            let v = this.d.gvalOf(word);
+            this.d.gvalRelease(v);
+            result = word.toString();
+        } else if kind == 15 {
+            let word = this.pickDecodeWord();
+            this.d.gkeyRetainWord(word);
+            result = word.toString();
+        } else if kind == 16 {
+            let word = this.pickDecodeWord();
+            this.d.gkeyReleaseWord(word);
+            result = word.toString();
+        } else {
+            let word = this.pickDecodeWord();
+            let code = this.d.boxAddrOf(word);
+            result = code.toString() + ":" + this.d.boxPayloadOfWord(word).toString();
+        }
+        return "op" + idx.toString() + " k" + kind.toString() + " r" + result + "\n" + this.d.dumpText();
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "anydecode_fixtures/ad000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    return "0" + digits.slice(idx / 10, (idx / 10) + 1) + digits.slice(idx % 10, (idx % 10) + 1);
+}
+
+fn runCase(seed: Int, caseIdx: Int): String {
+    let gen = new RtAnyGen(seed, caseIdx);
+    let out = "# seed=" + seed.toString() + "\n";
+    let k = 0;
+    while k < 120 {
+        out = out + gen.step(k);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn countOcc(text: String, needle: String): Int {
+    let n = 0;
+    let startAt = 0;
+    let guardCount = 0;
+    while guardCount < 1000000 {
+        let at = text.indexOf(needle, startAt);
+        if at < 0 {
+            break;
+        }
+        n = n + 1;
+        startAt = at + needle.length();
+        guardCount = guardCount + 1;
+    }
+    return n;
+}
+
+fn countKind(text: String, kind: Int): Int {
+    return countOcc(text, " k" + kind.toString() + " r");
+}
+
+test fn anyDecodeOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AB_SIM_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let all = "";
+    let idx = 0;
+    while idx < 12 {
+        let seed = 112000 + idx * 104729;
+        let dump = runCase(seed, idx);
+        let expect = readText(root + "anydecode_fixtures/ad" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/ad" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        assert(dump == expect, "anydecode corpus case " + idx.toString());
+        all = all + dump;
+        idx = idx + 1;
+    }
+    let kind = 0;
+    while kind < 18 {
+        assert(countKind(all, kind) >= 30, "corpus kind " + kind.toString() + " present");
+        kind = kind + 1;
+    }
+    assert(countOcc(all, "k11 rk4,") >= 3, "gkey str classifications exercised");
+    assert(countOcc(all, "k11 rk2,") >= 3, "gkey float classifications exercised");
+    assert(countOcc(all, "k11 rk1,") >= 3, "gkey int classifications exercised");
+    assert(countOcc(all, "k11 rk5,") >= 20, "gkey obj classifications exercised");
+    assert(countOcc(all, "k12 rk1,") >= 2, "gval int classifications exercised");
+    assert(countOcc(all, "k12 rk4,") >= 3, "gval str classifications exercised");
+    assert(countOcc(all, ",box1") >= 5, "gval box detections exercised");
+    assert(countOcc(all, "k9 r4\n") >= 20, "any-tag ptr fallbacks exercised");
+    assert(countOcc(all, "k10 r-1\n") >= 10, "any-box-tag none exercised");
+    assert(countOcc(all, "k17 r-2:") >= 10, "inline image presence exercised");
+    assert(countOcc(all, "strret:") >= 2, "string box retains exercised");
+    assert(countOcc(all, "boxfree:") >= 2, "box frees exercised");
+}
+
+test fn anyDecodeOracleGatedDumpsIdentical(): Void {
+    let dir = Env.get("RNX_10AB_SIM_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

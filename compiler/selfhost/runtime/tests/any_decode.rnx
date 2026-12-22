@@ -1,0 +1,484 @@
+//! Phase 10ab directed tests: Any box/unbox/unbox_heap/tag decode
+//! decisions and gval/gkey gates over RtHeapModel, ported from the
+//! Rust any_box_tests suite and the gkey_of/gval_of dispatch in
+//! native/collections.rs. The json_write_native and pretty parts of
+//! inline_gkey_and_json_decode / pretty_decodes_inline_scalars /
+//! print_decodes_boxes are covered by the 10p writer suite and stay
+//! there; the decode decisions they consume are pinned here.
+import {
+    RtAnyDecode,
+    RtHeapModel
+} from "../lib";
+
+fn freshDecode(): RtAnyDecode {
+    return new RtAnyDecode(new RtHeapModel(false, true));
+}
+
+fn i64Min(): Int {
+    return 0 - 9223372036854775807 - 1;
+}
+
+fn bytesEq(a: Array<Int>, b: Array<Int>): Bool {
+    if a.length() != b.length() {
+        return false;
+    }
+    let i = 0;
+    while i < a.length() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+test fn scalarRoundtrip(): Void {
+    let d = freshDecode();
+    let b = d.anyBox(0, 42);
+    assert((b & 7) != 0, "int box has nonzero marker");
+    assert(d.anyUnbox(b) == 42, "int roundtrip");
+    assert(d.anyTag(b) == 0, "int tag");
+    d.model.anyReleaseWord(b);
+    let bt = d.anyBox(1, 1);
+    assert(d.anyUnbox(bt) == 1, "bool roundtrip");
+    assert(d.anyTag(bt) == 1, "bool tag");
+    d.model.anyReleaseWord(bt);
+    let f = 4612811918334230528;
+    let bf = d.anyBox(2, f);
+    assert(d.anyUnbox(bf) == f, "float roundtrip");
+    assert(d.anyTag(bf) == 2, "float tag");
+    d.model.anyReleaseWord(bf);
+}
+
+test fn inlineIntBoundsAndBoxFallback(): Void {
+    let d = freshDecode();
+    let vals: Array<Int> = [0 - 18014398509481984, 0 - 18014398509481983, 0 - 15, 0 - 7, 0 - 1, 0, 1, 42, 18014398509481983];
+    let i = 0;
+    while i < vals.length() {
+        let v = vals[i];
+        let regBefore = d.model.boxes.totalLen();
+        let cellsBefore = d.model.boxCellAddr.length();
+        let b = d.anyBox(0, v);
+        assert(d.anyTag(b) == 0, "inline int tag");
+        assert(d.anyUnbox(b) == v, "inline int unbox");
+        assert(d.boxAddrOf(b) == 0 - 2, "inline int is the scratch image");
+        assert(((b >> 61) & 7) == 7, "inline int subtype bits");
+        assert(d.model.boxes.totalLen() == regBefore, "inline int touched registry");
+        assert(d.model.boxCellAddr.length() == cellsBefore, "inline int allocated a box cell");
+        d.model.anyRetainWord(b);
+        d.model.anyReleaseWord(b);
+        d.model.anyReleaseWord(b);
+        assert(d.model.boxes.totalLen() == regBefore, "inline int retain touched registry");
+        i = i + 1;
+    }
+    let big: Array<Int> = [0 - 18014398509481985, 18014398509481984, i64Min(), 9223372036854775807];
+    let j = 0;
+    while j < big.length() {
+        let v = big[j];
+        let regBefore = d.model.boxes.totalLen();
+        let b = d.anyBox(0, v);
+        assert(d.boxAddrOf(b) >= 0, "out-of-range int boxed");
+        assert(d.anyTag(b) == 0, "boxed int tag");
+        assert(d.anyUnbox(b) == v, "boxed int unbox");
+        assert(d.model.boxes.totalLen() == regBefore + 1, "boxed int registered");
+        d.model.anyReleaseWord(b);
+        assert(d.model.boxes.totalLen() == regBefore, "boxed int freed");
+        j = j + 1;
+    }
+}
+
+test fn inlineBoolAndUint(): Void {
+    let d = freshDecode();
+    let payloads: Array<Int> = [0, 1, 7];
+    let wants: Array<Int> = [0, 1, 1];
+    let i = 0;
+    while i < payloads.length() {
+        let regBefore = d.model.boxes.totalLen();
+        let b = d.anyBox(1, payloads[i]);
+        assert(d.anyTag(b) == 1, "inline bool tag");
+        assert(d.anyUnbox(b) == wants[i], "inline bool payload normalized");
+        assert(((b >> 61) & 7) == 6, "inline bool subtype bits");
+        assert(d.model.boxes.totalLen() == regBefore, "inline bool touched registry");
+        d.model.anyReleaseWord(b);
+        i = i + 1;
+    }
+    let uvals: Array<Int> = [0, 1, 42, 36028797018963967];
+    let j = 0;
+    while j < uvals.length() {
+        let v = uvals[j];
+        let regBefore = d.model.boxes.totalLen();
+        let b = d.anyBox(10, v);
+        assert(d.anyTag(b) == 10, "inline uint tag");
+        assert(d.anyUnbox(b) == v, "inline uint unbox");
+        assert(((b >> 61) & 7) == 5, "inline uint subtype bits");
+        assert(d.model.boxes.totalLen() == regBefore, "inline uint touched registry");
+        d.model.anyReleaseWord(b);
+        j = j + 1;
+    }
+    let bb = d.anyBox(10, 36028797018963968);
+    assert(d.boxAddrOf(bb) >= 0, "out-of-range uint boxed");
+    assert(d.anyUnbox(bb) == 36028797018963968, "boxed uint unbox");
+    d.model.anyReleaseWord(bb);
+}
+
+test fn floatStaysBoxedAndPreservesBits(): Void {
+    let d = freshDecode();
+    let bitsList: Array<Int> = [i64Min(), 9221120237041090561, 9218868437227409972, 0 - 4611686018427387904, 4612811918334230528];
+    let i = 0;
+    while i < bitsList.length() {
+        let bits = bitsList[i];
+        let b = d.anyBox(2, bits);
+        assert(d.boxAddrOf(b) >= 0, "float boxed");
+        assert(d.anyTag(b) == 2, "float tag");
+        assert(d.anyUnbox(b) == bits, "float bits preserved");
+        d.model.anyReleaseWord(b);
+        i = i + 1;
+    }
+}
+
+test fn stringStaysBoxed(): Void {
+    let d = freshDecode();
+    let s = d.allocStrBytes([115, 116, 105, 108, 108, 32, 98, 111, 120, 101, 100]);
+    let b = d.anyBox(3, s);
+    assert(d.boxAddrOf(b) >= 0, "string boxed");
+    assert(d.anyTag(b) == 3, "string tag");
+    assert(d.anyUnbox(b) == s, "string payload word");
+    assert(bytesEq(d.nativeStrBytes(s), [115, 116, 105, 108, 108, 32, 98, 111, 120, 101, 100]), "string bytes modeled");
+    d.model.anyReleaseWord(b);
+}
+
+test fn inlineScalarsDoNotAllocateInLoop(): Void {
+    let d = freshDecode();
+    let regBefore = d.model.boxes.totalLen();
+    let i = 0;
+    while i < 1000 {
+        let b = d.anyBox(0, i);
+        assert(d.anyUnbox(b) == i, "loop roundtrip");
+        d.model.anyRetainWord(b);
+        d.model.anyReleaseWord(b);
+        i = i + 1;
+    }
+    let b8 = d.anyBox(0, 8);
+    assert(d.anyUnboxHeap(b8) == b8, "inline unbox_heap is identity");
+    assert(d.model.boxes.totalLen() == regBefore, "loop touched registry");
+    assert(d.model.boxCellAddr.length() == 0, "loop allocated boxes");
+}
+
+test fn inlineGkeyAndGvalDecode(): Void {
+    let d = freshDecode();
+    let inlineNeg = d.anyBox(0, 0 - 5);
+    let g = d.gkeyOf(inlineNeg);
+    assert(g.kind == 1, "inline int gkey kind");
+    assert(g.bits == 0 - 5, "inline int gkey bits");
+    assert(!g.hasText, "inline int gkey has no text");
+    let boxed = d.anyBox(0, i64Min());
+    let g2 = d.gkeyOf(boxed);
+    assert(g2.kind == 1, "boxed int gkey kind");
+    assert(g2.bits == i64Min(), "boxed int gkey bits");
+    d.model.anyReleaseWord(boxed);
+    let bt = d.anyBox(1, 7);
+    let v = d.gvalOf(bt);
+    assert(v.kind == 3, "inline bool gval kind");
+    assert(v.bits == bt, "gval bits are the whole word");
+    let g3 = d.gkeyOf(bt);
+    assert(g3.kind == 3 && g3.bits == 1, "inline bool gkey normalized bit");
+    let u = d.anyBox(10, 7);
+    let vu = d.gvalOf(u);
+    assert(vu.kind == 5, "inline uint gval reads obj");
+    assert(vu.bits == u, "inline uint gval bits are the word");
+    let gu = d.gkeyOf(u);
+    assert(gu.kind == 5 && gu.bits == u, "inline uint gkey reads obj by word");
+    let vi = d.gvalOf(inlineNeg);
+    assert(vi.kind == 1 && vi.bits == inlineNeg, "inline int gval");
+    d.model.anyReleaseWord(bt);
+    d.model.anyReleaseWord(u);
+    d.model.anyReleaseWord(inlineNeg);
+}
+
+test fn reboxOfInlineWordIsIdempotent(): Void {
+    let d = freshDecode();
+    let regBefore = d.model.boxes.totalLen();
+    let b = d.anyBox(0, 42);
+    assert(d.anyBox(0, b) == b, "int rebox idempotent");
+    assert(d.anyUnbox(b) == 42, "int rebox unbox");
+    let f = d.anyBox(1, 0);
+    assert(d.anyBox(1, f) == f, "bool rebox idempotent");
+    assert(d.anyUnbox(f) == 0, "bool rebox unbox");
+    let neg1 = d.anyBox(0, 0 - 1);
+    assert(d.anyBox(0, neg1) == neg1, "neg1 rebox idempotent");
+    assert(d.anyUnbox(neg1) == 0 - 1, "neg1 unbox");
+    let neg7 = d.anyBox(0, 0 - 7);
+    assert(d.anyUnbox(neg7) == 0 - 7, "neg7 unbox");
+    assert(d.anyBox(0, neg7) == neg7, "neg7 rebox idempotent");
+    assert(d.model.boxes.totalLen() == regBefore, "rebox touched registry");
+    let heapBox = d.anyBox(0, i64Min());
+    let regAfterHeap = d.model.boxes.totalLen();
+    assert(d.anyBox(2, heapBox) == heapBox, "heap box passthrough across tags");
+    assert(d.model.boxCellCount[d.model.boxIndexOfAddr(d.boxAddrOf(heapBox))] == 2, "heap passthrough retains");
+    d.model.anyReleaseWord(heapBox);
+    d.model.anyReleaseWord(heapBox);
+    assert(d.model.boxes.totalLen() == regBefore, "heap box freed after passthrough releases");
+    d.model.anyReleaseWord(b);
+    d.model.anyReleaseWord(f);
+    d.model.anyReleaseWord(neg1);
+    d.model.anyReleaseWord(neg7);
+}
+
+test fn passthroughIsIdentity(): Void {
+    let d = freshDecode();
+    let b = d.anyBox(3, 4660);
+    assert((b & 7) != 0, "str box marker");
+    assert(d.anyTag(b) == 3, "str box tag");
+    d.model.anyReleaseWord(b);
+    assert(d.anyUnbox(42) == 42, "raw scalar unbox identity");
+    assert(d.anyUnbox(0) == 0, "zero unbox identity");
+    assert(d.anyUnbox(0 - 1) == 0 - 1, "all-ones word unbox identity");
+    d.model.clearEvents();
+    d.model.anyReleaseWord(42);
+    d.model.anyReleaseWord(0);
+    d.model.anyReleaseWord(139638282147449);
+    assert(d.model.events.length() == 0, "raw releases are silent");
+    let bi = d.anyBox(0, 7);
+    d.model.anyRetainWord(bi);
+    d.model.anyReleaseWord(bi);
+    assert(d.anyUnbox(bi) == 7, "inline survives paired retain/release");
+    d.model.anyReleaseWord(bi);
+    d.model.anyReleaseWord(bi);
+    let hb = d.anyBox(0, i64Min());
+    d.model.anyReleaseWord(hb);
+    assert(d.boxAddrOf(hb) < 0, "freed box no longer resolves");
+    assert(d.anyUnbox(hb) == hb, "stale box word unboxes as itself");
+    d.model.anyReleaseWord(hb);
+}
+
+test fn heapUnboxRetainsStringPayload(): Void {
+    let d = freshDecode();
+    let s = d.allocStrBytes([111, 119, 110, 101, 100]);
+    let cntBefore = d.model.countOf(s);
+    let b = d.anyBox(3, s);
+    let got = d.anyUnboxHeap(b);
+    assert(got == s, "boxed string heap-unboxes to payload");
+    assert(d.model.countOf(s) == cntBefore + 1, "heap unbox retains the string cell");
+    d.model.anyReleaseWord(b);
+    assert(d.model.countOf(s) == cntBefore + 1, "string cell survives box release");
+    assert(bytesEq(d.nativeStrBytes(got), [111, 119, 110, 101, 100]), "string bytes after heap unbox");
+}
+
+test fn heapUnboxRetainsRawString(): Void {
+    let d = freshDecode();
+    let s = d.allocStrBytes([114, 97, 119]);
+    let cntBefore = d.model.countOf(s);
+    let got = d.anyUnboxHeap(s);
+    assert(got == s, "raw string heap-unboxes to itself");
+    assert(d.model.countOf(s) == cntBefore + 1, "raw heap unbox retains");
+    assert(bytesEq(d.nativeStrBytes(got), [114, 97, 119]), "raw string bytes");
+}
+
+test fn heapUnboxLeavesOtherWordsAlone(): Void {
+    let d = freshDecode();
+    let intBox = d.anyBox(0, i64Min());
+    let cntBefore = d.model.boxCellCount[d.model.boxIndexOfAddr(d.boxAddrOf(intBox))];
+    assert(d.anyUnboxHeap(intBox) == intBox, "int box heap-unboxes to itself");
+    assert(d.model.boxCellCount[d.model.boxIndexOfAddr(d.boxAddrOf(intBox))] == cntBefore, "int box count untouched");
+    let rawUntracked = 1099511627776 + 4096 * 900;
+    d.model.clearEvents();
+    assert(d.anyUnboxHeap(rawUntracked) == rawUntracked, "untracked aligned word identity");
+    assert(d.model.events.length() == 0, "untracked aligned word takes no modeled retain");
+    assert(d.anyUnboxHeap(42) == 42, "small scalar heap-unbox identity");
+    d.model.anyReleaseWord(intBox);
+}
+
+test fn gkeyFloatCanon(): Void {
+    let d = freshDecode();
+    let canon = 9221120237041090560;
+    let sig = d.anyBox(2, 9218868437227405313);
+    let g = d.gkeyOf(sig);
+    assert(g.kind == 2, "boxed float gkey kind");
+    assert(g.bits == canon, "signaling NaN canonicalized");
+    let negnan = d.anyBox(2, 0 - 2251799813685247);
+    assert(d.gkeyOf(negnan).bits == canon, "negative NaN canonicalized to positive NAN");
+    let negzero = d.anyBox(2, i64Min());
+    let gz = d.gkeyOf(negzero);
+    assert(gz.kind == 2 && gz.bits == i64Min(), "negative zero not canonicalized");
+    let two5 = d.anyBox(2, 4612811918334230528);
+    assert(d.gkeyOf(two5).bits == 4612811918334230528, "finite float bits unchanged");
+    d.model.anyReleaseWord(sig);
+    d.model.anyReleaseWord(negnan);
+    d.model.anyReleaseWord(negzero);
+    d.model.anyReleaseWord(two5);
+}
+
+test fn gkeyStrClassification(): Void {
+    let d = freshDecode();
+    let s1 = d.allocStrBytes([107, 101, 121]);
+    let s2 = d.allocStrBytes([107, 101, 121]);
+    let b1 = d.anyBox(3, s1);
+    let b2 = d.anyBox(3, s2);
+    let g1 = d.gkeyOf(b1);
+    let g2 = d.gkeyOf(b2);
+    assert(g1.kind == 4 && g1.hasText, "boxed str gkey kind");
+    assert(g1.bits == 4452171178779021548, "gkey bits are the FNV-1a of the text");
+    assert(g1.bits == g2.bits, "same text hashes equal");
+    assert(bytesEq(g1.text, [107, 101, 121]), "gkey carries the text");
+    let s3 = d.allocStrBytes([111, 116, 104, 101, 114]);
+    let b3 = d.anyBox(3, s3);
+    assert(d.gkeyOf(b3).bits != g1.bits, "different text hashes differ");
+    let v3 = d.gvalOf(b3);
+    assert(v3.kind == 4 && v3.bits == b3, "boxed str gval");
+    d.model.anyReleaseWord(b1);
+    d.model.anyReleaseWord(b2);
+    d.model.anyReleaseWord(b3);
+}
+
+test fn boxedUintReadsStrInGates(): Void {
+    let d = freshDecode();
+    let w = d.anyBox(10, 36028797018963968);
+    assert(d.anyTag(w) == 10, "boxed uint any-tag");
+    assert(d.anyBoxTag(w) == 10, "boxed uint box-tag");
+    assert(d.gvalOf(w).kind == 4, "boxed uint gval falls to str arm");
+    let g = d.gkeyOf(w);
+    assert(g.kind == 4, "boxed uint gkey falls to str arm");
+    assert(g.hasText, "boxed uint gkey carries modeled text");
+    assert(bytesEq(g.text, []), "non-pool payload reads empty text");
+    assert(g.bits == 0 - 3750763034362895579, "empty text hashes to the FNV offset basis");
+    assert(d.anyUnbox(w) == 36028797018963968, "boxed uint unbox");
+    d.model.anyReleaseWord(w);
+}
+
+test fn markerSixAndSevenTraps(): Void {
+    let d = freshDecode();
+    let s = d.allocStrBytes([107, 101, 121]);
+    let strBox = d.anyBox(3, s);
+    let crafted6 = (strBox & (0 - 8)) | 6;
+    assert(d.anyTag(crafted6) == 3, "marker 6 any-tag falls to str");
+    assert(d.anyBoxTag(crafted6) == 0 - 1, "marker 6 box-tag is none");
+    assert(d.gvalOf(crafted6).kind == 4, "marker 6 gval str arm");
+    let g6 = d.gkeyOf(crafted6);
+    assert(g6.kind == 4 && g6.bits == 4452171178779021548, "marker 6 gkey str arm");
+    let crafted7 = (strBox & (0 - 8)) | 7;
+    assert(d.anyTag(crafted7) == 3, "marker 7 any-tag falls to str");
+    assert(d.anyBoxTag(crafted7) == 0 - 1, "marker 7 box-tag is none");
+    assert(d.gvalOf(crafted7).kind == 4, "marker 7 gval str arm");
+    assert(d.anyUnbox(crafted6) == s, "marker 6 still unboxes through the registered address");
+    d.model.anyReleaseWord(strBox);
+}
+
+test fn nearInlineWordsDecodeAsPtr(): Void {
+    let d = freshDecode();
+    let in42 = d.anyBox(0, 42);
+    let checkFlipped = in42 ^ (1 << 58);
+    assert(d.inlineTagOf(checkFlipped) == 0 - 1, "check-bit flip breaks inline");
+    assert(d.anyTag(checkFlipped) == 4, "check-flipped word tags ptr");
+    assert(d.anyBoxTag(checkFlipped) == 0 - 1, "check-flipped box-tag none");
+    let markerFlipped = in42 + 1;
+    assert(d.inlineTagOf(markerFlipped) == 0 - 1, "marker flip breaks inline");
+    assert(d.anyTag(markerFlipped) == 4, "marker-flipped word tags ptr");
+    let zeroMarker = in42 - 1;
+    assert(d.inlineTagOf(zeroMarker) == 0 - 1, "zero marker breaks inline");
+    assert(d.anyTag(zeroMarker) == 4, "zero-marker word tags ptr");
+    assert(d.boxAddrOf(zeroMarker) == 0 - 1, "zero low bits never resolve to a box");
+    let subtypeFlipped = in42 ^ (1 << 61);
+    assert(d.inlineTagOf(subtypeFlipped) == 0 - 1, "subtype flip breaks inline");
+    assert(d.anyTag(subtypeFlipped) == 4, "subtype-flipped word tags ptr");
+    d.model.anyReleaseWord(in42);
+}
+
+test fn gateMatrix(): Void {
+    let d = freshDecode();
+    let base = 1099511627776;
+    let inlineWord = d.anyBox(0, 42);
+    d.model.clearEvents();
+    d.gvalRetainWord(inlineWord);
+    d.gkeyRetainWord(inlineWord);
+    d.gvalReleaseWord(inlineWord);
+    d.gkeyReleaseWord(inlineWord);
+    assert(d.model.events.length() == 0, "inline words skip every gate");
+    assert(!d.gvalIsBoxWord(inlineWord), "inline is not a box for gates");
+    d.model.clearEvents();
+    d.gvalRetainWord(4095);
+    d.gkeyRetainWord(4095);
+    d.gvalReleaseWord(4095);
+    d.gkeyReleaseWord(4095);
+    assert(d.model.events.length() == 0, "below-minimum words skip every gate");
+    d.model.clearEvents();
+    d.gvalRetainWord(4097);
+    d.gkeyRetainWord(4097);
+    assert(d.model.events.length() == 0, "untracked masked words skip gates");
+    assert(!d.gvalIsBoxWord(0), "zero is not a box");
+    let obj = d.model.allocObj(2, 7);
+    let cntBefore = d.model.countOf(obj);
+    d.model.clearEvents();
+    d.gkeyRetainWord(obj);
+    assert(d.model.countOf(obj) == cntBefore + 1, "tracked word gkey-retains");
+    d.gvalReleaseWord(obj);
+    assert(d.model.countOf(obj) == cntBefore, "tracked word gval-releases");
+    assert(d.model.events.length() >= 1, "tracked gate events recorded");
+    let bw = d.anyBox(0, i64Min());
+    let ba = d.boxAddrOf(bw);
+    let bcBefore = d.model.boxCellCount[d.model.boxIndexOfAddr(ba)];
+    assert(d.gvalIsBoxWord(bw), "registered box detected");
+    d.gvalRetainWord(bw);
+    assert(d.model.boxCellCount[d.model.boxIndexOfAddr(ba)] == bcBefore + 1, "box gval-retains");
+    d.gkeyReleaseWord(bw);
+    assert(d.model.boxCellCount[d.model.boxIndexOfAddr(ba)] == bcBefore, "box gkey-releases");
+    d.model.clearEvents();
+    d.gvalRetainWord(base + 4096 * 900);
+    d.gkeyReleaseWord(base + 4096 * 900);
+    assert(d.model.events.length() == 0, "untracked danger-zone words skip gates");
+    d.model.anyReleaseWord(bw);
+    d.model.clearEvents();
+    d.gvalRetainWord(bw);
+    d.gkeyReleaseWord(bw);
+    assert(d.model.events.length() == 0, "stale box words skip gates");
+    let gv = d.gvalOf(obj);
+    d.gvalRetain(gv);
+    assert(d.model.countOf(obj) == cntBefore + 1, "gval-object form retains");
+    d.gvalRelease(gv);
+    assert(d.model.countOf(obj) == cntBefore, "gval-object form releases");
+    d.model.anyReleaseWord(inlineWord);
+}
+
+test fn trackedGuardsAtRangeEdges(): Void {
+    let d = freshDecode();
+    let base = 1099511627776;
+    let danger = base + 4096 * 77;
+    d.model.track.track(danger, 3, 7, 32);
+    assert(d.model.track.heapTracked(danger).has, "danger-zone scalar tracked via header cell");
+    let g = d.gkeyOf(danger);
+    assert(g.kind == 5 && g.bits == danger, "aligned tracked word classifies obj by value");
+    assert(d.anyTag(danger) == 4, "tracked scalar tags ptr");
+    let tooHigh = 281474976710656;
+    d.model.track.track(tooHigh, 3, 7, 32);
+    assert(!d.model.track.heapTracked(tooHigh).has, "2^48 word fails the tracked guard");
+    d.model.clearEvents();
+    d.gvalRetainWord(tooHigh);
+    assert(d.model.events.length() == 0, "2^48 word skips gates despite registry row");
+    let belowBase = base - 4096;
+    d.model.track.track(belowBase, 3, 7, 32);
+    assert(!d.model.track.heapTracked(belowBase).has, "below-2^40 word fails the tracked guard");
+}
+
+test fn gkeyGvalKindMatrix(): Void {
+    let d = freshDecode();
+    let s = d.allocStrBytes([107]);
+    let floatBox = d.anyBox(2, 4607182418800017408);
+    let vf = d.gvalOf(floatBox);
+    assert(vf.kind == 2 && vf.bits == floatBox, "boxed float gval kind 2");
+    let boolBox = d.anyBox(1, 123456789);
+    let bi = d.anyBox(0, i64Min());
+    let gb = d.gkeyOf(bi);
+    assert(gb.kind == 1 && gb.bits == i64Min(), "boxed int gkey payload verbatim");
+    let gbool = d.gkeyOf(boolBox);
+    assert(gbool.kind == 3 && gbool.bits == 1, "boxed bool gkey masked to one bit");
+    assert(d.anyUnbox(boolBox) == 1, "boxed bool was inline-normalized at box time");
+    let plain = d.gkeyOf(8192);
+    assert(plain.kind == 5 && plain.bits == 8192, "aligned scalar gkey obj");
+    let maskedMiss = d.gkeyOf(1099511627776 + 4096 * 901 + 5);
+    assert(maskedMiss.kind == 5, "masked box-miss gkey obj");
+    let strBox = d.anyBox(3, s);
+    assert(d.gvalOf(strBox).kind == 4, "boxed str gval kind 4");
+    d.model.anyReleaseWord(floatBox);
+    d.model.anyReleaseWord(boolBox);
+    d.model.anyReleaseWord(bi);
+    d.model.anyReleaseWord(strBox);
+}

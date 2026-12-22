@@ -1,0 +1,54 @@
+//! Phase 10ab perf smoke: decode and gate throughput over a fixed
+//! word list (inline words, heap boxes, a tracked object, tracked
+//! and untracked danger-zone scalars), 100000 rounds. Mirrors the
+//! oracle bench mode under target/10ab-out/ exactly, including the
+//! checksum.
+import {
+    RtAnyDecode,
+    RtHeapModel
+} from "../lib";
+
+test fn benchAnyDecodeChecksum(): Void {
+    let d = new RtAnyDecode(new RtHeapModel(false, true));
+    let s1 = d.allocStrBytes([98, 101, 110, 99, 104, 45, 107, 101, 121]);
+    let s2 = d.allocStrBytes([111, 116, 104, 101, 114]);
+    let obj = d.model.allocObj(2, 7);
+    let boxStr = d.anyBox(3, s1);
+    let boxIntMin = d.anyBox(0, 0 - 9223372036854775807 - 1);
+    let boxNan = d.anyBox(2, 9218868437227405313);
+    let boxU64 = d.anyBox(10, 36028797018963968);
+    let base = 1099511627776;
+    let dummy = new RtHeapModel(false, true);
+    let words: Array<Int> = [
+        0, 42, 0 - 5, 4095, 4096, 0 - 1, 0 - 9223372036854775807 - 1, 9223372036854775807,
+        dummy.anyBoxNative(0, 42), dummy.anyBoxNative(0, 0 - 5),
+        dummy.anyBoxNative(0, 0 - 18014398509481984), dummy.anyBoxNative(0, 18014398509481983),
+        dummy.anyBoxNative(1, 0), dummy.anyBoxNative(1, 1),
+        dummy.anyBoxNative(10, 0), dummy.anyBoxNative(10, 36028797018963967),
+        s1, s2, obj, boxStr, boxIntMin, boxNan, boxU64,
+        base + 4096 * 77, (base + 4096 * 78) | 1, (base + 4096 * 79) | 6, base + 4096 * 900];
+        let checksum = 0;
+        let round = 0;
+        while round < 100000 {
+            let wi = 0;
+            while wi < words.length() {
+                let w = words[wi];
+                checksum = checksum + d.anyUnbox(w);
+                checksum = checksum + d.anyTag(w) * 7;
+                checksum = checksum + d.anyBoxTag(w) * 11;
+                let g = d.gkeyOf(w);
+                checksum = checksum + g.kind * 13;
+                checksum = checksum + g.bits;
+                let v = d.gvalOf(w);
+                checksum = checksum + v.kind * 17;
+                checksum = checksum + d.anyUnboxHeap(w);
+                d.gvalRetain(v);
+                d.gkeyRetainWord(w);
+                d.gvalRelease(v);
+                d.gkeyReleaseWord(w);
+                wi = wi + 1;
+            }
+            round = round + 1;
+        }
+    assert(checksum == 7237791870170390624, "bench checksum matches oracle");
+}
