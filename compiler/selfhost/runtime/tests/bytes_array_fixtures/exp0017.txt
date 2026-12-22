@@ -1,0 +1,232 @@
+CASE seed=1785393 ops=220 hdr=32
+OP0 afromb a=1 b=3 SKIP
+OP1 bwbe b=0 SKIP
+OP2 arel a=3 dtor=0 SKIP
+OP3 apush a=0 val=f8a1e4d4f013b471 SKIP
+OP4 apush a=3 val=08c011766d2b6ad5 SKIP
+OP5 aget a=1 SKIP
+OP6 apop a=0 SKIP
+OP7 brle b=0 SKIP
+OP8 balloc b=1 cap=33 len=33 total=65 route=freelist
+OP9 aslice a=2 SKIP
+OP10 aset a=3 val=33198c26434477ef SKIP
+OP11 apush a=1 val=1b3507af411a6aaf SKIP
+OP12 anew a=3 cap0=0 elem=3 len=0 cap=0 inl=0 hdr=40 null=0
+OP13 aslice a=3 lo=0 hi=0 incl=1 ret=1 n=0 cap=0 retained=0
+OP14 bwt2 b=3 SKIP
+OP15 bwbe b=2 SKIP
+OP16 bwbe b=2 SKIP
+OP17 bwt3 b=0 SKIP
+OP18 apush a=1 val=04be214d15565be0 SKIP
+OP19 apush a=0 val=e6407beba7740180 SKIP
+OP20 bwle b=2 SKIP
+OP21 aget a=0 SKIP
+OP22 brt5 b=1 off=5 v=0
+OP23 brt5 b=3 SKIP
+OP24 brbe b=2 SKIP
+OP25 anew a=3 cap0=64 elem=16 len=0 cap=64 inl=1024 hdr=1064 null=0
+OP26 brt1 b=0 SKIP
+OP27 brbe b=1 off=13 size=2 v=0000000000000000
+OP28 bwbe b=2 SKIP
+OP29 aset a=3 val=0f22b4964ba23bbb ix=0 PANIC index out of bounds
+OP30 anew a=0 cap0=2 elem=2 len=0 cap=2 inl=4 hdr=44 null=0
+OP31 bwbe b=1 off=14 size=0 val=08db01ad42f35b76 len=33
+OP32 apush a=3 val=2b5fd30448d9ed8b len=1 cap=64
+OP33 apop a=2 SKIP
+OP34 bwle b=2 SKIP
+OP35 bwstr b=3 SKIP
+OP36 bwt1 b=2 SKIP
+OP37 bwbe b=2 SKIP
+OP38 bwbe b=2 SKIP
+OP39 brbe b=1 off=8 size=3 v=0000000000000000
+OP40 apush a=0 val=c6f705ea9fb401f7 len=1 cap=2
+OP41 brbe b=1 off=33 size=1 PANIC byte buffer out of bounds
+OP42 btoarr b=3 a=1 SKIP
+OP43 afromb a=2 b=2 SKIP
+OP44 aset a=2 val=2c154a157b1541b0 SKIP
+OP45 brt11 b=2 SKIP
+OP46 bwbe b=0 SKIP
+OP47 aset a=2 val=00289b7f1ac129fa SKIP
+OP48 bwle b=3 SKIP
+OP49 bf5 b=3 SKIP
+OP50 bf3 b=2 SKIP
+OP51 bwt6 b=0 SKIP
+OP52 brle b=3 SKIP
+OP53 bwt4 b=0 SKIP
+OP54 apop a=1 SKIP
+OP55 brle b=3 SKIP
+OP56 anew a=2 cap0=3 elem=8 len=0 cap=3 inl=24 hdr=64 null=0
+OP57 apush a=0 val=d51c5b1b8d6f4b0a len=2 cap=2
+OP58 balloc b=3 cap=63 len=63 total=95 route=freelist
+OP59 anew a=2 cap0=1 elem=1 len=0 cap=1 inl=1 hdr=41 null=0
+OP60 balloc b=1 cap=15 len=15 total=47 route=freelist
+OP61 bwle b=1 off=9 size=2 val=2818bb1414114847 len=15
+OP62 brt3 b=1 off=11 v=0
+OP63 balloc b=1 cap=16353 len=16353 total=16385 route=alloc
+OP64 bwle b=2 SKIP
+OP65 brbe b=3 off=1 size=2 v=0000000000000000
+OP66 aset a=0 val=f96641cda0100eba ix=3 PANIC index out of bounds
+OP67 brt0 b=1 off=7139 v=0
+OP68 apush a=3 val=088ea57070680d33 len=2 cap=64
+OP69 apop a=2 v=0000000000000000 len=0
+OP70 apop a=1 SKIP
+OP71 apush a=2 val=28db734020a08e15 len=1 cap=1
+OP72 bwle b=2 SKIP
+OP73 btoarr b=0 a=1 SKIP
+OP74 bwbe b=0 SKIP
+OP75 bwt4 b=1 off=14452 val=2643c0232faca762 len=16353
+OP76 bwt7 b=1 off=3704 val=1d4ee8964e4e7f52 len=16353
+OP77 apop a=3 v=088ea57070680d33 len=1
+OP78 bf6 b=0 SKIP
+OP79 bf1 b=1 off=5019 v=0000000000000000
+OP80 brt1 b=0 SKIP
+OP81 apush a=1 val=2b0221467c4768bc SKIP
+OP82 bwbe b=3 off=59 size=3 val=127af8f71c032ac6 len=63
+OP83 anew a=2 cap0=8 elem=16 len=0 cap=8 inl=128 hdr=168 null=0
+OP84 apush a=3 val=22f70a7d060e1955 len=2 cap=64
+OP85 anew a=0 cap0=64 elem=4 len=0 cap=64 inl=256 hdr=296 null=0
+OP86 anew a=1 cap0=0 elem=16 len=0 cap=0 inl=0 hdr=40 null=0
+OP87 brt5 b=0 SKIP
+OP88 brle b=0 SKIP
+OP89 bwbe b=3 off=21 size=3 val=33943581612c2c28 len=63
+OP90 anew a=0 cap0=16 elem=3 len=0 cap=16 inl=48 hdr=88 null=0
+OP91 bwt1 b=3 off=32 val=0e85d05323d0d832 len=63
+OP92 balloc b=3 cap=1024 len=1024 total=1056 route=freelist
+OP93 bwbe b=2 SKIP
+OP94 apush a=1 val=379a91ab42ff74db len=1 cap=4
+OP95 anew a=0 cap0=3 elem=3 len=0 cap=3 inl=9 hdr=49 null=0
+OP96 afromb a=1 b=2 SKIP
+OP97 bwt6 b=3 off=586 val=0f76f61b7621a2de len=1024
+OP98 brle b=2 SKIP
+OP99 apush a=0 val=e9f6d5adc3ec07a9 len=1 cap=3
+OP100 apush a=3 val=358e927e499e6d2e len=3 cap=64
+OP101 btoarr b=0 a=3 SKIP
+OP102 brle b=3 off=365 size=3 v=0000000000000000
+OP103 apush a=1 val=3249d2b65d586b27 len=2 cap=4
+OP104 brle b=3 off=956 size=2 v=0000000000000000
+OP105 bcopy b=1 t=11555 s=8211 e=8916 len=16353
+OP106 bwbe b=2 SKIP
+OP107 brle b=0 SKIP
+OP108 anew a=1 cap0=64 elem=1 len=0 cap=64 inl=64 hdr=104 null=0
+OP109 bf5 b=0 SKIP
+OP110 bwstr b=0 SKIP
+OP111 brle b=0 SKIP
+OP112 bwt6 b=3 off=838 val=155ec7f155399a76 len=1024
+OP113 brstr b=0 SKIP
+OP114 brle b=0 SKIP
+OP115 brt2 b=1 off=13714 v=0
+OP116 brle b=0 SKIP
+OP117 brbe b=3 off=323 size=0 v=0000000000000000
+OP118 aset a=3 val=31f112b86c5f33f2 ix=2 len=3
+OP119 aset a=3 val=173f7186455e6535 ix=0 len=3
+OP120 brbe b=1 off=3449 size=16 v=0000000000000000
+OP121 bwt0 b=0 SKIP
+OP122 afromb a=0 b=2 SKIP
+OP123 bwbe b=1 off=242 size=0 val=2925f0d51635efae len=16353
+OP124 apush a=1 val=25dfa3446accd4cc len=1 cap=64
+OP125 brle b=3 off=81 size=16 v=0000000000000000
+OP126 bwbe b=3 off=733 size=16 val=094a38557e7b05e1 len=1024
+OP127 anew a=1 cap0=0 elem=4 len=0 cap=0 inl=0 hdr=40 null=0
+OP128 apop a=0 v=0000000000ec07a9 len=0
+OP129 bwt0 b=2 SKIP
+OP130 bwt7 b=0 SKIP
+OP131 bf7 b=1 off=4552 val=1604e9cf4c53f2c6 len=16353
+OP132 balloc b=0 cap=16353 len=16353 total=16385 route=alloc
+OP133 bwle b=2 SKIP
+OP134 bwt4 b=1 off=15338 val=29418e4a673d8158 len=16353
+OP135 bwle b=1 off=3193 size=3 val=32c68e29529568ae len=16353
+OP136 brt4 b=2 SKIP
+OP137 aget a=3 ix=4 PANIC index out of bounds
+OP138 balloc b=1 cap=5 len=5 total=37 route=freelist
+OP139 balloc b=0 cap=1 len=1 total=33 route=freelist
+OP140 bwbe b=3 off=971 size=2 val=050248fa7991b721 len=1024
+OP141 anew a=3 cap0=64 elem=16 len=0 cap=64 inl=1024 hdr=1064 null=0
+OP142 anew a=3 cap0=1 elem=2 len=0 cap=1 inl=2 hdr=42 null=0
+OP143 bwt0 b=2 SKIP
+OP144 bfree b=3 route=fl
+OP145 bf1 b=3 SKIP
+OP146 anew a=2 cap0=5 elem=4 len=0 cap=5 inl=20 hdr=60 null=0
+OP147 bfree b=0 route=fl
+OP148 bwt0 b=0 SKIP
+OP149 aget a=0 ix=1 PANIC index out of bounds
+OP150 balloc b=3 cap=16 len=16 total=48 route=freelist
+OP151 btoarr b=1 a=3 len=5 cap=5
+OP152 brle b=0 SKIP
+OP153 aget a=2 ix=0 PANIC index out of bounds
+OP154 aslice a=2 lo=-1 hi=0 incl=0 ret=0 n=0 cap=0 retained=0
+OP155 balloc b=3 cap=256 len=256 total=288 route=freelist
+OP156 aset a=1 val=02ab486b0577cbd8 ix=0 PANIC index out of bounds
+OP157 bcopy b=3 t=85 s=163 e=195 len=256
+OP158 bwbe b=0 SKIP
+OP159 balloc b=1 cap=16 len=16 total=48 route=freelist
+OP160 brt6 b=0 SKIP
+OP161 apop a=2 v=0000000000000000 len=0
+OP162 bwle b=1 off=9 size=16 val=1cef72076fd2f5bd PANIC byte buffer out of bounds
+OP163 anew a=3 cap0=4 elem=16 len=0 cap=4 inl=64 hdr=104 null=0
+OP164 balloc b=1 cap=9 len=9 total=41 route=freelist
+OP165 aset a=2 val=38e270a132c1d6ef ix=1 PANIC index out of bounds
+OP166 brt2 b=2 SKIP
+OP167 bwstr b=3 off=156 src=e282ac n=3 len=256
+OP168 balloc b=2 cap=0 len=0 total=32 route=freelist
+OP169 brle b=2 off=-2 size=4 PANIC byte buffer out of bounds
+OP170 anew a=1 cap0=4 elem=4 len=0 cap=4 inl=16 hdr=56 null=0
+OP171 aget a=2 ix=0 PANIC index out of bounds
+OP172 brle b=2 off=-1 size=16 PANIC byte buffer out of bounds
+OP173 afromb a=0 b=2 SKIP
+OP174 aslice a=1 lo=1 hi=1 incl=1 ret=0 n=0 cap=0 retained=0
+OP175 anew a=2 cap0=0 elem=2 len=0 cap=0 inl=0 hdr=40 null=0
+OP176 bwt2 b=0 SKIP
+OP177 anew a=3 cap0=4 elem=2 len=0 cap=4 inl=8 hdr=48 null=0
+OP178 bwt3 b=2 off=-1 val=2b7d1973032d63ec PANIC byte buffer out of bounds
+OP179 balloc b=2 cap=16351 len=16351 total=16383 route=freelist
+OP180 bf1 b=0 SKIP
+OP181 anew a=0 cap0=64 elem=1 len=0 cap=64 inl=64 hdr=104 null=0
+OP182 aget a=1 ix=1 PANIC index out of bounds
+OP183 brbe b=3 off=250 size=1 v=0000000000000000
+OP184 bwbe b=3 off=155 size=3 val=287dd6587aa574e6 len=256
+OP185 bwt2 b=1 off=1 val=0a8e55aa7e9ed6d0 len=9
+OP186 bfree b=2 route=fl
+OP187 apop a=0 v=0000000000000000 len=0
+OP188 anew a=0 cap0=3 elem=1 len=0 cap=3 inl=3 hdr=43 null=0
+OP189 bwle b=1 off=1 size=3 val=0cfa84120f1dda85 len=9
+OP190 brbe b=0 SKIP
+OP191 brt13 b=2 SKIP
+OP192 brbe b=0 SKIP
+OP193 apush a=3 val=15d9558f03002824 len=1 cap=4
+OP194 brbe b=2 SKIP
+OP195 apush a=0 val=dfbd1ca4e8ee7eeb len=1 cap=3
+OP196 apop a=3 v=0000000000002824 len=0
+OP197 anew a=1 cap0=4 elem=4 len=0 cap=4 inl=16 hdr=56 null=0
+OP198 brbe b=0 SKIP
+OP199 bwt7 b=0 SKIP
+OP200 bf6 b=0 SKIP
+OP201 apop a=2 v=0000000000000000 len=0
+OP202 bwstr b=2 SKIP
+OP203 bwt5 b=1 off=3 val=104cd3305daa0eb6 len=9
+OP204 bwt4 b=1 off=3 val=0b94fd6f28a8901f len=9
+OP205 brt11 b=0 SKIP
+OP206 brbe b=3 off=54 size=8 v=0000000000000000
+OP207 apush a=3 val=0fcdf5225868d5db len=1 cap=4
+OP208 anew a=2 cap0=8 elem=4 len=0 cap=8 inl=32 hdr=72 null=0
+OP209 afromb a=3 b=2 SKIP
+OP210 bwstr b=3 off=189 src=6869 n=2 len=256
+OP211 bwle b=2 SKIP
+OP212 brbe b=0 SKIP
+OP213 brle b=2 SKIP
+OP214 brt0 b=0 SKIP
+OP215 balloc b=2 cap=31 len=31 total=63 route=freelist
+OP216 balloc b=3 cap=16 len=16 total=48 route=freelist
+OP217 brt12 b=3 off=1 v=0
+OP218 brle b=2 off=23 size=2 v=0000000000000000
+OP219 bwle b=3 off=5 size=2 val=35e487df2d8cab6c len=16
+B0 dead=1 frees=fl:33
+B1 len=9 total=41 route=freelist hex=0085da1fb600000000 frees=
+B2 len=31 total=63 route=freelist hex=00000000000000000000000000000000000000000000000000000000000000 frees=
+B3 len=16 total=48 route=freelist hex=00000000006cab000000000000000000 frees=
+A0 len=1 cap=3 inl=3 hdr=43 inline=1 rc=1 elem=1 slots=00000000000000eb,0000000000000000,0000000000000000 dtors= frees=
+A1 len=0 cap=4 inl=16 hdr=56 inline=1 rc=1 elem=4 slots=0000000000000000,0000000000000000,0000000000000000,0000000000000000 dtors= frees=
+A2 len=0 cap=8 inl=32 hdr=72 inline=1 rc=1 elem=4 slots=0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000 dtors= frees=
+A3 len=1 cap=4 inl=8 hdr=48 inline=1 rc=1 elem=2 slots=000000000000d5db,0000000000000000,0000000000000000,0000000000000000 dtors= frees=
+S len=0 cap=0 slots=null
+RETAINS 
+END

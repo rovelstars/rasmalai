@@ -1965,3 +1965,205 @@ behind that. The interpreter registration bridge (same-`Machine`
 reentrant hook dispatch, or a documented decision that the
 interpreter heap stays outside `rnx_alloc` by design) is the
 named follow-up for the deferred half of 10j item 2.
+
+## Slice 10l: byte buffers and native arrays (landed)
+
+Boundary recorded before coding, from the survey of the hosted
+tree in `native/collections.rs` at HEAD ec55b9a2:
+
+- Byte buffers (lines 15-424): `ByteBufferState` (data plus
+  `block_total`) over `ByteData` in two forms, `Inline { ptr, len }`
+  for `bytes_alloc_impl` buffers and `Owned(Vec<u8>)` for the
+  `from_owned_vec` machine path (callers in `native/fs.rs`,
+  `native/io.rs`, `machine/builtin.rs`, all with `block_total` 0).
+  There is no growth and no append in the native layer: length and
+  capacity are the same number (`rnx_bytes_len` and `rnx_bytes_cap`
+  both return `data.len()`), writes are bounds-checked against it,
+  and the stdlib `ByteBuffer` documents the same fixed-size rule.
+  Allocation is header (32 bytes, `size_of::<ByteBufferState>()`)
+  plus capacity, routed to the freelist when
+  `freelist_span_for_size(total)` is `Some` and to `std::alloc`
+  otherwise (the 10j finding that this path never consults a
+  custom global allocator stands). Free always goes through the
+  freelist path when `block_total > 0`, even for std-alloc blocks,
+  and drops the box when `block_total == 0`.
+- Native arrays (arr helpers and new/push/slice/pop at lines
+  3196-3404, checked and unchecked get/set at 5266-5342, release
+  at 5405-5429): header is 40 bytes (ARR_HEADER in common.rs):
+  refcount u32 at 0, inline-bytes u32 at 4, scratch u64 at 8,
+  len u64 at 16, cap u64 at 24, data pointer at 32. Creation with a
+  known fitting capacity puts the element buffer inline in the
+  header block; growth (0 to 4, then wrapping doubling) always
+  allocates separately and never updates the inline-bytes word, so
+  the header block is freed at its original size forever. Release
+  order at count zero is: element dtor in index order, separate
+  data buffer, header block.
+- Out, deferred whole as before: string map internals, the GenRef
+  slot table, error and type registries, `rnx_array_sync_from_any`
+  (Any unboxing plus string release substrate), the C string
+  variants of the byte API (`rnx_bytes_read_string` through
+  `str_alloc`), io/reactor/sync ports, and machine glue.
+
+Landed disposition: `RtByteBuffer` (alloc with the freelist route
+decision through `RtAllocLogic.freelistSpanForSize`, zero fill,
+`fromOwnedVec`, range-checked LE/BE reads and writes with the
+full typed macro family and sign/zero extension, f32/f64 bit
+accessors with round-to-nearest narrowing through `Float32`,
+`copyWithin`, lossy string read/write at the impl level,
+`toArray`/`fromArray`, free) and `RtNativeArray` (new with the
+inline rule and its u32 bound, push growth transcribed including
+the wrapping doublings and the separate drops, pop, checked
+get/set with the `index out of bounds` panic, unchecked get/set,
+slice with clamps and the elem-8 retain sink, retain, and the
+release-count ladder with dtor order and free order in
+`droppedVals`/`freeLog`). Item 3 of the brief did not fall out:
+the counters here are plain header words, not table entries
+behind `Shared<T>`; the pure `plainReleaseStep` arithmetic
+already landed in 10h and the atomic `release_count` ladder ports
+as array logic above. `Shared<T>` stays deferred named with its
+decision-table shape recorded in 10k.
+
+Hang item decision: option (b), minimal Rust fix, taken. Survey
+proof: `place` always terminates, because `set_inner` grows
+before placing whenever the live count would pass three quarters
+of the slots, so a non-Live slot exists within one probe cycle.
+`find` and `delete_inner` now probe at most one full cycle.
+A present key is always reached within one cycle (its probe chain
+holds no Empty slot: `place` takes the first non-Live slot and
+slots only move Empty to Live to Dead), so the bound returns
+exactly the old answer wherever the old loops terminated, and a
+miss where they hung. The change is four sites (hosted and
+freestanding copies of `find` and `delete_inner`) plus one
+regression test (`absent_key_probe_terminates_without_empty_slot`,
+which asserts the no-Empty precondition from the 10k repro
+key0..key5, delete key2/key5, set key12/key13, then absent get,
+has and delete). The 10k port's bounded-probe divergence is now
+the Rust behavior too, so the pinned divergence closes.
+Verification: `package(runtime) and kind(lib)` 385 passed
+(384 prior plus the new test). Residual risk stated plainly:
+the freestanding feature build cannot complete in this
+environment for a pre-existing unrelated reason (the bundle
+build script fails on unresolved `ring` in `native/crypto.rs`
+before reaching collections code); the freestanding edit is the
+identical mechanical transform and the file parses clean under
+rustfmt. The canonical full gate remains the parent's pre-push
+job.
+
+Port-side models where Rust is undefined or process-fatal, each
+unreachable from the corpus drivers: a Rust panic becomes
+`panicMsg` on the object (first panic wins; drivers record the
+message and clear it, which matches the oracle drivers skipping
+the mutation-free panicking op). Allocation failure above
+256 MiB is modeled (Rust depends on the allocator; the 10j
+design A panic message is kept). Unchecked access outside
+capacity returns 0 or no-ops (Rust reads uninitialized memory).
+Use after free is a no-op. `fromArray` reads through the
+elem-8 unchecked accessor only; on narrow-element arrays the
+Rust code reads packed memory at an 8-byte stride (past the
+allocation at the tail), so the corpus restricts the crossing
+to elem 8, matching real callers. The dtor word read is
+implemented as the packed byte reconstruction Rust performs,
+but corpus dtor releases use elem 8 exactly like the Rust test,
+since the packed read walks off the slot end otherwise.
+
+Equivalence evidence:
+
+- The oracle (`target/10l-out/`, gitignored; sources kept,
+  binary removed) extracts verbatim from ec55b9a2: the macros
+  and sign/zero extend helpers (common.rs lines 1698-1733),
+  the byte region (collections.rs lines 15-424), the array
+  ranges (3196-3404, 5265-5342, 5404-5429 by anchor: arr_len
+  through rnx_array_pop, rnx_array_get through set_unchecked,
+  rnx_release_array), behind allocator stubs (record-only
+  freelist and free logs, no-deref retain log, malloc-backed
+  alloc returning zeroed blocks) and real `release_count` and
+  `freelist_span_for_size` logic. One mechanical transform for
+  the oracle copy only: `extern "C"` becomes `extern "Rust"` so
+  the panic stub can unwind into the driver's `catch_unwind`;
+  no logic text changes. The hang-fix edits above shift hosted
+  line numbers after line 2558 by 9, so regenerate by anchor
+  names, not numbers alone. Build with
+  `rustc --edition 2024 -O`, run `gen` for 24 cases.
+- Corpus: 24 cases, seeds `5000 + i * 104729`, 220 seeded-LCG
+  ops each (draw order r1..r6 every op) over 4 buffer slots and
+  4 array slots: alloc with boundary caps (16352/16353 against
+  the 16384 freelist max, negative caps), owned-vec buffers,
+  LE/BE and typed reads and writes including sizes 9 and 16
+  (pinning the masked-shift behavior of release builds),
+  float bit accessors, copy_within, lossy string reads, bytes
+  to array crossings, array new/push/pop/get/set/slice/release
+  with per-op len and cap traces. Generation ran twice with
+  byte-identical output. `tests/bytes_array_oracle.rnx`
+  recomputes all 24 traces byte for byte (always on), and the
+  gated direction (`RNX_10L_DUMP_DIR`) diffed identical
+  against the committed fixtures and against a fresh oracle
+  generation. 690 PANIC lines across the corpus pin the exact
+  panic messages (`byte buffer out of bounds`,
+  `null byte buffer`, `negative byte buffer capacity`,
+  `index out of bounds`).
+- Ported Rust tests 1:1 in `tests/bytes_array.rnx`:
+  `byte_buffer_alloc_free_roundtrip` (caps 0..20000, reuse
+  zeroing, owned-vec box free), and the array_tests six
+  (`new_push_get_len`, `pop_returns_last_and_empties_to_zero`,
+  `new_with_cap_set`, `release_runs_dtor_per_element` adapted
+  to the droppedVals sink, `release_null_is_noop`,
+  `empty_no_data_buffer`), with `new_with_cap_is_single_allocation`
+  and `tracked_inline_array_destroy_frees_one_block` adapted
+  from live-block counts to structural facts (dataInlineFlag,
+  inlineBytes persistence, freeLog sizes and order). Directed
+  additions pin the growth cap sequence 4/8/16/32/64, range
+  saturation and negative probes, wide-size masked shifts,
+  f32 narrowing edges (min subnormal to zero, negative zero),
+  slice clamps and retain rules, elem masking, and the
+  immortal/zero release ladder.
+
+Perf: same op sequence on both sides (LCG seed 424242, 300
+rounds x 2,000 ops over 4 buffers of 4096 bytes and 4 arrays;
+`tests/bench_bytes_array.rnx` against the oracle `bench` mode).
+Checksums agree (`46a0424c83b38dc2`).
+
+- Rust oracle (release): about 5 ms.
+- rnx port (JIT): about 71 ms test elapsed, roughly 14x the
+  oracle. The gap is per-element array slot materialization
+  and per-byte buffer loops against in-place Rust slices.
+
+Files: `lib.rnx` (+748 lines), `tests/bytes_array.rnx` (468),
+`tests/bytes_array_oracle.rnx` (714),
+`tests/bench_bytes_array.rnx` (129), `tests/bytes_array_fixtures/`
+(24 files), `compiler/runtime/src/native/collections.rs`
+(bounded probes, 4 sites, plus regression test), this README
+section. Suite: bounded `rnx test` in the package passes 123
+tests (99 prior + 22 directed/ported + oracle corpus + bench),
+`rnx fmt --check` clean on touched rnx files.
+
+Deviations and new findings:
+
+- The native byte buffer has no length separate from capacity
+  and no append or reserve anywhere in the layer. Any future
+  growth semantics belong to the stdlib ByteBuffer lane, which
+  today also documents fixed size.
+- Wide accesses (size above 8) are reachable through the
+  generic read/write impls: release-build shift masking makes
+  byte 8 of a 9-byte LE write repeat byte 0. The corpus pins
+  the masked behavior as built by rustc -O; the port
+  transcribes `shift & 63` explicitly.
+- `bytes_free_impl` sends std-alloc blocks (total above the
+  freelist max) through `rnx_freelist_free_fn` with the full
+  block total. The port mirrors the free log exactly; the
+  freelist direct-route behavior itself stays 10h substrate.
+- The dtor in `rnx_release_array` reads a full word at each
+  slot regardless of elem_size. For elem below 8 that reads
+  into neighboring slots and past the allocation at the tail.
+  Recorded here; the port implements the packed reconstruction
+  and the corpus avoids the tail over-read.
+- No other Rust changes were needed. The `Shared<T>` fast path,
+  `sync_from_any`, the C string-header variants, and the
+  freestanding copy beyond the map probe bound remain deferred
+  as listed in the boundary above.
+
+Recommended 10m: the `Shared<T>` decision-table port over the
+10d arena/array/generic-map tables with explicit mutex
+substrate calls (the shape is recorded in 10k and nothing new
+blocks it), then the native string header logic
+(`STR_HEADER` layout, `str_alloc`/`str_bytes` arithmetic) that
+the byte API string variants and `sync_from_any` both wait on.

@@ -1,0 +1,714 @@
+//! Differential dump driver for the native/collections.rs byte
+//! buffer and native array ports (10l). Recomputes seeded LCG op
+//! sequences (220 ops per case, same draws as the Rust oracle under
+//! target/10l-out/) over RtByteBuffer and RtNativeArray and compares
+//! the full trace dump against the committed fixtures in
+//! tests/bytes_array_fixtures/ (24 cases, produced by an oracle that
+//! extracts the real byte-buffer and array ranges from
+//! collections.rs verbatim behind allocator stubs). Panicking ops
+//! are recorded as PANIC lines and skipped by both drivers: the
+//! Rust ops panic before mutating, so continuation is well defined.
+//! With RNX_10L_DUMP_DIR set it also writes the dumps there for a
+//! byte diff against a fresh oracle generation run.
+import {
+    RtByteBuffer,
+    RtNativeArray
+} from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+class CollLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = this.seed * 6364136223846793005 + 1442695040888963407;
+        return (this.seed >> 33) & 2147483647;
+    }
+}
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "bytes_array_fixtures/exp0000.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return "tests/";
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+fn hexBytes(bytes: Array<Int>): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let i = 0;
+    while i < bytes.length() {
+        let b = bytes[i] & 255;
+        out = out + digits.slice((b >> 4) & 15, ((b >> 4) & 15) + 1);
+        out = out + digits.slice(b & 15, (b & 15) + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hex16(v: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (v >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn bit(b: Bool): Int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn joinStr(items: Array<String>): String {
+    let out = "";
+    let i = 0;
+    while i < items.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn joinHex16(vals: Array<Int>): String {
+    let out = "";
+    let i = 0;
+    while i < vals.length() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + hex16(vals[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn capPool(): Array<Int> {
+    return[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 100, 255, 256, 1024, 16351, 16352, 16353, 20000, 0 - 1, 0 - 7];
+}
+
+fn sizePool(): Array<Int> {
+    return[0, 1, 2, 3, 4, 8, 9, 16];
+}
+
+fn elemPool(): Array<Int> {
+    return[1, 2, 4, 8, 16, 3];
+}
+
+fn arrCapPool(): Array<Int> {
+    return[0, 1, 2, 3, 4, 5, 8, 16, 17, 64];
+}
+
+fn strPoolAt(idx: Int): Array<Int> {
+    if idx == 0 {
+        return[];
+    }
+    if idx == 1 {
+        return[65];
+    }
+    if idx == 2 {
+        return[104, 105];
+    }
+    if idx == 3 {
+        return[0, 255, 128, 66];
+    }
+    if idx == 4 {
+        return[226, 130, 172];
+    }
+    if idx == 5 {
+        return[255, 254, 253];
+    }
+    return[97, 0, 98, 195, 169];
+}
+
+fn slotsText(arr: RtNativeArray, elem: Int): String {
+    if arr.isNull || !arr.dataPresent {
+        return "null";
+    }
+    let parts: Array<String> = [];
+    let i = 0;
+    while i < arr.capVal {
+        parts.push(hex16(arr.getUnchecked(i, elem)));
+        i = i + 1;
+    }
+    return joinStr(parts);
+}
+
+fn runCase(seed: Int): String {
+    let bufs: Array<RtByteBuffer> = [];
+    let bufState: Array<Int> = [];
+    let arrs: Array<RtNativeArray> = [];
+    let arrState: Array<Int> = [];
+    let arrElem: Array<Int> = [];
+    let s0 = 0;
+    while s0 < 4 {
+        bufs.push(new RtByteBuffer());
+        bufState.push(0);
+        arrs.push(RtNativeArray.nullArray());
+        arrState.push(0);
+        arrElem.push(8);
+        s0 = s0 + 1;
+    }
+    let sliceArr = RtNativeArray.nullArray();
+    let sliceState = 0;
+    let sliceElem = 8;
+    let retains: Array<Int> = [];
+    let lcg = new CollLcg(seed);
+    let out = "CASE seed=" + seed.toString() + " ops=220 hdr=32\n";
+    let caps = capPool();
+    let sizes = sizePool();
+    let elems = elemPool();
+    let acaps = arrCapPool();
+    let i = 0;
+    while i < 220 {
+        let r1 = lcg.draw();
+        let r2 = lcg.draw();
+        let r3 = lcg.draw();
+        let r4 = lcg.draw();
+        let r5 = lcg.draw();
+        let r6 = lcg.draw();
+        let kind = r1 % 100;
+        let val = ((r5 & 1073741823) << 32) | r6;
+        if r2 % 4 == 0 {
+            val = 0 - val;
+        }
+        let bs = r2 % 4;
+        let asl = r2 % 4;
+        let line = "OP" + i.toString() + " ";
+        if kind < 6 {
+            let cap = caps[r3 % 27];
+            line = line + "balloc b=" + bs.toString() + " cap=" + cap.toString();
+            let nb = RtByteBuffer.alloc(cap);
+            if nb.panicMsg != "" {
+                line = line + " PANIC " + nb.panicMsg;
+                nb.panicMsg = "";
+            } else {
+                bufs[bs] = nb;
+                bufState[bs] = 1;
+                line = line + " len=" + nb.len().toString() + " total=" + nb.blockTotal.toString() + " route=" + nb.routeLabel();
+            }
+        } else if kind < 38 {
+            let name = "bwle";
+            if kind >= 16 && kind < 24 {
+                name = "brle";
+            } else if kind >= 24 && kind < 30 {
+                name = "brbe";
+            } else if kind >= 30 {
+                name = "bwbe";
+            }
+            line = line + name;
+            if bufState[bs] != 1 {
+                line = line + " b=" + bs.toString() + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let blen = buf.len();
+                let off = (r3 % (blen + 4)) - 2;
+                let size = sizes[r4 % 8];
+                if name == "bwle" || name == "bwbe" {
+                    line = line + " b=" + bs.toString() + " off=" + off.toString() + " size=" + size.toString() + " val=" + hex16(val);
+                    if name == "bwle" {
+                        buf.writeLe(off, size, val);
+                    } else {
+                        buf.writeBe(off, size, val);
+                    }
+                    if buf.panicMsg != "" {
+                        line = line + " PANIC " + buf.panicMsg;
+                        buf.panicMsg = "";
+                    } else {
+                        line = line + " len=" + buf.len().toString();
+                    }
+                } else {
+                    line = line + " b=" + bs.toString() + " off=" + off.toString() + " size=" + size.toString();
+                    let v = 0;
+                    if name == "brle" {
+                        v = buf.readLe(off, size);
+                    } else {
+                        v = buf.readBe(off, size);
+                    }
+                    if buf.panicMsg != "" {
+                        line = line + " PANIC " + buf.panicMsg;
+                        buf.panicMsg = "";
+                    } else {
+                        line = line + " v=" + hex16(v);
+                    }
+                }
+            }
+        } else if kind < 46 {
+            let sub = r4 % 14;
+            line = line + "brt" + sub.toString() + " b=" + bs.toString();
+            if bufState[bs] != 1 {
+                line = line + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let blen = buf.len();
+                let off = (r3 % (blen + 4)) - 2;
+                line = line + " off=" + off.toString();
+                let v = 0;
+                if sub == 0 {
+                    v = buf.readU8(off);
+                } else if sub == 1 {
+                    v = buf.readI8(off);
+                } else if sub == 2 {
+                    v = buf.readU16Le(off);
+                } else if sub == 3 {
+                    v = buf.readI16Le(off);
+                } else if sub == 4 {
+                    v = buf.readU32Le(off);
+                } else if sub == 5 {
+                    v = buf.readI32Le(off);
+                } else if sub == 6 {
+                    v = buf.readI64Le(off);
+                } else if sub == 7 {
+                    v = buf.readU8Be(off);
+                } else if sub == 8 {
+                    v = buf.readI8Be(off);
+                } else if sub == 9 {
+                    v = buf.readU16Be(off);
+                } else if sub == 10 {
+                    v = buf.readI16Be(off);
+                } else if sub == 11 {
+                    v = buf.readU32Be(off);
+                } else if sub == 12 {
+                    v = buf.readI32Be(off);
+                } else {
+                    v = buf.readI64Be(off);
+                }
+                if buf.panicMsg != "" {
+                    line = line + " PANIC " + buf.panicMsg;
+                    buf.panicMsg = "";
+                } else {
+                    line = line + " v=" + v.toString();
+                }
+            }
+        } else if kind < 54 {
+            let sub = r4 % 8;
+            line = line + "bwt" + sub.toString() + " b=" + bs.toString();
+            if bufState[bs] != 1 {
+                line = line + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let blen = buf.len();
+                let off = (r3 % (blen + 4)) - 2;
+                line = line + " off=" + off.toString() + " val=" + hex16(val);
+                if sub == 0 {
+                    buf.writeU8(off, val);
+                } else if sub == 1 {
+                    buf.writeU16Le(off, val);
+                } else if sub == 2 {
+                    buf.writeU32Le(off, val);
+                } else if sub == 3 {
+                    buf.writeU64Le(off, val);
+                } else if sub == 4 {
+                    buf.writeU8Be(off, val);
+                } else if sub == 5 {
+                    buf.writeU16Be(off, val);
+                } else if sub == 6 {
+                    buf.writeU32Be(off, val);
+                } else {
+                    buf.writeU64Be(off, val);
+                }
+                if buf.panicMsg != "" {
+                    line = line + " PANIC " + buf.panicMsg;
+                    buf.panicMsg = "";
+                } else {
+                    line = line + " len=" + buf.len().toString();
+                }
+            }
+        } else if kind < 58 {
+            line = line + "bcopy b=" + bs.toString();
+            if bufState[bs] != 1 {
+                line = line + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let blen = buf.len();
+                let s0v = (r3 % (blen + 3)) - 1;
+                let ln = r4 % (blen + 3);
+                let ev = s0v + ln;
+                let tv = (r5 % (blen + 3)) - 1;
+                line = line + " t=" + tv.toString() + " s=" + s0v.toString() + " e=" + ev.toString();
+                buf.copyWithin(tv, s0v, ev);
+                if buf.panicMsg != "" {
+                    line = line + " PANIC " + buf.panicMsg;
+                    buf.panicMsg = "";
+                } else {
+                    line = line + " len=" + buf.len().toString();
+                }
+            }
+        } else if kind < 62 {
+            let sub = r4 % 2;
+            if sub == 0 {
+                let src = strPoolAt(r3 % 7);
+                line = line + "bwstr b=" + bs.toString();
+                if bufState[bs] != 1 {
+                    line = line + " SKIP";
+                } else {
+                    let buf = bufs[bs];
+                    let blen = buf.len();
+                    let off = (r5 % (blen + 4)) - 2;
+                    line = line + " off=" + off.toString() + " src=" + hexBytes(src);
+                    let n = buf.writeStringBytes(off, src);
+                    if buf.panicMsg != "" {
+                        line = line + " PANIC " + buf.panicMsg;
+                        buf.panicMsg = "";
+                    } else {
+                        line = line + " n=" + n.toString() + " len=" + buf.len().toString();
+                    }
+                }
+            } else {
+                line = line + "brstr b=" + bs.toString();
+                if bufState[bs] != 1 {
+                    line = line + " SKIP";
+                } else {
+                    let buf = bufs[bs];
+                    let blen = buf.len();
+                    let ln = r4 % (blen + 3);
+                    let off = (r3 % (blen + 3)) - 1;
+                    line = line + " off=" + off.toString() + " ln=" + ln.toString();
+                    let got = buf.readStringBytes(off, ln);
+                    if buf.panicMsg != "" {
+                        line = line + " PANIC " + buf.panicMsg;
+                        buf.panicMsg = "";
+                    } else {
+                        line = line + " hex=" + hexBytes(got);
+                    }
+                }
+            }
+        } else if kind < 66 {
+            let sub = r4 % 8;
+            line = line + "bf" + sub.toString() + " b=" + bs.toString();
+            if bufState[bs] != 1 {
+                line = line + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let blen = buf.len();
+                let off = (r3 % (blen + 4)) - 2;
+                line = line + " off=" + off.toString();
+                let v = 0;
+                let isWrite = sub >= 4;
+                if isWrite {
+                    line = line + " val=" + hex16(val);
+                }
+                if sub == 0 {
+                    v = buf.readF32Le(off);
+                } else if sub == 1 {
+                    v = buf.readF32Be(off);
+                } else if sub == 2 {
+                    v = buf.readF64Le(off);
+                } else if sub == 3 {
+                    v = buf.readF64Be(off);
+                } else if sub == 4 {
+                    buf.writeF32LeBits(off, val);
+                } else if sub == 5 {
+                    buf.writeF32BeBits(off, val);
+                } else if sub == 6 {
+                    buf.writeF64LeBits(off, val);
+                } else {
+                    buf.writeF64BeBits(off, val);
+                }
+                if buf.panicMsg != "" {
+                    line = line + " PANIC " + buf.panicMsg;
+                    buf.panicMsg = "";
+                } else if isWrite {
+                    line = line + " len=" + buf.len().toString();
+                } else {
+                    line = line + " v=" + hex16(v);
+                }
+            }
+        } else if kind < 68 {
+            let asl2 = r5 % 4;
+            line = line + "btoarr b=" + bs.toString() + " a=" + asl2.toString();
+            if bufState[bs] != 1 {
+                line = line + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let made = buf.toArray();
+                if buf.panicMsg != "" {
+                    line = line + " PANIC " + buf.panicMsg;
+                    buf.panicMsg = "";
+                } else {
+                    arrs[asl2] = made;
+                    arrState[asl2] = 1;
+                    arrElem[asl2] = 8;
+                    if made.isNull {
+                        line = line + " len=0 cap=0";
+                    } else {
+                        line = line + " len=" + made.lenVal.toString() + " cap=" + made.capVal.toString();
+                    }
+                }
+            }
+        } else if kind < 70 {
+            let bsl = r3 % 4;
+            line = line + "afromb a=" + asl.toString() + " b=" + bsl.toString();
+            if arrState[asl] != 1 || arrElem[asl] != 8 {
+                line = line + " SKIP";
+            } else {
+                let made = RtByteBuffer.fromArray(arrs[asl]);
+                if made.panicMsg != "" {
+                    line = line + " PANIC " + made.panicMsg;
+                    made.panicMsg = "";
+                } else {
+                    bufs[bsl] = made;
+                    bufState[bsl] = 1;
+                    line = line + " len=" + made.len().toString();
+                }
+            }
+        } else if kind < 72 {
+            let src = strPoolAt(r3 % 7);
+            line = line + "bowned b=" + bs.toString() + " n=" + src.length().toString();
+            let nb = RtByteBuffer.fromOwnedVec(src);
+            bufs[bs] = nb;
+            bufState[bs] = 1;
+            line = line + " len=" + nb.len().toString() + " total=0 route=box";
+        } else if kind < 74 {
+            line = line + "bfree b=" + bs.toString();
+            if bufState[bs] != 1 {
+                line = line + " SKIP";
+            } else {
+                let buf = bufs[bs];
+                let route = "box";
+                if buf.blockTotal > 0 {
+                    route = "fl";
+                }
+                buf.free();
+                bufState[bs] = 2;
+                line = line + " route=" + route;
+            }
+        } else if kind < 80 {
+            let cap0 = acaps[r3 % 10];
+            let elem = elems[r4 % 6];
+            line = line + "anew a=" + asl.toString() + " cap0=" + cap0.toString() + " elem=" + elem.toString();
+            let made = RtNativeArray.newArray(cap0, elem);
+            arrs[asl] = made;
+            arrState[asl] = 1;
+            arrElem[asl] = elem;
+            if made.isNull {
+                line = line + " len=0 cap=0 inl=0 hdr=0 null=1";
+            } else {
+                line = line + " len=" + made.lenVal.toString() + " cap=" + made.capVal.toString() + " inl=" + made.inlineBytes.toString() + " hdr=" + made.headerSize().toString() + " null=0";
+            }
+        } else if kind < 88 {
+            line = line + "apush a=" + asl.toString() + " val=" + hex16(val);
+            if arrState[asl] != 1 {
+                line = line + " SKIP";
+            } else {
+                let arr = arrs[asl];
+                arr.push(val, arrElem[asl]);
+                if arr.panicMsg != "" {
+                    line = line + " PANIC " + arr.panicMsg;
+                    arr.panicMsg = "";
+                } else if arr.isNull {
+                    line = line + " len=0 cap=0";
+                } else {
+                    line = line + " len=" + arr.lenVal.toString() + " cap=" + arr.capVal.toString();
+                }
+            }
+        } else if kind < 92 {
+            line = line + "apop a=" + asl.toString();
+            if arrState[asl] != 1 {
+                line = line + " SKIP";
+            } else {
+                let arr = arrs[asl];
+                let v = arr.pop(arrElem[asl]);
+                if arr.panicMsg != "" {
+                    line = line + " PANIC " + arr.panicMsg;
+                    arr.panicMsg = "";
+                } else {
+                    let l2 = arr.lenVal;
+                    if arr.isNull {
+                        l2 = 0;
+                    }
+                    line = line + " v=" + hex16(v) + " len=" + l2.toString();
+                }
+            }
+        } else if kind < 96 {
+            line = line + "aget a=" + asl.toString();
+            if arrState[asl] != 1 {
+                line = line + " SKIP";
+            } else {
+                let arr = arrs[asl];
+                let ix = r3 % (arr.lenVal + 2);
+                line = line + " ix=" + ix.toString();
+                let v = arr.get(ix, arrElem[asl]);
+                if arr.panicMsg != "" {
+                    line = line + " PANIC " + arr.panicMsg;
+                    arr.panicMsg = "";
+                } else {
+                    line = line + " v=" + hex16(v);
+                }
+            }
+        } else if kind < 98 {
+            line = line + "aset a=" + asl.toString() + " val=" + hex16(val);
+            if arrState[asl] != 1 {
+                line = line + " SKIP";
+            } else {
+                let arr = arrs[asl];
+                let ix = r3 % (arr.lenVal + 2);
+                line = line + " ix=" + ix.toString();
+                arr.set(ix, val, arrElem[asl]);
+                if arr.panicMsg != "" {
+                    line = line + " PANIC " + arr.panicMsg;
+                    arr.panicMsg = "";
+                } else {
+                    line = line + " len=" + arr.lenVal.toString();
+                }
+            }
+        } else if kind < 99 {
+            line = line + "aslice a=" + asl.toString();
+            if arrState[asl] != 1 {
+                line = line + " SKIP";
+            } else {
+                let arr = arrs[asl];
+                let alen = arr.lenVal;
+                let start = (r3 % (alen + 3)) - 1;
+                let end = (r4 % (alen + 3)) - 1;
+                let incl = r5 % 2;
+                let retain = r6 % 2;
+                line = line + " lo=" + start.toString() + " hi=" + end.toString() + " incl=" + incl.toString() + " ret=" + retain.toString();
+                let made = arr.slice(start, end, incl, arrElem[asl], retain);
+                let k = 0;
+                while k < made.retainedVals.length() {
+                    retains.push(made.retainedVals[k]);
+                    k = k + 1;
+                }
+                sliceArr = made;
+                sliceState = 1;
+                sliceElem = arrElem[asl];
+                if made.isNull {
+                    line = line + " n=0 cap=0 retained=0";
+                } else {
+                    line = line + " n=" + made.lenVal.toString() + " cap=" + made.capVal.toString() + " retained=" + made.retainedVals.length().toString();
+                }
+            }
+        } else {
+            let drawDtor = r4 % 2;
+            let effDtor = 0;
+            if arrElem[asl] == 8 && drawDtor != 0 {
+                effDtor = 1;
+            }
+            line = line + "arel a=" + asl.toString() + " dtor=" + effDtor.toString();
+            if arrState[asl] != 1 {
+                line = line + " SKIP";
+            } else {
+                let arr = arrs[asl];
+                let before = arr.droppedVals.length();
+                arr.release(arrElem[asl], effDtor != 0);
+                if arr.panicMsg != "" {
+                    line = line + " PANIC " + arr.panicMsg;
+                    arr.panicMsg = "";
+                } else {
+                    line = line + " n=" + (arr.droppedVals.length() - before).toString();
+                    arrState[asl] = 2;
+                }
+            }
+        }
+        out = out + line + "\n";
+        i = i + 1;
+    }
+    let s = 0;
+    while s < 4 {
+        if bufState[s] == 0 {
+            out = out + "B" + s.toString() + " none=1\n";
+        } else if bufState[s] == 2 {
+            out = out + "B" + s.toString() + " dead=1 frees=" + joinStr(bufs[s].freeLog) + "\n";
+        } else {
+            let buf = bufs[s];
+            out = out + "B" + s.toString() + " len=" + buf.len().toString() + " total=" + buf.blockTotal.toString() + " route=" + buf.routeLabel() + " hex=" + hexBytes(buf.bytesData) + " frees=" + joinStr(buf.freeLog) + "\n";
+        }
+        s = s + 1;
+    }
+    s = 0;
+    while s < 4 {
+        let arr = arrs[s];
+        if arrState[s] == 0 {
+            out = out + "A" + s.toString() + " none=1\n";
+        } else if arrState[s] == 2 {
+            out = out + "A" + s.toString() + " dead=1 dtors=" + joinHex16(arr.droppedVals) + " frees=" + joinStr(arr.freeLog) + "\n";
+        } else if arr.isNull {
+            out = out + "A" + s.toString() + " len=0 cap=0 inl=0 hdr=0 inline=0 rc=-1 elem=" + arrElem[s].toString() + " slots=null dtors=" + joinHex16(arr.droppedVals) + " frees=" + joinStr(arr.freeLog) + "\n";
+        } else {
+            out = out + "A" + s.toString() + " len=" + arr.lenVal.toString() + " cap=" + arr.capVal.toString() + " inl=" + arr.inlineBytes.toString() + " hdr=" + arr.headerSize().toString() + " inline=" + bit(arr.dataInlineFlag()).toString() + " rc=" + arr.refCount.toString() + " elem=" + arrElem[s].toString() + " slots=" + slotsText(arr, arrElem[s]) + " dtors=" + joinHex16(arr.droppedVals) + " frees=" + joinStr(arr.freeLog) + "\n";
+        }
+        s = s + 1;
+    }
+    if sliceState == 0 {
+        out = out + "S none=1\n";
+    } else if sliceArr.isNull {
+        out = out + "S len=0 cap=0 slots=null\n";
+    } else {
+        out = out + "S len=" + sliceArr.lenVal.toString() + " cap=" + sliceArr.capVal.toString() + " slots=" + slotsText(sliceArr, sliceElem) + "\n";
+    }
+    out = out + "RETAINS " + joinHex16(retains) + "\n";
+    out = out + "END\n";
+    return out;
+}
+
+fn caseName(idx: Int): String {
+    let digits = "0123456789";
+    let tens = digits.slice(idx / 10, (idx / 10) + 1);
+    let ones = digits.slice(idx % 10, (idx % 10) + 1);
+    let hundreds = digits.slice(idx / 100, (idx / 100) + 1);
+    let thousands = digits.slice(idx / 1000, (idx / 1000) + 1);
+    if idx >= 1000 {
+        return thousands + hundreds + tens + ones;
+    }
+    if idx >= 100 {
+        return "0" + hundreds + tens + ones;
+    }
+    if idx >= 10 {
+        return "00" + tens + ones;
+    }
+    return "000" + ones;
+}
+
+test fn bytesArrayOracleCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10L_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let idx = 0;
+    while idx < 24 {
+        let seed = 5000 + idx * 104729;
+        let dump = runCase(seed);
+        let expect = readText(root + "bytes_array_fixtures/exp" + caseName(idx) + ".txt");
+        assert(expect != "", "fixture present " + idx.toString());
+        assert(dump == expect, "bytes/array corpus case " + idx.toString());
+        if dir != "" {
+            fs.writeText(dir + "/exp" + caseName(idx) + ".txt", dump, .Overwrite);
+        }
+        idx = idx + 1;
+    }
+}

@@ -1,0 +1,468 @@
+//! Ported Rust tests for the byte-buffer and native-array regions
+//! of native/collections.rs (10l): array_tests (6 tests, with the
+//! live-block counter replaced by structural free-log facts) and
+//! byte_buffer_alloc_free_roundtrip from the early hosted test
+//! module, plus directed probes for growth caps, range edges,
+//! typed reads, float bit narrowing, slice clamps, and the
+//! release refcount ladder.
+import {
+    RtByteBuffer,
+    RtNativeArray,
+    RtValues
+} from "../lib";
+
+fn assertEqInt(got: Int, want: Int, label: String): Void {
+    assert(got == want, label + " got=" + got.toString() + " want=" + want.toString());
+}
+
+fn assertEqStr(got: String, want: String, label: String): Void {
+    assert(got == want, label + " got=" + got + " want=" + want);
+}
+
+test fn newPushGetLen(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    assert(!a.isNull, "array non-null");
+    assertEqInt(a.lenVal, 0, "initial len");
+    let nul = RtNativeArray.nullArray();
+    assertEqInt(nul.lenVal, 0, "null len is zero");
+    let i = 0;
+    while i < 10 {
+        a.push(10 + i * 10, 8);
+        i = i + 1;
+    }
+    assertEqInt(a.lenVal, 10, "len after pushes");
+    let j = 0;
+    while j < 10 {
+        assertEqInt(a.get(j, 8), 10 + j * 10, "element");
+        j = j + 1;
+    }
+    a.release(8, false);
+}
+
+test fn popReturnsLastAndEmptiesToZero(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    a.push(10, 8);
+    a.push(20, 8);
+    a.push(30, 8);
+    assertEqInt(a.pop(8), 30, "pop third");
+    assertEqInt(a.pop(8), 20, "pop second");
+    assertEqInt(a.lenVal, 1, "len one");
+    assertEqInt(a.pop(8), 10, "pop first");
+    assertEqInt(a.pop(8), 0, "pop empty is zero");
+    assertEqInt(a.lenVal, 0, "len zero");
+    a.release(8, false);
+}
+
+test fn newWithCapSet(): Void {
+    let a = RtNativeArray.newArray(4, 8);
+    assert(!a.isNull, "array non-null");
+    a.push(1, 8);
+    a.push(2, 8);
+    a.set(0, 9, 8);
+    assertEqInt(a.get(0, 8), 9, "set first");
+    assertEqInt(a.get(1, 8), 2, "second intact");
+    a.release(8, false);
+}
+
+test fn releaseRunsDtorPerElement(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    let i = 0;
+    while i < 5 {
+        a.push(4096 + i, 8);
+        i = i + 1;
+    }
+    a.retain();
+    a.release(8, true);
+    assertEqInt(a.droppedVals.length(), 0, "no dtor while retained");
+    assert(!a.released, "still live while retained");
+    a.release(8, true);
+    assertEqInt(a.droppedVals.length(), 5, "dtor per element");
+    assertEqInt(a.droppedVals[0], 4096, "dtor order first");
+    assertEqInt(a.droppedVals[4], 4100, "dtor order last");
+    assert(a.released, "destroyed at zero");
+}
+
+test fn releaseNullIsNoop(): Void {
+    let nul = RtNativeArray.nullArray();
+    nul.release(8, false);
+    assertEqInt(nul.droppedVals.length(), 0, "no dtor on null release");
+    assertEqInt(nul.freeLog.length(), 0, "no frees on null release");
+}
+
+test fn emptyNoDataBuffer(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    assert(!a.isNull, "array non-null");
+    assert(!a.dataPresent, "no data buffer at cap zero");
+    assertEqInt(a.capVal, 0, "cap zero");
+    a.release(8, false);
+}
+
+test fn newWithCapIsSingleAllocation(): Void {
+    let a = RtNativeArray.newArray(4, 8);
+    assert(!a.isNull, "array non-null");
+    assert(a.dataInlineFlag(), "data inline in header block");
+    assertEqInt(a.inlineBytes, 32, "inline bytes");
+    assertEqInt(a.headerSize(), 72, "header size");
+    let i = 0;
+    while i < 4 {
+        a.push(10 + i, 8);
+        i = i + 1;
+    }
+    assert(a.dataInlineFlag(), "still inline at cap");
+    assertEqInt(a.freeLog.length(), 0, "no growth free yet");
+    a.push(99, 8);
+    assert(!a.dataInlineFlag(), "separate after growth");
+    assertEqInt(a.inlineBytes, 32, "inline bytes unchanged by growth");
+    assertEqInt(a.headerSize(), 72, "header size unchanged by growth");
+    assertEqInt(a.freeLog.length(), 0, "inline buffer not freed on growth");
+    let j = 0;
+    while j < 4 {
+        assertEqInt(a.get(j, 8), 10 + j, "copied element");
+        j = j + 1;
+    }
+    assertEqInt(a.get(4, 8), 99, "grown element");
+    a.release(8, false);
+    assertEqInt(a.freeLog.length(), 2, "data and header freed");
+    assertEqStr(a.freeLog[0], "f:64", "separate data freed at grown cap");
+    assertEqStr(a.freeLog[1], "f:72", "header block freed at original size");
+}
+
+test fn inlineDestroyFreesOneBlock(): Void {
+    let a = RtNativeArray.newArray(3, 8);
+    a.push(7, 8);
+    a.push(8, 8);
+    a.release(8, false);
+    assertEqInt(a.freeLog.length(), 1, "inline array frees one block");
+    assertEqStr(a.freeLog[0], "f:64", "inline header block size");
+    let b = RtNativeArray.newArray(2, 8);
+    let i = 0;
+    while i < 5 {
+        b.push(i, 8);
+        i = i + 1;
+    }
+    b.release(8, false);
+    assertEqInt(b.freeLog.length(), 3, "growth free, data free, header free");
+    assertEqStr(b.freeLog[0], "f:32", "first growth frees separate buffer");
+    assertEqStr(b.freeLog[1], "f:64", "release frees data at final cap");
+    assertEqStr(b.freeLog[2], "f:56", "release frees header block");
+}
+
+test fn growthCapSequence(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    let want: Array<Int> = [];
+    let k = 0;
+    while k < 4 {
+        want.push(4);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 4 {
+        want.push(8);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 8 {
+        want.push(16);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 16 {
+        want.push(32);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 8 {
+        want.push(64);
+        k = k + 1;
+    }
+    let i = 0;
+    while i < 40 {
+        a.push(i, 8);
+        assertEqInt(a.capVal, want[i], "cap after push");
+        i = i + 1;
+    }
+    assertEqInt(a.lenVal, 40, "len after 40 pushes");
+    a.release(8, false);
+}
+
+test fn byteBufferAllocFreeRoundtrip(): Void {
+    let caps: Array<Int> = [0, 1, 63, 64, 1024, 16384, 20000];
+    let c = 0;
+    while c < caps.length() {
+        let cap = caps[c];
+        let buf = RtByteBuffer.alloc(cap);
+        assertEqStr(buf.panicMsg, "", "alloc does not panic");
+        assertEqInt(buf.len(), cap, "len equals cap");
+        let i = 0;
+        while i < cap {
+            assertEqInt(buf.bytesData[i], 0, "zero filled");
+            i = i + 1;
+        }
+        if cap > 0 {
+            buf.bytesData[0] = 171;
+            buf.bytesData[cap - 1] = 205;
+            if cap == 1 {
+                assertEqInt(buf.bytesData[0], 205, "single byte overwritten");
+            } else {
+                assertEqInt(buf.bytesData[0], 171, "first byte");
+                assertEqInt(buf.bytesData[cap - 1], 205, "last byte");
+            }
+        }
+        buf.free();
+        c = c + 1;
+    }
+    let r = 0;
+    while r < 4 {
+        let buf = RtByteBuffer.alloc(128);
+        let i = 0;
+        while i < 128 {
+            assertEqInt(buf.bytesData[i], 0, "reused block zeroed again");
+            buf.bytesData[i] = 238;
+            i = i + 1;
+        }
+        buf.free();
+        r = r + 1;
+    }
+    let legacy = RtByteBuffer.fromOwnedVec([1, 2, 3]);
+    assertEqInt(legacy.len(), 3, "owned vec len");
+    assertEqInt(legacy.bytesData[0], 1, "owned vec byte 0");
+    assertEqInt(legacy.bytesData[2], 3, "owned vec byte 2");
+    assertEqInt(legacy.blockTotal, 0, "owned vec block total zero");
+    legacy.free();
+    assertEqInt(legacy.freeLog.length(), 1, "owned vec free logged");
+    assertEqStr(legacy.freeLog[0], "box", "owned vec frees by box drop");
+    let nul = RtByteBuffer.nullBuf();
+    nul.free();
+    assertEqInt(nul.freeLog.length(), 0, "null free is noop");
+}
+
+test fn byteBufferRouteBoundary(): Void {
+    let small = RtByteBuffer.alloc(16352);
+    assertEqInt(small.blockTotal, 16384, "total at freelist max");
+    assertEqStr(small.routeLabel(), "freelist", "16384 total routes freelist");
+    small.free();
+    assertEqStr(small.freeLog[0], "fl:16384", "freelist free size");
+    let big = RtByteBuffer.alloc(16353);
+    assertEqInt(big.blockTotal, 16385, "total past freelist max");
+    assertEqStr(big.routeLabel(), "alloc", "16385 total routes std alloc");
+    big.free();
+    assertEqStr(big.freeLog[0], "fl:16385", "free still goes through freelist path");
+    let neg = RtByteBuffer.alloc(0 - 1);
+    assertEqStr(neg.panicMsg, "negative byte buffer capacity", "negative cap panics");
+    assert(neg.isNull, "negative cap buffer is null marker");
+}
+
+test fn byteBufferRangeEdges(): Void {
+    let buf = RtByteBuffer.alloc(4);
+    assertEqInt(buf.readLe(4, 0), 0, "read at end size zero");
+    assertEqStr(buf.panicMsg, "", "read at end size zero ok");
+    assertEqInt(buf.readLe(5, 0), 0, "read past end size zero value");
+    assertEqStr(buf.panicMsg, "byte buffer out of bounds", "read past end panics");
+    buf.panicMsg = "";
+    assertEqInt(buf.readLe(0 - 1, 1), 0, "negative off value");
+    assertEqStr(buf.panicMsg, "byte buffer out of bounds", "negative off panics");
+    buf.panicMsg = "";
+    assertEqInt(buf.readLe(0, 0 - 1), 0, "negative size value");
+    assertEqStr(buf.panicMsg, "byte buffer out of bounds", "negative size panics");
+    buf.panicMsg = "";
+    assertEqInt(buf.readLe(0, 9223372036854775807), 0, "saturating end value");
+    assertEqStr(buf.panicMsg, "byte buffer out of bounds", "saturating end panics");
+    buf.panicMsg = "";
+    let nul = RtByteBuffer.nullBuf();
+    assertEqInt(nul.readLe(0, 1), 0, "null read value");
+    assertEqStr(nul.panicMsg, "null byte buffer", "null read panics");
+}
+
+test fn byteBufferTypedReads(): Void {
+    let buf = RtByteBuffer.alloc(8);
+    buf.writeU8(0, 255);
+    assertEqInt(buf.readU8(0), 255, "u8 zero extends");
+    assertEqInt(buf.readI8(0), 0 - 1, "i8 sign extends");
+    buf.writeU16Le(0, 32768);
+    assertEqInt(buf.readU16Le(0), 32768, "u16le");
+    assertEqInt(buf.readI16Le(0), 0 - 32768, "i16le sign extends");
+    buf.writeU16Be(0, 32768);
+    assertEqInt(buf.readU16Be(0), 32768, "u16be");
+    assertEqInt(buf.readI16Be(0), 0 - 32768, "i16be sign extends");
+    buf.writeU32Le(0, 4294967295);
+    assertEqInt(buf.readU32Le(0), 4294967295, "u32le zero extends");
+    assertEqInt(buf.readI32Le(0), 0 - 1, "i32le sign extends");
+    buf.writeU64Le(0, 0 - 1);
+    assertEqInt(buf.readI64Le(0), 0 - 1, "i64le all bits");
+    buf.writeU64Be(0, 0 - 1);
+    assertEqInt(buf.readI64Be(0), 0 - 1, "i64be all bits");
+}
+
+test fn byteBufferWideAccessMaskedShifts(): Void {
+    let buf = RtByteBuffer.alloc(16);
+    buf.writeLe(0, 9, 291);
+    assertEqInt(buf.bytesData[0], 35, "wide write byte 0");
+    assertEqInt(buf.bytesData[1], 1, "wide write byte 1");
+    assertEqInt(buf.bytesData[8], 35, "wide write byte 8 repeats at masked shift");
+    let buf2 = RtByteBuffer.alloc(16);
+    buf2.writeLe(0, 16, 291);
+    assertEqInt(buf2.bytesData[8], 35, "size16 byte 8");
+    assertEqInt(buf2.bytesData[9], 1, "size16 byte 9");
+    assertEqInt(buf2.bytesData[15], 0, "size16 byte 15");
+    assertEqInt(buf2.readLe(0, 9), 291, "wide read folds byte 8 at masked shift zero");
+}
+
+test fn byteBufferFloatBits(): Void {
+    let buf = RtByteBuffer.alloc(8);
+    buf.writeF32LeBits(0, 4609434218613702656);
+    assertEqInt(buf.readF32Le(0), 4609434218613702656, "f32 1.5 round trip widened");
+    buf.writeF32BeBits(0, 4609434218613702656);
+    assertEqInt(buf.readF32Be(0), 4609434218613702656, "f32be 1.5 round trip");
+    buf.writeF64LeBits(0, 4611686018427387904);
+    assertEqInt(buf.readF64Le(0), 4611686018427387904, "f64 2.0 bits le");
+    buf.writeF64BeBits(0, 4611686018427387904);
+    assertEqInt(buf.readF64Be(0), 4611686018427387904, "f64 2.0 bits be");
+    buf.writeF32LeBits(0, 1);
+    assertEqInt(buf.readF32Le(0), 0, "f64 min subnormal narrows to f32 zero");
+    let negZero = 0 - 9223372036854775807 - 1;
+    buf.writeF32LeBits(0, negZero);
+    assertEqInt(buf.readF32Le(0), negZero, "negative zero survives narrowing");
+    let nanBits = RtValues.f32BitsOf(RtValues.f32OfFloat(Float.fromBits(9221120237041090560)));
+    assert(nanBits != 0, "nan narrows to nonzero f32 bits");
+}
+
+test fn byteBufferCopyWithinOverlap(): Void {
+    let buf = RtByteBuffer.alloc(10);
+    let i = 0;
+    while i < 10 {
+        buf.bytesData[i] = i;
+        i = i + 1;
+    }
+    buf.copyWithin(2, 0, 5);
+    let want: Array<Int> = [0, 1, 0, 1, 2, 3, 4, 7, 8, 9];
+    let j = 0;
+    while j < 10 {
+        assertEqInt(buf.bytesData[j], want[j], "overlap copy element");
+        j = j + 1;
+    }
+    buf.copyWithin(0, 8, 3);
+    assertEqStr(buf.panicMsg, "byte buffer out of bounds", "reversed range panics");
+}
+
+test fn byteBufferStringLossy(): Void {
+    let buf = RtByteBuffer.alloc(4);
+    let n = buf.writeStringBytes(0, [255, 254, 65]);
+    assertEqInt(n, 3, "written count");
+    let got = buf.readStringBytes(0, 3);
+    assertEqInt(got.length(), 7, "lossy expansion length");
+    assertEqInt(got[0], 239, "lossy first byte");
+    assertEqInt(got[1], 191, "lossy second byte");
+    assertEqInt(got[2], 189, "lossy third byte");
+    assertEqInt(got[6], 65, "ascii byte preserved");
+    let n2 = buf.writeStringBytes(3, [66, 67]);
+    assertEqInt(n2, 0, "overflow write count zero on panic");
+    assertEqStr(buf.panicMsg, "byte buffer out of bounds", "overflow write panics");
+}
+
+test fn bytesArrayConversions(): Void {
+    let buf = RtByteBuffer.alloc(4);
+    buf.bytesData[0] = 0;
+    buf.bytesData[1] = 127;
+    buf.bytesData[2] = 128;
+    buf.bytesData[3] = 255;
+    let arr = buf.toArray();
+    assertEqInt(arr.lenVal, 4, "array len");
+    assertEqInt(arr.capVal, 4, "array cap");
+    assertEqInt(arr.get(2, 8), 128, "array element");
+    let back = RtByteBuffer.fromArray(arr);
+    assertEqInt(back.len(), 4, "round trip len");
+    assertEqInt(back.bytesData[3], 255, "round trip byte");
+    let wide = RtNativeArray.newArray(3, 8);
+    wide.push(300, 8);
+    wide.push(0 - 1, 8);
+    wide.push(128, 8);
+    let narrow = RtByteBuffer.fromArray(wide);
+    assertEqInt(narrow.bytesData[0], 44, "element truncated to byte");
+    assertEqInt(narrow.bytesData[1], 255, "negative truncated to byte");
+    assertEqInt(narrow.bytesData[2], 128, "byte preserved");
+}
+
+test fn arraySliceClamps(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    let i = 0;
+    while i < 5 {
+        a.push((i + 1) * 10, 8);
+        i = i + 1;
+    }
+    let all = a.slice(0 - 5, 100, 0, 8, 0);
+    assertEqInt(all.lenVal, 5, "clamped slice len");
+    assertEqInt(all.get(4, 8), 50, "clamped slice last");
+    let one = a.slice(2, 2, 1, 8, 0);
+    assertEqInt(one.lenVal, 1, "inclusive slice len");
+    assertEqInt(one.get(0, 8), 30, "inclusive slice value");
+    let empty = a.slice(3, 2, 0, 8, 0);
+    assertEqInt(empty.lenVal, 0, "reversed slice empty");
+    assertEqInt(empty.capVal, 0, "empty slice cap zero");
+    let part = a.slice(0, 4, 0, 8, 1);
+    assertEqInt(part.lenVal, 4, "partial slice len");
+    assertEqInt(part.retainedVals.length(), 4, "nonzero elements retained");
+    a.push(0, 8);
+    let withZero = a.slice(0, 6, 0, 8, 1);
+    assertEqInt(withZero.retainedVals.length(), 5, "zero element not retained");
+    let narrow = RtNativeArray.newArray(2, 4);
+    narrow.push(7, 4);
+    narrow.push(8, 4);
+    let ns = narrow.slice(0, 2, 0, 4, 1);
+    assertEqInt(ns.retainedVals.length(), 0, "retain only applies at elem 8");
+    let nulSlice = RtNativeArray.nullArray().slice(0, 5, 0, 8, 0);
+    assertEqInt(nulSlice.lenVal, 0, "null slice empty");
+    assert(!nulSlice.isNull, "null slice still allocates");
+}
+
+test fn arrayBoundsPanics(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    a.push(1, 8);
+    assertEqInt(a.get(1, 8), 0, "get at len value");
+    assertEqStr(a.panicMsg, "index out of bounds", "get at len panics");
+    a.panicMsg = "";
+    a.set(0 - 1, 5, 8);
+    assertEqStr(a.panicMsg, "index out of bounds", "negative set panics");
+    a.panicMsg = "";
+    let nul = RtNativeArray.nullArray();
+    assertEqInt(nul.get(0, 8), 0, "null get value");
+    assertEqStr(nul.panicMsg, "index out of bounds", "null get panics");
+    nul.panicMsg = "";
+    nul.push(3, 8);
+    assertEqStr(nul.panicMsg, "", "null push is noop");
+    assertEqInt(nul.getUnchecked(0, 8), 0, "null unchecked get zero");
+    assertEqInt(a.getUnchecked(3, 8), 0, "unchecked past cap zero in port model");
+    a.setUnchecked(3, 9, 8);
+    assertEqInt(a.lenVal, 1, "unchecked set past cap does not extend");
+}
+
+test fn arrayElemMasking(): Void {
+    let a = RtNativeArray.newArray(0, 4);
+    a.push(1234605616436508552, 4);
+    assertEqInt(a.get(0, 4), 1432778632, "elem 4 keeps low word");
+    assertEqInt(a.get(0, 8), 1432778632, "elem 8 read of elem 4 slot");
+    assertEqInt(a.pop(4), 1432778632, "pop masked");
+    let b = RtNativeArray.newArray(0, 8);
+    b.push(0 - 1, 8);
+    assertEqInt(b.get(0, 2), 65535, "narrow read of wide slot");
+    assertEqInt(b.get(0, 8), 0 - 1, "wide read intact");
+}
+
+test fn releaseRefcountLadder(): Void {
+    let a = RtNativeArray.newArray(0, 8);
+    a.push(1, 8);
+    a.refCount = 4294967295;
+    a.release(8, true);
+    assert(!a.released, "immortal never destroyed");
+    assertEqInt(a.refCount, 4294967295, "immortal unchanged");
+    assertEqInt(a.droppedVals.length(), 0, "immortal runs no dtor");
+    a.refCount = 0;
+    a.release(8, true);
+    assertEqStr(a.panicMsg, "rnx_release on zero count", "zero count panics");
+    assertEqInt(a.refCount, 4294967295, "fetch sub wrap modeled");
+    assert(!a.released, "zero count does not destroy");
+    a.panicMsg = "";
+    a.refCount = 3;
+    a.release(8, false);
+    assertEqInt(a.refCount, 2, "release decrements");
+    assertEqInt(a.freeLog.length(), 0, "no frees above one");
+}

@@ -1,0 +1,232 @@
+CASE seed=1680664 ops=220 hdr=32
+OP0 bwle b=1 SKIP
+OP1 brle b=2 SKIP
+OP2 bowned b=3 n=3 len=3 total=0 route=box
+OP3 brle b=1 SKIP
+OP4 brle b=0 SKIP
+OP5 balloc b=2 cap=1 len=1 total=33 route=freelist
+OP6 brle b=1 SKIP
+OP7 balloc b=1 cap=63 len=63 total=95 route=freelist
+OP8 bwle b=0 SKIP
+OP9 bwbe b=2 off=1 size=4 val=375817391a11ed48 PANIC byte buffer out of bounds
+OP10 anew a=2 cap0=17 elem=1 len=0 cap=17 inl=17 hdr=57 null=0
+OP11 bf0 b=2 off=1 PANIC byte buffer out of bounds
+OP12 bwle b=2 off=-1 size=1 val=171704e342184d50 PANIC byte buffer out of bounds
+OP13 bwle b=2 off=0 size=3 val=12b40ded3e5adb3c PANIC byte buffer out of bounds
+OP14 bwle b=3 off=1 size=3 val=011701132b9f9f84 PANIC byte buffer out of bounds
+OP15 bwt7 b=2 off=2 val=03d603847c36445d PANIC byte buffer out of bounds
+OP16 brt1 b=3 off=-2 PANIC byte buffer out of bounds
+OP17 brstr b=2 off=0 ln=3 PANIC byte buffer out of bounds
+OP18 aget a=0 SKIP
+OP19 aget a=2 ix=0 PANIC index out of bounds
+OP20 anew a=1 cap0=4 elem=1 len=0 cap=4 inl=4 hdr=44 null=0
+OP21 bwt0 b=1 off=5 val=2896f3b00ef1c532 len=63
+OP22 aset a=1 val=051f0abd04b55711 ix=0 PANIC index out of bounds
+OP23 brle b=1 off=33 size=2 v=0000000000000000
+OP24 aset a=3 val=16e2e52f2e485428 SKIP
+OP25 apush a=2 val=19f701810ca7aabf len=1 cap=17
+OP26 bf7 b=2 off=-1 val=1238b51023d3ba2f PANIC byte buffer out of bounds
+OP27 bwle b=3 off=2 size=1 val=211ca7e26aa79bdf len=3
+OP28 bcopy b=3 t=1 s=-1 e=3 PANIC byte buffer out of bounds
+OP29 bwle b=2 off=1 size=0 val=2a4af2ba463e263e len=1
+OP30 anew a=3 cap0=0 elem=8 len=0 cap=0 inl=0 hdr=40 null=0
+OP31 brle b=2 off=-1 size=8 PANIC byte buffer out of bounds
+OP32 brle b=3 off=1 size=1 v=0000000000000082
+OP33 anew a=0 cap0=16 elem=1 len=0 cap=16 inl=16 hdr=56 null=0
+OP34 bwt1 b=2 off=2 val=017667074d5d7f45 PANIC byte buffer out of bounds
+OP35 brle b=3 off=3 size=3 PANIC byte buffer out of bounds
+OP36 bowned b=0 n=2 len=2 total=0 route=box
+OP37 brle b=1 off=13 size=0 v=0000000000000000
+OP38 bwle b=1 off=21 size=0 val=39f0050235cee1f8 len=63
+OP39 bwle b=3 off=1 size=4 val=29eea2f7667383cc PANIC byte buffer out of bounds
+OP40 brt9 b=2 off=0 PANIC byte buffer out of bounds
+OP41 bwt6 b=1 off=21 val=0250620d08525dd5 len=63
+OP42 afromb a=2 b=0 SKIP
+OP43 afromb a=2 b=0 SKIP
+OP44 apush a=0 val=d3e57c09d509f7df len=1 cap=16
+OP45 apop a=1 v=0000000000000000 len=0
+OP46 anew a=0 cap0=64 elem=1 len=0 cap=64 inl=64 hdr=104 null=0
+OP47 aget a=2 ix=0 v=00000000000000bf
+OP48 apush a=0 val=f2fad587a0e90388 len=1 cap=64
+OP49 anew a=3 cap0=17 elem=8 len=0 cap=17 inl=136 hdr=176 null=0
+OP50 apush a=0 val=f29b184f84514575 len=2 cap=64
+OP51 bowned b=0 n=2 len=2 total=0 route=box
+OP52 bwt0 b=3 off=0 val=219c4ebf3dcb5ba1 len=3
+OP53 balloc b=0 cap=32 len=32 total=64 route=freelist
+OP54 brt4 b=1 off=8 v=0
+OP55 aset a=1 val=1069fb4415132eba ix=1 PANIC index out of bounds
+OP56 apush a=1 val=2e6b7b9c0e1ca7f9 len=1 cap=4
+OP57 brt2 b=1 off=13 v=0
+OP58 brbe b=1 off=27 size=0 v=0000000000000000
+OP59 brle b=3 off=4 size=0 PANIC byte buffer out of bounds
+OP60 bf7 b=0 off=25 val=c6e1d68f83f3761b PANIC byte buffer out of bounds
+OP61 bwbe b=2 off=1 size=0 val=03403a431c0c9b47 len=1
+OP62 anew a=2 cap0=64 elem=4 len=0 cap=64 inl=256 hdr=296 null=0
+OP63 brle b=0 off=-2 size=2 PANIC byte buffer out of bounds
+OP64 brt2 b=1 off=19 v=0
+OP65 bwle b=2 off=-1 size=16 val=1d7210f6350764c9 PANIC byte buffer out of bounds
+OP66 brbe b=0 off=6 size=9 v=0000000000000000
+OP67 brt5 b=3 off=3 PANIC byte buffer out of bounds
+OP68 bwt6 b=0 off=4 val=e00c5bf3fd53cd07 len=32
+OP69 bowned b=3 n=3 len=3 total=0 route=box
+OP70 bowned b=3 n=2 len=2 total=0 route=box
+OP71 brle b=3 off=1 size=1 v=0000000000000069
+OP72 bwt7 b=3 off=-2 val=02955e9621f157e2 PANIC byte buffer out of bounds
+OP73 arel a=1 dtor=0 n=0
+OP74 brt10 b=0 off=8 v=0
+OP75 apop a=2 v=0000000000000000 len=0
+OP76 bfree b=1 route=fl
+OP77 bwt5 b=1 SKIP
+OP78 brle b=0 off=23 size=4 v=0000000000000000
+OP79 bwle b=0 off=28 size=1 val=dc444739f7e88717 len=32
+OP80 apop a=3 v=0000000000000000 len=0
+OP81 bwle b=0 off=20 size=1 val=c82aab00fd6f600b len=32
+OP82 bfree b=1 SKIP
+OP83 bwstr b=2 off=2 src=00ff8042 PANIC byte buffer out of bounds
+OP84 brstr b=0 off=3 ln=20 hex=00efbfbd53efbfbd070000000000000000000000000b0000
+OP85 apop a=0 v=0000000000000075 len=1
+OP86 bwle b=3 off=-2 size=0 val=25a9b7e17916a618 PANIC byte buffer out of bounds
+OP87 bwbe b=1 SKIP
+OP88 bwle b=1 SKIP
+OP89 apush a=1 val=23edbbd838e9c753 SKIP
+OP90 aget a=0 ix=2 PANIC index out of bounds
+OP91 bwle b=2 off=0 size=16 val=0fb38b0042fb1f31 PANIC byte buffer out of bounds
+OP92 bwt2 b=3 off=1 val=34d808ae47193d33 PANIC byte buffer out of bounds
+OP93 brt4 b=2 off=-2 PANIC byte buffer out of bounds
+OP94 bwle b=1 SKIP
+OP95 bwle b=2 off=2 size=8 val=233f42af72f11572 PANIC byte buffer out of bounds
+OP96 anew a=2 cap0=16 elem=16 len=0 cap=16 inl=256 hdr=296 null=0
+OP97 brbe b=3 off=0 size=16 PANIC byte buffer out of bounds
+OP98 aget a=3 ix=1 PANIC index out of bounds
+OP99 brle b=1 SKIP
+OP100 bowned b=3 n=0 len=0 total=0 route=box
+OP101 balloc b=1 cap=20000 len=20000 total=20032 route=alloc
+OP102 bwt3 b=3 off=-1 val=3c75ca07420d0dd4 PANIC byte buffer out of bounds
+OP103 apush a=0 val=f5c5db9296a5b734 len=2 cap=64
+OP104 bwle b=0 off=29 size=1 val=ddfabba28f2c844f len=32
+OP105 bwbe b=2 off=-2 size=0 val=1edafd1c4af97224 PANIC byte buffer out of bounds
+OP106 bwle b=2 off=-1 size=4 val=3f549ff50309ce47 PANIC byte buffer out of bounds
+OP107 brt13 b=3 off=0 PANIC byte buffer out of bounds
+OP108 bwbe b=3 off=0 size=8 val=13333b1148049527 PANIC byte buffer out of bounds
+OP109 apop a=1 SKIP
+OP110 bcopy b=2 t=1 s=0 e=2 PANIC byte buffer out of bounds
+OP111 brstr b=3 off=1 ln=0 PANIC byte buffer out of bounds
+OP112 arel a=3 dtor=1 n=0
+OP113 brt7 b=3 off=-1 PANIC byte buffer out of bounds
+OP114 anew a=3 cap0=2 elem=4 len=0 cap=2 inl=8 hdr=48 null=0
+OP115 anew a=3 cap0=16 elem=16 len=0 cap=16 inl=256 hdr=296 null=0
+OP116 brt0 b=0 off=6 v=205
+OP117 bwt2 b=3 off=1 val=27d481de206d8c65 PANIC byte buffer out of bounds
+OP118 bwbe b=1 off=1628 size=4 val=312c6c17787912a4 len=20000
+OP119 bfree b=1 route=fl
+OP120 brle b=1 SKIP
+OP121 brle b=3 off=0 size=0 v=0000000000000000
+OP122 balloc b=2 cap=8 len=8 total=40 route=freelist
+OP123 bcopy b=2 t=1 s=1 e=10 PANIC byte buffer out of bounds
+OP124 bfree b=1 SKIP
+OP125 brle b=1 SKIP
+OP126 bwbe b=0 off=22 size=4 val=fd7a7294d5c153b3 len=32
+OP127 aslice a=1 SKIP
+OP128 aget a=0 ix=3 PANIC index out of bounds
+OP129 bf6 b=2 off=-2 val=0ec691e3230fa34c PANIC byte buffer out of bounds
+OP130 aget a=0 ix=1 v=0000000000000034
+OP131 aslice a=0 lo=-1 hi=2 incl=1 ret=1 n=2 cap=2 retained=0
+OP132 apop a=1 SKIP
+OP133 aset a=1 val=3c6dc98a50e649c9 SKIP
+OP134 bwbe b=1 SKIP
+OP135 bwt2 b=3 off=0 val=3dac5d6c6ed1484c PANIC byte buffer out of bounds
+OP136 brbe b=3 off=-1 size=0 PANIC byte buffer out of bounds
+OP137 bwbe b=1 SKIP
+OP138 bwbe b=0 off=10 size=0 val=f4d99506964de593 len=32
+OP139 bfree b=0 route=fl
+OP140 aget a=1 SKIP
+OP141 bwt1 b=0 SKIP
+OP142 balloc b=3 cap=3 len=3 total=35 route=freelist
+OP143 bwt6 b=1 SKIP
+OP144 brle b=2 off=9 size=3 PANIC byte buffer out of bounds
+OP145 bfree b=1 SKIP
+OP146 bfree b=0 SKIP
+OP147 bfree b=0 SKIP
+OP148 btoarr b=3 a=0 len=3 cap=3
+OP149 brle b=3 off=2 size=16 PANIC byte buffer out of bounds
+OP150 aset a=3 val=34e7280076cbab83 ix=0 PANIC index out of bounds
+OP151 bwstr b=1 SKIP
+OP152 bwstr b=1 SKIP
+OP153 bwle b=2 off=1 size=0 val=1e7f745555a6a2b0 len=8
+OP154 anew a=0 cap0=16 elem=16 len=0 cap=16 inl=256 hdr=296 null=0
+OP155 bcopy b=2 t=6 s=-1 e=0 PANIC byte buffer out of bounds
+OP156 anew a=1 cap0=5 elem=3 len=0 cap=5 inl=15 hdr=55 null=0
+OP157 apush a=2 val=34f6e6a2301768f1 len=1 cap=16
+OP158 bwbe b=2 off=1 size=1 val=295367f77ed83726 len=8
+OP159 bcopy b=2 t=8 s=8 e=15 PANIC byte buffer out of bounds
+OP160 bf4 b=0 SKIP
+OP161 apush a=3 val=21428d082608d9e9 len=1 cap=16
+OP162 anew a=1 cap0=5 elem=3 len=0 cap=5 inl=15 hdr=55 null=0
+OP163 brbe b=3 off=0 size=3 v=0000000000000000
+OP164 brle b=2 off=4 size=16 PANIC byte buffer out of bounds
+OP165 bf0 b=1 SKIP
+OP166 bwbe b=0 SKIP
+OP167 apush a=0 val=ead7a09dc8896026 len=1 cap=16
+OP168 brbe b=2 off=7 size=1 v=0000000000000000
+OP169 bwbe b=3 off=0 size=8 val=2458ffd144e5e03e PANIC byte buffer out of bounds
+OP170 bf2 b=3 off=0 PANIC byte buffer out of bounds
+OP171 arel a=1 dtor=0 n=0
+OP172 brle b=2 off=3 size=3 v=0000000000000000
+OP173 bwle b=0 SKIP
+OP174 bwt0 b=0 SKIP
+OP175 bwbe b=3 off=-1 size=0 val=2a89721822aba4da PANIC byte buffer out of bounds
+OP176 anew a=3 cap0=64 elem=2 len=0 cap=64 inl=128 hdr=168 null=0
+OP177 bowned b=3 n=3 len=3 total=0 route=box
+OP178 bwle b=1 SKIP
+OP179 brle b=3 off=3 size=1 PANIC byte buffer out of bounds
+OP180 aslice a=2 lo=2 hi=2 incl=1 ret=0 n=0 cap=0 retained=0
+OP181 bwt0 b=2 off=-2 val=1415e096146d29ec PANIC byte buffer out of bounds
+OP182 brle b=0 SKIP
+OP183 aget a=3 ix=0 PANIC index out of bounds
+OP184 bfree b=1 SKIP
+OP185 bwle b=0 SKIP
+OP186 bf5 b=0 SKIP
+OP187 bwbe b=3 off=3 size=8 val=342c1e606080b124 PANIC byte buffer out of bounds
+OP188 bwle b=0 SKIP
+OP189 afromb a=3 b=0 SKIP
+OP190 bwle b=0 SKIP
+OP191 brstr b=1 SKIP
+OP192 anew a=2 cap0=3 elem=16 len=0 cap=3 inl=48 hdr=88 null=0
+OP193 apush a=0 val=fac5f707fdd79813 len=2 cap=16
+OP194 arel a=2 dtor=0 n=0
+OP195 balloc b=1 cap=15 len=15 total=47 route=freelist
+OP196 bwt1 b=2 off=9 val=2dc1904e74f0e683 PANIC byte buffer out of bounds
+OP197 balloc b=1 cap=15 len=15 total=47 route=freelist
+OP198 balloc b=0 cap=2 len=2 total=34 route=freelist
+OP199 aget a=0 ix=3 PANIC index out of bounds
+OP200 bwle b=2 off=1 size=2 val=11cd15b1087a7d05 len=8
+OP201 bwbe b=1 off=11 size=1 val=317eceab04b8ce35 len=15
+OP202 bwbe b=2 off=-2 size=9 val=2e304a1c2dc5913a PANIC byte buffer out of bounds
+OP203 anew a=0 cap0=1 elem=4 len=0 cap=1 inl=4 hdr=44 null=0
+OP204 brbe b=3 off=3 size=4 PANIC byte buffer out of bounds
+OP205 bwbe b=1 off=1 size=1 val=35688873169c1a65 len=15
+OP206 brbe b=3 off=-2 size=4 PANIC byte buffer out of bounds
+OP207 bwt1 b=3 off=4 val=31ee8a1064f6f01b PANIC byte buffer out of bounds
+OP208 apush a=3 val=2f73f00732670b26 len=1 cap=64
+OP209 brle b=0 off=-1 size=16 PANIC byte buffer out of bounds
+OP210 anew a=2 cap0=2 elem=4 len=0 cap=2 inl=8 hdr=48 null=0
+OP211 bwle b=2 off=5 size=0 val=06a4265c1af65ee0 len=8
+OP212 anew a=0 cap0=5 elem=8 len=0 cap=5 inl=40 hdr=80 null=0
+OP213 brbe b=3 off=2 size=16 PANIC byte buffer out of bounds
+OP214 brt6 b=2 off=5 PANIC byte buffer out of bounds
+OP215 apush a=2 val=10bbcad037019405 len=1 cap=2
+OP216 balloc b=3 cap=5 len=5 total=37 route=freelist
+OP217 balloc b=2 cap=256 len=256 total=288 route=freelist
+OP218 bfree b=1 route=fl
+OP219 bwbe b=0 off=-1 size=2 val=e9e70b3cd36818e6 PANIC byte buffer out of bounds
+B0 len=2 total=34 route=freelist hex=0000 frees=
+B1 dead=1 frees=fl:47
+B2 len=256 total=288 route=freelist hex=00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 frees=
+B3 len=5 total=37 route=freelist hex=0000000000 frees=
+A0 len=0 cap=5 inl=40 hdr=80 inline=1 rc=1 elem=8 slots=0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000 dtors= frees=
+A1 dead=1 dtors= frees=f:55
+A2 len=1 cap=2 inl=8 hdr=48 inline=1 rc=1 elem=4 slots=0000000037019405,0000000000000000 dtors= frees=
+A3 len=1 cap=64 inl=128 hdr=168 inline=1 rc=1 elem=2 slots=0000000000000b26,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000,0000000000000000 dtors= frees=
+S len=0 cap=0 slots=null
+RETAINS 
+END

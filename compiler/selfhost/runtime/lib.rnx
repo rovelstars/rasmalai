@@ -7146,3 +7146,751 @@ export class RtNativeMapTable {
         return new RtOptNativeMap(true, this.states[idx]);
     }
 }
+
+const RT_BYTES_HEADER: Int = 32;
+const RT_ARR_HEADER: Int = 40;
+const RT_IMMORTAL: Int = 4294967295;
+const RT_MODELED_ALLOC_CAP: Int = 268435456;
+
+fn rtZeros(n: Int): Array<Int> {
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < n {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rtElemMask(elem: Int): Int {
+    if elem >= 8 {
+        return 0 - 1;
+    }
+    if elem <= 0 {
+        return 0;
+    }
+    return (1 << (elem * 8)) - 1;
+}
+
+fn rtSignExtend(v: Int, size: Int): Int {
+    let shift = 64 - 8 * size;
+    return (v << shift) >> shift;
+}
+
+export class RtByteBuffer {
+    let bytesData: Array<Int>;
+    let blockTotal: Int;
+    let ownedBox: Bool;
+    let isNull: Bool;
+    let released: Bool;
+    let panicMsg: String;
+    let freeLog: Array<String>;
+    let rngStart: Int;
+    let rngEnd: Int;
+
+    init() {
+        this.bytesData = [];
+        this.blockTotal = 0;
+        this.ownedBox = false;
+        this.isNull = false;
+        this.released = false;
+        this.panicMsg = "";
+        this.freeLog = [];
+        this.rngStart = 0;
+        this.rngEnd = 0;
+    }
+
+    static fn alloc(cap: Int): RtByteBuffer {
+        let out = new RtByteBuffer();
+        if cap < 0 {
+            out.isNull = true;
+            out.panicMsg = "negative byte buffer capacity";
+            return out;
+        }
+        if cap > COMMON_INT_MAX - RT_BYTES_HEADER {
+            out.isNull = true;
+            out.panicMsg = "byte buffer out of memory";
+            return out;
+        }
+        let total = RT_BYTES_HEADER + cap;
+        if total > RT_MODELED_ALLOC_CAP {
+            out.isNull = true;
+            out.panicMsg = "byte buffer out of memory";
+            return out;
+        }
+        out.bytesData = rtZeros(cap);
+        out.blockTotal = total;
+        out.ownedBox = false;
+        return out;
+    }
+
+    static fn fromOwnedVec(data: Array<Int>): RtByteBuffer {
+        let out = new RtByteBuffer();
+        out.bytesData = rtCopyBytes(data);
+        out.blockTotal = 0;
+        out.ownedBox = true;
+        return out;
+    }
+
+    static fn nullBuf(): RtByteBuffer {
+        let out = new RtByteBuffer();
+        out.isNull = true;
+        return out;
+    }
+
+    fn fail(msg: String): Void {
+        if this.panicMsg == "" {
+            this.panicMsg = msg;
+        }
+    }
+
+    fn routeLabel(): String {
+        if this.blockTotal == 0 {
+            return "box";
+        }
+        if RtAllocLogic.freelistSpanForSize(this.blockTotal) != 0 - 1 {
+            return "freelist";
+        }
+        return "alloc";
+    }
+
+    fn len(): Int {
+        return this.bytesData.length();
+    }
+
+    fn rangeCheck(off: Int, size: Int): Bool {
+        if this.isNull {
+            this.fail("null byte buffer");
+            return false;
+        }
+        if this.released {
+            return false;
+        }
+        if off < 0 || size < 0 {
+            this.fail("byte buffer out of bounds");
+            return false;
+        }
+        let end = RtAllocLogic.saturatingAdd(off, size);
+        if end > this.bytesData.length() {
+            this.fail("byte buffer out of bounds");
+            return false;
+        }
+        this.rngStart = off;
+        this.rngEnd = end;
+        return true;
+    }
+
+    fn readLe(off: Int, size: Int): Int {
+        if this.panicMsg != "" {
+            return 0;
+        }
+        if !this.rangeCheck(off, size) {
+            return 0;
+        }
+        let v = 0;
+        let i = 0;
+        while i < size {
+            let sh = (8 * i) & 63;
+            v = v | (this.bytesData[off + i] << sh);
+            i = i + 1;
+        }
+        return v;
+    }
+
+    fn readBe(off: Int, size: Int): Int {
+        if this.panicMsg != "" {
+            return 0;
+        }
+        if !this.rangeCheck(off, size) {
+            return 0;
+        }
+        let v = 0;
+        let i = 0;
+        while i < size {
+            v = (v << 8) | this.bytesData[off + i];
+            i = i + 1;
+        }
+        return v;
+    }
+
+    fn writeLe(off: Int, size: Int, val: Int): Void {
+        if this.panicMsg != "" {
+            return;
+        }
+        if !this.rangeCheck(off, size) {
+            return;
+        }
+        let i = 0;
+        while i < size {
+            let sh = (8 * i) & 63;
+            this.bytesData[off + i] = (val >> sh) & 255;
+            i = i + 1;
+        }
+    }
+
+    fn writeBe(off: Int, size: Int, val: Int): Void {
+        if this.panicMsg != "" {
+            return;
+        }
+        if !this.rangeCheck(off, size) {
+            return;
+        }
+        let i = 0;
+        while i < size {
+            let sh = (8 * (size - 1 - i)) & 63;
+            this.bytesData[off + i] = (val >> sh) & 255;
+            i = i + 1;
+        }
+    }
+
+    fn readU8(off: Int): Int {
+        return this.readLe(off, 1);
+    }
+
+    fn readU8Be(off: Int): Int {
+        return this.readBe(off, 1);
+    }
+
+    fn readI8(off: Int): Int {
+        return rtSignExtend(this.readLe(off, 1), 1);
+    }
+
+    fn readI8Be(off: Int): Int {
+        return rtSignExtend(this.readBe(off, 1), 1);
+    }
+
+    fn readU16Le(off: Int): Int {
+        return this.readLe(off, 2);
+    }
+
+    fn readU16Be(off: Int): Int {
+        return this.readBe(off, 2);
+    }
+
+    fn readI16Le(off: Int): Int {
+        return rtSignExtend(this.readLe(off, 2), 2);
+    }
+
+    fn readI16Be(off: Int): Int {
+        return rtSignExtend(this.readBe(off, 2), 2);
+    }
+
+    fn readU32Le(off: Int): Int {
+        return this.readLe(off, 4);
+    }
+
+    fn readU32Be(off: Int): Int {
+        return this.readBe(off, 4);
+    }
+
+    fn readI32Le(off: Int): Int {
+        return rtSignExtend(this.readLe(off, 4), 4);
+    }
+
+    fn readI32Be(off: Int): Int {
+        return rtSignExtend(this.readBe(off, 4), 4);
+    }
+
+    fn readI64Le(off: Int): Int {
+        return rtSignExtend(this.readLe(off, 8), 8);
+    }
+
+    fn readI64Be(off: Int): Int {
+        return rtSignExtend(this.readBe(off, 8), 8);
+    }
+
+    fn writeU8(off: Int, val: Int): Void {
+        this.writeLe(off, 1, val);
+    }
+
+    fn writeU8Be(off: Int, val: Int): Void {
+        this.writeBe(off, 1, val);
+    }
+
+    fn writeU16Le(off: Int, val: Int): Void {
+        this.writeLe(off, 2, val);
+    }
+
+    fn writeU16Be(off: Int, val: Int): Void {
+        this.writeBe(off, 2, val);
+    }
+
+    fn writeU32Le(off: Int, val: Int): Void {
+        this.writeLe(off, 4, val);
+    }
+
+    fn writeU32Be(off: Int, val: Int): Void {
+        this.writeBe(off, 4, val);
+    }
+
+    fn writeU64Le(off: Int, val: Int): Void {
+        this.writeLe(off, 8, val);
+    }
+
+    fn writeU64Be(off: Int, val: Int): Void {
+        this.writeBe(off, 8, val);
+    }
+
+    fn readF32Le(off: Int): Int {
+        let bits = this.readLe(off, 4);
+        if this.panicMsg != "" {
+            return 0;
+        }
+        return RtValues.floatOfF32(RtValues.f32OfBits(bits)).toBits();
+    }
+
+    fn readF32Be(off: Int): Int {
+        let bits = this.readBe(off, 4);
+        if this.panicMsg != "" {
+            return 0;
+        }
+        return RtValues.floatOfF32(RtValues.f32OfBits(bits)).toBits();
+    }
+
+    fn readF64Le(off: Int): Int {
+        return this.readLe(off, 8);
+    }
+
+    fn readF64Be(off: Int): Int {
+        return this.readBe(off, 8);
+    }
+
+    fn writeF32LeBits(off: Int, bits: Int): Void {
+        let narrowed = RtValues.f32OfFloat(Float.fromBits(bits));
+        this.writeLe(off, 4, RtValues.f32BitsOf(narrowed));
+    }
+
+    fn writeF32BeBits(off: Int, bits: Int): Void {
+        let narrowed = RtValues.f32OfFloat(Float.fromBits(bits));
+        this.writeBe(off, 4, RtValues.f32BitsOf(narrowed));
+    }
+
+    fn writeF64LeBits(off: Int, bits: Int): Void {
+        this.writeLe(off, 8, bits);
+    }
+
+    fn writeF64BeBits(off: Int, bits: Int): Void {
+        this.writeBe(off, 8, bits);
+    }
+
+    fn copyWithin(target: Int, start: Int, end: Int): Void {
+        if this.panicMsg != "" {
+            return;
+        }
+        if !this.rangeCheck(start, end - start) {
+            return;
+        }
+        let s = this.rngStart;
+        let ln = this.rngEnd - this.rngStart;
+        if !this.rangeCheck(target, ln) {
+            return;
+        }
+        let t = this.rngStart;
+        let tmp: Array<Int> = [];
+        let i = 0;
+        while i < ln {
+            tmp.push(this.bytesData[s + i]);
+            i = i + 1;
+        }
+        let j = 0;
+        while j < ln {
+            this.bytesData[t + j] = tmp[j];
+            j = j + 1;
+        }
+    }
+
+    fn readStringBytes(off: Int, ln: Int): Array<Int> {
+        if this.panicMsg != "" {
+            return[];
+        }
+        if !this.rangeCheck(off, ln) {
+            return[];
+        }
+        let slice: Array<Int> = [];
+        let i = this.rngStart;
+        while i < this.rngEnd {
+            slice.push(this.bytesData[i]);
+            i = i + 1;
+        }
+        return rtLossyUtf8(slice);
+    }
+
+    fn writeStringBytes(off: Int, src: Array<Int>): Int {
+        if this.panicMsg != "" {
+            return 0;
+        }
+        if !this.rangeCheck(off, src.length()) {
+            return 0;
+        }
+        let i = 0;
+        while i < src.length() {
+            this.bytesData[this.rngStart + i] = src[i] & 255;
+            i = i + 1;
+        }
+        return src.length();
+    }
+
+    fn toArray(): RtNativeArray {
+        let out = RtNativeArray.newArray(this.len(), 8);
+        if this.isNull {
+            this.fail("null byte buffer");
+            return out;
+        }
+        if out.isNull {
+            return out;
+        }
+        let i = 0;
+        while i < this.bytesData.length() {
+            out.slots[i] = this.bytesData[i];
+            i = i + 1;
+        }
+        out.lenVal = this.bytesData.length();
+        return out;
+    }
+
+    static fn fromArray(arr: RtNativeArray): RtByteBuffer {
+        let out = RtByteBuffer.alloc(arr.lenVal);
+        if out.panicMsg != "" {
+            return out;
+        }
+        let i = 0;
+        while i < arr.lenVal {
+            out.bytesData[i] = arr.getUnchecked(i, 8) & 255;
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn free(): Void {
+        if this.isNull || this.released {
+            return;
+        }
+        if this.blockTotal > 0 {
+            this.freeLog.push("fl:" + this.blockTotal.toString());
+        } else {
+            this.freeLog.push("box");
+        }
+        this.released = true;
+    }
+}
+
+export class RtNativeArray {
+    let refCount: Int;
+    let inlineBytes: Int;
+    let scratch: Int;
+    let lenVal: Int;
+    let capVal: Int;
+    let slots: Array<Int>;
+    let dataPresent: Bool;
+    let dataInline: Bool;
+    let isNull: Bool;
+    let released: Bool;
+    let panicMsg: String;
+    let droppedVals: Array<Int>;
+    let retainedVals: Array<Int>;
+    let freeLog: Array<String>;
+    let createdElem: Int;
+
+    init() {
+        this.refCount = 0;
+        this.inlineBytes = 0;
+        this.scratch = 0;
+        this.lenVal = 0;
+        this.capVal = 0;
+        this.slots = [];
+        this.dataPresent = false;
+        this.dataInline = false;
+        this.isNull = false;
+        this.released = false;
+        this.panicMsg = "";
+        this.droppedVals = [];
+        this.retainedVals = [];
+        this.freeLog = [];
+        this.createdElem = 0;
+    }
+
+    static fn nullArray(): RtNativeArray {
+        let out = new RtNativeArray();
+        out.isNull = true;
+        return out;
+    }
+
+    static fn newArray(initialCap: Int, elemSize: Int): RtNativeArray {
+        let out = new RtNativeArray();
+        out.createdElem = elemSize;
+        if initialCap < 0 || elemSize < 0 {
+            out.isNull = true;
+            return out;
+        }
+        let inlineOk = false;
+        let inlineBytes = 0;
+        if initialCap > 0 && elemSize > 0 {
+            if initialCap <= 4294967295 / elemSize {
+                inlineBytes = initialCap * elemSize;
+                if inlineBytes <= 4294967295 {
+                    inlineOk = true;
+                }
+            }
+        }
+        if inlineOk {
+            if RT_ARR_HEADER + inlineBytes > RT_MODELED_ALLOC_CAP {
+                out.isNull = true;
+                return out;
+            }
+            out.refCount = 1;
+            out.inlineBytes = inlineBytes;
+            out.capVal = initialCap;
+            out.dataPresent = true;
+            out.dataInline = true;
+            out.slots = rtZeros(initialCap);
+            return out;
+        }
+        out.refCount = 1;
+        out.inlineBytes = 0;
+        out.capVal = initialCap;
+        out.dataInline = false;
+        if initialCap > 0 && elemSize > 0 {
+            if initialCap > RT_MODELED_ALLOC_CAP / elemSize {
+                out.isNull = true;
+                out.refCount = 0;
+                out.capVal = 0;
+                out.slots = [];
+                return out;
+            }
+            out.dataPresent = true;
+            out.slots = rtZeros(initialCap);
+        }
+        return out;
+    }
+
+    fn fail(msg: String): Void {
+        if this.panicMsg == "" {
+            this.panicMsg = msg;
+        }
+    }
+
+    fn headerSize(): Int {
+        return RT_ARR_HEADER + this.inlineBytes;
+    }
+
+    fn dataInlineFlag(): Bool {
+        return this.dataPresent && this.dataInline;
+    }
+
+    fn push(val: Int, elemSize: Int): Void {
+        if this.isNull || elemSize <= 0 || this.released {
+            return;
+        }
+        if this.panicMsg != "" {
+            return;
+        }
+        if this.lenVal == this.capVal {
+            let ncap = 0;
+            if this.capVal == 0 {
+                ncap = 4;
+            } else {
+                if this.capVal > COMMON_INT_MAX / 2 {
+                    this.fail("array push out of memory");
+                    return;
+                }
+                ncap = this.capVal * 2;
+            }
+            if ncap > RT_MODELED_ALLOC_CAP / elemSize {
+                this.fail("array push out of memory");
+                return;
+            }
+            let oldCap = this.capVal;
+            while this.slots.length() < ncap {
+                this.slots.push(0);
+            }
+            if this.dataPresent && !this.dataInline {
+                this.freeLog.push("f:" + (oldCap * elemSize).toString());
+            }
+            this.dataPresent = true;
+            this.dataInline = false;
+            this.capVal = ncap;
+        }
+        while this.slots.length() <= this.lenVal {
+            this.slots.push(0);
+        }
+        this.dataPresent = true;
+        this.slots[this.lenVal] = val & rtElemMask(elemSize);
+        this.lenVal = this.lenVal + 1;
+    }
+
+    fn pop(elemSize: Int): Int {
+        if this.isNull || elemSize == 0 || this.released {
+            return 0;
+        }
+        if this.panicMsg != "" || this.lenVal == 0 || !this.dataPresent {
+            return 0;
+        }
+        let v = this.slots[this.lenVal - 1] & rtElemMask(elemSize);
+        this.lenVal = this.lenVal - 1;
+        return v;
+    }
+
+    fn get(index: Int, elemSize: Int): Int {
+        if this.panicMsg != "" {
+            return 0;
+        }
+        if this.isNull || index < 0 || index >= this.lenVal {
+            this.fail("index out of bounds");
+            return 0;
+        }
+        return this.slots[index] & rtElemMask(elemSize);
+    }
+
+    fn set(index: Int, val: Int, elemSize: Int): Void {
+        if this.panicMsg != "" {
+            return;
+        }
+        if this.isNull || index < 0 || index >= this.lenVal {
+            this.fail("index out of bounds");
+            return;
+        }
+        this.slots[index] = val & rtElemMask(elemSize);
+    }
+
+    fn getUnchecked(index: Int, elemSize: Int): Int {
+        if this.isNull || !this.dataPresent {
+            return 0;
+        }
+        if index < 0 || index >= this.capVal || index >= this.slots.length() {
+            return 0;
+        }
+        return this.slots[index] & rtElemMask(elemSize);
+    }
+
+    fn setUnchecked(index: Int, val: Int, elemSize: Int): Void {
+        if this.isNull || !this.dataPresent || this.panicMsg != "" {
+            return;
+        }
+        if index < 0 || index >= this.capVal || index >= this.slots.length() {
+            return;
+        }
+        this.slots[index] = val & rtElemMask(elemSize);
+    }
+
+    fn slice(start: Int, end: Int, inclusive: Int, elemSize: Int, retainElems: Int): RtNativeArray {
+        let n = 0;
+        if !this.isNull {
+            n = this.lenVal;
+        }
+        let lo = start;
+        if lo < 0 {
+            lo = 0;
+        }
+        if lo > n {
+            lo = n;
+        }
+        let hiRaw = end;
+        if inclusive != 0 {
+            hiRaw = RtAllocLogic.saturatingAdd(end, 1);
+        }
+        let hi = hiRaw;
+        if hi < 0 {
+            hi = 0;
+        }
+        if hi > n {
+            hi = n;
+        }
+        if lo >= hi {
+            lo = 0;
+            hi = 0;
+        }
+        let count = hi - lo;
+        let out = RtNativeArray.newArray(count, elemSize);
+        if out.isNull || count == 0 || elemSize == 0 {
+            return out;
+        }
+        let mask = rtElemMask(elemSize);
+        let j = 0;
+        while j < count {
+            out.slots[j] = this.slots[lo + j] & mask;
+            j = j + 1;
+        }
+        out.lenVal = count;
+        if retainElems != 0 && elemSize == 8 {
+            let k = 0;
+            while k < count {
+                let v = out.slots[k];
+                if v != 0 {
+                    out.retainedVals.push(v);
+                }
+                k = k + 1;
+            }
+        }
+        return out;
+    }
+
+    fn retain(): Void {
+        if this.isNull || this.released {
+            return;
+        }
+        if this.refCount == RT_IMMORTAL {
+            return;
+        }
+        this.refCount = (this.refCount + 1) & RT_IMMORTAL;
+    }
+
+    fn wordAt(index: Int, elemSize: Int): Int {
+        if elemSize >= 8 {
+            if index < 0 || index >= this.slots.length() {
+                return 0;
+            }
+            return this.slots[index];
+        }
+        if elemSize <= 0 {
+            if this.slots.length() == 0 {
+                return 0;
+            }
+            return this.slots[0];
+        }
+        let word = 0;
+        let j = 0;
+        while j < 8 {
+            let p = index * elemSize + j;
+            let si = p / elemSize;
+            let b = 0;
+            if si < this.slots.length() {
+                b = (this.slots[si] >> (8 * (p - si * elemSize))) & 255;
+            }
+            word = word | (b << (8 * j));
+            j = j + 1;
+        }
+        return word;
+    }
+
+    fn release(elemSize: Int, hasDtor: Bool): Void {
+        if this.isNull || this.released || this.panicMsg != "" {
+            return;
+        }
+        let rc = this.refCount;
+        if rc == RT_IMMORTAL {
+            return;
+        }
+        if rc == 0 {
+            this.refCount = RT_IMMORTAL;
+            this.fail("rnx_release on zero count");
+            return;
+        }
+        if rc > 1 {
+            this.refCount = rc - 1;
+            return;
+        }
+        this.refCount = 0;
+        if hasDtor {
+            let i = 0;
+            while i < this.lenVal {
+                this.droppedVals.push(this.wordAt(i, elemSize));
+                i = i + 1;
+            }
+        }
+        if this.dataPresent && !this.dataInline {
+            this.freeLog.push("f:" + (this.capVal * elemSize).toString());
+        }
+        this.freeLog.push("f:" + this.headerSize().toString());
+        this.released = true;
+    }
+}

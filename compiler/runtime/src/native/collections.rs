@@ -2555,7 +2555,11 @@ impl NativeMapStateInner {
     fn find(&self, key: &[u8], hash: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let mut i = (hash as usize) & mask;
-        loop {
+        // Bounded at one full cycle: with no Empty slot (all Live/Dead) an
+        // absent-key probe would otherwise cycle forever. A present key is
+        // always reached within one cycle (no Empty precedes it on its
+        // probe chain), so the bound changes no terminating result.
+        for _ in 0..self.slots.len() {
             match self.slots[i].state {
                 SlotState::Empty => return None,
                 SlotState::Live => {
@@ -2569,6 +2573,7 @@ impl NativeMapStateInner {
             }
             i = (i + 1) & mask;
         }
+        None
     }
 
     fn place(&mut self, hash: u64, index: usize) {
@@ -2645,7 +2650,10 @@ impl NativeMapStateInner {
         let hash = fnv1a_bytes(key);
         let mask = self.slots.len() - 1;
         let mut i = (hash as usize) & mask;
-        loop {
+        // Bounded at one full cycle, same invariant as find: a present key
+        // is reached within one cycle; with no Empty slot an absent key
+        // would otherwise cycle forever.
+        for _ in 0..self.slots.len() {
             match self.slots[i].state {
                 SlotState::Empty => return false,
                 SlotState::Live => {
@@ -2662,6 +2670,7 @@ impl NativeMapStateInner {
             }
             i = (i + 1) & mask;
         }
+        false
     }
 
     fn clear_inner(&mut self) {
@@ -5682,6 +5691,35 @@ mod map_tests {
             let vals = rnx_map_values(m);
             assert_eq!(rnx_array_len(vals), 63);
             assert_eq!(rnx_array_get(vals, 0, 8), 101);
+            rnx_release_map(m);
+        }
+    }
+
+    #[test]
+    fn absent_key_probe_terminates_without_empty_slot() {
+        unsafe {
+            let m = rnx_map_new();
+            for i in 0..6u64 {
+                let name = format!("key{i}");
+                rnx_map_set(m, k(&name), 100 + i);
+            }
+            assert!(rnx_map_delete(m, k("key2")));
+            assert!(rnx_map_delete(m, k("key5")));
+            rnx_map_set(m, k("key12"), 112);
+            rnx_map_set(m, k("key13"), 113);
+            let state = need_map(m);
+            let inner = state.inner.read().unwrap();
+            assert!(
+                inner.slots.iter().all(|s| s.state != SlotState::Empty),
+                "precondition: no Empty slot remains"
+            );
+            drop(inner);
+            assert_eq!(rnx_map_get(m, k("key99")), 0);
+            assert!(!rnx_map_has(m, k("key99")));
+            assert!(!rnx_map_delete(m, k("key99")));
+            assert_eq!(rnx_map_get(m, k("key12")), 112);
+            assert_eq!(rnx_map_get(m, k("key13")), 113);
+            assert_eq!(rnx_map_len(m), 6);
             rnx_release_map(m);
         }
     }
@@ -11683,7 +11721,11 @@ pub unsafe extern "C" fn rnx_gmap_key_at(map: *const u8, idx: i64) -> u64 {
         fn find(&self, key: &[u8], hash: u64) -> Option<usize> {
             let mask = self.slots.len() - 1;
             let mut i = (hash as usize) & mask;
-            loop {
+            // Bounded at one full cycle: with no Empty slot (all Live/Dead)
+            // an absent-key probe would otherwise cycle forever. A present
+            // key is always reached within one cycle (no Empty precedes it
+            // on its probe chain), so the bound changes no terminating result.
+            for _ in 0..self.slots.len() {
                 match self.slots[i].state {
                     SlotState::Empty => return None,
                     SlotState::Live => {
@@ -11697,6 +11739,7 @@ pub unsafe extern "C" fn rnx_gmap_key_at(map: *const u8, idx: i64) -> u64 {
                 }
                 i = (i + 1) & mask;
             }
+            None
         }
 
         fn place(&mut self, hash: u64, index: usize) {
@@ -11773,7 +11816,10 @@ pub unsafe extern "C" fn rnx_gmap_key_at(map: *const u8, idx: i64) -> u64 {
             let hash = fnv1a_bytes(key);
             let mask = self.slots.len() - 1;
             let mut i = (hash as usize) & mask;
-            loop {
+            // Bounded at one full cycle, same invariant as find: a present
+            // key is reached within one cycle; with no Empty slot an absent
+            // key would otherwise cycle forever.
+            for _ in 0..self.slots.len() {
                 match self.slots[i].state {
                     SlotState::Empty => return false,
                     SlotState::Live => {
@@ -11790,6 +11836,7 @@ pub unsafe extern "C" fn rnx_gmap_key_at(map: *const u8, idx: i64) -> u64 {
                 }
                 i = (i + 1) & mask;
             }
+            false
         }
 
         fn clear_inner(&mut self) {

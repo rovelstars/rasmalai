@@ -1,0 +1,129 @@
+//! Perf smoke for the byte-buffer and native-array ports (10l).
+//! Same op sequence as the Rust oracle bench mode
+//! (target/10l-out/): LCG seed 424242, 300 rounds of 2,000 ops
+//! over 4 buffers and 4 arrays. The xor-fold checksum must match
+//! the oracle value 46a0424c83b38dc2.
+import {
+    RtByteBuffer,
+    RtNativeArray
+} from "../lib";
+import { Clock } from "@std/time";
+
+class BenchLcg {
+    let seed: Int;
+
+    init(seed: Int) {
+        this.seed = seed;
+    }
+
+    fn draw(): Int {
+        this.seed = this.seed * 6364136223846793005 + 1442695040888963407;
+        return (this.seed >> 33) & 2147483647;
+    }
+}
+
+fn hex16Of(v: Int): String {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 60;
+    while shift >= 0 {
+        let nib = (v >> shift) & 15;
+        out = out + digits.slice(nib, nib + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn rotl1(v: Int): Int {
+    let top = (v >> 63) & 1;
+    return (v << 1) | top;
+}
+
+test fn benchBytesArrayOps(): Void {
+    let bufs: Array<RtByteBuffer> = [];
+    let arrs: Array<RtNativeArray> = [];
+    let s = 0;
+    while s < 4 {
+        bufs.push(RtByteBuffer.alloc(4096));
+        arrs.push(RtNativeArray.newArray(0, 8));
+        s = s + 1;
+    }
+    let lcg = new BenchLcg(424242);
+    let checksum = 0;
+    let start = Clock.mono();
+    let round = 0;
+    while round < 300 {
+        let op = 0;
+        while op < 2000 {
+            let r1 = lcg.draw();
+            let r2 = lcg.draw();
+            let r3 = lcg.draw();
+            let r4 = lcg.draw();
+            let r5 = lcg.draw();
+            let r6 = lcg.draw();
+            let val = ((r5 & 1073741823) << 32) | r6;
+            let bs = r2 % 4;
+            let als = r2 % 4;
+            let kind = r1 % 8;
+            if kind == 0 {
+                let off = r3 % 4088;
+                bufs[bs].writeLe(off, 8, val);
+                checksum = rotl1(checksum) ^ off;
+            } else if kind == 1 {
+                let off = r3 % 4088;
+                let v = bufs[bs].readLe(off, 8);
+                checksum = rotl1(checksum) ^ v;
+            } else if kind == 2 {
+                let off = r3 % 4088;
+                bufs[bs].writeBe(off, 8, val);
+                let v = bufs[bs].readBe(off, 8);
+                checksum = rotl1(checksum) ^ v;
+            } else if kind == 3 {
+                let off = r3 % 4088;
+                bufs[bs].writeF64LeBits(off, val);
+                let v = bufs[bs].readF64Le(off);
+                checksum = rotl1(checksum) ^ v;
+                let v2 = bufs[bs].readF32Le(off);
+                checksum = rotl1(checksum) ^ v2;
+            } else if kind == 4 {
+                arrs[als].push(val, 8);
+                checksum = rotl1(checksum) ^ arrs[als].lenVal;
+            } else if kind == 5 {
+                if arrs[als].lenVal > 0 {
+                    let v = arrs[als].pop(8);
+                    checksum = rotl1(checksum) ^ v;
+                } else {
+                    arrs[als].push(val, 8);
+                    checksum = rotl1(checksum) ^ 1;
+                }
+            } else if kind == 6 {
+                let alen = arrs[als].lenVal;
+                if alen > 0 {
+                    let ix = r3 % alen;
+                    let v = arrs[als].getUnchecked(ix, 8);
+                    checksum = rotl1(checksum) ^ v;
+                    arrs[als].setUnchecked(ix, val, 8);
+                } else {
+                    checksum = rotl1(checksum) ^ 2;
+                }
+            } else {
+                arrs[als].push(val, 8);
+                if arrs[als].lenVal > 1024 {
+                    let v = arrs[als].pop(8);
+                    checksum = rotl1(checksum) ^ v;
+                }
+                let v = bufs[bs].readLe(r4 % 4088, 4);
+                checksum = rotl1(checksum) ^ v;
+            }
+            op = op + 1;
+        }
+        round = round + 1;
+    }
+    let elapsed = Clock.mono().nanos - start.nanos;
+    println!("bytes/array bench checksum=" + hex16Of(checksum) + " ns=" + elapsed.toString());
+    assertEqStrBench(checksum);
+}
+
+fn assertEqStrBench(checksum: Int): Void {
+    assert(hex16Of(checksum) == "46a0424c83b38dc2", "bench checksum matches oracle");
+}
