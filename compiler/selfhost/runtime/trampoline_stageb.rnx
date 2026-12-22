@@ -1,0 +1,682 @@
+//! Phase 10ar: Stage B stageb-libc wrapper pocket, the mmap
+//! cluster (six stageb-libc records plus the two
+//! stageb-handle accessors they need) from RtTrampolineMap
+//! (10ao) as export fn wrappers over from native "c"
+//! declarations. Pointer parameters and returns cross as
+//! Int addresses (the 10ao convention). The path parameter
+//! keeps the Rust contract: it is an rnx string pointer, so
+//! its length word is read at +16 and its bytes at +32,
+//! exactly as native_str in the Rust runtime reads them.
+//!
+//! Decision fidelity (fs.rs fs_mmap_impl and
+//! fs_mmap_anon_impl over memmap2 0.9.11 on this machine):
+//! mode 0 maps PROT_READ with MAP_SHARED, any other mode
+//! maps PROT_READ|PROT_WRITE with MAP_SHARED, anonymous
+//! maps PROT_READ|PROT_WRITE with MAP_PRIVATE|MAP_ANON,
+//! flush of a write backing is msync(MS_SYNC), and close
+//! is munmap(addr, len). Metadata length is read before
+//! open, an empty file is rejected, and a non-positive
+//! anonymous length is rejected. Handles mirror the Rust
+//! Box<MmapState>: a small cell holding mapping address,
+//! length, and backing kind, tracked in a live set so
+//! unknown, null, and closed handles answer 0 or no-op
+//! exactly as the Rust LIVE_MMAPS guard does.
+//!
+//! Fidelity limits, each also recorded in the README 10ar
+//! section: the protected-write trap (S301) for mode != 0
+//! is not reproduced here, because normalized_abs and the
+//! manifest walk live in the Rust substrate; the _err
+//! wrappers return malloc-backed strings in the rnx string
+//! layout without the substrate allocation header, so
+//! freeing them through the Rust substrate is unsafe and
+//! this archive is not a drop-in for the cli COVERED path;
+//! allocation failure of a handle cell reports through the
+//! map-error text instead of a distinct out-of-memory path.
+import {
+    fn mmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, off: Int): Int,
+    fn munmap(addr: Int, len: Int): Int,
+    fn msync(addr: Int, len: Int, flags: Int): Int,
+    fn open(path: Int, flags: Int): Int,
+    fn close(fd: Int): Int,
+    fn stat(path: Int, buf: Int): Int,
+    fn malloc(n: Int): Int,
+    fn calloc(count: Int, size: Int): Int,
+    fn free(p: Int): Void,
+    fn memset(p: Int, v: Int, n: Int): Int,
+    fn strerror(num: Int): Int,
+    fn __errno_location(): Int
+} from native "c";
+
+export class StagebLiveTable {
+    let buf: Int;
+    let count: Int;
+    let cap: Int;
+    let lastErr: Int;
+
+    init() {
+        this.buf = 0;
+        this.count = 0;
+        this.cap = 0;
+        this.lastErr = 0;
+    }
+}
+
+fn stagebTable(): StagebLiveTable {
+    static let shared: StagebLiveTable = new StagebLiveTable();
+    return shared;
+}
+
+fn stagebByteAt(addr: Int): Int {
+    unsafe {
+        let p = Pointer.fromAddress<Byte>(addr);
+        let b = p.read();
+        let n: Int = b + 0;
+        return n;
+    }
+}
+
+fn stagebPutByte(addr: Int, v: Int): Void {
+    unsafe {
+        let p = Pointer.fromAddress<Byte>(addr);
+        p.write(v & 255);
+    }
+}
+
+fn stagebSlotAt(addr: Int): Int {
+    unsafe {
+        let p = Pointer.fromAddress<Int>(addr);
+        return p.read();
+    }
+}
+
+fn stagebPutSlot(addr: Int, v: Int): Void {
+    unsafe {
+        let p = Pointer.fromAddress<Int>(addr);
+        p.write(v);
+    }
+}
+
+fn stagebErrno(): Int {
+    let loc: Int = unsafe {
+        __errno_location()
+    };
+    if loc == 0 {
+        return 0;
+    }
+    return stagebSlotAt(loc);
+}
+
+fn stagebStrLen(path: Int): Int {
+    if path == 0 {
+        return 0;
+    }
+    let n: Int = stagebSlotAt(path + 16);
+    if n < 0 {
+        return 0;
+    }
+    return n;
+}
+
+fn stagebCopyPath(path: Int): Int {
+    let n: Int = stagebStrLen(path);
+    let out: Int = unsafe {
+        malloc(n + 1)
+    };
+    if out == 0 {
+        return 0;
+    }
+    let i: Int = 0;
+    while i < n {
+        stagebPutByte(out + i, stagebByteAt(path + 32 + i));
+        i = i + 1;
+    }
+    stagebPutByte(out + n, 0);
+    return out;
+}
+
+fn stagebLiveIndex(table: StagebLiveTable, handle: Int): Int {
+    let i: Int = 0;
+    while i < table.count {
+        if stagebSlotAt(table.buf + (i * 8)) == handle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn stagebLiveAdd(table: StagebLiveTable, handle: Int): Bool {
+    if table.count >= table.cap {
+        let newCap: Int = 16;
+        if table.cap > 0 {
+            newCap = table.cap * 2;
+        }
+        if newCap < table.cap {
+            return false;
+        }
+        let next: Int = unsafe {
+            malloc(newCap * 8)
+        };
+        if next == 0 {
+            return false;
+        }
+        let i: Int = 0;
+        while i < table.count {
+            stagebPutSlot(next + (i * 8), stagebSlotAt(table.buf + (i * 8)));
+            i = i + 1;
+        }
+        if table.buf != 0 {
+            unsafe {
+                free(table.buf);
+            }
+        }
+        table.buf = next;
+        table.cap = newCap;
+    }
+    stagebPutSlot(table.buf + (table.count * 8), handle);
+    table.count = table.count + 1;
+    return true;
+}
+
+fn stagebLiveRemove(table: StagebLiveTable, index: Int): Void {
+    let last: Int = table.count - 1;
+    if index != last {
+        stagebPutSlot(table.buf + (index * 8), stagebSlotAt(table.buf + (last * 8)));
+    }
+    table.count = last;
+}
+
+fn stagebPut(buf: Int, pos: Int, code: Int): Int {
+    stagebPutByte(buf + pos, code);
+    return pos + 1;
+}
+
+fn stagebPutBytes(buf: Int, pos: Int, src: Int, n: Int): Int {
+    let i: Int = 0;
+    while i < n {
+        stagebPutByte(buf + pos + i, stagebByteAt(src + i));
+        i = i + 1;
+    }
+    return pos + n;
+}
+
+fn stagebCStrLen(src: Int): Int {
+    let n: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 4096 {
+        fuel = fuel + 1;
+        if src == 0 {
+            return n;
+        }
+        if stagebByteAt(src + n) == 0 {
+            return n;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn stagebPutCStr(buf: Int, pos: Int, src: Int): Int {
+    if src == 0 {
+        return pos;
+    }
+    let n: Int = stagebCStrLen(src);
+    return stagebPutBytes(buf, pos, src, n);
+}
+
+fn stagebDigitsOf(value: Int): Int {
+    if value == 0 - 9223372036854775807 - 1 {
+        return 19;
+    }
+    let v: Int = value;
+    if v < 0 {
+        v = 0 - v;
+    }
+    let digits: Int = 1;
+    let fuel: Int = 0;
+    while fuel < 32 {
+        fuel = fuel + 1;
+        if v < 10 {
+            return digits;
+        }
+        v = v / 10;
+        digits = digits + 1;
+    }
+    return digits;
+}
+
+fn stagebPutI64(buf: Int, pos: Int, value: Int): Int {
+    let outPos: Int = pos;
+    if value < 0 {
+        outPos = stagebPut(buf, outPos, 45);
+    }
+    let scratch: Int = unsafe {
+        malloc(32)
+    };
+    if scratch == 0 {
+        return outPos;
+    }
+    let v: Int = value;
+    let used: Int = 0;
+    let fuel: Int = 0;
+    while fuel < 32 {
+        fuel = fuel + 1;
+        let digit: Int = v % 10;
+        if digit < 0 {
+            digit = 0 - digit;
+        }
+        stagebPutByte(scratch + used, 48 + digit);
+        used = used + 1;
+        v = v / 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let j: Int = used - 1;
+    while j >= 0 {
+        outPos = stagebPut(buf, outPos, stagebByteAt(scratch + j));
+        j = j - 1;
+    }
+    unsafe {
+        free(scratch);
+    }
+    return outPos;
+}
+
+fn stagebNewString(total: Int): Int {
+    let out: Int = unsafe {
+        calloc(1, 33 + total)
+    };
+    if out == 0 {
+        return 0;
+    }
+    stagebPutByte(out, 1);
+    stagebPutSlot(out + 16, total);
+    return out;
+}
+
+fn stagebPutFilePrefix(buf: Int, pos: Int): Int {
+    let p: Int = pos;
+    p = stagebPut(buf, p, 109);
+    p = stagebPut(buf, p, 109);
+    p = stagebPut(buf, p, 97);
+    p = stagebPut(buf, p, 112);
+    p = stagebPut(buf, p, 32);
+    p = stagebPut(buf, p, 102);
+    p = stagebPut(buf, p, 97);
+    p = stagebPut(buf, p, 105);
+    p = stagebPut(buf, p, 108);
+    p = stagebPut(buf, p, 101);
+    p = stagebPut(buf, p, 100);
+    p = stagebPut(buf, p, 32);
+    p = stagebPut(buf, p, 102);
+    p = stagebPut(buf, p, 111);
+    p = stagebPut(buf, p, 114);
+    p = stagebPut(buf, p, 32);
+    p = stagebPut(buf, p, 96);
+    return p;
+}
+
+fn stagebPutColonTail(buf: Int, pos: Int): Int {
+    let p: Int = pos;
+    p = stagebPut(buf, p, 96);
+    p = stagebPut(buf, p, 58);
+    p = stagebPut(buf, p, 32);
+    return p;
+}
+
+fn stagebPutOsErrorHead(buf: Int, pos: Int): Int {
+    let p: Int = pos;
+    p = stagebPut(buf, p, 32);
+    p = stagebPut(buf, p, 40);
+    p = stagebPut(buf, p, 111);
+    p = stagebPut(buf, p, 115);
+    p = stagebPut(buf, p, 32);
+    p = stagebPut(buf, p, 101);
+    p = stagebPut(buf, p, 114);
+    p = stagebPut(buf, p, 114);
+    p = stagebPut(buf, p, 111);
+    p = stagebPut(buf, p, 114);
+    p = stagebPut(buf, p, 32);
+    return p;
+}
+
+fn stagebErrFileOs(path: Int, errnum: Int): Int {
+    let text: Int = unsafe {
+        strerror(errnum & 4294967295)
+    };
+    let textLen: Int = stagebCStrLen(text);
+    let pathLen: Int = stagebStrLen(path);
+    let total: Int = 17 + pathLen + 3 + textLen + 11 + stagebDigitsOf(errnum) + 1;
+    let out: Int = stagebNewString(total);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = stagebPutFilePrefix(out, 32);
+    if path != 0 {
+        p = stagebPutBytes(out, p, path + 32, pathLen);
+    }
+    p = stagebPutColonTail(out, p);
+    p = stagebPutCStr(out, p, text);
+    p = stagebPutOsErrorHead(out, p);
+    p = stagebPutI64(out, p, errnum);
+    p = stagebPut(out, p, 41);
+    return out;
+}
+
+fn stagebErrFileEmpty(path: Int): Int {
+    let pathLen: Int = stagebStrLen(path);
+    let total: Int = 17 + pathLen + 3 + 24;
+    let out: Int = stagebNewString(total);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = stagebPutFilePrefix(out, 32);
+    if path != 0 {
+        p = stagebPutBytes(out, p, path + 32, pathLen);
+    }
+    p = stagebPutColonTail(out, p);
+    let codes: Array<Int> = [99, 97, 110, 110, 111, 116, 32, 109, 97, 112, 32, 97, 110, 32, 101, 109, 112, 116, 121, 32, 102, 105, 108, 101];
+    let i: Int = 0;
+    while i < codes.length() {
+        p = stagebPut(out, p, codes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn stagebErrAnonOs(errnum: Int): Int {
+    let text: Int = unsafe {
+        strerror(errnum & 4294967295)
+    };
+    let textLen: Int = stagebCStrLen(text);
+    let total: Int = 17 + textLen + 11 + stagebDigitsOf(errnum) + 1;
+    let out: Int = stagebNewString(total);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = 32;
+    let head: Array<Int> = [109, 109, 97, 112, 65, 110, 111, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32];
+    let i: Int = 0;
+    while i < head.length() {
+        p = stagebPut(out, p, head[i]);
+        i = i + 1;
+    }
+    p = stagebPutCStr(out, p, text);
+    p = stagebPutOsErrorHead(out, p);
+    p = stagebPutI64(out, p, errnum);
+    p = stagebPut(out, p, 41);
+    return out;
+}
+
+fn stagebErrAnonNonpos(value: Int): Int {
+    let total: Int = 37 + stagebDigitsOf(value);
+    if value < 0 {
+        total = total + 1;
+    }
+    let out: Int = stagebNewString(total);
+    if out == 0 {
+        return 0;
+    }
+    let p: Int = 32;
+    let head: Array<Int> = [109, 109, 97, 112, 65, 110, 111, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32, 110, 111, 110, 45, 112, 111, 115, 105, 116, 105, 118, 101, 32, 108, 101, 110, 103, 116, 104, 32];
+    let i: Int = 0;
+    while i < head.length() {
+        p = stagebPut(out, p, head[i]);
+        i = i + 1;
+    }
+    p = stagebPutI64(out, p, value);
+    return out;
+}
+
+fn stagebEmptyString(): Int {
+    return stagebNewString(0);
+}
+
+fn stagebMakeCell(addr: Int, length: Int, kind: Int): Int {
+    let cell: Int = unsafe {
+        calloc(1, 24)
+    };
+    if cell == 0 {
+        return 0;
+    }
+    stagebPutSlot(cell, addr);
+    stagebPutSlot(cell + 8, length);
+    stagebPutSlot(cell + 16, kind);
+    return cell;
+}
+
+fn stagebMmapCore(path: Int, mode: Int): Int {
+    let table = stagebTable();
+    table.lastErr = 0;
+    let cpath: Int = stagebCopyPath(path);
+    if cpath == 0 {
+        table.lastErr = stagebEmptyString();
+        return 0;
+    }
+    let buf: Int = unsafe {
+        malloc(144)
+    };
+    if buf == 0 {
+        unsafe {
+            free(cpath);
+        }
+        table.lastErr = stagebEmptyString();
+        return 0;
+    }
+    unsafe {
+        memset(buf, 0, 144);
+    }
+    let rc: Int = unsafe {
+        stat(cpath, buf)
+    };
+    if rc != 0 {
+        let errnum: Int = stagebErrno();
+        table.lastErr = stagebErrFileOs(path, errnum);
+        unsafe {
+            free(buf);
+            free(cpath);
+        }
+        return 0;
+    }
+    let fileLen: Int = stagebSlotAt(buf + 48);
+    unsafe {
+        free(buf);
+    }
+    if fileLen == 0 {
+        table.lastErr = stagebErrFileEmpty(path);
+        unsafe {
+            free(cpath);
+        }
+        return 0;
+    }
+    let openFlags: Int = 524288;
+    if mode != 0 {
+        openFlags = 524290;
+    }
+    let fd: Int = unsafe {
+        open(cpath, openFlags)
+    };
+    if fd < 0 {
+        let errnum2: Int = stagebErrno();
+        table.lastErr = stagebErrFileOs(path, errnum2);
+        unsafe {
+            free(cpath);
+        }
+        return 0;
+    }
+    let prot: Int = 3;
+    let kind: Int = 2;
+    if mode == 0 {
+        prot = 1;
+        kind = 1;
+    }
+    let addr: Int = unsafe {
+        mmap(0, fileLen, prot, 1, fd, 0)
+    };
+    unsafe {
+        close(fd);
+        free(cpath);
+    }
+    if addr == -1 {
+        let errnum3: Int = stagebErrno();
+        table.lastErr = stagebErrFileOs(path, errnum3);
+        return 0;
+    }
+    let cell: Int = stagebMakeCell(addr, fileLen, kind);
+    if cell == 0 {
+        unsafe {
+            munmap(addr, fileLen);
+        }
+        table.lastErr = stagebEmptyString();
+        return 0;
+    }
+    let added: Bool = stagebLiveAdd(table, cell);
+    if !added {
+        unsafe {
+            munmap(addr, fileLen);
+            free(cell);
+        }
+        table.lastErr = stagebEmptyString();
+        return 0;
+    }
+    return cell;
+}
+
+fn stagebAnonCore(value: Int): Int {
+    let table = stagebTable();
+    table.lastErr = 0;
+    if value <= 0 {
+        table.lastErr = stagebErrAnonNonpos(value);
+        return 0;
+    }
+    let addr: Int = unsafe {
+        mmap(0, value, 3, 34, -1, 0)
+    };
+    if addr == -1 {
+        let errnum: Int = stagebErrno();
+        table.lastErr = stagebErrAnonOs(errnum);
+        return 0;
+    }
+    let cell: Int = stagebMakeCell(addr, value, 3);
+    if cell == 0 {
+        unsafe {
+            munmap(addr, value);
+        }
+        table.lastErr = stagebEmptyString();
+        return 0;
+    }
+    let added: Bool = stagebLiveAdd(table, cell);
+    if !added {
+        unsafe {
+            munmap(addr, value);
+            free(cell);
+        }
+        table.lastErr = stagebEmptyString();
+        return 0;
+    }
+    return cell;
+}
+
+export fn rnx_fs_mmap(path: Int, mode: Int): Int {
+    return stagebMmapCore(path, mode);
+}
+
+export fn rnx_fs_mmap_err(path: Int, mode: Int): Int {
+    let table = stagebTable();
+    let handle: Int = stagebMmapCore(path, mode);
+    if handle != 0 {
+        let idx: Int = stagebLiveIndex(table, handle);
+        if idx >= 0 {
+            stagebLiveRemove(table, idx);
+            unsafe {
+                munmap(stagebSlotAt(handle), stagebSlotAt(handle + 8));
+                free(handle);
+            }
+        }
+        return stagebEmptyString();
+    }
+    if table.lastErr != 0 {
+        return table.lastErr;
+    }
+    return stagebEmptyString();
+}
+
+export fn rnx_fs_mmap_anon(value: Int): Int {
+    return stagebAnonCore(value);
+}
+
+export fn rnx_fs_mmap_anon_err(value: Int): Int {
+    let table = stagebTable();
+    let handle: Int = stagebAnonCore(value);
+    if handle != 0 {
+        let idx: Int = stagebLiveIndex(table, handle);
+        if idx >= 0 {
+            stagebLiveRemove(table, idx);
+            unsafe {
+                munmap(stagebSlotAt(handle), stagebSlotAt(handle + 8));
+                free(handle);
+            }
+        }
+        return stagebEmptyString();
+    }
+    if table.lastErr != 0 {
+        return table.lastErr;
+    }
+    return stagebEmptyString();
+}
+
+export fn rnx_fs_mmap_addr(handle: Int): Int {
+    if handle == 0 {
+        return 0;
+    }
+    let table = stagebTable();
+    if stagebLiveIndex(table, handle) < 0 {
+        return 0;
+    }
+    return stagebSlotAt(handle);
+}
+
+export fn rnx_fs_mmap_len(handle: Int): Int {
+    if handle == 0 {
+        return 0;
+    }
+    let table = stagebTable();
+    if stagebLiveIndex(table, handle) < 0 {
+        return 0;
+    }
+    return stagebSlotAt(handle + 8);
+}
+
+export fn rnx_fs_mmap_flush(handle: Int): Void {
+    if handle == 0 {
+        return;
+    }
+    let table = stagebTable();
+    if stagebLiveIndex(table, handle) < 0 {
+        return;
+    }
+    let kind: Int = stagebSlotAt(handle + 16);
+    if kind == 1 {
+        return;
+    }
+    unsafe {
+        msync(stagebSlotAt(handle), stagebSlotAt(handle + 8), 4);
+    }
+}
+
+export fn rnx_fs_mmap_close(handle: Int): Void {
+    if handle == 0 {
+        return;
+    }
+    let table = stagebTable();
+    let idx: Int = stagebLiveIndex(table, handle);
+    if idx < 0 {
+        return;
+    }
+    stagebLiveRemove(table, idx);
+    unsafe {
+        munmap(stagebSlotAt(handle), stagebSlotAt(handle + 8));
+        free(handle);
+    }
+}

@@ -11042,3 +11042,346 @@ identity records need no archive definition because libc
 provides them; their wrappers remain in the file as the
 checked shapes, and `rnx_process_kill` forwards through
 the external `kill` symbol.
+
+## Slice 10ar boundary: stageb-libc mmap wrapper pocket (recorded before coding)
+
+Survey at HEAD 4a2833e4 over `RtTrampolineMap` (10ao),
+`RtFsForeignDecls` (10am), `compiler/runtime/src/native/fs.rs`
+mmap surface (lines 690-899), memmap2 0.9.11 (the version in
+`compiler/runtime/Cargo.toml:21`, source on disk under the
+cargo registry), `compiler/cli/src/cmd/trampoline.rs`
+(10aq-era opt-in archive path, commit 694f9850), and the
+system headers on this machine.
+
+The nine `stageb-libc` records split into two unlike
+groups:
+
+| Records | Rust surface | Underlying decision owed |
+| --- | --- | --- |
+| `rnx_fs_mmap`, `rnx_fs_mmap_err`, `rnx_fs_mmap_anon`, `rnx_fs_mmap_anon_err` (target `mmap`), `rnx_fs_mmap_flush` (`msync`), `rnx_fs_mmap_close` (`munmap`) | fs.rs:740-899 over memmap2 `Mmap::map` (mode 0), `MmapMut::map_mut` (other modes), `MmapMut::map_anon`, `MmapMut::flush`, drop | memmap2 prot/flags per mode, flush sync flag, drop `munmap(addr, len)`, length validation order |
+| `rnx_net_connect_start` (`socket,connect`), `rnx_net_listener_bind` (`socket,bind,listen`), `rnx_net_listener_accept_start` (`accept`) | net.rs:5,98,113 over the mio reactor (10an survey) | reactor handle ids, async connect/accept through the poll driver, DNS worker path: no thin forward exists |
+
+memmap2 semantics, read from the vendored 0.9.11 source
+(not from memory): `MmapInner::map` (unix.rs:246) passes
+`PROT_READ` and `MAP_SHARED | populate | no_reserve` with
+populate/no_reserve off on the `Mmap::map` path (lib.rs:762);
+`map_mut` (unix.rs:288) passes `PROT_READ | PROT_WRITE`
+with `MAP_SHARED` (lib.rs:1273 via `MmapOptions::map_mut`);
+`map_anon` (unix.rs:335) passes `PROT_READ | PROT_WRITE`
+with `MAP_PRIVATE | MAP_ANON` and fd -1 (lib.rs:1288);
+`MmapMut::flush` (lib.rs:1321) is a full-range
+`inner.flush(0, len)`, which calls
+`msync(ptr, len, MS_SYNC)` (unix.rs:374), never
+`MS_ASYNC`; `Drop for MmapInner` (unix.rs:521) calls
+`munmap(ptr, len)` and ignores errors. Length for file
+maps comes from `file_len(fd)` inside `get_len`
+(lib.rs:265), with `validate_len` rejecting lengths over
+`isize::MAX` (lib.rs:247); fs.rs additionally reads
+`std::fs::metadata` itself and rejects zero before
+opening. Headers verified on this machine:
+`/usr/include/sys/mman.h` `mmap` line 57, `munmap` line
+76, `msync` line 89; `/usr/include/bits/mman-linux.h`
+`PROT_READ` 0x1 (line 32), `PROT_WRITE` 0x2 (line 33),
+`PROT_EXEC` 0x4 (line 34), `MAP_SHARED` 0x01 (line 42),
+`MAP_PRIVATE` 0x02 (line 43), `MAP_ANON` via
+`MAP_ANONYMOUS` (lines 53-57, value 0x20 on x86_64),
+`MS_ASYNC` 1 (line 82), `MS_SYNC` 4 (line 83),
+`MS_INVALIDATE` 2 (line 84), all probed by a compiled
+C program in scratch. Struct `stat` on this machine:
+`st_size` at offset 48, size 144 (compiled probe).
+
+fs.rs branch order for `fs_mmap_impl` (fs.rs:740): when
+`mode != 0`, `check_protected_write` (the S301 trap)
+runs first; then `metadata` (error text
+`mmap failed for `{path}`: {e}`), then the empty reject
+(`cannot map an empty file`), then mode 0 opens read-only
+(`File::open`) and other modes open read-write
+(`OpenOptions` read+write, no create), then the memmap2
+call. `fs_mmap_anon_impl` (fs.rs:793) rejects `len <= 0`
+with `mmapAnon failed: non-positive length {len}` before
+`map_anon`. Handles are `Box<MmapState>` pointers tracked
+in `LIVE_MMAPS`: `addr`/`len` answer 0 for null or
+non-live handles (fs.rs:828,843), `flush` is a no-op for
+non-live and read backings and `msync`s write backings
+including anonymous ones (fs.rs:858; the stdlib `Mmap`
+doc at fs/lib.rnx:638 says anonymous flush is a no-op,
+which does not match the Rust backing choice, and the
+Rust behavior is the one transcribed here), and `close`
+is a no-op for null or non-live handles and otherwise
+removes the handle and drops the mapping (fs.rs:881).
+The non-err exports return null on failure; the `_err`
+exports return `alloc_str` text (empty on success, after
+closing the just-made mapping).
+
+Landing shape: pure decisions first in `lib.rnx`
+(`RtStagebMmap`, modeled over mode/protected/metadata/
+open/map/len inputs), executable wrappers second in a new
+standalone sibling `trampoline_stageb.rnx` (the direct
+file keeps its nine-record shape; a sibling also keeps
+the cli `filter_source` input for the landed direct
+source untouched). The two `stageb-handle` accessors
+(`rnx_fs_mmap_addr`, `rnx_fs_mmap_len`) land with the
+cluster because no probe can read a mapping back without
+them; that is the mmap cluster's own handle surface, not
+the separate stageb-handle class. The three net records
+defer named (table above). Cli `COVERED` extends only if
+the wrappers prove drop-in semantics against the Rust
+exports; the survey expectation is defer, decided on the
+evidence below.
+
+Out: the net trio, cli edits beyond a justified COVERED
+extension, Rust edits, execution-order changes to the
+landed direct wrappers, and the stageb-handle class for
+any other record family.
+
+## Slice 10ar: stageb-libc mmap wrappers, first stageb execution pocket (landed)
+
+Landed disposition, top-down from the boundary above:
+
+1. `RtStagebMmap` and `RtStagebMmapPlan` in `lib.rnx`
+   (+209 lines, appended): the modeled decisions.
+   `fileOutcome(mode, protectedHit, metaOk, metaLen,
+   openOk, mapOk)` returns err codes 0 ok, 1
+   protected-trap, 2 metadata, 3 empty, 4 open, 5 map,
+   with prot/flags chosen at the map call (mode 0:
+   kind read, prot 1, flags 1; other modes: kind write,
+   prot 3, flags 1, both `MAP_SHARED` exactly as
+   memmap2 `map`/`map_mut` do). `anonOutcome` returns
+   6 non-positive or 7 map-failed, with prot 3 and
+   flags 34 (`MAP_PRIVATE | MAP_ANON`) at the call.
+   `flushOutcome` msyncs with flags 4 only for live
+   write and anonymous backings, `closeOutcome` unmaps
+   only a live non-null handle, and `accessorValue`
+   answers 0 for non-live handles. `dumpText` emits the
+   full modeled grid (286 lines).
+2. `trampoline_stageb.rnx` (new, 682 lines): a standalone
+   `--lib` unit in the 10ap shape holding the eight
+   mmap-cluster exports over `mmap`/`munmap`/`msync`/
+   `open`/`close`/`stat`/`strerror`/`__errno_location`
+   declarations from native `"c"`. The path parameter
+   keeps the Rust rnx-string contract (length word at
+   +16, bytes at +32, as `native_str` reads it); the
+   wrapper copies it to a NUL-terminated C string for
+   `stat`/`open`. Metadata length comes from the
+   `stat` buffer `st_size` slot (offset 48 on this
+   machine), the empty reject precedes open, mode 0
+   opens `O_RDONLY | O_CLOEXEC` and other modes
+   `O_RDWR | O_CLOEXEC`, the fd is closed right after
+   `mmap` (memmap2 also drops it there), and
+   `MAP_FAILED` (-1) maps to the error text. Handles
+   mirror the Rust `Box<MmapState>`: a calloc'd cell
+   (address, length, kind) in a live set held by a
+   function-local `static let` table, so null,
+   unknown, and closed handles answer exactly as the
+   Rust `LIVE_MMAPS` guard does, with no dereference of
+   an unknown handle. The `_err` wrappers reproduce
+   the Rust success shape (map, close, empty string)
+   and the Rust error texts byte for byte in the probe
+   below (`mmap failed for `{path}`: {strerror} (os
+   error {errno})`, the empty-file text, and both
+   `mmapAnon failed` forms including the i64-min
+   length), built as byte-code literals so the unit
+   needs no string substrate. The file is not imported
+   by `lib.rnx` and not a `Project.config` entry; it
+   joins the cli embedding as bytes (build.rs walks
+   every `.rnx` under `compiler/selfhost/` with
+   `include_str!`), and `cargo check -p cli` passes
+   with it present (below). No name collisions: no
+   `export fn rnx_fs_mmap*` exists anywhere else in
+   `compiler/selfhost/` (grep-clean; only record
+   string literals in `lib.rnx`).
+3. Cli COVERED verdict: DEFERRED, no cli edits. The
+   gating in `compiler/cli/src/cmd/trampoline.rs` reads
+   exactly one embedded source
+   (`runtime/trampoline_direct.rnx`, `SOURCE_REL`),
+   filters it to the five COVERED exports plus helper
+   items, and weakens those five definitions in the
+   Rust runtime archive. Extending it to the mmap
+   cluster would need a second source (or a merge
+   breaking the direct file's tested shape), archive
+   weakening for eight more symbols, and proof that
+   the filtered unit's live-table `static let`
+   initializes identically. More importantly the
+   wrappers are not drop-in yet, for two observable
+   reasons: the `_err` strings are malloc-backed in
+   the rnx string layout without the substrate
+   allocation header (`rnx_alloc` reserves 24 bytes
+   before the body pointer, common.rs HEADER_LEN), so
+   a Rust-substrate free of one is unsafe; and the
+   protected-write S301 trap is not reproduced (next
+   item). Either alone blocks a semantics-identical
+   claim.
+4. Deferred, named, per record: `rnx_net_connect_start`
+   (blocker: returns a reactor handle for an async
+   connect through the mio poll driver, with a DNS
+   worker on the hostname path at net.rs:5 over
+   reactor.rs; a raw `socket`+`connect` forward would
+   return a raw fd with blocking semantics, the same
+   deviation 10ap recorded for reuseport), 
+   `rnx_net_listener_bind` (same blocker: reactor
+   listener handle plus registration, net.rs:98),
+   `rnx_net_listener_accept_start` (same blocker:
+   `try_accept` on the reactor entry, net.rs:113).
+   The mmap cluster's two stageb-handle accessors
+   landed with items 1-2; the stageb-handle class
+   beyond this cluster stays out.
+
+Equivalence evidence:
+
+- Decision corpus vs Rust oracle: the extractor
+  (`target/10ar-out/extract.py`, kept out of git)
+  anchors verbatim on the fs.rs branch lines in order
+  (`check_protected_write` before `std::fs::metadata`
+  before the empty reject before `Mmap::map`/
+  `map_mut` before `mmap_track`; `len <= 0` before
+  `map_anon`), on the memmap2 unix.rs/lib.rs prot,
+  flags, `MS_SYNC` flush, and `munmap` drop lines, and
+  on the `sys/mman.h` and `bits/mman-linux.h` texts
+  with values parsed from the headers, then emits
+  `tests/stagebmmap_fixtures/mmap_decision_corpus.txt`
+  (286 lines: file grid 256 over mode {0,1,3,-1} x
+  protected x metadata x len {0,1,4096,i64::MAX} x
+  open x map; anon 14 over len {0,-1,i64::MIN,1,16,
+  4096,i64::MAX} x map; flush 8; close 4; addr 2;
+  lenacc 2). Generation ran twice byte-identical
+  (md5 `264ec374e5c744ee138b2fc169b06234`).
+  `tests/stagebmmap_oracle.rnx` recomputes the dump
+  byte for byte and asserts coverage from the corpus
+  itself: file err split trap 96, metadata 80, empty
+  20, open 30, map 15, ok 15; anon ok 4, nonpos 6,
+  map-failed 4. The gated dump (`RNX_10AR_DUMP_DIR`)
+  diffed identical. Directed tests
+  `tests/stageb_mmap_decisions.rnx` (4) pin branch
+  order (trap before metadata only for mode != 0,
+  metadata before empty, open before map, prot/flags
+  still shown on map failure), boundary lens, and
+  the flush/close/accessor arms.
+  `tests/trampoline_stageb.rnx` (3) pins the
+  stageb-libc total (9, network trio still map-only)
+  plus the eight wrapper signatures against
+  `RtFsForeignDecls` verbatim records.
+- Archive and hand-linked probe: `rnx build --lib
+  --cpu-versions baseline` (scratch copy under
+  `target/10ar-out/stageb/`, bounded) produces
+  `libtrampoline_stageb.a`; the `user.o` member's
+  global `T` symbols are exactly the eight expected
+  (`rnx_fs_mmap`, `rnx_fs_mmap_addr`, `rnx_fs_mmap_anon`,
+  `rnx_fs_mmap_anon_err`, `rnx_fs_mmap_close`,
+  `rnx_fs_mmap_err`, `rnx_fs_mmap_flush`,
+  `rnx_fs_mmap_len`), no extra, no missing. A C probe
+  hand-linked from that `user.o` ahead of the bundled
+  runtime archive (`--allow-multiple-definition`, the
+  10ap method) exits 0 with every check passing:
+  read-only file map reads `hello-stageb-mmap` back
+  (len 17), addr/len answer 0 after close, double
+  close and flush-after-close are safe, a writable
+  map's first byte `H` reaches the file after flush
+  (the `MAP_SHARED` proof), anonymous map write+read
+  round-trips, missing-file and empty-file error
+  texts match the Rust formats byte for byte,
+  `mmapAnon failed: non-positive length` matches for
+  0, -5, and i64::MIN, and null plus garbage handles
+  answer 0/no-op without dereferencing. Probe source
+  kept under `target/10ar-out/stageb/probe.c`; the
+  extracted object tree and build cache there were
+  cleaned after the run.
+- Regression: the full bounded runtime suite from
+  `compiler/selfhost` with the stable binary copy
+  passes 678 tests (669 prior + 4 decisions + 2 oracle
+  + 3 stageb directed), observed on the first attempt
+  (about 50 s under load averaging 14-35), so the
+  gated 10al-10aq corpora are unchanged in behavior.
+  `rnx fmt --check` is clean on every touched `.rnx`
+  file including `lib.rnx`. `cargo check -p cli
+  --profile ci-test` passes in 50.74 s with only the
+  pre-existing `parsed_part` warning, confirming the
+  new file embeds cleanly; no cli source was edited,
+  so the cli trampoline tier is unaffected by
+  construction (its COVERED set and filter tests read
+  only the untouched direct source).
+
+Deviations and findings, named plainly:
+
+- The protected-write trap is omitted in the wrapper:
+  `check_protected_write` needs `normalized_abs`,
+  component matching, and a manifest walk
+  (io.rs:1518-1605), none of which a standalone
+  trampoline unit reproduces today. A writable map of
+  a protected path therefore succeeds in the pocket
+  where Rust traps with S301. The modeled decision
+  keeps the trap branch (err 1, 96 corpus lines) so
+  the omission is pinned, not silent. This is a
+  COVERED blocker (item 3).
+- The `_err` strings lack the substrate allocation
+  header (item 3): layout-compatible for reading
+  (length word and bytes), not safe to free through
+  the Rust substrate. Also a COVERED blocker.
+- `st_size` at offset 48 is this machine's glibc
+  x86_64 `struct stat` layout (compiled probe), not a
+  portable constant; other targets need their own
+  offset or an `fstat`-free length source. The Rust
+  side derives length through std on any target, so
+  this is a portability deviation confined to the
+  wrapper unit.
+- Length-source race: memmap2 re-derives length from
+  the opened fd (`file_len`), while the wrapper uses
+  the earlier path `stat`, matching fs.rs's own
+  metadata read. Only a concurrent resize between
+  the two reads can observe the difference.
+- Allocation failure of the handle cell or live-set
+  growth reports the empty error string and a null
+  handle (the stdlib fallback text then applies on
+  the Rust side); Rust has no equivalent reachable
+  branch short of allocator failure. Recorded, not
+  modeled in the corpus.
+- The stdlib doc for `Mmap.flush` (fs/lib.rnx:638)
+  says anonymous maps are a flush no-op; the Rust
+  substrate msyncs them because the anonymous backing
+  is `Write`. The wrapper follows Rust. Externally
+  the msync result is swallowed either way, so the
+  only observable difference is the syscall itself.
+  Worth a one-line doc correction in a later slice.
+
+Perf: forwarding plus validation only. The probe
+measured 2000 anonymous map+unmap cycles through the
+wrappers in 7 ms on this machine under load; no
+other timing is claimed.
+
+Files: `lib.rnx` (+209 lines: `RtStagebMmapPlan`,
+`RtStagebMmap`), `trampoline_stageb.rnx` (682 lines),
+`tests/stageb_mmap_decisions.rnx` (96),
+`tests/stagebmmap_oracle.rnx` (114),
+`tests/trampoline_stageb.rnx` (122),
+`tests/stagebmmap_fixtures/mmap_decision_corpus.txt`
+(286 lines), this README section (boundary plus
+landed). Scratch evidence under `target/10ar-out/`
+(extractor, constants probe, archive build, gated
+dump, hand-link probe source); heavy object trees
+there were cleaned after the run. The four unstaged
+`benches/*.rnx` tweaks and the parallel `rustdep/`
+work were not touched.
+
+Deferred, named: the cli COVERED extension for the
+mmap cluster (blockers in item 3: second-source
+filtering plus archive weakening, the `_err`
+allocation header, the S301 trap, and the
+machine-specific `st_size` offset); the three net
+stageb-libc records (blocker: reactor handles and
+the mio poll driver, item 4); the stageb-handle
+class beyond the mmap cluster; the lowering class
+(46 records); and the stdlib flush doc correction
+noted above.
+
+Recommended next slice: close the two COVERED
+blockers that are pure trampoline work, in order:
+the `_err` allocation header (write the substrate
+24-byte allocation header ahead of the string body
+so an rnx string free is safe, pinned by a probe
+that frees through substrate entry points), then
+the protected-path check as a modeled decision
+lifted from `is_protected_path` over the copied C
+path with its own corpus. With both proven, the cli
+slice can extend `filter_source` to a second
+embedded source and weaken the eight mmap
+definitions; the net trio waits for the epoll
+driver regardless.

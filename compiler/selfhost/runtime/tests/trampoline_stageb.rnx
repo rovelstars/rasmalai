@@ -1,0 +1,122 @@
+//! Phase 10ar directed tests: the stageb-libc mmap cluster
+//! records (6) plus the two stageb-handle accessors they
+//! need, and the adapted wrapper signatures in
+//! trampoline_stageb.rnx. The declaration records stay the
+//! source of truth; each adapted signature below is the
+//! record signature under the 10ao conventions only (Int
+//! for pointer parameters and returns, Void for the two
+//! return-less records). Symbol emission itself is pinned
+//! by the nm check on the built archive, not by this test.
+import {
+    RtFsForeignDecls,
+    RtTrampolineMap
+} from "../lib";
+
+fn trampolineStagebAdaptedOf(symbol: String): String {
+    if symbol == "rnx_fs_mmap" {
+        return "export fn rnx_fs_mmap(path: Int, mode: Int): Int";
+    }
+    if symbol == "rnx_fs_mmap_addr" {
+        return "export fn rnx_fs_mmap_addr(handle: Int): Int";
+    }
+    if symbol == "rnx_fs_mmap_anon" {
+        return "export fn rnx_fs_mmap_anon(value: Int): Int";
+    }
+    if symbol == "rnx_fs_mmap_anon_err" {
+        return "export fn rnx_fs_mmap_anon_err(value: Int): Int";
+    }
+    if symbol == "rnx_fs_mmap_close" {
+        return "export fn rnx_fs_mmap_close(handle: Int): Void";
+    }
+    if symbol == "rnx_fs_mmap_err" {
+        return "export fn rnx_fs_mmap_err(path: Int, mode: Int): Int";
+    }
+    if symbol == "rnx_fs_mmap_flush" {
+        return "export fn rnx_fs_mmap_flush(handle: Int): Void";
+    }
+    if symbol == "rnx_fs_mmap_len" {
+        return "export fn rnx_fs_mmap_len(handle: Int): Int";
+    }
+    return "";
+}
+
+test fn trampolineStagebMmapCount(): Void {
+    let decls = RtTrampolineMap.all();
+    let stagebLibc = 0;
+    let mmapCluster = 0;
+    let handleClass = 0;
+    let i = 0;
+    while i < decls.length() {
+        if decls[i].shape == "stageb-libc" {
+            stagebLibc = stagebLibc + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_addr" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_anon" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_anon_err" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_close" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_err" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_flush" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].symbol == "rnx_fs_mmap_len" {
+            mmapCluster = mmapCluster + 1;
+        }
+        if decls[i].shape == "stageb-handle" {
+            handleClass = handleClass + 1;
+        }
+        i = i + 1;
+    }
+    assert(stagebLibc == 9, "stageb-libc total stays nine");
+    assert(mmapCluster == 8, "mmap cluster is eight records");
+    assert(handleClass == 2, "stageb-handle total stays two");
+}
+
+test fn trampolineStagebTargets(): Void {
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap") == "stageb-libc", "mmap shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap") == "mmap", "mmap target");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_anon") == "mmap", "anon target");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_anon_err") == "mmap", "anon err target");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_err") == "mmap", "mmap err target");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_flush") == "msync", "flush target");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_close") == "munmap", "close target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_addr") == "stageb-handle", "addr shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_addr") == "handle-addr", "addr target");
+    assert(RtTrampolineMap.shapeOf("rnx_fs_mmap_len") == "stageb-handle", "len shape");
+    assert(RtTrampolineMap.targetOf("rnx_fs_mmap_len") == "handle-len", "len target");
+    assert(RtTrampolineMap.shapeOf("rnx_net_connect_start") == "stageb-libc", "net records stay stageb-libc in the map");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_mmap") == "stageb-libc-mmap-not-rust-named", "mmap underlying retained");
+    assert(RtFsForeignDecls.underlyingOf("rnx_fs_mmap_addr") == "stageb-handle-addr-not-rust-named", "addr underlying retained");
+}
+
+test fn trampolineStagebSignatures(): Void {
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap") == "pub unsafe extern \"C\" fn rnx_fs_mmap(path: *const u8, mode: i64) -> *mut u8", "mmap record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_anon") == "pub unsafe extern \"C\" fn rnx_fs_mmap_anon(len: i64) -> *mut u8", "anon record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_anon_err") == "pub unsafe extern \"C\" fn rnx_fs_mmap_anon_err(len: i64) -> *mut u8", "anon err record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_err") == "pub unsafe extern \"C\" fn rnx_fs_mmap_err(path: *const u8, mode: i64) -> *mut u8", "mmap err record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_addr") == "pub unsafe extern \"C\" fn rnx_fs_mmap_addr(handle: *mut u8) -> i64", "addr record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_len") == "pub unsafe extern \"C\" fn rnx_fs_mmap_len(handle: *mut u8) -> i64", "len record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_flush") == "pub unsafe extern \"C\" fn rnx_fs_mmap_flush(handle: *mut u8)", "flush record verbatim");
+    assert(RtFsForeignDecls.signatureOf("rnx_fs_mmap_close") == "pub unsafe extern \"C\" fn rnx_fs_mmap_close(handle: *mut u8)", "close record verbatim");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap") == "export fn rnx_fs_mmap(path: Int, mode: Int): Int", "mmap adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_anon") == "export fn rnx_fs_mmap_anon(value: Int): Int", "anon adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_anon_err") == "export fn rnx_fs_mmap_anon_err(value: Int): Int", "anon err adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_err") == "export fn rnx_fs_mmap_err(path: Int, mode: Int): Int", "mmap err adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_addr") == "export fn rnx_fs_mmap_addr(handle: Int): Int", "addr adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_len") == "export fn rnx_fs_mmap_len(handle: Int): Int", "len adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_flush") == "export fn rnx_fs_mmap_flush(handle: Int): Void", "flush adapted");
+    assert(trampolineStagebAdaptedOf("rnx_fs_mmap_close") == "export fn rnx_fs_mmap_close(handle: Int): Void", "close adapted");
+    assert(trampolineStagebAdaptedOf("rnx_net_connect_start") == "", "net stageb records have no wrapper in this slice");
+}

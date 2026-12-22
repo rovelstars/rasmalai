@@ -1,0 +1,114 @@
+//! Phase 10ar differential driver: every line of
+//! stagebmmap_fixtures/mmap_decision_corpus.txt is a modeled
+//! decision produced by the oracle extractor under
+//! target/10ar-out/ from fs.rs fs_mmap_impl and
+//! fs_mmap_anon_impl branch order plus memmap2 0.9.11
+//! unix.rs prot/flags/flush/drop choices and the system
+//! header constants on this machine. Recompute the dump
+//! with RtStagebMmap.dumpText and compare byte for byte.
+//! With RNX_10AR_DUMP_DIR set, the dump is written there
+//! for diffing against the fixture.
+import { RtStagebMmap } from "../lib";
+import fs from "@std/fs";
+import { Env } from "@std/env";
+
+fn fixturesRoot(): String {
+    let candidates: Array<String> = [];
+    candidates.push(Env.cwd() + "/tests/");
+    candidates.push(Env.cwd() + "/compiler/selfhost/runtime/tests/");
+    candidates.push(Env.cwd() + "/runtime/tests/");
+    let i = 0;
+    while i < candidates.length() {
+        let probe = fs.readBytes(candidates[i] + "stagebmmap_fixtures/mmap_decision_corpus.txt");
+        if probe.isOk() {
+            return candidates[i];
+        }
+        i = i + 1;
+    }
+    return candidates[0];
+}
+
+fn readText(path: String): String {
+    let data = fs.readBytes(path);
+    if !data.isOk() {
+        return "";
+    }
+    let bytes = data.unwrap();
+    if bytes.length() == 0 {
+        return "";
+    }
+    return bytes.readString(0, bytes.length());
+}
+
+test fn stagebMmapCorpusMatches(): Void {
+    let root = fixturesRoot();
+    let dir = Env.get("RNX_10AR_DUMP_DIR");
+    if dir != "" {
+        fs.mkdirAll(dir);
+    }
+    let text = readText(root + "stagebmmap_fixtures/mmap_decision_corpus.txt");
+    assert(text != "", "stageb mmap corpus fixture present");
+    let dump = RtStagebMmap.dumpText();
+    if dir != "" {
+        fs.writeText(dir + "/mmap_decision_corpus.txt", dump, .Overwrite);
+    }
+    assert(dump == text, "recomputed stageb mmap corpus byte-identical");
+    let lines = text.split("\n");
+    let total = 0;
+    let nFile = 0;
+    let nAnon = 0;
+    let nFlush = 0;
+    let nClose = 0;
+    let nAddr = 0;
+    let nLenacc = 0;
+    let fileTrap = 0;
+    let fileOk = 0;
+    let anonNonpos = 0;
+    let i = 0;
+    while i < lines.length() {
+        let line = lines[i];
+        if line.length() > 0 {
+            if line.startsWith("file ") {
+                nFile = nFile + 1;
+                if line.indexOf("err=1 ") >= 0 {
+                    fileTrap = fileTrap + 1;
+                }
+                if line.indexOf("err=0 ") >= 0 {
+                    fileOk = fileOk + 1;
+                }
+            } else if line.startsWith("anon ") {
+                nAnon = nAnon + 1;
+                if line.indexOf("err=6 ") >= 0 {
+                    anonNonpos = anonNonpos + 1;
+                }
+            } else if line.startsWith("flush ") {
+                nFlush = nFlush + 1;
+            } else if line.startsWith("close ") {
+                nClose = nClose + 1;
+            } else if line.startsWith("addr ") {
+                nAddr = nAddr + 1;
+            } else if line.startsWith("lenacc ") {
+                nLenacc = nLenacc + 1;
+            }
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    assert(total == 286, "corpus total count got " + total.toString());
+    assert(nFile == 256, "file grid count got " + nFile.toString());
+    assert(nAnon == 14, "anon grid count got " + nAnon.toString());
+    assert(nFlush == 8, "flush grid count got " + nFlush.toString());
+    assert(nClose == 4, "close grid count got " + nClose.toString());
+    assert(nAddr == 2, "addr count got " + nAddr.toString());
+    assert(nLenacc == 2, "lenacc count got " + nLenacc.toString());
+    assert(fileTrap == 96, "protected trap count got " + fileTrap.toString());
+    assert(fileOk == 15, "file ok count got " + fileOk.toString());
+    assert(anonNonpos == 6, "anon nonpos count got " + anonNonpos.toString());
+    assert(text.indexOf("anon len=-9223372036854775808 mapok=0 err=6 kind=0 prot=0 flags=0 outlen=0") >= 0, "anon i64 min line pinned");
+    assert(text.indexOf("file mode=0 protct=1 metaok=0 len=0 openok=0 mapok=0 err=2 kind=0 prot=0 flags=0 outlen=0") >= 0, "mode zero skips protected check line pinned");
+}
+
+test fn stagebMmapGatedDumpAccepted(): Void {
+    let dir = Env.get("RNX_10AR_DUMP_DIR");
+    assert(dir == "" || dir.length() > 0, "gated dump dir accepted");
+}

@@ -1,0 +1,96 @@
+//! Phase 10ar directed tests: RtStagebMmap modeled decisions
+//! transcribed from fs.rs fs_mmap_impl/fs_mmap_anon_impl and
+//! memmap2 0.9.11 unix flag choices. Branch order is the pin:
+//! protected trap (mode != 0 only) before metadata, metadata
+//! before the empty reject, open before map, and the map call
+//! itself carries the chosen prot/flags even when it fails.
+import { RtStagebMmap } from "../lib";
+
+test fn stagebMmapConstants(): Void {
+    assert(RtStagebMmap.protRead() == 1, "PROT_READ value");
+    assert(RtStagebMmap.protWrite() == 2, "PROT_WRITE value");
+    assert((RtStagebMmap.protRead() | RtStagebMmap.protWrite()) == 3, "read-write prot combo");
+    assert(RtStagebMmap.mapShared() == 1, "MAP_SHARED value");
+    assert(RtStagebMmap.mapPrivate() == 2, "MAP_PRIVATE value");
+    assert(RtStagebMmap.mapAnon() == 32, "MAP_ANON value");
+    assert((RtStagebMmap.mapPrivate() | RtStagebMmap.mapAnon()) == 34, "anon flags combo");
+    assert(RtStagebMmap.msSync() == 4, "MS_SYNC value");
+}
+
+test fn stagebMmapFileBranches(): Void {
+    let trapped = RtStagebMmap.fileOutcome(1, 1, 0, 0, 0, 0);
+    assert(trapped.err == 1, "protected write traps before metadata");
+    let trappedNeg = RtStagebMmap.fileOutcome(-1, 1, 1, 9, 1, 1);
+    assert(trappedNeg.err == 1, "any nonzero mode traps on protected path");
+    let readModeProtectedIgnored = RtStagebMmap.fileOutcome(0, 1, 0, 0, 0, 0);
+    assert(readModeProtectedIgnored.err == 2, "mode 0 skips protected check, metadata error next");
+    let metaErr = RtStagebMmap.fileOutcome(0, 0, 0, 0, 0, 0);
+    assert(metaErr.err == 2, "metadata failure beats empty reject");
+    let empty = RtStagebMmap.fileOutcome(3, 0, 1, 0, 0, 0);
+    assert(empty.err == 3, "empty file rejected before open");
+    let openErr = RtStagebMmap.fileOutcome(3, 0, 1, 5, 0, 0);
+    assert(openErr.err == 4, "open failure before map");
+    assert(openErr.prot == 0, "no prot chosen before map call");
+    let mapErrRead = RtStagebMmap.fileOutcome(0, 0, 1, 5, 1, 0);
+    assert(mapErrRead.err == 5, "read map failure code");
+    assert(mapErrRead.prot == 1, "Mmap::map prot is PROT_READ");
+    assert(mapErrRead.flags == 1, "Mmap::map flags MAP_SHARED");
+    assert(mapErrRead.kind == 0, "no backing on map failure");
+    let mapErrWrite = RtStagebMmap.fileOutcome(3, 0, 1, 5, 1, 0);
+    assert(mapErrWrite.prot == 3, "MmapMut::map_mut prot read-write");
+    assert(mapErrWrite.flags == 1, "MmapMut::map_mut flags MAP_SHARED");
+    let okRead = RtStagebMmap.fileOutcome(0, 0, 1, 1, 1, 1);
+    assert(okRead.err == 0, "one byte read map ok");
+    assert(okRead.kind == 1, "read backing kind");
+    assert(okRead.outLen == 1, "read out length is metadata length");
+    let okWrite = RtStagebMmap.fileOutcome(3, 0, 1, 4096, 1, 1);
+    assert(okWrite.kind == 2, "write backing kind");
+    assert(okWrite.outLen == 4096, "write out length");
+    let okHuge = RtStagebMmap.fileOutcome(0, 0, 1, 9223372036854775807, 1, 1);
+    assert(okHuge.err == 0, "huge modeled length ok when map succeeds");
+    assert(okHuge.outLen == 9223372036854775807, "huge out length verbatim");
+}
+
+test fn stagebMmapAnonBranches(): Void {
+    let zero = RtStagebMmap.anonOutcome(0, 1);
+    assert(zero.err == 6, "anon zero rejected");
+    let neg = RtStagebMmap.anonOutcome(-1, 1);
+    assert(neg.err == 6, "anon negative rejected");
+    let minValue = RtStagebMmap.anonOutcome(0 - 9223372036854775807 - 1, 1);
+    assert(minValue.err == 6, "anon i64 min rejected");
+    assert(minValue.prot == 0, "no prot on nonpos reject");
+    let mapErr = RtStagebMmap.anonOutcome(16, 0);
+    assert(mapErr.err == 7, "anon map failure code");
+    assert(mapErr.prot == 3, "map_anon prot read-write");
+    assert(mapErr.flags == 34, "map_anon flags private-anon");
+    assert(mapErr.kind == 0, "no backing on anon map failure");
+    let ok = RtStagebMmap.anonOutcome(1, 1);
+    assert(ok.err == 0, "anon one byte ok");
+    assert(ok.kind == 3, "anon write backing kind");
+    assert(ok.outLen == 1, "anon out length");
+    let okHuge = RtStagebMmap.anonOutcome(9223372036854775807, 1);
+    assert(okHuge.outLen == 9223372036854775807, "anon huge out length verbatim");
+}
+
+test fn stagebMmapFlushCloseAccessors(): Void {
+    let readFlush = RtStagebMmap.flushOutcome(1, 1);
+    assert(readFlush.act == 0, "read backing flush is a no-op in fs.rs");
+    let writeFlush = RtStagebMmap.flushOutcome(2, 1);
+    assert(writeFlush.act == 1, "write backing flush msyncs");
+    assert(writeFlush.syncFlags == 4, "flush is MS_SYNC not MS_ASYNC");
+    let anonFlush = RtStagebMmap.flushOutcome(3, 1);
+    assert(anonFlush.act == 1, "anon write backing flush msyncs in fs.rs");
+    assert(anonFlush.syncFlags == 4, "anon flush MS_SYNC");
+    let deadFlush = RtStagebMmap.flushOutcome(2, 0);
+    assert(deadFlush.act == 0, "flush on non-live handle is a no-op");
+    let nullClose = RtStagebMmap.closeOutcome(1, 1);
+    assert(nullClose.act == 0, "close null is a no-op");
+    let unknownClose = RtStagebMmap.closeOutcome(0, 0);
+    assert(unknownClose.act == 0, "close unknown handle is a no-op");
+    let liveClose = RtStagebMmap.closeOutcome(0, 1);
+    assert(liveClose.act == 1, "close live handle unmaps");
+    assert(RtStagebMmap.accessorValue(0, 305419896) == 0, "addr of non-live handle is 0");
+    assert(RtStagebMmap.accessorValue(1, 305419896) == 305419896, "addr of live handle passes through");
+    assert(RtStagebMmap.accessorValue(0, 4096) == 0, "len of non-live handle is 0");
+    assert(RtStagebMmap.accessorValue(1, 4096) == 4096, "len of live handle passes through");
+}

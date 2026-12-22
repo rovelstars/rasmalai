@@ -28040,3 +28040,212 @@ export class RtTrampolineMap {
         return parts.join("\n") + "\n";
     }
 }
+
+export class RtStagebMmapPlan {
+    let err: Int;
+    let kind: Int;
+    let prot: Int;
+    let flags: Int;
+    let outLen: Int;
+    let act: Int;
+    let syncFlags: Int;
+
+    init(err: Int, kind: Int, prot: Int, flags: Int, outLen: Int, act: Int, syncFlags: Int) {
+        this.err = err;
+        this.kind = kind;
+        this.prot = prot;
+        this.flags = flags;
+        this.outLen = outLen;
+        this.act = act;
+        this.syncFlags = syncFlags;
+    }
+}
+
+export class RtStagebMmap {
+    static fn protRead(): Int {
+        return 1;
+    }
+
+    static fn protWrite(): Int {
+        return 2;
+    }
+
+    static fn mapShared(): Int {
+        return 1;
+    }
+
+    static fn mapPrivate(): Int {
+        return 2;
+    }
+
+    static fn mapAnon(): Int {
+        return 32;
+    }
+
+    static fn msSync(): Int {
+        return 4;
+    }
+
+    static fn fileOutcome(mode: Int, protectedHit: Int, metaOk: Int, metaLen: Int, openOk: Int, mapOk: Int): RtStagebMmapPlan {
+        if mode != 0 {
+            if protectedHit == 1 {
+                return new RtStagebMmapPlan(1, 0, 0, 0, 0, 0, 0);
+            }
+        }
+        if metaOk == 0 {
+            return new RtStagebMmapPlan(2, 0, 0, 0, 0, 0, 0);
+        }
+        if metaLen == 0 {
+            return new RtStagebMmapPlan(3, 0, 0, 0, 0, 0, 0);
+        }
+        if openOk == 0 {
+            return new RtStagebMmapPlan(4, 0, 0, 0, 0, 0, 0);
+        }
+        let prot: Int = 3;
+        let kind: Int = 2;
+        if mode == 0 {
+            prot = 1;
+            kind = 1;
+        }
+        if mapOk == 0 {
+            return new RtStagebMmapPlan(5, 0, prot, 1, 0, 0, 0);
+        }
+        return new RtStagebMmapPlan(0, kind, prot, 1, metaLen, 0, 0);
+    }
+
+    static fn anonOutcome(value: Int, mapOk: Int): RtStagebMmapPlan {
+        if value <= 0 {
+            return new RtStagebMmapPlan(6, 0, 0, 0, 0, 0, 0);
+        }
+        if mapOk == 0 {
+            return new RtStagebMmapPlan(7, 0, 3, 34, 0, 0, 0);
+        }
+        return new RtStagebMmapPlan(0, 3, 3, 34, value, 0, 0);
+    }
+
+    static fn flushOutcome(kind: Int, live: Int): RtStagebMmapPlan {
+        if live == 1 {
+            if kind == 2 {
+                return new RtStagebMmapPlan(0, kind, 0, 0, 0, 1, 4);
+            }
+            if kind == 3 {
+                return new RtStagebMmapPlan(0, kind, 0, 0, 0, 1, 4);
+            }
+        }
+        return new RtStagebMmapPlan(0, kind, 0, 0, 0, 0, 0);
+    }
+
+    static fn closeOutcome(isNull: Int, live: Int): RtStagebMmapPlan {
+        if isNull == 0 {
+            if live == 1 {
+                return new RtStagebMmapPlan(0, 0, 0, 0, 0, 1, 0);
+            }
+        }
+        return new RtStagebMmapPlan(0, 0, 0, 0, 0, 0, 0);
+    }
+
+    static fn accessorValue(live: Int, value: Int): Int {
+        if live == 1 {
+            return value;
+        }
+        return 0;
+    }
+
+    static fn anonLenAt(index: Int): Int {
+        if index == 0 {
+            return 0;
+        }
+        if index == 1 {
+            return -1;
+        }
+        if index == 2 {
+            return 0 - 9223372036854775807 - 1;
+        }
+        if index == 3 {
+            return 1;
+        }
+        if index == 4 {
+            return 16;
+        }
+        if index == 5 {
+            return 4096;
+        }
+        return 9223372036854775807;
+    }
+
+    static fn dumpText(): String {
+        let parts: Array<String> = [];
+        let modes: Array<Int> = [0, 1, 3, -1];
+        let metaLens: Array<Int> = [0, 1, 4096, 9223372036854775807];
+        let mi: Int = 0;
+        while mi < modes.length() {
+            let mode: Int = modes[mi];
+            let pi: Int = 0;
+            while pi < 2 {
+                let oi: Int = 0;
+                while oi < 2 {
+                    let li: Int = 0;
+                    while li < metaLens.length() {
+                        let metaLen: Int = metaLens[li];
+                        let pai: Int = 0;
+                        while pai < 2 {
+                            let mai: Int = 0;
+                            while mai < 2 {
+                                let plan = RtStagebMmap.fileOutcome(mode, pi, oi, metaLen, pai, mai);
+                                parts.push("file mode=" + mode.toString() + " protct=" + pi.toString() + " metaok=" + oi.toString() + " len=" + metaLen.toString() + " openok=" + pai.toString() + " mapok=" + mai.toString() + " err=" + plan.err.toString() + " kind=" + plan.kind.toString() + " prot=" + plan.prot.toString() + " flags=" + plan.flags.toString() + " outlen=" + plan.outLen.toString());
+                                mai = mai + 1;
+                            }
+                            pai = pai + 1;
+                        }
+                        li = li + 1;
+                    }
+                    oi = oi + 1;
+                }
+                pi = pi + 1;
+            }
+            mi = mi + 1;
+        }
+        let ai: Int = 0;
+        while ai < 7 {
+            let value: Int = RtStagebMmap.anonLenAt(ai);
+            let mai2: Int = 0;
+            while mai2 < 2 {
+                let plan2 = RtStagebMmap.anonOutcome(value, mai2);
+                parts.push("anon len=" + value.toString() + " mapok=" + mai2.toString() + " err=" + plan2.err.toString() + " kind=" + plan2.kind.toString() + " prot=" + plan2.prot.toString() + " flags=" + plan2.flags.toString() + " outlen=" + plan2.outLen.toString());
+                mai2 = mai2 + 1;
+            }
+            ai = ai + 1;
+        }
+        let ki: Int = 0;
+        while ki < 4 {
+            let li2: Int = 0;
+            while li2 < 2 {
+                let plan3 = RtStagebMmap.flushOutcome(ki, li2);
+                parts.push("flush kind=" + ki.toString() + " live=" + li2.toString() + " err=0 act=" + plan3.act.toString() + " flags=" + plan3.syncFlags.toString());
+                li2 = li2 + 1;
+            }
+            ki = ki + 1;
+        }
+        let ni: Int = 0;
+        while ni < 2 {
+            let li3: Int = 0;
+            while li3 < 2 {
+                let plan4 = RtStagebMmap.closeOutcome(ni, li3);
+                parts.push("close null=" + ni.toString() + " live=" + li3.toString() + " err=0 act=" + plan4.act.toString());
+                li3 = li3 + 1;
+            }
+            ni = ni + 1;
+        }
+        let li4: Int = 0;
+        while li4 < 2 {
+            parts.push("addr live=" + li4.toString() + " err=0 out=" + RtStagebMmap.accessorValue(li4, 305419896).toString());
+            li4 = li4 + 1;
+        }
+        let li5: Int = 0;
+        while li5 < 2 {
+            parts.push("lenacc live=" + li5.toString() + " err=0 out=" + RtStagebMmap.accessorValue(li5, 4096).toString());
+            li5 = li5 + 1;
+        }
+        return parts.join("\n") + "\n";
+    }
+}
