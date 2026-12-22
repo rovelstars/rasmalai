@@ -2275,6 +2275,27 @@ test fn duplicateGenericSuffixesCollapseToTheBaseClass() {
     assert(!classes.contains("export class StyleString"), "no suffixed class: " + classes);
 }
 
+test fn unboundGenericDestroyExportsAreReportedAndSkipped() {
+    let generic = item("make", "", "", RustItemKind.Function);
+    generic.typedSignature = sig([], named("A"));
+    let pair = lowerItems("probe", [generic], []);
+    let fi = 0;
+    while fi < pair.fns.length() {
+        assert(!pair.fns[fi].bridgeCode.contains("destroy"), "no destroy export: " + pair.fns[fi].bridgeCode);
+        fi = fi + 1;
+    }
+    let named = false;
+    let i = 0;
+    while i < pair.unsupported.length() {
+        let u = pair.unsupported[i];
+        if u.name == "A" && u.reason.contains("unbound generic parameter `A`") {
+            named = true;
+        }
+        i = i + 1;
+    }
+    assert(named, "A carries the report: " + unsupportedTexts(pair.unsupported));
+}
+
 test fn callbackParamsMixedWithDataParamsNeedMonomorphBinding() {
     let method = item("bind", "", "", RustItemKind.Method);
     method.owner = "W";

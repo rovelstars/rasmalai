@@ -154,6 +154,16 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   owner/value-shape/by-value gate, and the owner-class resolution
   the landed fn-loop gates consume (instance-suffix by-id lookup,
   def-path hit, and the `owner + suffix` key fallback). The
+  ref-name harvest is ported: names referenced from struct fields,
+  enum variant payloads, and signature parameters and results enter
+  registration after the shaped and owner passes, with the
+  associated-type path filter, the deep and shallow path skips, the
+  generic-parameter skip, the single-uppercase `unbound generic
+  parameter` report, the known-name skip chain (well-known names,
+  trait bounds, crate-root paths, std wrapper names, and collected
+  struct and enum names), generic-def delegation to the
+  specialization pass, and the plain registration branch. See
+  Deviations for the narrowed edges. The
   `facadeSpecializationUnsupported` stays deferred with the
   rustdoc pipeline. See Deviations for the boundary.
 - `wrapper.rnx` - the legacy C export lowering from
@@ -171,7 +181,8 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
   drop with def-path and owner-id rescues, callback mixing,
   method generic parameters), and the generic opaque
   specialization cluster (no-monomorph-binding report,
-  duplicate-suffix collapse).
+  duplicate-suffix collapse, and the unbound-generic destroy export
+  report and skip).
 - `infer.rnx` - `infer.rs`: monomorph inference from rustdoc
   defaults and named implementors (`inferMonomorphs`), call-site
   inference over parsed `.rnx` sources (`inferFromRnxSources*`,
@@ -185,16 +196,18 @@ RNX_VENDOR_DIR="$PWD/../../compiler/stdlib/src" rnx test
 - `tests/abi_dump_evidence.rnx` - gated equivalence harness.
   With `RNX_ABI_DUMP_DIR` or `RNX_CAT3_DUMP_DIR` set it writes
   per-case BridgeFn dumps plus bridge and wrapper sources for
-  comparison with the Rust oracle. The Cat3 harness mirrors 40
+  comparison with the Rust oracle. The Cat3 harness mirrors 42
   oracle fixtures (adapter, constructor, owner-method, and facade
   class-declaration cases, including the JSON vtable case, which
   feeds the oracle `TRAIT_VTABLE_JSON` through `parseTraitDefs`
   and `parseRustdocJson` before lowering, the opaque method
   case, the two facade cases, the four resolution-chain cases
   for bound-argument, impl-bound, bounds-reject, and hint
-  selection, the three blanket-impl cases, and the three generic
+  selection, the three blanket-impl cases, the three generic
   opaque specialization cases: single-monomorph generic owner,
   two-monomorph suffixed variants, and the no-monomorph-binding
+  report, and the two ref-name harvest cases: the harvested
+  qualified opaque registration and the unbound-generic reference
   report), all byte-identical.
   Without the variables the tests are no-ops. The harness lives
   in a test because the interpreter path (`rnx run`) and the S501
@@ -627,6 +640,25 @@ duplicate-suffix collapse to the base class (1:1 with
 `duplicate_generic_suffixes_collapse_to_the_base_class`). Perf
 bytes are unchanged at 1186513 and 220521.
 
+The ref-name harvest slice extends the probe with `harvestreg` and
+`harvestunbound` (42 mirrored fixtures, all byte-identical), a copy
+of the oracle probe crate in `target/abi12-out/oracle-probe/`, with
+dumps in `target/abi12-out/evidence-oracle/` and
+`target/abi12-out/evidence-rnx/`; the 40 prior fixture dumps
+regenerate byte-identical on both sides against the untouched
+`target/abi5-out/`, `target/abi9-out/`, `target/abi10-out/`, and
+`target/abi11-out/` baselines. The two cases pin the harvest end to
+end: `harvestreg` registers the harvested opaque from a qualified
+signature reference (`Thing` from `probe::Thing`) and lowers the
+caller through it with the opaque handle return and the
+`rnx_probe_Thing_destroy` export; `harvestunbound` reports the
+unbound generic parameter error for the one-segment single-uppercase
+reference `A` and drops the caller with the marshalling reason.
+Ported `#[cfg(test)]` cases added to `tests/abi.rnx`: the unbound
+generic destroy export report and skip (1:1 with the Rust
+`unbound_generic_destroy_exports_are_reported_and_skipped`). Perf
+bytes are unchanged at 1186513 and 220521.
+
 Phase 7d equivalence uses a temporary Rust binary in
 `/tmp/opencode/rustdep7d-oracle/` with a path dependency on
 `compiler/frontend`, calling the `infer.rs` entry points directly
@@ -890,17 +922,30 @@ Deferred to later Phase 7 slices, with their tests:
   dedup and single-variant collapse, suffixed registration with
   `(item_id, suffix)` by-id keys, the `generic opaque type has
   no monomorph binding` report, and the owner-class resolution
-  through the landed gates. What stays unported around it: the
-  oracle's ref-name harvest in `collect_opaques_with_lookup`
-  (names referenced from struct fields, enum variants, and
-  signatures enter registration and can carry the
-  single-uppercase report; the Rust
-  `unbound_generic_destroy_exports_are_reported_and_skipped`
-  test hits that path and stays unported), the external-type
-  gate family (external non-opaque drops, deep/shallow-path
-  loud drops, `platform_impl` skips, std wrapper skips, media
-  state rejects, seeded-bitflag skips), and the
-  canonical/ambiguous/alias resolution inside registration.
+  through the landed gates. The ref-name harvest is ported too:
+  names referenced from struct fields, enum variant payloads, and
+  signature parameters and results enter registration in the
+  oracle's order after the shaped and owner passes, with the
+  associated-type path filter, the deep and shallow path skip
+  conditions, the generic-parameter skip, the single-uppercase
+  report, the known-name skip chain (well-known names, trait
+  bounds, crate-root paths, std wrapper names, and collected
+  struct and enum names), generic-def delegation to the
+  specialization pass, and the plain registration branch. What
+  stays unported around it: the loud-drop pushes of the
+  external-type gate family (deep-path, shallow-path, and
+  no-shape-definition reasons; only their skip conditions are
+  computed), the harvest loop's owner push for non-method owners,
+  the `alias_reexports` resolved id and the by-id definition
+  lookups it feeds, the canonical/ambiguous/alias resolution
+  inside registration, the borrower-path and defining-external
+  rust_path arms (the plain branch uses the clean-path join and
+  the crate-rooted single-segment form), the local-canonical path
+  rewrite, the trait and type-alias reason gates, the
+  primitive-name skip, the `externals_cache`, merged-opaque, and
+  routed conditions inside the drop skips, and the external
+  non-opaque, `platform_impl`, media-state, and seeded-bitflag
+  rejects.
   Two narrowings stay inside the specialization: an owner-only
   generic opaque with no local shape item registers under the
   local key branch instead of the oracle's external
@@ -1182,9 +1227,9 @@ Phase 7f deviations, in addition to the deferred list above:
   the vendor tree set, the usage scan walks the whole
   stdlib tree and takes minutes under the JIT.
 
-Test count: 386 listed across the eighteen test files, run with a
+Test count: 395 listed across the eighteen test files, run with a
 hard timeout on every invocation. The largest files are docs (56),
-abi (103), build_layout (53), infer (30), bridge (29), and
+abi (112), build_layout (53), infer (30), bridge (29), and
 lowering (26); the gated
 harness tests live in `abi_dump_evidence`, `layout_dump_evidence`,
 `lowering_dump_evidence`, and `validator_dump_evidence` and are
